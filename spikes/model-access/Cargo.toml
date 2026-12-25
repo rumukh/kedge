@@ -1,0 +1,29 @@
+# Throwaway code for the model access gate. See docs/gates/model-access.md.
+[workspace]
+
+[package]
+name = "model-access"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.101"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[dependencies]
+# Without default features the SDK only speaks the protocol over streams we give it. The defaults
+# would embed the proprietary runtime in the binary.
+copilot-sdk = { version = "=2.0.17-preview.9", default-features = false }
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "stream", "http2", "system-proxy"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+serde = { version = "1", features = ["derive"] }
+# Tool arguments have to go back to Claude with their keys in the original order.
+serde_json = { version = "1", features = ["preserve_order"] }
+time = { version = "0.3", default-features = false, features = ["parsing", "std"] }
+tokio = { version = "1", features = ["io-util", "macros", "process", "rt-multi-thread", "sync", "time"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }
+
+[lints.rust]
+unsafe_code = "deny"
