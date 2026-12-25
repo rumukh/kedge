@@ -22,7 +22,7 @@ if ($LASTEXITCODE) { throw 'the build failed' }
 
 function Measure-Window([string]$Name, [string]$Arguments = '', [string]$Binary = $exe, [double]$Seconds = 20) {
     if ($Quick) { $Seconds = 3 }
-    $quiet = if ($Quick) { 1 } else { 5 }
+    $quiet = if ($Quick) { 1 } else { 3 }
     $words = @($Arguments.Split(' ', [StringSplitOptions]::RemoveEmptyEntries))
     Write-Host "$(Get-Date -Format HH:mm:ss) $Name"
     & $Binary run --label $Name --seconds $Seconds --settle-seconds $quiet --idle-seconds $quiet `

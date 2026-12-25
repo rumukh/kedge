@@ -25,6 +25,7 @@ use windows::{
             },
             Gdi::{ClientToScreen, HMONITOR, MONITOR_DEFAULTTOPRIMARY, MonitorFromPoint},
         },
+        System::Power::{ES_CONTINUOUS, ES_DISPLAY_REQUIRED, SetThreadExecutionState},
         UI::{
             HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext},
             WindowsAndMessaging::GetClientRect,
@@ -46,6 +47,13 @@ const SEARCH: u32 = 64;
 pub fn use_physical_pixels() {
     // SAFETY: no pointers. Fails harmlessly if the process already chose.
     let _ = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+}
+
+/// Keeps the display from turning off while nobody uses the PC, for as long as the calling thread
+/// lives.
+pub fn keep_display_on() {
+    // SAFETY: no pointers. Windows drops the request together with the thread.
+    unsafe { SetThreadExecutionState(ES_CONTINUOUS | ES_DISPLAY_REQUIRED) };
 }
 
 /// The physical screen area of a window's content.

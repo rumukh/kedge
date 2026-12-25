@@ -16,7 +16,7 @@ use spike_measure::{
     process::{CpuUse, Memory, ProcessMeter, SystemLoad},
     record,
     record::next_frame,
-    screen::{client_area, use_physical_pixels},
+    screen::{client_area, keep_display_on, use_physical_pixels},
 };
 
 use crate::{options::Options, window};
@@ -57,6 +57,7 @@ struct Phase {
 
 pub fn run(options: &Options) -> Result<()> {
     use_physical_pixels();
+    keep_display_on();
     let (mut app, mut reader, first_frame_ms) = Window::launch(options)?;
     let meter = ProcessMeter::new(app.process())?;
     std::thread::sleep(options.settle);
@@ -143,6 +144,7 @@ pub fn run(options: &Options) -> Result<()> {
 
 pub fn startup(options: &Options) -> Result<()> {
     use_physical_pixels();
+    keep_display_on();
     let mut times: Vec<(String, Vec<f64>)> = Vec::new();
     for _ in 0..options.launches {
         let (mut app, _, first_frame_ms) = Window::launch(options)?;
