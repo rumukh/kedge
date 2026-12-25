@@ -75,6 +75,7 @@ if ('compare' -in $Parts) {
 if ('start' -in $Parts) {
     $launches = if ($Quick) { 2 } else { 20 }
     & $exe startup --launches $launches | Tee-Object "$Out\start.txt"
+    if ($GpuiMain) { & $GpuiMain startup --launches $launches | Tee-Object "$Out\main-start.txt" }
 }
 
 if ('build' -in $Parts) {

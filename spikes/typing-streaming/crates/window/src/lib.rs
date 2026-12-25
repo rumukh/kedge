@@ -13,6 +13,7 @@ mod present;
 mod reuse;
 #[cfg(feature = "profiler")]
 pub mod sampler;
+mod start;
 mod transcript;
 
 use std::{
@@ -30,9 +31,10 @@ use spike_measure::marker::{self, Marker};
 
 pub use editor::{PromptEditor, Typed};
 pub use present::{Change, PaintPump, Priority, PumpMode, current_thread_id, native_handle};
+pub use start::{Prepared, prepare};
 pub use transcript::{ContentChanged, Reuse, Transcript};
 
-use content::{Piece, Reply};
+use content::{Piece, Reply, Row};
 
 #[derive(Clone, Debug)]
 pub struct Options {
@@ -94,6 +96,16 @@ pub fn open(
     cx: &mut App,
     ready: impl FnOnce(Entity<SpikeWindow>, isize, &mut App) + 'static,
 ) {
+    open_prepared(prepare(&options), options, cx, ready);
+}
+
+/// The same with a head start: [`prepare`] was called before GPUI started.
+pub fn open_prepared(
+    prepared: Prepared,
+    options: Options,
+    cx: &mut App,
+    ready: impl FnOnce(Entity<SpikeWindow>, isize, &mut App) + 'static,
+) {
     let [x, y, width, height] = options.bounds.map(px);
     let window_options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds {
@@ -116,7 +128,8 @@ pub fn open(
             let native = native_handle(window).expect("a native window");
             present::keep_on_top(native).expect("the window was just opened");
             handle.set(native);
-            cx.new(|cx| SpikeWindow::new(options, native, window, cx))
+            let rows = prepared.rows.join().expect("the transcript is generated");
+            cx.new(|cx| SpikeWindow::new(options, rows, native, window, cx))
         }
     });
     cx.spawn(async move |cx| {
@@ -127,8 +140,13 @@ pub fn open(
 }
 
 impl SpikeWindow {
-    fn new(options: Options, native: isize, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let rows = content::rows(options.rows);
+    fn new(
+        options: Options,
+        rows: Vec<Row>,
+        native: isize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let transcript =
             cx.new(|cx| Transcript::new(rows, options.reuse, options.split_after, window, cx));
         let editor =
@@ -147,7 +165,6 @@ impl SpikeWindow {
             this.pump.changed(Change::Typed)
         })
         .detach();
-        options.priority.apply();
         let pump = Rc::new(PaintPump::start(native, options.pump));
         Self {
             options,

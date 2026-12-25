@@ -143,20 +143,25 @@ pub fn run(options: &Options) -> Result<()> {
 
 pub fn startup(options: &Options) -> Result<()> {
     use_physical_pixels();
-    let mut times = Vec::new();
+    let mut times: Vec<(String, Vec<f64>)> = Vec::new();
     for _ in 0..options.launches {
-        let (app, _, first_frame_ms) = Window::launch(options)?;
-        times.push(first_frame_ms);
+        let (mut app, _, first_frame_ms) = Window::launch(options)?;
+        app.steps
+            .push(("first frame on screen".into(), first_frame_ms));
+        for (step, ms) in app.steps.drain(..) {
+            match times.iter_mut().find(|(name, _)| *name == step) {
+                Some((_, times)) => times.push(ms),
+                None => times.push((step, vec![ms])),
+            }
+        }
         std::thread::sleep(Duration::from_millis(500));
         app.close()?;
         std::thread::sleep(Duration::from_millis(500));
     }
-    let list = times
-        .iter()
-        .map(|ms| format!("{ms:.0}"))
-        .collect::<Vec<_>>();
-    println!("start to first frame, ms: {}", list.join(" "));
-    println!("{}", line("start to first frame", &Summary::of(times)));
+    println!("ms since the process was started");
+    for (step, times) in times {
+        println!("{}", line(&step, &Summary::of(times)));
+    }
     Ok(())
 }
 
@@ -166,6 +171,8 @@ struct Window {
     commands: ChildStdin,
     lines: Receiver<String>,
     hwnd: isize,
+    /// What the process did until its window was open, in milliseconds after its start.
+    steps: Vec<(String, f64)>,
 }
 
 struct Status {
@@ -205,6 +212,7 @@ impl Window {
             commands,
             lines,
             hwnd: 0,
+            steps: Vec::new(),
         };
 
         let give_up_at = started_at + clock::ticks(Duration::from_secs(30));
@@ -222,9 +230,17 @@ impl Window {
                 break frame.presented_at;
             }
         };
-        app.hwnd = app.answer("window")?[0]
-            .parse()
-            .context("reading the window handle")?;
+        loop {
+            let line = app.lines.recv_timeout(Duration::from_secs(20))?;
+            if let Some(step) = line.strip_prefix(window::STEP) {
+                let (at, name) = step.trim().split_once(' ').context("a nameless step")?;
+                let ms = clock::millis(at.parse::<i64>()? - started_at);
+                app.steps.push((name.into(), ms));
+            } else if let Some(handle) = line.strip_prefix(window::WINDOW) {
+                app.hwnd = handle.trim().parse()?;
+                break;
+            }
+        }
         Ok((app, reader, clock::millis(first_frame - started_at)))
     }
 

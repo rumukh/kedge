@@ -3,8 +3,11 @@
 use std::{io::BufRead as _, time::Duration};
 
 use gpui_kit::{App, Entity, component};
+use spike_measure::clock;
 use spike_window::{Options, SpikeWindow};
 
+pub const STEP: &str = "step";
+pub const WINDOW: &str = "window";
 pub const STREAM: &str = "stream";
 pub const PAUSE: &str = "pause";
 pub const STATUS: &str = "status";
@@ -12,21 +15,26 @@ pub const COSTS: &str = "costs";
 pub const QUIT: &str = "quit";
 
 pub fn show(options: Options) {
-    gpui_kit::application()
-        .with_assets(gpui_kit::assets::Assets)
-        .run(move |cx| {
-            component::init(cx);
-            cx.on_window_closed(|cx, _| {
-                if cx.windows().is_empty() {
-                    cx.quit();
-                }
-            })
-            .detach();
-            spike_window::open(options, cx, |view, native, cx| {
-                println!("window {native}");
-                obey(view, cx);
-            });
+    let step = |name| println!("{STEP} {} {name}", clock::now());
+    step("main runs");
+    let app = gpui_kit::application().with_assets(gpui_kit::assets::Assets);
+    let prepared = spike_window::prepare(&options);
+    app.run(move |cx| {
+        step("GPUI ready");
+        component::init(cx);
+        step("components ready");
+        cx.on_window_closed(|cx, _| {
+            if cx.windows().is_empty() {
+                cx.quit();
+            }
+        })
+        .detach();
+        spike_window::open_prepared(prepared, options, cx, move |view, native, cx| {
+            step("window open");
+            println!("{WINDOW} {native}");
+            obey(view, cx);
         });
+    });
 }
 
 fn obey(view: Entity<SpikeWindow>, cx: &mut App) {
