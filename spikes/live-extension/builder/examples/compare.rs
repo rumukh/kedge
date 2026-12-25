@@ -47,36 +47,52 @@ fn tokens(source: &str) -> Vec<&str> {
     tokens
 }
 
+const KEYWORDS: &str = " abstract as async await break case class const continue default do else \
+enum export extends finally for from function get if implements import in infer instanceof \
+interface keyof let namespace new of override private protected public readonly return satisfies \
+set static super switch throw try type typeof using var while yield ";
+
+/// Mostly swaps one name or value for another. That keeps the syntax and breaks the types.
 fn damage(source: &str, random: &mut Random) -> String {
     let original = tokens(source);
-    let mut tokens = original.clone();
-    let solid: Vec<usize> = (0..tokens.len())
-        .filter(|&at| !tokens[at].trim().is_empty())
+    let is_name = |token: &str| {
+        token.starts_with(|c: char| c.is_alphanumeric() || c == '"' || c == '_')
+            && !KEYWORDS.contains(&format!(" {token} "))
+    };
+    let names: Vec<usize> = (0..original.len())
+        .filter(|&at| is_name(original[at]))
         .collect();
-    for _ in 0..=random.below(3) {
-        let at = solid[random.below(solid.len())];
-        let other = original[solid[random.below(solid.len())]];
-        let is_word = |token: &str| token.starts_with(|c: char| c.is_alphanumeric() || c == '"');
-        tokens[at] = match random.below(6) {
-            // Mostly swaps one word for another: that keeps the syntax and breaks the types.
-            0..4 if is_word(tokens[at]) && is_word(other) => other,
-            4 => "",
-            _ => [
-                "null",
-                "undefined",
-                "0",
-                "\"text\"",
-                "[]",
-                "{}",
-                "any",
-                "string",
-            ][random.below(8)],
+    let mut tokens = original.clone();
+    for _ in 0..=random.below(2) {
+        let at = names[random.below(names.len())];
+        tokens[at] = match random.below(10) {
+            0 => "",
+            1 | 2 => {
+                let values = [
+                    "null",
+                    "undefined",
+                    "0",
+                    "\"text\"",
+                    "[]",
+                    "any",
+                    "string",
+                    "Date",
+                ];
+                values[random.below(values.len())]
+            }
+            _ => original[names[random.below(names.len())]],
         };
     }
     tokens.concat()
 }
-
-fn official(compiler: &Path, api: &Path, folder: &Path, numbers: &[usize]) -> Findings {
+/// With `parse_only`, it reports what it can't parse and nothing else.
+fn official(
+    compiler: &Path,
+    api: &Path,
+    folder: &Path,
+    numbers: &[usize],
+    parse_only: bool,
+) -> Findings {
     let list: String = numbers
         .iter()
         .map(|number| format!("{}\n", folder.join(format!("{number}.ts")).display()))
@@ -91,6 +107,7 @@ fn official(compiler: &Path, api: &Path, folder: &Path, numbers: &[usize]) -> Fi
                 .split_whitespace(),
         )
         .arg("")
+        .args(parse_only.then_some("--noCheck"))
         .arg(format!("@{}", arguments.display()))
         .output()
         .expect("run the official compiler");
@@ -143,26 +160,14 @@ fn main() {
         std::fs::write(folder.join(format!("{number}.ts")), source).expect("write a file");
     }
 
-    // The first run reports only what it can't parse, if there is any of that.
     let all: Vec<usize> = (0..count).collect();
-    let unparsed = official(&compiler, &api, &folder, &all);
-    let is_syntax = |findings: &BTreeSet<(usize, usize, i32)>| {
-        findings
-            .iter()
-            .all(|&(_, _, code)| (1000..2000).contains(&code) || code >= 17000)
-    };
-    let (mut expected, rest) = if unparsed.values().all(is_syntax) && !unparsed.is_empty() {
-        let rest = all
-            .into_iter()
-            .filter(|number| !unparsed.contains_key(number))
-            .collect();
-        (unparsed, rest)
-    } else {
-        (Findings::new(), all)
-    };
+    let mut expected = official(&compiler, &api, &folder, &all, true);
     let broken = expected.len();
-    expected.extend(official(&compiler, &api, &folder, &rest));
-
+    let rest: Vec<usize> = all
+        .into_iter()
+        .filter(|number| !expected.contains_key(number))
+        .collect();
+    expected.extend(official(&compiler, &api, &folder, &rest, false));
     let (next, slowest) = (AtomicUsize::new(0), Mutex::new((Duration::ZERO, 0)));
     let found: Mutex<BTreeMap<usize, Option<BTreeSet<(usize, usize, i32)>>>> = Mutex::default();
     std::thread::scope(|scope| {

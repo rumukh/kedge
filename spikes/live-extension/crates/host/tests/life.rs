@@ -198,6 +198,35 @@ fn a_type_error_changes_nothing() {
     app.wait_for("good 2");
 }
 
+/// Ordinary TypeScript can crash the type checker or make it use many gigabytes.
+#[test]
+fn the_type_checker_cannot_take_the_host_along() {
+    let mut app = App::new();
+    app.save(&counter("good")).unwrap();
+    let deep = format!(
+        "export const deep = {}{};",
+        "[".repeat(100_000),
+        "]".repeat(100_000)
+    );
+    let mut greedy = String::from(
+        "type Grow<A extends unknown[]> = A['length'] extends 100000 ? A : Grow<[...A, 0]>;\n",
+    );
+    for number in 0..200 {
+        greedy += &format!("export const n{number}: Grow<[{number}]>['length'] = 1;\n");
+    }
+    for (name, source) in [("deep", deep), ("greedy", greedy)] {
+        let start = Instant::now();
+        let error = app.save(&source).unwrap_err();
+        println!("{name}: refused after {:.1?}, {error}", start.elapsed());
+        assert!(
+            error.contains("the type checker couldn't handle it"),
+            "{error}"
+        );
+        app.click("count");
+    }
+    app.wait_for("good 2");
+}
+
 #[test]
 fn state_carries_over_and_old_events_reach_the_new_version() {
     let mut app = App::new();
