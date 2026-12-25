@@ -10,7 +10,6 @@ use spike_protocol::ui::{Event, Panel};
 use spike_protocol::{Build, Built, Reply, Request};
 
 const TODO: &str = include_str!("../../../extensions/good/todo.ts");
-const BACKLOG: &str = include_str!("../../../extensions/good/backlog.ts");
 const PATIENCE: Patience = Patience {
     busy: Duration::from_secs(20),
     total: Duration::from_secs(120),
@@ -109,13 +108,18 @@ fn memory() {
     let mut builder: Process<Built> =
         Process::start(&program("builder"), 1 << 30, |_| ()).expect("start it");
     std::thread::sleep(Duration::from_millis(500));
-    let waiting = mb(builder.usage().private);
-    for (name, source) in [("todo", TODO), ("backlog", BACKLOG)] {
-        let source = source.into();
-        builder.call(&Build { source }, PATIENCE).expect("a reply");
-        let peak = mb(builder.usage().peak);
-        println!("builder: {waiting:.2} waiting, {peak:.2} at its peak for the {name} panel");
-        builder = Process::start(&program("builder"), 1 << 30, |_| ()).expect("start it");
+    let waiting = builder.usage();
+    let (private, resident) = (mb(waiting.private), mb(waiting.resident));
+    println!(
+        "{:24} private {private:>6.2}  resident {resident:>6.2}",
+        "builder, waiting"
+    );
+    let source = TODO.into();
+    builder.call(&Build { source }, PATIENCE).expect("a reply");
+    let peak = mb(builder.usage().peak);
+    // It has ended by now, and Linux forgets this together with the process.
+    if peak > 0.0 {
+        println!("{:24} private {peak:>6.2}", "builder, at its peak");
     }
     for rows in [100, 1000, 5000] {
         report(&format!("list of {rows}"), &mut start(&list_of(rows)).0);

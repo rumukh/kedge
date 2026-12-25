@@ -115,10 +115,13 @@ fn it_ends_when_the_host_crashes() {
     stdout.read_line(&mut String::new()).unwrap();
     stdout.read_line(&mut line).unwrap();
     let orphan: u32 = line.trim().parse().unwrap();
+    let start = Instant::now();
     assert!(
         !host.wait().unwrap().success(),
         "the host was supposed to crash"
     );
+    // On Windows, a crash that nobody handles goes through error reporting first.
+    println!("the host needed {:.1?} to crash", start.elapsed());
     wait_until("ending the orphan", Duration::from_secs(5), || {
         !is_running(orphan)
     });

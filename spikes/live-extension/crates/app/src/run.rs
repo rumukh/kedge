@@ -11,6 +11,7 @@ use anyhow::{Context as _, Result, anyhow, bail, ensure};
 use serde::Serialize;
 use serde_json::Value;
 use spike_host::now;
+use spike_measure::marker::{Marker, unwrap_counter};
 use spike_measure::record::next_frame;
 use spike_measure::screen::use_physical_pixels;
 use spike_measure::{
@@ -350,6 +351,9 @@ struct Report {
     window: Vec<String>,
     swaps: usize,
     screen: Analysis,
+    /// Key to screen, for keys that waited while a new version was drawn, and for all others.
+    keys_during_swaps: Summary,
+    other_keys: Summary,
     /// From one step to the next, in milliseconds.
     steps: Vec<(&'static str, Summary)>,
     window_cpu_percent_of_a_core: f64,
@@ -419,11 +423,15 @@ pub fn swaps(options: &Options) -> Result<()> {
     );
 
     let screen = analyse(&recording, GAP_LIMIT_MS);
+    let shown = visible(shown, &recording, offset);
+    let (keys_during_swaps, other_keys) = keys(&shown, &recording, offset);
     let report = Report {
         label: options.label.clone(),
         window: options.window.clone(),
         swaps: shown.len(),
-        steps: steps(&shown, &recording, offset),
+        keys_during_swaps,
+        other_keys,
+        steps: steps(&shown),
         window_cpu_percent_of_a_core: cpu,
         pc_busy_percent,
         typed_but_missing: screen.key_presses as i64 - typed as i64,
@@ -457,16 +465,49 @@ fn clock_offset() -> f64 {
     time as f64 - ticks * 1e6 / clock::frequency() as f64
 }
 
+/// Adds when the first image with a version reached the screen, in microseconds of system time. If
+/// its frame was never presented, a later one counts.
+fn visible(shown: Vec<Shown>, recording: &Recording, offset: f64) -> Vec<(Shown, f64)> {
+    let find = |shown: Shown| {
+        let frame = recording.frames.iter().find(|frame| {
+            frame
+                .marker
+                .is_some_and(|marker| marker.frame >= shown.frame)
+        })?;
+        Some((shown, system_time(frame.presented_at, recording, offset)))
+    };
+    shown.into_iter().filter_map(find).collect()
+}
+
+fn system_time(ticks: i64, recording: &Recording, offset: f64) -> f64 {
+    ticks as f64 * 1e6 / recording.frequency as f64 + offset
+}
+
+/// Key to screen in milliseconds: first the keys that were pressed or still waiting while the window
+/// had a new version to draw, then all others.
+fn keys(shown: &[(Shown, f64)], recording: &Recording, offset: f64) -> (Summary, Summary) {
+    let time = |ticks| system_time(ticks, recording, offset);
+    let (mut during, mut others) = (Vec::new(), Vec::new());
+    let mut count = recording.keys_before;
+    let mut waiting = recording.key_presses.iter();
+    for frame in &recording.frames {
+        let Some(marker) = frame.marker else { continue };
+        let before = count;
+        count = unwrap_counter(count, marker.keys, Marker::KEY_RANGE);
+        for &pressed in waiting.by_ref().take((count - before) as usize) {
+            let (pressed, seen) = (time(pressed), time(frame.presented_at));
+            let swapping = shown
+                .iter()
+                .any(|(version, visible)| pressed < *visible && seen > version.received as f64);
+            let keys = if swapping { &mut during } else { &mut others };
+            keys.push((seen - pressed) / 1000.);
+        }
+    }
+    (Summary::of(during), Summary::of(others))
+}
+
 /// How long each step took, for every version that went live.
-fn steps(shown: &[Shown], recording: &Recording, offset: f64) -> Vec<(&'static str, Summary)> {
-    let seen: Vec<(u32, f64)> = recording
-        .frames
-        .iter()
-        .filter_map(|frame| {
-            let at = frame.presented_at as f64 * 1e6 / recording.frequency as f64 + offset;
-            Some((frame.marker?.frame, at))
-        })
-        .collect();
+fn steps(shown: &[(Shown, f64)]) -> Vec<(&'static str, Summary)> {
     let mut steps: Vec<(&'static str, Vec<f64>)> = [
         "saved to noticed",
         "type check",
@@ -480,18 +521,13 @@ fn steps(shown: &[Shown], recording: &Recording, offset: f64) -> Vec<(&'static s
     ]
     .map(|name| (name, Vec::new()))
     .into();
-    for Shown {
-        timeline: line,
-        received,
-        painted,
-        frame,
-        ..
-    } in shown
-    {
-        // The first image that contains this frame or, if it was never presented, a later one.
-        let Some(&(_, visible)) = seen.iter().find(|(number, _)| number >= frame) else {
-            continue;
-        };
+    for (shown, visible) in shown {
+        let Shown {
+            timeline: line,
+            received,
+            painted,
+            ..
+        } = shown;
         let ms = |from: f64, to: f64| (to - from) / 1000.;
         let [saved, noticed, built, tested, described, received, painted] = [
             line.saved,
@@ -512,8 +548,8 @@ fn steps(shown: &[Shown], recording: &Recording, offset: f64) -> Vec<(&'static s
             ms(tested, described),
             ms(described, received),
             ms(received, painted),
-            ms(painted, visible),
-            ms(saved, visible),
+            ms(painted, *visible),
+            ms(saved, *visible),
         ];
         for (step, value) in steps.iter_mut().zip(values) {
             step.1.push(value);
@@ -578,8 +614,13 @@ fn describe(report: &Report) -> Result<String> {
         verdict(screen.gaps_over_limit == 0),
         screen.gaps_over_limit
     )?;
-    for (name, summary) in &report.steps {
-        writeln!(text, "{}", line(name, summary))?;
+    if report.swaps > 0 {
+        let during = &report.keys_during_swaps;
+        writeln!(text, "{}", line("key to screen in a swap", during))?;
+        writeln!(text, "{}", line("all other keys", &report.other_keys))?;
+        for (name, summary) in &report.steps {
+            writeln!(text, "{}", line(name, summary))?;
+        }
     }
     Ok(text)
 }
