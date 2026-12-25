@@ -55,17 +55,18 @@ pub struct Options {
     pub clear_after: usize,
 }
 
+/// The settings that measured best.
 impl Default for Options {
     fn default() -> Self {
         Self {
             rows: 20_000,
             bounds: [80., 80., 1280., 1000.],
-            pump: PumpMode::default(),
-            priority: Priority::default(),
+            pump: PumpMode::after_any_change(),
+            priority: Priority::Process,
             reuse: Reuse::default(),
             split_after: 1_500,
             tokens_per_second: 200,
-            update_every: Duration::from_millis(33),
+            update_every: Duration::from_millis(16),
             message_tokens: (120, 900),
             prefill: 0,
             clear_after: 0,
@@ -133,7 +134,7 @@ impl SpikeWindow {
             cx.new(|cx| PromptEditor::new(options.prefill, options.clear_after, window, cx));
         cx.observe(&transcript, |_, _, cx| cx.notify()).detach();
         cx.subscribe(&transcript, |this: &mut Self, _, _: &ContentChanged, _| {
-            this.pump.changed(Change::Content);
+            this.content_changed();
         })
         .detach();
         cx.observe(&editor, |_, _, cx| cx.notify()).detach();
@@ -177,6 +178,13 @@ impl SpikeWindow {
 
     pub fn is_streaming(&self) -> bool {
         self.stream.is_some()
+    }
+
+    /// Call this when a view in the window has changed, such as the side panel, to get the change
+    /// onto the screen without delay. The view still has to notify GPUI itself. The transcript and
+    /// the editor do this on their own.
+    pub fn content_changed(&self) {
+        self.pump.changed(Change::Content);
     }
 
     pub fn start_stream(&mut self, cx: &mut Context<Self>) {

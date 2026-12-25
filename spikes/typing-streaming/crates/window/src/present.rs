@@ -69,6 +69,15 @@ enum Pace {
     Refresh,
 }
 
+impl PumpMode {
+    pub fn after_any_change() -> Self {
+        Self {
+            after: Some(Trigger::AnyChange),
+            ..Self::default()
+        }
+    }
+}
+
 /// `off`, or a list of `key` or `change`, `park` and either `refresh` or a number of
 /// milliseconds. The known workaround is `8`.
 impl FromStr for PumpMode {
