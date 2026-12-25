@@ -75,9 +75,9 @@ impl StackSampler {
         Self { samples, stop }
     }
 
-    /// Where the time below `root` went, as a call tree. Only functions whose name contains one of
-    /// `layers` are shown, because GPUI's element tree nests hundreds of generic calls.
-    pub fn describe(&self, root: &str, layers: &[&str]) -> String {
+    /// Where the time below each of `roots` went, as call trees. Only functions whose name contains
+    /// one of `layers` are shown, because GPUI's element tree nests hundreds of generic calls.
+    pub fn describe(&self, roots: &[&str], layers: &[&str]) -> String {
         let samples = std::mem::take(&mut *self.samples.lock().unwrap());
         let mut names: BTreeMap<usize, Arc<str>> = BTreeMap::new();
         for &address in samples.iter().flat_map(|sample| &sample.stack) {
@@ -85,31 +85,35 @@ impl StackSampler {
                 .entry(address)
                 .or_insert_with(|| name_of(address).into());
         }
-        let mut tree = Node::default();
-        for sample in &samples {
-            let mut path = sample
-                .stack
-                .iter()
-                .rev()
-                .map(|address| &*names[address])
-                .skip_while(|name| !name.contains(root))
-                .filter(|name| layers.iter().any(|layer| name.contains(layer)))
-                .collect::<Vec<_>>();
-            path.dedup();
-            if !path.is_empty() {
-                tree.add(&path);
+        let mut text = String::new();
+        for root in roots {
+            let mut tree = Node::default();
+            for sample in &samples {
+                let mut path = sample
+                    .stack
+                    .iter()
+                    .rev()
+                    .map(|address| &*names[address])
+                    .skip_while(|name| !name.contains(root))
+                    .filter(|name| layers.iter().any(|layer| name.contains(layer)))
+                    .collect::<Vec<_>>();
+                path.dedup();
+                if !path.is_empty() {
+                    tree.add(&path);
+                }
             }
+            writeln!(
+                text,
+                "{} of {} samples are below {root}",
+                tree.count,
+                samples.len()
+            )
+            .unwrap();
+            tree.write(&mut text, 0, tree.count);
         }
-        let mut text = format!(
-            "{} of {} samples are below {root}\n",
-            tree.count,
-            samples.len()
-        );
-        tree.write(&mut text, 0, tree.count);
         text
     }
 }
-
 #[derive(Default)]
 struct Node {
     count: usize,
@@ -132,7 +136,7 @@ impl Node {
         children.sort_by_key(|(_, node)| std::cmp::Reverse(node.count));
         for (name, node) in children {
             let share = node.count as f64 * 100. / total as f64;
-            if share >= 1.5 && depth < 14 {
+            if share >= 2. && depth < 24 {
                 let name: String = name.chars().take(110).collect();
                 writeln!(text, "{share:>5.1} % {}{name}", "  ".repeat(depth)).unwrap();
                 node.write(text, depth + 1, total);

@@ -10,6 +10,7 @@ pub mod content;
 pub mod costs;
 mod editor;
 mod present;
+mod reuse;
 #[cfg(feature = "profiler")]
 pub mod sampler;
 mod transcript;
@@ -132,6 +133,10 @@ impl SpikeWindow {
             cx.new(|cx| Transcript::new(rows, options.reuse, options.split_after, window, cx));
         let editor =
             cx.new(|cx| PromptEditor::new(options.prefill, options.clear_after, window, cx));
+        cx.observe_window_bounds(window, |this: &mut Self, _, cx| {
+            this.editor.read(cx).height.forget();
+        })
+        .detach();
         cx.observe(&transcript, |_, _, cx| cx.notify()).detach();
         cx.subscribe(&transcript, |this: &mut Self, _, _: &ContentChanged, _| {
             this.content_changed();
@@ -276,7 +281,13 @@ impl Render for SpikeWindow {
                     .flex_none()
                     .border_t_1()
                     .border_color(cx.theme().border)
-                    .child(self.editor.clone()),
+                    .child(
+                        self.editor
+                            .read(cx)
+                            .height
+                            .clone()
+                            .embed(self.editor.clone()),
+                    ),
             )
     }
 }

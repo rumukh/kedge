@@ -6,11 +6,14 @@ use gpui_kit::{
     *,
 };
 
+use crate::reuse::KnownHeight;
+
 /// Emitted when typing has changed the text.
 pub struct Typed;
 
 impl EventEmitter<Typed> for PromptEditor {}
 
+/// The text area wraps its longest line anew in every layout, so its picture is worth reusing.
 pub struct PromptEditor {
     state: Entity<TextareaState>,
     /// Characters in the editor that weren't typed.
@@ -18,6 +21,8 @@ pub struct PromptEditor {
     /// Typed characters that were cleared away again.
     cleared: u64,
     clear_after: usize,
+    pub(crate) height: KnownHeight,
+    renders: u64,
 }
 
 impl PromptEditor {
@@ -43,6 +48,8 @@ impl PromptEditor {
             untyped: 0,
             cleared: 0,
             clear_after,
+            height: KnownHeight::default(),
+            renders: 0,
         };
         editor.fill(prefill, window, cx);
         editor
@@ -76,6 +83,11 @@ impl PromptEditor {
         self.state.read(cx).text().len_chars()
     }
 
+    /// How often the editor was laid out instead of reusing its last picture.
+    pub fn renders(&self) -> u64 {
+        self.renders
+    }
+
     /// Characters typed so far, as the editor's text shows them.
     pub fn typed(&self, cx: &App) -> u64 {
         self.cleared + (self.length(cx) - self.untyped) as u64
@@ -100,7 +112,9 @@ impl PromptEditor {
 }
 
 impl Render for PromptEditor {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        div().p_3().child(Textarea::new(&self.state))
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.renders += 1;
+        self.height
+            .record(div().p_3().child(Textarea::new(&self.state)), cx)
     }
 }

@@ -20,8 +20,13 @@ const LAYERS: &[&str] = &[
     "elements::list::",
     "elements::text::",
     "text_system::",
-    "taffy::compute",
-    "TaffyLayoutEngine",
+    "handle_char_msg",
+    "replace_text_in_range",
+    "flush_effects",
+    "measure",
+    "ropey::",
+    "line_wrapper",
+    "DirectWrite",
     "reuse_p",
     "replay",
     "Scene::",
@@ -88,7 +93,9 @@ impl FrameCosts {
                 _ => {}
             }
         }
-        let stacks = self.stacks.describe("window::Window::draw", LAYERS);
+        let stacks = self
+            .stacks
+            .describe(&["window::Window::draw", "handle_char_msg"], LAYERS);
         parts
             .into_iter()
             .map(|(name, times)| {

@@ -13,7 +13,10 @@ use gpui_kit::{
     *,
 };
 
-use crate::content::{Piece, Row};
+use crate::{
+    content::{Piece, Row},
+    reuse::KnownHeight,
+};
 
 /// Rows whose parsed content is kept although they are out of view.
 const KEPT_ROWS: usize = 128;
@@ -124,7 +127,7 @@ impl Transcript {
     /// Call this when the space for the transcript has become wider or narrower.
     pub fn width_changed(&mut self, cx: &mut Context<Self>) {
         for row in self.views.values() {
-            row.view.read(cx).height.set(None);
+            row.view.read(cx).height.forget();
         }
         cx.notify();
     }
@@ -192,12 +195,11 @@ impl Transcript {
 
     fn render_row(&mut self, ix: usize, cx: &mut Context<Self>) -> AnyElement {
         let view = self.row_view(ix, cx);
-        match view.read(cx).height.get() {
-            Some(height) if self.reuse == Reuse::Rows => {
-                let style = StyleRefinement::default().w_full().h(height);
-                view.cached(style).into_any_element()
-            }
-            _ => view.into_any_element(),
+        if self.reuse == Reuse::Rows {
+            let height = view.read(cx).height.clone();
+            height.embed(view)
+        } else {
+            view.into_any_element()
         }
     }
 
@@ -254,9 +256,7 @@ impl Growing {
 /// One row. It is a view of its own so that GPUI can reuse its picture.
 struct RowView {
     content: RowContent,
-    /// The height from the last layout, until something changes it. GPUI only reuses views whose
-    /// size is known in advance.
-    height: Rc<Cell<Option<Pixels>>>,
+    height: KnownHeight,
     renders: Rc<Cell<u64>>,
 }
 
@@ -270,57 +270,41 @@ impl RowView {
         let content = match row {
             Row::Markdown(text) => {
                 let state = cx.new(|cx| TextViewState::markdown(text, cx));
-                cx.observe(&state, |this: &mut Self, _, cx| this.changed(cx))
-                    .detach();
+                cx.observe(&state, |_, _, cx| cx.notify()).detach();
                 RowContent::Text(state)
             }
             Row::Diff(patch) => {
                 let lines = patch.lines().count().min(DIFF_LINES_SHOWN);
                 let files = DiffFile::parse(patch).unwrap_or_default();
                 let state = cx.new(|cx| DiffState::new(files, cx));
-                cx.observe(&state, |this, _, cx| this.changed(cx)).detach();
+                cx.observe(&state, |_, _, cx| cx.notify()).detach();
                 RowContent::Diff(state, px(48. + lines as f32 * DIFF_LINE_HEIGHT))
             }
         };
         Self {
             content,
-            height: Rc::default(),
+            height: KnownHeight::default(),
             renders,
         }
-    }
-
-    fn changed(&mut self, cx: &mut Context<Self>) {
-        self.height.set(None);
-        cx.notify();
     }
 }
 
 impl Render for RowView {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.renders.set(self.renders.get() + 1);
-        let height = self.height.clone();
-        div()
-            .relative()
-            .w_full()
-            .child(match &self.content {
+        self.height.record(
+            match &self.content {
                 RowContent::Text(state) => TextView::new(state).into_any_element(),
                 RowContent::Diff(state, height) => div()
                     .w_full()
                     .h(*height)
                     .child(Diff::new(state))
                     .into_any_element(),
-            })
-            .child(
-                canvas(
-                    move |bounds, _, _| height.set(Some(bounds.size.height)),
-                    |_, (), _, _| {},
-                )
-                .absolute()
-                .size_full(),
-            )
+            },
+            cx,
+        )
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::Growing;

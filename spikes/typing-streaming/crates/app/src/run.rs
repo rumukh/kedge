@@ -50,6 +50,7 @@ struct Phase {
     frames_drawn_per_second: f64,
     /// Transcript rows that were laid out, not reused.
     rows_laid_out_per_second: f64,
+    editor_layouts_per_second: f64,
     /// How busy the whole PC was, in percent of all cores.
     system_load_percent: f64,
 }
@@ -173,6 +174,7 @@ struct Status {
     tokens: u64,
     rows: u64,
     row_renders: u64,
+    editor_renders: u64,
 }
 
 impl Window {
@@ -254,7 +256,7 @@ impl Window {
             .iter()
             .map(|word| Ok(word.parse::<u64>()?))
             .collect::<Result<Vec<_>>>()?;
-        let [frames, typed, tokens, rows, row_renders] = numbers[..] else {
+        let [frames, typed, tokens, rows, row_renders, editor_renders] = numbers[..] else {
             bail!("an incomplete answer: {numbers:?}");
         };
         Ok(Status {
@@ -263,6 +265,7 @@ impl Window {
             tokens,
             rows,
             row_renders,
+            editor_renders,
         })
     }
 
@@ -310,6 +313,7 @@ impl Window {
                 memory,
                 frames_drawn_per_second: per_second(before.frames, after.frames),
                 rows_laid_out_per_second: per_second(before.row_renders, after.row_renders),
+                editor_layouts_per_second: per_second(before.editor_renders, after.editor_renders),
                 system_load_percent,
             },
             result,
@@ -460,11 +464,12 @@ fn describe(report: &Report) -> Result<String> {
     ] {
         writeln!(
             text,
-            "{name:<24} cpu {:>6.1} % of a core, {:>6.0} Mcycles/s, drew {:>5.1} frames/s and {:.0} rows/s, {:.0} MB private, {:.0} MB working set, PC {:.0} % busy",
+            "{name:<24} cpu {:>6.1} % of a core, {:>6.0} Mcycles/s, drew {:>5.1} frames/s, {:.0} rows/s and {:.0} editors/s, {:.0} MB private, {:.0} MB working set, PC {:.0} % busy",
             phase.cpu.percent_of_one_core,
             phase.cpu.megacycles_per_second,
             phase.frames_drawn_per_second,
             phase.rows_laid_out_per_second,
+            phase.editor_layouts_per_second,
             phase.memory.private_working_set_mb,
             phase.memory.working_set_mb,
             phase.system_load_percent,
