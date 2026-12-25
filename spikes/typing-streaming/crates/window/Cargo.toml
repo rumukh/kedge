@@ -1,0 +1,25 @@
+[package]
+name = "spike-window"
+description = "Test window: prompt editor, long transcript, simulated stream"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow.workspace = true
+async-channel.workspace = true
+gpui-kit = { workspace = true, features = ["tree-sitter-rust"] }
+raw-window-handle.workspace = true
+spike-measure.workspace = true
+windows = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_UI_WindowsAndMessaging",
+] }

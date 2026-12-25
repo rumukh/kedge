@@ -1,0 +1,461 @@
+//! Runs the window process through its phases and reports what the screen showed.
+
+use std::{
+    fmt::Write as _,
+    fs,
+    io::{BufRead as _, BufReader, Write as _},
+    process::{Child, ChildStdin, Command, Stdio},
+    sync::mpsc::{Receiver, channel},
+    time::Duration,
+};
+
+use anyhow::{Context as _, Result, bail, ensure};
+use serde::Serialize;
+use spike_measure::{
+    Analysis, Plan, Recording, ScreenReader, Summary, analyse, clock,
+    process::{CpuUse, Memory, ProcessMeter},
+    record,
+    record::next_frame,
+    screen::{client_area, use_physical_pixels},
+};
+
+use crate::{options::Options, window};
+
+/// The gate's limits.
+const KEY_LIMIT_MS: f64 = 33.;
+const GAP_LIMIT_MS: f64 = 50.;
+
+#[derive(Serialize)]
+struct Report {
+    label: String,
+    window: Vec<String>,
+    /// From starting the process to the compositor presenting its first frame.
+    first_frame_ms: f64,
+    idle_before: Phase,
+    streaming: Phase,
+    typing_while_streaming: Phase,
+    idle_after: Phase,
+    screen: Analysis,
+    rows_at_end: u64,
+    tokens_streamed: u64,
+    valid: bool,
+    problems: Vec<String>,
+}
+
+#[derive(Default, Serialize)]
+struct Phase {
+    seconds: f64,
+    cpu: CpuUse,
+    memory: Memory,
+    frames_drawn_per_second: f64,
+}
+
+pub fn run(options: &Options) -> Result<()> {
+    use_physical_pixels();
+    let (mut app, mut reader, first_frame_ms) = Window::launch(options)?;
+    let meter = ProcessMeter::new(app.process())?;
+    std::thread::sleep(options.settle);
+
+    let idle_before = app.quiet_phase(&meter, options.idle)?;
+    app.tell(window::STREAM)?;
+    // Let the first message grow, so that the transcript really moves.
+    std::thread::sleep(Duration::from_secs(1));
+    let streaming = app.quiet_phase(&meter, options.stream)?;
+
+    if options.verify {
+        verify(&mut app, &mut reader, options.seconds)?;
+        return app.close();
+    }
+
+    let (hwnd, process) = (app.hwnd, app.process());
+    let before = app.status()?;
+    let plan = Plan::held_key(options.seconds);
+    let (typing_while_streaming, recording) =
+        app.phase(&meter, || record(&mut reader, hwnd, process, plan))?;
+    let after = app.status()?;
+    app.tell(window::PAUSE)?;
+    std::thread::sleep(options.settle);
+    let idle_after = app.quiet_phase(&meter, options.idle)?;
+    app.close()?;
+
+    let screen = analyse(&recording, GAP_LIMIT_MS);
+    let mut problems = Vec::new();
+    let typed = after.typed - before.typed;
+    if typed != screen.key_presses as u64 {
+        problems.push(format!(
+            "{} keys were pressed but the editor took {typed}",
+            screen.key_presses
+        ));
+    }
+    if screen.keys_missing > 0 {
+        problems.push(format!("{} keys never became visible", screen.keys_missing));
+    }
+    if screen.unreadable > 0 {
+        problems.push(format!(
+            "the strip was covered in {} screen updates",
+            screen.unreadable
+        ));
+    }
+    if screen.capture_restarts > 0 {
+        problems.push("the screen capture was interrupted".into());
+    }
+    let report = Report {
+        label: options.label.clone(),
+        window: options.window_arguments.clone(),
+        first_frame_ms,
+        idle_before,
+        streaming,
+        typing_while_streaming,
+        idle_after,
+        screen,
+        rows_at_end: after.rows,
+        tokens_streamed: after.tokens - before.tokens,
+        valid: problems.is_empty(),
+        problems,
+    };
+    print!("{}", describe(&report)?);
+    if let Some(path) = &options.out {
+        fs::write(path, serde_json::to_string_pretty(&report)? + "\n")
+            .with_context(|| format!("writing {}", path.display()))?;
+    }
+    if let Some(path) = &options.samples {
+        fs::write(path, samples(&recording)?)
+            .with_context(|| format!("writing {}", path.display()))?;
+    }
+    Ok(())
+}
+
+pub fn startup(options: &Options) -> Result<()> {
+    use_physical_pixels();
+    let mut times = Vec::new();
+    for _ in 0..options.launches {
+        let (app, _, first_frame_ms) = Window::launch(options)?;
+        times.push(first_frame_ms);
+        std::thread::sleep(Duration::from_millis(500));
+        app.close()?;
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    let list = times
+        .iter()
+        .map(|ms| format!("{ms:.0}"))
+        .collect::<Vec<_>>();
+    println!("start to first frame, ms: {}", list.join(" "));
+    println!("{}", line("start to first frame", &Summary::of(times)));
+    Ok(())
+}
+
+/// The measured process.
+struct Window {
+    child: Child,
+    commands: ChildStdin,
+    lines: Receiver<String>,
+    hwnd: isize,
+}
+
+struct Status {
+    frames: u64,
+    typed: u64,
+    tokens: u64,
+    rows: u64,
+}
+
+impl Window {
+    /// Starts the process and waits until its first frame is on the screen. Returns how long
+    /// that took in milliseconds.
+    fn launch(options: &Options) -> Result<(Self, ScreenReader, f64)> {
+        let [x, y, ..] = options.window.bounds;
+        let mut reader = ScreenReader::new(x as i32, y as i32)?;
+        let started_at = clock::now();
+        let mut child = Command::new(std::env::current_exe()?)
+            .arg("window")
+            .args(&options.window_arguments)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()?;
+        let commands = child.stdin.take().context("no input")?;
+        let output = BufReader::new(child.stdout.take().context("no output")?);
+        let (sender, lines) = channel();
+        std::thread::spawn(move || {
+            for line in output.lines().map_while(Result::ok) {
+                if sender.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        let mut app = Self {
+            child,
+            commands,
+            lines,
+            hwnd: 0,
+        };
+
+        let give_up_at = started_at + clock::ticks(Duration::from_secs(30));
+        let first_frame = loop {
+            if let Some(exit) = app.child.try_wait()? {
+                bail!("the window's process ended early: {exit}");
+            }
+            ensure!(
+                clock::now() < give_up_at,
+                "the window's strip never became visible"
+            );
+            if let Some(frame) = next_frame(&mut reader, 100, &mut 0)?
+                && frame.marker.is_some()
+            {
+                break frame.presented_at;
+            }
+        };
+        app.hwnd = app.answer("window")?[0]
+            .parse()
+            .context("reading the window handle")?;
+        Ok((app, reader, clock::millis(first_frame - started_at)))
+    }
+
+    fn process(&self) -> u32 {
+        self.child.id()
+    }
+
+    fn tell(&mut self, command: &str) -> Result<()> {
+        writeln!(self.commands, "{command}").context("the window's process is gone")
+    }
+
+    fn answer(&self, kind: &str) -> Result<Vec<String>> {
+        loop {
+            let line = self
+                .lines
+                .recv_timeout(Duration::from_secs(20))
+                .context("the window's process doesn't answer")?;
+            let mut words = line.split_whitespace().map(String::from);
+            if words.next().as_deref() == Some(kind) {
+                return Ok(words.collect());
+            }
+        }
+    }
+
+    fn status(&mut self) -> Result<Status> {
+        self.tell(window::STATUS)?;
+        let numbers = self
+            .answer(window::STATUS)?
+            .iter()
+            .map(|word| Ok(word.parse::<u64>()?))
+            .collect::<Result<Vec<_>>>()?;
+        let [frames, typed, tokens, rows] = numbers[..] else {
+            bail!("an incomplete answer: {numbers:?}");
+        };
+        Ok(Status {
+            frames,
+            typed,
+            tokens,
+            rows,
+        })
+    }
+
+    /// Measures while the runner only waits.
+    fn quiet_phase(&mut self, meter: &ProcessMeter, duration: Duration) -> Result<Phase> {
+        let (phase, ()) = self.phase(meter, || {
+            std::thread::sleep(duration);
+            Ok(())
+        })?;
+        Ok(phase)
+    }
+
+    fn phase<T>(
+        &mut self,
+        meter: &ProcessMeter,
+        work: impl FnOnce() -> Result<T>,
+    ) -> Result<(Phase, T)> {
+        let frames = self.status()?.frames;
+        let (cpu, started_at) = (meter.cpu()?, clock::now());
+        let result = work()?;
+        let seconds = clock::millis(clock::now() - started_at) / 1000.;
+        let cpu = meter.cpu_since(cpu)?;
+        let memory = meter.memory()?;
+        let drawn = self.status()?.frames - frames;
+        Ok((
+            Phase {
+                seconds,
+                cpu,
+                memory,
+                frames_drawn_per_second: drawn as f64 / seconds,
+            },
+            result,
+        ))
+    }
+
+    fn close(mut self) -> Result<()> {
+        self.tell(window::QUIT)?;
+        let give_up_at = clock::now() + clock::ticks(Duration::from_secs(10));
+        while clock::now() < give_up_at {
+            if self.child.try_wait()?.is_some() {
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        bail!("the window's process didn't end by itself")
+    }
+}
+
+impl Drop for Window {
+    fn drop(&mut self) {
+        // Only still running after an error. Never leave the window on the screen.
+        if matches!(self.child.try_wait(), Ok(None)) {
+            let _ = self.child.kill();
+        }
+    }
+}
+
+/// Checks that the pixels of the editor change in exactly those screen updates in which the
+/// strip reports another key press.
+fn verify(app: &mut Window, reader: &mut ScreenReader, duration: Duration) -> Result<()> {
+    let mut area = client_area(app.hwnd)?;
+    // The last 88 pixels belong to the editor alone while its text fits in three lines.
+    area.top = area.bottom - 88;
+    area.left += 16;
+    area.right -= 16;
+    let (hwnd, process) = (app.hwnd, app.process());
+    let stop_at = clock::now() + clock::ticks(duration);
+    let keys = std::thread::spawn(move || -> Result<()> {
+        let mut key = spike_measure::keys::HeldKey::new(hwnd, process);
+        while clock::now() < stop_at {
+            key.press()?;
+            std::thread::sleep(Duration::from_millis(33));
+        }
+        key.release()
+    });
+    let (mut last, mut both, mut only_strip, mut only_pixels) = (None, 0, 0, 0);
+    while clock::now() < stop_at {
+        let Some((frame, pixels)) = reader.next_with_hash(100, area)? else {
+            continue;
+        };
+        let Some(marker) = frame.marker else {
+            continue;
+        };
+        if let Some((keys, hash)) = last.replace((marker.keys, pixels)) {
+            match (keys != marker.keys, hash != pixels) {
+                (true, true) => both += 1,
+                (true, false) => only_strip += 1,
+                (false, true) => only_pixels += 1,
+                (false, false) => {}
+            }
+        }
+    }
+    keys.join().expect("the key thread panicked")?;
+    println!(
+        "screen updates in which the strip and the editor changed together: {both}\n\
+         only the strip changed: {only_strip}\nonly the editor changed: {only_pixels}"
+    );
+    Ok(())
+}
+
+fn line(name: &str, summary: &Summary) -> String {
+    format!(
+        "{name:<26} p50 {:>7.2}  p90 {:>7.2}  p95 {:>7.2}  p99 {:>7.2}  p99.9 {:>7.2}  max {:>7.2}  n {}",
+        summary.p50,
+        summary.p90,
+        summary.p95,
+        summary.p99,
+        summary.p999,
+        summary.max,
+        summary.count
+    )
+}
+
+fn describe(report: &Report) -> Result<String> {
+    let mut text = String::new();
+    let screen = &report.screen;
+    let verdict = |passed: bool| if passed { "pass" } else { "FAIL" };
+    writeln!(text, "== {} {}", report.label, report.window.join(" "))?;
+    if !report.valid {
+        writeln!(text, "NOT VALID: {}", report.problems.join("; "))?;
+    }
+    writeln!(
+        text,
+        "{:.0} s, {:.1} frames/s on screen, {} painted but not shown, refresh {:.2} ms, {} updates missed",
+        screen.seconds,
+        screen.frames_per_second,
+        screen.frames_not_shown,
+        screen.refresh_ms,
+        screen.updates_missed
+    )?;
+    writeln!(
+        text,
+        "{}",
+        line("key to present, ms", &screen.key_to_present)
+    )?;
+    writeln!(
+        text,
+        "{}",
+        line("key to scan-out, ms", &screen.key_to_scanout)
+    )?;
+    writeln!(
+        text,
+        "{}",
+        line("gap between frames, ms", &screen.frame_gap)
+    )?;
+    writeln!(
+        text,
+        "{}",
+        line("present after vblank, ms", &screen.present_after_vblank)
+    )?;
+    writeln!(
+        text,
+        "1. key to screen p99 within {KEY_LIMIT_MS} ms: {}",
+        verdict(screen.key_to_present.p99 <= KEY_LIMIT_MS && screen.keys_missing == 0)
+    )?;
+    writeln!(
+        text,
+        "2. no gap over {GAP_LIMIT_MS} ms: {} ({} over)",
+        verdict(screen.gaps_over_limit == 0),
+        screen.gaps_over_limit
+    )?;
+    for (name, phase) in [
+        ("idle before", &report.idle_before),
+        ("streaming", &report.streaming),
+        ("typing while streaming", &report.typing_while_streaming),
+        ("idle after", &report.idle_after),
+    ] {
+        writeln!(
+            text,
+            "{name:<24} cpu {:>6.1} % of a core, {:>6.0} Mcycles/s, drew {:>5.1} frames/s, memory {:.0} MB private, {:.0} MB working set",
+            phase.cpu.percent_of_one_core,
+            phase.cpu.megacycles_per_second,
+            phase.frames_drawn_per_second,
+            phase.memory.private_working_set_mb,
+            phase.memory.working_set_mb,
+        )?;
+    }
+    writeln!(
+        text,
+        "first frame {:.0} ms after start, {} tokens streamed, {} rows at the end",
+        report.first_frame_ms, report.tokens_streamed, report.rows_at_end
+    )?;
+    Ok(text)
+}
+
+/// One line per event, in milliseconds since the start of the run.
+fn samples(recording: &Recording) -> Result<String> {
+    let ms = |at: i64| (at - recording.started_at) as f64 * 1000. / recording.frequency as f64;
+    let mut text = String::from("event,ms,frame,keys,tokens,updates\n");
+    for &at in &recording.key_presses {
+        writeln!(text, "key,{:.3},,,,", ms(at))?;
+    }
+    for frame in &recording.frames {
+        match frame.marker {
+            Some(marker) => writeln!(
+                text,
+                "screen,{:.3},{},{},{},{}",
+                ms(frame.presented_at),
+                marker.frame,
+                marker.keys,
+                marker.tokens,
+                frame.updates
+            )?,
+            None => writeln!(
+                text,
+                "unreadable,{:.3},,,,{}",
+                ms(frame.presented_at),
+                frame.updates
+            )?,
+        }
+    }
+    Ok(text)
+}

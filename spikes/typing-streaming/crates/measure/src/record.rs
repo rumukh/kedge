@@ -1,0 +1,207 @@
+//! Holds a key down in a window and records what the screen shows meanwhile.
+
+#![allow(unsafe_code)]
+
+use std::{
+    sync::atomic::{AtomicBool, Ordering},
+    time::Duration,
+};
+
+use anyhow::{Context as _, Result, bail};
+use windows::Win32::{
+    Graphics::Dxgi::IDXGIOutput,
+    System::{
+        Power::{ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED, SetThreadExecutionState},
+        Threading::{
+            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY, THREAD_PRIORITY_HIGHEST,
+            THREAD_PRIORITY_NORMAL, THREAD_PRIORITY_TIME_CRITICAL,
+        },
+    },
+};
+
+use crate::{analysis::Recording, clock, keys::HeldKey, screen::ScreenReader};
+
+#[derive(Clone, Copy, Debug)]
+pub struct Plan {
+    pub duration: Duration,
+    /// Time between two repeats of the held key. `None` records without typing.
+    pub key_interval: Option<Duration>,
+    /// Each interval is up to this much shorter or longer, so that presses hit every phase of
+    /// the display's refresh instead of drifting slowly through them.
+    pub key_jitter: Duration,
+}
+
+impl Plan {
+    /// A key held down at the fastest repeat rate Windows offers, about 30 per second.
+    pub fn held_key(duration: Duration) -> Self {
+        Self {
+            duration,
+            key_interval: Some(Duration::from_micros(33_333)),
+            key_jitter: Duration::from_millis(6),
+        }
+    }
+
+    pub fn without_typing(duration: Duration) -> Self {
+        Self {
+            key_interval: None,
+            ..Self::held_key(duration)
+        }
+    }
+}
+
+/// `reader` must already have found the strip of the window `hwnd`, which belongs to `process`.
+pub fn record(
+    reader: &mut ScreenReader,
+    hwnd: isize,
+    process: u32,
+    plan: Plan,
+) -> Result<Recording> {
+    let _awake = KeepDisplayOn::new();
+    let _priority = Priority::raise(THREAD_PRIORITY_TIME_CRITICAL);
+    let stop = AtomicBool::new(false);
+    let output = Output(reader.output());
+
+    std::thread::scope(|scope| {
+        let vblanks = scope.spawn(|| record_vblanks(&output, &stop));
+        let mut recording = Recording {
+            frequency: clock::frequency(),
+            keys_before: first_key_count(reader, &mut 0)?,
+            ..Default::default()
+        };
+        recording.started_at = clock::now();
+        recording.stopped_at = recording.started_at + clock::ticks(plan.duration);
+        let stopped_at = recording.stopped_at;
+        let keys = scope.spawn(move || hold_key(hwnd, process, plan, stopped_at));
+
+        // Go on for a moment, so that the last key presses still get their image.
+        let end = stopped_at + clock::ticks(Duration::from_millis(500));
+        let mut result = Ok(());
+        while clock::now() < end {
+            match next_frame(reader, 100, &mut recording.capture_restarts) {
+                Ok(frame) => recording.frames.extend(frame),
+                Err(error) => {
+                    result = Err(error);
+                    break;
+                }
+            }
+        }
+        stop.store(true, Ordering::Relaxed);
+        recording.key_presses = keys.join().expect("the key thread panicked")?;
+        recording.vblanks = vblanks.join().expect("the refresh thread panicked");
+        result.map(|()| recording)
+    })
+    .inspect_err(|_| stop.store(true, Ordering::Relaxed))
+}
+
+/// Waits for the next image and sets the capture up again when Windows took it away.
+pub fn next_frame(
+    reader: &mut ScreenReader,
+    timeout_ms: u32,
+    restarts: &mut u32,
+) -> Result<Option<crate::ScreenFrame>> {
+    match reader.next(timeout_ms) {
+        Err(error) if ScreenReader::is_lost(&error) => {
+            let give_up_at = clock::now() + clock::ticks(Duration::from_secs(5));
+            while let Err(error) = reader.restart() {
+                if clock::now() > give_up_at {
+                    return Err(error);
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            *restarts += 1;
+            Ok(None)
+        }
+        other => other,
+    }
+}
+
+fn first_key_count(reader: &mut ScreenReader, restarts: &mut u32) -> Result<u64> {
+    let give_up_at = clock::now() + clock::ticks(Duration::from_secs(5));
+    while clock::now() < give_up_at {
+        if let Some(marker) = next_frame(reader, 100, restarts)?.and_then(|frame| frame.marker) {
+            return Ok(marker.keys.into());
+        }
+    }
+    bail!("the window's strip isn't visible, or nothing on the screen changes")
+}
+
+fn hold_key(hwnd: isize, process: u32, plan: Plan, stopped_at: i64) -> Result<Vec<i64>> {
+    let _priority = Priority::raise(THREAD_PRIORITY_HIGHEST);
+    let mut key = HeldKey::new(hwnd, process);
+    let mut presses = Vec::new();
+    let mut random = 0x9e37_79b9_7f4a_7c15u64;
+    let mut due = clock::now();
+    while let Some(interval) = plan.key_interval
+        && due < stopped_at
+    {
+        clock::sleep_until(due);
+        presses.push(key.press().context("pressing the key")?);
+        random ^= random << 13;
+        random ^= random >> 7;
+        random ^= random << 17;
+        let share = (random >> 32) as f64 / f64::from(u32::MAX) * 2. - 1.;
+        due += clock::ticks(interval) + (clock::ticks(plan.key_jitter) as f64 * share) as i64;
+    }
+    key.release()?;
+    Ok(presses)
+}
+
+fn record_vblanks(output: &Output, stop: &AtomicBool) -> Vec<i64> {
+    let _priority = Priority::raise(THREAD_PRIORITY_TIME_CRITICAL);
+    let mut vblanks = Vec::new();
+    while !stop.load(Ordering::Relaxed) {
+        // SAFETY: plain COM call on a live object.
+        if unsafe { output.0.WaitForVBlank() }.is_err() {
+            // The display is asleep. The recording shows it as missing refreshes.
+            std::thread::sleep(Duration::from_millis(10));
+            continue;
+        }
+        vblanks.push(clock::now());
+    }
+    vblanks
+}
+
+struct Output(IDXGIOutput);
+
+// SAFETY: DXGI objects may be used from any thread.
+unsafe impl Send for Output {}
+// SAFETY: as above.
+unsafe impl Sync for Output {}
+
+/// Keeps the display on and the PC awake while it exists.
+struct KeepDisplayOn;
+
+impl KeepDisplayOn {
+    fn new() -> Self {
+        // SAFETY: no pointers. The request ends with this thread at the latest.
+        unsafe {
+            SetThreadExecutionState(ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED)
+        };
+        Self
+    }
+}
+
+impl Drop for KeepDisplayOn {
+    fn drop(&mut self) {
+        // SAFETY: no pointers. Clears the request made above.
+        unsafe { SetThreadExecutionState(ES_CONTINUOUS) };
+    }
+}
+
+/// Runs the current thread before others, so that a busy PC delays the recording less.
+struct Priority;
+
+impl Priority {
+    fn raise(priority: THREAD_PRIORITY) -> Self {
+        // SAFETY: the pseudo handle of the current thread is always valid.
+        let _ = unsafe { SetThreadPriority(GetCurrentThread(), priority) };
+        Self
+    }
+}
+
+impl Drop for Priority {
+    fn drop(&mut self) {
+        // SAFETY: as above.
+        let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL) };
+    }
+}
