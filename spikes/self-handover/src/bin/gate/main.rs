@@ -1071,7 +1071,8 @@ async fn play(
                 .await
             })
             .await;
-            let old = rig.root.version("r1");
+            // The first one to be replaced. Versions that never ran must stay.
+            let old = rig.root.version("v1");
             let gone = rig
                 .until("old versions are deleted", 60, || !old.exists())
                 .await;

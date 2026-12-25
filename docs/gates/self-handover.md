@@ -13,7 +13,7 @@ The supervisor in the design is the right approach, but it needs the changes und
 
 In the final 88 runs on Windows, processes were killed at every stage of the swap, and 644 times at random moments. Nothing was lost and no command ran twice.
 
-87 of the 88 runs passed. The other one, with files being locked at random, failed because of a mistake in the test: it waited for a version to be deleted that had never been used. Its handovers and all checks were fine. The corrected test hasn't been run yet.
+87 of the 88 runs passed. The other one, with files being locked at random, failed because of a mistake in the test: it waited for a version to be deleted that had never been used. Its handovers and all checks were fine. With the mistake corrected, the scenario passed when it was run once more.
 
 ## How "nothing lost" was checked
 
