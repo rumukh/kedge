@@ -42,6 +42,8 @@ pub struct Options {
     pub pump: PumpMode,
     pub priority: Priority,
     pub reuse: Reuse,
+    /// Characters after which a growing message continues in a new row. 0 never splits.
+    pub split_after: usize,
     pub tokens_per_second: u32,
     /// How often streamed tokens are handed to the transcript.
     pub update_every: Duration,
@@ -61,6 +63,7 @@ impl Default for Options {
             pump: PumpMode::default(),
             priority: Priority::default(),
             reuse: Reuse::default(),
+            split_after: 1_500,
             tokens_per_second: 200,
             update_every: Duration::from_millis(33),
             message_tokens: (120, 900),
@@ -124,7 +127,8 @@ pub fn open(
 impl SpikeWindow {
     fn new(options: Options, native: isize, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let rows = content::rows(options.rows);
-        let transcript = cx.new(|cx| Transcript::new(rows, options.reuse, window, cx));
+        let transcript =
+            cx.new(|cx| Transcript::new(rows, options.reuse, options.split_after, window, cx));
         let editor =
             cx.new(|cx| PromptEditor::new(options.prefill, options.clear_after, window, cx));
         cx.observe(&transcript, |_, _, cx| cx.notify()).detach();

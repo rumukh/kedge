@@ -21,6 +21,7 @@ Window:
   --pump LIST            when to force a paint: off, or key | change, MS | refresh, park (off)
   --priority P           what runs before other programs: normal | ui | process (normal)
   --reuse WHAT           pictures to reuse: nothing | transcript | rows (rows)
+  --split-after N        continue a message in a new row after N characters, 0 is never (1500)
   --rate N               streamed tokens per second (200)
   --update-ms N          time between transcript updates (33)
   --message-tokens A-B   length of streamed messages (120-900)

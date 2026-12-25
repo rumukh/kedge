@@ -55,6 +55,7 @@ pub fn parse(mut arguments: impl Iterator<Item = String>) -> Result<Options> {
             "--pump" => window.pump = value.parse()?,
             "--priority" => window.priority = value.parse()?,
             "--reuse" => window.reuse = value.parse()?,
+            "--split-after" => window.split_after = number(&value)?,
             "--rate" => window.tokens_per_second = number(&value)?,
             "--update-ms" => window.update_every = Duration::from_millis(number(&value)?),
             "--message-tokens" => window.message_tokens = pair(&value, '-')?.into(),

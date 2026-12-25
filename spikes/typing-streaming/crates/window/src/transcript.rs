@@ -61,10 +61,19 @@ pub struct Transcript {
     views: HashMap<usize, KeptRow>,
     reuse: Reuse,
     /// The row that is still growing.
-    streaming: Option<usize>,
+    streaming: Option<Growing>,
+    /// Longest text of a growing row before the next block starts a new one. 0 never splits.
+    split_after: usize,
     tokens: u64,
     renders: u64,
     row_renders: Rc<Cell<u64>>,
+}
+
+struct Growing {
+    row: usize,
+    length: usize,
+    /// Inside a fenced code block, where an empty line doesn't end the block.
+    in_code: bool,
 }
 
 struct KeptRow {
@@ -73,7 +82,13 @@ struct KeptRow {
 }
 
 impl Transcript {
-    pub fn new(rows: Vec<Row>, reuse: Reuse, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        rows: Vec<Row>,
+        reuse: Reuse,
+        split_after: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let scroller = cx
             .new(|cx| MessageScrollerState::new(rows.len(), cx).with_uniform_item_height(px(220.)));
         cx.observe(&scroller, |_, _, cx| cx.notify()).detach();
@@ -85,6 +100,7 @@ impl Transcript {
             views: HashMap::new(),
             reuse,
             streaming: None,
+            split_after,
             tokens: 0,
             renders: 0,
             row_renders: Rc::default(),
@@ -121,32 +137,40 @@ impl Transcript {
         self.tokens += tokens;
         for piece in pieces {
             match piece {
-                Piece::Text(text) => self.append_text(&text, cx),
+                Piece::Text(text) => self.append(&text, cx),
                 Piece::EndOfMessage => self.streaming = None,
                 Piece::Diff(patch) => self.push_row(Row::Diff(patch.into()), cx),
             }
         }
     }
 
-    fn append_text(&mut self, text: &str, cx: &mut Context<Self>) {
-        let ix = match self.streaming {
-            Some(ix) => ix,
-            None => {
+    /// Adds text to the growing message. A long message continues in a new row after a finished
+    /// block, because a row is laid out as a whole with every update while it grows.
+    fn append(&mut self, text: &str, cx: &mut Context<Self>) {
+        let mut rest = text;
+        while !rest.is_empty() {
+            let growing = self.streaming.get_or_insert(Growing {
+                row: self.rows.len(),
+                length: 0,
+                in_code: false,
+            });
+            let (part, is_full) = growing.take_part(&mut rest, self.split_after);
+            let row = growing.row;
+            if row == self.rows.len() {
                 self.push_row(Row::Markdown(SharedString::default()), cx);
-                let ix = self.rows.len() - 1;
-                self.streaming = Some(ix);
-                ix
             }
-        };
-        if let RowContent::Text(state) = &self.row_view(ix, cx).read(cx).content {
-            let state = state.clone();
-            state.update(cx, |state, cx| state.push_str(text, cx));
-        }
-        if let Row::Markdown(whole) = &mut self.rows[ix] {
-            *whole = format!("{whole}{text}").into();
+            if let RowContent::Text(state) = &self.row_view(row, cx).read(cx).content {
+                let state = state.clone();
+                state.update(cx, |state, cx| state.push_str(part, cx));
+            }
+            if let Row::Markdown(whole) = &mut self.rows[row] {
+                *whole = format!("{whole}{part}").into();
+            }
+            if is_full {
+                self.streaming = None;
+            }
         }
     }
-
     fn push_row(&mut self, row: Row, cx: &mut Context<Self>) {
         self.rows.push(row);
         self.scroller.update(cx, |scroller, cx| {
@@ -179,7 +203,8 @@ impl Transcript {
 
     fn forget_unused_rows(&mut self) {
         if self.views.len() > KEPT_ROWS {
-            let (streaming, oldest) = (self.streaming, self.renders.saturating_sub(2));
+            let streaming = self.streaming.as_ref().map(|growing| growing.row);
+            let oldest = self.renders.saturating_sub(2);
             self.views
                 .retain(|ix, row| Some(*ix) == streaming || row.used_in >= oldest);
         }
@@ -195,6 +220,34 @@ impl Render for Transcript {
             transcript.update(cx, |transcript, cx| transcript.render_row(ix, cx))
         })
         .size_full()
+    }
+}
+
+impl Growing {
+    /// Takes the part of `rest` that belongs to this row, and says whether the row ends there.
+    fn take_part<'a>(&mut self, rest: &mut &'a str, split_after: usize) -> (&'a str, bool) {
+        let mut end = rest.len();
+        let mut is_full = false;
+        let mut at = 0;
+        while let Some(found) = rest[at..].find(['\n', '`']) {
+            at += found;
+            if rest[at..].starts_with("```") {
+                self.in_code = !self.in_code;
+                at += 3;
+            } else if rest[at..].starts_with("\n\n") {
+                at += 2;
+                if split_after > 0 && !self.in_code && self.length + at >= split_after {
+                    (end, is_full) = (at, true);
+                    break;
+                }
+            } else {
+                at += 1;
+            }
+        }
+        let part = &rest[..end];
+        *rest = &rest[end..];
+        self.length += part.len();
+        (part, is_full)
     }
 }
 
@@ -265,5 +318,43 @@ impl Render for RowView {
                 .absolute()
                 .size_full(),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Growing;
+
+    fn split(text: &str, split_after: usize) -> Vec<String> {
+        let mut rows = vec![String::new()];
+        let mut rest = text;
+        let mut growing = Growing {
+            row: 0,
+            length: 0,
+            in_code: false,
+        };
+        while !rest.is_empty() {
+            let (part, is_full) = growing.take_part(&mut rest, split_after);
+            rows.last_mut().unwrap().push_str(part);
+            if is_full {
+                rows.push(String::new());
+                (growing.length, growing.in_code) = (0, false);
+            }
+        }
+        rows
+    }
+
+    #[test]
+    fn a_long_message_is_split_after_blocks_but_not_inside_code() {
+        let text = "First.\n\nSecond.\n\n```rust\nlet a = 1;\n\nlet b = 2;\n```\n\nLast.";
+        assert_eq!(
+            split(text, 10),
+            [
+                "First.\n\nSecond.\n\n",
+                "```rust\nlet a = 1;\n\nlet b = 2;\n```\n\n",
+                "Last."
+            ]
+        );
+        assert_eq!(split(text, 0), [text]);
     }
 }
