@@ -6,6 +6,11 @@ use gpui_kit::{
     *,
 };
 
+/// Emitted when typing has changed the text.
+pub struct Typed;
+
+impl EventEmitter<Typed> for PromptEditor {}
+
 pub struct PromptEditor {
     state: Entity<TextareaState>,
     /// Characters in the editor that weren't typed.
@@ -83,10 +88,11 @@ impl PromptEditor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if matches!(event, InputEvent::Change)
-            && self.clear_after > 0
-            && self.length(cx) - self.untyped >= self.clear_after
-        {
+        if !matches!(event, InputEvent::Change) {
+            return;
+        }
+        cx.emit(Typed);
+        if self.clear_after > 0 && self.length(cx) - self.untyped >= self.clear_after {
             self.cleared = self.typed(cx);
             self.fill(0, window, cx);
         }

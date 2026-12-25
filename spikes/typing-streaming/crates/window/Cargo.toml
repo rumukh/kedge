@@ -11,9 +11,19 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+# Shows where the UI thread's time goes. Build it with line tables, as the report explains.
+profiler = [
+    "dep:backtrace",
+    "gpui-kit/profiler",
+    "windows/Win32_System_Diagnostics_Debug",
+    "windows/Win32_System_Kernel",
+]
+
 [dependencies]
 anyhow.workspace = true
 async-channel.workspace = true
+backtrace = { workspace = true, optional = true }
 gpui-kit = { workspace = true, features = ["tree-sitter-rust"] }
 raw-window-handle.workspace = true
 spike-measure.workspace = true
@@ -21,5 +31,6 @@ windows = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
+    "Win32_System_Threading",
     "Win32_UI_WindowsAndMessaging",
 ] }

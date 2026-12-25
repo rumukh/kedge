@@ -8,6 +8,7 @@ use spike_window::{Options, SpikeWindow};
 pub const STREAM: &str = "stream";
 pub const PAUSE: &str = "pause";
 pub const STATUS: &str = "status";
+pub const COSTS: &str = "costs";
 pub const QUIT: &str = "quit";
 
 pub fn show(options: Options) {
@@ -29,6 +30,7 @@ pub fn show(options: Options) {
 }
 
 fn obey(view: Entity<SpikeWindow>, cx: &mut App) {
+    let ui_thread = spike_window::current_thread_id();
     let (sender, commands) = async_channel::unbounded();
     std::thread::spawn(move || {
         for line in std::io::stdin().lock().lines().map_while(Result::ok) {
@@ -38,29 +40,57 @@ fn obey(view: Entity<SpikeWindow>, cx: &mut App) {
         }
         // The runner is gone. Never leave the window behind, even if the UI thread hangs.
         let _ = sender.send_blocking(QUIT.into());
-        std::thread::sleep(Duration::from_secs(3));
+        std::thread::sleep(Duration::from_secs(20));
         std::process::exit(1);
     });
+    #[cfg(feature = "profiler")]
+    let mut frame_costs = spike_window::costs::FrameCosts::start(cx);
     cx.spawn(async move |cx| {
         while let Ok(command) = commands.recv().await {
             cx.update(|cx| match command.as_str() {
                 STREAM => view.update(cx, |view, cx| view.start_stream(cx)),
                 PAUSE => view.update(cx, |view, _| view.stop_stream()),
+                COSTS => {
+                    #[cfg(feature = "profiler")]
+                    for line in frame_costs.describe().lines() {
+                        println!("cost {line}");
+                    }
+                    println!("costs-end");
+                }
                 STATUS => {
                     let window = view.read(cx);
                     let transcript = window.transcript().read(cx);
                     println!(
-                        "status {} {} {} {}",
+                        "status {} {} {} {} {}",
                         window.frames(),
                         window.editor().read(cx).typed(cx),
                         transcript.tokens(),
                         transcript.row_count(),
+                        transcript.row_renders(),
                     );
                 }
-                QUIT => cx.quit(),
+                QUIT => {
+                    report_slow_exit(ui_thread);
+                    cx.quit();
+                }
                 other => eprintln!("unknown command {other}"),
             });
         }
     })
     .detach();
+}
+
+/// Says so if this process is still running a while after it was told to quit. Prints nothing
+/// if the hang is in Windows' own teardown, because that ends all other threads first.
+fn report_slow_exit(ui_thread: u32) {
+    std::thread::spawn(move || {
+        for waited in [3, 6, 9] {
+            std::thread::sleep(Duration::from_secs(3));
+            eprintln!("still running {waited} s after quitting, UI thread {ui_thread}");
+            #[cfg(feature = "profiler")]
+            for name in spike_window::sampler::stack_of(ui_thread) {
+                eprintln!("    {name}");
+            }
+        }
+    });
 }

@@ -6,8 +6,12 @@
 //! which `spike-measure` reads back from the screen.
 
 pub mod content;
+#[cfg(feature = "profiler")]
+pub mod costs;
 mod editor;
 mod present;
+#[cfg(feature = "profiler")]
+pub mod sampler;
 mod transcript;
 
 use std::{
@@ -23,9 +27,9 @@ use std::{
 use gpui_kit::{component::ActiveTheme as _, prelude::*, *};
 use spike_measure::marker::{self, Marker};
 
-pub use editor::PromptEditor;
-pub use present::{PaintPump, PumpMode, native_handle, parse_pump};
-pub use transcript::Transcript;
+pub use editor::{PromptEditor, Typed};
+pub use present::{Change, PaintPump, Priority, PumpMode, current_thread_id, native_handle};
+pub use transcript::{ContentChanged, Reuse, Transcript};
 
 use content::{Piece, Reply};
 
@@ -35,9 +39,9 @@ pub struct Options {
     /// Position and size of the window: x, y, width, height.
     pub bounds: [f32; 4],
     /// The way around GPUI's starved presents, if any.
-    pub pump: Option<PumpMode>,
-    /// Reuse the transcript's last picture while only the editor changes.
-    pub cache_transcript: bool,
+    pub pump: PumpMode,
+    pub priority: Priority,
+    pub reuse: Reuse,
     pub tokens_per_second: u32,
     /// How often streamed tokens are handed to the transcript.
     pub update_every: Duration,
@@ -54,8 +58,9 @@ impl Default for Options {
         Self {
             rows: 20_000,
             bounds: [80., 80., 1280., 1000.],
-            pump: None,
-            cache_transcript: true,
+            pump: PumpMode::default(),
+            priority: Priority::default(),
+            reuse: Reuse::default(),
             tokens_per_second: 200,
             update_every: Duration::from_millis(33),
             message_tokens: (120, 900),
@@ -71,7 +76,7 @@ pub struct SpikeWindow {
     editor: Entity<PromptEditor>,
     side_panel: Option<AnyView>,
     frames: Rc<Cell<u32>>,
-    pump: Option<Rc<PaintPump>>,
+    pump: Rc<PaintPump>,
     stream: Option<StreamSource>,
 }
 
@@ -119,14 +124,21 @@ pub fn open(
 impl SpikeWindow {
     fn new(options: Options, native: isize, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let rows = content::rows(options.rows);
-        let transcript = cx.new(|cx| Transcript::new(rows, cx));
+        let transcript = cx.new(|cx| Transcript::new(rows, options.reuse, window, cx));
         let editor =
             cx.new(|cx| PromptEditor::new(options.prefill, options.clear_after, window, cx));
         cx.observe(&transcript, |_, _, cx| cx.notify()).detach();
+        cx.subscribe(&transcript, |this: &mut Self, _, _: &ContentChanged, _| {
+            this.pump.changed(Change::Content);
+        })
+        .detach();
         cx.observe(&editor, |_, _, cx| cx.notify()).detach();
-        let pump = options
-            .pump
-            .map(|mode| Rc::new(PaintPump::start(native, mode)));
+        cx.subscribe(&editor, |this, _, _: &Typed, _| {
+            this.pump.changed(Change::Typed)
+        })
+        .detach();
+        options.priority.apply();
+        let pump = Rc::new(PaintPump::start(native, options.pump));
         Self {
             options,
             transcript,
@@ -154,6 +166,8 @@ impl SpikeWindow {
     /// Shows a view to the right of the transcript, or removes it.
     pub fn set_side_panel(&mut self, panel: Option<AnyView>, cx: &mut Context<Self>) {
         self.side_panel = panel;
+        self.transcript
+            .update(cx, |transcript, cx| transcript.width_changed(cx));
         cx.notify();
     }
 
@@ -206,9 +220,7 @@ impl SpikeWindow {
                     let color = if white { gpui_kit::white() } else { black() };
                     window.paint_quad(fill(Bounds::new(origin, size(cell, cell)), color));
                 }
-                if let Some(pump) = &pump {
-                    pump.frame_drawn();
-                }
+                pump.frame_drawn();
             },
         )
         .w_full()
@@ -219,7 +231,7 @@ impl SpikeWindow {
 
 impl Render for SpikeWindow {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let transcript = if self.options.cache_transcript {
+        let transcript = if self.options.reuse == Reuse::Transcript {
             let style = StyleRefinement::default().size_full();
             self.transcript.clone().cached(style).into_any_element()
         } else {

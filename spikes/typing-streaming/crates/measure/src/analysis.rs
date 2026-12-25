@@ -28,6 +28,9 @@ pub struct Recording {
     pub keys_before: u64,
     /// When each key press was posted, in order.
     pub key_presses: Vec<i64>,
+    /// How much later than planned each key press was posted. Large values mean that the whole PC
+    /// was too busy to run even this high-priority thread.
+    pub key_delays: Vec<i64>,
     pub frames: Vec<ScreenFrame>,
     /// Start of each vertical blank of the display.
     pub vblanks: Vec<i64>,
@@ -98,6 +101,8 @@ pub struct Analysis {
     pub refresh_ms: f64,
     /// From the last vertical blank to the compositor's present.
     pub present_after_vblank: Summary,
+    /// How late the recorder's own timer fired. Shows how starved the whole PC was.
+    pub key_timer_late: Summary,
 }
 
 pub fn analyse(recording: &Recording, gap_limit_ms: f64) -> Analysis {
@@ -207,6 +212,7 @@ pub fn analyse(recording: &Recording, gap_limit_ms: f64) -> Analysis {
                 .filter_map(|(at, _)| Some(ms(at - last_vblank(*at)?)))
                 .collect(),
         ),
+        key_timer_late: Summary::of(recording.key_delays.iter().map(|&late| ms(late)).collect()),
     }
 }
 

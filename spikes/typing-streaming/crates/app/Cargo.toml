@@ -11,6 +11,9 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+profiler = ["spike-window/profiler"]
+
 [dependencies]
 anyhow.workspace = true
 async-channel.workspace = true
