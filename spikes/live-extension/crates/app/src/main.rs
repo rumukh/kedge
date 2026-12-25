@@ -22,7 +22,8 @@ Options:
   --every-ms N     time between two of them (1200)
   --panel NAME     typical | largest (typical)
   --still on       show the panel but save nothing, to compare with
-  --pump MODE      see typing-streaming (off)
+  --pump LIST      see typing-streaming (change,refresh,park)
+  --priority P     see typing-streaming (process)
   --label TEXT     name for the report
   --out FILE       also write the report as JSON
 ";

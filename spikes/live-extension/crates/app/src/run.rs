@@ -14,7 +14,9 @@ use spike_host::now;
 use spike_measure::record::next_frame;
 use spike_measure::screen::use_physical_pixels;
 use spike_measure::{
-    Analysis, Plan, Recording, ScreenReader, Summary, analyse, clock, process::ProcessMeter, record,
+    Analysis, Plan, Recording, ScreenReader, Summary, analyse, clock,
+    process::{ProcessMeter, SystemLoad},
+    record,
 };
 
 use crate::window::{self, Shown};
@@ -27,6 +29,9 @@ const LARGEST: &str = include_str!("../../../extensions/good/largest.ts");
 const EXTENSIONS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../extensions");
 const KEY_LIMIT_MS: f64 = 33.;
 const GAP_LIMIT_MS: f64 = 50.;
+/// What the typing test found to work best.
+const PUMP: &str = "change,refresh,park";
+const PRIORITY: &str = "process";
 
 #[derive(Clone, Debug)]
 pub struct Options {
@@ -36,6 +41,7 @@ pub struct Options {
     still: bool,
     largest: bool,
     pump: String,
+    priority: String,
     label: String,
     out: Option<PathBuf>,
 }
@@ -47,7 +53,8 @@ impl Options {
             every: Duration::from_millis(1200),
             still: false,
             largest: false,
-            pump: "off".into(),
+            pump: PUMP.into(),
+            priority: PRIORITY.into(),
             label: String::new(),
             out: None,
         };
@@ -61,6 +68,7 @@ impl Options {
                 "--still" => options.still = value == "on",
                 "--panel" => options.largest = value == "largest",
                 "--pump" => options.pump = value,
+                "--priority" => options.priority = value,
                 "--label" => options.label = value,
                 "--out" => options.out = Some(value.into()),
                 _ => bail!("unknown option {name}"),
@@ -216,7 +224,7 @@ impl Drop for App {
 
 /// Runs until the window is closed or the time is up.
 pub fn demo(time: Option<Duration>) -> Result<()> {
-    let (mut app, _reader) = App::launch(TODO, &["--pump", "refresh-park"])?;
+    let (mut app, _reader) = App::launch(TODO, &["--pump", PUMP, "--priority", PRIORITY])?;
     app.tell(window::STREAM)?;
     println!(
         "window {}\nEdit {}\nClose the window to quit.",
@@ -238,7 +246,10 @@ pub fn demo(time: Option<Duration>) -> Result<()> {
 
 /// The first criterion, with real clicks and key presses in the window.
 pub fn check() -> Result<()> {
-    let (mut app, _reader) = App::launch(TODO, &["--track", "on"])?;
+    let (mut app, _reader) = App::launch(
+        TODO,
+        &["--track", "on", "--pump", PUMP, "--priority", PRIORITY],
+    )?;
     let shown = app.wait_until_shown(0)?;
     println!("v{} is on screen", shown.version);
 
@@ -348,6 +359,8 @@ struct Report {
     /// From one step to the next, in milliseconds.
     steps: Vec<(&'static str, Summary)>,
     window_cpu_percent_of_a_core: f64,
+    /// Of the whole PC, with everything else that runs on it.
+    pc_busy_percent: f64,
     typed_but_missing: i64,
     problems: Vec<String>,
 }
@@ -361,8 +374,10 @@ fn numbered(number: usize, largest: bool) -> String {
     )
 }
 pub fn swaps(options: &Options) -> Result<()> {
-    let (mut app, mut reader) =
-        App::launch(&numbered(0, options.largest), &["--pump", &options.pump])?;
+    let (mut app, mut reader) = App::launch(
+        &numbered(0, options.largest),
+        &["--pump", &options.pump, "--priority", &options.priority],
+    )?;
     app.wait_until_shown(0)?;
     app.tell(window::STREAM)?;
     std::thread::sleep(Duration::from_secs(2));
@@ -371,7 +386,7 @@ pub fn swaps(options: &Options) -> Result<()> {
     let duration = options.every * u32::try_from(options.swaps)? + Duration::from_secs(1);
     let (hwnd, process) = (app.hwnd, app.window.id());
     let typed_before = status(&mut app)?.1;
-    let (offset, cpu, started) = (clock_offset(), meter.cpu()?, Instant::now());
+    let (offset, cpu, load) = (clock_offset(), meter.cpu()?, SystemLoad::now()?);
     let recording = std::thread::scope(|scope| {
         let recording =
             scope.spawn(|| record(&mut reader, hwnd, process, Plan::held_key(duration)));
@@ -388,7 +403,7 @@ pub fn swaps(options: &Options) -> Result<()> {
             .map_err(|_| anyhow!("the recording panicked"))?
     })?;
     let cpu = meter.cpu_since(cpu)?.percent_of_one_core;
-    println!("{:.0} s recorded", started.elapsed().as_secs_f64());
+    let pc_busy_percent = load.percent_since()?;
     let typed = status(&mut app)?.1 - typed_before;
 
     let mut problems = Vec::new();
@@ -419,6 +434,7 @@ pub fn swaps(options: &Options) -> Result<()> {
         swaps: shown.len(),
         steps: steps(&shown, &recording, offset),
         window_cpu_percent_of_a_core: cpu,
+        pc_busy_percent,
         typed_but_missing: screen.key_presses as i64 - typed as i64,
         screen,
         problems,
@@ -535,13 +551,14 @@ fn describe(report: &Report) -> Result<String> {
     }
     writeln!(
         text,
-        "{:.0} s, {:.1} frames/s on screen, {} painted but not shown, {} updates missed, {} unreadable, window at {:.0} % of a core",
+        "{:.0} s, {:.1} frames/s on screen, {} painted but not shown, {} updates missed, {} unreadable, window at {:.0} % of a core, PC {:.0} % busy",
         screen.seconds,
         screen.frames_per_second,
         screen.frames_not_shown,
         screen.updates_missed,
         screen.unreadable,
         report.window_cpu_percent_of_a_core,
+        report.pc_busy_percent,
     )?;
     writeln!(
         text,
@@ -606,13 +623,17 @@ pub fn hostile(options: &Options) -> Result<()> {
     cases.retain(|path| {
         std::fs::read_to_string(path).is_ok_and(|source| !source.starts_with("// Expect a report"))
     });
-    let (mut app, mut reader) = App::launch(&counter(), &["--pump", &options.pump])?;
+    let (mut app, mut reader) = App::launch(
+        &counter(),
+        &["--pump", &options.pump, "--priority", &options.priority],
+    )?;
     let mut version = app.wait_until_shown(0)?.version;
     app.tell(window::STREAM)?;
     std::thread::sleep(Duration::from_secs(2));
 
     let (hwnd, process) = (app.hwnd, app.window.id());
     let duration = Duration::from_millis(3500) * u32::try_from(cases.len())?;
+    let load = SystemLoad::now()?;
     let (recording, outcomes) = std::thread::scope(|scope| -> Result<_> {
         let recording =
             scope.spawn(|| record(&mut reader, hwnd, process, Plan::held_key(duration)));
@@ -627,45 +648,71 @@ pub fn hostile(options: &Options) -> Result<()> {
             .map_err(|_| anyhow!("the recording panicked"))??;
         Ok((recording, outcomes))
     })?;
+    let pc_busy_percent = load.percent_since()?;
     ensure!(app.window.try_wait()?.is_none(), "the window ended");
     app.close()?;
 
-    let screen = analyse(&recording, GAP_LIMIT_MS);
+    let report = HostileReport {
+        label: options.label.clone(),
+        pump: options.pump.clone(),
+        priority: options.priority.clone(),
+        pc_busy_percent,
+        slowest_answer_of_the_host_ms: outcomes
+            .iter()
+            .map(|outcome| outcome.slowest_answer_ms)
+            .fold(0., f64::max),
+        screen: analyse(&recording, GAP_LIMIT_MS),
+        outcomes,
+    };
     println!(
-        "== {} (hostile extensions, pump {})",
-        options.label, options.pump
+        "== {} (hostile extensions, pump {}), PC {:.0} % busy",
+        report.label, report.pump, report.pc_busy_percent
     );
-    let mut slowest_pong = Duration::ZERO;
     for Outcome {
         name,
         why,
-        noticed,
-        pong,
-    } in &outcomes
+        back_after_ms,
+        slowest_answer_ms,
+    } in &report.outcomes
     {
-        slowest_pong = slowest_pong.max(*pong);
         println!(
-            "{name:18} back to the good version after {noticed:>7.0?}, host answers within {pong:>7.1?}  {why}"
+            "{name:18} good version back after {back_after_ms:>4.0} ms, host answers within {slowest_answer_ms:>5.1} ms  {why}"
         );
     }
+    let screen = &report.screen;
     println!("{}", line("key to screen, ms", &screen.key_to_present));
     println!("{}", line("gap between frames, ms", &screen.frame_gap));
     println!(
-        "{} keys, {} never seen, {} gaps over {GAP_LIMIT_MS} ms, slowest answer of the host {slowest_pong:.1?}",
-        screen.key_presses, screen.keys_missing, screen.gaps_over_limit
+        "{} keys, {} never seen, {} gaps over {GAP_LIMIT_MS} ms, slowest answer of the host {:.1} ms",
+        screen.key_presses,
+        screen.keys_missing,
+        screen.gaps_over_limit,
+        report.slowest_answer_of_the_host_ms
     );
     if let Some(path) = &options.out {
-        std::fs::write(path, serde_json::to_string_pretty(&screen)? + "\n")?;
+        std::fs::write(path, serde_json::to_string_pretty(&report)? + "\n")?;
     }
     Ok(())
 }
 
+#[derive(Serialize)]
+struct HostileReport {
+    label: String,
+    pump: String,
+    priority: String,
+    pc_busy_percent: f64,
+    slowest_answer_of_the_host_ms: f64,
+    screen: Analysis,
+    outcomes: Vec<Outcome>,
+}
+#[derive(Serialize)]
 struct Outcome {
     name: String,
     why: String,
-    noticed: Duration,
+    /// From the click until the host had put the good version back.
+    back_after_ms: f64,
     /// The slowest answer of the host while it dealt with this extension.
-    pong: Duration,
+    slowest_answer_ms: f64,
 }
 
 fn try_hostile(app: &mut App, case: &Path, version: &mut u32, number: usize) -> Result<Outcome> {
@@ -707,14 +754,15 @@ fn try_hostile(app: &mut App, case: &Path, version: &mut u32, number: usize) -> 
         app.tell(&format!("{} go", window::CLICK))?;
         app.tell(window::PING)?;
     };
-    let noticed = start.elapsed();
+    let back_after = start.elapsed();
     // One ping is still out.
     app.wait("pong ")?;
+    pong = pong.max(asked.elapsed());
     app.wait_for_text("good 0")?;
     Ok(Outcome {
         name,
         why,
-        noticed,
-        pong: pong.max(asked.elapsed().min(noticed)),
+        back_after_ms: back_after.as_secs_f64() * 1000.,
+        slowest_answer_ms: pong.as_secs_f64() * 1000.,
     })
 }

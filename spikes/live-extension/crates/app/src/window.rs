@@ -47,7 +47,8 @@ impl Options {
                 .next()
                 .with_context(|| format!("{name} needs a value"))?;
             match name.as_str() {
-                "--pump" => window.pump = spike_window::parse_pump(&value)?,
+                "--pump" => window.pump = value.parse()?,
+                "--priority" => window.priority = value.parse()?,
                 "--rows" => window.rows = value.parse()?,
                 "--track" => track = value == "on",
                 _ => bail!("unknown option {name}"),

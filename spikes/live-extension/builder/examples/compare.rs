@@ -12,8 +12,10 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-/// File number to line, column and error number.
-type Findings = BTreeMap<usize, BTreeSet<(usize, usize, i32)>>;
+/// Line, column and error number of each.
+type Problems = BTreeSet<(usize, usize, i32)>;
+/// By file number.
+type Findings = BTreeMap<usize, Problems>;
 
 struct Random(u64);
 
@@ -169,7 +171,7 @@ fn main() {
         .collect();
     expected.extend(official(&compiler, &api, &folder, &rest, false));
     let (next, slowest) = (AtomicUsize::new(0), Mutex::new((Duration::ZERO, 0)));
-    let found: Mutex<BTreeMap<usize, Option<BTreeSet<(usize, usize, i32)>>>> = Mutex::default();
+    let found: Mutex<BTreeMap<usize, Option<Problems>>> = Mutex::default();
     std::thread::scope(|scope| {
         for _ in 0..4 {
             scope.spawn(|| {
