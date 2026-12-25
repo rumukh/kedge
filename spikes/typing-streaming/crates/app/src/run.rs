@@ -4,6 +4,7 @@ use std::{
     fmt::Write as _,
     fs,
     io::{BufRead as _, BufReader, Write as _},
+    path::Path,
     process::{Child, ChildStdin, Command, Stdio},
     sync::mpsc::{Receiver, channel},
     time::Duration,
@@ -12,7 +13,7 @@ use std::{
 use anyhow::{Context as _, Result, bail, ensure};
 use serde::Serialize;
 use spike_measure::{
-    Analysis, Plan, Recording, ScreenReader, Summary, analyse, clock,
+    Analysis, Plan, Recording, ScreenFrame, ScreenReader, Summary, analyse, clock,
     process::{CpuUse, Memory, ProcessMeter, SystemLoad},
     record,
     record::next_frame,
@@ -69,14 +70,17 @@ pub fn run(options: &Options) -> Result<()> {
     let streaming = app.quiet_phase(&meter, options.stream)?;
 
     if options.costs {
+        if options.stacks {
+            app.tell(window::STACKS)?;
+        }
         app.costs()?;
-        record(
+        let recording = record(
             &mut reader,
             app.hwnd,
             app.process(),
             Plan::held_key(options.seconds),
         )?;
-        print!("{}", app.costs()?);
+        print!("{}", describe_pauses(&recording, &app.costs()?)?);
         return app.close();
     }
     if options.verify {
@@ -87,12 +91,26 @@ pub fn run(options: &Options) -> Result<()> {
     let (hwnd, process) = (app.hwnd, app.process());
     let before = app.status()?;
     let plan = Plan::held_key(options.seconds);
-    let (typing_while_streaming, recording) =
-        app.phase(&meter, || record(&mut reader, hwnd, process, plan))?;
+    let (typing_while_streaming, recording) = app.phase(&meter, || {
+        let recording = record(&mut reader, hwnd, process, plan)?;
+        // First of all, so that nothing that goes wrong later can lose the run.
+        if let Some(path) = &options.samples {
+            fs::write(path, samples(&recording)?)
+                .with_context(|| format!("writing {}", path.display()))?;
+        }
+        Ok(recording)
+    })?;
     let after = app.status()?;
     app.tell(window::PAUSE)?;
     std::thread::sleep(options.settle);
     let idle_after = app.quiet_phase(&meter, options.idle)?;
+    if let Some(path) = &options.samples
+        && let Err(error) = app
+            .painted()
+            .and_then(|times| add_painted(path, &recording, &times))
+    {
+        eprintln!("the times of the window's own frames are missing: {error:#}");
+    }
     app.close()?;
 
     let screen = analyse(&recording, GAP_LIMIT_MS);
@@ -133,10 +151,6 @@ pub fn run(options: &Options) -> Result<()> {
     print!("{}", describe(&report)?);
     if let Some(path) = &options.out {
         fs::write(path, serde_json::to_string_pretty(&report)? + "\n")
-            .with_context(|| format!("writing {}", path.display()))?;
-    }
-    if let Some(path) = &options.samples {
-        fs::write(path, samples(&recording)?)
             .with_context(|| format!("writing {}", path.display()))?;
     }
     Ok(())
@@ -287,12 +301,19 @@ impl Window {
         })
     }
 
+    /// When the window painted each of its frames, in clock ticks.
+    fn painted(&mut self) -> Result<Vec<i64>> {
+        self.tell(window::PAINTED)?;
+        let times = self.answer(window::PAINTED)?;
+        times.iter().map(|time| Ok(time.parse()?)).collect()
+    }
+
     /// Where the UI thread's time went since the last call. Empty without the feature.
     fn costs(&mut self) -> Result<String> {
         self.tell(window::COSTS)?;
         let mut text = String::new();
         loop {
-            let line = self.lines.recv_timeout(Duration::from_secs(20))?;
+            let line = self.lines.recv_timeout(Duration::from_secs(120))?;
             match line.strip_prefix("cost ") {
                 Some(cost) => writeln!(text, "{cost}")?,
                 None if line == "costs-end" => return Ok(text),
@@ -408,6 +429,76 @@ fn verify(app: &mut Window, reader: &mut ScreenReader, duration: Duration) -> Re
     Ok(())
 }
 
+/// Lists every time the picture stood still for more than one refresh, each with what the UI
+/// thread did meanwhile. Then the summary from `costs`.
+fn describe_pauses(recording: &Recording, costs: &str) -> Result<String> {
+    let ms = |ticks: i64| ticks as f64 * 1000. / recording.frequency as f64;
+    let (single, summary): (Vec<_>, Vec<_>) =
+        costs.lines().partition(|line| line.starts_with("single "));
+    let mut work = Vec::new();
+    for line in single {
+        let mut words = line.splitn(4, ' ').skip(1);
+        let (Some(at), Some(took), Some(name)) = (words.next(), words.next(), words.next()) else {
+            bail!("an incomplete line: {line}");
+        };
+        let start = at.parse::<i64>()?;
+        let end = start + (took.parse::<f64>()? * recording.frequency as f64 / 1000.) as i64;
+        work.push((start, end, name));
+    }
+    // Keys come from this process, so a late one means that the whole PC stood still.
+    for (&at, &late) in recording.key_presses.iter().zip(&recording.key_delays) {
+        work.push((at - late, at, "a key was late"));
+    }
+    for &(start, end) in &recording.stalls {
+        work.push((start, end, "the window system stood still"));
+    }
+    work.sort_unstable();
+
+    let mut text = format!(
+        "started when the clock showed {:.3} s\n",
+        ms(recording.started_at) / 1000. % 1000.
+    );
+    let readable = recording
+        .frames
+        .iter()
+        .filter(|frame| frame.marker.is_some());
+    let mut last_new: Option<&ScreenFrame> = None;
+    let mut missed = 0;
+    for frame in readable {
+        missed += frame.updates.saturating_sub(1);
+        if last_new
+            .is_some_and(|last| last.marker.map(|m| m.frame) == frame.marker.map(|m| m.frame))
+        {
+            continue;
+        }
+        if let Some(last) = last_new.replace(frame) {
+            let (from, to) = (last.presented_at, frame.presented_at);
+            if ms(to - from) > 25. {
+                let second = ms(to - recording.started_at) / 1000.;
+                writeln!(
+                    text,
+                    "{second:>8.3} s  still for {:>5.1} ms, {missed} updates missed",
+                    ms(to - from)
+                )?;
+                for (start, end, name) in &work {
+                    if *end > from - clock::ticks(Duration::from_millis(25)) && *start < to {
+                        writeln!(
+                            text,
+                            "              from {:>6.1} ms for {:>5.1} ms: {name}",
+                            ms(start - from),
+                            ms(end - start)
+                        )?;
+                    }
+                }
+            }
+        }
+        missed = 0;
+    }
+    text += &summary.join("\n");
+    text.push('\n');
+    Ok(text)
+}
+
 fn line(name: &str, summary: &Summary) -> String {
     format!(
         "{name:<26} p50 {:>7.2}  p90 {:>7.2}  p95 {:>7.2}  p99 {:>7.2}  p99.9 {:>7.2}  max {:>7.2}  n {}",
@@ -463,6 +554,31 @@ fn describe(report: &Report) -> Result<String> {
         "{}",
         line("key timer late, ms", &screen.key_timer_late)
     )?;
+    writeln!(text, "{}", line("capture late, ms", &screen.capture_late))?;
+    writeln!(
+        text,
+        "{}",
+        line("window system stalls, ms", &screen.window_system_stalls)
+    )?;
+    writeln!(
+        text,
+        "gaps of one, two, three ... refreshes: {:?}",
+        screen.gaps_by_refreshes
+    )?;
+    for gap in screen
+        .worst_gaps
+        .iter()
+        .filter(|gap| gap.ms > 2.5 * screen.refresh_ms)
+    {
+        writeln!(
+            text,
+            "    {:.1} ms at {:.1} s, the window system stood still for {:.1} ms of it{}",
+            gap.ms,
+            gap.ended_at_s,
+            gap.stalled_ms,
+            if gap.unsure { ", updates missed" } else { "" }
+        )?;
+    }
     writeln!(
         text,
         "1. key to screen p99 within {KEY_LIMIT_MS} ms: {}",
@@ -470,9 +586,14 @@ fn describe(report: &Report) -> Result<String> {
     )?;
     writeln!(
         text,
-        "2. no gap over {GAP_LIMIT_MS} ms: {} ({} over)",
-        verdict(screen.gaps_over_limit == 0),
-        screen.gaps_over_limit
+        "2. no gap over {GAP_LIMIT_MS} ms: {} ({} over, {} of them unsure because updates were missed)",
+        if screen.gaps_over_limit > 0 && screen.gaps_over_limit == screen.gaps_unsure {
+            "UNDECIDED"
+        } else {
+            verdict(screen.gaps_over_limit == 0)
+        },
+        screen.gaps_over_limit,
+        screen.gaps_unsure
     )?;
     for (name, phase) in [
         ("idle before", &report.idle_before),
@@ -501,31 +622,53 @@ fn describe(report: &Report) -> Result<String> {
     Ok(text)
 }
 
-/// One line per event, in milliseconds since the start of the run.
+/// One line per event, in milliseconds since the start of the run. `took` is how late a key was
+/// pressed or the capture noticed a screen update, or how long a stall lasted.
 fn samples(recording: &Recording) -> Result<String> {
-    let ms = |at: i64| (at - recording.started_at) as f64 * 1000. / recording.frequency as f64;
-    let mut text = String::from("event,ms,frame,keys,tokens,updates\n");
-    for &at in &recording.key_presses {
-        writeln!(text, "key,{:.3},,,,", ms(at))?;
+    let ms = |ticks: i64| ticks as f64 * 1000. / recording.frequency as f64;
+    let since_start = |at: i64| ms(at - recording.started_at);
+    let mut text = String::from("event,ms,took,frame,keys,tokens,updates\n");
+    for (&at, &late) in recording.key_presses.iter().zip(&recording.key_delays) {
+        writeln!(text, "key,{:.3},{:.3},,,,", since_start(at), ms(late))?;
+    }
+    for &(start, end) in &recording.stalls {
+        writeln!(
+            text,
+            "stall,{:.3},{:.3},,,,",
+            since_start(start),
+            ms(end - start)
+        )?;
+    }
+    for &at in &recording.vblanks {
+        writeln!(text, "vblank,{:.3},,,,,", since_start(at))?;
     }
     for frame in &recording.frames {
+        let (at, late) = (
+            since_start(frame.presented_at),
+            ms(frame.noticed_at - frame.presented_at),
+        );
         match frame.marker {
             Some(marker) => writeln!(
                 text,
-                "screen,{:.3},{},{},{},{}",
-                ms(frame.presented_at),
-                marker.frame,
-                marker.keys,
-                marker.tokens,
-                frame.updates
+                "screen,{at:.3},{late:.3},{},{},{},{}",
+                marker.frame, marker.keys, marker.tokens, frame.updates
             )?,
-            None => writeln!(
-                text,
-                "unreadable,{:.3},,,,{}",
-                ms(frame.presented_at),
-                frame.updates
-            )?,
+            None => writeln!(text, "unreadable,{at:.3},{late:.3},,,,{}", frame.updates)?,
         }
     }
     Ok(text)
+}
+
+/// Adds the times at which the window painted each of its frames.
+fn add_painted(path: &Path, recording: &Recording, times: &[i64]) -> Result<()> {
+    let ms = |at: i64| (at - recording.started_at) as f64 * 1000. / recording.frequency as f64;
+    let mut text = String::new();
+    for (ix, &at) in times.iter().enumerate() {
+        writeln!(text, "painted,{:.3},,{},,,", ms(at), ix + 1)?;
+    }
+    fs::OpenOptions::new()
+        .append(true)
+        .open(path)?
+        .write_all(text.as_bytes())?;
+    Ok(())
 }

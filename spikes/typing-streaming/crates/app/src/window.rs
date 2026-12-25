@@ -11,7 +11,9 @@ pub const WINDOW: &str = "window";
 pub const STREAM: &str = "stream";
 pub const PAUSE: &str = "pause";
 pub const STATUS: &str = "status";
+pub const PAINTED: &str = "painted";
 pub const COSTS: &str = "costs";
+pub const STACKS: &str = "stacks";
 pub const QUIT: &str = "quit";
 
 pub fn show(options: Options) {
@@ -58,12 +60,25 @@ fn obey(view: Entity<SpikeWindow>, cx: &mut App) {
             cx.update(|cx| match command.as_str() {
                 STREAM => view.update(cx, |view, cx| view.start_stream(cx)),
                 PAUSE => view.update(cx, |view, _| view.stop_stream()),
+                PAINTED => {
+                    let window = view.read(cx);
+                    let times = window
+                        .painted()
+                        .iter()
+                        .map(i64::to_string)
+                        .collect::<Vec<_>>();
+                    println!("{PAINTED} {}", times.join(" "));
+                }
                 COSTS => {
                     #[cfg(feature = "profiler")]
                     for line in frame_costs.describe().lines() {
                         println!("cost {line}");
                     }
                     println!("costs-end");
+                }
+                STACKS => {
+                    #[cfg(feature = "profiler")]
+                    frame_costs.sample_stacks();
                 }
                 STATUS => {
                     let window = view.read(cx);

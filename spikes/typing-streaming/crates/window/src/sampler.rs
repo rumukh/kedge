@@ -11,19 +11,23 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
-use windows::Win32::{
-    Foundation::{CloseHandle, HANDLE},
-    System::{
-        Diagnostics::Debug::{
-            CONTEXT, CONTEXT_FULL_AMD64, GetThreadContext, RtlLookupFunctionEntry,
-            RtlVirtualUnwind, UNW_FLAG_NHANDLER,
-        },
-        Threading::{
-            GetCurrentThreadId, OpenThread, ResumeThread, SuspendThread, THREAD_GET_CONTEXT,
-            THREAD_QUERY_INFORMATION, THREAD_SUSPEND_RESUME,
+use windows::{
+    Wdk::System::Threading::{NtQueryInformationThread, THREADINFOCLASS},
+    Win32::{
+        Foundation::{CloseHandle, HANDLE},
+        System::{
+            Diagnostics::Debug::{
+                CONTEXT, CONTEXT_FULL_AMD64, GetThreadContext, RtlLookupFunctionEntry,
+                RtlVirtualUnwind, UNW_FLAG_NHANDLER,
+            },
+            Threading::{
+                GetCurrentThreadId, OpenThread, ResumeThread, SuspendThread, THREAD_GET_CONTEXT,
+                THREAD_QUERY_INFORMATION, THREAD_SUSPEND_RESUME,
+            },
+            WindowsProgramming::SYSTEM_THREAD_INFORMATION,
         },
     },
 };
@@ -31,7 +35,13 @@ use windows::Win32::{
 const DEPTH: usize = 96;
 const INTERVAL: Duration = Duration::from_millis(2);
 
+/// Names of functions by address. Looking one up takes a while.
+pub type Names = BTreeMap<usize, String>;
+
 struct Sample {
+    at: Instant,
+    /// What the kernel says about the thread: its state and why it waits.
+    state: (u32, u32),
     stack: Box<[usize]>,
 }
 
@@ -63,8 +73,12 @@ impl StackSampler {
                 let mut stack = [0; DEPTH];
                 while !stop.load(Ordering::Relaxed) {
                     std::thread::sleep(INTERVAL);
+                    let at = Instant::now();
+                    let state = kernel_state(handle);
                     let depth = capture(handle, &mut stack);
                     samples.lock().unwrap().push(Sample {
+                        at,
+                        state,
                         stack: stack[..depth].into(),
                     });
                 }
@@ -75,6 +89,33 @@ impl StackSampler {
         Self { samples, stop }
     }
 
+    /// What the thread was doing between two times, in one line: how often it was seen in which
+    /// kernel state and function. Call it before [`Self::describe`], which forgets the samples.
+    pub fn describe_time(&self, from: Instant, to: Instant, names: &mut Names) -> String {
+        let samples = self.samples.lock().unwrap();
+        let mut seen: BTreeMap<String, usize> = BTreeMap::new();
+        for sample in samples
+            .iter()
+            .filter(|sample| (from..to).contains(&sample.at))
+        {
+            let place = sample.stack.first().map(|&address| {
+                names
+                    .entry(address)
+                    .or_insert_with(|| name_of(address))
+                    .clone()
+            });
+            let state = describe_state(sample.state);
+            *seen
+                .entry(format!("{state} in {}", place.unwrap_or_default()))
+                .or_default() += 1;
+        }
+        let mut seen = seen.into_iter().collect::<Vec<_>>();
+        seen.sort_by_key(|&(_, count)| std::cmp::Reverse(count));
+        seen.into_iter()
+            .map(|(what, count)| format!("{count} x {what}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
     /// Where the time below each of `roots` went, as call trees. Only functions whose name contains
     /// one of `layers` are shown, because GPUI's element tree nests hundreds of generic calls.
     pub fn describe(&self, roots: &[&str], layers: &[&str]) -> String {
@@ -165,6 +206,40 @@ pub fn stack_of(thread: u32) -> Vec<String> {
         .iter()
         .map(|&address| name_of(address))
         .collect()
+}
+
+/// `ThreadSystemThreadInformation`, which the `windows` crate doesn't name.
+const ONE_THREAD: THREADINFOCLASS = THREADINFOCLASS(40);
+
+fn kernel_state(thread: HANDLE) -> (u32, u32) {
+    let mut info = SYSTEM_THREAD_INFORMATION::default();
+    let mut length = 0;
+    // SAFETY: the pointer and the size describe `info`, which has the layout for this class.
+    let status = unsafe {
+        NtQueryInformationThread(
+            thread,
+            ONE_THREAD,
+            (&raw mut info).cast(),
+            size_of_val(&info) as u32,
+            &mut length,
+        )
+    };
+    if status.is_ok() {
+        (info.ThreadState, info.WaitReason)
+    } else {
+        (u32::MAX, 0)
+    }
+}
+
+fn describe_state((state, reason): (u32, u32)) -> String {
+    match state {
+        1 => "ready, but no CPU".into(),
+        2 => "running".into(),
+        3 => "about to run".into(),
+        5 => format!("waits, reason {reason}"),
+        7 => "ready, waits for a CPU".into(),
+        _ => format!("state {state}"),
+    }
 }
 
 #[repr(align(16))]

@@ -17,6 +17,7 @@ pub struct Options {
     pub samples: Option<PathBuf>,
     pub verify: bool,
     pub costs: bool,
+    pub stacks: bool,
 }
 
 pub fn parse(mut arguments: impl Iterator<Item = String>) -> Result<Options> {
@@ -33,14 +34,16 @@ pub fn parse(mut arguments: impl Iterator<Item = String>) -> Result<Options> {
         samples: None,
         verify: false,
         costs: false,
+        stacks: false,
     };
     while let Some(name) = arguments.next() {
-        if name == "--verify" {
-            options.verify = true;
-            continue;
+        match name.as_str() {
+            "--verify" => options.verify = true,
+            "--costs" => options.costs = true,
+            "--stacks" => (options.costs, options.stacks) = (true, true),
+            _ => {}
         }
-        if name == "--costs" {
-            options.costs = true;
+        if ["--verify", "--costs", "--stacks"].contains(&name.as_str()) {
             continue;
         }
         let value = arguments

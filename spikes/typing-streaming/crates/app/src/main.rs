@@ -38,7 +38,8 @@ Run:
   --out FILE             also write the report as JSON
   --samples FILE         also write every key and frame time as CSV
   --verify               prove that the strip matches the editor's pixels (short runs only)
-  --costs                show where the UI thread's time goes; needs --features profiler
+  --costs                show what the UI thread did in each pause; needs --features profiler
+  --stacks               the same with call trees, which slows it down
 ";
 
 fn main() -> Result<()> {
