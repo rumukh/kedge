@@ -13,7 +13,6 @@ workspace = true
 [dependencies]
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = { version = "1.0.145", features = ["raw_value"] }
-spike-compiler = { path = "../compiler" }
 spike-contain = { path = "../contain" }
 spike-protocol = { path = "../protocol" }
 spike-runtime = { path = "../runtime" }

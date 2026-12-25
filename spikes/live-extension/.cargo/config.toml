@@ -1,0 +1,3 @@
+# The builder is a workspace of its own. Both put their programs in the same folder.
+[build]
+target-dir = "target"

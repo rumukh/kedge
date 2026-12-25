@@ -53,8 +53,12 @@ fn check_on_this_thread(source: &str, emit: bool) -> Checked {
         target: ScriptTarget::ES_NEXT,
         module: ModuleKind::ES_NEXT,
         module_resolution: ModuleResolutionKind::BUNDLER,
-        // No DOM: an extension that uses `document` or `fetch` should fail here, not at run time.
-        lib: Some(vec!["lib.es2024.d.ts".into()]),
+        // What the engine has. No DOM: an extension that uses `document` or `fetch` should fail here,
+        // not at run time.
+        lib: Some(vec![
+            "lib.es2026.d.ts".into(),
+            "lib.esnext.disposable.d.ts".into(),
+        ]),
         types: Some(Vec::new()),
         isolated_modules: Tristate::True,
         skip_lib_check: Tristate::True,

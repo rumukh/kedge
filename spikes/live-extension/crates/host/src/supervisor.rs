@@ -96,6 +96,8 @@ pub enum Update {
 #[serde(rename_all = "camelCase")]
 pub struct Timeline {
     pub saved: u64,
+    /// The host has the new text and nothing else to do first.
+    pub noticed: u64,
     /// Transpiled and type-checked.
     pub built: u64,
     /// Loaded in its own process, with all tests passed.
@@ -271,6 +273,7 @@ impl Workshop {
         timeline: &mut Timeline,
     ) -> Result<Candidate, (Vec<Problem>, Option<Failure>)> {
         let failed = |failure| (Vec::new(), Some(failure));
+        timeline.noticed = now();
         let built = take(&self.builders)
             .and_then(|mut builder| {
                 builder.call(

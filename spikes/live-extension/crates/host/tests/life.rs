@@ -22,9 +22,15 @@ impl App {
     }
 
     fn with_memory(runtime_memory: u64) -> Self {
+        let runtime = PathBuf::from(env!("CARGO_BIN_EXE_runtime"));
+        let builder = runtime.with_file_name(format!("builder{}", std::env::consts::EXE_SUFFIX));
+        assert!(
+            builder.exists(),
+            "build it first: cargo build --release --manifest-path builder/Cargo.toml"
+        );
         let programs = Programs {
-            builder: env!("CARGO_BIN_EXE_builder").into(),
-            runtime: env!("CARGO_BIN_EXE_runtime").into(),
+            builder,
+            runtime,
             runtime_memory,
         };
         let (sender, updates) = channel();
@@ -172,6 +178,15 @@ fn a_saved_file_becomes_a_working_panel() {
 }
 
 #[test]
+fn good_extensions_go_live() {
+    let mut app = App::new();
+    for (name, source) in extensions("good") {
+        app.save(&source)
+            .unwrap_or_else(|error| panic!("{name}: {error}"));
+    }
+}
+
+#[test]
 fn a_type_error_changes_nothing() {
     let mut app = App::new();
     app.save(&counter("good")).unwrap();
@@ -198,6 +213,28 @@ fn state_carries_over_and_old_events_reach_the_new_version() {
         std::thread::sleep(Duration::from_millis(5));
     }
     app.wait_for("two 103");
+}
+
+#[test]
+fn a_new_version_can_change_its_state() {
+    let mut app = App::new();
+    app.save(&counter("one")).unwrap();
+    app.click("count");
+    app.wait_for("one 1");
+    // A new field starts with its default, and the old one carries over.
+    let more = counter("two")
+        .replace("state: { clicks: 0 }", "state: { clicks: 0, step: 10 }")
+        .replace("state.clicks + 1", "state.clicks + state.step");
+    app.save(&more).unwrap();
+    app.click("count");
+    app.wait_for("two 11");
+    // Now the old value is of no use.
+    let other = counter("three")
+        .replace("state: { clicks: 0 }", "state: { clicks: \"none\" }")
+        .replace("state.clicks + 1", "`${state.clicks}!`");
+    app.save(&other).unwrap();
+    app.click("count");
+    app.wait_for("three none!");
 }
 
 #[test]

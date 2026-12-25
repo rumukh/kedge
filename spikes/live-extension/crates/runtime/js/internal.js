@@ -13,6 +13,21 @@ export function assert(condition, message = "assertion failed") {
   if (!condition) throw new Error(message);
 }
 
+// The engine has no language data. Without it these would return something, only not the right
+// thing: `"ä".localeCompare("z")` says that ä comes last.
+for (const [owner, names] of [
+  [String, ["localeCompare", "toLocaleLowerCase", "toLocaleUpperCase"]],
+  [Number, ["toLocaleString"]],
+  [BigInt, ["toLocaleString"]],
+  [Date, ["toLocaleString", "toLocaleDateString", "toLocaleTimeString"]],
+]) {
+  for (const name of names) {
+    owner.prototype[name] = () => {
+      throw new Error(`${name} isn't available, because extensions have no language data`);
+    };
+  }
+}
+
 /** Text cut in the middle of an emoji isn't valid. Replaces the broken half. */
 const clean = (text) => (text === undefined || text === null ? undefined : String(text).toWellFormed());
 
@@ -21,6 +36,21 @@ function freeze(value) {
   if (typeof value !== "object" || value === null || Object.isFrozen(value)) return value;
   for (const part of Object.values(value)) freeze(part);
   return Object.freeze(value);
+}
+
+const kind = (value) => (Array.isArray(value) ? "array" : typeof value);
+
+/**
+ * The state of the last version, as far as this one can use it. A field that is new, or that has
+ * become something else, starts with its default.
+ */
+function carryOver(initial, saved) {
+  const state = { ...initial, ...saved };
+  for (const [key, value] of Object.entries(initial)) {
+    const fits = state[key] === null || value === null || kind(state[key]) === kind(value);
+    if (!fits) state[key] = value;
+  }
+  return state;
 }
 
 /** One loaded copy of a panel: its state, its handlers and the last tree it described. */
@@ -38,7 +68,8 @@ class Instance {
     }
     this.#definition = definition;
     // A copy, so that tests can't change the state the live panel starts with.
-    this.#state = freeze(JSON.parse(JSON.stringify(saved?.state ?? definition.state)));
+    const initial = JSON.parse(JSON.stringify(definition.state));
+    this.#state = freeze(carryOver(initial, saved?.state));
     this.#edits = { ...saved?.edits };
   }
 
@@ -183,7 +214,9 @@ export async function runTests(definition) {
         select: (id, key) => send({ select: { id, key } }),
       });
     } catch (error) {
-      throw new Error(`test "${name}" failed: ${error?.message ?? error}`, { cause: error });
+      const where = String(error?.stack).split("\n").find((line) => line.includes("extension:"));
+      const reason = `${error?.message ?? error}${where ? ` (${where.trim()})` : ""}`;
+      throw new Error(`test "${name}" failed: ${reason}`, { cause: error });
     }
     passed += 1;
   }

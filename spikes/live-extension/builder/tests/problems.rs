@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 
 fn extensions() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../extensions")
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../extensions")
 }
 
 fn sources(folder: &str) -> Vec<(String, String)> {
@@ -30,8 +30,8 @@ fn type_errors_match_the_official_compiler() {
         .expect("read what the official compiler found");
     let mut found = String::new();
     for (name, source) in sources("type-errors") {
-        for problem in spike_compiler::check(&source, false).problems {
-            let spike_compiler::Problem {
+        for problem in spike_builder::check(&source, false).problems {
+            let spike_builder::Problem {
                 line,
                 column,
                 code,
@@ -47,13 +47,12 @@ fn type_errors_match_the_official_compiler() {
 #[test]
 fn correct_extensions_pass() {
     for (name, source) in sources("good") {
-        let checked = spike_compiler::check(&source, false);
+        let checked = spike_builder::check(&source, false);
         assert!(
             checked.problems.is_empty(),
             "{name}: {:?}",
             checked.problems
         );
-        spike_compiler::transpile(&source)
-            .unwrap_or_else(|problems| panic!("{name}: {problems:?}"));
+        spike_builder::transpile(&source).unwrap_or_else(|problems| panic!("{name}: {problems:?}"));
     }
 }

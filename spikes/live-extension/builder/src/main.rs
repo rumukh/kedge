@@ -18,11 +18,11 @@ fn main() -> io::Result<()> {
     let micros = |start: Instant| u64::try_from(start.elapsed().as_micros()).unwrap_or(u64::MAX);
 
     let start = Instant::now();
-    let transpiled = spike_compiler::transpile(&source);
+    let transpiled = spike_builder::transpile(&source);
     let transpile_micros = micros(start);
     let start = Instant::now();
     // The type checker reports syntax errors as well, in the words authors know.
-    let problems = spike_compiler::check(&source, false).problems;
+    let problems = spike_builder::check(&source, false).problems;
     let check_micros = micros(start);
 
     let built = match transpiled {

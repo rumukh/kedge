@@ -3,7 +3,7 @@
 param([Parameter(Mandatory)][string]$Tsc)
 
 $root = Split-Path $PSScriptRoot
-$options = '--noEmit --strict --target esnext --module esnext --moduleResolution bundler --lib es2024 --isolatedModules --skipLibCheck --pretty false --ignoreConfig'.Split(' ')
+$options = '--noEmit --strict --target esnext --module esnext --moduleResolution bundler --lib es2026,esnext.disposable --isolatedModules --skipLibCheck --pretty false --ignoreConfig'.Split(' ')
 $lines = foreach ($file in Get-ChildItem $PSScriptRoot -Filter *.ts) {
     $output = & $Tsc @options --types '' "$root/../api/kedge.d.ts" $file.FullName
     foreach ($line in $output) {

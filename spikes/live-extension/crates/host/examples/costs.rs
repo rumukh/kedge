@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use spike_host::{Host, Patience, Process, Programs, RUNTIME_MEMORY, Timeline, Update, now};
 use spike_protocol::ui::{Event, Panel};
-use spike_protocol::{Reply, Request};
+use spike_protocol::{Build, Built, Reply, Request};
 
 const TODO: &str = include_str!("../../../extensions/good/todo.ts");
 const PATIENCE: Patience = Patience {
@@ -28,6 +28,16 @@ fn summary(mut values: Vec<f64>) -> String {
     let at = |percent: f64| values[((values.len() - 1) as f64 * percent / 100.0).round() as usize];
     let (half, most, worst) = (at(50.0), at(95.0), at(100.0));
     format!("p50 {half:>8.2}  p95 {most:>8.2}  max {worst:>8.2}")
+}
+
+fn build(source: &str) -> String {
+    let mut builder: Process<Built> =
+        Process::start(&program("builder"), 1 << 30, |_| ()).expect("start it");
+    let source = source.into();
+    let built = builder.call(&Build { source }, PATIENCE).expect("a reply");
+    built
+        .javascript
+        .unwrap_or_else(|| panic!("{:?}", built.problems))
 }
 
 /// A list with a button and two texts in every row.
@@ -53,7 +63,7 @@ fn list_of(rows: usize) -> String {
           ]),
         }});"#
     );
-    spike_compiler::transpile(&source).expect("valid TypeScript")
+    build(&source)
 }
 
 /// A running extension, and how many bytes its first panel has.
@@ -93,7 +103,7 @@ fn memory() {
     };
     let mut idle = Process::start(&program("runtime"), RUNTIME_MEMORY, |_| ()).expect("start it");
     report("waiting, no extension", &mut idle);
-    let todo = spike_compiler::transpile(TODO).expect("valid TypeScript");
+    let todo = build(TODO);
     report("todo panel", &mut start(&todo).0);
     for rows in [100, 1000, 5000] {
         report(&format!("list of {rows}"), &mut start(&list_of(rows)).0);

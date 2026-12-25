@@ -1,0 +1,45 @@
+# Not part of the workspace next to it: the type checker needs exactly icu_normalizer 2.3.0, and
+# gpui-kit 1.1.0 can't be resolved together with that.
+[workspace]
+
+[package]
+name = "spike-builder"
+description = "Type-checks an extension's TypeScript and turns it into JavaScript"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.101"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[lib]
+name = "spike_builder"
+
+[[bin]]
+name = "builder"
+path = "src/main.rs"
+required-features = ["oxc", "tsrs"]
+
+[features]
+default = ["oxc", "tsrs"]
+# Separate, so the size each one adds to a program can be measured.
+oxc = ["dep:oxc"]
+tsrs = [
+    "dep:tsrs_ast",
+    "dep:tsrs_compiler",
+    "dep:tsrs_core",
+    "dep:tsrs_tsoptions",
+    "dep:tsrs_vfs",
+]
+
+[lints.rust]
+unsafe_code = "deny"
+
+[dependencies]
+oxc = { version = "0.164.0", features = ["codegen", "semantic", "transformer"], optional = true }
+spike-contain = { path = "../crates/contain" }
+spike-protocol = { path = "../crates/protocol" }
+tsrs_ast = { version = "7.1.0", optional = true }
+tsrs_compiler = { version = "7.1.0", optional = true }
+tsrs_core = { version = "7.1.0", optional = true }
+tsrs_tsoptions = { version = "7.1.0", optional = true }
+tsrs_vfs = { version = "7.1.0", optional = true }

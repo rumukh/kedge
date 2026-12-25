@@ -1,0 +1,29 @@
+[package]
+name = "live-extension"
+description = "Go/no-go test: TypeScript extensions go live in the running app and can't break it"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow = "1"
+async-channel = "2"
+gpui-kit = "=1.1.0"
+notify = "9.0.1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+spike-host = { path = "../host" }
+spike-measure = { path = "../../../typing-streaming/crates/measure" }
+spike-panel = { path = "../panel" }
+spike-protocol = { path = "../protocol" }
+spike-window = { path = "../../../typing-streaming/crates/window" }
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+] }

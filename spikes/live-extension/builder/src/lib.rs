@@ -14,7 +14,7 @@ pub use types::{Checked, check};
 
 /// What an extension can import, and the only thing its code is checked against besides the
 /// ECMAScript library.
-pub const API: &str = include_str!("../../../api/kedge.d.ts");
+pub const API: &str = include_str!("../../api/kedge.d.ts");
 
 #[cfg(any(feature = "oxc", feature = "tsrs"))]
 fn problem(source: &str, offset: usize, code: i32, message: String) -> Problem {

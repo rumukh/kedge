@@ -1,0 +1,15 @@
+[package]
+name = "spike-panel"
+description = "Draws a panel an extension described, with native controls"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+gpui-kit = "=1.1.0"
+spike-protocol = { path = "../protocol" }

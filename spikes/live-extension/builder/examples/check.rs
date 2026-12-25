@@ -6,10 +6,10 @@ fn main() {
     for path in std::env::args().skip(1) {
         let source = std::fs::read_to_string(&path).expect("read the file");
         let start = Instant::now();
-        let transpiled = spike_compiler::transpile(&source);
+        let transpiled = spike_builder::transpile(&source);
         let transpile = start.elapsed();
         let start = Instant::now();
-        let checked = spike_compiler::check(&source, true);
+        let checked = spike_builder::check(&source, true);
         let check = start.elapsed();
         println!("{path}: transpile {transpile:.1?}, check and emit {check:.1?}");
         for problem in transpiled.as_ref().err().into_iter().flatten() {
