@@ -1,26 +1,25 @@
 //! A panel as data. The app draws it, so no extension code runs while drawing.
 
 use std::collections::HashSet;
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
-/// Everything the app lays out on every frame has to stay small, or the extension could make the
-/// app slow without breaking any other rule. List rows are different: only the visible ones are
-/// drawn, so there can be many of them.
+/// A panel has to be quick to draw, or the extension could make the app slow without breaking any
+/// other rule. An input takes as long as five texts, so counting the parts says little. What
+/// counts is [`Node::drawing_time`].
 pub mod limits {
     /// The whole panel as JSON.
     pub const BYTES: usize = 4 << 20;
     pub const DEPTH: usize = 16;
-    /// Outside lists.
-    pub const NODES: usize = 500;
-    /// Outside lists, all texts and labels together, in bytes.
-    pub const TEXT: usize = 64 << 10;
-    /// Describing a row with a button and two texts takes the extension about 30 µs. Longer lists
-    /// need another way: the app asking for the rows it shows.
+    /// Everything outside lists, in microseconds.
+    pub const DRAWING: usize = 5_000;
+    /// Only the visible rows of a list are drawn, so there can be many of them. But describing one
+    /// with a button and two texts takes the extension about 30 µs. Longer lists need another way:
+    /// the app asking for the rows it shows.
     pub const ROWS: usize = 5_000;
-    /// In one row.
-    pub const ROW_NODES: usize = 32;
-    pub const ROW_TEXT: usize = 2 << 10;
+    /// One row, in microseconds. A window of usual height shows about 30.
+    pub const ROW_DRAWING: usize = 400;
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -28,6 +27,9 @@ pub mod limits {
 pub struct Panel {
     pub title: String,
     pub root: Node,
+    /// The ids of all inputs, for whoever keeps the text of the ones that still exist.
+    #[serde(skip)]
+    pub inputs: HashSet<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -76,7 +78,8 @@ pub enum Node {
     },
     List {
         id: String,
-        items: Vec<Item>,
+        /// Shared, so that nobody has to copy thousands of rows.
+        items: Arc<Vec<Item>>,
         #[serde(default)]
         empty: String,
         #[serde(default)]
@@ -146,7 +149,38 @@ pub enum Event {
     },
 }
 
+impl Node {
+    /// What drawing it for the first time costs the UI thread, in microseconds and without its
+    /// children. Measured with `cargo run --release -p spike-panel --example draw` while compilers
+    /// kept every core busy. On an idle PC it takes half as long.
+    fn drawing_time(&self) -> usize {
+        // Finding out how wide the letters are.
+        let text = |text: &str| 50 + text.len() * 2 / 5;
+        match self {
+            Self::Column { .. } => 20,
+            // Every child gets a box of its own.
+            Self::Row { children, .. } => 20 + 20 * children.len(),
+            Self::Text { value, .. } => text(value),
+            Self::Button { label, .. } => 20 + text(label),
+            Self::Input {
+                value, placeholder, ..
+            } => 230 + text(value.as_deref().unwrap_or_default()) + text(placeholder) - 50,
+            Self::List { empty, .. } => text(empty),
+        }
+    }
+}
+
 impl Panel {
+    pub fn new(title: String, root: Node) -> Self {
+        let mut inputs = HashSet::new();
+        find_inputs(&root, &mut inputs);
+        Self {
+            title,
+            root,
+            inputs,
+        }
+    }
+
     /// Reads a panel an extension described. The error says which rule it broke.
     pub fn parse(json: &str) -> Result<Self, String> {
         if json.len() > limits::BYTES {
@@ -157,98 +191,85 @@ impl Panel {
             ));
         }
         let panel: Self = serde_json::from_str(json).map_err(|error| error.to_string())?;
-        let mut ids = HashSet::new();
-        let mut budget = Budget {
-            what: "the panel",
-            nodes: limits::NODES,
-            text: limits::TEXT,
-            depth: limits::DEPTH,
-        };
-        budget.spend_text(&panel.title)?;
-        budget.check(&panel.root, 0, &mut ids)?;
-        Ok(panel)
+        let mut left = limits::DRAWING;
+        Check::default().part(&panel.root, 0, &mut left)?;
+        Ok(Self::new(panel.title, panel.root))
     }
 }
 
-struct Budget {
-    what: &'static str,
-    nodes: usize,
-    text: usize,
-    depth: usize,
-}
-
-impl Budget {
-    fn spend_text(&mut self, text: &str) -> Result<(), String> {
-        self.text = self.text.checked_sub(text.len()).ok_or_else(|| {
-            format!(
-                "{} has too much text. Put long content in a list",
-                self.what
-            )
-        })?;
-        Ok(())
-    }
-
-    fn check<'a>(
-        &mut self,
-        node: &'a Node,
-        depth: usize,
-        ids: &mut HashSet<&'a str>,
-    ) -> Result<(), String> {
-        if depth == self.depth {
-            return Err(format!(
-                "{} is nested more than {} levels deep",
-                self.what, self.depth
-            ));
+fn find_inputs(node: &Node, found: &mut HashSet<String>) {
+    match node {
+        Node::Input { id, .. } => {
+            found.insert(id.clone());
         }
-        self.nodes = self
-            .nodes
-            .checked_sub(1)
-            .ok_or_else(|| format!("{} has too many parts. Use a list", self.what))?;
+        Node::Column { children, .. } | Node::Row { children, .. } => {
+            children.iter().for_each(|child| find_inputs(child, found));
+        }
+        Node::List { items, .. } => {
+            let contents = items.iter().filter_map(|item| item.content.as_ref());
+            contents.for_each(|content| find_inputs(content, found));
+        }
+        Node::Text { .. } | Node::Button { .. } => {}
+    }
+}
+
+#[derive(Default)]
+struct Check<'a> {
+    ids: HashSet<&'a str>,
+    in_row: bool,
+}
+
+impl<'a> Check<'a> {
+    fn part(&mut self, node: &'a Node, depth: usize, left: &mut usize) -> Result<(), String> {
+        let what = if self.in_row {
+            "a list row"
+        } else {
+            "the panel"
+        };
+        if depth == limits::DEPTH {
+            let limit = limits::DEPTH;
+            return Err(format!("{what} is nested more than {limit} levels deep"));
+        }
+        if let Node::List { id, .. } = node
+            && self.in_row
+        {
+            return Err(format!("the list {id:?} is inside a list row"));
+        }
+        *left = left.checked_sub(node.drawing_time()).ok_or_else(|| {
+            let hint = if self.in_row {
+                "Show less in each row"
+            } else {
+                "Use a list for what can get long"
+            };
+            format!("{what} takes too long to draw. {hint}")
+        })?;
         if let Node::Button { id, .. } | Node::Input { id, .. } | Node::List { id, .. } = node
-            && !ids.insert(id)
+            && !self.ids.insert(id)
         {
             return Err(format!("two controls have the id {id:?}"));
         }
         match node {
             Node::Column { children, .. } | Node::Row { children, .. } => {
                 for child in children {
-                    self.check(child, depth + 1, ids)?;
+                    self.part(child, depth + 1, left)?;
                 }
             }
-            Node::Text { value, .. } => self.spend_text(value)?,
-            Node::Button { label, .. } => self.spend_text(label)?,
-            Node::Input {
-                label,
-                value,
-                placeholder,
-                ..
-            } => {
-                self.spend_text(label)?;
-                self.spend_text(value.as_deref().unwrap_or_default())?;
-                self.spend_text(placeholder)?;
-            }
-            Node::List {
-                id, items, empty, ..
-            } => {
-                self.spend_text(empty)?;
+            Node::List { id, items, .. } => {
                 if items.len() > limits::ROWS {
                     return Err(format!("{id:?} has more than {} rows", limits::ROWS));
                 }
+                self.in_row = true;
                 for content in items.iter().filter_map(|item| item.content.as_ref()) {
-                    let mut row = Budget {
-                        what: "a list row",
-                        nodes: limits::ROW_NODES,
-                        text: limits::ROW_TEXT,
-                        depth: self.depth - depth,
-                    };
-                    row.check(content, 0, ids)?;
+                    let mut left = limits::ROW_DRAWING;
+                    self.part(content, depth + 1, &mut left)?;
                 }
+                self.in_row = false;
             }
+            Node::Text { .. } | Node::Button { .. } | Node::Input { .. } => {}
         }
         Ok(())
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -275,17 +296,14 @@ mod tests {
         });
         Node::List {
             id: "rows".into(),
-            items: items.collect(),
+            items: Arc::new(items.collect()),
             empty: String::new(),
             selectable: false,
         }
     }
 
     fn parse(root: Node) -> Result<Panel, String> {
-        let panel = Panel {
-            title: "Test".into(),
-            root,
-        };
+        let panel = Panel::new("Test".into(), root);
         Panel::parse(&serde_json::to_string(&panel).unwrap())
     }
 
@@ -318,22 +336,42 @@ mod tests {
                 .unwrap_err()
                 .contains("rows")
         );
-        let many = vec![text("row"); limits::NODES];
-        assert!(parse(column(many)).unwrap_err().contains("too many parts"));
+        let many = |count| parse(column(vec![text("row"); count]));
+        assert!(many(90).is_ok());
+        assert!(many(100).unwrap_err().contains("takes too long to draw"));
     }
 
     #[test]
     fn refuses_what_would_be_slow_to_lay_out() {
-        let long = "x".repeat(limits::TEXT + 1);
-        assert!(parse(text(&long)).unwrap_err().contains("too much text"));
-        let long = "x".repeat(limits::ROW_TEXT + 1);
+        let long = |bytes| text(&"x".repeat(bytes));
+        assert!(parse(long(10_000)).is_ok());
+        assert!(parse(long(30_000)).unwrap_err().contains("the panel takes"));
+        let one_row = |content| parse(list(std::iter::once(content)));
+        assert!(one_row(long(500)).is_ok());
+        assert!(one_row(long(1_000)).unwrap_err().contains("a list row"));
         assert!(
-            parse(list(std::iter::once(text(&long))))
+            one_row(list(std::iter::empty()))
                 .unwrap_err()
-                .contains("a list row")
+                .contains("inside a list row")
         );
         let deep = (0..limits::DEPTH).fold(text("deep"), |node, _| column(vec![node]));
         assert!(parse(deep).unwrap_err().contains("nested"));
+    }
+
+    #[test]
+    fn finds_all_inputs() {
+        let input = |id: &str| Node::Input {
+            id: id.into(),
+            label: "Name".into(),
+            value: None,
+            placeholder: String::new(),
+            disabled: false,
+            edit: 0,
+        };
+        let rows = ["rows/1/name", "rows/2/name"].map(input);
+        let panel = parse(column(vec![input("filter"), list(rows.into_iter())])).unwrap();
+        let expected = ["filter", "rows/1/name", "rows/2/name"];
+        assert_eq!(panel.inputs, expected.map(str::to_owned).into());
     }
 
     #[test]

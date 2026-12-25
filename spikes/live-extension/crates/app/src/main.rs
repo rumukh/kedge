@@ -22,10 +22,9 @@ Options:
   --every-ms N     time between two of them (1200)
   --panel NAME     typical | largest (typical)
   --still on       show the panel but save nothing, to compare with
-  --pump LIST      see typing-streaming (change,refresh,park)
-  --priority P     see typing-streaming (process)
   --label TEXT     name for the report
   --out FILE       also write the report as JSON
+  --pump, --priority and --rows are for the window. See `typing-streaming help`
 ";
 
 fn main() -> Result<()> {

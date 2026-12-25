@@ -13,3 +13,6 @@ workspace = true
 [dependencies]
 gpui-kit = "=1.1.0"
 spike-protocol = { path = "../protocol" }
+
+[dev-dependencies]
+serde_json = "1.0.145"

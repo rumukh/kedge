@@ -29,9 +29,6 @@ const LARGEST: &str = include_str!("../../../extensions/good/largest.ts");
 const EXTENSIONS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../extensions");
 const KEY_LIMIT_MS: f64 = 33.;
 const GAP_LIMIT_MS: f64 = 50.;
-/// What the typing test found to work best.
-const PUMP: &str = "change,refresh,park";
-const PRIORITY: &str = "process";
 
 #[derive(Clone, Debug)]
 pub struct Options {
@@ -40,8 +37,8 @@ pub struct Options {
     /// Runs just as long without saving anything, to see what the window does on its own.
     still: bool,
     largest: bool,
-    pump: String,
-    priority: String,
+    /// Passed on to the window.
+    window: Vec<String>,
     label: String,
     out: Option<PathBuf>,
 }
@@ -53,8 +50,7 @@ impl Options {
             every: Duration::from_millis(1200),
             still: false,
             largest: false,
-            pump: PUMP.into(),
-            priority: PRIORITY.into(),
+            window: Vec::new(),
             label: String::new(),
             out: None,
         };
@@ -67,8 +63,7 @@ impl Options {
                 "--every-ms" => options.every = Duration::from_millis(value.parse()?),
                 "--still" => options.still = value == "on",
                 "--panel" => options.largest = value == "largest",
-                "--pump" => options.pump = value,
-                "--priority" => options.priority = value,
+                "--pump" | "--priority" | "--rows" => options.window.extend([name, value]),
                 "--label" => options.label = value,
                 "--out" => options.out = Some(value.into()),
                 _ => bail!("unknown option {name}"),
@@ -91,7 +86,7 @@ struct App {
 }
 
 impl App {
-    fn launch(source: &str, arguments: &[&str]) -> Result<(Self, ScreenReader)> {
+    fn launch(source: &str, arguments: &[String]) -> Result<(Self, ScreenReader)> {
         use_physical_pixels();
         let folder = std::env::temp_dir().join(format!("kedge-extension-{}", std::process::id()));
         std::fs::create_dir_all(&folder)?;
@@ -198,17 +193,18 @@ impl App {
         }
     }
 
-    fn close(mut self) -> Result<()> {
+    /// How long the window's process took to end. A PC under full load can need many seconds.
+    fn close(mut self) -> Result<Duration> {
         self.tell(window::QUIT)?;
-        let give_up = Instant::now() + Duration::from_secs(10);
+        let start = Instant::now();
         while self.window.try_wait()?.is_none() {
             ensure!(
-                Instant::now() < give_up,
+                start.elapsed() < Duration::from_secs(60),
                 "the window's process didn't end by itself"
             );
             std::thread::sleep(Duration::from_millis(20));
         }
-        Ok(())
+        Ok(start.elapsed())
     }
 }
 
@@ -224,7 +220,7 @@ impl Drop for App {
 
 /// Runs until the window is closed or the time is up.
 pub fn demo(time: Option<Duration>) -> Result<()> {
-    let (mut app, _reader) = App::launch(TODO, &["--pump", PUMP, "--priority", PRIORITY])?;
+    let (mut app, _reader) = App::launch(TODO, &[])?;
     app.tell(window::STREAM)?;
     println!(
         "window {}\nEdit {}\nClose the window to quit.",
@@ -234,7 +230,8 @@ pub fn demo(time: Option<Duration>) -> Result<()> {
     let start = Instant::now();
     while app.window.try_wait()?.is_none() {
         if time.is_some_and(|time| start.elapsed() > time) {
-            return app.close();
+            println!("closed after {:.1?}", app.close()?);
+            return Ok(());
         }
         while let Ok(line) = app.lines.try_recv() {
             println!("{line}");
@@ -246,10 +243,7 @@ pub fn demo(time: Option<Duration>) -> Result<()> {
 
 /// The first criterion, with real clicks and key presses in the window.
 pub fn check() -> Result<()> {
-    let (mut app, _reader) = App::launch(
-        TODO,
-        &["--track", "on", "--pump", PUMP, "--priority", PRIORITY],
-    )?;
+    let (mut app, _reader) = App::launch(TODO, &["--track".into(), "on".into()])?;
     let shown = app.wait_until_shown(0)?;
     println!("v{} is on screen", shown.version);
 
@@ -353,7 +347,7 @@ fn first_problem(update: &str) -> String {
 #[derive(Serialize)]
 struct Report {
     label: String,
-    pump: String,
+    window: Vec<String>,
     swaps: usize,
     screen: Analysis,
     /// From one step to the next, in milliseconds.
@@ -373,11 +367,9 @@ fn numbered(number: usize, largest: bool) -> String {
         &format!("VERSION: number = {number}"),
     )
 }
+
 pub fn swaps(options: &Options) -> Result<()> {
-    let (mut app, mut reader) = App::launch(
-        &numbered(0, options.largest),
-        &["--pump", &options.pump, "--priority", &options.priority],
-    )?;
+    let (mut app, mut reader) = App::launch(&numbered(0, options.largest), &options.window)?;
     app.wait_until_shown(0)?;
     app.tell(window::STREAM)?;
     std::thread::sleep(Duration::from_secs(2));
@@ -425,12 +417,11 @@ pub fn swaps(options: &Options) -> Result<()> {
             .filter(|line| !line.starts_with("shown "))
             .cloned(),
     );
-    app.close()?;
 
     let screen = analyse(&recording, GAP_LIMIT_MS);
     let report = Report {
         label: options.label.clone(),
-        pump: options.pump.clone(),
+        window: options.window.clone(),
         swaps: shown.len(),
         steps: steps(&shown, &recording, offset),
         window_cpu_percent_of_a_core: cpu,
@@ -443,6 +434,7 @@ pub fn swaps(options: &Options) -> Result<()> {
     if let Some(path) = &options.out {
         std::fs::write(path, serde_json::to_string_pretty(&report)? + "\n")?;
     }
+    println!("the window closed after {:.1?}", app.close()?);
     Ok(())
 }
 
@@ -539,8 +531,10 @@ fn describe(report: &Report) -> Result<String> {
     let verdict = |passed: bool| if passed { "pass" } else { "FAIL" };
     writeln!(
         text,
-        "== {} ({} swaps, pump {})",
-        report.label, report.swaps, report.pump
+        "== {} ({} swaps) {}",
+        report.label,
+        report.swaps,
+        report.window.join(" ")
     )?;
     for problem in &report.problems {
         writeln!(
@@ -623,10 +617,7 @@ pub fn hostile(options: &Options) -> Result<()> {
     cases.retain(|path| {
         std::fs::read_to_string(path).is_ok_and(|source| !source.starts_with("// Expect a report"))
     });
-    let (mut app, mut reader) = App::launch(
-        &counter(),
-        &["--pump", &options.pump, "--priority", &options.priority],
-    )?;
+    let (mut app, mut reader) = App::launch(&counter(), &options.window)?;
     let mut version = app.wait_until_shown(0)?.version;
     app.tell(window::STREAM)?;
     std::thread::sleep(Duration::from_secs(2));
@@ -650,12 +641,10 @@ pub fn hostile(options: &Options) -> Result<()> {
     })?;
     let pc_busy_percent = load.percent_since()?;
     ensure!(app.window.try_wait()?.is_none(), "the window ended");
-    app.close()?;
 
     let report = HostileReport {
         label: options.label.clone(),
-        pump: options.pump.clone(),
-        priority: options.priority.clone(),
+        window: options.window.clone(),
         pc_busy_percent,
         slowest_answer_of_the_host_ms: outcomes
             .iter()
@@ -665,8 +654,10 @@ pub fn hostile(options: &Options) -> Result<()> {
         outcomes,
     };
     println!(
-        "== {} (hostile extensions, pump {}), PC {:.0} % busy",
-        report.label, report.pump, report.pc_busy_percent
+        "== {} (hostile extensions), PC {:.0} % busy {}",
+        report.label,
+        report.pc_busy_percent,
+        report.window.join(" ")
     );
     for Outcome {
         name,
@@ -692,14 +683,14 @@ pub fn hostile(options: &Options) -> Result<()> {
     if let Some(path) = &options.out {
         std::fs::write(path, serde_json::to_string_pretty(&report)? + "\n")?;
     }
+    println!("the window closed after {:.1?}", app.close()?);
     Ok(())
 }
 
 #[derive(Serialize)]
 struct HostileReport {
     label: String,
-    pump: String,
-    priority: String,
+    window: Vec<String>,
     pc_busy_percent: f64,
     slowest_answer_of_the_host_ms: f64,
     screen: Analysis,

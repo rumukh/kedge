@@ -100,7 +100,7 @@ pub fn show(options: Options) -> Result<()> {
                 }) => match Panel::parse(panel.get()) {
                     Ok(panel) => Arrival::Panel {
                         version,
-                        panel,
+                        panel: Box::new(panel),
                         timeline,
                         received: now(),
                     },
@@ -152,7 +152,7 @@ pub fn show(options: Options) -> Result<()> {
 enum Arrival {
     Panel {
         version: u32,
-        panel: Panel,
+        panel: Box<Panel>,
         timeline: Option<Timeline>,
         received: u64,
     },
@@ -208,7 +208,14 @@ fn add_panel(
         PanelView::new(send, painted)
     });
     let side = cx.new(|cx: &mut Context<SidePanel>| {
-        cx.observe(&panel, |_, _, cx| cx.notify()).detach();
+        let view = view.downgrade();
+        cx.observe(&panel, move |_, _, cx| {
+            cx.notify();
+            if let Some(view) = view.upgrade() {
+                view.read(cx).content_changed();
+            }
+        })
+        .detach();
         SidePanel(panel.clone())
     });
     view.update(cx, |view, cx| view.set_side_panel(Some(side.into()), cx));
@@ -226,7 +233,7 @@ fn add_panel(
                     if let Some(timeline) = timeline {
                         waiting.borrow_mut().insert(version, (timeline, received));
                     }
-                    target.update(cx, |view, cx| view.show(version, panel, cx));
+                    target.update(cx, |view, cx| view.show(version, *panel, cx));
                 }
                 Arrival::Pong(number) => println!("pong {number}"),
                 Arrival::Note(note) => println!("{note}"),
