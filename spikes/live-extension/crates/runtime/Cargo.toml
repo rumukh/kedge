@@ -1,0 +1,18 @@
+[package]
+name = "spike-runtime"
+description = "The extension process: one QuickJS engine and one panel"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+# Never turn on `rust-alloc` or `allocator`: the engine's memory limit does nothing with them.
+rquickjs = { version = "0.15.0", features = ["loader"] }
+serde_json = { version = "1.0.145", features = ["raw_value"] }
+spike-contain = { path = "../contain" }
+spike-protocol = { path = "../protocol" }
