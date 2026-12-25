@@ -24,7 +24,7 @@ On Windows and Linux:
 A window with a prompt editor and a transcript of 20,000 rows of different heights, while 200 tokens per second stream in and a key is held down:
 
 1. Key press to screen: p99 within 33 ms at 60 Hz.
-2. No gap over 50 ms between presented frames in a 10-minute run.
+2. No gap of more than three frames (50 ms at 60 Hz) between presented frames in a 10-minute run.
 
 GPUI has a known problem here ([gpui#126](https://github.com/zed-industries/gpui/issues/126)). Using its known workaround is fine if the budget holds.
 

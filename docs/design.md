@@ -122,7 +122,7 @@ Measured with release builds on a 60 Hz display.
 
 | Budget | Target |
 |---|---|
-| Key press to screen while a reply streams | p99 within 2 frames (33 ms), no gap over 50 ms in a 10-minute run |
+| Key press to screen while a reply streams | p99 within 2 frames (33 ms), no gap of more than 3 frames (50 ms) in a 10-minute run |
 | Switching between open sessions | p95 ≤ 50 ms |
 | Opening a converted session, including an 800 MB one | p95 ≤ 150 ms |
 | Opening a session that isn't converted yet | ≤ 1 s to its most recent part |
