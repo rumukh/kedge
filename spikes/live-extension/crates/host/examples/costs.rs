@@ -10,6 +10,7 @@ use spike_protocol::ui::{Event, Panel};
 use spike_protocol::{Build, Built, Reply, Request};
 
 const TODO: &str = include_str!("../../../extensions/good/todo.ts");
+const BACKLOG: &str = include_str!("../../../extensions/good/backlog.ts");
 const PATIENCE: Patience = Patience {
     busy: Duration::from_secs(20),
     total: Duration::from_secs(120),
@@ -105,6 +106,17 @@ fn memory() {
     report("waiting, no extension", &mut idle);
     let todo = build(TODO);
     report("todo panel", &mut start(&todo).0);
+    let mut builder: Process<Built> =
+        Process::start(&program("builder"), 1 << 30, |_| ()).expect("start it");
+    std::thread::sleep(Duration::from_millis(500));
+    let waiting = mb(builder.usage().private);
+    for (name, source) in [("todo", TODO), ("backlog", BACKLOG)] {
+        let source = source.into();
+        builder.call(&Build { source }, PATIENCE).expect("a reply");
+        let peak = mb(builder.usage().peak);
+        println!("builder: {waiting:.2} waiting, {peak:.2} at its peak for the {name} panel");
+        builder = Process::start(&program("builder"), 1 << 30, |_| ()).expect("start it");
+    }
     for rows in [100, 1000, 5000] {
         report(&format!("list of {rows}"), &mut start(&list_of(rows)).0);
     }

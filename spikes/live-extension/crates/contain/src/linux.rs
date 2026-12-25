@@ -155,6 +155,7 @@ pub fn usage(child: &Child) -> io::Result<Usage> {
             cpu_ticks * 1000 / rustix::param::clock_ticks_per_second().max(1),
         ),
         private: bytes("RssAnon:") + bytes("VmSwap:"),
+        peak: bytes("VmHWM:"),
         resident: bytes("VmRSS:"),
     })
 }

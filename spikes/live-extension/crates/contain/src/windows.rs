@@ -139,6 +139,7 @@ pub fn usage(child: &Child) -> io::Result<Usage> {
     Ok(Usage {
         cpu: cpu_time(handle, GetProcessTimes)?,
         private: memory.PrivateUsage as u64,
+        peak: memory.PeakPagefileUsage as u64,
         resident: memory.WorkingSetSize as u64,
     })
 }

@@ -34,6 +34,8 @@ pub struct Usage {
     pub cpu: Duration,
     /// What the process has allocated for itself, whether or not it's in RAM.
     pub private: u64,
+    /// The most it ever had. On Windows the most it allocated, on Linux the most that was in RAM.
+    pub peak: u64,
     /// What is in RAM right now, including parts of the program shared with other copies of it.
     pub resident: u64,
 }
