@@ -1,0 +1,61 @@
+# Throwaway code for the "Handover from inside" go/no-go test. Not part of the product.
+[workspace]
+
+[package]
+name = "self-handover"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.101"
+license = "MIT OR Apache-2.0"
+publish = false
+autobins = false
+default-run = "gate"
+
+[[bin]]
+name = "kedge-supervisor"
+path = "src/bin/supervisor.rs"
+
+[[bin]]
+name = "kedge-host"
+path = "src/bin/host.rs"
+
+[[bin]]
+name = "kedge"
+path = "src/bin/cli.rs"
+
+# Run by the scripted commands.
+[[bin]]
+name = "probe"
+path = "src/bin/probe.rs"
+
+# Checks what the design takes for granted about Windows.
+[[bin]]
+name = "facts"
+path = "src/bin/facts/main.rs"
+
+# The test itself.
+[[bin]]
+name = "gate"
+path = "src/bin/gate/main.rs"
+
+[dependencies]
+rusqlite = { version = "0.44.0", features = ["bundled"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+sha2 = "0.11.3"
+tokio = { version = "1.55.0", features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "sync", "time"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.101.0", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_JobObjects",
+    "Win32_System_Threading",
+] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1", features = ["event", "process"] }
+
+[lints.rust]
+unsafe_code = "deny"
