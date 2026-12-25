@@ -183,7 +183,12 @@ impl ScreenReader {
         let marker = match self.strip {
             Some((x, y)) => {
                 self.copy(&image, &self.strip_pixels, x, y, marker::WIDTH, 1)?;
-                self.map(&self.strip_pixels, |pixels, _| Marker::from_bgra(pixels))?
+                let marker = self.map(&self.strip_pixels, |pixels, _| Marker::from_bgra(pixels))?;
+                // The window may have moved, as it does while Windows animates its opening.
+                match marker {
+                    Some(marker) => Some(marker),
+                    None => self.search(&image)?,
+                }
             }
             None => self.search(&image)?,
         };
