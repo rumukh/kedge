@@ -1,0 +1,22 @@
+# Working on Kedge
+
+Read [docs/design.md](docs/design.md) first. [docs/gates.md](docs/gates.md) lists the go/no-go tests.
+
+## Commands
+
+- Format: `cargo fmt --all`
+- Lint: `cargo clippy --workspace --all-targets -- -D warnings`
+- Test: `cargo test --workspace`
+- Licences and advisories: `cargo deny check`
+
+If `cargo` isn't found on Windows, prepend `$env:USERPROFILE\.cargo\bin` to `PATH` in the same command.
+
+## Rules
+
+- **Licences.** Only permissive dependencies, as listed in `deny.toml`. Don't read, copy or adapt source code from GPL, AGPL or source-available projects. That includes Waku, Crush and the GPL crates in the Zed repository, such as `editor`. GPUI and gpui-kit are Apache-2.0 and fine to read.
+- **Private data.** This repo is public. Never commit real session logs, credentials, account names or machine-specific paths. Test data is synthetic. Never print a credential, not even part of one.
+- **Copilot runtime.** Always a separate process. Never load or link it into a Kedge process, and never add it to the repo or a release.
+- **UI thread.** No file, process, network or database work, and no waiting for the host or an extension.
+- **Save before acting,** and never re-run a command automatically. See "Rules the code must keep" in the design.
+- **Unsafe code** is denied by default. Allow it only in small platform modules, with a comment on why it's sound.
+- **Experiments** live in `spikes/<name>` as their own Cargo workspace, so their dependencies stay out of the product.
