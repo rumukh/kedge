@@ -88,12 +88,14 @@ pub struct Chain {
 }
 
 pub fn lay_out_chain(root: &Path, files: usize, seed: u64) -> io::Result<Chain> {
-    let mut state = seed | 1;
+    // SplitMix64. Simpler generators gave tasks with similar seeds the same file names.
+    let mut state = seed;
     let mut random = || {
-        state ^= state << 13;
-        state ^= state >> 7;
-        state ^= state << 17;
-        state
+        state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut mixed = state;
+        mixed = (mixed ^ (mixed >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        mixed ^ (mixed >> 31)
     };
     let names: Vec<String> = (0..files)
         .map(|_| format!("{:08x}.txt", random() as u32))
@@ -117,4 +119,21 @@ pub fn lay_out_chain(root: &Path, files: usize, seed: u64) -> io::Result<Chain> 
         ),
         answer,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tasks_with_similar_seeds_share_no_file_names() {
+        let root = std::env::temp_dir().join(format!("kedge-chain-{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        let run = 1_798_215_432_364;
+        for number in 0..8_u64 {
+            lay_out_chain(&root, 4, run ^ (number << 48)).unwrap();
+        }
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 32);
+        fs::remove_dir_all(&root).unwrap();
+    }
 }

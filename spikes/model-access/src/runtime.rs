@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use copilot_sdk::rpc::ProviderGetEndpointRequest;
 use copilot_sdk::session::Session;
-use copilot_sdk::{Client, ClientMode, CreateSessionOptions, SessionId};
+use copilot_sdk::{CapiSessionOptions, Client, ClientMode, CreateSessionOptions, SessionId};
 use serde_json::{Map, Value, json};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
@@ -115,6 +115,34 @@ impl Runtime {
         let session = self
             .client
             .create_session(session_options(Some("auto")))
+            .await
+            .map_err(|error| error.to_string())?;
+        let endpoint = session
+            .rpc()
+            .provider()
+            .get_endpoint()
+            .await
+            .map_err(|error| error.to_string());
+        let id = session.id().clone();
+        let _ = session.disconnect().await;
+        self.forget(&id).await?;
+        endpoint
+    }
+
+    /// The endpoint of a session that uses this model itself, with WebSocket allowed or not.
+    pub async fn own_endpoint(
+        &self,
+        model: &str,
+        websocket: Option<bool>,
+    ) -> Result<copilot_sdk::rpc::ProviderEndpoint, String> {
+        let mut options = session_options(Some(model));
+        if let Some(allowed) = websocket {
+            options.github.capi =
+                Some(CapiSessionOptions::new().with_enable_web_socket_responses(allowed));
+        }
+        let session = self
+            .client
+            .create_session(options)
             .await
             .map_err(|error| error.to_string())?;
         let endpoint = session

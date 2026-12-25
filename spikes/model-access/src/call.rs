@@ -1,6 +1,6 @@
 //! Our own requests, sent directly to the endpoint the SDK returned.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::sync::Mutex;
@@ -16,6 +16,7 @@ use serde_json::{Value, json};
 use crate::agent::{Endpoint, Model};
 use crate::convo::{Api, Reply};
 use crate::secret::{Scrubber, Secret};
+use crate::socket::Socket;
 use crate::sse::SseDecoder;
 use crate::wire::{self, CallError, Request, Shown};
 
@@ -76,10 +77,21 @@ pub fn usable(endpoint: ProviderEndpoint, scrubber: &Scrubber) -> Result<Endpoin
     })
 }
 
+/// How requests for the Responses API travel. The other APIs always use HTTP.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Way {
+    Http,
+    /// Over a WebSocket, with the whole conversation in each request.
+    Socket,
+    /// Over a WebSocket, with only what the server doesn't know yet.
+    SocketOnlyNew,
+}
+
 /// What one call looked like from outside.
 #[derive(Clone, Debug)]
 pub struct Measured {
     pub model: String,
+    pub first_event: Option<Duration>,
     pub first_text: Option<Duration>,
     pub total: Duration,
     /// What the server says this call cost, if it says so.
@@ -91,6 +103,9 @@ pub struct Http {
     scrubber: Scrubber,
     /// Asks Claude to refuse a request in which something before a thinking block has changed.
     strict: bool,
+    way: Way,
+    /// One for each model, because Copilot doesn't let a connection change its model.
+    sockets: tokio::sync::Mutex<HashMap<String, Socket>>,
     pub calls: Mutex<Vec<Measured>>,
     /// Signals the first event of each stream.
     pub streaming: tokio::sync::Notify,
@@ -99,7 +114,7 @@ pub struct Http {
 }
 
 impl Http {
-    pub fn new(scrubber: Scrubber) -> Result<Self, String> {
+    pub fn new(scrubber: Scrubber, way: Way) -> Result<Self, String> {
         #[expect(deprecated, reason = "good enough here, but Kedge should use aws-lc")]
         let _ = rustls::crypto::ring::default_provider().install_default();
         let client = reqwest::Client::builder()
@@ -111,10 +126,100 @@ impl Http {
             client,
             scrubber,
             strict: std::env::var_os("STRICT").is_some(),
+            way,
+            sockets: tokio::sync::Mutex::default(),
             calls: Mutex::default(),
             streaming: tokio::sync::Notify::new(),
             shapes: Mutex::default(),
         })
+    }
+
+    /// What the server's own model list says about endpoints. The SDK's list leaves this out.
+    pub async fn advertised(&self, endpoint: &Endpoint) -> Result<Vec<(String, Value)>, CallError> {
+        let url = format!("{}/models", endpoint.base_url.trim_end_matches('/'));
+        let response = self
+            .client
+            .get(url)
+            .headers(header_map(endpoint)?)
+            .send()
+            .await
+            .map_err(|error| self.broken(error))?;
+        let status = response.status().as_u16();
+        let text = response.text().await.map_err(|error| self.broken(error))?;
+        if status >= 400 {
+            return Err(CallError::from_status(status, self.scrubber.scrub(&text)));
+        }
+        let list = wire::parse(&text)?;
+        let entries = list["data"].as_array().cloned().unwrap_or_default();
+        Ok(entries
+            .iter()
+            .map(|entry| {
+                (
+                    wire::text_of(&entry["id"]),
+                    entry["supported_endpoints"].clone(),
+                )
+            })
+            .collect())
+    }
+
+    /// Loses the connection, as a network change would.
+    pub async fn drop_sockets(&self) -> usize {
+        self.sockets.lock().await.drain().count()
+    }
+
+    /// Leaves the connection idle. Returns how long it lasted if the server ended it.
+    pub async fn rest(&self, model: &str, time: Duration) -> Option<Duration> {
+        let begin = Instant::now();
+        let mut held = self.sockets.lock().await;
+        let socket = held.get_mut(model)?;
+        // Reading also answers the server's pings.
+        let ended = tokio::time::timeout(time, socket.next()).await.is_ok();
+        if ended {
+            held.remove(model);
+        }
+        ended.then(|| begin.elapsed())
+    }
+
+    async fn call_over_socket(
+        &self,
+        endpoint: &Endpoint,
+        request: &Request<'_>,
+    ) -> Result<Reply, CallError> {
+        let sent = Instant::now();
+        // Taken out while in use, so a failed call leaves no broken connection behind.
+        let mut held = self.sockets.lock().await;
+        let mut socket = match held.remove(request.model) {
+            Some(socket) => socket,
+            None => Socket::open(endpoint).await?,
+        };
+        let body = wire::body(endpoint.api, request);
+        socket.send(body, self.way == Way::SocketOnlyNew).await?;
+        let mut assembler = wire::assembler(endpoint.api);
+        let (mut first_event, mut first_text, mut cost) = (None, None, None);
+        let mut id = String::new();
+        while !assembler.is_finished() {
+            let data = socket.next().await?;
+            first_event.get_or_insert_with(|| sent.elapsed());
+            self.note(&data, &mut cost);
+            if assembler.event(&data)? != Shown::Nothing {
+                first_text.get_or_insert_with(|| sent.elapsed());
+            }
+            if assembler.is_finished() {
+                id = wire::text_of(&wire::parse(&data)?["response"]["id"]);
+            }
+        }
+        record(request.model, 101, cost.as_ref());
+        let reply = assembler.finish(request.model)?;
+        socket.finished(&id, &reply.native);
+        held.insert(request.model.to_owned(), socket);
+        self.calls.lock().expect("calls lock").push(Measured {
+            model: request.model.to_owned(),
+            first_event,
+            first_text,
+            total: sent.elapsed(),
+            cost,
+        });
+        Ok(reply)
     }
 
     fn broken(&self, error: reqwest::Error) -> CallError {
@@ -138,23 +243,16 @@ impl Http {
 
 impl Model for Http {
     async fn call(&self, endpoint: &Endpoint, request: &Request<'_>) -> Result<Reply, CallError> {
+        if endpoint.api == Api::Responses && self.way != Way::Http {
+            return self.call_over_socket(endpoint, request).await;
+        }
         let path = match endpoint.api {
             Api::Messages => "/v1/messages",
             Api::Responses => "/responses",
             Api::ChatCompletions => "/chat/completions",
         };
         let url = format!("{}{path}", endpoint.base_url.trim_end_matches('/'));
-        let mut headers = HeaderMap::new();
-        for (name, value) in &endpoint.headers {
-            let (Ok(name), Ok(mut value)) = (
-                HeaderName::from_bytes(name.as_bytes()),
-                HeaderValue::from_str(value.expose()),
-            ) else {
-                return Err(CallError::Failed(format!("unusable header {name}")));
-            };
-            value.set_sensitive(true);
-            headers.insert(name, value);
-        }
+        let mut headers = header_map(endpoint)?;
         headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
         headers.insert(ACCEPT, HeaderValue::from_static("text/event-stream"));
         if endpoint.api == Api::Messages {
@@ -188,17 +286,15 @@ impl Model for Http {
         let mut decoder = SseDecoder::default();
         let mut assembler = wire::assembler(endpoint.api);
         let mut stream = response.bytes_stream();
-        let mut first_text = None;
-        let mut cost = None;
-        let mut events = 0_u32;
+        let (mut first_event, mut first_text, mut cost) = (None, None, None);
         while !assembler.is_finished() {
             let Some(bytes) = stream.next().await else {
                 break;
             };
             for data in decoder.push(&bytes.map_err(|error| self.broken(error))?) {
                 self.note(&data, &mut cost);
-                events += 1;
-                if events == 1 {
+                if first_event.is_none() {
+                    first_event = Some(sent.elapsed());
                     self.streaming.notify_waiters();
                 }
                 if assembler.event(&data)? != Shown::Nothing {
@@ -214,12 +310,28 @@ impl Model for Http {
         let reply = assembler.finish(request.model)?;
         self.calls.lock().expect("calls lock").push(Measured {
             model: request.model.to_owned(),
+            first_event,
             first_text,
             total: sent.elapsed(),
             cost,
         });
         Ok(reply)
     }
+}
+
+fn header_map(endpoint: &Endpoint) -> Result<HeaderMap, CallError> {
+    let mut headers = HeaderMap::new();
+    for (name, value) in &endpoint.headers {
+        let (Ok(name), Ok(mut value)) = (
+            HeaderName::from_bytes(name.as_bytes()),
+            HeaderValue::from_str(value.expose()),
+        ) else {
+            return Err(CallError::Failed(format!("unusable header {name}")));
+        };
+        value.set_sensitive(true);
+        headers.insert(name, value);
+    }
+    Ok(headers)
 }
 
 /// Adds what the server charged to a running list, so that the credits stay within their limit.

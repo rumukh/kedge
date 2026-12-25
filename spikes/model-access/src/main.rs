@@ -7,6 +7,7 @@ mod lab;
 mod runs;
 mod runtime;
 mod secret;
+mod socket;
 mod source;
 mod sse;
 mod tools;
@@ -35,13 +36,18 @@ const USAGE: &str = "usage: model-access <command> [model...]
   kill       kills the runtime during a reply and between tool calls
   find       lists installed runtimes
   leaks      searches files for pieces of the credential: <folder...>
+  transport  which transport the runtime reports for models
   login      signs in with a code entered in a browser on any device
   forget     deletes helper sessions: <session id...>
   auto       the endpoint of a session that lets Copilot choose the model
   measure    start time and memory of the runtime: [rounds]
   thinking   what a model accepts after thinking: <author> <other model with the same API>
+  advertised  which models can use a WebSocket: <any model>
+  compare    HTTP and WebSocket for one GPT model: <model> <rounds>
+  socket     a lost and an idle WebSocket: <GPT model> <minutes>
   soak       how long one credential keeps working: <model> <minutes>
-KEDGE_RUNTIME has to name the copilot-runtime program.";
+KEDGE_RUNTIME has to name the copilot-runtime program. WAY=socket or WAY=socket-only-new uses a
+WebSocket for GPT.";
 
 #[tokio::main]
 async fn main() {
@@ -75,6 +81,7 @@ async fn run(command: &str, models: &[String]) -> Result<(), String> {
         ("catalogue", _) => catalogue(&options).await,
         ("auto", _) => auto(&options).await,
         ("login", _) => login(&options).await,
+        ("transport", _) => transport(&options, models).await,
         ("leaks", folders) => leaks(&options, folders).await,
         ("forget", sessions) => forget(&options, sessions).await,
         ("measure", rounds) => measure(&options, rounds.first()).await,
@@ -83,6 +90,15 @@ async fn run(command: &str, models: &[String]) -> Result<(), String> {
         ("renew", _) => runs::renew(options, models).await,
         ("kill", _) => runs::kill(options, models).await,
         ("thinking", [author, other]) => runs::thinking(options, &effort, author, other).await,
+        ("advertised", [model]) => runs::advertised(options, model).await,
+        ("compare", [model, rounds]) => {
+            let rounds = rounds.parse().map_err(|_| USAGE)?;
+            runs::compare(options, model, rounds).await
+        }
+        ("socket", [model, minutes]) => {
+            let minutes = minutes.parse().map_err(|_| USAGE)?;
+            runs::socket(options, model, minutes).await
+        }
         ("soak", [model, minutes]) => {
             let minutes = minutes.parse().map_err(|_| USAGE)?;
             runs::soak(options, model, minutes).await
@@ -157,6 +173,9 @@ async fn catalogue(options: &Options) -> Result<(), String> {
                     "cacheRead": prices.cache_read_price,
                     "cacheWrite": prices.cache_write_price,
                     "out": prices.output_price,
+                    // Longer prompts than this cost more.
+                    "upTo": prices.max_prompt_tokens,
+                    "inBeyond": prices.long_context.as_ref().and_then(|long| long.input_price),
                 })).unwrap_or(Value::Null),
             })
         );
@@ -352,4 +371,29 @@ async fn leaks(options: &Options, folders: &[String]) -> Result<(), String> {
     } else {
         Err("the credential was written to disk".to_owned())
     }
+}
+
+/// Shows what the raw model list says about endpoints, and when the runtime reports a transport.
+async fn transport(options: &Options, models: &[String]) -> Result<(), String> {
+    let runtime = Runtime::start(options).await?;
+    let list = runtime
+        .client
+        .call("models.list", Some(json!({})))
+        .await
+        .map_err(|error| error.to_string())?;
+    for model in models {
+        let entry = list["models"]
+            .as_array()
+            .and_then(|entries| entries.iter().find(|entry| entry["id"] == **model))
+            .ok_or_else(|| format!("{model} isn't in the list"))?;
+        println!("{model}: {entry}");
+        for allowed in [None, Some(true), Some(false)] {
+            let endpoint = runtime.own_endpoint(model, allowed).await?;
+            println!(
+                "  websocket {allowed:?}: transport {:?}",
+                endpoint.transport
+            );
+        }
+    }
+    runtime.stop().await.map(|_| ())
 }

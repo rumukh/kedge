@@ -1,6 +1,6 @@
 # Model access: result
 
-Tested on 25 December 2026 with Copilot SDK 2.0.17-preview.9 and Copilot runtime 1.0.130-9, on Windows 11 and on Ubuntu 26.04 in WSL 2. The code is in [`spikes/model-access`](../../spikes/model-access).
+Tested on 25 December 2026 on Windows 11, with Copilot SDK 2.0.17-preview.9 and Copilot runtime 1.0.130-9. The Linux machine is Ubuntu 26.04 in WSL 2. The code is in [`spikes/model-access`](../../spikes/model-access).
 
 **Verdict: passes on Windows. Linux is open: everything is ready to run there, but the sign-in needs the owner.**
 
@@ -21,7 +21,7 @@ Two facts differ from what the design assumes. The owner should accept them befo
 
 How they were tested:
 
-- **Tool tasks.** Every file names the next one at random, so the model needs at least five tool calls in a row and can't guess or run them in parallel. The program checks the answer on disk. Passed with Claude Opus 5.6, Haiku 5.5 and Haiku 4.5, GPT-6.2 Sol, GPT-6 Luna, Gemini 4 Neon, Grok 4.7 and MAI Code 2 Flash.
+- **Tool tasks.** Every file has a random name and names the next one, so the model needs at least five tool calls in a row and can't guess or run them in parallel. The program checks the answer on disk. Passed with Claude Opus 5.6, Haiku 5.5 and Haiku 4.5, GPT-6.2 Sol, GPT-6 Luna, Gemini 4 Neon, Grok 4.7 and MAI Code 2 Flash.
 - **Switching.** Claude, GPT, Gemini and Claude again between prompts, then another model after every single reply inside a tool loop. Afterwards each model listed the results of all five tasks correctly.
 - **Refused credential.** All three APIs answer 401 to a made-up token in the right format. The spike asks the runtime once more and the task goes on.
 - **Killed runtime.** Killed while a reply was streaming and between two tool calls. The task finished with the credential it already had. A new runtime started when a new endpoint was needed. The saved conversation was complete every time.
@@ -34,7 +34,7 @@ How they were tested:
 | GPT, Grok, MAI | `openai` | `responses` | `/responses` |
 | Gemini | `openai` | `completions` | `/chat/completions` |
 
-- **Transport** isn't reported for any model. The spike uses HTTP with server-sent events. WebSocket isn't tested.
+- **Transport** isn't reported for any model. HTTP with server-sent events works for all of them. For GPT see [WebSocket](#websocket-for-gpt).
 - **The base URL** depends on the user's Copilot plan. Don't hard-code it.
 - **`auto`** is in the model list but can't be called directly (400). Kedge has to hide it.
 - **The model list** has all that's needed for each model: effort levels, kind of thinking, context size and prices.
@@ -83,10 +83,34 @@ It works on our own requests from the second call on:
 - **GPT-6.2 and later never cache `instructions`** ([OpenAI's documentation](https://developers.openai.com/api/docs/guides/prompt-caching)). With the system prompt in that field, GPT-6.2 Sol cached nothing. As a `developer` message at the start of `input`, 99% came from the cache and a call cost 0.10 instead of 1.3 AI credits.
 - **Changing the effort** loses part of Claude's cache, but not its thinking.
 - **Every reply states its exact cost** in `copilot_usage`. It matched the prices in the model list.
+- **Haiku 5.5 gets five times as expensive** when the input exceeds 100,000 tokens. That's the only price step below the design's default budget of 200,000 tokens.
+
+## WebSocket for GPT
+
+It works with the endpoint and headers the SDK returns: tool tasks, refused credentials, and switching to Claude and back. Tested with GPT-6 Luna, GPT-5.6 Luna and GPT-6.2 Sol.
+
+| Time to the first word | HTTP | WebSocket, whole history | WebSocket, only what's new |
+|---|---|---|---|
+| 7,000 tokens | 457 ms | 419 ms | 382 ms |
+| 105,000 tokens | 554 ms | 463 ms | 411 ms |
+
+Medians of 25 requests each with GPT-6 Luna without thinking, over 99% of the input cached, connections already open. It was a release build, and the three ways took turns because the PC was busy.
+
+**It saves about 0.1 s per request,** a little more in long conversations. The prompt cache matters far more and works the same either way.
+
+It also makes things more complicated:
+
+- **The SDK doesn't say which models offer it.** `transport` is never set, even if the session allows WebSocket, and the SDK's model list leaves it out. Only the server's own list has it (`/models` at the same base URL, field `supported_endpoints`). There it's `ws:/responses` for all GPT and MAI models, but not for Grok. The SDK's documentation doesn't describe that call.
+- **Just trying isn't safe.** Grok accepts the connection and then answers `internal server error`.
+- **One connection per model.** Copilot answers `the model cannot be changed after a WebSocket connection is established`.
+- **Idle connections end after 5 minutes,** 299 s in both tests. OpenAI's documentation also limits each one to 60 minutes. After a reconnect, the whole history has to be sent once. The prompt cache still applies.
+- **Errors can contain the user's quota.** Kedge shouldn't log them as they are.
+
+**Suggestion:** build Phase 1 on HTTP, which every model supports. Add WebSocket for GPT later, with HTTP as the fallback.
 
 ## Credentials
 
-- **Lifetime.** Asking again returns the same token, even after the runtime restarts. One token was used for 40 minutes so far without asking again. That test is still running.
+- **Lifetime.** Asking again returns the same token, even after the runtime restarts. One token kept working for 80 minutes without asking again, until the test ended.
 - **Renewal** therefore helps only if the user has signed in again in the meantime. After a second 401, Kedge has to ask the user to sign in.
 - **Reach.** The Copilot CLI uses the same token for other GitHub features, so it opens more than model calls. Its exact permissions weren't checked. Kedge should hold it in memory only, keep it out of logs and never give it to extensions.
 - **Source.** `COPILOT_GITHUB_TOKEN`, `GH_TOKEN` and `GITHUB_TOKEN` win over the stored sign-in. Without one, the runtime falls back to the GitHub CLI's sign-in. The spike removes these variables.
@@ -104,7 +128,7 @@ It works on our own requests from the second call on:
 These are 12 starts each on Windows, on an 8-core PC that other builds kept at 100% load. On a quiet PC they should be lower.
 
 - **It can be stopped as soon as it has answered.** A whole task ran without it.
-- **One process, 68 MB of memory,** of which 27 MB is private.
+- **One process, 68 MB of memory** on Windows, of which 27 MB is private.
 - **Two files are enough:** `copilot-runtime` and `runtime.node`, 159 MB. The full package is 400 MB.
 - **Older versions work too.** The same SDK version got endpoints from 1.0.115-7, 1.0.119-3, 1.0.124-3 and 1.0.130-9.
 - **Starting needs a time limit.** The `copilot` program 1.0.115-7 didn't answer within three minutes. It also unpacks 468 MB into the user's profile. `copilot-runtime` does neither.
@@ -135,7 +159,8 @@ The runtime's licence would allow shipping unmodified copies inside another appl
 3. **Rule 4 stays, for a better reason.** Edited history isn't rejected, it silently costs the newest Claude models their thinking. Check it in tests with Haiku 5.5 in strict mode.
 4. **Start only `copilot-runtime`,** never the `copilot` program.
 5. **Stop the runtime after use.** Start it when Kedge starts or when a model is used for the first time.
-6. **A plan B is missing.** v1 has no other provider if GitHub closes the switch. That's a decision for the owner.
+6. **Transport.** The endpoint doesn't report one, so Kedge has to choose. HTTP works for everything, WebSocket is a later improvement for GPT.
+7. **A plan B is missing.** v1 has no other provider if GitHub closes the switch. That's a decision for the owner.
 
 ## Licences
 
@@ -147,7 +172,7 @@ The runtime's licence would allow shipping unmodified copies inside another appl
 - A token that was really revoked. The refusals used a made-up one.
 - A new sign-in on Windows. It would have touched the owner's stored one.
 - Accounts on GitHub Enterprise Cloud with data residency, and Microsoft Entra sign-in.
-- macOS, images, very long conversations and WebSocket.
+- macOS, images and conversations beyond 105,000 tokens.
 
 ## How to reproduce
 

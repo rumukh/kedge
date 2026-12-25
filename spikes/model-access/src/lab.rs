@@ -9,7 +9,7 @@ use copilot_sdk::rpc::{AdaptiveThinkingSupport, Model as CatalogueEntry};
 use serde_json::json;
 
 use crate::agent::{Access, Agent, AgentError, EndpointSource, Settings};
-use crate::call::Http;
+use crate::call::{Http, Way};
 use crate::convo::{Conversation, Item, Reply};
 use crate::runtime::{Options, Runtime};
 use crate::secret::Scrubber;
@@ -22,6 +22,7 @@ pub struct Lab {
     pub http: Http,
     pub catalogue: Vec<CatalogueEntry>,
     pub run: String,
+    pub scrubber: Scrubber,
     folder: PathBuf,
 }
 
@@ -37,6 +38,11 @@ impl Lab {
         first.stop().await?;
 
         let scrubber = Scrubber::default();
+        let way = match std::env::var("WAY").as_deref() {
+            Ok("socket") => Way::Socket,
+            Ok("socket-only-new") => Way::SocketOnlyNew,
+            _ => Way::Http,
+        };
         let run = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_err(|error| error.to_string())?
@@ -46,7 +52,8 @@ impl Lab {
         fs::create_dir_all(folder.join("files")).map_err(|error| error.to_string())?;
         Ok(Self {
             source: RuntimeSource::new(options, scrubber.clone(), stop_when_idle),
-            http: Http::new(scrubber)?,
+            http: Http::new(scrubber.clone(), way)?,
+            scrubber,
             catalogue,
             run,
             folder,
@@ -87,7 +94,7 @@ impl Lab {
             .ok_or_else(|| format!("{model} isn't in the catalogue"))?;
         Ok(Settings {
             model: model.to_owned(),
-            system: self.system_prompt(),
+            system: self.system_prompt(400),
             tools: specs(),
             thinking: thinking_for(entry, effort),
             max_output: 8000,
@@ -97,7 +104,7 @@ impl Lab {
 
     /// Long enough to be cached by every model, and different in each run so that the first call
     /// of a run can't profit from an earlier one.
-    fn system_prompt(&self) -> String {
+    pub fn system_prompt(&self, lines: usize) -> String {
         const COLOURS: [&str; 7] = [
             "amber", "blue", "coral", "green", "ivory", "olive", "violet",
         ];
@@ -107,7 +114,7 @@ impl Lab {
              asks, one step at a time. The stock list below is only background and not needed.\n\n",
             self.run
         );
-        for line in 0..400 {
+        for line in 0..lines {
             text.push_str(&format!(
                 "Shelf {line}: {} {} {}, checked on day {}.\n",
                 line * 37 % 91 + 3,

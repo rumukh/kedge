@@ -5,6 +5,7 @@ use std::time::{Duration, SystemTime};
 use serde_json::{Value, json};
 
 use crate::agent::{Access, Agent, Endpoint, EndpointSource, Model, Settings};
+use crate::call::{Http, Measured, Way};
 use crate::convo::{Api, Conversation, Item, Reply, Step, next_step};
 use crate::lab::Lab;
 use crate::runtime::Options;
@@ -543,4 +544,114 @@ pub async fn soak(options: Options, model: &str, minutes: u64) -> Result<()> {
         }
         tokio::time::sleep(Duration::from_secs(600)).await;
     }
+}
+
+/// Lists what the server's model list says about endpoints.
+pub async fn advertised(options: Options, model: &str) -> Result<()> {
+    let lab = Lab::new(options, true).await?;
+    let endpoint = (&lab.source).fetch(model).await?;
+    let listed = lab.http.advertised(&endpoint).await.map_err(text)?;
+    for entry in &lab.catalogue {
+        let endpoints = listed.iter().find(|(id, _)| *id == entry.id);
+        println!("{}: {}", entry.id, endpoints.map_or(&Value::Null, |e| &e.1));
+    }
+    Ok(())
+}
+
+/// Compares the time to the first word over HTTP and WebSocket, at the same size and with a warm
+/// cache. The three conversations take turns, so that a busy moment hits all of them.
+pub async fn compare(options: Options, model: &str, rounds: usize) -> Result<()> {
+    let lab = Lab::new(options, true).await?;
+    let endpoint = (&lab.source).fetch(model).await?;
+    let mut settings = lab.settings(model, "none")?;
+    println!("{model}, thinking {:?}", settings.thinking);
+    for lines in [400, 6400] {
+        settings.system = lab.system_prompt(lines);
+        let mut ways = Vec::new();
+        for way in [Way::Http, Way::Socket, Way::SocketOnlyNew] {
+            let http = Http::new(lab.scrubber.clone(), way)?;
+            ways.push((way, http, Vec::<Item>::new(), Vec::new()));
+        }
+        // The first round opens the connections and fills the cache. It doesn't count.
+        for round in 0..=rounds {
+            for (way, http, items, times) in &mut ways {
+                settings.cache_key = format!("{}-{lines}-{way:?}", lab.run);
+                items.push(Item::Prompt {
+                    text: format!("Reply with the number {round} and nothing else. Use no tools."),
+                });
+                let call = http.call(&endpoint, &request(&settings, items)).await;
+                let reply = call.map_err(|error| format!("{way:?}: {error}"))?;
+                let measured = http.calls.lock().expect("calls lock").pop();
+                if reply.text.trim() != round.to_string() {
+                    println!(
+                        "{way:?}, round {round} doesn't count: {}, {} tools, {:?}",
+                        reply.stop,
+                        reply.tool_calls.len(),
+                        reply.text
+                    );
+                    items.pop();
+                    continue;
+                }
+                let measured = measured.ok_or("nothing was measured")?;
+                if round > 0 {
+                    times.push((measured, reply.usage.clone()));
+                }
+                items.push(Item::Reply(reply));
+            }
+        }
+        for (way, _, _, times) in &ways {
+            let middle = |value: &dyn Fn(&Measured) -> Option<Duration>| {
+                let mut all: Vec<u128> = times
+                    .iter()
+                    .filter_map(|(measured, _)| value(measured))
+                    .map(|time| time.as_millis())
+                    .collect();
+                all.sort_unstable();
+                (all[all.len() / 2], all[0], all[all.len() - 1])
+            };
+            let (event, _, _) = middle(&|measured| measured.first_event);
+            let (word, fastest, slowest) = middle(&|measured| measured.first_text);
+            let (total, _, _) = middle(&|measured| Some(measured.total));
+            let last = times.last().ok_or("no rounds")?;
+            println!(
+                "{way:?}: {} tokens ({} cached), first event {event} ms, first word {word} ms ({fastest} to {slowest}), done {total} ms",
+                last.1.input, last.1.cached
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Loses the WebSocket during a task, then finds out how long an idle one lasts.
+pub async fn socket(options: Options, model: &str, minutes: u64) -> Result<()> {
+    let lab = Lab::new(options, false).await?;
+    let access = Access::new(&lab.source, MARGIN);
+    let settings = lab.settings(model, "low")?;
+    let mut conversation = lab.conversation("socket")?;
+    let task = lab.new_chain(4, 7)?;
+    let prompt = Item::Prompt { text: task.prompt };
+    conversation.append(prompt).map_err(text)?;
+    let mut results = 0;
+    while step(&lab, &access, &mut conversation, &settings).await? {
+        if matches!(conversation.items().last(), Some(Item::ToolResult { .. })) {
+            results += 1;
+            if results % 2 == 0 {
+                println!(
+                    "  [test] connections lost: {}",
+                    lab.http.drop_sockets().await
+                );
+            }
+        }
+    }
+    lab.report(conversation.items());
+    check(&lab, conversation.items(), task.answer, 5)?;
+
+    let limit = Duration::from_secs(minutes * 60);
+    match lab.http.rest(model, limit).await {
+        Some(time) => println!("idle: the server ended it after {} s", time.as_secs()),
+        None => println!("idle: still open after {minutes} min"),
+    }
+    chain(&lab, &access, &mut conversation, &settings, 8).await?;
+    lab.source.stop().await;
+    Ok(())
 }
