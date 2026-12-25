@@ -1,6 +1,5 @@
 //! Plays the agent and the user, and measures from outside what reaches the screen.
 
-use std::fmt::Write as _;
 use std::io::{BufRead as _, BufReader, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
@@ -8,14 +7,14 @@ use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, anyhow, bail, ensure};
+use judge::{Judged, SystemTime, judge, line};
 use serde::Serialize;
 use serde_json::Value;
 use spike_host::now;
-use spike_measure::marker::{Marker, unwrap_counter};
 use spike_measure::record::next_frame;
-use spike_measure::screen::use_physical_pixels;
+use spike_measure::screen::{keep_display_on, use_physical_pixels};
 use spike_measure::{
-    Analysis, Plan, Recording, ScreenReader, Summary, analyse, clock,
+    Plan, ScreenReader, Summary, clock,
     process::{ProcessMeter, SystemLoad},
     record,
 };
@@ -23,13 +22,12 @@ use spike_measure::{
 use crate::window::{self, Shown};
 
 mod input;
+mod judge;
 
 const TODO: &str = include_str!("../../../extensions/good/todo.ts");
 const BACKLOG: &str = include_str!("../../../extensions/good/backlog.ts");
 const LARGEST: &str = include_str!("../../../extensions/good/largest.ts");
 const EXTENSIONS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../extensions");
-const KEY_LIMIT_MS: f64 = 33.;
-const GAP_LIMIT_MS: f64 = 50.;
 
 #[derive(Clone, Debug)]
 pub struct Options {
@@ -42,6 +40,7 @@ pub struct Options {
     window: Vec<String>,
     label: String,
     out: Option<PathBuf>,
+    samples: Option<PathBuf>,
 }
 
 impl Options {
@@ -54,6 +53,7 @@ impl Options {
             window: Vec::new(),
             label: String::new(),
             out: None,
+            samples: None,
         };
         while let Some(name) = arguments.next() {
             let value = arguments
@@ -67,6 +67,7 @@ impl Options {
                 "--pump" | "--priority" | "--rows" => options.window.extend([name, value]),
                 "--label" => options.label = value,
                 "--out" => options.out = Some(value.into()),
+                "--samples" => options.samples = Some(value.into()),
                 _ => bail!("unknown option {name}"),
             }
         }
@@ -89,6 +90,7 @@ struct App {
 impl App {
     fn launch(source: &str, arguments: &[String]) -> Result<(Self, ScreenReader)> {
         use_physical_pixels();
+        keep_display_on();
         let folder = std::env::temp_dir().join(format!("kedge-extension-{}", std::process::id()));
         std::fs::create_dir_all(&folder)?;
         let file = folder.join("extension.ts");
@@ -134,11 +136,16 @@ impl App {
         Ok((app, reader))
     }
 
-    /// Saves the file the way careful programs do: all at once.
+    /// Saves the file the way careful programs do: all at once. Another program, such as a virus
+    /// scanner, may have it open for a moment.
     fn save(&self, source: &str) -> Result<()> {
         let new = self.folder.join("extension.new");
         std::fs::write(&new, source)?;
-        std::fs::rename(new, self.folder.join("extension.ts"))?;
+        let give_up = Instant::now() + Duration::from_secs(1);
+        while let Err(error) = std::fs::rename(&new, self.folder.join("extension.ts")) {
+            ensure!(Instant::now() < give_up, "can't replace the file: {error}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
         Ok(())
     }
 
@@ -350,16 +357,15 @@ struct Report {
     label: String,
     window: Vec<String>,
     swaps: usize,
-    screen: Analysis,
-    /// Key to screen, for keys that waited while a new version was drawn, and for all others.
-    keys_during_swaps: Summary,
-    other_keys: Summary,
+    #[serde(flatten)]
+    judged: Judged,
     /// From one step to the next, in milliseconds.
     steps: Vec<(&'static str, Summary)>,
     window_cpu_percent_of_a_core: f64,
     /// Of the whole PC, with everything else that runs on it.
     pc_busy_percent: f64,
-    typed_but_missing: i64,
+    /// Pressed, but not in the editor at the end.
+    keys_lost: i64,
     problems: Vec<String>,
 }
 
@@ -382,7 +388,7 @@ pub fn swaps(options: &Options) -> Result<()> {
     let duration = options.every * u32::try_from(options.swaps)? + Duration::from_secs(1);
     let (hwnd, process) = (app.hwnd, app.window.id());
     let typed_before = status(&mut app)?.1;
-    let (offset, cpu, load) = (clock_offset(), meter.cpu()?, SystemLoad::now()?);
+    let (time, cpu, load) = (system_time(), meter.cpu()?, SystemLoad::now()?);
     let recording = std::thread::scope(|scope| {
         let recording =
             scope.spawn(|| record(&mut reader, hwnd, process, Plan::held_key(duration)));
@@ -401,13 +407,17 @@ pub fn swaps(options: &Options) -> Result<()> {
     let cpu = meter.cpu_since(cpu)?.percent_of_one_core;
     let pc_busy_percent = load.percent_since()?;
     let typed = status(&mut app)?.1 - typed_before;
-
-    let mut problems = Vec::new();
     let shown: Vec<Shown> = app
         .notes
         .iter()
         .filter_map(|line| serde_json::from_str(line.strip_prefix("shown ")?).ok())
         .collect();
+    // Before anything else, so that nothing that goes wrong later can lose the run.
+    if let Some(path) = &options.samples {
+        std::fs::write(path, judge::samples(&recording, &shown, time))?;
+    }
+
+    let mut problems = Vec::new();
     if shown.len() != options.swaps && !options.still {
         problems.push(format!(
             "{} of {} versions were shown",
@@ -422,23 +432,37 @@ pub fn swaps(options: &Options) -> Result<()> {
             .cloned(),
     );
 
-    let screen = analyse(&recording, GAP_LIMIT_MS);
-    let shown = visible(shown, &recording, offset);
-    let (keys_during_swaps, other_keys) = keys(&shown, &recording, offset);
+    let swaps = judge::swaps(&shown, &recording, time);
     let report = Report {
         label: options.label.clone(),
         window: options.window.clone(),
-        swaps: shown.len(),
-        keys_during_swaps,
-        other_keys,
-        steps: steps(&shown),
+        swaps: swaps.len(),
+        judged: judge(&recording, &swaps, time),
+        steps: judge::steps(&swaps),
         window_cpu_percent_of_a_core: cpu,
         pc_busy_percent,
-        typed_but_missing: screen.key_presses as i64 - typed as i64,
-        screen,
+        keys_lost: recording.key_presses.len() as i64 - typed as i64,
         problems,
     };
-    print!("{}", describe(&report)?);
+    println!(
+        "== {} ({} swaps) {}",
+        report.label,
+        report.swaps,
+        report.window.join(" ")
+    );
+    for problem in &report.problems {
+        println!("NOTE {}", problem.chars().take(200).collect::<String>());
+    }
+    println!(
+        "window at {:.0} % of a core, PC {:.0} % busy, {} keys lost",
+        report.window_cpu_percent_of_a_core, report.pc_busy_percent, report.keys_lost
+    );
+    print!("{}", report.judged.describe());
+    if report.swaps > 0 {
+        for (name, summary) in &report.steps {
+            println!("{}", line(name, summary));
+        }
+    }
     if let Some(path) = &options.out {
         std::fs::write(path, serde_json::to_string_pretty(&report)? + "\n")?;
     }
@@ -457,179 +481,15 @@ fn status(app: &mut App) -> Result<(u64, u64)> {
     Ok((numbers[0], numbers[1]))
 }
 
-/// Microseconds of system time at clock tick zero.
-fn clock_offset() -> f64 {
+fn system_time() -> SystemTime {
     let before = clock::now();
     let time = now();
     let ticks = (before + clock::now()) as f64 / 2.;
-    time as f64 - ticks * 1e6 / clock::frequency() as f64
-}
-
-/// Adds when the first image with a version reached the screen, in microseconds of system time. If
-/// its frame was never presented, a later one counts.
-fn visible(shown: Vec<Shown>, recording: &Recording, offset: f64) -> Vec<(Shown, f64)> {
-    let find = |shown: Shown| {
-        let frame = recording.frames.iter().find(|frame| {
-            frame
-                .marker
-                .is_some_and(|marker| marker.frame >= shown.frame)
-        })?;
-        Some((shown, system_time(frame.presented_at, recording, offset)))
-    };
-    shown.into_iter().filter_map(find).collect()
-}
-
-fn system_time(ticks: i64, recording: &Recording, offset: f64) -> f64 {
-    ticks as f64 * 1e6 / recording.frequency as f64 + offset
-}
-
-/// Key to screen in milliseconds: first the keys that were pressed or still waiting while the window
-/// had a new version to draw, then all others.
-fn keys(shown: &[(Shown, f64)], recording: &Recording, offset: f64) -> (Summary, Summary) {
-    let time = |ticks| system_time(ticks, recording, offset);
-    let (mut during, mut others) = (Vec::new(), Vec::new());
-    let mut count = recording.keys_before;
-    let mut waiting = recording.key_presses.iter();
-    for frame in &recording.frames {
-        let Some(marker) = frame.marker else { continue };
-        let before = count;
-        count = unwrap_counter(count, marker.keys, Marker::KEY_RANGE);
-        for &pressed in waiting.by_ref().take((count - before) as usize) {
-            let (pressed, seen) = (time(pressed), time(frame.presented_at));
-            let swapping = shown
-                .iter()
-                .any(|(version, visible)| pressed < *visible && seen > version.received as f64);
-            let keys = if swapping { &mut during } else { &mut others };
-            keys.push((seen - pressed) / 1000.);
-        }
+    let ticks_per_second = clock::frequency();
+    SystemTime {
+        offset: time as f64 - ticks * 1e6 / ticks_per_second as f64,
+        ticks_per_second,
     }
-    (Summary::of(during), Summary::of(others))
-}
-
-/// How long each step took, for every version that went live.
-fn steps(shown: &[(Shown, f64)]) -> Vec<(&'static str, Summary)> {
-    let mut steps: Vec<(&'static str, Vec<f64>)> = [
-        "saved to noticed",
-        "type check",
-        "rest of the build",
-        "load and test",
-        "take over and first view",
-        "host to window",
-        "window to painted",
-        "painted to on screen",
-        "saved to on screen",
-    ]
-    .map(|name| (name, Vec::new()))
-    .into();
-    for (shown, visible) in shown {
-        let Shown {
-            timeline: line,
-            received,
-            painted,
-            ..
-        } = shown;
-        let ms = |from: f64, to: f64| (to - from) / 1000.;
-        let [saved, noticed, built, tested, described, received, painted] = [
-            line.saved,
-            line.noticed,
-            line.built,
-            line.tested,
-            line.described,
-            *received,
-            *painted,
-        ]
-        .map(|time| time as f64);
-        let check = line.check as f64 / 1000.;
-        let values = [
-            ms(saved, noticed),
-            check,
-            ms(noticed, built) - check,
-            ms(built, tested),
-            ms(tested, described),
-            ms(described, received),
-            ms(received, painted),
-            ms(painted, *visible),
-            ms(saved, *visible),
-        ];
-        for (step, value) in steps.iter_mut().zip(values) {
-            step.1.push(value);
-        }
-    }
-    steps
-        .into_iter()
-        .map(|(name, values)| (name, Summary::of(values)))
-        .collect()
-}
-
-fn describe(report: &Report) -> Result<String> {
-    let mut text = String::new();
-    let screen = &report.screen;
-    let verdict = |passed: bool| if passed { "pass" } else { "FAIL" };
-    writeln!(
-        text,
-        "== {} ({} swaps) {}",
-        report.label,
-        report.swaps,
-        report.window.join(" ")
-    )?;
-    for problem in &report.problems {
-        writeln!(
-            text,
-            "NOTE {}",
-            problem.chars().take(200).collect::<String>()
-        )?;
-    }
-    writeln!(
-        text,
-        "{:.0} s, {:.1} frames/s on screen, {} painted but not shown, {} updates missed, {} unreadable, window at {:.0} % of a core, PC {:.0} % busy",
-        screen.seconds,
-        screen.frames_per_second,
-        screen.frames_not_shown,
-        screen.updates_missed,
-        screen.unreadable,
-        report.window_cpu_percent_of_a_core,
-        report.pc_busy_percent,
-    )?;
-    writeln!(
-        text,
-        "{}",
-        line("key to screen, ms", &screen.key_to_present)
-    )?;
-    writeln!(
-        text,
-        "{}",
-        line("gap between frames, ms", &screen.frame_gap)
-    )?;
-    writeln!(
-        text,
-        "key to screen p99 within {KEY_LIMIT_MS} ms: {} ({} keys, {} never seen, {} not typed)",
-        verdict(screen.key_to_present.p99 <= KEY_LIMIT_MS && screen.keys_missing == 0),
-        screen.key_presses,
-        screen.keys_missing,
-        report.typed_but_missing,
-    )?;
-    writeln!(
-        text,
-        "no gap over {GAP_LIMIT_MS} ms: {} ({} over)",
-        verdict(screen.gaps_over_limit == 0),
-        screen.gaps_over_limit
-    )?;
-    if report.swaps > 0 {
-        let during = &report.keys_during_swaps;
-        writeln!(text, "{}", line("key to screen in a swap", during))?;
-        writeln!(text, "{}", line("all other keys", &report.other_keys))?;
-        for (name, summary) in &report.steps {
-            writeln!(text, "{}", line(name, summary))?;
-        }
-    }
-    Ok(text)
-}
-
-fn line(name: &str, summary: &Summary) -> String {
-    format!(
-        "{name:<26} p50 {:>7.2}  p95 {:>7.2}  p99 {:>7.2}  max {:>7.2}  n {}",
-        summary.p50, summary.p95, summary.p99, summary.max, summary.count
-    )
 }
 
 /// A small panel to go back to.
@@ -665,13 +525,20 @@ pub fn hostile(options: &Options) -> Result<()> {
 
     let (hwnd, process) = (app.hwnd, app.window.id());
     let duration = Duration::from_millis(3500) * u32::try_from(cases.len())?;
-    let load = SystemLoad::now()?;
+    let (time, load) = (system_time(), SystemLoad::now()?);
     let (recording, outcomes) = std::thread::scope(|scope| -> Result<_> {
         let recording =
             scope.spawn(|| record(&mut reader, hwnd, process, Plan::held_key(duration)));
         let (start, mut outcomes) = (Instant::now(), Vec::new());
         for (number, case) in cases.iter().enumerate() {
-            outcomes.push(try_hostile(&mut app, case, &mut version, number)?);
+            match try_hostile(&mut app, case, &mut version, number) {
+                Ok(outcome) => outcomes.push(outcome),
+                // What was recorded until here still counts.
+                Err(error) => {
+                    outcomes.push(Outcome::failed(case, &error));
+                    break;
+                }
+            }
             let next = Duration::from_millis(3500) * u32::try_from(number + 1)?;
             std::thread::sleep(next.saturating_sub(start.elapsed()));
         }
@@ -681,7 +548,9 @@ pub fn hostile(options: &Options) -> Result<()> {
         Ok((recording, outcomes))
     })?;
     let pc_busy_percent = load.percent_since()?;
-    ensure!(app.window.try_wait()?.is_none(), "the window ended");
+    if let Some(path) = &options.samples {
+        std::fs::write(path, judge::samples(&recording, &[], time))?;
+    }
 
     let report = HostileReport {
         label: options.label.clone(),
@@ -691,7 +560,8 @@ pub fn hostile(options: &Options) -> Result<()> {
             .iter()
             .map(|outcome| outcome.slowest_answer_ms)
             .fold(0., f64::max),
-        screen: analyse(&recording, GAP_LIMIT_MS),
+        judged: judge(&recording, &[], time),
+        window_still_open: app.window.try_wait()?.is_none(),
         outcomes,
     };
     println!(
@@ -711,15 +581,10 @@ pub fn hostile(options: &Options) -> Result<()> {
             "{name:18} good version back after {back_after_ms:>4.0} ms, host answers within {slowest_answer_ms:>5.1} ms  {why}"
         );
     }
-    let screen = &report.screen;
-    println!("{}", line("key to screen, ms", &screen.key_to_present));
-    println!("{}", line("gap between frames, ms", &screen.frame_gap));
+    print!("{}", report.judged.describe());
     println!(
-        "{} keys, {} never seen, {} gaps over {GAP_LIMIT_MS} ms, slowest answer of the host {:.1} ms",
-        screen.key_presses,
-        screen.keys_missing,
-        screen.gaps_over_limit,
-        report.slowest_answer_of_the_host_ms
+        "slowest answer of the host {:.1} ms, window still open: {}",
+        report.slowest_answer_of_the_host_ms, report.window_still_open
     );
     if let Some(path) = &options.out {
         std::fs::write(path, serde_json::to_string_pretty(&report)? + "\n")?;
@@ -734,7 +599,9 @@ struct HostileReport {
     window: Vec<String>,
     pc_busy_percent: f64,
     slowest_answer_of_the_host_ms: f64,
-    screen: Analysis,
+    window_still_open: bool,
+    #[serde(flatten)]
+    judged: Judged,
     outcomes: Vec<Outcome>,
 }
 #[derive(Serialize)]
@@ -745,6 +612,17 @@ struct Outcome {
     back_after_ms: f64,
     /// The slowest answer of the host while it dealt with this extension.
     slowest_answer_ms: f64,
+}
+
+impl Outcome {
+    fn failed(case: &Path, error: &anyhow::Error) -> Self {
+        Self {
+            name: case.file_stem().unwrap_or_default().display().to_string(),
+            why: format!("FAILED, and the rest was left out: {error:#}"),
+            back_after_ms: 0.,
+            slowest_answer_ms: 0.,
+        }
+    }
 }
 
 fn try_hostile(app: &mut App, case: &Path, version: &mut u32, number: usize) -> Result<Outcome> {

@@ -1,12 +1,19 @@
-# Measures everything that docs/gates/live-extension.md reports. It takes about 20 minutes and the
-# PC has to be quiet. Build first, which also lets the virus scanner see the new programs:
-#   ./measure.ps1 -Build
-#   ./measure.ps1 -Out <folder> [-Linux <WSL distribution with Rust>]
+# Measures everything that docs/gates/live-extension.md reports, in about 15 minutes. The PC has to be
+# quiet and unlocked. For the first 12 minutes a window stays at the top left of the screen. It never
+# takes the focus, but nothing may cover it. Build first, which opens no window and also lets the
+# virus scanner see the new programs:
+#   ./measure.ps1 -Build [-Linux <name>]
+#   ./measure.ps1 -Out <folder> [-Linux <name>] [-Tsc <path>] [-NoWindow]
 param(
     [string]$Out = "$PSScriptRoot/target/measured",
+    # A WSL distribution with Rust, to measure there too.
     [string]$Linux,
+    # The tsc.exe of typescript@7.1.2, to compare the time for one check.
+    [string]$Tsc,
     [int]$Swaps = 100,
-    [switch]$Build
+    [switch]$Build,
+    # Leaves out everything that needs a window.
+    [switch]$NoWindow
 )
 
 $release = "$PSScriptRoot/target/release"
@@ -14,44 +21,65 @@ $app = "$release/live-extension.exe"
 $here = Get-Location
 Set-Location $PSScriptRoot
 
+# Through a file, because WSL sometimes loses the last lines a program prints.
 function In-Linux([string]$Command) {
-    $folder = wsl -d $Linux -- wslpath -a ($PSScriptRoot -replace '^\\\\\?\\', '' -replace '\\', '/')
-    wsl -d $Linux -- bash -lc "'$folder/linux.sh' $Command"
+    $spike, $results = $PSScriptRoot, (Resolve-Path $Out).ProviderPath | ForEach-Object {
+        wsl -d $Linux -- wslpath -a ($_ -replace '^\\\\\?\\', '' -replace '\\', '/')
+    }
+    wsl -d $Linux -- bash -lc "'$spike/linux.sh' $Command > '$results/linux.txt' 2>&1"
+    Get-Content "$Out/linux.txt"
+    Remove-Item "$Out/linux.txt"
 }
 
 # Keeps the output, and says how busy the PC was, as proof that nothing else distorted the times.
 function Step([string]$Name, [scriptblock]$Command) {
     $busy = (Get-CimInstance Win32_Processor).LoadPercentage
-    "`n### $Name (PC at $busy % before)" | Tee-Object -Append "$Out/report.txt"
-    & $Command 2>&1 | ForEach-Object { "$_" } | Tee-Object -Append "$Out/report.txt"
+    "`n### $(Get-Date -Format HH:mm:ss) $Name (PC at $busy % before)" | Tee-Object -Append "$Out/report.txt"
+    & $Command 2>&1 | ForEach-Object { "$_" } |
+        Where-Object { $_ -notmatch '^\s+(Compiling|Finished|Running|Blocking) ' } |
+        Tee-Object -Append "$Out/report.txt"
+}
+
+function Run-Window([string]$Label, [string[]]$Options) {
+    & $app run --label $Label --swaps $Swaps @Options --out "$Out/$Label.json" --samples "$Out/$Label.csv"
 }
 
 try {
+    New-Item -ItemType Directory -Force $Out | Out-Null
     if ($Build) {
         cargo build --release --manifest-path builder/Cargo.toml
         cargo build --release --workspace --all-targets
         cargo test --release --workspace --no-run
         foreach ($name in 'runtime', 'builder') { & "$release/examples/first_start.exe" "$release/$name.exe" 5 }
-        & $app demo 3
+        & $app help
+        & "$release/examples/costs.exe" memory
         if ($Linux) { In-Linux 'bash -c "cargo build --release --manifest-path builder/Cargo.toml && cargo build --release -p spike-host --all-targets && cargo test --release -p spike-host -p spike-contain --no-run"' }
         return
     }
 
-    New-Item -ItemType Directory -Force $Out | Out-Null
     Remove-Item "$Out/*" -Force
-    Step 'The whole path, with real clicks' { & $app check }
-    Step 'Panel on screen, no swaps' { & $app run --label still --swaps $Swaps --still on --out "$Out/still.json" }
-    Step 'Typical panel' { & $app run --label typical --swaps $Swaps --out "$Out/typical.json" }
-    Step 'Most expensive panel the limits allow' { & $app run --label largest --panel largest --swaps $Swaps --out "$Out/largest.json" }
-    Step 'Hostile extensions' { & $app hostile --label hostile --out "$Out/hostile.json" }
-    Step 'Panel on screen, no swaps, again' { & $app run --label still-2 --swaps $Swaps --still on --out "$Out/still-2.json" }
-    Step 'Typical panel, again' { & $app run --label typical-2 --swaps $Swaps --out "$Out/typical-2.json" }
-    Step 'What parts cost to draw' { & "$release/examples/draw.exe" }
+    if (-not $NoWindow) {
+        Step 'The whole path, with real clicks' { & $app check }
+        Step 'Panel on screen, no swaps' { Run-Window still '--still', 'on' }
+        Step 'Typical panel' { Run-Window typical }
+        Step 'Most expensive panel the limits allow' { Run-Window largest '--panel', 'largest' }
+        Step 'Hostile extensions' { & $app hostile --label hostile --out "$Out/hostile.json" --samples "$Out/hostile.csv" }
+        Step 'Panel on screen, no swaps, again' { Run-Window still-2 '--still', 'on' }
+        Step 'Typical panel, again' { Run-Window typical-2 }
+        Step 'What parts cost to draw, in a hidden window' { & "$release/examples/draw.exe" }
+    }
     Step 'Memory, calls and swaps without a window' { & "$release/examples/costs.exe" }
     Step 'Starting a process' { foreach ($name in 'runtime', 'builder') { $name; & "$release/examples/first_start.exe" "$release/$name.exe" 10 } }
     Step 'Speed of the engine' { & "$release/examples/script.exe" crates/runtime/examples/speed.js }
     if (Get-Command node -ErrorAction SilentlyContinue) {
         Step 'The same in Node' { node --version; node crates/runtime/examples/speed.js }
+    }
+    if ($Tsc) {
+        Step "Microsoft's compiler, one check of the todo panel" {
+            $options = '--noEmit --strict --target esnext --module esnext --moduleResolution bundler --lib es2026,esnext.disposable --isolatedModules --skipLibCheck --ignoreConfig'.Split(' ')
+            $times = 1..20 | ForEach-Object { (Measure-Command { & $Tsc @options --types '' api/kedge.d.ts extensions/good/todo.ts }).TotalMilliseconds } | Sort-Object
+            'p50 {0:N0} ms, p95 {1:N0} ms' -f $times[9], $times[18]
+        }
     }
     Step 'Containment' { cargo test --release -p spike-contain --test limits -- --nocapture --test-threads 1 }
     Step 'End to end' { cargo test --release -p spike-host --test life -- --nocapture --test-threads 1 }
@@ -60,6 +88,7 @@ try {
         Step 'Linux: containment' { In-Linux './test-on-linux.sh spike-contain limits' }
         Step 'Linux: end to end' { In-Linux './test-on-linux.sh spike-host life' }
     }
+    Step 'Done' { }
 } finally {
     Set-Location $here
 }

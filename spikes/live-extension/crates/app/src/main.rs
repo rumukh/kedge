@@ -24,6 +24,7 @@ Options:
   --still on       show the panel but save nothing, to compare with
   --label TEXT     name for the report
   --out FILE       also write the report as JSON
+  --samples FILE   also write every image, key press and swap as CSV
   --pump, --priority and --rows are for the window. See `typing-streaming help`
 ";
 
