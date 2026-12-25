@@ -13,7 +13,7 @@ use anyhow::{Context as _, Result, bail, ensure};
 use serde::Serialize;
 use spike_measure::{
     Analysis, Plan, Recording, ScreenReader, Summary, analyse, clock,
-    process::{CpuUse, Memory, ProcessMeter},
+    process::{CpuUse, Memory, ProcessMeter, SystemLoad},
     record,
     record::next_frame,
     screen::{client_area, use_physical_pixels},
@@ -48,6 +48,10 @@ struct Phase {
     cpu: CpuUse,
     memory: Memory,
     frames_drawn_per_second: f64,
+    /// Transcript rows that were laid out, not reused.
+    rows_laid_out_per_second: f64,
+    /// How busy the whole PC was, in percent of all cores.
+    system_load_percent: f64,
 }
 
 pub fn run(options: &Options) -> Result<()> {
@@ -62,6 +66,17 @@ pub fn run(options: &Options) -> Result<()> {
     std::thread::sleep(Duration::from_secs(1));
     let streaming = app.quiet_phase(&meter, options.stream)?;
 
+    if options.costs {
+        app.costs()?;
+        record(
+            &mut reader,
+            app.hwnd,
+            app.process(),
+            Plan::held_key(options.seconds),
+        )?;
+        print!("{}", app.costs()?);
+        return app.close();
+    }
     if options.verify {
         verify(&mut app, &mut reader, options.seconds)?;
         return app.close();
@@ -157,6 +172,7 @@ struct Status {
     typed: u64,
     tokens: u64,
     rows: u64,
+    row_renders: u64,
 }
 
 impl Window {
@@ -238,7 +254,7 @@ impl Window {
             .iter()
             .map(|word| Ok(word.parse::<u64>()?))
             .collect::<Result<Vec<_>>>()?;
-        let [frames, typed, tokens, rows] = numbers[..] else {
+        let [frames, typed, tokens, rows, row_renders] = numbers[..] else {
             bail!("an incomplete answer: {numbers:?}");
         };
         Ok(Status {
@@ -246,7 +262,22 @@ impl Window {
             typed,
             tokens,
             rows,
+            row_renders,
         })
+    }
+
+    /// Where the UI thread's time went since the last call. Empty without the feature.
+    fn costs(&mut self) -> Result<String> {
+        self.tell(window::COSTS)?;
+        let mut text = String::new();
+        loop {
+            let line = self.lines.recv_timeout(Duration::from_secs(20))?;
+            match line.strip_prefix("cost ") {
+                Some(cost) => writeln!(text, "{cost}")?,
+                None if line == "costs-end" => return Ok(text),
+                None => {}
+            }
+        }
     }
 
     /// Measures while the runner only waits.
@@ -263,19 +294,23 @@ impl Window {
         meter: &ProcessMeter,
         work: impl FnOnce() -> Result<T>,
     ) -> Result<(Phase, T)> {
-        let frames = self.status()?.frames;
-        let (cpu, started_at) = (meter.cpu()?, clock::now());
+        let before = self.status()?;
+        let (cpu, system, started_at) = (meter.cpu()?, SystemLoad::now()?, clock::now());
         let result = work()?;
         let seconds = clock::millis(clock::now() - started_at) / 1000.;
         let cpu = meter.cpu_since(cpu)?;
+        let system_load_percent = system.percent_since()?;
         let memory = meter.memory()?;
-        let drawn = self.status()?.frames - frames;
+        let after = self.status()?;
+        let per_second = |before: u64, after: u64| (after - before) as f64 / seconds;
         Ok((
             Phase {
                 seconds,
                 cpu,
                 memory,
-                frames_drawn_per_second: drawn as f64 / seconds,
+                frames_drawn_per_second: per_second(before.frames, after.frames),
+                rows_laid_out_per_second: per_second(before.row_renders, after.row_renders),
+                system_load_percent,
             },
             result,
         ))
@@ -283,9 +318,14 @@ impl Window {
 
     fn close(mut self) -> Result<()> {
         self.tell(window::QUIT)?;
-        let give_up_at = clock::now() + clock::ticks(Duration::from_secs(10));
+        let quit_at = clock::now();
+        let give_up_at = quit_at + clock::ticks(Duration::from_secs(20));
         while clock::now() < give_up_at {
-            if self.child.try_wait()?.is_some() {
+            if let Some(exit) = self.child.try_wait()? {
+                let took = clock::millis(clock::now() - quit_at);
+                if took > 1000. {
+                    eprintln!("the window's process took {took:.0} ms to end: {exit}");
+                }
                 return Ok(());
             }
             std::thread::sleep(Duration::from_millis(20));
@@ -398,6 +438,11 @@ fn describe(report: &Report) -> Result<String> {
     )?;
     writeln!(
         text,
+        "{}",
+        line("key timer late, ms", &screen.key_timer_late)
+    )?;
+    writeln!(
+        text,
         "1. key to screen p99 within {KEY_LIMIT_MS} ms: {}",
         verdict(screen.key_to_present.p99 <= KEY_LIMIT_MS && screen.keys_missing == 0)
     )?;
@@ -415,12 +460,14 @@ fn describe(report: &Report) -> Result<String> {
     ] {
         writeln!(
             text,
-            "{name:<24} cpu {:>6.1} % of a core, {:>6.0} Mcycles/s, drew {:>5.1} frames/s, memory {:.0} MB private, {:.0} MB working set",
+            "{name:<24} cpu {:>6.1} % of a core, {:>6.0} Mcycles/s, drew {:>5.1} frames/s and {:.0} rows/s, {:.0} MB private, {:.0} MB working set, PC {:.0} % busy",
             phase.cpu.percent_of_one_core,
             phase.cpu.megacycles_per_second,
             phase.frames_drawn_per_second,
+            phase.rows_laid_out_per_second,
             phase.memory.private_working_set_mb,
             phase.memory.working_set_mb,
+            phase.system_load_percent,
         )?;
     }
     writeln!(

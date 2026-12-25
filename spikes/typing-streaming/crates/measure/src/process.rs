@@ -10,7 +10,9 @@ use windows::Win32::{
         ProcessStatus::{
             GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX2,
         },
-        Threading::{GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION},
+        Threading::{
+            GetProcessTimes, GetSystemTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+        },
         WindowsProgramming::QueryProcessCycleTime,
     },
 };
@@ -45,6 +47,37 @@ pub struct Memory {
     pub committed_mb: f64,
 }
 
+/// How busy the whole PC is.
+#[derive(Clone, Copy, Debug)]
+pub struct SystemLoad {
+    idle: u64,
+    total: u64,
+}
+
+impl SystemLoad {
+    pub fn now() -> Result<Self> {
+        let [mut idle, mut kernel, mut user] = [FILETIME::default(); 3];
+        // SAFETY: all pointers are valid for the call.
+        unsafe { GetSystemTimes(Some(&mut idle), Some(&mut kernel), Some(&mut user))? };
+        // Kernel time includes idle time.
+        Ok(Self {
+            idle: whole(idle),
+            total: whole(kernel) + whole(user),
+        })
+    }
+
+    /// Busy share of all cores since this reading, in percent.
+    pub fn percent_since(self) -> Result<f64> {
+        let now = Self::now()?;
+        let total = (now.total - self.total).max(1) as f64;
+        Ok(100. - (now.idle - self.idle) as f64 / total * 100.)
+    }
+}
+
+fn whole(time: FILETIME) -> u64 {
+    u64::from(time.dwHighDateTime) << 32 | u64::from(time.dwLowDateTime)
+}
+
 impl ProcessMeter {
     pub fn new(process: u32) -> Result<Self> {
         // SAFETY: no pointers.
@@ -60,8 +93,6 @@ impl ProcessMeter {
             GetProcessTimes(self.0, &mut created, &mut exited, &mut kernel, &mut user)?;
             QueryProcessCycleTime(self.0, &mut cycles)?;
         }
-        let whole =
-            |time: FILETIME| u64::from(time.dwHighDateTime) << 32 | u64::from(time.dwLowDateTime);
         Ok(CpuReading {
             at: clock::now(),
             busy: whole(kernel) + whole(user),

@@ -13,7 +13,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
-    thread::JoinHandle,
+    thread::Thread,
     time::{Duration, Instant},
 };
 
@@ -26,18 +26,40 @@ use windows::Win32::{
         Dwm::DwmFlush,
         Gdi::{RDW_INVALIDATE, RDW_UPDATENOW, RedrawWindow},
     },
+    System::Threading::{
+        ABOVE_NORMAL_PRIORITY_CLASS, GetCurrentProcess, GetCurrentThread, GetCurrentThreadId,
+        SetPriorityClass, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
+    },
     UI::WindowsAndMessaging::{HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowPos},
 };
 
-/// How long the pump goes on after the last frame before it parks.
+/// How long the steady pump goes on after the last frame before it parks.
 const PARK_AFTER: Duration = Duration::from_millis(100);
 
 /// When to ask for a paint.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PumpMode {
-    pace: Pace,
-    /// Stop while nothing is drawn, instead of forcing paints around the clock.
+    /// Ask over and over again.
+    steady: Option<Pace>,
+    /// Stop asking while nothing is drawn, instead of going on around the clock.
     parks: bool,
+    /// Ask as soon as something has changed, instead of waiting for the next refresh.
+    after: Option<Trigger>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Trigger {
+    KeyPress,
+    /// A key press or new content. Without it, a key press that comes while new content waits to
+    /// be drawn first draws that, in a frame that is never presented.
+    AnyChange,
+}
+
+/// What changed in the window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Change {
+    Typed,
+    Content,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -47,107 +69,228 @@ enum Pace {
     Refresh,
 }
 
-/// `off`, a number of milliseconds or `refresh`. Add `-park` to stop while nothing is drawn.
-pub fn parse_pump(text: &str) -> Result<Option<PumpMode>> {
-    if text == "off" {
-        return Ok(None);
+/// `off`, or a list of `key` or `change`, `park` and either `refresh` or a number of
+/// milliseconds. The known workaround is `8`.
+impl FromStr for PumpMode {
+    type Err = anyhow::Error;
+
+    fn from_str(text: &str) -> Result<Self> {
+        let mut mode = Self::default();
+        for word in text.split(',') {
+            match (word, u64::from_str(word)) {
+                ("off", _) => {}
+                ("key", _) => mode.after = Some(Trigger::KeyPress),
+                ("change", _) => mode.after = Some(Trigger::AnyChange),
+                ("park", _) => mode.parks = true,
+                ("refresh", _) => mode.steady = Some(Pace::Refresh),
+                (_, Ok(ms)) if ms > 0 => {
+                    mode.steady = Some(Pace::Every(Duration::from_millis(ms)));
+                }
+                _ => bail!("expected off, key, change, park, refresh or milliseconds, got {word}"),
+            }
+        }
+        Ok(mode)
     }
-    let (pace, parks) = match text.strip_suffix("-park") {
-        Some(pace) => (pace, true),
-        None => (text, false),
-    };
-    let pace = match (pace, u64::from_str(pace)) {
-        ("refresh", _) => Pace::Refresh,
-        (_, Ok(ms)) if ms > 0 => Pace::Every(Duration::from_millis(ms)),
-        _ => bail!("expected off, refresh or a number of milliseconds, got {text}"),
-    };
-    Ok(Some(PumpMode { pace, parks }))
 }
 
 pub struct PaintPump {
     shared: Arc<Shared>,
-    thread: JoinHandle<()>,
+    steady: Option<Thread>,
+    after: Option<(Trigger, Thread)>,
 }
 
 struct Shared {
+    window: isize,
     stop: AtomicBool,
     created: Instant,
     /// Milliseconds from `created` to the last frame.
     last_frame: AtomicU64,
-    parked: AtomicBool,
+    steady_parked: AtomicBool,
+    change_pending: AtomicBool,
 }
 
 impl PaintPump {
     pub fn start(window: isize, mode: PumpMode) -> Self {
         let shared = Arc::new(Shared {
+            window,
             stop: AtomicBool::new(false),
             created: Instant::now(),
             last_frame: AtomicU64::new(0),
-            parked: AtomicBool::new(false),
+            steady_parked: AtomicBool::new(false),
+            change_pending: AtomicBool::new(false),
         });
-        let thread = std::thread::Builder::new()
-            .name("paint pump".into())
-            .spawn({
-                let shared = shared.clone();
-                move || run(&shared, window, mode)
-            })
-            .expect("a thread can be started");
-        Self { shared, thread }
+        let start = |name: &str, run: Box<dyn FnOnce(&Shared) + Send>| {
+            let shared = shared.clone();
+            std::thread::Builder::new()
+                .name(name.into())
+                .spawn(move || {
+                    // It only wakes up to pass on a request, so it never holds up other work.
+                    raise_thread_priority();
+                    run(&shared);
+                })
+                .expect("a thread can be started")
+                .thread()
+                .clone()
+        };
+        Self {
+            steady: mode.steady.map(|pace| {
+                start(
+                    "steady paint pump",
+                    Box::new(move |shared| shared.paint_steadily(pace, mode.parks)),
+                )
+            }),
+            after: mode.after.map(|trigger| {
+                let thread = start("change paint pump", Box::new(Shared::paint_after_changes));
+                (trigger, thread)
+            }),
+            shared,
+        }
+    }
+
+    /// Call this when something visible has changed.
+    pub fn changed(&self, change: Change) {
+        if let Some((trigger, thread)) = &self.after
+            && (*trigger == Trigger::AnyChange || change == Change::Typed)
+        {
+            self.shared.change_pending.store(true, Ordering::Release);
+            thread.unpark();
+        }
     }
 
     /// Call this whenever a frame is drawn, whether or not it was presented.
     pub fn frame_drawn(&self) {
         let now = self.shared.created.elapsed().as_millis() as u64;
         self.shared.last_frame.store(now, Ordering::Release);
-        if self.shared.parked.load(Ordering::Acquire) {
-            self.thread.thread().unpark();
+        if let Some(thread) = &self.steady
+            && self.shared.steady_parked.load(Ordering::Acquire)
+        {
+            thread.unpark();
         }
     }
 }
 
 impl Drop for PaintPump {
     fn drop(&mut self) {
-        // Not joined: the pump may be waiting for this very thread to paint.
+        // Not joined: a pump may be waiting for this very thread to paint.
         self.shared.stop.store(true, Ordering::Release);
-        self.thread.thread().unpark();
+        if let Some(thread) = &self.steady {
+            thread.unpark();
+        }
+        if let Some((_, thread)) = &self.after {
+            thread.unpark();
+        }
     }
 }
 
-fn run(shared: &Shared, window: isize, mode: PumpMode) {
-    while !shared.stop.load(Ordering::Acquire) {
-        let idle = (shared.created.elapsed().as_millis() as u64)
-            .saturating_sub(shared.last_frame.load(Ordering::Acquire));
-        if mode.parks && u128::from(idle) > PARK_AFTER.as_millis() {
-            shared.parked.store(true, Ordering::Release);
-            // A frame drawn just before the flag was set must not be missed for long.
-            std::thread::park_timeout(Duration::from_millis(250));
-            shared.parked.store(false, Ordering::Release);
-        }
-        match mode.pace {
-            Pace::Every(interval) => std::thread::sleep(interval),
-            Pace::Refresh => {
-                // SAFETY: takes no arguments. It fails while there is no compositor.
-                if unsafe { DwmFlush() }.is_err() {
-                    std::thread::sleep(Duration::from_millis(16));
-                }
+impl Shared {
+    fn paint_after_changes(&self) {
+        while !self.stop.load(Ordering::Acquire) {
+            if !self.change_pending.swap(false, Ordering::AcqRel) {
+                std::thread::park();
+            } else if !self.paint() {
+                break;
             }
         }
-        // SAFETY: no pointers. A closed window makes the call fail. It returns once the window's
-        // thread has painted, so paints can't pile up.
-        let window_is_open = unsafe {
+    }
+
+    fn paint_steadily(&self, pace: Pace, parks: bool) {
+        while !self.stop.load(Ordering::Acquire) {
+            let idle = (self.created.elapsed().as_millis() as u64)
+                .saturating_sub(self.last_frame.load(Ordering::Acquire));
+            if parks && u128::from(idle) > PARK_AFTER.as_millis() {
+                self.steady_parked.store(true, Ordering::Release);
+                // A frame drawn just before the flag was set must not be missed for long.
+                std::thread::park_timeout(Duration::from_millis(250));
+                self.steady_parked.store(false, Ordering::Release);
+            }
+            match pace {
+                Pace::Every(interval) => std::thread::sleep(interval),
+                Pace::Refresh => {
+                    // SAFETY: takes no arguments. It fails while there is no compositor.
+                    if unsafe { DwmFlush() }.is_err() {
+                        std::thread::sleep(Duration::from_millis(16));
+                    }
+                }
+            }
+            if !self.paint() {
+                break;
+            }
+        }
+    }
+
+    /// Makes the window's thread draw if needed and present, before any message that waits in its
+    /// queue. Returns once that is done, so requests can't pile up. `false` if the window is gone.
+    fn paint(&self) -> bool {
+        // SAFETY: no pointers. A closed window makes the call fail.
+        unsafe {
             RedrawWindow(
-                Some(HWND(window as _)),
+                Some(HWND(self.window as _)),
                 None,
                 None,
                 RDW_INVALIDATE | RDW_UPDATENOW,
             )
-        };
-        if !window_is_open.as_bool() {
-            break;
+        }
+        .as_bool()
+    }
+}
+
+pub fn current_thread_id() -> u32 {
+    // SAFETY: takes no arguments.
+    unsafe { GetCurrentThreadId() }
+}
+
+/// Which of this program's threads run before the normal threads of other programs, such as
+/// compilers.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Priority {
+    #[default]
+    Normal,
+    /// Only the UI thread. It still stalls when it needs a lock that a background thread holds,
+    /// and that thread doesn't get to run.
+    UiThread,
+    /// All threads, so that nothing the UI thread waits for is starved either.
+    Process,
+}
+
+impl FromStr for Priority {
+    type Err = anyhow::Error;
+
+    fn from_str(text: &str) -> Result<Self> {
+        Ok(match text {
+            "normal" => Self::Normal,
+            "ui" => Self::UiThread,
+            "process" => Self::Process,
+            _ => bail!("expected normal, ui or process, got {text}"),
+        })
+    }
+}
+
+impl Priority {
+    /// Call this on the UI thread.
+    pub fn apply(self) {
+        match self {
+            Self::Normal => {}
+            Self::UiThread => raise_thread_priority(),
+            Self::Process => {
+                // SAFETY: the pseudo handle of the current process is always valid. The class is
+                // one that needs no special rights.
+                let raised =
+                    unsafe { SetPriorityClass(GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS) };
+                if let Err(error) = raised {
+                    eprintln!("can't raise the program's priority: {error}");
+                }
+            }
         }
     }
 }
 
+/// Runs the current thread before the normal threads of other programs, such as compilers.
+pub fn raise_thread_priority() {
+    // SAFETY: the pseudo handle of the current thread is always valid.
+    if let Err(error) = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) } {
+        eprintln!("can't raise the thread's priority: {error}");
+    }
+}
 pub fn native_handle(window: &Window) -> Result<isize> {
     let handle = HasWindowHandle::window_handle(window).map_err(|error| anyhow!("{error}"))?;
     match handle.as_raw() {

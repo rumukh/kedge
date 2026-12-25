@@ -18,8 +18,10 @@ Window:
   --rows N               transcript rows (20000)
   --size WxH             window size (1280x1000)
   --at X,Y               window position (80,80)
-  --pump MODE            off | MS | refresh, each with an optional -park (off)
-  --cache on|off         reuse the transcript's picture while only the editor changes (on)
+  --pump LIST            when to force a paint: off, or key | change, MS | refresh, park (off)
+  --priority P           what runs before other programs: normal | ui | process (normal)
+  --reuse WHAT           pictures to reuse: nothing | transcript | rows (rows)
+  --split-after N        continue a message in a new row after N characters, 0 is never (1500)
   --rate N               streamed tokens per second (200)
   --update-ms N          time between transcript updates (33)
   --message-tokens A-B   length of streamed messages (120-900)
@@ -36,6 +38,7 @@ Run:
   --out FILE             also write the report as JSON
   --samples FILE         also write every key and frame time as CSV
   --verify               prove that the strip matches the editor's pixels (short runs only)
+  --costs                show where the UI thread's time goes; needs --features profiler
 ";
 
 fn main() -> Result<()> {

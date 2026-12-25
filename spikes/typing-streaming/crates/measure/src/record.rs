@@ -63,36 +63,46 @@ pub fn record(
 
     std::thread::scope(|scope| {
         let vblanks = scope.spawn(|| record_vblanks(&output, &stop));
-        let mut recording = Recording {
-            frequency: clock::frequency(),
-            keys_before: first_key_count(reader, &mut 0)?,
-            ..Default::default()
-        };
-        recording.started_at = clock::now();
-        recording.stopped_at = recording.started_at + clock::ticks(plan.duration);
-        let stopped_at = recording.stopped_at;
-        let keys = scope.spawn(move || hold_key(hwnd, process, plan, stopped_at));
-
-        // Go on for a moment, so that the last key presses still get their image.
-        let end = stopped_at + clock::ticks(Duration::from_millis(500));
-        let mut result = Ok(());
-        while clock::now() < end {
-            match next_frame(reader, 100, &mut recording.capture_restarts) {
-                Ok(frame) => recording.frames.extend(frame),
-                Err(error) => {
-                    result = Err(error);
-                    break;
-                }
-            }
-        }
+        let recording = record_screen_and_keys(reader, hwnd, process, plan);
+        // The refresh thread must end even after an error, or the scope never does.
         stop.store(true, Ordering::Relaxed);
-        recording.key_presses = keys.join().expect("the key thread panicked")?;
-        recording.vblanks = vblanks.join().expect("the refresh thread panicked");
-        result.map(|()| recording)
+        let vblanks = vblanks.join().expect("the refresh thread panicked");
+        recording.map(|recording| Recording {
+            vblanks,
+            ..recording
+        })
     })
-    .inspect_err(|_| stop.store(true, Ordering::Relaxed))
 }
 
+fn record_screen_and_keys(
+    reader: &mut ScreenReader,
+    hwnd: isize,
+    process: u32,
+    plan: Plan,
+) -> Result<Recording> {
+    let keys_before = first_key_count(reader, &mut 0)?;
+    let started_at = clock::now();
+    let stopped_at = started_at + clock::ticks(plan.duration);
+    let mut recording = Recording {
+        frequency: clock::frequency(),
+        started_at,
+        stopped_at,
+        keys_before,
+        ..Default::default()
+    };
+    let keys = std::thread::spawn(move || hold_key(hwnd, process, plan, stopped_at));
+
+    // Go on for a moment, so that the last key presses still get their image.
+    let end = stopped_at + clock::ticks(Duration::from_millis(500));
+    while clock::now() < end {
+        recording
+            .frames
+            .extend(next_frame(reader, 100, &mut recording.capture_restarts)?);
+    }
+    (recording.key_presses, recording.key_delays) =
+        keys.join().expect("the key thread panicked")?;
+    Ok(recording)
+}
 /// Waits for the next image and sets the capture up again when Windows took it away.
 pub fn next_frame(
     reader: &mut ScreenReader,
@@ -125,17 +135,25 @@ fn first_key_count(reader: &mut ScreenReader, restarts: &mut u32) -> Result<u64>
     bail!("the window's strip isn't visible, or nothing on the screen changes")
 }
 
-fn hold_key(hwnd: isize, process: u32, plan: Plan, stopped_at: i64) -> Result<Vec<i64>> {
+/// Returns when each key press was posted, and how much later than planned.
+fn hold_key(
+    hwnd: isize,
+    process: u32,
+    plan: Plan,
+    stopped_at: i64,
+) -> Result<(Vec<i64>, Vec<i64>)> {
     let _priority = Priority::raise(THREAD_PRIORITY_HIGHEST);
     let mut key = HeldKey::new(hwnd, process);
-    let mut presses = Vec::new();
+    let (mut presses, mut delays) = (Vec::new(), Vec::new());
     let mut random = 0x9e37_79b9_7f4a_7c15u64;
     let mut due = clock::now();
     while let Some(interval) = plan.key_interval
         && due < stopped_at
     {
         clock::sleep_until(due);
-        presses.push(key.press().context("pressing the key")?);
+        let posted_at = key.press().context("pressing the key")?;
+        presses.push(posted_at);
+        delays.push(posted_at - due);
         random ^= random << 13;
         random ^= random >> 7;
         random ^= random << 17;
@@ -143,7 +161,7 @@ fn hold_key(hwnd: isize, process: u32, plan: Plan, stopped_at: i64) -> Result<Ve
         due += clock::ticks(interval) + (clock::ticks(plan.key_jitter) as f64 * share) as i64;
     }
     key.release()?;
-    Ok(presses)
+    Ok((presses, delays))
 }
 
 fn record_vblanks(output: &Output, stop: &AtomicBool) -> Vec<i64> {

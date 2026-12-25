@@ -1,7 +1,6 @@
 use std::{path::PathBuf, str::FromStr, time::Duration};
 
 use anyhow::{Context as _, Result, anyhow, bail};
-use spike_window::parse_pump;
 
 #[derive(Clone, Debug)]
 pub struct Options {
@@ -17,6 +16,7 @@ pub struct Options {
     pub out: Option<PathBuf>,
     pub samples: Option<PathBuf>,
     pub verify: bool,
+    pub costs: bool,
 }
 
 pub fn parse(mut arguments: impl Iterator<Item = String>) -> Result<Options> {
@@ -32,10 +32,15 @@ pub fn parse(mut arguments: impl Iterator<Item = String>) -> Result<Options> {
         out: None,
         samples: None,
         verify: false,
+        costs: false,
     };
     while let Some(name) = arguments.next() {
         if name == "--verify" {
             options.verify = true;
+            continue;
+        }
+        if name == "--costs" {
+            options.costs = true;
             continue;
         }
         let value = arguments
@@ -47,8 +52,10 @@ pub fn parse(mut arguments: impl Iterator<Item = String>) -> Result<Options> {
             "--rows" => window.rows = number(&value)?,
             "--size" => [window.bounds[2], window.bounds[3]] = pair(&value, 'x')?,
             "--at" => [window.bounds[0], window.bounds[1]] = pair(&value, ',')?,
-            "--pump" => window.pump = parse_pump(&value)?,
-            "--cache" => window.cache_transcript = switch(&value)?,
+            "--pump" => window.pump = value.parse()?,
+            "--priority" => window.priority = value.parse()?,
+            "--reuse" => window.reuse = value.parse()?,
+            "--split-after" => window.split_after = number(&value)?,
             "--rate" => window.tokens_per_second = number(&value)?,
             "--update-ms" => window.update_every = Duration::from_millis(number(&value)?),
             "--message-tokens" => window.message_tokens = pair(&value, '-')?.into(),
@@ -88,12 +95,4 @@ fn pair<T: FromStr>(text: &str, separator: char) -> Result<[T; 2]> {
         .split_once(separator)
         .with_context(|| format!("expected two numbers separated by {separator}, got {text}"))?;
     Ok([number(first)?, number(second)?])
-}
-
-fn switch(text: &str) -> Result<bool> {
-    match text {
-        "on" => Ok(true),
-        "off" => Ok(false),
-        _ => bail!("expected on or off, got {text}"),
-    }
 }
