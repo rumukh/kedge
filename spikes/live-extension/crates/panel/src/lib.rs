@@ -186,6 +186,7 @@ impl PanelView {
         field.turn = turn;
         field.state.clone()
     }
+
     fn draw(&mut self, node: &Node, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         match node {
             Node::Column { gap, children } => {

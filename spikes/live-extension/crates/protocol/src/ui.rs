@@ -154,18 +154,18 @@ impl Node {
     /// children. Measured with `cargo run --release -p spike-panel --example draw` while compilers
     /// kept every core busy. On an idle PC it takes half as long.
     fn drawing_time(&self) -> usize {
-        // Finding out how wide the letters are.
-        let text = |text: &str| 50 + text.len() * 2 / 5;
+        // Finding out how wide they are.
+        let letters = |text: &str| text.len() * 2 / 5;
         match self {
             Self::Column { .. } => 20,
             // Every child gets a box of its own.
             Self::Row { children, .. } => 20 + 20 * children.len(),
-            Self::Text { value, .. } => text(value),
-            Self::Button { label, .. } => 20 + text(label),
+            Self::Text { value, .. } => 50 + letters(value),
+            Self::Button { label, .. } => 70 + letters(label),
             Self::Input {
                 value, placeholder, ..
-            } => 230 + text(value.as_deref().unwrap_or_default()) + text(placeholder) - 50,
-            Self::List { empty, .. } => text(empty),
+            } => 280 + letters(value.as_deref().unwrap_or_default()) + letters(placeholder),
+            Self::List { empty, .. } => 50 + letters(empty),
         }
     }
 }
@@ -270,6 +270,7 @@ impl<'a> Check<'a> {
         Ok(())
     }
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;

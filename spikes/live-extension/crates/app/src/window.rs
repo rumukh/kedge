@@ -313,6 +313,7 @@ fn obey(
     })
     .detach();
 }
+
 fn scale(native: isize, cx: &mut App) -> Option<f32> {
     cx.windows().into_iter().find_map(|window| {
         let scale = window.update(cx, |_, window, _| {

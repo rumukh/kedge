@@ -50,6 +50,9 @@ try {
     Step 'Memory, calls and swaps without a window' { & "$release/examples/costs.exe" }
     Step 'Starting a process' { foreach ($name in 'runtime', 'builder') { $name; & "$release/examples/first_start.exe" "$release/$name.exe" 10 } }
     Step 'Speed of the engine' { & "$release/examples/script.exe" crates/runtime/examples/speed.js }
+    if (Get-Command node -ErrorAction SilentlyContinue) {
+        Step 'The same in Node' { node --version; node crates/runtime/examples/speed.js }
+    }
     Step 'Containment' { cargo test --release -p spike-contain --test limits -- --nocapture --test-threads 1 }
     Step 'End to end' { cargo test --release -p spike-host --test life -- --nocapture --test-threads 1 }
     if ($Linux) {
