@@ -1,0 +1,217 @@
+{
+  "label": "final",
+  "window": [],
+  "first_frame_ms": 643.2639,
+  "idle_before": {
+    "seconds": 30.000555199999997,
+    "cpu": {
+      "percent_of_one_core": 2.4478616060996066,
+      "megacycles_per_second": 68.77675564817628
+    },
+    "memory": {
+      "working_set_mb": 95.41796875,
+      "private_working_set_mb": 47.87109375,
+      "committed_mb": 104.1484375
+    },
+    "frames_drawn_per_second": 1.933297554439926,
+    "rows_laid_out_per_second": 0.0,
+    "editor_layouts_per_second": 1.933297554439926,
+    "system_load_percent": 43.76953125000001
+  },
+  "streaming": {
+    "seconds": 30.0005003,
+    "cpu": {
+      "percent_of_one_core": 27.863926766338963,
+      "megacycles_per_second": 1045.9413141361679
+    },
+    "memory": {
+      "working_set_mb": 109.0703125,
+      "private_working_set_mb": 59.9140625,
+      "committed_mb": 118.87109375
+    },
+    "frames_drawn_per_second": 73.53210706289455,
+    "rows_laid_out_per_second": 89.26517802104787,
+    "editor_layouts_per_second": 1.9666338697691652,
+    "system_load_percent": 47.68554687499999
+  },
+  "typing_while_streaming": {
+    "seconds": 600.528142,
+    "cpu": {
+      "percent_of_one_core": 45.91270584888347,
+      "megacycles_per_second": 1741.1403806050719
+    },
+    "memory": {
+      "working_set_mb": 126.59765625,
+      "private_working_set_mb": 72.4921875,
+      "committed_mb": 137.3984375
+    },
+    "frames_drawn_per_second": 106.56619652639027,
+    "rows_laid_out_per_second": 86.52050814298059,
+    "editor_layouts_per_second": 72.67269749366717,
+    "system_load_percent": 46.41795462232977
+  },
+  "idle_after": {
+    "seconds": 30.0004554,
+    "cpu": {
+      "percent_of_one_core": 2.6041187942828317,
+      "megacycles_per_second": 91.61040056213633
+    },
+    "memory": {
+      "working_set_mb": 123.94921875,
+      "private_working_set_mb": 69.83984375,
+      "committed_mb": 134.328125
+    },
+    "frames_drawn_per_second": 1.9666368131198435,
+    "rows_laid_out_per_second": 0.0,
+    "editor_layouts_per_second": 1.9666368131198435,
+    "system_load_percent": 41.303357626236334
+  },
+  "screen": {
+    "seconds": 600.0,
+    "key_to_present": {
+      "count": 18004,
+      "mean": 17.338622439457826,
+      "p50": 17.2352,
+      "p90": 24.052,
+      "p95": 25.346,
+      "p99": 30.3295,
+      "p999": 39.7684,
+      "max": 89.6708
+    },
+    "key_to_scanout": {
+      "count": 18004,
+      "mean": 27.9265596089758,
+      "p50": 27.8604,
+      "p90": 34.6301,
+      "p95": 35.6166,
+      "p99": 39.8319,
+      "p999": 49.0689,
+      "max": 101.4677
+    },
+    "key_presses": 18004,
+    "keys_missing": 0,
+    "frame_gap": {
+      "count": 35904,
+      "mean": 16.71098625501326,
+      "p50": 16.6798,
+      "p90": 17.5534,
+      "p95": 17.8543,
+      "p99": 18.6902,
+      "p999": 33.094,
+      "max": 99.721
+    },
+    "gaps_over_limit": 2,
+    "worst_gaps": [
+      [
+        99.721,
+        455.69596509999997
+      ],
+      [
+        50.3832,
+        461.0164986
+      ],
+      [
+        49.5967,
+        99.02123660000001
+      ],
+      [
+        49.1028,
+        231.630579
+      ],
+      [
+        48.2317,
+        571.8589263
+      ],
+      [
+        35.4824,
+        390.9291581
+      ],
+      [
+        35.2783,
+        437.6495359
+      ],
+      [
+        34.7497,
+        148.1117437
+      ],
+      [
+        34.6521,
+        465.57287190000005
+      ],
+      [
+        34.422,
+        213.3179849
+      ],
+      [
+        34.2584,
+        371.26232120000003
+      ],
+      [
+        34.2236,
+        435.3991641
+      ],
+      [
+        34.1209,
+        300.8042833
+      ],
+      [
+        33.9525,
+        360.35268829999995
+      ],
+      [
+        33.9273,
+        512.1959466000001
+      ],
+      [
+        33.8432,
+        377.2168825
+      ],
+      [
+        33.8031,
+        96.2537873
+      ],
+      [
+        33.7839,
+        31.734444500000002
+      ],
+      [
+        33.7711,
+        411.3595922
+      ],
+      [
+        33.6922,
+        450.2920575
+      ]
+    ],
+    "frames_per_second": 59.84166666666667,
+    "frames_not_shown": 28045,
+    "unreadable": 0,
+    "updates_missed": 10,
+    "capture_restarts": 0,
+    "refresh_ms": 16.6804,
+    "present_after_vblank": {
+      "count": 35905,
+      "mean": 6.134404105277833,
+      "p50": 6.0411,
+      "p90": 7.1737,
+      "p95": 7.7422,
+      "p99": 9.0073,
+      "p999": 10.7461,
+      "max": 14.0095
+    },
+    "key_timer_late": {
+      "count": 18004,
+      "mean": 0.308281581870694,
+      "p50": 0.3053,
+      "p90": 0.5156,
+      "p95": 0.5429,
+      "p99": 0.6575,
+      "p999": 0.8745,
+      "max": 2.7418
+    }
+  },
+  "rows_at_end": 20507,
+  "tokens_streamed": 120106,
+  "valid": true,
+  "problems": []
+}

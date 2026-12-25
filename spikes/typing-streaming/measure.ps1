@@ -22,7 +22,7 @@ if ($LASTEXITCODE) { throw 'the build failed' }
 
 function Measure-Window([string]$Name, [string]$Arguments = '', [string]$Binary = $exe, [double]$Seconds = 20) {
     if ($Quick) { $Seconds = 3 }
-    $quiet = if ($Quick) { 1 } else { 5 }
+    $quiet = if ($Quick) { 1 } else { 3 }
     $words = @($Arguments.Split(' ', [StringSplitOptions]::RemoveEmptyEntries))
     Write-Host "$(Get-Date -Format HH:mm:ss) $Name"
     & $Binary run --label $Name --seconds $Seconds --settle-seconds $quiet --idle-seconds $quiet `
@@ -75,6 +75,7 @@ if ('compare' -in $Parts) {
 if ('start' -in $Parts) {
     $launches = if ($Quick) { 2 } else { 20 }
     & $exe startup --launches $launches | Tee-Object "$Out\start.txt"
+    if ($GpuiMain) { & $GpuiMain startup --launches $launches | Tee-Object "$Out\main-start.txt" }
 }
 
 if ('build' -in $Parts) {
@@ -106,7 +107,7 @@ $table = Get-ChildItem "$Out\*.json" | ForEach-Object {
         Run = $run.label; Valid = $run.valid
         'p50' = '{0:n1}' -f $screen.key_to_present.p50; 'p99' = '{0:n1}' -f $screen.key_to_present.p99
         'max' = '{0:n1}' -f $screen.key_to_present.max; 'p99 scan-out' = '{0:n1}' -f $screen.key_to_scanout.p99
-        'Largest gap' = '{0:n1}' -f $screen.frame_gap.max; 'Gaps > 50' = $screen.gaps_over_limit
+        'Largest gap' = '{0:n1}' -f $screen.frame_gap.max; 'Gaps > 50 (unsure)' = "$($screen.gaps_over_limit) ($($screen.gaps_unsure))"
         'CPU typing' = '{0:n0} %' -f $typing.cpu.percent_of_one_core
         'CPU streaming' = '{0:n0} %' -f $run.streaming.cpu.percent_of_one_core
         'CPU idle' = '{0:n1} %' -f $run.idle_before.cpu.percent_of_one_core

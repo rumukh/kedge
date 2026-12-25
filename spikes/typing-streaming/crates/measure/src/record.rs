@@ -13,13 +13,16 @@ use windows::Win32::{
     System::{
         Power::{ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED, SetThreadExecutionState},
         Threading::{
-            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY, THREAD_PRIORITY_HIGHEST,
-            THREAD_PRIORITY_NORMAL, THREAD_PRIORITY_TIME_CRITICAL,
+            GetCurrentProcess, GetCurrentThread, HIGH_PRIORITY_CLASS, NORMAL_PRIORITY_CLASS,
+            PROCESS_CREATION_FLAGS, SetPriorityClass, SetThreadPriority, THREAD_PRIORITY,
+            THREAD_PRIORITY_HIGHEST, THREAD_PRIORITY_NORMAL, THREAD_PRIORITY_TIME_CRITICAL,
         },
     },
 };
 
-use crate::{analysis::Recording, clock, keys::HeldKey, screen::ScreenReader};
+use crate::{
+    analysis::Recording, clock, keys::HeldKey, screen::ScreenReader, stalls::record_stalls,
+};
 
 #[derive(Clone, Copy, Debug)]
 pub struct Plan {
@@ -57,18 +60,27 @@ pub fn record(
     plan: Plan,
 ) -> Result<Recording> {
     let _awake = KeepDisplayOn::new();
+    let _process = ProcessPriority::raise();
     let _priority = Priority::raise(THREAD_PRIORITY_TIME_CRITICAL);
     let stop = AtomicBool::new(false);
     let output = Output(reader.output());
 
     std::thread::scope(|scope| {
         let vblanks = scope.spawn(|| record_vblanks(&output, &stop));
+        let stalls = scope.spawn(|| {
+            let _priority = Priority::raise(THREAD_PRIORITY_TIME_CRITICAL);
+            record_stalls(&stop)
+        });
         let recording = record_screen_and_keys(reader, hwnd, process, plan);
-        // The refresh thread must end even after an error, or the scope never does.
+        // Both threads must end even after an error, or the scope never does.
         stop.store(true, Ordering::Relaxed);
         let vblanks = vblanks.join().expect("the refresh thread panicked");
+        let stalls = stalls
+            .join()
+            .expect("the thread that looks for stalls panicked");
         recording.map(|recording| Recording {
             vblanks,
+            stalls,
             ..recording
         })
     })
@@ -95,21 +107,33 @@ fn record_screen_and_keys(
     // Go on for a moment, so that the last key presses still get their image.
     let end = stopped_at + clock::ticks(Duration::from_millis(500));
     while clock::now() < end {
-        recording
-            .frames
-            .extend(next_frame(reader, 100, &mut recording.capture_restarts)?);
+        recover(reader, &mut recording.capture_restarts, |reader| {
+            reader.capture(100)
+        })?;
+        recording.frames.extend(reader.finished(false)?);
     }
+    recording.frames.extend(reader.finished(true)?);
     (recording.key_presses, recording.key_delays) =
         keys.join().expect("the key thread panicked")?;
     Ok(recording)
 }
+
 /// Waits for the next image and sets the capture up again when Windows took it away.
 pub fn next_frame(
     reader: &mut ScreenReader,
     timeout_ms: u32,
     restarts: &mut u32,
 ) -> Result<Option<crate::ScreenFrame>> {
-    match reader.next(timeout_ms) {
+    recover(reader, restarts, |reader| reader.next(timeout_ms)).map(Option::flatten)
+}
+
+/// `None` if Windows took the capture away. It's set up again then.
+fn recover<T>(
+    reader: &mut ScreenReader,
+    restarts: &mut u32,
+    attempt: impl FnOnce(&mut ScreenReader) -> Result<T>,
+) -> Result<Option<T>> {
+    match attempt(reader) {
         Err(error) if ScreenReader::is_lost(&error) => {
             let give_up_at = clock::now() + clock::ticks(Duration::from_secs(5));
             while let Err(error) = reader.restart() {
@@ -121,7 +145,7 @@ pub fn next_frame(
             *restarts += 1;
             Ok(None)
         }
-        other => other,
+        other => other.map(Some),
     }
 }
 
@@ -203,6 +227,29 @@ impl Drop for KeepDisplayOn {
     fn drop(&mut self) {
         // SAFETY: no pointers. Clears the request made above.
         unsafe { SetThreadExecutionState(ES_CONTINUOUS) };
+    }
+}
+
+/// Runs all threads of this program before others. With only the recording threads raised, the
+/// capture now and then got stuck in graphics calls for up to 70 ms and missed updates.
+struct ProcessPriority;
+
+impl ProcessPriority {
+    fn raise() -> Self {
+        Self::set(HIGH_PRIORITY_CLASS);
+        Self
+    }
+
+    fn set(class: PROCESS_CREATION_FLAGS) {
+        // SAFETY: the pseudo handle of the current process is always valid. These classes need no
+        // special rights.
+        let _ = unsafe { SetPriorityClass(GetCurrentProcess(), class) };
+    }
+}
+
+impl Drop for ProcessPriority {
+    fn drop(&mut self) {
+        Self::set(NORMAL_PRIORITY_CLASS);
     }
 }
 

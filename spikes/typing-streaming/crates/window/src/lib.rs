@@ -13,10 +13,11 @@ mod present;
 mod reuse;
 #[cfg(feature = "profiler")]
 pub mod sampler;
+mod start;
 mod transcript;
 
 use std::{
-    cell::Cell,
+    cell::{Cell, Ref, RefCell},
     rc::Rc,
     sync::{
         Arc,
@@ -26,13 +27,17 @@ use std::{
 };
 
 use gpui_kit::{component::ActiveTheme as _, prelude::*, *};
-use spike_measure::marker::{self, Marker};
+use spike_measure::{
+    clock,
+    marker::{self, Marker},
+};
 
 pub use editor::{PromptEditor, Typed};
 pub use present::{Change, PaintPump, Priority, PumpMode, current_thread_id, native_handle};
+pub use start::{Prepared, prepare};
 pub use transcript::{ContentChanged, Reuse, Transcript};
 
-use content::{Piece, Reply};
+use content::{Piece, Reply, Row};
 
 #[derive(Clone, Debug)]
 pub struct Options {
@@ -80,7 +85,8 @@ pub struct SpikeWindow {
     transcript: Entity<Transcript>,
     editor: Entity<PromptEditor>,
     side_panel: Option<AnyView>,
-    frames: Rc<Cell<u32>>,
+    /// When each frame was painted, in clock ticks.
+    painted: Rc<RefCell<Vec<i64>>>,
     pump: Rc<PaintPump>,
     stream: Option<StreamSource>,
 }
@@ -90,6 +96,16 @@ pub struct SpikeWindow {
 /// The window isn't activated, stays above other windows and is drawn at the full rate although
 /// it doesn't have the focus.
 pub fn open(
+    options: Options,
+    cx: &mut App,
+    ready: impl FnOnce(Entity<SpikeWindow>, isize, &mut App) + 'static,
+) {
+    open_prepared(prepare(&options), options, cx, ready);
+}
+
+/// The same with a head start: [`prepare`] was called before GPUI started.
+pub fn open_prepared(
+    prepared: Prepared,
     options: Options,
     cx: &mut App,
     ready: impl FnOnce(Entity<SpikeWindow>, isize, &mut App) + 'static,
@@ -116,7 +132,8 @@ pub fn open(
             let native = native_handle(window).expect("a native window");
             present::keep_on_top(native).expect("the window was just opened");
             handle.set(native);
-            cx.new(|cx| SpikeWindow::new(options, native, window, cx))
+            let rows = prepared.rows.join().expect("the transcript is generated");
+            cx.new(|cx| SpikeWindow::new(options, rows, native, window, cx))
         }
     });
     cx.spawn(async move |cx| {
@@ -127,8 +144,13 @@ pub fn open(
 }
 
 impl SpikeWindow {
-    fn new(options: Options, native: isize, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let rows = content::rows(options.rows);
+    fn new(
+        options: Options,
+        rows: Vec<Row>,
+        native: isize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let transcript =
             cx.new(|cx| Transcript::new(rows, options.reuse, options.split_after, window, cx));
         let editor =
@@ -147,14 +169,13 @@ impl SpikeWindow {
             this.pump.changed(Change::Typed)
         })
         .detach();
-        options.priority.apply();
         let pump = Rc::new(PaintPump::start(native, options.pump));
         Self {
             options,
             transcript,
             editor,
             side_panel: None,
-            frames: Rc::default(),
+            painted: Rc::default(),
             pump,
             stream: None,
         }
@@ -170,7 +191,13 @@ impl SpikeWindow {
 
     /// Frames painted so far, whether or not they were presented.
     pub fn frames(&self) -> u32 {
-        self.frames.get()
+        self.painted.borrow().len() as u32
+    }
+
+    /// When each frame was painted, in clock ticks, whether or not it was presented. The strip
+    /// counts them from 1.
+    pub fn painted(&self) -> Ref<'_, Vec<i64>> {
+        self.painted.borrow()
     }
 
     /// Shows a view to the right of the transcript, or removes it.
@@ -219,15 +246,15 @@ impl SpikeWindow {
     }
 
     fn marker_strip(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let (view, frames, pump) = (cx.entity(), self.frames.clone(), self.pump.clone());
+        let (view, painted, pump) = (cx.entity(), self.painted.clone(), self.pump.clone());
         // Cells are whole physical pixels, whatever the display's scaling.
         canvas(
             |_, _, _| (),
             move |bounds, (), window, cx| {
-                frames.set(frames.get().wrapping_add(1));
+                painted.borrow_mut().push(clock::now());
                 let this = view.read(cx);
                 let content = Marker {
-                    frame: frames.get(),
+                    frame: painted.borrow().len() as u32,
                     keys: this.editor.read(cx).typed(cx) as u32,
                     tokens: this.transcript.read(cx).tokens() as u32,
                 };
@@ -313,10 +340,14 @@ impl StreamSource {
             .spawn({
                 let stop = stop.clone();
                 move || {
+                    // A busy PC must not hold up the test's input.
+                    present::raise_thread_priority();
                     let started = Instant::now();
                     let (mut due, mut sent) = (every, 0);
                     while !stop.load(Ordering::Relaxed) {
                         std::thread::sleep(due.saturating_sub(started.elapsed()));
+                        #[cfg(feature = "profiler")]
+                        costs::note("the simulated stream was late", started + due);
                         let total = (started.elapsed().as_secs_f64() * rate) as u64;
                         let tokens = total - sent;
                         if tokens > 0 {

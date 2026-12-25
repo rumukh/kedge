@@ -230,16 +230,20 @@ impl Shared {
     /// Makes the window's thread draw if needed and present, before any message that waits in its
     /// queue. Returns once that is done, so requests can't pile up. `false` if the window is gone.
     fn paint(&self) -> bool {
+        #[cfg(feature = "profiler")]
+        let start = Instant::now();
         // SAFETY: no pointers. A closed window makes the call fail.
-        unsafe {
+        let open = unsafe {
             RedrawWindow(
                 Some(HWND(self.window as _)),
                 None,
                 None,
                 RDW_INVALIDATE | RDW_UPDATENOW,
             )
-        }
-        .as_bool()
+        };
+        #[cfg(feature = "profiler")]
+        crate::costs::note("a forced paint", start);
+        open.as_bool()
     }
 }
 

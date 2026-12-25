@@ -5,6 +5,8 @@
 
 #![allow(unsafe_code)]
 
+use std::collections::VecDeque;
+
 use anyhow::{Context as _, Result, bail};
 use windows::{
     Win32::{
@@ -12,19 +14,20 @@ use windows::{
         Graphics::{
             Direct3D::D3D_DRIVER_TYPE_UNKNOWN,
             Direct3D11::{
-                D3D11_BOX, D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAP_READ,
-                D3D11_MAPPED_SUBRESOURCE, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC,
-                D3D11_USAGE_STAGING, D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext,
-                ID3D11Texture2D,
+                D3D11_BOX, D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                D3D11_MAP_FLAG_DO_NOT_WAIT, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE,
+                D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING, D3D11CreateDevice,
+                ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
             },
             Dxgi::{
                 Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC},
                 CreateDXGIFactory1, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_WAIT_TIMEOUT,
-                DXGI_OUTDUPL_FRAME_INFO, IDXGIAdapter1, IDXGIFactory1, IDXGIOutput, IDXGIOutput1,
-                IDXGIOutputDuplication, IDXGIResource,
+                DXGI_ERROR_WAS_STILL_DRAWING, DXGI_OUTDUPL_FRAME_INFO, IDXGIAdapter1,
+                IDXGIFactory1, IDXGIOutput, IDXGIOutput1, IDXGIOutputDuplication, IDXGIResource,
             },
             Gdi::{ClientToScreen, HMONITOR, MONITOR_DEFAULTTOPRIMARY, MonitorFromPoint},
         },
+        System::Power::{ES_CONTINUOUS, ES_DISPLAY_REQUIRED, SetThreadExecutionState},
         UI::{
             HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext},
             WindowsAndMessaging::GetClientRect,
@@ -35,6 +38,7 @@ use windows::{
 
 use crate::{
     analysis::ScreenFrame,
+    clock,
     marker::{self, Marker},
 };
 
@@ -42,10 +46,20 @@ use crate::{
 /// isn't known yet.
 const SEARCH: u32 = 64;
 
+/// How many copies of the strip may wait for the GPU. More than a second's worth.
+const COPIES: usize = 90;
+
 /// Makes window coordinates physical pixels, as the screen capture uses them. Call it first.
 pub fn use_physical_pixels() {
     // SAFETY: no pointers. Fails harmlessly if the process already chose.
     let _ = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+}
+
+/// Keeps the display from turning off while nobody uses the PC, for as long as the calling thread
+/// lives.
+pub fn keep_display_on() {
+    // SAFETY: no pointers. Windows drops the request together with the thread.
+    unsafe { SetThreadExecutionState(ES_CONTINUOUS | ES_DISPLAY_REQUIRED) };
 }
 
 /// The physical screen area of a window's content.
@@ -80,6 +94,9 @@ pub struct ScreenReader {
     search_from: (u32, u32),
     strip_pixels: ID3D11Texture2D,
     search_pixels: ID3D11Texture2D,
+    /// Copies of the strip that the GPU may still be working on, oldest first.
+    copies: VecDeque<(ScreenFrame, ID3D11Texture2D)>,
+    unused: Vec<ID3D11Texture2D>,
 }
 
 // SAFETY: the Direct3D device is created without the single-threaded flag, and the reader is
@@ -115,6 +132,10 @@ impl ScreenReader {
             context: context.context("no Direct3D context")?,
             strip_pixels: readable_texture(&device, marker::WIDTH, 1)?,
             search_pixels: readable_texture(&device, marker::WIDTH + SEARCH, SEARCH)?,
+            copies: VecDeque::new(),
+            unused: (0..COPIES)
+                .map(|_| readable_texture(&device, marker::WIDTH, 1))
+                .collect::<Result<_>>()?,
             strip: None,
             search_from: (
                 (x - desktop.left).max(0) as u32,
@@ -147,11 +168,58 @@ impl ScreenReader {
         self.next_with(timeout_ms, |reader, image| reader.hash(image, area))
     }
 
+    /// Waits for the next change of the screen like [`Self::next`], but not for the GPU to copy
+    /// the strip, so that this can't make it miss further changes. [`Self::finished`] has the
+    /// results. The strip must have been found before.
+    pub fn capture(&mut self, timeout_ms: u32) -> Result<()> {
+        let (x, y) = self.strip.context("the strip hasn't been found yet")?;
+        if self.unused.is_empty() {
+            bail!("the graphics card hasn't answered for more than a second");
+        }
+        self.acquire(timeout_ms, |reader, mut frame, image| {
+            let copy = reader.unused.pop().context("no copy is free")?;
+            reader.copy(&image, &copy, x, y, marker::WIDTH, 1)?;
+            // SAFETY: plain COM call. The GPU starts to copy now instead of some time later.
+            unsafe { reader.context.Flush() };
+            frame.marker = None;
+            reader.copies.push_back((frame, copy));
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    /// The captured changes that can be read by now, oldest first. All of them with `wait`.
+    pub fn finished(&mut self, wait: bool) -> Result<Vec<ScreenFrame>> {
+        let mut frames = Vec::new();
+        while let Some((mut frame, copy)) = self.copies.pop_front() {
+            match self.map(&copy, wait, |pixels, _| Marker::from_bgra(pixels))? {
+                Some(marker) => frame.marker = marker,
+                None => {
+                    self.copies.push_front((frame, copy));
+                    break;
+                }
+            }
+            self.unused.push(copy);
+            frames.push(frame);
+        }
+        Ok(frames)
+    }
+
     fn next_with<T>(
         &mut self,
         timeout_ms: u32,
         extra: impl FnOnce(&Self, &ID3D11Texture2D) -> Result<T>,
     ) -> Result<Option<(ScreenFrame, T)>> {
+        self.acquire(timeout_ms, |reader, frame, image| {
+            reader.read(frame, image, extra)
+        })
+    }
+
+    fn acquire<T>(
+        &mut self,
+        timeout_ms: u32,
+        work: impl FnOnce(&mut Self, ScreenFrame, ID3D11Texture2D) -> Result<T>,
+    ) -> Result<Option<T>> {
         let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
         let mut image: Option<IDXGIResource> = None;
         // SAFETY: both out pointers are valid for the call.
@@ -163,29 +231,39 @@ impl ScreenReader {
             Err(error) if error.code() == DXGI_ERROR_WAIT_TIMEOUT => return Ok(None),
             Err(error) => return Err(error.into()),
         }
-        let frame = if info.LastPresentTime == 0 {
+        let frame = ScreenFrame {
+            presented_at: info.LastPresentTime,
+            noticed_at: clock::now(),
+            updates: info.AccumulatedFrames,
+            marker: None,
+        };
+        let result = if frame.presented_at == 0 {
             Ok(None)
         } else {
-            self.read(&info, image, extra).map(Some)
+            image
+                .context("a frame without an image")
+                .and_then(|image| work(self, frame, image.cast()?))
+                .map(Some)
         };
         // SAFETY: a frame is held at this point, and nothing keeps a reference to its image.
         unsafe { self.duplication.ReleaseFrame()? };
-        frame
+        result
     }
 
     fn read<T>(
         &mut self,
-        info: &DXGI_OUTDUPL_FRAME_INFO,
-        image: Option<IDXGIResource>,
+        frame: ScreenFrame,
+        image: ID3D11Texture2D,
         extra: impl FnOnce(&Self, &ID3D11Texture2D) -> Result<T>,
     ) -> Result<(ScreenFrame, T)> {
-        let image: ID3D11Texture2D = image.context("a frame without an image")?.cast()?;
         let marker = match self.strip {
             Some((x, y)) => {
                 self.copy(&image, &self.strip_pixels, x, y, marker::WIDTH, 1)?;
-                let marker = self.map(&self.strip_pixels, |pixels, _| Marker::from_bgra(pixels))?;
+                let marker = self.map(&self.strip_pixels, true, |pixels, _| {
+                    Marker::from_bgra(pixels)
+                })?;
                 // The window may have moved, as it does while Windows animates its opening.
-                match marker {
+                match marker.flatten() {
                     Some(marker) => Some(marker),
                     None => self.search(&image)?,
                 }
@@ -193,14 +271,7 @@ impl ScreenReader {
             None => self.search(&image)?,
         };
         let extra = extra(self, &image)?;
-        Ok((
-            ScreenFrame {
-                presented_at: info.LastPresentTime,
-                updates: info.AccumulatedFrames,
-                marker,
-            },
-            extra,
-        ))
+        Ok((ScreenFrame { marker, ..frame }, extra))
     }
 
     /// Whether an error means that the capture has to be set up again, as after a mode change.
@@ -225,7 +296,7 @@ impl ScreenReader {
             marker::WIDTH + SEARCH,
             SEARCH,
         )?;
-        let found = self.map(&self.search_pixels, |pixels, pitch| {
+        let found = self.map(&self.search_pixels, true, |pixels, pitch| {
             (0..SEARCH).find_map(|y| {
                 (0..SEARCH).find_map(|x| {
                     let row = pixels.get(y as usize * pitch + x as usize * 4..)?;
@@ -233,7 +304,7 @@ impl ScreenReader {
                 })
             })
         })?;
-        Ok(found.map(|(x, y, marker)| {
+        Ok(found.flatten().map(|(x, y, marker)| {
             // Read the middle of the strip from now on.
             self.strip = Some((left + x, top + y + marker::HEIGHT / 2));
             marker
@@ -254,7 +325,7 @@ impl ScreenReader {
             width,
             height,
         )?;
-        self.map(&pixels, |bytes, pitch| {
+        let hash = self.map(&pixels, true, |bytes, pitch| {
             // FNV-1a over whole pixels.
             bytes
                 .chunks(pitch)
@@ -264,7 +335,8 @@ impl ScreenReader {
                     let pixel = u32::from_le_bytes([pixel[0], pixel[1], pixel[2], 0]);
                     (hash ^ u64::from(pixel)).wrapping_mul(0x0100_0000_01b3)
                 })
-        })
+        })?;
+        hash.context("the pixels weren't ready")
     }
 
     fn copy(
@@ -297,16 +369,32 @@ impl ScreenReader {
         Ok(())
     }
 
-    /// Calls `read` with the pixels and the bytes per row.
-    fn map<T>(&self, texture: &ID3D11Texture2D, read: impl FnOnce(&[u8], usize) -> T) -> Result<T> {
+    /// Calls `read` with the pixels and the bytes per row. `None` if the GPU isn't done with them,
+    /// which can't happen with `wait`.
+    fn map<T>(
+        &self,
+        texture: &ID3D11Texture2D,
+        wait: bool,
+        read: impl FnOnce(&[u8], usize) -> T,
+    ) -> Result<Option<T>> {
+        let flags = if wait {
+            0
+        } else {
+            D3D11_MAP_FLAG_DO_NOT_WAIT.0 as u32
+        };
         let mut desc = D3D11_TEXTURE2D_DESC::default();
         let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
         // SAFETY: the texture was created readable, and it stays mapped while the slice, which
         // covers exactly its rows, is in use.
         unsafe {
             texture.GetDesc(&mut desc);
-            self.context
-                .Map(texture, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
+            match self
+                .context
+                .Map(texture, 0, D3D11_MAP_READ, flags, Some(&mut mapped))
+            {
+                Err(error) if error.code() == DXGI_ERROR_WAS_STILL_DRAWING => return Ok(None),
+                other => other?,
+            }
             let pitch = mapped.RowPitch as usize;
             let length = pitch * (desc.Height as usize - 1) + desc.Width as usize * 4;
             let result = read(
@@ -314,7 +402,7 @@ impl ScreenReader {
                 pitch,
             );
             self.context.Unmap(texture, 0);
-            Ok(result)
+            Ok(Some(result))
         }
     }
 

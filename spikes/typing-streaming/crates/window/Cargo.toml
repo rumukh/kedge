@@ -16,8 +16,10 @@ workspace = true
 profiler = [
     "dep:backtrace",
     "gpui-kit/profiler",
+    "windows/Wdk_System_Threading",
     "windows/Win32_System_Diagnostics_Debug",
     "windows/Win32_System_Kernel",
+    "windows/Win32_System_WindowsProgramming",
 ]
 
 [dependencies]
@@ -29,6 +31,7 @@ raw-window-handle.workspace = true
 spike-measure.workspace = true
 windows = { workspace = true, features = [
     "Win32_Foundation",
+    "Win32_Graphics_DirectWrite",
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
     "Win32_System_Threading",

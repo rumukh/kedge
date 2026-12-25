@@ -10,7 +10,8 @@ pub mod marker;
 pub mod process;
 pub mod record;
 pub mod screen;
+pub mod stalls;
 
-pub use analysis::{Analysis, Recording, ScreenFrame, Summary, analyse};
+pub use analysis::{Analysis, Gap, Recording, ScreenFrame, Summary, analyse};
 pub use record::{Plan, record};
 pub use screen::ScreenReader;
