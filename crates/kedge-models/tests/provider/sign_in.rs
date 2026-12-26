@@ -197,29 +197,29 @@ async fn an_interrupted_sign_out_is_finished_at_the_next_start() {
     assert!(computer.kept().is_empty());
 }
 
-/// Otherwise the previous sign-in would come back after signing out.
-#[cfg(unix)]
+/// Otherwise the previous sign-in would come back after signing out. Only Windows refuses to move
+/// a folder because somebody has opened a file in it.
+#[cfg(windows)]
 #[tokio::test]
 async fn nobody_is_signed_out_while_the_previous_sign_in_is_in_the_way() {
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::windows::fs::OpenOptionsExt;
 
     let computer = Computer::new(signed_in());
     let copilot = computer.copilot();
     leave_behind(&computer, "home", "octo-kedge");
     leave_behind(&computer, "home-old", "previous");
-    let kept = computer.folder.path().join(KEPT);
-    let allow = |mode| fs::set_permissions(&kept, fs::Permissions::from_mode(mode)).unwrap();
+    let file = computer.folder.path().join(KEPT).join("home-old");
+    let file = file.join(ACCOUNT);
+    let open = fs::OpenOptions::new().read(true).share_mode(0).open(file);
 
-    allow(0o500);
     copilot.sign_out().await.unwrap_err();
     assert_eq!(copilot.account().await.unwrap().login, "octo-kedge");
 
-    allow(0o700);
+    drop(open.unwrap());
     copilot.sign_out().await.unwrap();
     assert!(computer.kept().is_empty());
     assert_eq!(computer.keyring(), ["octo-user"]);
 }
-
 /// Over SSH, the keyring of the desktop can't be reached.
 #[tokio::test]
 async fn a_token_that_cannot_be_removed_yet_is_not_forgotten() {
