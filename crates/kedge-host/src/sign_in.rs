@@ -2,22 +2,37 @@
 
 use async_trait::async_trait;
 
-/// Shows the user an address and the code to enter there.
-pub type ShowCode = Box<dyn FnOnce(String, String) + Send>;
-
 /// The user's account with whoever serves the models. The errors are for the user, and never
 /// contain a credential.
 #[async_trait]
 pub trait Account: Send + Sync {
-    /// Who is signed in, without asking the user. `None` if nobody is. The name is `None` if
-    /// nobody knows it.
-    async fn find(&self) -> Result<Option<Option<String>>, String>;
+    /// Who is signed in, without asking the user. `None` if nobody is.
+    async fn find(&self) -> Result<Option<SignedIn>, String>;
 
-    /// Signs in and returns who it was. The user can do it on any device.
+    /// Signs in. The user can do it on any device.
     ///
     /// If the future is dropped, nothing has changed.
-    async fn sign_in(&self, show: ShowCode) -> Result<Option<String>, String>;
+    async fn sign_in(&self, user: &mut dyn User) -> Result<SignedIn, String>;
 
-    /// Forgets the account on this machine.
+    /// Forgets the sign-in that was made for Kedge.
     async fn sign_out(&self) -> Result<(), String>;
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SignedIn {
+    /// `None` if nobody knows it.
+    pub account: Option<String>,
+    /// The program whose sign-in this is. `None` if it was made for Kedge.
+    pub through: Option<String>,
+}
+
+/// Whoever is signing in.
+#[async_trait]
+pub trait User: Send {
+    /// Shows an address and the code to enter there.
+    async fn show(&mut self, address: String, code: String);
+
+    /// This computer has no keyring. Asks whether the token may be saved as plain text, in a file
+    /// that only this user can read.
+    async fn allow_plain_text(&mut self) -> bool;
 }

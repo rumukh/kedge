@@ -486,13 +486,45 @@ fn signing_in_shows_a_code() {
         "Open https://example.com/device and enter the code ABCD-1234.\n\
          You're signed in as octocat.\n"
     );
-    assert_eq!(
-        state(),
-        json!({ "state": "signedIn", "account": "octocat" })
-    );
+    let signed_in = json!({ "state": "signedIn", "account": "octocat", "through": null });
+    assert_eq!(state(), signed_in);
     assert_eq!(fine(&rig, &["sign-in"]), "You're signed in as octocat.\n");
-    fine(&rig, &["sign-out"]);
+    let signed_out = fine(&rig, &["sign-out"]);
+    assert!(signed_out.contains("aren't signed in"), "{signed_out}");
     assert_eq!(state()["state"], "signedOut");
+}
+
+#[test]
+fn a_token_is_only_plain_text_if_the_user_agrees() {
+    let rig = Rig::new();
+    // The host keeps the variables of the client that has started it.
+    let mut first = rig.kedge(&["sign-in"]);
+    let done = end(start(first.env(kedge_tests::NO_KEYRING, "1")));
+    assert_eq!(done.code, 1);
+    assert!(done.err.contains("no keyring"), "{done:?}");
+    let state = || json(&rig, &["status"])["host"]["signIn"].take();
+    assert_eq!(state()["state"], "signedOut");
+
+    let agreed = fine(&rig, &["sign-in", "--plain-text"]);
+    assert!(
+        agreed.ends_with("You're signed in as octocat.\n"),
+        "{agreed}"
+    );
+}
+
+#[test]
+fn the_sign_in_of_another_program_is_enough() {
+    let rig = Rig::new();
+    let mut first = rig.kedge(&["list"]);
+    let done = end(start(first.env(kedge_tests::OTHER_SIGN_IN, "1")));
+    assert_eq!(done.code, 0, "{done:?}");
+    let status = || fine(&rig, &["status"]);
+    let other = "You're signed in as hubot through the GitHub CLI.\n";
+    wait_until("the account", || status().contains(other));
+    // Kedge can have its own all the same, and goes back to the other one afterwards.
+    let own = fine(&rig, &["sign-in"]);
+    assert!(own.ends_with("You're signed in as octocat.\n"), "{own}");
+    assert_eq!(fine(&rig, &["sign-out"]), other);
 }
 
 #[test]

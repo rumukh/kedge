@@ -39,7 +39,7 @@ use std::sync::Arc;
 use kedge_core::{model::ModelProvider, tool::Tool};
 
 pub use self::{
-    sign_in::{Account, ShowCode},
+    sign_in::{Account, SignedIn, User},
     start::main,
 };
 
@@ -48,4 +48,8 @@ pub struct Parts {
     pub models: Arc<dyn ModelProvider>,
     pub account: Arc<dyn Account>,
     pub tools: Vec<Arc<dyn Tool>>,
+    /// Called whenever it's likely that a tool is needed soon. It has to return at once.
+    pub warm_up: WarmUp,
 }
+
+pub type WarmUp = Box<dyn Fn() + Send + Sync>;

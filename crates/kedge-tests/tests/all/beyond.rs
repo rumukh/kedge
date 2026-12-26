@@ -128,6 +128,7 @@ async fn the_user_signs_in_through_the_host() {
             (sign_in(it)?
                 == SignIn::SignedIn {
                     account: account.clone(),
+                    through: None,
                 })
             .then_some(())
         })

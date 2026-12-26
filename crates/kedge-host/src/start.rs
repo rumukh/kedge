@@ -57,10 +57,12 @@ Usage: kedge-host
 Environment:
   KEDGE_FOLDER  where everything is kept, instead of the usual folder
   KEDGE_PIPE    the name of the pipe or socket for clients
-  KEDGE_LOG     how much goes into the log, for example `debug`";
+  KEDGE_LOG     how much goes into the log, for example `debug`
+  KEDGE_COPILOT_RUNTIME
+                a `copilot-runtime` to use, instead of downloading the official one";
 
 /// The whole program. Only the parts can differ.
-pub fn main(parts: impl FnOnce(&Place) -> Result<Parts, String>) -> ExitCode {
+pub fn main(parts: impl FnOnce(&Place, &Store) -> Result<Parts, String>) -> ExitCode {
     match std::env::args().nth(1).as_deref() {
         None => {}
         Some("--version" | "-V") => {
@@ -92,9 +94,7 @@ pub fn main(parts: impl FnOnce(&Place) -> Result<Parts, String>) -> ExitCode {
     if let Err(error) = start_log(&place.logs()) {
         eprintln!("Can't write a log: {error}");
     }
-    let stop = CancellationToken::new();
-    let result = parts(&place).map_err(Problem::Other);
-    match result.and_then(|parts| run(&place, parts, stop)) {
+    match run(&place, parts) {
         Ok(()) => ExitCode::SUCCESS,
         Err(Problem::InUse) => {
             tracing::info!("another host is already there");
@@ -109,8 +109,11 @@ pub fn main(parts: impl FnOnce(&Place) -> Result<Parts, String>) -> ExitCode {
     }
 }
 
-/// Runs a host until `stop` fires, a client wants it to end, or the system does.
-fn run(place: &Place, parts: Parts, stop: CancellationToken) -> Result<(), Problem> {
+/// Runs a host until a client or the system wants it to end.
+fn run(
+    place: &Place,
+    parts: impl FnOnce(&Place, &Store) -> Result<Parts, String>,
+) -> Result<(), Problem> {
     let start = Instant::now();
     let runtime = |name: &str, threads: Option<usize>| -> io::Result<Runtime> {
         let mut builder = Builder::new_multi_thread();
@@ -126,11 +129,13 @@ fn run(place: &Place, parts: Parts, stop: CancellationToken) -> Result<(), Probl
     let work = runtime("work", None).map_err(no_threads)?;
 
     let store = open_store(place, &front)?;
+    let parts = parts(place, &store).map_err(Problem::Other)?;
     let settings = Settings::read(&place.folder).unwrap_or_else(|problem| {
         // The user needs a host to repair it.
         tracing::error!("{problem} The host starts without these settings.");
         Settings::default()
     });
+    let stop = CancellationToken::new();
     let host = Host::new(place, store, parts, work.handle().clone(), stop.clone())?;
     let host = Arc::new(host);
     let listener = front.block_on(async { Listener::bind(&place.pipe) });

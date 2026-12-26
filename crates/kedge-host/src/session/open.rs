@@ -257,6 +257,7 @@ impl Open {
         let reports = self.reports.clone();
         match action {
             Action::Ask { id, request } => {
+                (self.host.warm_up)();
                 let asking = work::ask(&self.host, id, request, reports);
                 self.asks.insert(id, asking);
             }

@@ -6,7 +6,7 @@ use kedge_host::Parts;
 use kedge_tests::{FakeAccount, hosts, script::ScriptedModel, tools};
 
 fn main() -> ExitCode {
-    kedge_host::main(|place| {
+    kedge_host::main(|place, _| {
         hosts::write_down(&place.folder).map_err(|error| error.to_string())?;
         let program = std::env::current_exe().map_err(|error| error.to_string())?;
         let probe =
@@ -17,6 +17,7 @@ fn main() -> ExitCode {
             models: Arc::new(ScriptedModel::new(place.folder.join("requests.jsonl"))),
             account: Arc::new(FakeAccount::default()),
             tools: tools::all(place.folder.join("ledger.txt"), probe),
+            warm_up: Box::new(|| {}),
         })
     })
 }

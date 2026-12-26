@@ -29,7 +29,7 @@ use futures_util::{
 };
 use kedge_core::id::SessionId;
 use kedge_link::{
-    extension::{self, Dispatched, Resume, TrustFolder, UseModel},
+    extension::{self, Dispatched, Resume, StartSignIn, TrustFolder, UseModel},
     files,
     pipe::{Lines, Stream},
 };
@@ -375,7 +375,8 @@ impl Client {
                 }
             }
             extension::SIGN_IN => {
-                host.sign_in();
+                let params: StartSignIn = rpc::params(params)?;
+                host.sign_in(params.plain_text);
                 done(reply);
             }
             extension::SIGN_OUT => {

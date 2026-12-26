@@ -51,9 +51,7 @@ pub enum Command {
         prompt: Vec<String>,
     },
     /// Open a session and talk to its agent.
-    Open {
-        session: String,
-    },
+    Open { session: String },
     /// Send a prompt and print the answer.
     Prompt {
         session: String,
@@ -94,9 +92,7 @@ pub enum Command {
     },
     /// Approve the call that the agent wants to make.
     #[command(visible_alias = "allow")]
-    Approve {
-        session: String,
-    },
+    Approve { session: String },
     /// Don't approve it. The agent goes on without it.
     Deny {
         session: String,
@@ -104,13 +100,9 @@ pub enum Command {
         reason: Vec<String>,
     },
     /// Stop the agent. Waiting prompts stay.
-    Stop {
-        session: String,
-    },
+    Stop { session: String },
     /// Go on with a turn that has failed.
-    Resume {
-        session: String,
-    },
+    Resume { session: String },
     /// Show the waiting prompts, or change them.
     Queue {
         session: String,
@@ -137,8 +129,15 @@ pub enum Command {
         #[arg(required = true)]
         sessions: Vec<String>,
     },
-    /// Sign in to GitHub Copilot, to use its models.
-    SignIn,
+    /// Sign in to GitHub Copilot, to use its models. If another program such as the GitHub CLI
+    /// has already done so, that isn't necessary.
+    SignIn {
+        /// If this computer has no keyring, save the token as plain text, in a file that only you
+        /// can read.
+        #[arg(long)]
+        plain_text: bool,
+    },
+    /// Forget the sign-in that was made with `kedge sign-in`.
     SignOut,
     /// Let agents work in a folder and below it without asking, except for commands that can't be
     /// undone.
@@ -147,9 +146,7 @@ pub enum Command {
         folder: Option<PathBuf>,
     },
     /// Take that back.
-    Untrust {
-        folder: Option<PathBuf>,
-    },
+    Untrust { folder: Option<PathBuf> },
     /// Show how the host is doing.
     Status,
     /// End the host. Commands that are running are stopped, and the agents go on when it starts

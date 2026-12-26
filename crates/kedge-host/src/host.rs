@@ -7,6 +7,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use async_trait::async_trait;
 use kedge_core::{
     agent::{Limits, ModelChoice, Setup},
     model::{ModelErrorKind, ModelProvider},
@@ -18,11 +19,15 @@ use kedge_link::{
     place::Place,
 };
 use kedge_store::Store;
-use tokio::{runtime::Handle, sync::Notify, task::AbortHandle};
+use tokio::{
+    runtime::Handle,
+    sync::{Notify, watch},
+    task::AbortHandle,
+};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 use crate::{
-    Parts,
+    Parts, WarmUp,
     hub::Hub,
     models,
     rpc::Fault,
@@ -30,7 +35,7 @@ use crate::{
     sessions::Sessions,
     settings::{Memory, Remembered},
     shared::{About, Root},
-    sign_in::Account,
+    sign_in::{Account, SignedIn, User},
     system,
 };
 
@@ -51,6 +56,8 @@ pub struct Host {
     pub about: About,
     pub models: Arc<dyn ModelProvider>,
     pub tools: Tools,
+    /// Makes the next call start faster.
+    pub warm_up: WarmUp,
     pub sessions: Sessions,
     /// The clients that are connected.
     pub connections: TaskTracker,
@@ -60,7 +67,7 @@ pub struct Host {
     /// Fires when the host is about to end.
     pub stop: CancellationToken,
     account: Arc<dyn Account>,
-    signing_in: Mutex<Option<AbortHandle>>,
+    signing_in: Mutex<Option<SigningIn>>,
     ask_for_models: Notify,
     /// Why there are no models, as of the last answer. `None` until there was one.
     models_answer: Mutex<Option<String>>,
@@ -98,6 +105,7 @@ impl Host {
             remembered,
             models: parts.models,
             tools: Tools::new(parts.tools),
+            warm_up: parts.warm_up,
             sessions: Sessions::default(),
             connections: TaskTracker::new(),
             work,
@@ -249,43 +257,51 @@ impl Host {
     // Signing in.
 
     pub async fn find_account(self: Arc<Self>) {
-        let sign_in = match self.account.find().await {
-            Ok(Some(account)) => SignIn::SignedIn { account },
-            Ok(None) => SignIn::SignedOut { problem: None },
-            Err(problem) => SignIn::SignedOut {
-                problem: Some(problem),
-            },
-        };
+        let sign_in = self.ask_who_is_signed_in().await;
         // The user may have been faster.
         if self.about.get().sign_in == SignIn::Unknown {
             self.about.set_sign_in(&self.hub, sign_in);
         }
     }
 
-    pub fn sign_in(self: &Arc<Self>) {
-        let mut signing_in = self
-            .signing_in
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let is_running = |task: &AbortHandle| !task.is_finished();
-        let is_signed_in = matches!(self.about.get().sign_in, SignIn::SignedIn { .. });
-        if is_signed_in || signing_in.as_ref().is_some_and(is_running) {
+    async fn ask_who_is_signed_in(&self) -> SignIn {
+        match self.account.find().await {
+            Ok(Some(who)) => signed_in(who),
+            Ok(None) => SignIn::SignedOut { problem: None },
+            Err(problem) => SignIn::SignedOut {
+                problem: Some(problem),
+            },
+        }
+    }
+
+    /// `plain_text` says whether the token may be saved without a keyring.
+    pub fn sign_in(self: &Arc<Self>, plain_text: Option<bool>) {
+        let signing_in = self.signing_in.lock();
+        let mut signing_in = signing_in.unwrap_or_else(PoisonError::into_inner);
+        let running = signing_in.as_ref().filter(|it| !it.task.is_finished());
+        if let Some(running) = running {
+            if let Some(answer) = plain_text {
+                let _ = running.plain_text.send(Some(answer));
+            }
+            return;
+        }
+        let before = self.about.get().sign_in;
+        // Someone who shares the sign-in of another program may want one of their own.
+        if matches!(before, SignIn::SignedIn { through: None, .. }) {
             return;
         }
         // Whatever went wrong last time is over. If it goes wrong again, everyone sees it.
         let sign_in = SignIn::SignedOut { problem: None };
         self.about.set_sign_in(&self.hub, sign_in);
+        let (plain_text, answer) = watch::channel(plain_text);
         let host = self.clone();
         let task = self.work.spawn(async move {
-            let show = {
-                let host = host.clone();
-                move |address: String, code: String| {
-                    let waiting = SignIn::Waiting { address, code };
-                    host.about.set_sign_in(&host.hub, waiting);
-                }
+            let mut client = Clients {
+                host: host.clone(),
+                plain_text: answer,
             };
-            let sign_in = match host.account.sign_in(Box::new(show)).await {
-                Ok(account) => SignIn::SignedIn { account },
+            let sign_in = match host.account.sign_in(&mut client).await {
+                Ok(who) => signed_in(who),
                 Err(problem) => SignIn::SignedOut {
                     problem: Some(problem),
                 },
@@ -293,35 +309,75 @@ impl Host {
             host.about.set_sign_in(&host.hub, sign_in);
             host.ask_for_models.notify_one();
         });
-        *signing_in = Some(task.abort_handle());
+        *signing_in = Some(SigningIn {
+            task: task.abort_handle(),
+            plain_text,
+        });
     }
 
     pub async fn sign_out(&self) -> Result<(), Fault> {
         self.stop_signing_in();
         self.account.sign_out().await.map_err(Fault::internal)?;
-        let sign_in = SignIn::SignedOut { problem: None };
+        let sign_in = self.ask_who_is_signed_in().await;
         self.about.set_sign_in(&self.hub, sign_in);
+        self.ask_for_models.notify_one();
         Ok(())
     }
-
     fn stop_signing_in(&self) {
         let mut signing_in = self
             .signing_in
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        if let Some(task) = signing_in.take() {
-            task.abort();
+        if let Some(signing_in) = signing_in.take() {
+            signing_in.task.abort();
         }
     }
 
     /// The server doesn't accept our credentials any more.
     pub fn sign_in_has_ended(&self, problem: &str) {
-        let is_waiting = matches!(self.about.get().sign_in, SignIn::Waiting { .. });
-        if !is_waiting {
+        let sign_in = self.about.get().sign_in;
+        let is_signing_in = matches!(sign_in, SignIn::Waiting { .. } | SignIn::NoKeyring);
+        if !is_signing_in {
             let problem = Some(problem.to_owned());
             let sign_in = SignIn::SignedOut { problem };
             self.about.set_sign_in(&self.hub, sign_in);
         }
+    }
+}
+
+/// An attempt to sign in.
+struct SigningIn {
+    task: AbortHandle,
+    plain_text: watch::Sender<Option<bool>>,
+}
+
+/// All clients together are the user who signs in.
+struct Clients {
+    host: Arc<Host>,
+    plain_text: watch::Receiver<Option<bool>>,
+}
+
+#[async_trait]
+impl User for Clients {
+    async fn show(&mut self, address: String, code: String) {
+        let waiting = SignIn::Waiting { address, code };
+        self.host.about.set_sign_in(&self.host.hub, waiting);
+    }
+
+    async fn allow_plain_text(&mut self) -> bool {
+        if self.plain_text.borrow().is_none() {
+            let asking = SignIn::NoKeyring;
+            self.host.about.set_sign_in(&self.host.hub, asking);
+        }
+        let answer = self.plain_text.wait_for(Option::is_some).await;
+        answer.is_ok_and(|answer| *answer == Some(true))
+    }
+}
+
+fn signed_in(who: SignedIn) -> SignIn {
+    SignIn::SignedIn {
+        account: who.account,
+        through: who.through,
     }
 }
 

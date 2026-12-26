@@ -8,26 +8,51 @@ pub mod ledger;
 pub mod script;
 pub mod tools;
 
+use std::{env, sync::Mutex, time::Duration};
+
 use async_trait::async_trait;
-use kedge_host::{Account, ShowCode};
-use std::{sync::Mutex, time::Duration};
+use kedge_host::{Account, SignedIn, User};
+
+/// With this variable, the fake account behaves like on a computer without a keyring.
+pub const NO_KEYRING: &str = "KEDGE_TEST_NO_KEYRING";
+
+/// With this variable, another program has already signed in.
+pub const OTHER_SIGN_IN: &str = "KEDGE_TEST_OTHER_SIGN_IN";
 
 /// An account that signs in after a moment, like a user who's quick.
 #[derive(Default)]
 pub struct FakeAccount(Mutex<bool>);
 
+impl FakeAccount {
+    fn own() -> SignedIn {
+        SignedIn {
+            account: Some("octocat".into()),
+            through: None,
+        }
+    }
+}
+
 #[async_trait]
 impl Account for FakeAccount {
-    async fn find(&self) -> Result<Option<Option<String>>, String> {
-        let is_signed_in = *self.0.lock().unwrap();
-        Ok(is_signed_in.then(|| Some("octocat".into())))
+    async fn find(&self) -> Result<Option<SignedIn>, String> {
+        if *self.0.lock().unwrap() {
+            return Ok(Some(Self::own()));
+        }
+        Ok(env::var_os(OTHER_SIGN_IN).map(|_| SignedIn {
+            account: Some("hubot".into()),
+            through: Some("the GitHub CLI".into()),
+        }))
     }
 
-    async fn sign_in(&self, show: ShowCode) -> Result<Option<String>, String> {
-        show("https://example.com/device".into(), "ABCD-1234".into());
+    async fn sign_in(&self, user: &mut dyn User) -> Result<SignedIn, String> {
+        let address = "https://example.com/device".into();
+        user.show(address, "ABCD-1234".into()).await;
         tokio::time::sleep(Duration::from_millis(300)).await;
+        if env::var_os(NO_KEYRING).is_some() && !user.allow_plain_text().await {
+            return Err("There's no safe place for the token.".into());
+        }
         *self.0.lock().unwrap() = true;
-        Ok(Some("octocat".into()))
+        Ok(Self::own())
     }
 
     async fn sign_out(&self) -> Result<(), String> {

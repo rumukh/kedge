@@ -16,7 +16,8 @@ use ahp_types::{
 use kedge_link::{
     client::Event,
     extension::{
-        self, HOST, SessionExtra, SignIn, THINKING_LEVEL, TrustFolder, UseModel, select_model,
+        self, HOST, SessionExtra, SignIn, StartSignIn, THINKING_LEVEL, TrustFolder, UseModel,
+        select_model,
     },
     files,
 };
@@ -526,31 +527,49 @@ pub async fn trust(link: &mut Link, folder: &Path, trusted: bool) -> Result<Stri
     Ok(folder)
 }
 
-/// Shows the code, and waits until the user has entered it.
-pub async fn sign_in(link: &mut Link, screen: &mut dyn Screen) -> Result<()> {
-    link.ask_host(extension::SIGN_IN).await?;
+/// Shows the code, and waits until the user has entered it. Returns false if the host needs to
+/// know whether the token may be saved as plain text. Then call this again with the answer.
+pub async fn sign_in(
+    link: &mut Link,
+    screen: &mut dyn Screen,
+    plain_text: Option<bool>,
+) -> Result<bool> {
+    let params = StartSignIn {
+        channel: HOST.into(),
+        plain_text,
+    };
+    let mut has_begun = link.host().sign_in == SignIn::NoKeyring;
+    link.request::<Value>(extension::SIGN_IN, params).await?;
     let mut shown = None;
     loop {
         let state = link.host().sign_in.clone();
         match &state {
             SignIn::SignedIn { .. } => {
                 screen.note(&describe_sign_in(&state));
-                return Ok(());
+                return Ok(true);
             }
             SignIn::SignedOut {
                 problem: Some(problem),
             } => return Err(problem.clone()),
-            SignIn::SignedOut { problem: None } if shown.is_some() => {
+            SignIn::SignedOut { problem: None } if has_begun => {
                 return Err("Somebody has cancelled it.".into());
             }
+            SignIn::NoKeyring if plain_text.is_none() => return Ok(false),
             SignIn::Waiting { address, code } if shown.as_ref() != Some(&state) => {
                 screen.note(&format!("Open {address} and enter the code {code}."));
+                has_begun = true;
                 shown = Some(state);
             }
             _ => {}
         }
         link.next().await?;
     }
+}
+
+/// Returns who's signed in now. It may be somebody whom another program has signed in.
+pub async fn sign_out(link: &mut Link) -> Result<String> {
+    link.ask_host(extension::SIGN_OUT).await?;
+    Ok(describe_sign_in(&link.host().sign_in))
 }
 
 pub fn describe_sign_in(state: &SignIn) -> String {
@@ -565,13 +584,15 @@ pub fn describe_sign_in(state: &SignIn) -> String {
         SignIn::Waiting { address, code } => {
             format!("Waiting for you to enter the code {code} at {address}.")
         }
-        SignIn::SignedIn { account: None } => "You're signed in.".into(),
-        SignIn::SignedIn {
-            account: Some(account),
-        } => format!("You're signed in as {account}."),
+        SignIn::NoKeyring => "Waiting for you to say where the token may be saved.".into(),
+        SignIn::SignedIn { account, through } => {
+            let account = account.as_ref().map(|account| format!(" as {account}"));
+            let through = through.as_ref().map(|other| format!(" through {other}"));
+            let (account, through) = (account.unwrap_or_default(), through.unwrap_or_default());
+            format!("You're signed in{account}{through}.")
+        }
     }
 }
-
 fn ago(time: &str) -> String {
     let Ok(time) = time.parse::<jiff::Timestamp>() else {
         return String::new();

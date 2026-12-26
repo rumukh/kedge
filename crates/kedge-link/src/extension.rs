@@ -146,19 +146,34 @@ pub enum SignIn {
         problem: Option<String>,
     },
     /// The user has to enter the code at this address, on any device.
-    Waiting {
-        address: String,
-        code: String,
-    },
+    Waiting { address: String, code: String },
+    /// This computer has no keyring, and the host waits for another [`SIGN_IN`] that says whether
+    /// plain text is fine.
+    NoKeyring,
     SignedIn {
         account: Option<String>,
+        /// The program whose sign-in Kedge shares, such as "the GitHub CLI". Missing if it's
+        /// Kedge's own.
+        through: Option<String>,
     },
 }
 
-/// A request to [`HOST`] without other parameters. It's answered at once, and [`SignIn`] shows how
-/// it goes on. If the user is signing in already, nothing happens.
+/// A request to [`HOST`] with [`StartSignIn`]. It's answered at once, and [`SignIn`] shows how it
+/// goes on. If the user is signing in already, that goes on.
 pub const SIGN_IN: &str = "x-kedge/signIn";
-/// A request to [`HOST`] without other parameters. Also ends an attempt to sign in.
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StartSignIn {
+    pub channel: Uri,
+    /// If this computer has no keyring: whether the token may be saved as plain text, in a file
+    /// that only this user can read. Without an answer, the host asks with [`SignIn::NoKeyring`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plain_text: Option<bool>,
+}
+
+/// A request to [`HOST`] without other parameters. Also ends an attempt to sign in. If Kedge has
+/// no sign-in of its own, it uses the one of another program again, if there is one.
 pub const SIGN_OUT: &str = "x-kedge/signOut";
 
 /// A request to [`HOST`] with [`TrustFolder`].

@@ -12,7 +12,7 @@ use std::{
 };
 
 use ahp_types::state::SessionStatus;
-use kedge_link::{client::Event, extension, place::Place};
+use kedge_link::{client::Event, place::Place};
 use rustyline::{Config, DefaultEditor, ExternalPrinter, error::ReadlineError};
 use tokio::sync::{
     mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel},
@@ -22,7 +22,7 @@ use uuid::Uuid;
 
 use crate::{
     link::{Link, Result, Talk},
-    once::{self, DONE, NEEDS_APPROVAL, read_answer},
+    once::{self, DONE, NEEDS_APPROVAL, NO_KEYRING, read_answer},
     screen::Console,
     transcript::{Progress, Screen, question, show_turn},
     work::{self, End, Prompt},
@@ -339,8 +339,17 @@ impl Chatting {
                 let folder = work::trust(link, &folder, command == "trust").await?;
                 self.console.note(&format!("Done: {folder}"));
             }
-            "sign-in" => work::sign_in(link, &mut self.console).await?,
-            "sign-out" => drop(link.ask_host(extension::SIGN_OUT).await?),
+            "sign-in" => {
+                let plain_text = (rest == "plain-text").then_some(true);
+                if !work::sign_in(link, &mut self.console, plain_text).await? {
+                    let allow = "`/sign-in plain-text` allows that.";
+                    self.console.note(&format!("{NO_KEYRING} {allow}"));
+                }
+            }
+            "sign-out" => {
+                let state = work::sign_out(link).await?;
+                self.console.note(&state);
+            }
             "wait" => {
                 let (progress, console) = (&mut self.progress, &mut self.console);
                 work::wait(link, talk, None, false, progress, console).await?;

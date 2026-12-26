@@ -21,6 +21,9 @@ use crate::{
     work::{self, Answer, End, Prompt},
 };
 
+pub const NO_KEYRING: &str = "This computer has no keyring for the token. Kedge can only save it \
+                              as plain text, in a file that nobody but you can read.";
+
 pub const DONE: u8 = 0;
 pub const NEEDS_APPROVAL: u8 = 3;
 const FAILED: u8 = 4;
@@ -183,8 +186,8 @@ async fn obey(link: &mut Link, command: Command, json: bool) -> Result<u8> {
                 work::delete(link, &talk).await?;
             }
         }
-        Command::SignIn => work::sign_in(link, &mut Page).await?,
-        Command::SignOut => drop(link.ask_host(extension::SIGN_OUT).await?),
+        Command::SignIn { plain_text } => sign_in(link, plain_text).await?,
+        Command::SignOut => line(&work::sign_out(link).await?),
         Command::Trust { folder } => trust(link, folder, true).await?,
         Command::Untrust { folder } => trust(link, folder, false).await?,
         Command::Status => status(link, json).await?,
@@ -448,6 +451,24 @@ async fn trust(link: &mut Link, folder: Option<PathBuf>, trusted: bool) -> Resul
     };
     line(&format!("{now}: {folder}"));
     Ok(())
+}
+
+async fn sign_in(link: &mut Link, plain_text: bool) -> Result<()> {
+    if work::sign_in(link, &mut Page, plain_text.then_some(true)).await? {
+        return Ok(());
+    }
+    if !has_user() {
+        link.ask_host(extension::SIGN_OUT).await?;
+        return Err(format!("{NO_KEYRING} `--plain-text` allows that."));
+    }
+    eprint!("{NO_KEYRING} Is that fine? ");
+    let mut answer = String::new();
+    let read = io::stdin().read_line(&mut answer);
+    read.map_err(|error| format!("Can't read your answer: {error}."))?;
+    let is_fine = read_answer(&answer).is_some_and(|answer| answer.is_ok());
+    work::sign_in(link, &mut Page, Some(is_fine))
+        .await
+        .map(drop)
 }
 
 async fn status(link: &mut Link, json: bool) -> Result<()> {

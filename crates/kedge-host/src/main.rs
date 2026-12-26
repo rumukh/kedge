@@ -1,58 +1,90 @@
 //! The background process that runs the agents. See the library for how it works.
 
-use std::{process::ExitCode, sync::Arc};
+use std::{env, process::ExitCode, sync::Arc};
 
 use async_trait::async_trait;
-use kedge_core::model::{
-    ModelError, ModelErrorKind, ModelInfo, ModelProvider, ModelRequest, ReplyStream,
+use kedge_core::model::ModelErrorKind;
+use kedge_host::{Account, Parts, SignedIn, User};
+use kedge_link::place::Place;
+use kedge_models::{
+    Provider,
+    copilot::{self, Copilot, DeviceCode, Options, SignInSource},
 };
-use kedge_host::{Account, Parts, ShowCode};
+use kedge_store::Store;
+use kedge_tools::Tools;
 
 fn main() -> ExitCode {
-    kedge_host::main(|_| {
-        Ok(Parts {
-            models: Arc::new(NotYet),
-            account: Arc::new(NotYet),
-            tools: Vec::new(),
-        })
+    kedge_host::main(parts)
+}
+
+fn parts(place: &Place, store: &Store) -> Result<Parts, String> {
+    let mut options = Options::new(place.folder.join("copilot"));
+    options.runtime = env::var_os("KEDGE_COPILOT_RUNTIME").map(Into::into);
+    let copilot = Copilot::with_options(options);
+    let models = Provider::new(copilot.clone(), store.blobs());
+
+    // Everything in the folder except `scratch`, where agents may write.
+    let own = [
+        "blobs",
+        "copilot",
+        "host.json",
+        "index.db",
+        "sessions",
+        "settings.json",
+        "websocket-key",
+    ];
+    let tools = Tools::new(own.map(|name| place.folder.join(name)).into())?;
+    Ok(Parts {
+        models: Arc::new(models.map_err(|error| error.message)?),
+        account: Arc::new(CopilotAccount(copilot)),
+        tools: tools.all().to_vec(),
+        warm_up: Box::new(move || tools.warm_up()),
     })
 }
 
-/// Stands in for the parts that are still being built.
-struct NotYet;
-
-const NOT_YET: &str = "This version of Kedge can't use any models yet.";
+struct CopilotAccount(Copilot);
 
 #[async_trait]
-impl ModelProvider for NotYet {
-    async fn models(&self) -> Result<Vec<ModelInfo>, ModelError> {
-        Err(not_yet())
+impl Account for CopilotAccount {
+    async fn find(&self) -> Result<Option<SignedIn>, String> {
+        match self.0.account().await {
+            Ok(account) => Ok(Some(signed_in(account))),
+            Err(error) if error.kind == ModelErrorKind::SignInNeeded => Ok(None),
+            Err(error) => Err(error.message),
+        }
     }
 
-    async fn reply(&self, _: ModelRequest) -> Result<ReplyStream, ModelError> {
-        Err(not_yet())
-    }
-}
-
-fn not_yet() -> ModelError {
-    ModelError {
-        kind: ModelErrorKind::Rejected,
-        message: NOT_YET.into(),
-        retry_after: None,
-    }
-}
-
-#[async_trait]
-impl Account for NotYet {
-    async fn find(&self) -> Result<Option<Option<String>>, String> {
-        Ok(None)
-    }
-
-    async fn sign_in(&self, _: ShowCode) -> Result<Option<String>, String> {
-        Err(NOT_YET.into())
+    async fn sign_in(&self, user: &mut dyn User) -> Result<SignedIn, String> {
+        let account = self.0.sign_in(&mut Person(user)).await;
+        account.map(signed_in).map_err(|error| error.message)
     }
 
     async fn sign_out(&self) -> Result<(), String> {
-        Ok(())
+        self.0.sign_out().await.map_err(|error| error.message)
+    }
+}
+
+fn signed_in(account: copilot::Account) -> SignedIn {
+    SignedIn {
+        account: Some(account.login),
+        through: match account.source {
+            SignInSource::Kedge => None,
+            SignInSource::Copilot => Some("GitHub Copilot's own programs".into()),
+            SignInSource::GitHubCli => Some("the GitHub CLI".into()),
+            SignInSource::Other(name) => Some(name),
+        },
+    }
+}
+
+struct Person<'a>(&'a mut dyn User);
+
+#[async_trait]
+impl copilot::SignIn for Person<'_> {
+    async fn show(&mut self, code: DeviceCode) {
+        self.0.show(code.url, code.code).await;
+    }
+
+    async fn allow_plain_text(&mut self) -> bool {
+        self.0.allow_plain_text().await
     }
 }
