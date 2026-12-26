@@ -39,6 +39,9 @@ use uuid::Uuid;
 
 const FOLDER: &str = "KEDGE_KILL_FOLDER";
 const SESSIONS: usize = 3;
+/// How many prompts a session may have left before it gets more, so that they don't pile up on a
+/// slow disk.
+const MOST_OPEN: usize = 4;
 
 fn session_id(number: usize) -> SessionId {
     SessionId(Uuid::from_u128(0x5e55_0000 + number as u128))
@@ -72,6 +75,8 @@ fn the_host() {
     let Some(folder) = std::env::var_os(FOLDER) else {
         return;
     };
+    // The test harness has started a line that it only ends after the test.
+    say(String::new());
     let folder = PathBuf::from(folder);
     let store = Store::open(&folder.join("store"), Duration::from_secs(10)).unwrap();
     let (senders, receivers): (Vec<_>, Vec<_>) = (0..SESSIONS).map(|_| mpsc::channel()).unzip();
@@ -276,7 +281,6 @@ fn fnv(text: &str) -> u64 {
 
 struct Host {
     process: Child,
-    heard: Arc<Mutex<Heard>>,
 }
 
 #[derive(Default)]
@@ -284,6 +288,8 @@ struct Heard {
     saved: HashSet<(usize, String)>,
     /// Sessions that had nothing to do when they last said something.
     idle: HashSet<usize>,
+    /// How many prompts each session got since then.
+    open: [usize; SESSIONS],
 }
 
 impl Host {
@@ -297,10 +303,9 @@ impl Host {
             .spawn()
             .unwrap();
         let lines = BufReader::new(process.stdout.take().unwrap()).lines();
-        let shared = heard.clone();
         thread::spawn(move || {
             for line in lines.map_while(Result::ok) {
-                let mut heard = shared.lock().unwrap();
+                let mut heard = heard.lock().unwrap();
                 let words: Vec<&str> = line.split(' ').collect();
                 match words[..] {
                     ["saved", session, prompt] => {
@@ -309,13 +314,15 @@ impl Host {
                         heard.idle.remove(&session);
                     }
                     ["idle", session] => {
-                        heard.idle.insert(session.parse().unwrap());
+                        let session = session.parse().unwrap();
+                        heard.idle.insert(session);
+                        heard.open[session] = 0;
                     }
                     _ => {}
                 }
             }
         });
-        Self { process, heard }
+        Self { process }
     }
 
     /// May fail, because the host can be gone at any time.
@@ -324,10 +331,13 @@ impl Host {
             let _ = writeln!(input, "{session} {prompt}");
         }
     }
+}
 
-    fn kill(mut self) {
-        self.process.kill().unwrap();
-        self.process.wait().unwrap();
+/// Kills it.
+impl Drop for Host {
+    fn drop(&mut self) {
+        let _ = self.process.kill();
+        let _ = self.process.wait();
     }
 }
 
@@ -352,40 +362,57 @@ fn killing_the_process_loses_nothing_and_repeats_nothing() {
         let mut host = Host::start(folder.path(), heard.clone());
         resend(&mut host, &sent, &heard);
         let end = Instant::now() + Duration::from_millis(30 + random(400));
-        // As many as it can handle in this time, so that they don't pile up.
         let mut left = 5;
         while Instant::now() < end {
-            if left > 0 {
+            let session = random(SESSIONS as u64) as usize;
+            let open = heard.lock().unwrap().open[session];
+            if left > 0 && open < MOST_OPEN {
                 left -= 1;
-                let session = random(SESSIONS as u64) as usize;
                 let prompt = PromptId::new().0.to_string();
+                heard.lock().unwrap().open[session] += 1;
                 host.send(session, &prompt);
                 sent.push((session, prompt));
             }
             thread::sleep(Duration::from_millis(random(12)));
         }
-        host.kill();
+        drop(host);
     }
 
     // Now in peace.
     let mut host = Host::start(folder.path(), heard.clone());
     resend(&mut host, &sent, &heard);
-    let start = Instant::now();
+    let mut progress = (0, Instant::now());
     loop {
         thread::sleep(Duration::from_millis(50));
-        let heard = host.heard.lock().unwrap();
-        if heard.saved.len() == sent.len() && heard.idle.len() == SESSIONS {
+        let heard = heard.lock().unwrap();
+        let (saved, idle) = (heard.saved.len(), &heard.idle);
+        if saved == sent.len() && idle.len() == SESSIONS {
             break;
         }
+        let end = host.process.try_wait().unwrap();
+        assert!(end.is_none(), "the host died by itself: {end:?}");
+        // On a slow disk, this can take long. But something has to happen.
+        let written = written(folder.path());
+        if written != progress.0 {
+            progress = (written, Instant::now());
+        }
         assert!(
-            start.elapsed() < Duration::from_secs(120),
-            "it never gets done"
+            progress.1.elapsed() < Duration::from_secs(60),
+            "it's stuck with {saved} of {} prompts saved, only {idle:?} have nothing to do",
+            sent.len()
         );
     }
-    host.kill();
+    drop(host);
 
     let counts = check(folder.path(), &sent);
     println!("{kills} kills, {} prompts, {counts}", sent.len());
+}
+
+/// The size of everything that requests and commands leave behind.
+fn written(folder: &Path) -> u64 {
+    let files = fs::read_dir(folder).unwrap();
+    let sizes = files.map(|file| file.unwrap().metadata().map_or(0, |file| file.len()));
+    sizes.sum()
 }
 
 /// What wasn't acknowledged, plus some that were, as if the answer had got lost.
