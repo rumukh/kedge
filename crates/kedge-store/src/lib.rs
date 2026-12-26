@@ -1,0 +1,86 @@
+//! Sessions on disk.
+//!
+//! [`Store`] is the folder with everything in it, [`Session`] is an agent whose every step is
+//! saved, and [`Reader`] shows what a session contains without running it.
+//!
+//! All calls block until the disk is done, so don't make them on an async thread. A session is
+//! used by one owner at a time, but several can be used at once on different threads.
+//!
+//! ```text
+//! <folder>/
+//!   lock               held by the host that uses the folder
+//!   index.db           the list of sessions, can be rebuilt from the session files
+//!   sessions/<id>.db   one SQLite file per session
+//!   blobs/ab/abcd…     images and other large content, named after its hash
+//!   scratch/<id>/      files that tools leave for the session
+//! ```
+
+mod blobs;
+mod disk;
+mod file;
+mod index;
+mod reader;
+mod row;
+mod session;
+mod store;
+
+use std::{collections::BTreeMap, path::PathBuf};
+
+use kedge_core::{
+    agent::{ModelChoice, Status},
+    id::SessionId,
+    time::Timestamp,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+pub use self::{reader::Reader, session::Session, store::Store};
+
+#[derive(Clone, Debug)]
+pub struct NewSession {
+    pub id: SessionId,
+    pub title: String,
+    pub folder: PathBuf,
+    pub model: ModelChoice,
+}
+
+/// What a list of sessions shows.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SessionInfo {
+    pub id: SessionId,
+    pub title: String,
+    pub folder: PathBuf,
+    pub created: Timestamp,
+    /// When something was last saved.
+    pub changed: Timestamp,
+    pub status: Status,
+    /// The host's own values, such as whether the user has read the last reply.
+    #[serde(default)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Listed {
+    /// Mostly empty if the session is damaged and nobody has seen it before.
+    pub info: SessionInfo,
+    /// Why the session can't be opened. Its file is still there.
+    pub damaged: Option<String>,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum StoreError {
+    #[error("There's no such session.")]
+    NotFound,
+    #[error("A session with this ID already exists.")]
+    AlreadyExists,
+    #[error("This session is already open.")]
+    AlreadyOpen,
+    /// The session is set aside. Its file is unchanged.
+    #[error("The file of this session is damaged: {0}")]
+    Damaged(String),
+    #[error("Another Kedge host is using this folder.")]
+    InUse,
+    /// The disk is full, a file is locked or the like. It may work later.
+    #[error("The disk didn't do what it should: {0}")]
+    Disk(String),
+}

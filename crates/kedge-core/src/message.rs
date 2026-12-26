@@ -4,7 +4,7 @@
 //! rename or remove anything. The enums use serde's default form on purpose, because [`RawValue`]
 //! doesn't survive the other ones.
 
-use std::sync::Arc;
+use std::{ops::AddAssign, sync::Arc};
 
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
@@ -118,6 +118,23 @@ pub struct Usage {
     pub output: u64,
     /// What the server says the request cost.
     pub cost: Option<Cost>,
+}
+
+impl AddAssign for Usage {
+    fn add_assign(&mut self, more: Self) {
+        self.input += more.input;
+        self.cache_read += more.cache_read;
+        self.cache_write += more.cache_write;
+        self.output += more.output;
+        self.cost = match (self.cost, more.cost) {
+            (Some(cost), Some(more)) if cost.unit == more.unit => Some(Cost {
+                nanos: cost.nanos + more.nanos,
+                unit: cost.unit,
+            }),
+            // Different units don't add up, so only the last one counts.
+            (cost, more) => more.or(cost),
+        };
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

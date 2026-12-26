@@ -1,0 +1,1208 @@
+//! What happens next in a session.
+//!
+//! Every input first changes the state ([`Agent::take`]), then [`Agent::advance`] does whatever
+//! is possible now. That part only looks at the state, never at the input. So an agent that was
+//! restored in the middle of anything goes on by itself.
+
+use std::{collections::HashMap, time::Duration};
+
+use serde_json::Value;
+
+use super::{
+    ContextUse, Setup, Status,
+    context::{self, Plan},
+    ids::Ids,
+    input::{Decision, Delivery, Input, ModelChoice, Prompt, Refusal, Taken},
+    output::{Action, Event, Output, Step, Work},
+    record::{
+        CallEnd, CallEnded, Entry, Failure, FailureKind, LeftOut, NoteReason, Record, Stretch,
+        TurnEnd,
+    },
+    reply::{Draft, Settled},
+    state::{About, KnownPrompt, Phase, PlannedCall, RunningTurn, State, tool_calls},
+    turn::{Call, CallState, Item},
+    words,
+};
+use crate::{
+    id::{ExecutionId, PromptId, RequestId, SessionId},
+    message::{AssistantMessage, AssistantPart, Part, StopReason, ToolCall, Usage, UserMessage},
+    model::{ModelError, ModelErrorKind, ModelRequest, ReplyEvent},
+    time::Timestamp,
+    tool::{CallCheck, ToolOutcome},
+};
+
+/// How often the context gets smaller because the server says it's too long.
+const MOST_SQUEEZES: u32 = 4;
+/// How many replies in a row may hit the output limit before a single call is complete.
+const MOST_CUT_OFF: u32 = 3;
+const LONGEST_PAUSE: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+/// If the clock is set back by more than this, waits are over.
+const CLOCK_TOLERANCE: Duration = Duration::from_secs(60);
+
+/// The loop of one session. See the [module documentation](super).
+#[derive(Debug)]
+pub struct Agent {
+    session: SessionId,
+    setup: Setup,
+    ids: Ids,
+    /// Follows from the records.
+    state: State,
+    /// What this process is doing at the moment. A crash ends it.
+    live: Live,
+}
+
+#[derive(Debug, Default)]
+struct Live {
+    held: bool,
+    asking: Option<Asking>,
+    work: HashMap<ExecutionId, Progress>,
+    /// When the host wakes us.
+    wake: Option<Timestamp>,
+}
+
+#[derive(Debug)]
+struct Asking {
+    purpose: Purpose,
+    draft: Draft,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Purpose {
+    Reply,
+    Summary,
+}
+
+#[derive(Debug)]
+enum Progress {
+    Checking,
+    Checked(CallCheck),
+    Running { cancelled: Option<Cancelled> },
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Cancelled {
+    ByUser,
+    ForRestart,
+}
+
+/// Everything that was saved about a session, as far as an agent needs it.
+#[derive(Clone, Debug, Default)]
+pub struct Saved {
+    /// Every prompt that was ever accepted.
+    pub prompts: Vec<KnownPrompt>,
+    /// All records from the last [`Record::StretchStarted`] on, or from the beginning if there is
+    /// none.
+    pub entries: Vec<Entry>,
+}
+
+#[derive(Clone, Copy, Debug, thiserror::Error)]
+#[error("the session has no beginning")]
+pub struct NoBeginning;
+
+/// Collects what follows from an input.
+struct Effects {
+    now: Timestamp,
+    records: Vec<Entry>,
+    events: Vec<Event>,
+    actions: Vec<Action>,
+    /// A new prompt. Clients haven't seen it waiting yet.
+    arrived: Option<PromptId>,
+}
+
+impl Effects {
+    fn new(now: Timestamp) -> Self {
+        Self {
+            now,
+            records: Vec::new(),
+            events: Vec::new(),
+            actions: Vec::new(),
+            arrived: None,
+        }
+    }
+
+    fn into_step(self, answer: Result<Taken, Refusal>) -> Step {
+        Step {
+            records: self.records,
+            output: Output {
+                answer,
+                events: self.events,
+                actions: self.actions,
+            },
+        }
+    }
+}
+
+enum Next {
+    /// Something has changed, so look again.
+    Again,
+    /// Nothing more to do until something is reported, or until this time.
+    Wait(Option<Timestamp>),
+}
+
+impl Agent {
+    /// Starts a new session, [on hold](Input::Hold).
+    ///
+    /// `seed` is for the IDs that the agent chooses. It should be random, except in tests.
+    pub fn new(
+        session: SessionId,
+        model: ModelChoice,
+        setup: Setup,
+        seed: u64,
+        now: Timestamp,
+    ) -> (Self, Step) {
+        let state = State::new(model.clone(), []);
+        let mut agent = Self::with(session, state, setup, seed);
+        let mut fx = Effects::new(now);
+        agent.save(&mut fx, Record::ModelChosen(model));
+        (agent, fx.into_step(Ok(Taken::Done)))
+    }
+
+    /// Goes on with a saved session, [on hold](Input::Hold).
+    ///
+    /// Calls that were running have an unknown outcome now. The step says so.
+    pub fn restore(
+        session: SessionId,
+        saved: Saved,
+        setup: Setup,
+        seed: u64,
+        now: Timestamp,
+    ) -> Result<(Self, Step), NoBeginning> {
+        let model = match saved.entries.first().map(|entry| &entry.record) {
+            Some(Record::ModelChosen(model)) => model.clone(),
+            Some(Record::StretchStarted(stretch)) => stretch.carried.model.clone(),
+            _ => return Err(NoBeginning),
+        };
+        let mut state = State::new(model, saved.prompts);
+        for entry in &saved.entries {
+            state.apply(entry.at, &entry.record);
+        }
+        let mut agent = Self::with(session, state, setup, seed);
+        let mut fx = Effects::new(now);
+        agent.settle_lost_calls(&mut fx);
+        Ok((agent, fx.into_step(Ok(Taken::Done))))
+    }
+
+    fn with(session: SessionId, state: State, setup: Setup, seed: u64) -> Self {
+        Self {
+            session,
+            setup,
+            ids: Ids::new(seed),
+            state,
+            live: Live {
+                held: true,
+                ..Live::default()
+            },
+        }
+    }
+
+    pub fn handle(&mut self, now: Timestamp, input: Input) -> Step {
+        let mut fx = Effects::new(now);
+        let answer = self.take(&mut fx, input);
+        self.advance(&mut fx);
+        // A prompt that started at once was never seen waiting.
+        if let Some(prompt) = fx.arrived.and_then(|id| self.find_waiting(id))
+            && prompt.delivery != Delivery::Note
+        {
+            fx.events.insert(0, Event::PromptWaiting(prompt.clone()));
+        }
+        fx.into_step(answer)
+    }
+
+    /// Counts from the next request on, see [`Setup`].
+    pub fn set_setup(&mut self, setup: Setup) {
+        self.setup = setup;
+    }
+
+    // What others may want to know.
+
+    pub fn status(&self) -> Status {
+        let is_open = |call: &PlannedCall| matches!(call.phase, Phase::Asked { .. });
+        match (&self.state.carried.turn, &self.state.carried.failed) {
+            (Some(_), _) if self.state.calls.iter().any(is_open) => Status::NeedsApproval,
+            (Some(_), _) => Status::Working,
+            (None, Some(_)) => Status::Failed,
+            (None, None) => Status::Idle,
+        }
+    }
+
+    /// Whether a turn is running or would start by itself. Then the session has to be opened
+    /// again after a restart.
+    pub fn is_unfinished(&self) -> bool {
+        self.state.carried.turn.is_some() || self.state.next_prompt().is_some()
+    }
+
+    /// Whether nothing is running: no request, no call. On hold, this means that the session can
+    /// be closed and handed over.
+    pub fn is_at_rest(&self) -> bool {
+        let is_busy =
+            |work: &Progress| matches!(work, Progress::Checking | Progress::Running { .. });
+        self.live.asking.is_none() && !self.live.work.values().any(is_busy)
+    }
+
+    pub fn is_on_hold(&self) -> bool {
+        self.live.held
+    }
+
+    pub fn session(&self) -> SessionId {
+        self.session
+    }
+
+    pub fn model(&self) -> &ModelChoice {
+        &self.state.carried.model
+    }
+
+    /// The running turn.
+    pub fn turn(&self) -> Option<PromptId> {
+        self.state.carried.turn.as_ref().map(|turn| turn.id)
+    }
+
+    /// The waiting prompts in their order. Steering ones go first all the same.
+    pub fn waiting(&self) -> &[Prompt] {
+        &self.state.carried.waiting
+    }
+
+    /// The calls that need the user's approval.
+    pub fn questions(&self) -> Vec<Call> {
+        let calls = self.state.calls.iter();
+        calls
+            .filter(|call| matches!(call.phase, Phase::Asked { .. }))
+            .map(show)
+            .collect()
+    }
+
+    /// What the model has written of its current reply. It isn't saved yet, so it's missing in a
+    /// turn that comes from the disk.
+    pub fn unsaved_items(&self) -> Vec<Item> {
+        match &self.live.asking {
+            Some(asking) if asking.purpose == Purpose::Reply => asking.draft.items(),
+            _ => Vec::new(),
+        }
+    }
+
+    pub fn context(&self) -> ContextUse {
+        context::context_use(&self.state, &self.setup)
+    }
+
+    /// Everything that follows from the records, so that tests can compare two agents.
+    #[doc(hidden)]
+    pub fn saved_state(&self) -> Value {
+        self.state.to_json()
+    }
+
+    // What has happened.
+
+    fn take(&mut self, fx: &mut Effects, input: Input) -> Result<Taken, Refusal> {
+        match input {
+            Input::Prompt(prompt) => self.take_prompt(fx, prompt),
+            Input::StartPrompt(id) => self.start_prompt(fx, id),
+            Input::RemovePrompt(id) => self.remove_prompt(fx, id),
+            Input::OrderPrompts(order) => Ok(self.order_prompts(fx, &order)),
+            Input::Decide { call, decision } => self.decide(fx, call, decision),
+            Input::Stop { turn } => match &self.state.carried.turn {
+                Some(running) if running.id == turn && running.stop.is_none() => {
+                    self.save(fx, Record::StopWanted { turn });
+                    Ok(Taken::Done)
+                }
+                Some(running) if running.id == turn => Ok(Taken::Already),
+                _ => Err(Refusal::NotRunning),
+            },
+            Input::Resume { turn } => match &self.state.carried.failed {
+                Some(failed) if failed.id == turn => {
+                    self.save(fx, Record::TurnResumed { turn });
+                    fx.events.push(Event::TurnResumed { turn });
+                    Ok(Taken::Done)
+                }
+                _ => Err(Refusal::NotResumable),
+            },
+            Input::UseModel(model) => Ok(self.use_model(fx, model)),
+
+            Input::Reply { request, event } => Ok(self.take_reply(fx, request, event)),
+            Input::ReplyFailed { request, error } => Ok(self.take_failure(fx, request, error)),
+            Input::Checked { call, check } => Ok(self.take_check(fx, call, check)),
+            Input::Ran { call, outcome } => Ok(self.take_outcome(fx, call, outcome)),
+
+            Input::Hold => {
+                self.live.held = true;
+                Ok(Taken::Done)
+            }
+            Input::Release => {
+                self.live.held = false;
+                Ok(Taken::Done)
+            }
+            Input::Interrupt => {
+                self.interrupt(fx);
+                Ok(Taken::Done)
+            }
+            Input::Wake => {
+                self.live.wake = None;
+                Ok(Taken::Done)
+            }
+        }
+    }
+
+    fn use_model(&mut self, fx: &mut Effects, model: ModelChoice) -> Taken {
+        if model == self.state.carried.model {
+            return Taken::Already;
+        }
+        self.save(fx, Record::ModelChosen(model.clone()));
+        fx.events.push(Event::ModelChosen(model));
+        Taken::Done
+    }
+
+    fn find_waiting(&self, id: PromptId) -> Option<&Prompt> {
+        let mut waiting = self.state.carried.waiting.iter();
+        waiting.find(|prompt| prompt.id == id)
+    }
+
+    fn take_prompt(&mut self, fx: &mut Effects, prompt: Prompt) -> Result<Taken, Refusal> {
+        let says_something = |part: &Part| match part {
+            Part::Text(text) => !text.trim().is_empty(),
+            Part::Image { .. } => true,
+        };
+        if !prompt.message.parts.iter().any(says_something) {
+            return Err(Refusal::Empty);
+        }
+        if let Some(waiting) = self.find_waiting(prompt.id) {
+            if *waiting == prompt {
+                return Ok(Taken::Already);
+            }
+            let (id, before) = (prompt.id, waiting.delivery);
+            self.save(fx, Record::PromptAccepted(prompt.clone()));
+            if prompt.delivery != Delivery::Note {
+                fx.events.push(Event::PromptWaiting(prompt));
+            } else if before != Delivery::Note {
+                // Clients don't show notes.
+                let delivery = before;
+                fx.events.push(Event::PromptRemoved { id, delivery });
+            }
+            return Ok(Taken::Done);
+        }
+        match self.state.known.get(&prompt.id) {
+            Some(known) if known.removed => Err(Refusal::Removed),
+            Some(known) if known.hash == KnownPrompt::hash_of(&prompt.message) => {
+                Ok(Taken::Already)
+            }
+            Some(_) => Err(Refusal::AlreadyStarted),
+            None => {
+                fx.arrived = Some(prompt.id);
+                self.save(fx, Record::PromptAccepted(prompt));
+                Ok(Taken::Done)
+            }
+        }
+    }
+
+    fn start_prompt(&mut self, fx: &mut Effects, id: PromptId) -> Result<Taken, Refusal> {
+        let Some(prompt) = self.find_waiting(id).cloned() else {
+            return match self.state.known.get(&id) {
+                Some(known) if known.removed => Err(Refusal::Removed),
+                Some(_) => Ok(Taken::Already),
+                None => Err(Refusal::UnknownPrompt),
+            };
+        };
+        let carried = &self.state.carried;
+        match &carried.turn {
+            Some(turn) if turn.stop.is_none() => Err(Refusal::Busy),
+            // On hold. It will start by itself, so it only has to be the first one.
+            None if !carried.paused => Ok(self.order_prompts(fx, &[id])),
+            _ => {
+                // Saved once more, this counts like a new one that arrives after the stop.
+                self.save(fx, Record::PromptAccepted(prompt));
+                Ok(Taken::Done)
+            }
+        }
+    }
+
+    fn remove_prompt(&mut self, fx: &mut Effects, id: PromptId) -> Result<Taken, Refusal> {
+        if let Some(prompt) = self.find_waiting(id) {
+            let delivery = prompt.delivery;
+            self.save(fx, Record::PromptRemoved { id });
+            if delivery != Delivery::Note {
+                fx.events.push(Event::PromptRemoved { id, delivery });
+            }
+            return Ok(Taken::Done);
+        }
+        match self.state.known.get(&id) {
+            Some(known) if known.removed => Ok(Taken::Already),
+            Some(_) => Err(Refusal::AlreadyStarted),
+            None => Err(Refusal::UnknownPrompt),
+        }
+    }
+
+    fn order_prompts(&mut self, fx: &mut Effects, wanted: &[PromptId]) -> Taken {
+        let waiting = &self.state.carried.waiting;
+        let before: Vec<PromptId> = waiting.iter().map(|prompt| prompt.id).collect();
+        let mut order: Vec<PromptId> = Vec::new();
+        for id in wanted.iter().chain(&before) {
+            if before.contains(id) && !order.contains(id) {
+                order.push(*id);
+            }
+        }
+        if order == before {
+            return Taken::Already;
+        }
+        self.save(fx, Record::PromptsOrdered { order });
+        let shown = self.state.carried.waiting.iter();
+        let shown = shown.filter(|prompt| prompt.delivery != Delivery::Note);
+        fx.events
+            .push(Event::PromptsOrdered(shown.map(|it| it.id).collect()));
+        Taken::Done
+    }
+
+    fn decide(
+        &mut self,
+        fx: &mut Effects,
+        id: ExecutionId,
+        decision: Decision,
+    ) -> Result<Taken, Refusal> {
+        let is_open = self
+            .find_call(id)
+            .is_some_and(|call| matches!(call.phase, Phase::Asked { .. }));
+        if !is_open {
+            return Err(Refusal::NotOpen);
+        }
+        match decision {
+            Decision::Approve => {
+                self.save(fx, Record::Approved { call: id });
+                self.show_call(fx, id);
+            }
+            Decision::Deny { message } => {
+                let text = words::denied(message.as_deref());
+                self.end_unrun_call(fx, id, CallEnd::Denied, text);
+            }
+        }
+        Ok(Taken::Done)
+    }
+
+    fn take_reply(&mut self, fx: &mut Effects, request: RequestId, event: ReplyEvent) -> Taken {
+        let (Some(turn), Some(asking)) = (self.turn(), &mut self.live.asking) else {
+            return Taken::TooLate;
+        };
+        if asking.draft.request != request {
+            return Taken::TooLate;
+        }
+        match event {
+            ReplyEvent::Finished(reply) => {
+                let Some(asking) = self.live.asking.take() else {
+                    return Taken::TooLate;
+                };
+                let is_refusal = reply.stop == StopReason::Refusal;
+                match asking.purpose {
+                    Purpose::Reply if is_refusal && self.state.refused.is_some() => {
+                        self.try_without_refused(fx, turn, asking.draft, reply.usage);
+                    }
+                    Purpose::Reply => self.take_whole_reply(fx, turn, asking.draft, *reply),
+                    Purpose::Summary => self.take_summary(fx, turn, &reply),
+                }
+            }
+            piece if asking.purpose == Purpose::Reply => {
+                let ids = &mut self.ids;
+                let new_id = || ids.execution(fx.now);
+                let events = asking.draft.add(turn, fx.now, piece, new_id);
+                fx.events.extend(events);
+            }
+            _ => {}
+        }
+        Taken::Done
+    }
+
+    fn take_whole_reply(
+        &mut self,
+        fx: &mut Effects,
+        turn: PromptId,
+        draft: Draft,
+        reply: AssistantMessage,
+    ) {
+        let request = draft.request;
+        let ids = &mut self.ids;
+        let Settled {
+            calls,
+            thinking,
+            events,
+        } = draft.settle(turn, fx.now, &reply, || ids.execution(fx.now));
+        fx.events.extend(events);
+
+        let problems = self.problems(&reply);
+        let stop = reply.stop.clone();
+        let has_usage = reply.usage.is_some();
+        self.save(
+            fx,
+            Record::Replied {
+                request,
+                reply,
+                calls: calls.clone(),
+                thinking,
+            },
+        );
+        if has_usage {
+            self.show_usage(fx, turn);
+        }
+        let end = match stop {
+            StopReason::Refusal => CallEnd::Skipped,
+            _ => CallEnd::NotRun,
+        };
+        for (id, problem) in calls.iter().zip(problems) {
+            if let Some(problem) = problem {
+                self.end_unrun_call(fx, *id, end, problem);
+            }
+        }
+
+        match stop {
+            StopReason::Refusal => self.end_turn(fx, TurnEnd::Refused),
+            _ if !calls.is_empty() => {}
+            StopReason::OutputLimit => {
+                self.note(fx, turn, words::REPLY_CUT_OFF, NoteReason::CutOff);
+            }
+            _ => self.end_turn(fx, TurnEnd::Completed),
+        }
+    }
+
+    /// The model has refused something before, and it still gets that. Claude then refuses
+    /// everything else, too. So this doesn't count, and it gets the same again without that.
+    fn try_without_refused(
+        &mut self,
+        fx: &mut Effects,
+        turn: PromptId,
+        draft: Draft,
+        usage: Option<Usage>,
+    ) {
+        fx.events.extend(draft.drop_all(turn));
+        self.save(
+            fx,
+            Record::RequestFailed {
+                failure: Failure {
+                    kind: FailureKind::Rejected,
+                    message: words::REFUSED_AGAIN.to_owned(),
+                },
+                retry_at: None,
+                usage,
+            },
+        );
+        if usage.is_some() {
+            self.show_usage(fx, turn);
+        }
+    }
+
+    /// Why each call of this reply can't run.
+    fn problems(&self, reply: &AssistantMessage) -> Vec<Option<String>> {
+        let last = match reply.parts.last() {
+            Some(AssistantPart::ToolCall(call)) => Some(call),
+            _ => None,
+        };
+        let is_last = |call: &ToolCall| last.is_some_and(|last| std::ptr::eq(last, call));
+        let tools = || {
+            let tools = self.state.stretch.iter().flat_map(|head| head.tools.iter());
+            tools.map(|tool| tool.name.as_str())
+        };
+        tool_calls(reply)
+            .map(|call| {
+                if reply.stop == StopReason::Refusal {
+                    Some(words::DECLINED.to_owned())
+                } else if reply.stop == StopReason::OutputLimit && is_last(call) {
+                    Some(words::CALL_CUT_OFF.to_owned())
+                } else if !tools().any(|tool| tool == call.name) {
+                    Some(words::unknown_tool(&call.name, tools()))
+                } else {
+                    let problem = parse_arguments(&call.arguments).err();
+                    problem.map(|problem| words::broken_arguments(&problem))
+                }
+            })
+            .collect()
+    }
+
+    fn take_summary(&mut self, fx: &mut Effects, turn: PromptId, reply: &AssistantMessage) {
+        let texts = reply.parts.iter().filter_map(|part| match part {
+            AssistantPart::Text(text) => Some(text.trim()),
+            _ => None,
+        });
+        let text = texts.collect::<Vec<_>>().join("\n");
+        let is_summary = !text.is_empty() && reply.stop != StopReason::Refusal;
+        let text = is_summary.then_some(text.as_str());
+        let usage = Some(reply.usage.unwrap_or_default());
+        let stretch = context::summarised(&self.state, &self.setup, text, usage);
+        self.start_stretch(fx, turn, stretch);
+        self.show_usage(fx, turn);
+    }
+
+    fn take_failure(&mut self, fx: &mut Effects, request: RequestId, error: ModelError) -> Taken {
+        let is_ours = |asking: &mut Asking| asking.draft.request == request;
+        let (Some(turn), Some(asking)) = (self.turn(), self.live.asking.take_if(is_ours)) else {
+            return Taken::TooLate;
+        };
+        fx.events.extend(asking.draft.drop_all(turn));
+
+        let trouble = &self.state.carried.trouble;
+        if error.kind.is_temporary() && trouble.failures < self.setup.limits.retries {
+            let at = fx.now + self.pause(self.state.carried.trouble.failures, error.retry_after);
+            let failure = Failure::from(error);
+            self.save(
+                fx,
+                Record::RequestFailed {
+                    failure: failure.clone(),
+                    retry_at: Some(at),
+                    usage: None,
+                },
+            );
+            fx.events.push(Event::Retrying { turn, failure, at });
+        } else if error.kind == ModelErrorKind::InputTooLong && trouble.too_long < MOST_SQUEEZES {
+            self.save(
+                fx,
+                Record::RequestFailed {
+                    failure: error.into(),
+                    retry_at: None,
+                    usage: None,
+                },
+            );
+        } else {
+            self.end_turn(fx, TurnEnd::Failed(error.into()));
+        }
+        Taken::Done
+    }
+
+    /// How long to wait after this many earlier failures.
+    fn pause(&mut self, failures: u32, retry_after: Option<Duration>) -> Duration {
+        let limits = &self.setup.limits;
+        let factor = 1_u32.checked_shl(failures).unwrap_or(u32::MAX);
+        let pause = limits.first_wait.saturating_mul(factor);
+        let pause = pause.min(limits.longest_wait);
+        // Whatever a server says, nobody waits longer than a month.
+        let asked = retry_after.unwrap_or_default().min(LONGEST_PAUSE);
+        let pause = pause.max(asked);
+        // Up to a tenth more, so that sessions that failed together don't come back together.
+        pause + pause.mul_f64(self.ids.fraction() / 10.0)
+    }
+
+    fn take_check(
+        &mut self,
+        fx: &mut Effects,
+        call: ExecutionId,
+        check: Result<CallCheck, String>,
+    ) -> Taken {
+        match self.live.work.get_mut(&call) {
+            Some(progress @ Progress::Checking) => match check {
+                Ok(check) => *progress = Progress::Checked(check),
+                Err(problem) => self.end_unrun_call(fx, call, CallEnd::NotRun, problem),
+            },
+            _ => return Taken::TooLate,
+        }
+        Taken::Done
+    }
+
+    fn take_outcome(&mut self, fx: &mut Effects, call: ExecutionId, outcome: ToolOutcome) -> Taken {
+        let Some(Progress::Running { cancelled }) = self.live.work.get(&call) else {
+            return Taken::TooLate;
+        };
+        let note = match cancelled {
+            None => None,
+            Some(Cancelled::ByUser) => Some(words::CANCELLED_BY_USER),
+            Some(Cancelled::ForRestart) => Some(words::INTERRUPTED),
+        };
+        let mut parts = outcome.parts;
+        if let Some(note) = note {
+            parts.push(Part::Text(note.to_owned()));
+        } else if parts.is_empty() {
+            parts.push(Part::Text(words::NO_OUTPUT.to_owned()));
+        }
+        let end = match note {
+            Some(_) => CallEnd::Cancelled,
+            None => CallEnd::Finished,
+        };
+        self.end_call(
+            fx,
+            CallEnded {
+                call,
+                end,
+                is_error: outcome.is_error || note.is_some(),
+                parts,
+                details: outcome.details,
+                state: outcome.state,
+                left_out: LeftOut::default(),
+            },
+        );
+        Taken::Done
+    }
+
+    fn interrupt(&mut self, fx: &mut Effects) {
+        if let (Some(turn), Some(asking)) = (self.turn(), self.live.asking.take()) {
+            let id = asking.draft.request;
+            fx.actions.push(Action::Abort { id });
+            fx.events.extend(asking.draft.drop_all(turn));
+        }
+        self.cancel_calls(fx, Cancelled::ForRestart);
+    }
+
+    fn cancel_calls(&mut self, fx: &mut Effects, why: Cancelled) {
+        // In the order of the calls, because the order of a map isn't repeatable.
+        for planned in &self.state.calls {
+            if let Some(Progress::Running { cancelled }) = self.live.work.get_mut(&planned.id)
+                && cancelled.is_none()
+            {
+                *cancelled = Some(why);
+                fx.actions.push(Action::Cancel { call: planned.id });
+            }
+        }
+    }
+
+    // What to do now.
+
+    fn advance(&mut self, fx: &mut Effects) {
+        let wake = loop {
+            if let Next::Wait(until) = self.next(fx) {
+                break until;
+            }
+        };
+        if let Some(at) = wake
+            && self.live.wake != Some(at)
+        {
+            self.live.wake = Some(at);
+            fx.actions.push(Action::Wake { at });
+        }
+    }
+
+    fn next(&mut self, fx: &mut Effects) -> Next {
+        let Some(turn) = self.state.carried.turn.clone() else {
+            if self.live.held {
+                return Next::Wait(None);
+            }
+            return match self.state.next_prompt().cloned() {
+                Some(prompt) => self.start_turn(fx, prompt),
+                None => Next::Wait(None),
+            };
+        };
+        if let Some(since) = turn.stop {
+            return self.wind_down(fx, &turn, since);
+        }
+        if !self.state.calls.is_empty() {
+            return self.work_on_calls(fx);
+        }
+        if self.live.held || self.live.asking.is_some() {
+            return Next::Wait(None);
+        }
+
+        // The step has ended.
+        if let Some(prompt) = self.state.next_steering().cloned() {
+            self.end_turn(fx, TurnEnd::Steered);
+            return self.start_turn(fx, prompt);
+        }
+        let limits = &self.setup.limits;
+        let streak = &self.state.carried.streak;
+        if streak.failures >= limits.end_after {
+            let message = words::gave_up_repeating(&streak.tool, streak.failures);
+            self.fail_turn(fx, FailureKind::Repeating, message);
+            return Next::Again;
+        }
+        if self.state.carried.cut_off > MOST_CUT_OFF {
+            let message = words::GAVE_UP_CUT_OFF.to_owned();
+            self.fail_turn(fx, FailureKind::OutputLimit, message);
+            return Next::Again;
+        }
+        if let Some(wait) = self.state.carried.trouble.wait
+            && !is_over(fx.now, wait.since, wait.until)
+        {
+            return Next::Wait(Some(wait.until));
+        }
+        if streak.calls >= limits.hint_after && !streak.hinted {
+            let failing = streak.failures >= limits.hint_after;
+            let hint = words::repeating(&streak.tool, streak.calls, failing);
+            self.note(fx, turn.id, hint, NoteReason::Repeating);
+        }
+        self.take_notes(fx, turn.id);
+        self.ask(fx, turn.id)
+    }
+
+    fn start_turn(&mut self, fx: &mut Effects, prompt: Prompt) -> Next {
+        if let Some(model) = prompt.model {
+            self.use_model(fx, model);
+        }
+        let model = self.state.carried.model.clone();
+        self.save(
+            fx,
+            Record::TurnStarted {
+                turn: prompt.id,
+                message: prompt.message.clone(),
+                model: model.model.clone(),
+                effort: model.effort.clone(),
+                extra: prompt.extra.clone(),
+            },
+        );
+        fx.events.push(Event::TurnStarted {
+            turn: prompt.id,
+            at: fx.now,
+            message: prompt.message,
+            model,
+            extra: prompt.extra,
+            waited: fx.arrived != Some(prompt.id),
+        });
+        Next::Again
+    }
+
+    /// The user has stopped the turn. It ends once everything that runs has stopped.
+    fn wind_down(&mut self, fx: &mut Effects, turn: &RunningTurn, since: Timestamp) -> Next {
+        if let Some(asking) = self.live.asking.take() {
+            let request = asking.draft.request;
+            fx.actions.push(Action::Abort { id: request });
+            if asking.purpose == Purpose::Reply {
+                let model = self.state.carried.model.model.clone();
+                let (said, events) = asking.draft.cut_short(turn.id, fx.now, model);
+                fx.events.extend(events);
+                if let Some((reply, thinking)) = said {
+                    self.save(
+                        fx,
+                        Record::CutShort {
+                            request,
+                            reply,
+                            thinking,
+                        },
+                    );
+                }
+            }
+        }
+
+        self.cancel_calls(fx, Cancelled::ByUser);
+        let until = since + self.setup.limits.stop_grace;
+        let gives_up = is_over(fx.now, since, until);
+        let mut runs = false;
+        for planned in self.open_calls() {
+            match planned.phase {
+                Phase::Ended(_) => {}
+                Phase::Started { .. } if !gives_up => runs = true,
+                Phase::Started { .. } => {
+                    let text = words::UNRESPONSIVE.to_owned();
+                    self.end_unrun_call(fx, planned.id, CallEnd::Unknown, text);
+                }
+                _ => {
+                    let text = words::NOT_STARTED.to_owned();
+                    self.end_unrun_call(fx, planned.id, CallEnd::Skipped, text);
+                }
+            }
+        }
+        if runs {
+            return Next::Wait(Some(until));
+        }
+        self.note(fx, turn.id, words::STOPPED, NoteReason::Stopped);
+        self.end_turn(fx, TurnEnd::Stopped);
+        Next::Again
+    }
+
+    /// Goes through the calls of the last reply in their order. Those that only read run side by
+    /// side. All others run alone, after everything before them and before everything after them.
+    fn work_on_calls(&mut self, fx: &mut Effects) -> Next {
+        let wait = Next::Wait(None);
+        let mut reading = 0;
+        for planned in self.open_calls() {
+            let about = match planned.phase {
+                Phase::Ended(_) => continue,
+                Phase::Started { about, .. } if about.read_only => {
+                    reading += 1;
+                    continue;
+                }
+                Phase::Started { .. } | Phase::Asked { .. } => return wait,
+                Phase::Approved { about } => about,
+                Phase::Planned => {
+                    if self.live.held {
+                        return wait;
+                    }
+                    // Only now, because the calls before it could have changed the answer.
+                    match self.live.work.get(&planned.id) {
+                        None => return self.check(fx, &planned),
+                        Some(Progress::Checked(check)) => {
+                            let about = About {
+                                title: check.title.clone(),
+                                read_only: check.read_only,
+                            };
+                            if let Some(reason) = check.needs_approval.clone() {
+                                self.want_approval(fx, planned.id, about, reason);
+                                return wait;
+                            }
+                            about
+                        }
+                        Some(_) => return wait,
+                    }
+                }
+            };
+            let must_wait = match about.read_only {
+                true => reading >= self.setup.limits.parallel_calls.max(1),
+                false => reading > 0,
+            };
+            if must_wait || self.live.held {
+                return wait;
+            }
+            let read_only = about.read_only;
+            if !self.start_call(fx, &planned.call, planned.id, about) {
+                return Next::Again;
+            }
+            if !read_only {
+                return wait;
+            }
+            reading += 1;
+        }
+        match self.state.calls.is_empty() {
+            true => Next::Again,
+            false => wait,
+        }
+    }
+
+    fn check(&mut self, fx: &mut Effects, planned: &PlannedCall) -> Next {
+        let Some(work) = self.work(planned.id, &planned.call) else {
+            let text = words::TOOL_IS_GONE.to_owned();
+            self.end_unrun_call(fx, planned.id, CallEnd::NotRun, text);
+            return Next::Again;
+        };
+        self.live.work.insert(planned.id, Progress::Checking);
+        fx.actions.push(Action::Check(work));
+        Next::Wait(None)
+    }
+
+    /// `None` if the call can't run, because the tool was there when the model got the list, but
+    /// isn't any more.
+    fn work(&self, id: ExecutionId, call: &ToolCall) -> Option<Work> {
+        let mut tools = self.setup.tools.iter();
+        tools.find(|tool| tool.name == call.name)?;
+        Some(Work {
+            call: id,
+            tool: call.name.clone(),
+            arguments: parse_arguments(&call.arguments).ok()?,
+            state: self.state.carried.tool_states.get(&call.name).cloned(),
+        })
+    }
+
+    fn want_approval(&mut self, fx: &mut Effects, id: ExecutionId, about: About, reason: String) {
+        self.live.work.remove(&id);
+        self.save(
+            fx,
+            Record::ApprovalWanted {
+                call: id,
+                title: about.title,
+                read_only: about.read_only,
+                reason,
+            },
+        );
+        self.show_call(fx, id);
+    }
+
+    fn start_call(
+        &mut self,
+        fx: &mut Effects,
+        call: &ToolCall,
+        id: ExecutionId,
+        about: About,
+    ) -> bool {
+        let Some(work) = self.work(id, call) else {
+            let text = words::TOOL_IS_GONE.to_owned();
+            self.end_unrun_call(fx, id, CallEnd::NotRun, text);
+            return false;
+        };
+        self.save(
+            fx,
+            Record::CallStarted {
+                call: id,
+                title: about.title,
+                read_only: about.read_only,
+            },
+        );
+        let progress = Progress::Running { cancelled: None };
+        self.live.work.insert(id, progress);
+        self.show_call(fx, id);
+        fx.actions.push(Action::Run(work));
+        true
+    }
+
+    fn take_notes(&mut self, fx: &mut Effects, turn: PromptId) {
+        let waiting = self.state.carried.waiting.iter();
+        let notes = waiting.filter(|prompt| prompt.delivery == Delivery::Note);
+        for Prompt { id, message, .. } in notes.cloned().collect::<Vec<_>>() {
+            self.tell(fx, turn, Some(id), message, NoteReason::Prompt);
+        }
+    }
+
+    fn ask(&mut self, fx: &mut Effects, turn: PromptId) -> Next {
+        let (purpose, history) = match context::plan(&self.state, &self.setup) {
+            Plan::Ask => (Purpose::Reply, self.state.history.clone()),
+            Plan::Summarise(history) => {
+                fx.events.push(Event::Summarising { turn });
+                (Purpose::Summary, history)
+            }
+            Plan::Start(stretch) => {
+                self.start_stretch(fx, turn, *stretch);
+                return Next::Again;
+            }
+        };
+        let Some(head) = &self.state.stretch else {
+            return Next::Wait(None);
+        };
+        let model = &self.state.carried.model;
+        let request = ModelRequest {
+            model: model.model.clone(),
+            effort: model.effort.clone(),
+            system: head.system.clone(),
+            tools: head.tools.clone(),
+            history: context::readable(&history, model.accepts_images),
+            cache_key: self.session.to_string(),
+            max_output_tokens: None,
+        };
+        let id = self.ids.request(fx.now);
+        let draft = Draft::new(id);
+        self.live.asking = Some(Asking { purpose, draft });
+        fx.actions.push(Action::Ask { id, request });
+        Next::Wait(None)
+    }
+
+    // Small steps that several of the above need.
+
+    /// The only way to change the state.
+    fn save(&mut self, fx: &mut Effects, record: Record) {
+        self.state.apply(fx.now, &record);
+        fx.records.push(Entry { at: fx.now, record });
+    }
+
+    /// Calls that were running when Kedge died. They're never run again.
+    fn settle_lost_calls(&mut self, fx: &mut Effects) {
+        for planned in self.open_calls() {
+            if let Phase::Started { about, .. } = planned.phase {
+                let text = words::lost(about.read_only);
+                self.end_unrun_call(fx, planned.id, CallEnd::Unknown, text);
+            }
+        }
+    }
+
+    fn start_stretch(&mut self, fx: &mut Effects, turn: PromptId, stretch: Stretch) {
+        let item = Item::fresh_stretch(stretch.why, stretch.cleared, stretch.summary.is_some());
+        self.save(fx, Record::StretchStarted(Box::new(stretch)));
+        let event = item.map(|item| Event::ItemAdded { turn, item });
+        fx.events.extend(event);
+    }
+
+    fn end_turn(&mut self, fx: &mut Effects, end: TurnEnd) {
+        let Some(turn) = self.state.carried.turn.clone() else {
+            return;
+        };
+        self.save(
+            fx,
+            Record::TurnEnded {
+                turn: turn.id,
+                end: end.clone(),
+            },
+        );
+        fx.events.push(Event::TurnEnded {
+            turn: turn.id,
+            end,
+            took: fx.now.since(turn.started),
+        });
+    }
+
+    fn fail_turn(&mut self, fx: &mut Effects, kind: FailureKind, message: String) {
+        self.end_turn(fx, TurnEnd::Failed(Failure { kind, message }));
+    }
+
+    fn note(&mut self, fx: &mut Effects, turn: PromptId, text: impl Into<String>, why: NoteReason) {
+        self.tell(fx, turn, None, words::note(text), why);
+    }
+
+    fn tell(
+        &mut self,
+        fx: &mut Effects,
+        turn: PromptId,
+        prompt: Option<PromptId>,
+        message: UserMessage,
+        why: NoteReason,
+    ) {
+        self.save(
+            fx,
+            Record::Noted {
+                prompt,
+                message: message.clone(),
+                why,
+            },
+        );
+        let item = Item::Note { message, why };
+        fx.events.push(Event::ItemAdded { turn, item });
+    }
+
+    /// A copy, but not of those that have ended, because their outputs can be large.
+    fn open_calls(&self) -> Vec<PlannedCall> {
+        let is_open = |call: &&PlannedCall| !matches!(call.phase, Phase::Ended(_));
+        self.state.calls.iter().filter(is_open).cloned().collect()
+    }
+
+    fn find_call(&self, id: ExecutionId) -> Option<&PlannedCall> {
+        self.state.calls.iter().find(|call| call.id == id)
+    }
+
+    /// Ends a call that has no outcome of its own.
+    fn end_unrun_call(&mut self, fx: &mut Effects, call: ExecutionId, end: CallEnd, text: String) {
+        self.end_call(
+            fx,
+            CallEnded {
+                call,
+                end,
+                is_error: true,
+                parts: vec![Part::Text(text)],
+                details: Value::Null,
+                state: None,
+                left_out: LeftOut::default(),
+            },
+        );
+    }
+
+    fn end_call(&mut self, fx: &mut Effects, ended: CallEnded) {
+        self.live.work.remove(&ended.call);
+        let (Some(turn), Some(planned)) = (self.turn(), self.find_call(ended.call)) else {
+            return;
+        };
+        let mut call = show(planned);
+        call.end(fx.now, ended.clone());
+        self.save(fx, Record::CallEnded(ended));
+        fx.events.push(Event::CallChanged { turn, call });
+    }
+
+    fn show_call(&self, fx: &mut Effects, id: ExecutionId) {
+        if let (Some(turn), Some(planned)) = (self.turn(), self.find_call(id)) {
+            let call = show(planned);
+            fx.events.push(Event::CallChanged { turn, call });
+        }
+    }
+
+    fn show_usage(&self, fx: &mut Effects, turn: PromptId) {
+        let usage = self.state.carried.usage;
+        fx.events.push(Event::UsageChanged { turn, usage });
+    }
+}
+
+/// Only for calls that haven't ended.
+fn show(planned: &PlannedCall) -> Call {
+    let mut call = Call::planned(planned.id, &planned.call);
+    let (about, state) = match &planned.phase {
+        Phase::Planned | Phase::Ended(_) => return call,
+        Phase::Asked { about, reason } => {
+            let reason = reason.clone();
+            (about, CallState::NeedsApproval { reason })
+        }
+        Phase::Approved { about } => (about, CallState::Approved),
+        Phase::Started {
+            about,
+            since,
+            approved,
+        } => {
+            let (since, approved) = (*since, *approved);
+            (about, CallState::Running { since, approved })
+        }
+    };
+    call.title = Some(about.title.clone());
+    call.state = state;
+    call
+}
+
+fn parse_arguments(arguments: &str) -> Result<Value, String> {
+    // Some models write nothing if there's nothing to say.
+    if arguments.trim().is_empty() {
+        return Ok(Value::Object(serde_json::Map::new()));
+    }
+    match serde_json::from_str(arguments) {
+        Ok(arguments @ Value::Object(_)) => Ok(arguments),
+        Ok(_) => Err("it's something else".into()),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+fn is_over(now: Timestamp, since: Timestamp, until: Timestamp) -> bool {
+    now >= until || now + CLOCK_TOLERANCE < since
+}

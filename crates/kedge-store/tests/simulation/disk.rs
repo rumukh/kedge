@@ -1,0 +1,298 @@
+//! Where a simulated session is saved.
+
+use std::{cell::RefCell, rc::Rc};
+
+use kedge_core::{
+    agent::{Agent, Entry, Input, KnownPrompt, Output, Record, Saved, Setup, Step, Turn},
+    id::{PromptId, SessionId},
+    message::{Part, UserMessage},
+    time::Timestamp,
+};
+use kedge_store::{NewSession, Reader, Session, Store};
+use tempfile::TempDir;
+use uuid::Uuid;
+
+use crate::fakes::model_choice;
+
+pub const SESSION: SessionId = SessionId(Uuid::from_u128(0x5e55));
+
+pub trait Disk {
+    type Session: SavedSession;
+
+    /// A host starts. The first one creates the session.
+    fn open(&mut self, setup: Setup, seed: u64, now: Timestamp) -> (Self::Session, Output);
+
+    /// All records from this one on, counted from zero.
+    fn log(&self, first: usize) -> Vec<Entry>;
+
+    /// A turn as someone sees it who opens the session now.
+    fn turn(&self, id: PromptId) -> Turn;
+
+    /// What the list of sessions says without opening the session. Only while no host runs.
+    fn may_be_unfinished(&self) -> bool;
+
+    /// Everything it held is free again.
+    fn host_died(&mut self);
+}
+
+pub trait SavedSession {
+    fn handle(&mut self, now: Timestamp, input: Input) -> Output;
+    fn agent(&self) -> &Agent;
+}
+
+/// Ways to break a host. The checks have to notice every one of them.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Sabotage {
+    None,
+    /// A prompt is acknowledged, but never saved.
+    ForgetsPrompts,
+    /// A prompt that's sent again after it has started counts as a new one.
+    AcceptsTwice,
+    /// After a crash, the command that was running runs again.
+    RunsAgain,
+    /// A result isn't saved.
+    LosesResults,
+    /// After a crash, the model gets other words than before.
+    RewritesHistory,
+    /// Something is done before it's saved.
+    ActsFirst,
+}
+
+/// A log in memory. It goes through JSON like on a real disk.
+#[derive(Clone)]
+pub struct Memory {
+    log: Rc<RefCell<Vec<String>>>,
+    sabotage: Sabotage,
+}
+
+pub struct MemorySession {
+    agent: Agent,
+    disk: Memory,
+}
+
+impl Memory {
+    pub fn new(sabotage: Sabotage) -> Self {
+        Self {
+            log: Rc::default(),
+            sabotage,
+        }
+    }
+
+    fn save(&self, step: Step) -> Output {
+        for entry in &step.records {
+            let is_lost = match (&entry.record, self.sabotage) {
+                (Record::PromptAccepted(_), Sabotage::ForgetsPrompts) => {
+                    self.log.borrow().len().is_multiple_of(3)
+                }
+                (Record::CallEnded(ended), Sabotage::LosesResults) => ended.parts.len() == 1,
+                (Record::CallStarted { .. }, Sabotage::ActsFirst) => true,
+                _ => false,
+            };
+            if !is_lost {
+                let line = serde_json::to_string(entry).unwrap();
+                self.log.borrow_mut().push(line);
+            }
+        }
+        step.output
+    }
+
+    fn saved(&self) -> Saved {
+        let mut entries = self.log(0);
+        match self.sabotage {
+            Sabotage::RunsAgain => {
+                let ended: Vec<_> = entries
+                    .iter()
+                    .filter_map(|entry| match &entry.record {
+                        Record::CallEnded(ended) => Some(ended.call),
+                        _ => None,
+                    })
+                    .collect();
+                entries.retain(|entry| match &entry.record {
+                    Record::CallStarted { call, .. } => ended.contains(call),
+                    _ => true,
+                });
+            }
+            Sabotage::RewritesHistory => {
+                for entry in &mut entries {
+                    if let Record::TurnStarted { message, .. } = &mut entry.record {
+                        message.parts.push(Part::Text(String::new()));
+                    }
+                }
+            }
+            _ => {}
+        }
+        let mut prompts: Vec<KnownPrompt> = Vec::new();
+        for entry in &entries {
+            match &entry.record {
+                Record::PromptAccepted(prompt) => {
+                    prompts.retain(|known| known.id != prompt.id);
+                    prompts.push(KnownPrompt {
+                        id: prompt.id,
+                        hash: KnownPrompt::hash_of(&prompt.message),
+                        removed: false,
+                    });
+                }
+                Record::PromptRemoved { id } => {
+                    let known = prompts.iter_mut().find(|known| known.id == *id);
+                    known.unwrap().removed = true;
+                }
+                _ => {}
+            }
+        }
+        let is_stretch = |entry: &Entry| matches!(entry.record, Record::StretchStarted(_));
+        let first = entries.iter().rposition(is_stretch).unwrap_or(0);
+        Saved {
+            prompts,
+            entries: entries.split_off(first),
+        }
+    }
+}
+
+impl Disk for Memory {
+    type Session = MemorySession;
+
+    fn open(&mut self, setup: Setup, seed: u64, now: Timestamp) -> (MemorySession, Output) {
+        let (agent, step) = if self.log.borrow().is_empty() {
+            Agent::new(SESSION, model_choice(0), setup, seed, now)
+        } else {
+            Agent::restore(SESSION, self.saved(), setup, seed, now).unwrap()
+        };
+        let output = self.save(step);
+        let disk = self.clone();
+        (MemorySession { agent, disk }, output)
+    }
+
+    fn log(&self, first: usize) -> Vec<Entry> {
+        let log = self.log.borrow();
+        let lines = log[first..].iter();
+        lines.map(|it| serde_json::from_str(it).unwrap()).collect()
+    }
+
+    fn turn(&self, id: PromptId) -> Turn {
+        Turn::from_entries(id, self.log(0)).expect("no such turn")
+    }
+
+    fn may_be_unfinished(&self) -> bool {
+        true
+    }
+
+    fn host_died(&mut self) {}
+}
+
+impl SavedSession for MemorySession {
+    fn handle(&mut self, now: Timestamp, input: Input) -> Output {
+        let input = match input {
+            Input::Prompt(mut prompt) if self.disk.sabotage == Sabotage::AcceptsTwice => {
+                let start = format!("\"turn_started\":{{\"turn\":\"{}\"", prompt.id);
+                if self.disk.log.borrow().iter().any(|it| it.contains(&start)) {
+                    prompt.id = PromptId(Uuid::from_u128(prompt.id.0.as_u128() + now.0 as u128));
+                }
+                Input::Prompt(prompt)
+            }
+            input => input,
+        };
+        let step = self.agent.handle(now, input);
+        self.disk.save(step)
+    }
+
+    fn agent(&self) -> &Agent {
+        &self.agent
+    }
+}
+
+/// The real store in a temporary folder.
+pub struct Files {
+    /// These belong to the host that's running.
+    store: Option<Store>,
+    reader: RefCell<Option<Reader>>,
+    /// Goes last, because Windows doesn't delete open files.
+    folder: TempDir,
+}
+
+pub struct FileSession {
+    session: Option<Session>,
+}
+
+impl Files {
+    pub fn new() -> Self {
+        Self {
+            store: None,
+            reader: RefCell::default(),
+            // Not the system's folder for temporary files, because that may be on a slow disk.
+            folder: tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap(),
+        }
+    }
+
+    fn read<T>(&self, what: impl FnOnce(&Reader) -> T) -> T {
+        let mut reader = self.reader.borrow_mut();
+        what(reader.get_or_insert_with(|| self.store().read(SESSION).unwrap()))
+    }
+
+    fn store(&self) -> Store {
+        match &self.store {
+            Some(store) => store.clone(),
+            None => Store::open_for_simulation(self.folder.path(), 1).unwrap(),
+        }
+    }
+}
+
+impl Disk for Files {
+    type Session = FileSession;
+
+    fn open(&mut self, setup: Setup, seed: u64, now: Timestamp) -> (FileSession, Output) {
+        self.store = None;
+        let store = Store::open_for_simulation(self.folder.path(), seed).unwrap();
+        let (session, output) = if store.list().unwrap().is_empty() {
+            let new = NewSession {
+                id: SESSION,
+                title: "Simulation".into(),
+                folder: "somewhere".into(),
+                model: model_choice(0),
+            };
+            let mut session = store.create(new, setup, now).unwrap();
+            let nothing = session.save_again().unwrap();
+            (session, nothing)
+        } else {
+            store.session(SESSION, setup, now).unwrap()
+        };
+        self.store = Some(store);
+        let session = Some(session);
+        (FileSession { session }, output)
+    }
+
+    fn log(&self, first: usize) -> Vec<Entry> {
+        self.read(|reader| reader.log(first as i64 + 1).unwrap())
+    }
+
+    fn turn(&self, id: PromptId) -> Turn {
+        self.read(|reader| reader.turn(id).unwrap().expect("no such turn"))
+    }
+
+    fn may_be_unfinished(&self) -> bool {
+        self.store().unfinished().unwrap().contains(&SESSION)
+    }
+
+    fn host_died(&mut self) {
+        self.reader.take();
+        self.store = None;
+    }
+}
+
+impl SavedSession for FileSession {
+    fn handle(&mut self, now: Timestamp, input: Input) -> Output {
+        let session = self.session.as_mut().unwrap();
+        session.handle(now, input).unwrap()
+    }
+
+    fn agent(&self) -> &Agent {
+        self.session.as_ref().unwrap().agent()
+    }
+}
+
+pub fn text_of(message: &UserMessage) -> String {
+    let texts = message.parts.iter().filter_map(|part| match part {
+        Part::Text(text) => Some(text.as_str()),
+        Part::Image { .. } => None,
+    });
+    texts.collect()
+}
