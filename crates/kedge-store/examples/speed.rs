@@ -106,8 +106,13 @@ impl Times {
 
 /// A model that calls a tool `calls` times and then ends the turn. The thinking and the outputs
 /// have the sizes that are usual for coding.
-fn run_turn(session: &mut Session, calls: usize, output: usize) {
-    let mut inputs = VecDeque::from([prompt()]);
+fn run_turn(session: &mut Session, calls: usize, output: usize) -> PromptId {
+    let prompt = prompt();
+    let Input::Prompt(Prompt { id, .. }) = &prompt else {
+        unreachable!();
+    };
+    let turn = *id;
+    let mut inputs = VecDeque::from([prompt]);
     let mut left = calls;
     let mut read = 8_000;
     while let Some(input) = inputs.pop_front() {
@@ -166,6 +171,7 @@ fn run_turn(session: &mut Session, calls: usize, output: usize) {
             }
         }
     }
+    turn
 }
 
 fn small_sessions(folder: &Path) {
@@ -248,8 +254,7 @@ fn large_session(folder: &Path, megabytes: usize) {
     while std::fs::metadata(&file).unwrap().len() < megabytes as u64 * 1_000_000 {
         run_turn(&mut session, 40, 24_000);
     }
-    run_turn(&mut session, 800, 24_000);
-    let last = PromptId::new();
+    let longest = run_turn(&mut session, 800, 24_000);
     drop((session, store));
 
     let store = Store::open(folder, Duration::from_secs(1)).unwrap();
@@ -261,9 +266,9 @@ fn large_session(folder: &Path, megabytes: usize) {
         turns = times.measure("read all heads", || {
             reader.heads(None, usize::MAX).unwrap().len()
         });
-        let newest = heads.last().unwrap().id;
-        let turn = times.measure("read the last turn, 800 calls", || {
-            reader.turn(newest).unwrap().unwrap()
+        assert_eq!(heads.len(), 20.min(turns));
+        let turn = times.measure("read a turn with 800 calls", || {
+            reader.turn(longest).unwrap().unwrap()
         });
         assert!(turn.items.len() > 1_600);
         let call = turn.items.iter().rev().find_map(|item| match item {
@@ -292,7 +297,6 @@ fn large_session(folder: &Path, megabytes: usize) {
         });
         times.measure("close it", || drop(session));
     }
-    let _ = last;
     let size = std::fs::metadata(&file).unwrap().len() / 1_000_000;
     times.print(&format!("One session of {size} MB with {turns} turns"));
 }
@@ -302,6 +306,7 @@ fn main() {
     let folder = Path::new(&folder);
     small_sessions(&folder.join("small"));
     many_sessions(&folder.join("many"));
-    large_session(&folder.join("medium"), 4);
-    large_session(&folder.join("large"), 800);
+    for megabytes in [4, 800] {
+        large_session(&folder.join(format!("{megabytes}")), megabytes);
+    }
 }

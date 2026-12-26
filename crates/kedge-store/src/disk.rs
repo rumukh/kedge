@@ -79,8 +79,11 @@ fn try_open(path: &Path, flags: OpenFlags, safety: Safety) -> Result<Connection,
         return Err(StoreError::Disk("the file can't be written".into()));
     }
     db.busy_timeout(Duration::from_secs(5))?;
+    // The small cache is for the many sessions that can be open at once. The system caches the
+    // files anyway.
     db.execute_batch(
         "PRAGMA journal_mode = WAL;
+         PRAGMA cache_size = -500;
          PRAGMA synchronous = FULL;
          PRAGMA fullfsync = ON;
          PRAGMA checkpoint_fullfsync = ON;

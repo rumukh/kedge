@@ -81,13 +81,20 @@ impl Index {
 
     /// Has to be called before the file changes. It's on the disk when this returns.
     pub fn mark(&mut self, id: SessionId) -> Result<(), StoreError> {
+        let is_marked = self
+            .db
+            .prepare_cached("SELECT 1 FROM sessions WHERE id = ?1 AND marked AND damaged IS NULL")?
+            .exists([id.to_string()])?;
+        if is_marked {
+            return Ok(());
+        }
         if self.safety == Safety::PowerCut {
             self.db.execute_batch("PRAGMA synchronous = FULL")?;
         }
         self.db
             .prepare_cached(
                 "INSERT INTO sessions (id, marked) VALUES (?1, 1)
-                 ON CONFLICT (id) DO UPDATE SET marked = 1",
+                 ON CONFLICT (id) DO UPDATE SET marked = 1, damaged = NULL",
             )?
             .execute([id.to_string()])?;
         Ok(())

@@ -227,9 +227,11 @@ impl SessionFile {
     }
 }
 
+/// A file is created in one transaction. So if there's anything in it, everything is.
 fn is_finished(db: &Connection) -> rusqlite::Result<bool> {
-    let version: i64 = db.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-    Ok(version > 0)
+    db.query_row("SELECT count(*) > 0 FROM sqlite_schema", [], |row| {
+        row.get(0)
+    })
 }
 
 fn append(

@@ -67,6 +67,10 @@ pub struct Model {
     pub rng: Rng,
     /// More tokens than this are too many for the server.
     pub limit: u64,
+    /// The server counts differently than we do.
+    pub bytes_for_ten_tokens: u64,
+    /// How many of its replies hit the output limit, in percent.
+    pub cut_off: u64,
     /// Fewer calls and no trouble, so that everything comes to an end.
     pub calm: bool,
     calls: u64,
@@ -80,10 +84,12 @@ pub struct Stream {
 }
 
 impl Model {
-    pub fn new(rng: Rng, limit: u64) -> Self {
+    pub fn new(mut rng: Rng, limit: u64) -> Self {
         Self {
-            rng,
             limit,
+            bytes_for_ten_tokens: rng.pick(&[12, 30, 30, 50]),
+            cut_off: rng.pick(&[4, 4, 4, 4, 60]),
+            rng,
             calm: false,
             calls: 0,
             last_call: None,
@@ -91,7 +97,7 @@ impl Model {
     }
 
     pub fn answer(&mut self, request: &ModelRequest) -> Stream {
-        let size = size(request);
+        let size = size(request) * 10 / self.bytes_for_ten_tokens;
         if size > self.limit {
             return self.fail(ModelErrorKind::InputTooLong, 0, None);
         }
@@ -176,10 +182,11 @@ impl Model {
         for _ in 0..calls {
             parts.push(self.call());
         }
+        let is_cut_off = !self.calm && self.rng.percent(self.cut_off);
         let stop = match self.rng.below(100) {
-            0..4 if !self.calm => StopReason::OutputLimit,
-            4..6 if !self.calm => StopReason::Refusal,
-            6..8 => StopReason::Other("pause".into()),
+            _ if is_cut_off => StopReason::OutputLimit,
+            0..2 if !self.calm => StopReason::Refusal,
+            2..4 => StopReason::Other("pause".into()),
             _ if calls > 0 => StopReason::ToolCalls,
             _ => StopReason::EndTurn,
         };
@@ -267,7 +274,7 @@ impl Model {
         let usage = self.rng.percent(85).then(|| Usage {
             input: size,
             cache_read: size / 2,
-            output: parts.iter().map(part_size).sum::<u64>() + 5,
+            output: parts.iter().map(part_size).sum::<u64>() * 10 / self.bytes_for_ten_tokens,
             ..Usage::default()
         });
         let reply = AssistantMessage {
@@ -305,15 +312,15 @@ fn part_size(part: &AssistantPart) -> u64 {
         AssistantPart::Text(text) | AssistantPart::Thinking(text) => text.len(),
         AssistantPart::ToolCall(call) => call.arguments.len(),
     };
-    bytes as u64 / 3
+    bytes as u64
 }
 
-/// The server counts differently than we do.
+/// In bytes.
 fn size(request: &ModelRequest) -> u64 {
     let parts = |parts: &[Part]| -> u64 {
         let sizes = parts.iter().map(|part| match part {
-            Part::Text(text) => text.len() as u64 / 3,
-            Part::Image { .. } => 1_000,
+            Part::Text(text) => text.len() as u64,
+            Part::Image { .. } => 3_000,
         });
         sizes.sum()
     };
@@ -322,7 +329,7 @@ fn size(request: &ModelRequest) -> u64 {
         Message::ToolResult(result) => parts(&result.parts),
         Message::Assistant(reply) => reply.parts.iter().map(part_size).sum(),
     });
-    history.sum::<u64>() + 100
+    history.sum::<u64>() + 300
 }
 
 pub fn is_summary(request: &ModelRequest) -> bool {

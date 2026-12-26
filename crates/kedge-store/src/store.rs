@@ -96,7 +96,11 @@ impl Store {
         let ticket = self.reserve(new.id)?;
         let path = self.path(new.id);
         if path.exists() {
-            return Err(StoreError::AlreadyExists);
+            if SessionFile::open(&path, self.0.safety)?.is_some() {
+                return Err(StoreError::AlreadyExists);
+            }
+            // Creating it went wrong last time, for example because the disk was full.
+            remove_database(&path)?;
         }
         let info = SessionInfo {
             id: new.id,
@@ -140,6 +144,10 @@ impl Store {
             Ok(opened) => opened,
             Err(error) => return Err(self.set_aside_if_damaged(id, error)),
         };
+        if agent.is_unfinished() {
+            // Usually it's marked already, but not if it was set aside and somebody repaired it.
+            self.index().mark(id)?;
+        }
         let mut session = Session::new(self.clone(), ticket, file, agent, info, true);
         let output = session.save(step)?;
         Ok((session, output))

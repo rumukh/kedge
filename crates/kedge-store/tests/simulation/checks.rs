@@ -334,6 +334,11 @@ fn accepted_by_server(request: &ModelRequest) {
         matches!(first, Some(Message::User(_))),
         "starts with {first:?}"
     );
+    let last = request.history.last().map(|message| &**message);
+    assert!(
+        !matches!(last, Some(Message::Assistant(_))),
+        "ends with {last:?}"
+    );
     let mut open: Vec<&str> = Vec::new();
     for message in &request.history {
         match &**message {
@@ -398,7 +403,14 @@ impl Client {
                     items: Vec::new(),
                 });
             }
-            Event::TurnResumed { turn } => self.turn(*turn).head.ended = None,
+            Event::TurnResumed { turn } => {
+                let turn = self.turn(*turn);
+                let ended = turn.head.ended.take().map(|ended| ended.end);
+                let Some(TurnEnd::Failed(failure)) = ended else {
+                    panic!("it can't go on after {ended:?}");
+                };
+                turn.items.push(Item::Failed(failure));
+            }
             Event::TurnEnded { turn, end, took } => {
                 let (end, took) = (end.clone(), *took);
                 self.turn(*turn).head.ended = Some(Ended { end, took });

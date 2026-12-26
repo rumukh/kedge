@@ -118,7 +118,9 @@ enum WishKind {
     Stop,
     Resume,
     Model,
-    /// The first waiting prompt again, to get a stopped session going.
+    /// The first waiting prompt, to get a stopped session going.
+    Start,
+    /// The same prompt again, as if the answer had got lost.
     SendAgain,
 }
 
@@ -189,6 +191,7 @@ impl<D: Disk> World<D> {
                 WishKind::Stop,
                 WishKind::Resume,
                 WishKind::Model,
+                WishKind::Start,
                 WishKind::SendAgain,
             ]);
             self.wish(end, kind);
@@ -696,8 +699,10 @@ impl<D: Disk> World<D> {
             WishKind::ChangePrompt => {
                 let mut prompt = pick(&mut self.rng)?;
                 prompt.message.parts = vec![Part::Text(format!("Prompt changed by {number}."))];
-                if self.rng.percent(50) {
-                    prompt.delivery = Delivery::Steer;
+                match self.rng.below(10) {
+                    0..5 => prompt.delivery = Delivery::Steer,
+                    5 => prompt.delivery = Delivery::Note,
+                    _ => {}
                 }
                 Input::Prompt(prompt)
             }
@@ -717,6 +722,7 @@ impl<D: Disk> World<D> {
                 Input::Resume { turn: turn.head.id }
             }
             WishKind::Model => Input::UseModel(model_choice(self.rng.below(3))),
+            WishKind::Start => Input::StartPrompt(waiting.first()?.id),
             WishKind::SendAgain => Input::Prompt(waiting.first()?.clone()),
         })
     }
@@ -742,8 +748,8 @@ impl<D: Disk> World<D> {
         } else if status == Status::Idle
             && let Some(prompt) = self.client.waiting.first()
         {
-            let prompt = prompt.clone();
-            self.deliver(Input::Prompt(prompt));
+            let prompt = prompt.id;
+            self.deliver(Input::StartPrompt(prompt));
         } else if status == Status::Idle && !is_open {
             return;
         }

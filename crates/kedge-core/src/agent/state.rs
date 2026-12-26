@@ -48,7 +48,7 @@ pub struct Carried {
     pub(super) trouble: Trouble,
     #[serde(default)]
     pub(super) streak: Streak,
-    /// How many replies in a row hit the output limit without a tool call.
+    /// How many replies in a row hit the output limit before a single call was complete.
     #[serde(default)]
     pub(super) cut_off: u32,
     /// What each tool wants to remember.
@@ -155,13 +155,14 @@ pub(super) struct Head {
     pub tools: Arc<[ToolSpec]>,
     /// How many messages it started with.
     pub messages: usize,
-    /// [`Trouble::too_long`] when it started.
+    /// The part of [`Trouble::too_long`] that it already takes into account.
     pub too_long: u32,
 }
 
 /// The size of a request, as the server counted it.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct Measured {
+    pub input: u64,
     /// Including the reply.
     pub tokens: u64,
     /// How many messages of the history the request had.
@@ -451,6 +452,9 @@ impl State {
 
     fn take_reply(&mut self, reply: &AssistantMessage, calls: &[ExecutionId]) {
         self.carried.trouble = Trouble::default();
+        if let Some(head) = &mut self.stretch {
+            head.too_long = 0;
+        }
         let planned: Vec<PlannedCall> = tool_calls(reply)
             .zip(calls)
             .map(|(call, id)| PlannedCall {
@@ -459,7 +463,11 @@ impl State {
                 phase: Phase::Planned,
             })
             .collect();
-        self.carried.cut_off = if reply.stop == StopReason::OutputLimit && planned.is_empty() {
+        let gets_nowhere = match reply.parts.last() {
+            Some(AssistantPart::ToolCall(_)) => planned.len() == 1,
+            _ => planned.is_empty(),
+        };
+        self.carried.cut_off = if reply.stop == StopReason::OutputLimit && gets_nowhere {
             self.carried.cut_off + 1
         } else {
             0
@@ -471,9 +479,12 @@ impl State {
         if kept {
             self.tell(Message::Assistant(reply.clone()));
         }
-        if let Some(usage) = &reply.usage {
-            self.carried.usage += *usage;
+        let Some(usage) = &reply.usage else { return };
+        self.carried.usage += *usage;
+        // No request is empty, so zero means that the server doesn't know.
+        if usage.input > 0 {
             self.measured = Some(Measured {
+                input: usage.input,
                 tokens: usage.input + if kept { usage.output } else { 0 },
                 sent,
                 messages: self.history.len(),

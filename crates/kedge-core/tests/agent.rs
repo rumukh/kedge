@@ -5,9 +5,9 @@ use std::{sync::Arc, time::Duration};
 
 use kedge_core::{
     agent::{
-        Action, Agent, CallState, Decision, Delivery, Entry, Event, FailureKind, Input, Item,
-        KnownPrompt, Limits, ModelChoice, Output, Prompt, Record, Refusal, Saved, Setup, Status,
-        StretchReason, Taken, Turn, TurnEnd, Work,
+        Action, Agent, CallState, Decision, Delivery, Entry, Event, Failure, FailureKind, Input,
+        Item, KnownPrompt, Limits, ModelChoice, Output, Prompt, Record, Refusal, Saved, Setup,
+        Status, StretchReason, Taken, Turn, TurnEnd, Work,
     },
     blob::BlobId,
     id::{ExecutionId, PromptId, RequestId, SessionId},
@@ -369,6 +369,15 @@ fn waiting_prompts_can_be_put_in_another_order() {
         .unwrap();
     let waiting: Vec<_> = rig.agent.waiting().iter().map(|it| it.id).collect();
     assert_eq!(waiting, [id(4), id(3), id(2)]);
+
+    // Only one that nothing stands in the way of can start right away.
+    let start = rig.send(Input::StartPrompt(id(2)));
+    assert_eq!(start, Err(Refusal::Busy));
+    rig.send(Input::Hold).unwrap();
+    rig.reply(vec![text("done")]);
+    rig.send(Input::StartPrompt(id(2))).unwrap();
+    rig.send(Input::Release).unwrap();
+    assert_eq!(rig.agent.turn(), Some(id(2)));
 }
 
 #[test]
@@ -437,7 +446,12 @@ fn stopping_keeps_what_was_said_and_waits_for_what_runs() {
     // The other one stays where it is, also after a restart, until the user wants it.
     rig.crash();
     assert!(rig.asks_nothing() && !rig.agent.is_unfinished());
-    rig.send(say(2, "and then", Delivery::Queue)).unwrap();
+    // A client that sends it again may only have missed the answer.
+    let again = rig.send(say(2, "and then", Delivery::Queue));
+    assert_eq!(again, Ok(Taken::Already));
+    assert!(rig.asks_nothing());
+    rig.send(Input::StartPrompt(id(2))).unwrap();
+    assert_eq!(rig.send(Input::StartPrompt(id(2))), Ok(Taken::Already));
 
     let sent = rig.reply(vec![call("shell", "{}"), call("shell", "{\"a\":1}")]);
     assert_eq!(sent[1], "Model: (hm) Once upon");
@@ -586,23 +600,28 @@ fn calls_that_cant_run_go_back_to_the_model() {
 }
 
 #[test]
-fn a_reply_without_calls_that_was_cut_off_goes_on_a_few_times() {
-    let mut rig = Rig::new();
-    rig.send(say(1, "write a book", Delivery::Queue)).unwrap();
-    for _ in 0..3 {
-        let (request, _) = rig.ask();
-        rig.answer(request, vec![text("blah")], StopReason::OutputLimit);
+fn a_model_that_keeps_hitting_the_output_limit_goes_on_only_a_few_times() {
+    let book = || text("blah");
+    let file = || call("edit", "{\"content\": \"bla");
+    for part in [book, file] {
+        let mut rig = Rig::new();
+        rig.send(say(1, "write a book", Delivery::Queue)).unwrap();
+        let cut_off = |rig: &mut Rig| {
+            let (request, sent) = rig.ask();
+            rig.answer(request, vec![part()], StopReason::OutputLimit);
+            readable(&sent).pop().unwrap()
+        };
+        cut_off(&mut rig);
+        for _ in 0..3 {
+            assert!(cut_off(&mut rig).contains("hit the output limit"));
+        }
+        let (_, end) = rig.ends().pop().unwrap();
+        let is_limit = |failure: &Failure| failure.kind == FailureKind::OutputLimit;
+        assert!(matches!(&end, TurnEnd::Failed(failure) if is_limit(failure)));
+        // Many servers reject a request that ends with a reply.
+        rig.send(Input::Resume { turn: id(1) }).unwrap();
+        assert!(cut_off(&mut rig).contains("hit the output limit"));
     }
-    let (request, sent) = rig.ask();
-    assert!(
-        readable(&sent)
-            .last()
-            .unwrap()
-            .contains("hit the output limit")
-    );
-    rig.answer(request, vec![text("blah")], StopReason::OutputLimit);
-    let (_, end) = rig.ends().pop().unwrap();
-    assert!(matches!(end, TurnEnd::Failed(failure) if failure.kind == FailureKind::OutputLimit));
 }
 
 #[test]
@@ -661,6 +680,12 @@ fn failed_requests_wait_longer_each_time_until_the_budget_is_used_up() {
     rig.send(Input::Resume { turn: id(1) }).unwrap();
     assert_eq!(rig.reply(vec![text("ok")]), ["User: go"]);
     assert_eq!(rig.agent.turn(), Some(id(2)));
+    // The failure stays visible.
+    let items = rig.turn(1).items;
+    let [Item::Failed(failure), Item::Text { .. }] = &items[..] else {
+        panic!("{items:?}");
+    };
+    assert_eq!(failure.kind, FailureKind::Unavailable);
     let resume = rig.send(Input::Resume { turn: id(1) });
     assert_eq!(resume, Err(Refusal::NotResumable));
 }
@@ -805,6 +830,39 @@ fn the_size_of_a_request_comes_from_the_server_if_it_says_so() {
 }
 
 #[test]
+fn a_server_that_counts_more_than_we_do_doesnt_cause_a_stretch_for_every_step() {
+    let mut setup = setup();
+    setup.limits.context = 20_000;
+    let mut rig = Rig::with(setup);
+    rig.send(say(1, "go", Delivery::Queue)).unwrap();
+    for number in 0..40 {
+        let (request, sent) = rig.ask();
+        let bytes = readable(&sent).concat().len() as u64;
+        let reply = AssistantMessage {
+            model: "m".into(),
+            parts: vec![call("shell", &format!("{{\"n\":{number}}}"))],
+            native: None,
+            stop: StopReason::ToolCalls,
+            // Like for base64. We estimate less than a third of a token for each byte.
+            usage: Some(Usage {
+                input: bytes,
+                ..Usage::default()
+            }),
+        };
+        let event = ReplyEvent::Finished(Box::new(reply));
+        rig.send(Input::Reply { request, event }).unwrap();
+        let running = rig.check(false, None);
+        rig.ran(running, outcome(&"x".repeat(1_500), false));
+    }
+    let is_stretch = |item: &&Item| matches!(item, Item::FreshStretch { .. });
+    let stretches = rig.turn(1).items.iter().filter(is_stretch).count();
+    assert!(
+        (2..=8).contains(&stretches),
+        "{stretches} stretches in 40 steps"
+    );
+}
+
+#[test]
 fn a_request_that_the_server_finds_too_long_gets_shorter() {
     let mut rig = Rig::new();
     rig.send(say(1, "read all", Delivery::Queue)).unwrap();
@@ -812,20 +870,38 @@ fn a_request_that_the_server_finds_too_long_gets_shorter() {
     for number in 0..6 {
         rig.step(&format!("{{\"n\":{number}}}"), outcome(&output, false));
     }
+    let too_long = |rig: &mut Rig| {
+        let (request, sent) = rig.ask();
+        let error = error(ModelErrorKind::InputTooLong, None);
+        rig.send(Input::ReplyFailed { request, error }).unwrap();
+        readable(&sent).concat().len()
+    };
+    // Once it's short enough, it goes on. The next time, all this starts over.
+    too_long(&mut rig);
+    rig.step("{\"n\":6}", outcome(&output, false));
     let mut sizes = Vec::new();
-    let too_long = || error(ModelErrorKind::InputTooLong, None);
     let end = loop {
         if let Some((_, end)) = rig.ends().pop() {
             break end;
         }
-        let (request, sent) = rig.ask();
-        sizes.push(readable(&sent).concat().len());
-        let error = too_long();
-        rig.send(Input::ReplyFailed { request, error }).unwrap();
+        sizes.push(too_long(&mut rig));
     };
     assert!(matches!(end, TurnEnd::Failed(failure) if failure.kind == FailureKind::InputTooLong));
     assert_eq!(sizes.len(), 5);
     assert!(sizes.is_sorted_by(|a, b| a > b), "{sizes:?}");
+}
+
+#[test]
+fn a_huge_system_prompt_doesnt_keep_outputs_from_being_cut() {
+    let mut setup = setup();
+    setup.limits.context = 10_000;
+    // 7,000 tokens. That's more than a fresh stretch should have altogether.
+    setup.system = "x".repeat(24_500).into();
+    let mut rig = Rig::with(setup);
+    rig.send(say(1, "go", Delivery::Queue)).unwrap();
+    rig.step("{}", outcome(&"y".repeat(100_000), false));
+    let sent = rig.reply(vec![text("ok")]);
+    assert!(sent[2].contains("left out to save space") && sent[2].len() < 2_200);
 }
 
 #[test]

@@ -281,6 +281,7 @@ fn a_damaged_session_doesnt_keep_the_others_from_opening() {
     fs::write(file(1), "garbage".repeat(5_000)).unwrap();
     // Not all of it, only the page with the newest records.
     let mut content = fs::read(file(2)).unwrap();
+    let backup = content.clone();
     let place = content.windows(12).position(|it| it == b"turn_started");
     let page = place.unwrap() / 4096 * 4096;
     content[page..][..4096].fill(0xff);
@@ -302,6 +303,32 @@ fn a_damaged_session_doesnt_keep_the_others_from_opening() {
     let damaged = listed.iter().filter(|listed| listed.damaged.is_some());
     assert_eq!(damaged.count(), 2);
     assert_eq!(fs::read(file(2)).unwrap(), content);
+
+    // Once someone has repaired it, it counts again, even if the host dies at once.
+    fs::write(file(2), backup).unwrap();
+    drop(reopen(&store, 2));
+    let mut unfinished = store.unfinished().unwrap();
+    unfinished.sort();
+    assert_eq!(unfinished, [session_id(2), session_id(3)]);
+    let listed = store.list().unwrap();
+    let damaged = listed.iter().filter(|listed| listed.damaged.is_some());
+    assert_eq!(damaged.count(), 1);
+}
+
+#[test]
+fn a_session_can_be_created_again_if_that_failed() {
+    let folder = temporary_folder();
+    drop(open(folder.path()));
+    // Nothing but the file was there yet when the disk was full or Kedge died.
+    let file = format!("sessions/{}.db", session_id(1));
+    fs::write(folder.path().join(file), "").unwrap();
+    let store = open(folder.path());
+    assert!(store.unfinished().unwrap().is_empty());
+    assert!(store.list().unwrap().is_empty());
+    let missing = store.session(session_id(1), setup(), NOW);
+    assert!(matches!(missing, Err(StoreError::NotFound)));
+    let mut session = create(&store, 1);
+    session.handle(NOW, prompt(1, "go")).unwrap();
 }
 
 #[test]

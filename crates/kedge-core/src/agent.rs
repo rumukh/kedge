@@ -23,7 +23,8 @@
 //!
 //! A turn that completes is followed by the next waiting prompt. After any other end the waiting
 //! prompts stay where they are: the user may want to change them first. A prompt that arrives
-//! then, or a waiting one that's sent again, starts at once, and the others follow.
+//! then, or a waiting one that's changed or [started](Input::StartPrompt), starts at once, and
+//! the others follow.
 //!
 //! # Trouble with the server
 //!
