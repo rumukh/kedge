@@ -1,0 +1,24 @@
+[package]
+name = "typing-streaming"
+description = "Go/no-go test: typing stays instant while a reply streams"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+profiler = ["spike-window/profiler"]
+
+[dependencies]
+anyhow.workspace = true
+async-channel.workspace = true
+gpui-kit.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+spike-measure.workspace = true
+spike-window.workspace = true

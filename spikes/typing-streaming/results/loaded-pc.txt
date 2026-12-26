@@ -1,0 +1,58 @@
+Runs of 15 seconds while other sessions were compiling on the same PC, on 25 December 2026.
+All times in milliseconds. "PC" is how busy all cores were together.
+
+priority of the process, updates every 33 ms:
+  prio-stock-1                         p50  28.7  p99  296.1  longest gap  265.6  CPU   33 % of a core, idle  496 Mcycles/s  PC 100 %
+  prio-stock-ui-1                      p50  26.9  p99   48.7  longest gap   52.6  CPU   32 % of a core, idle  527 Mcycles/s  PC  77 %
+  prio-stock-proc-1                    p50  27.2  p99   50.4  longest gap   52.0  CPU   38 % of a core, idle  567 Mcycles/s  PC  96 %
+  prio-stock-2                         p50  28.9  p99  308.7  longest gap  349.9  CPU   35 % of a core, idle  536 Mcycles/s  PC  98 %
+  prio-stock-ui-2                      p50  27.6  p99  209.1  longest gap  298.2  CPU   34 % of a core, idle  524 Mcycles/s  PC 100 %
+  prio-stock-proc-2                    p50  28.0  p99   51.0  longest gap   53.5  CPU   41 % of a core, idle  529 Mcycles/s  PC 100 %
+  prio-8-proc-1                        p50  25.4  p99   39.3  longest gap   49.1  CPU   43 % of a core, idle 1,197 Mcycles/s  PC  92 %
+  prio-8-proc-2                        p50  23.4  p99   36.6  longest gap   50.1  CPU   36 % of a core, idle 1,184 Mcycles/s  PC  79 %
+
+GPUI 0.3.0 and main, updates every 16 ms:
+  version-030-off-1                    p50  26.6  p99   56.2  longest gap   65.2  CPU   42 % of a core, idle  168 Mcycles/s  PC  89 %
+  version-main-off-1                   p50  25.5  p99   53.1  longest gap   51.0  CPU   37 % of a core, idle   79 Mcycles/s  PC  86 %
+  version-030-8-1                      p50  23.7  p99   36.5  longest gap   36.8  CPU   44 % of a core, idle  294 Mcycles/s  PC  92 %
+  version-main-8-1                     p50  23.3  p99   47.2  longest gap   50.5  CPU   43 % of a core, idle  214 Mcycles/s  PC  84 %
+  version-030-change-1                 p50  20.4  p99   37.4  longest gap   34.6  CPU   48 % of a core, idle  143 Mcycles/s  PC  91 %
+  version-main-change-1                p50  18.7  p99   31.2  longest gap   35.1  CPU   49 % of a core, idle   97 Mcycles/s  PC  91 %
+  version-030-off-2                    p50  25.3  p99   42.8  longest gap   34.9  CPU   41 % of a core, idle  157 Mcycles/s  PC  93 %
+  version-main-off-2                   p50  25.4  p99   39.0  longest gap   49.4  CPU   39 % of a core, idle   61 Mcycles/s  PC  72 %
+  version-030-8-2                      p50  24.0  p99   36.2  longest gap   35.7  CPU   47 % of a core, idle  261 Mcycles/s  PC  97 %
+  version-main-8-2                     p50  24.1  p99   36.8  longest gap   36.7  CPU   43 % of a core, idle  215 Mcycles/s  PC  95 %
+  version-030-change-2                 p50  19.0  p99   34.7  longest gap   35.9  CPU   48 % of a core, idle  141 Mcycles/s  PC  94 %
+  version-main-change-2                p50  20.1  p99   33.3  longest gap   35.6  CPU   50 % of a core, idle   85 Mcycles/s  PC  92 %
+  version-030-off-3                    p50  25.5  p99   42.9  longest gap   35.2  CPU   43 % of a core, idle  151 Mcycles/s  PC  96 %
+  version-main-off-3                   p50  24.9  p99   38.5  longest gap   50.5  CPU   39 % of a core, idle   94 Mcycles/s  PC  96 %
+  version-030-8-3                      p50  22.1  p99   34.2  longest gap   35.2  CPU   46 % of a core, idle  313 Mcycles/s  PC  84 %
+  version-main-8-3                     p50  23.6  p99   37.2  longest gap   35.7  CPU   44 % of a core, idle  229 Mcycles/s  PC  80 %
+  version-030-change-3                 p50  19.2  p99   34.6  longest gap   34.8  CPU   50 % of a core, idle  154 Mcycles/s  PC  91 %
+  version-main-change-3                p50  18.3  p99   37.4  longest gap   37.2  CPU   48 % of a core, idle   76 Mcycles/s  PC  79 %
+
+replies of 6,000 tokens:
+  split-long-split-1                   p50  20.5  p99   36.4  longest gap   34.7  CPU   54 % of a core, idle   83 Mcycles/s  PC 100 %
+  split-long-whole-1                   p50  29.1  p99   94.4  longest gap   35.5  CPU   85 % of a core, idle  346 Mcycles/s  PC 100 %
+  split-long-split-2                   p50  22.1  p99   38.4  longest gap   34.7  CPU   59 % of a core, idle  390 Mcycles/s  PC  98 %
+  split-long-whole-2                   p50  26.7  p99   78.7  longest gap   34.2  CPU   86 % of a core, idle  394 Mcycles/s  PC  97 %
+
+time between transcript updates:
+  interval-every-5-1                   p50  20.8  p99   34.1  longest gap   19.6  CPU   99 % of a core, idle  328 Mcycles/s  PC  98 %
+  interval-every-16-1                  p50  19.8  p99   32.2  longest gap   36.3  CPU   46 % of a core, idle  305 Mcycles/s  PC  95 %
+  interval-every-33-1                  p50  21.8  p99   38.9  longest gap  112.6  CPU   35 % of a core, idle  352 Mcycles/s  PC  95 %
+  interval-every-50-1                  p50  21.3  p99   33.8  longest gap   53.5  CPU   27 % of a core, idle  372 Mcycles/s  PC  97 %
+  interval-every-100-1                 p50  20.1  p99   33.2  longest gap   53.9  CPU   21 % of a core, idle  367 Mcycles/s  PC  84 %
+  interval-every-5-2                   p50  21.9  p99   37.4  longest gap   22.0  CPU  101 % of a core, idle  373 Mcycles/s  PC  86 %
+  interval-every-16-2                  p50  17.7  p99   27.5  longest gap   34.8  CPU   44 % of a core, idle  333 Mcycles/s  PC  74 %
+  interval-every-33-2                  p50  18.8  p99   37.7  longest gap   43.2  CPU   30 % of a core, idle  395 Mcycles/s  PC  73 %
+  interval-every-50-2                  p50  21.8  p99   42.0  longest gap   83.2  CPU   27 % of a core, idle  353 Mcycles/s  PC  85 %
+  interval-every-100-2                 p50  17.3  p99   32.7  longest gap   51.8  CPU   21 % of a core, idle  403 Mcycles/s  PC  81 %
+
+one line of 18,000 characters in the editor:
+  prefill3-empty-1                     p50  16.6  p99   30.1  longest gap   35.2  CPU   44 % of a core, idle  252 Mcycles/s  PC  60 %
+  prefill3-prefill-18000-1             p50  22.4  p99   43.4  longest gap   34.8  CPU   65 % of a core, idle  657 Mcycles/s  PC  98 %
+  prefill3-prefill-18000-typing-only-1 p50  21.5  p99   32.1  longest gap   51.7  CPU   26 % of a core, idle  716 Mcycles/s  PC  88 %
+  prefill3-empty-2                     p50  19.1  p99   32.4  longest gap   35.1  CPU   48 % of a core, idle  230 Mcycles/s  PC  99 %
+  prefill3-prefill-18000-2             p50  22.6  p99   46.4  longest gap   34.3  CPU   66 % of a core, idle  669 Mcycles/s  PC  95 %
+  prefill3-prefill-18000-typing-only-2 p50  21.1  p99   32.1  longest gap   51.8  CPU   25 % of a core, idle  441 Mcycles/s  PC  99 %

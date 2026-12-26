@@ -1,0 +1,23 @@
+== final 
+600 s, 59.8 frames/s on screen, 28045 painted but not shown, refresh 16.68 ms, 10 updates missed
+key to present, ms         p50   17.24  p90   24.05  p95   25.35  p99   30.33  p99.9   39.77  max   89.67  n 18004
+key to scan-out, ms        p50   27.86  p90   34.63  p95   35.62  p99   39.83  p99.9   49.07  max  101.47  n 18004
+gap between frames, ms     p50   16.68  p90   17.55  p95   17.85  p99   18.69  p99.9   33.09  max   99.72  n 35904
+present after vblank, ms   p50    6.04  p90    7.17  p95    7.74  p99    9.01  p99.9   10.75  max   14.01  n 35905
+key timer late, ms         p50    0.31  p90    0.52  p95    0.54  p99    0.66  p99.9    0.87  max    2.74  n 18004
+1. key to screen p99 within 33 ms: pass
+2. no gap over 50 ms: FAIL (2 over)
+idle before              cpu    2.4 % of a core,     69 Mcycles/s, drew   1.9 frames/s, 0 rows/s and 2 editors/s, 48 MB private, 95 MB working set, PC 44 % busy
+streaming                cpu   27.9 % of a core,   1046 Mcycles/s, drew  73.5 frames/s, 89 rows/s and 2 editors/s, 60 MB private, 109 MB working set, PC 48 % busy
+typing while streaming   cpu   45.9 % of a core,   1741 Mcycles/s, drew 106.6 frames/s, 87 rows/s and 73 editors/s, 72 MB private, 127 MB working set, PC 46 % busy
+idle after               cpu    2.6 % of a core,     92 Mcycles/s, drew   2.0 frames/s, 0 rows/s and 2 editors/s, 70 MB private, 124 MB working set, PC 41 % busy
+first frame 643 ms after start, 120106 tokens streamed, 20507 rows at the end
+
+Load during the run, every 5 seconds: CPU mean 45 % (34 to 81), 3D use of the GPU by other programs mean 20 % (11 to 26).
+
+Gaps of three refreshes or more. "Updates" is how many pictures Windows reports to have shown since the last one that was read:
+    99.0 s  49.6 ms, 1 update,  window painted 2 frames
+   231.6 s  49.1 ms, 1 update,  window painted 2 frames
+   455.7 s  99.7 ms, 6 updates, window painted 9 frames, so the measuring program missed 5
+   461.0 s  50.4 ms, 3 updates, window painted 4 frames, so the measuring program missed 2
+   571.9 s  48.2 ms, 1 update,  window painted 2 frames

@@ -5,7 +5,7 @@ These four tests check the assumptions that would hurt most if they turned out w
 | Test | Passes when | Result |
 |---|---|---|
 | [Model access](#model-access) | Claude, GPT and Gemini complete multi-step tool tasks through the Copilot SDK's endpoint | **Pass**, two facts for the owner to accept ([report](gates/model-access.md)) |
-| [Typing while streaming](#typing-while-streaming) | The key-press budget holds on Windows | Not run |
+| [Typing while streaming](#typing-while-streaming) | The key-press budget holds on Windows | **Missed by 1 ms** at p99 in the deciding run. No long gaps. The owner decides ([report](gates/typing-streaming.md)) |
 | [Live extension](#live-extension) | Extensions swap during streaming, and bad ones are contained | Not run |
 | [Handover from inside](#handover-from-inside) | A live session continues on a new version | **Pass** ([report](gates/self-handover.md)) |
 

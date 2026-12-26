@@ -1,0 +1,66 @@
+How long a program without a window waited for messages it sent to itself, on 25 December 2026.
+No Kedge window was open. Three runs of about 5 minutes. Times are seconds on the PC's clock and
+the milliseconds waited. Usually it takes a few microseconds.
+
+First run, every round trip over 6 ms. Several in a row belong to one stall:
+647.223 s  7.2
+706.074 s  7.4
+712.474 s  6.3
+712.481 s  6.4
+714.433 s  6.0
+714.440 s  7.5
+714.448 s  6.6
+778.378 s  6.3
+779.535 s  6.7
+779.543 s  7.0
+843.720 s  6.2
+845.734 s  7.3
+845.742 s  7.3
+845.750 s  7.3
+910.292 s  6.1
+
+Second run, round trips over 5 ms joined into stalls. The clock wrapped around at 1000 s, which
+spoiled one entry:
+978.977 s  14.8
+47.527 s  17.2
+114.372 s  13.8
+116.748 s  32.8
+118.317 s  7.8
+120.746 s  7.0
+146.375 s  7.5
+148.084 s  7.3
+149.600 s  8.4
+156.177 s  6.5
+162.125 s  7.1
+167.106 s  6.3
+168.512 s  8.2
+171.582 s  7.2
+171.606 s  8.2
+179.559 s  5.6
+179.690 s  12.9
+181.747 s  12.3
+246.229 s  15.1
+249.568 s  36.3
+
+Third run, the same way:
+272.620 s  6.7
+278.955 s  7.2
+281.650 s  24.0
+287.682 s  8.6
+294.736 s  8.9
+299.657 s  5.3
+301.199 s  8.3
+304.257 s  5.9
+304.282 s  8.0
+351.373 s  7.5
+366.141 s  12.9
+367.520 s  22.6
+449.142 s  7.2
+450.218 s  8.4
+483.356 s  13.5
+483.487 s  6.9
+486.142 s  28.7
+489.592 s  6.1
+547.272 s  6.5
+549.383 s  6.1
+551.230 s  26.9
