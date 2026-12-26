@@ -184,31 +184,9 @@ impl Runtime {
         }
         let current: CurrentAuth = self.call("account.getCurrentAuth", json!({})).await?;
         let accounts = self.accounts().await?;
-        let has = |health| {
-            accounts
-                .iter()
-                .any(|it| it.health.as_deref() == Some(health))
-        };
-        let unchecked = current.auth_errors.iter().any(|e| e.contains("network"))
-            || (has("warning") && !has("error"));
-        Err(if unchecked {
-            error(
-                ModelErrorKind::Connection,
-                "Can't check the Copilot sign-in, because GitHub can't be reached.",
-            )
-        } else if accounts.is_empty() && current.auth_errors.is_empty() {
-            error(
-                ModelErrorKind::SignInNeeded,
-                "You aren't signed in to GitHub Copilot.",
-            )
-        } else {
-            error(
-                ModelErrorKind::SignInNeeded,
-                "GitHub doesn't accept the saved Copilot sign-in any more. Please sign in again.",
-            )
-        })
+        let health: Vec<_> = accounts.iter().map(|it| it.health.as_deref()).collect();
+        Err(why_nobody(&current.auth_errors, &health))
     }
-
     pub async fn accounts(&mut self) -> Result<Vec<SavedAccount>, ModelError> {
         self.call("account.list", json!({})).await
     }
@@ -386,6 +364,31 @@ impl Runtime {
     }
 }
 
+/// Why nobody is signed in. `errors` are about the current account, and `health` has a word about
+/// each saved one.
+fn why_nobody(errors: &[String], health: &[Option<&str>]) -> ModelError {
+    let is_offline = errors.iter().any(|error| error.contains("network"));
+    // Each account may have been checked at another time. One clear answer is enough.
+    let is_refused = (!errors.is_empty() && !is_offline)
+        || (!health.is_empty() && health.iter().all(|it| *it == Some("error")));
+    if is_refused {
+        error(
+            ModelErrorKind::SignInNeeded,
+            "GitHub doesn't accept the saved Copilot sign-in any more. Please sign in again.",
+        )
+    } else if is_offline || health.contains(&Some("warning")) {
+        error(
+            ModelErrorKind::Connection,
+            "Can't check the Copilot sign-in, because GitHub can't be reached.",
+        )
+    } else {
+        error(
+            ModelErrorKind::SignInNeeded,
+            "You aren't signed in to GitHub Copilot.",
+        )
+    }
+}
+
 /// A problem with the runtime itself. It may well work the next time.
 fn broken(what: &str) -> ModelError {
     error(
@@ -474,6 +477,32 @@ mod tests {
             "no <hidden>, but <hidden> and <hidden>."
         );
         assert_eq!(without_tokens("nothing to hide"), "nothing to hide");
+    }
+
+    /// As seen with the real runtime, except for the last one.
+    #[test]
+    fn being_offline_is_told_apart_from_being_signed_out() {
+        let refused = "Failed to fetch OAuth user login (401): GitHub returned: Bad credentials";
+        let failed = "Failed to fetch OAuth user login: network fetch failed: request failed";
+        let (available, warning, error) = (Some("available"), Some("warning"), Some("error"));
+        for (errors, health, says) in [
+            (vec![], vec![], "You aren't signed in"),
+            (vec![refused], vec![error], "GitHub doesn't accept"),
+            (vec![failed], vec![warning], "Can't check"),
+            // The network came back between the two checks.
+            (vec![failed], vec![error], "GitHub doesn't accept"),
+            (vec![failed], vec![warning, warning], "Can't check"),
+            // The other account wasn't checked at all.
+            (vec![refused], vec![error, warning], "GitHub doesn't accept"),
+            (vec![], vec![available], "You aren't signed in"),
+        ] {
+            let errors: Vec<_> = errors.into_iter().map(str::to_owned).collect();
+            let reason = why_nobody(&errors, &health);
+            assert!(
+                reason.message.starts_with(says),
+                "{errors:?} {health:?}: {reason}"
+            );
+        }
     }
 
     /// Belongs to `tests/live.rs`, but has to look behind the scenes. It costs nothing.
