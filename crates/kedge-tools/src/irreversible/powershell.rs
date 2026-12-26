@@ -209,16 +209,7 @@ impl<'a> Parser<'a> {
             assigned.push(next);
             self.skip_lines();
         }
-        // The output of a whole structure, of commands, or the value of an expression.
-        let values = if ["if", "switch", "foreach", "for", "while", "do", "try"]
-            .iter()
-            .any(|word| self.is_at(word))
-        {
-            self.statement(steps);
-            vec![unknown([])]
-        } else {
-            values_of(self.pipeline())
-        };
+        let values = self.value(steps);
         for (names, keeps) in assigned.into_iter().rev() {
             for name in names {
                 let mut values = values.clone();
@@ -227,6 +218,66 @@ impl<'a> Parser<'a> {
                 }
                 steps.push(Step::Assign(name, values));
             }
+        }
+    }
+
+    /// What's after a `=`: the output of a whole structure, of commands, or an expression.
+    fn value(&mut self, steps: &mut Vec<Step>) -> Vec<Word> {
+        self.skip_lines();
+        if ["if", "switch", "foreach", "for", "while", "do", "try"]
+            .iter()
+            .any(|word| self.is_at(word))
+        {
+            self.statement(steps);
+            return vec![unknown([])];
+        }
+        values_of(self.pipeline())
+    }
+
+    /// The inside of `@{ name = value; ... }`. The values may be commands.
+    fn table(&mut self) -> Word {
+        let mut steps = Vec::new();
+        let mut values = Vec::new();
+        self.reader.depth += 1;
+        if self.reader.depth > DEEPEST {
+            self.reader.give_up();
+        }
+        loop {
+            self.skip_lines();
+            match self.reader.peek() {
+                None => break,
+                Some('}') => {
+                    self.reader.next();
+                    break;
+                }
+                // The rest of a value such as `if (a) { b } else { c }`.
+                Some('{') => {
+                    self.reader.next();
+                    steps.extend(self.steps(Some('}')));
+                }
+                Some(_) if self.is_at("else") || self.is_at("elseif") => {
+                    self.statement(&mut steps);
+                }
+                Some(_) => {
+                    let start = self.reader.at;
+                    self.operand();
+                    self.skip_spaces();
+                    if self.reader.eat("=") {
+                        values.extend(self.value(&mut steps));
+                    }
+                    if self.reader.at == start {
+                        self.reader.next();
+                    }
+                }
+            }
+        }
+        self.reader.depth -= 1;
+        if !steps.is_empty() {
+            values.push(output(steps));
+        }
+        Word {
+            pieces: vec![Piece::Unknown(values)],
+            is_quoted: true,
         }
     }
 
@@ -382,6 +433,8 @@ impl<'a> Parser<'a> {
             if self.reader.eat(",") {
                 self.skip_lines();
                 values.push(std::mem::replace(&mut current, self.term()));
+            } else if self.reader.eat("++") || self.reader.eat("--") {
+                // Nothing has to come after it.
             } else if rest.starts_with('+') {
                 self.reader.next();
                 self.skip_lines();
@@ -485,7 +538,7 @@ impl<'a> Parser<'a> {
             return self.members(inner);
         }
         if self.reader.eat("@{") {
-            return unknown([output(self.steps(Some('}')))]);
+            return self.table();
         }
         if self.reader.eat("@'") {
             self.reader.eat_until("\n");
@@ -602,6 +655,13 @@ impl<'a> Parser<'a> {
             }
             let is_static = rest.starts_with("::");
             let sign = if is_static { 2 } else { 1 };
+            if rest.starts_with(".'") || rest.starts_with(".\"") || rest.starts_with(".$") {
+                // `$x.'a name'` and `$x.$name`
+                self.reader.next();
+                let name = self.operand();
+                word = either(word, name);
+                continue;
+            }
             if !is_static && !rest.starts_with('.') || !rest[sign..].starts_with(is_name) {
                 return word;
             }
@@ -683,8 +743,11 @@ impl<'a> Parser<'a> {
     fn is_at_number(&self) -> bool {
         let rest = self.reader.rest();
         let end = rest.find(|char| ends_word(char) || "+-*/%=<>".contains(char));
-        let word = &rest[..end.unwrap_or(rest.len())];
-        word.parse::<f64>().is_ok() || word.contains("..")
+        let word = rest[..end.unwrap_or(rest.len())].to_lowercase();
+        // `64MB` and `5L`
+        let number = word.trim_end_matches(['b', 'd', 'l']);
+        let number = number.trim_end_matches(['k', 'm', 'g', 't', 'p']);
+        number.parse::<f64>().is_ok() || word.contains("..")
     }
 
     fn skip_spaces(&mut self) {
@@ -830,6 +893,7 @@ mod tests {
         check("a @\"\nb \"c\"; d $e\n\"@ f", "a b \"c\"; d $e f");
         check("a --% b \"c; d", "a b \"c; d");
         check("echo a`;b", "echo a;b");
+        check("64MB * 2 | a; 7zip b", "write-output ?{64MB 2} | a\n7zip b");
     }
 
     #[test]
@@ -879,6 +943,15 @@ mod tests {
             "rm $_ ?{$a} $(gci x)",
         );
         check("a -b:$false \"$x: y\"", "a -b:$false $x: y");
+        check(
+            "$a.'b c' | d; $a.$b.c | e",
+            "write-output ?{$a b c} | d\nwrite-output ?{$a ?{$b}} | e",
+        );
+        check(
+            "[x]@{ a = b c; 'd' = 1\n e={ f }; g = if ($h) { i } else { j } } | k",
+            "write-output ?{$(b c) 1 $({f}) ? $(write-output $h; i; j)} | k",
+        );
+        check("a @{}", "a ?");
         check("a (b", "a $(b)");
     }
 
@@ -916,5 +989,6 @@ mod tests {
         check("gci | % { rm $_ } | ? Name", "gci | % {rm $_} | ? Name");
         check("$a = if ($b) { c }; d", "write-output $b\na = ?\nc\nd");
         check("return a; exit 1", "a\nwrite-output 1");
+        check("$i++\na\n$i--; b", "write-output $i\na\nwrite-output $i\nb");
     }
 }

@@ -108,8 +108,14 @@ impl<'a> Parser<'a> {
                 }
                 self.skip_lines();
             }
-            if self.is_at("for") || self.is_at("select") {
+            if self.is_at("esac") {
+                break;
+            } else if self.is_at("for") || self.is_at("select") {
                 self.each(steps);
+                self.skip_spaces();
+                if self.is_at("do") {
+                    continue;
+                }
             } else if self.eat_word("case") {
                 self.case(steps);
             } else if self.eat_word("[[") {
@@ -142,6 +148,7 @@ impl<'a> Parser<'a> {
             return;
         }
         let name = self.reader.eat_while(is_name).to_owned();
+        let end = self.reader.at;
         self.skip_lines();
         let mut words = Vec::new();
         if self.eat_word("in") {
@@ -151,6 +158,8 @@ impl<'a> Parser<'a> {
                 self.skip_spaces();
             }
         } else {
+            // It goes through the arguments of the script.
+            self.reader.at = end;
             words.push(unknown());
         }
         steps.push(Step::Assign(name, words));
@@ -158,7 +167,11 @@ impl<'a> Parser<'a> {
 
     fn case(&mut self, steps: &mut Vec<Step>) {
         self.skip_spaces();
-        self.word();
+        let subject = self.word();
+        if subject.as_text().is_none() {
+            // There may be commands in it.
+            steps.push(Step::Assign(String::new(), vec![subject]));
+        }
         self.skip_lines();
         self.eat_word("in");
         loop {
@@ -214,7 +227,17 @@ impl<'a> Parser<'a> {
                     self.reader.eat_until(")");
                     return;
                 }
-                self.reader.next();
+                // `local a=(...)`
+                let last = command.words.last().and_then(Word::as_text);
+                match last.and_then(|text| text.strip_suffix('=')) {
+                    Some(name) => {
+                        let name = name.trim_end_matches('+').to_owned();
+                        assigned.push(self.assign(name, false));
+                    }
+                    None => {
+                        self.reader.next();
+                    }
+                }
             } else if ends_word(next) {
                 break;
             } else if command.words.is_empty()
@@ -225,13 +248,12 @@ impl<'a> Parser<'a> {
                 command.words.push(self.word());
             }
         }
-        if command.words.is_empty() {
-            steps.extend(assigned);
-        } else if command.words[0]
-            .as_text()
-            .is_some_and(|name| DECLARING.contains(&name))
-        {
+        let declares = command.words.first().and_then(Word::as_text);
+        if declares.is_some_and(|name| DECLARING.contains(&name)) {
             steps.extend(command.words[1..].iter().filter_map(split_assignment));
+            steps.extend(assigned);
+        } else if command.words.is_empty() {
+            steps.extend(assigned);
         }
         if command != Command::default() {
             commands.push(command);
@@ -701,6 +723,10 @@ mod tests {
             "A = x y z $B\nA = $A w\nB = $B2",
         );
         check("A=a; A+=\"b\"$C; D[1=2", "A = a\nA = $Ab$C\nD[1=2");
+        check(
+            "local -a A=(\n  x # y\n  'z z'\n) B=c\nd",
+            "A = ''\nB = c\nA = x z z\nlocal -a A= B=c\nd",
+        );
     }
 
     #[test]
@@ -741,7 +767,13 @@ mod tests {
             "find . | while read -r f; do rm \"$f\"; done",
             "find . | read -r f\nrm $f",
         );
-        check("case $x in a|b) c;; (*) d ;; esac; e", "c\nd\ne");
+        check("case $x in a|b) c;; (*) d ;; esac; e", " = $x\nc\nd\ne");
+        check("case x in\n(a) case y in b) c;; esac;;\nesac", "c");
+        check("case x in\na) if b; then c\nfi\nesac\nd", "b\nc\nd");
+        check(
+            "for x\ndo rm $x; done; for y do a; done",
+            "x = ?\nrm $x\ny = ?\na",
+        );
         check("f() { a; }\nfunction g { b; }; f", "a\nb\nf");
         check("[[ $a > b && ( c ) ]] && d", "d");
         check("! a && time b", "a\nb");

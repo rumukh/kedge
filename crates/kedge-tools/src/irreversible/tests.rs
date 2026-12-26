@@ -307,6 +307,8 @@ fn deleting_outside_in_bash() {
         for d in ~/a ~/b; do rm -rf "$d"; done                  ## outside
         for d in $FROM_OUTSIDE; do rm -rf ../"$d"; done         ## outside
         dirs=("$HOME/a" "$HOME/b"); rm -rf "${dirs[@]}"         ## outside
+        local d=(⏎~/a⏎build⏎)⏎rm -rf "${d[@]}"                 ## outside
+        for x⏎do rm -rf ~/x; done                              ## outside
         [ -d ~/x ] && rm -rf ~/x || true                        ## outside
         sudo rm -rf /opt/x                                      ## outside
         find ~ -name '*.log' -delete                            ## outside
@@ -429,6 +431,8 @@ fn deleting_outside_in_powershell() {
         del ..\other\*                                          ## outside
         rd ..\other -Recurse -ErrorAction SilentlyContinue      ## outside
         Remove-Item build, ..\other -Recurse                    ## outside
+        $i++⏎Remove-Item ..\other -Recurse                      ## outside
+        [pscustomobject]@{ A = 1; B = rm ..\other -r }          ## outside
         Remove-Item -Recurse -LiteralPath $HOME                 ## outside
         Remove-Item -Path:$HOME -Recurse                        ## outside
         Remove-Item C:\ -Recurse                                ## outside
