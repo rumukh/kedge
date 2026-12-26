@@ -1123,6 +1123,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "kedge-instructions"
+version = "0.0.0"
+dependencies = [
+ "tempfile",
+]
+
+[[package]]
 name = "kedge-models"
 version = "0.0.0"
 dependencies = [
