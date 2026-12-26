@@ -6,13 +6,20 @@ use std::{
 };
 
 use ahp_types::state::{ToolCallState, Turn, TurnState};
-use kedge_link::extension::{self, SignIn};
-use kedge_tests::script::{Failure, Step, call, calls, prompt, say};
+use kedge_link::{
+    client::{Event, Failure as Problem},
+    extension::{self, SignIn},
+    pipe::LONGEST_REQUEST,
+};
+use kedge_tests::{
+    NO_KEYRING, SIGN_IN_FIRST,
+    script::{DELAY, Failure, Step, call, calls, prompt, say},
+};
 use serde_json::{Value, json};
 
 use crate::{
     raw::Raw,
-    rig::{Rig, Talk, calls as calls_of, is_complete, text},
+    rig::{Follower, Rig, Talk, calls as calls_of, is_complete, text, turn_started},
 };
 
 const ABOUT: &str = extension::HOST;
@@ -100,7 +107,7 @@ async fn the_model_can_change_at_any_time() {
 async fn the_user_signs_in_through_the_host() {
     let rig = Rig::with_host();
     let mut client = rig.client().await;
-    let sign_in = |it: &crate::rig::Follower| Some(it.mirror.host.as_ref()?.sign_in.clone());
+    let sign_in = |it: &Follower| Some(it.mirror.host.as_ref()?.sign_in.clone());
     client
         .until("the state", |it| {
             (sign_in(it)? == SignIn::SignedOut { problem: None }).then_some(())
@@ -142,11 +149,66 @@ async fn the_user_signs_in_through_the_host() {
     };
     let turn = client.ask(&talk, &prompt("Hi", &[step])).await;
     assert_eq!(turn.state, TurnState::Error);
-    let problem = |it: &crate::rig::Follower| match sign_in(it)? {
+    let problem = |it: &Follower| match sign_in(it)? {
         SignIn::SignedOut { problem } => problem,
         _ => None,
     };
     assert_eq!(client.until("the problem", problem).await, "Sign in first.");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_user_signs_in_first() {
+    let rig = Rig::new();
+    // The host finds out that nobody is signed in while the user is already doing something
+    // about it.
+    rig.start_host_with(&[(SIGN_IN_FIRST, "1"), (NO_KEYRING, "1"), (DELAY, "400")]);
+    let mut client = rig.client().await;
+    let state = |it: &Follower| Some(it.mirror.host.as_ref()?.sign_in.clone());
+    client
+        .client
+        .request::<Value>(extension::SIGN_IN, json!({ "channel": ABOUT }))
+        .await
+        .unwrap();
+    client
+        .until("the question about the keyring", |it| {
+            (state(it)? == SignIn::NoKeyring).then_some(())
+        })
+        .await;
+    // Another idea.
+    client
+        .client
+        .request::<Value>(extension::SIGN_OUT, json!({ "channel": ABOUT }))
+        .await
+        .unwrap();
+    client
+        .until("the end of the attempt", |it| {
+            (state(it)? == SignIn::SignedOut { problem: None }).then_some(())
+        })
+        .await;
+
+    let before = client.events.len();
+    let params = json!({ "channel": ABOUT, "plainText": true });
+    client
+        .client
+        .request::<Value>(extension::SIGN_IN, params)
+        .await
+        .unwrap();
+    let is_signed_in = |it: &Follower| matches!(state(it)?, SignIn::SignedIn { .. }).then_some(());
+    client.until("the account", is_signed_in).await;
+    // The new session waits for the models, although there were none a moment ago.
+    let talk = client.new_session(&rig).await;
+    let turn = client.ask(&talk, &prompt("Hi", &[say("hi")])).await;
+    assert_eq!(text(&turn), "hi");
+    let is_problem = |event: &Event| {
+        let host = match event {
+            Event::Changed(change) => extension::HostState::from_action(&change.action),
+            _ => None,
+        };
+        let sign_in = host.map(|host| host.sign_in);
+        matches!(sign_in, Some(SignIn::SignedOut { problem: Some(_) }))
+    };
+    let mut problems = client.events[before..].iter().filter(|it| is_problem(it));
+    assert!(problems.next().is_none(), "it looked as if it had failed");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -178,7 +240,7 @@ async fn the_agent_works_without_questions_in_trusted_folders() {
         .request::<Value>(extension::TRUST_FOLDER, trust(true))
         .await
         .unwrap();
-    let is_trusted = |it: &crate::rig::Follower, talk: &Talk| {
+    let is_trusted = |it: &Follower, talk: &Talk| {
         it.session(talk).meta.as_ref().unwrap()["kedge"]["trusted"] == true
     };
     client
@@ -188,6 +250,19 @@ async fn the_agent_works_without_questions_in_trusted_folders() {
         .await;
     client.ask(&talk, &write("b.txt")).await;
     assert!(rig.project().join("b.txt").exists());
+
+    // Everything below it is trusted, too. So this would change nothing.
+    let below = rig.project().join("below");
+    fs::create_dir(&below).unwrap();
+    let below = json!({ "channel": ABOUT, "folder": below.to_string_lossy(), "trusted": false });
+    let refused = client
+        .client
+        .request::<Value>(extension::TRUST_FOLDER, below)
+        .await
+        .unwrap_err()
+        .to_string();
+    let above = format!("because you trust {}.", rig.project().display());
+    assert!(refused.contains(&above), "{refused}");
 
     // The host remembers it, and the user can take it back.
     rig.kill_host();
@@ -246,7 +321,7 @@ async fn a_long_chat_comes_in_pages() {
             .request::<Value>("fetchTurns", params)
             .await
             .unwrap();
-        let more = |it: &crate::rig::Follower| {
+        let more = |it: &Follower| {
             let count = it.chat(&talk).turns.len();
             (count > before).then_some(count - before)
         };
@@ -363,7 +438,7 @@ async fn a_running_command_shows_what_it_prints() {
         .await
         .unwrap();
 
-    let running = |it: &crate::rig::Follower| {
+    let running = |it: &Follower| {
         let turn = it.chat(&talk).active_turn.as_ref()?;
         let call = calls_of(&turn.response_parts).next()?;
         let ToolCallState::Running(call) = call else {
@@ -462,33 +537,146 @@ async fn the_host_answers_while_tools_block_every_thread() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn nothing_is_lost_while_the_disk_refuses_to_save() {
+async fn a_prompt_counts_once_although_it_cant_be_saved() {
     let rig = Rig::with_host();
     let mut client = rig.client().await;
     let talk = client.new_session(&rig).await;
     client.ask(&talk, &prompt("First", &[say("1")])).await;
 
-    // Somebody else has the file, for example a backup.
-    let name = talk.session.strip_prefix("ahp-session:/").unwrap();
-    let file = rig.place.folder.join(format!("sessions/{name}.db"));
-    assert!(file.exists());
-    let file = rusqlite::Connection::open(file).unwrap();
-    file.execute_batch("BEGIN EXCLUSIVE").unwrap();
+    // Somebody else has the file for a moment, for example a backup.
+    let file = rig.lock_file_of(&talk);
     let text = prompt("Second", &[say("2")]);
-    let refused = client.prompt(&talk, "b", &text).await.unwrap_err();
-    assert_eq!(refused.code(), Some(-32603), "{refused}");
-    assert_eq!(
-        rig.requests().len(),
-        1,
-        "the model isn't asked before the prompt is safe"
-    );
-    file.execute_batch("ROLLBACK").unwrap();
+    let sent = tokio::spawn({
+        let (client, chat) = (client.client.clone(), talk.chat.clone());
+        let action = turn_started("b", &text);
+        async move { client.dispatch(&chat, &action).await }
+    });
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(!sent.is_finished());
+    let asked = rig.requests().len();
+    assert_eq!(asked, 1, "the model isn't asked before the prompt is safe");
+    drop(file);
+    assert!(!sent.await.unwrap().unwrap().already);
+    assert_eq!(crate::rig::text(&client.end_of(&talk, "b").await), "2");
 
-    // The host tries again by itself. If the client does too, that changes nothing.
-    client.prompt(&talk, "b", &text).await.unwrap();
+    // For so long that the client can't wait for it.
+    let file = rig.lock_file_of(&talk);
+    let text = prompt("Third", &[say("3")]);
+    let late = client.prompt(&talk, "c", &text).await.unwrap_err();
+    assert!(late.to_string().contains("it still counts"), "{late}");
+    let other = prompt("Fourth", &[say("4")]);
+    let refused = client.prompt(&talk, "d", &other).await.unwrap_err();
+    assert!(refused.to_string().contains("nothing new"), "{refused}");
+    let activity = |it: &Follower| it.chat(&talk).activity.clone();
+    let activity = client.until("the reason", activity).await;
+    assert!(activity.contains("can't be saved"), "{activity}");
+    drop(file);
+
+    // Nobody has to send it again. If somebody does, that changes nothing.
+    let turn = client.end_of(&talk, "c").await;
+    assert_eq!(crate::rig::text(&turn), "3");
+    assert!(client.prompt(&talk, "c", &text).await.unwrap().already);
+    let chat = client.chat(&talk);
+    assert_eq!((chat.turns.len(), &chat.activity), (3, &None));
+    assert_eq!(rig.requests().len(), 3);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_command_can_be_stopped_although_nothing_can_be_saved() {
+    let rig = Rig::with_host();
+    let mut client = rig.client().await;
+    let talk = client.new_session(&rig).await;
+    let script = [call("run", json!({ "id": "long", "ms": 60_000 }))];
+    client
+        .prompt(&talk, "a", &prompt("Run", &script))
+        .await
+        .unwrap();
+    rig.command("long").await;
+
+    let file = rig.lock_file_of(&talk);
+    let stop = tokio::spawn({
+        let (client, chat) = (client.client.clone(), talk.chat.clone());
+        let stop = json!({ "type": "chat/turnCancelled", "turnId": "a", "duration": 0 });
+        let stop = serde_json::from_value(stop).unwrap();
+        async move { client.dispatch(&chat, &stop).await }
+    });
+    crate::rig::eventually("the end of the command", || async {
+        rig.log().contains("a call has ended").then_some(())
+    })
+    .await;
+    assert_eq!(rig.ledger()["long"], (1, 0));
+    drop(file);
+    stop.await.unwrap().unwrap();
+    let turn = client.end_of(&talk, "a").await;
+    assert_eq!(turn.state, TurnState::Cancelled);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_that_crashes_is_opened_again() {
+    let rig = Rig::with_host();
+    let mut client = rig.client().await;
+    let talk = client.new_session(&rig).await;
+    client.ask(&talk, &prompt("One", &[say("1")])).await;
+
+    // The prompt is saved, and then everything about the session falls apart.
+    fs::write(rig.place.folder.join("crash"), "").unwrap();
+    let sent = client.prompt(&talk, "b", &prompt("Two", &[say("2")])).await;
+    assert!(sent.unwrap().already, "the client had to ask again");
     let turn = client.end_of(&talk, "b").await;
-    assert_eq!(crate::rig::text(&turn), "2");
+    assert_eq!(text(&turn), "2");
     assert_eq!(rig.requests().len(), 2);
+    let is_gone = |event: &Event| matches!(event, Event::Gone(_));
+    assert!(!client.events.iter().any(is_gone), "it was never deleted");
+    assert_eq!(client.chat(&talk).turns.len(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_session_gets_its_name_after_all() {
+    let rig = Rig::with_host();
+    let mut client = rig.client().await;
+    let talk = Talk::named("my-task");
+    client.create(&talk, &rig.project()).await.unwrap();
+    rig.kill_host();
+    // As if the host had died between the session and its name.
+    let files = fs::read_dir(rig.place.folder.join("sessions")).unwrap();
+    let mut files = files.map(|file| file.unwrap().path());
+    let file = files.find(|it| it.extension().is_some_and(|it| it == "db"));
+    let file = rusqlite::Connection::open(file.unwrap()).unwrap();
+    let removed = file.execute("DELETE FROM info WHERE key = 'extra:host'", ());
+    assert_eq!(removed.unwrap(), 1);
+    drop(file);
+    rig.start_host();
+
+    let again = client.create(&talk, &rig.project()).await;
+    assert_eq!(again.unwrap_err().code(), Some(-32003));
+    client.open(&talk, None).await;
+    let turn = client.ask(&talk, &prompt("Hi", &[say("hi")])).await;
+    assert_eq!(text(&turn), "hi");
+    assert_eq!(client.list().await[0].resource, talk.session);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_can_be_too_large() {
+    let rig = Rig::with_host();
+    let mut client = rig.client().await;
+    let talk = client.new_session(&rig).await;
+    let huge = "x".repeat(LONGEST_REQUEST);
+    let refused = client.prompt(&talk, "a", &huge).await.unwrap_err();
+    assert!(matches!(refused, Problem::TooLarge), "{refused}");
+    // The connection is still good.
+    let events = client.events.len();
+    client.ask(&talk, &prompt("Hi", &[say("hi")])).await;
+    let is_lost = |event: &Event| matches!(event, Event::Lost);
+    assert!(!client.events[events..].iter().any(is_lost));
+
+    // Other clients may not know the limit.
+    let mut raw = Raw::connect(&rig).await;
+    raw.hello(&[]).await;
+    raw.send(&format!("{huge}x")).await;
+    let answer = raw.until("an answer", |it| it["error"].is_object()).await;
+    let message = answer["error"]["message"].as_str().unwrap();
+    assert_eq!(message, "This message is too long. The limit is 128 MB.");
+    assert_eq!(raw.next().await, None);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -560,6 +748,15 @@ async fn a_damaged_session_doesnt_hurt_the_others() {
     late.open(&good, None).await;
     let refused = late.client.subscribe(&bad.chat, None).await.unwrap_err();
     assert_eq!(refused.code(), Some(-32603));
+    // A plain client learns it, too.
+    let mut raw = Raw::connect(&rig).await;
+    raw.hello(&[]).await;
+    let action = turn_started("a", "Hi");
+    let params = json!({ "channel": bad.chat, "clientSeq": 7, "action": action });
+    raw.notify("dispatchAction", params).await;
+    let is_it = |it: &Value| it["params"]["origin"]["clientSeq"] == 7;
+    let answer = raw.until("the refusal", is_it).await;
+    assert_eq!(answer["params"]["rejectionReason"], refused.to_string());
     let list = late.list().await;
     let listed = list.iter().find(|it| it.resource == bad.session).unwrap();
     assert!(listed.meta.as_ref().unwrap()["kedge"]["damaged"].is_string());

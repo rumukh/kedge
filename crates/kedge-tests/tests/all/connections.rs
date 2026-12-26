@@ -366,3 +366,77 @@ async fn plain_ahp_clients_learn_why_an_action_was_refused() {
     };
     assert!(!other.events.iter().any(is_refusal));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn plain_ahp_clients_get_one_answer_for_each_action() {
+    let rig = Rig::with_host();
+    let mut client = rig.client().await;
+    let talk = client.new_session(&rig).await;
+    let mut plain = crate::raw::Raw::connect(&rig).await;
+    plain.hello(&[&talk.chat]).await;
+    rig.hold("held");
+    let work = prompt("Work", &[call("run", json!({ "id": "held" }))]);
+    let wait = |id: &str| {
+        let message = crate::rig::message(&prompt(id, &[say(id)]));
+        json!({ "type": "chat/pendingMessageSet", "kind": "queued", "id": id, "message": message })
+    };
+    let stop = json!({ "type": "chat/turnCancelled", "turnId": "a", "duration": 0 });
+    let actions = [
+        json!(turn_started("a", &work)),
+        wait("b"),
+        wait("c"),
+        // That's the order that they already have.
+        json!({ "type": "chat/queuedMessagesReordered", "order": ["b", "c"] }),
+        stop.clone(),
+        stop,
+    ];
+    for (number, action) in actions.iter().enumerate() {
+        if number == 4 {
+            rig.command("held").await;
+        }
+        let params = json!({ "channel": talk.chat, "clientSeq": number, "action": action });
+        plain.notify("dispatchAction", params).await;
+    }
+
+    client.end_of(&talk, "a").await;
+    plain
+        .request("ping", json!({ "channel": "ahp-root://" }))
+        .await;
+    let answers = plain.missed.iter().filter_map(|message| {
+        let params = &message["params"];
+        let number = params["origin"]["clientSeq"].as_u64()?;
+        let action = params["action"]["type"].as_str()?.to_owned();
+        Some((number, action, params["rejectionReason"].is_string()))
+    });
+    let mut answers: Vec<_> = answers.collect();
+    answers.sort();
+    let expected = [
+        (0, "chat/turnStarted", false),
+        (1, "chat/pendingMessageSet", false),
+        (2, "chat/pendingMessageSet", false),
+        (3, "chat/queuedMessagesReordered", false),
+        // The turn only ends when the command has stopped.
+        (4, "chat/turnCancelled", false),
+        (5, "chat/turnCancelled", true),
+    ];
+    let expected = expected.map(|(number, action, refused)| (number, action.to_owned(), refused));
+    assert_eq!(answers, expected);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_that_leaves_and_comes_back_at_once_misses_nothing() {
+    let rig = Rig::with_host();
+    let mut client = rig.client().await;
+    let talk = client.new_session(&rig).await;
+    client
+        .prompt(&talk, "a", &prompt("Talk", &[slowly()]))
+        .await
+        .unwrap();
+    while client.chat(&talk).turns.is_empty() {
+        client.client.unsubscribe(&talk.chat);
+        client.open(&talk, Some(5)).await;
+        tokio::time::sleep(std::time::Duration::from_millis(3)).await;
+    }
+    assert_eq!(text(&client.end_of(&talk, "a").await), LONG);
+    assert_up_to_date(&rig, &mut client, &talk).await;
+}

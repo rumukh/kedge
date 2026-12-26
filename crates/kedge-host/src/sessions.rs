@@ -17,6 +17,7 @@ use kedge_core::id::SessionId;
 
 use crate::{
     host::Host,
+    names::{self, Channel},
     session::{Actor, Job},
 };
 
@@ -120,11 +121,11 @@ impl Sessions {
         }
     }
 
-    /// The same, but only if the session is open already.
-    pub fn tell(&self, id: SessionId, job: Job) {
-        if let Some(thread) = self.lock().threads.get(&id) {
-            thread.inbox.send(job);
-        }
+    /// The same, but only if the session has a thread already. Returns false if it doesn't.
+    pub fn tell(&self, id: SessionId, job: Job) -> bool {
+        let inner = self.lock();
+        let thread = inner.threads.get(&id);
+        thread.is_some_and(|thread| thread.inbox.send(job))
     }
 
     pub fn tell_all(&self, job: impl Fn() -> Job) {
@@ -193,10 +194,9 @@ impl Sessions {
     fn crashed(&self, host: &Arc<Host>, id: SessionId, pulse: &Arc<Pulse>) {
         let mut inner = self.lock();
         // There may already be a new one.
-        let is_it = |thread: &Thread| Arc::ptr_eq(&thread.pulse, pulse);
-        if inner.threads.get(&id).is_some_and(is_it) {
-            inner.threads.remove(&id);
-        }
+        let is_it = |thread: &mut Thread| Arc::ptr_eq(&thread.pulse, pulse);
+        let gone = inner.threads.get_mut(&id).is_some_and(is_it);
+        let gone = gone.then(|| inner.threads.remove(&id)).flatten();
         self.left.notify_all();
         let (count, last) = inner.crashes.entry(id).or_insert((0, Instant::now()));
         if last.elapsed() > FORGET_CRASHES {
@@ -207,6 +207,14 @@ impl Sessions {
         let count = *count;
         drop(inner);
 
+        // Nobody knows what clients were told last. Only now, because they come back at once, and
+        // then this thread mustn't be in the way.
+        if let Some(summary) = gone.and_then(|thread| thread.summary)
+            && let Some(Channel::Session(name)) = Channel::parse(&summary.resource)
+        {
+            host.hub.reset(&names::chat_uri(name));
+            host.hub.reset(&names::session_uri(name));
+        }
         if count > MOST_CRASHES {
             tracing::error!(session = %id, "a session keeps crashing, so it stays closed");
             return;
@@ -215,7 +223,7 @@ impl Sessions {
         let host = host.clone();
         host.clone().work.spawn(async move {
             tokio::time::sleep(Duration::from_secs(1 << count)).await;
-            host.sessions.send(&host, id, Job::GoOn);
+            host.sessions.send(&host, id, Job::GoOn { failures: 0 });
         });
     }
 }

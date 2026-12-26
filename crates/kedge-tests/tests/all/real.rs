@@ -196,7 +196,11 @@ impl Drop for Real {
 fn an_agent_changes_files_with_the_real_tools() {
     let real = Real::new();
     let file = real.rig.project().join("greeting.txt");
-    let show = if cfg!(windows) { "Get-Content" } else { "cat" };
+    // The agent's commands know that they are.
+    let show = match cfg!(windows) {
+        true => "Get-Content greeting.txt; \"mark $env:KEDGE_AGENT\"",
+        false => "cat greeting.txt; echo mark $KEDGE_AGENT",
+    };
     let steps = [
         call(
             "write",
@@ -206,10 +210,7 @@ fn an_agent_changes_files_with_the_real_tools() {
             "edit",
             json!({ "path": "greeting.txt", "old_text": "Hello", "new_text": "Ahoy" }),
         ),
-        call(
-            "shell",
-            json!({ "command": format!("{show} greeting.txt") }),
-        ),
+        call("shell", json!({ "command": show })),
         say("It says Ahoy."),
     ];
     // Nobody trusts this folder yet, so the user has to agree to everything.
@@ -223,7 +224,7 @@ fn an_agent_changes_files_with_the_real_tools() {
     );
     assert_eq!(fs::read_to_string(&file).unwrap(), "Ahoy\n");
     let output = real.fine(&["output", "greet"]);
-    assert!(output.contains("Ahoy"), "{output}");
+    assert!(output.contains("Ahoy\nmark 1"), "{output}");
 
     // The model got what the command has printed.
     let requests = real.requests.lock().unwrap().clone();

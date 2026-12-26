@@ -8,7 +8,11 @@ pub mod ledger;
 pub mod script;
 pub mod tools;
 
-use std::{env, sync::Mutex, time::Duration};
+use std::{
+    env,
+    sync::atomic::{AtomicBool, Ordering},
+    time::Duration,
+};
 
 use async_trait::async_trait;
 use kedge_host::{Account, SignedIn, User};
@@ -19,9 +23,39 @@ pub const NO_KEYRING: &str = "KEDGE_TEST_NO_KEYRING";
 /// With this variable, another program has already signed in.
 pub const OTHER_SIGN_IN: &str = "KEDGE_TEST_OTHER_SIGN_IN";
 
+/// With this variable, there are no models before somebody has signed in.
+pub const SIGN_IN_FIRST: &str = "KEDGE_TEST_SIGN_IN_FIRST";
+
+static IS_SIGNED_IN: AtomicBool = AtomicBool::new(false);
+
+/// Whether the server would answer.
+pub fn is_signed_in() -> bool {
+    IS_SIGNED_IN.load(Ordering::Relaxed) || env::var_os(OTHER_SIGN_IN).is_some()
+}
+
 /// An account that signs in after a moment, like a user who's quick.
 #[derive(Default)]
-pub struct FakeAccount(Mutex<bool>);
+pub struct FakeAccount {
+    is_busy: AtomicBool,
+}
+
+/// Like the real one, it can only do one thing at a time.
+struct Busy<'a>(&'a AtomicBool);
+
+impl<'a> Busy<'a> {
+    fn start(is_busy: &'a AtomicBool) -> Result<Self, String> {
+        match is_busy.swap(true, Ordering::Relaxed) {
+            true => Err("Somebody is signing in or out at the moment.".into()),
+            false => Ok(Self(is_busy)),
+        }
+    }
+}
+
+impl Drop for Busy<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Relaxed);
+    }
+}
 
 impl FakeAccount {
     fn own() -> SignedIn {
@@ -35,7 +69,7 @@ impl FakeAccount {
 #[async_trait]
 impl Account for FakeAccount {
     async fn find(&self) -> Result<Option<SignedIn>, String> {
-        if *self.0.lock().unwrap() {
+        if IS_SIGNED_IN.load(Ordering::Relaxed) {
             return Ok(Some(Self::own()));
         }
         Ok(env::var_os(OTHER_SIGN_IN).map(|_| SignedIn {
@@ -45,18 +79,20 @@ impl Account for FakeAccount {
     }
 
     async fn sign_in(&self, user: &mut dyn User) -> Result<SignedIn, String> {
+        let _busy = Busy::start(&self.is_busy)?;
         let address = "https://example.com/device".into();
         user.show(address, "ABCD-1234".into()).await;
         tokio::time::sleep(Duration::from_millis(300)).await;
         if env::var_os(NO_KEYRING).is_some() && !user.allow_plain_text().await {
             return Err("There's no safe place for the token.".into());
         }
-        *self.0.lock().unwrap() = true;
+        IS_SIGNED_IN.store(true, Ordering::Relaxed);
         Ok(Self::own())
     }
 
     async fn sign_out(&self) -> Result<(), String> {
-        *self.0.lock().unwrap() = false;
+        let _busy = Busy::start(&self.is_busy)?;
+        IS_SIGNED_IN.store(false, Ordering::Relaxed);
         Ok(())
     }
 }

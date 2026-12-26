@@ -206,12 +206,14 @@ impl World {
             }
             arguments.push(&task.text);
             let outcome = self.kedge(dice, &arguments);
+            let asked = outcome.text.split_once("--call ");
+            let asked = asked.and_then(|(_, call)| call.split_whitespace().next());
             let then: &[&str] = match outcome.code {
                 None => continue,
                 Some(0) if stop == Some(round) => &["stop", session],
                 // Done, or stopped by somebody.
                 Some(0 | 5) => return,
-                Some(3) => &["approve", session],
+                Some(3) => &["approve", session, "--call", asked.unwrap()],
                 Some(4) => {
                     // It works only if nobody has started something else.
                     let resumed = self.kedge(dice, &["resume", session]);
@@ -456,6 +458,7 @@ async fn nothing_is_lost_and_nothing_runs_twice() {
     let check = tokio::task::spawn_blocking(move || check(world, &seen));
     check.await.unwrap();
 }
+
 fn check(world: World, seen: &[Witness]) {
     let mut sessions: Vec<Vec<Turn>> = Vec::new();
     for number in 0..SESSIONS {

@@ -1,8 +1,10 @@
 //! The command line, used the way people and scripts use it.
 
 use std::{
-    io::Write,
-    process::{Child, Command, Stdio},
+    io::{Read, Write},
+    process::{Child, ChildStdin, Command, Stdio},
+    sync::{Arc, Mutex},
+    thread,
 };
 
 use kedge_tests::script::{self, Failure, Step, call, prompt, say};
@@ -110,6 +112,29 @@ fn the_first_client_starts_a_host() {
 }
 
 #[test]
+fn several_clients_can_end_the_host_at_once() {
+    let rig = Rig::new();
+    let session = new_session(&rig);
+    let text = prompt("Long", &[long("long")]);
+    fine(&rig, &["prompt", &session, "--no-wait", &text]);
+    wait_until("the command", || rig.ledger().contains_key("long"));
+
+    let stops: Vec<Child> = (0..4)
+        .map(|_| start(&mut rig.kedge(&["stop-host"])))
+        .collect();
+    for stop in stops {
+        let done = end(stop);
+        assert_eq!(done.code, 0, "{done:?}");
+        // The others may have been so fast that there was nothing left to do.
+        assert!(
+            matches!(&*done.err, "" | "No host is running.\n"),
+            "{done:?}"
+        );
+    }
+    assert_eq!(rig.kill_started_hosts(), 0);
+}
+
+#[test]
 fn a_host_that_cant_start_says_why() {
     let rig = Rig::new();
     let missing = end(start(
@@ -209,36 +234,46 @@ fn questions_are_answered_from_anywhere() {
         &["prompt", &session, &prompt("Write", &[writes("a.txt")])],
     );
     assert_eq!(done.code, 3);
-    assert_eq!(
-        done.err,
-        "? Write a.txt\n  {\"content\":\"new\",\"path\":\"a.txt\"}\n  \
-         Needs your approval. You don't trust this folder yet.\n\
-         Answer with `kedge approve` or `kedge deny`.\n"
-    );
     // The question is still there for the next client.
-    let question = json!({
-        "call": question(&rig, &session)["call"],
-        "title": "Write a.txt",
-        "input": "{\"content\":\"new\",\"path\":\"a.txt\"}",
-        "reason": "You don't trust this folder yet.",
-    });
-    assert_eq!(self::question(&rig, &session), question);
+    let question = json(&rig, &["question", &session]);
+    let call = question["call"].as_str().unwrap();
+    assert_eq!(question["title"], "Write a.txt");
+    assert_eq!(
+        question["input"],
+        "{\"content\":\"new\",\"path\":\"a.txt\"}"
+    );
+    assert_eq!(asked(&rig, &session), question);
+    let expected = format!(
+        "? Write a.txt\n  content: new\n  path: a.txt\n  \
+         Needs your approval. You don't trust this folder yet.\n\
+         To allow it:  kedge approve {session} --call {call}\n\
+         To refuse it: kedge deny {session} --call {call} WHY\n"
+    );
+    assert_eq!(done.err, expected);
+    assert_eq!(fine(&rig, &["question", &session]), expected);
+    // A script has to know what it approves.
+    for arguments in [
+        &["approve", &session][..],
+        &["approve", &session, "--call", "another"],
+        &["deny", &session, "--call", "another"],
+    ] {
+        assert_eq!(kedge(&rig, arguments).code, 1, "{arguments:?}");
+    }
     let denied = fine(&rig, &["deny", &session, "Not", "this", "one"]);
     assert_eq!(denied, "Refused: Write a.txt\n");
     fine(&rig, &["wait", &session]);
     let shown = fine(&rig, &["show", &session]);
     assert!(shown.contains("- Write a.txt wasn't allowed."), "{shown}");
     assert!(!file.exists());
-    assert_eq!(
-        kedge(&rig, &["approve", &session]).code,
-        1,
-        "nothing to approve"
-    );
+    let nothing = kedge(&rig, &["approve", &session, "--call", call]);
+    assert_eq!(nothing.code, 1, "nothing to approve");
 
     let text = prompt("Write again", &[writes("a.txt")]);
     assert_eq!(kedge(&rig, &["prompt", &session, &text]).code, 3);
+    let question = asked(&rig, &session);
+    let call = question["call"].as_str().unwrap();
     assert_eq!(
-        fine(&rig, &["approve", &session]),
+        fine(&rig, &["approve", &session, "--call", call]),
         "Approved: Write a.txt\n"
     );
     let waited = kedge(&rig, &["wait", &session, "--json"]);
@@ -270,11 +305,77 @@ fn questions_are_answered_from_anywhere() {
     assert_eq!(["b.txt", "c.txt", "d.txt"].map(exists), [true, true, false]);
 }
 
-fn question(rig: &Rig, session: &str) -> Value {
+fn asked(rig: &Rig, session: &str) -> Value {
     let waited = kedge(rig, &["wait", session, "--json"]);
     assert_eq!(waited.code, 3, "{waited:?}");
     let mut waited: Value = serde_json::from_str(&waited.out).unwrap();
     waited["question"].take()
+}
+
+#[test]
+fn a_yes_only_counts_for_its_own_prompt() {
+    let rig = Rig::new();
+    let session = new_session(&rig);
+    let first = prompt("First", &[writes("a.txt")]);
+    assert_eq!(kedge(&rig, &["prompt", &session, &first]).code, 3);
+    let second = prompt("Second", &[writes("b.txt")]);
+    let done = kedge(&rig, &["prompt", &session, "--yes", &second]);
+    assert_eq!(done.code, 3, "{done:?}");
+    assert!(done.err.contains("? Write a.txt"), "{done:?}");
+
+    fine(&rig, &["deny", &session]);
+    fine(&rig, &["wait", &session, "--yes"]);
+    let exists = |name| rig.project().join(name).exists();
+    assert_eq!(["a.txt", "b.txt"].map(exists), [false, true]);
+}
+
+#[test]
+fn a_long_question_can_be_read_before_the_answer() {
+    let rig = Rig::new();
+    let session = new_session(&rig);
+    let lines: Vec<String> = (0..400).map(|number| format!("This is {number}")).collect();
+    let content = lines.join("\n");
+    let write = call("write", json!({ "path": "long.txt", "content": content }));
+    let done = kedge(&rig, &["prompt", &session, &prompt("Write", &[write])]);
+    assert_eq!(done.code, 3);
+    assert!(done.err.contains("    This is 0\n"), "{done:?}");
+    assert!(!done.err.contains("This is 399"));
+    let hint = "This isn't all of it. `kedge question` shows the rest.";
+    assert!(done.err.contains(hint), "{done:?}");
+
+    let all = fine(&rig, &["question", &session]);
+    assert!(all.contains("    This is 399\n  path: long.txt\n"), "{all}");
+    let question = json(&rig, &["question", &session]);
+    let call = question["call"].as_str().unwrap();
+    fine(&rig, &["approve", &session, "--call", call]);
+    fine(&rig, &["wait", &session]);
+    let written = std::fs::read_to_string(rig.project().join("long.txt"));
+    assert_eq!(written.unwrap(), content);
+}
+
+#[test]
+fn agents_cant_widen_what_they_may_do() {
+    let rig = Rig::new();
+    let session = new_session(&rig);
+    let text = prompt("Write", &[writes("a.txt")]);
+    assert_eq!(kedge(&rig, &["prompt", &session, &text]).code, 3);
+    let call = asked(&rig, &session)["call"].as_str().unwrap().to_owned();
+    for arguments in [
+        &["trust"][..],
+        &["approve", &session, "--call", &call],
+        &["wait", &session, "--yes"],
+        &["sign-in"],
+        &["sign-out"],
+    ] {
+        let mut command = rig.kedge(arguments);
+        let done = end(start(command.env(kedge_link::AGENT_MARK, "1")));
+        assert_eq!(done.code, 1, "{arguments:?}: {done:?}");
+        assert!(done.err.contains("An agent can't do this"), "{done:?}");
+    }
+    let mut command = rig.kedge(&["prompt", &session, "--no-wait", "Later"]);
+    let done = end(start(command.env(kedge_link::AGENT_MARK, "1")));
+    assert_eq!(done.code, 0, "everything else is fine: {done:?}");
+    assert!(!rig.project().join("a.txt").exists());
 }
 
 #[test]
@@ -572,6 +673,8 @@ fn a_talk_works_without_a_terminal() {
     let folder = format!("in {}, with scripted-large", rig.project().display());
     assert!(title.ends_with(&folder), "{title}");
     let rest = done.out.split_once('\n').unwrap().1;
+    let (warning, rest) = rest.split_once('\n').unwrap();
+    assert!(warning.starts_with("You don't trust this folder yet"));
     assert_eq!(
         rest,
         "> Hello\nDeterministic echo: Hello\n\n\
@@ -695,6 +798,119 @@ fn a_talk_ends_when_the_agent_needs_someone() {
     assert!(list[0]["resource"].as_str().unwrap().ends_with(&session));
 }
 
+/// A talk that the test can listen to.
+struct Live {
+    child: Child,
+    input: ChildStdin,
+    heard: Arc<Mutex<String>>,
+}
+
+impl Live {
+    fn start(rig: &Rig, arguments: &[&str]) -> Self {
+        let mut child = start(rig.kedge(arguments).stdin(Stdio::piped()));
+        let input = child.stdin.take().unwrap();
+        let mut output = child.stdout.take().unwrap();
+        let heard = Arc::new(Mutex::new(String::new()));
+        let writes = heard.clone();
+        thread::spawn(move || {
+            let mut buffer = [0; 4096];
+            while let Ok(count @ 1..) = output.read(&mut buffer) {
+                let text = String::from_utf8_lossy(&buffer[..count]);
+                writes.lock().unwrap().push_str(&text.replace("\r\n", "\n"));
+            }
+        });
+        Self {
+            child,
+            input,
+            heard,
+        }
+    }
+
+    fn write(&mut self, line: &str) {
+        self.input
+            .write_all(format!("{line}\n").as_bytes())
+            .unwrap();
+    }
+
+    /// Returns everything up to this text, and forgets it.
+    fn hear(&self, text: &str) -> String {
+        wait_until(text, || self.heard.lock().unwrap().contains(text));
+        let mut heard = self.heard.lock().unwrap();
+        let end = heard.find(text).unwrap() + text.len();
+        heard.drain(..end).collect()
+    }
+}
+
+#[test]
+fn older_turns_go_on_where_they_were_after_a_restart() {
+    let rig = Rig::new();
+    let session = new_session(&rig);
+    chat(
+        &rig,
+        &session,
+        (1..=60).map(|number| format!("Turn {number}")),
+    );
+    let mut live = Live::start(&rig, &["open", &session]);
+    let first = live.hear("> Turn 60");
+    assert!(first.contains("> Turn 58\n") && !first.contains("> Turn 57\n"));
+    let more = |live: &mut Live| {
+        live.write("/more");
+        let shown = live.hear("Up to here, that was older.");
+        let turns = shown.lines().filter_map(|it| it.strip_prefix("> Turn "));
+        turns
+            .map(|number| number.parse().unwrap())
+            .collect::<Vec<u32>>()
+    };
+    assert_eq!(more(&mut live), (38..=57).collect::<Vec<_>>());
+    assert_eq!(rig.kill_started_hosts(), 1);
+    live.hear("The host was restarted.");
+    // The client has only three turns now, but the screen has more.
+    assert_eq!(more(&mut live), (18..=37).collect::<Vec<_>>());
+    live.write("/quit");
+    assert!(live.child.wait().unwrap().success());
+}
+
+#[test]
+fn a_script_can_stop_listening() {
+    let rig = Rig::new();
+    let session = new_session(&rig);
+    let mut child = start(rig.kedge(&["open", &session]).stdin(Stdio::piped()));
+    drop(child.stdout.take());
+    let mut input = child.stdin.take().unwrap();
+    // It may be gone already.
+    let _ = input.write_all(b"Hello\n/wait\n");
+    drop(input);
+    let done = end(child);
+    assert_eq!((done.code, &*done.err), (0, ""));
+}
+
+#[test]
+fn a_line_that_isnt_text_is_an_error() {
+    let rig = Rig::new();
+    let session = new_session(&rig);
+    let mut child = start(rig.kedge(&["open", &session]).stdin(Stdio::piped()));
+    let mut input = child.stdin.take().unwrap();
+    input.write_all(b"Hello\n/wait\n\xff\xfe\nNever\n").unwrap();
+    drop(input);
+    let done = end(child);
+    assert_eq!(done.code, 1);
+    assert!(done.err.contains("Can't read the next line"), "{done:?}");
+    assert_eq!(rig.requests().len(), 1);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_full_disk_is_an_error() {
+    let rig = Rig::new();
+    let session = new_session(&rig);
+    let full = std::fs::OpenOptions::new().write(true).open("/dev/full");
+    let mut command = rig.kedge(&["show", &session, "--json"]);
+    let command = command.stdout(full.unwrap()).stderr(Stdio::piped());
+    let done = end(command.spawn().unwrap());
+    assert_eq!(done.code, 1);
+    assert!(done.err.contains("Can't write the output"), "{done:?}");
+}
+
 /// A person who presses Ctrl+C doesn't end the work.
 #[cfg(unix)]
 #[test]
@@ -713,4 +929,14 @@ fn an_impatient_user_can_leave() {
     assert!(done.err.contains("it goes on"), "{done:?}");
     fine(&rig, &["wait", &session]);
     assert_eq!(rig.ledger()["a"], (1, 1));
+
+    // Also before there's a prompt.
+    let mut client = start(rig.kedge(&["prompt", &session, "-"]).stdin(Stdio::piped()));
+    let _input = client.stdin.take();
+    thread::sleep(std::time::Duration::from_secs(1));
+    let sent = Command::new("kill")
+        .args(["-INT", &client.id().to_string()])
+        .status();
+    assert!(sent.unwrap().success());
+    assert_eq!(end(client).code, 130);
 }

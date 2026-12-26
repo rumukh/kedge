@@ -1,13 +1,19 @@
 //! The connection to the host, and a copy of what it shows.
 
-use std::{collections::VecDeque, env, path::PathBuf, pin::pin, time::Duration};
+use std::{
+    collections::VecDeque,
+    env,
+    path::PathBuf,
+    pin::pin,
+    time::{Duration, Instant},
+};
 
 use ahp_types::{
     actions::StateAction,
     commands::ListSessionsResult,
     common::ROOT_RESOURCE_URI,
-    errors::ahp_error_codes::SESSION_ALREADY_EXISTS,
-    state::{ChatState, SessionModelInfo, SessionState, SessionSummary, Turn},
+    errors::ahp_error_codes::{CONFLICT, SESSION_ALREADY_EXISTS, SESSION_NOT_FOUND},
+    state::{ChatState, SessionModelInfo, SessionState, SessionSummary, ToolInput, Turn},
 };
 use kedge_link::{
     client::{Client, Event, Failure, HostProgram, Options},
@@ -17,10 +23,20 @@ use kedge_link::{
 };
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
-use tokio::{sync::mpsc::UnboundedReceiver, time::sleep};
+use tokio::{
+    sync::mpsc::UnboundedReceiver,
+    time::{sleep, timeout},
+};
+
+use crate::{screen, transcript};
 
 /// After this long, the user wants to know why there's no answer yet.
 const MOMENT: Duration = Duration::from_millis(700);
+
+const LONGEST_READ: Duration = Duration::from_secs(5);
+
+/// If the host can't open a session for this long, a script gives up.
+const LONGEST_TROUBLE: Duration = Duration::from_secs(30);
 
 /// Why something didn't work, for the user.
 pub type Result<T> = std::result::Result<T, String>;
@@ -34,6 +50,10 @@ pub struct Link {
     /// If no host can be reached, a script wants to know at once. A person can do something about
     /// it, and then it goes on.
     pub is_patient: bool,
+    /// Why there's no host at the moment.
+    no_host: Option<String>,
+    /// Since when the host can't show something that we follow.
+    trouble: Option<Instant>,
 }
 
 /// A session and its only chat.
@@ -83,6 +103,8 @@ impl Link {
             events,
             missed: VecDeque::new(),
             is_patient: false,
+            no_host: None,
+            trouble: None,
         };
         // Both come with the connection.
         link.until(|mirror| (mirror.root.is_some() && mirror.host.is_some()).then_some(()))
@@ -92,24 +114,42 @@ impl Link {
 
     /// The next thing that happens. It's already in the mirror.
     pub async fn next(&mut self) -> Result<Event> {
-        let event = match self.missed.pop_front() {
-            Some(event) => event,
-            None => {
-                let event = self.events.recv().await;
-                self.take_in(event)?
-            }
-        };
-        match event {
-            Event::NoHost(problem) if !self.is_patient => Err(problem),
-            event => Ok(event),
+        if let Some(event) = self.missed.pop_front() {
+            return Ok(event);
+        }
+        self.check()?;
+        let event = self.events.recv().await;
+        let event = self.take_in(event)?;
+        self.check()?;
+        Ok(event)
+    }
+
+    /// Fails if it makes no sense to wait for the host.
+    fn check(&self) -> Result<()> {
+        match &self.no_host {
+            Some(problem) if !self.is_patient => Err(problem.clone()),
+            _ => Ok(()),
         }
     }
 
     fn take_in(&mut self, event: Option<Event>) -> Result<Event> {
         let event = event.ok_or("The connection to the host was closed.")?;
         self.mirror.apply(&event);
+        match &event {
+            Event::NoHost(problem) => self.no_host = Some(problem.clone()),
+            Event::Connected { .. } => self.no_host = None,
+            Event::Unavailable { problem, .. } => {
+                let since = self.trouble.get_or_insert_with(Instant::now);
+                if since.elapsed() > LONGEST_TROUBLE && !self.is_patient {
+                    return Err(problem.clone());
+                }
+            }
+            Event::State(_) | Event::Gone(_) => self.trouble = None,
+            _ => {}
+        }
         Ok(event)
     }
+
     /// Waits until another host has answered than before.
     pub async fn restart(&mut self) {
         while let Ok(event) = self.next().await {
@@ -137,6 +177,7 @@ impl Link {
         &mut self,
         answer: impl Future<Output = std::result::Result<T, Failure>>,
     ) -> Result<std::result::Result<T, Failure>> {
+        self.check()?;
         let mut answer = pin!(answer);
         let mut patience = pin!(sleep(MOMENT));
         let answer = loop {
@@ -147,14 +188,16 @@ impl Link {
                 () = &mut patience => {
                     let preparing = self.mirror.host.as_ref();
                     if let Some(why) = preparing.and_then(|host| host.preparing.as_ref()) {
-                        eprintln!("{why}");
+                        screen::note(why);
                     }
                     // Once is enough.
                     patience.set(sleep(Duration::from_secs(3600)));
                 }
                 event = self.events.recv() => match self.take_in(event)? {
                     // The user is waiting for the answer, too, and should know why there's none.
-                    Event::NoHost(problem) if self.is_patient => eprintln!("! {problem}"),
+                    Event::NoHost(problem) if self.is_patient => {
+                        screen::note(&format!("! {problem}"));
+                    }
                     Event::NoHost(problem) => return Err(problem),
                     event => self.missed.push_back(event),
                 }
@@ -166,6 +209,7 @@ impl Link {
         }
         Ok(answer)
     }
+
     pub async fn request<R: DeserializeOwned>(
         &mut self,
         method: &str,
@@ -201,6 +245,18 @@ impl Link {
         }
     }
 
+    pub async fn delete(&mut self, talk: &Talk) -> Result<()> {
+        let params = json!({ "channel": talk.session });
+        let client = self.client.clone();
+        match self.hear(client.request("disposeSession", params)).await? {
+            // It was there a moment ago. The connection may have broken after it was deleted.
+            Err(failure) if failure.code() == Some(SESSION_NOT_FOUND) => Ok(()),
+            done => done
+                .map(|_: Value| ())
+                .map_err(|failure| failure.to_string()),
+        }
+    }
+
     /// Follows a session with its latest turns.
     pub async fn open(&mut self, talk: &Talk, turns: u32) -> Result<()> {
         let client = self.client.clone();
@@ -210,6 +266,7 @@ impl Link {
         }
         self.chat(talk).map(drop)
     }
+
     pub fn close(&mut self, talk: &Talk) {
         for channel in [&talk.session, &talk.chat] {
             self.client.unsubscribe(channel);
@@ -218,14 +275,53 @@ impl Link {
         self.mirror.chats.remove(&talk.chat);
     }
 
-    /// Loads older turns of an open chat. Returns false if there are none.
+    /// Loads older turns of an open chat. Returns false if there are none. If the host was
+    /// restarted, there may be fewer turns than before.
     pub async fn load_more(&mut self, talk: &Talk) -> Result<bool> {
-        let Some(cursor) = self.chat(talk)?.turns_next_cursor.clone() else {
-            return Ok(false);
-        };
-        let params = json!({ "channel": talk.chat, "cursor": cursor });
-        self.request::<Value>("fetchTurns", params).await?;
-        Ok(true)
+        loop {
+            let Some(cursor) = self.chat(talk)?.turns_next_cursor.clone() else {
+                return Ok(false);
+            };
+            let params = json!({ "channel": talk.chat, "cursor": cursor });
+            let client = self.client.clone();
+            let loaded = client.request::<Value>("fetchTurns", params);
+            let Err(failure) = self.hear(loaded).await? else {
+                return Ok(true);
+            };
+            let is_old = self.chat(talk)?.turns_next_cursor.as_ref() != Some(&cursor);
+            if failure.code() != Some(CONFLICT) || !is_old {
+                return Err(failure.to_string());
+            }
+        }
+    }
+
+    /// The host only names the input of a call if it's very long. But a user who's asked for
+    /// approval has to see it. If that takes too long, call this again.
+    pub async fn complete_question(&mut self, talk: &Talk) -> Result<()> {
+        loop {
+            let chat = self.mirror.chats.get_mut(&talk.chat);
+            let input = chat.and_then(transcript::question_input);
+            let Some(Some(ToolInput::ContentRef(input))) = input else {
+                return Ok(());
+            };
+            let uri = input.uri.clone();
+            let params = json!({ "channel": ROOT_RESOURCE_URI, "uri": uri });
+            let client = self.client.clone();
+            let read = client.request::<Value>("resourceRead", params);
+            let Ok(read) = timeout(LONGEST_READ, self.hear(read)).await else {
+                return Ok(());
+            };
+            let read = read?.ok();
+            let text = read.and_then(|read| Some(read["data"].as_str()?.to_owned()));
+            // In the meantime, the agent may ask something else.
+            let chat = self.mirror.chats.get_mut(&talk.chat);
+            if let Some(input) = chat.and_then(transcript::question_input)
+                && matches!(input, Some(ToolInput::ContentRef(input)) if input.uri == uri)
+            {
+                // Without it, the user can't approve the call.
+                *input = text.map(ToolInput::Inline);
+            }
+        }
     }
 
     /// Looks for a turn, however old it is.

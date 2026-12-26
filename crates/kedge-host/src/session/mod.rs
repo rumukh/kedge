@@ -20,7 +20,8 @@ use std::{
 use ahp_types::{
     actions::{ActionOrigin, SessionChatRemovedAction, StateAction},
     commands::SubscribeResult,
-    common::ROOT_RESOURCE_URI,
+    common::{ROOT_RESOURCE_URI, Uri},
+    errors::ahp_error_codes as ahp,
     notifications::{SessionAddedParams, SessionRemovedParams},
     state::{ModelSelection, SessionActiveClient, Snapshot, SnapshotState},
 };
@@ -33,12 +34,16 @@ use kedge_store::{NewSession, StoreError};
 use serde_json::Value;
 use tokio::sync::oneshot;
 
-use self::{carry_out::Accepted, open::Open, summary::Marks};
 pub use self::{carry_out::Part, open::now};
+use self::{
+    carry_out::{Accepted, Trouble},
+    open::Open,
+    summary::Marks,
+};
 use crate::{
     history::{self, Limit},
     host::Host,
-    hub::{ConnectionId, Hub, Reply},
+    hub::{ConnectionId, Hub, Place, Reply},
     names,
     rpc::Fault,
     sessions::{Inbox, Pulse},
@@ -50,6 +55,9 @@ const LINGER: Duration = Duration::from_secs(60);
 /// How long a session may take to stop everything before it's closed all the same. Agents give up
 /// a little earlier.
 const LONGEST_END: Duration = Duration::from_secs(25);
+
+/// The longest pause before trying again to open a session that has something left to do.
+const LONGEST_PAUSE: Duration = Duration::from_secs(300);
 
 pub enum Job {
     Create {
@@ -71,13 +79,17 @@ pub enum Job {
         turns: Option<usize>,
         to: Subscriber,
     },
-    /// An action of a client. Without a `reply`, a refusal goes out as an action, too.
+    Unsubscribe {
+        connection: ConnectionId,
+        part: Part,
+    },
+    /// An action of a client.
     Act {
         part: Part,
         action: Box<StateAction>,
         connection: ConnectionId,
         origin: ActionOrigin,
-        reply: Option<Reply>,
+        answer: Answer,
     },
     UseModel(ModelSelection, Reply),
     /// A client that took part in the session has gone.
@@ -91,8 +103,10 @@ pub enum Job {
     Output(ExecutionId),
     /// The user trusts other folders now.
     TrustChanged,
-    /// The agent may have something left to do.
-    GoOn,
+    /// The agent may have something left to do. Counts how often that didn't work.
+    GoOn {
+        failures: u32,
+    },
     /// The host ends. The agent goes on when it starts again.
     Stop,
 }
@@ -102,32 +116,67 @@ pub enum Subscriber {
     /// AHP's `subscribe`.
     One(Reply),
     /// AHP's `initialize` and `reconnect` collect several before they answer.
-    Several(oneshot::Sender<Option<Snapshot>>),
+    Several(oneshot::Sender<(Snapshot, Place)>),
 }
 
 impl Subscriber {
     /// Not on the thread of the session, because writing a long chat as JSON takes a while.
-    pub fn send(self, hub: &Hub, connection: ConnectionId, snapshot: Snapshot) {
+    pub fn send(self, snapshot: Snapshot, place: Place) {
         match self {
             Self::One(reply) => {
-                let channel = snapshot.resource.clone();
                 let answer = reply.into_frame(Ok(SubscribeResult {
                     snapshot: Some(snapshot),
                     flow_control: None,
                 }));
-                hub.deliver(connection, answer, [channel.as_str()]);
+                if let Some(answer) = answer {
+                    place.fill(answer);
+                }
             }
             Self::Several(collector) => {
-                let _ = collector.send(Some(snapshot));
+                let _ = collector.send((snapshot, place));
             }
         }
     }
 
     pub fn refuse(self, fault: Fault) {
+        if let Self::One(reply) = self {
+            reply.send(Err::<(), _>(fault));
+        }
+    }
+}
+
+/// How a client learns what came of something it wants.
+pub enum Answer {
+    Reply(Reply),
+    /// AHP's `dispatchAction` has no answer. If something is refused, the action comes back.
+    Rejection {
+        connection: ConnectionId,
+        channel: Uri,
+        action: Box<StateAction>,
+        origin: ActionOrigin,
+    },
+}
+
+impl Answer {
+    pub fn send(self, hub: &Hub, done: Result<Accepted, Fault>) {
         match self {
-            Self::One(reply) => reply.send(Err::<(), _>(fault)),
-            Self::Several(collector) => {
-                let _ = collector.send(None);
+            Self::Reply(reply) => reply.send(done.map(|accepted| Dispatched {
+                already: accepted == Accepted::Already,
+            })),
+            Self::Rejection {
+                connection,
+                channel,
+                action,
+                origin,
+            } => {
+                let problem = match done {
+                    Ok(Accepted::Done) => return,
+                    Ok(Accepted::Already) => "This was already done.".to_owned(),
+                    // AHP says to ignore this.
+                    Err(fault) if fault.code == ahp::SESSION_NOT_FOUND => return,
+                    Err(fault) => fault.message,
+                };
+                hub.reject(connection, &channel, &action, &origin, &problem);
             }
         }
     }
@@ -194,6 +243,7 @@ impl Actor {
             if let Some(open) = &mut self.open {
                 open.on_time();
                 open.sync();
+                open.answer_late_ones();
             }
             self.go_on_ending();
             pulse.end();
@@ -249,20 +299,30 @@ impl Actor {
                 Ok(open) => open.subscribe(connection, part, turns, to),
                 Err(fault) => to.refuse(fault),
             },
+            Job::Unsubscribe { connection, part } => {
+                if let Some(open) = &self.open {
+                    self.host.hub.detach(connection, open.channel(part));
+                }
+            }
             Job::Act {
                 part,
                 action,
                 connection,
                 origin,
-                reply,
-            } => self.carry_out(part, &action, connection, &origin, reply),
+                answer,
+            } => {
+                let done = match self.open() {
+                    Ok(open) => open.carry_out(part, *action, origin, connection),
+                    Err(fault) => Err(fault.into()),
+                };
+                self.answer(answer, done);
+            }
             Job::UseModel(model, reply) => {
-                let used = self.open().and_then(|open| {
-                    let used = open.use_model(&model);
-                    open.sync();
-                    used
-                });
-                reply.send(used.map(dispatched));
+                let done = match self.open() {
+                    Ok(open) => open.use_model(&model),
+                    Err(fault) => Err(fault.into()),
+                };
+                self.answer(Answer::Reply(reply), done);
             }
             Job::Left { client, connection } => {
                 if let Some(open) = &mut self.open {
@@ -281,20 +341,35 @@ impl Actor {
             }
             // The next look at the session finds out.
             Job::TrustChanged => {}
-            Job::GoOn => {
-                if let Err(fault) = self.open() {
+            Job::GoOn { failures } => {
+                if let Err(fault) = self.open()
+                    && fault.code != ahp::SESSION_NOT_FOUND
+                {
                     let session = self.id;
                     tracing::error!(%session, "couldn't go on with a session: {}", fault.message);
+                    self.go_on_later(failures + 1);
                 }
             }
             Job::Stop => {
                 if let Some(open) = &mut self.open {
                     open.report(Input::Hold);
-                    open.report(Input::Interrupt);
+                    open.interrupt(Input::Interrupt);
                     self.ending = Some((Ending::Stop, Instant::now() + LONGEST_END));
                 }
             }
         }
+    }
+
+    /// Nobody would notice that an agent has stopped in the middle of its work.
+    fn go_on_later(&self, failures: u32) {
+        let (host, id) = (self.host.clone(), self.id);
+        let pause = Duration::from_secs(1 << failures.min(10)).min(LONGEST_PAUSE);
+        self.host.work.spawn(async move {
+            tokio::time::sleep(pause).await;
+            if !host.stop.is_cancelled() {
+                host.sessions.send(&host, id, Job::GoOn { failures });
+            }
+        });
     }
 
     fn open(&mut self) -> Result<&mut Open, Fault> {
@@ -330,6 +405,9 @@ impl Actor {
             return Err(StoreError::AlreadyExists.into());
         }
         let host = self.host.clone();
+        if host.stop.is_cancelled() {
+            return Err(Fault::internal("The host is about to end."));
+        }
         let folder = folder.or_else(std::env::home_dir);
         let folder = folder.ok_or_else(|| Fault::invalid("The session needs a folder."))?;
         let folder = files::real_path(&folder)
@@ -342,7 +420,11 @@ impl Actor {
             folder: folder.clone(),
             model: host.default_model()?,
         };
-        let mut agent = host.store.create(new, host.setup(Some(&folder)), now())?;
+        let created = host.store.create(new, host.setup(Some(&folder)), now());
+        if matches!(created, Err(StoreError::AlreadyExists)) {
+            self.name_again(&name)?;
+        }
+        let mut agent = created?;
         if names::is_special(&name) {
             let marks = Marks {
                 name: Some(name),
@@ -367,44 +449,33 @@ impl Actor {
         Ok(())
     }
 
-    fn carry_out(
-        &mut self,
-        part: Part,
-        action: &StateAction,
-        connection: ConnectionId,
-        origin: &ActionOrigin,
-        reply: Option<Reply>,
-    ) {
-        let done = match self.open() {
-            Ok(open) => {
-                let done = open.carry_out(part, action, origin, connection);
-                // Whoever gets an answer has already heard everything that follows from it.
-                open.sync();
-                done
-            }
-            Err(fault) if reply.is_none() => {
-                // AHP says to ignore this.
-                tracing::debug!("ignored an action: {}", fault.message);
-                return;
-            }
-            Err(fault) => Err(fault),
-        };
-        if let Some(reply) = reply {
-            reply.send(done.map(dispatched));
-            return;
+    /// If a host dies right after it has saved a new session, the special name is missing.
+    fn name_again(&mut self, name: &str) -> Result<(), Fault> {
+        let open = self.open()?;
+        if names::is_special(name) && open.marks.name.is_none() {
+            open.marks.name = Some(name.to_owned());
+            let marks = open.marks.to_json();
+            open.agent.set_extra(Marks::KEY, Some(marks))?;
+            // All names in there are made from this one.
+            self.open = None;
+            self.open()?;
         }
-        let problem = match done {
-            Ok(Accepted::Done) => return,
-            Ok(Accepted::Already) => "This was already done.".to_owned(),
-            Err(fault) => fault.message,
-        };
-        let Some(open) = &self.open else { return };
-        let channel = match part {
-            Part::Session => &open.session_uri,
-            Part::Chat => &open.chat_uri,
-        };
-        let hub = &self.host.hub;
-        hub.reject(connection, channel, action, origin, &problem);
+        Ok(())
+    }
+
+    fn answer(&mut self, answer: Answer, done: Result<Accepted, Trouble>) {
+        if let Some(open) = &mut self.open {
+            // Whoever gets an answer has already heard everything that follows from it.
+            open.sync();
+            if let Err(Trouble::NotSaved) = done {
+                return open.answer_later(answer);
+            }
+        }
+        let done = done.map_err(|trouble| match trouble {
+            Trouble::Refused(fault) => fault,
+            Trouble::NotSaved => Fault::internal("The session was closed before this was saved."),
+        });
+        answer.send(&self.host.hub, done);
     }
 
     // The end.
@@ -418,7 +489,7 @@ impl Actor {
             // If deleting fails, the agent mustn't go on as if nothing had happened.
             open.report(Input::Hold);
             if let Some(turn) = open.agent.agent().turn() {
-                open.report(Input::Stop { turn });
+                open.interrupt(Input::Stop { turn });
             }
         }
         let until = Instant::now() + LONGEST_END;
@@ -427,10 +498,11 @@ impl Actor {
     }
 
     fn go_on_ending(&mut self) {
-        let is_at_rest = self.open.as_ref().is_none_or(|open| {
-            let agent = open.agent.agent();
-            agent.is_at_rest() && open.marks_are_saved
-        });
+        let is_at_rest = match (&self.open, &self.ending) {
+            (Some(open), Some((Ending::Stop, _))) => open.is_at_rest() && open.is_saved(),
+            (Some(open), _) => open.is_at_rest(),
+            (None, _) => true,
+        };
         let is_ready = |(_, until): &mut (Ending, Instant)| is_at_rest || *until <= Instant::now();
         let Some((ending, _)) = self.ending.take_if(is_ready) else {
             return;
@@ -478,20 +550,17 @@ impl Open {
         to: Subscriber,
     ) {
         let host = self.host.clone();
-        let channel = match part {
-            Part::Session => &self.session_uri,
-            Part::Chat => &self.chat_uri,
-        };
-        let Some(number) = host.hub.attach(connection, channel) else {
+        let channel = self.channel(part);
+        let Some(place) = host.hub.attach(connection, channel) else {
             return;
         };
         let mut snapshot = Snapshot {
-            resource: channel.clone(),
+            resource: channel.to_owned(),
             state: match part {
                 Part::Session => SnapshotState::Session(Box::new(self.state.clone())),
                 Part::Chat => SnapshotState::Chat(Box::new(self.chat.clone())),
             },
-            from_seq: i64::try_from(number).unwrap_or(i64::MAX),
+            from_seq: i64::try_from(place.number).unwrap_or(i64::MAX),
         };
         let id = self.id;
         host.clone().work.spawn_blocking(move || {
@@ -506,10 +575,11 @@ impl Open {
                     add_older_turns(&host, id, chat, &oldest, limit);
                 }
                 let oldest = chat.turns.first().map(|turn| turn.id.clone());
+                let oldest = oldest.or(chat.active_turn.as_ref().map(|turn| turn.id.clone()));
                 host.hub
                     .set_oldest_turn(connection, &snapshot.resource, oldest);
             }
-            to.send(&host.hub, connection, snapshot);
+            to.send(snapshot, place);
         });
     }
 }
@@ -538,11 +608,5 @@ fn add_older_turns(
             tracing::error!(session = %id, %error, "couldn't read older turns");
             chat.turns_next_cursor = Some(history::cursor(oldest));
         }
-    }
-}
-
-fn dispatched(accepted: Accepted) -> Dispatched {
-    Dispatched {
-        already: accepted == Accepted::Already,
     }
 }

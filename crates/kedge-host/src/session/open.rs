@@ -7,16 +7,15 @@ use std::{
     collections::HashMap,
     path::PathBuf,
     sync::Arc,
-    thread,
     time::{Duration, Instant, SystemTime},
 };
 
 use ahp::reducers::{ReduceOutcome, apply_action_to_chat, apply_action_to_session};
 use ahp_types::{
     actions::{
-        ActionOrigin, ChatToolCallContentChangedAction, PartialChatSummary,
-        SessionActivityChangedAction, SessionChatAddedAction, SessionChatUpdatedAction,
-        SessionInputNeededRemovedAction, SessionInputNeededSetAction,
+        ActionOrigin, ChatActivityChangedAction, ChatToolCallContentChangedAction,
+        PartialChatSummary, SessionActivityChangedAction, SessionChatAddedAction,
+        SessionChatUpdatedAction, SessionInputNeededRemovedAction, SessionInputNeededSetAction,
         SessionIsArchivedChangedAction, SessionIsReadChangedAction, SessionMetaChangedAction,
         SessionTitleChangedAction, StateAction,
     },
@@ -30,9 +29,12 @@ use ahp_types::{
     },
 };
 use kedge_core::{
-    agent::{Action, Event, FailureKind, Input, Output, Refusal, Taken, TurnEnd},
+    agent::{
+        Action, Event, FailureKind, Input, ModelChoice, Output, Prompt, Refusal, Taken, TurnEnd,
+    },
     id::{ExecutionId, RequestId, SessionId},
-    message::{Part, UserMessage},
+    message::{self, UserMessage},
+    model::ReplyEvent,
     time::Timestamp,
     tool::Workplace,
 };
@@ -43,7 +45,8 @@ use kedge_link::{
 use kedge_store::{Session, StoreError};
 
 use super::{
-    Job,
+    Answer, Job,
+    carry_out::{Accepted, Part, Trouble},
     summary::{self, CHAT_TITLE, Marks},
     work::{self, Asking, Running},
 };
@@ -52,6 +55,7 @@ use crate::{
     hub::ConnectionId,
     models::{self, PROVIDER},
     names, prompts,
+    rpc::Fault,
     sessions::Inbox,
     show::{self, Show},
 };
@@ -59,8 +63,15 @@ use crate::{
 /// How often clients get new output of a running command.
 const OUTPUT_PAUSE: Duration = Duration::from_millis(100);
 
-/// The pause before trying again to save what couldn't be saved.
-const SAVE_PAUSE: Duration = Duration::from_secs(2);
+/// The pause before trying again to save what couldn't be saved. It doubles each time.
+const FIRST_SAVE_PAUSE: Duration = Duration::from_millis(100);
+const LONGEST_SAVE_PAUSE: Duration = Duration::from_secs(5);
+
+/// Clients only learn that something can't be saved if it takes longer than this.
+const SHORT_TROUBLE: Duration = Duration::from_secs(1);
+
+/// How long a client waits for something that can't be saved.
+const LONGEST_WAIT: Duration = Duration::from_secs(10);
 
 /// Saving a step normally takes some milliseconds.
 const SLOW_STEP: Duration = Duration::from_millis(500);
@@ -81,11 +92,15 @@ pub struct Open {
     /// As it is in lists.
     pub summary: SessionSummary,
     pub marks: Marks,
-    pub marks_are_saved: bool,
+    /// When to save the marks. `None` if they haven't changed.
+    marks_due: Option<Instant>,
     /// The action of a client that is being carried out. What follows from it says so.
-    pub echo: Option<(StateAction, ActionOrigin)>,
+    pub echo: Option<Asked>,
     /// The same for a wish to stop, which takes longer.
-    pub stopping: Option<(StateAction, ActionOrigin)>,
+    pub stopping: Option<Asked>,
+    /// What clients want and the agent has taken, although it isn't saved yet.
+    late: Vec<Late>,
+    unsaved: Option<Unsaved>,
     /// The connections of `state.active_clients`.
     pub clients: HashMap<String, ConnectionId>,
     /// The folder without links, for asking whether it's trusted.
@@ -95,9 +110,35 @@ pub struct Open {
     asks: HashMap<RequestId, Asking>,
     runs: HashMap<ExecutionId, Running>,
     scratch: Option<PathBuf>,
-    wake: Option<Timestamp>,
-    save_again: Option<Instant>,
+    wake: Option<Wake>,
     reports: Inbox,
+}
+
+/// An action, and the client that has sent it.
+pub type Asked = (StateAction, ActionOrigin);
+
+/// The agent waits for the disk, and everyone else waits for the agent.
+struct Unsaved {
+    problem: String,
+    since: Instant,
+    /// When to try again.
+    next: Instant,
+    pause: Duration,
+    /// Whether clients know. Then this is the activity that they saw before.
+    shown_instead_of: Option<Option<String>>,
+}
+
+struct Late {
+    asked: Option<Asked>,
+    /// `None` if the client has waited for too long.
+    answer: Option<Answer>,
+    until: Instant,
+}
+
+struct Wake {
+    at: Timestamp,
+    /// When the agent asked for it.
+    since: Timestamp,
 }
 
 impl Open {
@@ -182,9 +223,11 @@ impl Open {
             state,
             summary,
             marks,
-            marks_are_saved: true,
+            marks_due: None,
             echo: None,
             stopping: None,
+            late: Vec::new(),
+            unsaved: None,
             clients: HashMap::new(),
             folder,
             model,
@@ -192,7 +235,6 @@ impl Open {
             runs: HashMap::new(),
             scratch: None,
             wake: None,
-            save_again: None,
             reports,
             host,
             agent,
@@ -202,13 +244,17 @@ impl Open {
         Ok(open)
     }
 
+    pub fn channel(&self, part: Part) -> &str {
+        match part {
+            Part::Session => &self.session_uri,
+            Part::Chat => &self.chat_uri,
+        }
+    }
+
     // The agent.
 
     /// Passes this to the agent and does what it wants. The events still have to be shown.
-    pub fn give(
-        &mut self,
-        input: Input,
-    ) -> Result<(Result<Taken, Refusal>, Vec<Event>), StoreError> {
+    fn give(&mut self, input: Input) -> Result<(Result<Taken, Refusal>, Vec<Event>), Trouble> {
         let start = Instant::now();
         let output = self.agent.handle(now(), input);
         let took = start.elapsed();
@@ -221,7 +267,11 @@ impl Open {
     /// The same for something that nobody waits for.
     pub fn report(&mut self, input: Input) {
         match &input {
-            Input::ReplyFailed { request, .. } => drop(self.asks.remove(request)),
+            Input::ReplyFailed { request, .. }
+            | Input::Reply {
+                request,
+                event: ReplyEvent::Finished(_),
+            } => drop(self.asks.remove(request)),
             Input::Ran { call, .. } => drop(self.runs.remove(call)),
             _ => {}
         }
@@ -230,19 +280,54 @@ impl Open {
         }
     }
 
+    /// The same for something that ends what's running. That doesn't wait for the disk.
+    pub fn interrupt(&mut self, input: Input) {
+        self.report(input);
+        if self.unsaved.is_some() {
+            self.stop_work();
+        }
+    }
+
+    fn stop_work(&mut self) {
+        self.asks.clear();
+        for run in self.runs.values() {
+            run.cancel.cancel();
+        }
+    }
+
+    /// Passes on what a client wants, and shows what follows from it.
+    pub fn pass_on(&mut self, input: Input) -> Result<Accepted, Trouble> {
+        if !self.save_again() {
+            // The agent's answer would get lost, so this has to be clear before.
+            let running = self.agent.agent().turn();
+            match input {
+                Input::Stop { turn } if running == Some(turn) => {}
+                Input::Stop { .. } => return Err(Refusal::NotRunning.into()),
+                _ => return Err(self.refuse_for_now().into()),
+            }
+        }
+        let is_stop = matches!(input, Input::Stop { .. });
+        let given = self.give(input);
+        if is_stop && given.is_err() {
+            self.stop_work();
+        }
+        let (answer, events) = given?;
+        self.show(events);
+        Ok(answer?.into())
+    }
+
     fn start(
         &mut self,
         output: Result<Output, StoreError>,
-    ) -> Result<(Result<Taken, Refusal>, Vec<Event>), StoreError> {
+    ) -> Result<(Result<Taken, Refusal>, Vec<Event>), Trouble> {
         let output = match output {
             Ok(output) => output,
             Err(error) => {
-                // The agent keeps what it couldn't save, so nothing is lost if it works later.
-                tracing::error!(session = %self.id, %error, "couldn't save a step");
-                self.save_again = Some(Instant::now() + SAVE_PAUSE);
-                return Err(error);
+                self.note_trouble(&error);
+                return Err(Trouble::NotSaved);
             }
         };
+        self.end_trouble();
         self.act(output.actions);
         Ok((output.answer, output.events))
     }
@@ -286,7 +371,7 @@ impl Open {
                     run.cancel.cancel();
                 }
             }
-            Action::Wake { at } => self.wake = Some(at),
+            Action::Wake { at } => self.wake = Some(Wake { at, since: now() }),
         }
     }
 
@@ -310,10 +395,19 @@ impl Open {
         Ok(self.scratch.insert(scratch).clone())
     }
 
+    pub fn is_at_rest(&self) -> bool {
+        self.agent.agent().is_at_rest()
+    }
+
+    /// Whether it makes sense to wait until more is saved.
+    pub fn is_saved(&self) -> bool {
+        self.unsaved.is_none() && self.marks_due.is_none_or(|at| at > Instant::now())
+    }
+
     /// Whether nothing would be lost or late if the session was closed.
     pub fn is_idle(&self) -> bool {
-        let agent = self.agent.agent();
-        agent.is_at_rest() && !agent.is_unfinished() && self.save_again.is_none()
+        let is_saved = self.unsaved.is_none() && self.marks_due.is_none();
+        is_saved && self.is_at_rest() && !self.agent.agent().is_unfinished()
     }
 
     pub fn is_watched(&self) -> bool {
@@ -321,37 +415,141 @@ impl Open {
         hub.is_watched(&self.chat_uri) || hub.is_watched(&self.session_uri)
     }
 
-    // Time.
+    // Trouble with the disk.
 
-    /// When [`Open::on_time`] has something to do.
-    pub fn next_time(&self) -> Option<Instant> {
-        let wake = self.wake.map(|at| {
-            // The clock may be set, or the computer may sleep. So better look often.
-            let wait = at.since(now()).min(Duration::from_secs(5));
-            Instant::now() + wait
+    fn note_trouble(&mut self, error: &StoreError) {
+        let now = Instant::now();
+        let session = self.id;
+        let unsaved = self.unsaved.get_or_insert_with(|| {
+            // The agent keeps what it couldn't save, so nothing is lost if it works later.
+            tracing::error!(%session, %error, "couldn't save a step");
+            Unsaved {
+                problem: String::new(),
+                since: now,
+                next: now,
+                pause: FIRST_SAVE_PAUSE,
+                shown_instead_of: None,
+            }
         });
-        let marks = (!self.marks_are_saved).then(Instant::now);
-        let output = self.runs.values().filter_map(|run| run.show_at);
-        output.chain(wake).chain(marks).chain(self.save_again).min()
+        unsaved.problem = error.to_string();
+        if unsaved.next <= now {
+            unsaved.next = now + unsaved.pause;
+            unsaved.pause = (unsaved.pause * 2).min(LONGEST_SAVE_PAUSE);
+        }
+        if unsaved.shown_instead_of.is_none() && unsaved.since.elapsed() > SHORT_TROUBLE {
+            let activity = format!(
+                "Waiting, because this session can't be saved. {}",
+                unsaved.problem
+            );
+            unsaved.shown_instead_of = Some(self.chat.activity.clone());
+            self.show_activity(Some(activity));
+        }
     }
 
-    pub fn on_time(&mut self) {
-        if self.wake.is_some_and(|at| at <= now()) {
-            self.wake = None;
-            self.report(Input::Wake);
+    fn end_trouble(&mut self) {
+        let Some(unsaved) = self.unsaved.take() else {
+            return;
+        };
+        let took = unsaved.since.elapsed();
+        tracing::info!(session = %self.id, ?took, "the session is saved again");
+        if let Some(activity) = unsaved.shown_instead_of {
+            self.show_activity(activity);
         }
-        if self.save_again.is_some_and(|at| at <= Instant::now()) {
-            self.save_again = None;
+    }
+
+    fn show_activity(&mut self, activity: Option<String>) {
+        let action = ChatActivityChangedAction { activity };
+        self.tell_chat(StateAction::ChatActivityChanged(action));
+    }
+
+    /// Tries once more to save what couldn't be saved. Returns whether everything is saved.
+    fn save_again(&mut self) -> bool {
+        if self.unsaved.is_some() {
             let output = self.agent.save_again();
             if let Ok((_, events)) = self.start(output) {
                 self.show(events);
             }
         }
-        if !self.marks_are_saved {
+        self.unsaved.is_none()
+    }
+
+    fn refuse_for_now(&self) -> Fault {
+        let problem = self.unsaved.as_ref().map(|it| it.problem.as_str());
+        let problem = problem.unwrap_or_default();
+        Fault::internal(format!(
+            "This session can't be saved at the moment, so it takes nothing new. {problem}"
+        ))
+    }
+
+    /// Whether the agent has already taken this, but couldn't save it. A client that has lost its
+    /// connection asks again.
+    pub fn is_late(&self, action: &StateAction) -> bool {
+        let mut late = self.late.iter().filter_map(|late| late.asked.as_ref());
+        late.any(|(asked, _)| asked == action)
+    }
+
+    /// For the client whose action couldn't be saved.
+    pub fn answer_later(&mut self, answer: Answer) {
+        self.late.push(Late {
+            asked: self.echo.take(),
+            answer: Some(answer),
+            until: Instant::now() + LONGEST_WAIT,
+        });
+    }
+
+    pub fn answer_late_ones(&mut self) {
+        let hub = &self.host.hub;
+        let Some(unsaved) = &self.unsaved else {
+            for answer in self.late.drain(..).filter_map(|late| late.answer) {
+                answer.send(hub, Ok(Accepted::Done));
+            }
+            return;
+        };
+        let is_over = |late: &&mut Late| late.until <= Instant::now();
+        for late in self.late.iter_mut().filter(is_over) {
+            if let Some(answer) = late.answer.take() {
+                let message = format!(
+                    "This isn't saved yet, but it still counts as soon as it is. To send it \
+                     again, use the same ID. {}",
+                    unsaved.problem
+                );
+                answer.send(hub, Err(Fault::internal(message)));
+            }
+        }
+    }
+
+    // Time.
+
+    /// When [`Open::on_time`] has something to do.
+    pub fn next_time(&self) -> Option<Instant> {
+        let wake = self.wake.as_ref().map(|wake| {
+            // The clock may be set, or the computer may sleep. So better look often.
+            let wait = wake.at.since(now()).min(Duration::from_secs(5));
+            Instant::now() + wait
+        });
+        let output = self.runs.values().filter_map(|run| run.show_at);
+        let save = self.unsaved.as_ref().map(|unsaved| unsaved.next);
+        let late = self.late.iter().filter(|late| late.answer.is_some());
+        let times = output.chain(wake).chain(save).chain(self.marks_due);
+        times.chain(late.map(|late| late.until)).min()
+    }
+
+    pub fn on_time(&mut self) {
+        let at = Instant::now();
+        // If the clock was set back, nobody knows how long it still is. The agent finds out.
+        let is_over = |wake: &Wake| wake.at <= now() || wake.since > now();
+        if self.wake.as_ref().is_some_and(is_over) {
+            self.wake = None;
+            self.report(Input::Wake);
+        }
+        if self.unsaved.as_ref().is_some_and(|it| it.next <= at) {
+            self.save_again();
+        }
+        if self.marks_due.is_some_and(|due| due <= at) {
             // They aren't worth holding anything up, so this happens when there's time.
             self.save_marks();
         }
-        let is_due = |run: &Running| run.show_at.is_some_and(|at| at <= Instant::now());
+        let is_due = |run: &Running| run.show_at.is_some_and(|due| due <= at);
         let due = self.runs.iter().filter(|(_, run)| is_due(run));
         let due: Vec<ExecutionId> = due.map(|(call, _)| *call).collect();
         for call in due {
@@ -359,20 +557,30 @@ impl Open {
         }
     }
 
-    pub fn save_marks(&mut self) {
-        self.marks_are_saved = true;
+    pub fn marks_have_changed(&mut self) {
+        self.marks_due.get_or_insert_with(Instant::now);
+    }
+
+    fn save_marks(&mut self) {
         let marks = self.marks.to_json();
-        if let Err(error) = self.agent.set_extra(Marks::KEY, Some(marks)) {
-            tracing::warn!(session = %self.id, %error, "couldn't save the marks of a session");
-        }
+        self.marks_due = match self.agent.set_extra(Marks::KEY, Some(marks)) {
+            Ok(()) => None,
+            Err(error) => {
+                tracing::warn!(session = %self.id, %error, "couldn't save the marks of a session");
+                Some(Instant::now() + LONGEST_SAVE_PAUSE)
+            }
+        };
     }
 
     // What clients see.
 
-    pub fn show(&mut self, events: Vec<Event>) {
+    pub fn show(&mut self, mut events: Vec<Event>) {
+        self.show_waiting_first(&mut events);
         for event in events {
-            if let Event::TurnStarted { model, .. } = &event {
-                self.model.clone_from(&model.model);
+            match &event {
+                Event::TurnStarted { model, .. } => self.model.clone_from(&model.model),
+                Event::ModelChosen(model) => self.prefer(model.clone()),
+                _ => {}
             }
             let is_news = matches!(event, Event::TurnStarted { .. } | Event::TurnResumed { .. });
             if is_news && self.marks.read {
@@ -409,6 +617,46 @@ impl Open {
         }
     }
 
+    /// If nothing is running, a prompt starts at once. But a client that has added it to the
+    /// queue expects to see it there first.
+    fn show_waiting_first(&self, events: &mut Vec<Event>) {
+        let late = self.late.iter().filter_map(|late| late.asked.as_ref());
+        for (asked, _) in self.echo.iter().chain(late) {
+            let StateAction::ChatPendingMessageSet(asked) = asked else {
+                continue;
+            };
+            let id = names::prompt_id(&asked.id);
+            let starts = |event: &Event| matches!(event, Event::TurnStarted { turn, waited: false, .. } if *turn == id);
+            if let Some(index) = events.iter().position(starts)
+                && let Event::TurnStarted {
+                    message,
+                    model,
+                    extra,
+                    waited,
+                    ..
+                } = &mut events[index]
+            {
+                *waited = true;
+                let model = asked.message.model.as_ref().map(|_| model.clone());
+                let waiting = Prompt {
+                    id,
+                    message: message.clone(),
+                    delivery: prompts::delivery(asked.kind),
+                    model,
+                    extra: extra.clone(),
+                };
+                events.insert(index, Event::PromptWaiting(waiting));
+            }
+        }
+    }
+
+    /// New sessions get the model that was chosen last.
+    pub fn prefer(&self, model: ModelChoice) {
+        if let Err(fault) = self.host.prefer(model) {
+            tracing::warn!("couldn't remember the chosen model: {}", fault.message);
+        }
+    }
+
     pub fn tell_chat(&mut self, action: StateAction) {
         let origin = self.origin_of(&action);
         let outcome = apply_action_to_chat(&mut self.chat, &action);
@@ -438,7 +686,9 @@ impl Open {
 
     /// The client whose action has led to this one.
     fn origin_of(&mut self, action: &StateAction) -> Option<ActionOrigin> {
-        for asked in [&mut self.echo, &mut self.stopping] {
+        let late = self.late.iter_mut().map(|late| &mut late.asked);
+        let asked = [&mut self.echo, &mut self.stopping].into_iter();
+        for asked in asked.chain(late) {
             if let Some((_, origin)) = asked.take_if(|(sent, _)| is_echo(sent, action)) {
                 return Some(origin);
             }
@@ -458,12 +708,15 @@ impl Open {
     }
 
     fn show_output(&mut self, call: ExecutionId) {
-        let (Some(run), Some(turn)) = (self.runs.get_mut(&call), &self.chat.active_turn) else {
+        let Some(run) = self.runs.get_mut(&call) else {
             return;
         };
         run.show_at = None;
         run.shown = Some(Instant::now());
         let text = run.output.take();
+        let Some(turn) = &self.chat.active_turn else {
+            return;
+        };
         self.tell_chat(StateAction::ChatToolCallContentChanged(
             ChatToolCallContentChangedAction {
                 turn_id: turn.id.clone(),
@@ -485,7 +738,7 @@ impl Open {
         let is_read = status.contains(SessionStatus::IsRead);
         if is_read != self.marks.chat_read {
             self.marks.chat_read = is_read;
-            self.marks_are_saved = false;
+            self.marks_have_changed();
         }
 
         if self.state.title != summary.title {
@@ -497,7 +750,8 @@ impl Open {
         self.sync_chat();
         self.sync_questions();
         let meta = self.meta();
-        if self.state.meta != meta {
+        // The agent already works with a model that may not be saved yet.
+        if self.unsaved.is_none() && self.state.meta != meta {
             self.tell_session(StateAction::SessionMetaChanged(SessionMetaChangedAction {
                 meta,
             }));
@@ -597,26 +851,16 @@ impl Open {
 
     pub fn set_read(&mut self, is_read: bool) {
         self.marks.read = is_read;
-        self.marks_are_saved = false;
+        self.marks_have_changed();
         let action = SessionIsReadChangedAction { is_read };
         self.tell_session(StateAction::SessionIsReadChanged(action));
     }
 
     pub fn set_archived(&mut self, is_archived: bool) {
         self.marks.archived = is_archived;
-        self.marks_are_saved = false;
+        self.marks_have_changed();
         let action = SessionIsArchivedChangedAction { is_archived };
         self.tell_session(StateAction::SessionIsArchivedChanged(action));
-    }
-}
-
-impl Drop for Open {
-    fn drop(&mut self) {
-        if thread::panicking() {
-            // Nobody knows what clients have been told.
-            self.host.hub.reset(&self.chat_uri);
-            self.host.hub.reset(&self.session_uri);
-        }
     }
 }
 
@@ -673,8 +917,8 @@ fn is_echo(sent: &StateAction, told: &StateAction) -> bool {
 /// The first line of the first prompt.
 fn automatic_title(message: &UserMessage) -> Option<String> {
     let mut lines = message.parts.iter().filter_map(|part| match part {
-        Part::Text(text) => text.lines().map(str::trim).find(|line| !line.is_empty()),
-        Part::Image { .. } => None,
+        message::Part::Text(text) => text.lines().map(str::trim).find(|line| !line.is_empty()),
+        message::Part::Image { .. } => None,
     });
     let line = lines.next()?;
     let Some((end, _)) = line.char_indices().nth(LONGEST_AUTOMATIC_TITLE) else {
@@ -687,7 +931,7 @@ fn automatic_title(message: &UserMessage) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use kedge_core::message::Author;
+    use kedge_core::message::{Author, Part};
 
     use super::*;
 

@@ -11,7 +11,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use ahp_types::state::SessionStatus;
+use ahp_types::state::{SessionStatus, Turn};
 use kedge_link::{client::Event, place::Place};
 use rustyline::{Config, DefaultEditor, ExternalPrinter, error::ReadlineError};
 use tokio::sync::{
@@ -22,7 +22,7 @@ use uuid::Uuid;
 
 use crate::{
     link::{Link, Result, Talk},
-    once::{self, DONE, NEEDS_APPROVAL, NO_KEYRING, read_answer},
+    once::{self, DONE, NEEDS_APPROVAL, NO_KEYRING, TOO_SOON, describe_answer, read_answer},
     screen::Console,
     transcript::{Progress, Screen, question, show_turn},
     work::{self, End, Prompt},
@@ -33,6 +33,7 @@ Write a prompt and press Enter. If the agent is working, it gets the prompt at i
 
   /queue TEXT     send a prompt for when the agent is done
   y, n WHY        answer when the agent asks for your approval
+  /question       show everything about the call that it asks for
   /stop           stop the agent
   /resume         go on after a failure
   /waiting        list the waiting prompts
@@ -64,6 +65,8 @@ enum Line {
     Text(String),
     Interrupt,
     End,
+    /// There's something, but it can't be read.
+    Broken(io::Error),
 }
 
 /// Reads lines on a thread of its own. It only goes on when the last line was dealt with, so that
@@ -80,6 +83,10 @@ struct Chatting {
     console: Console,
     is_terminal: bool,
     interrupted: Option<Instant>,
+    /// The call that the agent has asked for last, and since when it's on the screen.
+    asked: Option<(String, Instant)>,
+    /// The oldest turn on the screen.
+    oldest: Option<String>,
     /// What other sessions were doing.
     others: HashMap<String, u32>,
 }
@@ -116,15 +123,17 @@ pub async fn run(mut link: Link, talk: Talk) -> Result<u8> {
         console: Console::new(printer),
         is_terminal,
         interrupted: None,
+        asked: None,
+        oldest: None,
         others: HashMap::new(),
     };
     chatting.open(talk).await?;
     if is_terminal {
         chatting.console.note("/help shows what you can do.");
     }
-    let _ = input.next.send(());
+    chatting.let_write(&input);
     loop {
-        chatting.show_news();
+        chatting.show_news().await?;
         tokio::select! {
             line = input.lines.recv() => {
                 let flow = match line.unwrap_or(Line::End) {
@@ -139,12 +148,17 @@ pub async fn run(mut link: Link, talk: Talk) -> Result<u8> {
                     Line::End if is_terminal => Flow::Quit,
                     // Whoever has written these lines wants to see what comes of them.
                     Line::End => return chatting.wait().await,
+                    Line::Broken(error) => {
+                        chatting.console.flush();
+                        return Err(format!("Can't read the next line: {error}."));
+                    }
                 };
                 if matches!(flow, Flow::Quit) {
+                    chatting.console.flush();
                     return Ok(DONE);
                 }
-                chatting.show_news();
-                let _ = input.next.send(());
+                chatting.show_news().await?;
+                chatting.let_write(&input);
             }
             event = chatting.link.next() => {
                 let event = event?;
@@ -170,6 +184,10 @@ impl Chatting {
         let model = work::current_model(&self.link, Some(&self.talk)).unwrap_or_default();
         let head = format!("{} in {folder}, with {model}", session.title);
         self.console.note(&head);
+        if let Some(warning) = work::describe_trust(&self.link, &self.talk) {
+            let hint = "/trust changes that, best before the first prompt.";
+            self.console.note(&format!("{warning} {hint}"));
+        }
 
         let chat = self.link.chat(&self.talk)?;
         if chat.turns_next_cursor.is_some() {
@@ -178,6 +196,8 @@ impl Chatting {
         chat.turns
             .iter()
             .for_each(|turn| show_turn(turn, &mut self.console));
+        let active = chat.active_turn.as_ref().map(|turn| &turn.id);
+        self.oldest = chat.turns.first().map(|turn| &turn.id).or(active).cloned();
         self.progress = Progress::default();
         if chat.active_turn.is_none() {
             self.progress.skip(chat);
@@ -185,10 +205,22 @@ impl Chatting {
         Ok(())
     }
 
-    fn show_news(&mut self) {
+    async fn show_news(&mut self) -> Result<()> {
+        self.link.complete_question(&self.talk).await?;
         if let Ok(chat) = self.link.chat(&self.talk) {
             self.progress.follow(chat, &mut self.console);
+            let asked = question(chat).map(|question| question.call);
+            if self.asked.as_ref().map(|(call, _)| call) != asked.as_ref() {
+                self.asked = asked.map(|call| (call, Instant::now()));
+            }
         }
+        Ok(())
+    }
+
+    /// The user can write the next line. Everything before that has to be on the screen.
+    fn let_write(&self, input: &Input) {
+        self.console.flush();
+        let _ = input.next.send(());
     }
 
     fn notice(&mut self, event: &Event) {
@@ -203,13 +235,16 @@ impl Chatting {
                 self.console
                     .note("This session was deleted. /open or /new shows another one.");
             }
+            Event::Unavailable { channel, problem } if *channel == self.talk.chat => {
+                self.console.note(&format!("! {problem}"));
+            }
             Event::SessionChanged { session, changes } if *session != self.talk.session => {
                 let Some(status) = changes.status else { return };
                 let before = self.others.insert(session.clone(), status).unwrap_or(0);
                 let asks = |status| SessionStatus(status).contains(SessionStatus::InputNeeded);
                 if asks(status) && !asks(before) {
                     let id = Talk::new(session).id().to_owned();
-                    let id = &id[id.len().saturating_sub(8)..];
+                    let id = work::short_id(&id);
                     self.console
                         .note(&format!("Session {id} asks for your approval."));
                 }
@@ -251,9 +286,18 @@ impl Chatting {
                                 /queue sends a prompt for later.";
                     return Err(hint.into());
                 };
+                let is_read = |(call, since): &(String, Instant)| {
+                    *call == question.call && since.elapsed() > TOO_SOON
+                };
+                if self.is_terminal && !self.asked.as_ref().is_some_and(is_read) {
+                    let hint = "The agent has only just asked this, so your answer doesn't count. \
+                                Please answer again.";
+                    return Err(hint.into());
+                }
                 if !work::answer(link, talk, &question, &answer).await? {
                     return Err("Somebody else has already answered.".into());
                 }
+                self.console.note(&describe_answer(&question, &answer));
                 return Ok(Flow::GoOn);
             }
             self.prompt(line, true).await?;
@@ -266,6 +310,12 @@ impl Chatting {
         match command {
             "help" | "?" => self.note_all(HELP.lines()),
             "queue" if !rest.is_empty() => self.prompt(rest, false).await?,
+            "question" => {
+                let question = question(link.chat(talk)?);
+                let question = question.ok_or("The agent doesn't ask anything at the moment.")?;
+                let lines = question.describe_all();
+                self.note_all(lines.iter().map(String::as_str));
+            }
             "stop" => work::stop(link, talk).await?,
             "resume" => drop(work::resume(link, talk).await?),
             "waiting" | "queue" => {
@@ -292,14 +342,28 @@ impl Chatting {
                 self.console.say(&output);
             }
             "more" => {
-                let before = link.chat(talk)?.turns.len();
-                if !link.load_more(talk).await? {
-                    return Err("There's nothing older.".into());
-                }
-                let turns = &link.chat(talk)?.turns;
-                let new = &turns[..turns.len() - before];
-                new.iter()
+                // If the host was restarted, the client has fewer turns than the screen. Then the
+                // ones that are there already come first.
+                let older = loop {
+                    if !link.load_more(talk).await? {
+                        return Err("There's nothing older.".into());
+                    }
+                    let turns = &link.chat(talk)?.turns;
+                    let is_oldest = |turn: &Turn| Some(&turn.id) == self.oldest.as_ref();
+                    let count = turns.iter().position(is_oldest);
+                    let is_running = link.chat(talk)?.active_turn.as_ref();
+                    let count = match is_running.map(|turn| &turn.id) == self.oldest.as_ref() {
+                        true => Some(turns.len()),
+                        false => count,
+                    };
+                    if let Some(count @ 1..) = count {
+                        break &turns[..count];
+                    }
+                };
+                older
+                    .iter()
                     .for_each(|turn| show_turn(turn, &mut self.console));
+                self.oldest = older.first().map(|turn| turn.id.clone());
                 self.console.note("Up to here, that was older.");
             }
             "sessions" => {
@@ -327,7 +391,7 @@ impl Chatting {
             }
             "rename" if !rest.is_empty() => work::rename(link, talk, rest).await?,
             "delete" => {
-                work::delete(link, talk).await?;
+                link.delete(talk).await?;
                 let talk = latest_here(link).await?;
                 self.open(talk).await?;
             }
@@ -405,12 +469,17 @@ fn read_pipe() -> Input {
     thread::spawn(move || {
         let mut input = io::stdin().lock().lines();
         while wait.recv().is_ok() {
+            let mut end = Line::End;
             let text = read_whole(|is_first| match input.next() {
-                Some(line) => line.ok(),
+                Some(Ok(line)) => Some(line),
+                Some(Err(error)) => {
+                    end = Line::Broken(error);
+                    None
+                }
                 None => (!is_first).then(String::new),
             });
             let is_over = text.is_none();
-            let line = text.map_or(Line::End, Line::Text);
+            let line = text.map_or(end, Line::Text);
             if lines.send(line).is_err() || is_over {
                 return;
             }
@@ -442,6 +511,7 @@ fn read_whole(mut read: impl FnMut(bool) -> Option<String>) -> Option<String> {
         }
     }
 }
+
 type Printer = Box<dyn ExternalPrinter + Send>;
 
 async fn read_terminal() -> Result<(Input, Option<Printer>)> {

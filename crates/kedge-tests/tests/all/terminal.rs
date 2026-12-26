@@ -44,6 +44,7 @@ impl Terminal {
         command.args(arguments);
         command.cwd(rig.project());
         command.env("TERM", "xterm-256color");
+        command.env_remove(kedge_link::AGENT_MARK);
         for (name, value) in rig.environment() {
             command.env(name, value);
         }
@@ -131,7 +132,12 @@ impl Drop for Terminal {
 fn the_agent_speaks_while_the_user_writes() {
     let rig = Rig::new();
     let mut terminal = Terminal::start(&rig, &[]);
-    terminal.ends_with(&["New session in ", "/help shows what you can do.", ">"]);
+    terminal.ends_with(&[
+        "New session in ",
+        "You don't trust this folder yet",
+        "/help shows what you can do.",
+        ">",
+    ]);
 
     // The text has five lines, and each comes in several pieces.
     let text = "One.\nTwo.\nThree.\nFour.\nFive.\n";
@@ -199,16 +205,21 @@ fn a_single_command_asks_the_user_in_a_terminal() {
     let mut terminal = Terminal::start(&rig, &["new", &text]);
     terminal.ends_with(&[
         "? Write a.txt",
-        "  {",
+        "  content: new",
+        "  path: a.txt",
         "  Needs",
         "  Allow it? y, or n and why:",
     ]);
+    // Nobody can read as fast as this test, so it has to wait a moment.
+    thread::sleep(Duration::from_secs(1));
     terminal.press("what?\r");
     terminal.ends_with(&["  Allow it?", "  Allow it?"]);
     terminal.press("y\r");
     terminal.ends_with(&[
+        "  Approved: Write a.txt",
         "? Write b.txt",
-        "  {",
+        "  content: new",
+        "  path: b.txt",
         "  Needs",
         "  Allow it? y, or n and why:",
     ]);
@@ -223,4 +234,44 @@ fn a_single_command_asks_the_user_in_a_terminal() {
     assert_eq!(terminal.wait_for_end(), 0);
     let exists = |name| rig.project().join(name).exists();
     assert_eq!(["a.txt", "b.txt"].map(exists), [true, false]);
+}
+
+#[test]
+fn enter_never_stops_what_the_agent_says() {
+    let rig = Rig::new();
+    let mut terminal = Terminal::start(&rig, &[]);
+    terminal.ends_with(&["/help shows what you can do.", ">"]);
+    let chatty = Step {
+        say: format!("{}The end.\n", "Another line.\n".repeat(150)),
+        pieces: 300,
+        pause: 5,
+        ..Step::default()
+    };
+    let prompt = prompt("Speak", &[chatty]).replace('\n', "\\\r");
+    terminal.press(&format!("{prompt}\r"));
+    terminal.ends_with(&["Another line.", ">"]);
+    for _ in 0..150 {
+        terminal.press("\r");
+        thread::sleep(Duration::from_millis(7));
+    }
+    terminal.ends_with(&["Another line.", "The end.", ">"]);
+    terminal.press("/waiting\r");
+    terminal.ends_with(&["> /waiting", "Nothing is waiting.", ">"]);
+    terminal.press("/quit\r");
+    assert_eq!(terminal.wait_for_end(), 0);
+}
+
+#[test]
+fn nobody_can_hide_what_they_want_to_do() {
+    let rig = Rig::new();
+    let path = "a\u{1b}[2K\u{1b}[1Gb\u{202e}.txt";
+    let write = call("write", json!({ "path": path, "content": "new" }));
+    let terminal = Terminal::start(&rig, &["new", &prompt("Write", &[write])]);
+    terminal.ends_with(&[
+        r"? Write a\u{1b}[2K\u{1b}[1Gb\u{202e}.txt",
+        "  content: new",
+        r"  path: a\u{1b}[2K\u{1b}[1Gb\u{202e}.txt",
+        "  Needs",
+        "  Allow it?",
+    ]);
 }

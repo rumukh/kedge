@@ -1,6 +1,7 @@
 //! What the user can do. Single commands and the talk both use these.
 
 use std::{
+    env,
     path::Path,
     time::{Duration, Instant},
 };
@@ -14,6 +15,7 @@ use ahp_types::{
     },
 };
 use kedge_link::{
+    AGENT_MARK,
     client::Event,
     extension::{
         self, HOST, SessionExtra, SignIn, StartSignIn, THINKING_LEVEL, TrustFolder, UseModel,
@@ -27,36 +29,35 @@ use uuid::Uuid;
 
 use crate::{
     link::{Link, Result, Talk},
-    transcript::{self, Progress, Question, Screen, call_id, question, title},
+    transcript::{self, Input, Progress, Question, Screen, call_id, question, title},
 };
+
+/// The shortest part of an ID that counts.
+const SHORTEST_PART: usize = 4;
+
+/// Agents can use this program, too. But they can't decide what they're allowed to do.
+fn only_for_users() -> Result<()> {
+    match env::var_os(AGENT_MARK) {
+        Some(_) => Err("An agent can't do this. The user has to.".into()),
+        None => Ok(()),
+    }
+}
 
 // Sessions.
 
 /// Finds a session by its ID, a unique part of the ID or the title, or `last`.
 pub async fn find_session(link: &mut Link, name: &str) -> Result<Talk> {
     let list = link.list().await?;
+    if name.trim().is_empty() {
+        return Err("Which session? `kedge list` shows all.".into());
+    }
     if name == "last" {
         let last = list
             .first()
             .ok_or("There are no sessions yet. `kedge new` creates one.")?;
         return Ok(Talk::new(&last.resource));
     }
-    let lower = name.to_lowercase();
-    let id = |summary: &SessionSummary| Talk::new(&summary.resource).id().to_lowercase();
-    let exact = list
-        .iter()
-        .find(|summary| id(summary) == lower || summary.resource == name);
-    if let Some(summary) = exact {
-        return Ok(Talk::new(&summary.resource));
-    }
-    let by_id: Vec<_> = list.iter().filter(|it| id(it).contains(&lower)).collect();
-    let by_title = list
-        .iter()
-        .filter(|it| it.title.to_lowercase().contains(&lower));
-    let found = match by_id.is_empty() {
-        true => by_title.collect(),
-        false => by_id,
-    };
+    let found = fitting(&list, name);
     match found[..] {
         [summary] => Ok(Talk::new(&summary.resource)),
         [] => Err(format!(
@@ -70,10 +71,36 @@ pub async fn find_session(link: &mut Link, name: &str) -> Result<Talk> {
     }
 }
 
+/// All sessions that the user could mean.
+fn fitting<'a>(list: &'a [SessionSummary], name: &str) -> Vec<&'a SessionSummary> {
+    let name = name.trim().to_lowercase();
+    let id = |it: &SessionSummary| Talk::new(&it.resource).id().to_lowercase();
+    let title = |it: &SessionSummary| it.title.trim().to_lowercase();
+    let by_id = |it: &&SessionSummary| id(it) == name || it.resource.to_lowercase() == name;
+    if let Some(exact) = list.iter().find(by_id) {
+        return vec![exact];
+    }
+    let by_title: Vec<_> = list.iter().filter(|it| title(it) == name).collect();
+    if !by_title.is_empty() {
+        return by_title;
+    }
+    // A word such as "add" could be a part of any ID.
+    let is_part = |it: &SessionSummary| name.len() >= SHORTEST_PART && id(it).contains(&name);
+    let part = list
+        .iter()
+        .filter(|it| is_part(it) || title(it).contains(&name));
+    part.collect()
+}
+
+/// The start of an ID is the time, so the end tells sessions apart.
+pub fn short_id(id: &str) -> &str {
+    let start = id.char_indices().rev().nth(7);
+    &id[start.map_or(0, |(start, _)| start)..]
+}
+
 pub fn describe_session(summary: &SessionSummary) -> String {
     let id = Talk::new(&summary.resource).id().to_owned();
-    // The start is the time, so the end tells sessions apart.
-    let short = &id[id.len().saturating_sub(8)..];
+    let short = short_id(&id);
     let status = SessionStatus(summary.status);
     let extra: SessionExtra = extension::from_meta(summary.meta.as_ref()).unwrap_or_default();
     let doing = if extra.damaged.is_some() {
@@ -107,13 +134,6 @@ pub async fn create(link: &mut Link, folder: &Path, id: Option<&str>) -> Result<
     let talk = Talk::new(&id);
     link.create(&talk, &files::uri(&folder)).await?;
     Ok(talk)
-}
-
-pub async fn delete(link: &mut Link, talk: &Talk) -> Result<()> {
-    let params = json!({ "channel": talk.session });
-    link.request::<Value>("disposeSession", params)
-        .await
-        .map(drop)
 }
 
 pub async fn rename(link: &mut Link, talk: &Talk, title: &str) -> Result<()> {
@@ -182,6 +202,9 @@ pub fn find_waiting<'a>(chat: &'a ChatState, name: &str) -> Result<&'a PendingMe
         .and_then(|number| number.checked_sub(1));
     if let Some(found) = number.and_then(|number| waiting.get(number)) {
         return Ok(found);
+    }
+    if name.is_empty() {
+        return Err("Which one? Give its number in the list.".into());
     }
     let found = waiting.into_iter().filter(|it| it.id.contains(name));
     let found: Vec<_> = found.collect();
@@ -274,6 +297,13 @@ pub async fn answer(
     question: &Question,
     answer: &Answer,
 ) -> Result<bool> {
+    if answer.is_ok() {
+        only_for_users()?;
+        if !matches!(question.input, Input::Known(_)) {
+            let problem = "Nobody can approve this, because the host can't show what it would do.";
+            return Err(problem.into());
+        }
+    }
     let mut action = json!({
         "type": "chat/toolCallConfirmed",
         "turnId": question.turn,
@@ -330,14 +360,17 @@ pub async fn wait(
 ) -> Result<End> {
     let mut calm_since: Option<Instant> = None;
     loop {
+        link.complete_question(talk).await?;
         let chat = link.chat(talk)?;
         progress.follow(chat, screen);
         let ended = turn.and_then(|id| chat.turns.iter().rev().find(|it| it.id == id));
         if let Some(turn) = ended {
             return Ok(End::Turn(Box::new(turn.clone())));
         }
-        if let Some(question) = question(chat) {
-            if !approve_all {
+        if let Some(question) = question(chat).filter(|it| it.input != Input::Coming) {
+            // The user has only allowed what this prompt leads to.
+            let is_allowed = approve_all && turn.is_none_or(|turn| *turn == question.turn);
+            if !is_allowed {
                 return Ok(End::Question(question));
             }
             answer(link, talk, &question, &Ok(())).await?;
@@ -359,11 +392,14 @@ pub async fn wait(
             }
         };
         if let Some(event) = event {
-            if let Event::Connected {
-                restarted: true, ..
-            } = event
-            {
-                screen.note("The host was restarted.");
+            match event {
+                Event::Connected {
+                    restarted: true, ..
+                } => screen.note("The host was restarted."),
+                Event::Unavailable { channel, problem } if channel == talk.chat => {
+                    screen.note(&format!("! {problem}"));
+                }
+                _ => {}
             }
             continue;
         }
@@ -382,6 +418,7 @@ pub async fn wait(
         }
     }
 }
+
 // Models.
 
 /// Finds a model by its name or a unique part of it. The part after the last colon is how hard it
@@ -422,6 +459,7 @@ pub async fn use_model(link: &mut Link, talk: Option<&Talk>, text: &str) -> Resu
     let used = link.request::<Value>(extension::USE_MODEL, params).await;
     used.map(drop)
 }
+
 pub fn describe_models(link: &Link, current: Option<&str>) -> Vec<String> {
     let models = link.models().iter();
     models
@@ -515,6 +553,9 @@ pub async fn output(link: &mut Link, talk: &Talk, name: Option<&str>) -> Result<
 // The host.
 
 pub async fn trust(link: &mut Link, folder: &Path, trusted: bool) -> Result<String> {
+    if trusted {
+        only_for_users()?;
+    }
     let folder = std::path::absolute(folder).map_err(|error| error.to_string())?;
     let folder = folder.to_string_lossy().into_owned();
     let params = TrustFolder {
@@ -527,6 +568,16 @@ pub async fn trust(link: &mut Link, folder: &Path, trusted: bool) -> Result<Stri
     Ok(folder)
 }
 
+/// What the user should know before the agent works in this folder. `None` if it's trusted.
+pub fn describe_trust(link: &Link, talk: &Talk) -> Option<&'static str> {
+    let meta = link.session(talk).ok()?.meta.as_ref();
+    let extra = extension::from_meta::<SessionExtra>(meta)?;
+    (extra.trusted == Some(false)).then_some(
+        "You don't trust this folder yet, so the agent asks before it changes anything or runs a \
+         command. It also ignores instructions in there, such as AGENTS.md.",
+    )
+}
+
 /// Shows the code, and waits until the user has entered it. Returns false if the host needs to
 /// know whether the token may be saved as plain text. Then call this again with the answer.
 pub async fn sign_in(
@@ -534,6 +585,7 @@ pub async fn sign_in(
     screen: &mut dyn Screen,
     plain_text: Option<bool>,
 ) -> Result<bool> {
+    only_for_users()?;
     let params = StartSignIn {
         channel: HOST.into(),
         plain_text,
@@ -571,6 +623,7 @@ pub async fn sign_in(
 
 /// Returns who's signed in now. It may be somebody whom another program has signed in.
 pub async fn sign_out(link: &mut Link) -> Result<String> {
+    only_for_users()?;
     link.ask_host(extension::SIGN_OUT).await?;
     Ok(describe_sign_in(&link.host().sign_in))
 }
@@ -596,6 +649,7 @@ pub fn describe_sign_in(state: &SignIn) -> String {
         }
     }
 }
+
 fn ago(time: &str) -> String {
     let Ok(time) = time.parse::<jiff::Timestamp>() else {
         return String::new();
@@ -607,5 +661,50 @@ fn ago(time: &str) -> String {
         3_600..86_400 => format!("{} h ago", seconds / 3_600),
         86_400..2_592_000 => format!("{} days ago", seconds / 86_400),
         _ => time.strftime("%Y-%m-%d").to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn session(id: &str, title: &str) -> SessionSummary {
+        serde_json::from_value(json!({
+            "resource": format!("ahp-session:/{id}"),
+            "title": title,
+            "status": 1,
+            "provider": "kedge",
+            "createdAt": "2026-01-01T00:00:00.000Z",
+            "modifiedAt": "2026-01-01T00:00:00.000Z",
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn a_name_leads_to_what_the_user_means() {
+        let list = [
+            session("0198c2de-0000-7000-8000-00000000add1", "Fix the build"),
+            session("0198c2de-0000-7000-8000-00000000beef", "Add a test"),
+            session("0198c2de-0000-7000-8000-00000000cafe", "Fix"),
+        ];
+        let find = |name: &str| {
+            let found = fitting(&list, name).into_iter();
+            found.map(|it| it.title.as_str()).collect::<Vec<_>>()
+        };
+        assert_eq!(find("beef"), ["Add a test"]);
+        assert_eq!(find("0198C2DE-0000-7000-8000-00000000BEEF"), ["Add a test"]);
+        // Not the one with "add" in its ID.
+        assert_eq!(find("add"), ["Add a test"]);
+        // All of the title is better than a part of another one.
+        assert_eq!(find("fix"), ["Fix"]);
+        assert_eq!(find("0198c2de").len(), 3);
+        assert_eq!(find("nothing"), [""; 0]);
+    }
+
+    #[test]
+    fn any_id_can_be_shortened() {
+        assert_eq!(short_id("0198c2de-0000-7000-8000-00000000beef"), "0000beef");
+        assert_eq!(short_id("größer-als-ä"), "er-als-ä");
+        assert_eq!(short_id("ä"), "ä");
     }
 }

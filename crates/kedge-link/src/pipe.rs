@@ -9,6 +9,10 @@ use std::{io, path::Path, pin::Pin, task};
 
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, BufReader, ReadBuf};
 
+/// The longest message that a host takes, in bytes. Prompts can have several images. A client
+/// has to look before it sends one, because the host doesn't go on listening after a longer one.
+pub const LONGEST_REQUEST: usize = 128 * 1024 * 1024;
+
 pub struct Listener(system::Listener);
 
 impl Listener {
@@ -120,6 +124,7 @@ impl<R: AsyncRead + Unpin> Lines<R> {
         Ok(None)
     }
 }
+
 #[cfg(windows)]
 mod system {
     use std::{
@@ -127,14 +132,18 @@ mod system {
         io, mem,
         os::windows::io::AsRawHandle,
         path::Path,
-        time::Duration,
+        time::{Duration, Instant},
     };
 
     use tokio::net::windows::named_pipe::{ClientOptions, NamedPipeServer, ServerOptions};
 
     use super::Stream;
+    use crate::windows;
 
     const ERROR_PIPE_BUSY: i32 = 231;
+
+    /// A host that lets nobody in for this long is stuck.
+    const LONGEST_BUSY: Duration = Duration::from_secs(5);
 
     pub struct Listener {
         name: OsString,
@@ -146,7 +155,7 @@ mod system {
 
     impl Listener {
         pub fn bind(name: &Path) -> io::Result<Listener> {
-            let user = security::user()?;
+            let user = windows::user()?;
             let name = name.as_os_str().to_owned();
             let waiting = create(&name, &user, true)?;
             Ok(Listener {
@@ -169,14 +178,15 @@ mod system {
     fn create(name: &OsStr, user: &str, first: bool) -> io::Result<NamedPipeServer> {
         let mut options = ServerOptions::new();
         options.first_pipe_instance(first);
-        security::create_for(user, &options, name)
+        windows::create_pipe(user, &options, name)
     }
 
     pub async fn connect(name: &Path) -> io::Result<Stream> {
+        let start = Instant::now();
         loop {
             match ClientOptions::new().open(name) {
                 Ok(pipe) => {
-                    if security::owner(pipe.as_raw_handle())? != security::user()? {
+                    if windows::owner(pipe.as_raw_handle())? != windows::user()? {
                         return Err(io::Error::new(
                             io::ErrorKind::PermissionDenied,
                             "the pipe of the Kedge host belongs to someone else",
@@ -185,153 +195,13 @@ mod system {
                     return Ok(Stream::new(pipe));
                 }
                 // The host is there, but someone else was faster.
-                Err(error) if error.raw_os_error() == Some(ERROR_PIPE_BUSY) => {
+                Err(error)
+                    if error.raw_os_error() == Some(ERROR_PIPE_BUSY)
+                        && start.elapsed() < LONGEST_BUSY =>
+                {
                     tokio::time::sleep(Duration::from_millis(2)).await;
                 }
                 Err(error) => return Err(error),
-            }
-        }
-    }
-
-    /// Who may open a pipe, and who owns it. All unsafe code of the pipe is in here.
-    mod security {
-        #![allow(unsafe_code)]
-
-        use std::{
-            ffi::{OsStr, c_void},
-            io,
-            os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle},
-            ptr::null_mut,
-        };
-
-        use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
-        use windows_sys::Win32::{
-            Foundation::{ERROR_SUCCESS, LocalFree},
-            Security::{
-                Authorization::{
-                    ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
-                    GetSecurityInfo, SDDL_REVISION_1, SE_KERNEL_OBJECT,
-                },
-                GetTokenInformation, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
-                SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER, TokenUser,
-            },
-            System::Threading::{GetCurrentProcess, OpenProcessToken},
-        };
-
-        /// Memory that Windows allocated for us.
-        struct Local(*mut c_void);
-
-        impl Drop for Local {
-            fn drop(&mut self) {
-                // SAFETY: Only made from pointers that Windows says to free like this, and nobody
-                // else frees them.
-                unsafe { LocalFree(self.0) };
-            }
-        }
-
-        /// The ID of the user this process runs as.
-        pub fn user() -> io::Result<String> {
-            let mut token = null_mut();
-            // SAFETY: The first handle always refers to this process. The other one is a valid
-            // place to write to.
-            check(unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) })?;
-            // SAFETY: The call succeeded, so this is a valid handle that nobody else owns.
-            let token = unsafe { OwnedHandle::from_raw_handle(token) };
-
-            // More than the 84 bytes of the longest answer, and aligned for the pointer in it.
-            let mut buffer = [0_usize; 32];
-            let mut size = 0;
-            // SAFETY: Pointer and size describe `buffer`.
-            check(unsafe {
-                GetTokenInformation(
-                    token.as_raw_handle(),
-                    TokenUser,
-                    buffer.as_mut_ptr().cast(),
-                    size_of_val(&buffer) as u32,
-                    &mut size,
-                )
-            })?;
-            // SAFETY: The call succeeded, so the buffer starts with this struct. Its pointer goes
-            // to the rest of the buffer, which is alive until the end of this function.
-            text(unsafe { (*buffer.as_ptr().cast::<TOKEN_USER>()).User.Sid })
-        }
-
-        /// The ID of the user who owns this pipe. Nobody can make a pipe that belongs to someone
-        /// else, except an administrator.
-        pub fn owner(pipe: RawHandle) -> io::Result<String> {
-            let (mut owner, mut descriptor) = (null_mut(), null_mut());
-            // SAFETY: The handle is open while its owner is borrowed by the caller. The two places
-            // to write to are valid, and the parts we don't ask for may be null.
-            let result = unsafe {
-                GetSecurityInfo(
-                    pipe,
-                    SE_KERNEL_OBJECT,
-                    OWNER_SECURITY_INFORMATION,
-                    &mut owner,
-                    null_mut(),
-                    null_mut(),
-                    null_mut(),
-                    &mut descriptor,
-                )
-            };
-            if result != ERROR_SUCCESS {
-                return Err(io::Error::from_raw_os_error(result as i32));
-            }
-            // `owner` points into this.
-            let _descriptor = Local(descriptor);
-            text(owner)
-        }
-
-        /// Creates an instance of a pipe that belongs to this user, and that nobody else can open.
-        pub fn create_for(
-            user: &str,
-            options: &ServerOptions,
-            name: &OsStr,
-        ) -> io::Result<NamedPipeServer> {
-            let rule: Vec<u16> = format!("O:{user}D:P(A;;FA;;;{user})\0")
-                .encode_utf16()
-                .collect();
-            let mut descriptor: PSECURITY_DESCRIPTOR = null_mut();
-            // SAFETY: The text ends in a zero, and the place to write to is valid. The size isn't
-            // needed, so it may be null.
-            check(unsafe {
-                ConvertStringSecurityDescriptorToSecurityDescriptorW(
-                    rule.as_ptr(),
-                    SDDL_REVISION_1,
-                    &mut descriptor,
-                    null_mut(),
-                )
-            })?;
-            let descriptor = Local(descriptor);
-            let mut attributes = SECURITY_ATTRIBUTES {
-                nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
-                lpSecurityDescriptor: descriptor.0,
-                bInheritHandle: 0,
-            };
-            // SAFETY: Points to a complete `SECURITY_ATTRIBUTES`, which is alive until after the
-            // call, and so is the descriptor in it.
-            unsafe {
-                options.create_with_security_attributes_raw(name, (&raw mut attributes).cast())
-            }
-        }
-
-        fn text(id: PSID) -> io::Result<String> {
-            let mut text = null_mut();
-            // SAFETY: Callers pass the valid ID of a user. The place to write to is valid.
-            check(unsafe { ConvertSidToStringSidW(id, &mut text) })?;
-            let _text = Local(text.cast());
-            // SAFETY: The call succeeded, so `text` points to characters that end in a zero.
-            let characters = unsafe {
-                let length = (0..).take_while(|at| *text.add(*at) != 0).count();
-                std::slice::from_raw_parts(text, length)
-            };
-            String::from_utf16(characters).map_err(io::Error::other)
-        }
-
-        fn check(result: i32) -> io::Result<()> {
-            match result {
-                0 => Err(io::Error::last_os_error()),
-                _ => Ok(()),
             }
         }
     }
@@ -366,7 +236,7 @@ mod system {
                 .await
                 .unwrap();
             let rule = String::from_utf8_lossy(&output.stdout);
-            let user = security::user().unwrap();
+            let user = windows::user().unwrap();
 
             assert!(rule.starts_with(&format!("O:{user}")), "{rule}");
             assert_eq!(rule.matches("(A;").count(), 1, "{rule}");

@@ -15,3 +15,12 @@ pub mod files;
 pub mod mirror;
 pub mod pipe;
 pub mod place;
+#[cfg(windows)]
+mod windows;
+
+/// Set for all commands of agents. They can do what the user can, but they can't widen what
+/// they're allowed to do. So `kedge` doesn't let them approve anything, for example.
+///
+/// This is only against accidents and against agents that somebody has misled. A program that
+/// removes the variable gets around it.
+pub const AGENT_MARK: &str = "KEDGE_AGENT";

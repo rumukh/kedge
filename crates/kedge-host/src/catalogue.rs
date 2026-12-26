@@ -69,14 +69,27 @@ pub fn load_turns(
     };
     let id = names::session_id(name);
     let reader = host.store.read(id)?;
+    let oldest = host.hub.oldest_turn(connection, channel);
     let before = match &params.cursor {
         Some(cursor) => {
             let turn = history::read_cursor(cursor);
-            turn.ok_or_else(|| Fault::invalid("This cursor isn't from here."))?
+            let turn = turn.ok_or_else(|| Fault::invalid("This cursor isn't from here."))?;
+            if let Some(Some(oldest)) = oldest
+                && names::prompt_id(&oldest) != turn
+            {
+                // The client has asked before it got a new state. There would be a hole.
+                let message = "You have other turns now, so take the cursor that came with them.";
+                return Err(Fault::too_late(message));
+            }
+            turn
         }
-        None => match host.hub.oldest_turn(connection, channel) {
-            Some(turn) => names::prompt_id(&turn),
-            None => return Ok(FetchTurnsResult {}),
+        None => match oldest {
+            Some(Some(turn)) => names::prompt_id(&turn),
+            Some(None) => return Ok(FetchTurnsResult {}),
+            None => {
+                let message = "Kedge doesn't know which turns you have. Send the cursor, too.";
+                return Err(Fault::invalid(message));
+            }
         },
     };
     let page = history::page(&reader, id, before, Limit::PAGE)?;

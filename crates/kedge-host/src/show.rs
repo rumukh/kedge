@@ -830,7 +830,7 @@ impl Show<'_> {
     }
 }
 
-fn tool_call_id(call: &ToolCallState) -> Option<&String> {
+pub fn tool_call_id(call: &ToolCallState) -> Option<&String> {
     match call {
         ToolCallState::Streaming(call) => Some(&call.tool_call_id),
         ToolCallState::PendingConfirmation(call) => Some(&call.tool_call_id),

@@ -1,7 +1,7 @@
 //! The two channels that belong to no session: AHP's root channel, and Kedge's own one about the
 //! host.
 
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use ahp_types::{
     actions::{RootActiveSessionsChangedAction, RootAgentsChangedAction, StateAction},
@@ -12,7 +12,7 @@ use kedge_core::model::ModelInfo;
 use kedge_link::extension::{self, HostState, Identity, SignIn};
 
 use crate::{
-    hub::{ConnectionId, Hub},
+    hub::{ConnectionId, Hub, Place},
     models,
 };
 
@@ -50,17 +50,18 @@ impl<T: Clone + PartialEq> Shared<T> {
 
     fn attach(
         &self,
-        hub: &Hub,
+        hub: &Arc<Hub>,
         connection: ConnectionId,
         show: impl FnOnce(T) -> SnapshotState,
-    ) -> Option<Snapshot> {
+    ) -> Option<(Snapshot, Place)> {
         let state = self.lock();
-        let number = hub.attach(connection, self.channel)?;
-        Some(Snapshot {
+        let place = hub.attach(connection, self.channel)?;
+        let snapshot = Snapshot {
             resource: self.channel.into(),
             state: show(state.clone()),
-            from_seq: i64::try_from(number).unwrap_or(i64::MAX),
-        })
+            from_seq: i64::try_from(place.number).unwrap_or(i64::MAX),
+        };
+        Some((snapshot, place))
     }
 }
 
@@ -78,7 +79,7 @@ impl Root {
         Self(Shared::new(ROOT_RESOURCE_URI, state))
     }
 
-    pub fn attach(&self, hub: &Hub, connection: ConnectionId) -> Option<Snapshot> {
+    pub fn attach(&self, hub: &Arc<Hub>, connection: ConnectionId) -> Option<(Snapshot, Place)> {
         let show = |state| SnapshotState::Root(Box::new(state));
         self.0.attach(hub, connection, show)
     }
@@ -131,7 +132,7 @@ impl About {
         self.0.lock().clone()
     }
 
-    pub fn attach(&self, hub: &Hub, connection: ConnectionId) -> Option<Snapshot> {
+    pub fn attach(&self, hub: &Arc<Hub>, connection: ConnectionId) -> Option<(Snapshot, Place)> {
         let show = |state: HostState| {
             let state = serde_json::to_value(state).unwrap_or_default();
             SnapshotState::Unknown(state)
@@ -143,19 +144,11 @@ impl About {
         self.change(hub, |state| state.sign_in = sign_in);
     }
 
-    pub fn set_model(&self, hub: &Hub, model: Option<ModelSelection>) {
-        self.change(hub, |state| state.model = model);
-    }
-
     pub fn set_preparing(&self, hub: &Hub, preparing: Option<String>) {
         self.change(hub, |state| state.preparing = preparing);
     }
 
-    pub fn set_trusted(&self, hub: &Hub, folders: Vec<String>) {
-        self.change(hub, |state| state.trusted_folders = folders);
-    }
-
-    fn change(&self, hub: &Hub, change: impl FnOnce(&mut HostState)) {
+    pub fn change(&self, hub: &Hub, change: impl FnOnce(&mut HostState)) {
         self.0.change(hub, change, HostState::changed);
     }
 }

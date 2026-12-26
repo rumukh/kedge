@@ -3,6 +3,11 @@
 //! Every channel has one owner, for example the thread of a session. Only the owner publishes
 //! its actions and attaches new subscribers. So a subscriber gets a state and then every later
 //! action, without a gap and without a repetition.
+//!
+//! A client gets everything in the order in which it happened, across all channels: when it
+//! comes back after a lost connection, the number of the last action is all it says about what
+//! it knows. But writing down a state takes a while. So the state keeps a [`Place`] in the queue
+//! of the client, and whatever happens in the meantime waits behind it.
 
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -10,6 +15,7 @@ use std::{
         Arc, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicU64, AtomicUsize, Ordering},
     },
+    thread,
     time::{Duration, Instant},
 };
 
@@ -30,6 +36,13 @@ const LARGEST_LOG: usize = 16 * 1024 * 1024;
 /// After this long without subscribers, nobody comes back for the actions of a channel.
 const FORGET_CHANNEL: Duration = Duration::from_secs(600);
 
+/// If clients ask again after this many crashes in a row, it won't get better.
+const MOST_CRASHES: u32 = 5;
+const FORGET_CRASHES: Duration = Duration::from_secs(600);
+
+/// Every use of the command line is another client.
+const MOST_CLIENTS: usize = 1000;
+
 /// A client that lets this many bytes pile up is stuck.
 const LARGEST_QUEUE: usize = 512 * 1024 * 1024;
 
@@ -37,7 +50,10 @@ pub type ConnectionId = u64;
 
 pub struct Hub {
     inner: Mutex<Inner>,
-    connections: AtomicU64,
+    /// For connections and places.
+    ids: AtomicU64,
+    /// Fires when the host is about to end.
+    stop: CancellationToken,
 }
 
 struct Inner {
@@ -51,6 +67,8 @@ struct Inner {
     /// Channels that existed once, but don't any more.
     closed: HashSet<Uri>,
     connections: HashMap<ConnectionId, Connection>,
+    /// How often something has crashed that a client was waiting for, and when it did last.
+    crashes: (u32, Instant),
 }
 
 struct Logged {
@@ -66,22 +84,44 @@ struct Channel {
     since: u64,
     subscribers: HashSet<ConnectionId>,
     left_alone: Option<Instant>,
+    /// The oldest turn that each client has, if it has any. Clients stay in here while they're
+    /// away.
+    oldest: HashMap<Arc<str>, Option<String>>,
 }
 
 struct Connection {
     client: Arc<str>,
     outbox: Outbox,
-    channels: HashMap<Uri, Subscription>,
+    channels: HashSet<Uri>,
+    /// Starts with a place, or is empty. Then everything goes out at once.
+    queue: VecDeque<Queued>,
 }
 
-#[derive(Default)]
-struct Subscription {
-    /// How many states are on their way to the client.
-    waiting: usize,
-    /// What happens after the first of them. It has to arrive after the last one.
-    held: Vec<(u64, Frame)>,
-    /// The oldest turn that the client has.
-    oldest: Option<String>,
+enum Queued {
+    Place(u64),
+    Message(Frame),
+}
+
+/// Kept for a message that's being written. Everything newer stays behind it. Dropping it gives
+/// the place up.
+pub struct Place {
+    hub: Arc<Hub>,
+    connection: ConnectionId,
+    id: u64,
+    /// The last action before this place.
+    pub number: u64,
+}
+
+impl Place {
+    pub fn fill(self, frame: Frame) {
+        self.hub.lock().fill(&self, Some(frame));
+    }
+}
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        self.hub.lock().fill(self, None);
+    }
 }
 
 /// The messages for one client.
@@ -144,12 +184,13 @@ pub struct Missed {
     pub actions: Vec<Frame>,
     /// These channels don't exist any more.
     pub gone: Vec<Uri>,
+    pub place: Place,
 }
 
 impl Hub {
     /// `first` has to be higher than all numbers of earlier hosts, so that clients of those are
     /// recognised.
-    pub fn new(first: u64) -> Self {
+    pub fn new(first: u64, stop: CancellationToken) -> Self {
         Self {
             inner: Mutex::new(Inner {
                 last: first,
@@ -159,8 +200,10 @@ impl Hub {
                 channels: HashMap::new(),
                 closed: HashSet::new(),
                 connections: HashMap::new(),
+                crashes: (0, Instant::now()),
             }),
-            connections: AtomicU64::new(1),
+            ids: AtomicU64::new(1),
+            stop,
         }
     }
 
@@ -168,16 +211,21 @@ impl Hub {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    fn new_id(&self) -> u64 {
+        self.ids.fetch_add(1, Ordering::Relaxed)
+    }
+
     pub fn last_number(&self) -> u64 {
         self.lock().last
     }
 
     pub fn connect(&self, outbox: Outbox) -> ConnectionId {
-        let id = self.connections.fetch_add(1, Ordering::Relaxed);
+        let id = self.new_id();
         let connection = Connection {
             client: "".into(),
             outbox,
-            channels: HashMap::new(),
+            channels: HashSet::new(),
+            queue: VecDeque::new(),
         };
         self.lock().connections.insert(id, connection);
         id
@@ -191,83 +239,86 @@ impl Hub {
     }
 
     pub fn disconnect(&self, id: ConnectionId) {
-        let mut inner = self.lock();
-        if let Some(connection) = inner.connections.remove(&id) {
-            for channel in connection.channels.into_keys() {
-                inner.leave(id, &channel);
-            }
-        }
+        self.lock().disconnect(id);
     }
 
     /// Sends something only to this client, for example an answer.
     pub fn send(&self, id: ConnectionId, frame: Frame) {
+        if let Some(connection) = self.lock().connections.get_mut(&id) {
+            connection.send(frame);
+        }
+    }
+
+    /// The same for something that has nothing to do with any state, so it doesn't have to wait
+    /// for one.
+    pub fn send_ahead(&self, id: ConnectionId, frame: Frame) {
         if let Some(connection) = self.lock().connections.get(&id) {
             connection.outbox.send(frame);
         }
     }
 
-    /// From now on, the connection gets what happens in this channel. But everything is held back
-    /// until [`Hub::deliver`] has sent the state, which is the one after the action with the
-    /// returned number. `None` if the connection is gone.
-    ///
-    /// Only for the owner of the channel.
-    pub fn attach(&self, id: ConnectionId, channel: &str) -> Option<u64> {
+    /// From now on, the connection gets what happens in this channel, after the state for which
+    /// this keeps a place. `None` if the connection is gone. Only for the owner of the channel.
+    pub fn attach(self: &Arc<Self>, id: ConnectionId, channel: &str) -> Option<Place> {
         let mut inner = self.lock();
-        let last = inner.last;
-        let connection = inner.connections.get_mut(&id)?;
-        let subscription = connection.channels.entry(channel.to_owned()).or_default();
-        subscription.waiting += 1;
+        let place = self.place(&mut inner, id)?;
         inner.join(id, channel);
-        Some(last)
+        Some(place)
     }
 
-    /// Sends the states of these channels, all in one message, and then what was held back.
-    pub fn deliver<'a>(
-        &self,
-        id: ConnectionId,
-        states: Frame,
-        channels: impl IntoIterator<Item = &'a str>,
-    ) {
-        let mut inner = self.lock();
-        let Some(connection) = inner.connections.get_mut(&id) else {
-            return;
-        };
-        connection.outbox.send(states);
-        let mut held = Vec::new();
-        for channel in channels {
-            if let Some(subscription) = connection.channels.get_mut(channel) {
-                subscription.waiting = subscription.waiting.saturating_sub(1);
-                if subscription.waiting == 0 {
-                    held.append(&mut subscription.held);
-                }
-            }
-        }
-        held.sort_by_key(|(number, _)| *number);
-        for (_, frame) in held {
-            connection.outbox.send(frame);
+    /// For an answer that has to fit what the client gets before and after it. `None` if the
+    /// connection is gone.
+    pub fn keep_place(self: &Arc<Self>, id: ConnectionId) -> Option<Place> {
+        self.place(&mut self.lock(), id)
+    }
+
+    fn place(self: &Arc<Self>, inner: &mut Inner, connection: ConnectionId) -> Option<Place> {
+        let id = self.new_id();
+        let queue = &mut inner.connections.get_mut(&connection)?.queue;
+        queue.push_back(Queued::Place(id));
+        Some(Place {
+            hub: self.clone(),
+            connection,
+            id,
+            number: inner.last,
+        })
+    }
+
+    /// Sends one message for several places, so that everything that happened after any of them
+    /// comes later.
+    pub fn send_for_all(&self, id: ConnectionId, mut places: Vec<Place>, frame: Frame) {
+        places.sort_by_key(|place| place.id);
+        let mut places = places.into_iter();
+        match places.next() {
+            Some(first) => first.fill(frame),
+            None => self.send(id, frame),
         }
     }
 
     /// Remembers how far back the client can look in a chat.
     pub fn set_oldest_turn(&self, id: ConnectionId, channel: &str, turn: Option<String>) {
-        let mut inner = self.lock();
-        let connection = inner.connections.get_mut(&id);
-        let subscription = connection.and_then(|it| it.channels.get_mut(channel));
-        if let Some(subscription) = subscription {
-            subscription.oldest = turn;
+        let inner = &mut *self.lock();
+        let client = inner.connections.get(&id).map(|it| it.client.clone());
+        if let (Some(client), Some(channel)) = (client, inner.channels.get_mut(channel)) {
+            if channel.oldest.len() >= MOST_CLIENTS {
+                channel.oldest.clear();
+            }
+            channel.oldest.insert(client, turn);
         }
     }
 
-    pub fn oldest_turn(&self, id: ConnectionId, channel: &str) -> Option<String> {
+    /// `None` if nobody knows it.
+    pub fn oldest_turn(&self, id: ConnectionId, channel: &str) -> Option<Option<String>> {
         let inner = self.lock();
-        let subscription = inner.connections.get(&id)?.channels.get(channel)?;
-        subscription.oldest.clone()
+        let client = &inner.connections.get(&id)?.client;
+        inner.channels.get(channel)?.oldest.get(client).cloned()
     }
 
+    /// The client doesn't want to follow the channel any more. Only for its owner.
     pub fn detach(&self, id: ConnectionId, channel: &str) {
         let mut inner = self.lock();
         let connection = inner.connections.get_mut(&id);
-        if connection.is_some_and(|it| it.channels.remove(channel).is_some()) {
+        if connection.is_some_and(|it| it.channels.remove(channel)) {
             inner.leave(id, channel);
         }
     }
@@ -275,7 +326,7 @@ impl Hub {
     /// The channel doesn't exist any more.
     pub fn close(&self, uri: &str) {
         let mut inner = self.lock();
-        let channel = inner.channels.remove(uri);
+        let channel = inner.forget(uri);
         for id in channel.into_iter().flat_map(|it| it.subscribers) {
             if let Some(connection) = inner.connections.get_mut(&id) {
                 connection.channels.remove(uri);
@@ -302,9 +353,8 @@ impl Hub {
         let action = rpc::json_of(action);
         let mut inner = self.lock();
         inner.last += 1;
-        let number = inner.last;
-        let frame = rpc::action(channel, &action, number, origin, None);
-        inner.send_to_all(channel, number, &frame);
+        let frame = rpc::action(channel, &action, inner.last, origin, None);
+        inner.send_to_all(channel, &frame);
         inner.log(channel, frame, None);
     }
 
@@ -334,14 +384,14 @@ impl Hub {
         reason: Option<&str>,
     ) {
         let action = rpc::json_of(action);
-        let mut inner = self.lock();
-        let Some(connection) = inner.connections.get(&id) else {
+        let inner = &mut *self.lock();
+        let Some(connection) = inner.connections.get_mut(&id) else {
             return;
         };
-        let (client, outbox) = (connection.client.clone(), connection.outbox.clone());
         inner.last += 1;
         let frame = rpc::action(channel, &action, inner.last, origin, reason);
-        outbox.send(frame.clone());
+        connection.send(frame.clone());
+        let client = connection.client.clone();
         inner.log(channel, frame, Some(client));
     }
 
@@ -349,15 +399,18 @@ impl Hub {
     /// don't get it later.
     pub fn notify(&self, channel: &str, method: &str, params: &impl Serialize) {
         let frame = rpc::notification(method, params);
-        let mut inner = self.lock();
-        let number = inner.last;
-        inner.send_to_all(channel, number, &frame);
+        self.lock().send_to_all(channel, &frame);
     }
 
     /// Subscribes a client that was away, if the log says everything it has missed in these
-    /// channels since that action. Until [`Hub::deliver`] has sent that, everything newer is held
-    /// back. `None` if it was away for too long, or if it knows another host.
-    pub fn resume(&self, id: ConnectionId, channels: &[Uri], seen: u64) -> Option<Missed> {
+    /// channels since that action. `None` if it was away for too long, or if it knows another
+    /// host.
+    pub fn resume(
+        self: &Arc<Self>,
+        id: ConnectionId,
+        channels: &[Uri],
+        seen: u64,
+    ) -> Option<Missed> {
         let mut inner = self.lock();
         let (gone, live): (Vec<Uri>, Vec<Uri>) = channels
             .iter()
@@ -379,34 +432,108 @@ impl Hub {
         };
         let actions = inner.log.iter().filter(is_missing);
         let actions = actions.map(|logged| logged.frame.clone()).collect();
+        let place = self.place(&mut inner, id)?;
         for channel in live {
             inner.join(id, &channel);
-            if let Some(connection) = inner.connections.get_mut(&id) {
-                connection.channels.entry(channel).or_default().waiting += 1;
-            }
         }
-        Some(Missed { actions, gone })
+        Some(Missed {
+            actions,
+            gone,
+            place,
+        })
     }
 
-    /// The owner has lost track of the channel. Everyone who has subscribed gets disconnected,
-    /// and a fresh state after coming back.
+    /// Something has crashed that this client was waiting for. Nobody knows what was done, so the
+    /// client has to come back and ask again. Returns false if that makes no sense any more.
+    fn hang_up(&self, id: ConnectionId) -> bool {
+        let mut inner = self.lock();
+        let (count, last) = &mut inner.crashes;
+        if last.elapsed() > FORGET_CRASHES {
+            *count = 0;
+        }
+        *count += 1;
+        *last = Instant::now();
+        if *count > MOST_CRASHES {
+            return false;
+        }
+        inner.hang_up(id);
+        true
+    }
+
+    /// Nobody knows any more what subscribers were told. So they get disconnected, and a fresh
+    /// state when they come back.
     pub fn reset(&self, channel: &str) {
         let mut inner = self.lock();
-        let Some(channel) = inner.channels.remove(channel) else {
+        let Some(channel) = inner.forget(channel) else {
             return;
         };
         for id in channel.subscribers {
-            if let Some(connection) = inner.connections.get(&id) {
-                connection.outbox.end.cancel();
-            }
+            inner.hang_up(id);
+        }
+    }
+}
+
+impl Connection {
+    fn send(&mut self, frame: Frame) {
+        if self.queue.is_empty() {
+            self.outbox.send(frame);
+        } else {
+            self.queue.push_back(Queued::Message(frame));
         }
     }
 }
 
 impl Inner {
+    fn hang_up(&mut self, id: ConnectionId) {
+        if let Some(connection) = self.connections.get(&id) {
+            connection.outbox.end.cancel();
+        }
+        // At once, so that it gets nothing newer before it comes back.
+        self.disconnect(id);
+    }
+
+    fn disconnect(&mut self, id: ConnectionId) {
+        if let Some(connection) = self.connections.remove(&id) {
+            for channel in connection.channels {
+                self.leave(id, &channel);
+            }
+        }
+    }
+
+    fn fill(&mut self, place: &Place, frame: Option<Frame>) {
+        let Some(connection) = self.connections.get_mut(&place.connection) else {
+            return;
+        };
+        let queue = &mut connection.queue;
+        let is_it = |queued: &Queued| matches!(queued, Queued::Place(id) if *id == place.id);
+        let Some(index) = queue.iter().position(is_it) else {
+            return;
+        };
+        match frame {
+            Some(frame) => queue[index] = Queued::Message(frame),
+            None => drop(queue.remove(index)),
+        }
+        while let Some(Queued::Message(frame)) =
+            queue.pop_front_if(|first| matches!(first, Queued::Message(_)))
+        {
+            connection.outbox.send(frame);
+        }
+    }
+
+    /// The channel's actions aren't logged any more. If it comes back, the next number is a new
+    /// one, so that nobody who comes back takes the gap for silence.
+    fn forget(&mut self, channel: &str) -> Option<Channel> {
+        let channel = self.channels.remove(channel)?;
+        self.last += 1;
+        Some(channel)
+    }
+
     fn join(&mut self, id: ConnectionId, channel: &str) {
         let last = self.last;
         self.closed.remove(channel);
+        if let Some(connection) = self.connections.get_mut(&id) {
+            connection.channels.insert(channel.to_owned());
+        }
         let channel = self
             .channels
             .entry(channel.to_owned())
@@ -414,6 +541,7 @@ impl Inner {
                 since: last,
                 subscribers: HashSet::new(),
                 left_alone: None,
+                oldest: HashMap::new(),
             });
         channel.subscribers.insert(id);
         channel.left_alone = None;
@@ -428,18 +556,11 @@ impl Inner {
         }
     }
 
-    /// `number` says where a message that has to be held back belongs.
-    fn send_to_all(&mut self, channel: &str, number: u64, frame: &Frame) {
+    fn send_to_all(&mut self, channel: &str, frame: &Frame) {
         let subscribers = self.channels.get(channel).map(|it| &it.subscribers);
         for id in subscribers.into_iter().flatten() {
-            let Some(connection) = self.connections.get_mut(id) else {
-                continue;
-            };
-            match connection.channels.get_mut(channel) {
-                Some(subscription) if subscription.waiting > 0 => {
-                    subscription.held.push((number, frame.clone()));
-                }
-                _ => connection.outbox.send(frame.clone()),
+            if let Some(connection) = self.connections.get_mut(id) {
+                connection.send(frame.clone());
             }
         }
     }
@@ -451,7 +572,7 @@ impl Inner {
         };
         let is_over = |left: Instant| left.elapsed() > FORGET_CHANNEL;
         if state.left_alone.is_some_and(is_over) {
-            self.channels.remove(channel);
+            self.forget(channel);
             return false;
         }
         true
@@ -474,8 +595,8 @@ impl Inner {
     }
 }
 
-/// The place for the answer to a request. If it's dropped without one, for example because of a
-/// panic, the client learns that too.
+/// The place for the answer to a request. Even if it's dropped without one, the client learns
+/// something.
 pub struct Reply {
     hub: Arc<Hub>,
     connection: ConnectionId,
@@ -494,33 +615,42 @@ impl Reply {
     pub fn send(self, result: Result<impl Serialize, Fault>) {
         let hub = self.hub.clone();
         let connection = self.connection;
-        let frame = self.into_frame(result);
-        hub.send(connection, frame);
+        if let Some(frame) = self.into_frame(result) {
+            hub.send(connection, frame);
+        }
     }
 
     /// The answer as a message, for someone who sends it.
-    pub fn into_frame(mut self, result: Result<impl Serialize, Fault>) -> Frame {
-        let id = self.id.take().expect("only taken here");
+    ///
+    /// `None` if there's no answer: a host that's about to end can't do everything any more that
+    /// the next one can. So it doesn't refuse anything then, and the client asks the next one.
+    pub fn into_frame(mut self, result: Result<impl Serialize, Fault>) -> Option<Frame> {
+        let id = self.id.take()?;
         match result {
-            Ok(result) => rpc::answer(&id, &result),
-            Err(fault) => rpc::refusal(&id, &fault),
+            Ok(result) => Some(rpc::answer(&id, &result)),
+            Err(_) if self.hub.stop.is_cancelled() => None,
+            Err(fault) => Some(rpc::refusal(&id, &fault)),
         }
     }
 }
 
 impl Drop for Reply {
     fn drop(&mut self) {
-        if let Some(id) = self.id.take() {
-            let fault = Fault::internal("The host couldn't do this. Its log says more.");
-            self.hub.send(self.connection, rpc::refusal(&id, &fault));
+        let Some(id) = self.id.take().filter(|_| !self.hub.stop.is_cancelled()) else {
+            return;
+        };
+        if thread::panicking() && self.hub.hang_up(self.connection) {
+            return;
         }
+        let fault = Fault::internal("The host couldn't do this. Its log says more.");
+        self.hub.send(self.connection, rpc::refusal(&id, &fault));
     }
 }
 
 #[cfg(test)]
 mod tests {
     use ahp_types::actions::{RootActiveSessionsChangedAction, StateAction};
-    use serde_json::Value;
+    use serde_json::{Value, value::RawValue};
 
     use super::*;
 
@@ -530,6 +660,10 @@ mod tests {
         })
     }
 
+    fn new_hub(first: u64) -> Arc<Hub> {
+        Arc::new(Hub::new(first, CancellationToken::new()))
+    }
+
     fn connect(hub: &Hub, client: &str) -> (ConnectionId, Outgoing) {
         let (outbox, outgoing) = outbox(CancellationToken::new());
         let id = hub.connect(outbox);
@@ -537,12 +671,17 @@ mod tests {
         (id, outgoing)
     }
 
-    /// The numbers of the actions that have arrived, and zero for everything else.
+    /// A message that isn't an action, but looks like one with this number.
+    fn state(number: u64) -> Frame {
+        format!(r#"{{"params":{{"serverSeq":{number}}}}}"#).into()
+    }
+
+    /// The numbers of the messages that have arrived.
     fn arrived(outgoing: &mut Outgoing) -> Vec<u64> {
         let mut numbers = Vec::new();
-        while let Ok(frame) = outgoing.queue.try_recv() {
+        while let Some(frame) = outgoing.try_next() {
             let message: Value = serde_json::from_str(&frame).unwrap();
-            numbers.push(message["params"]["serverSeq"].as_u64().unwrap_or_default());
+            numbers.push(message["params"]["serverSeq"].as_u64().unwrap());
         }
         numbers
     }
@@ -556,39 +695,58 @@ mod tests {
     }
 
     #[test]
-    fn a_state_arrives_before_everything_that_came_after_it() {
-        let hub = Hub::new(100);
+    fn everything_arrives_in_the_order_in_which_it_happened() {
+        let hub = new_hub(100);
         let (id, mut outgoing) = connect(&hub, "a");
 
-        assert_eq!(hub.attach(id, "x"), Some(100));
+        let x = hub.attach(id, "x").unwrap();
         hub.publish("x", &action(1), None);
-        assert_eq!(hub.attach(id, "y"), Some(101));
+        let y = hub.attach(id, "y").unwrap();
+        assert_eq!((x.number, y.number), (100, 101));
         hub.publish("y", &action(1), None);
         hub.publish("x", &action(2), None);
+        hub.send(id, state(1));
         assert!(arrived(&mut outgoing).is_empty());
-        hub.deliver(id, "{}".into(), ["x", "y"]);
+        // Whichever is ready first.
+        y.fill(state(2));
+        assert!(arrived(&mut outgoing).is_empty());
+        x.fill(state(3));
         hub.publish("y", &action(2), None);
 
-        assert_eq!(arrived(&mut outgoing), [0, 101, 102, 103, 104]);
+        assert_eq!(arrived(&mut outgoing), [3, 101, 2, 102, 103, 1, 104]);
     }
 
     #[test]
-    fn two_states_on_their_way_dont_lose_what_happens_between_them() {
-        let hub = Hub::new(0);
+    fn one_answer_can_be_for_several_states() {
+        let hub = new_hub(100);
         let (id, mut outgoing) = connect(&hub, "a");
-        hub.attach(id, "x");
-        hub.attach(id, "x");
+        let x = hub.attach(id, "x").unwrap();
+        hub.publish("x", &action(1), None);
+        let y = hub.attach(id, "y").unwrap();
+        hub.publish("y", &action(1), None);
+
+        hub.send_for_all(id, vec![y, x], state(1));
+
+        assert_eq!(arrived(&mut outgoing), [1, 101, 102]);
+    }
+
+    #[test]
+    fn a_state_that_never_comes_holds_nothing_up() {
+        let hub = new_hub(100);
+        let (id, mut outgoing) = connect(&hub, "a");
+        let place = hub.attach(id, "x").unwrap();
         hub.publish("x", &action(1), None);
 
-        hub.deliver(id, "{}".into(), ["x"]);
-        assert_eq!(arrived(&mut outgoing), [0]);
-        hub.deliver(id, "{}".into(), ["x"]);
-        assert_eq!(arrived(&mut outgoing), [0, 1]);
+        drop(place);
+
+        assert_eq!(arrived(&mut outgoing), [101]);
+        hub.publish("x", &action(2), None);
+        assert_eq!(arrived(&mut outgoing), [102]);
     }
 
     #[test]
     fn a_client_that_comes_back_gets_exactly_what_it_missed() {
-        let hub = Hub::new(100);
+        let hub = new_hub(100);
         let (id, _outgoing) = connect(&hub, "a");
         let (other, _other_outgoing) = connect(&hub, "b");
         hub.attach(id, "x");
@@ -604,17 +762,31 @@ mod tests {
         let channels = ["x".to_owned()];
         let missed = hub.resume(id, &channels, 101).unwrap();
         hub.publish("x", &action(6), None);
-        hub.deliver(id, "{}".into(), ["x"]);
+        missed.place.fill(state(1));
 
         // Nobody has subscribed to `y`, so that action has no number.
         assert_eq!(numbers_in(&missed.actions), [102, 104]);
-        assert_eq!(arrived(&mut outgoing), [0, 105]);
+        assert_eq!(arrived(&mut outgoing), [1, 105]);
         assert_eq!(missed.gone, [""; 0]);
     }
 
     #[test]
+    fn the_host_still_knows_how_far_back_a_client_could_look() {
+        let hub = new_hub(100);
+        let (id, _outgoing) = connect(&hub, "a");
+        hub.attach(id, "x");
+        assert_eq!(hub.oldest_turn(id, "x"), None);
+        hub.set_oldest_turn(id, "x", Some("t".into()));
+        hub.disconnect(id);
+
+        let (id, _outgoing) = connect(&hub, "a");
+        hub.resume(id, &["x".to_owned()], 100).unwrap();
+        assert_eq!(hub.oldest_turn(id, "x"), Some(Some("t".into())));
+    }
+
+    #[test]
     fn a_client_that_comes_back_learns_what_is_gone() {
-        let hub = Hub::new(100);
+        let hub = new_hub(100);
         let (id, _outgoing) = connect(&hub, "a");
         hub.attach(id, "x");
         hub.attach(id, "y");
@@ -633,7 +805,7 @@ mod tests {
 
     #[test]
     fn a_client_that_knows_too_little_isnt_resumed() {
-        let hub = Hub::new(100);
+        let hub = new_hub(100);
         let (id, _outgoing) = connect(&hub, "a");
         hub.attach(id, "x");
         let resume = |channel: &str, seen| {
@@ -651,7 +823,28 @@ mod tests {
         assert!(!resume("x", 100), "the log doesn't go back that far");
         assert!(resume("x", 101));
 
+        let last = hub.last_number();
         hub.reset("x");
-        assert!(!resume("x", 10_000), "the owner has lost track");
+        hub.publish("x", &action(0), None);
+        hub.attach(connect(&hub, "c").0, "x");
+        assert!(!resume("x", last), "nobody has logged what happened since");
+        assert!(resume("x", hub.last_number()));
+    }
+
+    #[test]
+    fn nobody_is_refused_by_a_host_that_is_about_to_end() {
+        let hub = new_hub(0);
+        let (id, mut outgoing) = connect(&hub, "a");
+        let refuse = || {
+            let number = RawValue::from_string("7".into()).unwrap();
+            let reply = Reply::new(hub.clone(), id, number);
+            reply.send(Err::<(), _>(Fault::no_session()));
+        };
+
+        refuse();
+        assert!(outgoing.try_next().is_some());
+        hub.stop.cancel();
+        refuse();
+        assert!(outgoing.try_next().is_none());
     }
 }

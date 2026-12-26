@@ -3,21 +3,21 @@
 use std::{
     io::{self, Read, Write},
     path::{Path, PathBuf},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use ahp_types::state::{ResponsePart, Turn, TurnState};
 use kedge_link::{extension, place::Place};
 use serde::Serialize;
-use serde_json::json;
+use serde_json::{Value, json};
 use tokio::task::{JoinHandle, spawn_blocking};
 use uuid::Uuid;
 
 use crate::{
     args::{Command, How, QueueChange},
     link::{Link, Result, Talk},
-    screen::{Page, Script, Silent, has_user},
-    transcript::{Progress, Question, Screen, question, show_turn},
+    screen::{self, Page, Script, Silent, has_user, print},
+    transcript::{Input, Progress, Question, Screen, question, show_turn},
     work::{self, Answer, End, Prompt},
 };
 
@@ -33,12 +33,17 @@ const INTERRUPTED: u8 = 130;
 
 /// Commands that are running have some time to stop.
 const LONGEST_END: Duration = Duration::from_secs(60);
+
+/// Whoever answers this soon after a question has appeared can't have read it. Maybe they were
+/// just writing something else.
+pub const TOO_SOON: Duration = Duration::from_millis(800);
+
 /// Ctrl+C only ends this program.
 pub async fn run(link: &mut Link, command: Command, json: bool) -> Result<u8> {
     tokio::select! {
         biased;
         Ok(()) = tokio::signal::ctrl_c() => {
-            eprintln!("If the agent is working, it goes on. `kedge stop` stops it.");
+            screen::note("If the agent is working, it goes on. `kedge stop` stops it.");
             Ok(INTERRUPTED)
         }
         code = obey(link, command, json) => code,
@@ -75,6 +80,10 @@ async fn obey(link: &mut Link, command: Command, json: bool) -> Result<u8> {
             }
             if !json {
                 Script.note(&format!("Session {}", talk.id()));
+                link.open(&talk, 1).await?;
+                if let Some(warning) = work::describe_trust(link, &talk) {
+                    Script.note(&format!("{warning} `kedge trust` changes that."));
+                }
             }
             return prompt_and_wait(link, &talk, &prompt, false, how, json).await;
         }
@@ -116,10 +125,32 @@ async fn obey(link: &mut Link, command: Command, json: bool) -> Result<u8> {
                 false => print(&output),
             }
         }
-        Command::Approve { session } => decide(link, &session, Ok(()), json).await?,
-        Command::Deny { session, reason } => {
+        Command::Question { session } => {
+            let talk = open(link, &session).await?;
+            link.complete_question(&talk).await?;
+            let question = question(link.chat(&talk)?);
+            match question {
+                Some(question) if json => print_json(&as_json(&question)),
+                Some(question) => {
+                    question.describe_all().iter().for_each(|it| line(it));
+                    line(&format!("  Needs your approval. {}", question.reason));
+                    line(&how_to_answer(&talk, &question));
+                }
+                None => return Err(NO_QUESTION.into()),
+            }
+        }
+        Command::Approve { session, call } => {
+            let talk = open(link, &session).await?;
+            decide(link, &talk, call.as_deref(), Ok(()), json).await?;
+        }
+        Command::Deny {
+            session,
+            call,
+            reason,
+        } => {
+            let talk = open(link, &session).await?;
             let reason = Some(reason.join(" ")).filter(|reason| !reason.is_empty());
-            decide(link, &session, Err(reason), json).await?;
+            decide(link, &talk, call.as_deref(), Err(reason), json).await?;
         }
         Command::Stop { session } => {
             let talk = open(link, &session).await?;
@@ -183,7 +214,7 @@ async fn obey(link: &mut Link, command: Command, json: bool) -> Result<u8> {
         Command::Delete { sessions } => {
             for session in sessions {
                 let talk = work::find_session(link, &session).await?;
-                work::delete(link, &talk).await?;
+                link.delete(&talk).await?;
             }
         }
         Command::SignIn { plain_text } => sign_in(link, plain_text).await?,
@@ -200,24 +231,41 @@ async fn obey(link: &mut Link, command: Command, json: bool) -> Result<u8> {
 /// Returns when the host has really ended, so that its program can be replaced, for example.
 pub async fn stop_host() -> Result<u8> {
     let place = Place::from_env().map_err(|error| error.to_string())?;
-    let is_unused = place.wait_until_unused(Duration::ZERO);
-    if is_unused.is_ok_and(|is_unused| is_unused) {
-        eprintln!("No host is running.");
-        return Ok(DONE);
-    }
-    // This client mustn't start another one.
-    let mut link = Link::connect_to(place.clone(), None).await?;
+    let is_unused = |patience| {
+        let place = place.clone();
+        async move {
+            let end = spawn_blocking(move || place.wait_until_unused(patience));
+            let end = end.await.map_err(|error| error.to_string())?;
+            end.map_err(|error| format!("Can't see whether a host is running: {error}."))
+        }
+    };
+    let start = Instant::now();
+    let mut has_seen_one = false;
+    let mut link = loop {
+        if is_unused(Duration::from_millis(100)).await? {
+            if !has_seen_one {
+                screen::note("No host is running.");
+            }
+            return Ok(DONE);
+        }
+        has_seen_one = true;
+        // This client mustn't start another one.
+        match Link::connect_to(place.clone(), None).await {
+            Ok(link) => break link,
+            Err(problem) if start.elapsed() > LONGEST_END => return Err(problem),
+            // It has only just started, or it's already about to end.
+            Err(_) => {}
+        }
+    };
     link.ask_host(extension::STOP_HOST).await?;
     link.is_patient = true;
-    let end = spawn_blocking(move || place.wait_until_unused(LONGEST_END));
     tokio::select! {
-        end = end => match end {
-            Ok(Ok(true)) => Ok(DONE),
-            Ok(Err(error)) => Err(format!("Can't see whether the host has ended: {error}.")),
-            _ => Err("The host is still running.".into()),
+        is_unused = is_unused(LONGEST_END) => match is_unused? {
+            true => Ok(DONE),
+            false => Err("The host is still running.".into()),
         },
         () = link.restart() => {
-            eprintln!("The host has ended, but another program has started a new one.");
+            screen::note("The host has ended, but another program has started a new one.");
             Ok(DONE)
         }
     }
@@ -239,9 +287,13 @@ async fn prompt_and_wait(
 ) -> Result<u8> {
     let mut text = words.join(" ");
     if text == "-" {
-        text.clear();
-        let read = io::stdin().read_to_string(&mut text);
-        read.map_err(|error| format!("Can't read the prompt: {error}."))?;
+        // Somewhere else, so that Ctrl+C still works.
+        let read = spawn_blocking(|| {
+            let mut text = String::new();
+            io::stdin().read_to_string(&mut text).map(|_| text)
+        });
+        let read = read.await.map_err(|error| error.to_string())?;
+        text = read.map_err(|error| format!("Can't read the prompt: {error}."))?;
     }
     link.open(talk, 1).await?;
     let id = how.id.unwrap_or_else(|| Uuid::now_v7().to_string());
@@ -289,14 +341,8 @@ async fn follow(
                 {
                     continue;
                 }
-                screen.note("Answer with `kedge approve` or `kedge deny`.");
-                let question = json!({
-                    "call": question.call,
-                    "title": question.title,
-                    "input": question.input,
-                    "reason": question.reason,
-                });
-                (NEEDS_APPROVAL, json!({ "question": question }))
+                screen.note(&how_to_answer(talk, question));
+                (NEEDS_APPROVAL, json!({ "question": as_json(question) }))
             }
             End::Waiting => {
                 screen.note("The prompt is waiting, because the agent was stopped or has failed.");
@@ -335,10 +381,35 @@ fn last_words(turn: &Turn) -> String {
     texts.join("\n\n")
 }
 
+const NO_QUESTION: &str = "The agent doesn't ask anything at the moment.";
+
+fn as_json(question: &Question) -> Value {
+    json!({
+        "call": question.call,
+        "turn": question.turn,
+        "title": question.title,
+        "input": match &question.input {
+            Input::Known(input) => Some(input),
+            Input::Coming | Input::Hidden => None,
+        },
+        "reason": question.reason,
+    })
+}
+
+fn how_to_answer(talk: &Talk, question: &Question) -> String {
+    let (session, call) = (talk.id(), &question.call);
+    format!(
+        "To allow it:  kedge approve {session} --call {call}\n\
+         To refuse it: kedge deny {session} --call {call} WHY"
+    )
+}
+
 /// The person in front of the terminal.
 #[derive(Default)]
 struct User {
-    /// The next line, and which call it's about.
+    /// The call that's on the screen, and since when.
+    seen: Option<(String, Instant)>,
+    /// The next line that the user writes, and which call it's about.
     line: Option<(String, JoinHandle<io::Result<String>>)>,
 }
 
@@ -346,9 +417,17 @@ impl User {
     /// Asks until somebody has answered, here or in another client. Returns false if the user
     /// can't answer.
     async fn decide(&mut self, link: &mut Link, talk: &Talk, question: &Question) -> Result<bool> {
+        if self
+            .seen
+            .as_ref()
+            .is_none_or(|(call, _)| *call != question.call)
+        {
+            self.seen = Some((question.call.clone(), Instant::now()));
+        }
         loop {
+            let is_read = |(_, since): &(String, Instant)| since.elapsed() > TOO_SOON;
             let (call, line) = self.line.get_or_insert_with(|| {
-                anstream::eprint!("  Allow it? y, or n and why: ");
+                let _ = write!(anstream::stderr(), "  Allow it? y, or n and why: ");
                 let _ = io::stderr().flush();
                 let read = || {
                     let mut line = String::new();
@@ -358,8 +437,9 @@ impl User {
             });
             tokio::select! {
                 line = line => {
-                    // Whoever wrote this may not have seen that it's about something else now.
-                    let is_about_this = *call == question.call;
+                    // Whoever wrote this may not have seen what it's about now.
+                    let is_about_this =
+                        *call == question.call && self.seen.as_ref().is_some_and(is_read);
                     self.line = None;
                     let Ok(Ok(line)) = line else { return Ok(false) };
                     if line.is_empty() {
@@ -369,17 +449,27 @@ impl User {
                         continue;
                     };
                     if work::answer(link, talk, question, &answer).await? {
+                        Script.note(&format!("  {}", describe_answer(question, &answer)));
                         return Ok(true);
                     }
                 }
                 event = link.next() => drop(event?),
             }
             if !work::is_open(link, talk, question) {
-                eprintln!("\nSomebody else has answered.");
+                screen::note("\nSomebody else has answered.");
                 return Ok(true);
             }
         }
     }
+}
+
+pub fn describe_answer(question: &Question, answer: &Answer) -> String {
+    let did = if answer.is_ok() {
+        "Approved"
+    } else {
+        "Refused"
+    };
+    format!("{did}: {}", question.title)
 }
 
 /// `None` if it's neither a yes nor a no.
@@ -396,22 +486,47 @@ pub fn read_answer(text: &str) -> Option<Answer> {
     }
 }
 
-async fn decide(link: &mut Link, session: &str, answer: Answer, json: bool) -> Result<()> {
-    let talk = open(link, session).await?;
-    let question = question(link.chat(&talk)?);
-    let question = question.ok_or("The agent doesn't ask anything at the moment.")?;
-    if !work::answer(link, &talk, &question, &answer).await? {
+async fn decide(
+    link: &mut Link,
+    talk: &Talk,
+    call: Option<&str>,
+    answer: Answer,
+    json: bool,
+) -> Result<()> {
+    link.complete_question(talk).await?;
+    let question = question(link.chat(talk)?).ok_or(NO_QUESTION)?;
+    match call {
+        Some(call) if call.is_empty() || !question.call.contains(call) => {
+            return Err("The agent asks for another call now, or somebody has answered.".into());
+        }
+        None if answer.is_ok() && has_user() && !json => {
+            let (lines, reason) = (question.describe_all(), &question.reason);
+            lines.iter().for_each(|line| Script.note(line));
+            Script.note(&format!("  Needs your approval. {reason}"));
+            User::default().decide(link, talk, &question).await?;
+            return Ok(());
+        }
+        // Between looking and approving, the agent may have gone on to something else.
+        None if answer.is_ok() => {
+            return Err("Say which call you mean, with --call. `kedge question` shows it.".into());
+        }
+        _ => {}
+    }
+    if !work::answer(link, talk, &question, &answer).await? {
         return Err("Somebody else has already answered.".into());
     }
     let approved = answer.is_ok();
-    if json {
-        print_json(&json!({ "session": talk.id(), "call": question.call, "approved": approved }));
-    } else {
-        let did = if approved { "Approved" } else { "Refused" };
-        line(&format!("{did}: {}", question.title));
+    match json {
+        true => print_json(&json!({
+            "session": talk.id(),
+            "call": question.call,
+            "approved": approved,
+        })),
+        false => line(&describe_answer(&question, &answer)),
     }
     Ok(())
 }
+
 fn show(link: &Link, talk: &Talk, most: usize, json: bool) -> Result<()> {
     let chat = link.chat(talk)?;
     let turns = &chat.turns[chat.turns.len().saturating_sub(most)..];
@@ -461,10 +576,13 @@ async fn sign_in(link: &mut Link, plain_text: bool) -> Result<()> {
         link.ask_host(extension::SIGN_OUT).await?;
         return Err(format!("{NO_KEYRING} `--plain-text` allows that."));
     }
-    eprint!("{NO_KEYRING} Is that fine? ");
-    let mut answer = String::new();
-    let read = io::stdin().read_line(&mut answer);
-    read.map_err(|error| format!("Can't read your answer: {error}."))?;
+    let _ = write!(anstream::stderr(), "{NO_KEYRING} Is that fine? ");
+    let read = spawn_blocking(|| {
+        let mut answer = String::new();
+        io::stdin().read_line(&mut answer).map(|_| answer)
+    });
+    let read = read.await.map_err(|error| error.to_string())?;
+    let answer = read.map_err(|error| format!("Can't read your answer: {error}."))?;
     let is_fine = read_answer(&answer).is_some_and(|answer| answer.is_ok());
     work::sign_in(link, &mut Page, Some(is_fine))
         .await
@@ -510,13 +628,6 @@ fn print_json(value: &impl Serialize) {
 
 fn line(text: &str) {
     print(&format!("{text}\n"));
-}
-
-/// If nobody reads the output any more, for example because of `| head`, that's fine.
-fn print(text: &str) {
-    let mut out = io::stdout().lock();
-    let _ = out.write_all(text.as_bytes());
-    let _ = out.flush();
 }
 
 #[cfg(test)]

@@ -50,6 +50,31 @@ impl Place {
         self.folder.join("logs")
     }
 
+    /// Whoever can change these files can make agents do anything. The error is for the user.
+    #[cfg(unix)]
+    pub fn check_access(&self) -> Result<(), String> {
+        use std::os::unix::fs::MetadataExt;
+        let folder = self.folder.display();
+        let info = fs::metadata(&self.folder);
+        let info = info.map_err(|error| format!("Can't look at {folder}: {error}."))?;
+        if info.uid() != rustix::process::geteuid().as_raw() {
+            return Err(format!("{folder} belongs to another user."));
+        }
+        if info.mode() & 0o022 != 0 {
+            return Err(format!(
+                "Other users can change files in {folder}. `chmod go-w` stops that."
+            ));
+        }
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    pub fn check_access(&self) -> Result<(), String> {
+        // Every folder has rules that it gets from the ones above it, so there's no simple answer.
+        // New ones get the right rules, see `create`.
+        Ok(())
+    }
+
     /// Waits until no host uses the folder. Returns false if that takes too long. Blocks.
     pub fn wait_until_unused(&self, patience: Duration) -> io::Result<bool> {
         // A host keeps this file locked for as long as it lives.
@@ -69,6 +94,15 @@ impl Place {
     }
 }
 
+/// Whether this program runs "as administrator" on Windows. Then it can do more than the other
+/// programs of its user.
+pub fn is_administrator() -> bool {
+    #[cfg(windows)]
+    return crate::windows::is_administrator().unwrap_or(false);
+    #[cfg(not(windows))]
+    false
+}
+
 fn usual_folder() -> Option<PathBuf> {
     if cfg!(windows) {
         Some(PathBuf::from(env::var_os("LOCALAPPDATA")?).join("Kedge"))
@@ -85,12 +119,26 @@ fn usual_folder() -> Option<PathBuf> {
 }
 
 /// Other users have no business in there.
+#[cfg(unix)]
 fn create(folder: &Path) -> io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
     let mut builder = fs::DirBuilder::new();
-    builder.recursive(true);
-    #[cfg(unix)]
-    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-    builder.create(folder)
+    builder.recursive(true).mode(0o700).create(folder)
+}
+
+#[cfg(windows)]
+fn create(folder: &Path) -> io::Result<()> {
+    if folder.is_dir() {
+        return Ok(());
+    }
+    if let Some(parent) = folder.parent().filter(|it| !it.as_os_str().is_empty()) {
+        fs::create_dir_all(parent)?;
+    }
+    match crate::windows::create_folder(folder) {
+        // Another program was faster.
+        Err(_) if folder.is_dir() => Ok(()),
+        created => created,
+    }
 }
 
 /// Windows answers with `\\?\C:\…`, which some programs don't understand.
@@ -144,6 +192,48 @@ mod tests {
             Place::new(&base.path().join("Other")).unwrap().pipe,
             place.pipe
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_new_folder_only_belongs_to_its_user() {
+        let base = tempfile::tempdir().unwrap();
+        // Everyone could read what's in here.
+        let grant = ["/grant", "*S-1-1-0:(OI)(CI)R"];
+        let icacls = |folder: &Path, more: &[&str]| {
+            let mut icacls = std::process::Command::new("icacls");
+            let output = icacls.arg(folder).args(more).output().unwrap();
+            assert!(output.status.success());
+            String::from_utf8_lossy(&output.stdout).into_owned()
+        };
+        icacls(base.path(), &grant);
+        let count = |rules: &str| rules.matches(":(").count();
+
+        let long = "x".repeat(200);
+        let folder = Place::new(&base.path().join("new").join(&long))
+            .unwrap()
+            .folder;
+
+        // An ordinary folder has all rules of the one above it.
+        let ordinary = base.path().join("ordinary");
+        fs::create_dir(&ordinary).unwrap();
+        assert!(count(&icacls(&ordinary, &[])) > 3);
+        let rules = icacls(&folder, &[]);
+        assert_eq!(count(&rules), 3, "{rules}");
+        assert!(!rules.contains("(I)"), "nothing comes from above: {rules}");
+        fs::write(folder.join("file"), "").unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_that_others_can_change_is_refused() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = tempfile::tempdir().unwrap();
+        let place = Place::new(&base.path().join("data")).unwrap();
+        assert_eq!(place.check_access(), Ok(()));
+
+        fs::set_permissions(&place.folder, fs::Permissions::from_mode(0o770)).unwrap();
+        assert!(place.check_access().is_err());
     }
 
     #[test]

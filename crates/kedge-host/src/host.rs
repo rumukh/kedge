@@ -3,7 +3,7 @@
 use std::{
     collections::HashMap,
     path::Path,
-    sync::{Arc, Mutex, PoisonError},
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::{Duration, Instant},
 };
 
@@ -16,13 +16,12 @@ use kedge_core::{
 use kedge_link::{
     extension::{Identity, SignIn},
     files,
-    place::Place,
 };
 use kedge_store::Store;
 use tokio::{
     runtime::Handle,
     sync::{Notify, watch},
-    task::AbortHandle,
+    task::JoinHandle,
 };
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
@@ -70,20 +69,30 @@ pub struct Host {
     first_use: &'static str,
     signing_in: Mutex<Option<SigningIn>>,
     ask_for_models: Notify,
-    /// Why there are no models, as of the last answer. `None` until there was one.
-    models_answer: Mutex<Option<String>>,
+    models_wanted: Mutex<ModelsWanted>,
+}
+
+/// For those who wait until there's a list of models.
+#[derive(Default)]
+struct ModelsWanted {
+    /// How often somebody has wanted one.
+    asked: u64,
+    /// How many of them have an answer. A list or a failure only counts for those who had asked
+    /// before the host did, because a moment later everything can be different.
+    answered: u64,
+    /// Why there are no models, as of the last answer.
+    problem: String,
 }
 
 impl Host {
     pub fn new(
-        place: &Place,
         store: Store,
+        remembered: Remembered,
         parts: Parts,
         work: Handle,
         stop: CancellationToken,
     ) -> Result<Self, kedge_store::StoreError> {
         let sessions = store.list()?.len();
-        let remembered = Remembered::open(&place.folder);
         let memory = remembered.get();
         let identity = Identity {
             instance: uuid::Uuid::new_v4(),
@@ -101,7 +110,7 @@ impl Host {
                 next_model(&memory).as_ref().map(models::selection),
             ),
             identity,
-            hub: Arc::new(Hub::new(first)),
+            hub: Arc::new(Hub::new(first, stop.clone())),
             store,
             remembered,
             models: parts.models,
@@ -115,7 +124,7 @@ impl Host {
             first_use: parts.first_use,
             signing_in: Mutex::default(),
             ask_for_models: Notify::new(),
-            models_answer: Mutex::default(),
+            models_wanted: Mutex::default(),
         })
     }
 
@@ -130,18 +139,29 @@ impl Host {
 
     // Models.
 
-    /// The model for a new session. Right after the first start, this blocks until it's known
-    /// which ones there are.
+    /// The model for a new session. If nobody knows any, for example right after the first start,
+    /// this blocks until there's a list.
     pub fn default_model(&self) -> Result<ModelChoice, Fault> {
+        if let Some(model) = next_model(&self.remembered.get()) {
+            return Ok(model);
+        }
         let start = Instant::now();
+        let turn = {
+            let mut wanted = self.models_wanted();
+            wanted.asked += 1;
+            wanted.asked
+        };
+        self.ask_for_models.notify_one();
         loop {
             // In this order, because the list is saved before anyone learns that it's there.
-            let answer = self.models_answer.lock();
-            let answer = answer.unwrap_or_else(PoisonError::into_inner).clone();
+            let problem = {
+                let wanted = self.models_wanted();
+                (wanted.answered >= turn).then(|| wanted.problem.clone())
+            };
             if let Some(model) = next_model(&self.remembered.get()) {
                 return Ok(model);
             }
-            let problem = match answer {
+            let problem = match problem {
                 Some(problem) => problem,
                 None if start.elapsed() > LONGEST_FIRST_LIST => {
                     "Kedge is still getting them, so try again in a moment.".into()
@@ -157,71 +177,75 @@ impl Host {
         }
     }
 
-    /// The model for the next new session. Blocks if it's another one.
-    pub fn prefer(&self, model: ModelChoice) {
-        let changed = self.remembered.change(|memory| memory.model = Some(model));
-        match changed {
-            Ok(memory) => self.show_next_model(&memory),
-            Err(error) => tracing::warn!(%error, "couldn't remember the chosen model"),
-        }
+    fn models_wanted(&self) -> MutexGuard<'_, ModelsWanted> {
+        let wanted = self.models_wanted.lock();
+        wanted.unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn show_next_model(&self, memory: &Memory) {
-        let model = next_model(memory);
-        self.about
-            .set_model(&self.hub, model.as_ref().map(models::selection));
+    /// The model for the next new session. Blocks if it's another one.
+    pub fn prefer(&self, model: ModelChoice) -> Result<(), Fault> {
+        let changed = self.remembered.change(|memory| memory.model = Some(model));
+        changed.map_err(not_saved)?;
+        self.show_memory();
+        Ok(())
+    }
+
+    /// Tells clients what the host remembers. Several things may change at once, so everyone looks
+    /// at it only when nobody else is telling.
+    fn show_memory(&self) {
+        self.about.change(&self.hub, |state| {
+            let memory = self.remembered.get();
+            state.model = next_model(&memory).as_ref().map(models::selection);
+            state.trusted_folders = show_folders(&memory.trusted_folders);
+        });
     }
 
     /// Keeps the list of models up to date. Runs as long as the host.
     pub async fn follow_models(self: Arc<Self>) {
         let mut retry = FIRST_RETRY;
         loop {
+            let asked = self.models_wanted().asked;
             if self.remembered.get().models.is_empty() {
                 let first_use = Some(self.first_use.to_owned());
                 self.about.set_preparing(&self.hub, first_use);
             }
             let answer = self.models.models().await;
             self.about.set_preparing(&self.hub, None);
-            let problem = match &answer {
-                Ok(_) => String::new(),
-                Err(error) if error.kind == ModelErrorKind::SignInNeeded => {
-                    "Sign in to get them.".into()
-                }
-                Err(error) => error.message.clone(),
-            };
-            let pause = match answer {
+            let (problem, pause) = match answer {
                 Ok(models) => {
                     retry = FIRST_RETRY;
                     let host = self.clone();
                     let saved = tokio::task::spawn_blocking(move || {
-                        let saved = host.remembered.change(|memory| {
-                            memory.models.clone_from(&models);
-                        });
+                        let change = |memory: &mut Memory| memory.models.clone_from(&models);
+                        let saved = host.remembered.change(change);
                         host.root.set_models(&host.hub, &models);
-                        host.show_next_model(&saved?);
+                        saved?;
+                        host.show_memory();
                         Ok::<(), std::io::Error>(())
                     });
                     if let Ok(Err(error)) = saved.await {
                         tracing::warn!(%error, "couldn't remember the models");
                     }
-                    MODELS_EVERY
+                    self.is_signed_in_after_all().await;
+                    (String::new(), MODELS_EVERY)
                 }
                 Err(error) => {
                     tracing::warn!(%error, "couldn't get the list of models");
                     if error.kind == ModelErrorKind::SignInNeeded {
                         self.sign_in_has_ended(&error.message);
-                        MODELS_EVERY
+                        ("Sign in to get them.".into(), MODELS_EVERY)
                     } else {
                         let pause = retry;
                         retry = (retry * 2).min(LONGEST_RETRY);
-                        pause
+                        (error.message, pause)
                     }
                 }
             };
-            *self
-                .models_answer
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner) = Some(problem);
+            {
+                let mut wanted = self.models_wanted();
+                wanted.answered = asked;
+                wanted.problem = problem;
+            }
             tokio::select! {
                 () = tokio::time::sleep(pause) => {}
                 () = self.ask_for_models.notified() => {}
@@ -247,16 +271,25 @@ impl Host {
                 return Err(Fault::invalid(message));
             }
         };
+        let memory = self.remembered.get();
+        if !trusted
+            && let Some(above) = memory.trusted_folder(&real)
+            && *above != real
+        {
+            return Err(Fault::invalid(format!(
+                "You trust {} because you trust {}. Stop trusting that one instead.",
+                real.display(),
+                above.display()
+            )));
+        }
         let changed = self.remembered.change(|memory| {
             memory.trusted_folders.retain(|folder| *folder != real);
             if trusted {
                 memory.trusted_folders.push(real);
             }
         });
-        let memory = changed
-            .map_err(|error| Fault::internal(format!("The change couldn't be saved: {error}.")))?;
-        let folders = show_folders(&memory.trusted_folders);
-        self.about.set_trusted(&self.hub, folders);
+        changed.map_err(not_saved)?;
+        self.show_memory();
         self.sessions.tell_all(|| Job::TrustChanged);
         Ok(())
     }
@@ -283,8 +316,7 @@ impl Host {
 
     /// `plain_text` says whether the token may be saved without a keyring.
     pub fn sign_in(self: &Arc<Self>, plain_text: Option<bool>) {
-        let signing_in = self.signing_in.lock();
-        let mut signing_in = signing_in.unwrap_or_else(PoisonError::into_inner);
+        let mut signing_in = self.signing_in();
         let running = signing_in.as_ref().filter(|it| !it.task.is_finished());
         if let Some(running) = running {
             if let Some(answer) = plain_text {
@@ -307,54 +339,80 @@ impl Host {
                 host: host.clone(),
                 plain_text: answer,
             };
-            let sign_in = match host.account.sign_in(&mut client).await {
-                Ok(who) => signed_in(who),
-                Err(problem) => SignIn::SignedOut {
-                    problem: Some(problem),
-                },
-            };
-            host.about.set_sign_in(&host.hub, sign_in);
+            match host.account.sign_in(&mut client).await {
+                Ok(who) => host.about.set_sign_in(&host.hub, signed_in(who)),
+                Err(problem) => {
+                    let problem = Some(problem);
+                    let failed = SignIn::SignedOut { problem };
+                    host.about.set_sign_in(&host.hub, failed);
+                    // The sign-in from before may still work.
+                    host.show_who_is_signed_in().await;
+                }
+            }
             host.ask_for_models.notify_one();
         });
-        *signing_in = Some(SigningIn {
-            task: task.abort_handle(),
-            plain_text,
-        });
+        *signing_in = Some(SigningIn { task, plain_text });
     }
 
     pub async fn sign_out(&self) -> Result<(), Fault> {
-        self.stop_signing_in();
-        self.account.sign_out().await.map_err(Fault::internal)?;
+        // This also ends an attempt to sign in. Until all of it is gone, it's in the way.
+        let signing_in = self.signing_in().take();
+        if let Some(signing_in) = signing_in {
+            signing_in.task.abort();
+            let _ = signing_in.task.await;
+        }
+        let signed_out = self.account.sign_out().await;
+        // Also after a failure, because the attempt has ended.
         let sign_in = self.ask_who_is_signed_in().await;
         self.about.set_sign_in(&self.hub, sign_in);
         self.ask_for_models.notify_one();
-        Ok(())
+        signed_out.map_err(Fault::internal)
     }
-    fn stop_signing_in(&self) {
-        let mut signing_in = self
-            .signing_in
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if let Some(signing_in) = signing_in.take() {
-            signing_in.task.abort();
-        }
+
+    fn signing_in(&self) -> MutexGuard<'_, Option<SigningIn>> {
+        let signing_in = self.signing_in.lock();
+        signing_in.unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn is_signing_in(&self) -> bool {
+        let signing_in = self.signing_in();
+        signing_in.as_ref().is_some_and(|it| !it.task.is_finished())
     }
 
     /// The server doesn't accept our credentials any more.
     pub fn sign_in_has_ended(&self, problem: &str) {
-        let sign_in = self.about.get().sign_in;
-        let is_signing_in = matches!(sign_in, SignIn::Waiting { .. } | SignIn::NoKeyring);
-        if !is_signing_in {
+        // Whoever signs in at the moment already knows.
+        if !self.is_signing_in() {
             let problem = Some(problem.to_owned());
             let sign_in = SignIn::SignedOut { problem };
             self.about.set_sign_in(&self.hub, sign_in);
         }
     }
+
+    /// The server has just accepted our credentials, wherever they come from.
+    async fn is_signed_in_after_all(&self) {
+        let is_known = matches!(self.about.get().sign_in, SignIn::SignedIn { .. });
+        if !is_known && !self.is_signing_in() {
+            self.show_who_is_signed_in().await;
+        }
+    }
+
+    /// If somebody is.
+    async fn show_who_is_signed_in(&self) {
+        let sign_in = self.ask_who_is_signed_in().await;
+        if matches!(sign_in, SignIn::SignedIn { .. }) {
+            self.about.set_sign_in(&self.hub, sign_in);
+        }
+    }
+}
+
+fn not_saved(error: std::io::Error) -> Fault {
+    Fault::internal(format!("The change couldn't be saved: {error}."))
 }
 
 /// An attempt to sign in.
 struct SigningIn {
-    task: AbortHandle,
+    task: JoinHandle<()>,
     plain_text: watch::Sender<Option<bool>>,
 }
 

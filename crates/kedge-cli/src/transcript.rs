@@ -5,12 +5,17 @@ use ahp_types::state::{
     ToolResultContent, Turn, TurnState,
 };
 use kedge_link::extension::{self, CallEnding, CallExtra};
+use serde_json::Value;
 
 /// How long a call may take before it's worth saying that it has ended.
 const QUICK: i64 = 2_000;
 
 /// How many lines of a failed call's output are shown.
 const OUTPUT_LINES: usize = 5;
+
+/// How much of a call is shown when the agent asks for approval. The user can ask for the rest.
+const QUESTION_LINES: usize = 30;
+const QUESTION_WIDTH: usize = 400;
 
 /// Where the text goes.
 pub trait Screen {
@@ -20,6 +25,10 @@ pub trait Screen {
     fn note(&mut self, line: &str);
     /// The user's own words, which have started this turn.
     fn prompt(&mut self, turn: &str, text: &str);
+    /// The command that shows everything about the open question.
+    fn whole_question(&self) -> &'static str {
+        "`kedge question`"
+    }
 }
 
 /// Shows a chat as it goes on. It only looks at the state, so it doesn't matter whether that came
@@ -108,12 +117,15 @@ impl Progress {
             }
         }
         if let Some(question) = question(chat)
+            && question.input != Input::Coming
             && self.asked.as_ref() != Some(&question.call)
         {
             self.end_text(screen);
-            screen.note(&format!("? {}", question.title));
-            if let Some(input) = &question.input {
-                screen.note(&format!("  {input}"));
+            let (lines, is_all) = question.describe();
+            lines.iter().for_each(|line| screen.note(line));
+            if !is_all {
+                let whole = screen.whole_question();
+                screen.note(&format!("  This isn't all of it. {whole} shows the rest."));
             }
             screen.note(&format!("  Needs your approval. {}", question.reason));
             self.asked = Some(question.call);
@@ -153,6 +165,7 @@ impl Progress {
         }
         self.end = turn.end;
     }
+
     /// Returns how much was shown now.
     fn show_part(
         &mut self,
@@ -264,8 +277,64 @@ pub struct Question {
     pub turn: String,
     pub call: String,
     pub title: String,
-    pub input: Option<String>,
+    pub input: Input,
     pub reason: String,
+}
+
+/// The arguments of a call.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Input {
+    /// As JSON.
+    Known(String),
+    /// They're so long that they have to be loaded first.
+    Coming,
+    /// The host can't show them.
+    Hidden,
+}
+
+impl Question {
+    /// All lines that say what the call would do.
+    pub fn describe_all(&self) -> Vec<String> {
+        let mut lines = vec![format!("? {}", self.title)];
+        match &self.input {
+            Input::Known(input) => describe_input(input, &mut lines),
+            Input::Coming | Input::Hidden => {
+                lines.push("  The host can't show what exactly it would do.".into());
+            }
+        }
+        lines
+    }
+
+    /// The same, but not too much of it. Also returns whether that's all.
+    fn describe(&self) -> (Vec<String>, bool) {
+        let mut lines = self.describe_all();
+        let mut is_all = lines.len() <= QUESTION_LINES;
+        lines.truncate(QUESTION_LINES);
+        for line in &mut lines {
+            if let Some((end, _)) = line.char_indices().nth(QUESTION_WIDTH) {
+                line.truncate(end);
+                line.push('…');
+                is_all = false;
+            }
+        }
+        (lines, is_all)
+    }
+}
+
+fn describe_input(input: &str, lines: &mut Vec<String>) {
+    let Ok(Value::Object(arguments)) = serde_json::from_str(input) else {
+        return lines.extend(input.lines().map(|line| format!("  {line}")));
+    };
+    for (name, value) in &arguments {
+        match value.as_str() {
+            Some(text) if text.trim_end().contains('\n') => {
+                lines.push(format!("  {name}:"));
+                lines.extend(text.lines().map(|line| format!("    {line}")));
+            }
+            Some(text) => lines.push(format!("  {name}: {}", text.trim_end())),
+            None => lines.push(format!("  {name}: {value}")),
+        }
+    }
 }
 
 /// What the agent asks at the moment. If there are several questions, it's the first.
@@ -285,10 +354,23 @@ pub fn question(chat: &ChatState) -> Option<Question> {
         call: call.tool_call_id.clone(),
         title: call.invocation_message.as_text().to_owned(),
         input: match &call.tool_input {
-            Some(ToolInput::Inline(input)) => Some(input.clone()),
-            _ => None,
+            Some(ToolInput::Inline(input)) => Input::Known(input.clone()),
+            Some(ToolInput::ContentRef(_)) => Input::Coming,
+            _ => Input::Hidden,
         },
         reason: reason.to_owned(),
+    })
+}
+
+/// The input of the same call.
+pub fn question_input(chat: &mut ChatState) -> Option<&mut Option<ToolInput>> {
+    let turn = chat.active_turn.as_mut()?;
+    turn.response_parts.iter_mut().find_map(|part| match part {
+        ResponsePart::ToolCall(part) => match &mut part.tool_call {
+            ToolCallState::PendingConfirmation(call) => Some(&mut call.tool_input),
+            _ => None,
+        },
+        _ => None,
     })
 }
 
@@ -555,16 +637,47 @@ mod tests {
         assert_eq!(paper.0, "Hello.\n\n[Stopped.]\n");
     }
 
+    fn asking(input: Value) -> ChatState {
+        let mut call = call("pending-confirmation");
+        call["toolCall"]["toolInput"] = input;
+        let parts = json!([text("a", "Hello."), call]);
+        chat(json!([]), turn("1", "", parts))
+    }
+
     #[test]
     fn a_question_is_never_skipped() {
         let mut paper = Paper::default();
         let mut progress = Progress::default();
-        let parts = json!([text("a", "Hello."), call("pending-confirmation")]);
-        let asking = chat(json!([]), turn("1", "", parts));
-        progress.skip(&asking);
-        progress.follow(&asking, &mut paper);
-        progress.follow(&asking, &mut paper);
-        assert_eq!(paper.0, "[? Run it]\n[  Needs your approval. ]\n");
+        // It's too long, so it isn't there yet.
+        let coming = asking(json!({ "uri": "somewhere" }));
+        progress.skip(&coming);
+        progress.follow(&coming, &mut paper);
+        assert_eq!(paper.0, "");
+
+        let input = json!({ "command": "a\nb\n", "folder": "x", "limit": 5 });
+        let known = asking(input.to_string().into());
+        progress.follow(&known, &mut paper);
+        progress.follow(&known, &mut paper);
+        let expected = "[? Run it]\n[  command:]\n[    a]\n[    b]\n[  folder: x]\n[  limit: 5]\n\
+                        [  Needs your approval. ]\n";
+        assert_eq!(paper.0, expected);
+    }
+
+    #[test]
+    fn a_long_question_says_that_there_is_more() {
+        let long = json!({ "text": "x\n".repeat(100) }).to_string();
+        let question = question(&asking(long.into())).unwrap();
+        assert_eq!(question.describe_all().len(), 102);
+        let (lines, is_all) = question.describe();
+        assert_eq!((lines.len(), is_all), (QUESTION_LINES, false));
+
+        let wide = json!({ "text": "ü".repeat(1000) }).to_string();
+        let question = super::question(&asking(wide.into())).unwrap();
+        let (lines, is_all) = question.describe();
+        assert_eq!(
+            (lines[1].chars().count(), is_all),
+            (QUESTION_WIDTH + 1, false)
+        );
     }
 
     #[test]

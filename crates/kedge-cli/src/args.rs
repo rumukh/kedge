@@ -8,7 +8,7 @@ use clap::{Parser, Subcommand};
 /// this folder and lets you talk to its agent.
 ///
 /// The agents run in the background, so they go on when this program ends. A session is named by
-/// its ID, a unique part of its ID or its title, or `last`.
+/// its ID, a part of its ID or its title that no other session has, or `last`.
 #[derive(Debug, Parser)]
 #[command(name = "kedge", version, about, long_about, after_long_help = EXIT_CODES)]
 #[command(propagate_version = true, max_term_width = 100)]
@@ -70,7 +70,7 @@ pub enum Command {
         session: String,
         /// Only wait for this prompt.
         prompt: Option<String>,
-        /// Approve everything the agent asks.
+        /// Approve everything the agent asks. With a prompt, only what it asks because of that.
         #[arg(short, long)]
         yes: bool,
     },
@@ -90,12 +90,23 @@ pub enum Command {
         /// last call.
         call: Option<String>,
     },
-    /// Approve the call that the agent wants to make.
+    /// Show everything about the call that the agent asks for.
+    Question { session: String },
+    /// Approve this call.
     #[command(visible_alias = "allow")]
-    Approve { session: String },
+    Approve {
+        session: String,
+        /// The ID of the call, or a part of it. `kedge question` shows it. In a terminal, you can
+        /// leave it out: then you see the question and can answer it.
+        #[arg(short, long)]
+        call: Option<String>,
+    },
     /// Don't approve it. The agent goes on without it.
     Deny {
         session: String,
+        /// Only refuse this call, and not another one that the agent asks for by now.
+        #[arg(short, long)]
+        call: Option<String>,
         /// Why, or what the agent should do instead.
         reason: Vec<String>,
     },
@@ -176,7 +187,7 @@ pub struct How {
     /// Return at once. Prints the ID of the prompt.
     #[arg(long)]
     pub no_wait: bool,
-    /// Approve everything the agent asks.
+    /// Approve everything that the agent asks because of this prompt.
     #[arg(short, long, conflicts_with = "no_wait")]
     pub yes: bool,
     /// The ID of the prompt, and of the session if it's a new one. If you run the same command

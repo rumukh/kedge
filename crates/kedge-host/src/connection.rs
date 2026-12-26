@@ -31,7 +31,7 @@ use kedge_core::id::SessionId;
 use kedge_link::{
     extension::{self, Dispatched, Resume, StartSignIn, TrustFolder, UseModel},
     files,
-    pipe::{Lines, Stream},
+    pipe::{LONGEST_REQUEST, Lines, Stream},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json, value::RawValue};
@@ -41,27 +41,32 @@ use tokio::{
     sync::oneshot,
     time::{Instant, timeout, timeout_at},
 };
-use tokio_tungstenite::{WebSocketStream, tungstenite::Message};
+use tokio_tungstenite::{
+    WebSocketStream,
+    tungstenite::{self, Message},
+};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
     catalogue, content,
     host::Host,
-    hub::{ConnectionId, Outbox, Outgoing, Reply, outbox},
+    hub::{ConnectionId, Outbox, Outgoing, Place, Reply, outbox},
     models::{self, PROVIDER},
     names::{self, Channel},
     rpc::{self, Fault, Frame, Incoming, RequestId},
-    session::{Job, Part, Subscriber},
+    session::{Answer, Job, Part, Subscriber},
 };
-
-/// Prompts can have several images.
-pub const LONGEST_MESSAGE: usize = 128 * 1024 * 1024;
 
 /// A client that takes nothing for this long is stuck.
 const LONGEST_WRITE: Duration = Duration::from_secs(30);
 
 /// How long the last messages may take when the connection ends.
 pub const LONGEST_GOODBYE: Duration = Duration::from_secs(2);
+
+/// How long a client that comes back waits for a session that can't be opened at the moment.
+/// Without it, most clients think that the session is gone. Kedge's own ones ask once more.
+const LONGEST_OPENING: Duration = Duration::from_secs(30);
+const LONGEST_OPENING_FOR_KEDGE: Duration = Duration::from_secs(3);
 
 pub enum Source {
     Pipe(Lines<ReadHalf<Stream>>),
@@ -75,7 +80,7 @@ pub enum Target {
 
 pub fn over_pipe(stream: Stream) -> (Source, Target) {
     let (read, write) = tokio::io::split(stream);
-    let lines = Lines::new(read, LONGEST_MESSAGE);
+    let lines = Lines::new(read, LONGEST_REQUEST);
     let write = BufWriter::with_capacity(64 * 1024, write);
     (Source::Pipe(lines), Target::Pipe(write))
 }
@@ -86,6 +91,7 @@ pub fn over_websocket(stream: WebSocketStream<TcpStream>) -> (Source, Target) {
 }
 
 impl Source {
+    /// The error is `InvalidData` if a message is too long.
     async fn next(&mut self) -> io::Result<Option<Cow<'_, [u8]>>> {
         match self {
             Self::Pipe(lines) => Ok(lines.next().await?.map(Cow::Borrowed)),
@@ -97,6 +103,9 @@ impl Source {
                     Some(Ok(Message::Close(_))) | None => return Ok(None),
                     // The library answers pings by itself.
                     Some(Ok(_)) => {}
+                    Some(Err(tungstenite::Error::Capacity(error))) => {
+                        return Err(io::Error::new(io::ErrorKind::InvalidData, error));
+                    }
                     Some(Err(error)) => return Err(io::Error::other(error)),
                 }
             },
@@ -160,6 +169,12 @@ pub async fn serve(host: Arc<Host>, (mut source, target): (Source, Target)) {
             Ok(None) => break,
             Err(error) => {
                 tracing::debug!(connection = id, %error, "a connection broke");
+                if error.kind() == io::ErrorKind::InvalidData {
+                    let limit = LONGEST_REQUEST / (1024 * 1024);
+                    let message = format!("This message is too long. The limit is {limit} MB.");
+                    let fault = Fault::new(code::INVALID_REQUEST, message);
+                    client.outbox.send(rpc::refusal(RawValue::NULL, &fault));
+                }
                 break;
             }
         }
@@ -271,11 +286,11 @@ impl Client {
     }
 
     async fn request(&mut self, id: RequestId, method: &str, params: &RawValue) {
-        let reply = Reply::new(self.host.hub.clone(), self.id, id);
         if method == "ping" {
-            reply.send(Ok(Value::Null));
-            return;
+            let answer = rpc::answer(&id, &Value::Null);
+            return self.host.hub.send_ahead(self.id, answer);
         }
+        let reply = Reply::new(self.host.hub.clone(), self.id, id);
         let is_hello = matches!(method, "initialize" | "reconnect");
         if self.name.is_some() == is_hello {
             let message = match is_hello {
@@ -292,7 +307,11 @@ impl Client {
             _ => self.pass_on(method, params, &mut reply),
         };
         if let (Err(fault), Some(reply)) = (result, reply) {
+            let is_hopeless = fault.code == ahp::UNSUPPORTED_PROTOCOL_VERSION;
             reply.send(Err::<(), _>(fault));
+            if is_hopeless {
+                self.outbox.end.cancel();
+            }
         }
     }
 
@@ -331,7 +350,16 @@ impl Client {
             }
             "listSessions" => {
                 let params: ListSessionsParams = rpc::params(params)?;
-                answer_later(&self.host, reply, move || catalogue::list(&host, &params));
+                // What changes from now on arrives after the list.
+                let place = host.hub.keep_place(connection);
+                if let (Some(reply), Some(place)) = (reply.take(), place) {
+                    self.host.work.spawn_blocking(move || {
+                        let list = catalogue::list(&host, &params);
+                        if let Some(answer) = reply.into_frame(list) {
+                            place.fill(answer);
+                        }
+                    });
+                }
             }
             "fetchTurns" => {
                 let params: FetchTurnsParams = rpc::params(params)?;
@@ -347,14 +375,9 @@ impl Client {
             }
             extension::DISPATCH => {
                 let params = rpc::action_params(params)?;
-                match Channel::parse(&params.channel) {
-                    Some(Channel::Session(name)) => {
-                        self.act(Part::Session, name, &params, reply.take());
-                    }
-                    Some(Channel::Chat(name)) => {
-                        self.act(Part::Chat, name, &params, reply.take());
-                    }
-                    _ => return Err(no_channel()),
+                let (part, name) = part(&params.channel).ok_or_else(no_channel)?;
+                if let Some(reply) = reply.take() {
+                    self.act(part, name, &params, Answer::Reply(reply));
                 }
             }
             extension::USE_MODEL => {
@@ -368,7 +391,7 @@ impl Client {
                     }
                     Some(Channel::Host) => answer_later(&self.host, reply, move || {
                         let known = host.remembered.get().models;
-                        host.prefer(models::choose(&params.model, &known)?);
+                        host.prefer(models::choose(&params.model, &known)?)?;
                         Ok(Dispatched { already: false })
                     }),
                     _ => return Err(no_channel()),
@@ -414,32 +437,44 @@ impl Client {
                     tracing::debug!("ignored an action that isn't one");
                     return;
                 };
-                match Channel::parse(&params.channel) {
-                    Some(Channel::Session(name)) => self.act(Part::Session, name, &params, None),
-                    Some(Channel::Chat(name)) => self.act(Part::Chat, name, &params, None),
-                    Some(Channel::Root | Channel::Host) => self.host.hub.reject(
-                        self.id,
-                        &params.channel,
-                        &params.action,
-                        &self.origin(params.client_seq),
-                        "Clients can't change this.",
-                    ),
-                    None => {}
+                let origin = self.origin(params.client_seq);
+                if let Some((part, name)) = part(&params.channel) {
+                    let answer = Answer::Rejection {
+                        connection: self.id,
+                        channel: params.channel.clone(),
+                        action: Box::new(params.action.clone()),
+                        origin,
+                    };
+                    self.act(part, name, &params, answer);
+                } else if Channel::parse(&params.channel).is_some() {
+                    let (channel, action) = (&params.channel, &params.action);
+                    let reason = "Clients can't change this.";
+                    let hub = &self.host.hub;
+                    hub.reject(self.id, channel, action, &origin, reason);
                 }
             }
             "unsubscribe" => {
-                let Ok(params) = rpc::params::<UnsubscribeParams>(params) else {
-                    return;
-                };
-                self.host.hub.detach(self.id, &params.channel);
-                if let Some(Channel::Session(name)) = Channel::parse(&params.channel) {
-                    let session = names::session_id(name);
-                    if self.active_in.remove(&session) {
-                        self.leave_session(session);
-                    }
+                if let Ok(params) = rpc::params::<UnsubscribeParams>(params) {
+                    self.unsubscribe(&params.channel);
                 }
             }
             _ => {}
+        }
+    }
+
+    fn unsubscribe(&mut self, channel: &str) {
+        let Some((part, name)) = part(channel) else {
+            return self.host.hub.detach(self.id, channel);
+        };
+        let session = names::session_id(name);
+        let connection = self.id;
+        // The session may still have to do what this client wanted before.
+        let job = Job::Unsubscribe { connection, part };
+        if !self.host.sessions.tell(session, job) {
+            self.host.hub.detach(connection, channel);
+        }
+        if part == Part::Session && self.active_in.remove(&session) {
+            self.leave_session(session);
         }
     }
 
@@ -456,8 +491,6 @@ impl Client {
             let message = "Kedge speaks another version of AHP.";
             let mut fault = Fault::new(ahp::UNSUPPORTED_PROTOCOL_VERSION, message);
             fault.data = Some(json!({ "supportedVersions": SUPPORTED_PROTOCOL_VERSIONS }));
-            // There's nothing left to say to this client.
-            self.outbox.end.cancel();
             return Err(fault);
         };
         let version = version.to_owned();
@@ -471,11 +504,12 @@ impl Client {
         );
 
         let host = &self.host;
+        // The states may be a little newer. Then the client may get some of what's in them once
+        // more if it has to reconnect at once, but it can't miss anything.
         let server_seq = i64::try_from(host.hub.last_number()).unwrap_or(i64::MAX);
         let channels = params.initial_subscriptions.unwrap_or_default();
-        let snapshots = self.snapshots(channels, |_| None).await;
+        let (snapshots, places) = self.snapshots(channels, |_| None, LONGEST_OPENING).await;
         let home = std::env::home_dir();
-        let channels: Vec<Uri> = snapshots.iter().map(|it| it.resource.clone()).collect();
         let result = InitializeResult {
             protocol_version: version,
             server_seq,
@@ -500,7 +534,7 @@ impl Client {
             tcp_connections: None,
             multiple_chat_providers: None,
         };
-        self.deliver(reply, channels, move |reply| reply.into_frame(Ok(result)))
+        self.deliver(reply, places, move |reply| reply.into_frame(Ok(result)))
             .await;
         Ok(())
     }
@@ -512,14 +546,13 @@ impl Client {
     ) -> Result<(), Fault> {
         let params: HelloAgain = rpc::params(params)?;
         self.introduce(params.client_id)?;
-        let resume: Resume = extension::from_meta(params.meta.as_ref()).unwrap_or_default();
+        let resume: Option<Resume> = extension::from_meta(params.meta.as_ref());
         let seen = u64::try_from(params.last_seen_server_seq).unwrap_or(0);
         let channels = unique(params.subscriptions);
         let meta = extension::to_meta(&self.host.identity);
 
         if let Some(missed) = self.host.hub.resume(self.id, &channels, seen) {
-            let is_live = |channel: &Uri| !missed.gone.contains(channel);
-            let live = channels.into_iter().filter(is_live).collect();
+            let (missed, gone, place) = (missed.actions, missed.gone, missed.place);
             let answer = move |reply: Reply| {
                 #[derive(Serialize)]
                 struct Replay<'a> {
@@ -529,28 +562,30 @@ impl Client {
                     #[serde(rename = "_meta")]
                     meta: Option<ahp_types::common::JsonObject>,
                 }
-                let actions = missed.actions.iter();
-                let actions = actions.filter_map(|frame| {
+                let actions = missed.iter().filter_map(|frame| {
                     let envelope = rpc::envelope_in(frame);
                     serde_json::from_str::<&RawValue>(envelope).ok()
                 });
                 reply.into_frame(Ok(Replay {
                     r#type: "replay",
                     actions: actions.collect(),
-                    missing: &missed.gone,
+                    missing: &gone,
                     meta,
                 }))
             };
-            self.deliver(reply, live, answer).await;
+            self.deliver(reply, vec![place], answer).await;
             return Ok(());
         }
 
         let turns = |channel: &str| {
-            let turns = resume.turns.get(channel);
-            turns.map(|turns| usize::try_from(*turns).unwrap_or(usize::MAX))
+            let turns = resume.as_ref()?.turns.get(channel)?;
+            Some(usize::try_from(*turns).unwrap_or(usize::MAX))
         };
-        let snapshots = self.snapshots(channels, turns).await;
-        let channels = snapshots.iter().map(|it| it.resource.clone()).collect();
+        let patience = match &resume {
+            Some(_) => LONGEST_OPENING_FOR_KEDGE,
+            None => LONGEST_OPENING,
+        };
+        let (snapshots, places) = self.snapshots(channels, turns, patience).await;
         let answer = move |reply: Reply| {
             #[derive(Serialize)]
             struct Fresh {
@@ -565,7 +600,7 @@ impl Client {
                 meta,
             }))
         };
-        self.deliver(reply, channels, answer).await;
+        self.deliver(reply, places, answer).await;
         Ok(())
     }
 
@@ -580,12 +615,14 @@ impl Client {
         Ok(())
     }
 
-    /// Subscribes to these channels. Those that don't exist are missing in the result.
+    /// Subscribes to these channels. Those that don't exist are missing in the result, and so
+    /// are those that take too long.
     async fn snapshots(
         &self,
         channels: Vec<Uri>,
         turns: impl Fn(&str) -> Option<usize>,
-    ) -> Vec<Snapshot> {
+        patience: Duration,
+    ) -> (Vec<Snapshot>, Vec<Place>) {
         let mut coming = Vec::new();
         for channel in unique(channels) {
             let (collector, snapshot) = oneshot::channel();
@@ -593,26 +630,27 @@ impl Client {
             self.subscribe(&channel, turns, Subscriber::Several(collector));
             coming.push(snapshot);
         }
-        let mut snapshots = Vec::new();
+        let until = Instant::now() + patience;
+        let mut arrived = Vec::new();
         for snapshot in coming {
-            snapshots.extend(snapshot.await.ok().flatten());
+            arrived.extend(timeout_at(until, snapshot).await.ok().and_then(Result::ok));
         }
-        snapshots
+        arrived.into_iter().unzip()
     }
 
     /// Writing long chats as JSON takes a while, so that happens somewhere else.
     async fn deliver(
         &self,
         reply: &mut Option<Reply>,
-        channels: Vec<Uri>,
-        answer: impl FnOnce(Reply) -> Frame + Send + 'static,
+        places: Vec<Place>,
+        answer: impl FnOnce(Reply) -> Option<Frame> + Send + 'static,
     ) {
         let Some(reply) = reply.take() else { return };
         let (host, id) = (self.host.clone(), self.id);
         let task = self.host.work.spawn_blocking(move || {
-            let answer = answer(reply);
-            let channels = channels.iter().map(String::as_str);
-            host.hub.deliver(id, answer, channels);
+            if let Some(answer) = answer(reply) {
+                host.hub.send_for_all(id, places, answer);
+            }
         });
         let _ = task.await;
     }
@@ -621,22 +659,16 @@ impl Client {
 
     fn subscribe(&self, channel: &str, turns: Option<usize>, to: Subscriber) {
         let host = &self.host;
-        let (name, part) = match Channel::parse(channel) {
-            Some(Channel::Session(name)) => (name, Part::Session),
-            Some(Channel::Chat(name)) => (name, Part::Chat),
-            Some(Channel::Root) => {
-                if let Some(snapshot) = host.root.attach(&host.hub, self.id) {
-                    to.send(&host.hub, self.id, snapshot);
-                }
-                return;
+        let Some((part, name)) = part(channel) else {
+            let state = match Channel::parse(channel) {
+                Some(Channel::Root) => host.root.attach(&host.hub, self.id),
+                Some(Channel::Host) => host.about.attach(&host.hub, self.id),
+                _ => return to.refuse(no_channel()),
+            };
+            if let Some((snapshot, place)) = state {
+                to.send(snapshot, place);
             }
-            Some(Channel::Host) => {
-                if let Some(snapshot) = host.about.attach(&host.hub, self.id) {
-                    to.send(&host.hub, self.id, snapshot);
-                }
-                return;
-            }
-            None => return to.refuse(no_channel()),
+            return;
         };
         let job = Job::Subscribe {
             connection: self.id,
@@ -647,7 +679,7 @@ impl Client {
         host.sessions.send(host, names::session_id(name), job);
     }
 
-    fn act(&mut self, part: Part, name: &str, params: &DispatchActionParams, reply: Option<Reply>) {
+    fn act(&mut self, part: Part, name: &str, params: &DispatchActionParams, answer: Answer) {
         let session = names::session_id(name);
         if matches!(params.action, StateAction::SessionActiveClientSet(_)) {
             self.active_in.insert(session);
@@ -657,7 +689,7 @@ impl Client {
             action: Box::new(params.action.clone()),
             connection: self.id,
             origin: self.origin(params.client_seq),
-            reply,
+            answer,
         };
         self.host.sessions.send(&self.host, session, job);
     }
@@ -703,6 +735,15 @@ impl Client {
             self.host.sessions.send(&self.host, session, job);
         }
         Ok(())
+    }
+}
+
+/// The session that a channel belongs to.
+fn part(channel: &str) -> Option<(Part, &str)> {
+    match Channel::parse(channel)? {
+        Channel::Session(name) => Some((Part::Session, name)),
+        Channel::Chat(name) => Some((Part::Chat, name)),
+        Channel::Root | Channel::Host => None,
     }
 }
 

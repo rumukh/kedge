@@ -25,6 +25,7 @@ use ahp_types::{
     },
 };
 use kedge_link::{
+    AGENT_MARK,
     client::{Client, Event, Failure, Options},
     extension::Dispatched,
     mirror::Mirror,
@@ -96,6 +97,8 @@ impl Rig {
     fn command_for(&self, program: &str) -> Command {
         let mut command = Command::new(program);
         command.envs(self.environment()).stdin(Stdio::null());
+        // An agent of Kedge may run these tests.
+        command.env_remove(AGENT_MARK);
         hide_window(&mut command);
         command
     }
@@ -115,7 +118,12 @@ impl Rig {
     }
 
     pub fn start_host(&self) {
+        self.start_host_with(&[]);
+    }
+
+    pub fn start_host_with(&self, variables: &[(&str, &str)]) {
         let mut command = self.command_for(HOST);
+        command.envs(variables.iter().copied());
         command.stdout(Stdio::null()).stderr(Stdio::inherit());
         let before = self.host().replace(command.spawn().unwrap());
         assert!(before.is_none(), "there's already a host");
@@ -180,6 +188,22 @@ impl Rig {
         let log = log.unwrap_or_default();
         let lines = log.lines().map(|line| serde_json::from_str(line).unwrap());
         lines.collect()
+    }
+
+    /// The file in which this session is saved.
+    pub fn file_of(&self, talk: &Talk) -> PathBuf {
+        let name = talk.session.strip_prefix("ahp-session:/").unwrap();
+        self.place.folder.join(format!("sessions/{name}.db"))
+    }
+
+    /// Nobody can save this session until the result is dropped.
+    pub fn lock_file_of(&self, talk: &Talk) -> rusqlite::Connection {
+        let file = self.file_of(talk);
+        assert!(file.exists());
+        let file = rusqlite::Connection::open(file).unwrap();
+        file.busy_timeout(PATIENCE).unwrap();
+        file.execute_batch("BEGIN EXCLUSIVE").unwrap();
+        file
     }
 
     pub fn log(&self) -> String {

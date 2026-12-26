@@ -9,9 +9,11 @@
 //! everything with an ID once.
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashSet},
     ffi::OsString,
-    fs, io,
+    fs,
+    future::pending,
+    io,
     path::PathBuf,
     process::{Command, Stdio},
     time::{Duration, Instant},
@@ -24,6 +26,7 @@ use ahp_types::{
         SubscribeView,
     },
     common::{ROOT_RESOURCE_URI, Uri},
+    errors::ahp_error_codes::{NOT_FOUND, SESSION_NOT_FOUND},
     messages::JsonRpcError,
     notifications::{
         PartialSessionSummary, SessionAddedParams, SessionRemovedParams,
@@ -40,13 +43,13 @@ use tokio::{
         mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel},
         oneshot,
     },
-    time::{sleep, timeout},
+    time::{sleep, sleep_until, timeout},
 };
 use uuid::Uuid;
 
 use crate::{
     extension::{self, Dispatched, Identity, Resume},
-    pipe::{self, Lines, Stream},
+    pipe::{self, LONGEST_REQUEST, Lines, Stream},
     place::Place,
 };
 
@@ -71,6 +74,15 @@ const LONGEST_TROUBLE: Duration = Duration::from_secs(5);
 /// The same for a host that takes the connection and then drops it, because that one is about to
 /// end, and on a busy computer the next one needs some time.
 const LONGEST_CHANGE: Duration = Duration::from_secs(30);
+
+/// If another host is using the folder, it answers within this time. If not, it's about to end, or
+/// somebody has killed it.
+const LONGEST_SILENCE: Duration = Duration::from_secs(2);
+
+/// How long to wait before asking again for a channel that the host couldn't show. It doubles each
+/// time.
+const FIRST_PAUSE: Duration = Duration::from_secs(1);
+const LONGEST_PAUSE: Duration = Duration::from_secs(30);
 
 /// Snapshots of long chats can be huge.
 const LONGEST_MESSAGE: usize = 2 * 1024 * 1024 * 1024 - 2;
@@ -108,6 +120,12 @@ pub enum Event {
     Changed(ActionEnvelope),
     /// This channel no longer exists.
     Gone(Uri),
+    /// After a reconnect, the host can't show this channel, for this reason. What's known about it
+    /// is out of date. The client goes on asking.
+    Unavailable {
+        channel: Uri,
+        problem: String,
+    },
     SessionAdded(SessionSummary),
     SessionRemoved(Uri),
     SessionChanged {
@@ -122,6 +140,8 @@ pub enum Failure {
     Refused(JsonRpcError),
     #[error("The host sent something this client doesn't understand: {0}")]
     Strange(String),
+    #[error("This is too large. The limit is {} MB.", LONGEST_REQUEST / (1024 * 1024))]
+    TooLarge,
     #[error("The connection to the host was closed.")]
     Closed,
 }
@@ -177,6 +197,7 @@ impl Client {
                 (ROOT_RESOURCE_URI.to_owned(), Channel::default()),
                 (extension::HOST.to_owned(), Channel::default()),
             ]),
+            missing: BTreeMap::new(),
             last_request: 0,
             open: BTreeMap::new(),
             last_dispatch: 0,
@@ -259,6 +280,8 @@ struct Driver {
     /// The number of the last action we've seen, for reconnecting.
     seen: u64,
     channels: BTreeMap<Uri, Channel>,
+    /// The ones that the host didn't show after a reconnect. Maybe they don't exist any more.
+    missing: BTreeMap<Uri, Missing>,
     last_request: u64,
     /// Requests without an answer, in the order in which they were sent.
     open: BTreeMap<u64, Open>,
@@ -272,9 +295,17 @@ struct Channel {
     from: u64,
 }
 
+struct Missing {
+    turns: Option<u32>,
+    /// When to ask again. `None` while the host is thinking.
+    next: Option<Instant>,
+    pause: Duration,
+}
+
 struct Open {
     method: String,
     params: Value,
+    /// `None` if only this task wants to know.
     answer: Option<Answer>,
     subscribes: Option<(Uri, Option<u32>)>,
 }
@@ -344,6 +375,13 @@ impl Driver {
     /// Returns false when nobody needs the client any more, and true when the connection is lost.
     async fn serve(&mut self, connection: &mut Connection) -> bool {
         loop {
+            let next = self.missing.values().filter_map(|it| it.next).min();
+            let look_again = async {
+                match next {
+                    Some(next) => sleep_until(next.into()).await,
+                    None => pending().await,
+                }
+            };
             tokio::select! {
                 order = self.queue.recv() => {
                     let Some(order) = order else {
@@ -366,6 +404,11 @@ impl Driver {
                         return true;
                     }
                 },
+                () = look_again => {
+                    if !self.ask_for_missing(connection).await {
+                        return true;
+                    }
+                }
             }
         }
     }
@@ -393,32 +436,53 @@ impl Driver {
                 channel,
                 turns,
                 answer,
-            } => {
-                let mut params = SubscribeParams::new(channel.clone());
-                params.view = turns.map(|turns| SubscribeView {
-                    turns: Some(turns.into()),
-                });
-                Open {
-                    method: "subscribe".into(),
-                    params: json!(params),
-                    answer: Some(answer),
-                    subscribes: Some((channel, turns)),
-                }
-            }
+            } => Open::subscribe(channel, turns, Some(answer)),
             Order::Unsubscribe { channel } => {
                 self.channels.remove(&channel);
+                self.missing.remove(&channel);
+                self.open.retain(|_, open| {
+                    let subscribes = open.subscribes.as_ref();
+                    open.answer.is_some() || subscribes.is_none_or(|(it, _)| *it != channel)
+                });
                 let message = json!({
                     "jsonrpc": "2.0",
                     "method": "unsubscribe",
                     "params": { "channel": channel },
                 });
-                return send(connection, &message).await;
+                return send(connection, message.to_string()).await;
             }
         };
+        self.ask(connection, open).await
+    }
+
+    /// Returns false if the connection is broken.
+    async fn ask(&mut self, connection: &mut Connection, open: Open) -> bool {
         self.last_request += 1;
         let message = open.message(self.last_request);
+        if message.len() > LONGEST_REQUEST {
+            if let Some(answer) = open.answer {
+                let _ = answer.send(Err(Failure::TooLarge));
+            }
+            return true;
+        }
         self.open.insert(self.last_request, open);
-        send(connection, &message).await
+        send(connection, message).await
+    }
+
+    async fn ask_for_missing(&mut self, connection: &mut Connection) -> bool {
+        let mut due = Vec::new();
+        for (channel, missing) in &mut self.missing {
+            if missing.next.is_some_and(|next| next <= Instant::now()) {
+                missing.next = None;
+                due.push(Open::subscribe(channel.clone(), missing.turns, None));
+            }
+        }
+        for open in due {
+            if !self.ask(connection, open).await {
+                return false;
+            }
+        }
+        true
     }
 
     fn hear(&mut self, line: &[u8]) -> Result<(), serde_json::Error> {
@@ -473,18 +537,39 @@ impl Driver {
             (None, Some(result)) => Ok(result.to_owned()),
             (None, None) => Ok(RawValue::NULL.to_owned()),
         };
-        if let (Ok(result), Some((channel, turns))) = (&result, open.subscribes) {
-            let from = 0;
-            self.channels.insert(channel, Channel { turns, from });
-            let result: SubscribeResult = serde_json::from_str(result.get())?;
-            if let Some(snapshot) = result.snapshot {
-                self.hear_state(snapshot);
+        match (&result, open.subscribes) {
+            (Ok(result), Some((channel, turns))) => {
+                self.missing.remove(&channel);
+                let from = 0;
+                self.channels.insert(channel, Channel { turns, from });
+                let result: SubscribeResult = serde_json::from_str(result.get())?;
+                if let Some(snapshot) = result.snapshot {
+                    self.hear_state(snapshot);
+                }
             }
+            (Err(Failure::Refused(error)), Some((channel, _))) if open.answer.is_none() => {
+                self.hear_why_missing(channel, error);
+            }
+            _ => {}
         }
         if let Some(answer) = open.answer {
             let _ = answer.send(result);
         }
         Ok(())
+    }
+
+    fn hear_why_missing(&mut self, channel: Uri, error: &JsonRpcError) {
+        let Some(missing) = self.missing.get_mut(&channel) else {
+            return;
+        };
+        if matches!(error.code, NOT_FOUND | SESSION_NOT_FOUND) {
+            self.missing.remove(&channel);
+            return self.tell(Event::Gone(channel));
+        }
+        missing.next = Some(Instant::now() + missing.pause);
+        missing.pause = (missing.pause * 2).min(LONGEST_PAUSE);
+        let problem = error.message.clone();
+        self.tell(Event::Unavailable { channel, problem });
     }
 
     /// Finds or starts a host, picks up where the last connection ended, and sends again what has
@@ -524,7 +609,7 @@ impl Driver {
             let _ = started.start_kill();
         }
         for (id, open) in &self.open {
-            if !send(&mut connection, &open.message(*id)).await {
+            if !send(&mut connection, open.message(*id)).await {
                 break;
             }
         }
@@ -534,7 +619,7 @@ impl Driver {
     async fn greet(&mut self, connection: &mut Connection) -> Result<(), Problem> {
         let (method, params) = self.greeting();
         let message = json!({ "jsonrpc": "2.0", "id": 0, "method": method, "params": params });
-        let is_sent = send(connection, &message).await;
+        let is_sent = send(connection, message.to_string()).await;
         let line = match connection.lines.next().await {
             Ok(Some(line)) if is_sent => line,
             Ok(_) => return Err(Problem::Dropped("The host closed the connection.".into())),
@@ -601,42 +686,63 @@ impl Driver {
         let restarted = before.is_some_and(|before| before.instance != host.instance);
         self.tell(Event::Connected { host, restarted });
 
-        let mut gone = hello.missing;
+        for channel in hello.missing {
+            if self.channels.remove(&channel).is_some() {
+                self.tell(Event::Gone(channel));
+            }
+        }
         if let Some(snapshots) = hello.snapshots {
-            let kept: HashMap<&Uri, ()> = snapshots
-                .iter()
-                .map(|snapshot| (&snapshot.resource, ()))
-                .collect();
-            let lost = self
+            let shown: HashSet<Uri> = snapshots.iter().map(|it| it.resource.clone()).collect();
+            let missing = self
                 .channels
-                .keys()
-                .filter(|channel| !kept.contains_key(channel));
-            gone.extend(lost.cloned());
+                .extract_if(.., |channel, _| !shown.contains(channel));
+            self.missing.extend(missing.map(|(channel, known)| {
+                let missing = Missing {
+                    turns: known.turns,
+                    next: Some(Instant::now()),
+                    pause: FIRST_PAUSE,
+                };
+                (channel, missing)
+            }));
+            // They're from different moments. So something between them may come a second time, but
+            // nothing gets lost.
+            let first = snapshots.iter().map(|it| it.from_seq).min();
             for snapshot in snapshots {
                 self.hear_state(snapshot);
+            }
+            if let Some(first) = first {
+                self.seen = u64::try_from(first).unwrap_or_default();
             }
         }
         for change in hello.actions.unwrap_or_default() {
             self.hear_action(change);
         }
-        for channel in gone {
-            if self.channels.remove(&channel).is_some() {
-                self.tell(Event::Gone(channel));
-            }
-        }
     }
 }
 
 impl Open {
-    fn message(&self, id: u64) -> Value {
-        json!({ "jsonrpc": "2.0", "id": id, "method": self.method, "params": self.params })
+    fn subscribe(channel: Uri, turns: Option<u32>, answer: Option<Answer>) -> Self {
+        let mut params = SubscribeParams::new(channel.clone());
+        params.view = turns.map(|turns| SubscribeView {
+            turns: Some(turns.into()),
+        });
+        Self {
+            method: "subscribe".into(),
+            params: json!(params),
+            answer,
+            subscribes: Some((channel, turns)),
+        }
+    }
+
+    fn message(&self, id: u64) -> String {
+        let (method, params) = (&self.method, &self.params);
+        json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }).to_string()
     }
 }
 
 /// Returns false if the connection is broken. Whatever was sent then is still open and gets sent
 /// again.
-async fn send(connection: &mut Connection, message: &Value) -> bool {
-    let mut line = message.to_string();
+async fn send(connection: &mut Connection, mut line: String) -> bool {
     line.push('\n');
     let sent = connection.write.write_all(line.as_bytes()).await;
     sent.is_ok() && connection.write.flush().await.is_ok()
@@ -659,7 +765,8 @@ async fn reach(options: &Options) -> Result<(Stream, Option<Child>), Problem> {
     let start = Instant::now();
     let mut pause = Duration::from_millis(1);
     let mut starting: Option<Child> = None;
-    let mut is_someone_elses = false;
+    // Since when the folder belongs to a host that somebody else has started.
+    let mut taken: Option<Instant> = None;
     loop {
         match pipe::connect(pipe).await {
             Ok(stream) => return Ok((stream, starting)),
@@ -671,7 +778,9 @@ async fn reach(options: &Options) -> Result<(Stream, Option<Child>), Problem> {
         }
         match (&mut starting, &options.host) {
             (_, None) => return Err(Problem::Clear("No Kedge host is running.".into())),
-            (None, Some(program)) if !is_someone_elses => {
+            (None, Some(program))
+                if taken.is_none_or(|since| since.elapsed() > LONGEST_SILENCE) =>
+            {
                 starting = Some(start_host(program, &options.place).map_err(|error| {
                     let path = program.path.display();
                     Problem::Clear(format!("Can't start the Kedge host, {path}: {error}."))
@@ -681,7 +790,7 @@ async fn reach(options: &Options) -> Result<(Stream, Option<Child>), Problem> {
                 Ok(Some(status)) if status.code() == Some(IN_USE) => {
                     // Another client was faster. Its host will answer soon.
                     starting = None;
-                    is_someone_elses = true;
+                    taken = Some(Instant::now());
                 }
                 Ok(Some(status)) => {
                     let reason = options.place.logs().join(START_PROBLEM);

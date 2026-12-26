@@ -9,9 +9,10 @@ use std::{
 };
 
 use kedge_link::{
+    AGENT_MARK,
     client::{IN_USE, START_PROBLEM},
     pipe::{self, Listener},
-    place::Place,
+    place::{Place, is_administrator},
 };
 use kedge_store::{Store, StoreError};
 use tokio::{
@@ -21,7 +22,13 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 use tracing_subscriber::EnvFilter;
 
-use crate::{Parts, connection, host::Host, session::Job, settings::Settings, websocket};
+use crate::{
+    Parts, connection,
+    host::Host,
+    session::Job,
+    settings::{Remembered, Settings},
+    websocket,
+};
 
 /// How long a new host waits for one that's about to end.
 const LONGEST_WAIT: Duration = Duration::from_secs(30);
@@ -78,6 +85,7 @@ pub fn main_with(parts: impl FnOnce(&Place, &Store) -> Result<Parts, String>) ->
             return ExitCode::from(2);
         }
     }
+    mark_children();
     // So that the host stays when the terminal of whoever has started it goes. It fails if that
     // has already happened.
     #[cfg(unix)]
@@ -117,6 +125,22 @@ fn run(
     parts: impl FnOnce(&Place, &Store) -> Result<Parts, String>,
 ) -> Result<(), Problem> {
     let start = Instant::now();
+    let settings = Settings::read(&place.folder).unwrap_or_else(|problem| {
+        // The user needs a host to repair it.
+        tracing::error!("{problem} The host starts without these settings.");
+        Settings::default()
+    });
+    place.check_access().map_err(Problem::Other)?;
+    if is_administrator() && !settings.administrator {
+        let settings = place.folder.join("settings.json");
+        return Err(Problem::Other(format!(
+            "Kedge doesn't run as administrator, because its agents could then change everything \
+             on this computer. Start it from an ordinary terminal, or put {{ \"administrator\": \
+             true }} into {}.",
+            settings.display()
+        )));
+    }
+
     let runtime = |name: &str, threads: Option<usize>| -> io::Result<Runtime> {
         let mut builder = Builder::new_multi_thread();
         builder.enable_all().thread_name(name);
@@ -132,13 +156,10 @@ fn run(
 
     let store = open_store(place, &front)?;
     let parts = parts(place, &store).map_err(Problem::Other)?;
-    let settings = Settings::read(&place.folder).unwrap_or_else(|problem| {
-        // The user needs a host to repair it.
-        tracing::error!("{problem} The host starts without these settings.");
-        Settings::default()
-    });
+    let remembered = Remembered::open(&place.folder).map_err(Problem::Other)?;
     let stop = CancellationToken::new();
-    let host = Host::new(place, store, parts, work.handle().clone(), stop.clone())?;
+    let work_here = work.handle().clone();
+    let host = Host::new(store, remembered, parts, work_here, stop.clone())?;
     let host = Arc::new(host);
     let listener = front.block_on(async { Listener::bind(&place.pipe) });
     let listener = listener.map_err(|error| {
@@ -250,7 +271,7 @@ fn go_on(host: &Arc<Host>) {
         Ok(sessions) => {
             tracing::info!(count = sessions.len(), "going on with unfinished sessions");
             for session in sessions {
-                host.sessions.send(host, session, Job::GoOn);
+                host.sessions.send(host, session, Job::GoOn { failures: 0 });
             }
         }
         Err(error) => tracing::error!(%error, "couldn't find out which sessions are unfinished"),
@@ -283,6 +304,13 @@ async fn wanted_by_system() {
     if tokio::signal::ctrl_c().await.is_err() {
         std::future::pending::<()>().await;
     }
+}
+
+/// Everything that the host starts gets this from it, and so do the commands of agents.
+#[allow(unsafe_code)]
+fn mark_children() {
+    // SAFETY: Nobody reads the environment at the same time, because there's no other thread yet.
+    unsafe { std::env::set_var(AGENT_MARK, "1") };
 }
 
 /// Agents run builds that keep the whole computer busy. People still want an answer at once. The

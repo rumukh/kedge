@@ -29,7 +29,7 @@ pub fn main() -> ExitCode {
     let runtime = match runtime {
         Ok(runtime) => runtime,
         Err(error) => {
-            eprintln!("kedge: Can't start: {error}");
+            screen::note(&format!("kedge: Can't start: {error}"));
             return ExitCode::FAILURE;
         }
     };
@@ -39,7 +39,7 @@ pub fn main() -> ExitCode {
     match result {
         Ok(code) => ExitCode::from(code),
         Err(problem) => {
-            eprintln!("kedge: {problem}");
+            screen::note(&format!("kedge: {problem}"));
             ExitCode::FAILURE
         }
     }

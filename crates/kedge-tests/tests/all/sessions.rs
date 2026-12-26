@@ -230,6 +230,9 @@ async fn a_question_is_answered_once() {
         "it doesn't run before the answer"
     );
     one.answer(&talk, &first, true, None).await.unwrap();
+    // Whoever has missed the answer of the host asks again.
+    let again = one.answer(&talk, &first, true, None).await.unwrap();
+    assert!(again.already);
     let late = two.answer(&talk, &first, false, None).await;
     assert_eq!(late.unwrap_err().code(), Some(-32011), "it's too late");
 
@@ -302,8 +305,9 @@ async fn the_user_can_stop_a_reply_and_a_command() {
     assert_eq!(turn.state, TurnState::Cancelled);
     assert_eq!(rig.ledger()["slow"], (1, 0), "it was ended");
 
-    let again = client.stop(&talk, "command").await;
-    assert_eq!(again.unwrap_err().code(), Some(-32011));
+    assert!(client.stop(&talk, "command").await.unwrap().already);
+    let nothing = client.stop(&talk, "something else").await;
+    assert_eq!(nothing.unwrap_err().code(), Some(-32011));
     // And the agent still works.
     let turn = client.ask(&talk, &prompt("Again", &[say("yes")])).await;
     assert_eq!(text(&turn), "yes");
@@ -384,6 +388,9 @@ async fn a_failed_turn_can_be_resumed() {
     client
         .until("the turn to go on", |it| it.chat(&talk).active_turn.clone())
         .await;
+    let again = client.client.dispatch(&talk.chat, &resume).await;
+    // It may have come to its end by now.
+    assert!(again.is_ok_and(|again| again.already) || client.chat(&talk).active_turn.is_none());
     let turn = client.end_of(&talk, "t").await;
     assert_eq!(
         (turn.state, text(&turn)),

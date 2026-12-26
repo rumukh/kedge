@@ -6,7 +6,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{Mutex, MutexGuard, PoisonError},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use kedge_core::{agent::ModelChoice, model::ModelInfo};
@@ -14,12 +14,17 @@ use kedge_core::{agent::ModelChoice, model::ModelInfo};
 use kedge_link::files::real_path;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
+/// A virus scanner or a backup may keep a file busy for a moment.
+const LONGEST_BUSY: Duration = Duration::from_secs(5);
+
 /// Changed only by the user, and read when the host starts.
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
 #[serde(default)]
 pub struct Settings {
     /// The port of the WebSocket for other AHP clients. Without it, there's none.
     pub websocket_port: Option<u16>,
+    /// On Windows, whether a host may run as administrator.
+    pub administrator: bool,
 }
 
 impl Settings {
@@ -47,24 +52,40 @@ pub struct Memory {
 pub struct Remembered {
     path: PathBuf,
     memory: Mutex<Memory>,
+    /// Held while a change is saved. Whoever only wants to know something doesn't wait for that.
+    changing: Mutex<()>,
 }
 
 impl Remembered {
-    /// If the file is damaged, it's set aside. Everything in it can be found out or set again.
-    pub fn open(folder: &Path) -> Self {
+    /// If the file is damaged, it's set aside. Everything in it can be found out or set again. The
+    /// error is for the user.
+    pub fn open(folder: &Path) -> Result<Self, String> {
         let path = folder.join("host.json");
-        let memory = read(&path).unwrap_or_else(|error| {
-            tracing::error!(%error, "host.json is damaged, so the host starts without it");
-            let aside = path.with_extension("damaged.json");
-            if let Err(error) = fs::rename(&path, aside) {
-                tracing::warn!(%error, "couldn't set host.json aside");
+        let start = Instant::now();
+        let memory = loop {
+            let error = match read(&path) {
+                Ok(memory) => break memory,
+                Err(error) => error,
+            };
+            if is_damage(&error) {
+                tracing::error!(%error, "host.json is damaged, so the host starts without it");
+                let aside = path.with_extension("damaged.json");
+                if let Err(error) = fs::rename(&path, aside) {
+                    tracing::warn!(%error, "couldn't set host.json aside");
+                }
+                break None;
             }
-            None
-        });
-        Self {
+            // Without it, the next change would replace everything that's in there.
+            if start.elapsed() > LONGEST_BUSY {
+                return Err(format!("Can't read {}: {error}.", path.display()));
+            }
+            thread::sleep(Duration::from_millis(50));
+        };
+        Ok(Self {
             path,
             memory: Mutex::new(memory.unwrap_or_default()),
-        }
+            changing: Mutex::new(()),
+        })
     }
 
     fn lock(&self) -> MutexGuard<'_, Memory> {
@@ -76,23 +97,38 @@ impl Remembered {
     }
 
     /// Changes and saves it. If saving fails, nothing has changed. Blocks.
-    pub fn change(&self, change: impl FnOnce(&mut Memory)) -> io::Result<Memory> {
-        let mut memory = self.lock();
-        let mut changed = memory.clone();
+    pub fn change(&self, change: impl FnOnce(&mut Memory)) -> io::Result<()> {
+        let changing = self.changing.lock();
+        let _changing = changing.unwrap_or_else(PoisonError::into_inner);
+        let before = self.get();
+        let mut changed = before.clone();
         change(&mut changed);
-        if changed != *memory {
+        if changed != before {
             write(&self.path, &changed)?;
-            *memory = changed.clone();
+            *self.lock() = changed;
         }
-        Ok(changed)
+        Ok(())
     }
 
     /// Whether the user trusts this folder or one above it. It has to be written like the ones
     /// from [`real_path`](kedge_link::files::real_path).
     pub fn is_trusted(&self, folder: &Path) -> bool {
-        let trusted = &self.lock().trusted_folders;
-        trusted.iter().any(|trusted| is_within(folder, trusted))
+        self.lock().trusted_folder(folder).is_some()
     }
+}
+
+impl Memory {
+    /// The folder because of which the user trusts this one. If there are several, the topmost.
+    pub fn trusted_folder(&self, folder: &Path) -> Option<&PathBuf> {
+        let trusted = self.trusted_folders.iter();
+        let trusted = trusted.filter(|trusted| is_within(folder, trusted));
+        trusted.min_by_key(|trusted| trusted.components().count())
+    }
+}
+
+fn is_damage(error: &io::Error) -> bool {
+    use io::ErrorKind::{InvalidData, UnexpectedEof};
+    matches!(error.kind(), InvalidData | UnexpectedEof)
 }
 
 fn is_within(folder: &Path, parent: &Path) -> bool {
@@ -183,17 +219,16 @@ mod tests {
             efforts: vec!["low".into()],
             accepts_images: true,
         };
-        let remembered = Remembered::open(folder.path());
+        let remembered = Remembered::open(folder.path()).unwrap();
         assert!(!remembered.is_trusted(&trusted));
-        let changed = remembered
-            .change(|memory| {
-                memory.trusted_folders.push(trusted.clone());
-                memory.models.push(model);
-            })
-            .unwrap();
+        let change = |memory: &mut Memory| {
+            memory.trusted_folders.push(trusted.clone());
+            memory.models.push(model);
+        };
+        remembered.change(change).unwrap();
 
-        let again = Remembered::open(folder.path());
-        assert_eq!(again.get(), changed);
+        let again = Remembered::open(folder.path()).unwrap();
+        assert_eq!(again.get(), remembered.get());
         assert!(again.is_trusted(&trusted));
         assert!(again.is_trusted(&trusted.join("src")));
         assert!(!again.is_trusted(trusted.parent().unwrap()));
@@ -211,11 +246,21 @@ mod tests {
         let folder = tempfile::tempdir().unwrap();
         fs::write(folder.path().join("host.json"), "{").unwrap();
 
-        let remembered = Remembered::open(folder.path());
+        let remembered = Remembered::open(folder.path()).unwrap();
 
         assert_eq!(remembered.get(), Memory::default());
         assert!(folder.path().join("host.damaged.json").exists());
         assert!(remembered.change(|memory| memory.model = None).is_ok());
+    }
+
+    #[test]
+    fn a_file_that_cant_be_read_isnt_taken_for_a_damaged_one() {
+        let folder = tempfile::tempdir().unwrap();
+        // Not even root can read a folder like a file.
+        fs::create_dir(folder.path().join("host.json")).unwrap();
+
+        assert!(Remembered::open(folder.path()).is_err());
+        assert!(folder.path().join("host.json").exists());
     }
 
     #[test]

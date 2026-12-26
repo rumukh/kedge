@@ -14,6 +14,7 @@ use std::{
     time::Duration,
 };
 
+use kedge_link::pipe::LONGEST_REQUEST;
 use tokio::{
     net::{TcpListener, TcpStream},
     sync::Semaphore,
@@ -29,10 +30,7 @@ use tokio_tungstenite::{
 };
 use uuid::Uuid;
 
-use crate::{
-    connection::{self, LONGEST_MESSAGE},
-    host::Host,
-};
+use crate::{connection, host::Host};
 
 const LONGEST_HANDSHAKE: Duration = Duration::from_secs(10);
 
@@ -107,8 +105,8 @@ pub async fn listen(host: Arc<Host>, listener: TcpListener, key: Key) {
 async fn welcome(stream: TcpStream, key: &Key) -> Option<WebSocketStream<TcpStream>> {
     let _ = stream.set_nodelay(true);
     let config = WebSocketConfig::default()
-        .max_message_size(Some(LONGEST_MESSAGE))
-        .max_frame_size(Some(LONGEST_MESSAGE));
+        .max_message_size(Some(LONGEST_REQUEST))
+        .max_frame_size(Some(LONGEST_REQUEST));
     #[allow(clippy::result_large_err, reason = "the library wants this type")]
     let check = |request: &Request, response: Response| match check(request, key) {
         Ok(()) => Ok(response),

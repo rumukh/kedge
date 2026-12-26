@@ -27,6 +27,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::time::sleep;
 
+use crate::{SIGN_IN_FIRST, is_signed_in};
+
 /// One reply.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -142,6 +144,9 @@ impl ModelProvider for ScriptedModel {
     async fn models(&self) -> Result<Vec<ModelInfo>, ModelError> {
         if let Ok(delay) = std::env::var(DELAY) {
             sleep(Duration::from_millis(delay.parse().expect("a number"))).await;
+        }
+        if std::env::var_os(SIGN_IN_FIRST).is_some() && !is_signed_in() {
+            return Err(error(ModelErrorKind::SignInNeeded, "Sign in first."));
         }
         let model = |id: &str, name: &str, efforts: &[&str]| ModelInfo {
             id: id.into(),
