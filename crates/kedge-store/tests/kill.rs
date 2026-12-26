@@ -1,0 +1,548 @@
+//! A real process with real files gets killed at random moments.
+//!
+//! The test starts its own program again as a host with a few sessions, sends it prompts and kills
+//! it without warning, again and again. In the end, the files are compared with what the clients
+//! were told and with a ledger that only the tools write to.
+//!
+//! `KEDGE_KILLS` sets the number of kills.
+
+use std::{
+    collections::{HashMap, HashSet, VecDeque},
+    fs::{self, OpenOptions},
+    io::{BufRead, BufReader, Write},
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
+    sync::{
+        Arc, Mutex,
+        mpsc::{self, Receiver, RecvTimeoutError},
+    },
+    thread,
+    time::{Duration, Instant, SystemTime},
+};
+
+use kedge_core::{
+    agent::{
+        Action, CallEnd, Decision, Delivery, Entry, Input, Limits, ModelChoice, Prompt, Record,
+        Setup, Status, TurnEnd,
+    },
+    id::{ExecutionId, PromptId, SessionId},
+    message::{
+        AssistantMessage, AssistantPart, Author, Message, Part, StopReason, ToolCall, UserMessage,
+    },
+    model::{ModelRequest, ReplyEvent},
+    time::Timestamp,
+    tool::{CallCheck, ToolOutcome, ToolSpec},
+};
+use kedge_store::{NewSession, Session, Store};
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+const FOLDER: &str = "KEDGE_KILL_FOLDER";
+const SESSIONS: usize = 3;
+/// How many prompts a session may have left before it gets more, so that they don't pile up on a
+/// slow disk.
+const MOST_OPEN: usize = 4;
+
+fn session_id(number: usize) -> SessionId {
+    SessionId(Uuid::from_u128(0x5e55_0000 + number as u128))
+}
+
+fn now() -> Timestamp {
+    SystemTime::now().into()
+}
+
+fn setup() -> Setup {
+    Setup {
+        system: "You are Kedge.".into(),
+        tools: Arc::from([ToolSpec {
+            name: "shell".into(),
+            description: "Runs a command.".into(),
+            parameters: json!({"type": "object"}),
+        }]),
+        limits: Limits {
+            // Small, so that fresh stretches and summaries are part of it.
+            context: 4_000,
+            ..Limits::default()
+        },
+    }
+}
+
+// The host.
+
+/// Not a test. It's the host that the test below starts and kills.
+#[test]
+fn the_host() {
+    let Some(folder) = std::env::var_os(FOLDER) else {
+        return;
+    };
+    // The test harness has started a line that it only ends after the test.
+    say(String::new());
+    let folder = PathBuf::from(folder);
+    let store = Store::open(&folder.join("store"), Duration::from_secs(10)).unwrap();
+    let (senders, receivers): (Vec<_>, Vec<_>) = (0..SESSIONS).map(|_| mpsc::channel()).unzip();
+    thread::spawn(move || {
+        for line in std::io::stdin().lines() {
+            let line = line.unwrap();
+            let (session, prompt) = line.split_once(' ').unwrap();
+            let session: usize = session.parse().unwrap();
+            senders[session].send(prompt.to_owned()).unwrap();
+        }
+    });
+    thread::scope(|scope| {
+        for (number, prompts) in receivers.into_iter().enumerate() {
+            let (store, folder) = (store.clone(), &folder);
+            scope.spawn(move || serve(&store, number, folder, &prompts));
+        }
+    });
+}
+
+fn serve(store: &Store, number: usize, folder: &Path, prompts: &Receiver<String>) {
+    let id = session_id(number);
+    let exists = store.list().unwrap().iter().any(|it| it.info.id == id);
+    let mut session = if exists {
+        store.session(id, setup(), now()).unwrap().0
+    } else {
+        let new = NewSession {
+            id,
+            title: "Kill me".into(),
+            folder: "somewhere".into(),
+            model: ModelChoice {
+                model: "m".into(),
+                effort: None,
+                max_input_tokens: 0,
+                accepts_images: true,
+            },
+        };
+        store.create(new, setup(), now()).unwrap()
+    };
+    let mut inputs = VecDeque::from([Input::Release]);
+    for call in session.agent().questions() {
+        let (call, decision) = (call.id, Decision::Approve);
+        inputs.push_back(Input::Decide { call, decision });
+    }
+    loop {
+        while let Ok(prompt) = prompts.try_recv() {
+            inputs.push_back(prompt_input(&prompt));
+        }
+        let input = match inputs.pop_front() {
+            Some(input) => input,
+            None => {
+                if !session.agent().is_unfinished() {
+                    say(format!("idle {number}"));
+                }
+                match prompts.recv_timeout(Duration::from_millis(20)) {
+                    Ok(prompt) => prompt_input(&prompt),
+                    Err(RecvTimeoutError::Timeout) => continue,
+                    Err(RecvTimeoutError::Disconnected) => return,
+                }
+            }
+        };
+        step(&mut session, number, folder, input, &mut inputs);
+    }
+}
+
+fn say(line: String) {
+    let mut out = std::io::stdout().lock();
+    writeln!(out, "{line}").unwrap();
+    out.flush().unwrap();
+}
+
+fn step(
+    session: &mut Session,
+    number: usize,
+    folder: &Path,
+    input: Input,
+    inputs: &mut VecDeque<Input>,
+) {
+    let prompt = match &input {
+        Input::Prompt(prompt) => Some(prompt.id),
+        _ => None,
+    };
+    let output = session.handle(now(), input).unwrap();
+    if let Some(prompt) = prompt {
+        output.answer.unwrap();
+        say(format!("saved {number} {}", prompt.0));
+    }
+    for action in output.actions {
+        match action {
+            Action::Ask { id, request } => {
+                append(
+                    folder,
+                    &format!("requests-{number}"),
+                    &fingerprint(&request),
+                );
+                let event = ReplyEvent::Finished(Box::new(reply(&request)));
+                inputs.push_back(Input::Reply { request: id, event });
+            }
+            Action::Check(work) => {
+                let n = work.arguments["n"].as_u64().unwrap();
+                let check = CallCheck {
+                    title: "Run it".into(),
+                    read_only: n.is_multiple_of(3),
+                    needs_approval: n.is_multiple_of(5).then(|| "Because.".into()),
+                };
+                let (call, check) = (work.call, Ok(check));
+                inputs.push_back(Input::Checked { call, check });
+                if n.is_multiple_of(5) {
+                    let decision = Decision::Approve;
+                    inputs.push_back(Input::Decide { call, decision });
+                }
+            }
+            Action::Run(work) => {
+                append(folder, "ledger", &format!("start {}", work.call.0));
+                let n = work.arguments["n"].as_u64().unwrap();
+                thread::sleep(Duration::from_millis(n % 4));
+                append(folder, "ledger", &format!("end {}", work.call.0));
+                let outcome = ToolOutcome {
+                    parts: vec![Part::Text("x".repeat(n as usize % 7 * 300 + 1))],
+                    ..ToolOutcome::default()
+                };
+                let call = work.call;
+                inputs.push_back(Input::Ran { call, outcome });
+            }
+            Action::Abort { .. } | Action::Cancel { .. } | Action::Wake { .. } => {}
+        }
+    }
+}
+
+/// One line in one write, so that a kill can't leave half of it. The system keeps it even if the
+/// process dies.
+fn append(folder: &Path, name: &str, line: &str) {
+    let file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(folder.join(name));
+    let line = format!("{line}\n");
+    file.unwrap().write_all(line.as_bytes()).unwrap();
+}
+
+fn prompt_input(id: &str) -> Input {
+    Input::Prompt(Prompt {
+        id: PromptId(id.parse().unwrap()),
+        message: UserMessage {
+            author: Author::User,
+            parts: vec![Part::Text(format!("Prompt {id}"))],
+        },
+        delivery: Delivery::Queue,
+        model: None,
+        extra: Value::Null,
+    })
+}
+
+/// Answers from nothing but the request. Every prompt leads to a few steps.
+fn reply(request: &ModelRequest) -> AssistantMessage {
+    let is_prompt = |message: &Arc<Message>| match &**message {
+        Message::User(message) => message.author == Author::User,
+        _ => false,
+    };
+    let start = request.history.iter().rposition(is_prompt).unwrap_or(0);
+    let steps = request.history[start..]
+        .iter()
+        .filter(|message| matches!(***message, Message::Assistant(_)))
+        .count();
+    let hash = fnv(&serde_json::to_string(&request.history).unwrap());
+    let mut parts = vec![AssistantPart::Text(format!("Step {steps}, {hash:x}."))];
+    if steps < 1 + hash as usize % 4 {
+        for index in 0..=hash % 3 {
+            parts.push(AssistantPart::ToolCall(ToolCall {
+                id: format!("call_{index}"),
+                name: "shell".into(),
+                arguments: json!({ "n": hash % 1_000 + index }).to_string(),
+            }));
+        }
+    }
+    AssistantMessage {
+        model: "m".into(),
+        parts,
+        native: None,
+        stop: StopReason::EndTurn,
+        usage: None,
+    }
+}
+
+/// A number for each thing that was sent, in order.
+fn fingerprint(request: &ModelRequest) -> String {
+    let history = request.history.iter();
+    let hashes = history.map(|it| format!("{:x}", fnv(&serde_json::to_string(it).unwrap())));
+    let fixed = format!("{:x}", fnv(&request.system));
+    std::iter::once(fixed)
+        .chain(hashes)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn fnv(text: &str) -> u64 {
+    text.bytes().fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+    })
+}
+
+// The test.
+
+struct Host {
+    process: Child,
+}
+
+#[derive(Default)]
+struct Heard {
+    saved: HashSet<(usize, String)>,
+    /// Sessions that had nothing to do when they last said something.
+    idle: HashSet<usize>,
+    /// How many prompts each session got since then.
+    open: [usize; SESSIONS],
+}
+
+impl Host {
+    fn start(folder: &Path, heard: Arc<Mutex<Heard>>) -> Self {
+        heard.lock().unwrap().idle.clear();
+        let mut process = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "the_host", "--nocapture", "--test-threads=1"])
+            .env(FOLDER, folder)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let lines = BufReader::new(process.stdout.take().unwrap()).lines();
+        thread::spawn(move || {
+            for line in lines.map_while(Result::ok) {
+                let mut heard = heard.lock().unwrap();
+                let words: Vec<&str> = line.split(' ').collect();
+                match words[..] {
+                    ["saved", session, prompt] => {
+                        let session = session.parse().unwrap();
+                        heard.saved.insert((session, prompt.to_owned()));
+                        heard.idle.remove(&session);
+                    }
+                    ["idle", session] => {
+                        let session = session.parse().unwrap();
+                        heard.idle.insert(session);
+                        heard.open[session] = 0;
+                    }
+                    _ => {}
+                }
+            }
+        });
+        Self { process }
+    }
+
+    /// May fail, because the host can be gone at any time.
+    fn send(&mut self, session: usize, prompt: &str) {
+        if let Some(input) = &mut self.process.stdin {
+            let _ = writeln!(input, "{session} {prompt}");
+        }
+    }
+}
+
+/// Kills it.
+impl Drop for Host {
+    fn drop(&mut self) {
+        let _ = self.process.kill();
+        let _ = self.process.wait();
+    }
+}
+
+#[test]
+fn killing_the_process_loses_nothing_and_repeats_nothing() {
+    let kills: u64 = match std::env::var("KEDGE_KILLS") {
+        Ok(kills) => kills.parse().unwrap(),
+        Err(_) => 12,
+    };
+    let folder = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let heard = Arc::new(Mutex::new(Heard::default()));
+    let mut sent: Vec<(usize, String)> = Vec::new();
+    let mut chance = 7_u64;
+    let mut random = |end: u64| {
+        chance = chance
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1);
+        (chance >> 33) % end
+    };
+
+    for _ in 0..kills {
+        let mut host = Host::start(folder.path(), heard.clone());
+        resend(&mut host, &sent, &heard);
+        let end = Instant::now() + Duration::from_millis(30 + random(400));
+        let mut left = 5;
+        while Instant::now() < end {
+            let session = random(SESSIONS as u64) as usize;
+            let open = heard.lock().unwrap().open[session];
+            if left > 0 && open < MOST_OPEN {
+                left -= 1;
+                let prompt = PromptId::new().0.to_string();
+                heard.lock().unwrap().open[session] += 1;
+                host.send(session, &prompt);
+                sent.push((session, prompt));
+            }
+            thread::sleep(Duration::from_millis(random(12)));
+        }
+        drop(host);
+    }
+
+    // Now in peace.
+    let mut host = Host::start(folder.path(), heard.clone());
+    resend(&mut host, &sent, &heard);
+    let mut progress = (0, Instant::now());
+    loop {
+        thread::sleep(Duration::from_millis(50));
+        let heard = heard.lock().unwrap();
+        let (saved, idle) = (heard.saved.len(), &heard.idle);
+        if saved == sent.len() && idle.len() == SESSIONS {
+            break;
+        }
+        let end = host.process.try_wait().unwrap();
+        assert!(end.is_none(), "the host died by itself: {end:?}");
+        // On a slow disk, this can take long. But something has to happen.
+        let written = written(folder.path());
+        if written != progress.0 {
+            progress = (written, Instant::now());
+        }
+        assert!(
+            progress.1.elapsed() < Duration::from_secs(60),
+            "it's stuck with {saved} of {} prompts saved, only {idle:?} have nothing to do",
+            sent.len()
+        );
+    }
+    drop(host);
+
+    let counts = check(folder.path(), &sent);
+    println!("{kills} kills, {} prompts, {counts}", sent.len());
+}
+
+/// The size of everything that requests and commands leave behind.
+fn written(folder: &Path) -> u64 {
+    let files = fs::read_dir(folder).unwrap();
+    let sizes = files.map(|file| file.unwrap().metadata().map_or(0, |file| file.len()));
+    sizes.sum()
+}
+
+/// What wasn't acknowledged, plus some that were, as if the answer had got lost.
+fn resend(host: &mut Host, sent: &[(usize, String)], heard: &Mutex<Heard>) {
+    for (index, (session, prompt)) in sent.iter().enumerate() {
+        let key = (*session, prompt.clone());
+        let is_saved = heard.lock().unwrap().saved.contains(&key);
+        if !is_saved || index % 10 == 0 {
+            host.send(*session, prompt);
+        }
+    }
+}
+
+fn check(folder: &Path, sent: &[(usize, String)]) -> String {
+    let ledger = fs::read_to_string(folder.join("ledger")).unwrap();
+    let mut started: HashMap<&str, usize> = HashMap::new();
+    let mut ended: HashSet<&str> = HashSet::new();
+    for line in ledger.lines() {
+        match line.split_once(' ') {
+            Some(("start", call)) => *started.entry(call).or_default() += 1,
+            Some(("end", call)) => assert!(ended.insert(call)),
+            _ => panic!("{line}"),
+        }
+    }
+    assert!(
+        started.values().all(|count| *count == 1),
+        "a command ran twice"
+    );
+
+    let store = Store::open(&folder.join("store"), Duration::from_secs(10)).unwrap();
+    assert!(store.unfinished().unwrap().is_empty());
+    let (mut lost, mut stretches, mut records) = (0, 0, 0);
+    let mut in_log: HashSet<ExecutionId> = HashSet::new();
+    for number in 0..SESSIONS {
+        let id = session_id(number);
+        let database = folder.join(format!("store/sessions/{id}.db"));
+        let database = rusqlite::Connection::open(database).unwrap();
+        let healthy: String = database
+            .query_row("PRAGMA integrity_check", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(healthy, "ok");
+
+        let reader = store.read(id).unwrap();
+        assert_eq!(reader.info().unwrap().status, Status::Idle);
+        let log = reader.log(1).unwrap();
+        records += log.len();
+        let prompts = sent.iter().filter(|(session, _)| *session == number);
+        check_prompts(&log, prompts.map(|(_, prompt)| prompt.as_str()));
+        for entry in &log {
+            match &entry.record {
+                Record::CallStarted { call, .. } => assert!(in_log.insert(*call)),
+                Record::CallEnded(call) => {
+                    let name = call.call.0.to_string();
+                    let has_ended = ended.contains(name.as_str());
+                    match call.end {
+                        CallEnd::Finished => assert!(has_ended, "a result out of nowhere"),
+                        CallEnd::Unknown => lost += 1,
+                        end => panic!("{end:?}"),
+                    }
+                }
+                Record::StretchStarted(_) => stretches += 1,
+                _ => {}
+            }
+        }
+        check_requests(folder, number, &log);
+    }
+    for call in started.keys() {
+        let call = ExecutionId(call.parse().unwrap());
+        assert!(in_log.contains(&call), "it ran before that was saved");
+    }
+    format!(
+        "{records} records, {} commands, {lost} of them with an unknown outcome, {stretches} \
+         stretches",
+        started.len()
+    )
+}
+
+fn check_prompts<'a>(log: &[Entry], sent: impl Iterator<Item = &'a str>) {
+    let count = |pick: &dyn Fn(&Record) -> Option<PromptId>| {
+        let mut counts: HashMap<String, usize> = HashMap::new();
+        for id in log.iter().filter_map(|entry| pick(&entry.record)) {
+            *counts.entry(id.0.to_string()).or_default() += 1;
+        }
+        counts
+    };
+    let accepted = count(&|record| match record {
+        Record::PromptAccepted(prompt) => Some(prompt.id),
+        _ => None,
+    });
+    let started = count(&|record| match record {
+        Record::TurnStarted { turn, .. } => Some(*turn),
+        _ => None,
+    });
+    let completed = count(&|record| match record {
+        Record::TurnEnded {
+            turn,
+            end: TurnEnd::Completed,
+        } => Some(*turn),
+        _ => None,
+    });
+    for prompt in sent {
+        for counts in [&accepted, &started, &completed] {
+            assert_eq!(counts.get(prompt), Some(&1), "{prompt}");
+        }
+    }
+}
+
+/// Within a stretch, requests only grow, also across all the hosts that died.
+fn check_requests(folder: &Path, number: usize, log: &[Entry]) {
+    let requests = fs::read_to_string(folder.join(format!("requests-{number}"))).unwrap();
+    let requests: Vec<Vec<&str>> = requests.lines().map(|it| it.split(' ').collect()).collect();
+    let mut breaks = 0;
+    for (before, after) in requests.iter().zip(&requests[1..]) {
+        breaks += usize::from(!after.starts_with(before));
+    }
+    let stretches = log
+        .iter()
+        .filter(|entry| matches!(entry.record, Record::StretchStarted(_)))
+        .count();
+    let summaries = log
+        .iter()
+        .filter(|entry| match &entry.record {
+            Record::StretchStarted(stretch) => stretch.summary.is_some(),
+            _ => false,
+        })
+        .count();
+    // A request for a summary ends differently, so it breaks the row once more. If the host dies
+    // before the summary arrives, it asks again with the same words.
+    assert!(
+        breaks <= stretches + summaries,
+        "{breaks} breaks, {stretches} stretches"
+    );
+}

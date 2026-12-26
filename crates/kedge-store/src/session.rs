@@ -1,0 +1,197 @@
+//! An agent whose every step is saved.
+
+use std::time::Duration;
+
+use kedge_core::{
+    agent::{Action, Agent, Entry, Event, Input, Output, Setup, Step, Taken, Turn},
+    time::Timestamp,
+};
+use serde_json::Value;
+
+use crate::{
+    SessionInfo, Store, StoreError,
+    file::{SessionFile, read_turn},
+    store::Ticket,
+};
+
+/// How old the time in the list of sessions may get while a session works.
+const LIST_REFRESH: Duration = Duration::from_secs(5);
+
+/// An agent whose every step is saved.
+pub struct Session {
+    agent: Agent,
+    file: SessionFile,
+    info: SessionInfo,
+    /// Whether the index knows that there may be something to do.
+    marked: bool,
+    /// The time of the last change that the index knows.
+    listed: Timestamp,
+    /// What couldn't be saved yet.
+    held_back: HeldBack,
+    store: Store,
+    /// Goes last, after the file is closed.
+    _ticket: Ticket,
+}
+
+#[derive(Default)]
+struct HeldBack {
+    records: Vec<Entry>,
+    events: Vec<Event>,
+    actions: Vec<Action>,
+}
+
+impl Session {
+    pub(crate) fn new(
+        store: Store,
+        ticket: Ticket,
+        file: SessionFile,
+        agent: Agent,
+        info: SessionInfo,
+        marked: bool,
+    ) -> Self {
+        Self {
+            agent,
+            file,
+            listed: info.changed,
+            info,
+            marked,
+            held_back: HeldBack::default(),
+            store,
+            _ticket: ticket,
+        }
+    }
+
+    /// Passes the input to the agent, saves what follows from it, and only then returns what to
+    /// do and to show.
+    ///
+    /// If saving fails, for example because the disk is full, the input isn't lost: call
+    /// [`Session::save_again`] later. Until then, tell the sender that it didn't work.
+    pub fn handle(&mut self, now: Timestamp, input: Input) -> Result<Output, StoreError> {
+        let step = self.agent.handle(now, input);
+        self.save(step)
+    }
+
+    /// Tries again to save what couldn't be saved, and returns everything that was held back.
+    /// Its answer is always `Ok`.
+    pub fn save_again(&mut self) -> Result<Output, StoreError> {
+        self.save(Step {
+            records: Vec::new(),
+            output: Output {
+                answer: Ok(Taken::Done),
+                events: Vec::new(),
+                actions: Vec::new(),
+            },
+        })
+    }
+
+    pub(crate) fn save(&mut self, step: Step) -> Result<Output, StoreError> {
+        let Output {
+            answer,
+            events,
+            actions,
+        } = step.output;
+        self.held_back.records.extend(step.records);
+        self.held_back.events.extend(events);
+        self.held_back.actions.extend(actions);
+        self.save_records()?;
+        let HeldBack {
+            events, actions, ..
+        } = std::mem::take(&mut self.held_back);
+        Ok(Output {
+            answer,
+            events,
+            actions,
+        })
+    }
+
+    fn save_records(&mut self) -> Result<(), StoreError> {
+        let is_unfinished = self.agent.is_unfinished();
+        if let Some(last) = self.held_back.records.last() {
+            let mut info = self.info.clone();
+            info.changed = last.at;
+            info.status = self.agent.status();
+            // In this order: a crash in between may leave a mark without a reason, but no reason
+            // without a mark.
+            self.mark()?;
+            let records = &self.held_back.records;
+            self.file.append(records, &info, is_unfinished)?;
+            self.held_back.records.clear();
+            let is_news =
+                info.status != self.info.status || info.changed.since(self.listed) >= LIST_REFRESH;
+            self.info = info;
+            if is_news && is_unfinished {
+                self.update_index();
+            }
+        }
+        if self.marked && !is_unfinished {
+            self.marked = false;
+            self.update_index();
+        }
+        Ok(())
+    }
+
+    fn update_index(&mut self) {
+        self.store.update_index(&self.info, self.marked);
+        self.listed = self.info.changed;
+    }
+
+    fn mark(&mut self) -> Result<(), StoreError> {
+        if !self.marked {
+            self.store.index().mark(self.info.id)?;
+            self.marked = true;
+        }
+        Ok(())
+    }
+
+    pub fn agent(&self) -> &Agent {
+        &self.agent
+    }
+
+    /// Counts from the next request on.
+    pub fn set_setup(&mut self, setup: Setup) {
+        self.agent.set_setup(setup);
+    }
+
+    pub fn info(&self) -> &SessionInfo {
+        &self.info
+    }
+
+    pub fn set_title(&mut self, title: String) -> Result<(), StoreError> {
+        self.mark()?;
+        self.file.set_title(&title)?;
+        self.info.title = title;
+        self.show_info();
+        Ok(())
+    }
+
+    /// Changes one of the [host's own values](SessionInfo::extra). `None` removes it.
+    pub fn set_extra(&mut self, key: &str, value: Option<Value>) -> Result<(), StoreError> {
+        self.mark()?;
+        self.file.set_extra(key, value.as_ref())?;
+        match value {
+            Some(value) => drop(self.info.extra.insert(key.to_owned(), value)),
+            None => drop(self.info.extra.remove(key)),
+        }
+        self.show_info();
+        Ok(())
+    }
+
+    fn show_info(&mut self) {
+        // What's held back isn't in the file yet, so somebody has to look at it again.
+        self.marked = self.agent.is_unfinished() || !self.held_back.records.is_empty();
+        self.update_index();
+    }
+
+    /// The running turn, including the reply that's still being written. Large outputs are left
+    /// out, see [`Reader::turn`](crate::Reader::turn).
+    pub fn running_turn(&self) -> Result<Option<Turn>, StoreError> {
+        let Some(id) = self.agent.turn() else {
+            return Ok(None);
+        };
+        let turn = read_turn(self.file.db(), id)?;
+        Ok(turn.map(|mut turn| {
+            turn.items.extend(self.agent.unsaved_items());
+            turn
+        }))
+    }
+}

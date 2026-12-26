@@ -1,0 +1,518 @@
+//! What must always hold. This looks only at the saved log, at what goes to the model and the
+//! tools, and at what clients are told, never at the inside of an agent.
+
+use std::collections::{HashMap, HashSet};
+
+use kedge_core::{
+    agent::{
+        Call, CallEnd, CallState, Delivery, Ended, Entry, Event, FailureKind, Item, Prompt, Record,
+        Turn, TurnEnd, TurnHead, Work,
+    },
+    id::{ExecutionId, PromptId},
+    message::{AssistantPart, Message, Part, StopReason, Usage},
+    model::ModelRequest,
+};
+use serde_json::Value;
+
+use crate::{
+    disk::text_of,
+    fakes::{HALF_A_SUMMARY, flag, is_summary, words_of},
+};
+
+#[derive(Default)]
+pub struct Checks {
+    /// Clients were told that these are saved.
+    pub acknowledged: HashSet<PromptId>,
+    /// Questions that a client has answered with yes. Maybe the answer never arrived.
+    pub approved_by_clients: HashSet<ExecutionId>,
+    pub parallel_calls: usize,
+
+    accepted: HashMap<PromptId, Prompt>,
+    removed: HashSet<PromptId>,
+    started: HashSet<PromptId>,
+    turn: Option<PromptId>,
+    calls: HashMap<ExecutionId, Planned>,
+    /// Of the last reply.
+    step: Vec<ExecutionId>,
+    /// The last reply was a refusal.
+    refused: bool,
+    /// Every call that a tool has really run.
+    executed: HashSet<ExecutionId>,
+    running: HashMap<ExecutionId, bool>,
+    tool_states: HashMap<String, Value>,
+    stretches: usize,
+    last_request: Option<(usize, Vec<String>)>,
+    /// What the next request has to contain.
+    expected: Vec<String>,
+
+    pub counts: Counts,
+}
+
+/// Shows that the simulation really gets into all these situations.
+#[derive(Clone, Debug, Default)]
+pub struct Counts {
+    pub crashes: usize,
+    pub handovers: usize,
+    pub prompts: usize,
+    pub executed: usize,
+    pub lost_calls: usize,
+    pub summaries: usize,
+    pub stretches: usize,
+    pub failed_requests: usize,
+    pub stopped: usize,
+    pub failed_turns: usize,
+    pub steered: usize,
+    pub refused: usize,
+    pub refused_again: usize,
+    pub approvals: usize,
+}
+
+struct Planned {
+    tool: String,
+    asked: bool,
+    approved: bool,
+    started: bool,
+    end: Option<CallEnd>,
+}
+
+impl Counts {
+    pub fn add(&mut self, more: &Counts) {
+        self.crashes += more.crashes;
+        self.handovers += more.handovers;
+        self.prompts += more.prompts;
+        self.executed += more.executed;
+        self.lost_calls += more.lost_calls;
+        self.summaries += more.summaries;
+        self.stretches += more.stretches;
+        self.failed_requests += more.failed_requests;
+        self.stopped += more.stopped;
+        self.failed_turns += more.failed_turns;
+        self.steered += more.steered;
+        self.refused += more.refused;
+        self.refused_again += more.refused_again;
+        self.approvals += more.approvals;
+    }
+}
+
+impl Checks {
+    /// Everything that was saved since the last time.
+    pub fn saved(&mut self, entries: &[Entry]) {
+        for entry in entries {
+            self.record(&entry.record);
+        }
+        for prompt in &self.acknowledged {
+            assert!(
+                self.accepted.contains_key(prompt),
+                "a client was told that {prompt} is saved, but it isn't"
+            );
+        }
+    }
+
+    fn record(&mut self, record: &Record) {
+        match record {
+            Record::PromptAccepted(prompt) => {
+                assert!(
+                    !self.started.contains(&prompt.id),
+                    "accepted after its start"
+                );
+                assert!(!self.removed.contains(&prompt.id), "came back");
+                let text = text_of(&prompt.message);
+                let twin = self
+                    .accepted
+                    .values()
+                    .find(|other| other.id != prompt.id && text_of(&other.message) == text);
+                assert!(twin.is_none(), "\"{text}\" was accepted twice");
+                self.accepted.insert(prompt.id, prompt.clone());
+            }
+            Record::PromptRemoved { id } => {
+                assert!(self.accepted.contains_key(id) && !self.started.contains(id));
+                assert!(self.removed.insert(*id));
+            }
+            Record::TurnStarted { turn, message, .. } => {
+                assert!(self.turn.is_none(), "two turns at once");
+                self.starts(*turn);
+                assert_eq!(message, &self.accepted[turn].message);
+                self.expected.push(text_of(message));
+                self.turn = Some(*turn);
+                self.counts.prompts += 1;
+            }
+            Record::TurnResumed { turn } => {
+                assert!(self.turn.is_none() && self.started.contains(turn));
+                self.turn = Some(*turn);
+            }
+            Record::TurnEnded { turn, end } => {
+                assert_eq!(self.turn.take(), Some(*turn));
+                self.all_calls_have_ended();
+                match end {
+                    TurnEnd::Stopped => self.counts.stopped += 1,
+                    TurnEnd::Failed(_) => self.counts.failed_turns += 1,
+                    TurnEnd::Steered => self.counts.steered += 1,
+                    TurnEnd::Refused => self.counts.refused += 1,
+                    _ => {}
+                }
+            }
+            Record::Noted {
+                prompt, message, ..
+            } => {
+                assert!(self.turn.is_some());
+                if let Some(prompt) = prompt {
+                    self.starts(*prompt);
+                }
+                self.expected.push(text_of(message));
+            }
+            Record::StretchStarted(stretch) => {
+                self.all_calls_have_ended();
+                self.stretches += 1;
+                self.counts.stretches += 1;
+                self.counts.summaries += usize::from(stretch.summary.is_some());
+            }
+            Record::Replied { reply, calls, .. } => {
+                self.all_calls_have_ended();
+                self.refused = reply.stop == StopReason::Refusal;
+                let planned = reply.parts.iter().filter_map(|part| match part {
+                    AssistantPart::ToolCall(call) => Some(call),
+                    _ => None,
+                });
+                self.step.clone_from(calls);
+                assert_eq!(planned.clone().count(), calls.len());
+                for (call, id) in planned.zip(calls) {
+                    let planned = Planned {
+                        tool: call.name.clone(),
+                        asked: false,
+                        approved: false,
+                        started: false,
+                        end: None,
+                    };
+                    let twin = self.calls.insert(*id, planned);
+                    assert!(twin.is_none(), "two calls have the same ID");
+                }
+            }
+            Record::RequestFailed { failure, .. } => {
+                self.counts.failed_requests += 1;
+                let is_refusal = failure.kind == FailureKind::Rejected;
+                self.counts.refused_again += usize::from(is_refusal);
+            }
+            Record::ApprovalWanted { call, .. } => {
+                let call = self.open_call(*call);
+                assert!(!call.asked && !call.started);
+                call.asked = true;
+            }
+            Record::Approved { call } => {
+                assert!(self.approved_by_clients.contains(call), "nobody said yes");
+                let call = self.open_call(*call);
+                assert!(call.asked && !call.started);
+                call.approved = true;
+                self.counts.approvals += 1;
+            }
+            Record::CallStarted { call, .. } => {
+                let call = self.open_call(*call);
+                assert!(!call.started, "started twice");
+                assert!(call.approved || !call.asked, "started without approval");
+                call.started = true;
+            }
+            Record::CallEnded(ended) => {
+                let call = self.open_call(ended.call);
+                call.end = Some(ended.end);
+                let ran = matches!(
+                    ended.end,
+                    CallEnd::Finished | CallEnd::Cancelled | CallEnd::Unknown
+                );
+                assert_eq!(ran, call.started, "{:?}", ended.end);
+                let tool = call.tool.clone();
+                if let Some(state) = &ended.state {
+                    self.tool_states.insert(tool, state.clone());
+                }
+                self.running.remove(&ended.call);
+                self.counts.lost_calls += usize::from(ended.end == CallEnd::Unknown);
+                assert!(!ended.parts.is_empty());
+                // What a model refuses may go out, together with its answer.
+                if let (Part::Text(text), false) = (&ended.parts[0], self.refused) {
+                    // Long ones may be cut in the middle.
+                    self.expected.push(text.chars().take(60).collect());
+                }
+            }
+            Record::ModelChosen(_)
+            | Record::PromptsOrdered { .. }
+            | Record::StopWanted { .. }
+            | Record::CutShort { .. } => {}
+        }
+    }
+
+    fn starts(&mut self, prompt: PromptId) {
+        assert!(self.accepted.contains_key(&prompt), "it was never accepted");
+        assert!(!self.removed.contains(&prompt), "it was removed");
+        assert!(self.started.insert(prompt), "{prompt} runs twice");
+    }
+
+    fn open_call(&mut self, id: ExecutionId) -> &mut Planned {
+        assert!(self.step.contains(&id), "not a call of the last reply");
+        let call = self.calls.get_mut(&id).unwrap();
+        assert!(call.end.is_none(), "it has ended already");
+        call
+    }
+
+    fn all_calls_have_ended(&self) {
+        let open = self.step.iter().find(|id| self.calls[*id].end.is_none());
+        assert!(open.is_none(), "{open:?} hasn't ended");
+    }
+
+    pub fn request(&mut self, request: &ModelRequest) {
+        assert!(self.turn.is_some(), "a request without a turn");
+        self.all_calls_have_ended();
+        accepted_by_server(request);
+        if is_summary(request) {
+            return;
+        }
+        let mut lines = vec![
+            request.system.to_string(),
+            serde_json::to_string(&*request.tools).unwrap(),
+        ];
+        let history = request.history.iter();
+        lines.extend(history.map(|message| serde_json::to_string(message).unwrap()));
+        if let Some((stretch, before)) = &self.last_request
+            && *stretch == self.stretches
+        {
+            assert!(lines.starts_with(before), "what was sent has changed");
+        }
+        let everything = lines.join("\n");
+        assert!(!everything.contains(HALF_A_SUMMARY));
+        for words in self.expected.drain(..) {
+            let words = serde_json::to_string(&words).unwrap();
+            let words = words.trim_matches('"');
+            // A stretch may cut long prompts, too.
+            let start: String = words.chars().take(60).collect();
+            let start = start.trim_end_matches('\\');
+            assert!(
+                everything.contains(start),
+                "the model never hears \"{start}\""
+            );
+        }
+        self.last_request = Some((self.stretches, lines));
+    }
+
+    pub fn wants_check(&self, work: &Work) {
+        let call = &self.calls[&work.call];
+        assert!(!call.started && call.end.is_none());
+        assert_eq!(work.state, self.tool_states.get(&work.tool).cloned());
+        let others = self.running.values();
+        assert!(
+            others.copied().all(|read_only| read_only),
+            "checked too early"
+        );
+    }
+
+    pub fn runs(&mut self, work: &Work) {
+        let call = &self.calls[&work.call];
+        assert!(call.started, "it runs before that was saved");
+        assert!(!flag(work, "ask") || call.approved, "nobody approved it");
+        assert_eq!(work.tool, call.tool);
+        assert_eq!(work.state, self.tool_states.get(&work.tool).cloned());
+        let words = words_of(work);
+        assert!(self.executed.insert(work.call), "{words} runs twice");
+        self.counts.executed += 1;
+        let read_only = flag(work, "read");
+        if read_only {
+            assert!(self.running.values().all(|read_only| *read_only));
+            assert!(self.running.len() < self.parallel_calls);
+        } else {
+            assert!(self.running.is_empty(), "something else runs");
+        }
+        self.running.insert(work.call, read_only);
+    }
+
+    pub fn host_died(&mut self) {
+        self.running.clear();
+    }
+
+    /// When everything has calmed down, nothing may be left over.
+    pub fn end(&self) {
+        assert!(self.turn.is_none());
+        for (id, prompt) in &self.accepted {
+            let is_note = prompt.delivery == Delivery::Note;
+            assert!(
+                is_note || self.started.contains(id) != self.removed.contains(id),
+                "{id} was accepted, but never ran"
+            );
+        }
+        assert!(self.calls.values().all(|call| call.end.is_some()));
+        for id in &self.executed {
+            assert!(self.calls[id].started);
+        }
+    }
+}
+
+/// Real servers answer 400 to anything else.
+fn accepted_by_server(request: &ModelRequest) {
+    let first = request.history.first().map(|message| &**message);
+    assert!(
+        matches!(first, Some(Message::User(_))),
+        "starts with {first:?}"
+    );
+    let last = request.history.last().map(|message| &**message);
+    assert!(
+        !matches!(last, Some(Message::Assistant(_))),
+        "ends with {last:?}"
+    );
+    let mut open: Vec<&str> = Vec::new();
+    for message in &request.history {
+        match &**message {
+            Message::ToolResult(result) => {
+                assert!(!open.is_empty(), "a result without a call");
+                assert_eq!(open.remove(0), result.call_id);
+                assert!(!result.parts.is_empty());
+            }
+            Message::User(message) => {
+                assert!(open.is_empty(), "a call without a result");
+                assert!(!message.parts.is_empty());
+            }
+            Message::Assistant(reply) => {
+                assert!(open.is_empty(), "a call without a result");
+                let mut says_something = false;
+                for part in &reply.parts {
+                    match part {
+                        AssistantPart::ToolCall(call) => open.push(&call.id),
+                        AssistantPart::Text(text) => says_something |= !text.trim().is_empty(),
+                        AssistantPart::Thinking(_) => {}
+                    }
+                }
+                assert!(says_something || !open.is_empty(), "an empty reply");
+            }
+        }
+    }
+    assert!(open.is_empty(), "a call without a result");
+}
+
+/// A client that follows the events, the way an AHP client does.
+#[derive(Default)]
+pub struct Client {
+    pub turns: Vec<Turn>,
+    pub waiting: Vec<Prompt>,
+}
+
+impl Client {
+    pub fn hear(&mut self, event: &Event) {
+        match event {
+            Event::TurnStarted {
+                turn,
+                at,
+                message,
+                model,
+                extra,
+                waited,
+            } => {
+                let before = self.waiting.len();
+                self.waiting.retain(|prompt| prompt.id != *turn);
+                assert_eq!(self.waiting.len() < before, *waited, "waited or not?");
+                self.turns.push(Turn {
+                    head: TurnHead {
+                        id: *turn,
+                        message: message.clone(),
+                        model: model.model.clone(),
+                        effort: model.effort.clone(),
+                        extra: extra.clone(),
+                        started: *at,
+                        ended: None,
+                        usage: Usage::default(),
+                    },
+                    items: Vec::new(),
+                });
+            }
+            Event::TurnResumed { turn } => {
+                let turn = self.turn(*turn);
+                let ended = turn.head.ended.take().map(|ended| ended.end);
+                let Some(TurnEnd::Failed(failure)) = ended else {
+                    panic!("it can't go on after {ended:?}");
+                };
+                turn.items.push(Item::Failed(failure));
+            }
+            Event::TurnEnded { turn, end, took } => {
+                let (end, took) = (end.clone(), *took);
+                self.turn(*turn).head.ended = Some(Ended { end, took });
+            }
+            Event::ItemAdded { turn, item } => self.turn(*turn).items.push(item.clone()),
+            Event::TextAdded {
+                turn,
+                part,
+                text: more,
+            } => {
+                let item = self
+                    .turn(*turn)
+                    .items
+                    .iter_mut()
+                    .find_map(|item| match item {
+                        Item::Text { id, text } | Item::Thinking { id, text, .. } if id == part => {
+                            Some(text)
+                        }
+                        _ => None,
+                    });
+                item.expect("text for something unknown").push_str(more);
+            }
+            Event::ThinkingEnded { turn, part, took } => {
+                let item = self
+                    .turn(*turn)
+                    .items
+                    .iter_mut()
+                    .find_map(|item| match item {
+                        Item::Thinking { id, took, .. } if id == part => Some(took),
+                        _ => None,
+                    });
+                *item.expect("thinking that nobody knows") = Some(*took);
+            }
+            Event::ArgumentsAdded { turn, call, json } => {
+                let call = self.call(*turn, *call);
+                assert_eq!(call.state, CallState::Writing);
+                call.arguments.push_str(json);
+            }
+            Event::CallChanged { turn, call } => {
+                assert_ne!(call.state, CallState::Writing);
+                *self.call(*turn, call.id) = call.clone();
+            }
+            Event::ItemsDropped { turn, parts, calls } => {
+                let items = &mut self.turn(*turn).items;
+                let before = items.len();
+                items.retain(|item| match item {
+                    Item::Text { id, .. } | Item::Thinking { id, .. } => !parts.contains(id),
+                    Item::Call(call) => !calls.contains(&call.id),
+                    _ => true,
+                });
+                assert_eq!(before - items.len(), parts.len() + calls.len());
+            }
+            Event::UsageChanged { turn, usage } => self.turn(*turn).head.usage = *usage,
+            Event::PromptWaiting(prompt) => {
+                match self.waiting.iter_mut().find(|it| it.id == prompt.id) {
+                    Some(waiting) => *waiting = prompt.clone(),
+                    None => self.waiting.push(prompt.clone()),
+                }
+            }
+            Event::PromptRemoved { id, delivery } => {
+                let place = self.waiting.iter().position(|it| it.id == *id);
+                let prompt = self.waiting.remove(place.expect("removed twice"));
+                assert_eq!(prompt.delivery, *delivery);
+            }
+            Event::PromptsOrdered(order) => {
+                assert_eq!(order.len(), self.waiting.len());
+                let place = |prompt: &Prompt| order.iter().position(|id| *id == prompt.id);
+                self.waiting.sort_by_key(place);
+            }
+            Event::Summarising { .. } | Event::Retrying { .. } | Event::ModelChosen(_) => {}
+        }
+    }
+
+    fn turn(&mut self, id: PromptId) -> &mut Turn {
+        let turn = self.turns.last_mut().expect("no turn has started");
+        assert_eq!(turn.head.id, id, "only the newest turn may change");
+        turn
+    }
+
+    fn call(&mut self, turn: PromptId, id: ExecutionId) -> &mut Call {
+        let calls = self
+            .turn(turn)
+            .items
+            .iter_mut()
+            .filter_map(|item| match item {
+                Item::Call(call) if call.id == id => Some(call),
+                _ => None,
+            });
+        calls.last().expect("nobody knows this call")
+    }
+}

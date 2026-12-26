@@ -50,3 +50,8 @@ id! {
     /// runs apart.
     ExecutionId
 }
+
+id! {
+    /// One request to a model.
+    RequestId
+}

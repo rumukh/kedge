@@ -1,0 +1,358 @@
+//! What gets saved.
+
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use super::{
+    input::{ModelChoice, Prompt},
+    state::Carried,
+};
+use crate::{
+    id::{ExecutionId, PromptId, RequestId},
+    message::{AssistantMessage, Message, Part, Usage, UserMessage},
+    model::{ModelError, ModelErrorKind},
+    time::Timestamp,
+    tool::ToolSpec,
+};
+
+/// One line of a session's log.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Entry {
+    pub at: Timestamp,
+    pub record: Record,
+}
+
+/// Something that has happened in a session.
+///
+/// The state of an agent follows from its records alone, so they're all it needs after a
+/// restart.
+///
+/// **These types are stored, so they may only grow.** Add optional fields and new variants, but
+/// don't rename or remove anything, and don't give anything a new meaning. An older version
+/// skips the kinds it doesn't know, see [`Record::KINDS`]. A new kind must therefore never change
+/// what the model gets, what's waiting or what's running. Use one of the existing kinds for that.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Record {
+    ModelChosen(ModelChoice),
+
+    /// A new prompt, or new content for a waiting one.
+    PromptAccepted(Prompt),
+    PromptRemoved {
+        id: PromptId,
+    },
+    /// All waiting prompts in their new order.
+    PromptsOrdered {
+        order: Vec<PromptId>,
+    },
+
+    /// A waiting prompt went to the model. The message is repeated here, so that a turn can be
+    /// shown without looking for the prompt.
+    TurnStarted {
+        turn: PromptId,
+        message: UserMessage,
+        model: String,
+        effort: Option<String>,
+        /// See [`Prompt::extra`].
+        #[serde(default, skip_serializing_if = "Value::is_null")]
+        extra: Value,
+    },
+    TurnResumed {
+        turn: PromptId,
+    },
+    /// The user wants the turn to end. Saved at once, so that a restart doesn't bring it back.
+    StopWanted {
+        turn: PromptId,
+    },
+    TurnEnded {
+        turn: PromptId,
+        end: TurnEnd,
+    },
+
+    /// Kedge told the model something.
+    Noted {
+        /// If it came as a [note](super::Delivery::Note).
+        prompt: Option<PromptId>,
+        message: UserMessage,
+        why: NoteReason,
+    },
+    /// From here on the model gets this stretch and what follows, but nothing older.
+    StretchStarted(Box<Stretch>),
+
+    /// A complete reply.
+    Replied {
+        request: RequestId,
+        reply: AssistantMessage,
+        /// One for each tool call, in the same order.
+        calls: Vec<ExecutionId>,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        thinking: Thinking,
+    },
+    /// What the model had written when the user stopped it, without unfinished calls.
+    CutShort {
+        request: RequestId,
+        reply: AssistantMessage,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        thinking: Thinking,
+    },
+    RequestFailed {
+        failure: Failure,
+        /// When the request is sent again. `None` if something else has to happen first.
+        retry_at: Option<Timestamp>,
+        /// What it has used all the same.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        usage: Option<Usage>,
+    },
+
+    ApprovalWanted {
+        call: ExecutionId,
+        title: String,
+        read_only: bool,
+        reason: String,
+    },
+    Approved {
+        call: ExecutionId,
+    },
+    /// Saved before the call runs. From here on it's never run again.
+    CallStarted {
+        call: ExecutionId,
+        title: String,
+        read_only: bool,
+    },
+    CallEnded(CallEnded),
+}
+
+impl Record {
+    /// The names of all kinds, as they're stored.
+    pub const KINDS: [&str; 17] = [
+        "model_chosen",
+        "prompt_accepted",
+        "prompt_removed",
+        "prompts_ordered",
+        "turn_started",
+        "turn_resumed",
+        "stop_wanted",
+        "turn_ended",
+        "noted",
+        "stretch_started",
+        "replied",
+        "cut_short",
+        "request_failed",
+        "approval_wanted",
+        "approved",
+        "call_started",
+        "call_ended",
+    ];
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CallEnded {
+    pub call: ExecutionId,
+    pub end: CallEnd,
+    pub is_error: bool,
+    /// For the model.
+    pub parts: Vec<Part>,
+    /// For the user interface.
+    #[serde(default)]
+    pub details: Value,
+    /// What the tool wants to remember.
+    pub state: Option<Value>,
+    /// Never saved.
+    #[serde(skip)]
+    pub left_out: LeftOut,
+}
+
+/// The size of what's missing in a call's result, in bytes. Zero means that it isn't missing.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LeftOut {
+    pub parts: u64,
+    pub details: u64,
+}
+
+/// Outputs of more bytes than this are left out where a whole turn is shown, so that a turn with
+/// hundreds of calls stays small. It counts for the parts and the details separately, as JSON.
+pub const LARGEST_SHOWN: usize = 2_000;
+
+impl LeftOut {
+    /// Empties whatever is larger than [`LARGEST_SHOWN`].
+    pub fn from_large(parts: &mut Vec<Part>, details: &mut Value) -> Self {
+        fn large<T: Serialize + Default>(value: &mut T) -> u64 {
+            let size = serde_json::to_vec(value).map_or(0, |json| json.len());
+            if size <= LARGEST_SHOWN {
+                return 0;
+            }
+            *value = T::default();
+            size as u64
+        }
+        Self {
+            parts: large(parts),
+            details: large(details),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CallEnd {
+    /// It was cancelled while it ran. Its output may be incomplete.
+    Cancelled,
+    /// Kedge died while it ran, or it didn't react when it was cancelled. Nobody knows what it
+    /// has done.
+    Unknown,
+    /// The user didn't allow it. It never ran.
+    Denied,
+    /// It couldn't run, for example because its arguments were broken.
+    NotRun,
+    /// It never got its turn, because the user stopped the agent or the model declined to go on.
+    Skipped,
+    /// The tool came to its end, with or without an error.
+    // Also stands for anything a newer version may add, so it has to come last.
+    #[serde(other)]
+    Finished,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TurnEnd {
+    /// The agent has finished.
+    Completed,
+    /// The user has steered the agent. The next turn takes over.
+    Steered,
+    /// The model declined to go on.
+    Refused,
+    /// Something went wrong. [`Input::Resume`](super::Input::Resume) goes on from here.
+    Failed(Failure),
+    /// The user stopped it.
+    // Also stands for anything a newer version may add, so it has to come last. Nothing starts by
+    // itself after this.
+    #[serde(other)]
+    Stopped,
+}
+
+/// Something that went wrong, in words for the user.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Failure {
+    pub kind: FailureKind,
+    pub message: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FailureKind {
+    SignInNeeded,
+    RateLimited,
+    Unavailable,
+    Connection,
+    InputTooLong,
+    Rejected,
+    Protocol,
+    /// The replies kept hitting the output limit.
+    OutputLimit,
+    /// The agent kept making the same failing call.
+    Repeating,
+    /// Something that only a newer version knows.
+    #[serde(other)]
+    Other,
+}
+
+impl From<ModelErrorKind> for FailureKind {
+    fn from(kind: ModelErrorKind) -> Self {
+        match kind {
+            ModelErrorKind::SignInNeeded => Self::SignInNeeded,
+            ModelErrorKind::RateLimited => Self::RateLimited,
+            ModelErrorKind::Unavailable => Self::Unavailable,
+            ModelErrorKind::Connection => Self::Connection,
+            ModelErrorKind::InputTooLong => Self::InputTooLong,
+            ModelErrorKind::Rejected => Self::Rejected,
+            ModelErrorKind::Protocol => Self::Protocol,
+        }
+    }
+}
+
+impl From<ModelError> for Failure {
+    fn from(error: ModelError) -> Self {
+        Self {
+            kind: error.kind.into(),
+            message: error.message,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NoteReason {
+    /// The agent repeats itself.
+    Repeating,
+    /// The output limit cut off a reply without tool calls.
+    CutOff,
+    /// The user stopped the turn. Clients that show the end of the turn don't need this.
+    Stopped,
+    /// It came as a [note](super::Delivery::Note).
+    // Also stands for anything a newer version may add, so it has to come last.
+    #[serde(other)]
+    Prompt,
+}
+
+/// Everything a model gets until the next stretch starts, except what follows this record.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Stretch {
+    pub why: StretchReason,
+    pub system: Arc<str>,
+    pub tools: Arc<[ToolSpec]>,
+    pub history: Vec<Arc<Message>>,
+    /// How many old tool outputs and images were cleared.
+    pub cleared: u32,
+    /// What the summary has used, if there is one.
+    pub summary: Option<Usage>,
+    /// The rest of the state, so that nothing before this record has to be read again.
+    pub carried: Carried,
+}
+
+impl Stretch {
+    /// Only what a [`Turn`](super::Turn) shows of it.
+    pub fn outline(&self) -> Self {
+        Self {
+            why: self.why,
+            system: Arc::from(""),
+            tools: Arc::from([]),
+            history: Vec::new(),
+            cleared: self.cleared,
+            summary: self.summary,
+            carried: Carried::new(self.carried.model.clone()),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StretchReason {
+    /// The first request of the session.
+    First,
+    /// Kedge has other tools now.
+    NewTools,
+    /// Otherwise it wouldn't have gone on, so everything went out that could be the reason. If the
+    /// server had rejected the request, that's images and replies in their original form. If the
+    /// model kept refusing, it's what the model had refused first.
+    Repair,
+    /// The context was full.
+    // Also stands for anything a newer version may add, so it has to come last.
+    #[serde(other)]
+    Full,
+}
+
+/// How long the model thought each time, by the [index](super::PartId::index) of the item.
+pub type Thinking = BTreeMap<u32, Thought>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Thought {
+    pub started: Timestamp,
+    pub millis: u64,
+}
+
+impl Thought {
+    pub fn took(&self) -> Duration {
+        Duration::from_millis(self.millis)
+    }
+}

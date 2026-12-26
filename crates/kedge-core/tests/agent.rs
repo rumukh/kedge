@@ -1,0 +1,1140 @@
+//! What the loop does, one situation at a time. Random combinations of all this are in
+//! `kedge-store/tests/simulation.rs`.
+
+use std::{sync::Arc, time::Duration};
+
+use kedge_core::{
+    agent::{
+        Action, Agent, CallState, Decision, Delivery, Entry, Event, Failure, FailureKind, Input,
+        Item, KnownPrompt, Limits, ModelChoice, Output, Prompt, Record, Refusal, Saved, Setup,
+        Status, StretchReason, Taken, Turn, TurnEnd, Work,
+    },
+    blob::BlobId,
+    id::{ExecutionId, PromptId, RequestId, SessionId},
+    message::{
+        AssistantMessage, AssistantPart, Author, Message, NativeReply, Part, StopReason, ToolCall,
+        Usage, UserMessage,
+    },
+    model::{ModelError, ModelErrorKind, ModelRequest, ReplyEvent},
+    time::Timestamp,
+    tool::{CallCheck, ToolOutcome, ToolSpec},
+};
+use serde_json::{json, value::RawValue};
+use uuid::Uuid;
+
+/// Plays the host. Saves the log as text, so that everything goes through JSON once.
+struct Rig {
+    agent: Agent,
+    setup: Setup,
+    log: Vec<String>,
+    now: Timestamp,
+    events: Vec<Event>,
+    actions: Vec<Action>,
+}
+
+const SESSION: SessionId = SessionId(Uuid::from_u128(1));
+
+fn setup() -> Setup {
+    let tool = |name: &str| ToolSpec {
+        name: name.into(),
+        description: format!("Does {name}."),
+        parameters: json!({"type": "object"}),
+    };
+    Setup {
+        system: "You are Kedge.".into(),
+        tools: Arc::from([tool("shell"), tool("read"), tool("edit")]),
+        limits: Limits::default(),
+    }
+}
+
+fn model(name: &str) -> ModelChoice {
+    ModelChoice {
+        model: name.into(),
+        effort: None,
+        max_input_tokens: 1_000_000,
+        accepts_images: true,
+    }
+}
+
+fn id(number: u128) -> PromptId {
+    PromptId(Uuid::from_u128(number))
+}
+
+fn say(number: u128, text: &str, delivery: Delivery) -> Input {
+    Input::Prompt(Prompt {
+        id: id(number),
+        message: UserMessage {
+            author: match delivery {
+                Delivery::Note => Author::Kedge,
+                _ => Author::User,
+            },
+            parts: vec![Part::Text(text.into())],
+        },
+        delivery,
+        model: None,
+        extra: json!({ "number": number }),
+    })
+}
+
+fn call(name: &str, arguments: &str) -> AssistantPart {
+    AssistantPart::ToolCall(ToolCall {
+        // Like some servers, it doesn't care about unique IDs.
+        id: "call_0".into(),
+        name: name.into(),
+        arguments: arguments.into(),
+    })
+}
+
+fn text(text: &str) -> AssistantPart {
+    AssistantPart::Text(text.into())
+}
+
+fn error(kind: ModelErrorKind, retry_after: Option<u64>) -> ModelError {
+    ModelError {
+        kind,
+        message: format!("{kind:?}"),
+        retry_after: retry_after.map(Duration::from_secs),
+    }
+}
+
+fn outcome(text: &str, is_error: bool) -> ToolOutcome {
+    ToolOutcome {
+        parts: vec![Part::Text(text.into())],
+        is_error,
+        ..ToolOutcome::default()
+    }
+}
+
+impl Rig {
+    /// Released and ready.
+    fn new() -> Self {
+        Self::with(setup())
+    }
+
+    fn with(setup: Setup) -> Self {
+        let now = Timestamp(1_000_000);
+        let (agent, step) = Agent::new(SESSION, model("m"), setup.clone(), 7, now);
+        let mut rig = Self {
+            agent,
+            setup,
+            log: Vec::new(),
+            now,
+            events: Vec::new(),
+            actions: Vec::new(),
+        };
+        rig.save(&step.records);
+        rig.send(Input::Release).unwrap();
+        rig
+    }
+
+    fn save(&mut self, records: &[Entry]) {
+        let lines = records.iter().map(|it| serde_json::to_string(it).unwrap());
+        self.log.extend(lines);
+    }
+
+    fn send(&mut self, input: Input) -> Result<Taken, Refusal> {
+        self.now.0 += 10;
+        let step = self.agent.handle(self.now, input);
+        self.save(&step.records);
+        let Output {
+            answer,
+            events,
+            actions,
+        } = step.output;
+        self.events.extend(events);
+        self.actions.extend(actions);
+        // Whoever reads the log now must know exactly as much.
+        let (restored, _) = self.restored();
+        let running = |agent: &Agent| agent.saved_state()["calls"].to_string();
+        if !running(&self.agent).contains("Started") {
+            assert_eq!(restored.saved_state(), self.agent.saved_state());
+        }
+        answer
+    }
+
+    fn entries(&self) -> Vec<Entry> {
+        let lines = self.log.iter();
+        lines.map(|it| serde_json::from_str(it).unwrap()).collect()
+    }
+
+    fn restored(&self) -> (Agent, kedge_core::agent::Step) {
+        let entries = self.entries();
+        let mut prompts: Vec<KnownPrompt> = Vec::new();
+        for entry in &entries {
+            match &entry.record {
+                Record::PromptAccepted(prompt) => {
+                    prompts.retain(|known| known.id != prompt.id);
+                    prompts.push(KnownPrompt {
+                        id: prompt.id,
+                        hash: KnownPrompt::hash_of(&prompt.message),
+                        removed: false,
+                    });
+                }
+                Record::PromptRemoved { id } => {
+                    let known = prompts.iter_mut().find(|known| known.id == *id);
+                    known.unwrap().removed = true;
+                }
+                _ => {}
+            }
+        }
+        let last_stretch = entries
+            .iter()
+            .rposition(|entry| matches!(entry.record, Record::StretchStarted(_)));
+        let saved = Saved {
+            prompts,
+            entries: entries[last_stretch.unwrap_or(0)..].to_vec(),
+        };
+        Agent::restore(SESSION, saved, self.setup.clone(), 8, self.now).unwrap()
+    }
+
+    /// The host dies and comes back.
+    fn crash(&mut self) {
+        let (agent, step) = self.restored();
+        self.agent = agent;
+        self.save(&step.records);
+        self.events = step.output.events;
+        self.actions.clear();
+        self.send(Input::Release).unwrap();
+    }
+
+    fn wait(&mut self, time: Duration) {
+        self.now = self.now + time;
+        self.send(Input::Wake).unwrap();
+    }
+
+    /// The first action that fits. It's done after that.
+    fn take<T>(&mut self, pick: impl Fn(&Action) -> Option<T>) -> Option<T> {
+        let index = self.actions.iter().position(|it| pick(it).is_some())?;
+        pick(&self.actions.remove(index))
+    }
+
+    fn ask(&mut self) -> (RequestId, ModelRequest) {
+        self.take(|action| match action {
+            Action::Ask { id, request } => Some((*id, request.clone())),
+            _ => None,
+        })
+        .expect("nobody asks the model")
+    }
+
+    fn asks_nothing(&self) -> bool {
+        let is_ask = |action: &Action| matches!(action, Action::Ask { .. });
+        !self.actions.iter().any(is_ask)
+    }
+
+    fn answer(&mut self, request: RequestId, parts: Vec<AssistantPart>, stop: StopReason) {
+        let reply = AssistantMessage {
+            model: self.agent.model().model.clone(),
+            parts,
+            native: None,
+            stop,
+            usage: None,
+        };
+        let event = ReplyEvent::Finished(Box::new(reply));
+        self.send(Input::Reply { request, event }).unwrap();
+    }
+
+    /// Answers the request that was just made, and returns what the model had got.
+    fn reply(&mut self, parts: Vec<AssistantPart>) -> Vec<String> {
+        let (request, sent) = self.ask();
+        self.answer(request, parts, StopReason::EndTurn);
+        readable(&sent)
+    }
+
+    fn refuse(&mut self) -> Vec<String> {
+        let (request, sent) = self.ask();
+        self.answer(request, vec![text("No.")], StopReason::Refusal);
+        readable(&sent)
+    }
+
+    fn check(&mut self, read_only: bool, needs_approval: Option<&str>) -> ExecutionId {
+        let work = self.take(|action| match action {
+            Action::Check(work) => Some(work.clone()),
+            _ => None,
+        });
+        let work = work.expect("nothing to check");
+        let check = CallCheck {
+            title: format!("{} {}", work.tool, work.arguments),
+            read_only,
+            needs_approval: needs_approval.map(str::to_owned),
+        };
+        let call = work.call;
+        let check = Ok(check);
+        self.send(Input::Checked { call, check }).unwrap();
+        call
+    }
+
+    fn runs(&mut self) -> Vec<Work> {
+        std::iter::from_fn(|| {
+            self.take(|action| match action {
+                Action::Run(work) => Some(work.clone()),
+                _ => None,
+            })
+        })
+        .collect()
+    }
+
+    fn ran(&mut self, call: ExecutionId, outcome: ToolOutcome) {
+        self.send(Input::Ran { call, outcome }).unwrap();
+    }
+
+    /// One reply with one call that changes something, and its outcome.
+    fn step(&mut self, arguments: &str, result: ToolOutcome) -> Vec<String> {
+        let sent = self.reply(vec![call("shell", arguments)]);
+        let call = self.check(false, None);
+        assert_eq!(self.runs().len(), 1);
+        self.ran(call, result);
+        sent
+    }
+
+    fn ends(&self) -> Vec<(PromptId, TurnEnd)> {
+        let ends = self.events.iter().filter_map(|event| match event {
+            Event::TurnEnded { turn, end, .. } => Some((*turn, end.clone())),
+            _ => None,
+        });
+        ends.collect()
+    }
+
+    fn turn(&self, number: u128) -> Turn {
+        Turn::from_entries(id(number), self.entries()).unwrap()
+    }
+}
+
+/// A line for each message.
+fn readable(request: &ModelRequest) -> Vec<String> {
+    let texts = |parts: &[Part]| {
+        let texts = parts.iter().map(|part| match part {
+            Part::Text(text) => text.clone(),
+            Part::Image { .. } => "(image)".into(),
+        });
+        texts.collect::<Vec<_>>().join(" ")
+    };
+    let history = request.history.iter().map(|message| match &**message {
+        Message::User(message) => format!("{:?}: {}", message.author, texts(&message.parts)),
+        Message::ToolResult(result) => {
+            let error = if result.is_error { "!" } else { "" };
+            format!("Result{error}: {}", texts(&result.parts))
+        }
+        Message::Assistant(reply) => {
+            let parts = reply.parts.iter().map(|part| match part {
+                AssistantPart::Text(text) => text.clone(),
+                AssistantPart::Thinking(text) => format!("({text})"),
+                AssistantPart::ToolCall(call) => format!("{}{}", call.name, call.arguments),
+            });
+            format!("Model: {}", parts.collect::<Vec<_>>().join(" "))
+        }
+    });
+    history.collect()
+}
+
+#[test]
+fn prompts_run_one_after_another_and_only_once() {
+    let mut rig = Rig::new();
+    let first = say(1, "first", Delivery::Queue);
+    assert_eq!(rig.send(first.clone()), Ok(Taken::Done));
+    rig.send(say(2, "second", Delivery::Queue)).unwrap();
+    rig.send(say(3, "third", Delivery::Queue)).unwrap();
+
+    // The acknowledgement got lost, so the client sends them again.
+    assert_eq!(rig.send(first.clone()), Ok(Taken::Already));
+    let second = say(2, "second", Delivery::Queue);
+    assert_eq!(rig.send(second), Ok(Taken::Already));
+
+    // Waiting ones can still change. Others can't, and removed ones don't come back.
+    rig.send(say(2, "second, but better", Delivery::Queue))
+        .unwrap();
+    rig.send(Input::RemovePrompt(id(3))).unwrap();
+    let third = say(3, "third", Delivery::Queue);
+    assert_eq!(rig.send(third), Err(Refusal::Removed));
+    let changed = say(1, "first, but better", Delivery::Queue);
+    assert_eq!(rig.send(changed), Err(Refusal::AlreadyStarted));
+    let removal = rig.send(Input::RemovePrompt(id(1)));
+    assert_eq!(removal, Err(Refusal::AlreadyStarted));
+
+    assert_eq!(rig.reply(vec![text("one")]), ["User: first"]);
+    let sent = rig.reply(vec![text("two")]);
+    assert_eq!(
+        sent,
+        ["User: first", "Model: one", "User: second, but better"]
+    );
+    assert_eq!(
+        rig.ends(),
+        [(id(1), TurnEnd::Completed), (id(2), TurnEnd::Completed)]
+    );
+    assert!(rig.asks_nothing() && !rig.agent.is_unfinished());
+    assert_eq!(rig.send(first), Ok(Taken::Already));
+}
+
+#[test]
+fn waiting_prompts_can_be_put_in_another_order() {
+    let mut rig = Rig::new();
+    for number in 1..=4 {
+        rig.send(say(number, "x", Delivery::Queue)).unwrap();
+    }
+    // One is running already, one is named twice and one not at all.
+    rig.send(Input::OrderPrompts(vec![id(4), id(1), id(4), id(3)]))
+        .unwrap();
+    let waiting: Vec<_> = rig.agent.waiting().iter().map(|it| it.id).collect();
+    assert_eq!(waiting, [id(4), id(3), id(2)]);
+
+    // Only one that nothing stands in the way of can start right away.
+    let start = rig.send(Input::StartPrompt(id(2)));
+    assert_eq!(start, Err(Refusal::Busy));
+    rig.send(Input::Hold).unwrap();
+    rig.reply(vec![text("done")]);
+    rig.send(Input::StartPrompt(id(2))).unwrap();
+    rig.send(Input::Release).unwrap();
+    assert_eq!(rig.agent.turn(), Some(id(2)));
+}
+
+#[test]
+fn steering_takes_over_at_the_end_of_the_step() {
+    let mut rig = Rig::new();
+    rig.send(say(1, "build it", Delivery::Queue)).unwrap();
+    rig.reply(vec![call("shell", "{}")]);
+    let running = rig.check(false, None);
+    rig.send(say(2, "later", Delivery::Queue)).unwrap();
+    rig.send(say(3, "wait, use make", Delivery::Steer)).unwrap();
+    rig.send(say(4, "An extension was rolled back.", Delivery::Note))
+        .unwrap();
+    assert!(rig.asks_nothing());
+
+    rig.ran(running, outcome("built", false));
+    let sent = rig.reply(vec![text("ok, make")]);
+    assert_eq!(
+        sent[2..],
+        [
+            "Result: built",
+            "User: wait, use make",
+            "Kedge: An extension was rolled back."
+        ]
+    );
+    assert_eq!(
+        rig.ends(),
+        [(id(1), TurnEnd::Steered), (id(3), TurnEnd::Completed)]
+    );
+    assert_eq!(rig.agent.turn(), Some(id(2)));
+}
+
+#[test]
+fn a_note_waits_for_a_reason_to_ask() {
+    let mut rig = Rig::new();
+    rig.send(say(1, "The new version runs.", Delivery::Note))
+        .unwrap();
+    assert!(rig.asks_nothing() && !rig.agent.is_unfinished());
+    rig.crash();
+    rig.send(say(2, "hi", Delivery::Queue)).unwrap();
+    let sent = rig.reply(vec![text("hello")]);
+    assert_eq!(sent, ["User: hi", "Kedge: The new version runs."]);
+}
+
+#[test]
+fn stopping_keeps_what_was_said_and_waits_for_what_runs() {
+    let mut rig = Rig::new();
+    rig.send(say(1, "tell me", Delivery::Queue)).unwrap();
+    rig.send(say(2, "and then", Delivery::Queue)).unwrap();
+    let (request, _) = rig.ask();
+    for event in [
+        ReplyEvent::Thinking("hm".into()),
+        ReplyEvent::Text("Once upon".into()),
+        ReplyEvent::ToolCallStarted {
+            id: "a".into(),
+            name: "shell".into(),
+        },
+    ] {
+        rig.send(Input::Reply { request, event }).unwrap();
+    }
+    rig.send(Input::Stop { turn: id(1) }).unwrap();
+    assert!(
+        rig.take(|it| matches!(it, Action::Abort { .. }).then_some(()))
+            .is_some()
+    );
+    assert_eq!(rig.ends(), [(id(1), TurnEnd::Stopped)]);
+    // The other one stays where it is, also after a restart, until the user wants it.
+    rig.crash();
+    assert!(rig.asks_nothing() && !rig.agent.is_unfinished());
+    // A client that sends it again may only have missed the answer.
+    let again = rig.send(say(2, "and then", Delivery::Queue));
+    assert_eq!(again, Ok(Taken::Already));
+    assert!(rig.asks_nothing());
+    rig.send(Input::StartPrompt(id(2))).unwrap();
+    assert_eq!(rig.send(Input::StartPrompt(id(2))), Ok(Taken::Already));
+
+    let sent = rig.reply(vec![call("shell", "{}"), call("shell", "{\"a\":1}")]);
+    assert_eq!(sent[1], "Model: (hm) Once upon");
+    assert!(sent[2].starts_with("Kedge: The user stopped you here."));
+    assert_eq!(sent[3], "User: and then");
+
+    // Now with a command that takes its time to stop.
+    let running = rig.check(false, None);
+    rig.send(Input::Stop { turn: id(2) }).unwrap();
+    assert_eq!(rig.agent.turn(), Some(id(2)));
+    let cancel = rig.take(|it| match it {
+        Action::Cancel { call } => Some(*call),
+        _ => None,
+    });
+    assert_eq!(cancel, Some(running));
+    // Whoever sends something while it stops wants to go on with that.
+    rig.send(say(3, "something else", Delivery::Queue)).unwrap();
+    rig.ran(running, outcome("half of it", false));
+
+    let sent = rig.reply(vec![text("fine")]);
+    assert!(sent[5].starts_with("Result!: half of it The user stopped this"));
+    assert!(sent[6].starts_with("Result!: Not run"));
+    assert_eq!(sent.last().unwrap(), "User: something else");
+    let stop = rig.send(Input::Stop { turn: id(2) });
+    assert_eq!(stop, Err(Refusal::NotRunning));
+}
+
+#[test]
+fn a_command_that_ignores_the_stop_doesnt_hold_up_the_turn() {
+    let mut rig = Rig::new();
+    rig.send(say(1, "go", Delivery::Queue)).unwrap();
+    rig.reply(vec![call("shell", "{}")]);
+    let running = rig.check(false, None);
+    rig.send(Input::Stop { turn: id(1) }).unwrap();
+    rig.wait(Duration::from_secs(19));
+    assert_eq!(rig.agent.status(), Status::Working);
+    rig.wait(Duration::from_secs(1));
+    assert_eq!(rig.agent.status(), Status::Idle);
+    let late = Input::Ran {
+        call: running,
+        outcome: outcome("oh", false),
+    };
+    assert_eq!(rig.send(late), Ok(Taken::TooLate));
+}
+
+#[test]
+fn an_approval_survives_a_restart_and_is_answered_once() {
+    let mut rig = Rig::new();
+    rig.send(say(1, "clean up", Delivery::Queue)).unwrap();
+    rig.reply(vec![call("shell", "{\"rm\":1}"), call("shell", "{}")]);
+    let question = rig.check(false, Some("It deletes files."));
+    assert_eq!(rig.agent.status(), Status::NeedsApproval);
+    assert!(rig.runs().is_empty());
+
+    rig.crash();
+    let open = rig.agent.questions();
+    assert_eq!(open[0].id, question);
+    assert_eq!(
+        open[0].state,
+        CallState::NeedsApproval {
+            reason: "It deletes files.".into()
+        }
+    );
+    let approve = Input::Decide {
+        call: question,
+        decision: Decision::Approve,
+    };
+    rig.send(approve.clone()).unwrap();
+    assert_eq!(rig.runs()[0].call, question);
+    assert_eq!(rig.send(approve), Err(Refusal::NotOpen));
+    rig.ran(question, outcome("gone", false));
+
+    let other = rig.check(false, Some("Also this one."));
+    rig.send(Input::Decide {
+        call: other,
+        decision: Decision::Deny {
+            message: Some("Keep it.".into()),
+        },
+    })
+    .unwrap();
+    assert!(rig.runs().is_empty());
+    let sent = rig.reply(vec![text("ok")]);
+    assert_eq!(sent[2], "Result: gone");
+    assert!(sent[3].ends_with("the user didn't allow it. They say: Keep it."));
+}
+
+#[test]
+fn only_reading_happens_side_by_side() {
+    let mut setup = setup();
+    setup.limits.parallel_calls = 2;
+    let mut rig = Rig::with(setup);
+    rig.send(say(1, "go", Delivery::Queue)).unwrap();
+    let read = |number: u8| call("read", &format!("{{\"n\":{number}}}"));
+    let calls = vec![read(1), read(2), read(3), call("edit", "{}"), read(4)];
+    rig.reply(calls);
+
+    let (first, second) = (rig.check(true, None), rig.check(true, None));
+    assert_eq!(rig.runs().len(), 2);
+    let third = rig.check(true, None);
+    assert!(rig.runs().is_empty(), "no more than two at once");
+    rig.ran(second, outcome("2", false));
+    assert_eq!(rig.runs()[0].call, third);
+    // The edit is checked, but it waits until nobody reads any more.
+    let edit = rig.check(false, None);
+    rig.ran(first, outcome("1", false));
+    assert!(rig.runs().is_empty());
+    rig.ran(third, outcome("3", false));
+    assert_eq!(rig.runs()[0].call, edit);
+    // What comes after the edit isn't even checked before the edit is done.
+    let is_check = |action: &Action| matches!(action, Action::Check(_));
+    assert!(!rig.actions.iter().any(is_check));
+    rig.ran(edit, outcome("edited", false));
+    let fourth = rig.check(true, None);
+    rig.ran(fourth, outcome("4", false));
+
+    // The model gets the results in its own order.
+    let sent = rig.reply(vec![text("done")]);
+    let results = [
+        "Result: 1",
+        "Result: 2",
+        "Result: 3",
+        "Result: edited",
+        "Result: 4",
+    ];
+    assert_eq!(sent[2..], results);
+}
+
+#[test]
+fn calls_that_cant_run_go_back_to_the_model() {
+    let mut rig = Rig::new();
+    rig.send(say(1, "go", Delivery::Queue)).unwrap();
+    let (request, _) = rig.ask();
+    let calls = vec![
+        call("edit", "{\"path\": \"a"),
+        call("fly", "{}"),
+        call("edit", "[1]"),
+        call("edit", "{}"),
+    ];
+    rig.answer(request, calls, StopReason::OutputLimit);
+    assert!(rig.actions.is_empty() || !rig.asks_nothing());
+    let sent = rig.reply(vec![text("sorry")]);
+    assert!(sent[2].starts_with("Result!: Not run: the arguments aren't a valid JSON object"));
+    assert!(sent[3].contains("there's no tool called \"fly\". You have: shell, read, edit."));
+    assert!(sent[4].starts_with("Result!: Not run: the arguments"));
+    assert!(sent[5].contains("your reply hit the output limit in the middle of this call"));
+}
+
+#[test]
+fn a_model_that_keeps_hitting_the_output_limit_goes_on_only_a_few_times() {
+    let book = || text("blah");
+    let file = || call("edit", "{\"content\": \"bla");
+    for part in [book, file] {
+        let mut rig = Rig::new();
+        rig.send(say(1, "write a book", Delivery::Queue)).unwrap();
+        let cut_off = |rig: &mut Rig| {
+            let (request, sent) = rig.ask();
+            rig.answer(request, vec![part()], StopReason::OutputLimit);
+            readable(&sent).pop().unwrap()
+        };
+        cut_off(&mut rig);
+        for _ in 0..3 {
+            assert!(cut_off(&mut rig).contains("hit the output limit"));
+        }
+        let (_, end) = rig.ends().pop().unwrap();
+        let is_limit = |failure: &Failure| failure.kind == FailureKind::OutputLimit;
+        assert!(matches!(&end, TurnEnd::Failed(failure) if is_limit(failure)));
+        // Many servers reject a request that ends with a reply.
+        rig.send(Input::Resume { turn: id(1) }).unwrap();
+        assert!(cut_off(&mut rig).contains("hit the output limit"));
+    }
+}
+
+#[test]
+fn a_command_that_ran_when_kedge_died_is_never_repeated() {
+    let mut rig = Rig::new();
+    rig.send(say(1, "deploy", Delivery::Queue)).unwrap();
+    rig.reply(vec![call("read", "{}"), call("shell", "{}")]);
+    let read = rig.check(true, None);
+    rig.ran(read, outcome("fine", false));
+    let deploy = rig.check(false, None);
+    assert_eq!(rig.runs()[1].call, deploy);
+
+    rig.crash();
+    assert!(rig.runs().is_empty());
+    let sent = rig.reply(vec![text("let me look")]);
+    assert_eq!(sent[2], "Result: fine");
+    assert!(sent[3].starts_with("Result!: Outcome unknown"));
+}
+
+#[test]
+fn failed_requests_wait_longer_each_time_until_the_budget_is_used_up() {
+    let mut setup = setup();
+    setup.limits.retries = 3;
+    let mut rig = Rig::with(setup);
+    rig.send(say(1, "go", Delivery::Queue)).unwrap();
+    rig.send(say(2, "next", Delivery::Queue)).unwrap();
+
+    let mut waits = Vec::new();
+    for retry_after in [None, Some(30), None] {
+        let (request, _) = rig.ask();
+        let error = error(ModelErrorKind::RateLimited, retry_after);
+        rig.send(Input::ReplyFailed { request, error }).unwrap();
+        assert!(rig.asks_nothing());
+        // The time until then survives a restart.
+        rig.crash();
+        assert!(rig.asks_nothing());
+        let at = rig.take(|action| match action {
+            Action::Wake { at } => Some(*at),
+            _ => None,
+        });
+        let wait = at.unwrap().since(rig.now);
+        waits.push(wait.as_secs_f64());
+        rig.wait(wait);
+    }
+    assert!((0.9..1.2).contains(&waits[0]), "{waits:?}");
+    assert!((29.9..33.1).contains(&waits[1]), "{waits:?}");
+    assert!((3.9..4.5).contains(&waits[2]), "{waits:?}");
+
+    let (request, _) = rig.ask();
+    let error = error(ModelErrorKind::Unavailable, None);
+    rig.send(Input::ReplyFailed { request, error }).unwrap();
+    assert_eq!(rig.agent.status(), Status::Failed);
+    assert!(rig.asks_nothing(), "the next prompt would only fail too");
+
+    // Going on repeats the same turn with a fresh budget.
+    rig.send(Input::Resume { turn: id(1) }).unwrap();
+    assert_eq!(rig.reply(vec![text("ok")]), ["User: go"]);
+    assert_eq!(rig.agent.turn(), Some(id(2)));
+    // The failure stays visible.
+    let items = rig.turn(1).items;
+    let [Item::Failed(failure), Item::Text { .. }] = &items[..] else {
+        panic!("{items:?}");
+    };
+    assert_eq!(failure.kind, FailureKind::Unavailable);
+    let resume = rig.send(Input::Resume { turn: id(1) });
+    assert_eq!(resume, Err(Refusal::NotResumable));
+}
+
+#[test]
+fn a_reply_that_breaks_off_is_taken_back() {
+    let mut rig = Rig::new();
+    rig.send(say(1, "go", Delivery::Queue)).unwrap();
+    let (request, _) = rig.ask();
+    let event = ReplyEvent::Text("Hel".into());
+    rig.send(Input::Reply { request, event }).unwrap();
+    assert_eq!(rig.agent.unsaved_items().len(), 1);
+    let error = error(ModelErrorKind::Connection, None);
+    rig.send(Input::ReplyFailed { request, error }).unwrap();
+    let dropped = rig.events.iter().find_map(|event| match event {
+        Event::ItemsDropped { parts, .. } => Some(parts.len()),
+        _ => None,
+    });
+    assert_eq!(dropped, Some(1));
+    assert!(rig.agent.unsaved_items().is_empty());
+    // A late piece of the old stream changes nothing.
+    let event = ReplyEvent::Text("lo".into());
+    let late = rig.send(Input::Reply { request, event });
+    assert_eq!(late, Ok(Taken::TooLate));
+}
+
+#[test]
+fn an_agent_that_repeats_itself_gets_a_hint_and_then_an_end() {
+    let mut rig = Rig::new();
+    rig.send(say(1, "fix it", Delivery::Queue)).unwrap();
+    for _ in 0..5 {
+        rig.step("{\"make\":1}", outcome("error", true));
+    }
+    let sent = rig.step("{\"make\":1}", outcome("error", true));
+    let hint = sent.last().unwrap();
+    assert!(hint.starts_with("Kedge: You've now made the same `shell` call 5 times in a row"));
+    let sent = rig.step("{\"make\":1}", outcome("error", true));
+    assert_eq!(sent.last().unwrap(), "Result!: error", "one hint is enough");
+    rig.step("{\"make\":1}", outcome("error", true));
+    let (_, end) = rig.ends().pop().unwrap();
+    assert!(matches!(end, TurnEnd::Failed(failure) if failure.kind == FailureKind::Repeating));
+
+    // The same call isn't a problem as long as it works or anything else happens in between.
+    rig.send(say(2, "watch it", Delivery::Queue)).unwrap();
+    for number in 0..12 {
+        rig.step("{\"ps\":1}", outcome("running", number % 3 == 0));
+    }
+    assert_eq!(rig.agent.turn(), Some(id(2)));
+}
+
+#[test]
+fn a_full_context_is_cleared_first_and_summarised_only_if_necessary() {
+    let mut setup = setup();
+    setup.limits.context = 10_000;
+    let mut rig = Rig::with(setup);
+    rig.send(say(1, "find the bug", Delivery::Queue)).unwrap();
+
+    // 2,000 tokens each. The fifth doesn't fit any more.
+    let output = "x".repeat(7_000);
+    let mut before = Vec::new();
+    for number in 0..5 {
+        let sent = rig.step(&format!("{{\"n\":{number}}}"), outcome(&output, false));
+        assert!(sent.starts_with(&before), "a stretch only grows");
+        before = sent;
+    }
+    let (request, sent) = rig.ask();
+    let sent = readable(&sent);
+    assert_eq!(sent.len(), 11);
+    assert_eq!(sent[0], "User: find the bug");
+    let cleared = |line: &&String| line.contains("7 KB of old output cleared");
+    assert_eq!(sent.iter().filter(cleared).count(), 3);
+    assert!(sent[8].len() > 7_000 && sent[10].len() > 7_000);
+    let stretch = rig.turn(1).items.into_iter().rev().find_map(|item| {
+        let Item::FreshStretch { why, cleared, .. } = item else {
+            return None;
+        };
+        Some((why, cleared))
+    });
+    assert_eq!(stretch, Some((StretchReason::Full, 3)));
+
+    // What the model writes itself can't be cleared, so now it needs a summary.
+    let long = "y".repeat(9_000);
+    let parts = |number: u8| vec![text(&long), call("shell", &format!("{{\"b\":{number}}}"))];
+    rig.answer(request, parts(0), StopReason::ToolCalls);
+    for number in 1..=3 {
+        let running = rig.check(false, None);
+        rig.ran(running, outcome("ok", false));
+        if number < 3 {
+            rig.reply(parts(number));
+        }
+    }
+    rig.crash();
+    let (request, sent) = rig.ask();
+    assert!(
+        readable(&sent)
+            .last()
+            .unwrap()
+            .contains("Write a summary that replaces everything")
+    );
+    rig.answer(request, vec![text("It's in line 7.")], StopReason::EndTurn);
+    let sent = rig.reply(vec![text("fixed")]);
+    assert_eq!(sent[0], "User: find the bug");
+    assert!(sent[1].contains("It's in line 7."));
+    assert!(sent[2].starts_with("Model: yyy"));
+    assert_eq!(rig.ends(), [(id(1), TurnEnd::Completed)]);
+}
+
+#[test]
+fn the_size_of_a_request_comes_from_the_server_if_it_says_so() {
+    let mut setup = setup();
+    setup.limits.context = 10_000;
+    let mut rig = Rig::with(setup);
+    rig.send(say(1, "go", Delivery::Queue)).unwrap();
+    let (request, _) = rig.ask();
+    let reply = AssistantMessage {
+        model: "m".into(),
+        parts: vec![call("shell", "{}")],
+        native: None,
+        stop: StopReason::ToolCalls,
+        usage: Some(Usage {
+            input: 9_000,
+            output: 900,
+            ..Usage::default()
+        }),
+    };
+    let event = ReplyEvent::Finished(Box::new(reply));
+    rig.send(Input::Reply { request, event }).unwrap();
+    assert_eq!(rig.agent.context().used, 9_900);
+    let running = rig.check(false, None);
+    rig.ran(running, outcome(&"x".repeat(700), false));
+    // 200 tokens more are too many, although the text alone is tiny.
+    let is_stretch = |event: &&Event| {
+        matches!(
+            event,
+            Event::ItemAdded {
+                item: Item::FreshStretch { .. },
+                ..
+            }
+        )
+    };
+    assert_eq!(rig.events.iter().filter(is_stretch).count(), 1);
+}
+
+#[test]
+fn a_server_that_counts_more_than_we_do_doesnt_cause_a_stretch_for_every_step() {
+    let mut setup = setup();
+    setup.limits.context = 20_000;
+    let mut rig = Rig::with(setup);
+    rig.send(say(1, "go", Delivery::Queue)).unwrap();
+    for number in 0..40 {
+        let (request, sent) = rig.ask();
+        let bytes = readable(&sent).concat().len() as u64;
+        let reply = AssistantMessage {
+            model: "m".into(),
+            parts: vec![call("shell", &format!("{{\"n\":{number}}}"))],
+            native: None,
+            stop: StopReason::ToolCalls,
+            // Like for base64. We estimate less than a third of a token for each byte.
+            usage: Some(Usage {
+                input: bytes,
+                ..Usage::default()
+            }),
+        };
+        let event = ReplyEvent::Finished(Box::new(reply));
+        rig.send(Input::Reply { request, event }).unwrap();
+        let running = rig.check(false, None);
+        rig.ran(running, outcome(&"x".repeat(1_500), false));
+    }
+    let is_stretch = |item: &&Item| matches!(item, Item::FreshStretch { .. });
+    let stretches = rig.turn(1).items.iter().filter(is_stretch).count();
+    assert!(
+        (2..=8).contains(&stretches),
+        "{stretches} stretches in 40 steps"
+    );
+}
+
+#[test]
+fn a_request_that_the_server_finds_too_long_gets_shorter() {
+    let mut rig = Rig::new();
+    rig.send(say(1, "read all", Delivery::Queue)).unwrap();
+    let output = "x".repeat(40_000);
+    for number in 0..6 {
+        rig.step(&format!("{{\"n\":{number}}}"), outcome(&output, false));
+    }
+    let too_long = |rig: &mut Rig| {
+        let (request, sent) = rig.ask();
+        let error = error(ModelErrorKind::InputTooLong, None);
+        rig.send(Input::ReplyFailed { request, error }).unwrap();
+        readable(&sent).concat().len()
+    };
+    // Once it's short enough, it goes on. The next time, all this starts over.
+    too_long(&mut rig);
+    rig.step("{\"n\":6}", outcome(&output, false));
+    let mut sizes = Vec::new();
+    let end = loop {
+        if let Some((_, end)) = rig.ends().pop() {
+            break end;
+        }
+        sizes.push(too_long(&mut rig));
+    };
+    assert!(matches!(end, TurnEnd::Failed(failure) if failure.kind == FailureKind::InputTooLong));
+    assert_eq!(sizes.len(), 5);
+    assert!(sizes.is_sorted_by(|a, b| a > b), "{sizes:?}");
+}
+
+#[test]
+fn a_huge_system_prompt_doesnt_keep_outputs_from_being_cut() {
+    let mut setup = setup();
+    setup.limits.context = 10_000;
+    // 7,000 tokens. That's more than a fresh stretch should have altogether.
+    setup.system = "x".repeat(24_500).into();
+    let mut rig = Rig::with(setup);
+    rig.send(say(1, "go", Delivery::Queue)).unwrap();
+    rig.step("{}", outcome(&"y".repeat(100_000), false));
+    let sent = rig.reply(vec![text("ok")]);
+    assert!(sent[2].contains("left out to save space") && sent[2].len() < 2_200);
+}
+
+#[test]
+fn a_rejected_history_can_be_repaired() {
+    let mut rig = Rig::new();
+    let image = Part::Image {
+        blob: BlobId("00".into()),
+        media_type: "image/png".into(),
+    };
+    rig.send(say(1, "look", Delivery::Queue)).unwrap();
+    let (request, _) = rig.ask();
+    let native = NativeReply {
+        api: "x".into(),
+        body: Arc::from(RawValue::from_string("[1.0]".into()).unwrap()),
+    };
+    let reply = AssistantMessage {
+        model: "m".into(),
+        parts: vec![call("read", "{}")],
+        native: Some(native),
+        stop: StopReason::ToolCalls,
+        usage: None,
+    };
+    let event = ReplyEvent::Finished(Box::new(reply));
+    rig.send(Input::Reply { request, event }).unwrap();
+    let read = rig.check(true, None);
+    let mut picture = outcome("a picture", false);
+    picture.parts.push(image);
+    rig.ran(read, picture);
+
+    let reject = |rig: &mut Rig| {
+        let (request, sent) = rig.ask();
+        let error = error(ModelErrorKind::Rejected, None);
+        rig.send(Input::ReplyFailed { request, error }).unwrap();
+        assert_eq!(rig.agent.status(), Status::Failed);
+        rig.send(Input::Resume { turn: id(1) }).unwrap();
+        sent
+    };
+    assert_eq!(readable(&reject(&mut rig))[2], "Result: a picture (image)");
+    let sent = reject(&mut rig);
+    assert!(readable(&sent)[2].contains("a picture [An image was here."));
+    let Message::Assistant(reply) = &*sent.history[1] else {
+        panic!("not a reply");
+    };
+    assert!(reply.native.is_none());
+}
+
+#[test]
+fn what_a_model_has_refused_goes_out_when_it_refuses_again() {
+    let mut rig = Rig::new();
+    rig.send(say(1, "check it", Delivery::Queue)).unwrap();
+    rig.step("{}", outcome("an exploit", false));
+    rig.refuse();
+    assert_eq!(rig.ends(), [(id(1), TurnEnd::Refused)]);
+
+    // The user may want to talk about it, so the model still gets everything.
+    rig.send(say(2, "go on", Delivery::Queue)).unwrap();
+    let sent = rig.refuse();
+    assert_eq!(
+        sent[2..],
+        ["Result: an exploit", "Model: No.", "User: go on"]
+    );
+    // It refuses again, so it gets another try without that.
+    let sent = rig.refuse();
+    assert_eq!(sent[..2], ["User: check it", "Model: shell{}"]);
+    assert!(sent[2].starts_with("Result: [Removed, because you declined"));
+    assert!(sent[3].starts_with("Kedge: You declined to go on here."));
+    assert_eq!(sent[4..], ["User: go on"]);
+    // This time it's about something new.
+    assert_eq!(rig.ends()[1..], [(id(2), TurnEnd::Refused)]);
+    let items = rig.turn(2).items;
+    let [Item::FreshStretch { why, cleared, .. }, Item::Text { .. }] = &items[..] else {
+        panic!("{items:?}");
+    };
+    assert_eq!((*why, *cleared), (StretchReason::Repair, 1));
+}
+
+#[test]
+fn a_refusal_only_counts_for_the_model_that_refused() {
+    let mut rig = Rig::new();
+    rig.send(say(1, "first", Delivery::Queue)).unwrap();
+    rig.refuse();
+    rig.send(Input::UseModel(model("n"))).unwrap();
+    rig.send(say(2, "second", Delivery::Queue)).unwrap();
+    let sent = rig.reply(vec![text("sure")]);
+    assert_eq!(sent, ["User: first", "Model: No.", "User: second"]);
+
+    // Back to the one that minds.
+    rig.send(Input::UseModel(model("m"))).unwrap();
+    rig.send(say(3, "third", Delivery::Queue)).unwrap();
+    rig.refuse();
+    let sent = rig.reply(vec![text("ok")]);
+    assert!(sent[0].starts_with("Kedge: You declined to go on here."));
+    assert_eq!(sent[1..], ["User: second", "Model: sure", "User: third"]);
+
+    // Once it has answered all the same, that isn't the reason any more.
+    rig.send(say(4, "fourth", Delivery::Queue)).unwrap();
+    rig.refuse();
+    rig.send(say(5, "fifth", Delivery::Queue)).unwrap();
+    rig.reply(vec![text("never mind")]);
+    rig.send(say(6, "sixth", Delivery::Queue)).unwrap();
+    assert!(rig.refuse().contains(&"User: fourth".to_owned()));
+    assert_eq!(rig.ends().pop(), Some((id(6), TurnEnd::Refused)));
+}
+
+#[test]
+fn after_a_restart_the_model_gets_the_same_bytes() {
+    let mut rig = Rig::new();
+    rig.send(say(1, "go", Delivery::Queue)).unwrap();
+    let (request, _) = rig.ask();
+    // Odd numbers, odd spaces and an odd order of keys.
+    let body = r#"[{"type":"thinking","signature":"Z=="},  {"input":{"b":1.0,"a":"\u00e9"}}]"#;
+    let reply = AssistantMessage {
+        model: "m".into(),
+        parts: vec![
+            AssistantPart::Thinking("é".into()),
+            call("shell", r#"{"b":1.0, "a":"é"}"#),
+        ],
+        native: Some(NativeReply {
+            api: "anthropic-messages".into(),
+            body: Arc::from(RawValue::from_string(body.into()).unwrap()),
+        }),
+        stop: StopReason::ToolCalls,
+        usage: None,
+    };
+    let event = ReplyEvent::Finished(Box::new(reply));
+    rig.send(Input::Reply { request, event }).unwrap();
+    let running = rig.check(false, None);
+    rig.ran(running, outcome("ok\r\n\u{1}", false));
+    let bytes = |request: &ModelRequest| {
+        let tools = serde_json::to_string(&*request.tools).unwrap();
+        let history = serde_json::to_string(&request.history).unwrap();
+        format!("{}{tools}{history}{}", request.system, request.cache_key)
+    };
+    let (_, before) = rig.ask();
+
+    // A new version has another system prompt. That's no reason to change what was sent.
+    rig.setup.system = "You are Kedge 2.".into();
+    rig.crash();
+    let (request, after) = rig.ask();
+    assert_eq!(bytes(&after), bytes(&before));
+    assert!(bytes(&after).contains("You are Kedge.") && bytes(&after).contains(r#""b":1.0"#));
+
+    // Other tools are a reason, because the model has to know them.
+    rig.answer(request, vec![text("done")], StopReason::EndTurn);
+    let mut tools = rig.setup.tools.to_vec();
+    tools[0].description = "Does it better.".into();
+    rig.setup.tools = tools.into();
+    rig.crash();
+    rig.send(say(2, "more", Delivery::Queue)).unwrap();
+    let (_, sent) = rig.ask();
+    assert_eq!(sent.tools[0].description, "Does it better.");
+    assert_eq!(&*sent.system, "You are Kedge 2.");
+    assert_eq!(readable(&sent).len(), 5);
+}
+
+#[test]
+fn the_model_can_change_between_steps() {
+    let mut rig = Rig::new();
+    rig.send(say(1, "go", Delivery::Queue)).unwrap();
+    let blind = ModelChoice {
+        effort: Some("high".into()),
+        accepts_images: false,
+        ..model("blind")
+    };
+    rig.send(Input::UseModel(blind)).unwrap();
+    let mut picture = outcome("", false);
+    picture.parts = vec![Part::Image {
+        blob: BlobId("00".into()),
+        media_type: "image/png".into(),
+    }];
+    rig.step("{}", picture);
+    let (request, sent) = rig.ask();
+    assert_eq!(
+        (sent.model.as_str(), sent.effort.as_deref()),
+        ("blind", Some("high"))
+    );
+    assert_eq!(
+        readable(&sent)[2],
+        "Result: [An image. You can't see images.]"
+    );
+
+    // The old model's troubles don't count for the new one.
+    let error = error(ModelErrorKind::RateLimited, Some(3600));
+    rig.send(Input::ReplyFailed { request, error }).unwrap();
+    assert!(rig.asks_nothing());
+    rig.send(Input::UseModel(model("m"))).unwrap();
+    let (request, sent) = rig.ask();
+    assert_eq!(readable(&sent)[2], "Result: (image)");
+
+    // A waiting prompt can bring its own.
+    let Input::Prompt(mut prompt) = say(2, "more", Delivery::Queue) else {
+        unreachable!();
+    };
+    prompt.model = Some(model("other"));
+    rig.send(Input::Prompt(prompt)).unwrap();
+    rig.answer(request, vec![text("done")], StopReason::EndTurn);
+    assert_eq!(rig.ask().1.model, "other");
+    let head = rig.turn(2).head;
+    assert_eq!(head.model, "other");
+    assert_eq!(head.extra, json!({ "number": 2 }));
+}
+
+#[test]
+fn a_session_on_hold_starts_nothing_and_can_be_handed_over() {
+    let mut rig = Rig::new();
+    rig.send(say(1, "go", Delivery::Queue)).unwrap();
+    rig.reply(vec![call("shell", "{}"), call("shell", "{\"b\":2}")]);
+    let running = rig.check(false, None);
+    rig.send(Input::Hold).unwrap();
+    assert!(!rig.agent.is_at_rest());
+    rig.runs();
+    rig.ran(running, outcome("asked for a handover", false));
+    assert!(rig.agent.is_at_rest() && rig.agent.is_unfinished());
+    // Prompts are still accepted.
+    rig.send(say(2, "hm", Delivery::Steer)).unwrap();
+    assert!(rig.actions.is_empty(), "{:?}", rig.actions);
+
+    // The next host goes on with the second call.
+    rig.crash();
+    let second = rig.check(false, None);
+    rig.send(Input::Hold).unwrap();
+    rig.send(Input::Interrupt).unwrap();
+    rig.ran(second, outcome("partly", false));
+    assert!(rig.agent.is_at_rest());
+    rig.send(Input::Release).unwrap();
+    let sent = rig.reply(vec![text("ok")]);
+    assert_eq!(sent[2], "Result: asked for a handover");
+    assert!(sent[3].starts_with("Result!: partly Kedge had to stop this"));
+    assert_eq!(sent[4], "User: hm");
+}

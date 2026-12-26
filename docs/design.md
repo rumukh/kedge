@@ -95,6 +95,15 @@ Kedge starts the official runtime as a separate process, asks it for the endpoin
 
 Models come from the live catalogue, never from a hard-coded list. Providers and credential sources are separate interfaces, so later providers don't touch the loop. Kedge identifies itself honestly and never imitates another client.
 
+## Agent loop
+
+- **Turns.** Every prompt starts a turn. A turn consists of steps: a reply of the model and the calls in it.
+- **While a turn runs,** a new prompt either waits for its end or steers. Then the running turn ends with its current step, and the new one takes over. The user can change, reorder and remove waiting prompts.
+- **After a turn was stopped or failed,** waiting prompts stay where they are until the user starts one or sends something new. They were written for a situation that no longer exists.
+- **Calls** run in the order in which the model wrote them. Neighbours that only read run side by side, up to eight. Broken arguments, unknown tools and a call that the output limit cut off go back to the model as errors.
+- **Failed requests** are sent again up to eight times. The wait grows from 1 second to 2 minutes and is never shorter than the server asks for. It survives a restart. After the last attempt the turn fails, and the user can resume it.
+- **Going round in circles.** After five identical calls in a row the model gets a hint. After eight that all failed, the turn ends. It also ends when four replies in a row hit the output limit before a single call was complete.
+
 ## Agent tools
 
 `shell`, `read`, `edit` and `write`, plus `ext`, a fixed entry point for tools that extensions add. Changing the tool list during a session would throw away the prompt cache on some models, so the list never changes.
@@ -105,7 +114,27 @@ Models come from the live catalogue, never from a hard-coded list. Providers and
 
 ## Context
 
-The default budget is 200k tokens per session. When a session outgrows it, Kedge starts a fresh stretch in one go: it clears old bulky tool output first and summarises only if that isn't enough. Extension hooks can add to a request but never rewrite what was already sent.
+The budget is 200k tokens, or 95% of what the model accepts if that's less. Within a stretch, requests only grow. When one would exceed the budget, Kedge starts a fresh stretch in one go:
+
+1. The most recent part stays as it is: up to 30% of the budget, but at least two steps.
+2. Older tool outputs are cleared if they have more than 1 KB or an image.
+3. If that still leaves more than 60% in use, the model writes a summary of the older part. The user's own prompts stay word for word, up to 10% of the budget.
+
+- **If the server says that a request is too long,** Kedge halves the budget, up to four times in a row.
+- **If the server rejects a request** and the user resumes the turn, the next stretch goes without images and without the original form of the replies, because either could be the reason.
+- **If the model refuses to go on,** the turn ends. The model still gets everything with the next prompt, because the user may want to talk about it. But Claude then refuses everything else, too. So if a model refuses again, Kedge takes out what it had refused before and asks once more.
+- **Other tools,** for example after an update, also start a fresh stretch. A new system prompt waits for the next one.
+
+Extension hooks can add to a request but never rewrite what was already sent.
+
+## Storage
+
+- **A session is a log** of everything that has happened: prompts, replies, calls and results. A running agent and one that comes back after a crash get their state from the same records, so the model gets the same bytes.
+- **Large sessions open quickly,** because each fresh stretch saves everything the agent needs. What's older is only read to show it, one turn at a time and without large outputs.
+- **The list of sessions** is a file of its own and can be rebuilt. A session is marked there before its file changes. So after a crash, the host knows which sessions may have unfinished work without opening all of them.
+- **The format only grows.** An older version skips what it doesn't know. A new kind of record must therefore never change what the model gets, what's waiting or what's running.
+- **If saving fails,** for example because the disk is full, nothing is confirmed, shown or run until it works again.
+- **Images of deleted sessions stay** for now. Each session lists the ones it needs, so a clean-up can be added later.
 
 ## Extensions
 
