@@ -257,7 +257,11 @@ impl Actor {
                 reply,
             } => self.carry_out(part, &action, connection, &origin, reply),
             Job::UseModel(model, reply) => {
-                let used = self.open().and_then(|open| open.use_model(&model));
+                let used = self.open().and_then(|open| {
+                    let used = open.use_model(&model);
+                    open.sync();
+                    used
+                });
                 reply.send(used.map(dispatched));
             }
             Job::Left { client, connection } => {
@@ -372,7 +376,12 @@ impl Actor {
         reply: Option<Reply>,
     ) {
         let done = match self.open() {
-            Ok(open) => open.carry_out(part, action, origin, connection),
+            Ok(open) => {
+                let done = open.carry_out(part, action, origin, connection);
+                // Whoever gets an answer has already heard everything that follows from it.
+                open.sync();
+                done
+            }
             Err(fault) if reply.is_none() => {
                 // AHP says to ignore this.
                 tracing::debug!("ignored an action: {}", fault.message);

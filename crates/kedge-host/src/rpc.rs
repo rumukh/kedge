@@ -4,6 +4,7 @@ use std::{borrow::Cow, sync::Arc};
 
 use ahp_types::{
     actions::{ActionOrigin, StateAction},
+    commands::DispatchActionParams,
     errors::{ahp_error_codes as ahp, json_rpc_error_codes as rpc},
 };
 use kedge_core::agent::Refusal;
@@ -150,6 +151,36 @@ pub fn parse(text: &[u8]) -> Result<Incoming<'_>, Frame> {
 
 pub fn params<T: DeserializeOwned>(params: &RawValue) -> Result<T, Fault> {
     serde_json::from_str(params.get()).map_err(|error| Fault::invalid(error.to_string()))
+}
+
+/// The parameters of `dispatchAction`. In AHP, a duration may have a fraction, and clients in
+/// JavaScript send some. The types for Rust don't know that.
+pub fn action_params(json: &RawValue) -> Result<DispatchActionParams, Fault> {
+    let mut read: DispatchActionParams = params(json)?;
+    if let StateAction::Unknown(action) = &read.action {
+        let mut action = action.clone();
+        round(&mut action);
+        let action = serde_json::from_value(action);
+        if let Some(known) = action
+            .ok()
+            .filter(|it| !matches!(it, StateAction::Unknown(_)))
+        {
+            read.action = known;
+        }
+    }
+    Ok(read)
+}
+
+fn round(value: &mut Value) {
+    match value {
+        Value::Number(number) if number.is_f64() => {
+            let whole = number.as_f64().unwrap_or_default().round() as i64;
+            *value = whole.into();
+        }
+        Value::Array(values) => values.iter_mut().for_each(round),
+        Value::Object(values) => values.values_mut().for_each(round),
+        _ => {}
+    }
 }
 
 pub fn answer(id: &RawValue, result: &impl Serialize) -> Frame {
@@ -320,6 +351,25 @@ mod tests {
             };
             assert_eq!((read.get(), &*method), (id, "ping"));
         }
+    }
+
+    #[test]
+    fn durations_can_have_fractions() {
+        let read = |action: &str| {
+            let json = format!(r#"{{"channel":"c","clientSeq":1,"action":{action}}}"#);
+            action_params(&RawValue::from_string(json).unwrap())
+                .unwrap()
+                .action
+        };
+        let stop = read(r#"{"type":"chat/turnCancelled","turnId":"t","duration":1234.56}"#);
+        let StateAction::ChatTurnCancelled(stop) = stop else {
+            panic!("it's another action: {stop:?}");
+        };
+        assert_eq!(stop.duration, 1235);
+
+        let other = r#"{"type":"x/other","value":0.5}"#;
+        let expected = StateAction::Unknown(serde_json::from_str(other).unwrap());
+        assert_eq!(read(other), expected);
     }
 
     #[test]

@@ -32,7 +32,8 @@ pub struct Progress {
     turn: String,
     /// How much of it was shown already.
     parts: Vec<Shown>,
-    has_ended: bool,
+    /// How it had ended then. A failed turn can go on.
+    end: Option<TurnState>,
     is_in_text: bool,
     activity: Option<String>,
     /// The call that the last question was about.
@@ -96,9 +97,7 @@ impl Progress {
             },
         };
         for turn in new {
-            if turn.id != self.turn || turn.end.is_none() || !self.has_ended {
-                self.show(turn, screen);
-            }
+            self.show(turn, screen);
         }
         let is_shown = new.last().is_some_and(|turn| turn.end.is_none());
         if is_shown && chat.activity != self.activity {
@@ -126,6 +125,7 @@ impl Progress {
             self.end_text(screen);
             self.turn = turn.id.to_owned();
             self.parts.clear();
+            self.end = None;
             screen.prompt(turn.id, turn.prompt);
         }
         let parts = turn.parts;
@@ -145,13 +145,13 @@ impl Progress {
             let before = self.parts[index].amount;
             self.parts[index].amount = self.show_part(part, before, is_last, screen);
         }
-        self.has_ended = turn.end.is_some();
-        if self.has_ended {
+        if turn.end.is_some() {
             self.end_text(screen);
         }
-        if turn.end == Some(TurnState::Cancelled) {
+        if turn.end == Some(TurnState::Cancelled) && self.end != turn.end {
             screen.note("Stopped.");
         }
+        self.end = turn.end;
     }
     /// Returns how much was shown now.
     fn show_part(
@@ -535,6 +535,24 @@ mod tests {
         let new = turn("2", "complete", json!([text("b", "New.")]));
         progress.follow(&chat(json!([old, new]), Value::Null), &mut paper);
         assert_eq!(paper.0, "> prompt 2\nNew.\n\n");
+    }
+
+    #[test]
+    fn a_failed_turn_can_go_on() {
+        let mut paper = Paper::default();
+        let mut progress = Progress::default();
+        let failed = turn("1", "error", json!([text("a", "Hel")]));
+        progress.skip(&chat(json!([failed]), Value::Null));
+        // It may be over before anyone looks.
+        let stopped = turn(
+            "1",
+            "cancelled",
+            json!([text("a", "Hel"), text("b", "Hello.")]),
+        );
+        for _ in 0..2 {
+            progress.follow(&chat(json!([stopped.clone()]), Value::Null), &mut paper);
+        }
+        assert_eq!(paper.0, "Hello.\n\n[Stopped.]\n");
     }
 
     #[test]

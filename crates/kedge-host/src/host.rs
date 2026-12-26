@@ -80,6 +80,7 @@ impl Host {
         let identity = Identity {
             instance: uuid::Uuid::new_v4(),
             version: env!("CARGO_PKG_VERSION").into(),
+            process: std::process::id(),
         };
         // Higher than every number of an earlier host, as long as none has sent more than a
         // thousand actions in every millisecond of its life.

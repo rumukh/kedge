@@ -7,4 +7,5 @@ mod kills;
 mod raw;
 mod rig;
 mod sessions;
+mod speed;
 mod terminal;

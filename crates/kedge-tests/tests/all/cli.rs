@@ -671,7 +671,7 @@ fn an_impatient_user_can_leave() {
     assert!(sent.unwrap().success());
     let done = end(client);
     assert_eq!(done.code, 130);
-    assert!(done.err.contains("The agent goes on."), "{done:?}");
+    assert!(done.err.contains("it goes on"), "{done:?}");
     fine(&rig, &["wait", &session]);
     assert_eq!(rig.ledger()["a"], (1, 1));
 }

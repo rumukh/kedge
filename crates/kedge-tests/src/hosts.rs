@@ -76,8 +76,15 @@ fn kill(process: u32, program: &Path) -> bool {
 
 #[cfg(unix)]
 fn kill(process: u32, program: &Path) -> bool {
-    use rustix::process::{Pid, Signal, kill_process};
-    use std::{process::Command, thread, time::Duration};
+    use rustix::{
+        io::Errno,
+        process::{Pid, Signal, kill_process},
+    };
+    use std::{
+        process::Command,
+        thread,
+        time::{Duration, Instant},
+    };
     let name = || {
         let mut ps = Command::new("ps");
         let ps = ps
@@ -96,9 +103,18 @@ fn kill(process: u32, program: &Path) -> bool {
     let Some(pid) = pid.filter(|_| is_it(&name())) else {
         return false;
     };
-    let killed = kill_process(pid, Signal::KILL).is_ok();
+    let start = Instant::now();
+    if let Err(error) = kill_process(pid, Signal::KILL) {
+        // It has just ended by itself.
+        assert_eq!(error, Errno::SRCH);
+        return false;
+    }
     while is_it(&name()) {
+        assert!(
+            start.elapsed().as_secs() < 10,
+            "process {process} doesn't die"
+        );
         thread::sleep(Duration::from_millis(5));
     }
-    killed
+    true
 }

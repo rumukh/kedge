@@ -2,6 +2,7 @@
 
 use std::{
     collections::BTreeMap,
+    env,
     ffi::OsStr,
     fs,
     future::Future,
@@ -59,8 +60,10 @@ pub struct Rig {
 impl Rig {
     /// Without a host yet.
     pub fn new() -> Self {
-        // The system's folder may be on a slow disk, and a host waits for the disk at each step.
-        let folder = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+        // A host waits for the disk at each step, so this shouldn't be a slow one.
+        let folder = env::var_os("KEDGE_TEST_FOLDER");
+        let folder = folder.unwrap_or_else(|| env!("CARGO_TARGET_TMPDIR").into());
+        let folder = tempfile::tempdir_in(folder).unwrap();
         fs::create_dir(folder.path().join("project")).unwrap();
         Self {
             place: Place::new(&folder.path().join("data")).unwrap(),

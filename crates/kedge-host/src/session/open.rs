@@ -662,6 +662,9 @@ fn is_echo(sent: &StateAction, told: &StateAction) -> bool {
         }
         (A::ChatTurnCancelled(sent), A::ChatTurnCancelled(told)) => sent.turn_id == told.turn_id,
         (A::ChatTurnResume(sent), A::ChatTurnResume(told)) => sent.turn_id == told.turn_id,
+        (A::SessionActiveClientSet(sent), A::SessionActiveClientSet(told)) => {
+            sent.active_client.client_id == told.active_client.client_id
+        }
         _ => sent == told,
     }
 }

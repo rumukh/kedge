@@ -44,6 +44,8 @@ pub fn to_meta(value: &impl Serialize) -> Option<Map<String, Value>> {
 pub struct Identity {
     pub instance: Uuid,
     pub version: String,
+    /// The number of its process.
+    pub process: u32,
 }
 
 /// How many of its newest turns the client wants of each chat, like `view.turns` in `subscribe`.
@@ -244,6 +246,7 @@ mod tests {
             identity: Identity {
                 instance: Uuid::now_v7(),
                 version: "1.2.3".into(),
+                process: 42,
             },
             sign_in: SignIn::Waiting {
                 address: "https://example.com/device".into(),

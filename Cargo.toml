@@ -33,7 +33,8 @@ jiff = { version = "0.2", default-features = false, features = ["std"] }
 portable-pty = "0.9"
 rusqlite = { version = "0.44", features = ["bundled"] }
 rustix = { version = "1", default-features = false, features = ["std"] }
-rustyline = { version = "19", default-features = false, features = ["with-file-history"] }
+# Without `buffer-redux`, what is typed before the next line starts gets lost on Unix.
+rustyline = { version = "19", default-features = false, features = ["buffer-redux", "with-file-history"] }
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = { version = "1", features = ["raw_value"] }
 sha2 = "0.11"

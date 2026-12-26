@@ -30,7 +30,19 @@ const INTERRUPTED: u8 = 130;
 
 /// Commands that are running have some time to stop.
 const LONGEST_END: Duration = Duration::from_secs(60);
+/// Ctrl+C only ends this program.
 pub async fn run(link: &mut Link, command: Command, json: bool) -> Result<u8> {
+    tokio::select! {
+        biased;
+        Ok(()) = tokio::signal::ctrl_c() => {
+            eprintln!("If the agent is working, it goes on. `kedge stop` stops it.");
+            Ok(INTERRUPTED)
+        }
+        code = obey(link, command, json) => code,
+    }
+}
+
+async fn obey(link: &mut Link, command: Command, json: bool) -> Result<u8> {
     match command {
         Command::List { limit } => {
             let mut list = link.list().await?;
@@ -80,7 +92,7 @@ pub async fn run(link: &mut Link, command: Command, json: bool) -> Result<u8> {
             let talk = open(link, &session).await?;
             let mut progress = prompt.as_deref().map(Progress::of).unwrap_or_default();
             progress.skip(link.chat(&talk)?);
-            return wait(link, &talk, prompt.as_deref(), yes, progress, json).await;
+            return follow(link, &talk, prompt.as_deref(), yes, progress, json).await;
         }
         Command::Show {
             session,
@@ -122,7 +134,7 @@ pub async fn run(link: &mut Link, command: Command, json: bool) -> Result<u8> {
             let mut progress = Progress::default();
             progress.skip(link.chat(&talk)?);
             let turn = work::resume(link, &talk).await?;
-            return wait(link, &talk, Some(&turn), false, progress, json).await;
+            return follow(link, &talk, Some(&turn), false, progress, json).await;
         }
         Command::Queue { session, change } => {
             let talk = open(link, &session).await?;
@@ -247,24 +259,7 @@ async fn prompt_and_wait(
     if let Some(note) = note.filter(|_| !json) {
         Script.note(note);
     }
-    wait(link, talk, Some(&id), how.yes, Progress::of(&id), json).await
-}
-
-async fn wait(
-    link: &mut Link,
-    talk: &Talk,
-    turn: Option<&str>,
-    approve_all: bool,
-    progress: Progress,
-    json: bool,
-) -> Result<u8> {
-    tokio::select! {
-        code = follow(link, talk, turn, approve_all, progress, json) => code,
-        Ok(()) = tokio::signal::ctrl_c() => {
-            eprintln!("The agent goes on. `kedge stop {}` stops it.", talk.id());
-            Ok(INTERRUPTED)
-        }
-    }
+    follow(link, talk, Some(&id), how.yes, Progress::of(&id), json).await
 }
 
 async fn follow(
@@ -473,8 +468,8 @@ async fn status(link: &mut Link, json: bool) -> Result<()> {
         return Ok(());
     }
     line(&format!(
-        "The host is running, version {}.",
-        host.identity.version
+        "The host is running, version {}, process {}.",
+        host.identity.version, host.identity.process
     ));
     line(&work::describe_sign_in(&host.sign_in));
     line(&format!(

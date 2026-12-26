@@ -13,7 +13,7 @@ use std::{
     ffi::OsString,
     fs, io,
     path::PathBuf,
-    process::{Child, Command, Stdio},
+    process::{Command, Stdio},
     time::{Duration, Instant},
 };
 
@@ -35,6 +35,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Map, Value, json, value::RawValue};
 use tokio::{
     io::{AsyncWriteExt, ReadHalf, WriteHalf},
+    process::Child,
     sync::{
         mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel},
         oneshot,
@@ -499,7 +500,7 @@ impl Driver {
     }
 
     async fn try_connect(&mut self) -> Result<Connection, Problem> {
-        let stream = reach(&self.options).await?;
+        let (stream, started) = reach(&self.options).await?;
         let (read, write) = tokio::io::split(stream);
         let mut connection = Connection {
             lines: Lines::new(read, LONGEST_MESSAGE),
@@ -508,6 +509,14 @@ impl Driver {
         let hello = timeout(LONGEST_HELLO, self.greet(&mut connection));
         let silent = |_| Problem::Lasting("The host doesn't answer.".into());
         hello.await.map_err(silent)??;
+        let host = self.host.as_ref().map(|host| host.process);
+        if let Some(mut started) = started
+            && started.id() != host
+        {
+            // Another client was faster, so nobody needs this one. It would only wait for its
+            // chance.
+            let _ = started.start_kill();
+        }
         for (id, open) in &self.open {
             if !send(&mut connection, &open.message(*id)).await {
                 break;
@@ -580,6 +589,7 @@ impl Driver {
         let host: Identity = extension::from_meta(hello.meta.as_ref()).unwrap_or(Identity {
             instance: Uuid::nil(),
             version: String::new(),
+            process: 0,
         });
         let before = self.host.replace(host.clone());
         let restarted = before.is_some_and(|before| before.instance != host.instance);
@@ -633,8 +643,9 @@ enum Problem {
     Lasting(String),
 }
 
-/// Connects to the host, and starts one if necessary.
-async fn reach(options: &Options) -> Result<Stream, Problem> {
+/// Connects to the host, and starts one if necessary. Then its process is returned as well, unless
+/// it has already ended.
+async fn reach(options: &Options) -> Result<(Stream, Option<Child>), Problem> {
     let pipe = &options.place.pipe;
     let start = Instant::now();
     let mut pause = Duration::from_millis(1);
@@ -642,7 +653,7 @@ async fn reach(options: &Options) -> Result<Stream, Problem> {
     let mut is_someone_elses = false;
     loop {
         match pipe::connect(pipe).await {
-            Ok(stream) => return Ok(stream),
+            Ok(stream) => return Ok((stream, starting)),
             Err(error) if is_nobody_there(&error) => {}
             Err(error) => {
                 let problem = format!("Can't connect to the Kedge host: {error}.");
@@ -718,7 +729,7 @@ fn start_host(program: &HostProgram, place: &Place) -> io::Result<Child> {
         let start = |flags| {
             let mut command = command();
             command.creation_flags(flags).inherit_handles(false);
-            command.spawn()
+            tokio::process::Command::from(command).spawn()
         };
         // Some terminals end everything in their job when they close. Not all of them let go.
         start(CREATE_NO_WINDOW | CREATE_BREAKAWAY_FROM_JOB).or_else(|_| start(CREATE_NO_WINDOW))
@@ -726,6 +737,7 @@ fn start_host(program: &HostProgram, place: &Place) -> io::Result<Child> {
     #[cfg(unix)]
     {
         // The host leaves our terminal by itself. It couldn't if it had its own group already.
-        command().spawn()
+        // Tokio notices when it ends, so that nothing of it stays behind.
+        tokio::process::Command::from(command()).spawn()
     }
 }

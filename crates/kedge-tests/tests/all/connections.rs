@@ -145,10 +145,10 @@ async fn a_prompt_sent_while_the_connection_is_down_arrives_once() {
     for answer in sent {
         answer.await.unwrap().unwrap();
     }
-    client.end_of(&talk, "p19").await;
+    // They may arrive in any order.
     client
-        .until("the end", |it| {
-            it.chat(&talk).active_turn.is_none().then_some(())
+        .until("the end of all", |it| {
+            (it.chat(&talk).turns.len() == 20).then_some(())
         })
         .await;
     let mut turns: Vec<_> = client.chat(&talk).turns.iter().map(text).collect();

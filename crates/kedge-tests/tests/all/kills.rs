@@ -125,6 +125,15 @@ struct World {
     killed_clients: AtomicU64,
 }
 
+/// Ends everything when it's dropped, also because of a panic.
+struct End(Arc<World>);
+
+impl Drop for End {
+    fn drop(&mut self) {
+        self.0.is_over.store(true, Ordering::Relaxed);
+    }
+}
+
 /// How a run of `kedge` ended. `None` if it was killed.
 struct Outcome {
     code: Option<i32>,
@@ -161,7 +170,7 @@ impl World {
         }
     }
 
-    /// One user who works on one task after another.
+    /// One user who works on one task after another, until the end.
     fn work(&self, script: usize) {
         let mut dice = self.dice(1_000 + script as u64);
         while !self.is_over.load(Ordering::Relaxed) {
@@ -286,9 +295,10 @@ impl Witness {
 
     fn look(&mut self, follower: &Follower) {
         for chat in follower.mirror.chats.values() {
-            for turn in &chat.turns {
+            // The last ones are enough, because this happens after each change.
+            for turn in chat.turns.iter().rev().take(4) {
                 // A failed turn can go on.
-                if turn.state != TurnState::Error {
+                if turn.state != TurnState::Error && !self.turns.contains_key(&turn.id) {
                     self.turns.insert(turn.id.clone(), turn.clone());
                 }
             }
@@ -412,49 +422,40 @@ async fn nothing_is_lost_and_nothing_runs_twice() {
     let witnesses = [direct, proxy.options(&world.rig)]
         .map(|options| tokio::spawn(Witness::watch(options, witnesses_are_done.clone())));
 
-    let scripts: Vec<_> = (0..SCRIPTS)
-        .map(|script| {
-            let world = world.clone();
-            tokio::task::spawn_blocking(move || world.work(script))
-        })
-        .collect();
-    let killer = {
-        let world = world.clone();
-        tokio::task::spawn_blocking(move || {
-            let mut dice = world.dice(1);
-            let mut killed = 0;
-            while killed < kills && !world.is_over.load(Ordering::Relaxed) {
-                world.wait_for_a_moment(&mut dice);
-                killed += world.rig.kill_started_hosts();
-                if dice.percent(50) {
-                    proxy.cut();
-                }
-            }
-            world.is_over.store(true, Ordering::Relaxed);
-        })
-    };
-    let mut failed = None;
-    for script in scripts {
-        if let Err(error) = script.await {
-            // The others mustn't go on forever.
-            world.is_over.store(true, Ordering::Relaxed);
-            failed = Some(error);
-        }
+    let mut work = Vec::new();
+    for script in 0..SCRIPTS {
+        let end = End(world.clone());
+        // If one of them fails, all others stop, too.
+        work.push(tokio::task::spawn_blocking(move || end.0.work(script)));
     }
-    killer.await.unwrap();
+    let end = End(world.clone());
+    work.push(tokio::task::spawn_blocking(move || {
+        let world = &end.0;
+        let mut dice = world.dice(1);
+        let mut killed = 0;
+        while killed < kills && !world.is_over.load(Ordering::Relaxed) {
+            world.wait_for_a_moment(&mut dice);
+            killed += world.rig.kill_started_hosts();
+            if dice.percent(50) {
+                proxy.cut();
+            }
+        }
+    }));
+    let mut failed = Vec::new();
+    for work in work {
+        failed.extend(work.await.err());
+    }
     witnesses_are_done.store(true, Ordering::Relaxed);
     let mut seen = Vec::new();
     for witness in witnesses {
         seen.push(witness.await.unwrap());
     }
-    assert!(failed.is_none(), "a script has failed: {failed:?}");
+    assert!(failed.is_empty(), "{failed:?}");
 
     let world = Arc::into_inner(world).unwrap();
-    tokio::task::spawn_blocking(move || check(world, &seen))
-        .await
-        .unwrap();
+    let check = tokio::task::spawn_blocking(move || check(world, &seen));
+    check.await.unwrap();
 }
-
 fn check(world: World, seen: &[Witness]) {
     let mut sessions: Vec<Vec<Turn>> = Vec::new();
     for number in 0..SESSIONS {

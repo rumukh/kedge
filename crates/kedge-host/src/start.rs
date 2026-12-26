@@ -142,7 +142,7 @@ fn run(place: &Place, parts: Parts, stop: CancellationToken) -> Result<(), Probl
         tokio::spawn(listen(host.clone(), listener));
         tracing::info!(
             version = host.identity.version,
-            process = std::process::id(),
+            process = host.identity.process,
             folder = %place.folder.display(),
             time = ?start.elapsed(),
             "the host is ready"

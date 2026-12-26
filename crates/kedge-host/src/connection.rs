@@ -15,8 +15,8 @@ use ahp_types::{
     actions::{ActionOrigin, StateAction},
     commands::{
         CreateSessionParams, DispatchActionParams, DisposeSessionParams, FetchTurnsParams,
-        HostEnvironment, Implementation, InitializeParams, InitializeResult, ListSessionsParams,
-        PathStyle, ReconnectParams, ResourceReadParams, SubscribeParams, UnsubscribeParams,
+        HostEnvironment, Implementation, InitializeResult, ListSessionsParams, PathStyle,
+        ResourceReadParams, SubscribeView, UnsubscribeParams,
     },
     common::Uri,
     errors::{ahp_error_codes as ahp, json_rpc_error_codes as code},
@@ -33,7 +33,7 @@ use kedge_link::{
     files,
     pipe::{Lines, Stream},
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json, value::RawValue};
 use tokio::{
     io::{AsyncWriteExt, BufWriter, ReadHalf, WriteHalf},
@@ -204,6 +204,35 @@ async fn write(mut outgoing: Outgoing, mut target: Target, end: CancellationToke
     let _ = timeout_at(Instant::now() + LONGEST_GOODBYE, last).await;
 }
 
+// What the host needs of the parameters with which clients connect and subscribe. The rest is
+// about optional features that Kedge doesn't have. Some of them change from version to version,
+// and that mustn't keep a client out.
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Hello {
+    protocol_versions: Vec<String>,
+    client_id: String,
+    client_info: Option<Value>,
+    initial_subscriptions: Option<Vec<Uri>>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct HelloAgain {
+    client_id: String,
+    last_seen_server_seq: i64,
+    subscriptions: Vec<Uri>,
+    #[serde(rename = "_meta")]
+    meta: Option<ahp_types::common::JsonObject>,
+}
+
+#[derive(Deserialize)]
+struct Subscribe {
+    channel: Uri,
+    view: Option<SubscribeView>,
+}
+
 struct Client {
     host: Arc<Host>,
     id: ConnectionId,
@@ -277,7 +306,7 @@ impl Client {
         let connection = self.id;
         match method {
             "subscribe" => {
-                let params: SubscribeParams = rpc::params(params)?;
+                let params: Subscribe = rpc::params(params)?;
                 let turns = params.view.and_then(|view| view.turns);
                 let turns = turns.map(|turns| usize::try_from(turns).unwrap_or(0));
                 if let Some(reply) = reply.take() {
@@ -291,6 +320,13 @@ impl Client {
                 let (id, name) = (names::session_id(name), name.to_owned());
                 if let Some(reply) = reply.take() {
                     host.sessions.send(&host, id, Job::Delete { name, reply });
+                }
+            }
+            // Clients ask this before they create a session. There's nothing to choose.
+            "resolveSessionConfig" => {
+                if let Some(reply) = reply.take() {
+                    let schema = json!({ "type": "object", "properties": {} });
+                    reply.send(Ok(json!({ "schema": schema, "values": {} })));
                 }
             }
             "listSessions" => {
@@ -310,7 +346,7 @@ impl Client {
                 });
             }
             extension::DISPATCH => {
-                let params: DispatchActionParams = rpc::params(params)?;
+                let params = rpc::action_params(params)?;
                 match Channel::parse(&params.channel) {
                     Some(Channel::Session(name)) => {
                         self.act(Part::Session, name, &params, reply.take());
@@ -373,7 +409,7 @@ impl Client {
         }
         match method {
             "dispatchAction" => {
-                let Ok(params) = rpc::params::<DispatchActionParams>(params) else {
+                let Ok(params) = rpc::action_params(params) else {
                     tracing::debug!("ignored an action that isn't one");
                     return;
                 };
@@ -413,7 +449,7 @@ impl Client {
         params: &RawValue,
         reply: &mut Option<Reply>,
     ) -> Result<(), Fault> {
-        let params: InitializeParams = rpc::params(params)?;
+        let params: Hello = rpc::params(params)?;
         let version = negotiate_protocol_version(&params.protocol_versions);
         let Some(version) = version.map_err(Fault::invalid)? else {
             let message = "Kedge speaks another version of AHP.";
@@ -428,7 +464,7 @@ impl Client {
         let client = params.client_info.as_ref();
         tracing::info!(
             connection = self.id,
-            client = client.map(|client| client.name.as_str()),
+            client = client.and_then(|client| client["name"].as_str()),
             version,
             "a client says hello"
         );
@@ -473,7 +509,7 @@ impl Client {
         params: &RawValue,
         reply: &mut Option<Reply>,
     ) -> Result<(), Fault> {
-        let params: ReconnectParams = rpc::params(params)?;
+        let params: HelloAgain = rpc::params(params)?;
         self.introduce(params.client_id)?;
         let resume: Resume = extension::from_meta(params.meta.as_ref()).unwrap_or_default();
         let seen = u64::try_from(params.last_seen_server_seq).unwrap_or(0);
