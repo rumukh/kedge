@@ -1,6 +1,7 @@
 //! GitHub Copilot: its runtime, the sign-in and the model list.
 
 mod catalogue;
+mod folders;
 mod install;
 mod rpc;
 mod runtime;
@@ -14,7 +15,7 @@ use std::{
 
 use async_trait::async_trait;
 use kedge_core::model::{ModelError, ModelErrorKind};
-use tokio::sync::Mutex;
+use tokio::{sync::Mutex, time::timeout};
 
 pub use self::sign_in::{DeviceCode, SignIn};
 use self::{
@@ -81,6 +82,9 @@ impl Options {
     }
 }
 
+/// How long to wait for a new model list if there's an old one. It usually takes 1 to 2 seconds.
+const LONGEST_WAIT: Duration = Duration::from_secs(3);
+
 /// What the runtime has said about the models.
 struct Offer {
     since: Instant,
@@ -142,7 +146,11 @@ impl Copilot {
     /// again. [`Copilot::account`] tells whether there's one.
     ///
     /// The computer's keyring has only one token for each account. If one of the user's other
-    /// Copilot programs or the GitHub CLI has the same account, it stays there.
+    /// Copilot programs or the GitHub CLI has the same account, it stays there. Kedge only finds
+    /// programs that use the usual Copilot folder, or the one in `COPILOT_HOME`. All others with
+    /// the same account have to sign in again.
+    ///
+    /// Fails if a token can't be removed from the keyring.
     ///
     /// GitHub goes on accepting the removed token until the user revokes it in the settings of
     /// their account, or until nobody has used it for a year.
@@ -176,21 +184,27 @@ impl Copilot {
 #[async_trait]
 impl Access for Copilot {
     async fn models(&self) -> Result<Vec<Arc<Model>>, ModelError> {
-        let refresh_after = self.shared.options.refresh_after;
-        let offer = match self.offer() {
-            Some(offer) if offer.since.elapsed() < refresh_after => offer,
-            known => match (self.refresh(known.clone()).await, known) {
-                // An old list is better than none.
-                (Err(reason), Some(known)) if reason.kind != ModelErrorKind::SignInNeeded => {
-                    tracing::warn!(%reason, "can't get a new model list");
-                    known
-                }
-                (result, _) => result?,
-            },
+        let Some(known) = self.offer() else {
+            return Ok(self.refresh(None).await?.models.clone());
         };
-        Ok(offer.models.clone())
+        if known.since.elapsed() < self.shared.options.refresh_after {
+            return Ok(known.models.clone());
+        }
+        // The new list comes sooner or later, but an old one is better than a long wait.
+        let refresh = tokio::spawn({
+            let (copilot, known) = (self.clone(), known.clone());
+            async move { copilot.refresh(Some(known)).await }
+        });
+        match timeout(LONGEST_WAIT, refresh).await {
+            Ok(Ok(Ok(new))) => Ok(new.models.clone()),
+            Ok(Ok(Err(reason))) if reason.kind == ModelErrorKind::SignInNeeded => Err(reason),
+            Ok(Ok(Err(reason))) => {
+                tracing::warn!(%reason, "can't get a new model list");
+                Ok(known.models.clone())
+            }
+            _ => Ok(known.models.clone()),
+        }
     }
-
     async fn model(&self, id: &str) -> Result<Arc<Model>, ModelError> {
         let known = self.offer();
         if let Some(offer) = &known

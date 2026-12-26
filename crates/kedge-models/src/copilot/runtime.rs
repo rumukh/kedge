@@ -366,20 +366,22 @@ impl Runtime {
 
 /// Why nobody is signed in. `errors` are about the current account, and `health` has a word about
 /// each saved one.
+///
+/// Only a clear answer means that signing in again helps. If GitHub has a problem, or can't be
+/// reached, everything may work again in a moment.
 fn why_nobody(errors: &[String], health: &[Option<&str>]) -> ModelError {
-    let is_offline = errors.iter().any(|error| error.contains("network"));
-    // Each account may have been checked at another time. One clear answer is enough.
-    let is_refused = (!errors.is_empty() && !is_offline)
-        || (!health.is_empty() && health.iter().all(|it| *it == Some("error")));
+    let is_unusable = |health: &Option<&str>| matches!(health, Some("error" | "unavailable"));
+    let is_refused = errors.iter().any(|error| error.contains("(401)"))
+        || (!health.is_empty() && health.iter().all(is_unusable));
     if is_refused {
         error(
             ModelErrorKind::SignInNeeded,
             "GitHub doesn't accept the saved Copilot sign-in any more. Please sign in again.",
         )
-    } else if is_offline || health.contains(&Some("warning")) {
+    } else if !errors.is_empty() || health.contains(&Some("warning")) {
         error(
             ModelErrorKind::Connection,
-            "Can't check the Copilot sign-in, because GitHub can't be reached.",
+            "GitHub can't check the Copilot sign-in right now.",
         )
     } else {
         error(
@@ -388,7 +390,6 @@ fn why_nobody(errors: &[String], health: &[Option<&str>]) -> ModelError {
         )
     }
 }
-
 /// A problem with the runtime itself. It may well work the next time.
 fn broken(what: &str) -> ModelError {
     error(
@@ -479,22 +480,24 @@ mod tests {
         assert_eq!(without_tokens("nothing to hide"), "nothing to hide");
     }
 
-    /// As seen with the real runtime, except for the last one.
     #[test]
-    fn being_offline_is_told_apart_from_being_signed_out() {
+    fn only_a_clear_refusal_asks_to_sign_in_again() {
+        // The first two are from the real runtime.
         let refused = "Failed to fetch OAuth user login (401): GitHub returned: Bad credentials";
         let failed = "Failed to fetch OAuth user login: network fetch failed: request failed";
+        let broken = "Failed to fetch OAuth user login (502): GitHub API error";
         let (available, warning, error) = (Some("available"), Some("warning"), Some("error"));
         for (errors, health, says) in [
             (vec![], vec![], "You aren't signed in"),
             (vec![refused], vec![error], "GitHub doesn't accept"),
-            (vec![failed], vec![warning], "Can't check"),
+            (vec![failed], vec![warning], "GitHub can't check"),
+            (vec![broken], vec![warning], "GitHub can't check"),
+            (vec![broken], vec![available], "GitHub can't check"),
             // The network came back between the two checks.
             (vec![failed], vec![error], "GitHub doesn't accept"),
-            (vec![failed], vec![warning, warning], "Can't check"),
             // The other account wasn't checked at all.
             (vec![refused], vec![error, warning], "GitHub doesn't accept"),
-            (vec![], vec![available], "You aren't signed in"),
+            (vec![failed], vec![error, warning], "GitHub can't check"),
         ] {
             let errors: Vec<_> = errors.into_iter().map(str::to_owned).collect();
             let reason = why_nobody(&errors, &health);
@@ -504,7 +507,6 @@ mod tests {
             );
         }
     }
-
     /// Belongs to `tests/live.rs`, but has to look behind the scenes. It costs nothing.
     #[tokio::test]
     #[ignore = "needs a Copilot sign-in"]

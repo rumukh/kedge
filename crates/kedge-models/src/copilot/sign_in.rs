@@ -15,7 +15,7 @@ use tokio::{fs, sync::MutexGuard, task::spawn_blocking};
 
 use super::{
     Account, Shared, SignInSource,
-    install::rename,
+    folders::{create_private, remove, rename},
     runtime::{Home, Runtime, SavedAccount, SignInStep, moved_home, without_tokens},
 };
 use crate::error::{error, shorten};
@@ -42,6 +42,9 @@ pub struct DeviceCode {
 /// Lies in the folder if the token is there too, and not in a keyring.
 const PLAIN_TEXT: &str = "token-is-plain-text";
 
+/// Starts the names of all folders except for the one in use.
+const LEFTOVER: &str = "home-";
+
 impl Shared {
     /// The folder with the sign-in. It exists only if there is one.
     pub fn own_home(&self) -> PathBuf {
@@ -53,7 +56,7 @@ impl Shared {
         self.options.folder.join("home-new")
     }
 
-    /// Where the previous sign-in is until its token is removed.
+    /// Where the previous sign-in is while it's being replaced.
     fn old_home(&self) -> PathBuf {
         self.options.folder.join("home-old")
     }
@@ -83,24 +86,27 @@ impl Shared {
         let busy = self.busy.lock().await;
         self.recover_home().await?;
         drop(busy);
-
-        // What an interrupted attempt has left behind.
-        for home in [self.new_home(), self.old_home()] {
-            if let Err(reason) = self.forget(&home).await {
-                tracing::warn!(%reason, "the token of an earlier sign-in stays in the keyring");
-                remove(&home).await?;
-            }
+        if let Err(reason) = self.clean_up().await {
+            tracing::warn!(%reason, "the token of an earlier sign-in is still there");
         }
+
         let new = self.new_home();
-        create_private(&new).await?;
+        change({
+            let new = new.clone();
+            move || create_private(&new)
+        })
+        .await?;
         let mut runtime = self.start(Home::Own(&new)).await?;
         let result = authenticate(&mut runtime, user, &new, self.options.patience).await;
         runtime.stop().await;
         let account = match result {
             Ok(account) => account,
-            Err(reason) => {
-                remove(&new).await?;
-                return Err(reason);
+            Err(failure) => {
+                // The runtime may have saved the token before something went wrong.
+                if let Err(reason) = self.forget(&new).await {
+                    tracing::warn!(%reason, "can't remove a failed sign-in yet");
+                }
+                return Err(failure);
             }
         };
         self.replace_own_home().await?;
@@ -138,22 +144,70 @@ impl Shared {
         let _busy = self.busy.lock().await;
         self.recover_home().await?;
         self.keep(None);
-        // The one in use goes last. If something fails, the user is still signed in.
-        for home in [self.new_home(), self.old_home(), self.own_home()] {
-            self.forget(&home).await?;
+        let leftovers = self.clean_up().await;
+        let own = self.own_home();
+        if exists(&own).await {
+            // Out of the way in one step, so that nobody uses half a sign-in if Kedge is killed.
+            let aside = self.set_aside(&own).await?;
+            if let Err(reason) = self.forget(&aside).await {
+                // The token is still there, so the user is still signed in.
+                move_to(&aside, &own).await?;
+                return Err(reason);
+            }
         }
-        Ok(())
+        leftovers
+    }
+
+    /// Removes what earlier attempts have left behind. If a token can't be removed yet, its
+    /// folder stays for the next time, because nothing else knows about it.
+    async fn clean_up(&self) -> Result<(), ModelError> {
+        let mut result = Ok(());
+        for home in self.leftovers().await? {
+            if let Err(reason) = self.forget(&home).await {
+                self.set_aside(&home).await?;
+                result = Err(reason);
+            }
+        }
+        result
+    }
+
+    async fn leftovers(&self) -> Result<Vec<PathBuf>, ModelError> {
+        let mut entries = match fs::read_dir(&self.options.folder).await {
+            Err(reason) if reason.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            entries => entries.map_err(disk)?,
+        };
+        let mut leftovers = Vec::new();
+        while let Some(entry) = entries.next_entry().await.map_err(disk)? {
+            if entry.file_name().to_string_lossy().starts_with(LEFTOVER) {
+                leftovers.push(entry.path());
+            }
+        }
+        Ok(leftovers)
+    }
+
+    /// Gives a folder a name that nobody uses. Returns its new place.
+    async fn set_aside(&self, home: &Path) -> Result<PathBuf, ModelError> {
+        let mut number = 1;
+        loop {
+            let aside = format!("{LEFTOVER}left-{number}");
+            let aside = self.options.folder.join(aside);
+            if !exists(&aside).await {
+                move_to(home, &aside).await?;
+                return Ok(aside);
+            }
+            number += 1;
+        }
     }
 
     /// Removes a sign-in: first its token from the keyring, then its folder.
     ///
     /// The runtime names the entries of the keyring only after the account. So the token stays if
-    /// anyone else has the same account.
+    /// one of the user's other programs has the same account, or Kedge's current sign-in.
     async fn forget(&self, home: &Path) -> Result<(), ModelError> {
         if !exists(home).await {
             return Ok(());
         }
-        let mut accounts = if exists(&home.join(PLAIN_TEXT)).await {
+        let mut accounts = if has_plain_text(home).await {
             Vec::new()
         } else {
             self.accounts(Home::Own(home)).await?
@@ -164,7 +218,7 @@ impl Shared {
             if moved_home().is_some() {
                 others.push(Home::Default);
             }
-            if own != home && exists(&own).await {
+            if own != home && exists(&own).await && !has_plain_text(&own).await {
                 others.push(Home::Own(&own));
             }
             for other in others {
@@ -184,7 +238,8 @@ impl Shared {
                 error(ModelErrorKind::Rejected, message)
             })?;
         }
-        remove(home).await
+        let home = home.to_owned();
+        change(move || remove(&home)).await
     }
 
     /// The accounts that are saved in a folder.
@@ -195,7 +250,6 @@ impl Shared {
         accounts
     }
 }
-
 async fn authenticate(
     runtime: &mut Runtime,
     user: &mut dyn SignIn,
@@ -261,36 +315,25 @@ pub(super) async fn exists(path: &Path) -> bool {
     fs::try_exists(path).await.unwrap_or(false)
 }
 
-/// Creates a folder that only this user can open. On Windows, that's true for the whole profile.
-async fn create_private(folder: &Path) -> Result<(), ModelError> {
-    fs::create_dir_all(folder).await.map_err(disk)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let only_owner = std::fs::Permissions::from_mode(0o700);
-        fs::set_permissions(folder, only_owner)
-            .await
-            .map_err(disk)?;
-    }
-    Ok(())
+async fn has_plain_text(home: &Path) -> bool {
+    exists(&home.join(PLAIN_TEXT)).await
 }
 
 async fn move_to(from: &Path, to: &Path) -> Result<(), ModelError> {
     let (from, to) = (from.to_owned(), to.to_owned());
-    spawn_blocking(move || rename(&from, &to))
+    change(move || rename(&from, &to)).await
+}
+
+/// Changes something on disk without blocking.
+async fn change(
+    change: impl FnOnce() -> io::Result<()> + Send + 'static,
+) -> Result<(), ModelError> {
+    spawn_blocking(change)
         .await
         .map_err(io::Error::other)
         .flatten()
         .map_err(disk)
 }
-
-async fn remove(folder: &Path) -> Result<(), ModelError> {
-    match fs::remove_dir_all(folder).await {
-        Err(reason) if reason.kind() != io::ErrorKind::NotFound => Err(disk(reason)),
-        _ => Ok(()),
-    }
-}
-
 fn disk(reason: io::Error) -> ModelError {
     error(
         ModelErrorKind::Rejected,

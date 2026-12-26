@@ -292,7 +292,7 @@ impl Reader {
             "length" => StopReason::OutputLimit,
             "content_filter" => StopReason::Refusal,
             "stop" | "tool_calls" if self.parts.has_calls() => StopReason::ToolCalls,
-            "stop" | "tool_calls" => StopReason::EndTurn,
+            "stop" => StopReason::EndTurn,
             _ => StopReason::Other(reason),
         });
     }

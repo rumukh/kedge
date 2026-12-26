@@ -130,20 +130,28 @@ async fn a_new_sign_in_replaces_the_previous_one() {
     }
 }
 
-/// Kedge can be killed at any time.
+/// A folder as Kedge leaves it if it gets killed.
+fn leave_behind(computer: &Computer, name: &str, login: &str) {
+    let folder = computer.folder.path().join(KEPT).join(name);
+    fs::create_dir_all(&folder).unwrap();
+    fs::write(folder.join(ACCOUNT), login).unwrap();
+    let mut keyring = computer.keyring();
+    keyring.push(login.into());
+    computer.set_keyring(&keyring);
+}
+
 #[tokio::test]
 async fn an_interrupted_sign_in_leaves_no_token() {
     for signs_in_again in [true, false] {
         let computer = Computer::new(signed_in());
         let copilot = computer.copilot();
-        let lost = computer.folder.path().join(KEPT).join("home-new");
-        fs::create_dir_all(&lost).unwrap();
-        fs::write(lost.join(ACCOUNT), "lost").unwrap();
-        computer.set_keyring(&["lost", "octo-user"].map(String::from));
+        leave_behind(&computer, "home-new", "lost");
+        leave_behind(&computer, "home-left-1", "lost-before");
 
         if signs_in_again {
             sign_in(&computer, &copilot, "octo-kedge").await;
             assert_eq!(computer.keyring(), ["octo-kedge", "octo-user"]);
+            assert_eq!(computer.kept(), ["home"]);
         } else {
             copilot.sign_out().await.unwrap();
             assert_eq!(computer.keyring(), ["octo-user"]);
@@ -152,6 +160,64 @@ async fn an_interrupted_sign_in_leaves_no_token() {
     }
 }
 
+#[tokio::test]
+async fn a_failed_sign_in_leaves_no_token() {
+    let computer = Computer::new(Scenario {
+        sign_in: vec![json!({"kind": "failed", "reason": "other", "message": "", "saved": "lost"})],
+        ..signed_in()
+    });
+    let copilot = computer.copilot();
+
+    copilot.sign_in(&mut User::default()).await.unwrap_err();
+
+    assert_eq!(computer.keyring(), ["octo-user"]);
+    assert!(computer.kept().is_empty());
+}
+
+/// Over SSH, the keyring of the desktop can't be reached.
+#[tokio::test]
+async fn a_token_that_cannot_be_removed_yet_is_not_forgotten() {
+    let over_ssh = Scenario {
+        sign_in: vec![
+            json!({"kind": "plaintext-consent-required"}),
+            completed("octo-kedge"),
+        ],
+        keyring: Keyring::Missing,
+        ..signed_in()
+    };
+    let computer = Computer::new(signed_in());
+    let copilot = computer.copilot();
+    leave_behind(&computer, "home-new", "lost");
+    leave_behind(&computer, "home", "octo-kedge");
+    let mut user = User {
+        allows_plain_text: true,
+        ..User::default()
+    };
+
+    // The same account, but this time the token is in the folder.
+    computer.set(over_ssh);
+    copilot.sign_in(&mut user).await.unwrap();
+    assert_eq!(computer.kept(), ["home", "home-left-1", "home-old"]);
+
+    // It works for the current sign-in, although the others are still there.
+    let reason = copilot.sign_out().await.unwrap_err();
+    assert!(
+        reason
+            .message
+            .starts_with("Can't remove the token from the keyring"),
+        "{reason}"
+    );
+    assert_eq!(
+        copilot.account().await.unwrap().source,
+        SignInSource::Copilot
+    );
+    assert_eq!(computer.kept(), ["home-left-1", "home-left-2"]);
+
+    computer.set(signed_in());
+    copilot.sign_out().await.unwrap();
+    assert_eq!(computer.keyring(), ["octo-user"]);
+    assert!(computer.kept().is_empty());
+}
 #[tokio::test]
 async fn a_sign_in_survives_if_its_replacement_is_interrupted() {
     let computer = Computer::new(signed_in());
@@ -183,6 +249,7 @@ async fn nobody_is_signed_out_while_the_token_is_still_there() {
         "{reason}"
     );
     assert_eq!(copilot.account().await.unwrap().login, "octo-kedge");
+    assert_eq!(computer.kept(), ["home"]);
     computer.set(signed_in());
     copilot.sign_out().await.unwrap();
     assert_eq!(computer.keyring(), ["octo-user"]);

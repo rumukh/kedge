@@ -383,11 +383,10 @@ impl Reader {
 
     fn stop(&mut self, reason: String, details: Option<StopDetails>, shown: &mut Vec<ReplyEvent>) {
         self.stop = Some(match reason.as_str() {
-            // Sometimes the one is said and the other done.
             "tool_use" | "end_turn" | "stop_sequence" if self.parts.has_calls() => {
                 StopReason::ToolCalls
             }
-            "tool_use" | "end_turn" | "stop_sequence" => StopReason::EndTurn,
+            "end_turn" | "stop_sequence" => StopReason::EndTurn,
             "max_tokens" | "model_context_window_exceeded" => StopReason::OutputLimit,
             "refusal" => StopReason::Refusal,
             _ => StopReason::Other(reason),

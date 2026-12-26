@@ -5,6 +5,7 @@ use std::{fs, path::Path, time::Duration};
 use kedge_models::copilot::{Copilot, Options};
 use serde_json::Value;
 use tempfile::TempDir;
+use tokio::time::timeout;
 
 use super::{
     replies::stream,
@@ -89,14 +90,16 @@ impl Computer {
 
     /// The names of what Kedge keeps.
     pub fn kept(&self) -> Vec<String> {
-        let kept = fs::read_dir(self.folder.path().join(KEPT))
+        let kept = fs::read_dir(self.folder.path().join(KEPT));
+        let kept = kept
             .into_iter()
-            .flatten();
-        kept.map(|entry| entry.unwrap().file_name().into_string().unwrap())
-            .collect()
+            .flatten()
+            .map(|entry| entry.unwrap().file_name());
+        let mut kept: Vec<_> = kept.map(|name| name.into_string().unwrap()).collect();
+        kept.sort();
+        kept
     }
 }
-
 const PROGRAM: &str = "copilot-runtime.exe";
 pub const KEPT: &str = "kedge";
 
@@ -324,6 +327,24 @@ async fn another_kind_of_runtime_is_refused() {
     });
     let reason = computer.copilot().models().await.err().unwrap();
     assert_eq!(reason.kind, ModelErrorKind::Protocol);
+}
+
+#[tokio::test]
+async fn nobody_waits_long_for_a_newer_list() {
+    let computer = Computer::new(signed_in());
+    let copilot = Copilot::with_options(Options {
+        refresh_after: Duration::ZERO,
+        ..computer.options()
+    });
+    copilot.models().await.unwrap();
+    computer.set(Scenario {
+        hangs_at: Some("models.list".into()),
+        ..signed_in()
+    });
+
+    let list = timeout(Duration::from_secs(30), copilot.models()).await;
+
+    assert_eq!(list.expect("it's still waiting").unwrap().len(), 4);
 }
 
 /// It would look as if there were fewer models.

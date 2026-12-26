@@ -285,7 +285,7 @@ async fn the_strict_mode_notices_a_changed_history() {
         assert_eq!(reason.kind, ModelErrorKind::Rejected);
         // Claude's server says it in its own words.
         let reason = reason.message;
-        assert!(reason.contains("differs from when") || reason.contains("thoughts are lost"));
+        assert!(reason.contains("differs from when") || reason.contains("Lost thoughts"));
     }
 }
 /// Pictures from the user and from a tool, a reply whose original is gone, and a note that the

@@ -334,7 +334,7 @@ async fn strict_mode_notices_lost_thinking() {
             .unwrap_err();
 
         assert_eq!(reason.kind, ModelErrorKind::Rejected);
-        assert!(reason.message.contains("thoughts are lost"), "{reason}");
+        assert!(reason.message.contains("Lost thoughts"), "{reason}");
     }
 }
 
@@ -382,9 +382,10 @@ async fn a_call_without_arguments_has_empty_ones() {
     assert_eq!(add_up(events), reply.parts);
 }
 
-/// Claude sometimes says that it stops for a call, but there's none.
+/// Claude sometimes says that it stops for a call, but there's none. It wasn't done yet, so the
+/// loop should know.
 #[tokio::test]
-async fn a_reply_without_calls_has_ended() {
+async fn a_forgotten_call_is_not_the_end_of_a_turn() {
     let block = json!({"type": "text", "text": "Let me look."});
     let server = Server::start([claude(&[
         json!({"type": "content_block_start", "index": 0, "content_block": block}),
@@ -397,6 +398,9 @@ async fn a_reply_without_calls_has_ended() {
 
     assert_eq!(
         (reply.stop, reply.parts),
-        (StopReason::EndTurn, vec![text("Let me look.")])
+        (
+            StopReason::Other("tool_use".into()),
+            vec![text("Let me look.")]
+        )
     );
 }

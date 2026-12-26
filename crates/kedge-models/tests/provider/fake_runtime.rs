@@ -127,7 +127,8 @@ impl Runtime {
                 if step["kind"] == "silence" {
                     thread::sleep(Duration::from_secs(600));
                 }
-                if let Some(login) = step["account"]["login"].as_str() {
+                let saved = step["account"]["login"].as_str();
+                if let Some(login) = saved.or(step["saved"].as_str()) {
                     let home = self.home.as_ref().expect("a sign-in needs its own folder");
                     fs::write(home.join(ACCOUNT), login).unwrap();
                     self.change_keyring(|keyring| keyring.push(login.to_owned()));

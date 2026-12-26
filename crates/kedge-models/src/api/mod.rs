@@ -193,7 +193,7 @@ fn check_thoughts(changes: &[Transformation], strict: bool) -> Result<(), ModelE
         Some(path) => format!(", first of all {path}"),
         None => String::new(),
     };
-    let message = format!("The history has changed, so {count} earlier thoughts are lost{place}.");
+    let message = format!("The history has changed. Lost thoughts: {count}{place}.");
     if strict {
         return Err(error(ModelErrorKind::Rejected, message));
     }

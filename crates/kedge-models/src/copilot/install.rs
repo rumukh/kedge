@@ -14,7 +14,7 @@ use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 use tokio::{io::AsyncWriteExt, task::spawn_blocking};
 
-use super::runtime::program_in;
+use super::{folders::rename, runtime::program_in};
 use crate::error::{error, shorten};
 
 /// The version that this release of Kedge uses. Only ever a stable one, because GitHub may
@@ -229,24 +229,6 @@ fn unpack(mut archive: File, platform: &str, scrap: &TempDir) -> io::Result<()> 
         return Err(io::Error::other("the package lacks some files"));
     }
     fs::write(ready.join(MANIFEST), serde_json::to_vec(&hashes)?)
-}
-
-/// Renames a folder. On Windows, that fails while another program is looking into it, such as a
-/// virus scanner, so this tries for a few seconds.
-pub(super) fn rename(from: &Path, to: &Path) -> io::Result<()> {
-    for _ in 0..50 {
-        match fs::rename(from, to) {
-            Err(reason)
-                if cfg!(windows)
-                    && reason.kind() == io::ErrorKind::PermissionDenied
-                    && !to.exists() =>
-            {
-                std::thread::sleep(Duration::from_millis(100));
-            }
-            result => return result,
-        }
-    }
-    fs::rename(from, to)
 }
 
 /// Checks the installed runtime and removes it if it's damaged. Returns whether it was.
