@@ -1,37 +1,47 @@
 # Typing while streaming
 
-**The first criterion passes. The second is still open.** One more 10-minute run decides it.
+**The second criterion passes. The first isn't met reliably:** p99 was 30.3 ms in the first 10-minute run and 34.0 ms in the second, with a limit of 33 ms.
 
-| Criterion | Limit | Measured | Result |
-|---|---|---|---|
-| Key press to screen, p99 | 33 ms | 30.3 ms over 18,004 key presses | Pass |
-| Gaps over 50 ms between frames in 10 minutes | 0 | 2, but the measurement has holes in both | Open |
+| Criterion | Limit | First run | Second run | Result |
+|---|---|---|---|---|
+| Key press to screen, p99 | 33 ms | 30.3 ms | 34.0 ms | Not reliably met |
+| Gaps of more than three frames (50 ms) in 10 minutes | 0 | Undecided, the measurement missed updates | 0 | Pass |
 
-Measured on 25 December 2026 with a release build of GPUI 0.3.0 and gpui-kit 1.1.0, on Windows 11 with a Ryzen 7 5800X, an RTX 4070 Ti SUPER and a 2560x1440 display at 60 Hz. The PC wasn't quiet: the CPU was 45 % busy on average (34 to 81 %), and other programs used 20 % of the GPU.
+Measured on 25 and 26 December 2026 with a release build of GPUI 0.3.0 and gpui-kit 1.1.0, on Windows 11 with a Ryzen 7 5800X, an RTX 4070 Ti SUPER and a 2560x1440 display at 60 Hz. The PC wasn't quiet: the CPU was 45 % and 53 % busy on average, and other programs used about 20 % of the GPU.
 
-GPUI passes the first criterion only with the measures listed [below](#what-kedge-has-to-do), and only while other programs leave some CPU time. With almost all cores busy, p99 was 31 to 46 ms in short runs.
+GPUI only gets this close with the measures listed [below](#what-kedge-has-to-do). With almost all cores busy, p99 was 31 to 46 ms in short runs.
 
-## Why the second criterion is open
+## The first criterion: 1 ms too slow
 
-Five of the 35,904 gaps between frames lasted three refreshes or longer:
+In the second run, 261 of 18,004 key presses (1.4 %) took longer than 33 ms.
 
-| Gap | Frames the window painted meanwhile | Screen updates the measurement missed |
+- **Most of the time is spent waiting for Windows' compositor.** Half of the key presses were painted within 6 ms, and 99 % within 20 ms. After that, the picture waited another 14 ms (median) until the compositor presented it, and up to 24 ms at p99.
+- **The compositor's timing explains most of the difference between the runs.** In the second run it presented 9.1 ms after the start of each refresh, instead of 6.0 ms (medians). The median and the p99 of key press to screen both rose by 3.7 ms.
+- **On the display itself the runs hardly differ.** Counted up to the moment the display starts drawing the picture, p99 was 39.8 and 40.6 ms.
+
+Not shown: why the compositor presented later, and whether a quiet PC would stay within the limit. Stalls of the window system ([see below](#where-the-long-gaps-come-from)) aren't the reason: without the key presses that met one, p99 is 33.8 ms.
+
+**So the budget has no margin at 60 Hz, and the owner has to decide.** He can keep it as a goal and accept about 30 to 34 ms on a half-busy PC, or allow three frames (50 ms). Both runs met that even at p99.9, with 39.8 and 42.9 ms.
+
+## The second criterion: no gap over three frames
+
+Before the second run, the owner decided to count in frames: gaps of up to three pass, four or more fail. At 60 Hz, three frames take 50.04 ms.
+
+| Gaps by length | First run | Second run |
 |---|---|---|
-| 99.7 ms | 9 | 5 |
-| 50.4 ms | 4 | 2 |
-| 49.6 ms, 49.1 ms, 48.2 ms | 2 each | 0 |
+| One refresh | 35,846 | 35,692 |
+| Two | 53 | 135 |
+| Three | 4 | 4 (49.6 to 52.3 ms) |
+| Four or more | 1, but five updates were missed in it | 0 |
+| Screen updates missed by the measurement | 10 | 0 |
 
-- **The two over the limit probably weren't on the screen.** Windows kept updating it and the window kept painting. But the measuring program was held up and saw only the last update, so this run can't prove it.
-- **The other three are real, and they pass only by chance.** Three refreshes take 50.04 ms at 60 Hz, so a gap that long ends up just above or just below 50 ms.
+In the first run, the measuring program was held up and missed updates in its two longest gaps, 99.7 and 50.4 ms. Windows kept updating the screen and the window kept painting, so the gaps probably weren't there, but that run can't prove it. The program was then changed: it runs before other programs, no longer waits for the GPU and marks every gap in which it missed updates.
 
-**To decide before the next run:** does a gap of exactly three refreshes count? The budget in the design reads "2 frames (33 ms)" for key presses, so "3 frames" would fit it. Then three refreshes pass and four (67 ms) fail.
-
-The measuring program has been changed. It runs before other programs, no longer waits for the GPU, and marks every gap in which it missed updates. In 17 minutes of test runs since then it missed two single updates. Before, it missed several in a row about every four minutes.
-
-### Where the real gaps come from
+### Where the long gaps come from
 
 **Shown:**
 
+- In the second run, Windows' window system stood still for 17 to 29 ms within each of the four gaps of three frames. There were only 17 stalls of 14 ms or more in the whole run, so that's no coincidence.
 - In a 5-minute run that recorded what the UI thread was doing, there were 12 pauses in which the window drew nothing for more than 26 ms. In 8 of them, the UI thread was waiting for a lock inside Windows' own window functions, such as `GetMessage`. In the other 4 it had nothing to do, because key presses and new text both arrived late.
 - **The same stalls happen without Kedge.** With no Kedge window open, a small program that only sends messages to itself was held up for 14 to 36 ms about once a minute, and more often for 5 to 9 ms. That was the same in three runs of 5 minutes ([times](../../spikes/typing-streaming/results/stalls-without-kedge.txt)).
 - In five pauses looked at in detail, a key press waited 25 to 28 ms for the UI thread. The next frame then missed the compositor's deadline as well, so the press took three refreshes to show.
@@ -39,7 +49,7 @@ The measuring program has been changed. It runs before other programs, no longer
 **Not shown:**
 
 - Which program causes the stalls. None stood out, and some system processes can't be inspected without admin rights.
-- That these stalls caused the three real gaps in the 10-minute run. They look the same, but that run didn't record stalls. The next one will.
+- That stalls also caused the long gaps in the first run. They look the same, but that run didn't record stalls.
 - That a quieter PC has fewer of them.
 
 ## How it was measured
@@ -50,9 +60,7 @@ The measuring program has been changed. It runs before other programs, no longer
 - **The screen** is read through desktop duplication, which reports when Windows' compositor presented each picture. The window paints a strip of black and white cells that says how many characters and tokens it has received, so every screen update shows which key presses it contains.
 - **Check:** in all 591 screen updates checked, the strip and the editor's own pixels changed together, never one without the other.
 
-"Key press to screen" ends when the compositor presents the picture. The display starts drawing it at its next refresh, about 10 ms later. Counted up to there, p99 is 39.8 ms.
-
-p99 rose from 27 ms in the first minute to 32 or 33 ms in some of the last ones. 80 key presses took longer than 33 ms. The longest took 90 ms, in the gap of 99.7 ms.
+"Key press to screen" ends when the compositor presents the picture. The display starts drawing it at its next refresh, 7 to 10 ms later.
 
 ## What Kedge has to do
 
@@ -91,13 +99,13 @@ The planned comparisons on a quiet PC were dropped. The numbers in this section 
 
 ## CPU, memory, start and build
 
-From the 10-minute run:
+From the second 10-minute run. The first gave nearly the same:
 
 | | CPU, share of one core | Memory (private working set) |
 |---|---|---|
-| Idle | 2.4 % | 48 MB |
-| Streaming | 28 % | 60 MB |
-| Typing while streaming | 46 % | 72 MB after 10 minutes |
+| Idle | 2.1 % | 48 MB |
+| Streaming | 31 % | 61 MB |
+| Typing while streaming | 47 % | 75 MB after 10 minutes |
 
 GPU memory wasn't measured.
 
@@ -144,7 +152,7 @@ For Windows, the check passes without the `assets` feature. **For the Linux and 
 
 ## What it means for the design
 
-- **Nothing here speaks against GPUI and gpui-kit so far.** The final word depends on the second criterion.
+- **Recommendation: stay with GPUI and gpui-kit.** What's missing is 1 ms, and most of the time passes while the finished picture waits for the compositor. I expect that any toolkit that draws through the compositor would wait there, too, but haven't measured it. The decision is the owner's, because the first criterion isn't met reliably.
 - **Windows can hold up every window for 14 to 36 ms.** Kedge can't prevent that, because it also happens without Kedge.
 - **The 500 ms start budget is at risk.** The window alone needs about 630 ms on a busy PC.
 - **Extension panels belong next to the transcript, not around it.** When a cached view changes, GPUI draws everything inside it again, even parts that are cached themselves.
@@ -169,4 +177,4 @@ These commands open a window that stays on top but never takes the focus. Leave 
 .\measure.ps1 -GpuiMain <that path>        # everything, including the comparisons left out here
 ```
 
-The first run is in [`results/final-1.txt`](../../spikes/typing-streaming/results/final-1.txt). `cargo run --release -- help` lists the settings.
+The two runs are in [`results/final-1.txt`](../../spikes/typing-streaming/results/final-1.txt) and [`results/final-2.txt`](../../spikes/typing-streaming/results/final-2.txt). `cargo run --release -- help` lists the settings.
