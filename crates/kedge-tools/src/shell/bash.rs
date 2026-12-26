@@ -10,7 +10,12 @@ use std::{
 };
 
 use super::{Command, Ran, Snapshot, changes};
-use crate::process::{Launch, Running, Stop, Variables};
+use crate::{
+    irreversible::Language,
+    process::{Launch, Running, Stop, Variables},
+};
+
+pub const LANGUAGE: Language = Language::Bash;
 
 /// Reads the command, runs it and reports the folder and the exported variables, also after
 /// `exit`. All of this is on one line, so that the line numbers in error messages are those of
@@ -64,6 +69,11 @@ impl Interpreter {
         })
     }
 
+    /// Those that commands start with.
+    pub fn variables(&self) -> &Variables {
+        &self.variables
+    }
+
     /// Bash starts within milliseconds.
     pub fn warm_up(&self) {}
 
@@ -75,12 +85,7 @@ impl Interpreter {
         output: impl FnMut(Option<&[u8]>),
     ) -> io::Result<Ran> {
         let mut variables = self.variables.clone();
-        for (name, value) in command.variables {
-            match value {
-                Some(value) => variables.set(name, value),
-                None => variables.remove(name),
-            }
-        }
+        variables.change(command.variables);
         // Without it, bash would replace the name of a folder with what a link in it points to.
         variables.set("PWD", command.folder);
         let running = Running::start(&Launch {

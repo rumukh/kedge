@@ -1,0 +1,920 @@
+//! Takes PowerShell scripts apart.
+
+use super::{Command, DEEPEST, Piece, Reader, Step, Word};
+
+pub fn parse(script: &str, depth: usize) -> Vec<Step> {
+    let mut reader = Reader::new(script);
+    reader.depth = depth;
+    Parser { reader }.steps(None)
+}
+
+/// What a value in front of a pipe stands for.
+pub const WRITE: &str = "write-output";
+
+/// Words in front of a block or a condition.
+const AROUND: [&str; 19] = [
+    "if", "elseif", "else", "while", "until", "do", "switch", "try", "finally", "catch", "trap",
+    "begin", "process", "end", "return", "throw", "exit", "break", "continue",
+];
+
+struct Parser<'a> {
+    reader: Reader<'a>,
+}
+
+fn is_name(char: char) -> bool {
+    char.is_alphanumeric() || char == '_'
+}
+
+fn ends_word(char: char) -> bool {
+    char.is_whitespace() || matches!(char, ';' | '|' | '&' | '(' | ')' | '{' | '}' | ',')
+}
+
+impl<'a> Parser<'a> {
+    /// Up to `end`, or to the end of the script.
+    fn steps(&mut self, end: Option<char>) -> Vec<Step> {
+        let mut steps = Vec::new();
+        self.reader.depth += 1;
+        if self.reader.depth > DEEPEST {
+            self.reader.give_up();
+        }
+        loop {
+            self.skip_lines();
+            let Some(next) = self.reader.peek() else {
+                break;
+            };
+            if Some(next) == end {
+                self.reader.next();
+                break;
+            }
+            let start = self.reader.at;
+            if !matches!(next, ';' | '|' | ')' | '}' | ',') {
+                self.statement(&mut steps);
+            }
+            if self.reader.at == start {
+                self.reader.next();
+            }
+        }
+        self.reader.depth -= 1;
+        steps
+    }
+
+    fn statement(&mut self, steps: &mut Vec<Step>) {
+        if AROUND.iter().any(|word| self.eat_word(word)) {
+            self.skip_spaces();
+            // The type of a `catch`.
+            while self.reader.starts_with("[") {
+                self.eat_brackets();
+                self.skip_spaces();
+            }
+            // The condition. The block after it is a statement of its own.
+            if self.reader.eat("(") {
+                steps.extend(self.steps(Some(')')));
+            }
+            return;
+        }
+        if self.eat_word("foreach") || self.eat_word("for") {
+            return self.each(steps);
+        }
+        if self.eat_word("function") || self.eat_word("filter") {
+            self.skip_spaces();
+            self.reader
+                .eat_while(|char| !char.is_whitespace() && !matches!(char, '(' | '{'));
+            self.skip_spaces();
+            return self.parameters(steps);
+        }
+        if self.eat_word("param") {
+            self.skip_spaces();
+            return self.parameters(steps);
+        }
+        if self.eat_word("class") || self.eat_word("enum") {
+            self.reader.eat_while(|char| char != '{');
+            self.reader.next();
+            self.steps(Some('}'));
+            return;
+        }
+        if self.eat_word("using") {
+            self.reader.eat_while(|char| char != '\n');
+            return;
+        }
+        // A block or a group on its own is part of a structure.
+        if self.reader.eat("{") {
+            return steps.extend(self.steps(Some('}')));
+        }
+        if let Some(assigned) = self.assignment() {
+            self.assign(assigned, steps);
+            return;
+        }
+        let commands = self.pipeline();
+        if !commands.is_empty() {
+            steps.push(Step::Pipeline(commands));
+        }
+    }
+
+    /// `foreach ($name in values)` or `for (...; ...; ...)`.
+    fn each(&mut self, steps: &mut Vec<Step>) {
+        self.skip_spaces();
+        if self.reader.starts_with("-") {
+            // `foreach -parallel` or something else that's rare.
+            self.reader.eat_while(|char| char != '(' && char != '\n');
+        }
+        if !self.reader.eat("(") {
+            return;
+        }
+        self.skip_lines();
+        let start = self.reader.at;
+        if self.reader.eat("$") {
+            let name = self.variable_name();
+            self.skip_lines();
+            if self.eat_word("in") {
+                let inner = self.steps(Some(')'));
+                let values = match <[Step; 1]>::try_from(inner) {
+                    Ok([Step::Pipeline(commands)]) => values_of(commands),
+                    Ok(other) => vec![output(other.into())],
+                    Err(inner) => vec![output(inner)],
+                };
+                steps.push(Step::Assign(name, values));
+                return;
+            }
+        }
+        self.reader.at = start;
+        steps.extend(self.steps(Some(')')));
+    }
+
+    /// The names in front of a block may stand for anything.
+    fn parameters(&mut self, steps: &mut Vec<Step>) {
+        if !self.reader.eat("(") {
+            return;
+        }
+        let start = self.reader.at;
+        self.steps(Some(')'));
+        let mut inside = Reader::new(&self.reader.text[start..self.reader.at]);
+        while inside.peek().is_some() {
+            inside.eat_until("$");
+            let name = inside.eat_while(is_name).to_lowercase();
+            if !name.is_empty() && !["true", "false", "null"].contains(&&*name) {
+                steps.push(Step::Assign(name, vec![unknown([])]));
+            }
+        }
+    }
+
+    /// If an assignment comes next, skips it up to the value. Returns the names, and whether the
+    /// variables also keep what they had before.
+    fn assignment(&mut self) -> Option<(Vec<String>, bool)> {
+        let start = self.reader.at;
+        let mut names = Vec::new();
+        let mut keeps = false;
+        loop {
+            while self.reader.starts_with("[") {
+                self.eat_brackets();
+                self.skip_spaces();
+            }
+            if !self.reader.eat("$") {
+                break;
+            }
+            names.push(self.variable_name());
+            // `$x.y = 1` and `$x[0] = 1` change something in it.
+            while self.reader.starts_with(".") || self.reader.starts_with("[") {
+                keeps = true;
+                if self.reader.starts_with("[") {
+                    self.eat_brackets();
+                } else {
+                    self.reader.next();
+                    self.reader.eat_while(is_name);
+                }
+            }
+            self.skip_spaces();
+            if self.reader.eat("=") {
+                return Some((names, keeps));
+            }
+            if ["+=", "-=", "*=", "/=", "%=", "??="]
+                .iter()
+                .any(|sign| self.reader.eat(sign))
+            {
+                return Some((names, true));
+            }
+            if !self.reader.eat(",") {
+                break;
+            }
+            self.skip_spaces();
+        }
+        self.reader.at = start;
+        None
+    }
+
+    fn assign(&mut self, first: (Vec<String>, bool), steps: &mut Vec<Step>) {
+        self.skip_lines();
+        let mut assigned = vec![first];
+        // `$a = $b = 1`
+        while let Some(next) = self.assignment() {
+            assigned.push(next);
+            self.skip_lines();
+        }
+        // The output of a whole structure, of commands, or the value of an expression.
+        let values = if ["if", "switch", "foreach", "for", "while", "do", "try"]
+            .iter()
+            .any(|word| self.is_at(word))
+        {
+            self.statement(steps);
+            vec![unknown([])]
+        } else {
+            values_of(self.pipeline())
+        };
+        for (names, keeps) in assigned.into_iter().rev() {
+            for name in names {
+                let mut values = values.clone();
+                if keeps {
+                    values.insert(0, variable(name.clone()));
+                }
+                steps.push(Step::Assign(name, values));
+            }
+        }
+    }
+
+    fn pipeline(&mut self) -> Vec<Command> {
+        let mut commands = Vec::new();
+        loop {
+            self.skip_spaces();
+            let command = self.element();
+            if command != Command::default() {
+                commands.push(command);
+            }
+            self.skip_spaces();
+            // The next version of PowerShell also takes a pipe on the next line.
+            let end = self.reader.at;
+            self.skip_lines();
+            if self.reader.starts_with("||") || !self.reader.eat("|") {
+                self.reader.at = end;
+                return commands;
+            }
+            self.skip_lines();
+        }
+    }
+
+    /// A command, or an expression.
+    fn element(&mut self) -> Command {
+        let mut command = Command::default();
+        let Some(next) = self.reader.peek() else {
+            return command;
+        };
+        let after = self.reader.rest()[next.len_utf8()..].chars().next();
+        let is_call = next == '&' && after != Some('&')
+            || next == '.' && after.is_none_or(|after| " \t'\"$({".contains(after));
+        if is_call {
+            self.reader.next();
+            self.skip_spaces();
+        } else if matches!(next, '$' | '(' | '@' | '[' | '"' | '\'' | '-' | '!' | '+')
+            || next.is_ascii_digit() && self.is_at_number()
+        {
+            let words = self.expression();
+            command.words.push(Word::text(WRITE));
+            command.words.extend(words);
+        } else if ends_word(next) && next != '{' {
+            return command;
+        }
+        self.arguments(&mut command);
+        command
+    }
+
+    /// The program and what follows it, up to the end of the command.
+    fn arguments(&mut self, command: &mut Command) {
+        loop {
+            self.skip_spaces();
+            let rest = self.reader.rest();
+            let Some(next) = self.reader.peek() else {
+                return;
+            };
+            let stream = rest
+                .find(|char: char| !(char.is_ascii_digit() || char == '*'))
+                .unwrap_or(rest.len());
+            if stream <= 1 && rest[stream..].starts_with('>') {
+                self.reader.at += stream + 1;
+                self.redirection(command);
+                continue;
+            }
+            match next {
+                '#' => {
+                    self.reader.eat_while(|char| char != '\n');
+                }
+                ',' => {
+                    self.reader.next();
+                    self.skip_lines();
+                }
+                '{' => {
+                    self.reader.next();
+                    command.blocks.push(self.steps(Some('}')));
+                }
+                '\n' | ';' | '|' | '&' | ')' | '}' => return,
+                _ if self.reader.eat("--%") => {
+                    let line = self.reader.eat_while(|char| char != '\n' && char != '|');
+                    let words = line.split_whitespace();
+                    command.words.extend(words.map(Word::text));
+                }
+                _ => command.words.push(self.argument()),
+            }
+        }
+    }
+
+    fn redirection(&mut self, command: &mut Command) {
+        let appends = self.reader.eat(">");
+        if self.reader.eat("&") {
+            self.reader.eat_while(|char| char.is_ascii_digit());
+            return;
+        }
+        self.skip_spaces();
+        let target = self.argument();
+        let list = if appends {
+            &mut command.additions
+        } else {
+            &mut command.outputs
+        };
+        list.push(target);
+    }
+
+    /// One argument of a command. It can be made of several pieces, such as `$a\b"c d"`.
+    fn argument(&mut self) -> Word {
+        let mut word = Word::default();
+        while let Some(next) = self.reader.peek() {
+            match next {
+                '(' => {
+                    self.reader.next();
+                    let inner = output(self.steps(Some(')')));
+                    word.pieces.extend(self.members(inner).pieces);
+                    word.is_quoted = true;
+                    // After that comes the next argument, even without a space.
+                    break;
+                }
+                next if ends_word(next) => break,
+                '"' | '\'' => {
+                    word.is_quoted = true;
+                    self.string(&mut word);
+                }
+                '`' => {
+                    self.reader.next();
+                    word.pieces
+                        .extend(self.reader.next().map(escape).map(Piece::Text));
+                }
+                '$' => {
+                    let inner = self.variable();
+                    let is_alone = word.pieces.is_empty();
+                    let inner = if is_alone { self.members(inner) } else { inner };
+                    word.pieces.extend(inner.pieces);
+                }
+                '@' if word.pieces.is_empty() && !self.is_at_package() => {
+                    let term = self.term();
+                    word.pieces.extend(term.pieces);
+                }
+                _ => {
+                    self.reader.next();
+                    word.push(next);
+                }
+            }
+        }
+        word
+    }
+
+    /// Values with commas in between.
+    fn expression(&mut self) -> Vec<Word> {
+        let mut values = Vec::new();
+        let mut current = self.term();
+        loop {
+            self.skip_spaces();
+            let rest = self.reader.rest();
+            if self.reader.eat(",") {
+                self.skip_lines();
+                values.push(std::mem::replace(&mut current, self.term()));
+            } else if rest.starts_with('+') {
+                self.reader.next();
+                self.skip_lines();
+                let next = self.term();
+                current.pieces.extend(next.pieces);
+                current.is_quoted = true;
+            } else if rest.starts_with(['*', '/', '%', '=', '<', '?', ':'])
+                || rest.starts_with('-') && !rest.starts_with("->")
+            {
+                // Other operators, such as `-join`. What comes out is anyone's guess.
+                self.reader.next();
+                self.reader
+                    .eat_while(|char| char.is_alphanumeric() || "=.?".contains(char));
+                self.skip_lines();
+                let next = self.term();
+                current = either(current, next);
+            } else {
+                values.push(current);
+                return values;
+            }
+        }
+    }
+
+    /// One operand of an expression.
+    fn term(&mut self) -> Word {
+        let mut is_changed = false;
+        loop {
+            self.skip_spaces();
+            if self.reader.starts_with("!") || self.reader.starts_with("-") {
+                // `-not`
+                self.reader.next();
+                self.reader.eat_while(char::is_alphabetic);
+                is_changed = true;
+            } else if self.reader.starts_with("[") {
+                let start = self.reader.at;
+                self.eat_brackets();
+                if self.reader.starts_with("::") {
+                    let class = &self.reader.text[start..self.reader.at];
+                    return self.members(Word::text(class));
+                }
+                // Otherwise it's a cast.
+            } else {
+                break;
+            }
+        }
+        let word = self.operand();
+        if is_changed { unknown([word]) } else { word }
+    }
+
+    fn operand(&mut self) -> Word {
+        let Some(next) = self.reader.peek() else {
+            return Word::default();
+        };
+        match next {
+            '(' => {
+                self.reader.next();
+                let inner = output(self.steps(Some(')')));
+                self.members(inner)
+            }
+            '{' => {
+                self.reader.next();
+                let inner = output(self.steps(Some('}')));
+                unknown([inner])
+            }
+            '$' => {
+                let inner = self.variable();
+                self.members(inner)
+            }
+            '"' | '\'' => {
+                let mut word = Word {
+                    is_quoted: true,
+                    ..Word::default()
+                };
+                self.string(&mut word);
+                self.members(word)
+            }
+            '@' => self.at_sign(),
+            next if ends_word(next) => Word::default(),
+            _ => {
+                let mut word = Word::default();
+                while let Some(next) = self.reader.peek() {
+                    if ends_word(next) || "+*/%=".contains(next) {
+                        break;
+                    }
+                    self.reader.next();
+                    word.push(next);
+                }
+                word
+            }
+        }
+    }
+
+    /// `@(...)`, `@{...}`, `@'...'@`, `@"..."@` or `@name`.
+    fn at_sign(&mut self) -> Word {
+        let mut word = Word {
+            is_quoted: true,
+            ..Word::default()
+        };
+        if self.reader.eat("@(") {
+            let inner = output(self.steps(Some(')')));
+            return self.members(inner);
+        }
+        if self.reader.eat("@{") {
+            return unknown([output(self.steps(Some('}')))]);
+        }
+        if self.reader.eat("@'") {
+            self.reader.eat_until("\n");
+            let text = self.reader.eat_until("\n'@");
+            word.pieces.push(Piece::Text(text.into()));
+            return self.members(word);
+        }
+        if self.reader.eat("@\"") {
+            self.reader.eat_until("\n");
+            let text = self.reader.eat_until("\n\"@");
+            let mut inner = Parser {
+                reader: Reader {
+                    depth: self.reader.depth,
+                    ..Reader::new(text)
+                },
+            };
+            inner.quoted(&mut word, None);
+            return self.members(word);
+        }
+        self.reader.next();
+        word.is_quoted = false;
+        word.pieces.push(Piece::Variable(self.variable_name()));
+        word
+    }
+
+    /// Starts at a quote.
+    fn string(&mut self, word: &mut Word) {
+        if self.reader.eat("\"") {
+            self.quoted(word, Some('"'));
+            return;
+        }
+        self.reader.next();
+        loop {
+            let text = self.reader.eat_until("'");
+            word.pieces.push(Piece::Text(text.into()));
+            // Two of them stand for one.
+            if !self.reader.eat("'") {
+                return;
+            }
+            word.push('\'');
+        }
+    }
+
+    /// Text in double quotes.
+    fn quoted(&mut self, word: &mut Word, end: Option<char>) {
+        while let Some(next) = self.reader.peek() {
+            if next == '$' {
+                let inner = self.variable();
+                word.pieces.extend(inner.pieces);
+                continue;
+            }
+            self.reader.next();
+            if Some(next) == end {
+                if self.reader.eat("\"") {
+                    word.push('"');
+                    continue;
+                }
+                return;
+            }
+            if next == '`' {
+                word.pieces
+                    .extend(self.reader.next().map(escape).map(Piece::Text));
+            } else {
+                word.push(next);
+            }
+        }
+    }
+
+    /// Starts at `$`.
+    fn variable(&mut self) -> Word {
+        self.reader.next();
+        let piece = if self.reader.eat("(") {
+            return output(self.steps(Some(')')));
+        } else if self.reader.eat("{") {
+            Piece::Variable(without_scope(self.reader.eat_until("}")))
+        } else if self
+            .reader
+            .peek()
+            .is_some_and(|next| is_name(next) || next == ':')
+        {
+            Piece::Variable(self.variable_name())
+        } else if self.reader.eat("?") || self.reader.eat("$") || self.reader.eat("^") {
+            Piece::Unknown(Vec::new())
+        } else {
+            Piece::Text("$".into())
+        };
+        Word {
+            pieces: vec![piece],
+            is_quoted: false,
+        }
+    }
+
+    fn variable_name(&mut self) -> String {
+        let start = self.reader.at;
+        self.reader.eat_while(is_name);
+        // `$env:x`, but not the colon in `"$x: text"`.
+        let rest = self.reader.rest();
+        if rest.starts_with(':') && rest[1..].starts_with(is_name) {
+            self.reader.next();
+            self.reader.eat_while(is_name);
+        }
+        without_scope(&self.reader.text[start..self.reader.at])
+    }
+
+    /// What comes after a value: `.Name`, `.Method(...)`, `::Method(...)` and `[0]`.
+    fn members(&mut self, mut word: Word) -> Word {
+        let mut calls = 0;
+        loop {
+            let rest = self.reader.rest();
+            if rest.starts_with('[') {
+                // One of the values.
+                self.eat_brackets();
+                continue;
+            }
+            let is_static = rest.starts_with("::");
+            let sign = if is_static { 2 } else { 1 };
+            if !is_static && !rest.starts_with('.') || !rest[sign..].starts_with(is_name) {
+                return word;
+            }
+            self.reader.at += sign;
+            let name = self.reader.eat_while(is_name);
+            if self.reader.eat("(") {
+                calls += 1;
+                self.reader.depth += 1;
+                if calls > DEEPEST || self.reader.depth > DEEPEST {
+                    self.reader.give_up();
+                }
+                let mut words = Vec::new();
+                loop {
+                    self.skip_lines();
+                    match self.reader.peek() {
+                        None => break,
+                        Some(')') => {
+                            self.reader.next();
+                            break;
+                        }
+                        Some(',') => {
+                            self.reader.next();
+                        }
+                        Some(_) => {
+                            let start = self.reader.at;
+                            words.extend(self.expression());
+                            if self.reader.at == start {
+                                self.reader.next();
+                            }
+                        }
+                    }
+                }
+                self.reader.depth -= 1;
+                // It's like a command, with the object as its first argument.
+                let mut command = Command::default();
+                if is_static {
+                    let class = word.as_text().unwrap_or_default();
+                    command.words.push(Word::text(format!("{class}::{name}")));
+                } else {
+                    command.words.push(Word::text(format!(".{name}")));
+                    command.words.push(word);
+                }
+                command.words.extend(words);
+                word = output(vec![Step::Pipeline(vec![command])]);
+            } else if is_static {
+                word = unknown([]);
+            } else if !["fullname", "path", "providerpath", "pspath", "source"]
+                .contains(&&*name.to_lowercase())
+            {
+                word = either(word, Word::default());
+            }
+        }
+    }
+
+    /// `[...]` with everything in it.
+    fn eat_brackets(&mut self) {
+        let mut depth = 0;
+        while let Some(next) = self.reader.next() {
+            match next {
+                '[' => depth += 1,
+                ']' => depth -= 1,
+                _ => {}
+            }
+            if depth == 0 {
+                return;
+            }
+        }
+    }
+
+    /// `@name` stands for a variable, but `@scope/name` for itself.
+    fn is_at_package(&self) -> bool {
+        let rest = self.reader.rest()[1..].trim_start_matches(is_name);
+        rest.len() < self.reader.rest().len() - 1
+            && !rest.is_empty()
+            && !rest.starts_with(ends_word)
+    }
+
+    /// `7` and `1.5` are numbers, but `7z` is a program.
+    fn is_at_number(&self) -> bool {
+        let rest = self.reader.rest();
+        let end = rest.find(|char| ends_word(char) || "+-*/%=<>".contains(char));
+        let word = &rest[..end.unwrap_or(rest.len())];
+        word.parse::<f64>().is_ok() || word.contains("..")
+    }
+
+    fn skip_spaces(&mut self) {
+        loop {
+            self.reader
+                .eat_while(|char| char.is_whitespace() && char != '\n');
+            if self.reader.eat("<#") {
+                self.reader.eat_until("#>");
+            } else if !self.reader.eat("`\n") && !self.reader.eat("`\r\n") {
+                return;
+            }
+        }
+    }
+
+    /// Skips empty lines and comments, too.
+    fn skip_lines(&mut self) {
+        loop {
+            self.skip_spaces();
+            if self.reader.peek() == Some('#') {
+                self.reader.eat_while(|char| char != '\n');
+            } else if !self.reader.eat("\n") {
+                return;
+            }
+        }
+    }
+
+    fn is_at(&self, word: &str) -> bool {
+        let rest = self.reader.rest();
+        rest.get(..word.len())
+            .is_some_and(|start| start.eq_ignore_ascii_case(word))
+            && rest[word.len()..].chars().next().is_none_or(ends_word)
+    }
+
+    fn eat_word(&mut self, word: &str) -> bool {
+        let is_next = self.is_at(word);
+        if is_next {
+            self.reader.at += word.len();
+        }
+        is_next
+    }
+}
+
+fn unknown<const N: usize>(from: [Word; N]) -> Word {
+    Word {
+        pieces: vec![Piece::Unknown(from.into())],
+        is_quoted: true,
+    }
+}
+
+/// Made from both of them. Long chains stay flat.
+fn either(mut first: Word, second: Word) -> Word {
+    let second = (second != Word::default()).then_some(second);
+    if let [Piece::Unknown(from)] = &mut *first.pieces {
+        from.extend(second);
+        return first;
+    }
+    let mut word = unknown([first]);
+    if let [Piece::Unknown(from)] = &mut *word.pieces {
+        from.extend(second);
+    }
+    word
+}
+
+fn variable(name: String) -> Word {
+    Word {
+        pieces: vec![Piece::Variable(name)],
+        is_quoted: false,
+    }
+}
+
+fn output(steps: Vec<Step>) -> Word {
+    Word {
+        pieces: vec![Piece::Output(steps)],
+        is_quoted: false,
+    }
+}
+
+/// The values of a pipeline that's only an expression, or else what it writes.
+fn values_of(mut commands: Vec<Command>) -> Vec<Word> {
+    if let [command] = &mut *commands
+        && command.words.first().and_then(Word::as_text) == Some(WRITE)
+        && command.blocks.is_empty()
+    {
+        return command.words.drain(1..).collect();
+    }
+    vec![output(vec![Step::Pipeline(commands)])]
+}
+
+/// Names don't distinguish between upper and lower case, and where a variable lives doesn't matter
+/// here. Only those of the environment are different ones.
+fn without_scope(name: &str) -> String {
+    let name = name.to_lowercase();
+    match name.split_once(':') {
+        Some(("script" | "global" | "local" | "private" | "using", name)) => name.into(),
+        _ => name,
+    }
+}
+
+fn escape(char: char) -> String {
+    match char {
+        'n' => "\n".into(),
+        't' => "\t".into(),
+        'r' | '0' => String::new(),
+        _ => char.into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{super::show, *};
+
+    #[track_caller]
+    fn check(script: &str, expected: &str) {
+        assert_eq!(show(&parse(script, 0)), expected, "{script}");
+    }
+
+    #[test]
+    fn commands_are_told_apart() {
+        check("a b -c d", "a b -c d");
+        check("a; b && c || d\ne | f |\n g", "a\nb\nc\nd\ne | f | g");
+        check("a `\n  b # c; d\ne <# f\n g #> h", "a b\ne h");
+        check("& 'a b' c; . $x d; & { e }", "a b c\n$x d\n{e}");
+        check(
+            ".\\x.ps1 -A:b; ..\\y; 7z a b",
+            ".\\x.ps1 -A:b\n..\\y\n7z a b",
+        );
+        check("a 2>&1 > b >> c 2> d *> e", "a > b > d > e >> c");
+        check("", "");
+        check(")};|&", "");
+    }
+
+    #[test]
+    fn quotes_keep_things_together() {
+        check(
+            r#"git commit -m "a; rm b" 'c ''d'' $e'"#,
+            "git commit -m a; rm b c 'd' $e",
+        );
+        check(
+            "a \"x `\"y`\" \"\"z\"\" `$b $c d\"",
+            "a x \"y\" \"z\" $b $c d",
+        );
+        check("a @'\nb \"c\"; d $e\n'@ f", "a b \"c\"; d $e f");
+        check("a @\"\nb \"c\"; d $e\n\"@ f", "a b \"c\"; d $e f");
+        check("a --% b \"c; d", "a b \"c; d");
+        check("echo a`;b", "echo a;b");
+    }
+
+    #[test]
+    fn values_are_followed() {
+        check(
+            "$a = 'x'; $env:B = \"$a\\y\"; $script:c = $a",
+            "a = x\nenv:b = $a\\y\nc = $a",
+        );
+        check(
+            "$a = 'x', \"y\"; $b = @('x'; 'y')",
+            "a = x y\nb = $(write-output x; write-output y)",
+        );
+        check(
+            "$a = git status | b; [string]$c = 1",
+            "a = $(git status | b)\nc = 1",
+        );
+        check(
+            "$a, $b = 1; $c = $d = 2; $x += 3",
+            "a = 1\nb = 1\nd = 2\nc = 2\nx = $x 3",
+        );
+        check(
+            "$a.b = 1; $a[0] = 2; $a.b.c()",
+            "a = $a 1\na = $a 2\nwrite-output $(.c ?{$a})",
+        );
+        check("'a', $b | rm", "write-output a $b | rm");
+        check("$a + '\\b' | c", "write-output $a\\b | c");
+        check("$a -join ',' | c", "write-output ?{$a ,} | c");
+        check(
+            "1..3 | c; -not $a",
+            "write-output 1..3 | c\nwrite-output ?{$a}",
+        );
+    }
+
+    #[test]
+    fn arguments_can_be_expressions() {
+        check(
+            "rm $a, 'b' (join-path $c d) @e",
+            "rm $a b $(join-path $c d) $e",
+        );
+        check("npx @a/b@c @d; e@f", "npx @a/b@c $d\ne@f");
+        check(
+            "rm $env:TEMP\\x \"$env:TEMP\\$($a.b)\" ${c d}\\e",
+            "rm $env:temp\\x $env:temp\\$(write-output ?{$a}) $c d\\e",
+        );
+        check(
+            "rm $_.FullName $a[0].Name (gci x).Path",
+            "rm $_ ?{$a} $(gci x)",
+        );
+        check("a -b:$false \"$x: y\"", "a -b:$false $x: y");
+        check("a (b", "a $(b)");
+    }
+
+    #[test]
+    fn methods_are_like_commands() {
+        check(
+            "[IO.File]::Delete(\"$a\\b\"); (Get-Item x).Delete()",
+            "write-output $([IO.File]::Delete $a\\b)\nwrite-output $(.Delete $(Get-Item x))",
+        );
+        check(
+            "$x = [IO.Path]::Combine($a, 'b')",
+            "x = $([IO.Path]::Combine $a b)",
+        );
+        check("[void](rm x)", "write-output $(rm x)");
+    }
+
+    #[test]
+    fn structures_are_transparent() {
+        check("if (a) { b } elseif (c) { d } else { e }", "a\nb\nc\nd\ne");
+        check("foreach ($x in 'a', $b) { rm $x }", "x = a $b\nrm $x");
+        check("foreach ($x in gci y) { rm $x }", "x = $(gci y)\nrm $x");
+        check(
+            "for ($i = 0; $i -lt 3; $i++) { a }",
+            "i = 0\nwrite-output ?{$i 3}\nwrite-output $i\na",
+        );
+        check("try { a } catch [X] { b } finally { c }", "a\nb\nc");
+        check(
+            "function f($p) { param($q = 1) rm $p }; f x",
+            "p = ?\nq = ?\nrm $p\nf x",
+        );
+        check(
+            "switch ($a) { 'x' { b } default { c } }",
+            "write-output $a\nwrite-output x default {b} {c}",
+        );
+        check("gci | % { rm $_ } | ? Name", "gci | % {rm $_} | ? Name");
+        check("$a = if ($b) { c }; d", "write-output $b\na = ?\nc\nd");
+        check("return a; exit 1", "a\nwrite-output 1");
+    }
+}

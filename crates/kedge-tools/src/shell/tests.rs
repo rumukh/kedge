@@ -15,7 +15,7 @@ use tempfile::TempDir;
 use tokio::sync::{Semaphore, SemaphorePermit};
 
 use super::*;
-use crate::testing::{Session, text};
+use crate::testing::{Session, link_folder, text};
 
 /// Shells take a lot of time to start if all tests do it at once. Hold the permit while a test
 /// runs.
@@ -81,6 +81,50 @@ async fn output_errors_and_exit_code_come_back() {
             assert_eq!(outcome.details["exit_code"], json!(code), "{command}");
             assert_eq!(outcome.is_error, code != 0, "{command}");
         }
+    }
+}
+
+/// What has to be asked is in the tables of the check. This is about real files, and about what
+/// earlier calls have changed.
+#[test]
+fn irreversible_commands_need_approval() {
+    // Not in the usual folder for temporary files, because deleting is fine there.
+    let near = env::current_exe().unwrap();
+    let outside = tempfile::tempdir_in(near.parent().unwrap()).unwrap();
+    let outside = paths::real(outside.path()).unwrap();
+    fs::write(outside.join("notes"), "a").unwrap();
+    for shell in shells() {
+        let session = Session::new();
+        link_folder(&outside, &session.folder().join("link"));
+        let mut place = session.place(&shell);
+        let ask = |command: &str, place: &Workplace| {
+            let checked = shell.check(&json!({ "command": command }), place).unwrap();
+            assert!(!checked.read_only);
+            checked.needs_approval
+        };
+        let delete = |path: &Path| format!("rm -r \"{}\"", path.display());
+
+        assert_eq!(
+            ask("git push --force", &place).unwrap(),
+            "`git push --force` can remove commits from the server."
+        );
+        let reason = ask(&delete(&outside.join("notes")), &place).unwrap();
+        assert!(reason.ends_with("notes, which is outside the project."));
+        assert_eq!(ask(&delete(&outside.join("new")), &place), None);
+        assert_eq!(ask("git push; rm -r target", &place), None);
+        // The link itself is in the project, but not what it leads to.
+        assert_eq!(ask("rm link", &place), None);
+        assert!(ask("rm -r link/*", &place).is_some());
+        assert!(ask("rm link/notes", &place).is_some());
+
+        place.state = Some(json!({ "folder": outside, "variables": { "KEDGE_X": outside } }));
+        assert!(ask("rm notes", &place).is_some());
+        let command = on("rm $env:KEDGE_X\\notes", "rm $KEDGE_X/notes");
+        assert!(ask(command, &place).is_some());
+        assert_eq!(ask(&delete(&session.folder().join("x")), &place), None);
+
+        place.trusted = false;
+        assert_eq!(ask("echo a", &place).unwrap(), "This folder isn't trusted.");
     }
 }
 

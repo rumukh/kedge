@@ -14,6 +14,7 @@ mod edit;
 mod ext;
 mod files;
 mod image;
+mod irreversible;
 mod paths;
 mod process;
 mod read;

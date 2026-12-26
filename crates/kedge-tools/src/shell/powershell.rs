@@ -12,7 +12,12 @@ use std::{
 };
 
 use super::{Command, Ran, Snapshot, changes};
-use crate::process::{Channels, End, Launch, Running, Stop, Variables};
+use crate::{
+    irreversible::Language,
+    process::{Channels, End, Launch, Running, Stop, Variables},
+};
+
+pub const LANGUAGE: Language = Language::PowerShell;
 
 const START: &str = include_str!("powershell.ps1");
 
@@ -105,6 +110,11 @@ impl Interpreter {
         }
     }
 
+    /// Those that commands start with.
+    pub fn variables(&self) -> &Variables {
+        &self.launcher.variables
+    }
+
     pub fn warm_up(&self) {
         let mut spares = self.launcher.spares();
         let keeper_exists = spares.keep.is_some();
@@ -177,12 +187,7 @@ impl Interpreter {
             let changes = match (reports.before, reports.after) {
                 (Some(before), Some(after)) => {
                     let mut before = before.variables;
-                    for (name, value) in command.variables {
-                        match value {
-                            Some(value) => before.set(name, value),
-                            None => before.remove(name),
-                        }
-                    }
+                    before.change(command.variables);
                     Some(changes(&before, after))
                 }
                 _ => None,

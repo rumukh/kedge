@@ -30,6 +30,16 @@ impl Variables {
         self.0.remove(&Name(name.into()));
     }
 
+    /// Sets those that have a value, and removes the others.
+    pub fn change(&mut self, changes: &BTreeMap<String, Option<String>>) {
+        for (name, value) in changes {
+            match value {
+                Some(value) => self.set(name, value),
+                None => self.remove(name),
+            }
+        }
+    }
+
     pub fn iter(&self) -> impl Iterator<Item = (&OsStr, &OsStr)> {
         self.0
             .iter()

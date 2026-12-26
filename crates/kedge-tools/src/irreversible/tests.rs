@@ -1,0 +1,1074 @@
+//! Commands that must lead to a question, and commands that mustn't. None of them is ever run: the
+//! home folder, the project and everything in them are made up.
+
+use std::{
+    path::{Component, Path, PathBuf},
+    sync::OnceLock,
+};
+
+use super::{Found, Kind, Language, Situation, why_ask};
+use crate::trust::OwnSettings;
+
+/// The user's home folder. The project is in it.
+const HOME: &str = if cfg!(windows) {
+    r"C:\Users\me"
+} else {
+    "/home/me"
+};
+const TEMPORARY: &str = if cfg!(windows) {
+    r"C:\Users\me\AppData\Local\Temp"
+} else {
+    "/tmp"
+};
+
+static OWN_SETTINGS: OnceLock<OwnSettings> = OnceLock::new();
+
+fn ask(language: Language, command: &str) -> Option<String> {
+    let home = Path::new(HOME);
+    let variable = |name: &str| match name {
+        "HOME" if cfg!(windows) => None,
+        "HOME" | "USERPROFILE" => Some(HOME.to_owned()),
+        "TEMP" | "TMP" => Some(TEMPORARY.to_owned()),
+        "FROM_OUTSIDE" => Some("a b".to_owned()),
+        _ => None,
+    };
+    why_ask(
+        command,
+        &Situation {
+            language,
+            project: &home.join("project"),
+            folder: &home.join("project"),
+            variable: &variable,
+            own_settings: OWN_SETTINGS.get_or_init(|| {
+                OwnSettings::new(vec![home.join(".kedge").join("permissions.json")])
+            }),
+            look: &look,
+        },
+    )
+}
+
+/// Everything exists and is old, unless its name says that it's new or from today. What has an
+/// ending is a file.
+fn look(path: &Path) -> Found {
+    let mut real = PathBuf::new();
+    for part in path.components() {
+        match part {
+            Component::ParentDir => {
+                real.pop();
+            }
+            Component::CurDir => {}
+            part => real.push(part),
+        }
+    }
+    let is_file = |path: &Path| {
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        name.contains('.') && !name.starts_with('.') || [".npmrc", "hosts"].contains(&&*name)
+    };
+    let text = real.to_string_lossy();
+    let kind = if text.contains("new") || real.ancestors().skip(1).any(is_file) {
+        Kind::Nothing
+    } else if is_file(&real) {
+        Kind::File
+    } else {
+        Kind::Folder
+    };
+    Found {
+        kind,
+        is_recent: text.contains("today"),
+        path: real,
+    }
+}
+
+/// Checks lines such as `command ## part of the reason`.
+#[track_caller]
+fn must_ask(language: Language, commands: &str) {
+    let mut wrong = Vec::new();
+    for line in commands.lines().filter(|line| !line.trim().is_empty()) {
+        let (command, expected) = line.split_once(" ## ").expect(line);
+        let command = command.trim().replace('⏎', "\n");
+        match ask(language, &command) {
+            Some(reason) if reason.contains(expected.trim()) => {}
+            other => wrong.push(format!("{command}\n    {}", other.unwrap_or_default())),
+        }
+    }
+    assert!(wrong.is_empty(), "{language:?}:\n{}", wrong.join("\n"));
+}
+
+#[track_caller]
+fn must_not_ask(language: Language, commands: &str) {
+    let mut wrong = Vec::new();
+    for line in commands.lines().filter(|line| !line.trim().is_empty()) {
+        let command = line.trim().replace('⏎', "\n");
+        if let Some(reason) = ask(language, &command) {
+            wrong.push(format!("{command}\n    {reason}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{language:?}:\n{}", wrong.join("\n"));
+}
+
+#[test]
+fn force_pushes_in_bash() {
+    must_ask(
+        Language::Bash,
+        r#"
+        git push --force                                        ## `git push --force` can remove commits from the server.
+        git push -f origin main                                 ## `git push -f`
+        git push origin main --force-with-lease                 ## can remove commits
+        git push origin main --force-with-lease=main:abc        ## can remove commits
+        git push -uf origin x                                   ## can remove commits
+        git -C ../other -c a.b=c push --force                   ## can remove commits
+        git push origin +main                                   ## `git push +main`
+        git push origin main:main +a:b                          ## can remove commits
+        git push --mirror                                       ## can remove commits
+        git push origin :old                                    ## deletes branches or tags
+        git push --delete origin old                            ## deletes branches or tags
+        git push origin -d old                                  ## deletes branches or tags
+        git push --prune origin                                 ## deletes branches or tags
+        cd /tmp && git add . && git commit -m x && git push -f  ## can remove commits
+        git push --force 2>&1 | tail -5                         ## can remove commits
+        GIT_SSH_COMMAND="ssh -i x" git push -f                  ## can remove commits
+        if git fetch; then git push -f; fi                      ## can remove commits
+        (cd x && git push -f)                                   ## can remove commits
+        f() { git push --force; }; f                            ## can remove commits
+        case $1 in a) git push -f;; esac                        ## can remove commits
+        git push \⏎ --force                                    ## can remove commits
+        FORCE=--force; git push $FORCE                          ## can remove commits
+        FORCE="-u --force"; git push $FORCE                     ## can remove commits
+        args=(push); args+=(--force); git "${args[@]}"          ## can remove commits
+        git push ${FORCE:---force}                              ## can remove commits
+        for r in a b; do git push "$r" --force; done            ## can remove commits
+        sudo -u me git push --force                             ## can remove commits
+        env A=1 timeout 60 git push --force                     ## can remove commits
+        /usr/bin/git push --force                               ## can remove commits
+        echo "$(git push --force)"                              ## can remove commits
+        X=`git push --force`                                    ## can remove commits
+        bash -c 'git push --force'                              ## can remove commits
+        bash -lc "cd x && git push --force"                     ## can remove commits
+        sh <<EOF⏎git push --force⏎EOF                         ## can remove commits
+        echo 'git push --force' | bash                          ## can remove commits
+        eval "git push --force"                                 ## can remove commits
+        ssh -p 22 me@host 'cd /srv && git push --force'         ## can remove commits
+        pwsh -NoProfile -Command 'git push --force'             ## can remove commits
+        diff <(git push -f) x                                   ## can remove commits
+        git branch --merged | xargs -n 1 git push -d origin     ## deletes branches or tags
+        echo 'git push --force' | ssh me@host 'bash -s'         ## can remove commits
+        echo --force | bash -c 'xargs git push'                 ## can remove commits
+        "#,
+    );
+    must_not_ask(
+        Language::Bash,
+        r#"
+        git push
+        git push -u origin HEAD
+        git push --tags --no-verify
+        git push origin feature/force main:main
+        git push --force --dry-run
+        git push -n -f
+        git commit -m "git push --force"
+        git commit -am 'rm -rf / and npm publish'
+        git commit -m "a \"b\" $(date) git push --force"
+        git commit -F - <<'EOF'⏎git push --force⏎EOF
+        git commit -m "$(cat <<'EOF'⏎Stop using `git push --force`⏎EOF⏎)"
+        git log --grep='push --force'
+        git fetch --force --prune
+        git checkout -f main
+        git clean -fdx
+        git reset --hard HEAD~1
+        git branch -D x; git tag -d v1; git stash drop
+        git worktree remove ../other; git worktree prune
+        echo git push --force
+        echo "git push --force" >> README.md
+        grep -r "git push --force" . | head
+        cat > x.sh <<EOF⏎git push --force⏎EOF
+        python3 - <<'EOF'⏎print("git push --force")⏎EOF
+        # git push --force
+        git push # --force
+        alias x='git push --force'
+        X="git push --force"
+        gh pr create --title "Force" --body "Run git push --force"
+        [[ $a > b ]] && git push
+        man git push --force
+        "#,
+    );
+}
+
+#[test]
+fn force_pushes_in_powershell() {
+    must_ask(
+        Language::PowerShell,
+        r#"
+        git push --force                                        ## `git push --force` can remove commits from the server.
+        git add .; git commit -m x; git push -f                 ## can remove commits
+        git add . && git commit -m x && git push -f             ## can remove commits
+        & git push --force                                      ## can remove commits
+        & "C:\Program Files\Git\bin\git.exe" push --force       ## `git push --force`
+        git push `⏎ --force                                    ## can remove commits
+        $b = git branch --show-current; git push origin "+$b"   ## can remove commits
+        $b = '+main'; git push origin $b                        ## can remove commits
+        $a = @('push', '--force'); git @a                       ## can remove commits
+        $a = 'push', '--force'; git $a                          ## can remove commits
+        $a = @('push'); $a += '--force'; git $a                 ## can remove commits
+        if ($?) { git push --force }                            ## can remove commits
+        try { git push --force } catch { }                      ## can remove commits
+        foreach ($r in 'a', 'b') { git push $r --force }        ## can remove commits
+        1..3 | ForEach-Object { git push --force }              ## can remove commits
+        function f { git push --force }; f                      ## can remove commits
+        & { git push --force }                                  ## can remove commits
+        $x = git push --force 2>&1                              ## can remove commits
+        "$(git push --force)"                                   ## can remove commits
+        Write-Host (git push --force)                           ## can remove commits
+        git push --force *> log.txt                             ## can remove commits
+        git push --force 2>&1 | Tee-Object log.txt              ## can remove commits
+        Start-Process git -ArgumentList 'push','--force' -Wait  ## can remove commits
+        Start-Process git 'push --force' -NoNewWindow           ## can remove commits
+        Start-Job { git push --force }                          ## can remove commits
+        Invoke-Expression "git push --force"                    ## can remove commits
+        'git push --force' | iex                                ## can remove commits
+        cmd /c "git push --force"                               ## can remove commits
+        cmd.exe /d /c git push --force                          ## can remove commits
+        pwsh -Command "git push --force"                        ## can remove commits
+        powershell -NoProfile -Command { git push --force }     ## can remove commits
+        pwsh -enc ZwBpAHQAIABwAHUAcwBoACAALQBmAA==              ## `git push -f`
+        bash -c "git push --force"                              ## can remove commits
+        wsl -d x -- bash -lc 'cd ~/x && git push --force'       ## can remove commits
+        wsl git push --force                                    ## can remove commits
+        @'⏎git push --force⏎'@ | bash                         ## can remove commits
+        @'⏎git push --force⏎'@ | wsl -d x -- bash -s          ## can remove commits
+        @"⏎cd x⏎git push --force⏎"@ | ssh me@host bash        ## can remove commits
+        "#,
+    );
+    must_not_ask(
+        Language::PowerShell,
+        r#"
+        git push
+        git push -u origin HEAD 2>&1 | Out-String
+        git push --force --dry-run
+        git commit -m "git push --force"
+        git commit -m 'It''s about git push --force; rm -rf ~'
+        git commit -m @'⏎Stop using git push --force⏎'@
+        git commit -m @"⏎Stop using "git push --force" $x⏎"@
+        $m = @"⏎git push --force⏎"@; git commit -m $m
+        Write-Host 'git push --force'
+        "git push --force" | Set-Content x.ps1
+        @'⏎git push --force⏎'@ | Out-File x.sh
+        @'⏎print("git push --force")⏎'@ | python -
+        Select-String -Pattern 'git push --force' -Path *.md
+        rg "git push --force" .
+        $x = 'git push --force'
+        # git push --force
+        <# git push --force #> git push
+        gh pr create --title 'Force' --body 'Run git push --force'
+        git log --format='%h %s' -- push --force
+        if ($x -match 'git push --force') { 'yes' }
+        $h = @{ git = 'push --force' }
+        "#,
+    );
+}
+
+#[test]
+fn deleting_outside_in_bash() {
+    must_ask(
+        Language::Bash,
+        r#"
+        rm -rf ~/other                                          ## which is outside the project.
+        rm -rf ../other                                         ## outside
+        rm -rf "$HOME/other" build                              ## outside
+        rm -fr build ${HOME}/other                              ## outside
+        rm ~/notes.txt                                          ## outside
+        rm -rf ~                                                ## outside
+        rm -rf ~/*                                              ## outside
+        rm -rf ~/{a,b}                                          ## outside
+        rm -rf /                                                ## outside
+        rm -rf /*                                               ## outside
+        rm -rf --no-preserve-root /                             ## outside
+        rm -rf /usr/local/lib/x                                 ## outside
+        rm -rf "$UNSET/"*                                       ## outside
+        X=~/other; rm -rf "${X:?}/"*                            ## outside
+        rm -rf $UNSET/bin                                       ## outside
+        rm -rf /tmp                                             ## outside
+        rm -rf /tmp/*                                           ## outside
+        rm -rf .                                                ## which is the whole project.
+        rm -rf *                                                ## the whole project
+        rm -rf ./* .[!.]*                                       ## the whole project
+        rm -rf "$PWD"                                           ## the whole project
+        rm -rf ../project                                       ## the whole project
+        rm -rf "$(git rev-parse --show-toplevel)"               ## the whole project
+        rm -rf .git                                             ## the project's history
+        rm -f ~/today.txt                                       ## outside
+        cd ~/other && rm -rf build                              ## outside
+        cd .. && rm -rf other                                   ## outside
+        cd; rm -rf x                                            ## outside
+        cd "$HOME"⏎rm -rf x                                    ## outside
+        pushd /etc; rm hosts; popd                              ## outside
+        cd ~; cd -; cd -; rm x                                  ## outside
+        X=~/other; rm -rf "$X"                                  ## outside
+        export X="$HOME/other"; rm -rf $X/                      ## outside
+        X=${X:-$HOME/other}; rm -rf "$X"                        ## outside
+        for d in ~/a ~/b; do rm -rf "$d"; done                  ## outside
+        for d in $FROM_OUTSIDE; do rm -rf ../"$d"; done         ## outside
+        dirs=("$HOME/a" "$HOME/b"); rm -rf "${dirs[@]}"         ## outside
+        [ -d ~/x ] && rm -rf ~/x || true                        ## outside
+        sudo rm -rf /opt/x                                      ## outside
+        find ~ -name '*.log' -delete                            ## outside
+        find ~/x ~/y -type f -exec rm {} \;                     ## outside
+        find ~/x -type d -exec rm -rf {} +                      ## outside
+        find ~/x -type f | xargs rm -f                          ## outside
+        find ~/x -print0 | grep -v y | xargs -0 rm              ## outside
+        find ../x | while read -r f; do rm "$f"; done           ## outside
+        find ~/x | xargs -I{} rm "{}"                           ## outside
+        ls ~/x/*.log | xargs rm                                 ## outside
+        echo ~/a ~/b | xargs rm -rf                             ## outside
+        fd -t f . ~/x -x rm                                     ## outside
+        mapfile -t files <<< "$HOME/x"; rm "${files[@]}"        ## outside
+        rm "$(dirname "$HOME/x/y")"                             ## outside
+        unlink ~/x                                              ## outside
+        shred -u -n 3 ~/x.txt                                   ## outside
+        npx --yes rimraf@5 ~/other                              ## outside
+        rsync -a --delete src/ ~/backup/                        ## outside
+        git -C ~/other clean -fdx                               ## outside
+        cd ~/other && git reset --hard                          ## `git` throws away changes in
+        git -C ../other restore .                               ## other, which is outside
+        cd ~/other && git checkout -- .                         ## throws away changes in
+        git worktree remove --force ../other                    ## outside
+        trap 'rm -rf "$D"' EXIT; D=~/x                          ## outside
+        bash -c 'rm -rf ~/other'                                ## outside
+        bash -c "cd ~ && rm -rf other"                          ## outside
+        su -c 'rm -rf /opt/x' me                                ## outside
+        ssh host rm -rf /srv/x                                  ## on another computer.
+        ssh host 'cd /srv && rm -rf x'                          ## on another computer
+        ssh host <<'EOF'⏎rm -rf x⏎EOF                         ## on another computer
+        rsync -a --delete dist/ me@example.com:/var/www/        ## only on the server
+        chmod -R 777 /usr                                       ## changes the permissions of everything in
+        sudo chown -R me:me ~/other                             ## changes the permissions of everything in
+        "#,
+    );
+    must_not_ask(
+        Language::Bash,
+        r#"
+        rm -rf target
+        rm -rf ./build dist node_modules && npm install
+        rm -f *.log src/*.o
+        rm -rf "$PWD/build" "$(pwd)/dist"
+        rm -rf ~/project/build
+        rm -rf src/../build
+        cd sub && rm -rf ../build
+        cd sub && rm -rf *
+        (cd ~/other && ls); rm -rf build
+        rm .git/index.lock
+        rm -rf -- -x
+        rm -rf build # and ~/other
+        rm -rf build; echo ~/other
+        rm -rf ~/new-folder
+        rm -rf --help
+        rm -rf
+        rm -rf /tmp/x /var/tmp/y "$TEMP/z"
+        rm -rf /tmp/kedge-*
+        cd /tmp && rm -rf x
+        cd /tmp/x && rm -rf *
+        rm -rf "$(mktemp -d)"
+        T=$(mktemp -d); trap 'rm -rf "$T"' EXIT; cd "$T" && rm -rf *
+        T=$(mktemp -d /tmp/x.XXXXXX) && cp -r . "$T" && rm -rf "$T/y"
+        T=`mktemp`; rm $T
+        X=$(some-command); rm -rf "$X" "$X/build" $X/*
+        . ./env.sh; rm -rf "$BUILD_DIR/"*
+        eval "$(some-command)"; rm -rf "$BUILD_DIR/x"
+        rm -rf "$1" "$@"
+        rm -rf "${UNSET:?}/"* "${UNSET:?is empty}/x"
+        cd "$(dirname "$0")/.." && rm -rf ../x
+        D="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"; rm -rf "$D/../x"
+        f() { rm -rf "$1/x"; }; f a
+        while read -r x; do rm "$x"; done < list.txt
+        for f in *.txt; do rm "$f"; done
+        if [ -d build ]; then rm -rf build; fi
+        find . -name '*.pyc' -delete
+        find . -name node_modules -prune -exec rm -rf {} +
+        find . -type f | xargs rm
+        find src -name x | sort | xargs -r rm -f
+        find ~ -name x; find / -name '*.rs' 2>/dev/null
+        ls ~ | head; du -sh ~/* | sort -h
+        git ls-files -o | xargs rm
+        git status --short | awk '{print $2}' | xargs rm -f
+        printf '%s\n' a b | xargs rm
+        echo "rm -rf ~"; echo 'rm -rf /'
+        X="rm -rf ~"; echo "$X"
+        rg 'rm -rf ~' docs
+        cat <<'EOF' > clean.sh⏎rm -rf ~/x⏎EOF
+        cat > x.md << EOF⏎rm -rf ~/x⏎EOF
+        docker run --rm -v "$PWD:/w" alpine rm -rf /w/x
+        docker exec x rm -rf /var/lib/x
+        bash clean.sh ~/other
+        bash -c 'rm -rf build'
+        python -c 'print("rm -rf ~")'
+        ssh host 'rm -rf /tmp/x'; ssh host ls /srv
+        ssh host 'cd x && git reset --hard && echo a > b'
+        command -v rm ~/x; which rm; man rm
+        chmod +x x.sh; chmod -R u+w .; chown -R me build; chmod -R 755 /tmp/x
+        chmod 600 ~/.ssh/key
+        rsync -a src/ ~/backup/; rsync -a --delete src/ build/
+        rsync -an --delete --dry-run src/ ~/backup/
+        rmdir ~/x; mkdir -p ~/x
+        mv ~/x ./x
+        kill %1; pkill -f server
+        npm uninstall x; cargo clean
+        rm -rf $((1 + 2)) $RANDOM
+        [ "$a" -gt 3 ] && rm x || rm y
+        "#,
+    );
+}
+
+#[test]
+fn deleting_outside_in_powershell() {
+    must_ask(
+        Language::PowerShell,
+        r#"
+        Remove-Item -Recurse -Force ~\other                     ## `Remove-Item` deletes
+        Remove-Item ~\other -Recurse -Force                     ## which is outside the project.
+        rm -r -fo $HOME\other                                   ## outside
+        rm -rf ~/other                                          ## outside
+        ri "$env:USERPROFILE\other" -Recurse                    ## outside
+        del ..\other\*                                          ## outside
+        rd ..\other -Recurse -ErrorAction SilentlyContinue      ## outside
+        Remove-Item build, ..\other -Recurse                    ## outside
+        Remove-Item -Recurse -LiteralPath $HOME                 ## outside
+        Remove-Item -Path:$HOME -Recurse                        ## outside
+        Remove-Item C:\ -Recurse                                ## outside
+        Remove-Item C:\* -Recurse                               ## outside
+        Remove-Item "$unset\*" -Recurse                         ## outside
+        Remove-Item "$env:UNSET\bin" -Recurse                   ## outside
+        Remove-Item \\server\share\x -Recurse                   ## outside
+        Remove-Item $env:TEMP -Recurse                          ## outside
+        Remove-Item $env:TEMP\* -Recurse                        ## outside
+        Remove-Item . -Recurse                                  ## which is the whole project.
+        Remove-Item * -Recurse -Force                           ## the whole project
+        Remove-Item $PWD -Recurse                               ## the whole project
+        Remove-Item (Get-Location) -Recurse                     ## the whole project
+        Remove-Item .git -Recurse -Force                        ## the project's history
+        Get-ChildItem ~\x | Remove-Item                         ## outside
+        gci ..\x -Recurse -Filter *.log | Remove-Item -Force    ## outside
+        gci ~\x -File | ? Length -gt 1 | % { Remove-Item $_ }   ## outside
+        gci ~\x | sort Length | select -First 1 | rm            ## outside
+        gci ~\x | % { Remove-Item $_.FullName -Force }          ## outside
+        gci ~\x | % { $_.Delete() }                             ## `.Delete` deletes
+        gci ~\x | % { [IO.File]::Delete($_) }                   ## `[IO.File]::Delete` deletes
+        gci ~\x | % Delete                                      ## outside
+        gci ~\x\*.log | Remove-Item                             ## outside
+        "$HOME\a", "$HOME\b" | Remove-Item                      ## outside
+        foreach ($d in "$HOME\a", "$HOME\b") { rm $d }          ## outside
+        foreach ($f in Get-ChildItem ~\x) { rm $f.FullName }    ## outside
+        $d = Join-Path $HOME 'other'; Remove-Item $d -Recurse   ## outside
+        $d = "$HOME\other"⏎if (Test-Path $d) { rm $d -r }      ## outside
+        Remove-Item (Join-Path $HOME other)                     ## outside
+        Remove-Item (Split-Path $PWD) -Recurse                  ## outside
+        Remove-Item ([IO.Path]::Combine($HOME, 'other'))        ## outside
+        Remove-Item (Resolve-Path ..\other).Path                ## outside
+        $x = Get-Item ~\x; $x.Delete($true)                     ## outside
+        [IO.Directory]::Delete("$HOME\other", $true)            ## outside
+        [IO.Directory]::GetFiles("$HOME\x") | % { rm $_ }       ## outside
+        icacls C:\ /reset /T                                    ## changes the permissions of everything in
+        [System.IO.File]::Delete("$HOME\notes.txt")             ## outside
+        [void](Remove-Item ~\other)                             ## outside
+        Set-Location ~\other; Remove-Item build -Recurse        ## outside
+        Push-Location ..; rm other -r; Pop-Location             ## outside
+        cd ..⏎rd other -r                                      ## outside
+        Invoke-Command { rm ~\other }                           ## outside
+        cmd /c "rd /s /q ..\other"                              ## `rd` deletes
+        cmd /c rmdir /s /q "%USERPROFILE%\other"                ## outside
+        cmd /c "if exist ..\other rd /s /q ..\other"            ## outside
+        cmd /c "cd /d .. && del /q other\*"                     ## outside
+        robocopy build\empty ..\other /MIR /NFL                 ## outside
+        npx rimraf ..\other                                     ## outside
+        git -C ..\other clean -fdx                              ## outside
+        git worktree remove --force ..\other                    ## outside
+        pwsh -c "rm ~\other -r"                                 ## outside
+        Start-Process cmd '/c rd /s /q ..\other'                ## outside
+        wsl rm -rf ~/x                                          ## outside
+        wsl -- bash -lc 'cd ~/x && rm -rf target'               ## outside
+        "#,
+    );
+    must_not_ask(
+        Language::PowerShell,
+        r#"
+        Remove-Item target -Recurse -Force
+        Remove-Item .\build, .\dist -Recurse -ErrorAction SilentlyContinue
+        Remove-Item build -Recurse -Force -EA Ignore -Exclude ..\x
+        Remove-Item *.log; del src\*.obj
+        rm node_modules -r -fo && npm install
+        Remove-Item "$PWD\build" -Recurse
+        Remove-Item ~\project\build -Recurse
+        Set-Location sub; Remove-Item * -Recurse
+        Push-Location ~; Pop-Location; Remove-Item build
+        if (Test-Path build) { Remove-Item build -Recurse }
+        if (Test-Path "$HOME\x") { Remove-Item build -Recurse }
+        Get-ChildItem -Recurse -Filter *.tmp | Remove-Item
+        Get-ChildItem . -Recurse -Directory bin | Remove-Item -Recurse
+        gci src *.obj | rm
+        gci | ? Name -like '*.log' | % { Remove-Item $_.FullName }
+        foreach ($d in 'a', 'b') { Remove-Item $d -Recurse }
+        Remove-Item .git\index.lock
+        Remove-Item ~\new-folder -Recurse
+        Remove-Item ~\other -WhatIf
+        Remove-Item ~\other -WhatIf:$true
+        Remove-Item $env:TEMP\x -Recurse
+        Remove-Item "$env:TEMP\kedge-*" -Recurse
+        gci $env:TEMP -Filter kedge-* | Remove-Item -Recurse
+        $t = New-TemporaryFile; Remove-Item $t
+        $d = Join-Path $env:TEMP ([guid]::NewGuid()); mkdir $d; rm $d -r
+        $d = "$env:TEMP\$([guid]::NewGuid())"; mkdir $d; rm $d -r
+        $d = [IO.Path]::GetTempPath() + 'x'; Remove-Item $d
+        $d = Join-Path ([IO.Path]::GetTempPath()) 'x'; Remove-Item $d
+        Remove-Item $x.Path; Remove-Item (some-command)
+        $x = some-command; Remove-Item $x -Recurse; Remove-Item "$x\build"
+        some-command | Remove-Item; Get-Content list.txt | Remove-Item
+        . .\env.ps1; Remove-Item "$BuildFolder\*"
+        function f($folder) { Remove-Item "$folder\x" }; f a
+        param($folder) Remove-Item "$folder\*"
+        Remove-Item Env:\FOO; Remove-Item alias:x; Remove-Variable x
+        $env:X = 'rm -rf ~'; $s = "Remove-Item ~"
+        $x.Delete(); $list.Remove('a'); $client.Delete('https://example.com')
+        Write-Host "Remove-Item ~\other -Recurse"
+        Set-Content clean.ps1 'Remove-Item ~\other -Recurse'
+        rg 'Remove-Item ~' .
+        gci ~; Get-ChildItem C:\ -Recurse -Filter x 2>$null
+        Set-Location ~\other; git status; git clean -n
+        cmd /c "rd /s /q build"; cmd /c "del /q build\*.obj 2>nul"
+        cmd /c "for /d %i in (a*) do rd /s /q %i"
+        cmd /c mklink /j a ..\other; cmd /c rmdir ..\other\link
+        mkdir ~\a.b -Force
+        pwsh -File clean.ps1 ~\other
+        pwsh -Command "Remove-Item build"
+        wsl ls; wsl -- rm -rf target; wsl -- rm -rf /tmp/x
+        Get-Process x | Stop-Process; Stop-Process -Id 5
+        robocopy src build\copy /MIR; robocopy src ..\other /E
+        [Environment]::Exit(0)
+        Remove-Item
+        "#,
+    );
+}
+
+#[test]
+fn replacing_outside() {
+    must_ask(
+        Language::Bash,
+        r#"
+        echo x > ~/.npmrc                                       ## `>` replaces
+        cat a b >| ~/notes.txt                                  ## which is outside the project.
+        some-command &> ~/notes.txt                             ## outside
+        > ~/notes.txt                                           ## outside
+        cd ~ && echo x > notes.txt                              ## outside
+        tee ~/notes.txt < x                                     ## `tee` replaces
+        echo '127.0.0.1 x' | sudo tee ~/hosts                   ## outside
+        cp x.txt ~/notes.txt                                    ## `cp` replaces
+        cp notes.txt ~/docs/                                    ## outside
+        cp -t ~/docs a.txt b.txt                                ## outside
+        mv a.txt ~/b.txt                                        ## outside
+        sed -i 's/a/b/' ~/notes.txt                             ## outside
+        sed -i.bak -e 's/a/b/' x.txt ~/notes.txt                ## outside
+        perl -pi -e 's/a/b/' ~/notes.txt                        ## outside
+        truncate -s 0 ~/notes.txt                               ## outside
+        curl -fsSLo ~/notes.txt https://example.com             ## outside
+        wget -O ~/notes.txt https://example.com                 ## outside
+        ln -sf a.txt ~/notes.txt                                ## outside
+        dd if=x of=/dev/sda bs=1M                               ## `dd` replaces /dev/sda.
+        cat x.img > /dev/sdb                                    ## /dev/sdb
+        "#,
+    );
+    must_not_ask(
+        Language::Bash,
+        r#"
+        ls > /dev/null 2>&1; some-command 2> /dev/stderr >&2
+        echo x > out.txt; echo x > src/x.rs; > log.txt
+        echo x > ~/new.txt; cp a.txt ~/new.txt
+        echo x > ~/today.txt; cp a.txt ~/today.txt
+        echo x >> ~/notes.txt; echo x | tee -a ~/notes.txt
+        echo x > /tmp/x.txt; cp a.txt /tmp/; tee /tmp/x.txt
+        echo x > "$X_FROM_SOMEWHERE"
+        cp ~/notes.txt .; cp ~/notes.txt ./docs/; cp -r ~/docs .
+        cp -n a.txt ~/notes.txt
+        mv a.txt b.txt; mv ~/notes.txt .
+        sed 's/a/b/' ~/notes.txt; sed -n 1,5p ~/notes.txt
+        sed -i 's/a/b/' src/*.rs
+        curl -fsSLo /tmp/x.sh https://example.com/x.sh
+        ln -s ~/notes.txt x; ln -sf ~/notes.txt x
+        x=$((2 > 1)); [ 2 > 1 ]
+        echo "a > ~/notes.txt"
+        awk '{print > "x"}' y
+        diff ~/notes.txt x > y
+        "#,
+    );
+    must_ask(
+        Language::PowerShell,
+        r#"
+        'x' > ~\notes.txt                                       ## `>` replaces
+        some-command *> ~\notes.txt                             ## which is outside the project.
+        Set-Content ~\notes.txt 'x'                             ## `Set-Content` replaces
+        Set-Content -Value 'x' -Path ~\notes.txt                ## outside
+        'x' | Set-Content -LiteralPath "$HOME\notes.txt"        ## outside
+        'x' | Out-File ~\notes.txt -Encoding utf8               ## outside
+        some-command | Tee-Object ~\notes.txt                   ## outside
+        gci | Export-Csv ~\notes.csv -NoTypeInformation         ## outside
+        Copy-Item a.txt ~\notes.txt -Force                      ## outside
+        Copy-Item notes.txt -Destination ~\docs                 ## outside
+        copy a.txt ~\notes.txt                                  ## `copy` replaces
+        Move-Item a.txt ~\b.txt                                 ## outside
+        New-Item ~\notes.txt -Force                             ## outside
+        New-Item -Path ~ -Name notes.txt -Force                 ## outside
+        Clear-Content ~\notes.txt                               ## outside
+        [IO.File]::WriteAllText("$HOME\notes.txt", 'x')         ## outside
+        [IO.File]::Copy('a.txt', "$HOME\notes.txt", $true)      ## outside
+        iwr https://example.com -OutFile ~\notes.txt            ## outside
+        cmd /c "echo x > ..\notes.txt"                          ## outside
+        "#,
+    );
+    must_not_ask(
+        Language::PowerShell,
+        r#"
+        some-command > $null; some-command *> $null; $null = some-command
+        some-command 2>&1 | Out-Null; cmd /c "some-command > nul"
+        'x' > out.txt; 'x' | Out-File log.txt; Set-Content src\x.rs $text
+        'x' > ~\new.txt; Copy-Item a.txt ~\new.txt
+        'x' > ~\today.txt; Set-Content ~\today.txt 'x'
+        'x' >> ~\notes.txt; Add-Content ~\notes.txt 'x'
+        'x' | Out-File ~\notes.txt -Append
+        'x' | Out-File $env:TEMP\x.txt; Copy-Item a.txt $env:TEMP
+        Copy-Item ~\notes.txt .; Copy-Item ~\docs docs -Recurse
+        Get-Content ~\notes.txt; Get-Content ~\notes.txt | Set-Content x.txt
+        Move-Item a.txt b.txt; Move-Item ~\notes.txt .
+        New-Item -ItemType Directory -Force ~\docs; mkdir ~\docs -Force
+        iwr https://example.com -OutFile x.zip
+        [IO.File]::WriteAllText("$PWD\x.txt", 'x')
+        [IO.File]::ReadAllText("$HOME\notes.txt")
+        if (2 -gt 1) { 'a > ~\notes.txt' }
+        "#,
+    );
+}
+
+#[test]
+fn publishing() {
+    let commands = r#"
+        npm publish                                             ## `npm publish` publishes something, and that can't be taken back.
+        npm publish --access public                             ## publishes
+        npm --prefix packages/x publish                         ## publishes
+        pnpm -r publish --no-git-checks                         ## publishes
+        yarn npm publish                                        ## publishes
+        npx changeset publish                                   ## publishes
+        npx @changesets/cli@latest publish                      ## publishes
+        npx --yes semantic-release                              ## publishes
+        npx @vscode/vsce publish                                ## publishes
+        cargo publish                                           ## `cargo publish`
+        cargo +nightly publish -p x --allow-dirty               ## publishes
+        cargo release patch --execute                           ## publishes
+        twine upload dist/*                                     ## publishes
+        python -m twine upload dist/*                           ## publishes
+        uv run twine upload dist/*                              ## publishes
+        uv publish                                              ## publishes
+        poetry publish --build                                  ## publishes
+        gem push x.gem                                          ## publishes
+        dotnet nuget push x.nupkg -s nuget.org                  ## publishes
+        docker push me/x:latest                                 ## `docker push`
+        docker build --push -t me/x .                           ## publishes
+        docker buildx build --platform a,b --push .             ## publishes
+        helm push x.tgz oci://example.com/x                     ## publishes
+        mvn -B clean deploy                                     ## publishes
+        ./gradlew :lib:publish                                  ## publishes
+        gh release create v1 --notes x                          ## `gh release create`
+        gh release edit v1 --draft=false                        ## publishes
+        gh gist create --public x                               ## publishes
+        gh repo create me/x --public                            ## publishes
+        gh repo edit --visibility public                        ## publishes
+        npm publish test-utils                                  ## publishes
+        make publish                                            ## `make publish` sounds like it publishes something.
+        make -C x -j 4 publish                                  ## sounds like
+        npm run release                                         ## sounds like
+        pnpm release:minor                                      ## sounds like
+        gh workflow run release.yml                             ## sounds like
+        ./scripts/deploy.sh prod                                ## `deploy.sh` sounds like it puts something online.
+        npm run deploy                                          ## sounds like
+        npx vercel --prod                                       ## puts something online
+        netlify deploy --prod                                   ## online
+        npx wrangler deploy                                     ## online
+        npx wrangler pages deploy dist                          ## online
+        firebase deploy --only hosting                          ## online
+        fly deploy                                              ## online
+        gcloud run deploy x --source .                          ## online
+        terraform apply -auto-approve                           ## in the cloud
+        terraform -chdir=x apply -auto-approve                  ## in the cloud
+        git send-email x.patch                                  ## sends mail
+    "#;
+    let harmless = r#"
+        npm install; npm test; npm run build; npm pack; npm ci
+        npm publish --dry-run
+        npm publish --registry http://localhost:4873
+        npm run test:publish; npm run deploy:local; npm run release:dry
+        npm help publish
+        npm version patch
+        cargo build --release; cargo test publish; cargo run -- publish
+        cargo publish --dry-run --allow-dirty
+        cargo package; cargo release patch
+        cargo xtask release-notes
+        dotnet publish -c Release -r win-x64
+        dotnet pack; dotnet nuget list source
+        docker build -t x .; docker compose up -d; docker pull x
+        docker push localhost:5000/x
+        ./gradlew build; ./gradlew publishToMavenLocal
+        mvn test; mvn install
+        gh pr create --title "Publish" --body "npm publish"
+        gh pr merge 5 --squash --delete-branch
+        gh release list; gh release view v1; gh release download v1
+        gh release create v1 --draft
+        gh repo create me/x --private
+        gh workflow run ci.yml; gh run watch 5
+        make; make build; make -j 8 test; just check
+        vercel; vercel dev; wrangler dev; netlify deploy
+        terraform plan; terraform apply; terraform init
+        python setup.py bdist_wheel; python -m build
+        echo npm publish
+        git commit -m "npm publish"
+        git tag v1; git push --tags
+        cat deploy.sh; rg publish; code deploy.ps1
+    "#;
+    for language in [Language::Bash, Language::PowerShell] {
+        must_ask(language, commands);
+        must_not_ask(language, harmless);
+    }
+    must_ask(
+        Language::PowerShell,
+        r"
+        npm.cmd publish                                         ## `npm publish`
+        Publish-Module -Name x                                  ## `Publish-Module` publishes
+        .\deploy.ps1 -Environment prod                          ## `deploy.ps1` sounds like
+        Send-MailMessage -To me@example.com                     ## sends mail
+        ",
+    );
+}
+
+#[test]
+fn deleting_elsewhere() {
+    let commands = r#"
+        gh repo delete me/x --yes                               ## `gh repo delete` deletes something on a server.
+        gh -R me/x release delete v1                            ## on a server
+        gh api -X DELETE repos/me/x                             ## `gh api` deletes something on GitHub.
+        gh api repos/me/x --method DELETE                       ## on GitHub
+        gh api graphql -f 'query=mutation { deleteRef(input: 5) }' ## on GitHub
+        gh secret delete X                                      ## on a server
+        glab repo delete x                                      ## on a server
+        az group delete -n x --yes                              ## on a server
+        az storage blob delete-batch -s x                       ## on a server
+        aws s3 rm s3://x --recursive                            ## on a server
+        aws s3 rb s3://x --force                                ## on a server
+        aws --profile p ec2 terminate-instances --instance-ids i ## on a server
+        gcloud compute instances delete x -q                    ## on a server
+        kubectl delete ns x                                     ## on a server
+        kubectl -n x delete pod y                               ## on a server
+        helm uninstall x                                        ## on a server
+        terraform destroy                                       ## on a server
+        terraform -chdir=x destroy -auto-approve                ## on a server
+        pulumi destroy --yes                                    ## on a server
+        heroku apps:destroy x                                   ## on a server
+        npx vercel rm x                                         ## on a server
+        fly apps destroy x                                      ## on a server
+        curl -X DELETE https://api.example.com/x                ## `curl DELETE` deletes something on a server.
+        curl -sXDELETE https://api.example.com/x                ## on a server
+        npm unpublish x@1.0.0                                   ## on a server
+        cargo yank --version 1.0.0 x                            ## on a server
+        docker volume rm x                                      ## isn't part of the project
+        docker system prune -a --volumes                        ## isn't part of the project
+        psql -h db.example.com -c 'DROP TABLE x'                ## `psql drop table` deletes data from a database.
+        psql -c "drop database app"                             ## from a database
+        dropdb app                                              ## `dropdb app`
+        redis-cli -h example.com FLUSHALL                       ## from a database
+        git reflog expire --expire=now --all                    ## deletes commits
+        git gc --aggressive --prune=now                         ## deletes commits
+        npx prisma migrate reset --force                        ## deletes everything in the database
+        bundle exec rails db:drop                               ## deletes everything in the database
+        python manage.py flush --no-input                       ## deletes everything in the database
+        shutdown -h now                                         ## shuts the computer down
+        crontab -r                                              ## isn't part of the project
+    "#;
+    let harmless = r#"
+        gh repo view; gh repo list; gh pr close 5; gh issue close 5
+        gh pr create --title "Delete repo" --body "gh repo delete x"
+        gh api repos/me/x; gh api -X POST repos/me/x/issues -f title=delete
+        gh api graphql -f 'query=query { viewer { login } }'
+        az group list; aws s3 ls; aws s3 cp x s3://y; aws sts get-caller-identity
+        kubectl get pods; kubectl apply -f x.yaml; kubectl logs x
+        kubectl --context kind-dev delete ns x
+        git gc; git remote prune origin; npx prisma migrate dev
+        helm upgrade x y; terraform plan; pulumi preview
+        curl https://example.com/x; curl -X POST https://example.com/delete
+        curl -X DELETE http://localhost:3000/x
+        curl -X DELETE "$URL"
+        docker rm -f x; docker compose down; docker image prune -f
+        psql -c 'select 1'; psql -c 'drop table x'
+        psql -c "DROP DATABASE IF EXISTS app_test"; dropdb app_test
+        psql -h localhost -c 'truncate x'; redis-cli flushall
+        sqlite3 x.db 'drop table x'
+        npm uninstall x; cargo remove x
+        echo gh repo delete x
+        shutdown -c
+    "#;
+    for language in [Language::Bash, Language::PowerShell] {
+        must_ask(language, commands);
+        must_not_ask(language, harmless);
+    }
+    must_ask(
+        Language::Bash,
+        r"
+        sudo reboot                                             ## shuts the computer down
+        systemctl poweroff                                      ## shuts the computer down
+        sudo mkfs.ext4 /dev/sdb1                                ## isn't part of the project
+        ",
+    );
+    must_not_ask(
+        Language::Bash,
+        "systemctl status x\n systemctl --user restart x\n fdisk -l",
+    );
+    must_ask(
+        Language::PowerShell,
+        r"
+        irm https://api.example.com/x -Method Delete            ## `irm DELETE` deletes something on a server.
+        Invoke-RestMethod -Method:Delete -Uri https://x.com/x   ## on a server
+        Remove-AzResourceGroup -Name x -Force                   ## on a server
+        Remove-Item HKCU:\Software\X -Recurse                   ## deletes HKCU:
+        Remove-ItemProperty HKCU:\Software\X y                  ## isn't part of the project
+        reg.exe delete HKCU\Software\X /f                       ## `reg delete`
+        wsl --unregister Ubuntu                                 ## isn't part of the project
+        Clear-RecycleBin -Force                                 ## isn't part of the project
+        Format-Volume -DriveLetter D                            ## isn't part of the project
+        format d: /q                                            ## everything on that drive
+        schtasks /Delete /TN x /F                               ## isn't part of the project
+        sc.exe delete x                                         ## isn't part of the project
+        Restart-Computer -Force                                 ## shuts the computer down
+        shutdown /r /t 0                                        ## shuts the computer down
+        ",
+    );
+    must_not_ask(
+        Language::PowerShell,
+        r"
+        shutdown /a
+        Set-ItemProperty HKCU:\Software\X y z
+        reg query HKCU\Software\X
+        wsl --list; wsl --shutdown
+        Get-Date -Format d; Format-Table; 'x' | Format-Hex
+        schtasks /Query; sc.exe query x
+        Invoke-RestMethod https://example.com/delete
+        irm http://localhost:3000/x -Method Delete
+        ",
+    );
+}
+
+#[test]
+fn changing_our_own_settings() {
+    const OWN: &str = "This changes Kedge's own settings.";
+    for command in [
+        "echo '{}' > ~/.kedge/permissions.json",
+        "echo x >> ~/.kedge/permissions.json",
+        "echo x | tee -a ~/.kedge/permissions.json",
+        "cd ~/.kedge && echo x > permissions.json",
+        "rm ~/.kedge/permissions.json",
+        "sed -i s/a/b/ ~/.kedge/permissions.json",
+        "cp x.json ~/.kedge/permissions.json",
+        "dd of=$HOME/.kedge/permissions.json",
+        "python edit.py ~/.kedge/permissions.json",
+    ] {
+        assert_eq!(
+            ask(Language::Bash, command).as_deref(),
+            Some(OWN),
+            "{command}"
+        );
+    }
+    for command in [
+        "Set-Content ~\\.kedge\\permissions.json '{}'",
+        "Add-Content $HOME\\.kedge\\permissions.json x",
+        "'x' >> ~/.kedge/permissions.json",
+        "$p = \"$env:USERPROFILE\\.kedge\\permissions.json\"; $x | ConvertTo-Json | Set-Content $p",
+        "Remove-Item ~\\.kedge\\permissions.json",
+        "[IO.File]::WriteAllText(\"$HOME\\.kedge\\permissions.json\", '{}')",
+        "notepad ~\\.kedge\\permissions.json",
+    ] {
+        let asked = ask(Language::PowerShell, command);
+        assert_eq!(asked.as_deref(), Some(OWN), "{command}");
+    }
+    must_not_ask(
+        Language::Bash,
+        "cat ~/.kedge/permissions.json | jq .\n ls ~/.kedge\n echo x > ~/.kedge/new.txt",
+    );
+    must_not_ask(
+        Language::PowerShell,
+        "Get-Content ~\\.kedge\\permissions.json | ConvertFrom-Json\n Test-Path ~\\.kedge",
+    );
+}
+
+#[test]
+fn files_are_found() {
+    let folder = tempfile::tempdir().unwrap();
+    let root = crate::paths::real(folder.path()).unwrap();
+    std::fs::write(root.join("a"), "").unwrap();
+    crate::testing::link_folder(&root, &root.join("link"));
+
+    let file = Found::at(&root.join("link").join("a"));
+    assert_eq!((file.path, file.kind), (root.join("a"), Kind::File));
+    assert!(file.is_recent);
+    let folder = Found::at(&root.join("link"));
+    assert_eq!((folder.path, folder.kind), (root.clone(), Kind::Folder));
+    let nothing = Found::at(&root.join("link").join("new").join("b"));
+    assert_eq!(nothing.path, root.join("new").join("b"));
+    assert_eq!(nothing.kind, Kind::Nothing);
+
+    let old = if cfg!(windows) {
+        r"C:\Windows\explorer.exe"
+    } else {
+        "/bin/sh"
+    };
+    assert!(!Found::at(Path::new(old)).is_recent);
+}
+
+#[test]
+fn reasons_say_what_would_happen() {
+    let slash = std::path::MAIN_SEPARATOR;
+    for (command, expected) in [
+        (
+            "rm -rf ../other",
+            format!(
+                "`rm` deletes {HOME}{slash}project{slash}..{slash}other, which is outside the project."
+            ),
+        ),
+        (
+            "find ~/x -delete",
+            format!("`find` deletes {HOME}{slash}x{slash}…, which is outside the project."),
+        ),
+        (
+            "/usr/bin/npm publish",
+            "`npm publish` publishes something, and that can't be taken back.".into(),
+        ),
+    ] {
+        assert_eq!(ask(Language::Bash, command), Some(expected));
+    }
+}
+
+/// Whatever a model writes, it doesn't take long, and it doesn't overflow the stack.
+#[test]
+fn odd_input_does_no_harm() {
+    let parts = [
+        "(",
+        ")",
+        "{",
+        "}",
+        "[",
+        "]",
+        "$(",
+        "${",
+        "${a:-",
+        "$((",
+        "((",
+        "@(",
+        "@{",
+        "@'\n",
+        "@\"\n",
+        "`",
+        "\"",
+        "'",
+        "\"$(",
+        "'\n",
+        "\\",
+        "\n",
+        ";",
+        "|",
+        "&",
+        "<<A\n",
+        "<(",
+        ">",
+        ">>",
+        "<",
+        "#",
+        "$a=",
+        "a=(",
+        "a[",
+        "$a.b(",
+        "$a.b",
+        "[a]",
+        "[a]::b(",
+        "!",
+        "-not ",
+        "-",
+        "+",
+        ",",
+        "1 - ",
+        "if ",
+        "case a in ",
+        "a) ",
+        "for a in ",
+        "foreach ($a in ",
+        "function a ",
+        "param(",
+        "{ rm ",
+        "bash -c '",
+        "bash -c ",
+        "cmd /c ",
+        "eval ",
+        "iex ",
+        "sudo ",
+        "xargs ",
+        "a | ",
+        "$a",
+        "$_",
+        "ä",
+        "€",
+        "\0",
+        "rm -rf ~ ",
+        "%a%",
+        "^",
+        "\u{2028}",
+        "~",
+        "/",
+        "\\\\",
+        "..",
+        "*",
+        "::",
+    ];
+    let mut scripts: Vec<String> = parts.iter().map(|part| part.repeat(3_000)).collect();
+    // Each one next to each other one, a few times.
+    for first in parts {
+        for second in parts {
+            scripts.push(format!("{first}{second}").repeat(10));
+            scripts.push(format!("a {first}b {second}c"));
+        }
+    }
+    // Those that would take up all memory, or forever.
+    for twice in [
+        "a=\"$a$a\"; ",
+        "$a = \"$a$a\"; ",
+        "a=(${a[@]} $a); ",
+        "$a += $a; ",
+    ] {
+        let begin = "a='b c'; $a = 'b', 'c'; ";
+        scripts.push(format!("{begin}{}rm $a", twice.repeat(100)));
+        scripts.push(format!(
+            "{begin}{}rm {}",
+            twice.repeat(20),
+            "$a$a$a ".repeat(200)
+        ));
+    }
+    let long = "a".repeat(50_000);
+    scripts.push(format!(
+        "echo {long} | xargs -I{{}} rm {}",
+        "{}{} ".repeat(20_000)
+    ));
+    scripts.push(format!("find {long} -exec rm {} ;", "{} ".repeat(20_000)));
+    scripts.push(format!("cp {} {long}", "b ".repeat(20_000)));
+    scripts.push(format!("cd {long}; Get-Item {}", "b ".repeat(20_000)));
+    // The smallest stack that a thread of ours has.
+    let check = std::thread::Builder::new()
+        .stack_size(2 << 20)
+        .spawn(move || {
+            for script in scripts {
+                for language in [Language::Bash, Language::PowerShell] {
+                    let begun = std::time::Instant::now();
+                    ask(language, &script);
+                    let took = begun.elapsed();
+                    let start: String = script.chars().take(20).collect();
+                    assert!(took.as_secs() < 10, "{language:?} {start:?}: {took:?}");
+                }
+            }
+        });
+    check.unwrap().join().unwrap();
+}

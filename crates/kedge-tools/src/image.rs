@@ -115,7 +115,7 @@ mod tests {
 
     fn picture(width: u32, height: u32, format: ImageFormat) -> Vec<u8> {
         let image = RgbImage::from_fn(width, height, |x, y| {
-            image::Rgb([x as u8, y as u8, (x / 7 ^ y) as u8])
+            image::Rgb([x as u8, y as u8, ((x / 7) ^ y) as u8])
         });
         let mut bytes = Vec::new();
         image

@@ -6,6 +6,7 @@
 use std::{
     collections::BTreeMap,
     fmt::Write,
+    panic::{self, AssertUnwindSafe},
     path::{Path, PathBuf},
     sync::Arc,
     thread,
@@ -23,6 +24,8 @@ use tokio::sync::oneshot;
 
 use crate::{
     arguments, failure,
+    irreversible::{Found, Situation, why_ask},
+    paths,
     process::{self, End, Finished, Stop, Variables},
     trust::{OwnSettings, UNTRUSTED},
 };
@@ -33,7 +36,7 @@ use output::Output;
 #[cfg_attr(windows, path = "shell/powershell.rs")]
 #[cfg_attr(unix, path = "shell/bash.rs")]
 mod interpreter;
-use interpreter::Interpreter;
+use interpreter::{Interpreter, LANGUAGE};
 #[cfg(test)]
 mod tests;
 
@@ -129,6 +132,25 @@ impl Shell {
         }
     }
 
+    fn why_ask(&self, call: &Call, place: &Workplace) -> Option<String> {
+        if !place.trusted {
+            return Some(UNTRUSTED.into());
+        }
+        let mut variables = self.interpreter.variables().clone();
+        variables.change(&call.state.variables);
+        why_ask(
+            &call.command,
+            &Situation {
+                language: LANGUAGE,
+                project: &paths::real(&place.folder).unwrap_or_else(|_| place.folder.clone()),
+                folder: call.folder(),
+                variable: &|name| variables.get(name)?.to_str().map(Into::into),
+                own_settings: &self.own_settings,
+                look: &Found::at,
+            },
+        )
+    }
+
     /// Makes the next command start faster. Call this when one is likely to come soon.
     pub fn warm_up(&self) {
         self.interpreter.warm_up();
@@ -158,10 +180,12 @@ impl Tool for Shell {
         if lines.next().is_some() {
             title.push_str(" ...");
         }
+        // If the check itself fails, it's better to ask than to run something nobody has looked at.
+        let why_ask = panic::catch_unwind(AssertUnwindSafe(|| self.why_ask(&call, place)));
         Ok(CallCheck {
             title,
             read_only: false,
-            needs_approval: (!place.trusted).then(|| UNTRUSTED.into()),
+            needs_approval: why_ask.unwrap_or_else(|_| Some("Kedge couldn't check this.".into())),
         })
     }
 
@@ -241,23 +265,31 @@ impl Call {
         })
     }
 
+    /// Where the command starts: in the folder that the last one has left behind, if that still
+    /// exists.
+    fn folder(&self) -> &Path {
+        let last = self.state.folder.as_ref().filter(|folder| folder.is_dir());
+        last.unwrap_or(&self.session_folder)
+    }
+
     fn run(self, interpreter: &Interpreter, stop: &Stop, mut output: Output) -> ToolOutcome {
         let mut notes = String::new();
-        let mut folder = self.state.folder.as_ref().unwrap_or(&self.session_folder);
-        if !folder.is_dir() {
-            if !self.session_folder.is_dir() {
-                return failure(format!(
-                    "The session's folder doesn't exist: {}",
-                    self.session_folder.display()
-                ));
-            }
+        let folder = self.folder();
+        if let Some(last) = &self.state.folder
+            && last != folder
+        {
             let _ = writeln!(
                 notes,
                 "{} no longer exists, so the command started in {}.",
-                folder.display(),
-                self.session_folder.display()
+                last.display(),
+                folder.display()
             );
-            folder = &self.session_folder;
+        }
+        if !folder.is_dir() {
+            return failure(format!(
+                "The session's folder doesn't exist: {}",
+                folder.display()
+            ));
         }
 
         let begun = Instant::now();
@@ -288,7 +320,7 @@ impl Call {
 
         let mut state = self.state.clone();
         let changed = ran.changes.is_some_and(|changes| {
-            let moved = changes.folder != *folder;
+            let moved = changes.folder != folder;
             if moved {
                 let _ = writeln!(notes, "Folder: {}", changes.folder.display());
             }

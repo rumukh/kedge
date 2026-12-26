@@ -1,0 +1,297 @@
+//! Finds commands that can't be undone, before they run.
+//!
+//! In a trusted folder everything runs without asking, except for such commands: force-pushes,
+//! deleting things outside of the project, publishing, deleting repositories and cloud resources,
+//! and changing Kedge's own permissions.
+//!
+//! This is a seat belt and not a security boundary. A script can do all of that unseen. What
+//! matters is that the usual ways to write such commands are caught, and that it hardly ever asks
+//! without a reason. So a command is taken apart like its shell would do it ([`bash`],
+//! [`powershell`]), and then followed step by step ([`walk`]), with its folder and its variables.
+//! What can only be known by running it doesn't lead to a question. What a program does then
+//! depends on its files ([`files`], [`places`]) or its arguments ([`rules`]).
+
+use std::{
+    fs, io,
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+use crate::{paths, trust::OwnSettings};
+
+mod bash;
+mod cmd;
+mod files;
+mod outputs;
+mod places;
+mod powershell;
+mod programs;
+mod rules;
+#[cfg(test)]
+mod tests;
+mod walk;
+
+/// `Err` is the reason to ask the user.
+type Asks<T = ()> = Result<T, String>;
+
+/// Stands for a part of a value that only running the command would tell.
+const UNKNOWN: char = '\0';
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Language {
+    Bash,
+    PowerShell,
+}
+
+/// Where a command would run.
+pub struct Situation<'a> {
+    pub language: Language,
+    /// The trusted folder, by its real name.
+    pub project: &'a Path,
+    /// The current folder of the shell.
+    pub folder: &'a Path,
+    /// The environment variables of the shell.
+    pub variable: &'a dyn Fn(&str) -> Option<String>,
+    pub own_settings: &'a OwnSettings,
+    pub look: &'a dyn Fn(&Path) -> Found,
+}
+
+/// What's at a path.
+pub struct Found {
+    /// Where the path leads if links are followed.
+    pub path: PathBuf,
+    pub kind: Kind,
+    /// Whether it has been there for less than a day. Then it's most likely the agent's own work.
+    pub is_recent: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Nothing,
+    File,
+    Folder,
+}
+
+impl Found {
+    pub fn at(path: &Path) -> Self {
+        const DAY: Duration = Duration::from_secs(24 * 60 * 60);
+
+        let path = paths::target(path).unwrap_or_else(|_| path.into());
+        let mut is_recent = false;
+        let kind = match fs::metadata(&path) {
+            Ok(metadata) => {
+                // Not every file system knows when a file was created.
+                let since = metadata.created().or_else(|_| metadata.modified());
+                let age = since.ok().and_then(|since| since.elapsed().ok());
+                is_recent = age.is_some_and(|age| age < DAY);
+                if metadata.is_dir() {
+                    Kind::Folder
+                } else {
+                    Kind::File
+                }
+            }
+            Err(problem) if problem.kind() == io::ErrorKind::NotFound => Kind::Nothing,
+            // If we may not look at it, something is there.
+            Err(_) => Kind::File,
+        };
+        Self {
+            path,
+            kind,
+            is_recent,
+        }
+    }
+}
+
+/// Returns why the user has to approve a command, or `None` if it can just run.
+pub fn why_ask(command: &str, situation: &Situation) -> Option<String> {
+    walk::Walker::new(situation).look_at(command)
+}
+
+/// A script consists of pipelines and assignments. Loops and conditions don't matter here: what's
+/// in them may run, so it's as if it always did.
+#[derive(Clone, Debug, PartialEq)]
+enum Step {
+    Pipeline(Vec<Command>),
+    /// Several values are those of a list, or those that a loop goes through.
+    Assign(String, Vec<Word>),
+    /// Something with a current folder of its own, such as `(cd x; ls)`.
+    Scope(Vec<Step>),
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Command {
+    /// The program and its arguments. Empty if there are only redirections.
+    words: Vec<Word>,
+    /// Files whose content is replaced by the output.
+    outputs: Vec<Word>,
+    /// Files that the output is added to.
+    additions: Vec<Word>,
+    /// Text that's given to it as input.
+    input: Option<Word>,
+    /// Blocks of code among the arguments, as PowerShell has them.
+    blocks: Vec<Vec<Step>>,
+}
+
+/// One argument, made of pieces that follow each other without a space.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Word {
+    pieces: Vec<Piece>,
+    /// Bash takes apart what isn't in quotes: `$x` may become several arguments.
+    is_quoted: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum Piece {
+    Text(String),
+    Variable(String),
+    /// The variable, or something else if it's empty.
+    Default(String, Word),
+    /// What commands write, as in `$(...)`.
+    Output(Vec<Step>),
+    /// Only running it would tell. If it's made from something else, that's in here.
+    Unknown(Vec<Word>),
+}
+
+impl Word {
+    fn text(text: impl Into<String>) -> Self {
+        Self {
+            pieces: vec![Piece::Text(text.into())],
+            is_quoted: true,
+        }
+    }
+
+    /// The text, if it doesn't depend on anything.
+    fn as_text(&self) -> Option<&str> {
+        match &*self.pieces {
+            [Piece::Text(text)] => Some(text),
+            [] => Some(""),
+            _ => None,
+        }
+    }
+
+    fn push(&mut self, char: char) {
+        if let Some(Piece::Text(text)) = self.pieces.last_mut() {
+            text.push(char);
+        } else {
+            self.pieces.push(Piece::Text(char.into()));
+        }
+    }
+}
+
+/// Goes through a script character by character. Both parsers are built on it.
+struct Reader<'a> {
+    text: &'a str,
+    at: usize,
+    /// How many scripts there are around this one. Nobody writes more than a few.
+    depth: usize,
+}
+
+const DEEPEST: usize = 30;
+
+impl<'a> Reader<'a> {
+    fn new(text: &'a str) -> Self {
+        Self {
+            text,
+            at: 0,
+            depth: 0,
+        }
+    }
+
+    fn rest(&self) -> &'a str {
+        &self.text[self.at..]
+    }
+
+    fn peek(&self) -> Option<char> {
+        self.rest().chars().next()
+    }
+
+    fn next(&mut self) -> Option<char> {
+        let next = self.peek()?;
+        self.at += next.len_utf8();
+        Some(next)
+    }
+
+    fn starts_with(&self, text: &str) -> bool {
+        self.rest().starts_with(text)
+    }
+
+    /// Skips `text` if it comes next.
+    fn eat(&mut self, text: &str) -> bool {
+        let is_next = self.starts_with(text);
+        if is_next {
+            self.at += text.len();
+        }
+        is_next
+    }
+
+    fn eat_while(&mut self, matches: impl Fn(char) -> bool) -> &'a str {
+        let rest = self.rest();
+        let length = rest.find(|char| !matches(char)).unwrap_or(rest.len());
+        self.at += length;
+        &rest[..length]
+    }
+
+    /// Skips everything up to and including `end`, and returns what was before it.
+    fn eat_until(&mut self, end: &str) -> &'a str {
+        let rest = self.rest();
+        let length = rest.find(end).unwrap_or(rest.len());
+        self.at += (length + end.len()).min(rest.len());
+        &rest[..length]
+    }
+
+    /// Goes to the end. That's better than to go on in a script that nobody understands.
+    fn give_up(&mut self) {
+        self.at = self.text.len();
+    }
+}
+
+/// Writes a script down in a form that's easy to compare: one command per line, `?` for what's
+/// unknown, `>` for files that are replaced, `>>` for those that are added to, `<` for input and
+/// `{}` for blocks.
+#[cfg(test)]
+fn show(steps: &[Step]) -> String {
+    let words = |words: &[Word]| words.iter().map(show_word).collect::<Vec<_>>().join(" ");
+    let mut lines = Vec::new();
+    for step in steps {
+        match step {
+            Step::Assign(name, values) => lines.push(format!("{name} = {}", words(values))),
+            Step::Scope(inner) => lines.push(format!("({})", show(inner).replace('\n', "; "))),
+            Step::Pipeline(commands) => {
+                let commands: Vec<String> = commands
+                    .iter()
+                    .map(|command| {
+                        let mut parts = vec![words(&command.words)];
+                        let outputs = command.outputs.iter();
+                        parts.extend(outputs.map(|output| format!("> {}", show_word(output))));
+                        let additions = command.additions.iter();
+                        parts.extend(additions.map(|file| format!(">> {}", show_word(file))));
+                        let input = command.input.iter();
+                        parts.extend(input.map(|input| format!("< {}", show_word(input))));
+                        let blocks = command.blocks.iter();
+                        parts.extend(
+                            blocks.map(|block| format!("{{{}}}", show(block).replace('\n', "; "))),
+                        );
+                        parts.join(" ").trim().to_owned()
+                    })
+                    .collect();
+                lines.push(commands.join(" | "));
+            }
+        }
+    }
+    lines.join("\n")
+}
+
+#[cfg(test)]
+fn show_word(word: &Word) -> String {
+    let inner = |words: &[Word]| words.iter().map(show_word).collect::<Vec<_>>().join(" ");
+    let pieces = word.pieces.iter().map(|piece| match piece {
+        Piece::Text(text) => text.replace('\n', "\\n"),
+        Piece::Variable(name) => format!("${name}"),
+        Piece::Default(name, default) => format!("${name}:{}", show_word(default)),
+        Piece::Output(steps) => format!("$({})", show(steps).replace('\n', "; ")),
+        Piece::Unknown(from) if from.is_empty() => "?".into(),
+        Piece::Unknown(from) => format!("?{{{}}}", inner(from)),
+    });
+    let text: String = pieces.collect();
+    if text.is_empty() { "''".into() } else { text }
+}
