@@ -1,0 +1,5 @@
+no swaps, 7250 keys: p50 19.4, p99 30.7 ms
+typical, 7250 keys: p50 19.6, p99 31.5 ms. p99 is +0.8 ms from no swaps, 95% range -0.4 to +1.9
+    203 keys pressed around a swap: mean 21.4 ms, p90 28.1. At such moments without a swap: mean 19.4, p90 26.1
+largest, 3625 keys: p50 19.9, p99 33.2 ms. p99 is +2.4 ms from no swaps, 95% range +1.2 to +3.7
+    105 keys pressed around a swap: mean 23.6 ms, p90 34.2. At such moments without a swap: mean 19.6, p90 26.3

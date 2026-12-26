@@ -1,0 +1,9 @@
+# Load of the whole PC during the final run on 26 December 2026, sampled every 5 seconds: the average
+# and the range. It includes the measured window. CPU from typeperf, GPU from nvidia-smi.
+03:20:27  Panel on screen, no swaps                    CPU 51 % (46 to 58)  GPU 38 % (30 to 39)
+03:22:33  Typical panel                                CPU 52 % (47 to 63)  GPU 38 % (26 to 40)
+03:24:39  Most expensive panel the limits allow        CPU 49 % (41 to 61)  GPU 37 % (25 to 41)
+03:26:45  Hostile extensions                           CPU 44 % (39 to 49)  GPU 36 % (29 to 39)
+03:27:45  Panel on screen, no swaps, again             CPU 42 % (38 to 50)  GPU 39 % (35 to 41)
+03:29:51  Typical panel, again                         CPU 44 % (39 to 49)  GPU 37 % (29 to 41)
+03:31:57  What parts cost to draw, in a hidden window  CPU 45 % (44 to 46)  GPU 22 % (17 to 26)

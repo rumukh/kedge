@@ -1,0 +1,550 @@
+### 03:20:23 The whole path, with real clicks (CPU 41 %, GPU 27 % before)
+v1 is on screen
+typed into the extension's field: the extension has the text
+clicked Add: the extension added the item to its list
+clicked Done in the list row: the extension updated it
+v2 is on screen with the list and the unfinished text. Typing went on
+a type error is rejected, and v2 stays: 14:53 TS2339 "Property 'finished' does not exist on type 'Todo'."
+an endless loop is stopped and rolled back to v2: update {"rolledBack":{"from":4,"to":2,"why":{"kind":"tooSlow","message":"InternalError: interrupted\n    at onClick (extension:16:1)\n    at dispatch (kedge:internal:110:39)\n    at dispatch (kedge:internal:243:61)"},"micros":5090}}
+passed
+
+### 03:20:27 Panel on screen, no swaps (CPU 56 %, GPU 20 % before)
+== still (0 swaps) 
+window at 42 % of a core, PC 51 % busy, 0 keys lost
+121 s, 59.8 frames/s on screen, 5446 painted but not shown, 0 updates missed, 0 unreadable, 0 restarts
+key to screen              p50   19.47  p95   27.99  p99   31.77  max   59.12  n 3625
+gap between frames         p50   16.67  p95   19.31  p99   20.48  max   49.65  n 7233
+recording late             p50    0.11  p95    0.15  p99    0.18  max    1.11  n 7285
+window system stalls       p50   17.81  p95   46.67  p99   46.67  max   46.67  n 7
+key to screen p99 within 33 ms: pass (3625 keys, 0 never seen)
+no gap over 50 ms: pass (0 over, 0 of them unsure). 2 gaps of three refreshes, 0 of four or more
+    49.6 ms at 53.2 s, not during a swap, window system still for 28.6 ms
+    48.0 ms at 119.7 s, not during a swap, window system still for 17.8 ms
+the window closed after 101.6ms
+
+### 03:22:33 Typical panel (CPU 61 %, GPU 21 % before)
+== typical (100 swaps) 
+window at 42 % of a core, PC 51 % busy, 0 keys lost
+121 s, 59.8 frames/s on screen, 5509 painted but not shown, 0 updates missed, 0 unreadable, 0 restarts
+key to screen              p50   20.05  p95   28.11  p99   32.10  max   51.28  n 3625
+gap between frames         p50   16.69  p95   19.29  p99   20.44  max   51.63  n 7234
+key to screen in a swap    p50   21.62  p95   31.88  p99   37.46  max   38.46  n 134
+all other keys             p50   19.97  p95   27.99  p99   31.68  max   51.28  n 3491
+gap in a swap              p50   16.11  p95   19.19  p99   31.35  max   32.29  n 187
+all other gaps             p50   16.70  p95   19.29  p99   20.44  max   51.63  n 7047
+recording late             p50    0.11  p95    0.15  p99    0.18  max    0.61  n 7285
+window system stalls       p50    3.74  p95   39.06  p99   39.06  max   39.06  n 4
+key to screen p99 within 33 ms: pass (3625 keys, 0 never seen)
+no gap over 50 ms: FAIL (1 over, 0 of them unsure). 1 gaps of three refreshes, 0 of four or more
+    51.6 ms at 63.0 s, not during a swap, window system still for 26.3 ms
+saved to noticed           p50   22.07  p95   27.07  p99   28.02  max   62.87  n 100
+type check                 p50   16.82  p95   22.97  p99   24.39  max   38.98  n 100
+rest of the build          p50    0.91  p95    1.76  p99    2.18  max    2.88  n 100
+load and test              p50   10.17  p95   12.83  p99   15.56  max   16.09  n 100
+take over and first view   p50    2.15  p95    3.79  p99    5.42  max    7.71  n 100
+host to window             p50    0.39  p95    1.18  p99    2.29  max    4.27  n 100
+window to painted          p50    3.36  p95    7.46  p99    8.29  max   12.82  n 100
+painted to on screen       p50   16.44  p95   26.19  p99   27.19  max   27.53  n 100
+saved to on screen         p50   74.40  p95   86.73  p99  118.77  max  133.61  n 100
+the window closed after 81.4ms
+
+### 03:24:39 Most expensive panel the limits allow (CPU 48 %, GPU 23 % before)
+== largest (100 swaps) 
+window at 47 % of a core, PC 48 % busy, 0 keys lost
+121 s, 59.6 frames/s on screen, 5479 painted but not shown, 0 updates missed, 0 unreadable, 0 restarts
+key to screen              p50   19.85  p95   28.65  p99   33.18  max   49.17  n 3625
+gap between frames         p50   16.71  p95   19.28  p99   20.71  max   50.68  n 7212
+key to screen in a swap    p50   23.72  p95   35.44  p99   44.59  max   49.17  n 145
+all other keys             p50   19.68  p95   28.31  p99   32.77  max   44.81  n 3480
+gap in a swap              p50   16.72  p95   19.65  p99   32.48  max   36.10  n 215
+all other gaps             p50   16.71  p95   19.27  p99   20.68  max   50.68  n 6997
+recording late             p50    0.11  p95    0.15  p99    0.18  max    0.85  n 7285
+window system stalls       p50    8.48  p95   39.71  p99   39.71  max   39.71  n 11
+key to screen p99 within 33 ms: FAIL (3625 keys, 0 never seen)
+no gap over 50 ms: FAIL (2 over, 0 of them unsure). 2 gaps of three refreshes, 0 of four or more
+    50.7 ms at 72.1 s, not during a swap, window system still for 28.7 ms
+    50.6 ms at 6.0 s, not during a swap, window system still for 23.3 ms
+saved to noticed           p50   19.31  p95   26.12  p99   27.20  max   27.64  n 100
+type check                 p50   11.21  p95   16.27  p99   19.91  max   20.31  n 100
+rest of the build          p50    0.56  p95    0.88  p99    1.40  max    4.17  n 100
+load and test              p50    5.92  p95    7.86  p99    9.62  max   11.15  n 100
+take over and first view   p50  106.94  p95  126.08  p99  146.59  max  152.84  n 100
+host to window             p50    9.57  p95   11.73  p99   13.35  max   15.07  n 100
+window to painted          p50    9.00  p95   15.23  p99   16.95  max   18.77  n 100
+painted to on screen       p50   19.60  p95   26.71  p99   28.27  max   29.09  n 100
+saved to on screen         p50  184.80  p95  215.13  p99  234.09  max  247.74  n 100
+the window closed after 81.4ms
+
+### 03:26:45 Hostile extensions (CPU 36 %, GPU 22 % before)
+== hostile (hostile extensions), PC 44 % busy 
+deep-panel         good version back after   10 ms, host answers within   3.5 ms  "badPanel": the panel is nested more than 16 levels deep
+doubling-text      good version back after   28 ms, host answers within   6.4 ms  "tooMuchMemory": InternalError: out of memory
+growing-array      good version back after  117 ms, host answers within   3.4 ms  "tooMuchMemory": InternalError: out of memory
+huge-column        good version back after   29 ms, host answers within   4.2 ms  "badPanel": the panel takes too long to draw. Use a list for what can get long
+huge-list          good version back after   42 ms, host answers within   1.6 ms  "badPanel": "rows" has more than 5000 rows
+huge-text          good version back after   24 ms, host answers within   1.6 ms  "badPanel": the panel takes too long to draw. Use a list for what can get long
+log-flood          good version back after  267 ms, host answers within   7.7 ms  "tooSlow": InternalError: interrupted
+loop-in-view       good version back after  274 ms, host answers within   5.0 ms  "tooSlow": InternalError: interrupted
+loop-of-promises   good version back after  274 ms, host answers within   3.7 ms  "tooSlow": InternalError: interrupted
+loop-that-catches  good version back after  277 ms, host answers within  10.1 ms  "tooSlow": InternalError: interrupted
+loop-while-saving  good version back after  301 ms, host answers within  10.8 ms  "tooSlow": InternalError: interrupted
+loop               good version back after  274 ms, host answers within   3.9 ms  "tooSlow": InternalError: interrupted
+slow-leak          good version back after   84 ms, host answers within   2.3 ms  "tooMuchMemory": InternalError: out of memory
+slow-regex         good version back after  260 ms, host answers within   9.1 ms  "tooSlow": InternalError: interrupted
+stuck-in-engine    good version back after  544 ms, host answers within   5.4 ms  "noReply": no reply after 534.8ms, of which it was running for 515.6ms
+throws-in-view     good version back after    6 ms, host answers within   0.8 ms  "threw": Error: view is broken
+56 s, 59.8 frames/s on screen, 2305 painted but not shown, 0 updates missed, 0 unreadable, 0 restarts
+key to screen              p50   18.70  p95   26.68  p99   29.90  max   46.84  n 1677
+gap between frames         p50   16.69  p95   19.33  p99   20.51  max   47.92  n 3345
+recording late             p50    0.11  p95    0.14  p99    0.17  max    0.34  n 3388
+window system stalls       p50    7.32  p95   29.44  p99   29.44  max   29.44  n 8
+key to screen p99 within 33 ms: pass (1677 keys, 0 never seen)
+no gap over 50 ms: pass (0 over, 0 of them unsure). 1 gaps of three refreshes, 0 of four or more
+    47.9 ms at 13.8 s, not during a swap, window system still for 18.9 ms
+slowest answer of the host 10.8 ms, window still open: true
+the window closed after 81.8ms
+
+### 03:27:45 Panel on screen, no swaps, again (CPU 33 %, GPU 20 % before)
+== still-2 (0 swaps) 
+window at 39 % of a core, PC 42 % busy, 0 keys lost
+121 s, 59.9 frames/s on screen, 5415 painted but not shown, 0 updates missed, 0 unreadable, 0 restarts
+key to screen              p50   19.38  p95   26.71  p99   29.58  max   55.92  n 3625
+gap between frames         p50   16.69  p95   19.19  p99   20.26  max   47.54  n 7245
+recording late             p50    0.11  p95    0.14  p99    0.17  max    0.27  n 7286
+window system stalls       p50   22.24  p95   30.00  p99   30.00  max   30.00  n 4
+key to screen p99 within 33 ms: pass (3625 keys, 0 never seen)
+no gap over 50 ms: pass (0 over, 0 of them unsure). 1 gaps of three refreshes, 0 of four or more
+    47.5 ms at 21.3 s, not during a swap, window system still for 11.5 ms
+the window closed after 81.4ms
+
+### 03:29:51 Typical panel, again (CPU 38 %, GPU 22 % before)
+== typical-2 (100 swaps) 
+window at 40 % of a core, PC 44 % busy, 0 keys lost
+121 s, 59.8 frames/s on screen, 5523 painted but not shown, 1 updates missed, 0 unreadable, 0 restarts
+key to screen              p50   19.23  p95   27.35  p99   31.07  max   45.48  n 3625
+gap between frames         p50   16.69  p95   19.21  p99   20.47  max   36.62  n 7230
+key to screen in a swap    p50   20.83  p95   29.44  p99   34.52  max   39.61  n 125
+all other keys             p50   19.11  p95   27.16  p99   30.82  max   45.48  n 3500
+gap in a swap              p50   16.28  p95   19.78  p99   33.90  max   34.74  n 169
+all other gaps             p50   16.70  p95   19.21  p99   20.45  max   36.62  n 7061
+recording late             p50    0.11  p95    0.15  p99    0.17  max    0.29  n 7284
+window system stalls       p50    7.67  p95   28.43  p99   28.43  max   28.43  n 19
+key to screen p99 within 33 ms: pass (3625 keys, 0 never seen)
+no gap over 50 ms: pass (0 over, 0 of them unsure). 0 gaps of three refreshes, 0 of four or more
+saved to noticed           p50   20.30  p95   27.22  p99   27.83  max   61.80  n 100
+type check                 p50   15.04  p95   20.71  p99   22.71  max   26.17  n 100
+rest of the build          p50    0.76  p95    1.22  p99    1.48  max    1.85  n 100
+load and test              p50    9.78  p95   11.73  p99   12.38  max   12.49  n 100
+take over and first view   p50    1.84  p95    2.89  p99    3.74  max    4.22  n 100
+host to window             p50    0.36  p95    0.51  p99    0.63  max    1.07  n 100
+window to painted          p50    2.99  p95    6.84  p99    8.15  max    8.73  n 100
+painted to on screen       p50   16.37  p95   25.24  p99   27.17  max   29.15  n 100
+saved to on screen         p50   68.39  p95   84.08  p99   90.02  max  106.98  n 100
+the window closed after 80.9ms
+
+### 03:31:57 What parts cost to draw, in a hidden window (CPU 42 %, GPU 22 % before)
+fastest and median, ms                         new     all changed      same again        scrolled
+nothing                               0.03    0.05    0.04    0.05    0.03    0.04    0.03    0.05   
+100 texts                             1.64    1.87    1.76    2.20    0.19    0.27    0.17    0.19   refused
+490 texts                            10.54   12.15    9.66   13.00    0.84    1.78    0.72    1.39   refused
+a text of 2 KB                        0.41    0.50    0.41    0.49    0.04    0.05    0.04    0.05   
+a text of 16 KB                       2.94    3.33    2.87    3.47    0.09    0.15    0.08    0.11   refused
+a text of 63 KB                      12.61   14.55   13.06   14.48    0.24    0.35    0.20    0.23   refused
+100 buttons                           1.77    2.66    1.85    2.78    0.56    0.84    0.53    0.72   refused
+490 buttons                          14.82   18.54   16.11   17.95    4.22    8.41    6.01   10.33   refused
+100 inputs                            8.23   10.43    6.54    9.91    2.08    4.69    2.57    5.59   refused
+490 inputs                           48.62   54.82   42.09   46.54   24.94   27.46   24.33   27.31   refused
+240 rows with one text                6.65    9.43    7.42    9.45    0.92    1.94    0.77    1.45   refused
+35 texts, each 13 columns deep        1.74    2.51    1.60    2.25    0.50    1.13    0.49    0.87   refused
+most texts allowed                    1.45    1.83    1.48    2.04    0.17    0.27    0.15    0.21   
+most buttons and rows allowed         6.04    7.71    5.08    7.51    1.19    2.66    1.17    2.76   
+most inputs and rows allowed          4.45    7.39    4.37    6.39    1.20    3.10    1.06    2.44   
+5000 rows with a text and a button    2.47    3.71    2.79    4.03    0.49    0.95    0.43    0.67   
+2000 rows with 30 texts               5.15    6.02    5.75    6.78    0.62    0.80    0.48    0.55   refused
+1000 rows with 30 buttons            35.07   40.39   39.15   43.38   18.18   21.23   17.78   20.47   refused
+5000 rows with an input               3.46    5.13    4.39    5.11    0.95    1.73    0.79    1.02   
+1000 rows with 2 KB of text           0.87    1.49    0.97    1.49    0.08    0.11    0.06    0.08   refused
+
+### 03:32:09 Memory, calls and swaps without a window (CPU 34 %, GPU 18 % before)
+
+# Memory per extension process (MB)
+
+waiting, no extension    private   0.60  resident   3.71  engine   0.00
+todo panel               private   1.21  resident   5.82  engine   0.17
+builder, waiting         private  16.66  resident   3.79
+builder, at its peak     private  36.70
+list of 100              private   1.47  resident   6.06  engine   0.37
+list of 1000             private   4.33  resident   8.23  engine   2.18
+list of 5000             private  12.77  resident  17.16  engine  10.30
+
+# One click, from request to checked panel (ms)
+
+     0 rows,     0.1 kB  p50     0.07  p95     0.12  max     0.28
+           in the engine  p50     0.03  p95     0.06  max     0.09
+      checking the panel  p50     0.00  p95     0.01  max     0.06
+    10 rows,     1.9 kB  p50     0.26  p95     0.41  max     0.84
+           in the engine  p50     0.19  p95     0.31  max     0.65
+      checking the panel  p50     0.01  p95     0.02  max     0.08
+   100 rows,    17.6 kB  p50     1.77  p95     2.69  max     3.77
+           in the engine  p50     1.49  p95     2.31  max     3.39
+      checking the panel  p50     0.13  p95     0.23  max     0.57
+  1000 rows,   177.8 kB  p50    23.85  p95    28.32  max    31.00
+           in the engine  p50    21.40  p95    25.62  max    28.83
+      checking the panel  p50     1.51  p95     2.50  max     3.87
+  5000 rows,   901.8 kB  p50   116.13  p95   130.44  max   131.11
+           in the engine  p50   103.56  p95   118.87  max   121.29
+      checking the panel  p50     8.17  p95    12.60  max    15.39
+
+# From saved text to a checked panel, 100 swaps (ms)
+
+transpile                p50     0.27  p95     0.40  max     0.72
+type check               p50    13.22  p95    15.69  max    16.56
+rest of the build        p50     0.29  p95     0.41  max     0.52
+load and test            p50     5.40  p95     6.83  max     7.74
+wait for the old version p50     0.02  p95     0.04  max     0.13
+first description        p50     0.24  p95     0.32  max     0.54
+all of it                p50    19.38  p95    21.88  max    22.93
+
+### 03:32:31 Starting a process (CPU 37 %, GPU 16 % before)
+runtime
+created after     5.7ms, first reply after    10.2ms, cpu 31.2ms
+created after     3.9ms, first reply after     8.0ms, cpu 0.0ns
+created after     3.4ms, first reply after     7.2ms, cpu 31.2ms
+created after     4.6ms, first reply after     8.2ms, cpu 0.0ns
+created after     4.0ms, first reply after     7.7ms, cpu 15.6ms
+created after     5.0ms, first reply after     9.6ms, cpu 0.0ns
+created after     6.4ms, first reply after    12.1ms, cpu 0.0ns
+created after     4.0ms, first reply after     7.6ms, cpu 0.0ns
+created after     7.1ms, first reply after    32.6ms, cpu 0.0ns
+created after     6.0ms, first reply after    35.0ms, cpu 0.0ns
+builder
+created after     9.4ms, first reply after    25.0ms, cpu 15.6ms
+created after     7.1ms, first reply after    32.6ms, cpu 0.0ns
+created after     5.3ms, first reply after    16.8ms, cpu 0.0ns
+created after     5.8ms, first reply after    17.2ms, cpu 15.6ms
+created after     4.7ms, first reply after    16.1ms, cpu 15.6ms
+created after     5.4ms, first reply after    18.1ms, cpu 15.6ms
+created after     4.0ms, first reply after    14.9ms, cpu 15.6ms
+created after     4.7ms, first reply after    15.9ms, cpu 15.6ms
+created after     4.9ms, first reply after    16.8ms, cpu 15.6ms
+created after     5.7ms, first reply after    17.8ms, cpu 15.6ms
+
+### 03:32:32 Speed of the engine (CPU 31 %, GPU 15 % before)
+loop with 10 million additions              504.60
+filter, map, reduce over 20k objects          3.41
+sort 20k strings                              8.93
+sort 20k objects with a comparator           48.68
+group 20k objects in a Map                    2.89
+parse 1.3 MB of JSON                         37.37
+write 1.3 MB of JSON                         36.11
+regex over 200 kB of text                     4.97
+build a 200 kB string                         3.10
+
+### 03:32:38 The same in Node (CPU 43 %, GPU 24 % before)
+v25.6.0
+loop with 10 million additions               17.13
+filter, map, reduce over 20k objects          0.36
+sort 20k strings                              3.87
+sort 20k objects with a comparator            5.31
+group 20k objects in a Map                    0.65
+parse 1.3 MB of JSON                          8.36
+write 1.3 MB of JSON                          3.03
+regex over 200 kB of text                     0.78
+build a 200 kB string                         0.54
+
+### 03:32:39 Microsoft's compiler, one check of the todo panel (CPU 31 %, GPU 15 % before)
+p50 50 ms, p95 63 ms
+
+### 03:32:42 Containment (CPU 37 %, GPU 15 % before)
+
+running 5 tests
+test an_endless_loop_can_be_ended ... started in 11.1123ms
+ended after 1.0624ms
+ok
+test crashes_are_noticed_at_once ... started in 6.3087ms
+
+thread 'main' (138732) panicked at crates\contain\src\bin\hog.rs:49:20:
+asked to
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+panic: noticed after 2.6714ms, ExitStatus(ExitStatus(87))
+started in 8.3778ms
+c-abort: noticed after 1.8958ms, ExitStatus(ExitStatus(3))
+started in 8.3489ms
+segfault: noticed after 1.3849ms, ExitStatus(ExitStatus(3221225477))
+started in 6.9473ms
+
+thread 'main' (141628) has overflowed its stack
+overflow: noticed after 5.0731ms, ExitStatus(ExitStatus(3221225725))
+ok
+test it_cannot_start_other_programs ... started in 7.7153ms
+ok
+test it_ends_when_the_host_crashes ... the host needed 1.6s to crash
+ok
+test memory_stops_at_the_limit ... started in 8.5932ms
+got 62 MiB, ended with ExitStatus(ExitStatus(86))
+ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.10s
+
+
+### 03:32:46 End to end (CPU 45 %, GPU 17 % before)
+
+running 10 tests
+test a_new_version_can_change_its_state ... ok
+test a_process_ended_from_outside_comes_back_with_its_state ... ok
+test a_saved_file_becomes_a_working_panel ... ok
+test a_type_error_changes_nothing ... ok
+test good_extensions_go_live ... ok
+test hostile_versions_are_rolled_back ... deep-panel              6ms to notice and roll back,   5.4 ms of it rolling back  BadPanel: the panel is nested more than 16 levels deep
+deep-recursion        386µs to report, still live  RangeError: Maximum call stack size exceeded
+doubling-text          26ms to notice and roll back,   5.1 ms of it rolling back  TooMuchMemory: InternalError: out of memory
+growing-array         120ms to notice and roll back,   4.4 ms of it rolling back  TooMuchMemory: InternalError: out of memory
+huge-buffer           168µs to report, still live  RangeError: invalid array buffer length
+huge-column            27ms to notice and roll back,   4.3 ms of it rolling back  BadPanel: the panel takes too long to draw. Use a list for what can get long
+huge-list              46ms to notice and roll back,   3.1 ms of it rolling back  BadPanel: "rows" has more than 5000 rows
+huge-text              20ms to notice and roll back,   3.2 ms of it rolling back  BadPanel: the panel takes too long to draw. Use a list for what can get long
+log-flood             280ms to notice and roll back,   2.5 ms of it rolling back  TooSlow: InternalError: interrupted
+loop-in-view          260ms to notice and roll back,   4.3 ms of it rolling back  TooSlow: InternalError: interrupted
+loop-of-promises      263ms to notice and roll back,   3.7 ms of it rolling back  TooSlow: InternalError: interrupted
+loop-that-catches     267ms to notice and roll back,   4.3 ms of it rolling back  TooSlow: InternalError: interrupted
+loop-while-saving     302ms to notice and roll back,   3.4 ms of it rolling back  TooSlow: InternalError: interrupted
+loop                  287ms to notice and roll back,   3.5 ms of it rolling back  TooSlow: InternalError: interrupted
+rejects               108µs to report, still live  Error: this button is broken
+slow-leak              19ms to notice and roll back,   4.7 ms of it rolling back  TooMuchMemory: InternalError: out of memory
+slow-regex            279ms to notice and roll back,   3.7 ms of it rolling back  TooSlow: InternalError: interrupted
+stuck-in-engine       512ms to notice and roll back,   4.0 ms of it rolling back  NoReply: no reply after 508.1ms, of which it was running for 500.0ms
+throws-in-view          3ms to notice and roll back,   3.3 ms of it rolling back  Threw: Error: view is broken
+throws                110µs to report, still live  Error: this button is broken
+ok
+test hostile_versions_do_not_go_live ... failing-test           18ms  TestFailed: Error: test "knows" failed: wrong answer (at knows (extension:9:32))
+imports-internals      18ms  Threw: ReferenceError: Error resolving module 'kedge:internal' from '<input>': extensions can only import kedge
+loop-in-test             1s  TooSlow: InternalError: interrupted
+loop                     1s  TooSlow: InternalError: interrupted
+memory                248ms  TooMuchMemory: InternalError: out of memory
+needs-a-language       15ms  Threw: Error: localeCompare isn't available, because extensions have no language data
+not-a-panel            17ms  Threw: TypeError: the default export must be a panel, made with panel({ ... })
+stuck-in-engine          3s  NoReply: no reply after 2.6s, of which it was running for 2.5s
+throws                 13ms  Threw: Error: not today
+waits-forever          16ms  Threw: ReferenceError: default is not initialized
+ok
+test state_carries_over_and_old_events_reach_the_new_version ... ok
+test the_system_limits_memory_without_the_engine ... TooMuchMemory: InternalError: out of memory
+    at onClick (extension:18:43)
+    at dispatch (kedge:internal:110:39)
+    at dispatch (kedge:internal:243:61)
+ok
+
+thread 'main' (133764) has overflowed its stack
+test the_type_checker_cannot_take_the_host_along ... deep: refused after 4.9ms, Died: the type checker couldn't handle it: the process ended: exit code: 0xc00000fd
+greedy: refused after 2.0s, TooMuchMemory: the type checker couldn't handle it: the process hit its memory limit
+ok
+
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 12.89s
+
+
+### 03:33:01 Linux: memory, calls and swaps (CPU 34 %, GPU 15 % before)
+
+# Memory per extension process (MB)
+
+waiting, no extension    private   0.18  resident   3.24  engine   0.00
+todo panel               private   0.51  resident   4.52  engine   0.17
+builder, waiting         private   0.87  resident   4.64
+list of 100              private   0.74  resident   4.73  engine   0.37
+list of 1000             private   2.79  resident   6.82  engine   2.18
+list of 5000             private  12.07  resident  16.04  engine  10.30
+
+# One click, from request to checked panel (ms)
+
+     0 rows,     0.1 kB  p50     0.19  p95     0.24  max     0.30
+           in the engine  p50     0.04  p95     0.06  max     0.08
+      checking the panel  p50     0.00  p95     0.00  max     0.05
+    10 rows,     1.9 kB  p50     0.33  p95     0.47  max     0.77
+           in the engine  p50     0.15  p95     0.27  max     0.56
+      checking the panel  p50     0.01  p95     0.02  max     0.03
+   100 rows,    17.6 kB  p50     1.55  p95     2.85  max     3.67
+           in the engine  p50     1.20  p95     2.17  max     2.79
+      checking the panel  p50     0.08  p95     0.16  max     0.23
+  1000 rows,   177.8 kB  p50    21.06  p95    25.33  max    30.12
+           in the engine  p50    18.91  p95    23.21  max    27.39
+      checking the panel  p50     0.79  p95     1.55  max     2.11
+  5000 rows,   901.8 kB  p50   101.11  p95   112.79  max   116.73
+           in the engine  p50    91.26  p95   101.66  max   105.05
+      checking the panel  p50     6.45  p95     7.88  max     8.27
+
+# From saved text to a checked panel, 100 swaps (ms)
+
+transpile                p50     0.36  p95     0.70  max     0.89
+type check               p50    11.92  p95    14.44  max    17.53
+rest of the build        p50     0.49  p95     0.67  max     0.88
+load and test            p50     2.67  p95     3.46  max     3.80
+wait for the old version p50     0.04  p95     0.08  max     0.08
+first description        p50     0.28  p95     0.41  max     0.53
+all of it                p50    15.78  p95    18.43  max    23.45
+
+### 03:33:30 Linux: containment (CPU 39 %, GPU 18 % before)
+=== without control groups
+running 5 tests
+test an_endless_loop_can_be_ended ... started in 2.552724ms
+ended after 405.589µs
+ok
+test crashes_are_noticed_at_once ... started in 1.426876ms
+thread 'main' (1326) panicked at crates/contain/src/bin/hog.rs:49:20:
+asked to
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+panic: noticed after 847.178µs, ExitStatus(unix_wait_status(22272, "exit status: 87"))
+started in 1.002317ms
+c-abort: noticed after 829.087µs, ExitStatus(unix_wait_status(6, "signal: 6 (SIGABRT)"))
+started in 978.589µs
+segfault: noticed after 306.07µs, ExitStatus(unix_wait_status(11, "signal: 11 (SIGSEGV)"))
+started in 1.128556ms
+thread 'main' (1332) has overflowed its stack
+fatal runtime error: stack overflow, aborting
+overflow: noticed after 7.149182ms, ExitStatus(unix_wait_status(6, "signal: 6 (SIGABRT)"))
+ok
+test it_cannot_start_other_programs ... started in 1.215705ms
+ok
+test it_ends_when_the_host_crashes ... the host needed 277.4µs to crash
+thread 'main' (1340) panicked at /rustc/4fe83d837d4fb63f0c49e9bf5c74ea07cb8ced25/library/std/src/io/stdio.rs:1162:9:
+failed printing to stdout: Broken pipe (os error 32)
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+ok
+test memory_stops_at_the_limit ... started in 1.057237ms
+got 61 MiB, ended with ExitStatus(unix_wait_status(22016, "exit status: 86"))
+ok
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.27s
+=== with control groups
+running 5 tests
+test an_endless_loop_can_be_ended ... started in 1.179567ms
+ended after 299.849µs
+ok
+test crashes_are_noticed_at_once ... started in 15.736979ms
+thread 'main' (1351) panicked at crates/contain/src/bin/hog.rs:49:20:
+asked to
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+panic: noticed after 288.649µs, ExitStatus(unix_wait_status(22272, "exit status: 87"))
+started in 1.483506ms
+c-abort: noticed after 396.059µs, ExitStatus(unix_wait_status(6, "signal: 6 (SIGABRT)"))
+started in 1.334177ms
+segfault: noticed after 418.999µs, ExitStatus(unix_wait_status(11, "signal: 11 (SIGSEGV)"))
+started in 1.250677ms
+thread 'main' (1357) has overflowed its stack
+fatal runtime error: stack overflow, aborting
+overflow: noticed after 8.830017ms, ExitStatus(unix_wait_status(6, "signal: 6 (SIGABRT)"))
+ok
+test it_cannot_start_other_programs ... started in 1.240302ms
+ok
+test it_ends_when_the_host_crashes ... the host needed 359.7µs to crash
+thread 'main' (1365) panicked at /rustc/4fe83d837d4fb63f0c49e9bf5c74ea07cb8ced25/library/std/src/io/stdio.rs:1162:9:
+failed printing to stdout: Broken pipe (os error 32)
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+ok
+test memory_stops_at_the_limit ... started in 1.286937ms
+got 63 MiB, ended with ExitStatus(unix_wait_status(9, "signal: 9 (SIGKILL)"))
+ok
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.29s
+
+### 03:33:34 Linux: end to end (CPU 53 %, GPU 15 % before)
+=== without control groups
+running 10 tests
+test a_new_version_can_change_its_state ... ok
+test a_process_ended_from_outside_comes_back_with_its_state ... ok
+test a_saved_file_becomes_a_working_panel ... ok
+test a_type_error_changes_nothing ... ok
+test good_extensions_go_live ... ok
+test hostile_versions_are_rolled_back ... deep-panel              2ms to notice and roll back,   1.5 ms of it rolling back  BadPanel: the panel is nested more than 16 levels deep
+deep-recursion        586µs to report, still live  RangeError: Maximum call stack size exceeded
+doubling-text          57ms to notice and roll back,   1.9 ms of it rolling back  TooMuchMemory: InternalError: out of memory
+growing-array         109ms to notice and roll back,   2.3 ms of it rolling back  TooMuchMemory: InternalError: out of memory
+huge-buffer           289µs to report, still live  RangeError: invalid array buffer length
+huge-column            19ms to notice and roll back,   1.8 ms of it rolling back  BadPanel: the panel takes too long to draw. Use a list for what can get long
+huge-list              30ms to notice and roll back,   1.7 ms of it rolling back  BadPanel: "rows" has more than 5000 rows
+huge-text              15ms to notice and roll back,   1.6 ms of it rolling back  BadPanel: the panel takes too long to draw. Use a list for what can get long
+log-flood             258ms to notice and roll back,   1.6 ms of it rolling back  TooSlow: InternalError: interrupted
+loop-in-view          253ms to notice and roll back,   2.1 ms of it rolling back  TooSlow: InternalError: interrupted
+loop-of-promises      254ms to notice and roll back,   2.2 ms of it rolling back  TooSlow: InternalError: interrupted
+loop-that-catches     252ms to notice and roll back,   1.6 ms of it rolling back  TooSlow: InternalError: interrupted
+loop-while-saving     257ms to notice and roll back,   1.6 ms of it rolling back  TooSlow: InternalError: interrupted
+loop                  252ms to notice and roll back,   1.9 ms of it rolling back  TooSlow: InternalError: interrupted
+rejects               271µs to report, still live  Error: this button is broken
+slow-leak              72ms to notice and roll back,   1.4 ms of it rolling back  TooMuchMemory: InternalError: out of memory
+slow-regex            252ms to notice and roll back,   1.6 ms of it rolling back  TooSlow: InternalError: interrupted
+stuck-in-engine       503ms to notice and roll back,   2.5 ms of it rolling back  NoReply: no reply after 500.4ms, of which it was running for 500.0ms
+throws-in-view          1ms to notice and roll back,   1.1 ms of it rolling back  Threw: Error: view is broken
+throws                296µs to report, still live  Error: this button is broken
+ok
+test hostile_versions_do_not_go_live ... failing-test            8ms  TestFailed: Error: test "knows" failed: wrong answer (at knows (extension:9:32))
+imports-internals      10ms  Threw: ReferenceError: Error resolving module 'kedge:internal' from '<input>': extensions can only import kedge
+loop-in-test             1s  TooSlow: InternalError: interrupted
+loop                     1s  TooSlow: InternalError: interrupted
+memory                123ms  TooMuchMemory: InternalError: out of memory
+needs-a-language        9ms  Threw: Error: localeCompare isn't available, because extensions have no language data
+not-a-panel            12ms  Threw: TypeError: the default export must be a panel, made with panel({ ... })
+stuck-in-engine          3s  NoReply: no reply after 2.5s, of which it was running for 2.5s
+throws                 14ms  Threw: Error: not today
+waits-forever          10ms  Threw: ReferenceError: default is not initialized
+ok
+test state_carries_over_and_old_events_reach_the_new_version ... ok
+test the_system_limits_memory_without_the_engine ... TooMuchMemory: InternalError: out of memory
+    at onClick (extension:18:43)
+    at dispatch (kedge:internal:110:39)
+    at dispatch (kedge:internal:243:61)
+ok
+test the_type_checker_cannot_take_the_host_along ... 
+thread 'main' (2245) has overflowed its stack
+fatal runtime error: stack overflow, aborting
+deep: refused after 11.9ms, Died: the type checker couldn't handle it: the process ended: signal: 6 (SIGABRT)
+tsrs: could not commit arena memory (compressed pointers: one 32 GiB address range for every arena; 527 MiB of it in use). Build with the tsrs_core/plain-ptrs feature to lift the limit.
+greedy: refused after 3.3s, Died: the type checker couldn't handle it: the process ended: signal: 6 (SIGABRT)
+ok
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 12.11s
+=== with control groups
+running 10 tests
+test a_new_version_can_change_its_state ... ok
+test a_process_ended_from_outside_comes_back_with_its_state ... ok
+test a_saved_file_becomes_a_working_panel ... ok
+test a_type_error_changes_nothing ... ok
+test good_extensions_go_live ... ok
+test hostile_versions_are_rolled_back ... deep-panel              2ms to notice and roll back,   1.2 ms of it rolling back  BadPanel: the panel is nested more than 16 levels deep
+deep-recursion        710µs to report, still live  RangeError: Maximum call stack size exceeded
+doubling-text          56ms to notice and roll back,   2.4 ms of it rolling back  TooMuchMemory: InternalError: out of memory
+growing-array         102ms to notice and roll back,   1.5 ms of it rolling back  TooMuchMemory: InternalError: out of memory
+huge-buffer           382µs to report, still live  RangeError: invalid array buffer length
+huge-column            20ms to notice and roll back,   1.8 ms of it rolling back  BadPanel: the panel takes too long to draw. Use a list for what can get long
+huge-list              35ms to notice and roll back,   1.5 ms of it rolling back  BadPanel: "rows" has more than 5000 rows
+huge-text              14ms to notice and roll back,   2.2 ms of it rolling back  BadPanel: the panel takes too long to draw. Use a list for what can get long
+log-flood             256ms to notice and roll back,   2.1 ms of it rolling back  TooSlow: InternalError: interrupted
+loop-in-view          252ms to notice and roll back,   1.8 ms of it rolling back  TooSlow: InternalError: interrupted
+loop-of-promises      252ms to notice and roll back,   1.5 ms of it rolling back  TooSlow: InternalError: interrupted
+loop-that-catches     252ms to notice and roll back,   1.4 ms of it rolling back  TooSlow: InternalError: interrupted
+loop-while-saving     252ms to notice and roll back,   1.5 ms of it rolling back  TooSlow: InternalError: interrupted
+loop                  252ms to notice and roll back,   1.4 ms of it rolling back  TooSlow: InternalError: interrupted
+rejects               375µs to report, still live  Error: this button is broken
+slow-leak              52ms to notice and roll back,   1.7 ms of it rolling back  TooMuchMemory: InternalError: out of memory
+slow-regex            253ms to notice and roll back,   1.9 ms of it rolling back  TooSlow: InternalError: interrupted
+stuck-in-engine       513ms to notice and roll back,   2.3 ms of it rolling back  NoReply: no reply after 510.8ms, of which it was running for 500.0ms
+throws-in-view          2ms to notice and roll back,   1.6 ms of it rolling back  Threw: Error: view is broken
+throws                279µs to report, still live  Error: this button is broken
+ok
+test hostile_versions_do_not_go_live ... failing-test           13ms  TestFailed: Error: test "knows" failed: wrong answer (at knows (extension:9:32))
+imports-internals      14ms  Threw: ReferenceError: Error resolving module 'kedge:internal' from '<input>': extensions can only import kedge
+loop-in-test             1s  TooSlow: InternalError: interrupted
+loop                     1s  TooSlow: InternalError: interrupted
+memory                129ms  TooMuchMemory: InternalError: out of memory
+needs-a-language       30ms  Threw: Error: localeCompare isn't available, because extensions have no language data
+not-a-panel            12ms  Threw: TypeError: the default export must be a panel, made with panel({ ... })
+stuck-in-engine          3s  NoReply: no reply after 2.5s, of which it was running for 2.5s
+throws                 21ms  Threw: Error: not today
+waits-forever          11ms  Threw: ReferenceError: default is not initialized
+ok
+test state_carries_over_and_old_events_reach_the_new_version ... ok
+test the_system_limits_memory_without_the_engine ... TooMuchMemory: the process hit its memory limit
+ok
+test the_type_checker_cannot_take_the_host_along ... 
+thread 'main' (3077) has overflowed its stack
+fatal runtime error: stack overflow, aborting
+deep: refused after 12.9ms, Died: the type checker couldn't handle it: the process ended: signal: 6 (SIGABRT)
+greedy: refused after 7.3s, TooMuchMemory: the type checker couldn't handle it: the process hit its memory limit
+ok
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 16.34s
+
+### 03:34:05 Done (CPU 45 %, GPU 21 % before)

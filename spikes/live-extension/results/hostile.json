@@ -1,0 +1,366 @@
+{
+  "label": "hostile",
+  "window": [],
+  "pc_busy_percent": 44.09904617085982,
+  "slowest_answer_of_the_host_ms": 10.783600000000002,
+  "window_still_open": true,
+  "screen": {
+    "seconds": 56.0,
+    "key_to_present": {
+      "count": 1677,
+      "mean": 18.738928205128204,
+      "p50": 18.7033,
+      "p90": 25.3614,
+      "p95": 26.6823,
+      "p99": 29.8991,
+      "p999": 39.9416,
+      "max": 46.8432
+    },
+    "key_to_scanout": {
+      "count": 1677,
+      "mean": 27.066941204531915,
+      "p50": 27.0314,
+      "p90": 33.7406,
+      "p95": 34.6184,
+      "p99": 36.8452,
+      "p999": 48.1368,
+      "max": 55.6676
+    },
+    "key_presses": 1677,
+    "keys_missing": 0,
+    "frame_gap": {
+      "count": 3345,
+      "mean": 16.73464759342304,
+      "p50": 16.6867,
+      "p90": 18.6918,
+      "p95": 19.3254,
+      "p99": 20.5137,
+      "p999": 33.6176,
+      "max": 47.9245
+    },
+    "gaps_over_limit": 0,
+    "gaps_unsure": 0,
+    "gaps_by_refreshes": [
+      3335,
+      9,
+      1
+    ],
+    "worst_gaps": [
+      {
+        "ms": 47.9245,
+        "ended_at_s": 13.8079009,
+        "stalled_ms": 18.9309,
+        "unsure": false
+      },
+      {
+        "ms": 35.6365,
+        "ended_at_s": 3.5709543,
+        "stalled_ms": 0.0,
+        "unsure": false
+      },
+      {
+        "ms": 33.638,
+        "ended_at_s": 10.6218246,
+        "stalled_ms": 0.0,
+        "unsure": false
+      },
+      {
+        "ms": 33.6176,
+        "ended_at_s": 35.308217299999995,
+        "stalled_ms": 0.0,
+        "unsure": false
+      },
+      {
+        "ms": 33.43,
+        "ended_at_s": 52.5426954,
+        "stalled_ms": 0.0,
+        "unsure": false
+      },
+      {
+        "ms": 33.3355,
+        "ended_at_s": 3.9670313,
+        "stalled_ms": 0.0,
+        "unsure": false
+      },
+      {
+        "ms": 33.209,
+        "ended_at_s": 11.9903578,
+        "stalled_ms": 4.1987,
+        "unsure": false
+      },
+      {
+        "ms": 32.6669,
+        "ended_at_s": 4.7691633,
+        "stalled_ms": 0.0,
+        "unsure": false
+      },
+      {
+        "ms": 31.3351,
+        "ended_at_s": 23.5496594,
+        "stalled_ms": 0.0,
+        "unsure": false
+      },
+      {
+        "ms": 29.7128,
+        "ended_at_s": 55.4094135,
+        "stalled_ms": 0.0,
+        "unsure": false
+      },
+      {
+        "ms": 22.97,
+        "ended_at_s": 14.2819508,
+        "stalled_ms": 0.0,
+        "unsure": false
+      },
+      {
+        "ms": 22.875,
+        "ended_at_s": 22.9221596,
+        "stalled_ms": 0.0,
+        "unsure": false
+      },
+      {
+        "ms": 22.8037,
+        "ended_at_s": 24.1224502,
+        "stalled_ms": 0.0,
+        "unsure": false
+      },
+      {
+        "ms": 22.5362,
+        "ended_at_s": 55.0805011,
+        "stalled_ms": 0.0,
+        "unsure": false
+      },
+      {
+        "ms": 21.8126,
+        "ended_at_s": 21.0187339,
+        "stalled_ms": 0.0,
+        "unsure": false
+      },
+      {
+        "ms": 21.5583,
+        "ended_at_s": 36.997236599999994,
+        "stalled_ms": 0.0,
+        "unsure": false
+      },
+      {
+        "ms": 21.2866,
+        "ended_at_s": 32.6617044,
+        "stalled_ms": 0.0,
+        "unsure": false
+      },
+      {
+        "ms": 20.9589,
+        "ended_at_s": 9.907110699999999,
+        "stalled_ms": 0.0,
+        "unsure": false
+      },
+      {
+        "ms": 20.9427,
+        "ended_at_s": 49.007097,
+        "stalled_ms": 0.0,
+        "unsure": false
+      },
+      {
+        "ms": 20.9249,
+        "ended_at_s": 55.3797007,
+        "stalled_ms": 0.0,
+        "unsure": false
+      }
+    ],
+    "window_system_stalls": {
+      "count": 8,
+      "mean": 11.0095,
+      "p50": 7.3204,
+      "p90": 29.4386,
+      "p95": 29.4386,
+      "p99": 29.4386,
+      "p999": 29.4386,
+      "max": 29.4386
+    },
+    "frames_per_second": 59.75,
+    "frames_not_shown": 2305,
+    "unreadable": 0,
+    "updates_missed": 0,
+    "capture_restarts": 0,
+    "refresh_ms": 16.6805,
+    "present_after_vblank": {
+      "count": 3346,
+      "mean": 8.398340346682616,
+      "p50": 8.3295,
+      "p90": 9.8103,
+      "p95": 10.288,
+      "p99": 11.2628,
+      "p999": 13.3965,
+      "max": 14.8603
+    },
+    "key_timer_late": {
+      "count": 1677,
+      "mean": 0.30004287418008313,
+      "p50": 0.3022,
+      "p90": 0.5,
+      "p95": 0.5287,
+      "p99": 0.6209,
+      "p999": 0.7576,
+      "max": 0.8486
+    },
+    "capture_late": {
+      "count": 3388,
+      "mean": 0.11287733175915003,
+      "p50": 0.1088,
+      "p90": 0.134,
+      "p95": 0.1447,
+      "p99": 0.1707,
+      "p999": 0.2655,
+      "max": 0.3399
+    }
+  },
+  "gaps_of_three_refreshes": 1,
+  "gaps_of_four_or_more": 0,
+  "long_gaps": [
+    {
+      "ms": 47.9245,
+      "ended_at_s": 13.8079009,
+      "stalled_ms": 18.9309,
+      "unsure": false,
+      "during_swap": false
+    }
+  ],
+  "keys_during_swaps": {
+    "count": 0,
+    "mean": 0.0,
+    "p50": 0.0,
+    "p90": 0.0,
+    "p95": 0.0,
+    "p99": 0.0,
+    "p999": 0.0,
+    "max": 0.0
+  },
+  "other_keys": {
+    "count": 1677,
+    "mean": 18.738926207513405,
+    "p50": 18.7035,
+    "p90": 25.3615,
+    "p95": 26.68225,
+    "p99": 29.899,
+    "p999": 39.9415,
+    "max": 46.84325
+  },
+  "gaps_during_swaps": {
+    "count": 0,
+    "mean": 0.0,
+    "p50": 0.0,
+    "p90": 0.0,
+    "p95": 0.0,
+    "p99": 0.0,
+    "p999": 0.0,
+    "max": 0.0
+  },
+  "other_gaps": {
+    "count": 3345,
+    "mean": 16.734647608370697,
+    "p50": 16.68675,
+    "p90": 18.69175,
+    "p95": 19.3255,
+    "p99": 20.51375,
+    "p999": 33.6175,
+    "max": 47.9245
+  },
+  "outcomes": [
+    {
+      "name": "deep-panel",
+      "why": "\"badPanel\": the panel is nested more than 16 levels deep",
+      "back_after_ms": 9.5216,
+      "slowest_answer_ms": 3.5286
+    },
+    {
+      "name": "doubling-text",
+      "why": "\"tooMuchMemory\": InternalError: out of memory",
+      "back_after_ms": 28.2013,
+      "slowest_answer_ms": 6.3637
+    },
+    {
+      "name": "growing-array",
+      "why": "\"tooMuchMemory\": InternalError: out of memory",
+      "back_after_ms": 116.6546,
+      "slowest_answer_ms": 3.364
+    },
+    {
+      "name": "huge-column",
+      "why": "\"badPanel\": the panel takes too long to draw. Use a list for what can get long",
+      "back_after_ms": 29.1432,
+      "slowest_answer_ms": 4.2208000000000006
+    },
+    {
+      "name": "huge-list",
+      "why": "\"badPanel\": \"rows\" has more than 5000 rows",
+      "back_after_ms": 41.7934,
+      "slowest_answer_ms": 1.5724
+    },
+    {
+      "name": "huge-text",
+      "why": "\"badPanel\": the panel takes too long to draw. Use a list for what can get long",
+      "back_after_ms": 24.2842,
+      "slowest_answer_ms": 1.5920999999999998
+    },
+    {
+      "name": "log-flood",
+      "why": "\"tooSlow\": InternalError: interrupted",
+      "back_after_ms": 266.88309999999996,
+      "slowest_answer_ms": 7.7225
+    },
+    {
+      "name": "loop-in-view",
+      "why": "\"tooSlow\": InternalError: interrupted",
+      "back_after_ms": 273.58130000000006,
+      "slowest_answer_ms": 4.9829
+    },
+    {
+      "name": "loop-of-promises",
+      "why": "\"tooSlow\": InternalError: interrupted",
+      "back_after_ms": 274.2793,
+      "slowest_answer_ms": 3.6543
+    },
+    {
+      "name": "loop-that-catches",
+      "why": "\"tooSlow\": InternalError: interrupted",
+      "back_after_ms": 277.26489999999995,
+      "slowest_answer_ms": 10.072
+    },
+    {
+      "name": "loop-while-saving",
+      "why": "\"tooSlow\": InternalError: interrupted",
+      "back_after_ms": 301.0695,
+      "slowest_answer_ms": 10.783600000000002
+    },
+    {
+      "name": "loop",
+      "why": "\"tooSlow\": InternalError: interrupted",
+      "back_after_ms": 273.6995,
+      "slowest_answer_ms": 3.9357999999999995
+    },
+    {
+      "name": "slow-leak",
+      "why": "\"tooMuchMemory\": InternalError: out of memory",
+      "back_after_ms": 84.45469999999999,
+      "slowest_answer_ms": 2.2702
+    },
+    {
+      "name": "slow-regex",
+      "why": "\"tooSlow\": InternalError: interrupted",
+      "back_after_ms": 260.4997,
+      "slowest_answer_ms": 9.0729
+    },
+    {
+      "name": "stuck-in-engine",
+      "why": "\"noReply\": no reply after 534.8ms, of which it was running for 515.6ms",
+      "back_after_ms": 544.1034999999999,
+      "slowest_answer_ms": 5.4242
+    },
+    {
+      "name": "throws-in-view",
+      "why": "\"threw\": Error: view is broken",
+      "back_after_ms": 6.2844,
+      "slowest_answer_ms": 0.8455
+    }
+  ]
+}

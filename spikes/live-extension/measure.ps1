@@ -31,10 +31,17 @@ function In-Linux([string]$Command) {
     Remove-Item "$Out/linux.txt"
 }
 
-# Keeps the output, and says how busy the PC was, as proof that nothing else distorted the times.
+# How busy the PC is, as proof that nothing else distorted the times.
+function Get-Load {
+    $counters = '\Processor(_Total)\% Processor Time', '\GPU Engine(*engtype_3D)\Utilization Percentage'
+    $samples = (Get-Counter $counters -ErrorAction SilentlyContinue).CounterSamples
+    $cpu = ($samples | Where-Object Path -like '*processor(*').CookedValue
+    $gpu = ($samples | Where-Object Path -like '*gpu engine*' | Measure-Object CookedValue -Sum).Sum
+    'CPU {0:N0} %, GPU {1:N0} %' -f $cpu, $gpu
+}
+
 function Step([string]$Name, [scriptblock]$Command) {
-    $busy = (Get-CimInstance Win32_Processor).LoadPercentage
-    "`n### $(Get-Date -Format HH:mm:ss) $Name (PC at $busy % before)" | Tee-Object -Append "$Out/report.txt"
+    "`n### $(Get-Date -Format HH:mm:ss) $Name ($(Get-Load) before)" | Tee-Object -Append "$Out/report.txt"
     & $Command 2>&1 | ForEach-Object { "$_" } |
         Where-Object { $_ -notmatch '^\s+(Compiling|Finished|Running|Blocking) ' } |
         Tee-Object -Append "$Out/report.txt"
@@ -60,6 +67,10 @@ try {
     Remove-Item "$Out/*" -Force
     if (-not $NoWindow) {
         Step 'The whole path, with real clicks' { & $app check }
+        if ($LASTEXITCODE) {
+            'The check failed, so nothing else was measured.' | Tee-Object -Append "$Out/report.txt"
+            return
+        }
         Step 'Panel on screen, no swaps' { Run-Window still '--still', 'on' }
         Step 'Typical panel' { Run-Window typical }
         Step 'Most expensive panel the limits allow' { Run-Window largest '--panel', 'largest' }
