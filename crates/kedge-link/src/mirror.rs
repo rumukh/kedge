@@ -1,0 +1,66 @@
+//! The client's copy of what the host shows.
+
+use std::collections::HashMap;
+
+use ahp::reducers::{apply_action_to_chat, apply_action_to_root, apply_action_to_session};
+use ahp_types::{
+    common::{ROOT_RESOURCE_URI, Uri},
+    state::{ChatState, RootState, SessionState, SnapshotState},
+};
+
+use crate::{
+    client::Event,
+    extension::{self, HostState},
+};
+
+/// Every channel the client has subscribed to.
+#[derive(Clone, Debug, Default)]
+pub struct Mirror {
+    pub root: Option<RootState>,
+    pub host: Option<HostState>,
+    pub sessions: HashMap<Uri, SessionState>,
+    pub chats: HashMap<Uri, ChatState>,
+}
+
+impl Mirror {
+    /// Pass every event in here, in the order in which they arrive.
+    pub fn apply(&mut self, event: &Event) {
+        match event {
+            Event::State(snapshot) => {
+                let channel = snapshot.resource.clone();
+                match snapshot.state.clone() {
+                    SnapshotState::Root(root) => self.root = Some(*root),
+                    SnapshotState::Session(session) => {
+                        self.sessions.insert(channel, *session);
+                    }
+                    SnapshotState::Chat(chat) => {
+                        self.chats.insert(channel, *chat);
+                    }
+                    SnapshotState::Unknown(state) if channel == extension::HOST => {
+                        self.host = serde_json::from_value(state).ok();
+                    }
+                    _ => {}
+                }
+            }
+            Event::Changed(change) if change.rejection_reason.is_none() => {
+                let (channel, action) = (&change.channel, &change.action);
+                if let Some(chat) = self.chats.get_mut(channel) {
+                    apply_action_to_chat(chat, action);
+                } else if let Some(session) = self.sessions.get_mut(channel) {
+                    apply_action_to_session(session, action);
+                } else if channel == extension::HOST {
+                    self.host = HostState::from_action(action).or(self.host.take());
+                } else if channel == ROOT_RESOURCE_URI
+                    && let Some(root) = &mut self.root
+                {
+                    apply_action_to_root(root, action);
+                }
+            }
+            Event::Gone(channel) => {
+                self.sessions.remove(channel);
+                self.chats.remove(channel);
+            }
+            _ => {}
+        }
+    }
+}

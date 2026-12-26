@@ -1,0 +1,192 @@
+//! What Kedge adds to the Agent Host Protocol.
+//!
+//! Everything has a name that starts with `x-kedge`, or sits under the key `kedge` in a `_meta`
+//! object. Clients that don't know these can ignore them and still use everything that AHP has.
+//!
+//! | Addition | Why AHP isn't enough |
+//! |---|---|
+//! | [`Identity`] in the results of `initialize` and `reconnect` | Nothing says that a host was restarted, and that the reply it was writing is gone |
+//! | [`Resume`] in the parameters of `reconnect` | A restarted host doesn't know how much of a chat its client wanted. It would send thousands of turns |
+//! | [`DISPATCH`] | `dispatchAction` has no answer. After a lost connection, nobody knows whether a prompt arrived |
+//! | [`USE_MODEL`] | AHP only has a model for each message, so a running agent can't be given another one |
+//! | [`HOST`], a channel | Signing in through the host, and the folders the user trusts |
+//! | [`SessionExtra`] in sessions | Whether the folder is trusted, which model is next, and why a session can't be opened |
+
+use std::collections::BTreeMap;
+
+use ahp_types::{actions::StateAction, common::Uri, state::ModelSelection};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde_json::{Map, Value};
+use uuid::Uuid;
+
+/// The key in `_meta` objects.
+pub const META: &str = "kedge";
+
+/// Takes this out of a `_meta` object.
+pub fn from_meta<T: DeserializeOwned>(meta: Option<&Map<String, Value>>) -> Option<T> {
+    T::deserialize(meta?.get(META)?).ok()
+}
+
+pub fn to_meta(value: &impl Serialize) -> Option<Map<String, Value>> {
+    let value = serde_json::to_value(value).ok()?;
+    Some(Map::from_iter([(META.to_owned(), value)]))
+}
+
+/// Says which host answered. A restarted one has another `instance`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Identity {
+    pub instance: Uuid,
+    pub version: String,
+}
+
+/// How many of its newest turns the client wants of each chat, like `view.turns` in `subscribe`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Resume {
+    #[serde(default)]
+    pub turns: BTreeMap<Uri, u32>,
+}
+
+/// A request with the parameters of AHP's `dispatchAction` that does the same, but has an answer:
+/// [`Dispatched`] once everything is saved, or an error that says why nothing has changed.
+///
+/// Repeat it after a lost connection until there is an answer. The IDs in the action make sure
+/// that it counts once.
+pub const DISPATCH: &str = "x-kedge/dispatchAction";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Dispatched {
+    /// The host had done the same before, so nothing has changed.
+    pub already: bool,
+}
+
+/// A request to the channel of a chat, with [`UseModel`]. It counts from the next question to the
+/// model on, also if the agent is working.
+pub const USE_MODEL: &str = "x-kedge/useModel";
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UseModel {
+    pub channel: Uri,
+    pub model: ModelSelection,
+}
+
+/// The channel for everything about the host itself. Its state is [`HostState`], and the only
+/// action is [`HOST_CHANGED`].
+pub const HOST: &str = "x-kedge-host://";
+
+/// An action with the whole new state as `host`.
+pub const HOST_CHANGED: &str = "x-kedge/hostChanged";
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostState {
+    #[serde(flatten)]
+    pub identity: Identity,
+    pub sign_in: SignIn,
+    /// The agent works in these and everything below them without asking, except for commands
+    /// that can't be undone.
+    pub trusted_folders: Vec<String>,
+}
+
+impl HostState {
+    pub fn changed(&self) -> StateAction {
+        StateAction::Unknown(serde_json::json!({ "type": HOST_CHANGED, "host": self }))
+    }
+
+    pub fn from_action(action: &StateAction) -> Option<HostState> {
+        match action {
+            StateAction::Unknown(action) if action["type"] == HOST_CHANGED => {
+                HostState::deserialize(&action["host"]).ok()
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Whether the host can use models.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(
+    tag = "state",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum SignIn {
+    /// The host hasn't found out yet.
+    Unknown,
+    SignedOut {
+        /// Why the last attempt didn't work, or why the sign-in ended.
+        problem: Option<String>,
+    },
+    /// The user has to enter the code at this address, on any device.
+    Waiting {
+        address: String,
+        code: String,
+    },
+    SignedIn {
+        account: Option<String>,
+    },
+}
+
+/// A request to [`HOST`] without other parameters. It's answered at once, and [`SignIn`] shows how
+/// it goes on. If the user is signing in already, nothing happens.
+pub const SIGN_IN: &str = "x-kedge/signIn";
+/// A request to [`HOST`] without other parameters. Also ends an attempt to sign in.
+pub const SIGN_OUT: &str = "x-kedge/signOut";
+
+/// A request to [`HOST`] with [`TrustFolder`].
+pub const TRUST_FOLDER: &str = "x-kedge/trustFolder";
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TrustFolder {
+    pub channel: Uri,
+    pub folder: String,
+    pub trusted: bool,
+}
+
+/// A request to [`HOST`] without other parameters. The host ends as soon as it has answered.
+/// Commands that are running are stopped, and the agents go on when a host starts again.
+pub const STOP_HOST: &str = "x-kedge/stopHost";
+
+/// Under [`META`] in the state of a session and in lists of sessions.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionExtra {
+    /// Missing in lists.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trusted: Option<bool>,
+    /// The model of the next question. Missing in lists.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<ModelSelection>,
+    /// Why the session can't be opened. Its file is still there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub damaged: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_host_state_travels_in_an_ordinary_action() {
+        let state = HostState {
+            identity: Identity {
+                instance: Uuid::now_v7(),
+                version: "1.2.3".into(),
+            },
+            sign_in: SignIn::Waiting {
+                address: "https://example.com/device".into(),
+                code: "ABCD-1234".into(),
+            },
+            trusted_folders: vec!["/work".into()],
+        };
+
+        let sent = serde_json::to_string(&state.changed()).unwrap();
+        let received: StateAction = serde_json::from_str(&sent).unwrap();
+
+        assert_eq!(HostState::from_action(&received), Some(state));
+    }
+}

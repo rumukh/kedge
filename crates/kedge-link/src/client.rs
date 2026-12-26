@@ -1,0 +1,695 @@
+//! What every client of a host needs.
+//!
+//! [`Client`] sends requests, and a stream of [`Event`]s says what happens. One task owns the
+//! connection and handles everything in the order in which the host sent it. So the state from a
+//! [`Mirror`](crate::mirror::Mirror) is always exact.
+//!
+//! If the connection breaks, the task gets it back by itself and starts a host if there's none.
+//! Requests that have no answer yet are sent again. That's safe, because the host accepts
+//! everything with an ID once.
+
+use std::{
+    collections::{BTreeMap, HashMap},
+    ffi::OsString,
+    fs, io,
+    path::PathBuf,
+    process::{Child, Command, Stdio},
+    time::{Duration, Instant},
+};
+
+use ahp_types::{
+    actions::{ActionEnvelope, StateAction},
+    commands::{
+        Implementation, InitializeParams, ReconnectParams, SubscribeParams, SubscribeResult,
+        SubscribeView,
+    },
+    common::{ROOT_RESOURCE_URI, Uri},
+    messages::JsonRpcError,
+    notifications::{
+        PartialSessionSummary, SessionAddedParams, SessionRemovedParams,
+        SessionSummaryChangedParams,
+    },
+    state::{SessionSummary, Snapshot},
+};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde_json::{Map, Value, json, value::RawValue};
+use tokio::{
+    io::{AsyncWriteExt, ReadHalf, WriteHalf},
+    sync::{
+        mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel},
+        oneshot,
+    },
+    time::{sleep, timeout},
+};
+use uuid::Uuid;
+
+use crate::{
+    extension::{self, Dispatched, Identity, Resume},
+    pipe::{self, Lines, Stream},
+    place::Place,
+};
+
+/// The versions of AHP that this client speaks.
+const VERSIONS: [&str; 2] = ["1.1.0", "1.0.0"];
+
+/// The exit code of a host that ended because another one is already using the folder.
+pub const IN_USE: i32 = 3;
+
+/// A host that can't start leaves the reason here, inside the folder for logs.
+pub const START_PROBLEM: &str = "start-problem.txt";
+
+/// A host starts within a second, but a virus scanner can take much longer with a new program.
+const LONGEST_START: Duration = Duration::from_secs(60);
+
+/// A host that doesn't answer the first message for this long is as good as gone.
+const LONGEST_HELLO: Duration = Duration::from_secs(60);
+
+/// Snapshots of long chats can be huge.
+const LONGEST_MESSAGE: usize = 2 * 1024 * 1024 * 1024 - 2;
+
+#[derive(Clone, Debug)]
+pub struct Options {
+    pub place: Place,
+    /// The name and version of the client, for information only.
+    pub name: String,
+    pub version: String,
+    /// How to start a host if there's none. `None` waits until someone else does.
+    pub host: Option<HostProgram>,
+}
+
+#[derive(Clone, Debug)]
+pub struct HostProgram {
+    pub path: PathBuf,
+    pub arguments: Vec<OsString>,
+}
+
+#[derive(Clone, Debug)]
+pub enum Event {
+    /// Connected, for the first time or again. If the host was `restarted`, a reply that it was
+    /// just writing is gone, and the states that follow say what's left.
+    Connected {
+        host: Identity,
+        restarted: bool,
+    },
+    /// The connection is gone. The client gets it back by itself.
+    Lost,
+    /// No host can be reached, for this reason. The client goes on trying.
+    NoHost(String),
+    /// The whole state of a channel. It replaces everything that was known about it.
+    State(Snapshot),
+    Changed(ActionEnvelope),
+    /// This channel no longer exists.
+    Gone(Uri),
+    SessionAdded(SessionSummary),
+    SessionRemoved(Uri),
+    SessionChanged {
+        session: Uri,
+        changes: PartialSessionSummary,
+    },
+}
+
+#[derive(Clone, Debug, thiserror::Error)]
+pub enum Failure {
+    #[error("{}", .0.message)]
+    Refused(JsonRpcError),
+    #[error("The host sent something this client doesn't understand: {0}")]
+    Strange(String),
+    #[error("The connection to the host was closed.")]
+    Closed,
+}
+
+impl Failure {
+    /// AHP's or JSON-RPC's code, if the host has refused.
+    pub fn code(&self) -> Option<i32> {
+        match self {
+            Self::Refused(error) => Some(error.code),
+            _ => None,
+        }
+    }
+}
+
+/// Cheap to clone. The connection closes when the last one is gone.
+#[derive(Clone)]
+pub struct Client {
+    orders: UnboundedSender<Order>,
+}
+
+enum Order {
+    Request {
+        method: String,
+        params: Value,
+        answer: Answer,
+    },
+    Subscribe {
+        channel: Uri,
+        turns: Option<u32>,
+        answer: Answer,
+    },
+    Unsubscribe {
+        channel: Uri,
+    },
+}
+
+type Answer = oneshot::Sender<Result<Box<RawValue>, Failure>>;
+
+impl Client {
+    /// Connects and subscribes to AHP's root channel and to [the host's](extension::HOST). The
+    /// error is for the user.
+    pub async fn connect(options: Options) -> Result<(Client, UnboundedReceiver<Event>), String> {
+        let (orders, queue) = unbounded_channel();
+        let (events, received) = unbounded_channel();
+        let mut driver = Driver {
+            options,
+            id: Uuid::now_v7().to_string(),
+            queue,
+            events,
+            host: None,
+            seen: 0,
+            channels: BTreeMap::from([
+                (ROOT_RESOURCE_URI.to_owned(), Channel::default()),
+                (extension::HOST.to_owned(), Channel::default()),
+            ]),
+            last_request: 0,
+            open: BTreeMap::new(),
+            last_dispatch: 0,
+        };
+        let connection = driver.connect().await?;
+        tokio::spawn(driver.run(connection));
+        Ok((Client { orders }, received))
+    }
+
+    /// Sends a request until it has an answer, also across lost connections and restarts of the
+    /// host. So it has to be one that can be repeated.
+    pub async fn request<R: DeserializeOwned>(
+        &self,
+        method: &str,
+        params: impl Serialize,
+    ) -> Result<R, Failure> {
+        let params =
+            serde_json::to_value(params).map_err(|error| Failure::Strange(error.to_string()))?;
+        let (answer, answered) = oneshot::channel();
+        let method = method.to_owned();
+        self.order(Order::Request {
+            method,
+            params,
+            answer,
+        })?;
+        understand(answered).await
+    }
+
+    /// Follows a channel. Its state arrives as an [`Event::State`] before this returns. For a
+    /// chat, `turns` limits how many of its newest turns that includes.
+    pub async fn subscribe(&self, channel: &str, turns: Option<u32>) -> Result<(), Failure> {
+        let (answer, answered) = oneshot::channel();
+        let channel = channel.to_owned();
+        self.order(Order::Subscribe {
+            channel,
+            turns,
+            answer,
+        })?;
+        understand::<Value>(answered).await.map(drop)
+    }
+
+    pub fn unsubscribe(&self, channel: &str) {
+        let channel = channel.to_owned();
+        let _ = self.order(Order::Unsubscribe { channel });
+    }
+
+    /// Does something to a channel, for example sends a prompt. Returns once the host has saved
+    /// it, or an error if it has refused.
+    pub async fn dispatch(
+        &self,
+        channel: &str,
+        action: &StateAction,
+    ) -> Result<Dispatched, Failure> {
+        self.request(
+            extension::DISPATCH,
+            json!({ "channel": channel, "action": action }),
+        )
+        .await
+    }
+
+    fn order(&self, order: Order) -> Result<(), Failure> {
+        self.orders.send(order).map_err(|_| Failure::Closed)
+    }
+}
+
+async fn understand<R: DeserializeOwned>(
+    answered: oneshot::Receiver<Result<Box<RawValue>, Failure>>,
+) -> Result<R, Failure> {
+    let answer = answered.await.map_err(|_| Failure::Closed)??;
+    serde_json::from_str(answer.get()).map_err(|error| Failure::Strange(error.to_string()))
+}
+
+/// The task that owns the connection.
+struct Driver {
+    options: Options,
+    id: String,
+    queue: UnboundedReceiver<Order>,
+    events: UnboundedSender<Event>,
+    host: Option<Identity>,
+    /// The number of the last action we've seen, for reconnecting.
+    seen: u64,
+    channels: BTreeMap<Uri, Channel>,
+    last_request: u64,
+    /// Requests without an answer, in the order in which they were sent.
+    open: BTreeMap<u64, Open>,
+    last_dispatch: i64,
+}
+
+#[derive(Default)]
+struct Channel {
+    turns: Option<u32>,
+    /// Actions up to this number are already part of the state.
+    from: u64,
+}
+
+struct Open {
+    method: String,
+    params: Value,
+    answer: Option<Answer>,
+    subscribes: Option<(Uri, Option<u32>)>,
+}
+
+struct Connection {
+    lines: Lines<ReadHalf<Stream>>,
+    write: WriteHalf<Stream>,
+}
+
+/// Any message from the host.
+#[derive(Deserialize)]
+struct Message<'a> {
+    id: Option<u64>,
+    method: Option<String>,
+    #[serde(borrow)]
+    params: Option<&'a RawValue>,
+    #[serde(borrow)]
+    result: Option<&'a RawValue>,
+    error: Option<JsonRpcError>,
+}
+
+#[derive(Deserialize)]
+struct Hello {
+    #[serde(rename = "_meta")]
+    meta: Option<Map<String, Value>>,
+    #[serde(default, rename = "serverSeq")]
+    server_seq: u64,
+    #[serde(default)]
+    snapshots: Option<Vec<Snapshot>>,
+    #[serde(default)]
+    actions: Option<Vec<ActionEnvelope>>,
+    #[serde(default)]
+    missing: Vec<Uri>,
+}
+
+impl Driver {
+    async fn run(mut self, mut connection: Connection) {
+        loop {
+            if !self.serve(&mut connection).await {
+                return;
+            }
+            self.tell(Event::Lost);
+            let mut told = None;
+            connection = loop {
+                match self.connect().await {
+                    Ok(connection) => break connection,
+                    Err(problem) => {
+                        // Once is enough.
+                        if told.as_ref() != Some(&problem) {
+                            self.tell(Event::NoHost(problem.clone()));
+                            told = Some(problem);
+                        }
+                        sleep(Duration::from_secs(1)).await;
+                    }
+                }
+                if self.events.is_closed() {
+                    return;
+                }
+            };
+        }
+    }
+
+    fn tell(&self, event: Event) {
+        let _ = self.events.send(event);
+    }
+
+    /// Returns false when nobody needs the client any more, and true when the connection is lost.
+    async fn serve(&mut self, connection: &mut Connection) -> bool {
+        loop {
+            tokio::select! {
+                order = self.queue.recv() => {
+                    let Some(order) = order else {
+                        let _ = connection.write.shutdown().await;
+                        return false;
+                    };
+                    if !self.obey(connection, order).await {
+                        return true;
+                    }
+                }
+                line = connection.lines.next() => match line {
+                    Ok(Some(line)) => {
+                        if let Err(error) = self.hear(line) {
+                            tracing::warn!("ignored a message of the host: {error}");
+                        }
+                    }
+                    Ok(None) => return true,
+                    Err(error) => {
+                        tracing::warn!("the connection to the host broke: {error}");
+                        return true;
+                    }
+                },
+            }
+        }
+    }
+
+    /// Returns false if the connection is broken.
+    async fn obey(&mut self, connection: &mut Connection, order: Order) -> bool {
+        let open = match order {
+            Order::Request {
+                method,
+                mut params,
+                answer,
+            } => {
+                if method == extension::DISPATCH {
+                    self.last_dispatch += 1;
+                    params["clientSeq"] = self.last_dispatch.into();
+                }
+                Open {
+                    method,
+                    params,
+                    answer: Some(answer),
+                    subscribes: None,
+                }
+            }
+            Order::Subscribe {
+                channel,
+                turns,
+                answer,
+            } => {
+                let mut params = SubscribeParams::new(channel.clone());
+                params.view = turns.map(|turns| SubscribeView {
+                    turns: Some(turns.into()),
+                });
+                Open {
+                    method: "subscribe".into(),
+                    params: json!(params),
+                    answer: Some(answer),
+                    subscribes: Some((channel, turns)),
+                }
+            }
+            Order::Unsubscribe { channel } => {
+                self.channels.remove(&channel);
+                let message = json!({
+                    "jsonrpc": "2.0",
+                    "method": "unsubscribe",
+                    "params": { "channel": channel },
+                });
+                return send(connection, &message).await;
+            }
+        };
+        self.last_request += 1;
+        let message = open.message(self.last_request);
+        self.open.insert(self.last_request, open);
+        send(connection, &message).await
+    }
+
+    fn hear(&mut self, line: &[u8]) -> Result<(), serde_json::Error> {
+        let message: Message = serde_json::from_slice(line)?;
+        let params = message.params.map_or("null", RawValue::get);
+        match message.method.as_deref() {
+            None => return self.hear_answer(message),
+            Some("action") => self.hear_action(serde_json::from_str(params)?),
+            Some("root/sessionAdded") => {
+                let params: SessionAddedParams = serde_json::from_str(params)?;
+                self.tell(Event::SessionAdded(params.summary));
+            }
+            Some("root/sessionRemoved") => {
+                let params: SessionRemovedParams = serde_json::from_str(params)?;
+                self.tell(Event::SessionRemoved(params.session));
+            }
+            Some("root/sessionSummaryChanged") => {
+                let params: SessionSummaryChangedParams = serde_json::from_str(params)?;
+                self.tell(Event::SessionChanged {
+                    session: params.session,
+                    changes: params.changes,
+                });
+            }
+            Some(_) => {}
+        }
+        Ok(())
+    }
+
+    fn hear_action(&mut self, change: ActionEnvelope) {
+        self.seen = self.seen.max(change.server_seq);
+        let known = self.channels.get(&change.channel);
+        if known.is_some_and(|channel| change.server_seq > channel.from) {
+            self.tell(Event::Changed(change));
+        }
+    }
+
+    fn hear_state(&mut self, snapshot: Snapshot) {
+        let from = u64::try_from(snapshot.from_seq).unwrap_or_default();
+        self.seen = self.seen.max(from);
+        if let Some(channel) = self.channels.get_mut(&snapshot.resource) {
+            channel.from = from;
+        }
+        self.tell(Event::State(snapshot));
+    }
+
+    fn hear_answer(&mut self, message: Message<'_>) -> Result<(), serde_json::Error> {
+        let Some(open) = message.id.and_then(|id| self.open.remove(&id)) else {
+            return Ok(());
+        };
+        let result = match (message.error, message.result) {
+            (Some(error), _) => Err(Failure::Refused(error)),
+            (None, Some(result)) => Ok(result.to_owned()),
+            (None, None) => Ok(RawValue::NULL.to_owned()),
+        };
+        if let (Ok(result), Some((channel, turns))) = (&result, open.subscribes) {
+            let from = 0;
+            self.channels.insert(channel, Channel { turns, from });
+            let result: SubscribeResult = serde_json::from_str(result.get())?;
+            if let Some(snapshot) = result.snapshot {
+                self.hear_state(snapshot);
+            }
+        }
+        if let Some(answer) = open.answer {
+            let _ = answer.send(result);
+        }
+        Ok(())
+    }
+
+    /// Finds or starts a host, picks up where the last connection ended, and sends again what has
+    /// no answer.
+    async fn connect(&mut self) -> Result<Connection, String> {
+        let stream = reach(&self.options).await?;
+        let (read, write) = tokio::io::split(stream);
+        let mut connection = Connection {
+            lines: Lines::new(read, LONGEST_MESSAGE),
+            write,
+        };
+        let hello = timeout(LONGEST_HELLO, self.greet(&mut connection));
+        hello
+            .await
+            .map_err(|_| "The host doesn't answer.".to_owned())??;
+        for (id, open) in &self.open {
+            if !send(&mut connection, &open.message(*id)).await {
+                break;
+            }
+        }
+        Ok(connection)
+    }
+
+    async fn greet(&mut self, connection: &mut Connection) -> Result<(), String> {
+        let (method, params) = self.greeting();
+        let message = json!({ "jsonrpc": "2.0", "id": 0, "method": method, "params": params });
+        let is_sent = send(connection, &message).await;
+        let line = match connection.lines.next().await {
+            Ok(Some(line)) if is_sent => line,
+            Ok(_) => return Err("The host closed the connection.".into()),
+            Err(error) => return Err(format!("The connection to the host broke: {error}")),
+        };
+        let strange = |error| format!("The host answered something strange: {error}");
+        let answer: Message = serde_json::from_slice(line).map_err(strange)?;
+        if let Some(error) = answer.error {
+            return Err(error.message);
+        }
+        let hello = answer.result.map_or("{}", RawValue::get);
+        let hello: Hello = serde_json::from_str(hello).map_err(strange)?;
+        self.welcome(hello);
+        Ok(())
+    }
+
+    fn greeting(&self) -> (&str, Value) {
+        let channel = ROOT_RESOURCE_URI.to_owned();
+        let subscriptions: Vec<Uri> = self.channels.keys().cloned().collect();
+        if self.host.is_none() {
+            let params = InitializeParams {
+                channel,
+                meta: None,
+                protocol_versions: VERSIONS.map(str::to_owned).into(),
+                client_id: self.id.clone(),
+                client_info: Some(Implementation {
+                    name: self.options.name.clone(),
+                    version: Some(self.options.version.clone()),
+                    title: None,
+                }),
+                initial_subscriptions: Some(subscriptions),
+                locale: None,
+                capabilities: None,
+            };
+            return ("initialize", json!(params));
+        }
+        let turns = self.channels.iter();
+        let turns = turns.filter_map(|(uri, channel)| Some((uri.clone(), channel.turns?)));
+        let params = ReconnectParams {
+            channel,
+            meta: extension::to_meta(&Resume {
+                turns: turns.collect(),
+            }),
+            client_id: self.id.clone(),
+            last_seen_server_seq: i64::try_from(self.seen).unwrap_or(i64::MAX),
+            subscriptions,
+            windows: None,
+        };
+        ("reconnect", json!(params))
+    }
+
+    fn welcome(&mut self, hello: Hello) {
+        self.seen = self.seen.max(hello.server_seq);
+        let host: Identity = extension::from_meta(hello.meta.as_ref()).unwrap_or(Identity {
+            instance: Uuid::nil(),
+            version: String::new(),
+        });
+        let before = self.host.replace(host.clone());
+        let restarted = before.is_some_and(|before| before.instance != host.instance);
+        self.tell(Event::Connected { host, restarted });
+
+        let mut gone = hello.missing;
+        if let Some(snapshots) = hello.snapshots {
+            let kept: HashMap<&Uri, ()> = snapshots
+                .iter()
+                .map(|snapshot| (&snapshot.resource, ()))
+                .collect();
+            let lost = self
+                .channels
+                .keys()
+                .filter(|channel| !kept.contains_key(channel));
+            gone.extend(lost.cloned());
+            for snapshot in snapshots {
+                self.hear_state(snapshot);
+            }
+        }
+        for change in hello.actions.unwrap_or_default() {
+            self.hear_action(change);
+        }
+        for channel in gone {
+            if self.channels.remove(&channel).is_some() {
+                self.tell(Event::Gone(channel));
+            }
+        }
+    }
+}
+
+impl Open {
+    fn message(&self, id: u64) -> Value {
+        json!({ "jsonrpc": "2.0", "id": id, "method": self.method, "params": self.params })
+    }
+}
+
+/// Returns false if the connection is broken. Whatever was sent then is still open and gets sent
+/// again.
+async fn send(connection: &mut Connection, message: &Value) -> bool {
+    let mut line = message.to_string();
+    line.push('\n');
+    let sent = connection.write.write_all(line.as_bytes()).await;
+    sent.is_ok() && connection.write.flush().await.is_ok()
+}
+
+/// Connects to the host, and starts one if necessary. The error is for the user.
+async fn reach(options: &Options) -> Result<Stream, String> {
+    let pipe = &options.place.pipe;
+    let start = Instant::now();
+    let mut pause = Duration::from_millis(1);
+    let mut starting: Option<Child> = None;
+    let mut is_someone_elses = false;
+    loop {
+        match pipe::connect(pipe).await {
+            Ok(stream) => return Ok(stream),
+            Err(error) if is_nobody_there(&error) => {}
+            Err(error) => return Err(format!("Can't connect to the Kedge host: {error}.")),
+        }
+        match (&mut starting, &options.host) {
+            (_, None) => return Err("No Kedge host is running.".into()),
+            (None, Some(program)) if !is_someone_elses => {
+                starting = Some(start_host(program, &options.place).map_err(|error| {
+                    let path = program.path.display();
+                    format!("Can't start the Kedge host, {path}: {error}.")
+                })?);
+            }
+            (Some(host), _) => match host.try_wait() {
+                Ok(Some(status)) if status.code() == Some(IN_USE) => {
+                    // Another client was faster. Its host will answer soon.
+                    starting = None;
+                    is_someone_elses = true;
+                }
+                Ok(Some(status)) => {
+                    let reason = options.place.logs().join(START_PROBLEM);
+                    let reason = fs::read_to_string(reason).unwrap_or_else(|_| status.to_string());
+                    return Err(format!("The Kedge host didn't start: {}", reason.trim()));
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+        if start.elapsed() > LONGEST_START {
+            return Err("The Kedge host was started, but it doesn't answer.".into());
+        }
+        sleep(pause).await;
+        pause = (pause * 2).min(Duration::from_millis(20));
+    }
+}
+
+fn is_nobody_there(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+    )
+}
+
+/// Starts a host that outlives this program. It opens no window, and it keeps nothing of this
+/// program open: a script that reads our output would otherwise wait until the host ends.
+fn start_host(program: &HostProgram, place: &Place) -> io::Result<Child> {
+    let _ = fs::remove_file(place.logs().join(START_PROBLEM));
+    let command = || {
+        let mut command = Command::new(&program.path);
+        command
+            .args(&program.arguments)
+            .env("KEDGE_FOLDER", &place.folder)
+            .env("KEDGE_PIPE", &place.pipe)
+            .current_dir(&place.folder)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        command
+    };
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
+        let start = |flags| {
+            let mut command = command();
+            command.creation_flags(flags).inherit_handles(false);
+            command.spawn()
+        };
+        // Some terminals end everything in their job when they close. Not all of them let go.
+        start(CREATE_NO_WINDOW | CREATE_BREAKAWAY_FROM_JOB).or_else(|_| start(CREATE_NO_WINDOW))
+    }
+    #[cfg(unix)]
+    {
+        // The host then leaves our terminal by itself.
+        std::os::unix::process::CommandExt::process_group(&mut command(), 0).spawn()
+    }
+}
