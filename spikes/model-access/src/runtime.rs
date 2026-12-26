@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
-use copilot_sdk::rpc::ProviderGetEndpointRequest;
+use copilot_sdk::rpc::{AccountLogoutOptions, ProviderGetEndpointRequest};
 use copilot_sdk::session::Session;
 use copilot_sdk::{CapiSessionOptions, Client, ClientMode, CreateSessionOptions, SessionId};
 use serde_json::{Map, Value, json};
@@ -14,9 +14,10 @@ use tokio::process::{Child, Command};
 /// Settings that would replace the stored sign-in or change what the runtime does.
 const NOT_INHERITED: [&str; 4] = ["COPILOT_", "GH_", "GITHUB_", "CAPI_"];
 
+#[derive(Clone)]
 pub struct Options {
     pub program: PathBuf,
-    /// Where the runtime keeps its settings and sign-in. The user's own folder if not set.
+    /// Where the runtime keeps its settings, sign-in and cache. The user's own folders if not set.
     pub home: Option<PathBuf>,
     pub allow_endpoint: bool,
 }
@@ -170,6 +171,25 @@ impl Runtime {
             .map_err(|error| format!("couldn't delete the helper session: {error}"))
     }
 
+    /// The three ways the SDK has to sign out. Returns how many saved accounts are left.
+    pub async fn sign_out(&self, way: &str) -> Result<usize, copilot_sdk::Error> {
+        let rpc = self.client.rpc();
+        let account = rpc.account();
+        match way {
+            "account.logoutCurrent" => {
+                account.logout_current().await?;
+            }
+            "account.logout" => {
+                for saved in account.list().await? {
+                    let which = AccountLogoutOptions::new().account_id(saved.account_id);
+                    account.logout_with_options(which).await?;
+                }
+            }
+            _ => self.session.rpc().account().logout().await?,
+        }
+        Ok(account.list().await?.len())
+    }
+
     pub fn session(&self) -> SessionId {
         self.session.id().clone()
     }
@@ -230,6 +250,7 @@ fn spawn(options: &Options) -> Result<Child, String> {
     }
     if let Some(home) = &options.home {
         command.env("COPILOT_HOME", home);
+        command.env("COPILOT_CACHE_HOME", home.join("cache"));
     }
     command
         .spawn()

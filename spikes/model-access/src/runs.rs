@@ -521,22 +521,28 @@ fn thinking_replies(items: &[Item]) -> usize {
         .count()
 }
 
-/// Fetches a credential once, stops the runtime, and keeps using that credential.
-pub async fn soak(options: Options, model: &str, minutes: u64) -> Result<()> {
-    let lab = Lab::new(options, true).await?;
+/// Makes one small call and tells how the server answered.
+pub async fn try_out(lab: &Lab, model: &str, endpoint: &Endpoint) -> Result<String> {
     let mut settings = lab.settings(model, "low")?;
     settings.system = "Answer with one word.".into();
-    let endpoint = (&lab.source).fetch(model).await?;
-    println!("runtime running: {}", lab.source.is_running().await);
     let items = [Item::Prompt {
         text: "Say OK.".into(),
     }];
+    let answer = lab.http.call(endpoint, &request(&settings, &items)).await;
+    Ok(match answer {
+        Ok(reply) => format!("accepted, {:?}", reply.text.trim()),
+        Err(error) => error.to_string(),
+    })
+}
+
+/// Fetches a credential once, stops the runtime, and keeps using that credential.
+pub async fn soak(options: Options, model: &str, minutes: u64) -> Result<()> {
+    let lab = Lab::new(options, true).await?;
+    let endpoint = (&lab.source).fetch(model).await?;
+    println!("runtime running: {}", lab.source.is_running().await);
     let start = std::time::Instant::now();
     loop {
-        let outcome = match lab.http.call(&endpoint, &request(&settings, &items)).await {
-            Ok(reply) => format!("accepted, {:?}", reply.text.trim()),
-            Err(error) => error.to_string(),
-        };
+        let outcome = try_out(&lab, model, &endpoint).await?;
         let passed = start.elapsed().as_secs() / 60;
         println!("after {passed} min: {outcome}");
         if passed >= minutes {

@@ -19,11 +19,13 @@ mod wire_responses;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+use agent::EndpointSource;
 use copilot_sdk::rpc::{
     AccountAuthenticateAdvanceRequest, AccountAuthenticateBeginRequest,
     AccountAuthenticateBeginRequestGitHub, AccountAuthenticateBeginRequestGitHubKind,
     AccountAuthenticateStep, AuthenticateMethod,
 };
+use lab::Lab;
 use runtime::{Options, Runtime, describe};
 use serde_json::{Value, json};
 
@@ -38,6 +40,7 @@ const USAGE: &str = "usage: model-access <command> [model...]
   leaks      searches files for pieces of the credential: <folder...>
   transport  which transport the runtime reports for models
   login      signs in with a code entered in a browser on any device
+  logout     signs out, then looks for what is left of the credential: <folder...>
   forget     deletes helper sessions: <session id...>
   auto       the endpoint of a session that lets Copilot choose the model
   measure    start time and memory of the runtime: [rounds]
@@ -81,6 +84,7 @@ async fn run(command: &str, models: &[String]) -> Result<(), String> {
         ("catalogue", _) => catalogue(&options).await,
         ("auto", _) => auto(&options).await,
         ("login", _) => login(&options).await,
+        ("logout", folders) => logout(&options, folders).await,
         ("transport", _) => transport(&options, models).await,
         ("leaks", folders) => leaks(&options, folders).await,
         ("forget", sessions) => forget(&options, sessions).await,
@@ -268,6 +272,12 @@ async fn forget(options: &Options, sessions: &[String]) -> Result<(), String> {
 /// ALLOW_PLAINTEXT is the user's decision to save the credential unencrypted if there is no keyring.
 async fn login(options: &Options) -> Result<(), String> {
     let runtime = Runtime::start(options).await?;
+    let outcome = sign_in(&runtime).await;
+    runtime.stop().await?;
+    outcome
+}
+
+async fn sign_in(runtime: &Runtime) -> Result<(), String> {
     let rpc = runtime.client.rpc();
     let account = rpc.account();
     let flow = account
@@ -330,7 +340,64 @@ async fn login(options: &Options) -> Result<(), String> {
             }
         }
     }
-    runtime.stop().await.map(|_| ())
+    Ok(())
+}
+
+/// Undoes `login`, then checks whether the server still takes the old credential and whether any
+/// file below the given folders still contains it.
+///
+/// The sign-in is shared with the user's other Copilot programs. On Windows the tests used one that
+/// was already there, so it must not be removed.
+async fn logout(options: &Options, folders: &[String]) -> Result<(), String> {
+    if cfg!(windows) {
+        return Err("this would sign out all Copilot programs on this PC".to_owned());
+    }
+    let model = "claude-haiku-5.5";
+    let lab = Lab::new(options.clone(), true).await?;
+    let old = (&lab.source).fetch(model).await?;
+    let runtime = Runtime::start(options).await?;
+    let endpoint = runtime.endpoint(model).await.map_err(|e| e.to_string())?;
+    let key = endpoint.api_key.ok_or("the endpoint has no key")?;
+    let mut signed_out = false;
+    for way in [
+        "account.logoutCurrent",
+        "account.logout",
+        "session.account.logout",
+    ] {
+        match runtime.sign_out(way).await {
+            Ok(left) => {
+                println!("{way}: saved accounts left: {left}");
+                signed_out = left == 0;
+            }
+            Err(error) => println!("{way}: {error}"),
+        }
+        if signed_out {
+            break;
+        }
+    }
+    if let Err(error) = runtime.stop().await {
+        println!("the runtime didn't stop cleanly: {error}");
+    }
+    if !signed_out {
+        // Without a keyring, runtime 1.0.130-9 saves the token in config.json but can't remove it.
+        println!("None of them worked. Remove the token by hand, then press Enter.");
+        std::io::stdin()
+            .read_line(&mut String::new())
+            .map_err(|error| error.to_string())?;
+    }
+    let searched = search(&key, folders);
+
+    let runtime = Runtime::start(options).await?;
+    let status = runtime
+        .client
+        .get_auth_status()
+        .await
+        .map_err(|error| error.to_string())?;
+    println!("signed in after a restart: {}", status.is_authenticated);
+    runtime.stop().await?;
+    let answer = runs::try_out(&lab, model, &old).await?;
+    println!("server's answer to the old credential: {answer}");
+    searched
 }
 
 /// Searches everything below the given folders for any 12 characters in a row of the credential.
@@ -342,6 +409,10 @@ async fn leaks(options: &Options, folders: &[String]) -> Result<(), String> {
         .map_err(|error| error.to_string())?;
     let key = endpoint.api_key.ok_or("the endpoint has no key")?;
     runtime.stop().await?;
+    search(&key, folders)
+}
+
+fn search(key: &str, folders: &[String]) -> Result<(), String> {
     // The first characters only name the kind of credential.
     let pieces: Vec<&[u8]> = key.as_bytes()[4..].windows(12).collect();
     let leaks = |bytes: &[u8]| bytes.windows(12).any(|window| pieces.contains(&window));
@@ -352,20 +423,30 @@ async fn leaks(options: &Options, folders: &[String]) -> Result<(), String> {
         return Err("the search doesn't work".to_owned());
     }
     let mut open: Vec<PathBuf> = folders.iter().map(PathBuf::from).collect();
-    let (mut files, mut hits) = (0, 0);
+    let (mut files, mut hits, mut unreadable) = (0, 0, 0);
     while let Some(path) = open.pop() {
+        if path.is_symlink() {
+            continue;
+        }
         if path.is_dir() {
-            let entries = std::fs::read_dir(&path).map_err(|error| error.to_string())?;
-            open.extend(entries.flatten().map(|entry| entry.path()));
-        } else if let Ok(bytes) = std::fs::read(&path) {
-            files += 1;
-            if leaks(&bytes) {
-                hits += 1;
-                println!("found in {}", path.display());
+            match std::fs::read_dir(&path) {
+                Ok(entries) => open.extend(entries.flatten().map(|entry| entry.path())),
+                Err(_) => unreadable += 1,
+            }
+        } else if path.is_file() {
+            match std::fs::read(&path) {
+                Ok(bytes) => {
+                    files += 1;
+                    if leaks(&bytes) {
+                        hits += 1;
+                        println!("found in {}", path.display());
+                    }
+                }
+                Err(_) => unreadable += 1,
             }
         }
     }
-    println!("{files} files searched, credential found in {hits}");
+    println!("{files} files searched, {unreadable} unreadable, credential found in {hits}");
     if hits == 0 {
         Ok(())
     } else {
