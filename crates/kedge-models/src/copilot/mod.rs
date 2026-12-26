@@ -15,10 +15,10 @@ use async_trait::async_trait;
 use kedge_core::model::{ModelError, ModelErrorKind};
 use tokio::{fs, sync::Mutex};
 
-use self::runtime::{AuthStatus, Runtime, SignInStep};
+use self::runtime::{AuthStatus, Runtime, SavedAccount, SignInStep, without_tokens};
 use crate::{
     access::{Access, Model},
-    error::error,
+    error::{error, shorten},
 };
 
 /// Access to the models of GitHub Copilot, with the user's own sign-in. Cheap to clone.
@@ -118,16 +118,6 @@ pub struct DeviceCode {
     pub expires_in: Duration,
 }
 
-/// What's left after signing out.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum SignedOut {
-    /// Kedge has no access any more.
-    Completely,
-    /// Kedge has no sign-in of its own any more, but it can use this one of another program. Only
-    /// that program can remove it.
-    Except(Account),
-}
-
 impl Copilot {
     /// Keeps the runtime, and a sign-in of its own if there is one, in `folder`.
     pub fn new(folder: impl Into<PathBuf>) -> Self {
@@ -158,11 +148,12 @@ impl Copilot {
         self.shared.sign_in(user).await
     }
 
-    /// Removes the sign-in that Kedge has made. Those of other programs stay as they are.
+    /// Removes the sign-in that Kedge has made. Those of other programs stay, and Kedge uses them
+    /// again. [`Copilot::account`] tells whether there's one.
     ///
     /// GitHub goes on accepting the removed token until the user revokes it in the settings of
     /// their account, or until nobody has used it for a year.
-    pub async fn sign_out(&self) -> Result<SignedOut, ModelError> {
+    pub async fn sign_out(&self) -> Result<(), ModelError> {
         let _busy = self.shared.busy.lock().await;
         self.shared.sign_out().await
     }
@@ -322,17 +313,24 @@ impl Shared {
         let mut runtime = self.start(Some(&new)).await?;
         let result = authenticate(&mut runtime, user).await;
         runtime.stop().await;
-        if let Err(reason) = result {
-            remove(&new).await?;
-            return Err(reason);
-        }
+        let account = match result {
+            Ok(account) => account,
+            Err(reason) => {
+                remove(&new).await?;
+                return Err(reason);
+            }
+        };
         self.keep(None);
         remove(&own).await?;
         fs::rename(&new, &own).await.map_err(disk)?;
-        self.account().await
+        Ok(Account {
+            login: account.login,
+            host: account.host,
+            source: SignInSource::Kedge,
+        })
     }
 
-    async fn sign_out(&self) -> Result<SignedOut, ModelError> {
+    async fn sign_out(&self) -> Result<(), ModelError> {
         let own = self.own_home();
         self.keep(None);
         if exists(&own).await {
@@ -340,12 +338,7 @@ impl Shared {
             remove(&own).await?;
         }
         // From a sign-in that was interrupted. It may have a token too.
-        remove(&self.new_home()).await?;
-        match self.account().await {
-            Ok(account) => Ok(SignedOut::Except(account)),
-            Err(reason) if reason.kind == ModelErrorKind::SignInNeeded => Ok(SignedOut::Completely),
-            Err(reason) => Err(reason),
-        }
+        remove(&self.new_home()).await
     }
 
     /// Removes Kedge's token from the computer's keyring, if there is one.
@@ -398,7 +391,10 @@ async fn list(runtime: &mut Runtime) -> Result<Vec<Arc<Model>>, ModelError> {
     }
 }
 
-async fn authenticate(runtime: &mut Runtime, user: &mut dyn SignIn) -> Result<(), ModelError> {
+async fn authenticate(
+    runtime: &mut Runtime,
+    user: &mut dyn SignIn,
+) -> Result<SavedAccount, ModelError> {
     let flow = runtime.begin_sign_in().await?;
     let mut allow_plain_text = None;
     loop {
@@ -418,14 +414,23 @@ async fn authenticate(runtime: &mut Runtime, user: &mut dyn SignIn) -> Result<()
             SignInStep::PlaintextConsentRequired => {
                 allow_plain_text = Some(user.allow_plain_text().await);
             }
-            SignInStep::Completed {} => return Ok(()),
+            SignInStep::Completed { account } => return Ok(account),
             SignInStep::Failed { reason, message } => {
-                let kind = if reason == "github-verification-unavailable" {
-                    ModelErrorKind::Connection
+                // Without a network, only the message says so.
+                let is_offline = reason == "github-verification-unavailable"
+                    || message.contains("error sending request");
+                return Err(if is_offline {
+                    error(
+                        ModelErrorKind::Connection,
+                        "The sign-in failed, because GitHub can't be reached.",
+                    )
                 } else {
-                    ModelErrorKind::SignInNeeded
-                };
-                return Err(error(kind, format!("The sign-in failed: {message}")));
+                    let message = shorten(&without_tokens(&message));
+                    error(
+                        ModelErrorKind::SignInNeeded,
+                        format!("The sign-in failed: {message}"),
+                    )
+                });
             }
             SignInStep::OpenUrl {} => {
                 return Err(error(

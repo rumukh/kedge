@@ -12,33 +12,29 @@ mod folder;
 use std::{env, error::Error, io};
 
 use async_trait::async_trait;
-use kedge_models::copilot::{Copilot, DeviceCode, SignIn, SignedOut};
+use kedge_models::copilot::{Account, Copilot, DeviceCode, SignIn};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
     let copilot = Copilot::new(folder::folder()?);
-    let account = match env::args().nth(1).as_deref() {
-        None => copilot.account().await?,
-        Some("sign-in") => copilot.sign_in(&mut Terminal).await?,
-        Some("sign-out") => match copilot.sign_out().await? {
-            SignedOut::Completely => {
-                println!("You're signed out.");
-                return Ok(());
-            }
-            SignedOut::Except(account) => {
-                println!("Kedge has no sign-in of its own any more, but can still use this one:");
-                account
-            }
-        },
+    match env::args().nth(1).as_deref() {
+        None => {}
+        Some("sign-in") => {
+            copilot.sign_in(&mut Terminal).await?;
+        }
+        Some("sign-out") => copilot.sign_out().await?,
         Some(other) => return Err(format!("unknown command: {other}").into()),
-    };
-    println!(
-        "{} on {}, from {:?}",
-        account.login, account.host, account.source
-    );
+    }
+    match copilot.account().await {
+        Ok(Account {
+            login,
+            host,
+            source,
+        }) => println!("Kedge uses the account {login} on {host}, signed in by {source:?}."),
+        Err(reason) => println!("{reason}"),
+    }
     Ok(())
 }
-
 struct Terminal;
 
 #[async_trait]

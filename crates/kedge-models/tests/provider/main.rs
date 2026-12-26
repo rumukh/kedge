@@ -3,6 +3,8 @@
 
 mod copilot;
 mod failures;
+#[path = "../shared/logs.rs"]
+mod logs;
 mod replies;
 mod requests;
 mod scenario;

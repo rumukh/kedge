@@ -12,6 +12,8 @@ use tokio::{
     sync::Notify,
 };
 
+use super::logs;
+
 pub struct Server {
     pub url: String,
     shared: Arc<Shared>,
@@ -103,6 +105,7 @@ impl Answer {
 
 impl Server {
     pub async fn start(answers: impl IntoIterator<Item = Answer>) -> Self {
+        logs::watch();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let shared = Arc::new(Shared {

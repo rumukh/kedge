@@ -97,7 +97,9 @@ pub(super) enum SignInStep {
         expires_in: u64,
     },
     PlaintextConsentRequired,
-    Completed {},
+    Completed {
+        account: SavedAccount,
+    },
     Failed {
         reason: String,
         message: String,
@@ -398,7 +400,7 @@ async fn last_line(errors: ChildStderr) -> String {
     last
 }
 /// Removes everything that looks like a GitHub token.
-fn without_tokens(text: &str) -> String {
+pub(super) fn without_tokens(text: &str) -> String {
     const STARTS: [&str; 6] = ["gho_", "ghu_", "ghp_", "ghs_", "ghr_", "github_pat_"];
     let mut rest = text;
     let mut clean = String::with_capacity(text.len());

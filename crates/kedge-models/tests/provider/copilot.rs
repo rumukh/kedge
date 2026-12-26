@@ -2,9 +2,7 @@
 
 use std::{env, fs, path::Path, process::Command, time::Duration};
 
-use kedge_models::copilot::{
-    Account, Copilot, DeviceCode, Options, SignIn, SignInSource, SignedOut,
-};
+use kedge_models::copilot::{Account, Copilot, DeviceCode, Options, SignIn, SignInSource};
 use serde_json::Value;
 use tempfile::TempDir;
 
@@ -34,6 +32,7 @@ fn signed_in() -> Scenario {
 
 impl Computer {
     fn new(scenario: Scenario) -> Self {
+        logs::watch();
         let folder = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
         // A link, because Linux may refuse to start a program that was only just written.
         let program = env!("CARGO_BIN_EXE_fake-copilot-runtime");
@@ -183,6 +182,7 @@ async fn requests_are_sent_the_way_the_runtime_says() {
     );
     assert!(sent[0].body == sent[1].body);
     assert_eq!(computer.starts().len(), 2);
+    assert!(logs::lines() > 0);
 }
 
 #[tokio::test]
@@ -386,11 +386,15 @@ fn code() -> Value {
 }
 
 fn completed(login: &str) -> Value {
-    json!({"kind": "completed", "account": {"login": login}})
+    let account = json!({
+        "accountId": format!("https://github.com:{login}"), "login": login,
+        "host": "https://github.com", "kind": "gitHub", "supportsInference": true,
+    });
+    json!({"kind": "completed", "account": account})
 }
 
-fn failed(reason: &str) -> Value {
-    json!({"kind": "failed", "reason": reason, "message": "It didn't work."})
+fn failed(reason: &str, message: &str) -> Value {
+    json!({"kind": "failed", "reason": reason, "message": message})
 }
 
 #[tokio::test]
@@ -418,9 +422,9 @@ async fn a_sign_in_belongs_to_kedge_alone() {
     copilot.models().await.unwrap();
     assert_eq!(computer.starts().last().unwrap()["own"], true);
 
-    let left = copilot.sign_out().await.unwrap();
+    copilot.sign_out().await.unwrap();
 
-    assert_eq!(left, SignedOut::Except(of_copilot));
+    assert_eq!(copilot.account().await.unwrap(), of_copilot);
     assert!(computer.kept().is_empty());
     let sign_outs = computer.calls("account.logout");
     let [sign_out] = &sign_outs[..] else {
@@ -452,9 +456,9 @@ async fn signing_out_leaves_the_entry_of_the_copilot_cli() {
 }
 
 #[tokio::test]
-async fn signing_out_works_without_a_keyring() {
+async fn a_headless_server_has_neither_a_keyring_nor_always_a_network() {
     for github_cli in [None, Some("octo-gh")] {
-        let computer = Computer::new(Scenario {
+        let server = Scenario {
             sign_in: vec![
                 code(),
                 json!({"kind": "plaintext-consent-required"}),
@@ -464,7 +468,8 @@ async fn signing_out_works_without_a_keyring() {
             github_cli: github_cli.map(str::to_owned),
             keyring: false,
             ..signed_in()
-        });
+        };
+        let computer = Computer::new(server.clone());
         let copilot = computer.copilot();
         let mut user = User {
             allows_plain_text: true,
@@ -477,25 +482,21 @@ async fn signing_out_works_without_a_keyring() {
             json!({"flowId": "flow", "allowPlaintext": true})
         );
 
-        let left = copilot.sign_out().await.unwrap();
+        computer.set(Scenario {
+            offline: true,
+            ..server.clone()
+        });
+        copilot.sign_out().await.unwrap();
 
         assert!(computer.kept().is_empty());
-        match github_cli {
-            Some(login) => {
-                assert_eq!(
-                    left,
-                    SignedOut::Except(account(login, SignInSource::GitHubCli))
-                );
-            }
-            None => {
-                assert_eq!(left, SignedOut::Completely);
-                let reason = copilot.models().await.err().unwrap();
-                assert_eq!(reason.kind, ModelErrorKind::SignInNeeded);
-            }
+        computer.set(server);
+        match (copilot.account().await, github_cli) {
+            (Ok(left), Some(login)) => assert_eq!(left, account(login, SignInSource::GitHubCli)),
+            (Err(reason), None) => assert_eq!(reason.kind, ModelErrorKind::SignInNeeded),
+            (other, _) => panic!("{other:?}"),
         }
     }
 }
-
 #[tokio::test]
 async fn a_failed_sign_in_changes_nothing() {
     let first = Scenario {
@@ -506,20 +507,27 @@ async fn a_failed_sign_in_changes_nothing() {
     let copilot = computer.copilot();
     copilot.sign_in(&mut User::default()).await.unwrap();
 
-    for (reason, kind) in [
-        ("expired", ModelErrorKind::SignInNeeded),
+    let sent = "GenericFailure, request failed: error sending request for url (https://github.com)";
+    let offline = "The sign-in failed, because GitHub can't be reached.";
+    for (step, kind, said) in [
         (
-            "github-verification-unavailable",
+            failed("other", "The code gho_madeup has expired."),
+            ModelErrorKind::SignInNeeded,
+            "The sign-in failed: The code <hidden> has expired.",
+        ),
+        (failed("other", sent), ModelErrorKind::Connection, offline),
+        (
+            failed("github-verification-unavailable", "x"),
             ModelErrorKind::Connection,
+            offline,
         ),
     ] {
         computer.set(Scenario {
-            sign_in: vec![code(), failed(reason)],
+            sign_in: vec![code(), step],
             ..first.clone()
         });
         let reason = copilot.sign_in(&mut User::default()).await.err().unwrap();
-        assert_eq!(reason.message, "The sign-in failed: It didn't work.");
-        assert_eq!(reason.kind, kind);
+        assert_eq!((reason.kind, reason.message.as_str()), (kind, said));
         assert_eq!(computer.kept(), ["home"]);
         assert_eq!(copilot.account().await.unwrap().login, "first");
     }

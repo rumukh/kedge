@@ -27,6 +27,7 @@ tracing.workspace = true
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "test-util"] }
+tracing-subscriber = { workspace = true, features = ["fmt", "tracing-log"] }
 
 # Stands in for the Copilot runtime in the tests. It isn't part of Kedge.
 [[bin]]

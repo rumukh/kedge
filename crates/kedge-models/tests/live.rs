@@ -1,5 +1,5 @@
-//! Real tasks with real models. They cost a few of your AI credits, so they only run when asked
-//! for:
+//! Real tasks with real models. They cost about 10 of your AI credits, nearly all of it for
+//! Gemini, so they only run when asked for:
 //!
 //! ```sh
 //! cargo test -p kedge-models --test live -- --ignored --nocapture --test-threads 1
@@ -7,17 +7,24 @@
 //!
 //! `KEDGE_LIVE_MODELS` takes other models, for example `claude-opus-5.6:high,gemini-4-neon:low`.
 
+#[path = "shared/logs.rs"]
+mod logs;
+
 use std::{
     env, io,
     sync::Arc,
     time::{Duration, Instant, SystemTime},
 };
 
+use base64::{Engine, prelude::BASE64_STANDARD};
 use bytes::Bytes;
 use futures_util::StreamExt;
 use kedge_core::{
     blob::{BlobId, Blobs},
-    message::{AssistantMessage, AssistantPart, Author, Message, Part, ToolResult, UserMessage},
+    message::{
+        AssistantMessage, AssistantPart, Author, Message, Part, StopReason, ToolCall, ToolResult,
+        UserMessage,
+    },
     model::{ModelError, ModelErrorKind, ModelProvider, ModelRequest, ReplyEvent},
     tool::ToolSpec,
 };
@@ -125,7 +132,7 @@ impl Task {
             .unwrap();
         let run = format!("live-{}", now.as_nanos());
         Self {
-            provider: Provider::new(Copilot::new(folder), Arc::new(NoImages))
+            provider: Provider::new(Copilot::new(folder), Arc::new(Pictures))
                 .unwrap()
                 .strict(),
             system: system(&run),
@@ -221,6 +228,19 @@ fn show(model: &str, reply: &AssistantMessage, first: Duration, all: Duration) {
 
 #[tokio::test]
 #[ignore = "costs AI credits"]
+async fn every_model_in_the_list_answers() {
+    let mut task = Task::new("Reply with the word ok.");
+    task.system = "Answer briefly.".into();
+    for model in task.provider.models().await.unwrap() {
+        let choice = Choice {
+            model: model.id,
+            effort: None,
+        };
+        task.ask(&choice).await.unwrap();
+    }
+}
+#[tokio::test]
+#[ignore = "costs AI credits"]
 async fn every_model_finishes_a_task_with_its_cache() {
     for choice in choices() {
         let mut task = Task::new(TASK);
@@ -268,11 +288,72 @@ async fn the_strict_mode_notices_a_changed_history() {
         assert!(reason.contains("differs from when") || reason.contains("thoughts are lost"));
     }
 }
-struct NoImages;
+/// Pictures from the user and from a tool, a reply whose original is gone, and a note that the
+/// user didn't write. Also makes sure that no library ever logs the token.
+#[tokio::test]
+#[ignore = "costs AI credits"]
+async fn every_model_understands_pictures_and_notes() {
+    let picture = |blob: &str| Part::Image {
+        blob: BlobId(blob.into()),
+        media_type: "image/png".into(),
+    };
+    let text = |text: &str| Part::Text(text.into());
+    let user = |author, parts| Arc::new(Message::User(UserMessage { author, parts }));
+    let history = [
+        user(
+            Author::User,
+            vec![text("Remember this picture."), picture(RED)],
+        ),
+        Arc::new(Message::Assistant(AssistantMessage {
+            model: "another".into(),
+            parts: vec![AssistantPart::ToolCall(ToolCall {
+                id: "an:odd/id".into(),
+                name: "read".into(),
+                arguments: r#"{"path": "second.png"}"#.into(),
+            })],
+            native: None,
+            stop: StopReason::ToolCalls,
+            usage: None,
+        })),
+        Arc::new(Message::ToolResult(ToolResult {
+            call_id: "an:odd/id".into(),
+            parts: vec![text("The second picture:"), picture(BLUE)],
+            is_error: false,
+        })),
+        user(
+            Author::Kedge,
+            vec![text("The extension \"clock\" was rolled back.")],
+        ),
+        says(
+            "Answer with three words: the colour of the first picture, the colour of the second \
+             picture, and yes or no: did I write the note about the clock?",
+        ),
+    ];
+    logs::watch();
+    for choice in choices() {
+        let mut task = Task::new("");
+        task.system = "Answer briefly.".into();
+        task.history = history.to_vec();
 
-impl Blobs for NoImages {
-    fn read(&self, _: &BlobId) -> io::Result<Bytes> {
-        Err(io::ErrorKind::NotFound.into())
+        let answer = task.step(&choice).await.unwrap().to_lowercase();
+
+        println!("{}: {answer}", choice.model);
+        assert!(answer.contains("red") && answer.contains("blue") && answer.contains("no"));
+    }
+    assert!(logs::lines() > 100, "the logs aren't complete");
+}
+
+/// Small pictures in one colour each.
+const RED: &str = "iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAIAAAAlC+aJAAAAT0lEQVR42u3PQQkAAAgEsAtx/ZMZxgi+hcEKLNO+FgEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQGBywKqxUDxqh7TUQAAAABJRU5ErkJggg==";
+const BLUE: &str = "iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAIAAAAlC+aJAAAAUElEQVR42u3PQQkAAAgEsAthCPvnMYwRfAuDFViq57UICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICFwWbcSBAMU++S8AAAAASUVORK5CYII=";
+
+/// The ID of a picture is the picture itself.
+struct Pictures;
+
+impl Blobs for Pictures {
+    fn read(&self, id: &BlobId) -> io::Result<Bytes> {
+        let picture = BASE64_STANDARD.decode(&id.0).map_err(io::Error::other)?;
+        Ok(picture.into())
     }
 
     fn write(&self, _: &[u8]) -> io::Result<BlobId> {
