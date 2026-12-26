@@ -1,5 +1,7 @@
 //! An agent whose every step is saved.
 
+use std::time::Duration;
+
 use kedge_core::{
     agent::{Action, Agent, Entry, Event, Input, Output, Setup, Step, Taken, Turn},
     time::Timestamp,
@@ -12,6 +14,9 @@ use crate::{
     store::Ticket,
 };
 
+/// How old the time in the list of sessions may get while a session works.
+const LIST_REFRESH: Duration = Duration::from_secs(5);
+
 /// An agent whose every step is saved.
 pub struct Session {
     agent: Agent,
@@ -19,6 +24,8 @@ pub struct Session {
     info: SessionInfo,
     /// Whether the index knows that there may be something to do.
     marked: bool,
+    /// The time of the last change that the index knows.
+    listed: Timestamp,
     /// What couldn't be saved yet.
     held_back: HeldBack,
     store: Store,
@@ -45,6 +52,7 @@ impl Session {
         Self {
             agent,
             file,
+            listed: info.changed,
             info,
             marked,
             held_back: HeldBack::default(),
@@ -108,17 +116,23 @@ impl Session {
             let records = &self.held_back.records;
             self.file.append(records, &info, is_unfinished)?;
             self.held_back.records.clear();
-            let is_news = info.status != self.info.status;
+            let is_news =
+                info.status != self.info.status || info.changed.since(self.listed) >= LIST_REFRESH;
             self.info = info;
             if is_news && is_unfinished {
-                self.store.update_index(&self.info, true);
+                self.update_index();
             }
         }
         if self.marked && !is_unfinished {
-            self.store.update_index(&self.info, false);
             self.marked = false;
+            self.update_index();
         }
         Ok(())
+    }
+
+    fn update_index(&mut self) {
+        self.store.update_index(&self.info, self.marked);
+        self.listed = self.info.changed;
     }
 
     fn mark(&mut self) -> Result<(), StoreError> {
@@ -165,7 +179,7 @@ impl Session {
     fn show_info(&mut self) {
         // What's held back isn't in the file yet, so somebody has to look at it again.
         self.marked = self.agent.is_unfinished() || !self.held_back.records.is_empty();
-        self.store.update_index(&self.info, self.marked);
+        self.update_index();
     }
 
     /// The running turn, including the reply that's still being written. Large outputs are left

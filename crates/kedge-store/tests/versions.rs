@@ -1,0 +1,543 @@
+//! Files from other versions of Kedge.
+//!
+//! `versions/*.sql` are session files as earlier versions wrote them, with every kind of record.
+//! `versions/*.jsonl` is what the model had got until then. **Never change these files.** If a
+//! test here fails, the code has to change, because users have files like that.
+//!
+//! When the format grows, add another pair:
+//!
+//! ```sh
+//! KEDGE_WRITE_VERSION=2027-01-31 cargo test -p kedge-store --test versions
+//! ```
+
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
+
+use kedge_core::{
+    agent::{
+        Action, CallEnd, CallState, Decision, Delivery, Event, FailureKind, Input, Item, Limits,
+        ModelChoice, Output, Prompt, Record, Setup, Stretch, StretchReason, TurnEnd, Work,
+    },
+    blob::BlobId,
+    id::{ExecutionId, PromptId, RequestId, SessionId},
+    message::{
+        AssistantMessage, AssistantPart, Author, Cost, CostUnit, NativeReply, Part, StopReason,
+        ToolCall, Usage, UserMessage,
+    },
+    model::{ModelError, ModelErrorKind, ModelRequest, ReplyEvent},
+    time::Timestamp,
+    tool::{CallCheck, ToolOutcome, ToolSpec},
+};
+use kedge_store::{NewSession, Session, Store};
+use rusqlite::{Connection, types::ValueRef};
+use serde_json::{json, value::RawValue};
+use uuid::Uuid;
+
+const SESSION: SessionId = SessionId(Uuid::from_u128(0x5e55));
+
+fn folder_of_versions() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/versions")
+}
+
+fn setup() -> Setup {
+    let tool = |name: &str| ToolSpec {
+        name: name.into(),
+        description: format!("Does {name}."),
+        parameters: json!({"type": "object", "properties": {"path": {"type": "string"}}}),
+    };
+    Setup {
+        system: "You are Kedge. é".into(),
+        tools: Arc::from([tool("shell"), tool("read")]),
+        limits: Limits::default(),
+    }
+}
+
+fn id(number: u128) -> PromptId {
+    PromptId(Uuid::from_u128(number))
+}
+
+/// Plays the host, slowly, so that all times differ.
+struct Player {
+    session: Session,
+    now: Timestamp,
+    events: Vec<Event>,
+    actions: Vec<Action>,
+}
+
+impl Player {
+    fn send(&mut self, input: Input) {
+        self.now.0 += 1_250;
+        let Output {
+            answer,
+            events,
+            actions,
+        } = self.session.handle(self.now, input).unwrap();
+        answer.unwrap();
+        self.events.extend(events);
+        self.actions.extend(actions);
+    }
+
+    fn prompt(&mut self, number: u128, parts: Vec<Part>, delivery: Delivery) {
+        self.send(Input::Prompt(Prompt {
+            id: id(number),
+            message: UserMessage {
+                author: match delivery {
+                    Delivery::Note => Author::Kedge,
+                    _ => Author::User,
+                },
+                parts,
+            },
+            delivery,
+            model: None,
+            extra: json!({"turn": format!("turn-{number}")}),
+        }));
+    }
+
+    fn ask(&mut self) -> (RequestId, ModelRequest) {
+        let mut asks = self.actions.iter().filter_map(|action| match action {
+            Action::Ask { id, request } => Some((*id, request.clone())),
+            _ => None,
+        });
+        let ask = asks.next_back().expect("nobody asks");
+        self.actions.clear();
+        ask
+    }
+
+    fn work(&mut self) -> Work {
+        let mut works = self.actions.iter().filter_map(|action| match action {
+            Action::Check(work) | Action::Run(work) => Some(work.clone()),
+            _ => None,
+        });
+        let work = works.next_back().expect("nothing to do");
+        self.actions.clear();
+        work
+    }
+
+    fn stream(&mut self, request: RequestId, events: impl IntoIterator<Item = ReplyEvent>) {
+        for event in events {
+            self.send(Input::Reply { request, event });
+        }
+    }
+
+    fn reply(&mut self, parts: Vec<AssistantPart>, native: Option<&str>) {
+        let (request, _) = self.ask();
+        let thinks = matches!(parts.first(), Some(AssistantPart::Thinking(_)));
+        if thinks {
+            self.stream(request, [ReplyEvent::Thinking("Let me".into())]);
+        }
+        let native = native.map(|body| NativeReply {
+            api: "anthropic-messages".into(),
+            body: Arc::from(RawValue::from_string(body.into()).unwrap()),
+        });
+        let reply = AssistantMessage {
+            model: "claude-haiku-5.5".into(),
+            parts,
+            native,
+            stop: StopReason::Other("pause".into()),
+            usage: Some(Usage {
+                input: 1_000,
+                cache_read: 900,
+                cache_write: 50,
+                output: 70,
+                cost: Some(Cost {
+                    nanos: 5,
+                    unit: CostUnit::CopilotAiCredit,
+                }),
+            }),
+        };
+        self.stream(request, [ReplyEvent::Finished(Box::new(reply))]);
+    }
+
+    fn fail(&mut self, kind: ModelErrorKind) {
+        let (request, _) = self.ask();
+        let error = ModelError {
+            kind,
+            message: "It didn't work.".into(),
+            retry_after: None,
+        };
+        self.send(Input::ReplyFailed { request, error });
+    }
+
+    fn check(&mut self, read_only: bool, needs_approval: Option<&str>) -> ExecutionId {
+        let call = self.work().call;
+        let check = Ok(CallCheck {
+            title: "Do it".into(),
+            read_only,
+            needs_approval: needs_approval.map(str::to_owned),
+        });
+        self.send(Input::Checked { call, check });
+        call
+    }
+
+    fn ran(&mut self, call: ExecutionId, text: String) {
+        let outcome = ToolOutcome {
+            parts: vec![Part::Text(text), image()],
+            is_error: false,
+            details: json!({"exit_code": 0}),
+            state: Some(json!({"folder": "src"})),
+        };
+        self.send(Input::Ran { call, outcome });
+    }
+}
+
+fn image() -> Part {
+    Part::Image {
+        blob: BlobId("0123456789abcdef".repeat(4)),
+        media_type: "image/png".into(),
+    }
+}
+
+fn text(text: &str) -> Part {
+    Part::Text(text.into())
+}
+
+fn says(text: &str) -> AssistantPart {
+    AssistantPart::Text(text.into())
+}
+
+fn calls(name: &str, arguments: &str) -> AssistantPart {
+    AssistantPart::ToolCall(ToolCall {
+        id: "toolu_1".into(),
+        name: name.into(),
+        arguments: arguments.into(),
+    })
+}
+
+/// A session in which everything happens that can be saved. Returns the lines that the model got
+/// last.
+fn write_everything(folder: &Path) -> Vec<String> {
+    let store = Store::open_for_simulation(folder, 1).unwrap();
+    let now = Timestamp(1_800_000_000_000);
+    let new = NewSession {
+        id: SESSION,
+        title: "Everything".into(),
+        folder: "somewhere".into(),
+        model: ModelChoice {
+            model: "claude-haiku-5.5".into(),
+            effort: Some("high".into()),
+            max_input_tokens: 1_000_000,
+            accepts_images: true,
+        },
+    };
+    let mut session = store.create(new, setup(), now).unwrap();
+    session.set_extra("read", Some(json!(false))).unwrap();
+    let mut player = Player {
+        session,
+        now,
+        events: Vec::new(),
+        actions: Vec::new(),
+    };
+    player.send(Input::Release);
+
+    player.prompt(1, vec![text("Look at this."), image()], Delivery::Queue);
+    player.prompt(9, vec![text("An extension was updated.")], Delivery::Note);
+    let native = r#"[{"type":"thinking","signature":"Zg=="}, {"input":{"b":1.0,"a":"\u00e9"}}]"#;
+    let parts = vec![
+        AssistantPart::Thinking("Let me see.".into()),
+        says("I'll look. "),
+        calls("read", r#"{"path":"a", "b":1.0}"#),
+        calls("shell", "{}"),
+        calls("fly", "{}"),
+    ];
+    player.reply(parts, Some(native));
+    let read = player.check(true, None);
+    player.ran(read, "long ".repeat(500));
+    let call = player.check(false, Some("It deletes files."));
+    let decision = Decision::Approve;
+    player.send(Input::Decide { call, decision });
+    player.ran(call, "gone".into());
+    player.fail(ModelErrorKind::Connection);
+    player.now.0 += 60_000;
+    player.send(Input::Wake);
+    for number in 2..=4 {
+        let words = format!("Prompt {number}");
+        player.prompt(number, vec![text(&words)], Delivery::Queue);
+    }
+    player.send(Input::OrderPrompts(vec![id(3), id(2)]));
+    player.send(Input::RemovePrompt(id(4)));
+    player.reply(vec![says("Done.")], None);
+
+    // The next turn fails and goes on.
+    player.fail(ModelErrorKind::SignInNeeded);
+    player.send(Input::Resume { turn: id(3) });
+    let (request, _) = player.ask();
+    let pieces = [
+        ReplyEvent::Thinking("Well".into()),
+        ReplyEvent::Text("I was about to".into()),
+    ];
+    player.stream(request, pieces);
+    player.send(Input::Stop { turn: id(3) });
+    player.send(Input::UseModel(ModelChoice {
+        model: "gpt-6-luna".into(),
+        effort: None,
+        max_input_tokens: 1_000_000,
+        accepts_images: true,
+    }));
+
+    // In the middle of a command, the host dies.
+    player.prompt(5, vec![text("Prompt 5")], Delivery::Steer);
+    let (request, sent) = player.ask();
+    player.actions.push(Action::Ask {
+        id: request,
+        request: sent.clone(),
+    });
+    player.reply(vec![calls("shell", r#"{"path":"b"}"#)], Some("[1.50]"));
+    player.check(false, None);
+    lines(&sent)
+}
+
+fn lines(request: &ModelRequest) -> Vec<String> {
+    let mut lines = vec![
+        serde_json::to_string(&*request.system).unwrap(),
+        serde_json::to_string(&*request.tools).unwrap(),
+    ];
+    let history = request.history.iter();
+    lines.extend(history.map(|message| serde_json::to_string(message).unwrap()));
+    lines
+}
+
+fn dump(file: &Path) -> String {
+    let db = Connection::open(file).unwrap();
+    let number = |pragma: &str| -> i64 {
+        let pragma = format!("PRAGMA {pragma}");
+        db.query_row(&pragma, [], |row| row.get(0)).unwrap()
+    };
+    let mut dump = format!(
+        "PRAGMA application_id = {};\nPRAGMA user_version = {};\n",
+        number("application_id"),
+        number("user_version")
+    );
+    let mut schema = db
+        .prepare("SELECT type, name, sql FROM sqlite_schema WHERE sql IS NOT NULL ORDER BY rowid")
+        .unwrap();
+    let schema: Vec<(String, String, String)> = schema
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    for (_, _, sql) in &schema {
+        dump += &format!("{sql};\n");
+    }
+    for (kind, name, _) in &schema {
+        if kind != "table" {
+            continue;
+        }
+        let mut rows = db.prepare(&format!("SELECT * FROM {name}")).unwrap();
+        let columns = rows.column_count();
+        let mut rows = rows.query([]).unwrap();
+        while let Some(row) = rows.next().unwrap() {
+            let values = (0..columns).map(|column| match row.get_ref(column).unwrap() {
+                ValueRef::Null => "NULL".to_owned(),
+                ValueRef::Integer(number) => number.to_string(),
+                ValueRef::Text(text) => {
+                    format!("'{}'", str::from_utf8(text).unwrap().replace('\'', "''"))
+                }
+                other => panic!("{other:?}"),
+            });
+            let values = values.collect::<Vec<_>>().join(", ");
+            dump += &format!("INSERT INTO {name} VALUES ({values});\n");
+        }
+    }
+    dump
+}
+
+/// Puts a file from another version where the store looks for it.
+fn install(folder: &Path, sql: &str) -> PathBuf {
+    let file = folder.join(format!("sessions/{SESSION}.db"));
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    let db = Connection::open(&file).unwrap();
+    db.execute_batch(sql).unwrap();
+    file
+}
+
+fn temporary_folder() -> tempfile::TempDir {
+    tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap()
+}
+
+/// Goes on with an installed session and returns what the model gets next.
+fn go_on(folder: &Path) -> (Player, Vec<String>) {
+    let store = Store::open(folder, Duration::from_secs(5)).unwrap();
+    // There's no index yet. This session has something to do.
+    assert_eq!(store.unfinished().unwrap(), [SESSION]);
+    let now = Timestamp(1_900_000_000_000);
+    let (session, output) = store.session(SESSION, setup(), now).unwrap();
+    assert_eq!(output.events.len(), 1, "the lost command");
+    let mut player = Player {
+        session,
+        now,
+        events: Vec::new(),
+        actions: Vec::new(),
+    };
+    player.send(Input::Release);
+    let (request, sent) = player.ask();
+    player.actions.push(Action::Ask {
+        id: request,
+        request: sent.clone(),
+    });
+    (player, lines(&sent))
+}
+
+#[test]
+fn files_of_earlier_versions_open() {
+    if let Ok(name) = std::env::var("KEDGE_WRITE_VERSION") {
+        let folder = temporary_folder();
+        let sent = write_everything(folder.path());
+        let file = folder.path().join(format!("sessions/{SESSION}.db"));
+        let target = folder_of_versions();
+        fs::create_dir_all(&target).unwrap();
+        fs::write(target.join(format!("{name}.sql")), dump(&file)).unwrap();
+        let sent = sent.join("\n") + "\n";
+        fs::write(target.join(format!("{name}.jsonl")), sent).unwrap();
+    }
+
+    let mut versions = 0;
+    for file in fs::read_dir(folder_of_versions()).unwrap() {
+        let file = file.unwrap().path();
+        if file.extension().is_none_or(|it| it != "sql") {
+            continue;
+        }
+        versions += 1;
+        println!("{}", file.display());
+        let folder = temporary_folder();
+        install(folder.path(), &fs::read_to_string(&file).unwrap());
+        let (mut player, sent) = go_on(folder.path());
+
+        // To the last byte.
+        let before = fs::read_to_string(file.with_extension("jsonl")).unwrap();
+        let before: Vec<&str> = before.lines().collect();
+        assert_eq!(sent[..before.len()], before);
+        assert_eq!(sent.len(), before.len() + 2);
+
+        player.reply(vec![says("Fine.")], None);
+        check_everything(folder.path(), &player);
+    }
+    assert!(versions > 0);
+}
+
+/// What everyone sees who opens this session.
+fn check_everything(folder: &Path, player: &Player) {
+    let log = player.session.running_turn().unwrap();
+    // Prompt 2 was still waiting and has started now.
+    assert_eq!(log.unwrap().head.id, id(2));
+    let db = Connection::open(folder.join(format!("sessions/{SESSION}.db"))).unwrap();
+    let kinds: i64 = db
+        .query_row("SELECT count(DISTINCT kind) FROM log", [], |row| row.get(0))
+        .unwrap();
+    assert!(kinds >= 17, "only {kinds} kinds of records");
+    let info = player.session.info();
+    assert_eq!(
+        (info.title.as_str(), &info.extra["read"]),
+        ("Everything", &json!(false))
+    );
+}
+
+#[test]
+fn a_file_of_a_newer_version_opens_and_keeps_what_it_has() {
+    let folder = temporary_folder();
+    write_everything(&folder.path().join("newer"));
+    let written = folder.path().join(format!("newer/sessions/{SESSION}.db"));
+    let mut sql = dump(&written);
+    // More fields, in the middle of everything.
+    for start in [
+        "{\"prompt_accepted\":{",
+        "{\"replied\":{",
+        "{\"stretch_started\":{",
+    ] {
+        sql = sql.replace(start, &format!("{start}\"mood\":{{\"happy\":[1]}},"));
+    }
+    let end = r#"{"turn_ended":{"turn":"00000000-0000-0000-0000-000000000001","end":"completed"}}"#;
+    assert!(sql.contains(end));
+    let sql = sql.replace(
+        end,
+        &end.replace("\"completed\"", "{\"asleep\":{\"until\":7}}"),
+    );
+    let file = install(folder.path(), &sql);
+    let db = Connection::open(&file).unwrap();
+    db.execute_batch(
+        r#"ALTER TABLE log ADD COLUMN mood TEXT DEFAULT 'fine';
+           ALTER TABLE turns ADD COLUMN mood TEXT;
+           CREATE TABLE dreams (id INTEGER PRIMARY KEY, body TEXT NOT NULL);
+           INSERT INTO dreams (body) VALUES ('of electric sheep');
+           INSERT INTO info (key, value) VALUES ('dream', '{"of":"sheep"}');
+           INSERT INTO log (at, turn, kind, body) VALUES (1, NULL, 'dreamt', '{"dreamt":{"of":1}}');
+           PRAGMA user_version = 99;"#,
+    )
+    .unwrap();
+    drop(db);
+
+    let (mut player, _) = go_on(folder.path());
+    player.reply(vec![says("Fine.")], None);
+    let store = player.session;
+    drop(store);
+
+    let store = Store::open(folder.path(), Duration::from_secs(5)).unwrap();
+    let reader = store.read(SESSION).unwrap();
+    let heads = reader.heads(None, 10).unwrap();
+    assert_eq!(heads.len(), 4);
+    assert_eq!(heads[0].ended.as_ref().unwrap().end, TurnEnd::Completed);
+    let first = reader.turn(id(1)).unwrap().unwrap();
+    assert_eq!(
+        first.head.ended.unwrap().end,
+        TurnEnd::Stopped,
+        "the closest we know"
+    );
+    assert_eq!(first.items.len(), 7);
+
+    let db = Connection::open(&file).unwrap();
+    let count = |sql: &str| -> i64 { db.query_row(sql, [], |row| row.get(0)).unwrap() };
+    assert_eq!(count("PRAGMA user_version"), 99);
+    assert_eq!(count("SELECT count(*) FROM dreams"), 1);
+    assert_eq!(count("SELECT count(*) FROM info WHERE key = 'dream'"), 1);
+    assert_eq!(count("SELECT count(*) FROM log WHERE kind = 'dreamt'"), 1);
+    assert_eq!(count("SELECT count(*) FROM log WHERE mood IS NULL"), 0);
+}
+
+/// Everything that a turn can show is in the written files.
+#[test]
+fn the_written_session_has_everything_in_it() {
+    let folder = temporary_folder();
+    write_everything(folder.path());
+    let store = Store::open(folder.path(), Duration::from_secs(5)).unwrap();
+    let reader = store.read(SESSION).unwrap();
+
+    let first = reader.turn(id(1)).unwrap().unwrap();
+    let [
+        Item::Thinking { took: Some(_), .. },
+        Item::Text { .. },
+        Item::Call(read),
+        Item::Call(shell),
+        Item::Call(fly),
+        Item::Note { .. },
+        Item::Text { .. },
+    ] = &first.items[..]
+    else {
+        panic!("{:#?}", first.items);
+    };
+    let end = |call: &kedge_core::agent::Call| match &call.state {
+        CallState::Ended(result) => (result.end, result.approved, result.left_out.parts > 0),
+        state => panic!("{state:?}"),
+    };
+    assert_eq!(end(read), (CallEnd::Finished, false, true));
+    assert_eq!(end(shell), (CallEnd::Finished, true, false));
+    assert_eq!(end(fly), (CallEnd::NotRun, false, false));
+
+    let log = reader.log(1).unwrap();
+    let is_failure = |record: &Record| match record {
+        Record::TurnEnded {
+            end: TurnEnd::Failed(failure),
+            ..
+        } => failure.kind == FailureKind::SignInNeeded,
+        _ => false,
+    };
+    assert!(log.iter().any(|entry| is_failure(&entry.record)));
+    let stretches = log.iter().filter_map(|entry| match &entry.record {
+        Record::StretchStarted(stretch) => Some(&**stretch),
+        _ => None,
+    });
+    let reasons: Vec<StretchReason> = stretches.map(|it: &Stretch| it.why).collect();
+    assert_eq!(reasons, [StretchReason::First]);
+}

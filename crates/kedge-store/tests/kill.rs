@@ -352,10 +352,11 @@ fn killing_the_process_loses_nothing_and_repeats_nothing() {
         let mut host = Host::start(folder.path(), heard.clone());
         resend(&mut host, &sent, &heard);
         let end = Instant::now() + Duration::from_millis(30 + random(400));
+        // As many as it can handle in this time, so that they don't pile up.
+        let mut left = 5;
         while Instant::now() < end {
-            // Not too many, so that the host is sometimes busy and sometimes just starting.
-            let unfinished = sent.len() - heard.lock().unwrap().saved.len();
-            if unfinished < 6 {
+            if left > 0 {
+                left -= 1;
                 let session = random(SESSIONS as u64) as usize;
                 let prompt = PromptId::new().0.to_string();
                 host.send(session, &prompt);

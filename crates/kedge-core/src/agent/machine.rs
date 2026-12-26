@@ -947,17 +947,10 @@ impl Agent {
     }
 
     fn take_notes(&mut self, fx: &mut Effects, turn: PromptId) {
-        let waiting = self.state.carried.waiting.clone();
-        for prompt in waiting {
-            if prompt.delivery == Delivery::Note {
-                self.tell(
-                    fx,
-                    turn,
-                    Some(prompt.id),
-                    prompt.message,
-                    NoteReason::Prompt,
-                );
-            }
+        let waiting = self.state.carried.waiting.iter();
+        let notes = waiting.filter(|prompt| prompt.delivery == Delivery::Note);
+        for Prompt { id, message, .. } in notes.cloned().collect::<Vec<_>>() {
+            self.tell(fx, turn, Some(id), message, NoteReason::Prompt);
         }
     }
 
