@@ -137,6 +137,7 @@ fn the_first_session_waits_for_the_models() {
     let done = end(start(first.env(script::DELAY, "1500")));
     assert_eq!(done.code, 0, "{done:?}");
     assert_eq!(done.out, "Deterministic echo: Hello\n\n");
+    assert!(done.err.starts_with("Making up some models.\n"), "{done:?}");
 }
 
 #[test]

@@ -16,6 +16,7 @@ fn main() -> ExitCode {
         Ok(Parts {
             models: Arc::new(ScriptedModel::new(place.folder.join("requests.jsonl"))),
             account: Arc::new(FakeAccount::default()),
+            first_use: "Making up some models.",
             tools: tools::all(place.folder.join("ledger.txt"), probe),
             warm_up: Box::new(|| {}),
         })

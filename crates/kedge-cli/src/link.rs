@@ -1,6 +1,6 @@
 //! The connection to the host, and a copy of what it shows.
 
-use std::{collections::VecDeque, env, path::PathBuf, pin::pin};
+use std::{collections::VecDeque, env, path::PathBuf, pin::pin, time::Duration};
 
 use ahp_types::{
     actions::StateAction,
@@ -17,7 +17,10 @@ use kedge_link::{
 };
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
-use tokio::sync::mpsc::UnboundedReceiver;
+use tokio::{sync::mpsc::UnboundedReceiver, time::sleep};
+
+/// After this long, the user wants to know why there's no answer yet.
+const MOMENT: Duration = Duration::from_millis(700);
 
 /// Why something didn't work, for the user.
 pub type Result<T> = std::result::Result<T, String>;
@@ -135,11 +138,20 @@ impl Link {
         answer: impl Future<Output = std::result::Result<T, Failure>>,
     ) -> Result<std::result::Result<T, Failure>> {
         let mut answer = pin!(answer);
+        let mut patience = pin!(sleep(MOMENT));
         let answer = loop {
             tokio::select! {
                 // If the host ends right after it, the answer still counts.
                 biased;
                 answer = &mut answer => break answer,
+                () = &mut patience => {
+                    let preparing = self.mirror.host.as_ref();
+                    if let Some(why) = preparing.and_then(|host| host.preparing.as_ref()) {
+                        eprintln!("{why}");
+                    }
+                    // Once is enough.
+                    patience.set(sleep(Duration::from_secs(3600)));
+                }
                 event = self.events.recv() => match self.take_in(event)? {
                     // The user is waiting for the answer, too, and should know why there's none.
                     Event::NoHost(problem) if self.is_patient => eprintln!("! {problem}"),

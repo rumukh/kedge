@@ -37,10 +37,14 @@ fn parts(place: &Place, store: &Store) -> Result<Parts, String> {
     Ok(Parts {
         models: Arc::new(models.map_err(|error| error.message)?),
         account: Arc::new(CopilotAccount(copilot)),
+        first_use: FIRST_USE,
         tools: tools.all().to_vec(),
         warm_up: Box::new(move || tools.warm_up()),
     })
 }
+
+const FIRST_USE: &str = "Getting the models. The first time, this downloads GitHub's Copilot \
+                         runtime, about 160 MB.";
 
 struct CopilotAccount(Copilot);
 

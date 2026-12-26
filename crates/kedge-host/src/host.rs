@@ -67,6 +67,7 @@ pub struct Host {
     /// Fires when the host is about to end.
     pub stop: CancellationToken,
     account: Arc<dyn Account>,
+    first_use: &'static str,
     signing_in: Mutex<Option<SigningIn>>,
     ask_for_models: Notify,
     /// Why there are no models, as of the last answer. `None` until there was one.
@@ -111,6 +112,7 @@ impl Host {
             work,
             stop,
             account: parts.account,
+            first_use: parts.first_use,
             signing_in: Mutex::default(),
             ask_for_models: Notify::new(),
             models_answer: Mutex::default(),
@@ -174,7 +176,12 @@ impl Host {
     pub async fn follow_models(self: Arc<Self>) {
         let mut retry = FIRST_RETRY;
         loop {
+            if self.remembered.get().models.is_empty() {
+                let first_use = Some(self.first_use.to_owned());
+                self.about.set_preparing(&self.hub, first_use);
+            }
             let answer = self.models.models().await;
+            self.about.set_preparing(&self.hub, None);
             let problem = match &answer {
                 Ok(_) => String::new(),
                 Err(error) if error.kind == ModelErrorKind::SignInNeeded => {

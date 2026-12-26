@@ -114,6 +114,10 @@ pub struct HostState {
     /// The model that new sessions get, which is the one that was chosen last.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<ModelSelection>,
+    /// What keeps the host from being ready, for the user. For example, it downloads something
+    /// before it's used for the first time. New sessions wait for this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preparing: Option<String>,
 }
 
 impl HostState {
@@ -269,6 +273,7 @@ mod tests {
             },
             trusted_folders: vec!["/work".into()],
             model: None,
+            preparing: None,
         };
 
         let sent = serde_json::to_string(&state.changed()).unwrap();

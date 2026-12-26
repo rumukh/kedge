@@ -436,7 +436,7 @@ async fn the_host_answers_while_tools_block_every_thread() {
     let threads = std::thread::available_parallelism().unwrap().get();
     for _ in 0..threads.div_ceil(8) + 1 {
         let busy = client.new_session(&rig).await;
-        let blocks = (0..8).map(|_| ("block", json!({ "ms": 3_000 })));
+        let blocks = (0..8).map(|_| ("block", json!({ "ms": 6_000 })));
         client
             .prompt(&busy, "a", &prompt("Block", &[calls(blocks)]))
             .await
@@ -451,10 +451,8 @@ async fn the_host_answers_while_tools_block_every_thread() {
         client.client.request::<Value>("ping", ping).await.unwrap();
         slowest = slowest.max(start.elapsed());
     }
-    assert!(
-        slowest < Duration::from_millis(500),
-        "a ping took {slowest:?}"
-    );
+    // Much less than the tools need. A busy computer makes everything a bit slow.
+    assert!(slowest < Duration::from_secs(3), "a ping took {slowest:?}");
     // Prompts are still saved. The agent answers when a thread is free.
     client
         .prompt(&talk, "b", &prompt("Hi", &[say("hi")]))

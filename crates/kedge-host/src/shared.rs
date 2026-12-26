@@ -122,6 +122,7 @@ impl About {
             sign_in: SignIn::Unknown,
             trusted_folders,
             model,
+            preparing: None,
         };
         Self(Shared::new(extension::HOST, state))
     }
@@ -144,6 +145,10 @@ impl About {
 
     pub fn set_model(&self, hub: &Hub, model: Option<ModelSelection>) {
         self.change(hub, |state| state.model = model);
+    }
+
+    pub fn set_preparing(&self, hub: &Hub, preparing: Option<String>) {
+        self.change(hub, |state| state.preparing = preparing);
     }
 
     pub fn set_trusted(&self, hub: &Hub, folders: Vec<String>) {

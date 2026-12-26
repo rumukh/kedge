@@ -65,9 +65,12 @@ const LONGEST_START: Duration = Duration::from_secs(60);
 /// A host that doesn't answer the first message for this long is as good as gone.
 const LONGEST_HELLO: Duration = Duration::from_secs(60);
 
-/// A host that's about to end may still accept a connection, only to drop it. After this long
-/// it's something else.
+/// How long it's worth trying again if nobody knows what's wrong.
 const LONGEST_TROUBLE: Duration = Duration::from_secs(5);
+
+/// The same for a host that takes the connection and then drops it, because that one is about to
+/// end, and on a busy computer the next one needs some time.
+const LONGEST_CHANGE: Duration = Duration::from_secs(30);
 
 /// Snapshots of long chats can be huge.
 const LONGEST_MESSAGE: usize = 2 * 1024 * 1024 * 1024 - 2;
@@ -489,13 +492,16 @@ impl Driver {
     async fn connect(&mut self) -> Result<Connection, String> {
         let start = Instant::now();
         loop {
-            match self.try_connect().await {
-                Err(Problem::Passing(_)) if start.elapsed() < LONGEST_TROUBLE => {
-                    sleep(Duration::from_millis(10)).await;
-                }
-                Err(Problem::Passing(problem) | Problem::Lasting(problem)) => return Err(problem),
+            let (problem, patience) = match self.try_connect().await {
                 Ok(connection) => return Ok(connection),
+                Err(Problem::Dropped(problem)) => (problem, LONGEST_CHANGE),
+                Err(Problem::Unclear(problem)) => (problem, LONGEST_TROUBLE),
+                Err(Problem::Clear(problem)) => return Err(problem),
+            };
+            if start.elapsed() > patience {
+                return Err(problem);
             }
+            sleep(Duration::from_millis(10)).await;
         }
     }
 
@@ -507,7 +513,7 @@ impl Driver {
             write,
         };
         let hello = timeout(LONGEST_HELLO, self.greet(&mut connection));
-        let silent = |_| Problem::Lasting("The host doesn't answer.".into());
+        let silent = |_| Problem::Clear("The host doesn't answer.".into());
         hello.await.map_err(silent)??;
         let host = self.host.as_ref().map(|host| host.process);
         if let Some(mut started) = started
@@ -531,17 +537,17 @@ impl Driver {
         let is_sent = send(connection, &message).await;
         let line = match connection.lines.next().await {
             Ok(Some(line)) if is_sent => line,
-            Ok(_) => return Err(Problem::Passing("The host closed the connection.".into())),
+            Ok(_) => return Err(Problem::Dropped("The host closed the connection.".into())),
             Err(error) => {
                 let problem = format!("The connection to the host broke: {error}.");
-                return Err(Problem::Passing(problem));
+                return Err(Problem::Dropped(problem));
             }
         };
         let strange =
-            |error| Problem::Lasting(format!("The host answered something strange: {error}."));
+            |error| Problem::Clear(format!("The host answered something strange: {error}."));
         let answer: Message = serde_json::from_slice(line).map_err(strange)?;
         if let Some(error) = answer.error {
-            return Err(Problem::Lasting(error.message));
+            return Err(Problem::Clear(error.message));
         }
         let hello = answer.result.map_or("{}", RawValue::get);
         let hello: Hello = serde_json::from_str(hello).map_err(strange)?;
@@ -638,9 +644,12 @@ async fn send(connection: &mut Connection, message: &Value) -> bool {
 
 /// Why there's no connection, for the user.
 enum Problem {
+    /// The host has taken the connection, but not kept it.
+    Dropped(String),
     /// It may work in a moment.
-    Passing(String),
-    Lasting(String),
+    Unclear(String),
+    /// Trying again doesn't help.
+    Clear(String),
 }
 
 /// Connects to the host, and starts one if necessary. Then its process is returned as well, unless
@@ -657,15 +666,15 @@ async fn reach(options: &Options) -> Result<(Stream, Option<Child>), Problem> {
             Err(error) if is_nobody_there(&error) => {}
             Err(error) => {
                 let problem = format!("Can't connect to the Kedge host: {error}.");
-                return Err(Problem::Passing(problem));
+                return Err(Problem::Unclear(problem));
             }
         }
         match (&mut starting, &options.host) {
-            (_, None) => return Err(Problem::Lasting("No Kedge host is running.".into())),
+            (_, None) => return Err(Problem::Clear("No Kedge host is running.".into())),
             (None, Some(program)) if !is_someone_elses => {
                 starting = Some(start_host(program, &options.place).map_err(|error| {
                     let path = program.path.display();
-                    Problem::Lasting(format!("Can't start the Kedge host, {path}: {error}."))
+                    Problem::Clear(format!("Can't start the Kedge host, {path}: {error}."))
                 })?);
             }
             (Some(host), _) => match host.try_wait() {
@@ -679,9 +688,9 @@ async fn reach(options: &Options) -> Result<(Stream, Option<Child>), Problem> {
                     let problem =
                         |reason: &str| format!("The Kedge host didn't start: {}", reason.trim());
                     return Err(match fs::read_to_string(reason) {
-                        Ok(reason) => Problem::Lasting(problem(&reason)),
+                        Ok(reason) => Problem::Clear(problem(&reason)),
                         // It didn't get as far as saying why. Maybe it was killed.
-                        Err(_) => Problem::Passing(problem(&status.to_string())),
+                        Err(_) => Problem::Unclear(problem(&status.to_string())),
                     });
                 }
                 _ => {}
@@ -690,7 +699,7 @@ async fn reach(options: &Options) -> Result<(Stream, Option<Child>), Problem> {
         }
         if start.elapsed() > LONGEST_START {
             let problem = "The Kedge host was started, but it doesn't answer.";
-            return Err(Problem::Lasting(problem.into()));
+            return Err(Problem::Clear(problem.into()));
         }
         sleep(pause).await;
         pause = (pause * 2).min(Duration::from_millis(20));

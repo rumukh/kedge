@@ -540,6 +540,9 @@ pub async fn sign_in(
     };
     let mut has_begun = link.host().sign_in == SignIn::NoKeyring;
     link.request::<Value>(extension::SIGN_IN, params).await?;
+    if let Some(why) = &link.host().preparing {
+        screen.note(why);
+    }
     let mut shown = None;
     loop {
         let state = link.host().sign_in.clone();

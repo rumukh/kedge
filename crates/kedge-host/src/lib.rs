@@ -47,6 +47,8 @@ pub use self::{
 pub struct Parts {
     pub models: Arc<dyn ModelProvider>,
     pub account: Arc<dyn Account>,
+    /// What users should know while they wait for the first list of models.
+    pub first_use: &'static str,
     pub tools: Vec<Arc<dyn Tool>>,
     /// Called whenever it's likely that a tool is needed soon. It has to return at once.
     pub warm_up: WarmUp,
