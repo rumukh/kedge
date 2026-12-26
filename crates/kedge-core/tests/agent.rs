@@ -606,28 +606,50 @@ fn calls_that_cant_run_go_back_to_the_model() {
 }
 
 #[test]
-fn a_model_that_keeps_hitting_the_output_limit_goes_on_only_a_few_times() {
-    let book = || text("blah");
-    let file = || call("edit", "{\"content\": \"bla");
-    for part in [book, file] {
+fn a_model_whose_replies_end_too_early_goes_on_only_a_few_times() {
+    let limit = || StopReason::OutputLimit;
+    let cases = [
+        (text("blah"), limit(), "hit the output limit"),
+        (call("edit", "{\"a\": \"b"), limit(), "hit the output limit"),
+        (
+            text("Let me look."),
+            StopReason::Other("tool_use".into()),
+            "there's no call in your last reply",
+        ),
+    ];
+    for (part, stop, words) in cases {
         let mut rig = Rig::new();
         rig.send(say(1, "write a book", Delivery::Queue)).unwrap();
-        let cut_off = |rig: &mut Rig| {
+        let end_early = |rig: &mut Rig| {
             let (request, sent) = rig.ask();
-            rig.answer(request, vec![part()], StopReason::OutputLimit);
+            rig.answer(request, vec![part.clone()], stop.clone());
             readable(&sent).pop().unwrap()
         };
-        cut_off(&mut rig);
+        end_early(&mut rig);
         for _ in 0..3 {
-            assert!(cut_off(&mut rig).contains("hit the output limit"));
+            assert!(end_early(&mut rig).contains(words));
         }
         let (_, end) = rig.ends().pop().unwrap();
         let is_limit = |failure: &Failure| failure.kind == FailureKind::OutputLimit;
         assert!(matches!(&end, TurnEnd::Failed(failure) if is_limit(failure)));
         // Many servers reject a request that ends with a reply.
         rig.send(Input::Resume { turn: id(1) }).unwrap();
-        assert!(cut_off(&mut rig).contains("hit the output limit"));
+        assert!(end_early(&mut rig).contains(words));
     }
+}
+
+#[test]
+fn an_empty_reply_is_questioned_once() {
+    let mut rig = Rig::new();
+    rig.send(say(1, "fix it", Delivery::Queue)).unwrap();
+    rig.step("{}", outcome("fixed", false));
+    rig.reply(Vec::new());
+    assert!(rig.ends().is_empty());
+    let sent = rig.reply(vec![AssistantPart::Thinking("That was all.".into())]);
+    assert_eq!(sent[2], "Result: fixed");
+    assert!(sent[3].starts_with("Kedge: Your last reply was empty."));
+    assert_eq!(sent.len(), 4);
+    assert_eq!(rig.ends(), [(id(1), TurnEnd::Completed)]);
 }
 
 #[test]
@@ -895,6 +917,80 @@ fn a_request_that_the_server_finds_too_long_gets_shorter() {
     assert!(matches!(end, TurnEnd::Failed(failure) if failure.kind == FailureKind::InputTooLong));
     assert_eq!(sizes.len(), 5);
     assert!(sizes.is_sorted_by(|a, b| a > b), "{sizes:?}");
+}
+
+#[test]
+fn new_prompts_reach_the_model_even_if_there_is_hardly_any_room() {
+    let mut rig = Rig::new();
+    rig.send(say(1, "go", Delivery::Queue)).unwrap();
+    for number in 1..=4 {
+        let (request, _) = rig.ask();
+        // Together, they're more than what stays unchanged after the fourth failure.
+        let long = format!("Number {number} {}", "x".repeat(10_000));
+        if number > 1 {
+            rig.send(say(number, &long, Delivery::Steer)).unwrap();
+        }
+        let error = error(ModelErrorKind::InputTooLong, None);
+        rig.send(Input::ReplyFailed { request, error }).unwrap();
+    }
+    let sent = rig.reply(vec![text("ok")]).join("\n");
+    for number in 2..=4 {
+        assert!(sent.contains(&format!("User: Number {number} xxx")));
+    }
+    // It has tried twice without a summary. Once is enough to say so.
+    assert_eq!(sent.matches("There's no summary").count(), 1);
+}
+
+#[test]
+fn a_summary_stays_until_there_is_a_better_one() {
+    let mut setup = setup();
+    setup.limits.context = 10_000;
+    let mut rig = Rig::with(setup);
+    rig.send(say(1, "find the bug", Delivery::Queue)).unwrap();
+    // What the model writes itself can't be cleared.
+    let long = "y".repeat(9_000);
+    let mut number = 0;
+    let mut work_until_full = |rig: &mut Rig| {
+        loop {
+            let (request, sent) = rig.ask();
+            let sent = readable(&sent);
+            if sent.last().unwrap().contains("Write a summary") {
+                return request;
+            }
+            number += 1;
+            let parts = vec![text(&long), call("shell", &format!("{{\"n\":{number}}}"))];
+            rig.answer(request, parts, StopReason::ToolCalls);
+            let running = rig.check(false, None);
+            rig.ran(running, outcome("ok", false));
+        }
+    };
+    let request = work_until_full(&mut rig);
+    rig.answer(request, vec![text("It's in line 7.")], StopReason::EndTurn);
+    // The next two fail.
+    for _ in 0..2 {
+        let request = work_until_full(&mut rig);
+        rig.answer(request, Vec::new(), StopReason::EndTurn);
+        rig.crash();
+    }
+    let request = work_until_full(&mut rig);
+    rig.answer(request, vec![text("It was line 8.")], StopReason::EndTurn);
+
+    let summaries = |entry: Entry| match entry.record {
+        Record::StretchStarted(stretch) if stretch.why == StretchReason::Full => {
+            let place = stretch.summary_at.unwrap();
+            let history = stretch.history.iter().map(serde_json::to_string);
+            let lines: Vec<String> = history.collect::<Result<_, _>>().unwrap();
+            let is_summary = |line: &&String| line.contains("became too long");
+            assert_eq!(lines.iter().filter(is_summary).count(), 1);
+            let line = &lines[place];
+            let old = line.matches("line 7").count();
+            let new = line.matches("line 8").count();
+            Some((old, new, line.matches("What came after").count()))
+        }
+        _ => None,
+    };
+    let summaries: Vec<_> = rig.entries().into_iter().filter_map(summaries).collect();
+    assert_eq!(summaries, [(1, 0, 0), (1, 0, 1), (1, 0, 1), (0, 1, 0)]);
 }
 
 #[test]

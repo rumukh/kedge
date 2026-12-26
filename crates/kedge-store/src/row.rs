@@ -136,6 +136,8 @@ fn read_stretch(json: &str) -> Result<Stretch> {
         cleared: u32,
         #[serde(borrow, default)]
         summary: Option<&'a RawValue>,
+        #[serde(default)]
+        summary_at: Option<usize>,
         #[serde(borrow)]
         carried: &'a RawValue,
     }
@@ -154,6 +156,7 @@ fn read_stretch(json: &str) -> Result<Stretch> {
             Some(usage) => strict_or_soft::<Option<Usage>>(usage.get())?,
             None => None,
         },
+        summary_at: raw.summary_at,
         carried: strict_or_soft::<Carried>(raw.carried.get())?,
     })
 }

@@ -19,7 +19,10 @@ use super::{
         TurnEnd,
     },
     reply::{Draft, Settled},
-    state::{About, KnownPrompt, Phase, PlannedCall, RunningTurn, State, tool_calls},
+    state::{
+        About, EndsEarly, KnownPrompt, Phase, PlannedCall, RunningTurn, State, ends_early,
+        tool_calls,
+    },
     turn::{Call, CallState, Item},
     words,
 };
@@ -33,7 +36,7 @@ use crate::{
 
 /// How often the context gets smaller because the server says it's too long.
 const MOST_SQUEEZES: u32 = 4;
-/// How many replies in a row may hit the output limit before a single call is complete.
+/// How many replies in a row may [end too early](EndsEarly).
 const MOST_CUT_OFF: u32 = 3;
 const LONGEST_PAUSE: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 /// If the clock is set back by more than this, waits are over.
@@ -370,6 +373,10 @@ impl Agent {
             self.save(fx, Record::PromptAccepted(prompt.clone()));
             if prompt.delivery != Delivery::Note {
                 fx.events.push(Event::PromptWaiting(prompt));
+                if before == Delivery::Note {
+                    // It's new to clients, so they put it at the end.
+                    self.show_order(fx);
+                }
             } else if before != Delivery::Note {
                 // Clients don't show notes.
                 let delivery = before;
@@ -441,11 +448,15 @@ impl Agent {
             return Taken::Already;
         }
         self.save(fx, Record::PromptsOrdered { order });
-        let shown = self.state.carried.waiting.iter();
-        let shown = shown.filter(|prompt| prompt.delivery != Delivery::Note);
-        fx.events
-            .push(Event::PromptsOrdered(shown.map(|it| it.id).collect()));
+        self.show_order(fx);
         Taken::Done
+    }
+
+    fn show_order(&self, fx: &mut Effects) {
+        let waiting = self.state.carried.waiting.iter();
+        let shown = waiting.filter(|prompt| prompt.delivery != Delivery::Note);
+        let order = shown.map(|prompt| prompt.id).collect();
+        fx.events.push(Event::PromptsOrdered(order));
     }
 
     fn decide(
@@ -522,6 +533,7 @@ impl Agent {
         fx.events.extend(events);
 
         let problems = self.problems(&reply);
+        let too_early = ends_early(&reply);
         let stop = reply.stop.clone();
         let has_usage = reply.usage.is_some();
         self.save(
@@ -546,13 +558,19 @@ impl Agent {
             }
         }
 
-        match stop {
-            StopReason::Refusal => self.end_turn(fx, TurnEnd::Refused),
-            _ if !calls.is_empty() => {}
-            StopReason::OutputLimit => {
-                self.note(fx, turn, words::REPLY_CUT_OFF, NoteReason::CutOff);
-            }
-            _ => self.end_turn(fx, TurnEnd::Completed),
+        let text = match too_early {
+            _ if stop == StopReason::Refusal => return self.end_turn(fx, TurnEnd::Refused),
+            _ if !calls.is_empty() => return,
+            // It was asked already, so it really has nothing more to say.
+            Some(EndsEarly::Empty) if self.state.carried.cut_off > 1 => None,
+            Some(EndsEarly::OutputLimit) => Some(words::REPLY_CUT_OFF),
+            Some(EndsEarly::NoCall) => Some(words::NO_CALL),
+            Some(EndsEarly::Empty) => Some(words::NO_REPLY),
+            None => None,
+        };
+        match text {
+            Some(text) => self.note(fx, turn, text, NoteReason::CutOff),
+            None => self.end_turn(fx, TurnEnd::Completed),
         }
     }
 

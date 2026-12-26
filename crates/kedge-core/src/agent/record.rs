@@ -248,7 +248,7 @@ pub enum FailureKind {
     InputTooLong,
     Rejected,
     Protocol,
-    /// The replies kept hitting the output limit.
+    /// The replies kept ending too early, mostly because of the output limit.
     OutputLimit,
     /// The agent kept making the same failing call.
     Repeating,
@@ -285,7 +285,8 @@ impl From<ModelError> for Failure {
 pub enum NoteReason {
     /// The agent repeats itself.
     Repeating,
-    /// The output limit cut off a reply without tool calls.
+    /// A reply without calls ended too early: the output limit cut it off, the model announced a
+    /// call but made none, or there was nothing in it. So the model was asked to go on.
     CutOff,
     /// The user stopped the turn. Clients that show the end of the turn don't need this.
     Stopped,
@@ -304,8 +305,12 @@ pub struct Stretch {
     pub history: Vec<Arc<Message>>,
     /// How many old tool outputs and images were cleared.
     pub cleared: u32,
-    /// What the summary has used, if there is one.
+    /// What the summary has used, if the model wrote one for this stretch.
     pub summary: Option<Usage>,
+    /// Where the history has the summary of everything older, which may come from an earlier
+    /// stretch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary_at: Option<usize>,
     /// The rest of the state, so that nothing before this record has to be read again.
     pub carried: Carried,
 }
@@ -320,6 +325,7 @@ impl Stretch {
             history: Vec::new(),
             cleared: self.cleared,
             summary: self.summary,
+            summary_at: None,
             carried: Carried::new(self.carried.model.clone()),
         }
     }
