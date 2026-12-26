@@ -61,10 +61,8 @@ impl Walker<'_> {
             | "[" | "exit" | "return" | "wait" | "sleep" | "start-sleep" => Vec::new(),
             "pwd" | "get-location" => vec![self.state.folder.clone()],
 
-            "mktemp" => vec![self.temporary_name(arguments)],
-            "new-temporaryfile" | "[io.path]::gettempfilename" => {
-                vec![format!("{}/{UNKNOWN}", self.temporary_folder())]
-            }
+            // Wherever these are, they're new.
+            "mktemp" | "new-temporaryfile" | "[io.path]::gettempfilename" => unknown(),
             "[io.path]::gettemppath" => vec![format!("{}/", self.temporary_folder())],
             "[environment]::getfolderpath" => {
                 let is_home = arguments
@@ -208,31 +206,10 @@ impl Walker<'_> {
         folder.into()
     }
 
-    /// What `mktemp` writes.
-    fn temporary_name(&self, arguments: &[String]) -> String {
-        let folder = value(arguments, &["-p", "--tmpdir"]).filter(|folder| !folder.is_empty());
-        let in_folder = folder.is_some() || arguments.iter().any(|argument| argument == "-t");
-        let folder = folder.unwrap_or_else(|| self.temporary_folder());
-        match plain(arguments, "-p --suffix").first() {
-            Some(name) => {
-                let name = name.replace("XXX", &UNKNOWN.to_string());
-                if in_folder {
-                    format!("{folder}/{name}")
-                } else {
-                    name
-                }
-            }
-            None => format!("{folder}/{UNKNOWN}"),
-        }
-    }
-
     fn temporary_folder(&self) -> String {
         let folder = ["TMPDIR", "TEMP", "TMP"]
             .iter()
             .find_map(|name| (self.situation.variable)(name));
-        // Bash on Windows has a folder of its own.
-        let is_here = self.state.language != Language::Bash || cfg!(unix);
-        let folder = folder.filter(|_| is_here && !self.state.is_remote);
         let folder = folder.unwrap_or_else(|| "/tmp".into());
         folder.trim_end_matches(['/', '\\']).into()
     }

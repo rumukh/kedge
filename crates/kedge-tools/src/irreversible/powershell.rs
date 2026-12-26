@@ -319,7 +319,7 @@ impl<'a> Parser<'a> {
     /// The inside of `@{ name = value; ... }`. The values may be commands.
     fn table(&mut self) -> Word {
         let mut steps = Vec::new();
-        let mut values = Vec::new();
+        let mut entries = Vec::new();
         self.reader.depth += 1;
         if self.reader.depth > DEEPEST {
             self.reader.give_up();
@@ -342,10 +342,10 @@ impl<'a> Parser<'a> {
                 }
                 Some(_) => {
                     let start = self.reader.at;
-                    self.operand();
+                    let name = self.operand().as_text().unwrap_or_default().to_owned();
                     self.skip_spaces();
                     if self.reader.eat("=") {
-                        values.extend(self.value(&mut steps));
+                        entries.push((name, self.value(&mut steps)));
                     }
                     if self.reader.at == start {
                         self.reader.next();
@@ -355,10 +355,10 @@ impl<'a> Parser<'a> {
         }
         self.reader.depth -= 1;
         if !steps.is_empty() {
-            values.push(output(steps));
+            entries.push((String::new(), vec![output(steps)]));
         }
         Word {
-            pieces: vec![Piece::Unknown(values)],
+            pieces: vec![Piece::Table(entries)],
             is_quoted: true,
         }
     }
@@ -1052,9 +1052,9 @@ mod tests {
         );
         check(
             "[x]@{ a = b c; 'd' = 1\n e={ f }; g = if ($h) { i } else { j } } | k",
-            "write-output ?{$(b c) 1 $({f}) ? $(write-output $h; i; j)} | k",
+            "write-output @{a=$(b c); d=1; e=$({f}); g=?; =$(write-output $h; i; j)} | k",
         );
-        check("a @{}", "a ?");
+        check("$a = @{ b = 1 }; c @a", "a = @{b=1}\nc $a");
         check("a (b", "a $(b)");
     }
 

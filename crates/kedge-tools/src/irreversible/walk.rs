@@ -436,6 +436,14 @@ impl<'a> Walker<'a> {
                     self.apart(|this| this.steps(steps))?
                 }
                 Piece::Output(steps) => self.steps(steps)?,
+                Piece::Table(entries) => {
+                    let mut parameters = Vec::new();
+                    for (name, words) in entries {
+                        let values = self.arguments(words)?.into_iter();
+                        parameters.extend(values.map(|value| format!("-{name}:{value}")));
+                    }
+                    parameters
+                }
                 Piece::Unknown(parts) => {
                     // They may contain commands.
                     for part in parts {

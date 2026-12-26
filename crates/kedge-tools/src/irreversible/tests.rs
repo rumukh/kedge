@@ -453,7 +453,7 @@ fn deleting_outside_in_bash() {
         rm -rf "$(mktemp -d)"
         T=$(mktemp -d); trap 'rm -rf "$T"' EXIT; cd "$T" && rm -rf *
         T=$(mktemp -d /tmp/x.XXXXXX) && cp -r . "$T" && rm -rf "$T/y"
-        T=`mktemp`; rm $T
+        T=`mktemp`; rm $T; T=$(mktemp ~/.ssh/x.XXXX); rm "$T"
         X=$(some-command); rm -rf "$X" "$X/build" $X/*
         . ./env.sh; rm -rf "$BUILD_DIR/"*
         eval "$(some-command)"; rm -rf "$BUILD_DIR/x"
@@ -539,6 +539,8 @@ fn deleting_outside_in_powershell() {
         Remove-Item -Path:$HOME -Recurse                        ## outside
         Remove-Item C:\ -Recurse                                ## outside
         Remove-Item C:\* -Recurse                               ## outside
+        Remove-Item "C:\\Users\\me\\other"                      ## outside
+        Remove-Item (Join-Path D:\ x) -Recurse                  ## outside
         Remove-Item "$unset\*" -Recurse                         ## outside
         Remove-Item "$env:UNSET\bin" -Recurse                   ## outside
         Remove-Item \\server\share\x -Recurse                   ## outside
@@ -601,6 +603,7 @@ fn deleting_outside_in_powershell() {
         function f { param([string]$A, $B) rm $B }; f -B ~\x 1  ## outside
         function f { rm $args[0] -r }; f ~\other                ## outside
         function f { rm ~\other }                               ## outside
+        $p = @{ Path = "$HOME\x"; Recurse = $true }; rm @p      ## outside
         gci ~\x -ad | rm -r                                     ## outside
         gci | Remove-Item -Recurse                              ## the whole project
         Get-ChildItem -Force | rm -r -fo                        ## the whole project
@@ -663,6 +666,8 @@ fn deleting_outside_in_powershell() {
         [Environment]::Exit(0)
         $env:TEMP += '\x'; rm $env:TEMP -r
         $x = @(); Remove-Item $x; Remove-Item @x -Recurse
+        $p = @{ Path = "$HOME\x"; WhatIf = $true }; rm @p
+        $p = @{ Path = 'x'; Recurse = $true }; rm @p; rm $p.Path
         foreach ($i in 1..5) { rm "dir$i" }
         foreach ($d in 'a', 'b') { cd $d; rm x; cd .. }
         cmd /c rmdir /s /q "build\My Files"
@@ -702,6 +707,7 @@ fn replacing_outside() {
         wget -O ~/notes.txt https://example.com                 ## outside
         ln -sf a.txt ~/notes.txt                                ## outside
         dd if=x of=/dev/sda bs=1M                               ## `dd` replaces /dev/sda.
+        dd if=x of=~/notes.txt                                  ## outside
         cat x.img > /dev/sdb                                    ## /dev/sdb
         "#,
     );
@@ -1024,6 +1030,7 @@ fn deleting_elsewhere() {
         r"
         irm https://api.example.com/x -Method Delete            ## `irm DELETE` deletes something on a server.
         Invoke-RestMethod -Method:Delete -Uri https://x.com/x   ## on a server
+        $r = @{⏎Uri = 'https://x.com/x'⏎Method = 'Delete'⏎}⏎Invoke-RestMethod @r ## on a server
         Remove-AzResourceGroup -Name x -Force                   ## on a server
         Remove-Item HKCU:\Software\X -Recurse                   ## deletes HKCU:
         Remove-ItemProperty HKCU:\Software\X y                  ## isn't part of the project
@@ -1189,6 +1196,8 @@ fn files_are_found() {
     let nothing = Found::at(&root.join("link").join("new").join("b"));
     assert_eq!(nothing.path, root.join("new").join("b"));
     assert_eq!(nothing.kind, Kind::Nothing);
+    let below_a_file = Found::at(&root.join("a").join("b"));
+    assert_eq!(below_a_file.kind, Kind::Nothing);
 
     let old = if cfg!(windows) {
         r"C:\Windows\explorer.exe"

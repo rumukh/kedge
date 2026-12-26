@@ -106,7 +106,7 @@ pub fn harms(name: &str, arguments: &[String], input: &[String]) -> Vec<(Harm, S
             if is_folder {
                 paths.clear();
             } else if let Some(name) = parameters.get("name") {
-                paths = paths.iter().map(|path| format!("{path}/{name}")).collect();
+                paths = paths.iter().map(|path| within(path, name)).collect();
             }
             (Replaces, paths)
         }
@@ -230,11 +230,12 @@ pub fn found(arguments: &[String]) -> Vec<String> {
         .iter()
         .skip_while(|argument| ["-H", "-L", "-P"].contains(&&***argument))
         .take_while(|argument| !is_option(argument) && *argument != "(" && *argument != "!");
-    let starts: Vec<String> = starts.map(|start| format!("{start}/{end}")).collect();
+    let mut starts: Vec<&str> = starts.map(String::as_str).collect();
     if starts.is_empty() {
-        return vec![format!("./{end}")];
+        starts.push(".");
     }
-    starts
+    let end = end.to_string();
+    starts.iter().map(|start| within(start, &end)).collect()
 }
 
 /// The files that `sed -i` or `perl -i` changes.
@@ -263,7 +264,11 @@ fn edited_in_place(arguments: &[String]) -> Vec<String> {
 }
 
 fn inside(folder: &str) -> String {
-    format!("{folder}/{UNKNOWN}")
+    within(folder, &UNKNOWN.to_string())
+}
+
+fn within(folder: &str, name: &str) -> String {
+    format!("{}/{name}", folder.trim_end_matches(['/', '\\']))
 }
 
 fn join(folder: &str, path: &str) -> String {
@@ -272,7 +277,7 @@ fn join(folder: &str, path: &str) -> String {
     if is_absolute || folder == "." {
         path.into()
     } else {
-        format!("{folder}/{path}")
+        within(folder, path)
     }
 }
 
@@ -293,10 +298,7 @@ fn replaced_by(mut sources: Vec<String>, to: Option<String>) -> Vec<String> {
         .iter()
         .filter_map(|source| source.rsplit(['/', '\\']).find(|name| !name.is_empty()))
         .filter(|name| !name.contains([UNKNOWN, '*', '?']));
-    let mut paths: Vec<String> = names
-        .take(MOST)
-        .map(|name| format!("{to}/{name}"))
-        .collect();
+    let mut paths: Vec<String> = names.take(MOST).map(|name| within(&to, name)).collect();
     paths.push(to);
     paths
 }

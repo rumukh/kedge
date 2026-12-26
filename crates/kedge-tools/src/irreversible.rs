@@ -180,6 +180,8 @@ enum Piece {
     Assigned(String, Word),
     /// What commands write, as in `$(...)`.
     Output(Vec<Step>),
+    /// Values with names. As `@name`, PowerShell makes parameters of them.
+    Table(Vec<(String, Vec<Word>)>),
     /// Only running it would tell. If it's made from something else, that's in here.
     Unknown(Vec<Word>),
 }
@@ -337,6 +339,11 @@ fn show_word(word: &Word) -> String {
         Piece::Default(name, default) => format!("${name}:{}", show_word(default)),
         Piece::Assigned(name, default) => format!("${name}:={}", show_word(default)),
         Piece::Output(steps) => format!("$({})", show(steps).replace('\n', "; ")),
+        Piece::Table(entries) => {
+            let entries = entries.iter();
+            let entries = entries.map(|(name, values)| format!("{name}={}", inner(values)));
+            format!("@{{{}}}", entries.collect::<Vec<_>>().join("; "))
+        }
         Piece::Unknown(from) if from.is_empty() => "?".into(),
         Piece::Unknown(from) => format!("?{{{}}}", inner(from)),
     });
