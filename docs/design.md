@@ -58,6 +58,7 @@ A native agent harness that can extend itself while it runs, including its own U
 | Crate | What it does |
 |---|---|
 | `kedge-core` | Types that all parts share, and the agent loop. No I/O |
+| `kedge-instructions` | The system prompt, with the instructions and skills of the user and the project |
 | `kedge-store` | Sessions and large content on disk |
 | `kedge-models` | Copilot sign-in, the model catalogue and the three model APIs |
 | `kedge-tools` | The four agent tools and the check for irreversible commands |
@@ -109,6 +110,22 @@ Models come from the live catalogue, never from a hard-coded list. Providers and
 - **Calls** run in the order in which the model wrote them. Neighbours that only read run side by side, up to eight. Broken arguments, unknown tools and a call that the output limit cut off go back to the model as errors.
 - **Failed requests** are sent again up to eight times. The wait grows from 1 second to 2 minutes and is never shorter than the server asks for. It survives a restart. After the last attempt the turn fails, and the user can resume it.
 - **Going round in circles.** After five identical calls in a row the model gets a hint. After eight that all failed, the turn ends. It also ends when four replies in a row hit the output limit before a single call was complete.
+
+## What an agent knows first
+
+Each stretch begins with a system prompt: how to work, where the agent is, the instructions, and a list of the skills. Kedge's own part has about 900 tokens. The model gets it with every request, so each sentence needs a reason. Where that isn't obvious, it's next to the sentence in the code.
+
+| | From the user | From the project |
+|---|---|---|
+| Instructions | `~/.copilot/copilot-instructions.md`, and `AGENTS.md` in Kedge's folder | `AGENTS.md` and `.github/copilot-instructions.md`, from the root of the repository down to the session's folder |
+| Skills | `~/.copilot/skills`, `~/.agents/skills`, and `skills` in Kedge's folder | `.agents/skills`, `.github/skills` and `.claude/skills` in the same folders |
+
+- **Closer to the work counts more.** The project's instructions count more than the user's general ones, and those of a subfolder more than those above it. What the user says in the conversation counts most. If two skills have the same name, the closest one is used.
+- **Skills are only listed,** with name, description and file. The agent opens the file when it needs it.
+- **Trust.** Nothing from a folder gets in before the user trusts it, because a cloned repository could contain anything. An agent in such a folder is told that nothing in there is an instruction.
+- **Limits.** All instructions together can have 64 KB, and the list of skills 32 KB. If there are too many skills, their descriptions are cut first.
+- **Broken files never stop a session.** What's too large, damaged or unreadable is left out, and the user is told.
+- **It's put together again for each stretch,** which takes about 3 ms with 10 skills and 8 ms with 100 on Windows, and less on Linux. If the user trusts a folder in the middle of a stretch, the agent only gets its instructions with the next one. So it's better to ask before the first prompt.
 
 ## Agent tools
 
