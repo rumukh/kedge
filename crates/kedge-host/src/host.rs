@@ -4,7 +4,7 @@ use std::{
     collections::HashMap,
     path::Path,
     sync::{Arc, Mutex, PoisonError},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use kedge_core::{
@@ -39,6 +39,9 @@ const MODELS_EVERY: Duration = Duration::from_secs(3600);
 const FIRST_RETRY: Duration = Duration::from_secs(5);
 const LONGEST_RETRY: Duration = Duration::from_secs(300);
 
+/// The first time, much more may have to be downloaded than the list.
+const LONGEST_FIRST_LIST: Duration = Duration::from_secs(180);
+
 pub struct Host {
     pub identity: Identity,
     pub hub: Arc<Hub>,
@@ -59,6 +62,8 @@ pub struct Host {
     account: Arc<dyn Account>,
     signing_in: Mutex<Option<AbortHandle>>,
     ask_for_models: Notify,
+    /// Why there are no models, as of the last answer. `None` until there was one.
+    models_answer: Mutex<Option<String>>,
 }
 
 impl Host {
@@ -99,6 +104,7 @@ impl Host {
             account: parts.account,
             signing_in: Mutex::default(),
             ask_for_models: Notify::new(),
+            models_answer: Mutex::default(),
         })
     }
 
@@ -113,10 +119,31 @@ impl Host {
 
     // Models.
 
+    /// The model for a new session. Right after the first start, this blocks until it's known
+    /// which ones there are.
     pub fn default_model(&self) -> Result<ModelChoice, Fault> {
-        next_model(&self.remembered.get()).ok_or_else(|| {
-            Fault::internal("Kedge doesn't know any models yet. Sign in to get them.")
-        })
+        let start = Instant::now();
+        loop {
+            // In this order, because the list is saved before anyone learns that it's there.
+            let answer = self.models_answer.lock();
+            let answer = answer.unwrap_or_else(PoisonError::into_inner).clone();
+            if let Some(model) = next_model(&self.remembered.get()) {
+                return Ok(model);
+            }
+            let problem = match answer {
+                Some(problem) => problem,
+                None if start.elapsed() > LONGEST_FIRST_LIST => {
+                    "Kedge is still getting them, so try again in a moment.".into()
+                }
+                None if self.stop.is_cancelled() => "The host is about to end.".into(),
+                None => {
+                    std::thread::sleep(Duration::from_millis(20));
+                    continue;
+                }
+            };
+            let message = format!("Kedge doesn't know any models yet. {problem}");
+            return Err(Fault::internal(message));
+        }
     }
 
     /// The model for the next new session. Blocks if it's another one.
@@ -138,7 +165,15 @@ impl Host {
     pub async fn follow_models(self: Arc<Self>) {
         let mut retry = FIRST_RETRY;
         loop {
-            let pause = match self.models.models().await {
+            let answer = self.models.models().await;
+            let problem = match &answer {
+                Ok(_) => String::new(),
+                Err(error) if error.kind == ModelErrorKind::SignInNeeded => {
+                    "Sign in to get them.".into()
+                }
+                Err(error) => error.message.clone(),
+            };
+            let pause = match answer {
                 Ok(models) => {
                     retry = FIRST_RETRY;
                     let host = self.clone();
@@ -167,6 +202,10 @@ impl Host {
                     }
                 }
             };
+            *self
+                .models_answer
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = Some(problem);
             tokio::select! {
                 () = tokio::time::sleep(pause) => {}
                 () = self.ask_for_models.notified() => {}

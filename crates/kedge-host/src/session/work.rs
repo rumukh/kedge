@@ -63,10 +63,14 @@ async fn relay(
     reports: &Inbox,
 ) -> Result<(), ModelError> {
     tracing::debug!(%request, model = question.model, "asking the model");
+    let start = Instant::now();
     let mut reply = models.reply(question).await?;
     while let Some(event) = reply.next().await {
         let event = event?;
         let is_last = matches!(event, ReplyEvent::Finished(_));
+        if is_last {
+            tracing::debug!(%request, took = ?start.elapsed(), "the model has answered");
+        }
         reports.send(Job::Report(Input::Reply { request, event }));
         if is_last {
             return Ok(());
@@ -142,6 +146,8 @@ pub fn run(
     };
     let tool = host.tools.get(&work.tool);
     host.work.spawn(async move {
+        tracing::debug!(%call, tool = work.tool, "a call starts");
+        let start = Instant::now();
         let run = async {
             match tool {
                 Some(tool) => tool.run(work.arguments, context).await,
@@ -155,6 +161,7 @@ pub fn run(
                 "The tool crashed while it ran, so it may have done only a part: {problem}"
             ))
         });
+        tracing::debug!(%call, took = ?start.elapsed(), "a call has ended");
         reports.send(Job::Report(Input::Ran { call, outcome }));
     });
     Running {

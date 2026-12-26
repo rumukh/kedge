@@ -18,18 +18,25 @@ pub fn write_down(folder: &Path) -> io::Result<()> {
     file.write_all(format!("{}\n", std::process::id()).as_bytes())
 }
 
-/// Kills every host that uses this folder, without a warning, like a crash or a power failure.
-/// Returns how many there were.
-pub fn kill_all(folder: &Path, program: &Path) -> usize {
-    let numbers = fs::read_to_string(folder.join(NUMBERS)).unwrap_or_default();
-    let numbers = numbers.lines().filter_map(|line| line.parse().ok());
-    let killed = numbers.filter(|number| kill(*number, program));
-    let count = killed.count();
-    // What's dead now may soon be the number of something else.
-    let _ = fs::remove_file(folder.join(NUMBERS));
-    count
+/// The hosts that were started in a folder.
+#[derive(Default)]
+pub struct Hosts {
+    /// So many of them are dead for sure. Their numbers may belong to others by now.
+    dead: usize,
 }
 
+impl Hosts {
+    /// Kills all of them without a warning, like a crash or a power failure. Returns how many
+    /// were still alive.
+    pub fn kill_all(&mut self, folder: &Path, program: &Path) -> usize {
+        let numbers = fs::read_to_string(folder.join(NUMBERS)).unwrap_or_default();
+        let numbers: Vec<u32> = numbers.lines().filter_map(|it| it.parse().ok()).collect();
+        let new = &numbers[self.dead.min(numbers.len())..];
+        let killed = new.iter().filter(|number| kill(**number, program)).count();
+        self.dead = numbers.len();
+        killed
+    }
+}
 /// Kills a process and waits until it's gone, but only if it runs this program.
 #[cfg(windows)]
 #[allow(unsafe_code)]

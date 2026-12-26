@@ -131,6 +131,15 @@ fn a_host_that_cant_start_says_why() {
 }
 
 #[test]
+fn the_first_session_waits_for_the_models() {
+    let rig = Rig::new();
+    let mut first = rig.kedge(&["new", "Hello"]);
+    let done = end(start(first.env(script::DELAY, "1500")));
+    assert_eq!(done.code, 0, "{done:?}");
+    assert_eq!(done.out, "Deterministic echo: Hello\n\n");
+}
+
+#[test]
 fn a_prompt_prints_what_the_model_says() {
     let rig = Rig::new();
     let session = new_session(&rig);

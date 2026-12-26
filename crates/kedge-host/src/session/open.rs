@@ -62,6 +62,9 @@ const OUTPUT_PAUSE: Duration = Duration::from_millis(100);
 /// The pause before trying again to save what couldn't be saved.
 const SAVE_PAUSE: Duration = Duration::from_secs(2);
 
+/// Saving a step normally takes some milliseconds.
+const SLOW_STEP: Duration = Duration::from_millis(500);
+
 /// In characters.
 const LONGEST_AUTOMATIC_TITLE: usize = 60;
 
@@ -206,7 +209,12 @@ impl Open {
         &mut self,
         input: Input,
     ) -> Result<(Result<Taken, Refusal>, Vec<Event>), StoreError> {
+        let start = Instant::now();
         let output = self.agent.handle(now(), input);
+        let took = start.elapsed();
+        if took > SLOW_STEP {
+            tracing::warn!(session = %self.id, ?took, "a step took long, maybe because of the disk");
+        }
         self.start(output)
     }
 

@@ -175,8 +175,8 @@ fn fresh_stretch(why: StretchReason, cleared: u32, summarised: bool) -> String {
         ),
         StretchReason::NewTools => "From here on, the agent has other tools.".into(),
         StretchReason::Repair => {
-            "The server had rejected the conversation, so images and other special parts were \
-             left out."
+            "The conversation wasn't accepted any more, so everything that could be the reason, \
+             such as images, is now left out for the model."
                 .into()
         }
         StretchReason::First => "The conversation starts here.".into(),

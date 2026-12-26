@@ -40,7 +40,7 @@ use kedge_core::{model::ModelProvider, tool::Tool};
 
 pub use self::{
     sign_in::{Account, ShowCode},
-    start::{Problem, main, run},
+    start::main,
 };
 
 /// What a host works with. Tests use others.

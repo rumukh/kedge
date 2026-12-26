@@ -3,6 +3,7 @@
 mod beyond;
 mod cli;
 mod connections;
+mod kills;
 mod raw;
 mod rig;
 mod sessions;

@@ -6,8 +6,7 @@
 //! It also understands the `[AHP-TEST]` blocks of AHP's official conformance suite.
 
 use std::{
-    collections::HashMap,
-    fs::OpenOptions,
+    fs::{self, OpenOptions},
     io::Write,
     path::PathBuf,
     sync::{Arc, Mutex},
@@ -84,6 +83,9 @@ pub fn calls<'a>(calls: impl IntoIterator<Item = (&'a str, Value)>) -> Step {
     }
 }
 
+/// How many milliseconds it takes to say which models there are.
+pub const DELAY: &str = "KEDGE_TEST_MODELS_AFTER";
+
 const START: &str = "```script\n";
 const END: &str = "\n```";
 
@@ -95,8 +97,6 @@ pub fn prompt(title: &str, steps: &[Step]) -> String {
 pub struct ScriptedModel {
     /// Every request leaves a line here.
     log: PathBuf,
-    /// How often each step has failed already.
-    failed: Mutex<HashMap<(String, usize), u32>>,
     count: Mutex<u64>,
 }
 
@@ -121,23 +121,28 @@ impl ScriptedModel {
     pub fn new(log: PathBuf) -> Self {
         Self {
             log,
-            failed: Mutex::default(),
             count: Mutex::default(),
         }
     }
 
-    /// Whether this attempt fails.
-    fn fails(&self, title: &str, step: usize, times: u32) -> bool {
-        let mut failed = self.failed.lock().unwrap();
-        let count = failed.entry((title.to_owned(), step)).or_default();
-        *count += 1;
-        *count <= times
+    /// How often this step was asked for, also by earlier hosts.
+    fn requests(&self, title: &str, step: usize) -> u32 {
+        let log = fs::read_to_string(&self.log).unwrap_or_default();
+        let requests = log.lines().map(serde_json::from_str::<Request>);
+        let same = requests.filter(|request| {
+            let request = request.as_ref().expect("it's our own log");
+            request.title == title && request.step == step
+        });
+        same.count() as u32
     }
 }
 
 #[async_trait]
 impl ModelProvider for ScriptedModel {
     async fn models(&self) -> Result<Vec<ModelInfo>, ModelError> {
+        if let Ok(delay) = std::env::var(DELAY) {
+            sleep(Duration::from_millis(delay.parse().expect("a number"))).await;
+        }
         let model = |id: &str, name: &str, efforts: &[&str]| ModelInfo {
             id: id.into(),
             name: name.into(),
@@ -174,7 +179,7 @@ impl ModelProvider for ScriptedModel {
             current.say = last_result(&request.history);
         }
         let fails = current.error.clone().unwrap_or(Failure::Connection);
-        let breaks_off = self.fails(&title, step, current.fail);
+        let breaks_off = current.fail > 0 && self.requests(&title, step) <= current.fail;
         if current.error.is_some() && (current.fail == 0 || breaks_off) {
             return Err(match fails {
                 Failure::Connection => error(ModelErrorKind::Connection, "No connection."),

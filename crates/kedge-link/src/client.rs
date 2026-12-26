@@ -665,9 +665,13 @@ async fn reach(options: &Options) -> Result<Stream, Problem> {
                 }
                 Ok(Some(status)) => {
                     let reason = options.place.logs().join(START_PROBLEM);
-                    let reason = fs::read_to_string(reason).unwrap_or_else(|_| status.to_string());
-                    let problem = format!("The Kedge host didn't start: {}", reason.trim());
-                    return Err(Problem::Lasting(problem));
+                    let problem =
+                        |reason: &str| format!("The Kedge host didn't start: {}", reason.trim());
+                    return Err(match fs::read_to_string(reason) {
+                        Ok(reason) => Problem::Lasting(problem(&reason)),
+                        // It didn't get as far as saying why. Maybe it was killed.
+                        Err(_) => Problem::Passing(problem(&status.to_string())),
+                    });
                 }
                 _ => {}
             },

@@ -1,0 +1,550 @@
+//! Processes die at random moments. Nothing is lost, and nothing happens twice.
+//!
+//! Several scripts work with a few sessions at once. Each runs `kedge` as a program, and runs the
+//! same command again if that was killed. Hosts are killed all the time, commands now and then,
+//! and two clients watch everything. At the end, three independent records have to agree: what
+//! the sessions say, what the commands have written into their ledger, and what the clients saw.
+//!
+//! `KEDGE_KILLS` says how many hosts have to die.
+
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    env, fs,
+    process::{Child, Stdio},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+    thread,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+use ahp_types::state::{ResponsePart, ToolCallState, Turn, TurnState};
+use kedge_link::{
+    client::{HostProgram, Options},
+    extension::{self, CallEnding, CallExtra},
+};
+use kedge_tests::script::{Failure, Step, calls, prompt};
+use serde_json::{Value, json};
+
+use crate::rig::{Follower, HOST, Proxy, Rig, Talk};
+
+const SESSIONS: usize = 3;
+const SCRIPTS: usize = 5;
+
+/// SplitMix64, so that a run can be repeated as far as that's possible with real processes.
+struct Dice(u64);
+
+impl Dice {
+    fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut value = self.0;
+        value = (value ^ (value >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        value = (value ^ (value >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        value ^ (value >> 31)
+    }
+
+    fn below(&mut self, limit: u64) -> u64 {
+        self.next() % limit
+    }
+
+    fn percent(&mut self, chance: u64) -> bool {
+        self.below(100) < chance
+    }
+}
+
+/// What a script wants from an agent.
+struct Task {
+    prompt: String,
+    session: String,
+    steers: bool,
+    text: String,
+    /// The names of its commands in the ledger, in order.
+    commands: Vec<String>,
+}
+
+impl Task {
+    fn random(dice: &mut Dice, number: u64) -> Self {
+        let mut commands = Vec::new();
+        let mut steps = Vec::new();
+        for step in 0..1 + dice.below(4) {
+            let read_only = dice.percent(40);
+            let mut wanted = Vec::new();
+            for call in 0..dice.below(4) {
+                let id = format!("t{number}-s{step}-c{call}");
+                let mut arguments = json!({
+                    "id": id,
+                    "ms": dice.below(120),
+                    "lines": dice.below(4),
+                    "read_only": read_only,
+                    "ask": dice.percent(10),
+                });
+                if dice.percent(10) {
+                    arguments["killed_after"] = dice.below(120).into();
+                }
+                wanted.push(("run", arguments));
+                commands.push(id);
+            }
+            let mut step = Step {
+                think: if dice.percent(30) { "Let me see." } else { "" }.into(),
+                say: format!("This is step {step} of task {number}, in a few words."),
+                pieces: 1 + dice.below(5) as usize,
+                pause: dice.below(15),
+                ..calls(wanted)
+            };
+            if dice.percent(10) {
+                step.fail = 1;
+            } else if dice.percent(3) {
+                step.fail = 1;
+                step.error = Some(Failure::Rejected("The test wants it.".into()));
+            }
+            // A reply without calls is the last one.
+            let is_last = step.calls.is_empty();
+            steps.push(step);
+            if is_last {
+                break;
+            }
+        }
+        Self {
+            prompt: format!("p{number}"),
+            session: format!("kills-{}", dice.below(SESSIONS as u64)),
+            steers: dice.percent(15),
+            text: prompt(&format!("Task {number}"), &steps),
+            commands,
+        }
+    }
+}
+
+/// Everything that the threads of the test share.
+struct World {
+    rig: Rig,
+    seed: u64,
+    is_over: AtomicBool,
+    next: AtomicU64,
+    tasks: Mutex<Vec<Task>>,
+    killed_clients: AtomicU64,
+}
+
+/// How a run of `kedge` ended. `None` if it was killed.
+struct Outcome {
+    code: Option<i32>,
+    text: String,
+}
+
+impl World {
+    fn dice(&self, number: u64) -> Dice {
+        Dice(self.seed ^ number.wrapping_mul(0xa076_1d64_78bd_642f))
+    }
+
+    /// Runs `kedge`, and sometimes kills it.
+    fn kedge(&self, dice: &mut Dice, arguments: &[&str]) -> Outcome {
+        let mut command = self.rig.kedge(arguments);
+        let command = command.stdout(Stdio::piped()).stderr(Stdio::piped());
+        let mut child = command.spawn().unwrap();
+        if dice.percent(30) {
+            let life = Duration::from_millis(dice.below(600));
+            if !ends_within(&mut child, life) {
+                child.kill().unwrap();
+                child.wait().unwrap();
+                self.killed_clients.fetch_add(1, Ordering::Relaxed);
+                return Outcome {
+                    code: None,
+                    text: String::new(),
+                };
+            }
+        }
+        let output = child.wait_with_output().unwrap();
+        let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+        Outcome {
+            code: output.status.code(),
+            text: format!("{}{}", text(&output.stdout), text(&output.stderr)),
+        }
+    }
+
+    /// One user who works on one task after another.
+    fn work(&self, script: usize) {
+        let mut dice = self.dice(1_000 + script as u64);
+        while !self.is_over.load(Ordering::Relaxed) {
+            let number = self.next.fetch_add(1, Ordering::Relaxed);
+            let task = Task::random(&mut dice, number);
+            self.finish(&mut dice, &task);
+            self.tasks.lock().unwrap().push(task);
+        }
+    }
+
+    /// Runs the same command until the agent is done with the task.
+    fn finish(&self, dice: &mut Dice, task: &Task) {
+        let session = &*task.session;
+        let approves = dice.percent(70);
+        let stop = dice.percent(5).then(|| dice.below(5));
+        let start = Instant::now();
+        for round in 0.. {
+            assert!(
+                start.elapsed().as_secs() < 300,
+                "task {} doesn't come to an end",
+                task.prompt
+            );
+            let mut arguments = vec!["prompt", session, "--id", &task.prompt];
+            if approves {
+                arguments.push("--yes");
+            }
+            if task.steers {
+                arguments.push("--steer");
+            }
+            if stop == Some(round) {
+                arguments.retain(|it| *it != "--yes");
+                arguments.push("--no-wait");
+            }
+            arguments.push(&task.text);
+            let outcome = self.kedge(dice, &arguments);
+            let then: &[&str] = match outcome.code {
+                None => continue,
+                Some(0) if stop == Some(round) => &["stop", session],
+                // Done, or stopped by somebody.
+                Some(0 | 5) => return,
+                Some(3) => &["approve", session],
+                Some(4) => {
+                    // It works only if nobody has started something else.
+                    let resumed = self.kedge(dice, &["resume", session]);
+                    match resumed.code {
+                        Some(1) => return,
+                        _ => continue,
+                    }
+                }
+                Some(6) => &["queue", session, "start", &task.prompt],
+                code => panic!("{arguments:?} ended with {code:?}: {}", outcome.text),
+            };
+            // Somebody else may be faster, so it doesn't matter whether this works.
+            self.kedge(dice, then);
+        }
+    }
+
+    /// Waits for a moment that's worth a kill.
+    fn wait_for_a_moment(&self, dice: &mut Dice) {
+        let folder = &self.rig.place.folder;
+        let file = match dice.below(4) {
+            0 => {
+                thread::sleep(Duration::from_millis(dice.below(1_500)));
+                return;
+            }
+            // Right after a command has started or ended.
+            1 | 2 => folder.join("ledger.txt"),
+            // Right after the model was asked.
+            _ => folder.join("requests.jsonl"),
+        };
+        let size = || fs::metadata(&file).map_or(0, |file| file.len());
+        let (before, start) = (size(), Instant::now());
+        // A few of them, so that the work gets on.
+        for _ in 0..dice.below(6) {
+            let last = size();
+            while size() == last && start.elapsed().as_secs() < 3 {
+                thread::sleep(Duration::from_micros(500));
+            }
+        }
+        if size() != before {
+            thread::sleep(Duration::from_micros(dice.below(30_000)));
+        }
+    }
+}
+
+fn ends_within(child: &mut Child, time: Duration) -> bool {
+    let start = Instant::now();
+    while start.elapsed() < time {
+        if child.try_wait().unwrap().is_some() {
+            return true;
+        }
+        thread::sleep(Duration::from_millis(1));
+    }
+    child.try_wait().unwrap().is_some()
+}
+
+/// What a client was shown as done. It must never change again.
+#[derive(Default)]
+struct Witness {
+    turns: HashMap<String, Turn>,
+    calls: HashMap<(String, String), ToolCallState>,
+    prompts: HashSet<String>,
+}
+
+impl Witness {
+    /// Follows all sessions until the end.
+    async fn watch(options: Options, is_over: Arc<AtomicBool>) -> Self {
+        let mut follower = Follower::connect(options).await;
+        for talk in talks() {
+            follower.open(&talk, Some(3)).await;
+        }
+        let mut witness = Self::default();
+        while !is_over.load(Ordering::Relaxed) {
+            let next = tokio::time::timeout(Duration::from_millis(200), follower.next()).await;
+            if next.is_ok() {
+                follower.events.clear();
+                witness.look(&follower);
+            }
+        }
+        witness
+    }
+
+    fn look(&mut self, follower: &Follower) {
+        for chat in follower.mirror.chats.values() {
+            for turn in &chat.turns {
+                // A failed turn can go on.
+                if turn.state != TurnState::Error {
+                    self.turns.insert(turn.id.clone(), turn.clone());
+                }
+            }
+            if let Some(turn) = &chat.active_turn {
+                self.prompts.insert(turn.id.clone());
+                for call in calls_of(&turn.response_parts) {
+                    if is_over(call) {
+                        let key = (turn.id.clone(), id_of(call).to_owned());
+                        self.calls.insert(key, call.clone());
+                    }
+                }
+            }
+            let waiting = chat.queued_messages.iter().flatten();
+            self.prompts.extend(waiting.map(|it| it.id.clone()));
+        }
+    }
+
+    fn check(&self, turns: &HashMap<&str, &Turn>) {
+        for (id, seen) in &self.turns {
+            assert_eq!(turns.get(&**id), Some(&seen), "turn {id} has changed");
+        }
+        for ((turn, id), seen) in &self.calls {
+            let now = turns
+                .get(&**turn)
+                .map(|turn| calls_of(&turn.response_parts));
+            let now = now.and_then(|mut calls| calls.find(|call| id_of(call) == id));
+            assert_eq!(now, Some(seen), "call {id} of turn {turn} has changed");
+        }
+        for prompt in &self.prompts {
+            assert!(turns.contains_key(&**prompt), "prompt {prompt} is lost");
+        }
+    }
+}
+
+fn talks() -> impl Iterator<Item = Talk> {
+    (0..SESSIONS).map(|number| Talk::named(&format!("kills-{number}")))
+}
+
+fn calls_of(parts: &[ResponsePart]) -> impl Iterator<Item = &ToolCallState> {
+    parts.iter().filter_map(|part| match part {
+        ResponsePart::ToolCall(part) => Some(&part.tool_call),
+        _ => None,
+    })
+}
+
+fn is_over(call: &ToolCallState) -> bool {
+    matches!(
+        call,
+        ToolCallState::Completed(_) | ToolCallState::Cancelled(_)
+    )
+}
+
+fn id_of(call: &ToolCallState) -> &str {
+    match call {
+        ToolCallState::Completed(call) => &call.tool_call_id,
+        ToolCallState::Cancelled(call) => &call.tool_call_id,
+        _ => "",
+    }
+}
+
+/// Which command it was, and how often it may have started and ended according to its result.
+fn claims(call: &ToolCallState) -> (String, [(u32, u32); 3]) {
+    let call: Value = serde_json::to_value(call).unwrap();
+    let input: Value = serde_json::from_str(call["toolInput"].as_str().unwrap()).unwrap();
+    let extra: CallExtra = extension::from_meta(call["_meta"].as_object()).unwrap_or_default();
+    let never = (0, 0);
+    let half = (1, 0);
+    let once = (1, 1);
+    let possible = match (call["status"].as_str().unwrap(), extra.end) {
+        ("completed", None) if call["success"] == true => [once; 3],
+        // Somebody has killed it, or it's not known what became of it.
+        ("completed", _) => [never, half, once],
+        ("cancelled", _) => [never; 3],
+        (other, _) => panic!("a call is still {other}"),
+    };
+    if extra.end == Some(CallEnding::NotRun) {
+        panic!("{input} couldn't run: {call}");
+    }
+    (input["id"].as_str().unwrap().to_owned(), possible)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn nothing_is_lost_and_nothing_runs_twice() {
+    let kills = env::var("KEDGE_KILLS").map_or(20, |kills| kills.parse().unwrap());
+    let seed = env::var("KEDGE_SEED").map_or_else(
+        |_| {
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos() as u64
+        },
+        |seed| seed.parse().unwrap(),
+    );
+    println!("KEDGE_SEED={seed}");
+    let world = Arc::new(World {
+        rig: Rig::new(),
+        seed,
+        is_over: AtomicBool::new(false),
+        next: AtomicU64::new(0),
+        tasks: Mutex::default(),
+        killed_clients: AtomicU64::new(0),
+    });
+    for number in 0..SESSIONS {
+        let created = world
+            .rig
+            .kedge(&["new", "--id", &format!("kills-{number}")])
+            .output();
+        assert!(created.unwrap().status.success());
+    }
+
+    // One client starts hosts like all others. The other one is behind a bad connection.
+    let direct = Options {
+        host: Some(HostProgram {
+            path: HOST.into(),
+            arguments: Vec::new(),
+        }),
+        ..world.rig.options()
+    };
+    let proxy = Proxy::new(&world.rig);
+    let witnesses_are_done = Arc::new(AtomicBool::new(false));
+    let witnesses = [direct, proxy.options(&world.rig)]
+        .map(|options| tokio::spawn(Witness::watch(options, witnesses_are_done.clone())));
+
+    let scripts: Vec<_> = (0..SCRIPTS)
+        .map(|script| {
+            let world = world.clone();
+            tokio::task::spawn_blocking(move || world.work(script))
+        })
+        .collect();
+    let killer = {
+        let world = world.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut dice = world.dice(1);
+            let mut killed = 0;
+            while killed < kills && !world.is_over.load(Ordering::Relaxed) {
+                world.wait_for_a_moment(&mut dice);
+                killed += world.rig.kill_started_hosts();
+                if dice.percent(50) {
+                    proxy.cut();
+                }
+            }
+            world.is_over.store(true, Ordering::Relaxed);
+        })
+    };
+    let mut failed = None;
+    for script in scripts {
+        if let Err(error) = script.await {
+            // The others mustn't go on forever.
+            world.is_over.store(true, Ordering::Relaxed);
+            failed = Some(error);
+        }
+    }
+    killer.await.unwrap();
+    witnesses_are_done.store(true, Ordering::Relaxed);
+    let mut seen = Vec::new();
+    for witness in witnesses {
+        seen.push(witness.await.unwrap());
+    }
+    assert!(failed.is_none(), "a script has failed: {failed:?}");
+
+    let world = Arc::into_inner(world).unwrap();
+    tokio::task::spawn_blocking(move || check(world, &seen))
+        .await
+        .unwrap();
+}
+
+fn check(world: World, seen: &[Witness]) {
+    let mut sessions: Vec<Vec<Turn>> = Vec::new();
+    for number in 0..SESSIONS {
+        let session = format!("kills-{number}");
+        // Prompts of others may still be there after somebody has stopped the agent.
+        let waited = world
+            .rig
+            .kedge(&["wait", &session, "--yes"])
+            .output()
+            .unwrap();
+        assert!(
+            matches!(waited.status.code(), Some(0 | 4 | 5)),
+            "{waited:?}"
+        );
+        let shown = world
+            .rig
+            .kedge(&["show", &session, "--all", "--json"])
+            .output()
+            .unwrap();
+        let mut shown: Value = serde_json::from_slice(&shown.stdout).unwrap();
+        assert_eq!(shown["waiting"], json!([]), "prompts still wait");
+        assert_eq!(shown["activeTurn"], Value::Null);
+        sessions.push(serde_json::from_value(shown["turns"].take()).unwrap());
+    }
+    let mut turns: HashMap<&str, &Turn> = HashMap::new();
+    for turn in sessions.iter().flatten() {
+        assert!(
+            turns.insert(&turn.id, turn).is_none(),
+            "{} ran twice",
+            turn.id
+        );
+    }
+    for witness in seen {
+        witness.check(&turns);
+    }
+
+    let tasks = world.tasks.into_inner().unwrap();
+    let steering: HashSet<&str> = tasks
+        .iter()
+        .filter(|it| it.steers)
+        .map(|it| &*it.prompt)
+        .collect();
+    let mut steered = HashSet::new();
+    for pair in sessions.iter().flat_map(|turns| turns.windows(2)) {
+        if steering.contains(&*pair[1].id) {
+            steered.insert(&*pair[0].id);
+        }
+    }
+    let mut ledger = world.rig.ledger();
+    let mut endings: BTreeMap<String, u32> = BTreeMap::new();
+    for task in &tasks {
+        let turn = turns.get(&*task.prompt);
+        let turn = turn.unwrap_or_else(|| panic!("prompt {} is lost", task.prompt));
+        assert_eq!(turn.message.text, task.text);
+        let claims: Vec<_> = calls_of(&turn.response_parts).map(claims).collect();
+        let commands: Vec<&String> = claims.iter().map(|(id, _)| id).collect();
+        let is_whole = turn.state == TurnState::Complete && !steered.contains(&*turn.id);
+        let expected = match is_whole {
+            true => &task.commands[..],
+            false => &task.commands[..commands.len().min(task.commands.len())],
+        };
+        assert_eq!(
+            commands,
+            expected.iter().collect::<Vec<_>>(),
+            "of {}",
+            task.prompt
+        );
+        for (id, possible) in claims {
+            let count = ledger.remove(&id).unwrap_or_default();
+            assert!(
+                possible.contains(&count),
+                "{id} is {count:?}, not {possible:?}"
+            );
+            *endings.entry(format!("{count:?}")).or_default() += 1;
+        }
+        *endings.entry(format!("{:?}", turn.state)).or_default() += 1;
+    }
+    assert!(ledger.is_empty(), "nobody has asked for these: {ledger:?}");
+    let log = world.rig.log();
+    if let Ok(path) = env::var("KEDGE_KEEP_LOG") {
+        fs::write(path, &log).unwrap();
+    }
+    let crashes: Vec<&str> = log
+        .lines()
+        .filter(|line| line.contains(" ERROR "))
+        .collect();
+    assert!(crashes.is_empty(), "{}", crashes.join("\n"));
+    println!(
+        "{} tasks, {} killed clients, {endings:?}",
+        tasks.len(),
+        world.killed_clients.into_inner()
+    );
+}

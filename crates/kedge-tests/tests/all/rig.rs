@@ -30,7 +30,7 @@ use kedge_link::{
     pipe,
     place::Place,
 };
-use kedge_tests::{hosts, ledger, script::Request};
+use kedge_tests::{hosts::Hosts, ledger, script::Request};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::{
@@ -50,6 +50,8 @@ const PATIENCE: Duration = Duration::from_secs(60);
 pub struct Rig {
     pub place: Place,
     host: Mutex<Option<Child>>,
+    /// Those that clients have started.
+    started: Mutex<Hosts>,
     /// Goes last.
     folder: TempDir,
 }
@@ -63,6 +65,7 @@ impl Rig {
         Self {
             place: Place::new(&folder.path().join("data")).unwrap(),
             host: Mutex::new(None),
+            started: Mutex::default(),
             folder,
         }
     }
@@ -104,7 +107,8 @@ impl Rig {
 
     /// Kills all hosts that clients have started. Returns how many there were.
     pub fn kill_started_hosts(&self) -> usize {
-        hosts::kill_all(&self.place.folder, Path::new(HOST))
+        let mut hosts = self.started.lock().unwrap_or_else(PoisonError::into_inner);
+        hosts.kill_all(&self.place.folder, Path::new(HOST))
     }
 
     pub fn start_host(&self) {
@@ -246,6 +250,12 @@ impl Follower {
     fn take(&mut self, event: Event) {
         self.mirror.apply(&event);
         self.events.push(event);
+    }
+
+    /// Waits for the next thing that happens.
+    pub async fn next(&mut self) {
+        let event = self.incoming.recv().await;
+        self.take(event.expect("the client goes on forever"));
     }
 
     /// Waits until this finds something.

@@ -33,7 +33,7 @@ const LARGEST_LOG: u64 = 10 * 1024 * 1024;
 
 /// Why a host doesn't run.
 #[derive(Debug, thiserror::Error)]
-pub enum Problem {
+enum Problem {
     #[error("Another Kedge host is already using this folder.")]
     InUse,
     #[error("{0}")]
@@ -110,7 +110,7 @@ pub fn main(parts: impl FnOnce(&Place) -> Result<Parts, String>) -> ExitCode {
 }
 
 /// Runs a host until `stop` fires, a client wants it to end, or the system does.
-pub fn run(place: &Place, parts: Parts, stop: CancellationToken) -> Result<(), Problem> {
+fn run(place: &Place, parts: Parts, stop: CancellationToken) -> Result<(), Problem> {
     let start = Instant::now();
     let runtime = |name: &str, threads: Option<usize>| -> io::Result<Runtime> {
         let mut builder = Builder::new_multi_thread();
@@ -188,7 +188,12 @@ fn open_store(place: &Place, front: &Runtime) -> Result<Store, Problem> {
     loop {
         match Store::open(&place.folder, Duration::from_millis(100)) {
             Err(StoreError::InUse) => {}
-            result => return Ok(result?),
+            result => {
+                let store = result?;
+                // Whoever waits for the lock wants to replace this program, for example.
+                store.lock_until_exit()?;
+                return Ok(store);
+            }
         }
         // If the other host answers, nobody needs this one. If not, it may be about to end.
         let answers = front.block_on(pipe::connect(&place.pipe)).is_ok();
