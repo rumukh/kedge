@@ -512,11 +512,17 @@ fn a_client_outlives_its_host() {
     let done = end(client);
     assert_eq!(done.code, 0, "{done:?}");
     assert_eq!(done.out, "All done.\n\n");
-    assert_eq!(
-        done.err,
-        "- Run before\n- Run during\nThe host was restarted.\n\
-         - Run during was lost, so its outcome is unknown.\n- Run after\n"
-    );
+    // A virus scanner can make a new program slow, and then there's a line about that.
+    let lines = done.err.lines();
+    let lines: Vec<&str> = lines.filter(|line| !line.contains("done after")).collect();
+    let expected = [
+        "- Run before",
+        "- Run during",
+        "The host was restarted.",
+        "- Run during was lost, so its outcome is unknown.",
+        "- Run after",
+    ];
+    assert_eq!(lines, expected);
     let starts: Vec<u32> = rig.ledger().values().map(|(started, _)| *started).collect();
     assert_eq!(starts, [1, 1, 1]);
 }
