@@ -339,8 +339,11 @@ impl Actor {
                     open.has_output(call);
                 }
             }
-            // The next look at the session finds out.
-            Job::TrustChanged => {}
+            Job::TrustChanged => {
+                if let Some(open) = &mut self.open {
+                    open.has_old_instructions = true;
+                }
+            }
             Job::GoOn { failures } => {
                 if let Err(fault) = self.open()
                     && fault.code != ahp::SESSION_NOT_FOUND
@@ -381,9 +384,8 @@ impl Actor {
                 return Err(Fault::internal("The host is about to end."));
             }
             let host = &self.host;
-            let blank = host.setup(None);
-            let (mut agent, output) = host.store.session(self.id, blank, now())?;
-            agent.set_setup(host.setup(Some(&agent.info().folder)));
+            let blank = host.setup("".into());
+            let (agent, output) = host.store.session(self.id, blank, now())?;
             tracing::debug!(session = %self.id, lost = output.events.len(), "opened a session");
             let mut open = Open::new(host.clone(), agent, self.reports.clone())?;
             // What clients see comes from the disk, so it already has the events.
@@ -420,7 +422,7 @@ impl Actor {
             folder: folder.clone(),
             model: host.default_model()?,
         };
-        let created = host.store.create(new, host.setup(Some(&folder)), now());
+        let created = host.store.create(new, host.setup("".into()), now());
         if matches!(created, Err(StoreError::AlreadyExists)) {
             self.name_again(&name)?;
         }

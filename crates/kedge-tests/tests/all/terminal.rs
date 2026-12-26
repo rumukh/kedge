@@ -97,6 +97,25 @@ impl Terminal {
         lines.filter(|line| !line.is_empty()).collect()
     }
 
+    /// All lines from the start on, also those that aren't on the screen any more.
+    fn everything(&self) -> Vec<String> {
+        let mut parser = self.screen.lock().unwrap();
+        let screen = parser.screen_mut();
+        screen.set_scrollback(usize::MAX);
+        let above = screen.scrollback();
+        let mut lines = Vec::new();
+        loop {
+            let top = above - screen.scrollback();
+            let rows = screen.rows(0, COLUMNS.get());
+            let new = rows.skip(lines.len() - top);
+            lines.extend(new.map(|line| line.trim_end().to_owned()));
+            if screen.scrollback() == 0 {
+                return lines;
+            }
+            screen.set_scrollback(above.saturating_sub(lines.len()));
+        }
+    }
+
     /// Waits until the last lines look like this. Only their starts count.
     fn ends_with(&self, expected: &[&str]) {
         let start = Instant::now();
@@ -139,21 +158,27 @@ fn the_agent_speaks_while_the_user_writes() {
         ">",
     ]);
 
-    // The text has five lines, and each comes in several pieces.
-    let text = "One.\nTwo.\nThree.\nFour.\nFive.\n";
-    let slow = Step {
+    // Each line comes in several pieces.
+    let speak = |text: &str, command: &str, ms: u32| Step {
         say: text.into(),
-        pieces: 15,
-        pause: 100,
-        ..call("run", json!({ "id": "a", "ms": 60_000 }))
+        pieces: 5,
+        pause: 50,
+        ..call("run", json!({ "id": command, "ms": ms }))
     };
-    let prompt = prompt("Speak", &[slow]).replace('\n', "\\\r");
+    let steps = [
+        speak("One.\nTwo.\n", "a", 0),
+        speak("Three.\nFour.\n", "b", 60_000),
+    ];
+    rig.hold("a");
+    let prompt = prompt("Speak", &steps).replace('\n', "\\\r");
     terminal.press(&format!("{prompt}\r"));
-    terminal.ends_with(&["One.", ">"]);
+    terminal.ends_with(&["One.", "Two.", "- Run a", ">"]);
     terminal.press("I'm still wri");
-    terminal.ends_with(&["One.", "Two.", "Three.", "> I'm still wri"]);
+    terminal.ends_with(&["One.", "Two.", "- Run a", "> I'm still wri"]);
+    rig.release("a");
+    terminal.ends_with(&["Three.", "Four.", "- Run b", "> I'm still wri"]);
     terminal.press("ting");
-    terminal.ends_with(&["Five.", "- Run a", "> I'm still writing"]);
+    terminal.ends_with(&["Three.", "Four.", "- Run b", "> I'm still writing"]);
 
     // It steers the agent, and stays above what comes later.
     terminal.press("\r");
@@ -163,9 +188,9 @@ fn the_agent_speaks_while_the_user_writes() {
         ">",
     ]);
     // The first Ctrl+C is for the agent, and the others for this program.
-    wait_until("the command", || rig.ledger().contains_key("a"));
+    wait_until("the command", || rig.ledger().contains_key("b"));
     terminal.press(CTRL_C);
-    terminal.ends_with(&["- Run a was ended.", "Stopped.", ">"]);
+    terminal.ends_with(&["- Run b was ended.", "Stopped.", ">"]);
     terminal.press("/waiting\r");
     terminal.ends_with(&["1. I'm still writing (steers)", ">"]);
     terminal.press("/remove 1\r");
@@ -173,7 +198,7 @@ fn the_agent_speaks_while_the_user_writes() {
     terminal.ends_with(&["Press Ctrl+C again to leave.", ">"]);
     terminal.press(CTRL_C);
     assert_eq!(terminal.wait_for_end(), 0);
-    assert_eq!(rig.ledger()["a"], (1, 0));
+    assert_eq!(rig.ledger()["b"], (1, 0));
 
     // The next one knows what was written before.
     let mut terminal = Terminal::start(&rig, &["open", "last"]);
@@ -241,22 +266,26 @@ fn enter_never_stops_what_the_agent_says() {
     let rig = Rig::new();
     let mut terminal = Terminal::start(&rig, &[]);
     terminal.ends_with(&["/help shows what you can do.", ">"]);
+    let said: Vec<String> = (1..=150).map(|number| format!("Line {number}.")).collect();
     let chatty = Step {
-        say: format!("{}The end.\n", "Another line.\n".repeat(150)),
+        say: format!("{}\n", said.join("\n")),
         pieces: 300,
         pause: 5,
         ..Step::default()
     };
     let prompt = prompt("Speak", &[chatty]).replace('\n', "\\\r");
     terminal.press(&format!("{prompt}\r"));
-    terminal.ends_with(&["Another line.", ">"]);
-    for _ in 0..150 {
+    let is_speaking = || terminal.lines().iter().any(|it| it.starts_with("Line "));
+    wait_until("the first words", is_speaking);
+    for _ in 0..80 {
         terminal.press("\r");
         thread::sleep(Duration::from_millis(7));
     }
-    terminal.ends_with(&["Another line.", "The end.", ">"]);
-    terminal.press("/waiting\r");
+    terminal.press("/wait\r/waiting\r");
     terminal.ends_with(&["> /waiting", "Nothing is waiting.", ">"]);
+    let lines = terminal.everything().into_iter();
+    let lines: Vec<String> = lines.filter(|line| line.starts_with("Line ")).collect();
+    assert_eq!(lines, said);
     terminal.press("/quit\r");
     assert_eq!(terminal.wait_for_end(), 0);
 }

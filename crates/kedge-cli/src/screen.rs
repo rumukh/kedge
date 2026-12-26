@@ -4,22 +4,24 @@ use std::{
     borrow::Cow,
     fmt::Write as _,
     io::{self, IsTerminal, Write},
-    process,
-    sync::mpsc::{Receiver, Sender, channel},
+    mem, process,
+    sync::{
+        Arc, Mutex, MutexGuard, PoisonError,
+        mpsc::{Sender, channel},
+    },
     thread,
-    time::Duration,
 };
 
-use rustyline::ExternalPrinter;
+use rustyline::{
+    ExternalPrinter, Helper, completion::Completer, highlight::Highlighter, hint::Hinter,
+    validate::Validator,
+};
 
 use crate::transcript::Screen;
 
 const DIM: &str = "\x1b[2m";
 const BOLD: &str = "\x1b[1m";
 const PLAIN: &str = "\x1b[0m";
-
-/// How long to wait until everything is on the screen.
-const LONGEST_FLUSH: Duration = Duration::from_millis(300);
 
 /// Prints to the standard output. A script gets exactly this text, and a person sees it
 /// [`clean`].
@@ -124,7 +126,7 @@ impl Screen for Silent {
 
 /// For talking. Whole lines appear above the line that the user is writing.
 pub struct Console {
-    printer: Option<Printer>,
+    above: Option<Above>,
     /// The start of a line that isn't complete yet.
     line: String,
     has_color: bool,
@@ -133,23 +135,23 @@ pub struct Console {
 }
 
 impl Console {
-    /// Without a printer, everything goes to the standard output.
-    pub fn new(printer: Option<Box<dyn ExternalPrinter + Send>>) -> Self {
+    /// If nobody writes in a terminal, everything goes to the standard output.
+    pub fn new(above: Option<Above>) -> Self {
         let choice = anstream::stdout().current_choice();
         Self {
-            has_color: printer.is_some() && choice != anstream::ColorChoice::Never,
-            printer: printer.map(Printer::new),
+            has_color: above.is_some() && choice != anstream::ColorChoice::Never,
+            above,
             line: String::new(),
             just_written: None,
         }
     }
 
     fn print(&mut self, style: &str, text: &str) {
-        let Some(printer) = &self.printer else {
+        let Some(above) = &self.above else {
             return print(&format!("{text}\n"));
         };
         let text = clean(text);
-        printer.print(match self.has_color && !style.is_empty() {
+        above.print(&match self.has_color && !style.is_empty() {
             true => format!("{style}{text}{PLAIN}\n"),
             false => format!("{text}\n"),
         });
@@ -159,13 +161,6 @@ impl Console {
         if !self.line.is_empty() {
             let line = std::mem::take(&mut self.line);
             self.print("", &line);
-        }
-    }
-
-    /// Waits until everything is on the screen. Call this before the user can write again.
-    pub fn flush(&self) {
-        if let Some(printer) = &self.printer {
-            printer.flush();
         }
     }
 }
@@ -200,47 +195,87 @@ impl Screen for Console {
     }
 }
 
-/// Prints above the line that the user is writing.
+/// The part of the terminal above the line that the user is writing.
 ///
-/// This happens on a thread of its own, because it blocks from the moment when a line is complete
-/// until somebody reads the next one. If the rest of the program had to wait for that, nobody
-/// would ever read it.
-struct Printer(Sender<Print>);
-
-enum Print {
-    Text(String),
-    /// Everything before this is printed.
-    Done(Sender<()>),
+/// Only the editor knows where that line is. It can print something above it, but if the user
+/// presses Enter at this moment, it keeps the text until the next line, and everything else
+/// overtakes it. So it never gets the text. It only gets a call, and then it draws its line again.
+/// For that it needs the prompt, and what waits comes along in front of it.
+#[derive(Clone)]
+pub struct Above {
+    waiting: Arc<Mutex<Waiting>>,
+    calls: Sender<()>,
 }
 
-impl Printer {
-    fn new(mut printer: Box<dyn ExternalPrinter + Send>) -> Self {
-        let (queue, orders): (_, Receiver<Print>) = channel();
+#[derive(Default)]
+struct Waiting {
+    text: String,
+    /// The user is writing. Otherwise, everything can go straight to the terminal.
+    is_writing: bool,
+}
+
+/// A line up, and down again. The editor would add a line break to nothing at all.
+const NOTHING: &str = "\x1b[A\n";
+
+impl Above {
+    pub fn new(mut printer: impl ExternalPrinter + Send + 'static) -> Self {
+        let (calls, received) = channel();
+        // The editor may only take a call when the user writes the next line.
         thread::spawn(move || {
-            for order in orders {
-                match order {
-                    Print::Text(text) => {
-                        if printer.print(text.clone()).is_err() {
-                            write_out(&text);
-                        }
-                    }
-                    Print::Done(done) => drop(done.send(())),
-                }
+            for () in received {
+                let _ = printer.print(NOTHING.into());
             }
         });
-        Self(queue)
+        Self {
+            waiting: Arc::default(),
+            calls,
+        }
     }
 
-    fn print(&self, text: String) {
-        let _ = self.0.send(Print::Text(text));
+    fn lock(&self) -> MutexGuard<'_, Waiting> {
+        self.waiting.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn flush(&self) {
-        let (done, is_done) = channel();
-        let _ = self.0.send(Print::Done(done));
-        let _ = is_done.recv_timeout(LONGEST_FLUSH);
+    /// Whole lines.
+    fn print(&self, text: &str) {
+        let mut waiting = self.lock();
+        if !waiting.is_writing {
+            return write_out(text);
+        }
+        if waiting.text.is_empty() {
+            let _ = self.calls.send(());
+        }
+        waiting.text.push_str(text);
+    }
+
+    /// Call this as soon as the editor has returned.
+    pub fn end_line(&self) {
+        let mut waiting = self.lock();
+        waiting.is_writing = false;
+        write_out(&mem::take(&mut waiting.text));
     }
 }
+
+impl Highlighter for Above {
+    /// What's returned should be as wide as the prompt. As the text ends with a line break, that's
+    /// true for the last line, and the editor never looks at the others.
+    fn highlight_prompt<'b, 's: 'b, 'p: 'b>(&'s self, prompt: &'p str, _: bool) -> Cow<'b, str> {
+        let mut waiting = self.lock();
+        waiting.is_writing = true;
+        let mut text = mem::take(&mut waiting.text);
+        text.push_str(prompt);
+        Cow::Owned(text)
+    }
+}
+
+impl Helper for Above {}
+impl Completer for Above {
+    type Candidate = String;
+}
+impl Hinter for Above {
+    type Hint = String;
+}
+impl Validator for Above {}
 
 /// Long prompts are the user's own, so their start is enough.
 fn quoted(text: &str) -> String {

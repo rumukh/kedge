@@ -3,6 +3,7 @@
 use std::{fs, process::ExitCode, sync::Arc};
 
 use kedge_host::Parts;
+use kedge_instructions::UserFolders;
 use kedge_tests::{FakeAccount, hosts, script::ScriptedModel, tools};
 
 fn main() -> ExitCode {
@@ -19,6 +20,13 @@ fn main() -> ExitCode {
             account: Arc::new(FakeAccount::default()),
             first_use: "Making up some models.",
             tools: tools::all(place.folder.join("ledger.txt"), probe),
+            shell: "none",
+            // Not the ones of whoever runs the tests.
+            user_folders: UserFolders {
+                kedge: place.folder.clone(),
+                copilot: None,
+                shared: None,
+            },
             // On the thread of a session, just before it asks the model.
             warm_up: Box::new(move || {
                 let is_wanted = fs::remove_file(&crash).is_ok();

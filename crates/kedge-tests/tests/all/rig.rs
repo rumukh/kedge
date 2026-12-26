@@ -65,7 +65,8 @@ impl Rig {
         let folder = env::var_os("KEDGE_TEST_FOLDER");
         let folder = folder.unwrap_or_else(|| env!("CARGO_TARGET_TMPDIR").into());
         let folder = tempfile::tempdir_in(folder).unwrap();
-        fs::create_dir(folder.path().join("project")).unwrap();
+        // A repository of its own, or the one of Kedge would count.
+        fs::create_dir_all(folder.path().join("project/.git")).unwrap();
         Self {
             place: Place::new(&folder.path().join("data")).unwrap(),
             host: Mutex::new(None),

@@ -16,6 +16,7 @@
 mod catalogue;
 mod connection;
 mod content;
+mod customizations;
 mod history;
 mod host;
 mod hub;
@@ -32,12 +33,12 @@ mod shared;
 pub mod show;
 mod sign_in;
 mod start;
-mod system;
 mod websocket;
 
 use std::sync::Arc;
 
 use kedge_core::{model::ModelProvider, tool::Tool};
+use kedge_instructions::UserFolders;
 
 pub use self::{
     program::main,
@@ -52,6 +53,10 @@ pub struct Parts {
     /// What users should know while they wait for the first list of models.
     pub first_use: &'static str,
     pub tools: Vec<Arc<dyn Tool>>,
+    /// What runs commands, in words for a model.
+    pub shell: &'static str,
+    /// Where the user's own instructions and skills are.
+    pub user_folders: UserFolders,
     /// Called whenever it's likely that a tool is needed soon. It has to return at once.
     pub warm_up: WarmUp,
 }

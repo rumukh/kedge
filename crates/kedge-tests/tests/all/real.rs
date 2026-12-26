@@ -170,6 +170,8 @@ impl Real {
         command
             .env("KEDGE_HOST", REAL_HOST)
             .env("KEDGE_COPILOT_RUNTIME", &self.runtime)
+            // Not the instructions of whoever runs the tests.
+            .env("COPILOT_HOME", self.rig.project().with_file_name("copilot"))
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         let output = command.output().unwrap();
@@ -242,6 +244,8 @@ fn an_agent_changes_files_with_the_real_tools() {
 #[test]
 fn trust_doesnt_cover_what_cant_be_undone() {
     let real = Real::new();
+    let rules = real.rig.project().join("AGENTS.md");
+    fs::write(rules, "Never use tabs.").unwrap();
     real.fine(&["trust"]);
     let steps = [
         call("write", json!({ "path": "a.txt", "content": "a" })),
@@ -254,6 +258,9 @@ fn trust_doesnt_cover_what_cant_be_undone() {
     assert!(real.rig.project().join("a.txt").exists());
     real.fine(&["deny", "push", "Never", "do", "that"]);
     real.fine(&["wait", "push"]);
-    let last = real.requests.lock().unwrap().last().unwrap().to_string();
+    let requests = real.requests.lock().unwrap().clone();
+    let first = requests[0]["messages"][0].to_string();
+    assert!(first.contains("Never use tabs."), "{first}");
+    let last = requests.last().unwrap().to_string();
     assert!(last.contains("Never do that"), "{last}");
 }

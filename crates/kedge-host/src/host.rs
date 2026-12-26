@@ -13,6 +13,7 @@ use kedge_core::{
     model::{ModelErrorKind, ModelProvider},
     tool::{Tool, ToolSpec},
 };
+use kedge_instructions::{Situation, SystemPrompt, UserFolders};
 use kedge_link::{
     extension::{Identity, SignIn},
     files,
@@ -35,7 +36,6 @@ use crate::{
     settings::{Memory, Remembered},
     shared::{About, Root},
     sign_in::{Account, SignedIn, User},
-    system,
 };
 
 /// How often the host asks which models there are.
@@ -67,6 +67,8 @@ pub struct Host {
     pub stop: CancellationToken,
     account: Arc<dyn Account>,
     first_use: &'static str,
+    shell: &'static str,
+    user_folders: UserFolders,
     signing_in: Mutex<Option<SigningIn>>,
     ask_for_models: Notify,
     models_wanted: Mutex<ModelsWanted>,
@@ -122,19 +124,34 @@ impl Host {
             stop,
             account: parts.account,
             first_use: parts.first_use,
+            shell: parts.shell,
+            user_folders: parts.user_folders,
             signing_in: Mutex::default(),
             ask_for_models: Notify::new(),
             models_wanted: Mutex::default(),
         })
     }
 
-    /// What an agent works with. Without a folder, only enough to open it.
-    pub fn setup(&self, folder: Option<&Path>) -> Setup {
+    /// What an agent works with.
+    pub fn setup(&self, system: Arc<str>) -> Setup {
         Setup {
-            system: folder.map_or_else(|| "".into(), system::prompt),
+            system,
             tools: self.tools.specs.clone(),
             limits: Limits::default(),
         }
+    }
+
+    /// What an agent in this folder is told first. The folder has to be one from
+    /// [`real_path`](files::real_path). Blocks for some milliseconds.
+    pub fn system_prompt(&self, folder: &Path) -> SystemPrompt {
+        let date = jiff::Zoned::now().strftime("%Y-%m-%d").to_string();
+        let situation = Situation {
+            folder,
+            is_trusted: &|folder| self.remembered.is_trusted(folder),
+            shell: self.shell,
+            date: &date,
+        };
+        SystemPrompt::new(&self.user_folders, &situation)
     }
 
     // Models.

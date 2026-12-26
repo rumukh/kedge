@@ -290,6 +290,54 @@ async fn the_agent_works_without_questions_in_trusted_folders() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn clients_see_which_instructions_count() {
+    let rig = Rig::with_host();
+    let project = rig.project();
+    fs::write(project.join("AGENTS.md"), "Be nice.").unwrap();
+    let skill = project.join(".agents/skills/bake");
+    fs::create_dir_all(&skill).unwrap();
+    fs::write(skill.join("SKILL.md"), "Without a description").unwrap();
+    let mut client = rig.client().await;
+    let talk = client.new_session(&rig).await;
+    // The contents, whether it counts, and how loading it went.
+    let folders = |it: &Follower| {
+        let shown = json!(it.session(&talk).customizations);
+        let shown = shown.as_array().unwrap().iter();
+        let row = |it: &Value| json!([it["contents"], it["enabled"], it["load"]["kind"]]);
+        shown.map(row).collect::<Vec<_>>()
+    };
+    let before = [
+        json!(["rule", false, "loaded"]),
+        json!(["skill", false, "loaded"]),
+    ];
+    assert_eq!(folders(&client), before);
+
+    let folder = project.to_string_lossy();
+    let trust = json!({ "channel": ABOUT, "folder": folder, "trusted": true });
+    client
+        .client
+        .request::<Value>(extension::TRUST_FOLDER, trust)
+        .await
+        .unwrap();
+    let after = [
+        json!(["rule", true, "loaded"]),
+        json!(["skill", true, "degraded"]),
+    ];
+    client
+        .until("the instructions", |it| {
+            (folders(it) == after).then_some(())
+        })
+        .await;
+
+    // They can change at any time.
+    fs::remove_file(project.join("AGENTS.md")).unwrap();
+    client.ask(&talk, &prompt("Hi", &[say("hi")])).await;
+    client
+        .until("the change", |it| (folders(it) == after[1..]).then_some(()))
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_long_chat_comes_in_pages() {
     let rig = Rig::with_host();
     let mut client = rig.client().await;

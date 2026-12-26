@@ -43,7 +43,8 @@ pub struct Progress {
     parts: Vec<Shown>,
     /// How it had ended then. A failed turn can go on.
     end: Option<TurnState>,
-    is_in_text: bool,
+    /// The text that may still go on.
+    in_text: Option<String>,
     activity: Option<String>,
     /// The call that the last question was about.
     asked: Option<String>,
@@ -179,9 +180,9 @@ impl Progress {
                 let new = text.content.get(before..).unwrap_or_default();
                 if !new.is_empty() {
                     screen.say(new);
-                    self.is_in_text = true;
+                    self.in_text = Some(text.id.clone());
                 }
-                if !is_last {
+                if !is_last && self.in_text.as_ref() == Some(&text.id) {
                     self.end_text(screen);
                 }
                 text.content.len()
@@ -219,7 +220,7 @@ impl Progress {
     }
 
     fn end_text(&mut self, screen: &mut dyn Screen) {
-        if std::mem::take(&mut self.is_in_text) {
+        if self.in_text.take().is_some() {
             screen.say("\n\n");
         }
     }
@@ -559,6 +560,26 @@ mod tests {
                 ),
             ),
             chat(
+                json!([]),
+                turn(
+                    "1",
+                    "",
+                    json!([text("a", "Let me see."), call("completed"), text("b", "Do")]),
+                ),
+            ),
+            chat(
+                json!([]),
+                turn(
+                    "1",
+                    "",
+                    json!([
+                        text("a", "Let me see."),
+                        call("completed"),
+                        text("b", "Don")
+                    ]),
+                ),
+            ),
+            chat(
                 json!([turn(
                     "1",
                     "complete",
@@ -571,6 +592,7 @@ mod tests {
                 turn("2", "", json!([])),
             ),
         ];
+        // An older text doesn't disturb the one that's being written.
         let expected = "> prompt 1\nLet me see.\n\n[- Run it]\n[- Run it has failed.]\n[  | a]\n\
                         [  | b]\nDone.\n\n> prompt 2\n";
         let mut paper = Paper::default();
@@ -585,7 +607,7 @@ mod tests {
         let mut paper = Paper::default();
         let mut progress = Progress::default();
         progress.follow(&steps[1], &mut paper);
-        progress.follow(&steps[4], &mut paper);
+        progress.follow(steps.last().unwrap(), &mut paper);
         assert_eq!(paper.0, expected.replace("[- Run it]\n", ""));
     }
 

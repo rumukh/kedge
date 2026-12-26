@@ -84,6 +84,8 @@ async fn obey(link: &mut Link, command: Command, json: bool) -> Result<u8> {
                 if let Some(warning) = work::describe_trust(link, &talk) {
                     Script.note(&format!("{warning} `kedge trust` changes that."));
                 }
+                let problems = work::describe_problems(link, &talk);
+                problems.iter().for_each(|line| Script.note(line));
             }
             return prompt_and_wait(link, &talk, &prompt, false, how, json).await;
         }

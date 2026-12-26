@@ -4,6 +4,7 @@ use std::{env, process::ExitCode, sync::Arc};
 
 use async_trait::async_trait;
 use kedge_core::model::ModelErrorKind;
+use kedge_instructions::UserFolders;
 use kedge_link::place::Place;
 use kedge_models::{
     Provider,
@@ -34,12 +35,17 @@ fn parts(place: &Place, store: &Store) -> Result<Parts, String> {
         "settings.json",
         "websocket-key",
     ];
-    let tools = Tools::new(own.map(|name| place.folder.join(name)).into())?;
+    let mut own: Vec<_> = own.iter().map(|name| place.folder.join(name)).collect();
+    let user_folders = UserFolders::of_current_user(place.folder.clone());
+    own.extend(user_folders.files());
+    let tools = Tools::new(own)?;
     Ok(Parts {
         models: Arc::new(models.map_err(|error| error.message)?),
         account: Arc::new(CopilotAccount(copilot)),
         first_use: FIRST_USE,
         tools: tools.all().to_vec(),
+        shell: tools.shell(),
+        user_folders,
         warm_up: Box::new(move || tools.warm_up()),
     })
 }

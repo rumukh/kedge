@@ -15,15 +15,16 @@ use ahp_types::{
     actions::{
         ActionOrigin, ChatActivityChangedAction, ChatToolCallContentChangedAction,
         PartialChatSummary, SessionActivityChangedAction, SessionChatAddedAction,
-        SessionChatUpdatedAction, SessionInputNeededRemovedAction, SessionInputNeededSetAction,
+        SessionChatUpdatedAction, SessionCustomizationsChangedAction,
+        SessionInputNeededRemovedAction, SessionInputNeededSetAction,
         SessionIsArchivedChangedAction, SessionIsReadChangedAction, SessionMetaChangedAction,
         SessionTitleChangedAction, StateAction,
     },
     common::{ROOT_RESOURCE_URI, Uri},
     notifications::SessionSummaryChangedParams,
     state::{
-        ChatState, ChatSummary, PendingMessageKind, ResponsePart, SessionInputRequest,
-        SessionLifecycle, SessionState, SessionStatus, SessionSummary,
+        ChatState, ChatSummary, Customization, PendingMessageKind, ResponsePart,
+        SessionInputRequest, SessionLifecycle, SessionState, SessionStatus, SessionSummary,
         SessionToolConfirmationRequest, ToolCallConfirmationState, ToolCallState,
         ToolResultContent, ToolResultTextContent,
     },
@@ -51,6 +52,7 @@ use super::{
     work::{self, Asking, Running},
 };
 use crate::{
+    customizations,
     host::Host,
     hub::ConnectionId,
     models::{self, PROVIDER},
@@ -105,6 +107,8 @@ pub struct Open {
     pub clients: HashMap<String, ConnectionId>,
     /// The folder without links, for asking whether it's trusted.
     folder: PathBuf,
+    /// Somebody should look at the instructions and skills again when there's time.
+    pub has_old_instructions: bool,
     /// The model with which the newest turn has started.
     model: String,
     asks: HashMap<RequestId, Asking>,
@@ -142,7 +146,7 @@ struct Wake {
 }
 
 impl Open {
-    /// Shows a session that was just created or opened. Its agent is on hold.
+    /// Shows a session that was just created or opened. Its agent is on hold and has a blank setup.
     pub fn new(host: Arc<Host>, agent: Session, reports: Inbox) -> Result<Self, StoreError> {
         let info = agent.info();
         let id = info.id;
@@ -230,6 +234,7 @@ impl Open {
             unsaved: None,
             clients: HashMap::new(),
             folder,
+            has_old_instructions: false,
             model,
             asks: HashMap::new(),
             runs: HashMap::new(),
@@ -239,6 +244,7 @@ impl Open {
             host,
             agent,
         };
+        open.state.customizations = Some(open.read_instructions());
         open.state.meta = open.meta();
         open.state.input_needed = Some(open.questions()).filter(|it| !it.is_empty());
         Ok(open)
@@ -305,6 +311,11 @@ impl Open {
                 Input::Stop { .. } => return Err(Refusal::NotRunning.into()),
                 _ => return Err(self.refuse_for_now().into()),
             }
+        }
+        // The first stretch is about to start. The user may have opened the session long ago.
+        let is_new = self.chat.turns.is_empty() && self.chat.active_turn.is_none();
+        if is_new && matches!(input, Input::Prompt(_)) {
+            self.update_instructions();
         }
         let is_stop = matches!(input, Input::Stop { .. });
         let given = self.give(input);
@@ -413,6 +424,26 @@ impl Open {
     pub fn is_watched(&self) -> bool {
         let hub = &self.host.hub;
         hub.is_watched(&self.chat_uri) || hub.is_watched(&self.session_uri)
+    }
+
+    // Instructions.
+
+    /// Gives the agent the current instructions and skills. They count when its next stretch
+    /// starts.
+    fn read_instructions(&mut self) -> Vec<Customization> {
+        self.has_old_instructions = false;
+        let prompt = self.host.system_prompt(&self.folder);
+        let shown = customizations::show(&prompt);
+        self.agent.set_setup(self.host.setup(prompt.text));
+        shown
+    }
+
+    fn update_instructions(&mut self) {
+        let customizations = self.read_instructions();
+        if self.state.customizations.as_ref() != Some(&customizations) {
+            let action = SessionCustomizationsChangedAction { customizations };
+            self.tell_session(StateAction::SessionCustomizationsChanged(action));
+        }
     }
 
     // Trouble with the disk.
@@ -545,6 +576,9 @@ impl Open {
         if self.unsaved.as_ref().is_some_and(|it| it.next <= at) {
             self.save_again();
         }
+        if self.has_old_instructions {
+            self.update_instructions();
+        }
         if self.marks_due.is_some_and(|due| due <= at) {
             // They aren't worth holding anything up, so this happens when there's time.
             self.save_marks();
@@ -578,7 +612,12 @@ impl Open {
         self.show_waiting_first(&mut events);
         for event in events {
             match &event {
-                Event::TurnStarted { model, .. } => self.model.clone_from(&model.model),
+                Event::TurnStarted { model, .. } => {
+                    self.model.clone_from(&model.model);
+                    // Another stretch may start in the middle of the turn.
+                    self.has_old_instructions = true;
+                }
+                Event::Summarising { .. } => self.has_old_instructions = true,
                 Event::ModelChosen(model) => self.prefer(model.clone()),
                 _ => {}
             }

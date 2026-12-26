@@ -9,8 +9,9 @@ use std::{
 use ahp_types::{
     common::ROOT_RESOURCE_URI,
     state::{
-        ChatState, MessageKind, ModelSelection, PendingMessage, PendingMessageKind, ResponsePart,
-        SessionModelInfo, SessionStatus, SessionSummary, ToolCallState, ToolResultContent, Turn,
+        ChatState, Customization, CustomizationLoadState, DirectoryCustomization, MessageKind,
+        ModelSelection, PendingMessage, PendingMessageKind, ResponsePart, SessionModelInfo,
+        SessionState, SessionStatus, SessionSummary, ToolCallState, ToolResultContent, Turn,
         TurnState,
     },
 };
@@ -569,13 +570,42 @@ pub async fn trust(link: &mut Link, folder: &Path, trusted: bool) -> Result<Stri
 }
 
 /// What the user should know before the agent works in this folder. `None` if it's trusted.
-pub fn describe_trust(link: &Link, talk: &Talk) -> Option<&'static str> {
-    let meta = link.session(talk).ok()?.meta.as_ref();
-    let extra = extension::from_meta::<SessionExtra>(meta)?;
-    (extra.trusted == Some(false)).then_some(
+pub fn describe_trust(link: &Link, talk: &Talk) -> Option<String> {
+    let session = link.session(talk).ok()?;
+    let extra = extension::from_meta::<SessionExtra>(session.meta.as_ref())?;
+    if extra.trusted != Some(false) {
+        return None;
+    }
+    let ignored = instruction_folders(session).any(|folder| !folder.enabled);
+    let ignored = match ignored {
+        true => " It also ignores the instructions and skills in there.",
+        false => "",
+    };
+    Some(format!(
         "You don't trust this folder yet, so the agent asks before it changes anything or runs a \
-         command. It also ignores instructions in there, such as AGENTS.md.",
-    )
+         command.{ignored}"
+    ))
+}
+
+/// What's wrong with the instructions and skills that the agent should have.
+pub fn describe_problems(link: &Link, talk: &Talk) -> Vec<String> {
+    let session = link.session(talk).into_iter();
+    let folders = session.flat_map(instruction_folders);
+    let problems = folders.filter_map(|folder| match &folder.load {
+        Some(CustomizationLoadState::Degraded(state)) => Some(&state.message),
+        Some(CustomizationLoadState::Error(state)) => Some(&state.message),
+        _ => None,
+    });
+    let lines = problems.flat_map(|message| message.lines());
+    lines.map(|line| format!("! {line}")).collect()
+}
+
+fn instruction_folders(session: &SessionState) -> impl Iterator<Item = &DirectoryCustomization> {
+    let all = session.customizations.iter().flatten();
+    all.filter_map(|it| match it {
+        Customization::Directory(folder) => Some(folder),
+        _ => None,
+    })
 }
 
 /// Shows the code, and waits until the user has entered it. Returns false if the host needs to

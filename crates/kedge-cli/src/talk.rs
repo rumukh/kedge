@@ -13,7 +13,7 @@ use std::{
 
 use ahp_types::state::{SessionStatus, Turn};
 use kedge_link::{client::Event, place::Place};
-use rustyline::{Config, DefaultEditor, ExternalPrinter, error::ReadlineError};
+use rustyline::{ColorMode, Config, Editor, error::ReadlineError, history::DefaultHistory};
 use tokio::sync::{
     mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel},
     oneshot,
@@ -23,7 +23,7 @@ use uuid::Uuid;
 use crate::{
     link::{Link, Result, Talk},
     once::{self, DONE, NEEDS_APPROVAL, NO_KEYRING, TOO_SOON, describe_answer, read_answer},
-    screen::Console,
+    screen::{Above, Console},
     transcript::{Progress, Screen, question, show_turn},
     work::{self, End, Prompt},
 };
@@ -112,7 +112,7 @@ pub async fn latest_here(link: &mut Link) -> Result<Talk> {
 pub async fn run(mut link: Link, talk: Talk) -> Result<u8> {
     let is_terminal = io::stdin().is_terminal() && io::stdout().is_terminal();
     link.is_patient = is_terminal;
-    let (mut input, printer) = match is_terminal {
+    let (mut input, above) = match is_terminal {
         true => read_terminal().await?,
         false => (read_pipe(), None),
     };
@@ -120,7 +120,7 @@ pub async fn run(mut link: Link, talk: Talk) -> Result<u8> {
         link,
         talk: talk.clone(),
         progress: Progress::default(),
-        console: Console::new(printer),
+        console: Console::new(above),
         is_terminal,
         interrupted: None,
         asked: None,
@@ -131,7 +131,7 @@ pub async fn run(mut link: Link, talk: Talk) -> Result<u8> {
     if is_terminal {
         chatting.console.note("/help shows what you can do.");
     }
-    chatting.let_write(&input);
+    let _ = input.next.send(());
     loop {
         chatting.show_news().await?;
         tokio::select! {
@@ -149,16 +149,14 @@ pub async fn run(mut link: Link, talk: Talk) -> Result<u8> {
                     // Whoever has written these lines wants to see what comes of them.
                     Line::End => return chatting.wait().await,
                     Line::Broken(error) => {
-                        chatting.console.flush();
                         return Err(format!("Can't read the next line: {error}."));
                     }
                 };
                 if matches!(flow, Flow::Quit) {
-                    chatting.console.flush();
                     return Ok(DONE);
                 }
                 chatting.show_news().await?;
-                chatting.let_write(&input);
+                let _ = input.next.send(());
             }
             event = chatting.link.next() => {
                 let event = event?;
@@ -188,6 +186,8 @@ impl Chatting {
             let hint = "/trust changes that, best before the first prompt.";
             self.console.note(&format!("{warning} {hint}"));
         }
+        let problems = work::describe_problems(&self.link, &self.talk);
+        self.note_all(problems.iter().map(String::as_str));
 
         let chat = self.link.chat(&self.talk)?;
         if chat.turns_next_cursor.is_some() {
@@ -215,12 +215,6 @@ impl Chatting {
             }
         }
         Ok(())
-    }
-
-    /// The user can write the next line. Everything before that has to be on the screen.
-    fn let_write(&self, input: &Input) {
-        self.console.flush();
-        let _ = input.next.send(());
     }
 
     fn notice(&mut self, event: &Event) {
@@ -512,24 +506,26 @@ fn read_whole(mut read: impl FnMut(bool) -> Option<String>) -> Option<String> {
     }
 }
 
-type Printer = Box<dyn ExternalPrinter + Send>;
-
-async fn read_terminal() -> Result<(Input, Option<Printer>)> {
+async fn read_terminal() -> Result<(Input, Option<Above>)> {
     let (lines, received) = unbounded_channel();
     let (next, wait) = std::sync::mpsc::channel();
-    let (ready, printer) = oneshot::channel();
+    let (ready, above) = oneshot::channel();
     thread::spawn(move || {
         let history = Place::from_env()
             .map(|place| place.folder.join("cli-history.txt"))
             .ok();
-        let config = Config::builder().auto_add_history(true).build();
-        let mut editor = match DefaultEditor::with_config(config) {
+        let config = Config::builder()
+            .auto_add_history(true)
+            // Without colours, it wouldn't ask for the prompt.
+            .color_mode(ColorMode::Forced)
+            .build();
+        let mut editor = match Editor::<Above, DefaultHistory>::with_config(config) {
             Ok(editor) => editor,
             Err(error) => return drop(ready.send(Err(error.to_string()))),
         };
-        let printer = editor.create_external_printer();
-        let printer = printer.map(|printer| Box::new(printer) as Printer);
-        if ready.send(Ok(printer.ok())).is_err() {
+        let above = editor.create_external_printer().ok().map(Above::new);
+        editor.set_helper(above.clone());
+        if ready.send(Ok(above)).is_err() {
             return;
         }
         if let Some(history) = &history {
@@ -544,19 +540,22 @@ async fn read_terminal() -> Result<(Input, Option<Printer>)> {
             }
         }
     });
-    let printer = printer
+    let above = above
         .await
         .map_err(|_| "Can't use this terminal.".to_owned())?;
-    let printer = printer.map_err(|error| format!("Can't use this terminal: {error}."))?;
+    let above = above.map_err(|error| format!("Can't use this terminal: {error}."))?;
     let lines = received;
-    Ok((Input { lines, next }, printer))
+    Ok((Input { lines, next }, above))
 }
 
 /// Returns false when there won't be another line.
-fn read_line(editor: &mut DefaultEditor, lines: &UnboundedSender<Line>) -> bool {
+fn read_line(editor: &mut Editor<Above, DefaultHistory>, lines: &UnboundedSender<Line>) -> bool {
     let mut end = Line::End;
     let text = read_whole(|is_first| {
         let line = editor.readline(if is_first { "> " } else { "  " });
+        if let Some(above) = editor.helper() {
+            above.end_line();
+        }
         if let Err(ReadlineError::Interrupted) = line {
             end = Line::Interrupt;
         }
