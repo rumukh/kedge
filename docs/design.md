@@ -60,7 +60,7 @@ A native agent harness that can extend itself while it runs, including its own U
 | `kedge-core` | Types that all parts share, and the agent loop. No I/O |
 | `kedge-store` | Sessions and large content on disk |
 | `kedge-models` | Copilot sign-in, the model catalogue and the three model APIs |
-| `kedge-tools` | The four agent tools and the check for irreversible commands |
+| `kedge-tools` | The agent tools and the check for irreversible commands |
 | `kedge-host` | The host program: runs the loop and serves clients over AHP |
 | `kedge-cli` | A small command-line client |
 
@@ -100,8 +100,14 @@ Models come from the live catalogue, never from a hard-coded list. Providers and
 `shell`, `read`, `edit` and `write`, plus `ext`, a fixed entry point for tools that extensions add. Changing the tool list during a session would throw away the prompt cache on some models, so the list never changes.
 
 - `edit` replaces text that must match exactly once. `edit` and `write` replace the file in one step.
-- `shell` limits its output and saves the full text to a file. Stopping a command also stops everything it started, using Job Objects on Windows and the equivalent on Linux.
+- `shell` runs each command in a new process: PowerShell on Windows, bash everywhere else. The folder and the environment variables carry over to the next command. The model gets a limited part of the output, and a file gets all of it.
+- When a command ends or is stopped, so is everything it started, even if Kedge itself is killed. Windows uses Job Objects for this, and Linux a small guardian process. Out of reach is what other services start on request, such as scheduled tasks, containers and WSL.
+- PowerShell takes about half a second to start, so two of them are kept ready while an agent works. Each still runs only one command.
 - Kedge also loads `AGENTS.md`, user instructions and skills. Skill contents are read only when needed.
+
+**Irreversible commands.** In a trusted folder everything runs without asking, except for what can't be undone: force-pushes, deletes outside the project, publishing and deploying, deleting things on servers, and changes to Kedge's own permissions. The check takes a command apart like its shell would, and follows it with its folder and variables through pipes, loops and nested shells. What only running the command would tell doesn't lead to a question. Neither do temporary folders, nor replacing a file outside the project that's less than a day old, because that's mostly the agent's own work. Of 25,647 commands that agents had really run, 1.3% would have led to a question.
+
+In other folders, everything except reading needs approval.
 
 ## Context
 
