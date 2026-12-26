@@ -345,7 +345,14 @@ fn everything_has_one_owner() {
     drop(session);
     let twice = store.create(new_session(1), setup(), NOW);
     assert!(matches!(twice, Err(StoreError::AlreadyExists)));
-    reopen(&store, 1);
+    drop(reopen(&store, 1));
+
+    drop(store);
+    let store = open(folder.path());
+    store.lock_until_exit().unwrap();
+    drop(store);
+    let too_early = Store::open(folder.path(), Duration::from_millis(50));
+    assert!(matches!(too_early, Err(StoreError::InUse)));
 }
 
 #[test]

@@ -202,10 +202,11 @@ impl SavedSession for MemorySession {
 
 /// The real store in a temporary folder.
 pub struct Files {
-    folder: TempDir,
     /// These belong to the host that's running.
     store: Option<Store>,
     reader: RefCell<Option<Reader>>,
+    /// Goes last, because Windows doesn't delete open files.
+    folder: TempDir,
 }
 
 pub struct FileSession {
@@ -215,10 +216,10 @@ pub struct FileSession {
 impl Files {
     pub fn new() -> Self {
         Self {
-            // Not the system's folder for temporary files, because that may be on a slow disk.
-            folder: tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap(),
             store: None,
             reader: RefCell::default(),
+            // Not the system's folder for temporary files, because that may be on a slow disk.
+            folder: tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap(),
         }
     }
 
