@@ -4,12 +4,9 @@ use std::{fmt, time::Duration};
 
 use serde_json::Value;
 
-use super::{
-    record::{
-        CallEnd, CallEnded, Entry, LeftOut, NoteReason, Record, StretchReason, Thinking, Thought,
-        TurnEnd,
-    },
-    state::add_usage,
+use super::record::{
+    CallEnd, CallEnded, Entry, LeftOut, NoteReason, Record, StretchReason, Thinking, Thought,
+    TurnEnd,
 };
 use crate::{
     id::{ExecutionId, PromptId, RequestId},
@@ -235,7 +232,7 @@ impl Turn {
             Record::Noted { message, why, .. } => self.items.push(Item::Note { message, why }),
             Record::StretchStarted(stretch) => {
                 if let Some(usage) = &stretch.summary {
-                    add_usage(&mut self.head.usage, usage);
+                    self.head.usage += *usage;
                 }
                 self.items.extend(Item::fresh_stretch(
                     stretch.why,
@@ -250,7 +247,7 @@ impl Turn {
                 thinking,
             } => {
                 if let Some(usage) = &reply.usage {
-                    add_usage(&mut self.head.usage, usage);
+                    self.head.usage += *usage;
                 }
                 self.items
                     .extend(reply_items(request, &reply, &calls, &thinking));

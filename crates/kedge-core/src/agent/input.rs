@@ -95,13 +95,15 @@ pub struct Prompt {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Delivery {
-    /// When the agent has finished what it's doing.
-    Queue,
     /// At the end of the current step, before all queued ones.
     Steer,
     /// Together with the next request, whenever that is. It never starts a turn. Meant for notes
     /// from Kedge itself.
     Note,
+    /// When the agent has finished what it's doing.
+    // Also stands for anything a newer version may add, so it has to come last.
+    #[serde(other)]
+    Queue,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
