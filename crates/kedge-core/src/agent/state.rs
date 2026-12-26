@@ -49,7 +49,7 @@ pub struct Carried {
     pub(super) trouble: Trouble,
     #[serde(default)]
     pub(super) streak: Streak,
-    /// How many replies in a row hit the output limit before a single call was complete.
+    /// How many replies in a row [ended too early](EndsEarly).
     #[serde(default)]
     pub(super) cut_off: u32,
     /// What each tool wants to remember.
@@ -158,6 +158,8 @@ pub(super) struct Head {
     pub tools: Arc<[ToolSpec]>,
     /// How many messages it started with.
     pub messages: usize,
+    /// See [`Stretch::summary_at`].
+    pub summary: Option<usize>,
     /// The part of [`Trouble::too_long`] that it already takes into account.
     pub too_long: u32,
 }
@@ -461,6 +463,7 @@ impl State {
             system: stretch.system.clone(),
             tools: stretch.tools.clone(),
             messages: stretch.history.len(),
+            summary: stretch.summary_at.filter(|at| *at < stretch.history.len()),
             too_long: stretch.carried.trouble.too_long,
         });
         self.history = stretch.history.clone();
@@ -485,14 +488,9 @@ impl State {
                 phase: Phase::Planned,
             })
             .collect();
-        let gets_nowhere = match reply.parts.last() {
-            Some(AssistantPart::ToolCall(_)) => planned.len() == 1,
-            _ => planned.is_empty(),
-        };
-        self.carried.cut_off = if reply.stop == StopReason::OutputLimit && gets_nowhere {
-            self.carried.cut_off + 1
-        } else {
-            0
+        self.carried.cut_off = match ends_early(reply) {
+            Some(_) => self.carried.cut_off + 1,
+            None => 0,
         };
         self.calls = planned;
 
@@ -596,6 +594,7 @@ impl State {
                 "system": head.system,
                 "tools": head.tools,
                 "messages": head.messages,
+                "summary": head.summary,
                 "too_long": head.too_long,
             })),
             "history": self.history.iter().map(serde_json::to_string)
@@ -632,6 +631,35 @@ pub(super) fn tool_calls(reply: &AssistantMessage) -> impl Iterator<Item = &Tool
         AssistantPart::ToolCall(call) => Some(call),
         _ => None,
     })
+}
+
+/// Why a model wasn't done yet when it stopped, although nothing follows from its reply.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum EndsEarly {
+    /// Cut off before a single call was complete.
+    OutputLimit,
+    /// It says that it stops for a call, but there's none. Claude does that now and then.
+    NoCall,
+    /// There's nothing in it. Claude does that now and then, mostly after tool results.
+    Empty,
+}
+
+pub(super) fn ends_early(reply: &AssistantMessage) -> Option<EndsEarly> {
+    let calls = tool_calls(reply).count();
+    match &reply.stop {
+        StopReason::Refusal => None,
+        StopReason::OutputLimit => {
+            // If it ends in the middle of a call, that one doesn't run.
+            let ends_in_call = matches!(reply.parts.last(), Some(AssistantPart::ToolCall(_)));
+            (calls <= usize::from(ends_in_call)).then_some(EndsEarly::OutputLimit)
+        }
+        _ if calls > 0 => None,
+        StopReason::ToolCalls => Some(EndsEarly::NoCall),
+        StopReason::Other(why) if matches!(&**why, "tool_use" | "tool_calls") => {
+            Some(EndsEarly::NoCall)
+        }
+        _ => (!has_content(reply)).then_some(EndsEarly::Empty),
+    }
 }
 
 /// [`AssistantMessage::stop`] if the user stopped the model while it was writing.

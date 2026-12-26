@@ -37,20 +37,20 @@ pub(super) enum Plan {
 }
 
 pub(super) fn plan(state: &State, setup: &Setup) -> Plan {
-    let start = |why, history, cleared| {
-        let stretch = stretch(state, setup, why, history, cleared, None);
+    let start = |why, material| {
+        let stretch = stretch(state, setup, why, material, None);
         Plan::Start(Box::new(stretch))
     };
     let trouble = &state.carried.trouble;
     let Some(head) = &state.stretch else {
-        return start(StretchReason::First, state.history.clone(), 0);
+        return start(StretchReason::First, accepted(state));
     };
     if trouble.repair {
-        if state.refused.is_some() {
-            let (history, removed) = accepted(state);
-            return start(StretchReason::Repair, history, removed);
+        let mut material = accepted(state);
+        if state.refused.is_none() {
+            material.history = plain(&material.history);
         }
-        return start(StretchReason::Repair, plain(&state.history), 0);
+        return start(StretchReason::Repair, material);
     }
     // A stretch that has just started is as small as it gets, unless the server disagrees.
     let has_grown = state.history.len() > head.messages;
@@ -59,18 +59,31 @@ pub(super) fn plan(state: &State, setup: &Setup) -> Plan {
         return shrink(state, setup);
     }
     if head.tools != setup.tools {
-        let (history, removed) = accepted(state);
-        return start(StretchReason::NewTools, history, removed);
+        return start(StretchReason::NewTools, accepted(state));
     }
     Plan::Ask
 }
 
-/// The history without what a model has refused, and how many outputs are missing because of that.
-/// A fresh stretch never has it, because the model could refuse everything else, too.
-fn accepted(state: &State) -> (Vec<Arc<Message>>, u32) {
+/// What a fresh stretch is made of.
+struct Material {
+    history: Vec<Arc<Message>>,
+    /// See [`Stretch::summary_at`].
+    summary: Option<usize>,
+    /// How many outputs and images were cleared.
+    cleared: u32,
+}
+
+/// The history without what a model has refused. A fresh stretch never has it, because the model
+/// could refuse everything else, too.
+fn accepted(state: &State) -> Material {
     let history = &state.history;
+    let summary = state.stretch.as_ref().and_then(|head| head.summary);
     let Some(refused) = &state.refused else {
-        return (history.clone(), 0);
+        return Material {
+            history: history.clone(),
+            summary,
+            cleared: 0,
+        };
     };
     let mut kept = history[..refused.messages.start].to_vec();
     // The last calls are still there and need results.
@@ -83,13 +96,17 @@ fn accepted(state: &State) -> (Vec<Arc<Message>>, u32) {
         }
         _ => None,
     }));
-    let removed = kept.len() - refused.messages.start;
+    let cleared = (kept.len() - refused.messages.start) as u32;
     kept.push(Arc::new(Message::User(words::note(words::REFUSED))));
     // What the model said to it, and the results of calls that never ran.
     let is_answer = |message: &&Arc<Message>| !matches!(&***message, Message::User(_));
     let rest = history[refused.messages.end..].iter();
     kept.extend(rest.skip_while(is_answer).cloned());
-    (kept, removed as u32)
+    Material {
+        history: kept,
+        summary: summary.filter(|at| *at < refused.messages.start),
+        cleared,
+    }
 }
 
 fn shrink(state: &State, setup: &Setup) -> Plan {
@@ -97,8 +114,9 @@ fn shrink(state: &State, setup: &Setup) -> Plan {
     if state.carried.trouble.too_long >= DESPERATE {
         return Plan::Start(Box::new(summarised(state, setup, None, None)));
     }
-    let (history, removed) = accepted(state);
-    let (old, recent) = history.split_at(sizes.recent(&history));
+    let mut material = accepted(state);
+    let history = &material.history;
+    let (old, recent) = history.split_at(sizes.recent(history));
     let (cleared, count) = clear(old);
     let old_size = tokens(&cleared);
     let is_enough = sizes.fixed + old_size + tokens(recent) <= sizes.target;
@@ -106,13 +124,15 @@ fn shrink(state: &State, setup: &Setup) -> Plan {
     if !is_enough && old_size > sizes.limit / 20 {
         return Plan::Summarise(to_summarise(state, &sizes, cleared));
     }
-    let history = cut([&cleared, recent].concat(), sizes.room());
-    let count = count + removed;
-    let stretch = stretch(state, setup, StretchReason::Full, history, count, None);
+    // Every message is still in its place, and so is an older summary.
+    material.history = cut([&cleared, recent].concat(), sizes.room());
+    material.cleared += count;
+    let stretch = stretch(state, setup, StretchReason::Full, material, None);
     Plan::Start(Box::new(stretch))
 }
 
-/// The stretch that starts with a summary. `None` if the model didn't write one.
+/// The stretch that starts with a summary. `None` if the model didn't write one. Then an older one
+/// is better than nothing.
 pub(super) fn summarised(
     state: &State,
     setup: &Setup,
@@ -120,28 +140,45 @@ pub(super) fn summarised(
     usage: Option<Usage>,
 ) -> Stretch {
     let sizes = Sizes::new(state, setup);
-    let (history, removed) = accepted(state);
-    let (old, recent) = history.split_at(sizes.recent(&history));
+    let mut material = accepted(state);
+    let before = material.summary.map(|at| material.history.remove(at));
+    let (old, recent) = material.history.split_at(sizes.recent(&material.history));
 
     let mut history = prompts(old, sizes.limit / 10);
-    let text = words::summary(summary.unwrap_or(words::NO_SUMMARY));
-    history.push(Arc::new(Message::User(words::note(text))));
+    material.summary = Some(history.len());
+    history.push(match (summary, before) {
+        (None, Some(before)) => without_the_rest(before),
+        _ => {
+            let text = words::summary(summary.unwrap_or(words::NO_SUMMARY));
+            Arc::new(Message::User(words::note(text)))
+        }
+    });
     if state.carried.trouble.too_long < DESPERATE {
         history.extend_from_slice(recent);
     } else {
         let without = |message| without_images(message, words::IMAGE_CLEARED);
         history.extend(recent.iter().map(without));
     }
-    let history = cut(history, sizes.room());
-    stretch(state, setup, StretchReason::Full, history, removed, usage)
+    material.history = cut(history, sizes.room());
+    stretch(state, setup, StretchReason::Full, material, usage)
+}
+
+/// Says in a summary that nothing is known about what came after it.
+fn without_the_rest(mut summary: Arc<Message>) -> Arc<Message> {
+    let note = Part::Text(words::NOTHING_SINCE.into());
+    if let Message::User(UserMessage { parts, .. }) = Arc::make_mut(&mut summary)
+        && !parts.contains(&note)
+    {
+        parts.push(note);
+    }
+    summary
 }
 
 fn stretch(
     state: &State,
     setup: &Setup,
     why: StretchReason,
-    history: Vec<Arc<Message>>,
-    cleared: u32,
+    material: Material,
     summary: Option<Usage>,
 ) -> Stretch {
     let mut carried = state.carried.clone();
@@ -150,9 +187,10 @@ fn stretch(
         why,
         system: setup.system.clone(),
         tools: setup.tools.clone(),
-        history,
-        cleared,
+        history: material.history,
+        cleared: material.cleared,
         summary,
+        summary_at: material.summary,
         carried,
     }
 }
@@ -194,7 +232,9 @@ impl Sizes {
         let (mut start, mut size, mut steps) = (history.len(), 0, 0);
         for (index, message) in history.iter().enumerate().rev() {
             size += message_tokens(message);
-            if size > budget && steps >= self.steps {
+            // The model hasn't seen these yet, so they have to stay in any case.
+            let is_new = steps == 0 && matches!(&**message, Message::User(_));
+            if size > budget && steps >= self.steps && !is_new {
                 break;
             }
             match &**message {

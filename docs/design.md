@@ -109,7 +109,8 @@ Models come from the live catalogue, never from a hard-coded list. Providers and
 - **After a turn was stopped or failed,** waiting prompts stay where they are until the user starts one or sends something new. They were written for a situation that no longer exists.
 - **Calls** run in the order in which the model wrote them. Neighbours that only read run side by side, up to eight. Broken arguments, unknown tools and a call that the output limit cut off go back to the model as errors.
 - **Failed requests** are sent again up to eight times. The wait grows from 1 second to 2 minutes and is never shorter than the server asks for. It survives a restart. After the last attempt the turn fails, and the user can resume it.
-- **Going round in circles.** After five identical calls in a row the model gets a hint. After eight that all failed, the turn ends. It also ends when four replies in a row hit the output limit before a single call was complete.
+- **Replies that end too early.** The output limit cut them off, the model announced a call but made none, or they're empty. Kedge then asks the model to go on. After four in a row the turn fails. An empty reply is only questioned once, because the model may have nothing more to say.
+- **Going round in circles.** After five identical calls in a row the model gets a hint. After eight that all failed, the turn ends.
 
 ## What an agent knows first
 
@@ -141,7 +142,7 @@ The budget is 200k tokens, or 95% of what the model accepts if that's less. With
 
 1. The most recent part stays as it is: up to 30% of the budget, but at least two steps.
 2. Older tool outputs are cleared if they have more than 1 KB or an image.
-3. If that still leaves more than 60% in use, the model writes a summary of the older part. The user's own prompts stay word for word, up to 10% of the budget.
+3. If that still leaves more than 60% in use, the model writes a summary of the older part. If that fails, the previous summary stays. The user's own prompts stay word for word, up to 10% of the budget.
 
 - **If the server says that a request is too long,** Kedge halves the budget, up to four times in a row.
 - **If the server rejects a request** and the user resumes the turn, the next stretch goes without images and without the original form of the replies, because either could be the reason.

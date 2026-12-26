@@ -37,7 +37,12 @@
 //! If the model refuses to go on, the turn ends. With the next prompt it still gets everything,
 //! because the user may want to talk about it. But some models, such as Claude, then refuse
 //! everything else, too. So if a model refuses again, what was refused before goes out, and the
-//! model gets another try. A fresh stretch never has it.
+//! model gets another try. A fresh stretch never has it. This only helps if the reason is newer
+//! than the last answer of any model. If it's older, for example because another model had no
+//! problem with it, the user has to go on with that one.
+//!
+//! A reply without calls isn't always the end of a turn. If the output limit cut it off, if the
+//! model announced a call but made none, or if it's empty, the model is asked to go on.
 //!
 //! # Showing a session through AHP
 //!
