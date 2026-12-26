@@ -5,6 +5,7 @@
 
 use std::{
     collections::{BTreeMap, HashMap},
+    ops::Range,
     sync::Arc,
 };
 
@@ -143,6 +144,8 @@ pub(super) struct State {
     /// What the model gets, apart from the system prompt and the tools.
     pub history: Vec<Arc<Message>>,
     pub measured: Option<Measured>,
+    /// What a model has refused and still gets.
+    pub refused: Option<Refused>,
     /// The calls of the last reply, until all of them have ended.
     pub calls: Vec<PlannedCall>,
     pub known: HashMap<PromptId, KnownPrompt>,
@@ -169,6 +172,15 @@ pub(super) struct Measured {
     pub sent: usize,
     /// The same, including the reply.
     pub messages: usize,
+}
+
+/// Some models go on refusing everything as long as they get something that they have refused.
+/// With others, the user can talk about it.
+#[derive(Clone, Debug)]
+pub(super) struct Refused {
+    pub model: String,
+    /// What was new to the model: everything after its last complete answer.
+    pub messages: Range<usize>,
 }
 
 #[derive(Clone, Debug)]
@@ -228,6 +240,7 @@ impl State {
             stretch: None,
             history: Vec::new(),
             measured: None,
+            refused: None,
             calls: Vec::new(),
             known: known.into_iter().map(|known| (known.id, known)).collect(),
         }
@@ -301,13 +314,21 @@ impl State {
                     self.tell(Message::Assistant(reply.clone()));
                 }
             }
-            Record::RequestFailed { failure, retry_at } => {
+            Record::RequestFailed {
+                failure,
+                retry_at,
+                usage,
+            } => {
                 let trouble = &mut self.carried.trouble;
                 trouble.failures += 1;
                 trouble.wait = retry_at.map(|until| Wait { since: at, until });
-                if failure.kind == FailureKind::InputTooLong {
-                    trouble.too_long += 1;
+                match failure.kind {
+                    FailureKind::InputTooLong => trouble.too_long += 1,
+                    // The same request would only be rejected again.
+                    FailureKind::Rejected => trouble.repair = true,
+                    _ => {}
                 }
+                self.carried.usage += usage.unwrap_or_default();
             }
 
             Record::ApprovalWanted {
@@ -444,6 +465,7 @@ impl State {
         });
         self.history = stretch.history.clone();
         self.measured = None;
+        self.refused = None;
         self.calls.clear();
         if let Some(usage) = &stretch.summary {
             self.carried.usage += *usage;
@@ -475,6 +497,18 @@ impl State {
         self.calls = planned;
 
         let sent = self.history.len();
+        match &self.refused {
+            _ if reply.stop == StopReason::Refusal => {
+                let last = self.history.iter().rposition(|it| is_answer(it));
+                self.refused = Some(Refused {
+                    model: reply.model.clone(),
+                    messages: last.map_or(0, |last| last + 1)..sent,
+                });
+            }
+            // It has got it again and doesn't mind.
+            Some(refused) if refused.model == reply.model => self.refused = None,
+            _ => {}
+        }
         let kept = has_content(reply);
         if kept {
             self.tell(Message::Assistant(reply.clone()));
@@ -567,6 +601,7 @@ impl State {
             "history": self.history.iter().map(serde_json::to_string)
                 .collect::<Result<Vec<_>, _>>().unwrap_or_default(),
             "measured": self.measured.map(|measured| format!("{measured:?}")),
+            "refused": self.refused.as_ref().map(|refused| format!("{refused:?}")),
             "calls": self.calls.iter().map(|call| format!("{call:?}")).collect::<Vec<_>>(),
             "known": known.iter().map(|known| format!("{known:?}")).collect::<Vec<_>>(),
         })
@@ -597,6 +632,21 @@ pub(super) fn tool_calls(reply: &AssistantMessage) -> impl Iterator<Item = &Tool
         AssistantPart::ToolCall(call) => Some(call),
         _ => None,
     })
+}
+
+/// [`AssistantMessage::stop`] if the user stopped the model while it was writing.
+pub(super) const CUT_SHORT: &str = "stopped";
+
+/// Whether this shows that a model has accepted everything before it.
+fn is_answer(message: &Message) -> bool {
+    match message {
+        Message::Assistant(reply) => match &reply.stop {
+            StopReason::Refusal => false,
+            StopReason::Other(why) => why != CUT_SHORT,
+            _ => true,
+        },
+        _ => false,
+    }
 }
 
 /// A reply without text or calls means nothing to a model, and some servers reject it.

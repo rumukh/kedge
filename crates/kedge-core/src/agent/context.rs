@@ -37,13 +37,20 @@ pub(super) enum Plan {
 }
 
 pub(super) fn plan(state: &State, setup: &Setup) -> Plan {
-    let start = |why, history| Plan::Start(Box::new(stretch(state, setup, why, history, 0, None)));
+    let start = |why, history, cleared| {
+        let stretch = stretch(state, setup, why, history, cleared, None);
+        Plan::Start(Box::new(stretch))
+    };
     let trouble = &state.carried.trouble;
     let Some(head) = &state.stretch else {
-        return start(StretchReason::First, state.history.clone());
+        return start(StretchReason::First, state.history.clone(), 0);
     };
     if trouble.repair {
-        return start(StretchReason::Repair, plain(&state.history));
+        if state.refused.is_some() {
+            let (history, removed) = accepted(state);
+            return start(StretchReason::Repair, history, removed);
+        }
+        return start(StretchReason::Repair, plain(&state.history), 0);
     }
     // A stretch that has just started is as small as it gets, unless the server disagrees.
     let has_grown = state.history.len() > head.messages;
@@ -52,9 +59,37 @@ pub(super) fn plan(state: &State, setup: &Setup) -> Plan {
         return shrink(state, setup);
     }
     if head.tools != setup.tools {
-        return start(StretchReason::NewTools, state.history.clone());
+        let (history, removed) = accepted(state);
+        return start(StretchReason::NewTools, history, removed);
     }
     Plan::Ask
+}
+
+/// The history without what a model has refused, and how many outputs are missing because of that.
+/// A fresh stretch never has it, because the model could refuse everything else, too.
+fn accepted(state: &State) -> (Vec<Arc<Message>>, u32) {
+    let history = &state.history;
+    let Some(refused) = &state.refused else {
+        return (history.clone(), 0);
+    };
+    let mut kept = history[..refused.messages.start].to_vec();
+    // The last calls are still there and need results.
+    let results = history[refused.messages.clone()].iter();
+    kept.extend(results.map_while(|message| match &**message {
+        Message::ToolResult(result) => {
+            let mut result = result.clone();
+            result.parts = vec![Part::Text(words::OUTPUT_REFUSED.into())];
+            Some(Arc::new(Message::ToolResult(result)))
+        }
+        _ => None,
+    }));
+    let removed = kept.len() - refused.messages.start;
+    kept.push(Arc::new(Message::User(words::note(words::REFUSED))));
+    // What the model said to it, and the results of calls that never ran.
+    let is_answer = |message: &&Arc<Message>| !matches!(&***message, Message::User(_));
+    let rest = history[refused.messages.end..].iter();
+    kept.extend(rest.skip_while(is_answer).cloned());
+    (kept, removed as u32)
 }
 
 fn shrink(state: &State, setup: &Setup) -> Plan {
@@ -62,7 +97,8 @@ fn shrink(state: &State, setup: &Setup) -> Plan {
     if state.carried.trouble.too_long >= DESPERATE {
         return Plan::Start(Box::new(summarised(state, setup, None, None)));
     }
-    let (old, recent) = state.history.split_at(sizes.recent(&state.history));
+    let (history, removed) = accepted(state);
+    let (old, recent) = history.split_at(sizes.recent(&history));
     let (cleared, count) = clear(old);
     let old_size = tokens(&cleared);
     let is_enough = sizes.fixed + old_size + tokens(recent) <= sizes.target;
@@ -71,6 +107,7 @@ fn shrink(state: &State, setup: &Setup) -> Plan {
         return Plan::Summarise(to_summarise(state, &sizes, cleared));
     }
     let history = cut([&cleared, recent].concat(), sizes.room());
+    let count = count + removed;
     let stretch = stretch(state, setup, StretchReason::Full, history, count, None);
     Plan::Start(Box::new(stretch))
 }
@@ -83,7 +120,8 @@ pub(super) fn summarised(
     usage: Option<Usage>,
 ) -> Stretch {
     let sizes = Sizes::new(state, setup);
-    let (old, recent) = state.history.split_at(sizes.recent(&state.history));
+    let (history, removed) = accepted(state);
+    let (old, recent) = history.split_at(sizes.recent(&history));
 
     let mut history = prompts(old, sizes.limit / 10);
     let text = words::summary(summary.unwrap_or(words::NO_SUMMARY));
@@ -95,7 +133,7 @@ pub(super) fn summarised(
         history.extend(recent.iter().map(without));
     }
     let history = cut(history, sizes.room());
-    stretch(state, setup, StretchReason::Full, history, 0, usage)
+    stretch(state, setup, StretchReason::Full, history, removed, usage)
 }
 
 fn stretch(
@@ -301,7 +339,7 @@ fn to_summarise(state: &State, sizes: &Sizes, cleared: Vec<Arc<Message>>) -> Vec
     let last_request = state
         .measured
         .filter(|measured| max == 0 || measured.tokens < max - max / 20)
-        .filter(|_| state.carried.trouble.too_long == 0)
+        .filter(|_| state.carried.trouble.too_long == 0 && state.refused.is_none())
         .map(|measured| state.history[..measured.sent].to_vec());
     let mut history = last_request.unwrap_or_else(|| cut(cleared, sizes.limit - sizes.limit / 10));
     history.push(Arc::new(Message::User(words::note(words::SUMMARISE))));

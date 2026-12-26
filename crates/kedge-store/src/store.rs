@@ -85,6 +85,15 @@ impl Store {
         })))
     }
 
+    /// Keeps the folder locked until the process ends, even if the store is dropped before. So
+    /// whoever gets the lock next knows that the process is gone and doesn't use its program
+    /// file any more.
+    pub fn lock_until_exit(&self) -> Result<(), StoreError> {
+        // Both handles share the lock, and nobody ever closes this one.
+        std::mem::forget(self.0._lock.try_clone()?);
+        Ok(())
+    }
+
     /// Creates a session, [on hold](kedge_core::agent::Input::Hold). The client may choose the ID, and can't use
     /// one twice.
     pub fn create(

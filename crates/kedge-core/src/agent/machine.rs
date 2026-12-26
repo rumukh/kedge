@@ -25,7 +25,7 @@ use super::{
 };
 use crate::{
     id::{ExecutionId, PromptId, RequestId, SessionId},
-    message::{AssistantMessage, AssistantPart, Part, StopReason, ToolCall, UserMessage},
+    message::{AssistantMessage, AssistantPart, Part, StopReason, ToolCall, Usage, UserMessage},
     model::{ModelError, ModelErrorKind, ModelRequest, ReplyEvent},
     time::Timestamp,
     tool::{CallCheck, ToolOutcome},
@@ -485,7 +485,11 @@ impl Agent {
                 let Some(asking) = self.live.asking.take() else {
                     return Taken::TooLate;
                 };
+                let is_refusal = reply.stop == StopReason::Refusal;
                 match asking.purpose {
+                    Purpose::Reply if is_refusal && self.state.refused.is_some() => {
+                        self.try_without_refused(fx, turn, asking.draft, reply.usage);
+                    }
                     Purpose::Reply => self.take_whole_reply(fx, turn, asking.draft, *reply),
                     Purpose::Summary => self.take_summary(fx, turn, &reply),
                 }
@@ -552,6 +556,32 @@ impl Agent {
         }
     }
 
+    /// The model has refused something before, and it still gets that. Claude then refuses
+    /// everything else, too. So this doesn't count, and it gets the same again without that.
+    fn try_without_refused(
+        &mut self,
+        fx: &mut Effects,
+        turn: PromptId,
+        draft: Draft,
+        usage: Option<Usage>,
+    ) {
+        fx.events.extend(draft.drop_all(turn));
+        self.save(
+            fx,
+            Record::RequestFailed {
+                failure: Failure {
+                    kind: FailureKind::Rejected,
+                    message: words::REFUSED_AGAIN.to_owned(),
+                },
+                retry_at: None,
+                usage,
+            },
+        );
+        if usage.is_some() {
+            self.show_usage(fx, turn);
+        }
+    }
+
     /// Why each call of this reply can't run.
     fn problems(&self, reply: &AssistantMessage) -> Vec<Option<String>> {
         let last = match reply.parts.last() {
@@ -585,7 +615,8 @@ impl Agent {
             _ => None,
         });
         let text = texts.collect::<Vec<_>>().join("\n");
-        let text = Some(text.as_str()).filter(|text| !text.is_empty());
+        let is_summary = !text.is_empty() && reply.stop != StopReason::Refusal;
+        let text = is_summary.then_some(text.as_str());
         let usage = Some(reply.usage.unwrap_or_default());
         let stretch = context::summarised(&self.state, &self.setup, text, usage);
         self.start_stretch(fx, turn, stretch);
@@ -608,6 +639,7 @@ impl Agent {
                 Record::RequestFailed {
                     failure: failure.clone(),
                     retry_at: Some(at),
+                    usage: None,
                 },
             );
             fx.events.push(Event::Retrying { turn, failure, at });
@@ -617,6 +649,7 @@ impl Agent {
                 Record::RequestFailed {
                     failure: error.into(),
                     retry_at: None,
+                    usage: None,
                 },
             );
         } else {

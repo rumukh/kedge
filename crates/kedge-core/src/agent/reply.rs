@@ -5,6 +5,7 @@ use std::time::Duration;
 use super::{
     output::Event,
     record::{Thinking, Thought},
+    state::CUT_SHORT,
     turn::{Call, CallState, Item, PartId, Shown, reply_items, shown},
 };
 use crate::{
@@ -313,7 +314,7 @@ impl Draft {
             model,
             parts,
             native: None,
-            stop: StopReason::Other("stopped".into()),
+            stop: StopReason::Other(CUT_SHORT.into()),
             usage: None,
         };
         (Some((reply, self.thinking())), events)

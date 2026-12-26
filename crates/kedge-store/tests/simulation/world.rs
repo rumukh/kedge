@@ -8,10 +8,10 @@ use std::{
 use kedge_core::{
     agent::{
         Action, Agent, CallState, Decision, Delivery, Event, Input, Item, Limits, Output, Prompt,
-        Refusal, Setup, Status, Taken, Turn, TurnEnd,
+        Record, Refusal, Setup, Status, Taken, Turn, TurnEnd,
     },
     id::{ExecutionId, PromptId, RequestId},
-    message::{Author, Part, UserMessage},
+    message::{Author, Part, StopReason, UserMessage},
     time::Timestamp,
 };
 use serde_json::{Value, json};
@@ -40,8 +40,9 @@ pub struct World<D: Disk> {
     happenings: HashMap<u64, Happening>,
     count: u64,
 
-    disk: D,
     host: Option<Host<D::Session>>,
+    /// Goes after the host, which has it open.
+    disk: D,
     /// How many hosts there were.
     life: u32,
     version: u64,
@@ -147,8 +148,8 @@ impl<D: Disk> World<D> {
             future: BinaryHeap::new(),
             happenings: HashMap::new(),
             count: 0,
-            disk,
             host: None,
+            disk,
             life: 0,
             version: 1,
             tools: 1,
@@ -367,7 +368,7 @@ impl<D: Disk> World<D> {
             .collect();
         let mut turns: Vec<PromptId> = Vec::new();
         for entry in self.disk.log(0) {
-            if let kedge_core::agent::Record::TurnStarted { turn, .. } = entry.record {
+            if let Record::TurnStarted { turn, .. } = entry.record {
                 turns.push(turn);
             }
         }
@@ -437,6 +438,13 @@ impl<D: Disk> World<D> {
     fn look_at_log(&mut self) {
         let entries = self.disk.log(self.seen);
         self.seen += entries.len();
+        for entry in &entries {
+            if let Record::Replied { reply, .. } = &entry.record
+                && reply.stop == StopReason::Refusal
+            {
+                self.model.refusal_arrived(&reply.model);
+            }
+        }
         self.checks.saved(&entries);
     }
 
@@ -475,6 +483,10 @@ impl<D: Disk> World<D> {
                 }
             }
             Event::TurnEnded { turn, end, .. } => {
+                assert!(
+                    *end != TurnEnd::Refused || !self.model.refuses_again,
+                    "it still gets what it has refused before"
+                );
                 // Whoever starts something new may try at once. Steering isn't new.
                 if *end != TurnEnd::Steered
                     && let Some(host) = &mut self.host

@@ -76,6 +76,11 @@ pub(super) const REPLY_CUT_OFF: &str = "Your last reply hit the output limit. Go
 pub(super) const STOPPED: &str =
     "The user stopped you here. Don't go on with this unless they ask for it.";
 
+pub(super) const REFUSED: &str = "You declined to go on here. What you had got last was removed \
+     from this conversation, so that you can go on with what follows.";
+
+pub(super) const OUTPUT_REFUSED: &str = "[Removed, because you declined to go on after this.]";
+
 pub(super) const NO_IMAGES: &str = "[An image. You can't see images.]";
 
 pub(super) const IMAGE_CLEARED: &str = "[An image was here. It was cleared to save space.]";
@@ -127,6 +132,10 @@ pub(super) fn summary(text: &str) -> String {
 
 pub(super) const NO_SUMMARY: &str = "(There's no summary, because writing it failed. Look at the \
      files to find out what has been done.)";
+
+/// For the log.
+pub(super) const REFUSED_AGAIN: &str =
+    "The model refused again, maybe because of what it had refused before.";
 
 /// For the user.
 pub(super) fn gave_up_repeating(tool: &str, calls: u32) -> String {
