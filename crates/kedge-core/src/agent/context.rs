@@ -125,7 +125,7 @@ struct Sizes {
     target: u64,
     /// The system prompt and the tools.
     fixed: u64,
-    /// The least number of recent steps to keep unchanged.
+    /// The least number of recent steps to keep, even if they're large.
     steps: usize,
 }
 
@@ -136,10 +136,11 @@ impl Sizes {
             limit,
             target: limit / 10 * 6,
             fixed: fixed(&setup.system, &setup.tools),
-            steps: if state.carried.trouble.too_long < 2 {
-                2
-            } else {
-                1
+            // At the end not even one, so that no single step can block a session for good.
+            steps: match state.carried.trouble.too_long {
+                0 | 1 => 2,
+                2 | 3 => 1,
+                _ => 0,
             },
         }
     }

@@ -1,0 +1,775 @@
+//! A host, its clients and everything that can go wrong around them, on a simulated clock.
+
+use std::{
+    cmp::Reverse,
+    collections::{BinaryHeap, HashMap, HashSet},
+};
+
+use kedge_core::{
+    agent::{
+        Action, Agent, CallState, Decision, Delivery, Event, Input, Item, Limits, Output, Prompt,
+        Refusal, Setup, Status, Taken, Turn, TurnEnd,
+    },
+    id::{ExecutionId, PromptId, RequestId},
+    message::{Author, Part, UserMessage},
+    time::Timestamp,
+};
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+use crate::{
+    checks::{Checks, Client},
+    disk::{Disk, SavedSession},
+    fakes::{self, Model, Rng, model_choice},
+};
+
+/// In milliseconds since the start.
+type Time = u64;
+
+const START: u64 = 1_800_000_000_000;
+/// More than any run needs, so something goes round in circles.
+const MOST_HAPPENINGS: u64 = 50_000;
+
+pub struct World<D: Disk> {
+    rng: Rng,
+    now: Time,
+    /// How far the wall clock is off.
+    clock: i64,
+    clock_was_set: bool,
+    future: BinaryHeap<Reverse<(Time, u64)>>,
+    happenings: HashMap<u64, Happening>,
+    count: u64,
+
+    disk: D,
+    host: Option<Host<D::Session>>,
+    /// How many hosts there were.
+    life: u32,
+    version: u64,
+    tools: u64,
+    limits: Limits,
+    /// The state of the last host when it ended, if it wasn't in the middle of a call.
+    last_state: Option<Value>,
+    was_unfinished: bool,
+
+    model: Model,
+    wishes: Vec<Wish>,
+    client: Client,
+    /// How many records the checks have seen.
+    seen: usize,
+    pub checks: Checks,
+    calm: bool,
+    pub trace: Option<Vec<String>>,
+    /// Also compares the inside of an agent before and after a restart.
+    pub looks_inside: bool,
+}
+
+struct Host<S> {
+    session: S,
+    held: bool,
+    /// Requests that failed: when the next one may leave at the earliest.
+    not_before: Option<Time>,
+    aborted: HashSet<RequestId>,
+    works: HashMap<ExecutionId, fakes::Pending>,
+}
+
+#[derive(Debug)]
+enum Happening {
+    HostStarts,
+    HostDies,
+    /// Something that this host has started comes to its end.
+    Report {
+        life: u32,
+        input: Input,
+    },
+    Wish(usize),
+    Handover {
+        life: u32,
+        step: Handover,
+    },
+    ClockIsSet,
+    /// No more trouble from here on.
+    CalmsDown,
+    /// Someone looks after the session until everything is done.
+    Nurse,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Handover {
+    Asked,
+    Waiting { since: Time },
+}
+
+/// Something a client wants. It's sent until there's an answer.
+#[derive(Debug)]
+struct Wish {
+    kind: WishKind,
+    /// Decided when it's sent for the first time, and the same each time after that.
+    input: Option<Input>,
+    is_answered: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum WishKind {
+    Prompt(Delivery),
+    /// Changes, removes or reorders waiting prompts.
+    ChangePrompt,
+    RemovePrompt,
+    OrderPrompts,
+    Stop,
+    Resume,
+    Model,
+    /// The first waiting prompt again, to get a stopped session going.
+    SendAgain,
+}
+
+impl<D: Disk> World<D> {
+    pub fn new(seed: u64, disk: D) -> Self {
+        let mut rng = Rng(seed);
+        let context = rng.pick(&[1_500, 5_000, 20_000, 200_000]);
+        let limits = Limits {
+            context,
+            retries: rng.pick(&[1, 3, 8]),
+            parallel_calls: rng.pick(&[1, 2, 8]),
+            ..Limits::default()
+        };
+        // Often a bit less than we think it is.
+        let limit = context * rng.pick(&[70, 100, 150, 1_000]) / 100;
+        let model = Model::new(Rng(rng.next()), limit);
+        let mut checks = Checks::default();
+        checks.parallel_calls = limits.parallel_calls;
+        let mut world = Self {
+            rng,
+            now: 0,
+            clock: 0,
+            clock_was_set: false,
+            future: BinaryHeap::new(),
+            happenings: HashMap::new(),
+            count: 0,
+            disk,
+            host: None,
+            life: 0,
+            version: 1,
+            tools: 1,
+            limits,
+            last_state: None,
+            was_unfinished: false,
+            model,
+            wishes: Vec::new(),
+            client: Client::default(),
+            seen: 0,
+            checks,
+            calm: false,
+            trace: None,
+            looks_inside: true,
+        };
+        world.plan();
+        world
+    }
+
+    fn plan(&mut self) {
+        self.schedule(0, Happening::HostStarts);
+        let end = 60_000;
+        for _ in 0..2 + self.rng.below(7) {
+            let delivery = self.rng.pick(&[
+                Delivery::Queue,
+                Delivery::Queue,
+                Delivery::Queue,
+                Delivery::Steer,
+                Delivery::Steer,
+                Delivery::Note,
+            ]);
+            self.wish(end, WishKind::Prompt(delivery));
+        }
+        for _ in 0..self.rng.below(8) {
+            let kind = self.rng.pick(&[
+                WishKind::ChangePrompt,
+                WishKind::RemovePrompt,
+                WishKind::OrderPrompts,
+                WishKind::Stop,
+                WishKind::Stop,
+                WishKind::Resume,
+                WishKind::Model,
+                WishKind::SendAgain,
+            ]);
+            self.wish(end, kind);
+        }
+        for _ in 0..self.rng.below(4) {
+            let time = self.rng.below(end);
+            self.schedule(time, Happening::HostDies);
+        }
+        if self.rng.percent(15) {
+            let time = self.rng.below(end);
+            self.schedule(time, Happening::ClockIsSet);
+        }
+        self.schedule(end + 30_000, Happening::CalmsDown);
+    }
+
+    fn wish(&mut self, end: Time, kind: WishKind) {
+        self.wishes.push(Wish {
+            kind,
+            input: None,
+            is_answered: false,
+        });
+        let time = self.rng.below(end);
+        self.schedule(time, Happening::Wish(self.wishes.len() - 1));
+    }
+
+    fn schedule(&mut self, after: Time, happening: Happening) {
+        self.count += 1;
+        self.happenings.insert(self.count, happening);
+        self.future.push(Reverse((self.now + after, self.count)));
+    }
+
+    fn note(&mut self, text: impl FnOnce() -> String) {
+        if let Some(trace) = &mut self.trace {
+            trace.push(format!("{:>7} {}", self.now, text()));
+        }
+    }
+
+    /// What the host reads from its clock.
+    fn wall_clock(&self) -> Timestamp {
+        Timestamp((START + self.now).saturating_add_signed(self.clock))
+    }
+
+    fn setup(&self) -> Setup {
+        fakes::setup(self.version, self.tools, self.limits.clone())
+    }
+
+    pub fn run(&mut self) {
+        let mut happened = 0;
+        while let Some(Reverse((time, number))) = self.future.pop() {
+            self.now = time;
+            let happening = self.happenings.remove(&number).unwrap();
+            self.happen(happening);
+            happened += 1;
+            assert!(happened < MOST_HAPPENINGS, "it never comes to an end");
+        }
+        let host = self.host.as_ref().expect("no host at the end");
+        let agent = host.session.agent();
+        assert_eq!(agent.status(), Status::Idle);
+        assert!(agent.is_at_rest() && !agent.is_unfinished());
+        self.checks.end();
+        let turns = std::mem::take(&mut self.client.turns);
+        for turn in &turns {
+            self.compare(turn);
+        }
+    }
+
+    /// What a client has seen is what someone sees who opens the session now.
+    fn compare(&self, seen: &Turn) {
+        let mut seen = seen.clone();
+        let mut saved = self.disk.turn(seen.head.id);
+        for item in seen.items.iter_mut().chain(&mut saved.items) {
+            if let Item::Call(call) = item
+                && let CallState::Ended(result) = &mut call.state
+            {
+                result.leave_out_large();
+            }
+        }
+        assert_eq!(seen, saved);
+    }
+
+    fn happen(&mut self, happening: Happening) {
+        match happening {
+            Happening::HostStarts => self.start_host(),
+            Happening::HostDies => {
+                if !self.calm {
+                    self.kill_host();
+                }
+            }
+            Happening::Report { life, input } => {
+                if life == self.life && self.host.is_some() {
+                    self.deliver(input);
+                }
+            }
+            Happening::Wish(number) => self.grant(number),
+            Happening::Handover { life, step } => {
+                if life == self.life && self.host.is_some() {
+                    self.hand_over(step);
+                }
+            }
+            Happening::ClockIsSet => {
+                self.clock += self.rng.pick(&[-86_400_000, -5_000, 5_000, 86_400_000]);
+                self.clock_was_set = true;
+                self.note(|| "the clock is set".into());
+            }
+            Happening::CalmsDown => {
+                self.note(|| "it calms down".into());
+                self.calm = true;
+                self.model.calm = true;
+                // The real limit of the server stays, but nothing is close to it any more.
+                self.schedule(0, Happening::Nurse);
+            }
+            Happening::Nurse => self.nurse(),
+        }
+    }
+
+    // The host.
+
+    fn start_host(&mut self) {
+        assert!(self.host.is_none());
+        self.life += 1;
+        let life = self.life;
+        self.note(|| format!("host {life} starts"));
+        let seed = self.rng.next();
+        if self.life > 1 && self.was_unfinished {
+            assert!(
+                self.disk.may_be_unfinished(),
+                "nobody would open the session"
+            );
+        }
+        let (session, output) = self.disk.open(self.setup(), seed, self.wall_clock());
+        assert!(output.actions.is_empty(), "it starts on hold");
+        if let Some(state) = self.last_state.take()
+            && self.looks_inside
+        {
+            let found = session.agent().saved_state();
+            assert_eq!(found, state, "it came back as something else");
+        }
+        self.host = Some(Host {
+            session,
+            held: true,
+            not_before: None,
+            aborted: HashSet::new(),
+            works: HashMap::new(),
+        });
+        self.look_at_log();
+        // Clients connect again and get everything from the disk, including what was just saved.
+        self.reload_clients();
+        if self.is_unlucky(5) {
+            return self.kill_host();
+        }
+        if self.release().is_none() {
+            return;
+        }
+        if !self.calm && self.rng.percent(20) {
+            let time = self.rng.below(20_000);
+            let step = Handover::Asked;
+            self.schedule(time, Happening::Handover { life, step });
+        }
+    }
+
+    fn release(&mut self) -> Option<Result<Taken, Refusal>> {
+        self.host.as_mut()?.held = false;
+        self.deliver(Input::Release)
+    }
+
+    fn reload_clients(&mut self) {
+        let Some(host) = &self.host else { return };
+        let agent = host.session.agent();
+        let waiting = agent.waiting().iter();
+        self.client.waiting = waiting
+            .filter(|prompt| prompt.delivery != Delivery::Note)
+            .cloned()
+            .collect();
+        let mut turns: Vec<PromptId> = Vec::new();
+        for entry in self.disk.log(0) {
+            if let kedge_core::agent::Record::TurnStarted { turn, .. } = entry.record {
+                turns.push(turn);
+            }
+        }
+        // They keep what they have. Only the newest one can have changed without them.
+        let known = self.client.turns.len();
+        let is_same = |(turn, id): (&Turn, &PromptId)| turn.head.id == *id;
+        assert!(
+            self.client.turns.iter().zip(&turns).all(is_same),
+            "a turn is gone"
+        );
+        for (index, id) in turns.iter().enumerate().skip(known.saturating_sub(1)) {
+            let turn = self.disk.turn(*id);
+            self.client.turns.truncate(index);
+            self.client.turns.push(turn);
+        }
+    }
+
+    fn kill_host(&mut self) {
+        let Some(host) = self.host.take() else { return };
+        self.note(|| "the host dies".into());
+        self.checks.counts.crashes += 1;
+        self.end_host(host);
+        let time = 50 + self.rng.below(5_000);
+        self.schedule(time, Happening::HostStarts);
+    }
+
+    fn end_host(&mut self, host: Host<D::Session>) {
+        let agent = host.session.agent();
+        // Whatever a host knew must be in the log, except for what it was doing right then.
+        self.last_state = (!is_in_a_call(agent)).then(|| agent.saved_state());
+        self.was_unfinished = agent.is_unfinished();
+        drop(host);
+        self.disk.host_died();
+        self.checks.host_died();
+    }
+
+    fn is_unlucky(&mut self, percent: u64) -> bool {
+        !self.calm && self.rng.percent(percent)
+    }
+
+    /// `None` if the host died before anyone got the answer.
+    fn deliver(&mut self, input: Input) -> Option<Result<Taken, Refusal>> {
+        if self.is_unlucky(1) {
+            self.note(|| format!("dies before it saves {}", brief(&input)));
+            self.kill_host();
+            return None;
+        }
+        let now = self.wall_clock();
+        let host = self.host.as_mut()?;
+        let name = self.trace.is_some().then(|| brief(&input));
+        let output = host.session.handle(now, input);
+        if let Some(name) = name {
+            let answer = &output.answer;
+            let actions: Vec<_> = output.actions.iter().map(brief_action).collect();
+            let text = format!("{name} -> {answer:?} {actions:?}");
+            self.note(|| text);
+        }
+        self.look_at_log();
+        if self.is_unlucky(1) {
+            self.note(|| "dies right after saving that".into());
+            self.kill_host();
+            return None;
+        }
+        Some(self.carry_out(output))
+    }
+
+    fn look_at_log(&mut self) {
+        let entries = self.disk.log(self.seen);
+        self.seen += entries.len();
+        self.checks.saved(&entries);
+    }
+
+    fn carry_out(&mut self, output: Output) -> Result<Taken, Refusal> {
+        for event in &output.events {
+            self.client.hear(event);
+            self.after(event);
+        }
+        for action in output.actions {
+            self.act(action);
+        }
+        if let Some(host) = &self.host {
+            let waiting = host.session.agent().waiting().iter();
+            let waiting = waiting.filter(|prompt| prompt.delivery != Delivery::Note);
+            assert!(
+                waiting.eq(&self.client.waiting),
+                "clients see another queue"
+            );
+        }
+        output.answer
+    }
+
+    fn after(&mut self, event: &Event) {
+        let clock = self.wall_clock();
+        match event {
+            Event::Retrying { at, .. } => {
+                let wait = at.since(clock).as_millis() as u64;
+                assert!(wait > 0);
+                if let Some(host) = &mut self.host {
+                    host.not_before = Some(self.now + wait);
+                }
+            }
+            Event::ModelChosen(_) | Event::TurnResumed { .. } => {
+                if let Some(host) = &mut self.host {
+                    host.not_before = None;
+                }
+            }
+            Event::TurnEnded { turn, end, .. } => {
+                // Whoever starts something new may try at once. Steering isn't new.
+                if *end != TurnEnd::Steered
+                    && let Some(host) = &mut self.host
+                {
+                    host.not_before = None;
+                }
+                let seen = self.client.turns.last().unwrap().clone();
+                assert_eq!(seen.head.id, *turn);
+                if self.rng.percent(20) {
+                    self.compare(&seen);
+                }
+            }
+            Event::CallChanged { call, .. } => {
+                if let CallState::NeedsApproval { .. } = call.state {
+                    self.answer_question(call.id);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn act(&mut self, action: Action) {
+        let life = self.life;
+        let Some(host) = &mut self.host else { return };
+        let starts_something = matches!(
+            action,
+            Action::Ask { .. } | Action::Check(_) | Action::Run(_)
+        );
+        assert!(
+            !host.held || !starts_something,
+            "it starts something on hold"
+        );
+        match action {
+            Action::Ask { id, request } => {
+                if let Some(time) = host.not_before.take()
+                    && !self.clock_was_set
+                {
+                    assert!(self.now >= time, "it doesn't wait long enough");
+                }
+                self.checks.request(&request);
+                let stream = self.model.answer(&request);
+                let mut time = self.rng.below(200);
+                for (after, event) in stream.pieces {
+                    time += after;
+                    let request = id;
+                    let input = Input::Reply { request, event };
+                    self.schedule(time, Happening::Report { life, input });
+                }
+                if let Some((after, error)) = stream.failure {
+                    let request = id;
+                    let input = Input::ReplyFailed { request, error };
+                    self.schedule(time + after, Happening::Report { life, input });
+                }
+            }
+            // The rest of the stream still arrives now and then. Nobody may care.
+            Action::Abort { id } => {
+                host.aborted.insert(id);
+                let is_late = self.rng.percent(50);
+                self.happenings.retain(|_, happening| match happening {
+                    Happening::Report {
+                        input: Input::Reply { request, .. } | Input::ReplyFailed { request, .. },
+                        ..
+                    } => *request != id || is_late,
+                    _ => true,
+                });
+                let left: HashSet<u64> = self.happenings.keys().copied().collect();
+                self.future
+                    .retain(|Reverse((_, number))| left.contains(number));
+            }
+            Action::Check(work) => {
+                self.checks.wants_check(&work);
+                let (call, check) = (work.call, fakes::check(&work));
+                let input = Input::Checked { call, check };
+                let time = self.rng.below(5);
+                self.schedule(time, Happening::Report { life, input });
+            }
+            Action::Run(work) => {
+                self.checks.runs(&work);
+                let time = work.arguments["ms"].as_u64().unwrap_or(0);
+                let (call, outcome) = (work.call, fakes::outcome(&work, false));
+                host.works.insert(call, work);
+                let input = Input::Ran { call, outcome };
+                self.schedule(time, Happening::Report { life, input });
+            }
+            Action::Cancel { call } => {
+                let work = &host.works[&call];
+                if !fakes::flag(work, "stubborn") {
+                    let outcome = fakes::outcome(work, true);
+                    let input = Input::Ran { call, outcome };
+                    let time = self.rng.below(500);
+                    self.schedule(time, Happening::Report { life, input });
+                }
+            }
+            Action::Wake { at } => {
+                let time = at.since(self.wall_clock()).as_millis() as u64;
+                let input = Input::Wake;
+                self.schedule(time, Happening::Report { life, input });
+            }
+        }
+    }
+
+    fn hand_over(&mut self, step: Handover) {
+        let life = self.life;
+        let since = match step {
+            Handover::Asked => {
+                self.note(|| "a handover is wanted".into());
+                let answer = self.deliver(Input::Hold);
+                let (Some(_), Some(host)) = (answer, &mut self.host) else {
+                    return;
+                };
+                host.held = true;
+                self.now
+            }
+            Handover::Waiting { since } => since,
+        };
+        let Some(host) = &self.host else { return };
+        if host.session.agent().is_at_rest() {
+            if self.rng.percent(25) {
+                self.note(|| "the handover is called off".into());
+                self.release();
+                return;
+            }
+            self.checks.counts.handovers += 1;
+            self.version += 1;
+            self.tools += self.rng.below(2);
+            if let Some(host) = self.host.take() {
+                self.end_host(host);
+            }
+            return self.schedule(20, Happening::HostStarts);
+        }
+        if self.now > since + 1_500 && self.deliver(Input::Interrupt).is_none() {
+            return;
+        }
+        let step = Handover::Waiting { since };
+        self.schedule(100, Happening::Handover { life, step });
+    }
+
+    // The clients.
+
+    fn answer_question(&mut self, call: ExecutionId) {
+        let decision = match self.rng.below(10) {
+            0..3 => Decision::Deny {
+                message: self.rng.percent(50).then(|| "Don't.".into()),
+            },
+            _ => Decision::Approve,
+        };
+        if decision == Decision::Approve {
+            self.checks.approved_by_clients.insert(call);
+        }
+        let input = Input::Decide { call, decision };
+        self.wishes.push(Wish {
+            kind: WishKind::SendAgain,
+            input: Some(input),
+            is_answered: false,
+        });
+        let time = self.rng.below(3_000);
+        self.schedule(time, Happening::Wish(self.wishes.len() - 1));
+    }
+
+    fn grant(&mut self, number: usize) {
+        if self.host.is_none() {
+            return self.schedule(200, Happening::Wish(number));
+        }
+        if self.wishes[number].input.is_none() {
+            match self.decide(self.wishes[number].kind, number) {
+                Some(input) => self.wishes[number].input = Some(input),
+                None => {
+                    self.wishes[number].is_answered = true;
+                    return;
+                }
+            }
+        }
+        let input = self.wishes[number].input.clone().unwrap();
+        let prompt = match &input {
+            Input::Prompt(prompt) => Some(prompt.id),
+            _ => None,
+        };
+        let answer = self.deliver(input);
+        // On its way back, an answer can get lost, too.
+        let arrives = !self.is_unlucky(15);
+        if let (Some(answer), true) = (answer, arrives) {
+            self.wishes[number].is_answered = true;
+            if let (Some(prompt), Ok(_)) = (prompt, answer) {
+                self.checks.acknowledged.insert(prompt);
+            }
+            // Sometimes it's sent once more for no reason.
+            if !self.is_unlucky(10) {
+                return;
+            }
+        }
+        let time = 100 + self.rng.below(2_000);
+        self.schedule(time, Happening::Wish(number));
+    }
+
+    /// What a user would do who sees what the client shows.
+    fn decide(&mut self, kind: WishKind, number: usize) -> Option<Input> {
+        let waiting = &self.client.waiting;
+        let pick = |rng: &mut Rng| {
+            let index = rng.below(waiting.len() as u64) as usize;
+            waiting.get(index).cloned()
+        };
+        Some(match kind {
+            WishKind::Prompt(delivery) => {
+                let id = PromptId(Uuid::from_u128(0xaaaa_0000 + number as u128));
+                Input::Prompt(Prompt {
+                    id,
+                    message: UserMessage {
+                        author: match delivery {
+                            Delivery::Note => Author::Kedge,
+                            _ => Author::User,
+                        },
+                        parts: vec![Part::Text(format!("Prompt {number}, please."))],
+                    },
+                    delivery,
+                    model: self
+                        .rng
+                        .percent(10)
+                        .then(|| model_choice(self.rng.below(3))),
+                    extra: json!({ "number": number }),
+                })
+            }
+            WishKind::ChangePrompt => {
+                let mut prompt = pick(&mut self.rng)?;
+                prompt.message.parts = vec![Part::Text(format!("Prompt changed by {number}."))];
+                if self.rng.percent(50) {
+                    prompt.delivery = Delivery::Steer;
+                }
+                Input::Prompt(prompt)
+            }
+            WishKind::RemovePrompt => Input::RemovePrompt(pick(&mut self.rng)?.id),
+            WishKind::OrderPrompts => {
+                let mut order: Vec<PromptId> = waiting.iter().map(|prompt| prompt.id).collect();
+                order.reverse();
+                order.truncate(2);
+                Input::OrderPrompts(order)
+            }
+            WishKind::Stop => {
+                let turn = self.client.turns.last()?;
+                Input::Stop { turn: turn.head.id }
+            }
+            WishKind::Resume => {
+                let turn = self.client.turns.last()?;
+                Input::Resume { turn: turn.head.id }
+            }
+            WishKind::Model => Input::UseModel(model_choice(self.rng.below(3))),
+            WishKind::SendAgain => Input::Prompt(waiting.first()?.clone()),
+        })
+    }
+
+    fn nurse(&mut self) {
+        let Some(host) = &self.host else {
+            return self.schedule(500, Happening::Nurse);
+        };
+        let agent = host.session.agent();
+        let is_held = host.held;
+        let question = agent.questions().first().map(|call| call.id);
+        let status = agent.status();
+        let is_open = self.wishes.iter().any(|wish| !wish.is_answered);
+        if is_held {
+            // A handover may be going on. It comes to its end by itself.
+        } else if let Some(call) = question {
+            self.checks.approved_by_clients.insert(call);
+            let decision = Decision::Approve;
+            self.deliver(Input::Decide { call, decision });
+        } else if status == Status::Failed {
+            let turn = self.client.turns.last().unwrap().head.id;
+            self.deliver(Input::Resume { turn });
+        } else if status == Status::Idle
+            && let Some(prompt) = self.client.waiting.first()
+        {
+            let prompt = prompt.clone();
+            self.deliver(Input::Prompt(prompt));
+        } else if status == Status::Idle && !is_open {
+            return;
+        }
+        self.schedule(500, Happening::Nurse);
+    }
+}
+
+fn is_in_a_call(agent: &Agent) -> bool {
+    agent.saved_state()["calls"].to_string().contains("Started")
+}
+
+fn brief(input: &Input) -> String {
+    let mut text = format!("{input:?}");
+    if text.len() > 160 {
+        text.truncate(text.floor_char_boundary(160));
+    }
+    text
+}
+
+fn brief_action(action: &Action) -> String {
+    match action {
+        Action::Ask { request, .. } => format!("Ask({})", request.history.len()),
+        Action::Abort { .. } => "Abort".into(),
+        Action::Check(work) => format!("Check({})", work.tool),
+        Action::Run(work) => format!("Run({})", work.call),
+        Action::Cancel { call } => format!("Cancel({call})"),
+        Action::Wake { at } => format!("Wake({})", at.0 as i64 - START as i64),
+    }
+}

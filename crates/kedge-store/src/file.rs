@@ -20,7 +20,7 @@ use serde_json::Value;
 
 use crate::{
     SessionInfo, StoreError,
-    disk::{begin, open_database},
+    disk::{Safety, begin, open_database},
     row::{from_row, to_row},
 };
 
@@ -95,8 +95,13 @@ struct StoredEnd {
 }
 
 impl SessionFile {
-    pub fn create(path: &Path, info: &SessionInfo, entries: &[Entry]) -> Result<Self, StoreError> {
-        let mut db = open_database(path, true)?;
+    pub fn create(
+        path: &Path,
+        info: &SessionInfo,
+        entries: &[Entry],
+        safety: Safety,
+    ) -> Result<Self, StoreError> {
+        let mut db = open_database(path, true, safety)?;
         // All or nothing. A file without tables is one that was never finished.
         let tx = begin(&mut db)?;
         tx.execute_batch(SCHEMA)?;
@@ -114,8 +119,8 @@ impl SessionFile {
     }
 
     /// `None` if the file was never finished, because Kedge died while creating it.
-    pub fn open(path: &Path) -> Result<Option<Self>, StoreError> {
-        let db = open_database(path, false)?;
+    pub fn open(path: &Path, safety: Safety) -> Result<Option<Self>, StoreError> {
+        let db = open_database(path, false, safety)?;
         if !is_finished(&db)? {
             return Ok(None);
         }
@@ -180,10 +185,18 @@ impl SessionFile {
             [],
             |row| row.get(0),
         )?;
+        Ok(Saved {
+            prompts: self.prompts()?,
+            entries: self.entries(first.unwrap_or(0))?,
+        })
+    }
+
+    /// All records from this one on, complete.
+    pub fn entries(&self, first: i64) -> Result<Vec<Entry>, StoreError> {
         let mut statement = self
             .db
             .prepare("SELECT seq, at, kind, body, bulk FROM log WHERE seq >= ?1 ORDER BY seq")?;
-        let mut rows = statement.query([first.unwrap_or(0)])?;
+        let mut rows = statement.query([first])?;
         let mut entries = Vec::new();
         while let Some(row) = rows.next()? {
             let (kind, body) = (text(row, 2)?, text(row, 3)?);
@@ -195,6 +208,10 @@ impl SessionFile {
             let at = timestamp(row, 1)?;
             entries.extend(record.map(|record| Entry { at, record }));
         }
+        Ok(entries)
+    }
+
+    fn prompts(&self) -> Result<Vec<KnownPrompt>, StoreError> {
         let prompts = self
             .db
             .prepare("SELECT id, hash, removed FROM prompts")?
@@ -206,7 +223,7 @@ impl SessionFile {
                 })
             })?
             .collect::<rusqlite::Result<_>>()?;
-        Ok(Saved { prompts, entries })
+        Ok(prompts)
     }
 }
 

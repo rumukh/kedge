@@ -25,6 +25,14 @@
 //! prompts stay where they are: the user may want to change them first. A prompt that arrives
 //! then, or a waiting one that's sent again, starts at once, and the others follow.
 //!
+//! # Trouble with the server
+//!
+//! A failed request is sent again after a pause that doubles each time and is never shorter than
+//! what the server asked for. The count and the pause survive a restart. When all
+//! [retries](Limits::retries) are used up, the turn fails, and
+//! [`Input::Resume`] starts over with a fresh budget. The user can cut a pause short by choosing
+//! another model, or by stopping the turn and sending something new.
+//!
 //! # Showing a session through AHP
 //!
 //! | Event | AHP action |

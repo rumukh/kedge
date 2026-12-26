@@ -17,6 +17,7 @@ use kedge_core::{
 };
 use kedge_store::{NewSession, Session, Store, StoreError};
 use serde_json::json;
+use tempfile::TempDir;
 use uuid::Uuid;
 
 const NOW: Timestamp = Timestamp(1_800_000_000_000);
@@ -55,6 +56,11 @@ fn new_session(number: u128) -> NewSession {
     }
 }
 
+/// Not the system's folder for temporary files, because that may be on a slow disk.
+fn temporary_folder() -> TempDir {
+    tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap()
+}
+
 fn open(folder: &Path) -> Store {
     Store::open(folder, Duration::from_secs(5)).unwrap()
 }
@@ -83,19 +89,19 @@ fn prompt(number: u128, text: &str) -> Input {
 }
 
 fn the_request(output: &Output) -> (RequestId, ModelRequest) {
-    let requests = output.actions.iter().filter_map(|action| match action {
+    let mut requests = output.actions.iter().filter_map(|action| match action {
         Action::Ask { id, request } => Some((*id, request.clone())),
         _ => None,
     });
-    requests.last().expect("nobody asks the model")
+    requests.next_back().expect("nobody asks the model")
 }
 
 fn the_call(output: &Output) -> Work {
-    let calls = output.actions.iter().filter_map(|action| match action {
+    let mut calls = output.actions.iter().filter_map(|action| match action {
         Action::Check(work) | Action::Run(work) => Some(work.clone()),
         _ => None,
     });
-    calls.last().expect("no call")
+    calls.next_back().expect("no call")
 }
 
 fn answer(session: &mut Session, request: RequestId, parts: Vec<AssistantPart>) -> Output {
@@ -150,7 +156,7 @@ fn end(session: &mut Session, work: &Work, text: &str) -> Output {
 
 #[test]
 fn a_session_goes_on_after_a_restart_and_can_be_shown() {
-    let folder = tempfile::tempdir().unwrap();
+    let folder = temporary_folder();
     let store = open(folder.path());
     let mut session = create(&store, 1);
     let output = session.handle(NOW, prompt(1, "first")).unwrap();
@@ -224,7 +230,7 @@ fn a_session_goes_on_after_a_restart_and_can_be_shown() {
 
 #[test]
 fn the_list_of_sessions_can_be_rebuilt() {
-    let folder = tempfile::tempdir().unwrap();
+    let folder = temporary_folder();
     let store = open(folder.path());
     create(&store, 1);
     create(&store, 3);
@@ -261,7 +267,7 @@ fn the_list_of_sessions_can_be_rebuilt() {
 
 #[test]
 fn a_damaged_session_doesnt_keep_the_others_from_opening() {
-    let folder = tempfile::tempdir().unwrap();
+    let folder = temporary_folder();
     let store = open(folder.path());
     for number in 1..=3 {
         let mut session = create(&store, number);
@@ -300,7 +306,7 @@ fn a_damaged_session_doesnt_keep_the_others_from_opening() {
 
 #[test]
 fn everything_has_one_owner() {
-    let folder = tempfile::tempdir().unwrap();
+    let folder = temporary_folder();
     let store = open(folder.path());
     let session = create(&store, 1);
     let second = Store::open(folder.path(), Duration::from_millis(50));
@@ -317,7 +323,7 @@ fn everything_has_one_owner() {
 
 #[test]
 fn what_cant_be_saved_is_held_back_until_it_can() {
-    let folder = tempfile::tempdir().unwrap();
+    let folder = temporary_folder();
     let store = open(folder.path());
     let mut session = create(&store, 1);
     let file = format!("sessions/{}.db", session_id(1));

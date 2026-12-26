@@ -15,7 +15,7 @@ use rusqlite::{Connection, params};
 
 use crate::{
     SessionInfo, StoreError,
-    disk::{begin, open_database, retry},
+    disk::{Safety, begin, open_database, retry},
     file::parse_session_id,
 };
 
@@ -33,7 +33,10 @@ const SCHEMA: &str = "
     ) WITHOUT ROWID;
 ";
 
-pub(crate) struct Index(Connection);
+pub(crate) struct Index {
+    db: Connection,
+    safety: Safety,
+}
 
 pub(crate) struct Listing {
     pub id: SessionId,
@@ -44,12 +47,16 @@ pub(crate) struct Listing {
 
 impl Index {
     /// Opens the index and brings it in line with the files that are really there.
-    pub fn open(path: &Path, files: &HashSet<SessionId>) -> Result<Self, StoreError> {
-        let mut db = match open_checked(path) {
+    pub fn open(
+        path: &Path,
+        files: &HashSet<SessionId>,
+        safety: Safety,
+    ) -> Result<Self, StoreError> {
+        let mut db = match open_checked(path, safety) {
             Err(StoreError::Damaged(problem)) => {
                 tracing::warn!(problem, "the list of sessions is damaged and gets rebuilt");
                 set_aside(path)?;
-                open_checked(path)?
+                open_checked(path, safety)?
             }
             result => result?,
         };
@@ -69,13 +76,15 @@ impl Index {
             tx.execute("DELETE FROM sessions WHERE id = ?1", [id.to_string()])?;
         }
         tx.commit()?;
-        Ok(Self(db))
+        Ok(Self { db, safety })
     }
 
     /// Has to be called before the file changes. It's on the disk when this returns.
     pub fn mark(&mut self, id: SessionId) -> Result<(), StoreError> {
-        self.0.execute_batch("PRAGMA synchronous = FULL")?;
-        self.0
+        if self.safety == Safety::PowerCut {
+            self.db.execute_batch("PRAGMA synchronous = FULL")?;
+        }
+        self.db
             .prepare_cached(
                 "INSERT INTO sessions (id, marked) VALUES (?1, 1)
                  ON CONFLICT (id) DO UPDATE SET marked = 1",
@@ -89,8 +98,10 @@ impl Index {
     pub fn update(&mut self, info: &SessionInfo, marked: bool) -> Result<(), StoreError> {
         let json =
             serde_json::to_string(info).map_err(|error| StoreError::Disk(error.to_string()))?;
-        self.0.execute_batch("PRAGMA synchronous = NORMAL")?;
-        self.0
+        if self.safety == Safety::PowerCut {
+            self.db.execute_batch("PRAGMA synchronous = NORMAL")?;
+        }
+        self.db
             .prepare_cached(
                 "INSERT INTO sessions (id, marked, info) VALUES (?1, ?2, ?3)
                  ON CONFLICT (id) DO UPDATE
@@ -102,7 +113,7 @@ impl Index {
 
     /// The session is set aside. Nobody has to look at it when the host starts.
     pub fn set_damaged(&mut self, id: SessionId, problem: &str) -> Result<(), StoreError> {
-        self.0
+        self.db
             .execute(
                 "INSERT INTO sessions (id, marked, damaged) VALUES (?1, 0, ?2)
                  ON CONFLICT (id) DO UPDATE SET marked = 0, damaged = excluded.damaged",
@@ -113,7 +124,7 @@ impl Index {
     }
 
     pub fn remove(&mut self, id: SessionId) -> Result<(), StoreError> {
-        self.0
+        self.db
             .execute("DELETE FROM sessions WHERE id = ?1", [id.to_string()])
             .map(drop)
             .map_err(StoreError::from)
@@ -121,7 +132,7 @@ impl Index {
 
     pub fn all(&self) -> Result<Vec<Listing>, StoreError> {
         let mut statement = self
-            .0
+            .db
             .prepare_cached("SELECT id, marked, info, damaged FROM sessions")?;
         let rows = statement.query_map([], |row| {
             let id: String = row.get(0)?;
@@ -146,8 +157,8 @@ impl Index {
     }
 }
 
-fn open_checked(path: &Path) -> Result<Connection, StoreError> {
-    let mut db = open_database(path, true)?;
+fn open_checked(path: &Path, safety: Safety) -> Result<Connection, StoreError> {
+    let mut db = open_database(path, true, safety)?;
     let version: i64 = db.query_row("PRAGMA user_version", [], |row| row.get(0))?;
     if version == 0 {
         let tx = begin(&mut db)?;

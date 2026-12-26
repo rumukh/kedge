@@ -43,25 +43,37 @@ pub(crate) fn sync_folder(folder: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// What a saved change survives.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Safety {
+    PowerCut,
+    /// Not even that, because nobody waits for the disk. Only for simulations.
+    None,
+}
+
 /// Opens a database for writing.
 ///
 /// If something else has the file locked at this moment, SQLite opens it read-only without saying
 /// so, and only the first write fails. That counts as a failure here.
-pub(crate) fn open_database(path: &Path, create: bool) -> Result<Connection, StoreError> {
+pub(crate) fn open_database(
+    path: &Path,
+    create: bool,
+    safety: Safety,
+) -> Result<Connection, StoreError> {
     let mut flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
     if create {
         flags |= OpenFlags::SQLITE_OPEN_CREATE;
     }
     let start = Instant::now();
     loop {
-        match try_open(path, flags) {
+        match try_open(path, flags, safety) {
             Err(StoreError::Disk(_)) if start.elapsed() < PATIENCE => thread::sleep(PAUSE),
             result => return result,
         }
     }
 }
 
-fn try_open(path: &Path, flags: OpenFlags) -> Result<Connection, StoreError> {
+fn try_open(path: &Path, flags: OpenFlags, safety: Safety) -> Result<Connection, StoreError> {
     let db = Connection::open_with_flags(path, flags)?;
     if db.is_readonly("main")? {
         return Err(StoreError::Disk("the file can't be written".into()));
@@ -74,6 +86,9 @@ fn try_open(path: &Path, flags: OpenFlags) -> Result<Connection, StoreError> {
          PRAGMA checkpoint_fullfsync = ON;
          PRAGMA trusted_schema = OFF;",
     )?;
+    if safety == Safety::None {
+        db.execute_batch("PRAGMA synchronous = OFF")?;
+    }
     Ok(db)
 }
 
