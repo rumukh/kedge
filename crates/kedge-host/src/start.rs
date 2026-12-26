@@ -82,6 +82,8 @@ pub fn main_with(parts: impl FnOnce(&Place, &Store) -> Result<Parts, String>) ->
     // has already happened.
     #[cfg(unix)]
     let _ = rustix::process::setsid();
+    #[cfg(windows)]
+    come_first();
 
     let place = match Place::from_env() {
         Ok(place) => place,
@@ -281,6 +283,18 @@ async fn wanted_by_system() {
     if tokio::signal::ctrl_c().await.is_err() {
         std::future::pending::<()>().await;
     }
+}
+
+/// Agents run builds that keep the whole computer busy. People still want an answer at once. The
+/// commands of agents don't inherit this.
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn come_first() {
+    use windows_sys::Win32::System::Threading::{
+        ABOVE_NORMAL_PRIORITY_CLASS, GetCurrentProcess, SetPriorityClass,
+    };
+    // SAFETY: The handle always refers to this process, and there are no pointers.
+    unsafe { SetPriorityClass(GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS) };
 }
 
 /// Keeps the last log when the current one is full.

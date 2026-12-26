@@ -29,6 +29,23 @@ cargo build
 cargo test
 ```
 
+## The command line
+
+The desktop app doesn't exist yet, but `kedge` can already do everything that it will do with sessions. Put `kedge` and `kedge-host` from `target/release` into the same folder.
+
+```sh
+kedge                          # talk to an agent in this folder
+kedge new "Fix the tests"      # start a session, print the answer
+kedge prompt last "And now?"   # go on with it
+kedge list
+kedge --help
+```
+
+- **The agents run in the background,** in `kedge-host`. They go on when `kedge` ends, and also when the host was restarted.
+- **Scripts** get JSON with `--json` and can tell from the exit code how it ended. With `--id`, a command can be repeated and the prompt still runs only once.
+- **Signing in** isn't necessary if you use the Copilot CLI or the GitHub CLI. Otherwise `kedge sign-in` shows a code to enter on any device.
+- **Trust:** an agent asks before it changes anything, until you say `kedge trust` in the folder. Then it only asks before things that can't be undone.
+
 ## Licence
 
 Licensed under either of [Apache License 2.0](LICENSE-APACHE) or [MIT licence](LICENSE-MIT), at your option.

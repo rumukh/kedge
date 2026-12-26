@@ -61,8 +61,10 @@ A native agent harness that can extend itself while it runs, including its own U
 | `kedge-store` | Sessions and large content on disk |
 | `kedge-models` | Copilot sign-in, the model catalogue and the three model APIs |
 | `kedge-tools` | The agent tools and the check for irreversible commands |
+| `kedge-link` | How host and clients find each other and talk, and what every client needs |
 | `kedge-host` | The host program: runs the loop and serves clients over AHP |
-| `kedge-cli` | A small command-line client |
+| `kedge-cli` | `kedge`, a small command-line client |
+| `kedge-tests` | Tests of the whole with real processes, a scripted model and harmless tools |
 
 The desktop app, the extension processes and the supervisor get their own crates later.
 
@@ -148,6 +150,18 @@ Extension hooks can add to a request but never rewrite what was already sent.
 - **If saving fails,** for example because the disk is full, nothing is confirmed, shown or run until it works again.
 - **Images of deleted sessions stay** for now. Each session lists the ones it needs, so a clean-up can be added later.
 
+## Host
+
+- **Clients start it** when there's none, and it outlives them. A folder can have only one host. When several start at once, one wins and the others end.
+- **Each open session has a thread of its own** with its agent. A slow disk holds up only that session, and so does a crash: the session is opened again from the disk. After a minute without work and without anyone watching, it's closed.
+- **Clients never wait for work.** Threads that do nothing else serve them. Models, tools and files use others.
+- **Each step has the same order:** save, start what follows, tell all clients, answer the one that asked. So a client that has an answer has already seen everything that led to it.
+- **Host and clients compute the same state,** because both apply the same actions with AHP's own reducers. Turns from the disk are built by the same rules, and a test compares both with random conversations.
+- **Only the newest turn stays in memory.** Clients get as many turns as they ask for, and older ones in pages. Outputs of more than 2 KB are only sent when somebody wants to see them.
+- **After a lost connection** a client gets what it has missed. If that's too much, or if the host was restarted, it gets fresh states instead. Requests without an answer are sent again, and the host does each of them once.
+- **When the host ends,** running commands have 28 seconds to stop. The agents go on when it starts again.
+- **Who can connect** and what Kedge adds to AHP is in [ahp.md](ahp.md).
+
 ## Extensions
 
 Extensions can add agent tools, loop hooks, commands, panels, transcript renderers, themes and keybindings.
@@ -197,7 +211,7 @@ Real histories branch, contain unfinished tool calls and embed images, so the im
 ## Remote control
 
 - Pairing uses a one-time code. Each device then has its own key, set to full control or view only, which can be revoked.
-- AHP doesn't cover host restarts, duplicate requests, device permissions or efficient loading of huge histories. Kedge adds these as clearly named protocol extensions.
+- AHP doesn't cover host restarts, duplicate requests or device permissions. Kedge adds these as clearly named [protocol extensions](ahp.md#what-kedge-adds).
 - Network listening is off by default, always needs a key and rejects browser pages.
 - v1 connects over a private network such as Tailscale or a LAN. LAN traffic is encrypted with a key pinned during pairing.
 

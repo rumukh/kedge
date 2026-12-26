@@ -194,6 +194,14 @@ impl Drop for Rig {
             let _ = host.wait();
         }
         self.kill_started_hosts();
+        // For whoever wants to know what a test has done.
+        if let Some(folder) = env::var_os("KEDGE_KEEP_LOGS") {
+            let test = thread::current()
+                .name()
+                .unwrap_or("test")
+                .replace("::", "-");
+            fs::write(Path::new(&folder).join(format!("{test}.log")), self.log()).unwrap();
+        }
         if thread::panicking() {
             let log = self.log();
             let lines: Vec<&str> = log.lines().collect();

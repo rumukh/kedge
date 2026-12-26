@@ -535,9 +535,6 @@ fn check(world: World, seen: &[Witness]) {
     }
     assert!(ledger.is_empty(), "nobody has asked for these: {ledger:?}");
     let log = world.rig.log();
-    if let Ok(path) = env::var("KEDGE_KEEP_LOG") {
-        fs::write(path, &log).unwrap();
-    }
     let crashes: Vec<&str> = log
         .lines()
         .filter(|line| line.contains(" ERROR "))
