@@ -24,6 +24,7 @@ use tokio::sync::oneshot;
 use crate::{
     arguments, failure,
     process::{self, End, Finished, Stop, Variables},
+    trust::{OwnSettings, UNTRUSTED},
 };
 
 mod output;
@@ -43,6 +44,7 @@ const DEFAULT_LIMIT: Duration = Duration::from_secs(600);
 pub struct Shell {
     spec: ToolSpec,
     interpreter: Arc<Interpreter>,
+    own_settings: OwnSettings,
 }
 
 #[derive(Deserialize)]
@@ -88,11 +90,11 @@ struct Snapshot {
 
 impl Shell {
     /// Uses PowerShell on Windows and bash everywhere else.
-    pub fn new() -> Result<Self, String> {
-        Ok(Self::with(Interpreter::find(variables())?))
+    pub fn new(own_settings: OwnSettings) -> Result<Self, String> {
+        Ok(Self::with(Interpreter::find(variables())?, own_settings))
     }
 
-    fn with(interpreter: Interpreter) -> Self {
+    fn with(interpreter: Interpreter, own_settings: OwnSettings) -> Self {
         process::no_error_dialogs();
         let description = format!(
             "Runs a command in {} and returns its output, including errors, and its exit code. \
@@ -123,6 +125,7 @@ impl Shell {
                 }),
             },
             interpreter: Arc::new(interpreter),
+            own_settings,
         }
     }
 
@@ -158,7 +161,7 @@ impl Tool for Shell {
         Ok(CallCheck {
             title,
             read_only: false,
-            needs_approval: (!place.trusted).then(|| "This folder isn't trusted.".into()),
+            needs_approval: (!place.trusted).then(|| UNTRUSTED.into()),
         })
     }
 

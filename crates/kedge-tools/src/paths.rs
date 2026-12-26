@@ -90,6 +90,30 @@ fn without_prefix(path: PathBuf) -> PathBuf {
     }
 }
 
+/// The form of an absolute path that may have more than 260 characters.
+#[cfg(windows)]
+pub fn with_prefix(path: &Path) -> std::ffi::OsString {
+    use std::{ffi::OsString, path::Prefix};
+
+    let mut parts = path.components();
+    let Some(Component::Prefix(prefix)) = parts.next() else {
+        return path.into();
+    };
+    let mut long = OsString::from(r"\\?\");
+    match prefix.kind() {
+        Prefix::Disk(_) => long.push(path),
+        Prefix::UNC(server, share) => {
+            long.push(r"UNC\");
+            long.push(server);
+            long.push(r"\");
+            long.push(share);
+            long.push(parts.as_path());
+        }
+        _ => return path.into(),
+    }
+    long
+}
+
 #[cfg(not(windows))]
 fn without_prefix(path: PathBuf) -> PathBuf {
     path
@@ -131,6 +155,7 @@ mod tests {
             (r"\\?\C:\a\nul", r"\\?\C:\a\nul"),
         ] {
             assert_eq!(without_prefix(long.into()), Path::new(short));
+            assert_eq!(with_prefix(Path::new(short)), long);
         }
     }
 
@@ -141,17 +166,7 @@ mod tests {
         fs::create_dir(root.join("inside")).unwrap();
         fs::create_dir(root.join("outside")).unwrap();
         let link = root.join("inside").join("link");
-        #[cfg(unix)]
-        std::os::unix::fs::symlink(root.join("outside"), &link).unwrap();
-        #[cfg(windows)]
-        {
-            // Unlike other links, this kind needs no special rights.
-            let made = std::process::Command::new("cmd")
-                .args(["/d", "/c", "mklink", "/j"])
-                .args([&link, &root.join("outside")])
-                .output();
-            assert!(made.unwrap().status.success());
-        }
+        crate::testing::link_folder(&root.join("outside"), &link);
         let expected = root.join("outside").join("new");
         assert_eq!(target(&link.join("new")).unwrap(), expected);
         // Windows takes `..` out before it looks at links.

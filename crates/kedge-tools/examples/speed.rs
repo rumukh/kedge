@@ -14,7 +14,7 @@ use kedge_core::{
     id::{ExecutionId, SessionId},
     tool::{Tool, ToolContext, ToolOutcome, Workplace},
 };
-use kedge_tools::Shell;
+use kedge_tools::Tools;
 use serde_json::{Value, json};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;

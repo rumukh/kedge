@@ -106,6 +106,21 @@ pub fn text(outcome: &ToolOutcome) -> String {
     text
 }
 
+/// Makes `link` lead to a folder.
+pub fn link_folder(folder: &Path, link: &Path) {
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(folder, link).unwrap();
+    #[cfg(windows)]
+    {
+        // Unlike other links, this kind needs no special rights.
+        let made = std::process::Command::new("cmd")
+            .args(["/d", "/c", "mklink", "/j"])
+            .args([link, folder])
+            .output();
+        assert!(made.unwrap().status.success());
+    }
+}
+
 #[derive(Default)]
 pub struct Memory(Mutex<HashMap<BlobId, Bytes>>);
 

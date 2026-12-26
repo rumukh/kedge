@@ -32,7 +32,11 @@ fn shells() -> Vec<Shell> {
     ];
     #[cfg(unix)]
     let all = [Interpreter::find(variables()).ok()];
-    let shells: Vec<Shell> = all.into_iter().flatten().map(Shell::with).collect();
+    let shells: Vec<Shell> = all
+        .into_iter()
+        .flatten()
+        .map(|interpreter| Shell::with(interpreter, OwnSettings::default()))
+        .collect();
     assert!(!shells.is_empty());
     shells
 }

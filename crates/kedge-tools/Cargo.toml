@@ -10,9 +10,12 @@ publish.workspace = true
 
 [dependencies]
 async-trait.workspace = true
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 kedge-core.workspace = true
+memchr = "2.8.4"
 serde.workspace = true
 serde_json.workspace = true
+similar = "3.3.0"
 tokio = { workspace = true, features = ["macros", "rt", "sync"] }
 
 [target.'cfg(windows)'.dependencies]
@@ -31,6 +34,7 @@ windows-sys = { version = "0.101.0", features = [
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2.192"
+rustix = { version = "1.1.7", features = ["fs"] }
 
 [dev-dependencies]
 bytes.workspace = true
