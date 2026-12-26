@@ -1,0 +1,615 @@
+//! Programs on Windows. What keeps them together is in [`job`].
+#![allow(unsafe_code)]
+
+use std::{
+    ffi::{OsStr, c_void},
+    io,
+    marker::PhantomData,
+    mem::{size_of, size_of_val, zeroed},
+    os::windows::{
+        ffi::OsStrExt,
+        io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle},
+    },
+    ptr::{null, null_mut},
+    sync::atomic::{AtomicU64, Ordering},
+    time::{Duration, Instant},
+};
+
+use windows_sys::Win32::{
+    Foundation::{
+        ERROR_IO_PENDING, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE, WAIT_FAILED,
+        WAIT_OBJECT_0, WAIT_TIMEOUT,
+    },
+    Security::SECURITY_ATTRIBUTES,
+    Storage::FileSystem::{
+        CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, PIPE_ACCESS_INBOUND,
+        PIPE_ACCESS_OUTBOUND, ReadFile, WriteFile,
+    },
+    System::{
+        Diagnostics::Debug::{
+            GetErrorMode, SEM_FAILCRITICALERRORS, SEM_NOGPFAULTERRORBOX, SEM_NOOPENFILEERRORBOX,
+            SetErrorMode,
+        },
+        IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED},
+        Pipes::{CreateNamedPipeW, PIPE_REJECT_REMOTE_CLIENTS},
+        Threading::{
+            CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateEventW,
+            CreateProcessW, DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT,
+            GetExitCodeProcess, INFINITE, InitializeProcThreadAttributeList,
+            PROC_THREAD_ATTRIBUTE_DESKTOP_APP_POLICY, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+            PROCESS_INFORMATION, ResumeThread, STARTF_USECOUNTCHARS, STARTF_USESTDHANDLES,
+            STARTUPINFOEXW, SetEvent, TerminateProcess, UpdateProcThreadAttribute,
+            WaitForMultipleObjects, WaitForSingleObject,
+        },
+    },
+};
+
+use super::{Channels, End, Finished, Launch, PATIENCE, PAUSE, Variables};
+
+mod job;
+use job::Family;
+
+/// PowerShell cuts tables off at the width of its console, even if nobody sees that one. The
+/// default of 120 cuts off many paths.
+const CONSOLE_SIZE: (u32, u32) = (200, 9000);
+
+/// How often to look for processes that have left the job of a program. Tests do it more often,
+/// because looking at the wrong moment once kept programs from starting.
+const LOOK_INTERVAL: Duration = Duration::from_millis(if cfg!(test) { 100 } else { 1000 });
+
+/// Dropping this ends the program and everything it has started.
+pub struct Running {
+    // Goes first, so that nothing uses the pipes any more when they close.
+    family: Family,
+    process: OwnedHandle,
+    message: OwnedHandle,
+    notes: Incoming,
+    output: Incoming,
+}
+
+impl Running {
+    pub fn start(launch: &Launch) -> io::Result<Running> {
+        let mut variables = launch.variables.clone();
+        let family = Family::new(&mut variables)?;
+        let input = open(&wide(OsStr::new("NUL")), GENERIC_READ)?;
+        let (message, their_message) = pipe(PIPE_ACCESS_OUTBOUND, GENERIC_READ)?;
+        // Some programs, such as those from Git for Windows, ask what kind of pipe they got.
+        let write = GENERIC_WRITE | FILE_READ_ATTRIBUTES;
+        let (notes, their_notes) = pipe(PIPE_ACCESS_INBOUND, write)?;
+        let (output, their_output) = pipe(PIPE_ACCESS_INBOUND, write)?;
+
+        // Without this list the program would also get what other threads happen to have open
+        // for their own programs.
+        let handles = [&input, &their_message, &their_notes, &their_output]
+            .map(|handle| handle.as_raw_handle());
+        let mut attributes = Attributes::new(&handles)?;
+
+        // SAFETY: Plain C structs for which all zeroes is a valid start.
+        let (mut startup, mut started): (STARTUPINFOEXW, PROCESS_INFORMATION) =
+            unsafe { (zeroed(), zeroed()) };
+        startup.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
+        startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES | STARTF_USECOUNTCHARS;
+        startup.StartupInfo.hStdInput = input.as_raw_handle();
+        startup.StartupInfo.hStdOutput = their_output.as_raw_handle();
+        startup.StartupInfo.hStdError = their_output.as_raw_handle();
+        startup.StartupInfo.dwXCountChars = CONSOLE_SIZE.0;
+        startup.StartupInfo.dwYCountChars = CONSOLE_SIZE.1;
+        startup.lpAttributeList = attributes.list();
+
+        let mut line = Vec::new();
+        quote(&mut line, launch.program);
+        let channels = Channels {
+            message: their_message.as_raw_handle() as usize,
+            notes: their_notes.as_raw_handle() as usize,
+        };
+        for argument in (launch.arguments)(channels) {
+            line.push(u16::from(b' '));
+            quote(&mut line, &argument);
+        }
+        line.push(0);
+        let program = wide(launch.program);
+        let folder = wide(launch.folder.as_os_str());
+        let variables = block(&variables);
+
+        // SAFETY: All strings end in a zero and outlive the call, and the command line is
+        // writable, as required. So do the attributes.
+        check(unsafe {
+            CreateProcessW(
+                program.as_ptr(),
+                line.as_mut_ptr(),
+                null(),
+                null(),
+                1,
+                EXTENDED_STARTUPINFO_PRESENT
+                    | CREATE_UNICODE_ENVIRONMENT
+                    | CREATE_NO_WINDOW
+                    | CREATE_SUSPENDED,
+                variables.as_ptr().cast(),
+                folder.as_ptr(),
+                (&raw const startup).cast(),
+                &mut started,
+            )
+        })?;
+        // SAFETY: The call succeeded, so both handles are valid and ours.
+        let (process, thread) = unsafe {
+            (
+                OwnedHandle::from_raw_handle(started.hProcess),
+                OwnedHandle::from_raw_handle(started.hThread),
+            )
+        };
+        // It hasn't run yet. Windows could also create it inside the job, but refuses that for
+        // programs from the Store.
+        if let Err(error) = family.add(&process) {
+            // SAFETY: The handle is valid.
+            unsafe { TerminateProcess(process.as_raw_handle(), 1) };
+            return Err(error);
+        }
+        // SAFETY: The handle is valid.
+        unsafe { ResumeThread(thread.as_raw_handle()) };
+        Ok(Running {
+            family,
+            process,
+            message,
+            notes: Incoming::new(notes)?,
+            output: Incoming::new(output)?,
+        })
+    }
+
+    /// Whether the program is still there.
+    pub fn is_alive(&self) -> bool {
+        // SAFETY: The handle is valid for as long as `self` lives.
+        unsafe { WaitForSingleObject(self.process.as_raw_handle(), 0) == WAIT_TIMEOUT }
+    }
+
+    #[cfg(test)]
+    pub fn kill(&mut self) {
+        self.family.end();
+    }
+
+    /// Sends the program its message and waits until it has ended. Then ends what it left behind.
+    ///
+    /// `output` gets the output as it comes, and `None` when there's nothing new for a moment.
+    /// `code` sees all notes so far. If it returns an exit code, the program is ended right away
+    /// instead of waiting until it has cleaned up behind itself.
+    pub fn finish(
+        mut self,
+        message: &[u8],
+        limit: Duration,
+        stop: &Stop,
+        code: impl Fn(&[u8]) -> Option<i32>,
+        mut output: impl FnMut(Option<&[u8]>),
+    ) -> io::Result<Finished> {
+        let deadline = Instant::now() + limit;
+        let mut next_look = Instant::now() + LOOK_INTERVAL;
+        self.family.begin();
+        let mut notes = Vec::new();
+        let message = Outgoing::start(&self.message, message)?;
+        self.notes.start();
+        self.output.start();
+        let mut quiet = true;
+
+        let end = loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break End::TimedOut;
+            }
+            let mut wait = next_look.saturating_duration_since(Instant::now());
+            if wait.is_zero() {
+                // They'll be ended with the others anyway. But if this process is killed before
+                // that, only those that were found end with it.
+                self.family.look_for_strays(true);
+                next_look = Instant::now() + LOOK_INTERVAL;
+                wait = LOOK_INTERVAL;
+            }
+            if !quiet {
+                wait = wait.min(PAUSE);
+            }
+            // If several are ready, the first one wins. A program that floods us with output
+            // can't keep us from noticing the others.
+            let mut handles = vec![self.process.as_raw_handle(), stop.0.as_raw_handle()];
+            handles.extend(self.notes.event());
+            handles.extend(self.output.event());
+            match wait_for_any(&handles, wait.min(left))? {
+                None if !quiet => {
+                    quiet = true;
+                    output(None);
+                }
+                None => {}
+                Some(0) => {
+                    let mut code = 0;
+                    // SAFETY: A valid handle and a valid place to write to.
+                    check(unsafe { GetExitCodeProcess(self.process.as_raw_handle(), &mut code) })?;
+                    break End::Exited(code.cast_signed());
+                }
+                Some(1) => break End::Stopped,
+                Some(2) if self.notes.event().is_some() => {
+                    self.notes.take(|bytes| notes.extend_from_slice(bytes));
+                    if let Some(code) = code(&notes) {
+                        break End::Exited(code);
+                    }
+                }
+                Some(_) => {
+                    quiet = false;
+                    self.output.take(|bytes| output(Some(bytes)));
+                }
+            }
+        };
+        drop(message);
+        let survivors = !self.family.end();
+
+        // Everything that was written is in the pipes by now. This doesn't wait until they're
+        // closed, because another thread may have started a program at the wrong moment, which
+        // then got a copy of the other end.
+        while self.notes.is_ready() {
+            self.notes.take(|bytes| notes.extend_from_slice(bytes));
+        }
+        while self.output.is_ready() {
+            self.output.take(|bytes| output(Some(bytes)));
+        }
+        output(None);
+        Ok(Finished {
+            end,
+            notes,
+            survivors,
+        })
+    }
+}
+
+/// Interrupts [`Running::finish`] from another thread.
+pub struct Stop(OwnedHandle);
+
+impl Stop {
+    pub fn new() -> io::Result<Stop> {
+        event().map(Stop)
+    }
+
+    pub fn fire(&self) {
+        // SAFETY: The handle is valid for as long as `self` lives.
+        unsafe { SetEvent(self.0.as_raw_handle()) };
+    }
+}
+
+/// Makes Windows report errors to the program that caused them, instead of opening a dialog and
+/// waiting for someone to close it. Programs started from now on inherit that. Without it, a
+/// program that lacks a DLL would hang until its time is up.
+pub fn no_error_dialogs() {
+    // SAFETY: These only read and set flags of this process.
+    unsafe {
+        SetErrorMode(
+            GetErrorMode()
+                | SEM_FAILCRITICALERRORS
+                | SEM_NOGPFAULTERRORBOX
+                | SEM_NOOPENFILEERRORBOX,
+        )
+    };
+}
+
+/// Our end of a pipe that a program writes to.
+struct Incoming {
+    pipe: OwnedHandle,
+    transfer: Transfer,
+    is_open: bool,
+}
+
+impl Incoming {
+    fn new(pipe: OwnedHandle) -> io::Result<Incoming> {
+        Ok(Incoming {
+            pipe,
+            transfer: Transfer::new(vec![0; 64 * 1024])?,
+            is_open: true,
+        })
+    }
+
+    /// Signalled once something has arrived.
+    fn event(&self) -> Option<HANDLE> {
+        (self.is_open && self.transfer.is_pending).then(|| self.transfer.event.as_raw_handle())
+    }
+
+    fn is_ready(&self) -> bool {
+        self.event().is_some_and(|event| {
+            // SAFETY: The handle is valid for as long as `self` lives.
+            unsafe { WaitForSingleObject(event, 0) == WAIT_OBJECT_0 }
+        })
+    }
+
+    fn start(&mut self) {
+        let transfer = &mut self.transfer;
+        // SAFETY: The handle is open. The buffer and the structure are on the heap, and
+        // `Transfer` keeps them until Windows is done with them.
+        let started = unsafe {
+            ReadFile(
+                self.pipe.as_raw_handle(),
+                transfer.buffer.as_mut_ptr(),
+                transfer.buffer.len() as u32,
+                null_mut(),
+                &mut *transfer.state,
+            )
+        };
+        transfer.is_pending = started != 0 || last_error() == ERROR_IO_PENDING;
+        self.is_open = transfer.is_pending;
+    }
+
+    /// Hands over what has arrived and waits for more. Only call this once the event is signalled.
+    fn take(&mut self, receive: impl FnOnce(&[u8])) {
+        match self.transfer.result(&self.pipe) {
+            Some(length) => {
+                receive(&self.transfer.buffer[..length]);
+                self.start();
+            }
+            // The other end is closed.
+            None => self.is_open = false,
+        }
+    }
+}
+
+impl Drop for Incoming {
+    fn drop(&mut self) {
+        self.transfer.cancel(&self.pipe);
+    }
+}
+
+/// A message on its way to a program. It doesn't matter if it never arrives, because that means
+/// that the program has ended.
+struct Outgoing<'a> {
+    pipe: &'a OwnedHandle,
+    transfer: Transfer,
+}
+
+impl<'a> Outgoing<'a> {
+    fn start(pipe: &'a OwnedHandle, message: &[u8]) -> io::Result<Outgoing<'a>> {
+        let mut transfer = Transfer::new(message.to_vec())?;
+        // SAFETY: As in `Incoming::start`.
+        let started = unsafe {
+            WriteFile(
+                pipe.as_raw_handle(),
+                transfer.buffer.as_ptr(),
+                transfer.buffer.len() as u32,
+                null_mut(),
+                &mut *transfer.state,
+            )
+        };
+        transfer.is_pending = started != 0 || last_error() == ERROR_IO_PENDING;
+        Ok(Outgoing { pipe, transfer })
+    }
+}
+
+impl Drop for Outgoing<'_> {
+    fn drop(&mut self) {
+        self.transfer.cancel(self.pipe);
+    }
+}
+
+/// What Windows works on while a read or a write goes on. Whoever owns this has to call `cancel`
+/// before dropping it.
+struct Transfer {
+    buffer: Vec<u8>,
+    state: Box<OVERLAPPED>,
+    event: OwnedHandle,
+    is_pending: bool,
+}
+
+// SAFETY: `state` holds a handle and no pointer into any thread's own memory.
+unsafe impl Send for Transfer {}
+
+impl Transfer {
+    fn new(buffer: Vec<u8>) -> io::Result<Transfer> {
+        let event = event()?;
+        let state = Box::new(OVERLAPPED {
+            hEvent: event.as_raw_handle(),
+            ..OVERLAPPED::default()
+        });
+        Ok(Transfer {
+            buffer,
+            state,
+            event,
+            is_pending: false,
+        })
+    }
+
+    /// Waits for the end and returns the number of bytes, or `None` if it failed.
+    fn result(&mut self, pipe: &OwnedHandle) -> Option<usize> {
+        let mut length = 0;
+        // SAFETY: The handle is open, and `state` belongs to an operation on it.
+        let worked =
+            unsafe { GetOverlappedResult(pipe.as_raw_handle(), &*self.state, &mut length, 1) };
+        self.is_pending = false;
+        (worked != 0).then_some(length as usize)
+    }
+
+    fn cancel(&mut self, pipe: &OwnedHandle) {
+        if self.is_pending {
+            // SAFETY: As in `result`, which then waits until Windows no longer uses the buffer.
+            unsafe { CancelIoEx(pipe.as_raw_handle(), &*self.state) };
+            self.result(pipe);
+        }
+    }
+}
+
+/// Settings for a new process. `'a` keeps the handles alive, because Windows only stores a pointer
+/// to them.
+struct Attributes<'a> {
+    list: Vec<usize>,
+    handles: PhantomData<&'a [RawHandle]>,
+}
+
+impl<'a> Attributes<'a> {
+    /// The new process gets these handles and no others.
+    fn new(handles: &'a [RawHandle]) -> io::Result<Attributes<'a>> {
+        // If the program is from the Store, its children stay with it instead of leaving its job
+        // and ours. For other programs this changes nothing. The number is Microsoft's
+        // PROCESS_CREATION_DESKTOP_APP_BREAKAWAY_DISABLE_PROCESS_TREE.
+        static KEEP_CHILDREN: u32 = 2;
+
+        let mut size = 0;
+        // SAFETY: Without a list, the call only reports the size it needs.
+        unsafe { InitializeProcThreadAttributeList(null_mut(), 2, 0, &mut size) };
+        let mut list = vec![0usize; size.div_ceil(size_of::<usize>())];
+        // SAFETY: The buffer has the requested size and the alignment of a pointer.
+        check(unsafe {
+            InitializeProcThreadAttributeList(list.as_mut_ptr().cast(), 2, 0, &mut size)
+        })?;
+        let mut attributes = Attributes {
+            list,
+            handles: PhantomData,
+        };
+        attributes.set(PROC_THREAD_ATTRIBUTE_HANDLE_LIST, handles)?;
+        attributes.set(PROC_THREAD_ATTRIBUTE_DESKTOP_APP_POLICY, &KEEP_CHILDREN)?;
+        Ok(attributes)
+    }
+
+    fn set<T: ?Sized>(&mut self, attribute: u32, value: &'a T) -> io::Result<()> {
+        // SAFETY: The list was initialised in `new`. Pointer and size describe `value`, which
+        // outlives the list.
+        check(unsafe {
+            UpdateProcThreadAttribute(
+                self.list(),
+                0,
+                attribute as usize,
+                (&raw const *value).cast(),
+                size_of_val(value),
+                null_mut(),
+                null(),
+            )
+        })
+    }
+
+    fn list(&mut self) -> *mut c_void {
+        self.list.as_mut_ptr().cast()
+    }
+}
+
+impl Drop for Attributes<'_> {
+    fn drop(&mut self) {
+        // SAFETY: Initialised in `new` and not used afterwards.
+        unsafe { DeleteProcThreadAttributeList(self.list()) };
+    }
+}
+
+/// Our end can be waited for together with other things. The other one is an ordinary pipe that a
+/// program inherits. An anonymous pipe can't do the first part, so this one has a name.
+fn pipe(direction: u32, their_access: u32) -> io::Result<(OwnedHandle, OwnedHandle)> {
+    static NUMBER: AtomicU64 = AtomicU64::new(0);
+    let number = NUMBER.fetch_add(1, Ordering::Relaxed);
+    let name = format!(r"\\.\pipe\kedge-tools-{}-{number}", std::process::id());
+    let name = wide(OsStr::new(&name));
+    const SIZE: u32 = 64 * 1024;
+    // SAFETY: The name ends in a zero, and the last argument may be null. The flag makes the call
+    // fail if someone else already uses the name.
+    let ours = own(unsafe {
+        CreateNamedPipeW(
+            name.as_ptr(),
+            direction | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE,
+            PIPE_REJECT_REMOTE_CLIENTS,
+            1,
+            SIZE,
+            SIZE,
+            0,
+            null(),
+        )
+    })?;
+    // There's only one place, so this fails if someone else was faster.
+    let theirs = open(&name, their_access)?;
+    Ok((ours, theirs))
+}
+
+/// Opens something that a program may inherit.
+fn open(name: &[u16], access: u32) -> io::Result<OwnedHandle> {
+    let security = SECURITY_ATTRIBUTES {
+        nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: null_mut(),
+        bInheritHandle: 1,
+    };
+    // SAFETY: The name ends in a zero, and `security` outlives the call.
+    own(unsafe {
+        CreateFileW(
+            name.as_ptr(),
+            access,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            &security,
+            OPEN_EXISTING,
+            0,
+            null_mut(),
+        )
+    })
+}
+
+/// It stays signalled until something else is started with it.
+fn event() -> io::Result<OwnedHandle> {
+    // SAFETY: Default security and no name.
+    own(unsafe { CreateEventW(null(), 1, 0, null()) })
+}
+
+/// Returns the position of the first handle that's signalled, or `None` if the time runs out.
+fn wait_for_any(handles: &[HANDLE], limit: Duration) -> io::Result<Option<usize>> {
+    // Rounded up, or the last millisecond would become a busy loop.
+    let limit = limit.as_micros().div_ceil(1000);
+    let limit = u32::try_from(limit).unwrap_or(INFINITE - 1);
+    // SAFETY: Pointer and length describe `handles`, all of which the caller keeps open.
+    match unsafe { WaitForMultipleObjects(handles.len() as u32, handles.as_ptr(), 0, limit) } {
+        WAIT_TIMEOUT => Ok(None),
+        WAIT_FAILED => Err(io::Error::last_os_error()),
+        position => Ok(Some((position - WAIT_OBJECT_0) as usize)),
+    }
+}
+
+/// Adds an argument the way that C programs and .NET take a command line apart again.
+fn quote(line: &mut Vec<u16>, argument: &OsStr) {
+    const QUOTE: u16 = b'"' as u16;
+    const BACKSLASH: u16 = b'\\' as u16;
+    line.push(QUOTE);
+    let mut backslashes = 0;
+    for unit in argument.encode_wide() {
+        match unit {
+            BACKSLASH => backslashes += 1,
+            // Backslashes only count as special in front of a quote.
+            QUOTE => {
+                line.extend(std::iter::repeat_n(BACKSLASH, backslashes + 1));
+                backslashes = 0;
+            }
+            _ => backslashes = 0,
+        }
+        line.push(unit);
+    }
+    line.extend(std::iter::repeat_n(BACKSLASH, backslashes));
+    line.push(QUOTE);
+}
+
+fn block(variables: &Variables) -> Vec<u16> {
+    let mut block = Vec::new();
+    for (name, value) in variables.iter() {
+        block.extend(name.encode_wide());
+        block.push(u16::from(b'='));
+        block.extend(value.encode_wide());
+        block.push(0);
+    }
+    block.push(0);
+    block
+}
+
+fn wide(text: &OsStr) -> Vec<u16> {
+    text.encode_wide().chain([0]).collect()
+}
+
+fn own(handle: HANDLE) -> io::Result<OwnedHandle> {
+    if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: Only used on handles that Windows has just created for us.
+    Ok(unsafe { OwnedHandle::from_raw_handle(handle) })
+}
+
+fn check(result: i32) -> io::Result<()> {
+    if result == 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+fn last_error() -> u32 {
+    io::Error::last_os_error()
+        .raw_os_error()
+        .unwrap_or(0)
+        .cast_unsigned()
+}

@@ -1,0 +1,152 @@
+//! Takes command lines for `cmd` apart. In PowerShell, `cmd /c "rd /s /q ..."` is a common way to
+//! delete a folder that resists.
+
+use std::mem;
+
+use super::{Command, Piece, Reader, Step, Word};
+
+pub fn parse(script: &str) -> Vec<Step> {
+    let mut reader = Reader::new(script);
+    let mut steps = Vec::new();
+    let mut commands = Vec::new();
+    let mut command = Command::default();
+    loop {
+        reader.eat_while(|char| " \t\r,;=@()".contains(char));
+        let Some(next) = reader.peek() else {
+            break;
+        };
+        match next {
+            '&' | '|' | '\n' => {
+                reader.next();
+                commands.extend(taken(&mut command).filter(|command| !is_harmless(command)));
+                if next != '|' || reader.eat("|") {
+                    steps.extend(taken(&mut commands).map(Step::Pipeline));
+                }
+            }
+            '<' | '>' => {
+                reader.next();
+                let appends = reader.eat(">");
+                if reader.eat("&") {
+                    reader.next();
+                    continue;
+                }
+                reader.eat_while(|char| char == ' ');
+                let target = word(&mut reader);
+                match next {
+                    '>' if appends => command.additions.push(target),
+                    '>' => command.outputs.push(target),
+                    _ => {}
+                }
+            }
+            _ => {
+                let word = word(&mut reader);
+                let text = word.as_text().unwrap_or_default().to_lowercase();
+                if reader.starts_with(">") && text.len() == 1 && text != "." {
+                    // `2>nul`
+                    continue;
+                }
+                if text == "else" {
+                    commands.extend(taken(&mut command).filter(|command| !is_harmless(command)));
+                    steps.extend(taken(&mut commands).map(Step::Pipeline));
+                    continue;
+                }
+                command.words.push(word);
+                if text == "do" || is_condition(&command.words) {
+                    // What comes next is a command of its own.
+                    command.words.clear();
+                }
+            }
+        }
+    }
+    commands.extend(taken(&mut command).filter(|command| !is_harmless(command)));
+    steps.extend(taken(&mut commands).map(Step::Pipeline));
+    steps
+}
+
+/// What has been collected, if there's anything.
+fn taken<T: Default + PartialEq>(collected: &mut T) -> Option<T> {
+    Some(mem::take(collected)).filter(|taken| *taken != T::default())
+}
+
+/// Without `/s`, `rd` only deletes empty folders and links.
+fn is_harmless(command: &Command) -> bool {
+    let mut words = command
+        .words
+        .iter()
+        .map(|word| word.as_text().unwrap_or_default().to_lowercase());
+    let program = words.next().unwrap_or_default();
+    ["rd", "rmdir"].contains(&&*program) && !words.any(|word| word == "/s")
+}
+
+/// Whether this is all of `if exist x`, `if not a==b` or something like it.
+fn is_condition(words: &[Word]) -> bool {
+    if words.len() > 5 {
+        return false;
+    }
+    let mut words = words
+        .iter()
+        .map(|word| word.as_text().unwrap_or_default().to_lowercase());
+    words.next().as_deref() == Some("if")
+        && words.filter(|word| word != "not" && word != "/i").count() == 2
+}
+
+fn word(reader: &mut Reader) -> Word {
+    let mut word = Word {
+        is_quoted: true,
+        ..Word::default()
+    };
+    let mut in_quotes = false;
+    while let Some(next) = reader.peek() {
+        if !in_quotes && " \t\r\n,;=&|<>()".contains(next) {
+            break;
+        }
+        reader.next();
+        match next {
+            '"' => in_quotes = !in_quotes,
+            '^' if !in_quotes => {
+                if let Some(next) = reader.next() {
+                    word.push(next);
+                }
+            }
+            '%' => {
+                let name = reader.eat_while(|char| char.is_alphanumeric() || "_()".contains(char));
+                word.pieces.push(if !name.is_empty() && reader.eat("%") {
+                    Piece::Variable(format!("env:{}", name.to_lowercase()))
+                } else {
+                    // The `%i` of a loop.
+                    Piece::Unknown(Vec::new())
+                });
+            }
+            _ => word.push(next),
+        }
+    }
+    word
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{super::show, *};
+
+    #[track_caller]
+    fn check(script: &str, expected: &str) {
+        assert_eq!(show(&parse(script)), expected, "{script}");
+    }
+
+    #[test]
+    fn commands_are_told_apart() {
+        check(
+            r#"cd /d "C:\a b" && rd /s /q x 2>nul & del y | z"#,
+            "cd /d C:\\a b\nrd /s /q x > nul\ndel y | z",
+        );
+        check("a ^& b > c 2>&1 >> d", "a & b > c >> d");
+        check(
+            r#"rd /s "%TEMP%\x" %i %ProgramFiles(x86)%\y"#,
+            r"rd /s $env:temp\x ? $env:programfiles(x86)\y",
+        );
+        check("if not exist x (rd /s y) else del z", "rd /s y\ndel z");
+        check("if a==b del c", "del c");
+        check("for /d %i in (a*) do rd /s %i", "rd /s ?");
+        check("rd a & b", "b");
+        check("", "");
+    }
+}

@@ -19,7 +19,9 @@ kedge-cli = { path = "crates/kedge-cli" }
 kedge-core = { path = "crates/kedge-core" }
 kedge-host = { path = "crates/kedge-host" }
 kedge-link = { path = "crates/kedge-link" }
+kedge-models = { path = "crates/kedge-models" }
 kedge-store = { path = "crates/kedge-store" }
+kedge-tools = { path = "crates/kedge-tools" }
 
 ahp = "1.1"
 ahp-types = "1.1"

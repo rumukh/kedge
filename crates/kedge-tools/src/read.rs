@@ -1,0 +1,459 @@
+//! The `read` tool.
+
+use std::{
+    io::{self, Read as _},
+    path::Path,
+    sync::Arc,
+};
+
+use async_trait::async_trait;
+use kedge_core::{
+    blob::Blobs,
+    message::Part,
+    tool::{CallCheck, Tool, ToolContext, ToolOutcome, ToolSpec, Workplace},
+};
+use memchr::memchr_iter;
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use crate::{Count, arguments, blocking, failure, files, image, paths, text::Encoding};
+
+/// How much text a model gets at once, in bytes. That's a long source file, and about 12,000
+/// tokens.
+const LARGEST: usize = 50_000;
+
+/// How much of a line it gets. Longer ones are data or generated code.
+const LONGEST_LINE: usize = 2000;
+
+/// Files that can't be read piece by piece must fit into memory.
+const LARGEST_WHOLE: u64 = 100 << 20;
+
+/// Up to this size it's worth reading a file to its end only to count its lines.
+const LARGEST_COUNTED: u64 = 1 << 30;
+
+pub struct Read {
+    spec: ToolSpec,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Arguments {
+    path: String,
+    offset: Option<Count>,
+    limit: Option<Count>,
+}
+
+impl Read {
+    pub fn new() -> Self {
+        Self {
+            spec: ToolSpec {
+                name: "read".into(),
+                description: format!(
+                    "Returns the text of a file, or shows you an image. At most {} KB of text \
+                     come at once, and a note says how to go on.",
+                    LARGEST / 1000
+                ),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "path": {
+                            "type": "string",
+                            "description": "Relative to the session's folder, or absolute.",
+                        },
+                        "offset": {
+                            "type": "integer",
+                            "description": "The first line to return. The file starts with line 1.",
+                        },
+                        "limit": {
+                            "type": "integer",
+                            "description": "How many lines to return at most.",
+                        },
+                    },
+                    "required": ["path"],
+                    "additionalProperties": false,
+                }),
+            },
+        }
+    }
+}
+
+#[async_trait]
+impl Tool for Read {
+    fn spec(&self) -> &ToolSpec {
+        &self.spec
+    }
+
+    fn check(&self, arguments_: &Value, place: &Workplace) -> Result<CallCheck, String> {
+        let Arguments { path, .. } = arguments(arguments_)?;
+        let path = paths::absolute(&place.folder, &path);
+        Ok(CallCheck {
+            title: format!("Read {}", paths::short(&path, &place.folder)),
+            read_only: true,
+            needs_approval: None,
+        })
+    }
+
+    async fn run(&self, arguments_: Value, context: ToolContext) -> ToolOutcome {
+        blocking(move || {
+            let arguments: Arguments = arguments(&arguments_)?;
+            let folder = &context.place.folder;
+            let path = paths::absolute(folder, &arguments.path);
+            read(&path, &arguments, &context.blobs)
+                .map_err(|problem| format!("{}: {problem}", paths::short(&path, folder)))
+        })
+        .await
+        .unwrap_or_else(failure)
+    }
+}
+
+fn read(path: &Path, arguments: &Arguments, blobs: &Arc<dyn Blobs>) -> Result<ToolOutcome, String> {
+    let (mut file, metadata) = files::open(path).map_err(files::explain)?;
+    let explain = |problem: io::Error| files::explain(problem);
+    let mut start = Vec::with_capacity(64 * 1024);
+    (&mut file)
+        .take(64 * 1024)
+        .read_to_end(&mut start)
+        .map_err(explain)?;
+
+    let whole = |mut start: Vec<u8>, mut file: std::fs::File| {
+        if metadata.len() > LARGEST_WHOLE {
+            return Err(format!("it's too large: {} MB", metadata.len() >> 20));
+        }
+        file.read_to_end(&mut start).map_err(explain)?;
+        Ok(start)
+    };
+    if let Some(format) = image::format(&start) {
+        let picture = image::prepare(whole(start, file)?, format)?;
+        let blob = blobs.write(&picture.bytes).map_err(explain)?;
+        return Ok(ToolOutcome {
+            parts: vec![
+                Part::Text(picture.note),
+                Part::Image {
+                    blob,
+                    media_type: picture.media_type.into(),
+                },
+            ],
+            ..ToolOutcome::default()
+        });
+    }
+
+    let encoding = Encoding::of(&start);
+    let mut excerpt = Excerpt::new(
+        arguments.offset.map_or(1, |offset| offset.0),
+        arguments.limit.map_or(usize::MAX, |limit| limit.0),
+    );
+    let binary = || {
+        format!(
+            "this isn't text, but {} bytes of something else",
+            metadata.len()
+        )
+    };
+    match encoding {
+        Encoding::Utf8 | Encoding::Utf8WithMark => {
+            if crate::text::is_binary(&start) {
+                return Err(binary());
+            }
+            excerpt.push(&start[encoding.mark().len()..]);
+            start.resize(256 * 1024, 0);
+            loop {
+                let length = file.read(&mut start).map_err(explain)?;
+                if length == 0 {
+                    break;
+                }
+                if excerpt.is_full && metadata.len() > LARGEST_COUNTED {
+                    excerpt.is_counted = false;
+                    break;
+                }
+                excerpt.push(&start[..length]);
+            }
+        }
+        Encoding::Utf16Little | Encoding::Utf16Big => {
+            let text = encoding.decode(whole(start, file)?).ok_or_else(binary)?;
+            excerpt.push(&text);
+        }
+    }
+    Ok(ToolOutcome {
+        parts: vec![Part::Text(excerpt.finish()?)],
+        ..ToolOutcome::default()
+    })
+}
+
+/// Takes some lines out of a text that comes in pieces, and counts all of them.
+struct Excerpt {
+    first: usize,
+    limit: usize,
+    text: Vec<u8>,
+    /// How many lines are in `text`.
+    lines: usize,
+    /// The length of the line that isn't complete yet, and how much of it isn't in `text`.
+    line: usize,
+    left_out: usize,
+    is_full: bool,
+    /// How many line ends there were, and whether something came after the last one.
+    ends: usize,
+    is_open: bool,
+    is_counted: bool,
+}
+
+impl Excerpt {
+    fn new(first: usize, limit: usize) -> Self {
+        Self {
+            first,
+            limit,
+            text: Vec::new(),
+            lines: 0,
+            line: 0,
+            left_out: 0,
+            is_full: false,
+            ends: 0,
+            is_open: false,
+            is_counted: true,
+        }
+    }
+
+    fn push(&mut self, mut piece: &[u8]) {
+        let Some(last) = piece.last() else {
+            return;
+        };
+        self.is_open = *last != b'\n';
+        // The number of line ends in front of the first line that's wanted.
+        let missing = (self.first - 1).saturating_sub(self.ends);
+        if missing > 0 {
+            let Some(at) = memchr_iter(b'\n', piece).nth(missing - 1) else {
+                self.ends += memchr_iter(b'\n', piece).count();
+                return;
+            };
+            self.ends += missing;
+            piece = &piece[at + 1..];
+        }
+        while !self.is_full && !piece.is_empty() {
+            let end = memchr::memchr(b'\n', piece);
+            let (line, rest) = piece.split_at(end.unwrap_or(piece.len()));
+            self.take(line);
+            piece = rest;
+            if end.is_some() {
+                piece = &piece[1..];
+                self.ends += 1;
+                self.end_line();
+                self.text.push(b'\n');
+                self.is_full = self.lines == self.limit || self.text.len() >= LARGEST;
+            }
+        }
+        self.ends += memchr_iter(b'\n', piece).count();
+    }
+
+    fn take(&mut self, part: &[u8]) {
+        let mut room = LONGEST_LINE.saturating_sub(self.line).min(part.len());
+        // Don't cut a character in two.
+        while room < part.len() && room > 0 && part[room] & 0xc0 == 0x80 {
+            room -= 1;
+        }
+        if self.left_out > 0 {
+            room = 0;
+        }
+        self.text.extend_from_slice(&part[..room]);
+        self.left_out += part.len() - room;
+        self.line += part.len();
+    }
+
+    fn end_line(&mut self) {
+        if self.left_out > 0 {
+            let note = format!("[... {} more bytes in this line]", self.left_out);
+            self.text.extend_from_slice(note.as_bytes());
+        } else if self.text.ends_with(b"\r") {
+            self.text.pop();
+        }
+        self.lines += 1;
+        self.line = 0;
+        self.left_out = 0;
+    }
+
+    fn finish(mut self) -> Result<String, String> {
+        if self.line > 0 {
+            self.end_line();
+        }
+        let total = self.ends + usize::from(self.is_open);
+        if total == 0 {
+            return Ok("[The file is empty.]".into());
+        }
+        if self.lines == 0 {
+            return Err(format!("the file has only {total} lines"));
+        }
+        let is_valid = str::from_utf8(&self.text).is_ok();
+        let mut text = String::from_utf8_lossy(&self.text).into_owned();
+        let last = self.first + self.lines - 1;
+        if self.first > 1 || last < total || !self.is_counted || !is_valid {
+            if !text.ends_with('\n') {
+                text.push('\n');
+            }
+            text.push('[');
+            if self.first > 1 || last < total || !self.is_counted {
+                text += &format!("Lines {} to {last}", self.first);
+                if self.is_counted {
+                    text += &format!(" of {total}");
+                }
+                text.push('.');
+                if last < total || !self.is_counted {
+                    text += &format!(" Go on with offset {}.", last + 1);
+                }
+            }
+            if !is_valid {
+                if !text.ends_with('[') {
+                    text.push(' ');
+                }
+                text += "The file isn't UTF-8, so some characters are missing.";
+            }
+            text.push(']');
+        }
+        Ok(text)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use super::*;
+    use crate::testing::{Session, text};
+
+    async fn read(session: &mut Session, arguments: Value) -> String {
+        let outcome = session.call(&Read::new(), arguments).await;
+        assert!(!outcome.is_error, "{}", text(&outcome));
+        text(&outcome)
+    }
+
+    #[tokio::test]
+    async fn text_comes_back_as_it_is() {
+        let mut session = Session::new();
+        let file = session.folder().join("ünï 日本.txt");
+        for (content, expected) in [
+            (&b"one\ntwo\n"[..], "one\ntwo\n"),
+            (b"no end", "no end"),
+            (b"\xef\xbb\xbfmark\r\nwindows\r\n", "mark\nwindows\n"),
+            (b"\xff\xfea\0\n\0\xe4\0", "a\nä"),
+            (b"", "[The file is empty.]"),
+            (b"\n", "\n"),
+            (
+                b"gr\xfcn\n",
+                "gr\u{fffd}n\n[The file isn't UTF-8, so some characters are missing.]",
+            ),
+        ] {
+            fs::write(&file, content).unwrap();
+            let result = read(&mut session, json!({ "path": "ünï 日本.txt" })).await;
+            assert_eq!(result, expected);
+            let result = read(&mut session, json!({ "path": file })).await;
+            assert_eq!(result, expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn long_files_come_in_parts() {
+        let mut session = Session::new();
+        // More than one piece of the file is read.
+        let lines: Vec<String> = (1..=60_000).map(|line| format!("line {line}\n")).collect();
+        fs::write(session.folder().join("a"), lines.concat()).unwrap();
+
+        let part = |first: usize, last: usize| lines[first - 1..last].concat();
+        let first = read(&mut session, json!({ "path": "a" })).await;
+        let last = first.matches("\nline ").count() + 1;
+        assert!((4000..6000).contains(&last));
+        let note = format!(
+            "[Lines 1 to {last} of 60000. Go on with offset {}.]",
+            last + 1
+        );
+        assert_eq!(first, part(1, last) + &note);
+
+        for (offset, limit, note) in [
+            (
+                30_000,
+                2,
+                "[Lines 30000 to 30001 of 60000. Go on with offset 30002.]",
+            ),
+            (59_999, 5, "[Lines 59999 to 60000 of 60000.]"),
+            // Some models write whole numbers like this.
+            (1, 1, "[Lines 1 to 1 of 60000. Go on with offset 2.]"),
+        ] {
+            let arguments = json!({ "path": "a", "offset": offset as f64, "limit": limit });
+            let last = (offset + limit - 1).min(60_000);
+            let result = read(&mut session, arguments).await;
+            assert_eq!(result, part(offset, last) + note);
+        }
+
+        let arguments = json!({ "path": "a", "offset": 60_001 });
+        let outcome = session.call(&Read::new(), arguments).await;
+        assert_eq!(text(&outcome), "a: the file has only 60000 lines");
+    }
+
+    #[tokio::test]
+    async fn long_lines_are_cut() {
+        let mut session = Session::new();
+        let content = format!("short\n{}\nend\n", "ü".repeat(300_000));
+        fs::write(session.folder().join("a"), content).unwrap();
+        let result = read(&mut session, json!({ "path": "a" })).await;
+        let expected = format!(
+            "short\n{}[... 598000 more bytes in this line]\nend\n",
+            "ü".repeat(1000)
+        );
+        assert_eq!(result, expected);
+    }
+
+    #[tokio::test]
+    async fn images_go_into_the_blobs() {
+        let mut session = Session::new();
+        let mut png = Vec::new();
+        ::image::RgbImage::new(3, 2)
+            .write_to(&mut io::Cursor::new(&mut png), ::image::ImageFormat::Png)
+            .unwrap();
+        // The content decides, not the name.
+        fs::write(session.folder().join("a.txt"), &png).unwrap();
+        let outcome = session.call(&Read::new(), json!({ "path": "a.txt" })).await;
+        let [Part::Text(note), Part::Image { blob, media_type }] = &*outcome.parts else {
+            panic!("{outcome:?}");
+        };
+        assert_eq!(
+            (note.as_str(), media_type.as_str()),
+            ("Image, 3 x 2 pixels", "image/png")
+        );
+        assert_eq!(session.blobs.read(blob).unwrap(), png);
+    }
+
+    #[tokio::test]
+    async fn problems_are_explained() {
+        let mut session = Session::new();
+        fs::write(session.folder().join("a.bin"), b"\x7fELF\0\x01").unwrap();
+        for (path, expected) in [
+            ("nowhere/a", "nowhere/a: it doesn't exist"),
+            (".", "it's a folder"),
+            (
+                "a.bin",
+                "a.bin: this isn't text, but 6 bytes of something else",
+            ),
+            // Windows fails when it's asked what this is.
+            if cfg!(windows) {
+                ("NUL", "")
+            } else {
+                ("/dev/zero", "isn't an ordinary file")
+            },
+        ] {
+            let outcome = session.call(&Read::new(), json!({ "path": path })).await;
+            let text = text(&outcome).replace('\\', "/");
+            assert!(
+                outcome.is_error && text.contains(expected),
+                "{path}: {text}"
+            );
+        }
+        let place = session.place(&Read::new());
+        for (arguments, expected) in [
+            (json!({}), "missing field `path`"),
+            (json!({ "path": "a", "lines": 3 }), "unknown field `lines`"),
+            (json!({ "path": "a", "offset": 0 }), "must be 1 or more"),
+            (
+                json!({ "path": "a", "limit": 1.5 }),
+                "must be a whole number",
+            ),
+        ] {
+            let problem = Read::new().check(&arguments, &place).unwrap_err();
+            assert!(problem.contains(expected), "{problem}");
+        }
+    }
+}

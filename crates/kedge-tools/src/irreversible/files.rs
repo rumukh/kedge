@@ -1,0 +1,375 @@
+//! Which files a program deletes or replaces.
+
+use super::{
+    UNKNOWN,
+    places::Harm,
+    programs::{find_option, is_option},
+    rules::words,
+    walk::MOST,
+};
+
+/// Returns the paths as they're given. `input` is what comes through the pipe.
+pub fn harms(name: &str, arguments: &[String], input: &[String]) -> Vec<(Harm, String)> {
+    use Harm::{Deletes, Opens, Replaces};
+
+    let has = |option| find_option(arguments, option).is_some();
+    // Windows programs don't care about the case.
+    let flag = |flag: &str| {
+        let mut arguments = arguments.iter();
+        arguments.position(|argument| argument.eq_ignore_ascii_case(flag))
+    };
+    let first = |count| arguments.iter().take(count).cloned().collect();
+    let parameters = Parameters::new(arguments);
+    let paths_or_input = || {
+        let paths = parameters.paths();
+        if paths.is_empty() {
+            input.to_vec()
+        } else {
+            paths
+        }
+    };
+
+    let (harm, paths): (Harm, Vec<String>) = match name {
+        "rm" | "unlink" | "shred" | "rimraf" | "del-cli" => {
+            (Deletes, plain(arguments, "-n -s --iterations --size"))
+        }
+        "find" if has("-delete") => (Deletes, found(arguments)),
+        "rsync" if arguments.iter().any(|it| it.starts_with("--del")) => {
+            let to = plain(arguments, RSYNC_VALUES).pop();
+            (Deletes, to.iter().map(|to| inside(to)).collect())
+        }
+        "robocopy" if flag("/mir").or(flag("/purge")).is_some() => {
+            let to = arguments.get(1);
+            (Deletes, to.iter().map(|to| inside(to)).collect())
+        }
+        "tee" if !has("-a") && !has("--append") => (Replaces, plain(arguments, "")),
+        "truncate" => (Replaces, plain(arguments, "-s -r --size --reference")),
+        "dd" => {
+            let files = arguments.iter().filter_map(|it| it.strip_prefix("of="));
+            (Replaces, files.map(Into::into).collect())
+        }
+        "sed" | "gsed" | "perl" => (Replaces, edited_in_place(arguments)),
+        "cp" | "mv" | "install" if !has("-n") && !has("--no-clobber") => {
+            let to = value(arguments, &["-t", "--target-directory"]);
+            let from = plain(
+                arguments,
+                "-t -S -m -o -g --target-directory --mode --suffix",
+            );
+            (Replaces, replaced_by(from, to))
+        }
+        "ln" if has("-f") || has("--force") => (Replaces, replaced_by(plain(arguments, ""), None)),
+        "curl" => (
+            Replaces,
+            Vec::from_iter(value(arguments, &["-o", "--output"])),
+        ),
+        "wget" => {
+            let to = value(arguments, &["-O", "--output-document"]);
+            (Replaces, Vec::from_iter(to))
+        }
+        "chmod" | "chown" | "chgrp" if has("-R") || has("--recursive") => {
+            // The first one says who may do what.
+            (
+                Opens,
+                plain(arguments, "").split_off(1.min(arguments.len())),
+            )
+        }
+        "icacls" if flag("/t").is_some() => (Opens, first(1)),
+        "takeown" if flag("/r").is_some() => {
+            let file = flag("/f").and_then(|at| arguments.get(at + 1));
+            (Opens, file.into_iter().cloned().collect())
+        }
+        "git" => return git(arguments),
+
+        "remove-item" => {
+            let mut paths = paths_or_input();
+            // `rd /s /q` works in `cmd`, and there these aren't paths.
+            paths.retain(|path| {
+                let name = path.strip_prefix('/').unwrap_or_default();
+                name.len() != 1 && name.chars().nth(1) != Some(':')
+            });
+            (Deletes, paths)
+        }
+        ".delete" | "[io.file]::delete" | "[io.directory]::delete" => (Deletes, arguments.into()),
+        "[microsoft.visualbasic.fileio.filesystem]::deletefile"
+        | "[microsoft.visualbasic.fileio.filesystem]::deletedirectory"
+            if flag("SendToRecycleBin").is_none() =>
+        {
+            (Deletes, first(1))
+        }
+        "clear-content" => (Replaces, paths_or_input()),
+        "set-content" | "out-file" | "tee-object" | "export-csv" | "export-clixml"
+        | "start-transcript"
+            if !parameters.has("append") && !parameters.has("noclobber") =>
+        {
+            (Replaces, parameters.paths().into_iter().take(1).collect())
+        }
+        "new-item" if parameters.has("force") => {
+            let is_folder = parameters
+                .get("itemtype")
+                .is_some_and(|kind| ["directory", "junction"].contains(&&*kind.to_lowercase()));
+            let mut paths = parameters.paths();
+            if is_folder {
+                paths.clear();
+            } else if let Some(name) = parameters.get("name") {
+                paths = paths.iter().map(|path| format!("{path}/{name}")).collect();
+            }
+            (Replaces, paths)
+        }
+        "copy-item" | "move-item" => {
+            let to = parameters.get("destination").map(Into::into);
+            (Replaces, replaced_by(parameters.paths(), to))
+        }
+        "invoke-webrequest" | "invoke-restmethod" => {
+            let to = parameters.get("outfile").map(Into::into);
+            (Replaces, Vec::from_iter(to))
+        }
+        "[io.file]::writealltext"
+        | "[io.file]::writealllines"
+        | "[io.file]::writeallbytes"
+        | "[io.file]::create" => (Replaces, first(1)),
+        "[io.file]::copy" | "[io.file]::move" | "[io.file]::replace" if arguments.len() > 2 => {
+            (Replaces, first(2).split_off(1))
+        }
+        _ => return Vec::new(),
+    };
+    paths.into_iter().map(|path| (harm, path)).collect()
+}
+
+const RSYNC_VALUES: &str = "-e -f -M --rsh --exclude --include --filter --exclude-from \
+     --include-from --files-from --log-file --partial-dir --backup-dir --max-delete --bwlimit";
+
+/// What git does to a folder that isn't saved in the repository.
+fn git(arguments: &[String]) -> Vec<(Harm, String)> {
+    let mut folder = String::from(".");
+    let mut rest = arguments;
+    while let [first, others @ ..] = rest {
+        if !is_option(first) {
+            break;
+        }
+        rest = others;
+        if ["-C", "--work-tree"].contains(&&**first)
+            && let [value, others @ ..] = rest
+        {
+            folder = join(&folder, value);
+            rest = others;
+        }
+    }
+    let has = |option| find_option(rest, option).is_some();
+    let is_forced = has("-f") || has("--force");
+    match *words("git", arguments) {
+        ["clean", ..] if is_forced && !has("-n") => vec![(Harm::Deletes, inside(&folder))],
+        ["worktree", "remove", worktree, ..] if is_forced => {
+            vec![(Harm::Deletes, join(&folder, worktree))]
+        }
+        ["reset", ..] if has("--hard") => vec![(Harm::Resets, folder)],
+        ["checkout", ..] if is_forced || rest.iter().any(|it| it == "--" || it == ".") => {
+            vec![(Harm::Resets, folder)]
+        }
+        ["restore", ..] if !has("--staged") => vec![(Harm::Resets, folder)],
+        _ => Vec::new(),
+    }
+}
+
+/// The arguments that aren't options. `values` are the options that take one more argument.
+pub fn plain(arguments: &[String], values: &str) -> Vec<String> {
+    let mut plain = Vec::new();
+    let mut arguments = arguments.iter();
+    while let Some(argument) = arguments.next() {
+        if argument == "--" {
+            plain.extend(arguments.by_ref().cloned());
+        } else if values.split(' ').any(|option| option == argument) {
+            arguments.next();
+        } else if !is_option(argument) {
+            plain.push(argument.clone());
+        }
+    }
+    plain
+}
+
+/// The value of an option, as in `-o value`, `-ovalue`, `--option value` or `--option=value`.
+pub fn value(arguments: &[String], names: &[&str]) -> Option<String> {
+    let mut arguments = arguments.iter();
+    while let Some(argument) = arguments.next() {
+        for name in names {
+            let Some(rest) = argument.strip_prefix(name) else {
+                continue;
+            };
+            if rest.is_empty() {
+                return arguments.next().cloned();
+            }
+            if let Some(value) = rest.strip_prefix('=') {
+                return Some(value.into());
+            }
+            if name.len() == 2 {
+                return Some(rest.into());
+            }
+        }
+        // `-sSLo value`
+        let is_last = |name: &&str| name.len() == 2 && argument.ends_with(&name[1..]);
+        if is_option(argument) && !argument.starts_with("--") && names.iter().any(is_last) {
+            return arguments.next().cloned();
+        }
+    }
+    None
+}
+
+/// Where `find` searches, or rather what it finds there.
+pub fn found(arguments: &[String]) -> Vec<String> {
+    let starts = arguments
+        .iter()
+        .skip_while(|argument| ["-H", "-L", "-P"].contains(&&***argument))
+        .take_while(|argument| !is_option(argument) && *argument != "(" && *argument != "!");
+    let starts: Vec<String> = starts.map(|start| inside(start)).collect();
+    if starts.is_empty() {
+        return vec![inside(".")];
+    }
+    starts
+}
+
+/// The files that `sed -i` or `perl -i` changes.
+fn edited_in_place(arguments: &[String]) -> Vec<String> {
+    let mut in_place = false;
+    let mut has_script = false;
+    let mut files = Vec::new();
+    let mut arguments = arguments.iter();
+    while let Some(argument) = arguments.next() {
+        if !is_option(argument) {
+            files.push(argument.clone());
+        } else if argument.starts_with("--") {
+            in_place |= argument.starts_with("--in-place");
+        } else if !argument.starts_with("-M") && !argument.starts_with("-I") {
+            in_place |= argument.contains('i');
+            if argument.ends_with(['e', 'f']) {
+                has_script = true;
+                arguments.next();
+            }
+        }
+    }
+    if !in_place {
+        return Vec::new();
+    }
+    files.into_iter().skip(usize::from(!has_script)).collect()
+}
+
+fn inside(folder: &str) -> String {
+    format!("{folder}/{UNKNOWN}")
+}
+
+fn join(folder: &str, path: &str) -> String {
+    let has_drive = path.chars().nth(1) == Some(':');
+    let is_absolute = path.starts_with(['/', '\\', '~', UNKNOWN]) || has_drive;
+    if is_absolute || folder == "." {
+        path.into()
+    } else {
+        format!("{folder}/{path}")
+    }
+}
+
+/// What copying or moving something may replace. Without a destination, it's the last one. If
+/// that's a folder, something in it is replaced.
+fn replaced_by(mut sources: Vec<String>, to: Option<String>) -> Vec<String> {
+    let to = to.or_else(|| {
+        if sources.len() > 1 {
+            sources.pop()
+        } else {
+            None
+        }
+    });
+    let Some(to) = to else {
+        return Vec::new();
+    };
+    let names = sources
+        .iter()
+        .filter_map(|source| source.rsplit(['/', '\\']).find(|name| !name.is_empty()))
+        .filter(|name| !name.contains([UNKNOWN, '*', '?']));
+    let mut paths: Vec<String> = names
+        .take(MOST)
+        .map(|name| format!("{to}/{name}"))
+        .collect();
+    paths.push(to);
+    paths
+}
+
+/// The arguments of a cmdlet.
+#[derive(Default)]
+pub struct Parameters<'a> {
+    pub plain: Vec<&'a str>,
+    /// Full names in small letters, with their values. Switches have none.
+    named: Vec<(&'static str, Option<&'a str>)>,
+}
+
+/// Those that can make a difference here.
+const SWITCHES: &str = "recurse force verbose debug whatif confirm append noclobber nonewline \
+     notypeinformation passthru container directory file hidden raw wait nonewwindow parent leaf \
+     leafbase resolve relative usebasicparsing";
+
+/// Those that take a value. Otherwise it would look like a path.
+const WITH_VALUES: &str = "path literalpath lp filepath destination destinationpath filter \
+     include exclude erroraction ea errorvariable ev warningaction wa informationaction infa \
+     progressaction outvariable ov outbuffer pipelinevariable variable stream credential encoding \
+     value itemtype type name target childpath additionalchildpath depth outfile uri method \
+     headers body contenttype delimiter inputobject command";
+
+impl<'a> Parameters<'a> {
+    pub fn new(arguments: &'a [String]) -> Self {
+        let mut parameters = Self::default();
+        let mut arguments = arguments.iter();
+        while let Some(argument) = arguments.next() {
+            if !is_option(argument) {
+                parameters.plain.push(argument);
+                continue;
+            }
+            let (name, given) = match argument[1..].split_once(':') {
+                Some((name, value)) => (name, Some(value)),
+                None => (&argument[1..], None),
+            };
+            let name = name.to_lowercase();
+            // Names may be cut short.
+            let find = |matches: &dyn Fn(&str) -> bool| {
+                let find = |names: &'static str| names.split_whitespace().find(|it| matches(it));
+                let switch = find(SWITCHES).map(|name| (name, false));
+                switch.or_else(|| find(WITH_VALUES).map(|name| (name, true)))
+            };
+            let known = find(&|known| known == name).or_else(|| find(&|it| it.starts_with(&name)));
+            let Some((name, has_value)) = known else {
+                continue;
+            };
+            let name = match name {
+                "literalpath" | "lp" | "filepath" => "path",
+                "destinationpath" => "destination",
+                "type" => "itemtype",
+                "ov" => "outvariable",
+                name => name,
+            };
+            let value = match given {
+                None if has_value => arguments.next().map(String::as_str),
+                given => given,
+            };
+            parameters.named.push((name, value));
+        }
+        parameters
+    }
+
+    pub fn get(&self, name: &str) -> Option<&'a str> {
+        let mut named = self.named.iter().filter(|(given, _)| *given == name);
+        named.find_map(|(_, value)| *value)
+    }
+
+    /// Whether a switch is on.
+    pub fn has(&self, name: &str) -> bool {
+        let mut named = self.named.iter();
+        named.any(|(given, value)| {
+            *given == name && !value.is_some_and(|value| value.eq_ignore_ascii_case("false"))
+        })
+    }
+
+    /// Everything that's a path, unless the cmdlet takes something else without a name.
+    pub fn paths(&self) -> Vec<String> {
+        let named = self.named.iter().filter(|(name, _)| *name == "path");
+        named
+            .filter_map(|(_, value)| *value)
+            .chain(self.plain.iter().copied())
+            .map(Into::into)
+            .collect()
+    }
+}

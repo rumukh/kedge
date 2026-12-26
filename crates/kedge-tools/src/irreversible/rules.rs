@@ -1,0 +1,620 @@
+//! Programs that can do something that can't be undone.
+//!
+//! A pattern lists what has to follow the program: words in this order, and options anywhere.
+//! `x*` stands for any word that starts like this, `*x` for one that ends like this, `...` for any
+//! number of words, and `!-x` for an option that must not be there. Alternatives have `|` in
+//! between.
+
+use super::programs::{find_option, is_option};
+
+struct Group {
+    does: &'static str,
+    /// Whether it's fine if it only concerns a server on this computer.
+    is_remote: bool,
+    /// Whether only a name says what it does. Then `deploy:local` or `release-dry-run` are fine.
+    is_guess: bool,
+    /// Names of programs, and patterns for their arguments.
+    rules: &'static [(&'static str, &'static str)],
+}
+
+const GROUPS: &[Group] = &[
+    Group {
+        does: "publishes something, and that can't be taken back",
+        is_remote: true,
+        is_guess: false,
+        rules: &[
+            ("npm pnpm bun", "publish"),
+            ("yarn", "publish | npm publish"),
+            ("lerna changeset changesets jsr deno", "publish"),
+            ("nx", "release publish | release !--skip-publish"),
+            ("semantic-release release-it np", ""),
+            ("cargo", "publish | release --execute | release -x"),
+            ("poetry uv flit hatch pdm maturin", "publish | upload"),
+            ("twine", "upload"),
+            ("setup.py", "... upload"),
+            ("gem", "push"),
+            ("dotnet", "nuget push"),
+            ("nuget choco", "push"),
+            (
+                "docker podman nerdctl buildah",
+                "push | image push | manifest push | compose push",
+            ),
+            (
+                "docker podman nerdctl",
+                "build --push | buildx build --push | buildx bake --push",
+            ),
+            ("crane regctl oras helm", "push"),
+            (
+                "mvn mvnw",
+                "... deploy | ... deploy:* | ... release:perform",
+            ),
+            (
+                "gradle gradlew",
+                "... publish | ... *:publish | ... publishAll*",
+            ),
+            (
+                "gradle gradlew",
+                "... publishPlugin* | ... publishToSonatype",
+            ),
+            ("vsce ovsx", "publish"),
+            ("pod", "trunk push"),
+            ("dart flutter", "pub publish"),
+            ("mix", "hex.publish"),
+            ("stack cabal luarocks conan anaconda", "upload"),
+            ("hf huggingface-cli", "upload"),
+            ("snapcraft", "upload | release | push"),
+            ("wingetcreate", "submit"),
+            (
+                "gh",
+                "release create !--draft !-d | release edit --draft=false",
+            ),
+            ("gh", "gist create --public | gist create -p"),
+            ("gh", "repo create --public | repo edit --visibility=public"),
+            ("glab", "release create"),
+            ("publish-module publish-script publish-psresource", ""),
+        ],
+    },
+    Group {
+        does: "sounds like it publishes something",
+        is_remote: true,
+        is_guess: true,
+        rules: &[
+            (
+                "npm pnpm yarn bun",
+                "run publish* | run release | run release:*",
+            ),
+            ("pnpm yarn bun", "publish:* | release | release:*"),
+            ("make just task rake", "publish* | ... publish"),
+            ("gh", "workflow run publish* | workflow run release*"),
+            (
+                "publish.sh publish.ps1 publish.py publish.js publish.mjs",
+                "",
+            ),
+            (
+                "release.sh release.ps1 release.py release.js release.mjs",
+                "",
+            ),
+        ],
+    },
+    Group {
+        does: "puts something online",
+        is_remote: true,
+        is_guess: false,
+        rules: &[
+            ("vercel now", "... --prod"),
+            ("netlify", "deploy --prod | deploy -p"),
+            (
+                "firebase wrangler fly flyctl eb serverless sls sam cdk azd",
+                "deploy | publish",
+            ),
+            ("wrangler", "pages deploy | versions deploy"),
+            ("gcloud", "app deploy | run deploy | functions deploy"),
+            ("amplify", "push | publish"),
+            ("az", "webapp up | webapp deploy | functionapp deploy"),
+            ("clasp", "push | deploy"),
+            ("gh-pages surge", ""),
+        ],
+    },
+    Group {
+        does: "sounds like it puts something online",
+        is_remote: true,
+        is_guess: true,
+        rules: &[
+            ("npm pnpm yarn bun", "run deploy*"),
+            ("pnpm yarn bun", "deploy:*"),
+            ("make just task rake", "deploy*"),
+            ("gh", "workflow run deploy*"),
+            ("deploy.sh deploy.ps1 deploy.py deploy.js deploy.mjs", ""),
+        ],
+    },
+    Group {
+        does: "changes things in the cloud without asking again",
+        is_remote: true,
+        is_guess: false,
+        rules: &[
+            (
+                "terraform tofu terragrunt",
+                "... apply -auto-approve | ... apply --auto-approve",
+            ),
+            ("pulumi", "up --yes | up -y"),
+        ],
+    },
+    Group {
+        does: "deletes something on a server",
+        is_remote: true,
+        is_guess: false,
+        rules: &[
+            (
+                "gh",
+                "repo delete | release delete | issue delete | gist delete | run delete",
+            ),
+            (
+                "gh",
+                "project delete | codespace delete | label delete | ruleset delete",
+            ),
+            (
+                "gh",
+                "variable delete | secret delete | release delete-asset",
+            ),
+            (
+                "glab",
+                "repo delete | project delete | release delete | issue delete",
+            ),
+            ("hub", "delete"),
+            ("npm pnpm vsce ovsx", "unpublish"),
+            ("yarn", "npm unpublish"),
+            ("cargo gem", "yank"),
+            ("dotnet", "nuget delete"),
+            ("nuget skopeo crane", "delete"),
+            ("hf huggingface-cli", "repo delete | repo-files delete"),
+            (
+                "az gcloud ibmcloud oci doctl hcloud scw linode-cli",
+                "... delete | ... purge",
+            ),
+            ("az", "... delete-*"),
+            ("doctl hcloud scw", "... destroy"),
+            ("aws", "s3 rb | s3 rm | s3 sync --delete"),
+            (
+                "aws",
+                "* delete-* | * terminate-* | * purge-* | * deregister-* | * destroy-*",
+            ),
+            ("gsutil", "rm | rb | rsync -d"),
+            ("gcloud", "storage rm"),
+            ("bq", "rm"),
+            ("azcopy", "remove | rm"),
+            ("rclone", "delete | purge | deletefile"),
+            ("s3cmd mc", "rm | rb | del"),
+            ("azd", "down"),
+            ("kubectl oc", "delete"),
+            ("helm", "uninstall | delete | del | un"),
+            ("eksctl kops", "delete"),
+            (
+                "terraform tofu terragrunt",
+                "... destroy | ... apply -destroy",
+            ),
+            ("pulumi", "destroy | stack rm | down"),
+            ("cdk", "destroy"),
+            ("sam amplify", "delete"),
+            ("serverless sls", "remove"),
+            (
+                "copilot",
+                "app delete | svc delete | env delete | job delete",
+            ),
+            ("fly flyctl", "... destroy | ... delete"),
+            ("heroku", "*:destroy | *:reset | *:remove | *:delete"),
+            ("vercel", "remove | rm | ... rm"),
+            ("netlify", "*:delete"),
+            ("firebase", "*:delete | *:destroy"),
+            ("wrangler", "... delete"),
+            ("railway", "down | ... delete"),
+            ("supabase", "... delete | db reset --linked"),
+            ("cloudflared", "tunnel delete"),
+            ("databricks snow", "... delete | ... drop"),
+            ("turso", "db destroy | group destroy"),
+            ("pscale neonctl neon op bw", "... delete"),
+            ("remove-githubrepository remove-sqldatabase", ""),
+            // The names in these modules say which cloud they're for.
+            (
+                "remove-az* remove-mg* remove-ad* remove-s3* remove-ec2* remove-rds*",
+                "",
+            ),
+            (
+                "remove-iam* remove-cfn* remove-lm* remove-ddb* remove-eks*",
+                "",
+            ),
+        ],
+    },
+    Group {
+        does: "deletes everything in the database",
+        is_remote: false,
+        is_guess: false,
+        rules: &[
+            (
+                "prisma",
+                "migrate reset | db push --accept-data-loss | db push --force-reset",
+            ),
+            (
+                "rails rake",
+                "db:drop | db:reset | db:purge | db:migrate:reset",
+            ),
+            (
+                "php",
+                "artisan migrate:fresh | artisan migrate:reset | artisan db:wipe",
+            ),
+            ("python", "manage.py flush | manage.py reset_db"),
+            ("sequelize sequelize-cli", "db:drop"),
+            ("typeorm", "schema:drop"),
+            ("dotnet", "ef database drop"),
+            ("mix", "ecto.drop | ecto.reset"),
+        ],
+    },
+    Group {
+        does: "deletes something that isn't part of the project",
+        is_remote: false,
+        is_guess: false,
+        rules: &[
+            ("wsl", "--unregister"),
+            (
+                "docker podman nerdctl",
+                "volume rm | volume prune | system prune --volumes",
+            ),
+            ("mkfs* wipefs diskpart", ""),
+            ("fdisk sfdisk sgdisk parted", "!-l !-p !--list"),
+            (
+                "format-volume clear-disk initialize-disk remove-partition clear-recyclebin",
+                "",
+            ),
+            ("vssadmin wbadmin", "delete"),
+            ("reg", "delete"),
+            ("remove-itemproperty remove-vm", ""),
+            ("crontab", "-r"),
+            ("userdel deluser groupdel remove-localuser", ""),
+            ("schtasks net", "/delete"),
+            ("sc", "delete"),
+            ("unregister-scheduledtask remove-service", ""),
+        ],
+    },
+    Group {
+        does: "deletes commits that nothing else leads to",
+        is_remote: false,
+        is_guess: false,
+        rules: &[
+            ("git", "reflog expire | reflog delete | filter-repo | prune"),
+            ("git", "gc --prune=now | gc --prune=all"),
+        ],
+    },
+    Group {
+        does: "shuts the computer down, and other programs may lose what isn't saved",
+        is_remote: false,
+        is_guess: false,
+        rules: &[
+            ("shutdown", "!-a !/a !-c"),
+            ("reboot poweroff halt restart-computer stop-computer", ""),
+            ("systemctl", "reboot | poweroff | halt"),
+        ],
+    },
+    Group {
+        does: "sends mail",
+        is_remote: false,
+        is_guess: false,
+        rules: &[("send-mailmessage", ""), ("git", "send-email")],
+    },
+];
+
+/// Options in front of the subcommand that take a value. Without knowing them, the value would
+/// look like the subcommand.
+const VALUES: &[(&str, &str)] = &[
+    (
+        "git",
+        "-C -c --git-dir --work-tree --namespace --exec-path --config-env",
+    ),
+    ("gh glab", "-R --repo --hostname"),
+    (
+        "npm pnpm yarn bun",
+        "--prefix -C --dir --cwd -w --workspace --filter -F --registry --tag",
+    ),
+    ("cargo", "-C -Z --config --color --manifest-path"),
+    (
+        "docker podman nerdctl",
+        "-c --context -H --host --config -l --log-level",
+    ),
+    (
+        "kubectl oc",
+        "-n --namespace --context --kubeconfig --cluster --user --token -s --server",
+    ),
+    ("helm", "-n --namespace --kube-context --kubeconfig"),
+    (
+        "aws",
+        "--profile --region --endpoint-url --output --ca-bundle",
+    ),
+    ("gcloud", "--project --account --configuration --format"),
+    ("az", "--subscription --output -o"),
+    ("make", "-C -f -j --directory --file"),
+    ("just task", "-d -f --justfile --working-directory --dir"),
+    ("mvn mvnw", "-f -pl -P -s"),
+    ("gradle gradlew", "-p -b --project-dir"),
+    ("redis-cli", "-h -p -a -n -u --user --pass"),
+    ("dropdb", "-h -p -U -O --host --port --username"),
+    ("mysqladmin", "-h -P -u --host --port --user"),
+    (
+        "vercel netlify wrangler firebase",
+        "--token -t --scope --cwd --project -P --site -s --env -e",
+    ),
+];
+
+/// Returns what a program does that can't be undone, and the part of its arguments that says so.
+pub fn look_up(program: &str, arguments: &[String]) -> Option<(String, &'static str)> {
+    let words = words(program, arguments);
+    let is_harmless = concerns_only_this_computer(arguments);
+    for group in GROUPS {
+        if group.is_remote && is_harmless {
+            continue;
+        }
+        for (programs, patterns) in group.rules {
+            if !programs.split(' ').any(|name| fits(program, name)) {
+                continue;
+            }
+            for pattern in patterns.split('|') {
+                if let Some(culprit) = matches(pattern, &words, arguments)
+                    && !(group.is_guess && is_for_practice(&culprit))
+                {
+                    return Some((culprit, group.does));
+                }
+            }
+        }
+    }
+    match program {
+        "git" => force_push(&words, arguments),
+        "gh" => {
+            let is_mutation = |argument: &String| {
+                let argument = argument.to_lowercase();
+                argument.contains("mutation") && argument.contains("delete")
+            };
+            let deletes = words.first() == Some(&"api")
+                && (sends_delete(arguments) || arguments.iter().any(is_mutation));
+            deletes.then(|| ("api".into(), "deletes something on GitHub"))
+        }
+        "curl" | "wget" | "http" | "https" | "xh" | "invoke-restmethod" | "invoke-webrequest" => {
+            // Without an address, nobody knows where it goes.
+            let is_known = arguments.iter().any(|argument| argument.contains('.'));
+            let deletes = is_known && !is_harmless && sends_delete(arguments);
+            deletes.then(|| ("DELETE".into(), "deletes something on a server"))
+        }
+        "rsync" => {
+            // The destination is the last one: `user@host:folder`.
+            let is_server = words.last().is_some_and(|to| {
+                to.split_once(':')
+                    .is_some_and(|(host, _)| host.len() > 1 && !host.contains('/'))
+            });
+            let option = arguments
+                .iter()
+                .find(|argument| argument.starts_with("--del"));
+            let option = option.filter(|_| is_server && !is_harmless)?;
+            Some((option.clone(), "deletes what's only on the server"))
+        }
+        "format" => {
+            let is_drive = |word: &&&str| word.len() == 2 && word.ends_with(':');
+            let drive = words.iter().find(is_drive)?;
+            Some(((*drive).into(), "deletes everything on that drive"))
+        }
+        _ => {
+            let culprit = drops_data(program, &words, arguments)?;
+            Some((culprit, "deletes data from a database"))
+        }
+    }
+}
+
+/// Whether it only says what it would do.
+pub fn is_only_a_test(arguments: &[String]) -> bool {
+    arguments.iter().any(|argument| {
+        let argument = argument.to_lowercase();
+        match argument.split_once(['=', ':']) {
+            Some(("--dry-run", value)) => !["false", "none", "0"].contains(&value),
+            Some(("-whatif", value)) => value == "true",
+            _ => [
+                "--dry-run",
+                "--dryrun",
+                "--dry",
+                "--what-if",
+                "-whatif",
+                "--help",
+                "--simulate",
+            ]
+            .contains(&&*argument),
+        }
+    })
+}
+
+/// Whether a server on this computer is meant.
+fn concerns_only_this_computer(arguments: &[String]) -> bool {
+    arguments.iter().any(|argument| {
+        [
+            "localhost",
+            "127.0.0.1",
+            "[::1]",
+            "0.0.0.0",
+            "docker-desktop",
+            "minikube",
+            "kind-",
+        ]
+        .iter()
+        .any(|local| argument.contains(local))
+    })
+}
+
+fn is_for_practice(name: &str) -> bool {
+    let mut parts = name.split([' ', ':', '-', '_', '.']);
+    parts.any(|part| ["local", "dry", "test", "check"].contains(&part))
+}
+
+/// The arguments without options and their values.
+pub fn words<'a>(program: &str, arguments: &'a [String]) -> Vec<&'a str> {
+    let values = VALUES
+        .iter()
+        .find(|(programs, _)| programs.split(' ').any(|name| name == program))
+        .map_or("", |(_, options)| options);
+    let mut words = Vec::new();
+    let mut arguments = arguments.iter();
+    while let Some(argument) = arguments.next() {
+        if values.split(' ').any(|option| option == argument) {
+            arguments.next();
+        } else if !is_option(argument) && !(program == "cargo" && argument.starts_with('+')) {
+            words.push(argument.as_str());
+        }
+    }
+    words
+}
+
+/// Whether a word is what a pattern asks for. Upper and lower case don't matter.
+fn fits(word: &str, wanted: &str) -> bool {
+    let (part, wanted) = if let Some(end) = wanted.strip_prefix('*') {
+        let start = word.len().checked_sub(end.len());
+        (start.and_then(|start| word.get(start..)), end)
+    } else if let Some(start) = wanted.strip_suffix('*') {
+        (word.get(..start.len()), start)
+    } else {
+        (Some(word), wanted)
+    };
+    part.is_some_and(|part| part.eq_ignore_ascii_case(wanted))
+}
+
+/// Returns the part of the arguments that the pattern is about.
+fn matches(pattern: &str, words: &[&str], arguments: &[String]) -> Option<String> {
+    let mut culprit = Vec::new();
+    let mut rest = words;
+    let mut skips = false;
+    for token in pattern.split_whitespace() {
+        if let Some(option) = token.strip_prefix('!') {
+            if find_option(arguments, option).is_some() {
+                return None;
+            }
+        } else if token == "..." {
+            skips = true;
+        } else if is_option(token) {
+            culprit.push(find_option(arguments, token)?);
+        } else if token.starts_with('/') {
+            let mut arguments = arguments.iter();
+            culprit.push(arguments.find(|argument| argument.eq_ignore_ascii_case(token))?);
+        } else {
+            let at = rest.iter().position(|word| fits(word, token))?;
+            if at > 0 && !skips {
+                return None;
+            }
+            culprit.push(rest[at]);
+            rest = &rest[at + 1..];
+        }
+    }
+    Some(culprit.join(" "))
+}
+
+fn force_push(words: &[&str], arguments: &[String]) -> Option<(String, &'static str)> {
+    let ["push", targets @ ..] = words else {
+        return None;
+    };
+    let at = arguments.iter().position(|argument| argument == "push")?;
+    let options = &arguments[at + 1..];
+    if find_option(options, "-n").is_some() {
+        return None;
+    }
+    const OVERWRITES: &str = "can remove commits from the server";
+    const DELETES: &str = "deletes branches or tags on the server";
+    for (option, does) in [
+        ("--force", OVERWRITES),
+        ("--force-with-lease", OVERWRITES),
+        ("-f", OVERWRITES),
+        ("--mirror", OVERWRITES),
+        ("--delete", DELETES),
+        ("-d", DELETES),
+        ("--prune", DELETES),
+    ] {
+        if let Some(option) = find_option(options, option) {
+            let option = option.split('=').next().unwrap_or_default();
+            return Some((format!("push {option}"), does));
+        }
+    }
+    // The first one is the server, and then come the branches.
+    let mut branches = targets.iter().skip(1);
+    let branch = branches.find(|branch| branch.starts_with(['+', ':']) && branch.len() > 1)?;
+    let does = if branch.starts_with('+') {
+        OVERWRITES
+    } else {
+        DELETES
+    };
+    Some((format!("push {branch}"), does))
+}
+
+/// Whether an HTTP request deletes something.
+fn sends_delete(arguments: &[String]) -> bool {
+    let mut arguments = arguments.iter();
+    while let Some(argument) = arguments.next() {
+        let lower = argument.to_lowercase();
+        let method = match &*lower {
+            "-x" | "--request" | "--method" | "-method" | "-custommethod" => {
+                arguments.next().map(|method| method.to_lowercase())
+            }
+            _ => ["--request=", "--method=", "-method:"]
+                .iter()
+                .find_map(|start| lower.strip_prefix(start))
+                .map(Into::into),
+        };
+        // `http DELETE example.com` and `curl -sXDELETE example.com`
+        if method.as_deref() == Some("delete")
+            || argument == "DELETE"
+            || is_option(argument) && argument.ends_with("XDELETE")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether a program deletes a whole database, or anything in one that's on another computer.
+/// Those for tests don't count.
+fn drops_data(program: &str, words: &[&str], arguments: &[String]) -> Option<String> {
+    let is_elsewhere = !concerns_only_this_computer(arguments)
+        && (arguments.iter().any(|argument| argument.contains("://"))
+            || ["-h", "--host", "-S", "-ServerInstance"]
+                .iter()
+                .any(|option| find_option(arguments, option).is_some()));
+    let is_test = |text: &str| {
+        ["test", "tmp", "temp"]
+            .iter()
+            .any(|part| text.contains(part))
+    };
+    match program {
+        "dropdb" => words
+            .first()
+            .filter(|name| !is_test(name))
+            .map(ToString::to_string),
+        "mysqladmin" if words.contains(&"drop") => Some("drop".into()),
+        "redis-cli" if is_elsewhere => {
+            let flush = words
+                .iter()
+                .find(|word| ["flushall", "flushdb"].contains(&&*word.to_lowercase()));
+            flush.map(ToString::to_string)
+        }
+        "psql" | "mysql" | "mariadb" | "sqlcmd" | "invoke-sqlcmd" | "clickhouse-client" => {
+            let text = arguments.join(" ").to_lowercase();
+            let words: Vec<&str> = text.split_whitespace().collect();
+            let drop = words
+                .windows(2)
+                .enumerate()
+                .find(|(at, pair)| match **pair {
+                    ["drop", "database" | "schema"] => {
+                        is_elsewhere || !words[at + 2..].iter().take(3).any(|name| is_test(name))
+                    }
+                    ["drop", "table" | "owned"] | ["truncate", _] | ["delete", "from"] => {
+                        is_elsewhere
+                    }
+                    _ => false,
+                });
+            drop.map(|(_, pair)| pair.join(" "))
+        }
+        "mongosh" | "mongo" if is_elsewhere => {
+            let mut arguments = arguments.iter();
+            let drops = arguments.any(|it| it.contains("dropDatabase") || it.contains(".drop("));
+            drops.then(|| "drop".into())
+        }
+        _ => None,
+    }
+}
