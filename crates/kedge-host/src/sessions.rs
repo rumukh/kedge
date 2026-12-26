@@ -1,0 +1,248 @@
+//! Which sessions have a thread at the moment.
+
+use std::{
+    collections::HashMap,
+    panic::{AssertUnwindSafe, catch_unwind},
+    sync::{
+        Arc, Condvar, Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        mpsc::{Sender, channel},
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+use ahp_types::state::SessionSummary;
+use kedge_core::id::SessionId;
+
+use crate::{
+    host::Host,
+    session::{Actor, Job},
+};
+
+/// A session that crashes this often in a row stays closed until someone needs it.
+const MOST_CRASHES: u32 = 3;
+const FORGET_CRASHES: Duration = Duration::from_secs(600);
+
+/// A job that takes longer than this is worth a line in the log.
+const SLOW_JOB: Duration = Duration::from_secs(10);
+
+/// Leads to the thread of a session.
+#[derive(Clone)]
+pub struct Inbox {
+    jobs: Sender<Job>,
+    /// How many jobs were sent. Counted before they are, so it's never too low.
+    sent: Arc<AtomicU64>,
+}
+
+impl Inbox {
+    /// Returns false if the thread is gone, and so is the job. Whoever waits for a reply is told.
+    pub fn send(&self, job: Job) -> bool {
+        self.sent.fetch_add(1, Ordering::SeqCst);
+        self.jobs.send(job).is_ok()
+    }
+}
+
+/// Shows from outside whether a thread gets on.
+pub struct Pulse {
+    received: AtomicU64,
+    /// When the current job has started, in milliseconds since `zero`. Zero if there's none.
+    busy_since: AtomicU64,
+    is_reported: AtomicBool,
+    zero: Instant,
+}
+
+impl Pulse {
+    fn new() -> Self {
+        Self {
+            received: AtomicU64::new(0),
+            busy_since: AtomicU64::new(0),
+            is_reported: AtomicBool::new(false),
+            zero: Instant::now(),
+        }
+    }
+
+    pub fn start(&self) {
+        self.received.fetch_add(1, Ordering::SeqCst);
+        let since = self.zero.elapsed().as_millis() as u64;
+        self.busy_since.store(since.max(1), Ordering::Relaxed);
+    }
+
+    pub fn end(&self) {
+        self.busy_since.store(0, Ordering::Relaxed);
+        self.is_reported.store(false, Ordering::Relaxed);
+    }
+
+    fn busy_for(&self) -> Option<Duration> {
+        match self.busy_since.load(Ordering::Relaxed) {
+            0 => None,
+            since => Some(
+                self.zero
+                    .elapsed()
+                    .saturating_sub(Duration::from_millis(since)),
+            ),
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct Sessions {
+    inner: Mutex<Inner>,
+    /// Somebody has left.
+    left: Condvar,
+}
+
+#[derive(Default)]
+struct Inner {
+    threads: HashMap<SessionId, Thread>,
+    crashes: HashMap<SessionId, (u32, Instant)>,
+}
+
+struct Thread {
+    inbox: Inbox,
+    pulse: Arc<Pulse>,
+    /// More current than what's in the store's list.
+    summary: Option<SessionSummary>,
+}
+
+impl Sessions {
+    fn lock(&self) -> MutexGuard<'_, Inner> {
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Gives a job to a session. If it has no thread, it gets one.
+    pub fn send(&self, host: &Arc<Host>, id: SessionId, job: Job) {
+        let mut inner = self.lock();
+        let thread = inner.threads.entry(id).or_insert_with(|| start(host, id));
+        // As long as the lock is held, the thread can't leave. But it may have crashed.
+        if !thread.inbox.send(job) {
+            inner.threads.remove(&id);
+        }
+    }
+
+    /// The same, but only if the session is open already.
+    pub fn tell(&self, id: SessionId, job: Job) {
+        if let Some(thread) = self.lock().threads.get(&id) {
+            thread.inbox.send(job);
+        }
+    }
+
+    pub fn tell_all(&self, job: impl Fn() -> Job) {
+        for thread in self.lock().threads.values() {
+            thread.inbox.send(job());
+        }
+    }
+
+    /// Whether the thread may end. Not if there's another job for it.
+    pub fn leave(&self, id: SessionId) -> bool {
+        let mut inner = self.lock();
+        let has_all = inner.threads.get(&id).is_none_or(|thread| {
+            let sent = thread.inbox.sent.load(Ordering::SeqCst);
+            sent == thread.pulse.received.load(Ordering::SeqCst)
+        });
+        if has_all {
+            inner.threads.remove(&id);
+            self.left.notify_all();
+        }
+        has_all
+    }
+
+    /// Waits until all threads have left. Returns false if it took too long.
+    pub fn wait_until_empty(&self, patience: Duration) -> bool {
+        let inner = self.lock();
+        let is_busy = |inner: &mut Inner| !inner.threads.is_empty();
+        let waited = self.left.wait_timeout_while(inner, patience, is_busy);
+        let (inner, _) = waited.unwrap_or_else(PoisonError::into_inner);
+        inner.threads.is_empty()
+    }
+
+    pub fn remember(&self, id: SessionId, summary: SessionSummary) {
+        if let Some(thread) = self.lock().threads.get_mut(&id) {
+            thread.summary = Some(summary);
+        }
+    }
+
+    pub fn forget(&self, id: SessionId) {
+        if let Some(thread) = self.lock().threads.get_mut(&id) {
+            thread.summary = None;
+        }
+    }
+
+    /// What all open sessions look like at the moment.
+    pub fn summaries(&self) -> HashMap<SessionId, SessionSummary> {
+        let inner = self.lock();
+        let threads = inner.threads.iter();
+        let summaries = threads.filter_map(|(id, thread)| Some((*id, thread.summary.clone()?)));
+        summaries.collect()
+    }
+
+    /// Writes into the log which threads don't get on.
+    pub fn report_slow_jobs(&self) {
+        for (session, thread) in &self.lock().threads {
+            let slow = thread.pulse.busy_for().filter(|time| *time > SLOW_JOB);
+            if let Some(time) = slow
+                && !thread.pulse.is_reported.swap(true, Ordering::Relaxed)
+            {
+                tracing::error!(%session, ?time, "a session has been busy with one job for long");
+            }
+        }
+    }
+
+    /// Everything about the session is on the disk, so it can simply be opened again. What was
+    /// running is lost.
+    fn crashed(&self, host: &Arc<Host>, id: SessionId, pulse: &Arc<Pulse>) {
+        let mut inner = self.lock();
+        // There may already be a new one.
+        let is_it = |thread: &Thread| Arc::ptr_eq(&thread.pulse, pulse);
+        if inner.threads.get(&id).is_some_and(is_it) {
+            inner.threads.remove(&id);
+        }
+        self.left.notify_all();
+        let (count, last) = inner.crashes.entry(id).or_insert((0, Instant::now()));
+        if last.elapsed() > FORGET_CRASHES {
+            *count = 0;
+        }
+        *count += 1;
+        *last = Instant::now();
+        let count = *count;
+        drop(inner);
+
+        if count > MOST_CRASHES {
+            tracing::error!(session = %id, "a session keeps crashing, so it stays closed");
+            return;
+        }
+        tracing::error!(session = %id, "a session has crashed, so it's opened again");
+        let host = host.clone();
+        host.clone().work.spawn(async move {
+            tokio::time::sleep(Duration::from_secs(1 << count)).await;
+            host.sessions.send(&host, id, Job::GoOn);
+        });
+    }
+}
+
+fn start(host: &Arc<Host>, id: SessionId) -> Thread {
+    let (jobs, received) = channel();
+    let inbox = Inbox {
+        jobs,
+        sent: Arc::new(AtomicU64::new(0)),
+    };
+    let pulse = Arc::new(Pulse::new());
+    let thread = Thread {
+        inbox: inbox.clone(),
+        pulse: pulse.clone(),
+        summary: None,
+    };
+    let host = host.clone();
+    let run = move || {
+        let actor = Actor::new(host.clone(), id, received, inbox);
+        if catch_unwind(AssertUnwindSafe(|| actor.run(&pulse))).is_err() {
+            host.sessions.crashed(&host, id, &pulse);
+        }
+    };
+    let name = format!("session {id}");
+    if let Err(error) = thread::Builder::new().name(name).spawn(run) {
+        // Everyone who sends it a job finds out.
+        tracing::error!(session = %id, %error, "couldn't start a thread");
+    }
+    thread
+}

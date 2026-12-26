@@ -689,7 +689,7 @@ fn start_host(program: &HostProgram, place: &Place) -> io::Result<Child> {
     }
     #[cfg(unix)]
     {
-        // The host then leaves our terminal by itself.
-        std::os::unix::process::CommandExt::process_group(&mut command(), 0).spawn()
+        // The host leaves our terminal by itself. It couldn't if it had its own group already.
+        command().spawn()
     }
 }

@@ -1,0 +1,699 @@
+//! One client: what it says, and who does it.
+//!
+//! Nothing in here waits for a session, a disk or a model. Whoever has the answer sends it. Only
+//! the first message is different, because nothing else can go on before it's answered.
+
+use std::{
+    borrow::Cow,
+    collections::{HashMap, HashSet},
+    io,
+    sync::Arc,
+    time::Duration,
+};
+
+use ahp_types::{
+    actions::{ActionOrigin, StateAction},
+    commands::{
+        CreateSessionParams, DispatchActionParams, DisposeSessionParams, FetchTurnsParams,
+        HostEnvironment, Implementation, InitializeParams, InitializeResult, ListSessionsParams,
+        PathStyle, ReconnectParams, ResourceReadParams, SubscribeParams, UnsubscribeParams,
+    },
+    common::Uri,
+    errors::{ahp_error_codes as ahp, json_rpc_error_codes as code},
+    state::Snapshot,
+    version::{SUPPORTED_PROTOCOL_VERSIONS, negotiate_protocol_version},
+};
+use futures_util::{
+    SinkExt, StreamExt,
+    stream::{SplitSink, SplitStream},
+};
+use kedge_core::id::SessionId;
+use kedge_link::{
+    extension::{self, Resume, TrustFolder, UseModel},
+    pipe::{Lines, Stream},
+};
+use serde::Serialize;
+use serde_json::{Value, json, value::RawValue};
+use tokio::{
+    io::{AsyncWriteExt, BufWriter, ReadHalf, WriteHalf},
+    net::TcpStream,
+    sync::oneshot,
+    time::{Instant, timeout, timeout_at},
+};
+use tokio_tungstenite::{WebSocketStream, tungstenite::Message};
+use tokio_util::sync::CancellationToken;
+
+use crate::{
+    catalogue, content,
+    host::Host,
+    hub::{ConnectionId, Outbox, Outgoing, Reply, outbox},
+    models::PROVIDER,
+    names::{self, Channel},
+    rpc::{self, Fault, Frame, Incoming, RequestId},
+    session::{Job, Part, Subscriber},
+};
+
+/// Prompts can have several images.
+pub const LONGEST_MESSAGE: usize = 128 * 1024 * 1024;
+
+/// A client that takes nothing for this long is stuck.
+const LONGEST_WRITE: Duration = Duration::from_secs(30);
+
+/// How long the last messages may take when the connection ends.
+const LONGEST_GOODBYE: Duration = Duration::from_secs(2);
+
+pub enum Source {
+    Pipe(Lines<ReadHalf<Stream>>),
+    Web(SplitStream<WebSocketStream<TcpStream>>),
+}
+
+pub enum Target {
+    Pipe(BufWriter<WriteHalf<Stream>>),
+    Web(SplitSink<WebSocketStream<TcpStream>, Message>),
+}
+
+pub fn over_pipe(stream: Stream) -> (Source, Target) {
+    let (read, write) = tokio::io::split(stream);
+    let lines = Lines::new(read, LONGEST_MESSAGE);
+    let write = BufWriter::with_capacity(64 * 1024, write);
+    (Source::Pipe(lines), Target::Pipe(write))
+}
+
+pub fn over_websocket(stream: WebSocketStream<TcpStream>) -> (Source, Target) {
+    let (write, read) = stream.split();
+    (Source::Web(read), Target::Web(write))
+}
+
+impl Source {
+    async fn next(&mut self) -> io::Result<Option<Cow<'_, [u8]>>> {
+        match self {
+            Self::Pipe(lines) => Ok(lines.next().await?.map(Cow::Borrowed)),
+            Self::Web(messages) => loop {
+                match messages.next().await {
+                    Some(Ok(Message::Text(text))) => {
+                        return Ok(Some(Cow::Owned(text.as_bytes().to_vec())));
+                    }
+                    Some(Ok(Message::Close(_))) | None => return Ok(None),
+                    // The library answers pings by itself.
+                    Some(Ok(_)) => {}
+                    Some(Err(error)) => return Err(io::Error::other(error)),
+                }
+            },
+        }
+    }
+}
+
+impl Target {
+    /// `more` says that the next message follows at once.
+    async fn send(&mut self, frame: Frame, more: bool) -> io::Result<()> {
+        match self {
+            Self::Pipe(pipe) => {
+                pipe.write_all(frame.as_bytes()).await?;
+                pipe.write_all(b"\n").await?;
+                if !more {
+                    pipe.flush().await?;
+                }
+                Ok(())
+            }
+            Self::Web(messages) => {
+                let message = Message::text(&*frame);
+                let sent = match more {
+                    true => messages.feed(message).await,
+                    false => messages.send(message).await,
+                };
+                sent.map_err(io::Error::other)
+            }
+        }
+    }
+
+    async fn close(&mut self) {
+        let _ = match self {
+            Self::Pipe(pipe) => pipe.shutdown().await,
+            Self::Web(messages) => messages.close().await.map_err(io::Error::other),
+        };
+    }
+}
+
+/// Serves a client until one of the two goes away.
+pub async fn serve(host: Arc<Host>, (mut source, target): (Source, Target)) {
+    let end = host.stop.child_token();
+    let (outbox, outgoing) = outbox(end.clone());
+    let writer = tokio::spawn(write(outgoing, target, end.clone()));
+    let id = host.hub.connect(outbox.clone());
+    let mut client = Client {
+        host,
+        id,
+        outbox,
+        name: None,
+        active_in: HashSet::new(),
+    };
+    tracing::debug!(connection = id, "a client has connected");
+    loop {
+        let message = tokio::select! {
+            message = source.next() => message,
+            () = end.cancelled() => break,
+        };
+        match message {
+            Ok(Some(message)) => client.hear(&message).await,
+            Ok(None) => break,
+            Err(error) => {
+                tracing::debug!(connection = id, %error, "a connection broke");
+                break;
+            }
+        }
+    }
+    client.leave();
+    end.cancel();
+    let _ = writer.await;
+    tracing::debug!(connection = id, "a client has gone");
+}
+
+async fn write(mut outgoing: Outgoing, mut target: Target, end: CancellationToken) {
+    loop {
+        let frame = tokio::select! {
+            biased;
+            frame = outgoing.next() => frame,
+            () = end.cancelled() => break,
+        };
+        let Some(frame) = frame else { break };
+        let more = !outgoing.is_empty();
+        match timeout(LONGEST_WRITE, target.send(frame, more)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                tracing::debug!(%error, "couldn't write to a client");
+                end.cancel();
+                return;
+            }
+            Err(_) => {
+                tracing::warn!("dropped a client that doesn't take what it gets");
+                end.cancel();
+                return;
+            }
+        }
+    }
+    let last = async {
+        while let Some(frame) = outgoing.try_next() {
+            if target.send(frame, !outgoing.is_empty()).await.is_err() {
+                return;
+            }
+        }
+        target.close().await;
+    };
+    let _ = timeout_at(Instant::now() + LONGEST_GOODBYE, last).await;
+}
+
+struct Client {
+    host: Arc<Host>,
+    id: ConnectionId,
+    outbox: Outbox,
+    /// What it calls itself. `None` until it has said hello.
+    name: Option<String>,
+    /// The sessions it takes part in, see AHP's `session/activeClientSet`.
+    active_in: HashSet<SessionId>,
+}
+
+impl Client {
+    async fn hear(&mut self, message: &[u8]) {
+        match rpc::parse(message) {
+            Ok(Incoming::Request { id, method, params }) => {
+                self.request(id, &method, params).await;
+            }
+            Ok(Incoming::Notification { method, params }) => self.notification(&method, params),
+            Ok(Incoming::Answer) => {}
+            Err(answer) => self.outbox.send(answer),
+        }
+    }
+
+    fn leave(&mut self) {
+        self.host.hub.disconnect(self.id);
+        for session in std::mem::take(&mut self.active_in) {
+            self.leave_session(session);
+        }
+    }
+
+    fn leave_session(&self, session: SessionId) {
+        if let Some(client) = self.name.clone() {
+            let connection = self.id;
+            let left = Job::Left { client, connection };
+            self.host.sessions.tell(session, left);
+        }
+    }
+
+    async fn request(&mut self, id: RequestId, method: &str, params: &RawValue) {
+        let reply = Reply::new(self.host.hub.clone(), self.id, id);
+        if method == "ping" {
+            reply.send(Ok(Value::Null));
+            return;
+        }
+        let is_hello = matches!(method, "initialize" | "reconnect");
+        if self.name.is_some() == is_hello {
+            let message = match is_hello {
+                true => "This connection is already initialized.",
+                false => "The first request has to be `initialize` or `reconnect`.",
+            };
+            return reply.send(Err::<(), _>(Fault::new(code::INVALID_REQUEST, message)));
+        }
+        // Whoever has the answer takes the reply. An error in here is about the request itself.
+        let mut reply = Some(reply);
+        let result = match method {
+            "initialize" => self.initialize(params, &mut reply).await,
+            "reconnect" => self.reconnect(params, &mut reply).await,
+            _ => self.pass_on(method, params, &mut reply),
+        };
+        if let (Err(fault), Some(reply)) = (result, reply) {
+            reply.send(Err::<(), _>(fault));
+        }
+    }
+
+    fn pass_on(
+        &mut self,
+        method: &str,
+        params: &RawValue,
+        reply: &mut Option<Reply>,
+    ) -> Result<(), Fault> {
+        let host = self.host.clone();
+        let connection = self.id;
+        match method {
+            "subscribe" => {
+                let params: SubscribeParams = rpc::params(params)?;
+                let turns = params.view.and_then(|view| view.turns);
+                let turns = turns.map(|turns| usize::try_from(turns).unwrap_or(0));
+                if let Some(reply) = reply.take() {
+                    self.subscribe(&params.channel, turns, Subscriber::One(reply));
+                }
+            }
+            "createSession" => return self.create_session(rpc::params(params)?, reply),
+            "disposeSession" => {
+                let params: DisposeSessionParams = rpc::params(params)?;
+                let name = session_name(&params.channel)?;
+                let (id, name) = (names::session_id(name), name.to_owned());
+                if let Some(reply) = reply.take() {
+                    host.sessions.send(&host, id, Job::Delete { name, reply });
+                }
+            }
+            "listSessions" => {
+                let params: ListSessionsParams = rpc::params(params)?;
+                answer_later(&self.host, reply, move || catalogue::list(&host, &params));
+            }
+            "fetchTurns" => {
+                let params: FetchTurnsParams = rpc::params(params)?;
+                answer_later(&self.host, reply, move || {
+                    catalogue::load_turns(&host, connection, &params)
+                });
+            }
+            "resourceRead" => {
+                let params: ResourceReadParams = rpc::params(params)?;
+                answer_later(&self.host, reply, move || {
+                    content::read(&host.store, &params)
+                });
+            }
+            extension::DISPATCH => {
+                let params: DispatchActionParams = rpc::params(params)?;
+                match Channel::parse(&params.channel) {
+                    Some(Channel::Session(name)) => {
+                        self.act(Part::Session, name, &params, reply.take());
+                    }
+                    Some(Channel::Chat(name)) => {
+                        self.act(Part::Chat, name, &params, reply.take());
+                    }
+                    _ => return Err(no_channel()),
+                }
+            }
+            extension::USE_MODEL => {
+                let params: UseModel = rpc::params(params)?;
+                let Some(Channel::Chat(name)) = Channel::parse(&params.channel) else {
+                    return Err(no_channel());
+                };
+                if let Some(reply) = reply.take() {
+                    let job = Job::UseModel(params.model, reply);
+                    host.sessions.send(&host, names::session_id(name), job);
+                }
+            }
+            extension::SIGN_IN => {
+                host.sign_in();
+                done(reply);
+            }
+            extension::SIGN_OUT => {
+                if let Some(reply) = reply.take() {
+                    let sign_out = async move { reply.send(host.sign_out().await) };
+                    self.host.work.spawn(sign_out);
+                }
+            }
+            extension::TRUST_FOLDER => {
+                let params: TrustFolder = rpc::params(params)?;
+                answer_later(&self.host, reply, move || {
+                    host.trust(&params.folder, params.trusted)
+                });
+            }
+            extension::STOP_HOST => {
+                tracing::info!("a client wants the host to end");
+                done(reply);
+                host.stop.cancel();
+            }
+            _ => {
+                let message = format!("Kedge doesn't have the method \"{method}\".");
+                return Err(Fault::new(code::METHOD_NOT_FOUND, message));
+            }
+        }
+        Ok(())
+    }
+
+    fn notification(&mut self, method: &str, params: &RawValue) {
+        if self.name.is_none() {
+            return;
+        }
+        match method {
+            "dispatchAction" => {
+                let Ok(params) = rpc::params::<DispatchActionParams>(params) else {
+                    tracing::debug!("ignored an action that isn't one");
+                    return;
+                };
+                match Channel::parse(&params.channel) {
+                    Some(Channel::Session(name)) => self.act(Part::Session, name, &params, None),
+                    Some(Channel::Chat(name)) => self.act(Part::Chat, name, &params, None),
+                    Some(Channel::Root | Channel::Host) => self.host.hub.reject(
+                        self.id,
+                        &params.channel,
+                        &params.action,
+                        &self.origin(params.client_seq),
+                        "Clients can't change this.",
+                    ),
+                    None => {}
+                }
+            }
+            "unsubscribe" => {
+                let Ok(params) = rpc::params::<UnsubscribeParams>(params) else {
+                    return;
+                };
+                self.host.hub.detach(self.id, &params.channel);
+                if let Some(Channel::Session(name)) = Channel::parse(&params.channel) {
+                    let session = names::session_id(name);
+                    if self.active_in.remove(&session) {
+                        self.leave_session(session);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Saying hello.
+
+    async fn initialize(
+        &mut self,
+        params: &RawValue,
+        reply: &mut Option<Reply>,
+    ) -> Result<(), Fault> {
+        let params: InitializeParams = rpc::params(params)?;
+        let version = negotiate_protocol_version(&params.protocol_versions);
+        let Some(version) = version.map_err(Fault::invalid)? else {
+            let message = "Kedge speaks another version of AHP.";
+            let mut fault = Fault::new(ahp::UNSUPPORTED_PROTOCOL_VERSION, message);
+            fault.data = Some(json!({ "supportedVersions": SUPPORTED_PROTOCOL_VERSIONS }));
+            // There's nothing left to say to this client.
+            self.outbox.end.cancel();
+            return Err(fault);
+        };
+        let version = version.to_owned();
+        self.introduce(params.client_id)?;
+        let client = params.client_info.as_ref();
+        tracing::info!(
+            connection = self.id,
+            client = client.map(|client| client.name.as_str()),
+            version,
+            "a client says hello"
+        );
+
+        let host = &self.host;
+        let server_seq = i64::try_from(host.hub.last_number()).unwrap_or(i64::MAX);
+        let channels = params.initial_subscriptions.unwrap_or_default();
+        let snapshots = self.snapshots(channels, |_| None).await;
+        let home = std::env::home_dir();
+        let channels: Vec<Uri> = snapshots.iter().map(|it| it.resource.clone()).collect();
+        let result = InitializeResult {
+            protocol_version: version,
+            server_seq,
+            server_info: Some(Implementation {
+                name: "kedge-host".into(),
+                version: Some(host.identity.version.clone()),
+                title: Some("Kedge".into()),
+            }),
+            meta: extension::to_meta(&host.identity),
+            snapshots,
+            environment: Some(HostEnvironment {
+                path_style: Some(match cfg!(windows) {
+                    true => PathStyle::Windows,
+                    false => PathStyle::Posix,
+                }),
+            }),
+            default_directory: home.map(|home| names::file_uri(&home)),
+            completion_trigger_characters: None,
+            terminal_command_prefix: None,
+            telemetry: None,
+            automations: None,
+            tcp_connections: None,
+            multiple_chat_providers: None,
+        };
+        self.deliver(reply, channels, move |reply| reply.into_frame(Ok(result)))
+            .await;
+        Ok(())
+    }
+
+    async fn reconnect(
+        &mut self,
+        params: &RawValue,
+        reply: &mut Option<Reply>,
+    ) -> Result<(), Fault> {
+        let params: ReconnectParams = rpc::params(params)?;
+        self.introduce(params.client_id)?;
+        let resume: Resume = extension::from_meta(params.meta.as_ref()).unwrap_or_default();
+        let seen = u64::try_from(params.last_seen_server_seq).unwrap_or(0);
+        let channels = unique(params.subscriptions);
+        let meta = extension::to_meta(&self.host.identity);
+
+        if let Some(missed) = self.host.hub.resume(self.id, &channels, seen) {
+            let is_live = |channel: &Uri| !missed.gone.contains(channel);
+            let live = channels.into_iter().filter(is_live).collect();
+            let answer = move |reply: Reply| {
+                #[derive(Serialize)]
+                struct Replay<'a> {
+                    r#type: &'static str,
+                    actions: Vec<&'a RawValue>,
+                    missing: &'a [Uri],
+                    #[serde(rename = "_meta")]
+                    meta: Option<ahp_types::common::JsonObject>,
+                }
+                let actions = missed.actions.iter();
+                let actions = actions.filter_map(|frame| {
+                    let envelope = rpc::envelope_in(frame);
+                    serde_json::from_str::<&RawValue>(envelope).ok()
+                });
+                reply.into_frame(Ok(Replay {
+                    r#type: "replay",
+                    actions: actions.collect(),
+                    missing: &missed.gone,
+                    meta,
+                }))
+            };
+            self.deliver(reply, live, answer).await;
+            return Ok(());
+        }
+
+        let turns = |channel: &str| {
+            let turns = resume.turns.get(channel);
+            turns.map(|turns| usize::try_from(*turns).unwrap_or(usize::MAX))
+        };
+        let snapshots = self.snapshots(channels, turns).await;
+        let channels = snapshots.iter().map(|it| it.resource.clone()).collect();
+        let answer = move |reply: Reply| {
+            #[derive(Serialize)]
+            struct Fresh {
+                r#type: &'static str,
+                snapshots: Vec<Snapshot>,
+                #[serde(rename = "_meta")]
+                meta: Option<ahp_types::common::JsonObject>,
+            }
+            reply.into_frame(Ok(Fresh {
+                r#type: "snapshot",
+                snapshots,
+                meta,
+            }))
+        };
+        self.deliver(reply, channels, answer).await;
+        Ok(())
+    }
+
+    fn introduce(&mut self, client: String) -> Result<(), Fault> {
+        if client.is_empty() || client.len() > 256 {
+            return Err(Fault::invalid(
+                "The ID of the client has to be a short text.",
+            ));
+        }
+        self.host.hub.introduce(self.id, &client);
+        self.name = Some(client);
+        Ok(())
+    }
+
+    /// Subscribes to these channels. Those that don't exist are missing in the result.
+    async fn snapshots(
+        &self,
+        channels: Vec<Uri>,
+        turns: impl Fn(&str) -> Option<usize>,
+    ) -> Vec<Snapshot> {
+        let mut coming = Vec::new();
+        for channel in unique(channels) {
+            let (collector, snapshot) = oneshot::channel();
+            let turns = turns(&channel);
+            self.subscribe(&channel, turns, Subscriber::Several(collector));
+            coming.push(snapshot);
+        }
+        let mut snapshots = Vec::new();
+        for snapshot in coming {
+            snapshots.extend(snapshot.await.ok().flatten());
+        }
+        snapshots
+    }
+
+    /// Writing long chats as JSON takes a while, so that happens somewhere else.
+    async fn deliver(
+        &self,
+        reply: &mut Option<Reply>,
+        channels: Vec<Uri>,
+        answer: impl FnOnce(Reply) -> Frame + Send + 'static,
+    ) {
+        let Some(reply) = reply.take() else { return };
+        let (host, id) = (self.host.clone(), self.id);
+        let task = self.host.work.spawn_blocking(move || {
+            let answer = answer(reply);
+            let channels = channels.iter().map(String::as_str);
+            host.hub.deliver(id, answer, channels);
+        });
+        let _ = task.await;
+    }
+
+    // Everything else.
+
+    fn subscribe(&self, channel: &str, turns: Option<usize>, to: Subscriber) {
+        let host = &self.host;
+        let (name, part) = match Channel::parse(channel) {
+            Some(Channel::Session(name)) => (name, Part::Session),
+            Some(Channel::Chat(name)) => (name, Part::Chat),
+            Some(Channel::Root) => {
+                if let Some(snapshot) = host.root.attach(&host.hub, self.id) {
+                    to.send(&host.hub, self.id, snapshot);
+                }
+                return;
+            }
+            Some(Channel::Host) => {
+                if let Some(snapshot) = host.about.attach(&host.hub, self.id) {
+                    to.send(&host.hub, self.id, snapshot);
+                }
+                return;
+            }
+            None => return to.refuse(no_channel()),
+        };
+        let job = Job::Subscribe {
+            connection: self.id,
+            part,
+            turns,
+            to,
+        };
+        host.sessions.send(host, names::session_id(name), job);
+    }
+
+    fn act(&mut self, part: Part, name: &str, params: &DispatchActionParams, reply: Option<Reply>) {
+        let session = names::session_id(name);
+        if matches!(params.action, StateAction::SessionActiveClientSet(_)) {
+            self.active_in.insert(session);
+        }
+        let job = Job::Act {
+            part,
+            action: Box::new(params.action.clone()),
+            connection: self.id,
+            origin: self.origin(params.client_seq),
+            reply,
+        };
+        self.host.sessions.send(&self.host, session, job);
+    }
+
+    fn origin(&self, client_seq: i64) -> ActionOrigin {
+        ActionOrigin {
+            client_id: self.name.clone().unwrap_or_default(),
+            client_seq,
+        }
+    }
+
+    fn create_session(
+        &mut self,
+        params: CreateSessionParams,
+        reply: &mut Option<Reply>,
+    ) -> Result<(), Fault> {
+        let name = session_name(&params.channel)?.to_owned();
+        if params.provider.as_ref().is_some_and(|it| it != PROVIDER) {
+            let message = format!("The only provider here is \"{PROVIDER}\".");
+            return Err(Fault::new(ahp::PROVIDER_NOT_FOUND, message));
+        }
+        let folder = params.working_directories.iter().flatten().next();
+        let folder = folder.map(|uri| {
+            names::file_path(uri).ok_or_else(|| {
+                Fault::invalid(format!("This isn't a folder on this computer: {uri}"))
+            })
+        });
+        let folder = folder.transpose()?;
+        let session = names::session_id(&name);
+        if let Some(client) = &params.active_client {
+            if self.name.as_ref() != Some(&client.client_id) {
+                return Err(Fault::invalid("A client can only speak for itself."));
+            }
+            self.active_in.insert(session);
+        }
+        if let Some(reply) = reply.take() {
+            let job = Job::Create {
+                name,
+                folder,
+                client: params.active_client.map(|client| (client, self.id)),
+                reply,
+            };
+            self.host.sessions.send(&self.host, session, job);
+        }
+        Ok(())
+    }
+}
+
+fn session_name(uri: &str) -> Result<&str, Fault> {
+    match Channel::parse(uri) {
+        Some(Channel::Session(name)) => Ok(name),
+        _ => Err(Fault::invalid(format!(
+            "This isn't the URI of a session: {uri}"
+        ))),
+    }
+}
+
+fn no_channel() -> Fault {
+    Fault::new(ahp::NOT_FOUND, "Kedge doesn't have this channel.")
+}
+
+fn done(reply: &mut Option<Reply>) {
+    if let Some(reply) = reply.take() {
+        reply.send(Ok(Value::Null));
+    }
+}
+
+/// For everything that has to look at the disk.
+fn answer_later<R: Serialize>(
+    host: &Host,
+    reply: &mut Option<Reply>,
+    answer: impl FnOnce() -> Result<R, Fault> + Send + 'static,
+) {
+    if let Some(reply) = reply.take() {
+        host.work.spawn_blocking(move || reply.send(answer()));
+    }
+}
+
+fn unique(channels: Vec<Uri>) -> Vec<Uri> {
+    let mut seen = HashMap::new();
+    channels
+        .into_iter()
+        .filter(|channel| seen.insert(channel.clone(), ()).is_none())
+        .collect()
+}

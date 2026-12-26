@@ -1,0 +1,147 @@
+//! The two channels that belong to no session: AHP's root channel, and Kedge's own one about the
+//! host.
+
+use std::sync::{Mutex, MutexGuard, PoisonError};
+
+use ahp_types::{
+    actions::{RootActiveSessionsChangedAction, RootAgentsChangedAction, StateAction},
+    common::ROOT_RESOURCE_URI,
+    state::{RootState, Snapshot, SnapshotState},
+};
+use kedge_core::model::ModelInfo;
+use kedge_link::extension::{self, HostState, Identity, SignIn};
+
+use crate::{
+    hub::{ConnectionId, Hub},
+    models,
+};
+
+/// A state with its channel. Whoever holds its lock is the channel's owner.
+struct Shared<T> {
+    channel: &'static str,
+    state: Mutex<T>,
+}
+
+impl<T: Clone + PartialEq> Shared<T> {
+    fn new(channel: &'static str, state: T) -> Self {
+        Self {
+            channel,
+            state: Mutex::new(state),
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, T> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn change(
+        &self,
+        hub: &Hub,
+        change: impl FnOnce(&mut T),
+        action: impl FnOnce(&T) -> StateAction,
+    ) {
+        let mut state = self.lock();
+        let before = state.clone();
+        change(&mut state);
+        if *state != before {
+            hub.publish(self.channel, &action(&state), None);
+        }
+    }
+
+    fn attach(
+        &self,
+        hub: &Hub,
+        connection: ConnectionId,
+        show: impl FnOnce(T) -> SnapshotState,
+    ) -> Option<Snapshot> {
+        let state = self.lock();
+        let number = hub.attach(connection, self.channel)?;
+        Some(Snapshot {
+            resource: self.channel.into(),
+            state: show(state.clone()),
+            from_seq: i64::try_from(number).unwrap_or(i64::MAX),
+        })
+    }
+}
+
+pub struct Root(Shared<RootState>);
+
+impl Root {
+    pub fn new(known: &[ModelInfo], sessions: usize) -> Self {
+        let state = RootState {
+            agents: vec![models::agent(known)],
+            active_sessions: i64::try_from(sessions).ok(),
+            terminals: None,
+            config: None,
+            meta: None,
+        };
+        Self(Shared::new(ROOT_RESOURCE_URI, state))
+    }
+
+    pub fn attach(&self, hub: &Hub, connection: ConnectionId) -> Option<Snapshot> {
+        let show = |state| SnapshotState::Root(Box::new(state));
+        self.0.attach(hub, connection, show)
+    }
+
+    pub fn set_models(&self, hub: &Hub, known: &[ModelInfo]) {
+        self.0.change(
+            hub,
+            |state| state.agents = vec![models::agent(known)],
+            |state| {
+                StateAction::RootAgentsChanged(RootAgentsChangedAction {
+                    agents: state.agents.clone(),
+                })
+            },
+        );
+    }
+
+    /// One session more or less.
+    pub fn count_sessions(&self, hub: &Hub, more: i64) {
+        self.0.change(
+            hub,
+            |state| *state.active_sessions.get_or_insert_default() += more,
+            |state| {
+                StateAction::RootActiveSessionsChanged(RootActiveSessionsChangedAction {
+                    active_sessions: state.active_sessions.unwrap_or_default(),
+                })
+            },
+        );
+    }
+}
+
+pub struct About(Shared<HostState>);
+
+impl About {
+    pub fn new(identity: Identity, trusted_folders: Vec<String>) -> Self {
+        let state = HostState {
+            identity,
+            sign_in: SignIn::Unknown,
+            trusted_folders,
+        };
+        Self(Shared::new(extension::HOST, state))
+    }
+
+    pub fn get(&self) -> HostState {
+        self.0.lock().clone()
+    }
+
+    pub fn attach(&self, hub: &Hub, connection: ConnectionId) -> Option<Snapshot> {
+        let show = |state: HostState| {
+            let state = serde_json::to_value(state).unwrap_or_default();
+            SnapshotState::Unknown(state)
+        };
+        self.0.attach(hub, connection, show)
+    }
+
+    pub fn set_sign_in(&self, hub: &Hub, sign_in: SignIn) {
+        self.change(hub, |state| state.sign_in = sign_in);
+    }
+
+    pub fn set_trusted(&self, hub: &Hub, folders: Vec<String>) {
+        self.change(hub, |state| state.trusted_folders = folders);
+    }
+
+    fn change(&self, hub: &Hub, change: impl FnOnce(&mut HostState)) {
+        self.0.change(hub, change, HostState::changed);
+    }
+}

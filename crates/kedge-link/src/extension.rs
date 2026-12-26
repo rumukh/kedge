@@ -11,10 +11,16 @@
 //! | [`USE_MODEL`] | AHP only has a model for each message, so a running agent can't be given another one |
 //! | [`HOST`], a channel | Signing in through the host, and the folders the user trusts |
 //! | [`SessionExtra`] in sessions | Whether the folder is trusted, which model is next, and why a session can't be opened |
+//! | [`CallExtra`] in tool calls | How long a command has been running, and whether it was cancelled or lost |
+//! | [`UsageExtra`] in the usage of turns | What a turn costs |
 
 use std::collections::BTreeMap;
 
-use ahp_types::{actions::StateAction, common::Uri, state::ModelSelection};
+use ahp_types::{
+    actions::StateAction,
+    common::Uri,
+    state::{ContentRef, ModelSelection},
+};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Map, Value};
 use uuid::Uuid;
@@ -164,6 +170,51 @@ pub struct SessionExtra {
     /// Why the session can't be opened. Its file is still there.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub damaged: Option<String>,
+}
+
+/// Under [`META`] in a tool call.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CallExtra {
+    /// When it started. Only while it's running.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<String>,
+    /// How long it ran, in milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration: Option<i64>,
+    /// Missing if the call came to its end by itself, with or without an error.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end: Option<CallEnding>,
+    /// Where the `structuredContent` of the result is, if it's too large to be in there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub details: Option<ContentRef>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum CallEnding {
+    /// It was cancelled while it ran.
+    Cancelled,
+    /// The host died while it ran, or it couldn't be cancelled. Nobody knows what it has done.
+    Unknown,
+    /// It couldn't run, for example because its arguments were broken.
+    NotRun,
+}
+
+/// Under [`META`] in the usage of a turn.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageExtra {
+    pub cost: Cost,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Cost {
+    /// Billionths of one `unit`.
+    pub nanos: u64,
+    /// For example `copilot_ai_credit`.
+    pub unit: String,
 }
 
 #[cfg(test)]

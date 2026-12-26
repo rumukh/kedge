@@ -16,14 +16,17 @@ unsafe_code = "deny"
 
 [workspace.dependencies]
 kedge-core = { path = "crates/kedge-core" }
+kedge-host = { path = "crates/kedge-host" }
 kedge-link = { path = "crates/kedge-link" }
 kedge-store = { path = "crates/kedge-store" }
 
 ahp = "1.1"
 ahp-types = "1.1"
 async-trait = "0.1"
+base64 = "0.23"
 bytes = "1"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
+jiff = { version = "0.2", default-features = false, features = ["std"] }
 rusqlite = { version = "0.44", features = ["bundled"] }
 rustix = { version = "1", default-features = false, features = ["std"] }
 serde = { version = "1", features = ["derive", "rc"] }
@@ -32,7 +35,9 @@ sha2 = "0.11"
 tempfile = "3"
 thiserror = "2"
 tokio = "1"
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
 tokio-util = "0.7"
 tracing = "0.1"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["env-filter", "fmt", "std"] }
 uuid = { version = "1", features = ["serde", "v7"] }
 windows-sys = "0.101"

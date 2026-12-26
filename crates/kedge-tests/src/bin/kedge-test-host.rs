@@ -1,0 +1,21 @@
+//! A host with a scripted model and harmless tools. Everything else is the real one.
+
+use std::{process::ExitCode, sync::Arc};
+
+use kedge_host::Parts;
+use kedge_tests::{FakeAccount, script::ScriptedModel, tools};
+
+fn main() -> ExitCode {
+    kedge_host::main(|place| {
+        let program = std::env::current_exe().map_err(|error| error.to_string())?;
+        let probe =
+            program.with_file_name(format!("kedge-test-probe{}", std::env::consts::EXE_SUFFIX));
+        // Cargo doesn't always put all programs into the same folder.
+        let probe = std::env::var_os("KEDGE_TEST_PROBE").map_or(probe, Into::into);
+        Ok(Parts {
+            models: Arc::new(ScriptedModel::new(place.folder.join("requests.jsonl"))),
+            account: Arc::new(FakeAccount::default()),
+            tools: tools::all(place.folder.join("ledger.txt"), probe),
+        })
+    })
+}

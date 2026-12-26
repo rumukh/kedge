@@ -1,0 +1,432 @@
+//! Prompts, from AHP to the agent and back.
+//!
+//! The model gets the text and what the attachments say. Everything else that a client has sent
+//! with a prompt is kept in [`Prompt::extra`], so that all clients see it exactly as it was.
+
+use ahp_types::state::{
+    Message, MessageAttachment, MessageEmbeddedResourceAttachment, MessageKind, MessageOrigin,
+    MessageResourceAttachment, ModelSelection, PendingMessage, PendingMessageKind, TextSelection,
+};
+use base64::{Engine, prelude::BASE64_STANDARD};
+use kedge_core::{
+    agent::{Delivery, ModelChoice, Prompt},
+    blob::Blobs,
+    id::PromptId,
+    message::{Author, Part, UserMessage},
+    model::ModelInfo,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
+
+use crate::{
+    content::{Content, image_type},
+    models, names,
+    rpc::Fault,
+};
+
+/// In bytes. Model servers don't take more either.
+const LARGEST_ATTACHMENT: usize = 20 * 1024 * 1024;
+
+/// What's in [`Prompt::extra`]. These values are saved, so they may only grow.
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
+struct Extra {
+    /// The ID that the client has chosen, if it isn't a UUID.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    id: Option<String>,
+    /// The fields of the AHP message that aren't anywhere else.
+    #[serde(skip_serializing_if = "Map::is_empty")]
+    message: Map<String, Value>,
+}
+
+impl Extra {
+    fn read(extra: &Value) -> Self {
+        Self::deserialize(extra).unwrap_or_default()
+    }
+}
+
+/// Turns the message of a client into a prompt. Blocks if it has images, because those are saved.
+pub fn read(
+    name: &str,
+    message: &Message,
+    delivery: Delivery,
+    known: &[ModelInfo],
+    blobs: &dyn Blobs,
+) -> Result<Prompt, Fault> {
+    if message.agent.is_some() {
+        return Err(Fault::invalid("Kedge doesn't have custom agents."));
+    }
+    let model = message.model.as_ref();
+    let model = model
+        .map(|model| models::choose(model, known))
+        .transpose()?;
+
+    let mut parts = vec![Part::Text(message.text.clone())];
+    let mut attachments = Vec::new();
+    for attachment in message.attachments.iter().flatten() {
+        let (part, attachment) = read_attachment(attachment, blobs)?;
+        parts.push(part);
+        attachments.push(attachment);
+    }
+
+    let mut fields = Message {
+        text: String::new(),
+        attachments: Some(attachments).filter(|it| !it.is_empty()),
+        model: None,
+        ..message.clone()
+    };
+    fields.extra.remove("text");
+    let mut fields = match serde_json::to_value(fields) {
+        Ok(Value::Object(fields)) => fields,
+        _ => return Err(Fault::invalid("This message can't be saved.")),
+    };
+    fields.remove("text");
+    if fields.get("origin") == Some(&json!({ "kind": "user" })) {
+        fields.remove("origin");
+    }
+    let extra = Extra {
+        id: names::is_special(name).then(|| name.to_owned()),
+        message: fields,
+    };
+    let extra = match extra.id.is_none() && extra.message.is_empty() {
+        true => Value::Null,
+        false => json!(extra),
+    };
+    Ok(Prompt {
+        id: names::prompt_id(name),
+        message: UserMessage {
+            author: Author::User,
+            parts,
+        },
+        delivery,
+        model,
+        extra,
+    })
+}
+
+/// What the model gets, and what clients see.
+fn read_attachment(
+    attachment: &MessageAttachment,
+    blobs: &dyn Blobs,
+) -> Result<(Part, MessageAttachment), Fault> {
+    let part = match attachment {
+        MessageAttachment::Simple(simple) => {
+            let label = &simple.label;
+            let text = simple.model_representation.as_deref();
+            let text = text.map_or(label.clone(), |text| format!("{label}:\n{text}"));
+            Part::Text(format!("Attached: {text}"))
+        }
+        MessageAttachment::EmbeddedResource(embedded) => {
+            return read_embedded(embedded, blobs);
+        }
+        MessageAttachment::Resource(resource) => match Content::parse(&resource.uri) {
+            Some(Content::Blob(blob)) => Part::Image {
+                blob,
+                media_type: resource.content_type.clone().unwrap_or_default(),
+            },
+            _ => Part::Text(describe(resource)),
+        },
+        _ => {
+            let message = "Kedge can't read this kind of attachment.";
+            return Err(Fault::invalid(message));
+        }
+    };
+    Ok((part, attachment.clone()))
+}
+
+fn read_embedded(
+    embedded: &MessageEmbeddedResourceAttachment,
+    blobs: &dyn Blobs,
+) -> Result<(Part, MessageAttachment), Fault> {
+    let label = &embedded.label;
+    let bytes = BASE64_STANDARD
+        .decode(&embedded.data)
+        .map_err(|error| Fault::invalid(format!("The data of \"{label}\" is broken: {error}.")))?;
+    if bytes.len() > LARGEST_ATTACHMENT {
+        let message = format!("\"{label}\" is too large. The limit is 20 MB.");
+        return Err(Fault::invalid(message));
+    }
+    if let Some(media_type) = image_type(&bytes) {
+        let blob = blobs.write(&bytes).map_err(|error| {
+            Fault::internal(format!("The image \"{label}\" couldn't be saved: {error}."))
+        })?;
+        // Everyone who opens the chat gets the message, so it shouldn't have megabytes in it.
+        let reference = MessageAttachment::Resource(MessageResourceAttachment {
+            label: label.clone(),
+            range: embedded.range.clone(),
+            display_kind: embedded.display_kind.clone(),
+            meta: embedded.meta.clone(),
+            uri: Content::Blob(blob.clone()).uri(),
+            size_hint: i64::try_from(bytes.len()).ok(),
+            content_type: Some(media_type.into()),
+            nonce: None,
+            selection: None,
+            extra: embedded.extra.clone(),
+        });
+        let media_type = media_type.into();
+        return Ok((Part::Image { blob, media_type }, reference));
+    }
+    let Ok(text) = String::from_utf8(bytes) else {
+        let kind = &embedded.content_type;
+        return Err(Fault::invalid(format!(
+            "Models can't read \"{label}\" ({kind}). They can read text and images of the types \
+             PNG, JPEG, GIF and WebP."
+        )));
+    };
+    let lines = lines(embedded.selection.as_ref());
+    let text = format!("Attached: {label}{lines}:\n{text}");
+    let attachment = MessageAttachment::EmbeddedResource(embedded.clone());
+    Ok((Part::Text(text), attachment))
+}
+
+/// The agent can look at it with its tools.
+fn describe(resource: &MessageResourceAttachment) -> String {
+    let lines = lines(resource.selection.as_ref());
+    match names::file_path(&resource.uri) {
+        Some(path) => format!("Attached: {}{lines}", path.display()),
+        None => format!("Attached: {} ({}){lines}", resource.label, resource.uri),
+    }
+}
+
+fn lines(selection: Option<&TextSelection>) -> String {
+    let Some(selection) = selection else {
+        return String::new();
+    };
+    let range = &selection.range;
+    let (first, last) = (range.start.line + 1, range.end.line + 1);
+    match first == last {
+        true => format!(", line {first}"),
+        false => format!(", lines {first} to {last}"),
+    }
+}
+
+/// The name that the client gave to the prompt and its turn.
+pub fn name(id: PromptId, extra: &Value) -> String {
+    Extra::read(extra).id.unwrap_or_else(|| id.to_string())
+}
+
+/// The message as clients see it.
+pub fn show(message: &UserMessage, extra: &Value, model: Option<ModelSelection>) -> Message {
+    let mut fields = Extra::read(extra).message;
+    let mut parts = message.parts.iter();
+    let mut texts = Vec::new();
+    if fields.contains_key("attachments") {
+        // The other parts come from the attachments.
+        texts.extend(parts.next().and_then(as_text));
+    } else {
+        let mut images = Vec::new();
+        for part in parts {
+            match part {
+                Part::Text(text) => texts.push(text.as_str()),
+                Part::Image { blob, media_type } => images.push(json!({
+                    "type": "resource",
+                    "label": "Image",
+                    "uri": Content::Blob(blob.clone()).uri(),
+                    "contentType": media_type,
+                    "displayKind": "image",
+                })),
+            }
+        }
+        if !images.is_empty() {
+            fields.insert("attachments".into(), images.into());
+        }
+    }
+    let text = texts.join("\n");
+    fields.insert("text".into(), text.clone().into());
+    let origin = match message.author {
+        Author::User => json!({ "kind": "user" }),
+        Author::Kedge => json!({ "kind": "systemNotification" }),
+    };
+    fields.entry("origin").or_insert(origin);
+    let shown = serde_json::from_value(fields.into());
+    let mut shown: Message = shown.unwrap_or_else(|error| {
+        tracing::warn!(%error, "couldn't read the details of a saved prompt");
+        plain(text)
+    });
+    shown.model = model;
+    shown
+}
+
+fn as_text(part: &Part) -> Option<&str> {
+    match part {
+        Part::Text(text) => Some(text),
+        Part::Image { .. } => None,
+    }
+}
+
+fn plain(text: String) -> Message {
+    Message {
+        text,
+        origin: MessageOrigin {
+            kind: MessageKind::User,
+            extra: Map::new(),
+        },
+        attachments: None,
+        model: None,
+        agent: None,
+        meta: None,
+        extra: Map::new(),
+    }
+}
+
+/// A waiting prompt. `None` for notes from Kedge, which nobody else needs to see.
+pub fn show_waiting(prompt: &Prompt) -> Option<PendingMessage> {
+    let kind = pending_kind(prompt.delivery)?;
+    let model = prompt.model.as_ref().map(show_choice);
+    Some(PendingMessage {
+        id: name(prompt.id, &prompt.extra),
+        kind: Some(kind),
+        message: show(&prompt.message, &prompt.extra, model),
+    })
+}
+
+fn show_choice(choice: &ModelChoice) -> ModelSelection {
+    models::selection(&choice.model, choice.effort.as_deref())
+}
+
+pub fn pending_kind(delivery: Delivery) -> Option<PendingMessageKind> {
+    match delivery {
+        Delivery::Steer => Some(PendingMessageKind::Steering),
+        Delivery::Queue => Some(PendingMessageKind::Queued),
+        Delivery::Note => None,
+    }
+}
+
+pub fn delivery(kind: PendingMessageKind) -> Delivery {
+    match kind {
+        PendingMessageKind::Steering => Delivery::Steer,
+        PendingMessageKind::Queued => Delivery::Queue,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{collections::HashMap, io, sync::Mutex};
+
+    use bytes::Bytes;
+    use kedge_core::blob::BlobId;
+
+    use super::*;
+
+    #[derive(Default)]
+    struct FakeBlobs(Mutex<HashMap<BlobId, Bytes>>);
+
+    impl Blobs for FakeBlobs {
+        fn read(&self, id: &BlobId) -> io::Result<Bytes> {
+            Ok(self.0.lock().unwrap()[id].clone())
+        }
+
+        fn write(&self, content: &[u8]) -> io::Result<BlobId> {
+            let id = BlobId(format!("blob-{}", content.len()));
+            let content = Bytes::copy_from_slice(content);
+            self.0.lock().unwrap().insert(id.clone(), content);
+            Ok(id)
+        }
+    }
+
+    fn read_json(name: &str, message: Value) -> Result<Prompt, Fault> {
+        let message = serde_json::from_value(message).unwrap();
+        read(name, &message, Delivery::Queue, &[], &FakeBlobs::default())
+    }
+
+    fn shown(prompt: &Prompt) -> Value {
+        // The way it comes back from the disk.
+        let extra = serde_json::from_str(&prompt.extra.to_string()).unwrap();
+        json!(show(&prompt.message, &extra, None))
+    }
+
+    #[test]
+    fn a_plain_prompt_needs_nothing_extra() {
+        let message = json!({ "text": "hi", "origin": { "kind": "user" } });
+        let id = "0198c2de-0000-7000-8000-000000000001";
+        let prompt = read_json(id, message.clone()).unwrap();
+
+        assert_eq!(prompt.extra, Value::Null);
+        assert_eq!(prompt.message.parts, [Part::Text("hi".into())]);
+        assert_eq!(shown(&prompt), message);
+        assert_eq!(name(prompt.id, &prompt.extra), id);
+    }
+
+    #[test]
+    fn clients_get_back_everything_they_have_sent() {
+        let message = json!({
+            "text": "look",
+            "origin": { "kind": "automation", "source": 7 },
+            "_meta": { "from": "a test" },
+            "somethingNew": [1, 2],
+            "attachments": [
+                { "type": "simple", "label": "note", "modelRepresentation": "be quick" },
+                {
+                    "type": "resource",
+                    "label": "main.rs",
+                    "uri": "https://example.com/main.rs",
+                    "selection": { "range": {
+                        "start": { "line": 1, "character": 0 },
+                        "end": { "line": 3, "character": 0 },
+                    } },
+                },
+            ],
+        });
+        let prompt = read_json("turn-1", message.clone()).unwrap();
+
+        assert_eq!(shown(&prompt), message);
+        assert_eq!(name(prompt.id, &prompt.extra), "turn-1");
+        let texts: Vec<_> = prompt.message.parts.iter().filter_map(as_text).collect();
+        let expected = [
+            "look",
+            "Attached: note:\nbe quick",
+            "Attached: main.rs (https://example.com/main.rs), lines 2 to 4",
+        ];
+        assert_eq!(texts, expected);
+    }
+
+    #[test]
+    fn images_are_saved_once_and_shown_as_references() {
+        let image = b"\x89PNG and so on";
+        let embedded = |data: &[u8]| {
+            json!({
+                "text": "what's this?",
+                "origin": { "kind": "user" },
+                "attachments": [{
+                    "type": "embeddedResource",
+                    "label": "screenshot",
+                    "contentType": "image/png",
+                    "data": BASE64_STANDARD.encode(data),
+                }],
+            })
+        };
+        let prompt = read_json("turn-1", embedded(image)).unwrap();
+
+        let expected = Part::Image {
+            blob: BlobId(format!("blob-{}", image.len())),
+            media_type: "image/png".into(),
+        };
+        assert_eq!(prompt.message.parts[1], expected);
+        let message = shown(&prompt);
+        assert_eq!(message["attachments"][0]["type"], "resource");
+        assert!(message["attachments"][0].get("data").is_none());
+        // Somebody edits the prompt and sends it again.
+        let again = read_json("turn-2", message.clone()).unwrap();
+        assert_eq!(again.message, prompt.message);
+        assert_eq!(shown(&again), message);
+
+        assert!(read_json("turn-3", embedded(b"\xFF\x00 no idea")).is_err());
+    }
+
+    #[test]
+    fn a_prompt_without_details_shows_all_its_parts() {
+        let image = Part::Image {
+            blob: BlobId("ab".into()),
+            media_type: "image/png".into(),
+        };
+        let message = UserMessage {
+            author: Author::User,
+            parts: vec![Part::Text("a".into()), image, Part::Text("b".into())],
+        };
+
+        let shown = show(&message, &Value::Null, None);
+
+        assert_eq!(shown.text, "a\nb");
+        assert_eq!(shown.attachments.unwrap().len(), 1);
+    }
+}

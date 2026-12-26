@@ -1,0 +1,244 @@
+//! What an agent wants done: asking models and running tools.
+//!
+//! All of it runs apart from the thread of the session, and its results come back as jobs. An
+//! agent waits for each of them, so a crash in here has to be reported like any other end.
+
+use std::{
+    any::Any,
+    panic::{AssertUnwindSafe, catch_unwind},
+    path::PathBuf,
+    sync::{Arc, Mutex, PoisonError},
+    time::Instant,
+};
+
+use futures_util::{FutureExt, StreamExt};
+use kedge_core::{
+    agent::{Input, Work},
+    id::{ExecutionId, RequestId, SessionId},
+    message::Part,
+    model::{ModelError, ModelErrorKind, ModelProvider, ModelRequest, ReplyEvent},
+    tool::{ToolContext, ToolOutcome, Workplace},
+};
+use tokio::task::AbortHandle;
+use tokio_util::sync::CancellationToken;
+
+use super::Job;
+use crate::{host::Host, sessions::Inbox};
+
+/// How much of a running command's output clients get, in bytes. They have the whole output when
+/// it has ended.
+const LIVE_OUTPUT: usize = 8_000;
+
+/// A request to a model. Dropping it cancels the request.
+pub struct Asking(AbortHandle);
+
+impl Drop for Asking {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+pub fn ask(host: &Host, request: RequestId, question: ModelRequest, reports: Inbox) -> Asking {
+    let models = host.models.clone();
+    let task = host.work.spawn(async move {
+        let relayed = relay(&*models, request, question, &reports);
+        let error = match AssertUnwindSafe(relayed).catch_unwind().await {
+            Ok(Ok(())) => return,
+            Ok(Err(error)) => error,
+            Err(panic) => ModelError {
+                kind: ModelErrorKind::Protocol,
+                message: format!("Kedge's model client crashed: {}", words(&*panic)),
+                retry_after: None,
+            },
+        };
+        reports.send(Job::Report(Input::ReplyFailed { request, error }));
+    });
+    Asking(task.abort_handle())
+}
+
+async fn relay(
+    models: &dyn ModelProvider,
+    request: RequestId,
+    question: ModelRequest,
+    reports: &Inbox,
+) -> Result<(), ModelError> {
+    tracing::debug!(%request, model = question.model, "asking the model");
+    let mut reply = models.reply(question).await?;
+    while let Some(event) = reply.next().await {
+        let event = event?;
+        let is_last = matches!(event, ReplyEvent::Finished(_));
+        reports.send(Job::Report(Input::Reply { request, event }));
+        if is_last {
+            return Ok(());
+        }
+    }
+    Err(ModelError {
+        kind: ModelErrorKind::Connection,
+        message: "The reply of the model broke off.".into(),
+        retry_after: None,
+    })
+}
+
+pub fn check(host: &Host, work: Work, place: Workplace, reports: Inbox) {
+    let tool = host.tools.get(&work.tool);
+    host.work.spawn_blocking(move || {
+        let check = catch_unwind(AssertUnwindSafe(|| match tool {
+            Some(tool) => tool.check(&work.arguments, &place),
+            None => Err(format!("There's no tool called \"{}\".", work.tool)),
+        }));
+        let check = check.unwrap_or_else(|panic| {
+            Err(format!(
+                "The tool crashed before it ran: {}",
+                words(&*panic)
+            ))
+        });
+        let call = work.call;
+        reports.send(Job::Report(Input::Checked { call, check }));
+    });
+}
+
+/// A running call. Dropping it cancels the call.
+pub struct Running {
+    pub cancel: CancellationToken,
+    pub output: Arc<LiveOutput>,
+    /// When clients last got some of the output.
+    pub shown: Option<Instant>,
+    /// When there's more to show.
+    pub show_at: Option<Instant>,
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
+}
+
+pub fn run(
+    host: &Host,
+    session: SessionId,
+    work: Work,
+    place: Workplace,
+    scratch: PathBuf,
+    reports: Inbox,
+) -> Running {
+    let call = work.call;
+    let cancel = CancellationToken::new();
+    let output = Arc::new(LiveOutput {
+        call,
+        text: Mutex::default(),
+        reports: reports.clone(),
+    });
+    let context = ToolContext {
+        session,
+        execution: call,
+        place,
+        scratch,
+        blobs: host.store.blobs(),
+        cancel: cancel.clone(),
+        live_output: {
+            let output = output.clone();
+            Arc::new(move |text: &str| output.add(text))
+        },
+    };
+    let tool = host.tools.get(&work.tool);
+    host.work.spawn(async move {
+        let run = async {
+            match tool {
+                Some(tool) => tool.run(work.arguments, context).await,
+                None => failed(format!("There's no tool called \"{}\".", work.tool)),
+            }
+        };
+        let outcome = AssertUnwindSafe(run).catch_unwind().await;
+        let outcome = outcome.unwrap_or_else(|panic| {
+            let problem = words(&*panic);
+            failed(format!(
+                "The tool crashed while it ran, so it may have done only a part: {problem}"
+            ))
+        });
+        reports.send(Job::Report(Input::Ran { call, outcome }));
+    });
+    Running {
+        cancel,
+        output,
+        shown: None,
+        show_at: None,
+    }
+}
+
+pub fn failed(problem: String) -> ToolOutcome {
+    ToolOutcome {
+        parts: vec![Part::Text(problem)],
+        is_error: true,
+        ..ToolOutcome::default()
+    }
+}
+
+fn words(panic: &(dyn Any + Send)) -> &str {
+    let text = panic.downcast_ref::<&str>().copied();
+    let text = text.or_else(|| panic.downcast_ref::<String>().map(String::as_str));
+    text.unwrap_or("for an unknown reason")
+}
+
+/// The end of what a running call has printed.
+pub struct LiveOutput {
+    call: ExecutionId,
+    text: Mutex<LiveText>,
+    reports: Inbox,
+}
+
+#[derive(Default)]
+struct LiveText {
+    end: String,
+    /// The session knows that there's something new.
+    is_reported: bool,
+}
+
+impl LiveOutput {
+    fn add(&self, more: &str) {
+        let mut text = self.text.lock().unwrap_or_else(PoisonError::into_inner);
+        text.end.push_str(more);
+        // Moving the rest costs time, so not for every line.
+        if text.end.len() > 2 * LIVE_OUTPUT {
+            cut(&mut text.end);
+        }
+        if !text.is_reported {
+            text.is_reported = true;
+            self.reports.send(Job::Output(self.call));
+        }
+    }
+
+    pub fn take(&self) -> String {
+        let mut text = self.text.lock().unwrap_or_else(PoisonError::into_inner);
+        text.is_reported = false;
+        cut(&mut text.end);
+        text.end.clone()
+    }
+}
+
+fn cut(text: &mut String) {
+    if text.len() > LIVE_OUTPUT {
+        let start = text.ceil_char_boundary(text.len() - LIVE_OUTPUT);
+        // Better a whole line, if one starts nearby.
+        let line = text[start..]
+            .find('\n')
+            .filter(|end| *end < LIVE_OUTPUT / 10);
+        text.drain(..line.map_or(start, |end| start + end + 1));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_end_of_a_long_output_is_kept() {
+        let mut text = "ü".repeat(LIVE_OUTPUT);
+        cut(&mut text);
+        assert_eq!(text.len(), LIVE_OUTPUT);
+
+        let mut text = "a line\n".repeat(LIVE_OUTPUT);
+        cut(&mut text);
+        assert!(text.starts_with("a line\n"));
+        assert!(text.len() <= LIVE_OUTPUT);
+    }
+}

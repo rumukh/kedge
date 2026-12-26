@@ -1,0 +1,35 @@
+[package]
+name = "kedge-tests"
+description = "Tests of the whole of Kedge with a scripted model and harmless tools"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "kedge-test-host"
+
+[[bin]]
+name = "kedge-test-probe"
+
+[dependencies]
+async-trait.workspace = true
+futures-util.workspace = true
+kedge-core.workspace = true
+kedge-host.workspace = true
+kedge-link.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["fs", "io-util", "macros", "process", "time"] }
+
+[dev-dependencies]
+ahp-types.workspace = true
+rusqlite.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread"] }
+uuid.workspace = true
+
+[lints]
+workspace = true

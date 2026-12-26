@@ -1,0 +1,51 @@
+//! The background process that runs all agents of a user on one machine.
+//!
+//! Clients talk to it through the Agent Host Protocol (AHP) 1.1, see [`connection`] for what they
+//! can ask and `kedge_link::extension` for what Kedge adds. Every message ends up with whoever
+//! owns what it's about:
+//!
+//! - [`session`]: one thread for each open session, with its agent. [`sessions`] knows them all.
+//! - [`shared`]: the channels that belong to no session.
+//! - [`hub`]: who gets which message, in which order, and what a client has missed.
+//!
+//! [`show`] and [`prompts`] translate between Kedge's agent and AHP.
+//!
+//! A crash at any moment loses nothing that a client was told about, because agents save every
+//! step before anyone hears of it. When the host starts again, unfinished sessions go on.
+
+mod catalogue;
+mod connection;
+mod content;
+mod history;
+mod host;
+mod hub;
+mod models;
+mod names;
+mod prompts;
+mod rpc;
+mod session;
+mod sessions;
+mod settings;
+mod shared;
+#[doc(hidden)]
+pub mod show;
+mod sign_in;
+mod start;
+mod system;
+mod websocket;
+
+use std::sync::Arc;
+
+use kedge_core::{model::ModelProvider, tool::Tool};
+
+pub use self::{
+    sign_in::{Account, ShowCode},
+    start::{Problem, main, run},
+};
+
+/// What a host works with. Tests use others.
+pub struct Parts {
+    pub models: Arc<dyn ModelProvider>,
+    pub account: Arc<dyn Account>,
+    pub tools: Vec<Arc<dyn Tool>>,
+}

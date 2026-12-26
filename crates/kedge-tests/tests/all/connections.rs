@@ -1,0 +1,368 @@
+//! Connections that break, hosts that restart, and several clients at once.
+
+use ahp_types::{actions::StateAction, state::TurnState};
+use kedge_link::client::Event;
+use kedge_tests::script::{Step, call, prompt, say};
+use serde_json::{Value, json};
+
+use crate::rig::{Follower, Proxy, Rig, Talk, calls, is_complete, text, turn_started};
+
+const LONG: &str = "The quick brown fox jumps over the lazy dog, again and again and again.";
+
+fn slowly() -> Step {
+    Step {
+        pieces: 35,
+        pause: 20,
+        ..say(LONG)
+    }
+}
+
+async fn some_text(client: &mut Follower, talk: &Talk, more_than: usize) {
+    client
+        .until("some text", |it| {
+            let turn = it.mirror.chats.get(&talk.chat)?.active_turn.as_ref()?;
+            let part = json!(turn.response_parts.last()?);
+            (part["content"].as_str()?.len() > more_than).then_some(())
+        })
+        .await;
+}
+
+/// What the client shows has to be exactly what a new one gets.
+async fn assert_up_to_date(rig: &Rig, client: &mut Follower, talk: &Talk) {
+    let mut fresh = rig.client().await;
+    fresh.open(talk, None).await;
+    let expected = json!(fresh.chat(talk));
+    client
+        .until("the same chat as in a new client", |it| {
+            (json!(it.chat(talk)) == expected).then_some(())
+        })
+        .await;
+    let expected = json!(fresh.session(talk));
+    client
+        .until("the same session as in a new client", |it| {
+            let mut session = json!(it.session(talk));
+            // AHP has no action that says a session has stopped working. The chats say it.
+            session["status"] = expected["status"].clone();
+            (session == expected).then_some(())
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn two_clients_work_on_the_same_session() {
+    let rig = Rig::with_host();
+    let mut one = rig.client().await;
+    let mut two = rig.client().await;
+    let talk = one.new_session(&rig).await;
+    two.open(&talk, Some(5)).await;
+
+    one.prompt(&talk, "a", &prompt("From one", &[slowly()]))
+        .await
+        .unwrap();
+    some_text(&mut two, &talk, 10).await;
+    // Somebody comes in the middle of the reply.
+    let mut three = rig.client().await;
+    three.open(&talk, None).await;
+    two.prompt(&talk, "b", &prompt("From two", &[say("2")]))
+        .await
+        .unwrap();
+
+    for client in [&mut one, &mut two, &mut three] {
+        let turns = [
+            client.end_of(&talk, "a").await,
+            client.end_of(&talk, "b").await,
+        ];
+        assert_eq!(turns.each_ref().map(text), [LONG, "2"]);
+        assert_up_to_date(&rig, client, &talk).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_picks_up_in_the_middle_of_a_reply() {
+    let rig = Rig::with_host();
+    let proxy = Proxy::new(&rig);
+    let mut client = Follower::connect(proxy.options(&rig)).await;
+    let talk = client.new_session(&rig).await;
+    client
+        .prompt(&talk, "a", &prompt("Talk", &[slowly()]))
+        .await
+        .unwrap();
+    some_text(&mut client, &talk, 10).await;
+
+    let states = |it: &Follower| {
+        let states = it
+            .events
+            .iter()
+            .filter(|event| matches!(event, Event::State(_)));
+        states.count()
+    };
+    let before = states(&client);
+    for _ in 0..3 {
+        proxy.cut();
+        let lost = client.events.len();
+        client
+            .until("the connection", |it| {
+                let mut new = it.events[lost..].iter();
+                new.any(|event| {
+                    matches!(
+                        event,
+                        Event::Connected {
+                            restarted: false,
+                            ..
+                        }
+                    )
+                })
+                .then_some(())
+            })
+            .await;
+    }
+
+    let turn = client.end_of(&talk, "a").await;
+    assert_eq!(text(&turn), LONG);
+    assert_eq!(states(&client), before, "it only got what it had missed");
+    assert_up_to_date(&rig, &mut client, &talk).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_prompt_sent_while_the_connection_is_down_arrives_once() {
+    let rig = Rig::with_host();
+    let proxy = Proxy::new(&rig);
+    let mut client = Follower::connect(proxy.options(&rig)).await;
+    let talk = client.new_session(&rig).await;
+
+    let mut sent = Vec::new();
+    for number in 0..20 {
+        let id = format!("p{number}");
+        let action = turn_started(&id, &prompt(&id, &[say(&id)]));
+        let (sender, chat) = (client.client.clone(), talk.chat.clone());
+        sent.push(tokio::spawn(async move {
+            sender.dispatch(&chat, &action).await
+        }));
+        if number % 4 == 0 {
+            proxy.cut();
+        }
+    }
+    for answer in sent {
+        answer.await.unwrap().unwrap();
+    }
+    client.end_of(&talk, "p19").await;
+    client
+        .until("the end", |it| {
+            it.chat(&talk).active_turn.is_none().then_some(())
+        })
+        .await;
+    let mut turns: Vec<_> = client.chat(&talk).turns.iter().map(text).collect();
+    turns.sort_by_key(|text| text[1..].parse::<u32>().unwrap());
+    let expected: Vec<_> = (0..20).map(|number| format!("p{number}")).collect();
+    assert_eq!(turns, expected);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_killed_host_goes_on_where_it_was() {
+    let rig = Rig::with_host();
+    let mut client = rig.client().await;
+    let talk = client.new_session(&rig).await;
+    let script = [
+        call("run", json!({ "id": "before" })),
+        slowly(),
+        call("run", json!({ "id": "never" })),
+    ];
+    // The second step has no call, so the third is never reached.
+    client
+        .prompt(&talk, "a", &prompt("Work", &script))
+        .await
+        .unwrap();
+    client
+        .prompt(&talk, "b", &prompt("Later", &[say("later")]))
+        .await
+        .unwrap();
+    some_text(&mut client, &talk, 10).await;
+    rig.kill_host();
+    client
+        .until("the bad news", |it| {
+            matches!(it.events.last()?, Event::NoHost(_)).then_some(())
+        })
+        .await;
+    rig.start_host();
+
+    let restarted = |event: &Event| {
+        matches!(
+            event,
+            Event::Connected {
+                restarted: true,
+                ..
+            }
+        )
+    };
+    client
+        .until("the new host", |it| {
+            it.events.iter().any(restarted).then_some(())
+        })
+        .await;
+    let turn = client.end_of(&talk, "a").await;
+    assert!(is_complete(&turn));
+    assert_eq!(
+        text(&turn),
+        LONG,
+        "the reply was written again from the start"
+    );
+    assert_eq!(text(&client.end_of(&talk, "b").await), "later");
+    assert_eq!(rig.ledger()["before"], (1, 1));
+    assert_up_to_date(&rig, &mut client, &talk).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_command_that_was_lost_never_runs_again() {
+    let rig = Rig::with_host();
+    let mut client = rig.client().await;
+    let talk = client.new_session(&rig).await;
+    let script = [
+        call("run", json!({ "id": "lost", "ms": 500 })),
+        say("I'll look what it did."),
+    ];
+    client
+        .prompt(&talk, "a", &prompt("Work", &script))
+        .await
+        .unwrap();
+    rig.command("lost").await;
+    rig.kill_host();
+    rig.start_host();
+
+    let turn = client.end_of(&talk, "a").await;
+    assert!(is_complete(&turn));
+    let call = json!(calls(&turn.response_parts).next().unwrap());
+    assert_eq!(call["_meta"]["kedge"]["end"], "unknown");
+    let told = call["content"][0]["text"].as_str().unwrap();
+    assert!(told.starts_with("Outcome unknown"), "{told}");
+    assert_eq!(rig.ledger()["lost"].0, 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_open_question_survives_a_restart() {
+    let rig = Rig::with_host();
+    let mut client = rig.client().await;
+    let talk = client.new_session(&rig).await;
+    let script = [
+        call("run", json!({ "id": "asked", "ask": true })),
+        say("done"),
+    ];
+    client
+        .prompt(&talk, "a", &prompt("Ask me", &script))
+        .await
+        .unwrap();
+    let question = client.question(&talk).await;
+    rig.kill_host();
+    rig.start_host();
+    let restarted = |event: &Event| {
+        matches!(
+            event,
+            Event::Connected {
+                restarted: true,
+                ..
+            }
+        )
+    };
+    client
+        .until("the new host", |it| {
+            it.events.iter().any(restarted).then_some(())
+        })
+        .await;
+
+    assert_eq!(client.question(&talk).await, question);
+    client.answer(&talk, &question, true, None).await.unwrap();
+    assert!(is_complete(&client.end_of(&talk, "a").await));
+    assert_eq!(rig.ledger()["asked"], (1, 1));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_can_end_the_host() {
+    let rig = Rig::with_host();
+    let mut client = rig.client().await;
+    let talk = client.new_session(&rig).await;
+    let script = [
+        call("run", json!({ "id": "long", "ms": 60_000 })),
+        say("I had to stop."),
+    ];
+    client
+        .prompt(&talk, "a", &prompt("Work", &script))
+        .await
+        .unwrap();
+    rig.command("long").await;
+
+    let params = json!({ "channel": "x-kedge-host://" });
+    client
+        .client
+        .request::<Value>("x-kedge/stopHost", params)
+        .await
+        .unwrap();
+    assert_eq!(rig.wait_for_end(), Some(0));
+    assert_eq!(rig.ledger()["long"], (1, 0), "the command was ended");
+    rig.start_host();
+    let turn = client.end_of(&talk, "a").await;
+    assert_eq!(
+        (turn.state.clone(), text(&turn)),
+        (TurnState::Complete, "I had to stop.".into())
+    );
+    let call = json!(calls(&turn.response_parts).next().unwrap());
+    assert_eq!(call["_meta"]["kedge"]["end"], "cancelled");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn only_one_host_uses_a_folder() {
+    let rig = Rig::with_host();
+    let _client = rig.client().await;
+    let mut second = std::process::Command::new(crate::rig::HOST);
+    second
+        .env("KEDGE_FOLDER", &rig.place.folder)
+        .env("KEDGE_PIPE", &rig.place.pipe);
+    crate::rig::hide_window(&mut second);
+    let end = tokio::task::spawn_blocking(move || second.status().unwrap());
+    assert_eq!(end.await.unwrap().code(), Some(kedge_link::client::IN_USE));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn plain_ahp_clients_learn_why_an_action_was_refused() {
+    let rig = Rig::with_host();
+    let mut client = rig.client().await;
+    let talk = client.new_session(&rig).await;
+    let mut other = rig.client().await;
+    other.open(&talk, None).await;
+
+    let mut plain = crate::raw::Raw::connect(&rig).await;
+    plain.hello(&[&talk.chat]).await;
+    let dispatch = |number: u32, action: &StateAction| json!({ "channel": talk.chat, "clientSeq": number, "action": action });
+    let turn = turn_started("a", &prompt("Hi", &[say("hi")]));
+    plain.notify("dispatchAction", dispatch(1, &turn)).await;
+    let echo = plain
+        .until("the echo", |it| it["params"]["origin"]["clientSeq"] == 1)
+        .await;
+    assert_eq!(echo["params"]["action"]["type"], "chat/turnStarted");
+    client.end_of(&talk, "a").await;
+
+    // The same again, and something that Kedge can't do.
+    plain.notify("dispatchAction", dispatch(2, &turn)).await;
+    let refused = plain
+        .until("the refusal", |it| it["params"]["origin"]["clientSeq"] == 2)
+        .await;
+    assert_eq!(
+        refused["params"]["rejectionReason"],
+        "This was already done."
+    );
+    let truncate = serde_json::from_value(json!({ "type": "chat/truncated" })).unwrap();
+    plain.notify("dispatchAction", dispatch(3, &truncate)).await;
+    let refused = plain
+        .until("the refusal", |it| it["params"]["origin"]["clientSeq"] == 3)
+        .await;
+    assert!(refused["params"]["rejectionReason"].is_string());
+
+    // Nobody else hears about that.
+    client.ask(&talk, &prompt("Another", &[say("one")])).await;
+    other
+        .until("the next turn", |it| it.chat(&talk).turns.get(1).cloned())
+        .await;
+    let is_refusal = |event: &Event| match event {
+        Event::Changed(change) => change.rejection_reason.is_some(),
+        _ => false,
+    };
+    assert!(!other.events.iter().any(is_refusal));
+}

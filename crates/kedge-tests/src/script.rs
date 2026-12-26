@@ -1,0 +1,415 @@
+//! A model that does what the prompt says.
+//!
+//! A prompt can have a script, see [`prompt`]. Each step is one reply. The model finds out from
+//! the history where it is, so it goes on correctly after the host was killed.
+//!
+//! It also understands the `[AHP-TEST]` blocks of AHP's official conformance suite.
+
+use std::{
+    collections::HashMap,
+    fs::OpenOptions,
+    io::Write,
+    path::PathBuf,
+    sync::{Arc, Mutex},
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+use async_trait::async_trait;
+use futures_util::{StreamExt, stream};
+use kedge_core::{
+    message::{
+        AssistantMessage, AssistantPart, Author, Message, Part, StopReason, ToolCall, Usage,
+    },
+    model::{
+        ModelError, ModelErrorKind, ModelInfo, ModelProvider, ModelRequest, ReplyEvent, ReplyStream,
+    },
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use tokio::time::sleep;
+
+/// One reply.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Step {
+    pub think: String,
+    pub say: String,
+    pub calls: Vec<Call>,
+    /// In how many pieces the text arrives. Zero means one.
+    pub pieces: usize,
+    /// Before each piece, in milliseconds.
+    pub pause: u64,
+    /// How often it fails before it works.
+    pub fail: u32,
+    pub error: Option<Failure>,
+    /// It starts, but never comes to an end.
+    pub hang: bool,
+    pub crash: bool,
+    /// Say what the last tool has returned.
+    pub repeat_result: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Call {
+    pub tool: String,
+    pub arguments: Value,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum Failure {
+    Connection,
+    Rejected(String),
+    SignInNeeded,
+}
+
+pub fn say(text: &str) -> Step {
+    Step {
+        say: text.into(),
+        ..Step::default()
+    }
+}
+
+pub fn call(tool: &str, arguments: Value) -> Step {
+    calls([(tool, arguments)])
+}
+
+pub fn calls<'a>(calls: impl IntoIterator<Item = (&'a str, Value)>) -> Step {
+    let calls = calls.into_iter().map(|(tool, arguments)| Call {
+        tool: tool.into(),
+        arguments,
+    });
+    Step {
+        calls: calls.collect(),
+        ..Step::default()
+    }
+}
+
+const START: &str = "```script\n";
+const END: &str = "\n```";
+
+/// A prompt that makes the model reply with these steps.
+pub fn prompt(title: &str, steps: &[Step]) -> String {
+    format!("{title}\n{START}{}{END}", json!(steps))
+}
+
+pub struct ScriptedModel {
+    /// Every request leaves a line here.
+    log: PathBuf,
+    /// How often each step has failed already.
+    failed: Mutex<HashMap<(String, usize), u32>>,
+    count: Mutex<u64>,
+}
+
+/// A line in the log of requests.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Request {
+    /// In microseconds since 1970.
+    pub at: u64,
+    pub model: String,
+    pub effort: Option<String>,
+    /// The first line of the prompt.
+    pub title: String,
+    pub step: usize,
+}
+
+pub fn micros_now() -> u64 {
+    let since = SystemTime::now().duration_since(UNIX_EPOCH);
+    since.unwrap_or_default().as_micros() as u64
+}
+
+impl ScriptedModel {
+    pub fn new(log: PathBuf) -> Self {
+        Self {
+            log,
+            failed: Mutex::default(),
+            count: Mutex::default(),
+        }
+    }
+
+    /// Whether this attempt fails.
+    fn fails(&self, title: &str, step: usize, times: u32) -> bool {
+        let mut failed = self.failed.lock().unwrap();
+        let count = failed.entry((title.to_owned(), step)).or_default();
+        *count += 1;
+        *count <= times
+    }
+}
+
+#[async_trait]
+impl ModelProvider for ScriptedModel {
+    async fn models(&self) -> Result<Vec<ModelInfo>, ModelError> {
+        let model = |id: &str, name: &str, efforts: &[&str]| ModelInfo {
+            id: id.into(),
+            name: name.into(),
+            vendor: "Kedge's tests".into(),
+            max_input_tokens: 200_000,
+            max_output_tokens: 20_000,
+            efforts: efforts.iter().map(ToString::to_string).collect(),
+            accepts_images: true,
+        };
+        Ok(vec![
+            model("scripted-large", "Scripted large", &["low", "high"]),
+            model("scripted-small", "Scripted small", &[]),
+        ])
+    }
+
+    async fn reply(&self, request: ModelRequest) -> Result<ReplyStream, ModelError> {
+        let at = micros_now();
+        let (title, script, step) = find_script(&request.history);
+        let line = json!(Request {
+            at,
+            model: request.model.clone(),
+            effort: request.effort.clone(),
+            title: title.clone(),
+            step,
+        });
+        let log = OpenOptions::new().create(true).append(true).open(&self.log);
+        let written = log.and_then(|mut log| log.write_all(format!("{line}\n").as_bytes()));
+        written.expect("the log of requests can be written");
+
+        let steps = script.map_err(|problem| error(ModelErrorKind::Rejected, problem))?;
+        let mut current = steps.get(step).cloned().unwrap_or_else(|| say("Done."));
+        assert!(!current.crash, "the script wants the model to crash");
+        if current.repeat_result {
+            current.say = last_result(&request.history);
+        }
+        let fails = current.error.clone().unwrap_or(Failure::Connection);
+        let breaks_off = self.fails(&title, step, current.fail);
+        if current.error.is_some() && (current.fail == 0 || breaks_off) {
+            return Err(match fails {
+                Failure::Connection => error(ModelErrorKind::Connection, "No connection."),
+                Failure::Rejected(message) => error(ModelErrorKind::Rejected, message),
+                Failure::SignInNeeded => error(ModelErrorKind::SignInNeeded, "Sign in first."),
+            });
+        }
+        let number = {
+            let mut count = self.count.lock().unwrap();
+            *count += 1;
+            *count
+        };
+        Ok(write(request.model, current, number, breaks_off))
+    }
+}
+
+fn error(kind: ModelErrorKind, message: impl Into<String>) -> ModelError {
+    ModelError {
+        kind,
+        message: message.into(),
+        retry_after: None,
+    }
+}
+
+/// The reply, piece by piece. If it `breaks_off`, only the first half comes.
+fn write(model: String, step: Step, number: u64, breaks_off: bool) -> ReplyStream {
+    let calls = step.calls.iter().zip(0..).map(|(call, index)| ToolCall {
+        id: format!("call-{number}-{index}"),
+        name: call.tool.clone(),
+        arguments: call.arguments.to_string(),
+    });
+    let calls: Vec<ToolCall> = calls.collect();
+
+    let mut events = Vec::new();
+    if !step.think.is_empty() {
+        events.push(ReplyEvent::Thinking(step.think.clone()));
+    }
+    for piece in split(&step.say, step.pieces) {
+        events.push(ReplyEvent::Text(piece));
+    }
+    for call in &calls {
+        let (id, name) = (call.id.clone(), call.name.clone());
+        events.push(ReplyEvent::ToolCallStarted { id, name });
+        for json in split(&call.arguments, 2) {
+            let id = call.id.clone();
+            events.push(ReplyEvent::ToolCallArguments { id, json });
+        }
+    }
+    let mut end = Vec::new();
+    if breaks_off {
+        events.truncate(events.len().div_ceil(2));
+        end.push(Err(error(ModelErrorKind::Connection, "It broke off.")));
+    } else if !step.hang {
+        let mut parts = Vec::new();
+        if !step.think.is_empty() {
+            parts.push(AssistantPart::Thinking(step.think));
+        }
+        if !step.say.is_empty() {
+            parts.push(AssistantPart::Text(step.say));
+        }
+        let stop = match calls.is_empty() {
+            true => StopReason::EndTurn,
+            false => StopReason::ToolCalls,
+        };
+        parts.extend(calls.into_iter().map(AssistantPart::ToolCall));
+        end.push(Ok(ReplyEvent::Finished(Box::new(AssistantMessage {
+            model,
+            parts,
+            native: None,
+            stop,
+            usage: Some(Usage {
+                input: 1_000,
+                cache_read: 900,
+                output: 10,
+                ..Usage::default()
+            }),
+        }))));
+    }
+    let pause = Duration::from_millis(step.pause);
+    let pieces = stream::iter(events).then(move |event| async move {
+        if !pause.is_zero() {
+            sleep(pause).await;
+        }
+        Ok(event)
+    });
+    let pieces = pieces.chain(stream::iter(end));
+    match step.hang {
+        true => pieces.chain(stream::pending()).boxed(),
+        false => pieces.boxed(),
+    }
+}
+
+fn split(text: &str, pieces: usize) -> Vec<String> {
+    let chars: Vec<char> = text.chars().collect();
+    if chars.is_empty() {
+        return Vec::new();
+    }
+    let size = chars.len().div_ceil(pieces.max(1));
+    chars.chunks(size).map(|it| it.iter().collect()).collect()
+}
+
+/// The title and the script of the last prompt, and the number of the step that's next.
+fn find_script(history: &[Arc<Message>]) -> (String, Result<Vec<Step>, String>, usize) {
+    let is_prompt = |message: &&Arc<Message>| matches!(&***message, Message::User(user) if user.author == Author::User);
+    let before = history.iter().rev().take_while(|it| !is_prompt(it));
+    let replies = before.filter(|it| matches!(&***it, Message::Assistant(_)));
+    let step = replies.count();
+    let at = history.iter().rposition(|message| is_prompt(&message));
+    let Some(at) = at else {
+        return (String::new(), Ok(Vec::new()), step);
+    };
+    let text = text_of(&history[at]);
+    let title = text.lines().next().unwrap_or_default().to_owned();
+    let script = match text.split_once(START) {
+        Some((_, rest)) => {
+            let script = rest.split_once(END).map_or(rest, |(script, _)| script);
+            serde_json::from_str(script).map_err(|error| format!("a bad script: {error}"))
+        }
+        None => match directives(&text) {
+            Some((version, lines)) => conformance(version, &lines, &history[..at]),
+            None => Ok(vec![say(&format!("Deterministic echo: {text}"))]),
+        },
+    };
+    (title, script, step)
+}
+
+fn text_of(message: &Message) -> String {
+    let parts = match message {
+        Message::User(user) => &user.parts,
+        Message::ToolResult(result) => &result.parts,
+        Message::Assistant(reply) => {
+            let texts = reply.parts.iter().filter_map(|part| match part {
+                AssistantPart::Text(text) => Some(text.as_str()),
+                _ => None,
+            });
+            return texts.collect();
+        }
+    };
+    let texts = parts.iter().filter_map(|part| match part {
+        Part::Text(text) => Some(text.as_str()),
+        Part::Image { .. } => None,
+    });
+    texts.collect::<Vec<_>>().join("\n")
+}
+
+fn last_result(history: &[Arc<Message>]) -> String {
+    let results = history.iter().rev();
+    let mut results = results.filter(|it| matches!(&***it, Message::ToolResult(_)));
+    results.next().map(|it| text_of(it)).unwrap_or_default()
+}
+
+/// The lines of an `[AHP-TEST]` block and its version.
+fn directives(text: &str) -> Option<(char, Vec<&str>)> {
+    let mut lines = text.lines().map(str::trim);
+    let version = lines.find_map(|line| {
+        let version = line.strip_prefix("[AHP-TEST v")?.strip_suffix(']')?;
+        version.chars().next()
+    })?;
+    let lines = lines.take_while(|line| *line != "[/AHP-TEST]");
+    Some((version, lines.filter(|line| !line.is_empty()).collect()))
+}
+
+/// The same as the suite's own model server does, see `crates/deterministic-openai` there.
+fn conformance(
+    version: char,
+    lines: &[&str],
+    before: &[Arc<Message>],
+) -> Result<Vec<Step>, String> {
+    let text = |line: &str, start: &str| -> Option<Result<String, String>> {
+        let rest = line.strip_prefix(start)?.trim_end_matches('.');
+        Some(serde_json::from_str(rest).map_err(|error| error.to_string()))
+    };
+    let number = |line: &str| -> Option<u64> { line.split(' ').find_map(|it| it.parse().ok()) };
+    let mut steps = Vec::new();
+    let (mut pieces, mut pause) = (0, 0);
+    for line in lines {
+        if let Some(text) = text(line, "Respond exactly with JSON: ") {
+            steps.push(say(&text?));
+        } else if let Some(text) = text(line, "Respond exactly after tools with JSON: ") {
+            steps.push(say(&text?));
+        } else if line.starts_with("Stream in exactly ") {
+            pieces = number(line).unwrap_or(1) as usize;
+        } else if line.starts_with("Wait ") {
+            pause = number(line).unwrap_or(0);
+        } else if line.starts_with("Return upstream HTTP ") {
+            let message = line
+                .split_once("message: ")
+                .map_or("", |(_, message)| message);
+            steps.push(Step {
+                error: Some(Failure::Rejected(message.trim_matches(['"', '.']).into())),
+                ..Step::default()
+            });
+        } else if let Some(rest) = line.strip_prefix("Call tool ") {
+            let (tool, arguments) = rest.split_once(" with JSON: ").ok_or("no arguments")?;
+            let arguments = serde_json::from_str(arguments).map_err(|error| error.to_string())?;
+            steps.push(call(tool, arguments));
+        } else if version == '3' {
+            let mut replies = before.iter().rev();
+            let last = replies.find(|it| matches!(&***it, Message::Assistant(_)));
+            steps.push(say(&last
+                .map(|it| text_of(it))
+                .ok_or("no earlier reply")?));
+        } else if line.starts_with("Recall ") {
+            let phrases = before.iter().flat_map(|message| {
+                let text = text_of(message);
+                let lines = text.lines().map(str::to_owned);
+                lines.collect::<Vec<_>>()
+            });
+            let mut phrase = phrases.filter_map(|line| text(&line, "Remember this phrase: "));
+            steps.push(say(&phrase.next_back().ok_or("nothing to recall")??));
+        } else if let Some(rest) = line.strip_prefix("Read the file at JSON path: ") {
+            let (path, _) = rest.split_once(" with an available").ok_or("no path")?;
+            let path: String = serde_json::from_str(path).map_err(|error| error.to_string())?;
+            steps.push(call("read", json!({ "path": path })));
+            steps.push(Step {
+                repeat_result: true,
+                ..Step::default()
+            });
+        } else if let Some(rest) = line.strip_prefix("Create the file at JSON path: ") {
+            let (path, rest) = rest
+                .split_once(" containing JSON text: ")
+                .ok_or("no path")?;
+            let (content, _) = rest.rsplit_once(" with an available").ok_or("no text")?;
+            let read = |text: &str| -> Result<String, String> {
+                serde_json::from_str(text).map_err(|error| error.to_string())
+            };
+            let arguments = json!({ "path": read(path)?, "content": read(content)? });
+            steps.push(call("write", arguments));
+            steps.push(say("done"));
+        } else {
+            return Err(format!("an unknown directive: {line}"));
+        }
+    }
+    for step in &mut steps {
+        (step.pieces, step.pause) = (pieces, pause);
+    }
+    Ok(steps)
+}

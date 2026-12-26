@@ -1,0 +1,457 @@
+//! A host of its own for each test, in a temporary folder, and clients that follow it.
+
+use std::{
+    collections::BTreeMap,
+    fs,
+    future::Future,
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
+    sync::{Mutex, PoisonError},
+    time::Duration,
+};
+
+use ahp_types::{
+    actions::{
+        ChatPendingMessageSetAction, ChatToolCallConfirmedAction, ChatTurnCancelledAction,
+        ChatTurnStartedAction, StateAction,
+    },
+    commands::ListSessionsResult,
+    state::{
+        ChatState, Message, PendingMessageKind, ResponsePart, SessionState, SessionSummary,
+        ToolCallState, Turn, TurnState,
+    },
+};
+use kedge_link::{
+    client::{Client, Event, Failure, Options},
+    extension::Dispatched,
+    mirror::Mirror,
+    pipe,
+    place::Place,
+};
+use kedge_tests::{ledger, script::Request};
+use serde_json::{Value, json};
+use tempfile::TempDir;
+use tokio::{
+    io::copy_bidirectional,
+    sync::{mpsc::UnboundedReceiver, watch},
+    time::timeout,
+};
+use uuid::Uuid;
+
+pub const HOST: &str = env!("CARGO_BIN_EXE_kedge-test-host");
+pub const PROBE: &str = env!("CARGO_BIN_EXE_kedge-test-probe");
+
+/// Nothing in these tests takes this long, unless something is broken or the computer is busy.
+const PATIENCE: Duration = Duration::from_secs(60);
+
+pub struct Rig {
+    pub place: Place,
+    host: Mutex<Option<Child>>,
+    /// Goes last.
+    folder: TempDir,
+}
+
+impl Rig {
+    /// Without a host yet.
+    pub fn new() -> Self {
+        // The system's folder may be on a slow disk, and a host waits for the disk at each step.
+        let folder = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+        fs::create_dir(folder.path().join("project")).unwrap();
+        Self {
+            place: Place::new(&folder.path().join("data")).unwrap(),
+            host: Mutex::new(None),
+            folder,
+        }
+    }
+
+    pub fn with_host() -> Self {
+        let rig = Self::new();
+        rig.start_host();
+        rig
+    }
+
+    fn host(&self) -> std::sync::MutexGuard<'_, Option<Child>> {
+        self.host.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub fn start_host(&self) {
+        let mut command = Command::new(HOST);
+        command
+            .env("KEDGE_FOLDER", &self.place.folder)
+            .env("KEDGE_PIPE", &self.place.pipe)
+            .env("KEDGE_TEST_PROBE", PROBE)
+            .env("KEDGE_LOG", "debug")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit());
+        hide_window(&mut command);
+        let before = self.host().replace(command.spawn().unwrap());
+        assert!(before.is_none(), "there's already a host");
+    }
+
+    /// Ends it without a warning, like a crash or a power failure.
+    pub fn kill_host(&self) {
+        let mut host = self.host().take().expect("a host");
+        host.kill().unwrap();
+        host.wait().unwrap();
+    }
+
+    /// Waits until the host has ended by itself. Returns its exit code.
+    pub fn wait_for_end(&self) -> Option<i32> {
+        let mut host = self.host().take().expect("a host");
+        host.wait().unwrap().code()
+    }
+
+    /// The folder in which the agents work.
+    pub fn project(&self) -> PathBuf {
+        self.folder.path().join("project")
+    }
+
+    pub fn options(&self) -> Options {
+        Options {
+            place: self.place.clone(),
+            name: "a test".into(),
+            version: "1".into(),
+            host: None,
+        }
+    }
+
+    pub async fn client(&self) -> Follower {
+        Follower::connect(self.options()).await
+    }
+
+    /// What commands have really done.
+    pub fn ledger(&self) -> BTreeMap<String, (u32, u32)> {
+        ledger::read(&self.place.folder.join("ledger.txt"))
+    }
+
+    /// Waits until this command runs.
+    pub async fn command(&self, id: &str) {
+        eventually(id, || async {
+            self.ledger().contains_key(id).then_some(())
+        })
+        .await;
+    }
+
+    /// What the model was asked.
+    pub fn requests(&self) -> Vec<Request> {
+        let log = fs::read_to_string(self.place.folder.join("requests.jsonl"));
+        let log = log.unwrap_or_default();
+        let lines = log.lines().map(|line| serde_json::from_str(line).unwrap());
+        lines.collect()
+    }
+
+    pub fn log(&self) -> String {
+        fs::read_to_string(self.place.logs().join("host.log")).unwrap_or_default()
+    }
+}
+
+impl Drop for Rig {
+    fn drop(&mut self) {
+        if let Some(mut host) = self.host().take() {
+            let _ = host.kill();
+            let _ = host.wait();
+        }
+        if std::thread::panicking() {
+            let log = self.log();
+            let lines: Vec<&str> = log.lines().collect();
+            let last = &lines[lines.len().saturating_sub(40)..];
+            println!("----- the end of the host's log -----\n{}", last.join("\n"));
+        }
+    }
+}
+
+pub fn hide_window(command: &mut Command) {
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::creation_flags(command, 0x0800_0000);
+    #[cfg(not(windows))]
+    let _ = command;
+}
+
+/// A session and its chat.
+#[derive(Clone, Debug)]
+pub struct Talk {
+    pub session: String,
+    pub chat: String,
+}
+
+impl Talk {
+    pub fn named(name: &str) -> Self {
+        Self {
+            session: format!("ahp-session:/{name}"),
+            chat: format!("ahp-chat:/{name}"),
+        }
+    }
+}
+
+/// A client with a copy of everything it has subscribed to.
+pub struct Follower {
+    pub client: Client,
+    pub mirror: Mirror,
+    /// Everything that has happened, in order.
+    pub events: Vec<Event>,
+    incoming: UnboundedReceiver<Event>,
+}
+
+impl Follower {
+    pub async fn connect(options: Options) -> Self {
+        // The host may still be starting.
+        let connected = eventually("a connection", || async {
+            Client::connect(options.clone()).await.ok()
+        });
+        let (client, incoming) = connected.await;
+        Self {
+            client,
+            mirror: Mirror::default(),
+            events: Vec::new(),
+            incoming,
+        }
+    }
+
+    fn take(&mut self, event: Event) {
+        self.mirror.apply(&event);
+        self.events.push(event);
+    }
+
+    /// Waits until this finds something.
+    pub async fn until<T>(&mut self, what: &str, look: impl Fn(&Self) -> Option<T>) -> T {
+        let waiting = async {
+            loop {
+                while let Ok(event) = self.incoming.try_recv() {
+                    self.take(event);
+                }
+                if let Some(found) = look(self) {
+                    return found;
+                }
+                match self.incoming.recv().await {
+                    Some(event) => self.take(event),
+                    None => panic!("the client has ended while waiting for {what}"),
+                }
+            }
+        };
+        match timeout(PATIENCE, waiting).await {
+            Ok(found) => found,
+            Err(_) => panic!("waited too long for {what}"),
+        }
+    }
+
+    pub async fn new_session(&mut self, rig: &Rig) -> Talk {
+        let talk = Talk::named(&Uuid::now_v7().to_string());
+        self.create(&talk, &rig.project()).await.unwrap();
+        self.open(&talk, Some(20)).await;
+        talk
+    }
+
+    pub async fn create(&self, talk: &Talk, folder: &Path) -> Result<Value, Failure> {
+        let folder = folder.to_string_lossy().replace('\\', "/");
+        let folder = format!("file:///{}", folder.trim_start_matches('/'));
+        let params = json!({ "channel": talk.session, "workingDirectories": [folder] });
+        self.client.request("createSession", params).await
+    }
+
+    pub async fn open(&mut self, talk: &Talk, turns: Option<u32>) {
+        self.client.subscribe(&talk.session, None).await.unwrap();
+        self.client.subscribe(&talk.chat, turns).await.unwrap();
+        let is_there = |it: &Self| it.mirror.chats.contains_key(&talk.chat).then_some(());
+        self.until("the chat", is_there).await;
+    }
+
+    pub async fn list(&self) -> Vec<SessionSummary> {
+        let params = json!({ "channel": "ahp-root://" });
+        let list = self
+            .client
+            .request::<ListSessionsResult>("listSessions", params);
+        list.await.unwrap().items
+    }
+
+    pub fn session(&self, talk: &Talk) -> &SessionState {
+        &self.mirror.sessions[&talk.session]
+    }
+
+    pub fn chat(&self, talk: &Talk) -> &ChatState {
+        &self.mirror.chats[&talk.chat]
+    }
+
+    // Prompts.
+
+    /// Starts a turn, or queues the prompt if the agent is busy.
+    pub async fn prompt(&self, talk: &Talk, id: &str, text: &str) -> Result<Dispatched, Failure> {
+        self.client
+            .dispatch(&talk.chat, &turn_started(id, text))
+            .await
+    }
+
+    pub async fn pending(
+        &self,
+        talk: &Talk,
+        kind: PendingMessageKind,
+        id: &str,
+        text: &str,
+    ) -> Result<Dispatched, Failure> {
+        let action = StateAction::ChatPendingMessageSet(ChatPendingMessageSetAction {
+            kind,
+            id: id.into(),
+            message: message(text),
+        });
+        self.client.dispatch(&talk.chat, &action).await
+    }
+
+    /// Sends a prompt and waits until the agent is done with it.
+    pub async fn ask(&mut self, talk: &Talk, text: &str) -> Turn {
+        let id = Uuid::now_v7().to_string();
+        self.prompt(talk, &id, text).await.unwrap();
+        self.end_of(talk, &id).await
+    }
+
+    pub async fn end_of(&mut self, talk: &Talk, turn: &str) -> Turn {
+        let what = format!("the end of turn {turn}");
+        self.until(&what, |it| {
+            let turns = it.mirror.chats.get(&talk.chat)?.turns.iter();
+            turns.rev().find(|it| it.id == turn).cloned()
+        })
+        .await
+    }
+
+    pub async fn stop(&self, talk: &Talk, turn: &str) -> Result<Dispatched, Failure> {
+        let action = StateAction::ChatTurnCancelled(ChatTurnCancelledAction {
+            turn_id: turn.into(),
+            duration: 0,
+            meta: None,
+        });
+        self.client.dispatch(&talk.chat, &action).await
+    }
+
+    // Questions.
+
+    /// Waits until a call needs approval. Returns its turn and its ID.
+    pub async fn question(&mut self, talk: &Talk) -> (String, String) {
+        self.until("a question", |it| {
+            let turn = it.mirror.chats.get(&talk.chat)?.active_turn.as_ref()?;
+            let id = calls(&turn.response_parts).find_map(|call| match call {
+                ToolCallState::PendingConfirmation(call) => Some(call.tool_call_id.clone()),
+                _ => None,
+            });
+            Some((turn.id.clone(), id?))
+        })
+        .await
+    }
+
+    pub async fn answer(
+        &self,
+        talk: &Talk,
+        (turn, call): &(String, String),
+        approved: bool,
+        reason: Option<&str>,
+    ) -> Result<Dispatched, Failure> {
+        let action = StateAction::ChatToolCallConfirmed(ChatToolCallConfirmedAction {
+            turn_id: turn.clone(),
+            tool_call_id: call.clone(),
+            meta: None,
+            approved,
+            confirmed: None,
+            reason: None,
+            edited_tool_input: None,
+            user_suggestion: None,
+            reason_message: reason.map(Into::into),
+            selected_option_id: None,
+        });
+        self.client.dispatch(&talk.chat, &action).await
+    }
+}
+
+pub fn message(text: &str) -> Message {
+    serde_json::from_value(json!({ "text": text, "origin": { "kind": "user" } })).unwrap()
+}
+
+pub fn turn_started(id: &str, text: &str) -> StateAction {
+    StateAction::ChatTurnStarted(ChatTurnStartedAction {
+        turn_id: id.into(),
+        started_at: "2026-01-01T00:00:00.000Z".into(),
+        message: message(text),
+        queued_message_id: None,
+        meta: None,
+    })
+}
+
+pub fn calls(parts: &[ResponsePart]) -> impl Iterator<Item = &ToolCallState> {
+    parts.iter().filter_map(|part| match part {
+        ResponsePart::ToolCall(part) => Some(&part.tool_call),
+        _ => None,
+    })
+}
+
+/// Everything the model has said in a turn.
+pub fn text(turn: &Turn) -> String {
+    let texts = turn.response_parts.iter().filter_map(|part| match part {
+        ResponsePart::Markdown(part) => Some(part.content.as_str()),
+        _ => None,
+    });
+    texts.collect::<Vec<_>>().join("|")
+}
+
+pub fn is_complete(turn: &Turn) -> bool {
+    turn.state == TurnState::Complete
+}
+
+/// Tries again until it works.
+pub async fn eventually<T, F: Future<Output = Option<T>>>(
+    what: &str,
+    mut look: impl FnMut() -> F,
+) -> T {
+    let looking = async {
+        loop {
+            if let Some(found) = look().await {
+                return found;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    match timeout(PATIENCE, looking).await {
+        Ok(found) => found,
+        Err(_) => panic!("waited too long for {what}"),
+    }
+}
+
+/// Sits between clients and the host, and can cut their connections.
+pub struct Proxy {
+    pub place: Place,
+    cuts: watch::Sender<u32>,
+}
+
+impl Proxy {
+    pub fn new(rig: &Rig) -> Self {
+        let mut place = Place::new(&rig.folder.path().join("proxy")).unwrap();
+        let mut listener = pipe::Listener::bind(&place.pipe).unwrap();
+        let (cuts, _) = watch::channel(0);
+        let (target, cut) = (rig.place.pipe.clone(), cuts.clone());
+        tokio::spawn(async move {
+            loop {
+                let mut client = listener.accept().await.unwrap();
+                let (target, mut cut) = (target.clone(), cut.subscribe());
+                tokio::spawn(async move {
+                    let Ok(mut host) = pipe::connect(&target).await else {
+                        return;
+                    };
+                    tokio::select! {
+                        _ = copy_bidirectional(&mut client, &mut host) => {}
+                        _ = cut.changed() => {}
+                    }
+                });
+            }
+        });
+        // Only the pipe is different.
+        std::mem::swap(&mut place.folder, &mut rig.place.folder.clone());
+        Self { place, cuts }
+    }
+
+    pub fn cut(&self) {
+        self.cuts.send_modify(|cuts| *cuts += 1);
+    }
+
+    pub fn options(&self, rig: &Rig) -> Options {
+        Options {
+            place: self.place.clone(),
+            ..rig.options()
+        }
+    }
+}

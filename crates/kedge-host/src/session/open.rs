@@ -1,0 +1,698 @@
+//! An open session: its agent, and what clients see of it.
+//!
+//! Clients keep copies of `chat` and `state`. Those only change through actions that everyone
+//! gets, so that all copies stay the same.
+
+use std::{
+    collections::HashMap,
+    path::PathBuf,
+    sync::Arc,
+    thread,
+    time::{Duration, Instant, SystemTime},
+};
+
+use ahp::reducers::{ReduceOutcome, apply_action_to_chat, apply_action_to_session};
+use ahp_types::{
+    actions::{
+        ActionOrigin, ChatToolCallContentChangedAction, PartialChatSummary,
+        SessionActivityChangedAction, SessionChatAddedAction, SessionChatUpdatedAction,
+        SessionInputNeededRemovedAction, SessionInputNeededSetAction,
+        SessionIsArchivedChangedAction, SessionIsReadChangedAction, SessionMetaChangedAction,
+        SessionTitleChangedAction, StateAction,
+    },
+    common::{ROOT_RESOURCE_URI, Uri},
+    notifications::SessionSummaryChangedParams,
+    state::{
+        ChatState, ChatSummary, PendingMessageKind, ResponsePart, SessionInputRequest,
+        SessionLifecycle, SessionState, SessionStatus, SessionSummary,
+        SessionToolConfirmationRequest, ToolCallConfirmationState, ToolCallState,
+        ToolResultContent, ToolResultTextContent,
+    },
+};
+use kedge_core::{
+    agent::{Action, Event, FailureKind, Input, Output, Refusal, Taken, TurnEnd},
+    id::{ExecutionId, RequestId, SessionId},
+    message::{Part, UserMessage},
+    time::Timestamp,
+    tool::Workplace,
+};
+use kedge_link::extension::{self, SessionExtra};
+use kedge_store::{Session, StoreError};
+
+use super::{
+    Job,
+    summary::{self, CHAT_TITLE, Marks},
+    work::{self, Asking, Running},
+};
+use crate::{
+    host::Host,
+    hub::ConnectionId,
+    models::{self, PROVIDER},
+    names, prompts,
+    sessions::Inbox,
+    settings,
+    show::{self, Show},
+};
+
+/// How often clients get new output of a running command.
+const OUTPUT_PAUSE: Duration = Duration::from_millis(100);
+
+/// The pause before trying again to save what couldn't be saved.
+const SAVE_PAUSE: Duration = Duration::from_secs(2);
+
+/// In characters.
+const LONGEST_AUTOMATIC_TITLE: usize = 60;
+
+pub struct Open {
+    pub host: Arc<Host>,
+    pub id: SessionId,
+    pub session_uri: Uri,
+    pub chat_uri: Uri,
+    pub agent: Session,
+    /// As clients have it, except that only the newest turn is here. All others are on the disk.
+    pub chat: ChatState,
+    /// As clients have it.
+    pub state: SessionState,
+    /// As it is in lists.
+    pub summary: SessionSummary,
+    pub marks: Marks,
+    pub marks_are_saved: bool,
+    /// The action of a client that is being carried out. What follows from it says so.
+    pub echo: Option<(StateAction, ActionOrigin)>,
+    /// The same for a wish to stop, which takes longer.
+    pub stopping: Option<(StateAction, ActionOrigin)>,
+    /// The connections of `state.active_clients`.
+    pub clients: HashMap<String, ConnectionId>,
+    /// The folder without links, for asking whether it's trusted.
+    folder: PathBuf,
+    /// The model with which the newest turn has started.
+    model: String,
+    asks: HashMap<RequestId, Asking>,
+    runs: HashMap<ExecutionId, Running>,
+    scratch: Option<PathBuf>,
+    wake: Option<Timestamp>,
+    save_again: Option<Instant>,
+    reports: Inbox,
+}
+
+impl Open {
+    /// Shows a session that was just created or opened. Its agent is on hold.
+    pub fn new(host: Arc<Host>, agent: Session, reports: Inbox) -> Result<Self, StoreError> {
+        let info = agent.info();
+        let id = info.id;
+        let marks = Marks::of(info);
+        let name = summary::name(info, &marks);
+        let running = agent.running_turn()?;
+        let newest = match running {
+            Some(_) => None,
+            None => {
+                let reader = host.store.read(id)?;
+                let head = reader.heads(None, 1)?.pop();
+                head.map(|head| reader.turn(head.id)).transpose()?.flatten()
+            }
+        };
+        let head = running.as_ref().or(newest.as_ref()).map(|turn| &turn.head);
+        let model = head.map(|head| head.model.clone()).unwrap_or_default();
+        let changed = head.map_or(info.created, |head| {
+            let took = head.ended.as_ref().map(|ended| ended.took);
+            head.started + took.unwrap_or_default()
+        });
+        let waiting = agent.agent().waiting().iter();
+        let waiting: Vec<_> = waiting.filter_map(prompts::show_waiting).collect();
+        let steering = waiting.iter().rev();
+        let mut steering = steering.filter(|it| it.kind == Some(PendingMessageKind::Steering));
+
+        let chat = ChatState {
+            resource: names::chat_uri(&name),
+            title: CHAT_TITLE.into(),
+            status: summary::status(agent.agent().status(), marks.chat_read, marks.chat_archived),
+            activity: None,
+            modified_at: names::time(changed),
+            changes: None,
+            origin: None,
+            movable: None,
+            interactivity: None,
+            provider: None,
+            working_directories: None,
+            changesets: None,
+            background_work: None,
+            canvases: None,
+            config: None,
+            turns: newest.iter().map(|turn| show::turn(id, turn)).collect(),
+            turns_next_cursor: None,
+            active_turn: running.as_ref().map(|turn| show::active_turn(id, turn)),
+            steering_message: steering.next().cloned(),
+            queued_messages: Some(waiting).filter(|waiting| !waiting.is_empty()),
+            draft: marks.draft.clone(),
+            meta: None,
+        };
+        let folder = settings::real_path(&info.folder).unwrap_or_else(|_| info.folder.clone());
+        let summary = summary::summary(info, &marks, None);
+        let state = SessionState {
+            provider: PROVIDER.into(),
+            title: summary.title.clone(),
+            status: summary.status,
+            activity: None,
+            origin: None,
+            project: summary.project.clone(),
+            working_directories: summary.working_directories.clone(),
+            annotations: None,
+            lifecycle: SessionLifecycle::Ready,
+            creation_error: None,
+            server_tools: None,
+            active_clients: Vec::new(),
+            chats: vec![chat_summary(&chat)],
+            default_chat: Some(chat.resource.clone()),
+            config: None,
+            customizations: None,
+            changesets: None,
+            input_needed: None,
+            meta: None,
+        };
+        let mut open = Self {
+            id,
+            session_uri: names::session_uri(&name),
+            chat_uri: names::chat_uri(&name),
+            chat,
+            state,
+            summary,
+            marks,
+            marks_are_saved: true,
+            echo: None,
+            stopping: None,
+            clients: HashMap::new(),
+            folder,
+            model,
+            asks: HashMap::new(),
+            runs: HashMap::new(),
+            scratch: None,
+            wake: None,
+            save_again: None,
+            reports,
+            host,
+            agent,
+        };
+        open.state.meta = open.meta();
+        open.state.input_needed = Some(open.questions()).filter(|it| !it.is_empty());
+        Ok(open)
+    }
+
+    // The agent.
+
+    /// Passes this to the agent and does what it wants. The events still have to be shown.
+    pub fn give(
+        &mut self,
+        input: Input,
+    ) -> Result<(Result<Taken, Refusal>, Vec<Event>), StoreError> {
+        let output = self.agent.handle(now(), input);
+        self.start(output)
+    }
+
+    /// The same for something that nobody waits for.
+    pub fn report(&mut self, input: Input) {
+        match &input {
+            Input::ReplyFailed { request, .. } => drop(self.asks.remove(request)),
+            Input::Ran { call, .. } => drop(self.runs.remove(call)),
+            _ => {}
+        }
+        if let Ok((_, events)) = self.give(input) {
+            self.show(events);
+        }
+    }
+
+    fn start(
+        &mut self,
+        output: Result<Output, StoreError>,
+    ) -> Result<(Result<Taken, Refusal>, Vec<Event>), StoreError> {
+        let output = match output {
+            Ok(output) => output,
+            Err(error) => {
+                // The agent keeps what it couldn't save, so nothing is lost if it works later.
+                tracing::error!(session = %self.id, %error, "couldn't save a step");
+                self.save_again = Some(Instant::now() + SAVE_PAUSE);
+                return Err(error);
+            }
+        };
+        self.act(output.actions);
+        Ok((output.answer, output.events))
+    }
+
+    pub fn act(&mut self, actions: Vec<Action>) {
+        for action in actions {
+            self.start_work(action);
+        }
+    }
+
+    fn start_work(&mut self, action: Action) {
+        let reports = self.reports.clone();
+        match action {
+            Action::Ask { id, request } => {
+                let asking = work::ask(&self.host, id, request, reports);
+                self.asks.insert(id, asking);
+            }
+            Action::Abort { id } => drop(self.asks.remove(&id)),
+            Action::Check(work) => {
+                let place = self.place(work.state.clone());
+                work::check(&self.host, work, place, reports);
+            }
+            Action::Run(work) => {
+                let call = work.call;
+                let place = self.place(work.state.clone());
+                match self.scratch() {
+                    Ok(scratch) => {
+                        let run = work::run(&self.host, self.id, work, place, scratch, reports);
+                        self.runs.insert(call, run);
+                    }
+                    Err(error) => {
+                        let problem = format!("Kedge couldn't create its scratch folder. {error}");
+                        let outcome = work::failed(problem);
+                        reports.send(Job::Report(Input::Ran { call, outcome }));
+                    }
+                }
+            }
+            Action::Cancel { call } => {
+                if let Some(run) = self.runs.get(&call) {
+                    run.cancel.cancel();
+                }
+            }
+            Action::Wake { at } => self.wake = Some(at),
+        }
+    }
+
+    fn place(&self, state: Option<serde_json::Value>) -> Workplace {
+        Workplace {
+            folder: self.agent.info().folder.clone(),
+            trusted: self.is_trusted(),
+            state,
+        }
+    }
+
+    fn is_trusted(&self) -> bool {
+        self.host.remembered.is_trusted(&self.folder)
+    }
+
+    fn scratch(&mut self) -> Result<PathBuf, StoreError> {
+        if let Some(scratch) = &self.scratch {
+            return Ok(scratch.clone());
+        }
+        let scratch = self.host.store.scratch(self.id)?;
+        Ok(self.scratch.insert(scratch).clone())
+    }
+
+    /// Whether nothing would be lost or late if the session was closed.
+    pub fn is_idle(&self) -> bool {
+        let agent = self.agent.agent();
+        agent.is_at_rest() && !agent.is_unfinished() && self.save_again.is_none()
+    }
+
+    pub fn is_watched(&self) -> bool {
+        let hub = &self.host.hub;
+        hub.is_watched(&self.chat_uri) || hub.is_watched(&self.session_uri)
+    }
+
+    // Time.
+
+    /// When [`Open::on_time`] has something to do.
+    pub fn next_time(&self) -> Option<Instant> {
+        let wake = self.wake.map(|at| {
+            // The clock may be set, or the computer may sleep. So better look often.
+            let wait = at.since(now()).min(Duration::from_secs(5));
+            Instant::now() + wait
+        });
+        let marks = (!self.marks_are_saved).then(Instant::now);
+        let output = self.runs.values().filter_map(|run| run.show_at);
+        output.chain(wake).chain(marks).chain(self.save_again).min()
+    }
+
+    pub fn on_time(&mut self) {
+        if self.wake.is_some_and(|at| at <= now()) {
+            self.wake = None;
+            self.report(Input::Wake);
+        }
+        if self.save_again.is_some_and(|at| at <= Instant::now()) {
+            self.save_again = None;
+            let output = self.agent.save_again();
+            if let Ok((_, events)) = self.start(output) {
+                self.show(events);
+            }
+        }
+        if !self.marks_are_saved {
+            // They aren't worth holding anything up, so this happens when there's time.
+            self.save_marks();
+        }
+        let is_due = |run: &Running| run.show_at.is_some_and(|at| at <= Instant::now());
+        let due = self.runs.iter().filter(|(_, run)| is_due(run));
+        let due: Vec<ExecutionId> = due.map(|(call, _)| *call).collect();
+        for call in due {
+            self.show_output(call);
+        }
+    }
+
+    pub fn save_marks(&mut self) {
+        self.marks_are_saved = true;
+        let marks = self.marks.to_json();
+        if let Err(error) = self.agent.set_extra(Marks::KEY, Some(marks)) {
+            tracing::warn!(session = %self.id, %error, "couldn't save the marks of a session");
+        }
+    }
+
+    // What clients see.
+
+    pub fn show(&mut self, events: Vec<Event>) {
+        for event in events {
+            if let Event::TurnStarted { model, .. } = &event {
+                self.model.clone_from(&model.model);
+            }
+            let is_news = matches!(event, Event::TurnStarted { .. } | Event::TurnResumed { .. });
+            if is_news && self.marks.read {
+                self.set_read(false);
+            }
+            let title = match &event {
+                Event::TurnStarted { message, .. } if self.agent.info().title.is_empty() => {
+                    automatic_title(message)
+                }
+                _ => None,
+            };
+            if let Event::TurnEnded {
+                end: TurnEnd::Failed(failure),
+                ..
+            } = &event
+                && failure.kind == FailureKind::SignInNeeded
+            {
+                self.host.sign_in_has_ended(&failure.message);
+            }
+            let show = Show {
+                session: self.id,
+                chat: &self.chat,
+                model: &self.model,
+                now: now(),
+            };
+            for action in show.event(event) {
+                self.tell_chat(action);
+            }
+            if let Some(title) = title
+                && let Err(error) = self.agent.set_title(title)
+            {
+                tracing::warn!(session = %self.id, %error, "couldn't save a title");
+            }
+        }
+    }
+
+    pub fn tell_chat(&mut self, action: StateAction) {
+        let origin = self.origin_of(&action);
+        let outcome = apply_action_to_chat(&mut self.chat, &action);
+        self.complain(&outcome, &action);
+        // Everyone else has all of them, but here one is enough.
+        let old = self.chat.turns.len().saturating_sub(1);
+        self.chat.turns.drain(..old);
+        let hub = &self.host.hub;
+        hub.publish(&self.chat_uri, &action, origin.as_ref());
+    }
+
+    pub fn tell_session(&mut self, action: StateAction) {
+        let origin = self.origin_of(&action);
+        let outcome = apply_action_to_session(&mut self.state, &action);
+        self.complain(&outcome, &action);
+        let hub = &self.host.hub;
+        hub.publish(&self.session_uri, &action, origin.as_ref());
+    }
+
+    /// An action that changes nothing is a mistake of ours.
+    fn complain(&self, outcome: &ReduceOutcome, action: &StateAction) {
+        if !matches!(outcome, ReduceOutcome::Applied) {
+            tracing::warn!(session = %self.id, ?outcome, ?action, "an action had no effect");
+            debug_assert!(false, "an action had no effect: {outcome:?} {action:?}");
+        }
+    }
+
+    /// The client whose action has led to this one.
+    fn origin_of(&mut self, action: &StateAction) -> Option<ActionOrigin> {
+        for asked in [&mut self.echo, &mut self.stopping] {
+            if let Some((_, origin)) = asked.take_if(|(sent, _)| is_echo(sent, action)) {
+                return Some(origin);
+            }
+        }
+        None
+    }
+
+    pub fn has_output(&mut self, call: ExecutionId) {
+        let Some(run) = self.runs.get_mut(&call) else {
+            return;
+        };
+        let next = run.shown.map(|shown| shown + OUTPUT_PAUSE);
+        match next.filter(|next| *next > Instant::now()) {
+            Some(next) => run.show_at = Some(next),
+            None => self.show_output(call),
+        }
+    }
+
+    fn show_output(&mut self, call: ExecutionId) {
+        let (Some(run), Some(turn)) = (self.runs.get_mut(&call), &self.chat.active_turn) else {
+            return;
+        };
+        run.show_at = None;
+        run.shown = Some(Instant::now());
+        let text = run.output.take();
+        self.tell_chat(StateAction::ChatToolCallContentChanged(
+            ChatToolCallContentChangedAction {
+                turn_id: turn.id.clone(),
+                tool_call_id: call.to_string(),
+                meta: None,
+                content: vec![ToolResultContent::Text(ToolResultTextContent { text })],
+            },
+        ));
+    }
+
+    /// Everything that follows from the chat and the agent: the session, and the list of all
+    /// sessions.
+    pub fn sync(&mut self) {
+        let info = self.agent.info();
+        let activity = self.chat.activity.clone();
+        let summary = summary::summary(info, &self.marks, activity.clone());
+        // The end of a turn or a new one can change these, too.
+        let status = SessionStatus(self.chat.status);
+        let is_read = status.contains(SessionStatus::IsRead);
+        if is_read != self.marks.chat_read {
+            self.marks.chat_read = is_read;
+            self.marks_are_saved = false;
+        }
+
+        if self.state.title != summary.title {
+            let title = summary.title.clone();
+            self.tell_session(StateAction::SessionTitleChanged(
+                SessionTitleChangedAction { title },
+            ));
+        }
+        self.sync_chat();
+        self.sync_questions();
+        let meta = self.meta();
+        if self.state.meta != meta {
+            self.tell_session(StateAction::SessionMetaChanged(SessionMetaChangedAction {
+                meta,
+            }));
+        }
+        if self.state.activity != activity {
+            let action = SessionActivityChangedAction { activity };
+            self.tell_session(StateAction::SessionActivityChanged(action));
+        }
+        // Nothing in AHP says that a session isn't working any more. Clients look at its chats
+        // for that. But those who come later should get the truth.
+        self.state.status = summary.status;
+
+        if let Some(changes) = summary::changes(&self.summary, &summary) {
+            self.host.sessions.remember(self.id, summary.clone());
+            let params = SessionSummaryChangedParams {
+                channel: ROOT_RESOURCE_URI.into(),
+                session: self.session_uri.clone(),
+                changes,
+            };
+            let hub = &self.host.hub;
+            hub.notify(ROOT_RESOURCE_URI, "root/sessionSummaryChanged", &params);
+            self.summary = summary;
+        }
+    }
+
+    fn sync_chat(&mut self) {
+        let new = chat_summary(&self.chat);
+        let Some(old) = self.state.chats.first().filter(|old| **old != new) else {
+            return;
+        };
+        let action = if old.activity.is_some() && new.activity.is_none() {
+            // A partial change can't clear it. This replaces the whole entry.
+            StateAction::SessionChatAdded(SessionChatAddedAction { summary: new })
+        } else {
+            let changes = PartialChatSummary {
+                status: Some(new.status).filter(|status| *status != old.status),
+                activity: new.activity.filter(|it| Some(it) != old.activity.as_ref()),
+                modified_at: Some(new.modified_at).filter(|at| *at != old.modified_at),
+                ..PartialChatSummary::default()
+            };
+            let chat = self.chat_uri.clone();
+            StateAction::SessionChatUpdated(SessionChatUpdatedAction { chat, changes })
+        };
+        self.tell_session(action);
+    }
+
+    fn sync_questions(&mut self) {
+        let new = self.questions();
+        let old = self.state.input_needed.clone().unwrap_or_default();
+        for request in old.iter().filter_map(question_id) {
+            if !new.iter().any(|it| question_id(it) == Some(request)) {
+                let id = request.to_owned();
+                let action = SessionInputNeededRemovedAction { id };
+                self.tell_session(StateAction::SessionInputNeededRemoved(action));
+            }
+        }
+        for request in new.into_iter().filter(|request| !old.contains(request)) {
+            let action = Box::new(SessionInputNeededSetAction { request });
+            self.tell_session(StateAction::SessionInputNeededSet(action));
+        }
+    }
+
+    /// The calls that need the user's approval.
+    fn questions(&self) -> Vec<SessionInputRequest> {
+        let turn = self.chat.active_turn.iter();
+        let calls = turn.flat_map(|turn| {
+            let parts = turn.response_parts.iter();
+            parts.map(move |part| (&turn.id, part))
+        });
+        calls
+            .filter_map(|(turn, part)| match part {
+                ResponsePart::ToolCall(call) => match &call.tool_call {
+                    ToolCallState::PendingConfirmation(call) => Some((turn, call)),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .map(|(turn, call)| {
+                SessionInputRequest::ToolConfirmation(SessionToolConfirmationRequest {
+                    id: call.tool_call_id.clone(),
+                    chat: self.chat_uri.clone(),
+                    turn_id: turn.clone(),
+                    tool_call: ToolCallConfirmationState::PendingConfirmation(call.clone()),
+                })
+            })
+            .collect()
+    }
+
+    fn meta(&self) -> Option<ahp_types::common::JsonObject> {
+        let model = self.agent.agent().model();
+        extension::to_meta(&SessionExtra {
+            trusted: Some(self.is_trusted()),
+            model: Some(models::selection(&model.model, model.effort.as_deref())),
+            damaged: None,
+        })
+    }
+
+    pub fn set_read(&mut self, is_read: bool) {
+        self.marks.read = is_read;
+        self.marks_are_saved = false;
+        let action = SessionIsReadChangedAction { is_read };
+        self.tell_session(StateAction::SessionIsReadChanged(action));
+    }
+
+    pub fn set_archived(&mut self, is_archived: bool) {
+        self.marks.archived = is_archived;
+        self.marks_are_saved = false;
+        let action = SessionIsArchivedChangedAction { is_archived };
+        self.tell_session(StateAction::SessionIsArchivedChanged(action));
+    }
+}
+
+impl Drop for Open {
+    fn drop(&mut self) {
+        if thread::panicking() {
+            // Nobody knows what clients have been told.
+            self.host.hub.reset(&self.chat_uri);
+            self.host.hub.reset(&self.session_uri);
+        }
+    }
+}
+
+pub fn now() -> Timestamp {
+    SystemTime::now().into()
+}
+
+fn chat_summary(chat: &ChatState) -> ChatSummary {
+    ChatSummary {
+        resource: chat.resource.clone(),
+        title: chat.title.clone(),
+        status: chat.status,
+        activity: chat.activity.clone(),
+        modified_at: chat.modified_at.clone(),
+        changes: None,
+        origin: None,
+        movable: None,
+        interactivity: None,
+        provider: None,
+        working_directories: None,
+    }
+}
+
+fn question_id(request: &SessionInputRequest) -> Option<&str> {
+    match request {
+        SessionInputRequest::ToolConfirmation(request) => Some(&request.id),
+        _ => None,
+    }
+}
+
+/// Whether this action is what a client gets back for the one it has sent.
+fn is_echo(sent: &StateAction, told: &StateAction) -> bool {
+    use StateAction as A;
+    match (sent, told) {
+        (A::ChatTurnStarted(sent), A::ChatTurnStarted(told)) => sent.turn_id == told.turn_id,
+        (A::ChatTurnStarted(sent), A::ChatPendingMessageSet(told)) => sent.turn_id == told.id,
+        (A::ChatPendingMessageSet(sent), A::ChatPendingMessageSet(told)) => sent.id == told.id,
+        (A::ChatPendingMessageRemoved(sent), A::ChatPendingMessageRemoved(told)) => {
+            sent.id == told.id
+        }
+        (A::ChatQueuedMessagesReordered(_), A::ChatQueuedMessagesReordered(_)) => true,
+        (A::ChatToolCallConfirmed(sent), A::ChatToolCallConfirmed(told)) => {
+            sent.tool_call_id == told.tool_call_id
+        }
+        (A::ChatTurnCancelled(sent), A::ChatTurnCancelled(told)) => sent.turn_id == told.turn_id,
+        (A::ChatTurnResume(sent), A::ChatTurnResume(told)) => sent.turn_id == told.turn_id,
+        _ => sent == told,
+    }
+}
+
+/// The first line of the first prompt.
+fn automatic_title(message: &UserMessage) -> Option<String> {
+    let mut lines = message.parts.iter().filter_map(|part| match part {
+        Part::Text(text) => text.lines().map(str::trim).find(|line| !line.is_empty()),
+        Part::Image { .. } => None,
+    });
+    let line = lines.next()?;
+    let Some((end, _)) = line.char_indices().nth(LONGEST_AUTOMATIC_TITLE) else {
+        return Some(line.to_owned());
+    };
+    let start = &line[..end];
+    let words = start.rsplit_once(' ').map_or(start, |(words, _)| words);
+    Some(format!("{}…", words.trim_end()))
+}
+
+#[cfg(test)]
+mod tests {
+    use kedge_core::message::Author;
+
+    use super::*;
+
+    #[test]
+    fn a_title_is_the_start_of_the_prompt() {
+        let title = |text: &str| {
+            automatic_title(&UserMessage {
+                author: Author::User,
+                parts: vec![Part::Text(text.into())],
+            })
+        };
+        assert_eq!(
+            title("\n  Fix the tests\nplease"),
+            Some("Fix the tests".into())
+        );
+        assert_eq!(title(" \n"), None);
+        let long = title(&"wörter ".repeat(20)).unwrap();
+        assert!(long.ends_with("wörter…"), "{long}");
+        assert!(long.chars().count() <= LONGEST_AUTOMATIC_TITLE + 1);
+        assert_eq!(title(&"x".repeat(100)).unwrap().chars().count(), 61);
+    }
+}

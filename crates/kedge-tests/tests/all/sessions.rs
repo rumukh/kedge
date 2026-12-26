@@ -1,0 +1,342 @@
+//! Everything a user does with sessions, through the real protocol and a real host.
+
+use ahp_types::{
+    actions::{ChatPendingMessageRemovedAction, ChatQueuedMessagesReorderedAction, StateAction},
+    state::{PendingMessageKind, ToolCallState, TurnState},
+};
+use kedge_link::client::Event;
+use kedge_tests::script::{Step, call, prompt, say};
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+use crate::rig::{Rig, calls, is_complete, text};
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reply_arrives_piece_by_piece() {
+    let rig = Rig::with_host();
+    let mut client = rig.client().await;
+    let talk = client.new_session(&rig).await;
+    let script = Step {
+        think: "Let me see.".into(),
+        say: "Hello, world".into(),
+        pieces: 4,
+        pause: 10,
+        ..Step::default()
+    };
+    let turn = client.ask(&talk, &prompt("Say hello", &[script])).await;
+
+    assert!(is_complete(&turn));
+    assert_eq!(text(&turn), "Hello, world");
+    let deltas = client.events.iter().filter(|event| match event {
+        Event::Changed(change) => matches!(change.action, StateAction::ChatDelta(_)),
+        _ => false,
+    });
+    assert_eq!(
+        deltas.count(),
+        3,
+        "the first piece comes with the part itself"
+    );
+    let usage = turn.usage.unwrap();
+    assert_eq!(
+        (usage.input_tokens, usage.output_tokens),
+        (Some(1_000), Some(10))
+    );
+
+    client
+        .until("the title", |it| {
+            let session = it.session(&talk);
+            (session.title == "Say hello" && session.chats[0].status == 1).then_some(())
+        })
+        .await;
+    let list = client.list().await;
+    assert_eq!(list.len(), 1);
+    assert_eq!((list[0].title.as_str(), list[0].status), ("Say hello", 1));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sessions_are_listed_opened_and_deleted() {
+    let rig = Rig::with_host();
+    let mut client = rig.client().await;
+    let mut other = rig.client().await;
+    let first = client.new_session(&rig).await;
+    let second = client.new_session(&rig).await;
+    client.ask(&first, &prompt("One", &[say("1")])).await;
+    client.ask(&second, &prompt("Two", &[say("2")])).await;
+    client.ask(&first, &prompt("Three", &[say("3")])).await;
+
+    let titles = |list: &[ahp_types::state::SessionSummary]| {
+        list.iter().map(|it| it.title.clone()).collect::<Vec<_>>()
+    };
+    assert_eq!(
+        titles(&other.list().await),
+        ["One", "Two"],
+        "the latest first"
+    );
+    let page = json!({ "channel": "ahp-root://", "limit": 1 });
+    let page: Value = client.client.request("listSessions", page).await.unwrap();
+    let cursor = page["nextCursor"].as_str().unwrap();
+    let next = json!({ "channel": "ahp-root://", "limit": 1, "cursor": cursor });
+    let next: Value = client.client.request("listSessions", next).await.unwrap();
+    assert_eq!(page["items"][0]["title"], "One");
+    assert_eq!(
+        (&next["items"][0]["title"], &next["nextCursor"]),
+        (&json!("Two"), &Value::Null)
+    );
+
+    let params = json!({ "channel": first.session });
+    client
+        .client
+        .request::<Value>("disposeSession", params.clone())
+        .await
+        .unwrap();
+    let removed =
+        |event: &Event| matches!(event, Event::SessionRemoved(uri) if *uri == first.session);
+    other
+        .until("the end of the session", |it| {
+            it.events.iter().any(removed).then_some(())
+        })
+        .await;
+    let again = client
+        .client
+        .request::<Value>("disposeSession", params)
+        .await;
+    assert_eq!(again.unwrap_err().code(), Some(-32001));
+
+    // Everything is still there after a restart, and the deleted session isn't.
+    rig.kill_host();
+    rig.start_host();
+    let mut late = rig.client().await;
+    assert_eq!(titles(&late.list().await), ["Two"]);
+    late.open(&second, None).await;
+    assert_eq!(text(&late.chat(&second).turns[0]), "2");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn prompts_wait_their_turn() {
+    let rig = Rig::with_host();
+    let mut client = rig.client().await;
+    let talk = client.new_session(&rig).await;
+    let busy = prompt(
+        "Busy",
+        &[
+            call("run", json!({ "id": "busy", "ask": true })),
+            say("done"),
+        ],
+    );
+    client.prompt(&talk, "busy", &busy).await.unwrap();
+    let question = client.question(&talk).await;
+    for name in ["a", "b", "c", "d"] {
+        let text = prompt(name, &[say(name)]);
+        let queued = PendingMessageKind::Queued;
+        client.pending(&talk, queued, name, &text).await.unwrap();
+    }
+    // AHP's way to start a turn only queues the prompt while another one is running.
+    client
+        .prompt(&talk, "e", &prompt("e", &[say("e")]))
+        .await
+        .unwrap();
+
+    let changed = prompt("b", &[say("a better b")]);
+    client
+        .pending(&talk, PendingMessageKind::Queued, "b", &changed)
+        .await
+        .unwrap();
+    let remove = StateAction::ChatPendingMessageRemoved(ChatPendingMessageRemovedAction {
+        kind: PendingMessageKind::Queued,
+        id: "c".into(),
+    });
+    client.client.dispatch(&talk.chat, &remove).await.unwrap();
+    let order = ["d", "a"].map(str::to_owned).into();
+    let order = ChatQueuedMessagesReorderedAction { order };
+    let order = StateAction::ChatQueuedMessagesReordered(order);
+    client.client.dispatch(&talk.chat, &order).await.unwrap();
+    let waiting = client
+        .until("the order", |it| {
+            let waiting = it.chat(&talk).queued_messages.clone()?;
+            (waiting.len() == 4 && waiting[0].id == "d").then_some(waiting)
+        })
+        .await;
+    let waiting: Vec<_> = waiting.iter().map(|it| it.id.as_str()).collect();
+    assert_eq!(waiting, ["d", "a", "b", "e"]);
+
+    client.answer(&talk, &question, true, None).await.unwrap();
+    client.end_of(&talk, "e").await;
+    let turns = &client.chat(&talk).turns;
+    let turns: Vec<_> = turns.iter().map(|it| (it.id.as_str(), text(it))).collect();
+    let expected = [
+        ("busy", "done"),
+        ("d", "d"),
+        ("a", "a"),
+        ("b", "a better b"),
+        ("e", "e"),
+    ];
+    assert_eq!(turns, expected.map(|(id, text)| (id, text.to_owned())));
+    assert_eq!(client.chat(&talk).queued_messages, None);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn steering_changes_what_a_running_agent_does() {
+    let rig = Rig::with_host();
+    let mut client = rig.client().await;
+    let talk = client.new_session(&rig).await;
+    let script = [
+        call("run", json!({ "id": "first", "ms": 300 })),
+        call("run", json!({ "id": "never" })),
+    ];
+    client
+        .prompt(&talk, "old", &prompt("Old", &script))
+        .await
+        .unwrap();
+    rig.command("first").await;
+    let steer = prompt("New", &[say("Something else, then.")]);
+    client
+        .pending(&talk, PendingMessageKind::Steering, "new", &steer)
+        .await
+        .unwrap();
+
+    let new = client.end_of(&talk, "new").await;
+    assert_eq!(text(&new), "Something else, then.");
+    let old = client.end_of(&talk, "old").await;
+    assert!(is_complete(&old));
+    assert_eq!(rig.ledger()["first"], (1, 1), "the command came to its end");
+    assert!(!rig.ledger().contains_key("never"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_question_is_answered_once() {
+    let rig = Rig::with_host();
+    let mut one = rig.client().await;
+    let mut two = rig.client().await;
+    let talk = one.new_session(&rig).await;
+    two.open(&talk, None).await;
+    let script = [
+        call("run", json!({ "id": "yes", "ask": true })),
+        call("run", json!({ "id": "no", "ask": true })),
+        say("fine"),
+    ];
+    let id = Uuid::now_v7().to_string();
+    one.prompt(&talk, &id, &prompt("Ask me", &script))
+        .await
+        .unwrap();
+
+    let first = one.question(&talk).await;
+    assert_eq!(two.question(&talk).await, first, "both clients see it");
+    let needed = two.until("the session's list", |it| {
+        it.session(&talk).input_needed.clone()
+    });
+    assert_eq!(needed.await.len(), 1);
+    assert!(
+        !rig.ledger().contains_key("yes"),
+        "it doesn't run before the answer"
+    );
+    one.answer(&talk, &first, true, None).await.unwrap();
+    let late = two.answer(&talk, &first, false, None).await;
+    assert_eq!(late.unwrap_err().code(), Some(-32011), "it's too late");
+
+    let is_next = |it: &crate::rig::Follower| {
+        let turn = it.chat(&talk).active_turn.as_ref()?;
+        let pending = calls(&turn.response_parts).find_map(|call| match call {
+            ToolCallState::PendingConfirmation(call) => Some(call.tool_call_id.clone()),
+            _ => None,
+        });
+        let next = (turn.id.clone(), pending?);
+        (next != first).then_some(next)
+    };
+    let second = two.until("the next question", is_next).await;
+    two.answer(&talk, &second, false, Some("Not that one."))
+        .await
+        .unwrap();
+    let turn = one.end_of(&talk, &id).await;
+    let states: Vec<_> = calls(&turn.response_parts).collect();
+    let [ToolCallState::Completed(yes), ToolCallState::Cancelled(no)] = states[..] else {
+        panic!("{states:?}");
+    };
+    assert!(yes.success);
+    let reason = no.reason_message.as_ref().unwrap().as_text();
+    assert!(reason.contains("Not that one."), "{reason}");
+    assert_eq!(
+        rig.ledger().into_iter().collect::<Vec<_>>(),
+        [("yes".into(), (1, 1))]
+    );
+    assert_eq!(text(&turn), "fine");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_user_can_stop_a_reply_and_a_command() {
+    let rig = Rig::with_host();
+    let mut client = rig.client().await;
+    let talk = client.new_session(&rig).await;
+
+    let endless = Step {
+        say: "I could go on forever".into(),
+        hang: true,
+        ..Step::default()
+    };
+    client
+        .prompt(&talk, "reply", &prompt("Talk", &[endless]))
+        .await
+        .unwrap();
+    client
+        .until("some text", |it| {
+            let turn = it.chat(&talk).active_turn.as_ref()?;
+            (!turn.response_parts.is_empty()).then_some(())
+        })
+        .await;
+    client.stop(&talk, "reply").await.unwrap();
+    let turn = client.end_of(&talk, "reply").await;
+    assert_eq!(turn.state, TurnState::Cancelled);
+    assert_eq!(
+        text(&turn),
+        "I could go on forever",
+        "what was written stays"
+    );
+
+    let script = [call("run", json!({ "id": "slow", "ms": 60_000 }))];
+    client
+        .prompt(&talk, "command", &prompt("Run", &script))
+        .await
+        .unwrap();
+    rig.command("slow").await;
+    client.stop(&talk, "command").await.unwrap();
+    let turn = client.end_of(&talk, "command").await;
+    assert_eq!(turn.state, TurnState::Cancelled);
+    assert_eq!(rig.ledger()["slow"], (1, 0), "it was ended");
+
+    let again = client.stop(&talk, "command").await;
+    assert_eq!(again.unwrap_err().code(), Some(-32011));
+    // And the agent still works.
+    let turn = client.ask(&talk, &prompt("Again", &[say("yes")])).await;
+    assert_eq!(text(&turn), "yes");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_turn_can_be_resumed() {
+    let rig = Rig::with_host();
+    let mut client = rig.client().await;
+    let talk = client.new_session(&rig).await;
+    let fails_once = Step {
+        fail: 1,
+        error: Some(kedge_tests::script::Failure::Rejected("No, thanks.".into())),
+        ..say("Fine.")
+    };
+    let script = [call("run", json!({ "id": "once" })), fails_once];
+    client
+        .prompt(&talk, "t", &prompt("Try", &script))
+        .await
+        .unwrap();
+    let turn = client.end_of(&talk, "t").await;
+    assert_eq!(turn.state, TurnState::Error);
+
+    let resume = json!({ "type": "chat/turnResume", "turnId": "t" });
+    let resume: StateAction = serde_json::from_value(resume).unwrap();
+    client.client.dispatch(&talk.chat, &resume).await.unwrap();
+    client
+        .until("the turn to go on", |it| it.chat(&talk).active_turn.clone())
+        .await;
+    let turn = client.end_of(&talk, "t").await;
+    assert_eq!(
+        (turn.state.clone(), text(&turn)),
+        (TurnState::Complete, "Fine.".into())
+    );
+    assert_eq!(rig.ledger()["once"], (1, 1), "nothing ran again");
+}

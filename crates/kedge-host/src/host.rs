@@ -1,0 +1,302 @@
+//! Everything that the parts of the host share.
+
+use std::{
+    collections::HashMap,
+    path::Path,
+    sync::{Arc, Mutex, PoisonError},
+    time::Duration,
+};
+
+use kedge_core::{
+    agent::{Limits, ModelChoice, Setup},
+    model::{ModelErrorKind, ModelProvider},
+    tool::{Tool, ToolSpec},
+};
+use kedge_link::{
+    extension::{Identity, SignIn},
+    place::Place,
+};
+use kedge_store::Store;
+use tokio::{runtime::Handle, sync::Notify, task::AbortHandle};
+use tokio_util::sync::CancellationToken;
+
+use crate::{
+    Parts,
+    hub::Hub,
+    rpc::Fault,
+    session::Job,
+    sessions::Sessions,
+    settings::{self, Remembered},
+    shared::{About, Root},
+    sign_in::Account,
+    system,
+};
+
+/// How often the host asks which models there are.
+const MODELS_EVERY: Duration = Duration::from_secs(3600);
+const FIRST_RETRY: Duration = Duration::from_secs(5);
+const LONGEST_RETRY: Duration = Duration::from_secs(300);
+
+pub struct Host {
+    pub identity: Identity,
+    pub hub: Arc<Hub>,
+    pub store: Store,
+    pub remembered: Remembered,
+    pub root: Root,
+    pub about: About,
+    pub models: Arc<dyn ModelProvider>,
+    pub tools: Tools,
+    pub sessions: Sessions,
+    /// Where models, tools and other slow things run. A tool that blocks its thread mustn't keep
+    /// the host from answering.
+    pub work: Handle,
+    /// Fires when the host is about to end.
+    pub stop: CancellationToken,
+    account: Arc<dyn Account>,
+    signing_in: Mutex<Option<AbortHandle>>,
+    ask_for_models: Notify,
+}
+
+impl Host {
+    pub fn new(
+        place: &Place,
+        store: Store,
+        parts: Parts,
+        work: Handle,
+        stop: CancellationToken,
+    ) -> Result<Self, kedge_store::StoreError> {
+        let sessions = store.list()?.len();
+        let remembered = Remembered::open(&place.folder);
+        let memory = remembered.get();
+        let identity = Identity {
+            instance: uuid::Uuid::new_v4(),
+            version: env!("CARGO_PKG_VERSION").into(),
+        };
+        // Higher than every number of an earlier host, as long as none has sent more than a
+        // thousand actions in every millisecond of its life.
+        let first = crate::session::now().0 * 1000;
+        Ok(Self {
+            root: Root::new(&memory.models, sessions),
+            about: About::new(identity.clone(), show_folders(&memory.trusted_folders)),
+            identity,
+            hub: Arc::new(Hub::new(first)),
+            store,
+            remembered,
+            models: parts.models,
+            tools: Tools::new(parts.tools),
+            sessions: Sessions::default(),
+            work,
+            stop,
+            account: parts.account,
+            signing_in: Mutex::default(),
+            ask_for_models: Notify::new(),
+        })
+    }
+
+    /// What an agent works with. Without a folder, only enough to open it.
+    pub fn setup(&self, folder: Option<&Path>) -> Setup {
+        Setup {
+            system: folder.map_or_else(|| "".into(), system::prompt),
+            tools: self.tools.specs.clone(),
+            limits: Limits::default(),
+        }
+    }
+
+    // Models.
+
+    pub fn default_model(&self) -> Result<ModelChoice, Fault> {
+        let memory = self.remembered.get();
+        let is_known = |choice: &ModelChoice| {
+            let mut models = memory.models.iter();
+            memory.models.is_empty() || models.any(|info| info.id == choice.model)
+        };
+        let choice = memory.model.clone().filter(is_known);
+        let first = || {
+            let first = memory.models.first();
+            first.map(|info| ModelChoice::new(info, None))
+        };
+        choice.or_else(first).ok_or_else(|| {
+            Fault::internal("Kedge doesn't know any models yet. Sign in to get them.")
+        })
+    }
+
+    /// The model for the next new session.
+    pub fn prefer(&self, model: ModelChoice) {
+        let changed = self.remembered.change(|memory| memory.model = Some(model));
+        if let Err(error) = changed {
+            tracing::warn!(%error, "couldn't remember the chosen model");
+        }
+    }
+
+    /// Keeps the list of models up to date. Runs as long as the host.
+    pub async fn follow_models(self: Arc<Self>) {
+        let mut retry = FIRST_RETRY;
+        loop {
+            let pause = match self.models.models().await {
+                Ok(models) => {
+                    retry = FIRST_RETRY;
+                    let host = self.clone();
+                    let saved = tokio::task::spawn_blocking(move || {
+                        let saved = host.remembered.change(|memory| {
+                            memory.models.clone_from(&models);
+                        });
+                        host.root.set_models(&host.hub, &models);
+                        saved
+                    });
+                    if let Ok(Err(error)) = saved.await {
+                        tracing::warn!(%error, "couldn't remember the models");
+                    }
+                    MODELS_EVERY
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "couldn't get the list of models");
+                    if error.kind == ModelErrorKind::SignInNeeded {
+                        self.sign_in_has_ended(&error.message);
+                        MODELS_EVERY
+                    } else {
+                        let pause = retry;
+                        retry = (retry * 2).min(LONGEST_RETRY);
+                        pause
+                    }
+                }
+            };
+            tokio::select! {
+                () = tokio::time::sleep(pause) => {}
+                () = self.ask_for_models.notified() => {}
+            }
+        }
+    }
+
+    // Folders.
+
+    /// Blocks.
+    pub fn trust(self: &Arc<Self>, folder: &str, trusted: bool) -> Result<(), Fault> {
+        let folder = Path::new(folder);
+        if !folder.is_absolute() {
+            return Err(Fault::invalid("The path of the folder has to be complete."));
+        }
+        let real = settings::real_path(folder);
+        // It may be gone when the user takes the trust back.
+        let real = match real {
+            Ok(real) => real,
+            Err(_) if !trusted => folder.to_owned(),
+            Err(error) => {
+                let message = format!("Can't find the folder {}: {error}.", folder.display());
+                return Err(Fault::invalid(message));
+            }
+        };
+        let changed = self.remembered.change(|memory| {
+            memory.trusted_folders.retain(|folder| *folder != real);
+            if trusted {
+                memory.trusted_folders.push(real);
+            }
+        });
+        let memory = changed
+            .map_err(|error| Fault::internal(format!("The change couldn't be saved: {error}.")))?;
+        let folders = show_folders(&memory.trusted_folders);
+        self.about.set_trusted(&self.hub, folders);
+        self.sessions.tell_all(|| Job::TrustChanged);
+        Ok(())
+    }
+
+    // Signing in.
+
+    pub async fn find_account(self: Arc<Self>) {
+        let sign_in = match self.account.find().await {
+            Ok(Some(account)) => SignIn::SignedIn { account },
+            Ok(None) => SignIn::SignedOut { problem: None },
+            Err(problem) => SignIn::SignedOut {
+                problem: Some(problem),
+            },
+        };
+        // The user may have been faster.
+        if self.about.get().sign_in == SignIn::Unknown {
+            self.about.set_sign_in(&self.hub, sign_in);
+        }
+    }
+
+    pub fn sign_in(self: &Arc<Self>) {
+        let mut signing_in = self
+            .signing_in
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let is_running = |task: &AbortHandle| !task.is_finished();
+        if signing_in.as_ref().is_some_and(is_running) {
+            return;
+        }
+        let host = self.clone();
+        let task = self.work.spawn(async move {
+            let show = {
+                let host = host.clone();
+                move |address: String, code: String| {
+                    let waiting = SignIn::Waiting { address, code };
+                    host.about.set_sign_in(&host.hub, waiting);
+                }
+            };
+            let sign_in = match host.account.sign_in(Box::new(show)).await {
+                Ok(account) => SignIn::SignedIn { account },
+                Err(problem) => SignIn::SignedOut {
+                    problem: Some(problem),
+                },
+            };
+            host.about.set_sign_in(&host.hub, sign_in);
+            host.ask_for_models.notify_one();
+        });
+        *signing_in = Some(task.abort_handle());
+    }
+
+    pub async fn sign_out(&self) -> Result<(), Fault> {
+        self.stop_signing_in();
+        self.account.sign_out().await.map_err(Fault::internal)?;
+        let sign_in = SignIn::SignedOut { problem: None };
+        self.about.set_sign_in(&self.hub, sign_in);
+        Ok(())
+    }
+
+    fn stop_signing_in(&self) {
+        let mut signing_in = self
+            .signing_in
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(task) = signing_in.take() {
+            task.abort();
+        }
+    }
+
+    /// The server doesn't accept our credentials any more.
+    pub fn sign_in_has_ended(&self, problem: &str) {
+        let is_waiting = matches!(self.about.get().sign_in, SignIn::Waiting { .. });
+        if !is_waiting {
+            let problem = Some(problem.to_owned());
+            let sign_in = SignIn::SignedOut { problem };
+            self.about.set_sign_in(&self.hub, sign_in);
+        }
+    }
+}
+
+fn show_folders(folders: &[std::path::PathBuf]) -> Vec<String> {
+    let folders = folders.iter().map(|folder| folder.display().to_string());
+    folders.collect()
+}
+
+pub struct Tools {
+    by_name: HashMap<String, Arc<dyn Tool>>,
+    specs: Arc<[ToolSpec]>,
+}
+
+impl Tools {
+    fn new(tools: Vec<Arc<dyn Tool>>) -> Self {
+        let specs = tools.iter().map(|tool| tool.spec().clone()).collect();
+        let named = tools
+            .into_iter()
+            .map(|tool| (tool.spec().name.clone(), tool));
+        Self {
+            by_name: named.collect(),
+            specs,
+        }
+    }
+
+    pub fn get(&self, name: &str) -> Option<Arc<dyn Tool>> {
+        self.by_name.get(name).cloned()
+    }
+}

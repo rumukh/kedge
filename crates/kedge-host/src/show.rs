@@ -1,0 +1,920 @@
+//! Turns and events of an agent, the way AHP clients see them.
+//!
+//! A client gets the state of a chat once, and then only actions that change it. Someone who
+//! subscribes later has to see the same. So for every event, the actions in here must lead to
+//! what [`turn`] and [`active_turn`] make of the same turn when it comes from the disk.
+//! `tests/show.rs` checks that with random conversations.
+
+use ahp_types::{
+    actions::{
+        ChatActivityChangedAction, ChatDeltaAction, ChatErrorAction, ChatIsReadChangedAction,
+        ChatPendingMessageRemovedAction, ChatPendingMessageSetAction,
+        ChatQueuedMessagesReorderedAction, ChatReasoningAction, ChatResponsePartAction,
+        ChatToolCallCompleteAction, ChatToolCallConfirmedAction, ChatToolCallDeltaAction,
+        ChatToolCallReadyAction, ChatToolCallStartAction, ChatTurnCancelledAction,
+        ChatTurnCompleteAction, ChatTurnResumeAction, ChatTurnStartedAction, ChatUsageAction,
+        StateAction,
+    },
+    common::{JsonObject, StringOrMarkdown},
+    state::{
+        ActiveTurn, ChatState, ContentRef, ErrorInfo, ErrorResponsePart, MarkdownResponsePart,
+        PendingMessage, PendingMessageKind, ReasoningResponsePart, ResponsePart, SessionStatus,
+        SystemNotificationResponsePart, ToolCallCancellationReason, ToolCallCancelledState,
+        ToolCallCompletedState, ToolCallConfirmationReason, ToolCallPendingConfirmationState,
+        ToolCallResponsePart, ToolCallResult, ToolCallRunningState, ToolCallState,
+        ToolCallStreamingState, ToolInput, ToolResultContent, ToolResultResourceContent,
+        ToolResultTextContent, Turn, TurnState, UsageInfo,
+    },
+};
+use kedge_core::{
+    agent::{
+        self, Call, CallEnd, CallResult, CallState, Delivery, Event, Failure, FailureKind, Item,
+        ModelChoice, NoteReason, PartId, StretchReason, TurnEnd, TurnHead,
+    },
+    id::{ExecutionId, PromptId, SessionId},
+    message::{CostUnit, Part, Usage, UserMessage},
+    time::Timestamp,
+};
+use kedge_link::extension::{self, CallEnding, CallExtra, UsageExtra};
+use serde_json::{Map, Value, json};
+use std::time::Duration;
+
+use crate::{content::Content, models, names, prompts};
+
+/// Inputs of more bytes than this are only referenced.
+const LARGEST_INPUT: usize = 4_000;
+
+/// The longest error in a tool call, in characters. The whole output is there anyway.
+const LONGEST_ERROR: usize = 200;
+
+/// A turn that has ended.
+pub fn turn(session: SessionId, turn: &agent::Turn) -> Turn {
+    let head = &turn.head;
+    let mut parts = parts(session, turn);
+    let (state, took) = match &head.ended {
+        Some(ended) => (turn_state(&ended.end), ended.took),
+        None => (TurnState::Cancelled, Duration::ZERO),
+    };
+    match head.ended.as_ref().map(|ended| &ended.end) {
+        Some(TurnEnd::Failed(failure)) => parts.push(ResponsePart::Error(error(failure))),
+        Some(TurnEnd::Refused) => parts.push(refused()),
+        _ => {}
+    }
+    Turn {
+        id: prompts::name(head.id, &head.extra),
+        started_at: Some(names::time(head.started)),
+        duration: Some(millis(took)),
+        message: message(head),
+        response_parts: parts,
+        usage: usage(&head.usage, &head.model),
+        state,
+    }
+}
+
+/// A turn that's still running.
+pub fn active_turn(session: SessionId, turn: &agent::Turn) -> ActiveTurn {
+    let head = &turn.head;
+    ActiveTurn {
+        id: prompts::name(head.id, &head.extra),
+        started_at: names::time(head.started),
+        message: message(head),
+        response_parts: parts(session, turn),
+        usage: usage(&head.usage, &head.model),
+    }
+}
+
+fn message(head: &TurnHead) -> ahp_types::state::Message {
+    let model = models::selection(&head.model, head.effort.as_deref());
+    prompts::show(&head.message, &head.extra, Some(model))
+}
+
+fn parts(session: SessionId, turn: &agent::Turn) -> Vec<ResponsePart> {
+    let is_over = turn.head.ended.is_some();
+    let items = turn.items.iter();
+    items
+        .filter_map(|item| match item {
+            Item::Call(call) => {
+                let show = ShowCall {
+                    session,
+                    turn: turn.head.id,
+                    call,
+                };
+                Some(tool_call(show.state(is_over)))
+            }
+            other => part(other),
+        })
+        .collect()
+}
+
+fn tool_call(tool_call: ToolCallState) -> ResponsePart {
+    ResponsePart::ToolCall(Box::new(ToolCallResponsePart { tool_call }))
+}
+
+/// Everything but calls. `None` if nobody needs to see it.
+fn part(item: &Item) -> Option<ResponsePart> {
+    Some(match item {
+        Item::Text { id, text } => ResponsePart::Markdown(MarkdownResponsePart {
+            id: id.to_string(),
+            content: text.clone(),
+        }),
+        Item::Thinking {
+            id,
+            text,
+            started,
+            took,
+        } => ResponsePart::Reasoning(ReasoningResponsePart {
+            id: id.to_string(),
+            content: text.clone(),
+            started_at: started.map(names::time),
+            duration: took.map(millis),
+        }),
+        // The state of the turn already says it.
+        Item::Note {
+            why: NoteReason::Stopped,
+            ..
+        } => return None,
+        Item::Note { message, .. } => notification(texts(&message.parts)),
+        Item::FreshStretch {
+            why,
+            cleared,
+            summarised,
+        } => notification(fresh_stretch(*why, *cleared, *summarised)),
+        Item::Call(_) => return None,
+    })
+}
+
+fn notification(text: impl Into<String>) -> ResponsePart {
+    ResponsePart::SystemNotification(SystemNotificationResponsePart {
+        content: StringOrMarkdown::Plain(text.into()),
+        meta: None,
+    })
+}
+
+fn refused() -> ResponsePart {
+    notification("The model declined to go on.")
+}
+
+fn texts(parts: &[Part]) -> String {
+    let texts = parts.iter().filter_map(|part| match part {
+        Part::Text(text) => Some(text.as_str()),
+        Part::Image { .. } => None,
+    });
+    texts.collect::<Vec<_>>().join("\n")
+}
+
+fn fresh_stretch(why: StretchReason, cleared: u32, summarised: bool) -> String {
+    match why {
+        StretchReason::Full if summarised => {
+            "The conversation became too long for the model, so its older part was summarised."
+                .into()
+        }
+        StretchReason::Full => format!(
+            "The conversation became too long for the model, so {cleared} old outputs and images \
+             were cleared. The model doesn't see them any more."
+        ),
+        StretchReason::NewTools => "From here on, the agent has other tools.".into(),
+        StretchReason::Repair => {
+            "The server had rejected the conversation, so images and other special parts were \
+             left out."
+                .into()
+        }
+        StretchReason::First => "The conversation starts here.".into(),
+    }
+}
+
+fn turn_state(end: &TurnEnd) -> TurnState {
+    match end {
+        TurnEnd::Completed | TurnEnd::Steered | TurnEnd::Refused => TurnState::Complete,
+        TurnEnd::Failed(_) => TurnState::Error,
+        TurnEnd::Stopped => TurnState::Cancelled,
+    }
+}
+
+fn error(failure: &Failure) -> ErrorResponsePart {
+    let kind = match failure.kind {
+        FailureKind::SignInNeeded => "signInNeeded",
+        FailureKind::RateLimited => "rateLimited",
+        FailureKind::Unavailable => "unavailable",
+        FailureKind::Connection => "connection",
+        FailureKind::InputTooLong => "inputTooLong",
+        FailureKind::Rejected => "rejected",
+        FailureKind::Protocol => "protocol",
+        FailureKind::OutputLimit => "outputLimit",
+        FailureKind::Repeating => "repeating",
+        FailureKind::Other => "other",
+    };
+    ErrorResponsePart {
+        error: ErrorInfo {
+            error_type: kind.into(),
+            message: failure.message.clone(),
+            stack: None,
+            meta: None,
+            extra: Map::new(),
+        },
+        resumable: Some(true),
+    }
+}
+
+fn usage(usage: &Usage, model: &str) -> Option<UsageInfo> {
+    if *usage == Usage::default() {
+        return None;
+    }
+    let count = |tokens: u64| i64::try_from(tokens).ok();
+    let cost = usage.cost.map(|cost| UsageExtra {
+        cost: extension::Cost {
+            nanos: cost.nanos,
+            unit: match cost.unit {
+                CostUnit::CopilotAiCredit => "copilot_ai_credit".into(),
+            },
+        },
+    });
+    Some(UsageInfo {
+        input_tokens: count(usage.input),
+        output_tokens: count(usage.output),
+        model: Some(model.to_owned()),
+        cache_read_tokens: count(usage.cache_read),
+        meta: cost.as_ref().and_then(extension::to_meta),
+    })
+}
+
+fn millis(time: Duration) -> i64 {
+    i64::try_from(time.as_millis()).unwrap_or(i64::MAX)
+}
+
+struct ShowCall<'a> {
+    session: SessionId,
+    turn: PromptId,
+    call: &'a Call,
+}
+
+impl ShowCall<'_> {
+    fn id(&self) -> String {
+        self.call.id.to_string()
+    }
+
+    fn title(&self) -> StringOrMarkdown {
+        let title = self.call.title.as_ref().unwrap_or(&self.call.tool);
+        StringOrMarkdown::Plain(title.clone())
+    }
+
+    fn input(&self) -> Option<ToolInput> {
+        let arguments = &self.call.arguments;
+        Some(if arguments.len() <= LARGEST_INPUT {
+            ToolInput::Inline(arguments.clone())
+        } else {
+            let content = Content::Input {
+                session: self.session,
+                turn: self.turn,
+                call: self.call.id,
+            };
+            ToolInput::ContentRef(reference(
+                &content,
+                arguments.len() as u64,
+                "application/json",
+            ))
+        })
+    }
+
+    /// The state of a call that comes from the disk.
+    fn state(&self, turn_is_over: bool) -> ToolCallState {
+        let call = self.call;
+        let (tool_call_id, tool_name) = (self.id(), call.tool.clone());
+        let display_name = tool_name.clone();
+        match &call.state {
+            CallState::Writing | CallState::Planned => {
+                let arguments = Some(call.arguments.clone());
+                ToolCallState::Streaming(ToolCallStreamingState {
+                    tool_call_id,
+                    tool_name,
+                    display_name,
+                    intention: None,
+                    contributor: None,
+                    meta: None,
+                    partial_input: arguments.filter(|arguments| !arguments.is_empty()),
+                    invocation_message: None,
+                })
+            }
+            CallState::NeedsApproval { reason } => {
+                ToolCallState::PendingConfirmation(ToolCallPendingConfirmationState {
+                    tool_call_id,
+                    tool_name,
+                    display_name,
+                    intention: None,
+                    contributor: None,
+                    meta: None,
+                    invocation_message: self.title(),
+                    tool_input: self.input(),
+                    confirmation_title: Some(StringOrMarkdown::Plain(reason.clone())),
+                    risk_assessment: None,
+                    edits: None,
+                    editable: None,
+                    options: None,
+                })
+            }
+            CallState::Approved => self.running(None, true),
+            CallState::Running { since, approved } => self.running(Some(*since), *approved),
+            // It looks as if it was running until the turn has ended, see `Show::call_changed`.
+            CallState::Ended(result) if result.end == CallEnd::Skipped && !turn_is_over => {
+                self.running(None, result.approved)
+            }
+            CallState::Ended(result)
+                if matches!(result.end, CallEnd::Denied | CallEnd::Skipped) =>
+            {
+                let (reason, message) = match result.end {
+                    CallEnd::Denied => (ToolCallCancellationReason::Denied, Some(refusal(result))),
+                    _ => (ToolCallCancellationReason::Skipped, None),
+                };
+                ToolCallState::Cancelled(ToolCallCancelledState {
+                    tool_call_id,
+                    tool_name,
+                    display_name,
+                    intention: None,
+                    contributor: None,
+                    meta: None,
+                    invocation_message: self.title(),
+                    tool_input: self.input(),
+                    reason,
+                    reason_message: message,
+                    user_suggestion: None,
+                    selected_option: None,
+                })
+            }
+            CallState::Ended(result) => {
+                let ToolCallResult {
+                    success,
+                    past_tense_message,
+                    content,
+                    structured_content,
+                    result_metadata,
+                    error,
+                } = self.result(result);
+                ToolCallState::Completed(ToolCallCompletedState {
+                    tool_call_id,
+                    tool_name,
+                    display_name,
+                    intention: None,
+                    contributor: None,
+                    meta: self.result_meta(result),
+                    invocation_message: self.title(),
+                    tool_input: self.input(),
+                    success,
+                    past_tense_message,
+                    content,
+                    structured_content,
+                    result_metadata,
+                    error,
+                    confirmed: confirmed(result.approved),
+                    selected_option: None,
+                })
+            }
+        }
+    }
+
+    fn running(&self, since: Option<Timestamp>, approved: bool) -> ToolCallState {
+        ToolCallState::Running(ToolCallRunningState {
+            tool_call_id: self.id(),
+            tool_name: self.call.tool.clone(),
+            display_name: self.call.tool.clone(),
+            intention: None,
+            contributor: None,
+            meta: since.and_then(started),
+            invocation_message: self.title(),
+            tool_input: self.input(),
+            confirmed: confirmed(approved),
+            selected_option: None,
+            content: None,
+        })
+    }
+
+    fn result(&self, result: &CallResult) -> ToolCallResult {
+        let text = |text: &str| {
+            ToolResultContent::Text(ToolResultTextContent {
+                text: text.to_owned(),
+            })
+        };
+        let content = match result.left_out.parts {
+            0 => result.parts.iter().map(|part| match part {
+                Part::Text(part) => text(part),
+                Part::Image { blob, media_type } => {
+                    ToolResultContent::Resource(ToolResultResourceContent {
+                        uri: Content::Blob(blob.clone()).uri(),
+                        size_hint: None,
+                        content_type: Some(media_type.clone()),
+                        nonce: None,
+                    })
+                }
+            }),
+            size => {
+                let content = Content::Output {
+                    session: self.session,
+                    call: self.call.id,
+                };
+                let output = ToolResultContent::Resource(ToolResultResourceContent {
+                    uri: content.uri(),
+                    size_hint: i64::try_from(size).ok(),
+                    content_type: Some("text/plain".into()),
+                    nonce: None,
+                });
+                return ToolCallResult {
+                    content: Some(vec![output]),
+                    ..self.bare_result(result)
+                };
+            }
+        };
+        ToolCallResult {
+            content: Some(content.collect()),
+            ..self.bare_result(result)
+        }
+    }
+
+    fn bare_result(&self, result: &CallResult) -> ToolCallResult {
+        let details = match &result.details {
+            Value::Object(details) => Some(details.clone()),
+            _ => None,
+        };
+        ToolCallResult {
+            success: !result.is_error,
+            past_tense_message: self.title(),
+            content: None,
+            structured_content: details,
+            result_metadata: None,
+            error: result
+                .is_error
+                .then(|| json!({ "message": problem(result) })),
+        }
+    }
+
+    fn result_meta(&self, result: &CallResult) -> Option<JsonObject> {
+        let details = Content::Details {
+            session: self.session,
+            call: self.call.id,
+        };
+        let size = result.left_out.details;
+        let extra = CallExtra {
+            started_at: None,
+            duration: result.took.map(millis),
+            end: match result.end {
+                CallEnd::Cancelled => Some(CallEnding::Cancelled),
+                CallEnd::Unknown => Some(CallEnding::Unknown),
+                CallEnd::NotRun => Some(CallEnding::NotRun),
+                CallEnd::Denied | CallEnd::Skipped | CallEnd::Finished => None,
+            },
+            details: (size > 0).then(|| reference(&details, size, "application/json")),
+        };
+        (extra != CallExtra::default())
+            .then(|| extension::to_meta(&extra))
+            .flatten()
+    }
+}
+
+fn started(since: Timestamp) -> Option<JsonObject> {
+    extension::to_meta(&CallExtra {
+        started_at: Some(names::time(since)),
+        ..CallExtra::default()
+    })
+}
+
+fn confirmed(approved: bool) -> ToolCallConfirmationReason {
+    match approved {
+        true => ToolCallConfirmationReason::UserAction,
+        false => ToolCallConfirmationReason::NotNeeded,
+    }
+}
+
+fn reference(content: &Content, size: u64, content_type: &str) -> ContentRef {
+    ContentRef {
+        uri: content.uri(),
+        size_hint: i64::try_from(size).ok(),
+        content_type: Some(content_type.to_owned()),
+        nonce: None,
+        extra: Map::new(),
+    }
+}
+
+/// What the model was told when the user didn't allow a call.
+fn refusal(result: &CallResult) -> StringOrMarkdown {
+    StringOrMarkdown::Plain(texts(&result.parts))
+}
+
+/// One line about what went wrong.
+fn problem(result: &CallResult) -> String {
+    let texts = result.parts.iter().rev().filter_map(|part| match part {
+        Part::Text(text) => text.trim().lines().last(),
+        Part::Image { .. } => None,
+    });
+    let line = texts.map(str::trim).find(|line| !line.is_empty());
+    let line = line.unwrap_or("It failed. Its output says more.");
+    match line.char_indices().nth(LONGEST_ERROR) {
+        Some((end, _)) => format!("{}…", &line[..end]),
+        None => line.to_owned(),
+    }
+}
+
+/// Makes actions from events. They depend on what clients see at the moment.
+pub struct Show<'a> {
+    pub session: SessionId,
+    pub chat: &'a ChatState,
+    /// The model that the running turn has started with.
+    pub model: &'a str,
+    pub now: Timestamp,
+}
+
+impl Show<'_> {
+    pub fn event(&self, event: Event) -> Vec<StateAction> {
+        // A turn that a client doesn't see can't change either.
+        let turn_id = match (&self.chat.active_turn, self.chat.turns.last()) {
+            (Some(turn), _) => turn.id.clone(),
+            (None, Some(turn)) => turn.id.clone(),
+            (None, None) => String::new(),
+        };
+        let mut actions = match event {
+            Event::TurnStarted {
+                turn,
+                at,
+                message,
+                model,
+                extra,
+                waited,
+            } => {
+                let started = turn_started(turn, at, &message, &model, &extra, waited);
+                // The order that AHP wants for queued prompts.
+                let removed = self.prompt_removed(turn, Delivery::Queue);
+                return removed.into_iter().chain([started]).collect();
+            }
+            Event::TurnResumed { .. } => vec![StateAction::ChatTurnResume(ChatTurnResumeAction {
+                turn_id,
+            })],
+            Event::TurnEnded { end, took, .. } => turn_ended(turn_id, &end, millis(took)),
+            Event::ItemAdded { turn, item } => self.item_added(turn, turn_id, item),
+            Event::TextAdded { part, text, .. } => self.text_added(turn_id, part, text),
+            Event::ThinkingEnded { part, took, .. } => {
+                vec![reasoning(turn_id, part, String::new(), Some(millis(took)))]
+            }
+            Event::ArgumentsAdded { call, json, .. } => vec![arguments(turn_id, call, json)],
+            Event::CallChanged { turn, call } => self.call_changed(turn, turn_id, call),
+            Event::ItemsDropped { parts, calls, .. } => return self.dropped(&parts, &calls),
+            Event::UsageChanged { usage: used, .. } => {
+                let usage = usage(&used, self.model);
+                let action = usage.map(|usage| {
+                    StateAction::ChatUsage(ChatUsageAction {
+                        turn_id,
+                        usage,
+                        meta: None,
+                    })
+                });
+                action.into_iter().collect()
+            }
+            Event::Summarising { .. } => {
+                let doing = "Summarising the conversation, because it's too long for the model";
+                return vec![activity(Some(doing.into()))];
+            }
+            Event::Retrying { failure, at, .. } => {
+                let seconds = at.since(self.now).as_secs().max(1);
+                let problem = failure.message;
+                let doing = format!("Trying again in {seconds} s. {problem}");
+                return vec![activity(Some(doing))];
+            }
+            Event::PromptWaiting(prompt) => {
+                let waiting = prompts::show_waiting(&prompt).into_iter();
+                let show = |waiting: PendingMessage| {
+                    StateAction::ChatPendingMessageSet(ChatPendingMessageSetAction {
+                        kind: waiting.kind.unwrap_or(PendingMessageKind::Queued),
+                        id: waiting.id,
+                        message: waiting.message,
+                    })
+                };
+                return waiting.map(show).collect();
+            }
+            Event::PromptRemoved { id, delivery } => {
+                return self.prompt_removed(id, delivery).into_iter().collect();
+            }
+            Event::PromptsOrdered(order) => {
+                let order = order.into_iter().filter_map(|id| self.waiting(id));
+                let order: Vec<_> = order.map(|waiting| waiting.id.clone()).collect();
+                if order.is_empty() {
+                    return Vec::new();
+                }
+                return vec![StateAction::ChatQueuedMessagesReordered(
+                    ChatQueuedMessagesReorderedAction { order },
+                )];
+            }
+            // That's in the session, not in the chat.
+            Event::ModelChosen(_) => return Vec::new(),
+        };
+        // Whatever it was waiting for, it goes on now.
+        if self.chat.activity.is_some() {
+            actions.insert(0, activity(None));
+        }
+        actions
+    }
+
+    fn item_added(&self, turn: PromptId, turn_id: String, item: Item) -> Vec<StateAction> {
+        let Item::Call(call) = item else {
+            return part(&item)
+                .map(|part| response_part(turn_id, part))
+                .into_iter()
+                .collect();
+        };
+        let mut actions = vec![StateAction::ChatToolCallStart(ChatToolCallStartAction {
+            turn_id: turn_id.clone(),
+            tool_call_id: call.id.to_string(),
+            meta: None,
+            tool_name: call.tool.clone(),
+            display_name: call.tool.clone(),
+            intention: None,
+            contributor: None,
+        })];
+        if !call.arguments.is_empty() {
+            actions.push(arguments(turn_id.clone(), call.id, call.arguments.clone()));
+        }
+        if !matches!(call.state, CallState::Writing | CallState::Planned) {
+            actions.extend(self.call_changed(turn, turn_id, call));
+        }
+        actions
+    }
+
+    fn text_added(&self, turn_id: String, part: PartId, text: String) -> Vec<StateAction> {
+        let id = part.to_string();
+        let parts = self.chat.active_turn.iter();
+        let mut parts = parts.flat_map(|turn| turn.response_parts.iter().rev());
+        let is_thinking =
+            parts.any(|part| matches!(part, ResponsePart::Reasoning(it) if it.id == id));
+        if is_thinking {
+            return vec![reasoning(turn_id, part, text, None)];
+        }
+        vec![StateAction::ChatDelta(ChatDeltaAction {
+            turn_id,
+            part_id: id,
+            content: text,
+            meta: None,
+        })]
+    }
+
+    fn call_changed(&self, turn: PromptId, turn_id: String, mut call: Call) -> Vec<StateAction> {
+        let shown = self.find_call(call.id);
+        if let CallState::Ended(result) = &mut call.state {
+            result.leave_out_large();
+        }
+        let show = ShowCall {
+            session: self.session,
+            turn,
+            call: &call,
+        };
+        let is_streaming = matches!(shown, None | Some(ToolCallState::Streaming(_)));
+        let ready = |confirmed, title, meta| {
+            StateAction::ChatToolCallReady(ChatToolCallReadyAction {
+                turn_id: turn_id.clone(),
+                tool_call_id: show.id(),
+                meta,
+                contributor: None,
+                intention: None,
+                invocation_message: show.title(),
+                tool_input: show.input(),
+                confirmation_title: title,
+                risk_assessment: None,
+                edits: None,
+                editable: None,
+                confirmed,
+                options: None,
+            })
+        };
+        let decided = |approved: bool, reason, reason_message| {
+            StateAction::ChatToolCallConfirmed(ChatToolCallConfirmedAction {
+                turn_id: turn_id.clone(),
+                tool_call_id: show.id(),
+                meta: None,
+                approved,
+                confirmed: approved.then_some(ToolCallConfirmationReason::UserAction),
+                reason,
+                edited_tool_input: None,
+                user_suggestion: None,
+                reason_message,
+                selected_option_id: None,
+            })
+        };
+        let not_needed = || Some(ToolCallConfirmationReason::NotNeeded);
+        match &call.state {
+            CallState::Writing => Vec::new(),
+            CallState::Planned => {
+                let so_far = match shown {
+                    Some(ToolCallState::Streaming(shown)) => shown.partial_input.as_deref(),
+                    _ => return Vec::new(),
+                };
+                let rest = call.arguments.strip_prefix(so_far.unwrap_or_default());
+                let rest = rest.filter(|rest| !rest.is_empty());
+                rest.map(|rest| arguments(turn_id.clone(), call.id, rest.to_owned()))
+                    .into_iter()
+                    .collect()
+            }
+            CallState::NeedsApproval { reason } => {
+                let title = StringOrMarkdown::Plain(reason.clone());
+                vec![ready(None, Some(title), None)]
+            }
+            CallState::Approved => vec![decided(true, None, None)],
+            CallState::Running { since, approved } => {
+                vec![ready(Some(confirmed(*approved)), None, started(*since))]
+            }
+            CallState::Ended(result) => match result.end {
+                CallEnd::Denied => {
+                    let why = Some(ToolCallCancellationReason::Denied);
+                    vec![decided(false, why, Some(refusal(result)))]
+                }
+                CallEnd::Skipped => match shown {
+                    Some(ToolCallState::PendingConfirmation(_)) => {
+                        let why = Some(ToolCallCancellationReason::Skipped);
+                        vec![decided(false, why, None)]
+                    }
+                    // AHP has no way to skip a call that nobody was asked about. The end of the
+                    // turn, which follows soon, does it.
+                    _ if is_streaming => vec![ready(not_needed(), None, None)],
+                    _ => Vec::new(),
+                },
+                _ => {
+                    let complete = StateAction::ChatToolCallComplete(ChatToolCallCompleteAction {
+                        turn_id: turn_id.clone(),
+                        tool_call_id: show.id(),
+                        meta: show.result_meta(result),
+                        result: show.result(result),
+                        requires_result_confirmation: None,
+                    });
+                    let first = is_streaming.then(|| ready(not_needed(), None, None));
+                    first.into_iter().chain([complete]).collect()
+                }
+            },
+        }
+    }
+
+    fn find_call(&self, id: ExecutionId) -> Option<&ToolCallState> {
+        let id = id.to_string();
+        let turn = self.chat.active_turn.as_ref()?;
+        let calls = turn.response_parts.iter().rev();
+        calls
+            .filter_map(|part| match part {
+                ResponsePart::ToolCall(part) => Some(&part.tool_call),
+                _ => None,
+            })
+            .find(|call| tool_call_id(call) == Some(&id))
+    }
+
+    /// AHP can't take back a part. But a turn that starts again with the same ID replaces the
+    /// running one, and then everything that's still true follows again.
+    fn dropped(&self, parts: &[PartId], calls: &[ExecutionId]) -> Vec<StateAction> {
+        let Some(turn) = &self.chat.active_turn else {
+            return Vec::new();
+        };
+        let mut gone: Vec<String> = parts.iter().map(PartId::to_string).collect();
+        gone.extend(calls.iter().map(ExecutionId::to_string));
+        let is_gone = |part: &ResponsePart| {
+            let id = match part {
+                ResponsePart::Markdown(part) => Some(&part.id),
+                ResponsePart::Reasoning(part) => Some(&part.id),
+                ResponsePart::ToolCall(part) => tool_call_id(&part.tool_call),
+                _ => None,
+            };
+            id.is_some_and(|id| gone.contains(id))
+        };
+        let turn_id = &turn.id;
+        let mut actions = vec![StateAction::ChatTurnStarted(ChatTurnStartedAction {
+            turn_id: turn_id.clone(),
+            started_at: turn.started_at.clone(),
+            message: turn.message.clone(),
+            queued_message_id: None,
+            meta: None,
+        })];
+        for part in turn.response_parts.iter().filter(|part| !is_gone(part)) {
+            match part {
+                // Such a part can't be added directly.
+                ResponsePart::Error(part) => actions.extend([
+                    StateAction::ChatError(ChatErrorAction {
+                        turn_id: turn_id.clone(),
+                        duration: 0,
+                        part: part.clone(),
+                        meta: None,
+                    }),
+                    StateAction::ChatTurnResume(ChatTurnResumeAction {
+                        turn_id: turn_id.clone(),
+                    }),
+                ]),
+                part => actions.push(response_part(turn_id.clone(), part.clone())),
+            }
+        }
+        actions.extend(turn.usage.clone().map(|usage| {
+            StateAction::ChatUsage(ChatUsageAction {
+                turn_id: turn_id.clone(),
+                usage,
+                meta: None,
+            })
+        }));
+        // A new turn counts as unread, but this one isn't new.
+        if SessionStatus(self.chat.status).contains(SessionStatus::IsRead) {
+            let read = ChatIsReadChangedAction { is_read: true };
+            actions.push(StateAction::ChatIsReadChanged(read));
+        }
+        actions
+    }
+
+    /// `None` if clients don't see such a prompt.
+    fn prompt_removed(&self, id: PromptId, delivery: Delivery) -> Option<StateAction> {
+        let kind = prompts::pending_kind(delivery)?;
+        let waiting = self.waiting(id).filter(|it| it.kind == Some(kind))?;
+        let id = waiting.id.clone();
+        Some(StateAction::ChatPendingMessageRemoved(
+            ChatPendingMessageRemovedAction { kind, id },
+        ))
+    }
+
+    fn waiting(&self, id: PromptId) -> Option<&PendingMessage> {
+        let mut waiting = self.chat.queued_messages.iter().flatten();
+        waiting.find(|waiting| names::prompt_id(&waiting.id) == id)
+    }
+}
+
+fn tool_call_id(call: &ToolCallState) -> Option<&String> {
+    match call {
+        ToolCallState::Streaming(call) => Some(&call.tool_call_id),
+        ToolCallState::PendingConfirmation(call) => Some(&call.tool_call_id),
+        ToolCallState::Running(call) => Some(&call.tool_call_id),
+        ToolCallState::AuthRequired(call) => Some(&call.tool_call_id),
+        ToolCallState::PendingResultConfirmation(call) => Some(&call.tool_call_id),
+        ToolCallState::Completed(call) => Some(&call.tool_call_id),
+        ToolCallState::Cancelled(call) => Some(&call.tool_call_id),
+        ToolCallState::Unknown(_) => None,
+    }
+}
+
+fn turn_started(
+    turn: PromptId,
+    at: Timestamp,
+    message: &UserMessage,
+    model: &ModelChoice,
+    extra: &Value,
+    waited: bool,
+) -> StateAction {
+    let turn_id = prompts::name(turn, extra);
+    let model = models::selection(&model.model, model.effort.as_deref());
+    StateAction::ChatTurnStarted(ChatTurnStartedAction {
+        started_at: names::time(at),
+        message: prompts::show(message, extra, Some(model)),
+        queued_message_id: waited.then(|| turn_id.clone()),
+        turn_id,
+        meta: None,
+    })
+}
+
+fn turn_ended(turn_id: String, end: &TurnEnd, duration: i64) -> Vec<StateAction> {
+    let complete = |turn_id| {
+        StateAction::ChatTurnComplete(ChatTurnCompleteAction {
+            turn_id,
+            duration,
+            meta: None,
+        })
+    };
+    match end {
+        TurnEnd::Completed | TurnEnd::Steered => vec![complete(turn_id)],
+        TurnEnd::Refused => vec![response_part(turn_id.clone(), refused()), complete(turn_id)],
+        TurnEnd::Failed(failure) => vec![StateAction::ChatError(ChatErrorAction {
+            turn_id,
+            duration,
+            part: error(failure),
+            meta: None,
+        })],
+        TurnEnd::Stopped => vec![StateAction::ChatTurnCancelled(ChatTurnCancelledAction {
+            turn_id,
+            duration,
+            meta: None,
+        })],
+    }
+}
+
+fn response_part(turn_id: String, part: ResponsePart) -> StateAction {
+    StateAction::ChatResponsePart(ChatResponsePartAction {
+        turn_id,
+        part,
+        meta: None,
+    })
+}
+
+fn reasoning(turn_id: String, part: PartId, content: String, duration: Option<i64>) -> StateAction {
+    StateAction::ChatReasoning(ChatReasoningAction {
+        turn_id,
+        part_id: part.to_string(),
+        content,
+        started_at: None,
+        duration,
+        meta: None,
+    })
+}
+
+fn arguments(turn_id: String, call: ExecutionId, json: String) -> StateAction {
+    StateAction::ChatToolCallDelta(ChatToolCallDeltaAction {
+        turn_id,
+        tool_call_id: call.to_string(),
+        meta: None,
+        content: Some(json),
+        invocation_message: None,
+    })
+}
+
+fn activity(activity: Option<String>) -> StateAction {
+    StateAction::ChatActivityChanged(ChatActivityChangedAction { activity })
+}
