@@ -101,6 +101,9 @@ pub enum Record {
         failure: Failure,
         /// When the request is sent again. `None` if something else has to happen first.
         retry_at: Option<Timestamp>,
+        /// What it has used all the same.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        usage: Option<Usage>,
     },
 
     ApprovalWanted {
@@ -329,8 +332,9 @@ pub enum StretchReason {
     First,
     /// Kedge has other tools now.
     NewTools,
-    /// The server had rejected the request, and the user wants to go on. So everything went out
-    /// that a server could dislike: images and replies in their original form.
+    /// Otherwise it wouldn't have gone on, so everything went out that could be the reason. If the
+    /// server had rejected the request, that's images and replies in their original form. If the
+    /// model kept refusing, it's what the model had refused first.
     Repair,
     /// The context was full.
     // Also stands for anything a newer version may add, so it has to come last.

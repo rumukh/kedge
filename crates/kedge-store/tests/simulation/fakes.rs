@@ -71,10 +71,23 @@ pub struct Model {
     pub bytes_for_ten_tokens: u64,
     /// How many of its replies hit the output limit, in percent.
     pub cut_off: u64,
+    /// Like Claude, it refuses everything as long as it gets something that it has refused.
+    bears_grudges: bool,
+    grudges: Vec<Grudge>,
+    /// It has refused only because it still gets something that the host knew about.
+    pub refuses_again: bool,
+    asked: String,
     /// Fewer calls and no trouble, so that everything comes to an end.
     pub calm: bool,
     calls: u64,
     last_call: Option<(String, String)>,
+}
+
+struct Grudge {
+    model: String,
+    message: String,
+    /// The refusal has arrived at the host.
+    is_known: bool,
 }
 
 /// Pieces and the time before each of them, in milliseconds.
@@ -89,6 +102,10 @@ impl Model {
             limit,
             bytes_for_ten_tokens: rng.pick(&[12, 30, 30, 50]),
             cut_off: rng.pick(&[4, 4, 4, 4, 60]),
+            bears_grudges: rng.percent(60),
+            grudges: Vec::new(),
+            refuses_again: false,
+            asked: String::new(),
             rng,
             calm: false,
             calls: 0,
@@ -97,6 +114,8 @@ impl Model {
     }
 
     pub fn answer(&mut self, request: &ModelRequest) -> Stream {
+        self.asked.clone_from(&request.model);
+        self.refuses_again = false;
         let size = size(request) * 10 / self.bytes_for_ten_tokens;
         if size > self.limit {
             return self.fail(ModelErrorKind::InputTooLong, 0, None);
@@ -116,10 +135,46 @@ impl Model {
             let pieces = self.rng.below(5);
             return self.fail(kind, pieces, retry_after);
         }
+        let messages: Vec<String> = request.history.iter().map(|it| as_json(it)).collect();
+        let mut grudges = self.grudges.iter();
+        let grudge = grudges.find(|it| it.model == self.asked && messages.contains(&it.message));
+        if let Some(grudge) = grudge {
+            self.refuses_again = grudge.is_known;
+            return self.refuse(size);
+        }
         if is_summary(request) {
             return self.summary(size);
         }
+        if !self.calm && self.rng.percent(5) {
+            // It's about something new, and something that can be told apart from everything else.
+            let new = request.history.iter().rev().take_while(|it| !is_answer(it));
+            let message = new.map(|it| as_json(it)).find(|it| is_unique(it));
+            if let (true, Some(message)) = (self.bears_grudges, message) {
+                self.grudges.push(Grudge {
+                    model: self.asked.clone(),
+                    message,
+                    is_known: false,
+                });
+            }
+            return self.refuse(size);
+        }
         self.reply(size, request)
+    }
+
+    fn refuse(&mut self, size: u64) -> Stream {
+        let mut parts = vec![AssistantPart::Text("I can't help with that.".into())];
+        match self.rng.below(4) {
+            0 => parts.clear(),
+            1 => parts.push(self.call()),
+            _ => {}
+        }
+        self.stream(parts, StopReason::Refusal, size)
+    }
+
+    /// The host has saved that this model has refused.
+    pub fn refusal_arrived(&mut self, model: &str) {
+        let grudges = self.grudges.iter_mut().filter(|it| it.model == model);
+        grudges.for_each(|grudge| grudge.is_known = true);
     }
 
     fn fail(&mut self, kind: ModelErrorKind, pieces: u64, retry_after: Option<u64>) -> Stream {
@@ -147,12 +202,14 @@ impl Model {
     }
 
     fn summary(&mut self, size: u64) -> Stream {
-        let parts = match self.rng.below(10) {
-            0 => Vec::new(),
-            1 => vec![self.call()],
-            _ => vec![AssistantPart::Text("In short: it works.".into())],
+        let text = |text: &str| vec![AssistantPart::Text(text.into())];
+        let (parts, stop) = match self.rng.below(10) {
+            0 => (Vec::new(), StopReason::EndTurn),
+            1 => (vec![self.call()], StopReason::EndTurn),
+            2 => (text(HALF_A_SUMMARY), StopReason::Refusal),
+            _ => (text("In short: it works."), StopReason::EndTurn),
         };
-        self.stream(parts, StopReason::EndTurn, size)
+        self.stream(parts, stop, size)
     }
 
     fn reply(&mut self, size: u64, request: &ModelRequest) -> Stream {
@@ -185,8 +242,7 @@ impl Model {
         let is_cut_off = !self.calm && self.rng.percent(self.cut_off);
         let stop = match self.rng.below(100) {
             _ if is_cut_off => StopReason::OutputLimit,
-            0..2 if !self.calm => StopReason::Refusal,
-            2..4 => StopReason::Other("pause".into()),
+            0..2 => StopReason::Other("pause".into()),
             _ if calls > 0 => StopReason::ToolCalls,
             _ => StopReason::EndTurn,
         };
@@ -278,7 +334,7 @@ impl Model {
             ..Usage::default()
         });
         let reply = AssistantMessage {
-            model: "fake".into(),
+            model: self.asked.clone(),
             parts,
             native,
             stop,
@@ -291,6 +347,21 @@ impl Model {
             failure: None,
         }
     }
+}
+
+pub const HALF_A_SUMMARY: &str = "To begin with,";
+
+fn as_json(message: &Message) -> String {
+    serde_json::to_string(message).unwrap()
+}
+
+fn is_answer(message: &Message) -> bool {
+    matches!(message, Message::Assistant(reply) if reply.stop != StopReason::Refusal)
+}
+
+/// Prompts and outcomes all have their own words.
+fn is_unique(message: &str) -> bool {
+    message.contains(r#""author":"user""#) || message.contains("outcome-of-")
 }
 
 fn tool_call(name: &str, arguments: &str) -> AssistantPart {
@@ -327,7 +398,12 @@ fn size(request: &ModelRequest) -> u64 {
     let history = request.history.iter().map(|message| match &**message {
         Message::User(message) => parts(&message.parts),
         Message::ToolResult(result) => parts(&result.parts),
-        Message::Assistant(reply) => reply.parts.iter().map(part_size).sum(),
+        // Servers don't get the readable form of the thinking.
+        Message::Assistant(reply) => {
+            let parts = reply.parts.iter();
+            let parts = parts.filter(|part| !matches!(part, AssistantPart::Thinking(_)));
+            parts.map(part_size).sum()
+        }
     });
     history.sum::<u64>() + 300
 }

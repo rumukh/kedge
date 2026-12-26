@@ -342,6 +342,7 @@ fn note_turn(
             return Ok(());
         }
         Record::Replied { reply, .. } => reply.usage,
+        Record::RequestFailed { usage, .. } => *usage,
         Record::StretchStarted(stretch) => stretch.summary,
         _ => None,
     };

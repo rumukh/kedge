@@ -223,7 +223,7 @@ impl Rig {
 
     fn answer(&mut self, request: RequestId, parts: Vec<AssistantPart>, stop: StopReason) {
         let reply = AssistantMessage {
-            model: "m".into(),
+            model: self.agent.model().model.clone(),
             parts,
             native: None,
             stop,
@@ -237,6 +237,12 @@ impl Rig {
     fn reply(&mut self, parts: Vec<AssistantPart>) -> Vec<String> {
         let (request, sent) = self.ask();
         self.answer(request, parts, StopReason::EndTurn);
+        readable(&sent)
+    }
+
+    fn refuse(&mut self) -> Vec<String> {
+        let (request, sent) = self.ask();
+        self.answer(request, vec![text("No.")], StopReason::Refusal);
         readable(&sent)
     }
 
@@ -946,6 +952,64 @@ fn a_rejected_history_can_be_repaired() {
         panic!("not a reply");
     };
     assert!(reply.native.is_none());
+}
+
+#[test]
+fn what_a_model_has_refused_goes_out_when_it_refuses_again() {
+    let mut rig = Rig::new();
+    rig.send(say(1, "check it", Delivery::Queue)).unwrap();
+    rig.step("{}", outcome("an exploit", false));
+    rig.refuse();
+    assert_eq!(rig.ends(), [(id(1), TurnEnd::Refused)]);
+
+    // The user may want to talk about it, so the model still gets everything.
+    rig.send(say(2, "go on", Delivery::Queue)).unwrap();
+    let sent = rig.refuse();
+    assert_eq!(
+        sent[2..],
+        ["Result: an exploit", "Model: No.", "User: go on"]
+    );
+    // It refuses again, so it gets another try without that.
+    let sent = rig.refuse();
+    assert_eq!(sent[..2], ["User: check it", "Model: shell{}"]);
+    assert!(sent[2].starts_with("Result: [Removed, because you declined"));
+    assert!(sent[3].starts_with("Kedge: You declined to go on here."));
+    assert_eq!(sent[4..], ["User: go on"]);
+    // This time it's about something new.
+    assert_eq!(rig.ends()[1..], [(id(2), TurnEnd::Refused)]);
+    let items = rig.turn(2).items;
+    let [Item::FreshStretch { why, cleared, .. }, Item::Text { .. }] = &items[..] else {
+        panic!("{items:?}");
+    };
+    assert_eq!((*why, *cleared), (StretchReason::Repair, 1));
+}
+
+#[test]
+fn a_refusal_only_counts_for_the_model_that_refused() {
+    let mut rig = Rig::new();
+    rig.send(say(1, "first", Delivery::Queue)).unwrap();
+    rig.refuse();
+    rig.send(Input::UseModel(model("n"))).unwrap();
+    rig.send(say(2, "second", Delivery::Queue)).unwrap();
+    let sent = rig.reply(vec![text("sure")]);
+    assert_eq!(sent, ["User: first", "Model: No.", "User: second"]);
+
+    // Back to the one that minds.
+    rig.send(Input::UseModel(model("m"))).unwrap();
+    rig.send(say(3, "third", Delivery::Queue)).unwrap();
+    rig.refuse();
+    let sent = rig.reply(vec![text("ok")]);
+    assert!(sent[0].starts_with("Kedge: You declined to go on here."));
+    assert_eq!(sent[1..], ["User: second", "Model: sure", "User: third"]);
+
+    // Once it has answered all the same, that isn't the reason any more.
+    rig.send(say(4, "fourth", Delivery::Queue)).unwrap();
+    rig.refuse();
+    rig.send(say(5, "fifth", Delivery::Queue)).unwrap();
+    rig.reply(vec![text("never mind")]);
+    rig.send(say(6, "sixth", Delivery::Queue)).unwrap();
+    assert!(rig.refuse().contains(&"User: fourth".to_owned()));
+    assert_eq!(rig.ends().pop(), Some((id(6), TurnEnd::Refused)));
 }
 
 #[test]

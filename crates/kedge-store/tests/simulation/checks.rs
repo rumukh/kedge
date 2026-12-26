@@ -5,18 +5,18 @@ use std::collections::{HashMap, HashSet};
 
 use kedge_core::{
     agent::{
-        Call, CallEnd, CallState, Delivery, Ended, Entry, Event, Item, Prompt, Record, Turn,
-        TurnEnd, TurnHead, Work,
+        Call, CallEnd, CallState, Delivery, Ended, Entry, Event, FailureKind, Item, Prompt, Record,
+        Turn, TurnEnd, TurnHead, Work,
     },
     id::{ExecutionId, PromptId},
-    message::{AssistantPart, Message, Part, Usage},
+    message::{AssistantPart, Message, Part, StopReason, Usage},
     model::ModelRequest,
 };
 use serde_json::Value;
 
 use crate::{
     disk::text_of,
-    fakes::{flag, is_summary, words_of},
+    fakes::{HALF_A_SUMMARY, flag, is_summary, words_of},
 };
 
 #[derive(Default)]
@@ -34,6 +34,8 @@ pub struct Checks {
     calls: HashMap<ExecutionId, Planned>,
     /// Of the last reply.
     step: Vec<ExecutionId>,
+    /// The last reply was a refusal.
+    refused: bool,
     /// Every call that a tool has really run.
     executed: HashSet<ExecutionId>,
     running: HashMap<ExecutionId, bool>,
@@ -60,6 +62,8 @@ pub struct Counts {
     pub stopped: usize,
     pub failed_turns: usize,
     pub steered: usize,
+    pub refused: usize,
+    pub refused_again: usize,
     pub approvals: usize,
 }
 
@@ -84,6 +88,8 @@ impl Counts {
         self.stopped += more.stopped;
         self.failed_turns += more.failed_turns;
         self.steered += more.steered;
+        self.refused += more.refused;
+        self.refused_again += more.refused_again;
         self.approvals += more.approvals;
     }
 }
@@ -141,6 +147,7 @@ impl Checks {
                     TurnEnd::Stopped => self.counts.stopped += 1,
                     TurnEnd::Failed(_) => self.counts.failed_turns += 1,
                     TurnEnd::Steered => self.counts.steered += 1,
+                    TurnEnd::Refused => self.counts.refused += 1,
                     _ => {}
                 }
             }
@@ -161,6 +168,7 @@ impl Checks {
             }
             Record::Replied { reply, calls, .. } => {
                 self.all_calls_have_ended();
+                self.refused = reply.stop == StopReason::Refusal;
                 let planned = reply.parts.iter().filter_map(|part| match part {
                     AssistantPart::ToolCall(call) => Some(call),
                     _ => None,
@@ -179,7 +187,11 @@ impl Checks {
                     assert!(twin.is_none(), "two calls have the same ID");
                 }
             }
-            Record::RequestFailed { .. } => self.counts.failed_requests += 1,
+            Record::RequestFailed { failure, .. } => {
+                self.counts.failed_requests += 1;
+                let is_refusal = failure.kind == FailureKind::Rejected;
+                self.counts.refused_again += usize::from(is_refusal);
+            }
             Record::ApprovalWanted { call, .. } => {
                 let call = self.open_call(*call);
                 assert!(!call.asked && !call.started);
@@ -213,7 +225,8 @@ impl Checks {
                 self.running.remove(&ended.call);
                 self.counts.lost_calls += usize::from(ended.end == CallEnd::Unknown);
                 assert!(!ended.parts.is_empty());
-                if let Part::Text(text) = &ended.parts[0] {
+                // What a model refuses may go out, together with its answer.
+                if let (Part::Text(text), false) = (&ended.parts[0], self.refused) {
                     // Long ones may be cut in the middle.
                     self.expected.push(text.chars().take(60).collect());
                 }
@@ -262,6 +275,7 @@ impl Checks {
             assert!(lines.starts_with(before), "what was sent has changed");
         }
         let everything = lines.join("\n");
+        assert!(!everything.contains(HALF_A_SUMMARY));
         for words in self.expected.drain(..) {
             let words = serde_json::to_string(&words).unwrap();
             let words = words.trim_matches('"');

@@ -240,6 +240,7 @@ impl Turn {
                     took: at.since(self.head.started),
                 });
             }
+            Record::RequestFailed { usage, .. } => self.head.usage += usage.unwrap_or_default(),
             Record::Noted { message, why, .. } => self.items.push(Item::Note { message, why }),
             Record::StretchStarted(stretch) => {
                 if let Some(usage) = &stretch.summary {

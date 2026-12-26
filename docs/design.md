@@ -122,6 +122,7 @@ The budget is 200k tokens, or 95% of what the model accepts if that's less. With
 
 - **If the server says that a request is too long,** Kedge halves the budget, up to four times in a row.
 - **If the server rejects a request** and the user resumes the turn, the next stretch goes without images and without the original form of the replies, because either could be the reason.
+- **If the model refuses to go on,** the turn ends. The model still gets everything with the next prompt, because the user may want to talk about it. But Claude then refuses everything else, too. So if a model refuses again, Kedge takes out what it had refused before and asks once more.
 - **Other tools,** for example after an update, also start a fresh stretch. A new system prompt waits for the next one.
 
 Extension hooks can add to a request but never rewrite what was already sent.
