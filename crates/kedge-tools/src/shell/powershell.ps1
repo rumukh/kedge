@@ -3,20 +3,28 @@
 #
 # It can't contain a double quote, because Windows PowerShell gets those wrong.
 
+# PowerShell asks the console something for every line it writes. When the CPU is busy, waiting for
+# a turn after each answer can make it a hundred times slower. This only concerns PowerShell's own
+# main thread and none of the programs it starts.
+[Threading.Thread]::CurrentThread.Priority = 'AboveNormal'
+
 [Console]::OutputEncoding = $OutputEncoding = [Text.UTF8Encoding]::new($false)
 $ProgressPreference = 'SilentlyContinue'
 if ($PSStyle) { $PSStyle.OutputRendering = 'PlainText' }
 
-# Everything of ours is in this one variable, so that commands don't run into it.
+# Everything of ours is in this one variable, so that commands don't run into it. The encoding
+# replaces what isn't valid, such as half an emoji. By default that would be an error.
 $__kedge = @{
     in = [IO.Pipes.AnonymousPipeClientStream]::new('In', '{message}')
-    out = [IO.BinaryWriter]::new([IO.Pipes.AnonymousPipeClientStream]::new('Out', '{notes}'))
+    out = [IO.BinaryWriter]::new([IO.Pipes.AnonymousPipeClientStream]::new('Out', '{notes}'), [Text.UTF8Encoding]::new($false))
     command = $null
     worked = $null
 
-    # Reads a message, does what it says and returns the command.
+    # Reads a message, does what it says and returns the command. If anything goes wrong, nothing
+    # may run.
     prepare = {
         param($stream)
+        trap { break }
         $in = [IO.BinaryReader]::new($stream)
         $folder = $in.ReadString()
         for ($left = $in.ReadInt32(); $left -gt 0; $left--) {
@@ -27,11 +35,17 @@ $__kedge = @{
         }
         $text = $in.ReadString()
         $in.Dispose()
-        Set-Location -LiteralPath $folder
-        [Environment]::CurrentDirectory = $folder
+        try {
+            Set-Location -LiteralPath $folder -ErrorAction Stop
+            [Environment]::CurrentDirectory = $folder
+        } catch {
+            $__kedge.out.Write('folder')
+            throw
+        }
         # The additional line keeps whether the last statement worked. That can't be seen from
-        # outside. It doesn't fit behind every command, so there's a second try without it.
-        foreach ($end in ([char]10 + '$__kedge.worked = $?'), '') {
+        # outside. It doesn't fit behind every command, so there's a second try without it. The
+        # empty line in between is for a command that ends in a backtick.
+        foreach ($end in ([string]::new([char]10, 2) + '$__kedge.worked = $?'), '') {
             $problems = $null
             $tree = [Management.Automation.Language.Parser]::ParseInput($text + $end, [ref]$null, [ref]$problems)
             if (-not $problems) { return $tree.GetScriptBlock() }
@@ -102,7 +116,12 @@ $null = Register-EngineEvent PowerShell.Exiting -SupportEvent -Action { & $__ked
     $null = $knock.Result
 }
 
-$__kedge.command = & $__kedge.prepare $__kedge.in
+try { $__kedge.command = & $__kedge.prepare $__kedge.in } catch {
+    [Console]::Error.WriteLine($_)
+    $__kedge.out.Flush()
+    # Unlike `exit`, this reports nothing.
+    [Environment]::Exit(1)
+}
 # From here on, the command may have done something.
 $__kedge.out.Write('started')
 $__kedge.out.Flush()

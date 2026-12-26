@@ -125,7 +125,8 @@ impl Tool for Edit {
                     .decode(old)
                     .ok_or_else(|| format!("{name}: this isn't text"))?;
                 let edited = replace_once(&old, &arguments.old_text, &arguments.new_text)
-                    .map_err(|problem| problem.replace("{file}", name))?;
+                    // What comes after the name can be text from the file.
+                    .map_err(|problem| problem.replacen("{file}", name, 1))?;
                 let diff = Diff::new(&old, &edited.text);
                 Ok(Changed {
                     message: format!("Edited {name} at line {}.", edited.line),
@@ -248,11 +249,12 @@ async fn change<A: DeserializeOwned + HasPath>(
     context: ToolContext,
     make: impl Fn(&A, Option<Vec<u8>>, &str) -> Result<Changed, String> + Send + 'static,
 ) -> ToolOutcome {
-    blocking(move || {
+    let cancel = context.cancel.clone();
+    blocking(&cancel, move |permit| {
         let arguments: A = arguments(&arguments_)?;
         let path = target(arguments.path(), &context.place)?;
         let name = name(&path, &context.place);
-        let changed = files::change(&path, &name, |old| {
+        let changed = files::change(&path, &name, permit, |old| {
             let mut changed = make(&arguments, old, &name)?;
             Ok((changed.content.take(), changed))
         })?;
@@ -260,7 +262,7 @@ async fn change<A: DeserializeOwned + HasPath>(
         Ok(ToolOutcome {
             parts: vec![Part::Text(changed.message)],
             details: json!({
-                "path": path,
+                "path": path.to_string_lossy(),
                 "is_new": changed.is_new,
                 "diff": diff.and_then(|diff| diff.text.as_ref()),
                 "added": diff.map(|diff| diff.added),
@@ -432,6 +434,12 @@ fn explain_no_match(text: &[u8], old: &str) -> String {
         return NOWHERE.into();
     }
     if same == wanted.len() {
+        if old.ends_with('\n')
+            && !text.ends_with('\n')
+            && text.ends_with(old.trim_end_matches('\n'))
+        {
+            return "`old_text` ends with a line end, but {file} doesn't. Leave it out.".into();
+        }
         let place = lines[start..start + same].join("\n");
         if place.len() > LONGEST {
             return format!(

@@ -116,7 +116,17 @@ async fn shell(folder: &Path) -> Result<()> {
         times.push(begun.elapsed());
     }
     print("shell, four empty ones in a row", times);
-    Ok(())
+
+    let command = if cfg!(windows) {
+        "1..3000 | ForEach-Object { \"line $_\" }"
+    } else {
+        "for i in $(seq 3000); do echo \"line $i\"; done"
+    };
+    lab.report("shell, 3,000 lines", "shell", |_| {
+        thread::sleep(Duration::from_secs(3));
+        json!({ "command": command })
+    })
+    .await
 }
 
 impl Lab {

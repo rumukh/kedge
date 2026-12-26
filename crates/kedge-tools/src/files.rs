@@ -1,11 +1,12 @@
 //! Reads files, and replaces them in one step.
 
 use std::{
+    collections::BTreeSet,
     ffi::OsStr,
     fs::{self, File, Metadata},
     io::{self, Read, Write},
-    path::Path,
-    sync::{Mutex, PoisonError},
+    path::{Path, PathBuf},
+    sync::{Condvar, Mutex, PoisonError, TryLockError},
     thread,
     time::{Duration, Instant},
 };
@@ -16,8 +17,8 @@ mod system;
 use system::Draft;
 
 /// How long to wait for a file that another program has locked. Virus scanners do that for a
-/// moment after a file was written.
-const PATIENCE: Duration = Duration::from_secs(2);
+/// moment after a file was written, and on a busy computer the moment can be long.
+const PATIENCE: Duration = Duration::from_secs(5);
 
 /// Files are changed in memory, several copies at once.
 const LARGEST: u64 = 100 << 20;
@@ -35,6 +36,81 @@ pub fn open(path: &Path) -> io::Result<(File, Metadata)> {
     Ok((patiently(|| File::open(path))?, metadata))
 }
 
+/// What it takes to change a file. It can be withdrawn until the last moment.
+#[derive(Default)]
+pub struct Permit(Mutex<State>);
+
+#[derive(Default)]
+enum State {
+    #[default]
+    Valid,
+    Used,
+    Withdrawn,
+}
+
+impl Permit {
+    /// Does something that returns whether it has changed anything.
+    fn spend(&self, change: impl FnOnce() -> io::Result<bool>) -> io::Result<bool> {
+        let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if matches!(*state, State::Withdrawn) {
+            return Err(io::Error::other("the call was interrupted"));
+        }
+        let has_changed = change()?;
+        if has_changed {
+            *state = State::Used;
+        }
+        Ok(has_changed)
+    }
+
+    /// Returns `true` once it's certain that nothing has changed and nothing will. If the change is
+    /// happening right now, this waits for a while. Then the other side should have a result.
+    pub async fn withdraw(&self) -> bool {
+        let begun = Instant::now();
+        while begun.elapsed() < 2 * PATIENCE {
+            {
+                let state = match self.0.try_lock() {
+                    Ok(state) => Some(state),
+                    Err(TryLockError::Poisoned(state)) => Some(state.into_inner()),
+                    Err(TryLockError::WouldBlock) => None,
+                };
+                if let Some(mut state) = state
+                    && !matches!(*state, State::Used)
+                {
+                    *state = State::Withdrawn;
+                    return true;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        false
+    }
+}
+
+/// Two sessions may work on the same file. Neither may undo what the other one has done, so they
+/// take turns.
+struct Turn<'a>(&'a Path);
+
+static BUSY: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
+static NEXT: Condvar = Condvar::new();
+
+impl<'a> Turn<'a> {
+    fn wait(path: &'a Path) -> Self {
+        let mut busy = BUSY.lock().unwrap_or_else(PoisonError::into_inner);
+        while !busy.insert(path.into()) {
+            busy = NEXT.wait(busy).unwrap_or_else(PoisonError::into_inner);
+        }
+        Self(path)
+    }
+}
+
+impl Drop for Turn<'_> {
+    fn drop(&mut self) {
+        let mut busy = BUSY.lock().unwrap_or_else(PoisonError::into_inner);
+        busy.remove(self.0);
+        NEXT.notify_all();
+    }
+}
+
 /// Changes a file, or creates it. `make` gets the old content, if there is any, and returns the new
 /// one, or `None` to leave the file alone. Errors start with `name`.
 ///
@@ -42,13 +118,11 @@ pub fn open(path: &Path) -> io::Result<(File, Metadata)> {
 pub fn change<T>(
     path: &Path,
     name: &str,
+    permit: &Permit,
     make: impl Fn(Option<Vec<u8>>) -> Result<(Option<Vec<u8>>, T), String>,
 ) -> Result<T, String> {
-    /// Two sessions may work on the same file. Neither may undo what the other one has done.
-    static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
-
     let explain = |problem| format!("{name}: {}", explain(problem));
-    let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
+    let _turn = Turn::wait(path);
     for _ in 0..3 {
         let old = match open(path) {
             Ok((_, metadata)) if metadata.len() > LARGEST => {
@@ -71,7 +145,8 @@ pub fn change<T>(
             return Ok(result);
         };
         // Someone else, such as an editor, may have been faster. Then start over.
-        if replace(path, &new, |now| is_same(seen.as_ref(), now)).map_err(explain)? {
+        let is_expected = |now: Option<&Metadata>| is_same(seen.as_ref(), now);
+        if replace(path, &new, permit, is_expected).map_err(explain)? {
             return Ok(result);
         }
     }
@@ -91,6 +166,7 @@ fn is_same(one: Option<&Metadata>, other: Option<&Metadata>) -> bool {
 fn replace(
     path: &Path,
     content: &[u8],
+    permit: &Permit,
     is_expected: impl Fn(Option<&Metadata>) -> bool,
 ) -> io::Result<bool> {
     let folder = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
@@ -120,11 +196,17 @@ fn replace(
     }
     // Without this, the file could be empty after a power failure.
     draft.file().sync_data()?;
-    if !is_expected(fs::metadata(path).ok().as_ref()) {
-        return Ok(false);
-    }
-    patiently(|| draft.put_in_place(path))?;
-    Ok(true)
+    patiently(|| {
+        permit.spend(|| {
+            // Every time, because others can change it while we wait.
+            let guard = system::keep_writers_out(path)?;
+            let is_expected = is_expected(fs::metadata(path).ok().as_ref());
+            if is_expected {
+                draft.put_in_place(path, guard)?;
+            }
+            Ok(is_expected)
+        })
+    })
 }
 
 /// What a model should know about an error. The system's own words are often about something else.
@@ -173,7 +255,7 @@ mod tests {
     use super::*;
 
     fn replace(path: &Path, content: &[u8]) -> io::Result<()> {
-        super::replace(path, content, |_| true).map(|done| assert!(done))
+        super::replace(path, content, &Permit::default(), |_| true).map(|done| assert!(done))
     }
 
     fn names(folder: &Path) -> Vec<String> {
@@ -269,7 +351,7 @@ mod tests {
             }
             Ok((Some(format!("{old}, and by us").into_bytes()), ()))
         };
-        change(&path, "a", make).unwrap();
+        change(&path, "a", &Permit::default(), make).unwrap();
         let expected = "changed by someone else, and by us";
         assert_eq!(fs::read_to_string(&path).unwrap(), expected);
 
@@ -282,11 +364,61 @@ mod tests {
                         let old: u32 = String::from_utf8(old.unwrap()).unwrap().parse().unwrap();
                         Ok((Some((old + 1).to_string().into_bytes()), ()))
                     };
-                    change(&path, "a", count).unwrap();
+                    change(&path, "a", &Permit::default(), count).unwrap();
                 });
             }
         });
         assert_eq!(fs::read_to_string(&path).unwrap(), "10");
+    }
+
+    #[tokio::test]
+    async fn without_a_permit_nothing_changes() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("a");
+        fs::write(&path, "old").unwrap();
+        let permit = Permit::default();
+        // The call is cancelled while the new content is being made.
+        let make = |_: Option<Vec<u8>>| {
+            let withdrawn = std::pin::pin!(permit.withdraw());
+            let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+            assert!(withdrawn.poll(&mut context).is_ready());
+            Ok((Some(b"new".to_vec()), ()))
+        };
+        assert!(change(&path, "a", &permit, make).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"old");
+        assert_eq!(names(folder.path()), ["a"]);
+
+        // Afterwards it's too late, and nobody may say that nothing has changed.
+        let permit = Permit::default();
+        change(&path, "a", &permit, |_| Ok((Some(b"new".to_vec()), ()))).unwrap();
+        assert!(!permit.withdraw().await);
+        assert_eq!(fs::read(&path).unwrap(), b"new");
+    }
+
+    #[test]
+    fn a_slow_file_doesnt_hold_up_the_others() {
+        let folder = tempfile::tempdir().unwrap();
+        let (slow, fast) = (folder.path().join("slow"), folder.path().join("fast"));
+        let (started, begin) = std::sync::mpsc::channel();
+        let (finish, wait) = std::sync::mpsc::channel::<()>();
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                let (started, wait) = (started, wait);
+                change(&slow, "slow", &Permit::default(), |_| {
+                    started.send(()).unwrap();
+                    wait.recv().unwrap();
+                    Ok((Some(b"1".to_vec()), ()))
+                })
+                .unwrap();
+            });
+            begin.recv().unwrap();
+            change(&fast, "fast", &Permit::default(), |_| {
+                Ok((Some(b"2".to_vec()), ()))
+            })
+            .unwrap();
+            finish.send(()).unwrap();
+        });
+        assert_eq!(names(folder.path()), ["fast", "slow"]);
     }
 
     #[test]
@@ -460,5 +592,51 @@ mod tests {
         drop(locked);
         assert_eq!(fs::read(&path).unwrap(), b"new");
         assert_eq!(names(folder.path()), ["a"]);
+
+        // Many programs let others write to a file that they have open, but not replace it. Only
+        // the last step fails then.
+        let in_use = || {
+            File::options()
+                .read(true)
+                .write(true)
+                .share_mode(3)
+                .open(&path)
+        };
+        let used = in_use().unwrap();
+        assert!(replace(&path, b"newer").is_err());
+        drop(used);
+        assert_eq!(names(folder.path()), ["a"], "no draft stays behind");
+
+        // And what they write in the meantime stays.
+        let mut used = in_use().unwrap();
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                thread::sleep(Duration::from_millis(300));
+                used.write_all(b"from someone else").unwrap();
+                drop(used);
+            });
+            let seen = fs::metadata(&path).unwrap();
+            let done = super::replace(&path, b"newer", &Permit::default(), |now| {
+                is_same(Some(&seen), now)
+            });
+            assert!(!done.unwrap());
+        });
+        assert_eq!(fs::read(&path).unwrap(), b"from someone else");
+        assert_eq!(names(folder.path()), ["a"]);
+    }
+
+    /// Set `KEDGE_FOLDER` to a folder on another file system, such as a network share or a USB
+    /// stick.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "needs a folder on another file system"]
+    fn other_file_systems_work() {
+        let folder = tempfile::tempdir_in(std::env::var_os("KEDGE_FOLDER").unwrap()).unwrap();
+        let path = folder.path().join("a");
+        for content in [b"one", b"two"] {
+            replace(&path, content).unwrap();
+            assert_eq!(fs::read(&path).unwrap(), content);
+            assert_eq!(names(folder.path()), ["a"]);
+        }
     }
 }

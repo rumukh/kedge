@@ -8,9 +8,8 @@ pub fn parse(script: &str, depth: usize) -> Vec<Step> {
 }
 
 /// Words that surround commands without being part of them.
-const AROUND: [&str; 14] = [
-    "if", "then", "else", "elif", "fi", "while", "until", "do", "done", "time", "coproc", "!", "{",
-    "}",
+const AROUND: [&str; 13] = [
+    "if", "then", "else", "elif", "fi", "while", "until", "do", "done", "coproc", "!", "{", "}",
 ];
 
 /// Commands whose arguments can set variables.
@@ -103,6 +102,9 @@ impl<'a> Parser<'a> {
                     self.skip_spaces();
                     self.word();
                     self.reader.eat("()");
+                } else if self.eat_word("time") {
+                    self.skip_spaces();
+                    self.eat_word("-p");
                 } else if !AROUND.iter().any(|word| self.eat_word(word)) {
                     break;
                 }
@@ -776,6 +778,6 @@ mod tests {
         );
         check("f() { a; }\nfunction g { b; }; f", "a\nb\nf");
         check("[[ $a > b && ( c ) ]] && d", "d");
-        check("! a && time b", "a\nb");
+        check("! a && time b; time -p c", "a\nb\nc");
     }
 }

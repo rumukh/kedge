@@ -17,6 +17,11 @@ const AROUND: [&str; 19] = [
     "begin", "process", "end", "return", "throw", "exit", "break", "continue",
 ];
 
+/// Whether a property of a file is its path.
+pub fn is_path(property: &str) -> bool {
+    ["fullname", "path", "providerpath", "pspath", "source"].contains(&&*property.to_lowercase())
+}
+
 struct Parser<'a> {
     reader: Reader<'a>,
 }
@@ -708,9 +713,7 @@ impl<'a> Parser<'a> {
                 word = output(vec![Step::Pipeline(vec![command])]);
             } else if is_static {
                 word = unknown([]);
-            } else if !["fullname", "path", "providerpath", "pspath", "source"]
-                .contains(&&*name.to_lowercase())
-            {
+            } else if !is_path(name) {
                 word = either(word, Word::default());
             }
         }

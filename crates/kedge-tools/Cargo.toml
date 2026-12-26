@@ -16,7 +16,8 @@ memchr = "2.8.4"
 serde.workspace = true
 serde_json.workspace = true
 similar = "3.3.0"
-tokio = { workspace = true, features = ["macros", "rt", "sync"] }
+tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
+tokio-util.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.101.0", features = [
@@ -39,8 +40,7 @@ rustix = { version = "1.1.7", features = ["fs"] }
 [dev-dependencies]
 bytes.workspace = true
 tempfile.workspace = true
-tokio = { workspace = true, features = ["rt-multi-thread", "time"] }
-tokio-util.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread"] }
 
 [lints]
 workspace = true

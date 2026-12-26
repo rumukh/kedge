@@ -8,6 +8,7 @@ use kedge_core::{
 };
 use serde::Deserialize;
 use serde_json::Value;
+use tokio_util::sync::CancellationToken;
 
 mod diff;
 mod edit;
@@ -26,6 +27,7 @@ mod trust;
 
 use edit::{Edit, Write};
 use ext::Ext;
+use files::Permit;
 use read::Read;
 use shell::Shell;
 use trust::OwnSettings;
@@ -37,8 +39,9 @@ pub struct Tools {
 }
 
 impl Tools {
-    /// `own_settings` are the files and folders in which Kedge keeps what it's allowed to do. An
-    /// agent may only change them with approval, even in a trusted folder.
+    /// `own_settings` are the files and folders that decide what an agent may do and what it's
+    /// told: permissions, the user's instructions, skills. Agents may read them, but only change
+    /// them with approval, even in a trusted folder.
     ///
     /// Fails if there's no shell.
     pub fn new(own_settings: Vec<PathBuf>) -> Result<Self, String> {
@@ -55,6 +58,11 @@ impl Tools {
             shell,
             all: all.into(),
         })
+    }
+
+    /// The shell that commands are written for, in words for a model: `bash on Linux`.
+    pub fn shell(&self) -> &'static str {
+        self.shell.name()
     }
 
     /// Always the same ones in the same order.
@@ -93,11 +101,30 @@ impl TryFrom<f64> for Count {
 }
 
 /// Runs work with files where it doesn't get into anyone's way.
+///
+/// If the call is cancelled, this returns soon, even if a network drive doesn't answer any more.
+/// The work may still go on then, but without its permit it can't change anything.
 async fn blocking<T: Send + 'static>(
-    work: impl FnOnce() -> Result<T, String> + Send + 'static,
+    cancel: &CancellationToken,
+    work: impl FnOnce(&Permit) -> Result<T, String> + Send + 'static,
 ) -> Result<T, String> {
-    let result = tokio::task::spawn_blocking(work).await;
-    result.unwrap_or_else(|_| Err("Kedge failed while it did this.".into()))
+    let permit = Arc::new(Permit::default());
+    let theirs = Arc::clone(&permit);
+    let work = tokio::task::spawn_blocking(move || work(&theirs));
+    let withdrawn = async {
+        cancel.cancelled().await;
+        permit.withdraw().await
+    };
+    tokio::select! {
+        result = work => {
+            result.unwrap_or_else(|_| Err("Kedge failed while it did this.".into()))
+        }
+        is_unused = withdrawn => Err(if is_unused {
+            "The call was interrupted before it had changed anything.".into()
+        } else {
+            "The call was interrupted. Whether it has changed the file isn't known.".into()
+        }),
+    }
 }
 
 fn failure(problem: impl Into<String>) -> ToolOutcome {

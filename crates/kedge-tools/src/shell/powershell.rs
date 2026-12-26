@@ -11,10 +11,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-use super::{Command, Ran, Snapshot, changes};
+use super::{Command, Ran, Snapshot, Trouble, changes};
 use crate::{
     irreversible::Language,
-    process::{Channels, End, Launch, Running, Stop, Variables},
+    process::{self, Channels, End, Launch, Progress, Running, Stop, Variables},
 };
 
 pub const LANGUAGE: Language = Language::PowerShell;
@@ -136,7 +136,7 @@ impl Interpreter {
         limit: Duration,
         stop: &Stop,
         mut output: impl FnMut(Option<&[u8]>),
-    ) -> io::Result<Ran> {
+    ) -> Result<Ran, Trouble> {
         // PowerShell stops practising when it sees the first byte.
         let mut message = b"!".to_vec();
         push_string(&mut message, &command.folder.to_string_lossy());
@@ -161,7 +161,11 @@ impl Interpreter {
             if reports.started && !is_running.replace(true) {
                 self.warm_up();
             }
-            reports.exit_code
+            match reports.exit_code {
+                Some(code) => Progress::Done(code),
+                None if reports.started => Progress::Running,
+                None => Progress::Starting,
+            }
         };
         loop {
             let is_spare = spare.is_some();
@@ -170,8 +174,27 @@ impl Interpreter {
                 None => self.launcher.start()?,
             };
             let left = limit.saturating_sub(begun.elapsed());
-            let finished = running.finish(&message, left, stop, look_at_notes, &mut output)?;
+            // Its own complaints, such as those about the folder, aren't the command's output.
+            let mut early = Vec::new();
+            let show = |bytes: Option<&[u8]>| {
+                if is_running.get() {
+                    if !early.is_empty() {
+                        output(Some(&std::mem::take(&mut early)));
+                    }
+                    output(bytes);
+                } else {
+                    early.extend_from_slice(bytes.unwrap_or_default());
+                }
+            };
+            let finished = running.finish(&message, left, stop, look_at_notes, show)?;
             let reports = Reports::new(&finished.notes);
+            if reports.started && !early.is_empty() {
+                output(Some(&early));
+                output(None);
+            }
+            if reports.no_folder {
+                return Err(Trouble::Folder);
+            }
             if !reports.started
                 && let End::Exited(code) = finished.end
             {
@@ -180,14 +203,17 @@ impl Interpreter {
                     // anything, so nothing happens twice.
                     continue;
                 }
-                return Err(io::Error::other(format!(
-                    "it ended with exit code {code} before it had run the command"
-                )));
+                return Err(Trouble::Shell(io::Error::other(format!(
+                    "it ended with exit code {code} before it had run the command: {}",
+                    String::from_utf8_lossy(&early).trim()
+                ))));
             }
             let changes = match (reports.before, reports.after) {
                 (Some(before), Some(after)) => {
                     let mut before = before.variables;
                     before.change(command.variables);
+                    // Every shell gets another one, and it has to keep it.
+                    before.remove(process::MARK);
                     Some(changes(&before, after))
                 }
                 _ => None,
@@ -347,6 +373,8 @@ struct Reports {
     before: Option<Snapshot>,
     /// Whether the command may have done something.
     started: bool,
+    /// Whether it couldn't go to the folder. Then nothing has run.
+    no_folder: bool,
     /// Only there if PowerShell has nothing left to do.
     exit_code: Option<i32>,
     after: Option<Snapshot>,
@@ -357,24 +385,31 @@ impl Reports {
         let strings = strings(notes);
         let mut reports = Self::default();
         if let Some([_, before @ ..]) = strings.get(..4) {
-            reports.before = Some(snapshot(before));
+            reports.before = snapshot(before);
         }
-        reports.started = strings.len() > 4;
+        reports.started = strings.get(4) == Some(&"started");
+        reports.no_folder = strings.get(4) == Some(&"folder");
         if let Some([code, after @ ..]) = strings.get(5..9) {
             reports.exit_code = code.parse().ok();
-            reports.after = Some(snapshot(after));
+            reports.after = snapshot(after);
         }
         reports
     }
 }
 
-/// The folder, all names and all values.
-fn snapshot(strings: &[&str]) -> Snapshot {
+/// The folder, all names and all values. Returns `None` if they don't fit together.
+fn snapshot(strings: &[&str]) -> Option<Snapshot> {
     let [folder, names, values] = strings else {
-        unreachable!("a report has three parts after the exit code");
+        return None;
     };
-    Snapshot {
-        folder: folder.into(),
-        variables: names.split('\0').zip(values.split('\0')).collect(),
-    }
+    let names: Vec<&str> = names.split('\0').collect();
+    let values: Vec<&str> = values.split('\0').collect();
+    (names.len() == values.len()).then(|| {
+        let mut variables: Variables = names.into_iter().zip(values).collect();
+        variables.remove(process::MARK);
+        Snapshot {
+            folder: folder.into(),
+            variables,
+        }
+    })
 }

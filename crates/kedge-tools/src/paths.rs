@@ -24,32 +24,50 @@ pub fn real(path: &Path) -> io::Result<PathBuf> {
 
 /// Where a path leads if links are followed, even if the last parts of it don't exist yet.
 pub fn target(path: &Path) -> io::Result<PathBuf> {
-    let problem = match real(path) {
-        Ok(real) => return Ok(real),
-        Err(problem) => problem,
+    // The parts that don't exist, starting with the last one.
+    let mut missing = Vec::new();
+    let mut start = path;
+    let mut target = loop {
+        let problem = match real(start) {
+            Ok(real) => break real,
+            Err(problem) => problem,
+        };
+        let mut parts = start.components();
+        let last = parts.next_back();
+        let parent = parts.as_path();
+        let is_link =
+            matches!(last, Some(Component::Normal(_))) && fs::symlink_metadata(start).is_ok();
+        // A link to something that doesn't exist leads nowhere.
+        if problem.kind() != io::ErrorKind::NotFound || parent.as_os_str().is_empty() || is_link {
+            return Err(problem);
+        }
+        missing.extend(last);
+        start = parent;
     };
-    let mut parts = path.components();
-    let last = parts.next_back();
-    let parent = parts.as_path();
-    if problem.kind() != io::ErrorKind::NotFound || parent.as_os_str().is_empty() {
-        return Err(problem);
-    }
-    match last {
-        Some(Component::Normal(name)) => {
-            if fs::symlink_metadata(path).is_ok() {
-                // It's a link to something that doesn't exist.
-                return Err(problem);
+    for part in missing.into_iter().rev() {
+        match part {
+            Component::Normal(name) => target.push(name),
+            Component::ParentDir => {
+                target.pop();
             }
-            Ok(target(parent)?.join(name))
+            _ => {}
         }
-        Some(Component::ParentDir) => {
-            let mut target = target(parent)?;
-            target.pop();
-            Ok(target)
-        }
-        Some(Component::CurDir) => target(parent),
-        _ => Err(problem),
     }
+    Ok(target)
+}
+
+/// Whether a path is a folder or in it. Both have to be real, but parts that don't exist yet can be
+/// written in upper or lower case, and most systems don't care.
+pub fn is_in(path: &Path, folder: &Path) -> bool {
+    let mut parts = path.components();
+    path.starts_with(folder)
+        || cfg!(any(windows, target_os = "macos"))
+            && folder.components().all(|part| {
+                let lower = |part: Component| part.as_os_str().to_string_lossy().to_lowercase();
+                parts
+                    .next()
+                    .is_some_and(|other| lower(other) == lower(part))
+            })
 }
 
 /// How to show a path: without the folder that everything is in anyway.
@@ -142,6 +160,18 @@ mod tests {
             assert_eq!(target_, expected, "{path}");
             target_.push("still a path");
         }
+        // However many parts there are.
+        let deep = root.join("a/".repeat(5_000));
+        assert!(target(&deep).is_ok_and(|target| target.starts_with(root.join("a"))));
+    }
+
+    #[test]
+    fn folders_have_things_in_them() {
+        let is_in = |path: &str, folder: &str| super::is_in(Path::new(path), Path::new(folder));
+        assert!(is_in("/a/b", "/a/b") && is_in("/a/b/c", "/a/b"));
+        assert!(!is_in("/a", "/a/b") && !is_in("/a/bc", "/a/b"));
+        let is_same = cfg!(any(windows, target_os = "macos"));
+        assert_eq!(is_in("/a/B/c", "/A/b"), is_same);
     }
 
     #[cfg(windows)]

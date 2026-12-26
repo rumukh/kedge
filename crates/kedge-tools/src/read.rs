@@ -94,7 +94,8 @@ impl Tool for Read {
     }
 
     async fn run(&self, arguments_: Value, context: ToolContext) -> ToolOutcome {
-        blocking(move || {
+        let cancel = context.cancel.clone();
+        blocking(&cancel, move |_| {
             let arguments: Arguments = arguments(&arguments_)?;
             let folder = &context.place.folder;
             let path = paths::absolute(folder, &arguments.path);
