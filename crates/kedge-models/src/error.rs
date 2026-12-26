@@ -155,7 +155,7 @@ impl Complaint {
         }
     }
 
-    /// The error for the user.
+    /// The error for the user. Its message can still contain a credential and be very long.
     pub fn into_error(self) -> ModelError {
         let kind = self.kind();
         // What a server says about limits can contain how much the user has used.
@@ -176,7 +176,7 @@ impl Complaint {
             _ if private => "Your allowance for models is used up",
             _ => "The model's server refused the request",
         };
-        let said = shorten(&self.message);
+        let said = self.message.trim();
         error(
             kind,
             if private || said.is_empty() {

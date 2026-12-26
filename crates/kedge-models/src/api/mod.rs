@@ -12,7 +12,7 @@ use kedge_core::{
     message::{AssistantMessage, Cost, CostUnit},
     model::{ModelError, ModelErrorKind, ModelRequest, ReplyEvent},
 };
-use serde::{Deserialize, Serialize, Serializer, de::DeserializeOwned};
+use serde::{Deserialize, Deserializer, Serialize, Serializer, de::DeserializeOwned};
 use serde_json::{Value, value::RawValue};
 
 use crate::{access::Model, error::error};
@@ -106,8 +106,9 @@ pub(crate) trait ReadReply: Send {
 
     fn progress(&self) -> Progress;
 
-    /// The reply, once there is [progress](Self::progress) beyond [`Progress::Writing`].
-    fn finish(self: Box<Self>) -> AssistantMessage;
+    /// The reply, once there is [progress](Self::progress) beyond [`Progress::Writing`]. Adds what
+    /// hasn't been shown yet to `shown`.
+    fn finish(self: Box<Self>, shown: &mut Vec<ReplyEvent>) -> AssistantMessage;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -143,6 +144,17 @@ fn parse<T: DeserializeOwned>(data: &str) -> Result<T, ModelError> {
     })
 }
 
+/// For what's only nice to know. If it doesn't look as expected, it's left out. A reply that has
+/// been paid for must not get lost because of it.
+fn lenient<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: DeserializeOwned + Default,
+{
+    let value = Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value(value).unwrap_or_default())
+}
+
 /// What a request cost. Copilot adds it to the events of all three APIs.
 #[derive(Deserialize)]
 struct Bill {
@@ -166,8 +178,8 @@ struct Transformation {
     path: Option<String>,
 }
 
-/// Reports thoughts that were lost because something before them has changed. It's normal that
-/// they're left out after a switch to another model.
+/// Reports thoughts that were lost because something before them has changed. That's normal after
+/// a fresh stretch, and other reasons are normal after a switch to another model.
 fn check_thoughts(changes: &[Transformation], strict: bool) -> Result<(), ModelError> {
     let is_mismatch = |change: &&Transformation| {
         let reason = change.reason.as_deref().unwrap_or_default();
@@ -185,7 +197,7 @@ fn check_thoughts(changes: &[Transformation], strict: bool) -> Result<(), ModelE
     if strict {
         return Err(error(ModelErrorKind::Rejected, message));
     }
-    tracing::warn!("{message}");
+    tracing::info!("{message}");
     Ok(())
 }
 

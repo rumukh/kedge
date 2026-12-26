@@ -1,57 +1,57 @@
-//! The runtime, the sign-in and the model list.
+//! The runtime and the model list.
 
-use std::{env, fs, path::Path, process::Command, time::Duration};
+use std::{fs, path::Path, time::Duration};
 
-use kedge_models::copilot::{Account, Copilot, DeviceCode, Options, SignIn, SignInSource};
+use kedge_models::copilot::{Copilot, Options};
 use serde_json::Value;
 use tempfile::TempDir;
 
 use super::{
     replies::stream,
-    scenario::{LOG, SCENARIO, Scenario},
+    scenario::{KEYRING, LOG, SCENARIO, Scenario},
     server::*,
     *,
 };
 
 /// A computer with the fake runtime.
-struct Computer {
-    folder: TempDir,
+pub struct Computer {
+    pub folder: TempDir,
 }
 
-fn signed_in() -> Scenario {
+pub fn signed_in() -> Scenario {
     Scenario {
         protocol: 4,
         models: serde_json::from_str(include_str!("models.json")).unwrap(),
         url: "http://127.0.0.1:1".into(),
         tokens: vec!["gho_first".into(), "gho_second".into()],
         copilot_cli: Some("octo-user".into()),
-        keyring: true,
         ..Scenario::default()
     }
 }
 
 impl Computer {
-    fn new(scenario: Scenario) -> Self {
+    pub fn new(scenario: Scenario) -> Self {
         logs::watch();
         let folder = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
         // A link, because Linux may refuse to start a program that was only just written.
         let program = env!("CARGO_BIN_EXE_fake-copilot-runtime");
         fs::hard_link(program, folder.path().join(PROGRAM)).unwrap();
         let computer = Self { folder };
+        computer.set_keyring(scenario.copilot_cli.as_slice());
         computer.set(scenario);
         computer
     }
 
-    fn set(&self, scenario: Scenario) {
+    pub fn set(&self, scenario: Scenario) {
         let scenario = serde_json::to_vec(&scenario).unwrap();
         fs::write(self.folder.path().join(SCENARIO), scenario).unwrap();
     }
 
-    fn options(&self) -> Options {
+    pub fn options(&self) -> Options {
         options(self.folder.path())
     }
 
-    fn copilot(&self) -> Copilot {
+    pub fn copilot(&self) -> Copilot {
         Copilot::with_options(self.options())
     }
 
@@ -63,22 +63,32 @@ impl Computer {
             .collect()
     }
 
-    fn starts(&self) -> Vec<Value> {
+    pub fn starts(&self) -> Vec<Value> {
         let log = self.log().into_iter();
         log.filter(|entry| !entry["start"].is_null())
             .map(|entry| entry["start"].clone())
             .collect()
     }
 
-    fn calls(&self, method: &str) -> Vec<Value> {
+    pub fn calls(&self, method: &str) -> Vec<Value> {
         self.log()
             .into_iter()
             .filter(|entry| entry["call"] == method)
             .collect()
     }
 
+    /// The logins that have a token in the keyring.
+    pub fn keyring(&self) -> Vec<String> {
+        let keyring = fs::read_to_string(self.folder.path().join(KEYRING)).unwrap();
+        keyring.lines().map(str::to_owned).collect()
+    }
+
+    pub fn set_keyring(&self, logins: &[String]) {
+        fs::write(self.folder.path().join(KEYRING), logins.join("\n")).unwrap();
+    }
+
     /// The names of what Kedge keeps.
-    fn kept(&self) -> Vec<String> {
+    pub fn kept(&self) -> Vec<String> {
         let kept = fs::read_dir(self.folder.path().join(KEPT))
             .into_iter()
             .flatten();
@@ -88,20 +98,12 @@ impl Computer {
 }
 
 const PROGRAM: &str = "copilot-runtime.exe";
-const KEPT: &str = "kedge";
+pub const KEPT: &str = "kedge";
 
-fn options(folder: &Path) -> Options {
+pub fn options(folder: &Path) -> Options {
     Options {
         runtime: Some(folder.join(PROGRAM)),
         ..Options::new(folder.join(KEPT))
-    }
-}
-
-fn account(login: &str, source: SignInSource) -> Account {
-    Account {
-        login: login.into(),
-        host: "https://github.com".into(),
-        source,
     }
 }
 
@@ -235,11 +237,18 @@ async fn an_old_list_is_better_than_none() {
     });
     let count = copilot.models().await.unwrap().len();
 
-    computer.set(Scenario {
+    let offline = Scenario {
         offline: true,
         ..signed_in()
-    });
-    assert_eq!(copilot.models().await.unwrap().len(), count);
+    };
+    let nonsense = Scenario {
+        models: json!({}),
+        ..signed_in()
+    };
+    for trouble in [offline, nonsense] {
+        computer.set(trouble);
+        assert_eq!(copilot.models().await.unwrap().len(), count);
+    }
 
     // But it's worthless without a sign-in.
     computer.set(Scenario {
@@ -317,243 +326,21 @@ async fn another_kind_of_runtime_is_refused() {
     assert_eq!(reason.kind, ModelErrorKind::Protocol);
 }
 
+/// It would look as if there were fewer models.
 #[tokio::test]
-async fn variables_meant_for_other_programs_are_not_used() {
-    let computer = Computer::new(signed_in());
-    let mut other = Command::new(env::current_exe().unwrap());
-    other
-        .args(["--exact", "copilot::with_variables", "--ignored"])
-        .env(FOLDER, computer.folder.path())
-        .env("GH_TOKEN", "gho_other")
-        .env("github_token", "gho_other")
-        .env("COPILOT_GITHUB_TOKEN", "gho_other")
-        .env("COPILOT_HOME", "nowhere")
-        .env("CAPI_HMAC_KEY", "x");
-    let other = tokio::task::spawn_blocking(move || other.output().unwrap())
+async fn a_list_that_is_cut_short_by_the_network_is_no_list() {
+    let mut scenario = signed_in();
+    let models = scenario.models["models"].as_array_mut().unwrap();
+    let mut model = models[1].clone();
+    model["id"] = "offline".into();
+    models.push(model);
+
+    let reason = Computer::new(scenario)
+        .copilot()
+        .models()
         .await
+        .err()
         .unwrap();
 
-    assert!(other.status.success(), "{other:?}");
-    let start = &computer.starts()[0];
-    let mut variables: Vec<String> = serde_json::from_value(start["variables"].clone()).unwrap();
-    variables.sort();
-    assert_eq!(
-        variables,
-        [
-            "COPILOT_ALLOW_GET_PROVIDER_ENDPOINT",
-            "COPILOT_TELEMETRY_DISABLED"
-        ]
-    );
-    assert_eq!(
-        start["arguments"],
-        json!(["--server", "--stdio", "--no-auto-update"])
-    );
-}
-
-const FOLDER: &str = "KEDGE_TEST_FOLDER";
-
-#[tokio::test]
-#[ignore = "is started by variables_meant_for_other_programs_are_not_used"]
-async fn with_variables() {
-    let folder = env::var(FOLDER).unwrap();
-    let copilot = Copilot::with_options(options(Path::new(&folder)));
-    copilot.models().await.unwrap();
-}
-
-/// Somebody who signs in.
-#[derive(Default)]
-struct User {
-    codes: Vec<DeviceCode>,
-    allows_plain_text: bool,
-}
-
-#[async_trait]
-impl SignIn for User {
-    async fn show(&mut self, code: DeviceCode) {
-        self.codes.push(code);
-    }
-
-    async fn allow_plain_text(&mut self) -> bool {
-        self.allows_plain_text
-    }
-}
-
-fn code() -> Value {
-    json!({
-        "kind": "device-code", "userCode": "ABCD-1234", "expiresIn": 899,
-        "verificationUri": "https://github.com/login/device",
-    })
-}
-
-fn completed(login: &str) -> Value {
-    let account = json!({
-        "accountId": format!("https://github.com:{login}"), "login": login,
-        "host": "https://github.com", "kind": "gitHub", "supportsInference": true,
-    });
-    json!({"kind": "completed", "account": account})
-}
-
-fn failed(reason: &str, message: &str) -> Value {
-    json!({"kind": "failed", "reason": reason, "message": message})
-}
-
-#[tokio::test]
-async fn a_sign_in_belongs_to_kedge_alone() {
-    let computer = Computer::new(Scenario {
-        sign_in: vec![code(), completed("octo-kedge")],
-        ..signed_in()
-    });
-    let copilot = computer.copilot();
-    let of_copilot = account("octo-user", SignInSource::Copilot);
-    assert_eq!(copilot.account().await.unwrap(), of_copilot);
-    copilot.models().await.unwrap();
-
-    let mut user = User::default();
-    let own = copilot.sign_in(&mut user).await.unwrap();
-
-    assert_eq!(own, account("octo-kedge", SignInSource::Kedge));
-    let shown = DeviceCode {
-        url: "https://github.com/login/device".into(),
-        code: "ABCD-1234".into(),
-        expires_in: Duration::from_secs(899),
-    };
-    assert_eq!(user.codes, [shown]);
-    assert_eq!(computer.kept(), ["home"]);
-    copilot.models().await.unwrap();
-    assert_eq!(computer.starts().last().unwrap()["own"], true);
-
-    copilot.sign_out().await.unwrap();
-
-    assert_eq!(copilot.account().await.unwrap(), of_copilot);
-    assert!(computer.kept().is_empty());
-    let sign_outs = computer.calls("account.logout");
-    let [sign_out] = &sign_outs[..] else {
-        panic!("{sign_outs:?}");
-    };
-    assert_eq!(sign_out["own"], true);
-    assert_eq!(
-        sign_out["params"]["accountId"],
-        "https://github.com:octo-kedge"
-    );
-    copilot.models().await.unwrap();
-    assert_eq!(computer.starts().last().unwrap()["own"], false);
-}
-
-/// The keyring has only one entry for each account.
-#[tokio::test]
-async fn signing_out_leaves_the_entry_of_the_copilot_cli() {
-    let computer = Computer::new(Scenario {
-        sign_in: vec![completed("octo-user")],
-        ..signed_in()
-    });
-    let copilot = computer.copilot();
-    copilot.sign_in(&mut User::default()).await.unwrap();
-
-    copilot.sign_out().await.unwrap();
-
-    assert!(computer.calls("account.logout").is_empty());
-    assert!(computer.kept().is_empty());
-}
-
-#[tokio::test]
-async fn a_headless_server_has_neither_a_keyring_nor_always_a_network() {
-    for github_cli in [None, Some("octo-gh")] {
-        let server = Scenario {
-            sign_in: vec![
-                code(),
-                json!({"kind": "plaintext-consent-required"}),
-                completed("me"),
-            ],
-            copilot_cli: None,
-            github_cli: github_cli.map(str::to_owned),
-            keyring: false,
-            ..signed_in()
-        };
-        let computer = Computer::new(server.clone());
-        let copilot = computer.copilot();
-        let mut user = User {
-            allows_plain_text: true,
-            ..User::default()
-        };
-        copilot.sign_in(&mut user).await.unwrap();
-        let steps = computer.calls("account.authenticate.advance");
-        assert_eq!(
-            steps[2]["params"],
-            json!({"flowId": "flow", "allowPlaintext": true})
-        );
-
-        computer.set(Scenario {
-            offline: true,
-            ..server.clone()
-        });
-        copilot.sign_out().await.unwrap();
-
-        assert!(computer.kept().is_empty());
-        computer.set(server);
-        match (copilot.account().await, github_cli) {
-            (Ok(left), Some(login)) => assert_eq!(left, account(login, SignInSource::GitHubCli)),
-            (Err(reason), None) => assert_eq!(reason.kind, ModelErrorKind::SignInNeeded),
-            (other, _) => panic!("{other:?}"),
-        }
-    }
-}
-#[tokio::test]
-async fn a_failed_sign_in_changes_nothing() {
-    let first = Scenario {
-        sign_in: vec![completed("first")],
-        ..signed_in()
-    };
-    let computer = Computer::new(first.clone());
-    let copilot = computer.copilot();
-    copilot.sign_in(&mut User::default()).await.unwrap();
-
-    let sent = "GenericFailure, request failed: error sending request for url (https://github.com)";
-    let offline = "The sign-in failed, because GitHub can't be reached.";
-    for (step, kind, said) in [
-        (
-            failed("other", "The code gho_madeup has expired."),
-            ModelErrorKind::SignInNeeded,
-            "The sign-in failed: The code <hidden> has expired.",
-        ),
-        (failed("other", sent), ModelErrorKind::Connection, offline),
-        (
-            failed("github-verification-unavailable", "x"),
-            ModelErrorKind::Connection,
-            offline,
-        ),
-    ] {
-        computer.set(Scenario {
-            sign_in: vec![code(), step],
-            ..first.clone()
-        });
-        let reason = copilot.sign_in(&mut User::default()).await.err().unwrap();
-        assert_eq!((reason.kind, reason.message.as_str()), (kind, said));
-        assert_eq!(computer.kept(), ["home"]);
-        assert_eq!(copilot.account().await.unwrap().login, "first");
-    }
-}
-
-#[tokio::test]
-async fn a_sign_in_can_be_cancelled() {
-    let computer = Computer::new(Scenario {
-        hangs_at: Some("account.authenticate.advance".into()),
-        ..signed_in()
-    });
-    let copilot = computer.copilot();
-    let waiting = async {
-        while computer.calls("account.authenticate.advance").is_empty() {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    };
-    let mut user = User::default();
-    tokio::select! {
-        end = copilot.sign_in(&mut user) => panic!("{end:?}"),
-        () = waiting => {}
-    }
-    assert_eq!(computer.kept(), ["home-new"]);
-    assert_eq!(copilot.account().await.unwrap().login, "octo-user");
-
-    copilot.sign_out().await.unwrap();
-
-    assert!(computer.kept().is_empty());
+    assert_eq!(reason.kind, ModelErrorKind::Connection);
 }

@@ -2,6 +2,7 @@
 
 use std::{
     collections::HashMap,
+    ffi::OsString,
     path::{Path, PathBuf},
     process::Stdio,
     time::Duration,
@@ -23,6 +24,25 @@ use crate::error::{error, shorten};
 /// Variables that would replace the stored sign-in or change what the runtime does. Kedge may
 /// well be started from a program that has them.
 const NOT_INHERITED: [&str; 4] = ["COPILOT_", "GH_", "GITHUB_", "CAPI_"];
+
+/// These only say where the user's Copilot programs keep their things.
+const PLACES: [&str; 2] = ["COPILOT_HOME", "COPILOT_CACHE_HOME"];
+
+/// Where the runtime finds the sign-in.
+#[derive(Clone, Copy)]
+pub(super) enum Home<'a> {
+    /// Where the user's Copilot programs have theirs.
+    User,
+    /// Where they'd have it if the user hadn't [moved it](moved_home).
+    Default,
+    /// In a folder that belongs to Kedge.
+    Own(&'a Path),
+}
+
+/// The folder of the user's Copilot programs, if it isn't in the usual place.
+pub(super) fn moved_home() -> Option<OsString> {
+    std::env::var_os(PLACES[0]).filter(|place| !place.is_empty())
+}
 
 /// The version of the protocol that this code speaks.
 const PROTOCOL: u64 = 4;
@@ -63,6 +83,13 @@ pub(super) struct SavedAccount {
     pub host: String,
     pub login: String,
     health: Option<String>,
+}
+
+impl SavedAccount {
+    /// Then they also share the token in the keyring.
+    pub fn is_same(&self, other: &Self) -> bool {
+        self.account_id == other.account_id
+    }
 }
 
 /// How to call a model. It has the user's token, so it can't be printed.
@@ -108,11 +135,9 @@ pub(super) enum SignInStep {
 }
 
 impl Runtime {
-    /// Starts the runtime. `home` replaces the folders in which the user's Copilot programs keep
-    /// their settings and their sign-in.
     pub async fn start(
         program: &Path,
-        home: Option<&Path>,
+        home: Home<'_>,
         patience: Duration,
     ) -> Result<Self, ModelError> {
         let mut child = command(program, home)
@@ -159,10 +184,13 @@ impl Runtime {
         }
         let current: CurrentAuth = self.call("account.getCurrentAuth", json!({})).await?;
         let accounts = self.accounts().await?;
-        let unchecked = accounts
-            .iter()
-            .any(|account| account.health.as_deref() == Some("warning"))
-            || current.auth_errors.iter().any(|e| e.contains("network"));
+        let has = |health| {
+            accounts
+                .iter()
+                .any(|it| it.health.as_deref() == Some(health))
+        };
+        let unchecked = current.auth_errors.iter().any(|e| e.contains("network"))
+            || (has("warning") && !has("error"));
         Err(if unchecked {
             error(
                 ModelErrorKind::Connection,
@@ -254,19 +282,20 @@ impl Runtime {
         Ok(flow.flow_id)
     }
 
-    /// Waits for the next step of signing in, for as long as it takes. Codes expire by
-    /// themselves.
+    /// Waits for the next step of signing in. That can take as long as the user needs for the
+    /// code.
     pub async fn sign_in_step(
         &mut self,
         flow: &str,
         allow_plain_text: Option<bool>,
+        limit: Duration,
     ) -> Result<SignInStep, ModelError> {
         let mut params = json!({"flowId": flow});
         if let Some(allow) = allow_plain_text {
             params["allowPlaintext"] = allow.into();
         }
-        let answer = self.rpc.call("account.authenticate.advance", params).await;
-        self.explain(answer).await
+        let sent = self.send("account.authenticate.advance", params).await?;
+        self.answer_within(limit, sent).await
     }
 
     pub async fn sign_out(&mut self, account: &SavedAccount) -> Result<(), ModelError> {
@@ -302,7 +331,15 @@ impl Runtime {
     }
 
     async fn answer<T: DeserializeOwned>(&mut self, sent: Sent) -> Result<T, ModelError> {
-        match timeout(self.patience, self.rpc.answer(sent)).await {
+        self.answer_within(self.patience, sent).await
+    }
+
+    async fn answer_within<T: DeserializeOwned>(
+        &mut self,
+        limit: Duration,
+        sent: Sent,
+    ) -> Result<T, ModelError> {
+        match timeout(limit, self.rpc.answer(sent)).await {
             Ok(answer) => self.explain(answer).await,
             Err(_) => {
                 self.is_lost = true;
@@ -357,7 +394,7 @@ fn broken(what: &str) -> ModelError {
     )
 }
 
-fn command(program: &Path, home: Option<&Path>) -> Command {
+fn command(program: &Path, home: Home) -> Command {
     let mut command = Command::new(program);
     command
         .args(["--server", "--stdio", "--no-auto-update"])
@@ -367,16 +404,17 @@ fn command(program: &Path, home: Option<&Path>) -> Command {
         .kill_on_drop(true);
     for (name, _) in std::env::vars_os() {
         let upper = name.to_string_lossy().to_uppercase();
-        if NOT_INHERITED.iter().any(|prefix| upper.starts_with(prefix)) {
+        let is_place = PLACES.contains(&upper.as_str()) && matches!(home, Home::User);
+        if !is_place && NOT_INHERITED.iter().any(|prefix| upper.starts_with(prefix)) {
             command.env_remove(&name);
         }
     }
     command.env("COPILOT_TELEMETRY_DISABLED", "true");
     // GitHub doesn't document this one. Without it, the runtime keeps endpoints to itself.
     command.env("COPILOT_ALLOW_GET_PROVIDER_ENDPOINT", "true");
-    if let Some(home) = home {
-        command.env("COPILOT_HOME", home);
-        command.env("COPILOT_CACHE_HOME", home.join("cache"));
+    if let Home::Own(home) = home {
+        command.env(PLACES[0], home);
+        command.env(PLACES[1], home.join("cache"));
     }
     #[cfg(windows)]
     {
@@ -444,7 +482,7 @@ mod tests {
     async fn the_real_runtime_keeps_no_session() {
         let folder = std::env::temp_dir().join("kedge-live/runtime");
         let program = super::super::install::install(&folder).await.unwrap();
-        let start = || Runtime::start(&program, None, Duration::from_secs(60));
+        let start = || Runtime::start(&program, Home::User, Duration::from_secs(60));
 
         let mut runtime = start().await.unwrap();
         runtime.models().await.unwrap();

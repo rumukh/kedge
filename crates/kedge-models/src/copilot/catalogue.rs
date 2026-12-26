@@ -60,14 +60,12 @@ pub(super) struct Candidate {
 
 /// Reads the list and leaves out what an agent can't use: models that are turned off, that can't
 /// call tools, and `auto`, which only stands for other models.
-pub(super) fn candidates(list: Value) -> Vec<Candidate> {
-    let entries = match list {
-        Value::Object(mut list) => list.remove("models").unwrap_or_default(),
-        list => list,
-    };
-    let entries = match entries {
-        Value::Array(entries) => entries,
-        _ => Vec::new(),
+pub(super) fn candidates(mut list: Value) -> Result<Vec<Candidate>, ModelError> {
+    let Some(Value::Array(entries)) = list.get_mut("models").map(Value::take) else {
+        return Err(error(
+            ModelErrorKind::Protocol,
+            "The Copilot runtime didn't send a model list.",
+        ));
     };
     let candidate = |entry: Value| {
         let entry: Entry = serde_json::from_value(entry)
@@ -102,7 +100,7 @@ pub(super) fn candidates(list: Value) -> Vec<Candidate> {
                 .is_some_and(|support| support != "unsupported"),
         })
     };
-    entries.into_iter().filter_map(candidate).collect()
+    Ok(entries.into_iter().filter_map(candidate).collect())
 }
 
 impl Candidate {

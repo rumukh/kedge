@@ -85,20 +85,27 @@ async fn requests_stay_the_same_in_every_version() {
         .zip(["messages", "responses", "chat-completions"])
     {
         let body = sent(api, history.clone()).await.body;
-        let path =
-            Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("tests/requests/{name}.json"));
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let path = path.join(format!("tests/requests/{name}.json"));
         if env::var_os("ACCEPT_NEW_REQUESTS").is_some() {
             fs::write(&path, &body).unwrap();
         }
         let saved = fs::read(&path).unwrap_or_default();
-        assert_eq!(
-            String::from_utf8(body).unwrap(),
-            String::from_utf8(saved).unwrap(),
-            "{name}: read the comment of this test"
-        );
+        if body != saved {
+            let same = body.iter().zip(&saved).take_while(|(a, b)| a == b);
+            let start = same.count().saturating_sub(60);
+            let part = |bytes: &[u8]| {
+                let end = bytes.len().min(start + 160);
+                String::from_utf8_lossy(&bytes[start..end]).into_owned()
+            };
+            panic!(
+                "Read the comment of this test.\n{name} was: {}\n{name} is:  {}",
+                part(&saved),
+                part(&body)
+            );
+        }
     }
 }
-
 const SAVED: &str = "KEDGE_TEST_CONVERSATION";
 const SERVER: &str = "KEDGE_TEST_SERVER";
 
@@ -276,10 +283,21 @@ async fn results_come_directly_after_their_calls() {
 #[tokio::test]
 async fn calls_of_another_api_get_ids_and_arguments_that_fit() {
     let long = "x".repeat(65);
+    // Some servers number their calls anew in each reply.
     let history = vec![
-        reply(vec![call("odd:id/1", "[1]"), call(&long, r#"{"path": "a"#)]),
+        reply(vec![
+            call("odd:id/1", "[1]"),
+            call(&long, r#"{"path": "a"#),
+            call("0", ""),
+        ]),
         result("odd:id/1", vec![], false),
         result(&long, vec![], false),
+        result("0", vec![], false),
+        reply(vec![call("odd:id/1", "null"), call("0", "x")]),
+        result("0", vec![], false),
+        result("odd:id/1", vec![], false),
+        reply(vec![call("0", "{")]),
+        result("0", vec![], false),
     ];
     for (api, call_id, result_id, arguments) in [
         (Api::Messages, "id", "tool_use_id", Some(json!({}))),
@@ -296,23 +314,31 @@ async fn calls_of_another_api_get_ids_and_arguments_that_fit() {
         visit(&json!(messages(api, &body)), &mut |fields| {
             let is_result = fields.contains_key("output") || fields.contains_key(result_id);
             if is_result && fields.get("arguments").is_none() {
-                results.push(fields[result_id].clone());
+                results.push(fields[result_id].as_str().unwrap().to_owned());
             } else if let Some(id) = fields.get(call_id) {
-                calls.push(id.clone());
-                let found = fields
-                    .get("input")
-                    .or(fields.get("function").map(|f| &f["arguments"]));
+                calls.push(id.as_str().unwrap().to_owned());
+                let function = fields.get("function");
+                let found = fields.get("input").or(function.map(|f| &f["arguments"]));
                 assert_eq!(found, arguments.as_ref(), "{api:?}");
             }
         });
-        assert_eq!((calls.len(), &calls), (2, &results), "{api:?}");
-        for id in calls {
-            let id = id.as_str().unwrap();
+        assert_eq!(calls.len(), 6, "{api:?}");
+        // In the second reply, the results came in another order.
+        results.swap(3, 4);
+        assert_eq!(calls, results, "{api:?}");
+        assert_eq!(calls[2], "0", "{api:?}: there's no need to change this one");
+        for id in &calls {
             assert!(id.len() <= 64 && !id.contains([':', '/']), "{api:?}: {id}");
         }
+        calls.sort();
+        calls.dedup();
+        assert_eq!(
+            calls.len(),
+            6,
+            "{api:?}: Claude refuses an ID that comes twice"
+        );
     }
 }
-
 fn visit(value: &Value, look: &mut impl FnMut(&serde_json::Map<String, Value>)) {
     match value {
         Value::Object(fields) => {

@@ -15,7 +15,7 @@ use serde_json::{
 use super::{
     Api, Bill, Input, Progress, ReadReply, Sorted, Transformation, check_thoughts,
     history::{Entry, Image, Piece, entries},
-    object, parse,
+    lenient, object, parse,
     parts::Parts,
 };
 use crate::error::Complaint;
@@ -113,6 +113,10 @@ struct Source<'a> {
 #[derive(Clone, Copy, Serialize)]
 struct CacheControl {
     r#type: &'static str,
+    /// Without it, the cache is gone after 5 minutes. People often need longer for their next
+    /// prompt, and so do builds. Then everything has to be written again, which costs far more
+    /// than the higher price of this.
+    ttl: &'static str,
 }
 
 impl<'a> Block<'a> {
@@ -130,6 +134,7 @@ impl<'a> Block<'a> {
         {
             *cache_control = Some(CacheControl {
                 r#type: "ephemeral",
+                ttl: "1h",
             });
         }
     }
@@ -248,16 +253,19 @@ struct Event {
     message: Option<Start>,
     content_block: Option<Map<String, Value>>,
     delta: Option<Delta>,
-    usage: Option<Counters>,
+    #[serde(default, deserialize_with = "lenient")]
+    usage: Counters,
+    #[serde(default, deserialize_with = "lenient")]
     copilot_usage: Option<Bill>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient")]
     input_transformations: Vec<Transformation>,
 }
 
 #[derive(Deserialize)]
 struct Start {
-    usage: Option<Counters>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient")]
+    usage: Counters,
+    #[serde(default, deserialize_with = "lenient")]
     input_transformations: Vec<Transformation>,
 }
 
@@ -268,6 +276,7 @@ struct Delta {
     signature: Option<String>,
     partial_json: Option<String>,
     stop_reason: Option<String>,
+    #[serde(default, deserialize_with = "lenient")]
     stop_details: Option<StopDetails>,
 }
 
@@ -374,9 +383,11 @@ impl Reader {
 
     fn stop(&mut self, reason: String, details: Option<StopDetails>, shown: &mut Vec<ReplyEvent>) {
         self.stop = Some(match reason.as_str() {
-            "tool_use" => StopReason::ToolCalls,
-            "end_turn" | "stop_sequence" if self.parts.has_calls() => StopReason::ToolCalls,
-            "end_turn" | "stop_sequence" => StopReason::EndTurn,
+            // Sometimes the one is said and the other done.
+            "tool_use" | "end_turn" | "stop_sequence" if self.parts.has_calls() => {
+                StopReason::ToolCalls
+            }
+            "tool_use" | "end_turn" | "stop_sequence" => StopReason::EndTurn,
             "max_tokens" | "model_context_window_exceeded" => StopReason::OutputLimit,
             "refusal" => StopReason::Refusal,
             _ => StopReason::Other(reason),
@@ -407,12 +418,12 @@ impl ReadReply for Reader {
         }
         let event: Event = parse(data)?;
         self.cost = event.copilot_usage.map(|bill| bill.cost()).or(self.cost);
-        self.count(event.usage.unwrap_or_default());
+        self.count(event.usage);
         check_thoughts(&event.input_transformations, self.strict)?;
         match event.r#type.as_str() {
             "message_start" => {
                 if let Some(start) = event.message {
-                    self.count(start.usage.unwrap_or_default());
+                    self.count(start.usage);
                     check_thoughts(&start.input_transformations, self.strict)?;
                 }
             }
@@ -447,14 +458,14 @@ impl ReadReply for Reader {
         }
     }
 
-    fn finish(self: Box<Self>) -> AssistantMessage {
+    fn finish(self: Box<Self>, shown: &mut Vec<ReplyEvent>) -> AssistantMessage {
         let blocks: Vec<_> = self.blocks.into_values().collect();
         let body = to_raw_value(&blocks).ok();
         let cached = self.usage.cache_read_input_tokens.unwrap_or(0);
         let written = self.usage.cache_creation_input_tokens.unwrap_or(0);
         AssistantMessage {
             model: self.model,
-            parts: self.parts.finish(),
+            parts: self.parts.finish(shown),
             native: body.map(|body| NativeReply {
                 api: Api::Messages.name().into(),
                 body: body.into(),

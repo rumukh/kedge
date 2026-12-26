@@ -126,18 +126,17 @@ impl Http {
             response,
             endpoint: endpoint.clone(),
             decoder: Decoder::default(),
-            reader,
+            reader: Some(reader),
             ready: VecDeque::new(),
             next_byte: first_byte,
             silence: self.limits.silence,
         };
-        Ok(stream::unfold(Some(reading), |reading| async {
-            Some(reading?.next().await)
+        Ok(stream::unfold(reading, |mut reading| async {
+            Some((reading.next().await?, reading))
         })
         .boxed())
     }
 }
-
 const VERSION: (HeaderName, HeaderValue) = (
     HeaderName::from_static("anthropic-version"),
     HeaderValue::from_static("2023-06-01"),
@@ -154,45 +153,58 @@ struct Reading {
     response: Response,
     endpoint: Endpoint,
     decoder: Decoder,
-    reader: Box<dyn ReadReply>,
-    ready: VecDeque<ReplyEvent>,
+    /// There's none after the end.
+    reader: Option<Box<dyn ReadReply>>,
+    ready: VecDeque<Result<ReplyEvent, ModelError>>,
     /// When the next byte has to be here.
     next_byte: Instant,
     silence: Duration,
 }
 
 impl Reading {
-    /// The next event, and what's left to read after it.
-    async fn next(mut self) -> (Result<ReplyEvent, ModelError>, Option<Self>) {
+    async fn next(&mut self) -> Option<Result<ReplyEvent, ModelError>> {
         loop {
             if let Some(event) = self.ready.pop_front() {
-                return (Ok(event), Some(self));
+                return Some(event);
             }
-            let more = match self.reader.progress() {
-                Progress::Ended => Ok(false),
-                Progress::Writing | Progress::Complete => self.read().await,
-            };
-            match more {
-                Ok(true) => {}
-                // Whatever happens after the end of a reply, it has been paid for.
-                _ if self.reader.progress() != Progress::Writing => {
-                    let reply = Box::new(self.reader.finish());
-                    return (Ok(ReplyEvent::Finished(reply)), None);
-                }
-                Ok(false) => {
-                    let reason = "The reply broke off before it was complete.";
-                    return (Err(error(ModelErrorKind::Connection, reason)), None);
-                }
-                Err(mut reason) => {
-                    reason.message = self.endpoint.hide(&reason.message);
-                    return (Err(reason), None);
-                }
-            }
+            let reader = self.reader.take()?;
+            self.go_on(reader).await;
         }
     }
 
+    /// Reads the next bytes, or finishes the reply.
+    async fn go_on(&mut self, mut reader: Box<dyn ReadReply>) {
+        let mut shown = Vec::new();
+        let more = match reader.progress() {
+            Progress::Ended => Ok(false),
+            Progress::Writing | Progress::Complete => self.read(&mut *reader, &mut shown).await,
+        };
+        let end = match more {
+            Ok(true) => {
+                self.reader = Some(reader);
+                None
+            }
+            // Whatever happens after the end of a reply, it has been paid for.
+            _ if reader.progress() != Progress::Writing => {
+                let reply = Box::new(reader.finish(&mut shown));
+                Some(Ok(ReplyEvent::Finished(reply)))
+            }
+            Ok(false) => {
+                let reason = "The reply broke off before it was complete.";
+                Some(Err(error(ModelErrorKind::Connection, reason)))
+            }
+            Err(reason) => Some(Err(presentable(reason, &self.endpoint))),
+        };
+        self.ready.extend(shown.into_iter().map(Ok));
+        self.ready.extend(end);
+    }
+
     /// Reads the next bytes. Returns false if there are no more.
-    async fn read(&mut self) -> Result<bool, ModelError> {
+    async fn read(
+        &mut self,
+        reader: &mut dyn ReadReply,
+        shown: &mut Vec<ReplyEvent>,
+    ) -> Result<bool, ModelError> {
         let chunk = timeout_at(self.next_byte, self.response.chunk())
             .await
             .map_err(|_| silent("fell silent", self.silence))?
@@ -207,12 +219,10 @@ impl Reading {
                 "The model's server sent an endless event.",
             )
         })?;
-        let mut shown = Vec::new();
         for event in events {
-            self.reader.event(&event, &mut shown)?;
+            reader.event(&event, shown)?;
         }
-        self.ready.extend(shown);
-        let limit = match self.reader.progress() {
+        let limit = match reader.progress() {
             Progress::Writing => self.silence,
             Progress::Complete | Progress::Ended => REST,
         };
@@ -221,6 +231,12 @@ impl Reading {
     }
 }
 
+/// Makes a message fit for the user. The credential goes first, because a part of it could remain
+/// if the message was cut before.
+fn presentable(mut reason: ModelError, endpoint: &Endpoint) -> ModelError {
+    reason.message = shorten(&endpoint.hide(&reason.message));
+    reason
+}
 /// What the server says about a request that it refused.
 async fn refusal(mut response: Response, endpoint: &Endpoint, until: Instant) -> Failure {
     const LONGEST: usize = 64 * 1024;
@@ -233,10 +249,9 @@ async fn refusal(mut response: Response, endpoint: &Endpoint, until: Instant) ->
     {
         body.extend_from_slice(&chunk);
     }
-    let body = endpoint.hide(&String::from_utf8_lossy(&body));
-    let complaint = Complaint::from_answer(status, &body);
+    let complaint = Complaint::from_answer(status, &String::from_utf8_lossy(&body));
     let is_about_credentials = complaint.is_about_credentials();
-    let mut error = complaint.into_error();
+    let mut error = presentable(complaint.into_error(), endpoint);
     error.retry_after = wait;
     if is_about_credentials {
         Failure::Credential(error)

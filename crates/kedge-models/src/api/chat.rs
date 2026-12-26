@@ -15,7 +15,7 @@ use serde_json::{
 use super::{
     Api, Bill, Input, Progress, ReadReply, Sorted,
     history::{Entry, ImageUrl, Piece, entries},
-    object, parse,
+    lenient, object, parse,
     parts::Parts,
 };
 use crate::error::Complaint;
@@ -191,7 +191,9 @@ pub(super) fn body(input: &Input) -> serde_json::Result<Vec<u8>> {
 struct Chunk {
     #[serde(default)]
     choices: Vec<Choice>,
+    #[serde(default, deserialize_with = "lenient")]
     usage: Option<Counters>,
+    #[serde(default, deserialize_with = "lenient")]
     copilot_usage: Option<Bill>,
     error: Option<Value>,
 }
@@ -338,8 +340,8 @@ impl ReadReply for Reader {
         }
     }
 
-    fn finish(self: Box<Self>) -> AssistantMessage {
-        let parts = self.parts.finish();
+    fn finish(self: Box<Self>, shown: &mut Vec<ReplyEvent>) -> AssistantMessage {
+        let parts = self.parts.finish(shown);
         let mut message = self.fields;
         // A server may refuse a message without any content.
         let is_empty = self.calls.is_empty() && message.values().all(|value| value == "");

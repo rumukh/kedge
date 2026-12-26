@@ -133,16 +133,11 @@ async fn install_from(folder: &Path, download: Download) -> Result<PathBuf, Mode
     let archive = fetch(&download, scrap.path()).await?;
     blocking(move || {
         unpack(archive, download.platform, &scrap)?;
-        let ready = scrap.path().join("ready");
-        // On Windows, a virus scanner may still be busy with the new files.
-        for _ in 0..50 {
-            // Or another Kedge process was faster.
-            if fs::rename(&ready, &target).is_ok() || program_in(&target).exists() {
-                return Ok(());
-            }
-            std::thread::sleep(Duration::from_millis(100));
+        match rename(&scrap.path().join("ready"), &target) {
+            // Another Kedge process was faster.
+            Err(_) if program_in(&target).exists() => Ok(()),
+            result => result,
         }
-        fs::rename(ready, target)
     })
     .await?;
     tracing::info!("the Copilot runtime is installed");
@@ -234,6 +229,24 @@ fn unpack(mut archive: File, platform: &str, scrap: &TempDir) -> io::Result<()> 
         return Err(io::Error::other("the package lacks some files"));
     }
     fs::write(ready.join(MANIFEST), serde_json::to_vec(&hashes)?)
+}
+
+/// Renames a folder. On Windows, that fails while another program is looking into it, such as a
+/// virus scanner, so this tries for a few seconds.
+pub(super) fn rename(from: &Path, to: &Path) -> io::Result<()> {
+    for _ in 0..50 {
+        match fs::rename(from, to) {
+            Err(reason)
+                if cfg!(windows)
+                    && reason.kind() == io::ErrorKind::PermissionDenied
+                    && !to.exists() =>
+            {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            result => return result,
+        }
+    }
+    fs::rename(from, to)
 }
 
 /// Checks the installed runtime and removes it if it's damaged. Returns whether it was.

@@ -10,7 +10,7 @@ pub struct Scenario {
     pub url: String,
     /// The user's token at each start. The last one stays.
     pub tokens: Vec<String>,
-    /// The login that the Copilot CLI has saved.
+    /// The login that the Copilot CLI has saved, in the usual place.
     pub copilot_cli: Option<String>,
     pub github_cli: Option<String>,
     /// GitHub can't be asked whether the sign-in still works.
@@ -19,7 +19,7 @@ pub struct Scenario {
     pub revoked: bool,
     /// The connection breaks after the sign-in was checked.
     pub network_fails: bool,
-    pub keyring: bool,
+    pub keyring: Keyring,
     /// The steps of a sign-in.
     pub sign_in: Vec<Value>,
     /// Ends or stops answering when it gets this call, or a call about this model.
@@ -27,5 +27,18 @@ pub struct Scenario {
     pub hangs_at: Option<String>,
 }
 
+#[derive(Clone, Copy, Default, Deserialize, PartialEq, Serialize)]
+pub enum Keyring {
+    #[default]
+    Works,
+    Locked,
+    /// Tokens are saved as plain text.
+    Missing,
+}
+
 pub const SCENARIO: &str = "scenario.json";
 pub const LOG: &str = "log.jsonl";
+/// The logins that have a token in the keyring, one per line.
+pub const KEYRING: &str = "keyring";
+/// The login that is saved in a Copilot folder.
+pub const ACCOUNT: &str = "account";

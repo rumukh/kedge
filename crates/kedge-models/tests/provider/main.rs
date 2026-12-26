@@ -9,6 +9,7 @@ mod replies;
 mod requests;
 mod scenario;
 mod server;
+mod sign_in;
 
 use std::{
     collections::{HashMap, VecDeque},

@@ -15,7 +15,7 @@ use serde_json::{
 use super::{
     Api, Bill, Input, Progress, ReadReply, Sorted, Transformation, check_thoughts,
     history::{Entry, ImageUrl, Piece, entries},
-    parse,
+    lenient, parse,
     parts::Parts,
 };
 use crate::error::Complaint;
@@ -198,6 +198,7 @@ struct Event {
     delta: Option<String>,
     item: Option<Box<RawValue>>,
     response: Option<Response>,
+    #[serde(default, deserialize_with = "lenient")]
     copilot_usage: Option<Bill>,
 }
 
@@ -206,9 +207,12 @@ struct Response {
     status: Option<String>,
     incomplete_details: Option<IncompleteDetails>,
     error: Option<Value>,
+    #[serde(default, deserialize_with = "lenient")]
     usage: Option<Counters>,
+    #[serde(default, deserialize_with = "lenient")]
     copilot_usage: Option<Bill>,
-    input_transformations: Option<Vec<Transformation>>,
+    #[serde(default, deserialize_with = "lenient")]
+    input_transformations: Vec<Transformation>,
 }
 
 #[derive(Deserialize)]
@@ -344,10 +348,7 @@ impl Reader {
     }
 
     fn ended(&mut self, response: Response) -> Result<(), ModelError> {
-        check_thoughts(
-            &response.input_transformations.unwrap_or_default(),
-            self.strict,
-        )?;
+        check_thoughts(&response.input_transformations, self.strict)?;
         self.cost = response.copilot_usage.map(|bill| bill.cost()).or(self.cost);
         self.usage = response.usage;
         let reason = response
@@ -436,8 +437,8 @@ impl ReadReply for Reader {
         }
     }
 
-    fn finish(self: Box<Self>) -> AssistantMessage {
-        let parts = self.parts.finish();
+    fn finish(self: Box<Self>, shown: &mut Vec<ReplyEvent>) -> AssistantMessage {
+        let parts = self.parts.finish(shown);
         let mut items = self.items;
         // A call gets a result, so it has to go back even if the server never finished it.
         for (index, call) in self.shown {

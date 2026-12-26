@@ -58,10 +58,11 @@ async fn an_error_in_the_middle_of_a_stream_ends_it() {
 
         let (events, end) = read(stream).await;
 
-        assert!(
-            !events.is_empty(),
-            "{name}: what came before should be shown"
-        );
+        let server = Server::start([Answer::stream(half(name))]).await;
+        let stream = provider(&server.url).reply(hello(api)).await.unwrap();
+        let (expected, _) = read(stream).await;
+        assert_eq!(format!("{events:?}"), format!("{expected:?}"), "{name}");
+        assert!(!events.is_empty(), "{name}");
         assert_eq!(end.unwrap_err().kind, ModelErrorKind::Unavailable, "{name}");
     }
 }
@@ -231,24 +232,30 @@ async fn nothing_else_is_tried_again() {
 
 #[tokio::test]
 async fn no_error_contains_the_token() {
-    let echo = |status| {
-        let body = r#"{"error":{"message":"gho_first is not allowed here","code":"no_access"}}"#;
-        Answer::new(status, "application/json", body)
-    };
-    let in_stream =
-        r#"data: {"type":"error","error":{"type":"invalid_request_error","message":"gho_first?"}}"#;
-    for answer in [
-        echo(400),
-        echo(500),
-        Answer::stream(&format!("{in_stream}\n\n")),
-    ] {
-        let server = Server::start([answer]).await;
-        let reason = failure(&provider(&server.url), Api::Messages).await;
-        assert!(reason.message.contains("<hidden>"), "{reason}");
-        assert!(!format!("{reason:?}").contains("gho_first"));
+    // Long messages are cut, but not in the middle of a token.
+    for padding in (340..370).chain([0]) {
+        let message = format!("{} gho_first is not allowed here", "x".repeat(padding));
+        let answer = json!({"error": {"message": message, "code": "no_access"}});
+        let event = json!({"type": "error", "error": {"type": "invalid_request_error", "message": message}});
+        for answer in [
+            Answer::new(400, "application/json", answer.to_string()),
+            Answer::new(500, "text/plain", message),
+            Answer::stream(&format!("data: {event}\n\n")),
+        ] {
+            let server = Server::start([answer]).await;
+            let reason = failure(&provider(&server.url), Api::Messages).await;
+            assert!(
+                reason.message.len() > 50 && reason.message.len() < 500,
+                "{reason}"
+            );
+            assert!(
+                padding > 0 || reason.message.contains("<hidden>"),
+                "{reason}"
+            );
+            assert!(!format!("{reason:?}").contains("gho"), "{reason}");
+        }
     }
 }
-
 #[tokio::test]
 async fn an_answer_of_another_kind_is_not_a_stream() {
     let elsewhere =

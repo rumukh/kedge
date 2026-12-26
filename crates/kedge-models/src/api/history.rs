@@ -79,6 +79,7 @@ struct Open<'a> {
     /// The ID of each call, and the one it's sent with.
     calls: Vec<(&'a str, Cow<'a, str>)>,
     waiting: Vec<Entry<'a>>,
+    ids: Ids<'a>,
 }
 
 impl<'a> Open<'a> {
@@ -94,9 +95,9 @@ impl<'a> Open<'a> {
                 AssistantPart::Text(text) if !text.trim().is_empty() => texts.push(text.as_str()),
                 AssistantPart::ToolCall(call) => {
                     let id = if original.is_some() {
-                        call.id.as_str().into()
+                        self.ids.keep(&call.id)
                     } else {
-                        portable(&call.id)
+                        self.ids.fitting(&call.id)
                     };
                     self.calls.push((&call.id, id.clone()));
                     calls.push(Call {
@@ -117,6 +118,7 @@ impl<'a> Open<'a> {
             }),
         }
     }
+
     fn result(&mut self, result: &'a ToolResult, images: &'a Images, entries: &mut Vec<Entry<'a>>) {
         let call = self.calls.iter().position(|(id, _)| *id == result.call_id);
         let Some(call) = call else {
@@ -185,23 +187,33 @@ fn pieces<'a>(parts: &'a [Part], images: &'a Images) -> Vec<Piece<'a>> {
         .collect()
 }
 
-/// Claude accepts only these characters in the ID of a call, and OpenAI at most 64 of them.
-fn portable(id: &str) -> Cow<'_, str> {
-    let fits = (1..=64).contains(&id.len())
-        && id
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-');
-    if fits {
-        return id.into();
-    }
-    let hash = Sha256::digest(id);
-    let hash: String = hash[..16]
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect();
-    format!("call_{hash}").into()
+/// Finds IDs for calls that every API accepts. The same history always gets the same ones.
+#[derive(Default)]
+struct Ids<'a> {
+    /// How often each came up. Some servers number their calls anew in every reply.
+    count: HashMap<&'a str, usize>,
 }
 
+impl<'a> Ids<'a> {
+    /// An original can't be changed.
+    fn keep(&mut self, id: &'a str) -> Cow<'a, str> {
+        *self.count.entry(id).or_default() += 1;
+        id.into()
+    }
+
+    /// Claude accepts only a few characters and no ID twice, and OpenAI at most 64 characters.
+    fn fitting(&mut self, id: &'a str) -> Cow<'a, str> {
+        let count = self.count.entry(id).or_default();
+        *count += 1;
+        let is_simple = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-';
+        if *count == 1 && (1..=64).contains(&id.len()) && id.bytes().all(is_simple) {
+            return id.into();
+        }
+        let hash = Sha256::digest(format!("{id} {count}"));
+        let hash = hash[..16].iter().map(|byte| format!("{byte:02x}"));
+        format!("call_{}", hash.collect::<String>()).into()
+    }
+}
 /// The images of a conversation, ready to be sent.
 #[derive(Default)]
 pub(crate) struct Images(HashMap<BlobId, Option<String>>);

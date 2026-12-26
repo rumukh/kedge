@@ -90,19 +90,18 @@ impl Parts {
             .any(|part| matches!(part, AssistantPart::ToolCall(_)))
     }
 
-    pub fn finish(mut self) -> Vec<AssistantPart> {
-        for part in &mut self.parts {
+    pub fn finish(mut self, shown: &mut Vec<ReplyEvent>) -> Vec<AssistantPart> {
+        for part in 0..self.parts.len() {
             // Some servers write nothing if a tool has no arguments.
-            if let AssistantPart::ToolCall(call) = part
+            if let AssistantPart::ToolCall(call) = &self.parts[part]
                 && call.arguments.is_empty()
             {
-                call.arguments.push_str("{}");
+                self.arguments(part, "{}", shown);
             }
         }
         self.parts
     }
 }
-
 fn continue_with(text: &mut String, piece: &mut String, new_paragraph: bool) {
     if new_paragraph {
         piece.insert_str(0, "\n\n");

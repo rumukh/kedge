@@ -43,9 +43,10 @@ impl<A: Access> Provider<A> {
 
     /// Fails a request if something before an earlier thought has changed, so that the model
     /// would lose it. Without this, Claude's earlier thinking gets lost without a word, and GPT's
-    /// with a warning in the log.
+    /// with a line in the log.
     ///
-    /// Meant for tests, because it needs a beta feature of Claude's API.
+    /// Meant for tests, because it needs a beta feature of Claude's API, and because the loop
+    /// changes the history on purpose when it starts a fresh stretch.
     pub fn strict(mut self) -> Self {
         self.strict = true;
         self

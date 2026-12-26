@@ -1,5 +1,5 @@
 //! Behaves like `copilot-runtime`, as far as Kedge uses it. A file next to the program says what
-//! should happen, and another one keeps what did.
+//! should happen, another one keeps what did, and a third one is the computer's keyring.
 
 mod scenario;
 
@@ -7,46 +7,43 @@ use std::{
     env, fs,
     fs::OpenOptions,
     io::{self, BufRead, Read, Write},
-    path::{Path, PathBuf},
+    path::PathBuf,
     process, thread,
     time::Duration,
 };
 
-use scenario::{LOG, SCENARIO, Scenario};
+use scenario::{ACCOUNT, KEYRING, Keyring, LOG, SCENARIO, Scenario};
 use serde_json::{Value, json};
 
 fn main() {
     let folder = PathBuf::from(env::args().next().unwrap());
     let folder = folder.parent().unwrap().to_owned();
     let scenario = fs::read(folder.join(SCENARIO)).unwrap();
+    let log = fs::read_to_string(folder.join(LOG)).unwrap_or_default();
     let mut runtime = Runtime {
         scenario: serde_json::from_slice(&scenario).unwrap(),
-        starts: read_log(&folder)
-            .filter(|entry| entry["start"].is_object())
+        starts: log
+            .lines()
+            .filter(|line| line.starts_with(r#"{"start""#))
             .count(),
         home: env::var_os("COPILOT_HOME").map(PathBuf::from),
         folder,
         steps: 0,
     };
-    let variables: Vec<_> = env::vars()
-        .filter(|(name, _)| {
-            let name = name.to_uppercase();
-            ["COPILOT_", "GH_", "GITHUB_", "CAPI_"]
-                .iter()
-                .any(|start| name.starts_with(start))
-        })
-        .map(|(name, _)| name)
-        .collect();
-    runtime.log(json!({"start": {
+    let is_interesting = |name: &String| {
+        let name = name.to_uppercase();
+        let starts = ["COPILOT_", "GH_", "GITHUB_", "CAPI_"];
+        starts.iter().any(|start| name.starts_with(start))
+    };
+    let variables = env::vars().map(|(name, _)| name).filter(is_interesting);
+    runtime.log(&json!({"start": {
         "arguments": env::args().skip(1).collect::<Vec<_>>(),
-        "variables": variables,
-        "own": runtime.home.is_some(),
+        "variables": variables.collect::<Vec<_>>(),
+        "home": runtime.home,
     }}));
     while let Some(message) = read() {
         let method = message["method"].as_str().unwrap().to_owned();
-        runtime.log(
-            json!({"call": method, "params": message["params"], "own": runtime.home.is_some()}),
-        );
+        runtime.log(&json!({"call": method, "params": message["params"], "home": runtime.home}));
         let is_at = |place: &Option<String>| {
             let place = place.as_deref();
             place.is_some_and(|place| method == place || message["params"]["modelId"] == place)
@@ -61,7 +58,7 @@ fn main() {
         let mut answer = json!({"jsonrpc": "2.0", "id": message["id"]});
         match runtime.answer(&method, &message["params"]) {
             Ok(result) => answer["result"] = result,
-            Err(error) => answer["error"] = error,
+            Err(message) => answer["error"] = json!({"code": -32603, "message": message}),
         }
         write(&json!({"jsonrpc": "2.0", "method": "session.event", "params": {"any": "thing"}}));
         write(&answer);
@@ -69,7 +66,7 @@ fn main() {
             break;
         }
     }
-    runtime.log(json!({"end": true}));
+    runtime.log(&json!({"end": true}));
 }
 
 struct Runtime {
@@ -78,15 +75,12 @@ struct Runtime {
     /// How often the runtime was started before.
     starts: usize,
     home: Option<PathBuf>,
+    /// How many steps of a sign-in are done.
     steps: usize,
 }
 
-fn failed(message: impl Into<String>) -> Value {
-    json!({"code": -32603, "message": message.into()})
-}
-
 impl Runtime {
-    fn answer(&mut self, method: &str, params: &Value) -> Result<Value, Value> {
+    fn answer(&mut self, method: &str, params: &Value) -> Result<Value, String> {
         let scenario = &self.scenario;
         Ok(match method {
             "connect" => {
@@ -109,30 +103,14 @@ impl Runtime {
                 }
                 _ => json!({}),
             },
-            "account.list" => {
-                let health = match () {
-                    () if scenario.offline => "warning",
-                    () if scenario.revoked => "error",
-                    () => "available",
-                };
-                let saved = self.login().filter(|(_, kind)| *kind == "user");
-                let account = |(login, _): (String, _)| {
-                    json!({
-                        "accountId": format!("https://github.com:{login}"), "login": login,
-                        "host": "https://github.com", "kind": "gitHub", "health": health,
-                    })
-                };
-                Value::Array(saved.into_iter().map(account).collect())
-            }
+            "account.list" => self.accounts(),
             "models.list" if scenario.network_fails => {
-                return Err(failed(
-                    r#"GenericFailure, {"kind":"network","message":"x"}"#,
-                ));
+                return Err(r#"GenericFailure, {"kind":"network","message":"x"}"#.into());
             }
             "models.list" => scenario.models.clone(),
             "sessionFs.setProvider" => json!({"success": true}),
             "session.create" => {
-                self.use_storage();
+                use_storage();
                 json!({"sessionId": "helper"})
             }
             "session.provider.getEndpoint" => {
@@ -146,49 +124,92 @@ impl Runtime {
             "account.authenticate.advance" => {
                 let step = scenario.sign_in[self.steps].clone();
                 self.steps += 1;
+                if step["kind"] == "silence" {
+                    thread::sleep(Duration::from_secs(600));
+                }
                 if let Some(login) = step["account"]["login"].as_str() {
                     let home = self.home.as_ref().expect("a sign-in needs its own folder");
-                    fs::write(
-                        home.join("config.json"),
-                        json!({"login": login}).to_string(),
-                    )
-                    .unwrap();
+                    fs::write(home.join(ACCOUNT), login).unwrap();
+                    self.change_keyring(|keyring| keyring.push(login.to_owned()));
                 }
                 step
             }
-            "account.logout" if scenario.keyring => Value::Null,
+            "account.logout" if scenario.keyring != Keyring::Works => {
+                return Err("Failed to remove token: Keychain error".into());
+            }
             "account.logout" => {
-                return Err(failed("Failed to remove token: Keychain error"));
+                let account = params["accountId"].as_str().unwrap();
+                let login = account.strip_prefix("https://github.com:").unwrap();
+                self.change_keyring(|keyring| keyring.retain(|other| other != login));
+                Value::Null
             }
             "runtime.shutdown" => Value::Null,
-            other => return Err(failed(format!("no such method: {other}"))),
+            other => return Err(format!("no such method: {other}")),
         })
     }
 
-    /// Who's signed in, and how. In a folder of its own, the runtime finds only what's saved
-    /// there, or the sign-in of the GitHub CLI.
+    /// Who's signed in, and how. The GitHub CLI only counts if nobody else is.
     fn login(&self) -> Option<(String, &'static str)> {
-        let copilot = match &self.home {
-            Some(home) => fs::read(home.join("config.json")).ok().map(|config| {
-                let config: Value = serde_json::from_slice(&config).unwrap();
-                config["login"].as_str().unwrap().to_owned()
-            }),
-            None => self.scenario.copilot_cli.clone(),
-        };
-        let copilot = copilot.map(|login| (login, "user"));
-        copilot.or_else(|| Some((self.scenario.github_cli.clone()?, "gh-cli")))
+        let saved = self.saved().filter(|login| {
+            self.scenario.keyring == Keyring::Missing || self.keyring().contains(login)
+        });
+        let saved = saved.map(|login| (login, "user"));
+        saved.or_else(|| Some((self.scenario.github_cli.clone()?, "gh-cli")))
     }
 
-    fn endpoint(&self, model: &str) -> Result<Value, Value> {
+    /// The account that's saved in the current Copilot folder.
+    fn saved(&self) -> Option<String> {
+        match &self.home {
+            Some(home) => fs::read_to_string(home.join(ACCOUNT)).ok(),
+            None => self.scenario.copilot_cli.clone(),
+        }
+    }
+
+    /// One entry for each account, without a word about which program has it.
+    fn accounts(&self) -> Value {
+        let mut logins = Vec::from_iter(self.saved());
+        logins.extend(self.scenario.github_cli.clone());
+        logins.dedup();
+        let health = match () {
+            () if self.scenario.offline => "warning",
+            () if self.scenario.revoked => "error",
+            () => "available",
+        };
+        let account = |login| {
+            json!({
+                "accountId": format!("https://github.com:{login}"), "login": login,
+                "host": "https://github.com", "kind": "gitHub", "health": health,
+            })
+        };
+        Value::Array(logins.into_iter().map(account).collect())
+    }
+
+    fn keyring(&self) -> Vec<String> {
+        let keyring = fs::read_to_string(self.folder.join(KEYRING)).unwrap_or_default();
+        keyring.lines().map(str::to_owned).collect()
+    }
+
+    fn change_keyring(&self, change: impl FnOnce(&mut Vec<String>)) {
+        if self.scenario.keyring == Keyring::Works {
+            let mut keyring = self.keyring();
+            change(&mut keyring);
+            keyring.sort();
+            keyring.dedup();
+            fs::write(self.folder.join(KEYRING), keyring.join("\n")).unwrap();
+        }
+    }
+
+    fn endpoint(&self, model: &str) -> Result<Value, String> {
         if self.login().is_none() {
-            return Err(failed("Session is not authenticated"));
+            return Err("Session is not authenticated".into());
         }
         let (kind, wire_api) = match model {
             _ if model.starts_with("claude") => ("anthropic", Value::Null),
             _ if model.starts_with("gpt") => ("openai", json!("responses")),
             _ if model.starts_with("gemini") => ("openai", json!("completions")),
             _ if model.starts_with("new") => ("telepathy", Value::Null),
-            _ => return Err(failed("no endpoint for this model")),
+            "offline" => return Err(r#"GenericFailure, {"kind":"network","message":"x"}"#.into()),
+            _ => return Err("no endpoint for this model".into()),
         };
         let tokens = &self.scenario.tokens;
         let token = &tokens[self.starts.min(tokens.len() - 1)];
@@ -201,48 +222,34 @@ impl Runtime {
         }))
     }
 
-    /// Does with the session's files what the real one does, and checks the answers.
-    fn use_storage(&self) {
-        for (method, path, expected) in [
-            ("sessionFs.readFile", "/kedge/settings.json", "ENOENT"),
-            ("sessionFs.mkdir", "/kedge/files", ""),
-            ("sessionFs.writeFile", "/kedge/workspace.yaml.tmp", ""),
-            ("sessionFs.rename", "", ""),
-            ("sessionFs.readdirWithTypes", "/kedge/files", ""),
-            ("sessionFs.stat", "/kedge/events.jsonl", "ENOENT"),
-        ] {
-            write(
-                &json!({"jsonrpc": "2.0", "id": path, "method": method, "params": {"path": path}}),
-            );
-            // Kedge doesn't call anything else while the session is being created.
-            let answer = read().expect("no answer about a file");
-            assert_eq!(answer["id"], path);
-            assert_eq!(
-                answer["result"]["error"]["code"]
-                    .as_str()
-                    .unwrap_or_default(),
-                expected
-            );
-        }
-    }
-
-    fn log(&self, entry: Value) {
+    fn log(&self, entry: &Value) {
+        let log = self.folder.join(LOG);
         let mut log = OpenOptions::new()
             .create(true)
             .append(true)
-            .open(self.folder.join(LOG))
+            .open(log)
             .unwrap();
         log.write_all(format!("{entry}\n").as_bytes()).unwrap();
     }
 }
 
-fn read_log(folder: &Path) -> impl Iterator<Item = Value> {
-    let log = fs::read_to_string(folder.join(LOG)).unwrap_or_default();
-    let entries: Vec<Value> = log
-        .lines()
-        .map(|line| serde_json::from_str(line).unwrap())
-        .collect();
-    entries.into_iter()
+/// Does with the files of a session what the real runtime does, and checks the answers.
+fn use_storage() {
+    for (method, path, expected) in [
+        ("sessionFs.readFile", "/kedge/settings.json", "ENOENT"),
+        ("sessionFs.mkdir", "/kedge/files", ""),
+        ("sessionFs.writeFile", "/kedge/workspace.yaml.tmp", ""),
+        ("sessionFs.rename", "", ""),
+        ("sessionFs.readdirWithTypes", "/kedge/files", ""),
+        ("sessionFs.stat", "/kedge/events.jsonl", "ENOENT"),
+    ] {
+        write(&json!({"jsonrpc": "2.0", "id": path, "method": method, "params": {"path": path}}));
+        // Kedge doesn't call anything else while the session is being created.
+        let answer = read().expect("no answer about a file");
+        assert_eq!(answer["id"], path);
+        let error = &answer["result"]["error"]["code"];
+        assert_eq!(error.as_str().unwrap_or_default(), expected);
+    }
 }
 
 fn read() -> Option<Value> {

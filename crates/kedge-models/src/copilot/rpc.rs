@@ -82,15 +82,6 @@ impl Rpc {
         }
     }
 
-    pub async fn call<T: DeserializeOwned>(
-        &mut self,
-        method: &'static str,
-        params: impl Serialize,
-    ) -> Result<T, RpcError> {
-        let sent = self.send(method, params).await?;
-        self.answer(sent).await
-    }
-
     /// Sends a call without waiting for its answer.
     pub async fn send(
         &mut self,

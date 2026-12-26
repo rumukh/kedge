@@ -337,3 +337,66 @@ async fn strict_mode_notices_lost_thinking() {
         assert!(reason.message.contains("thoughts are lost"), "{reason}");
     }
 }
+
+/// They're only in there for information. A reply that has been paid for must not get lost
+/// because a server changes them.
+#[tokio::test]
+async fn a_reply_survives_changes_to_the_numbers() {
+    for (api, name) in APIS
+        .into_iter()
+        .zip(["claude-tools", "gpt-tools", "gemini-tools"])
+    {
+        let expected = replay(api, name).await;
+        let changed = stream(name)
+            .replace("\"total_nano_aiu\"", "\"other\"")
+            .replace("_tokens\":", "_tokens\":-");
+        let server = Server::start([Answer::stream(&changed)]).await;
+
+        let reply = ask(&provider(&server.url), hello(api)).await.unwrap();
+
+        assert_eq!(reply.parts, expected.parts, "{name}");
+        assert_eq!(reply.usage.and_then(|usage| usage.cost), None, "{name}");
+    }
+}
+
+fn claude(events: &[Value]) -> Answer {
+    let events = events.iter().map(|event| format!("data: {event}\n\n"));
+    Answer::stream(&events.collect::<String>())
+}
+
+#[tokio::test]
+async fn a_call_without_arguments_has_empty_ones() {
+    let block = json!({"type": "tool_use", "id": "toolu_1", "name": "list", "input": {}});
+    let server = Server::start([claude(&[
+        json!({"type": "content_block_start", "index": 0, "content_block": block}),
+        json!({"type": "message_delta", "delta": {"stop_reason": "tool_use"}}),
+        json!({"type": "message_stop"}),
+    ])])
+    .await;
+    let stream = provider(&server.url).reply(hello(Messages)).await.unwrap();
+
+    let (events, reply) = read(stream).await;
+
+    let reply = reply.unwrap();
+    assert_eq!(reply.parts, [call("toolu_1", "list", "{}")]);
+    assert_eq!(add_up(events), reply.parts);
+}
+
+/// Claude sometimes says that it stops for a call, but there's none.
+#[tokio::test]
+async fn a_reply_without_calls_has_ended() {
+    let block = json!({"type": "text", "text": "Let me look."});
+    let server = Server::start([claude(&[
+        json!({"type": "content_block_start", "index": 0, "content_block": block}),
+        json!({"type": "message_delta", "delta": {"stop_reason": "tool_use"}}),
+        json!({"type": "message_stop"}),
+    ])])
+    .await;
+
+    let reply = ask(&provider(&server.url), hello(Messages)).await.unwrap();
+
+    assert_eq!(
+        (reply.stop, reply.parts),
+        (StopReason::EndTurn, vec![text("Let me look.")])
+    );
+}
