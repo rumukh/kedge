@@ -1,0 +1,223 @@
+//! The three request formats. Each turns a conversation into the body of a request, and the events
+//! of a stream into a reply.
+
+mod chat;
+mod history;
+mod messages;
+mod parts;
+mod responses;
+
+pub(crate) use history::Images;
+use kedge_core::{
+    message::{AssistantMessage, Cost, CostUnit},
+    model::{ModelError, ModelErrorKind, ModelRequest, ReplyEvent},
+};
+use serde::{Deserialize, Serialize, Serializer, de::DeserializeOwned};
+use serde_json::{Value, value::RawValue};
+
+use crate::{access::Model, error::error};
+
+/// A request format.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Api {
+    /// Anthropic Messages, for Claude.
+    Messages,
+    /// OpenAI Responses, for GPT, Grok and MAI.
+    Responses,
+    /// OpenAI Chat Completions, for Gemini.
+    ChatCompletions,
+}
+
+impl Api {
+    /// Marks the replies that came over this API, see
+    /// [`NativeReply::api`](kedge_core::message::NativeReply::api). It's stored with them, so it
+    /// must never change.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Messages => "anthropic-messages",
+            Self::Responses => "openai-responses",
+            Self::ChatCompletions => "openai-chat-completions",
+        }
+    }
+
+    pub(crate) fn path(self) -> &'static str {
+        match self {
+            Self::Messages => "/v1/messages",
+            Self::Responses => "/responses",
+            Self::ChatCompletions => "/chat/completions",
+        }
+    }
+}
+
+/// What the body of a request is made from.
+pub(crate) struct Input<'a> {
+    pub model: &'a Model,
+    pub request: &'a ModelRequest,
+    pub images: &'a Images,
+    /// Ask for an error if something before an earlier thought has changed.
+    pub strict: bool,
+}
+
+impl Input<'_> {
+    /// The effort, if the model still offers it.
+    fn effort(&self) -> Option<&str> {
+        let effort = self.request.effort.as_deref()?;
+        let offered = self.model.info.efforts.iter().any(|offer| offer == effort);
+        if !offered {
+            tracing::warn!(
+                model = self.model.info.id,
+                effort,
+                "unknown effort left out"
+            );
+        }
+        offered.then_some(effort)
+    }
+
+    fn max_output(&self) -> u64 {
+        self.request
+            .max_output_tokens
+            .map_or(self.model.info.max_output_tokens, u64::from)
+    }
+}
+
+/// The body of a request.
+///
+/// **The same input has to give the same bytes in every process and every version of Kedge.**
+/// Otherwise all running sessions lose their prompt cache, and the newest models their earlier
+/// thinking.
+pub(crate) fn body(input: &Input) -> Result<Vec<u8>, ModelError> {
+    match input.model.endpoint.api {
+        Api::Messages => messages::body(input),
+        Api::Responses => responses::body(input),
+        Api::ChatCompletions => chat::body(input),
+    }
+    .map_err(|_| {
+        error(
+            ModelErrorKind::Rejected,
+            "The conversation can't be turned into a request.",
+        )
+    })
+}
+
+/// Builds a reply from the events of one stream.
+pub(crate) trait ReadReply: Send {
+    /// Takes the data of one event, and adds what there is to show to `shown`.
+    fn event(&mut self, data: &str, shown: &mut Vec<ReplyEvent>) -> Result<(), ModelError>;
+
+    fn progress(&self) -> Progress;
+
+    /// The reply, once there is [progress](Self::progress) beyond [`Progress::Writing`].
+    fn finish(self: Box<Self>) -> AssistantMessage;
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Progress {
+    Writing,
+    /// The server has said why the model stopped, so nothing of the reply is missing. The number
+    /// of tokens may still follow.
+    Complete,
+    /// Nothing more will come.
+    Ended,
+}
+
+/// Reads the reply of `model`. With `strict`, it's an error if the server had to leave out an
+/// earlier thought because something before it has changed.
+pub(crate) fn reader(api: Api, model: String, strict: bool) -> Box<dyn ReadReply> {
+    match api {
+        Api::Messages => Box::new(messages::Reader::new(model, strict)),
+        Api::Responses => Box::new(responses::Reader::new(model, strict)),
+        Api::ChatCompletions => Box::new(chat::Reader::new(model)),
+    }
+}
+
+fn parse<T: DeserializeOwned>(data: &str) -> Result<T, ModelError> {
+    serde_json::from_str(data).map_err(|reason| {
+        // Only the position, because the text could be part of a reply.
+        error(
+            ModelErrorKind::Protocol,
+            format!(
+                "The model's server sent something unreadable (column {}).",
+                reason.column()
+            ),
+        )
+    })
+}
+
+/// What a request cost. Copilot adds it to the events of all three APIs.
+#[derive(Deserialize)]
+struct Bill {
+    total_nano_aiu: f64,
+}
+
+impl Bill {
+    fn cost(&self) -> Cost {
+        Cost {
+            nanos: self.total_nano_aiu.max(0.0) as u64,
+            unit: CostUnit::CopilotAiCredit,
+        }
+    }
+}
+
+/// An earlier thought that didn't reach the model, or not in its original context.
+#[derive(Deserialize)]
+struct Transformation {
+    reason: Option<String>,
+    /// Where it is in the request. Only Claude says so.
+    path: Option<String>,
+}
+
+/// Reports thoughts that were lost because something before them has changed. It's normal that
+/// they're left out after a switch to another model.
+fn check_thoughts(changes: &[Transformation], strict: bool) -> Result<(), ModelError> {
+    let is_mismatch = |change: &&Transformation| {
+        let reason = change.reason.as_deref().unwrap_or_default();
+        reason.contains("prefix")
+    };
+    let Some(first) = changes.iter().find(is_mismatch) else {
+        return Ok(());
+    };
+    let count = changes.iter().filter(is_mismatch).count();
+    let place = match &first.path {
+        Some(path) => format!(", first of all {path}"),
+        None => String::new(),
+    };
+    let message = format!("The history has changed, so {count} earlier thoughts are lost{place}.");
+    if strict {
+        return Err(error(ModelErrorKind::Rejected, message));
+    }
+    tracing::warn!("{message}");
+    Ok(())
+}
+
+/// JSON whose fields are always written in the same order.
+///
+/// `serde_json` stops doing that as soon as another crate in the same program turns on its
+/// feature `preserve_order`.
+struct Sorted<'a>(&'a Value);
+
+impl Serialize for Sorted<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self.0 {
+            Value::Object(fields) => {
+                let mut fields: Vec<_> = fields.iter().collect();
+                fields.sort_unstable_by_key(|(name, _)| *name);
+                serializer.collect_map(
+                    fields
+                        .into_iter()
+                        .map(|(name, value)| (name, Sorted(value))),
+                )
+            }
+            Value::Array(items) => serializer.collect_seq(items.iter().map(Sorted)),
+            other => other.serialize(serializer),
+        }
+    }
+}
+
+/// The arguments of a tool call as a JSON object. If the output limit cuts a model off, they're
+/// something else, and two of the three APIs refuse that in the history.
+fn object(arguments: &str) -> &RawValue {
+    serde_json::from_str::<&RawValue>(arguments)
+        .ok()
+        .filter(|json| json.get().starts_with('{'))
+        .unwrap_or_else(|| serde_json::from_str("{}").expect("this is JSON"))
+}

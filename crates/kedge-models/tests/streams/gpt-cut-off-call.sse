@@ -1,0 +1,167 @@
+: Recorded on 26 December 2026. IDs, times and sealed parts are replaced.
+
+event: response.created
+data: {"response":{"access_programs":null,"background":false,"completed_at":null,"created_at":1798200000,"error":null,"frequency_penalty":0,"id":"id_1","image":{"context_compression":"disabled"},"incomplete_details":null,"input_transformations":[],"instructions":null,"max_output_tokens":60,"max_tool_calls":null,"metadata":{},"model":"gpt-6-luna","moderation":null,"object":"response","output":[],"parallel_tool_calls":true,"presence_penalty":0,"previous_response_id":null,"prompt_cache_retention":"24h","reasoning":{"context":"all_turns","effort":"none","mode":"standard","summary":null},"safety_identifier":null,"service_tier":"default","status":"in_progress","store":false,"temperature":1,"text":{"format":{"type":"text"},"verbosity":"medium"},"tool_choice":"auto","tool_usage":{"image_gen":{"cached_tokens":0,"cached_tokens_details":{"cached_image_tokens":0,"cached_text_tokens":0},"input_tokens":0,"input_tokens_details":{"image_tokens":0,"text_tokens":0},"output_tokens":0,"output_tokens_details":{"image_tokens":0,"text_tokens":0},"total_tokens":0},"web_search":{"num_requests":0}},"tools":[{"description":"Creates or replaces a text file.","name":"write","output_schema":null,"parameters":{"properties":{"content":{"type":"string"},"path":{"type":"string"}},"required":["path","content"],"type":"object"},"strict":false,"type":"function"}],"top_logprobs":0,"top_p":0.98,"truncation":"disabled","usage":null,"user":null},"sequence_number":0,"type":"response.created"}
+
+event: response.in_progress
+data: {"response":{"access_programs":null,"background":false,"completed_at":null,"created_at":1798200000,"error":null,"frequency_penalty":0,"id":"id_1","image":{"context_compression":"disabled"},"incomplete_details":null,"input_transformations":[],"instructions":null,"max_output_tokens":60,"max_tool_calls":null,"metadata":{},"model":"gpt-6-luna","moderation":null,"object":"response","output":[],"parallel_tool_calls":true,"presence_penalty":0,"previous_response_id":null,"prompt_cache_retention":"24h","reasoning":{"context":"all_turns","effort":"none","mode":"standard","summary":null},"safety_identifier":null,"service_tier":"default","status":"in_progress","store":false,"temperature":1,"text":{"format":{"type":"text"},"verbosity":"medium"},"tool_choice":"auto","tool_usage":{"image_gen":{"cached_tokens":0,"cached_tokens_details":{"cached_image_tokens":0,"cached_text_tokens":0},"input_tokens":0,"input_tokens_details":{"image_tokens":0,"text_tokens":0},"output_tokens":0,"output_tokens_details":{"image_tokens":0,"text_tokens":0},"total_tokens":0},"web_search":{"num_requests":0}},"tools":[{"description":"Creates or replaces a text file.","name":"write","output_schema":null,"parameters":{"properties":{"content":{"type":"string"},"path":{"type":"string"}},"required":["path","content"],"type":"object"},"strict":false,"type":"function"}],"top_logprobs":0,"top_p":0.98,"truncation":"disabled","usage":null,"user":null},"sequence_number":1,"type":"response.in_progress"}
+
+event: response.output_item.added
+data: {"item":{"arguments":"","call_id":"call_2","id":"id_3","name":"write","status":"in_progress","type":"function_call"},"output_index":0,"sequence_number":2,"type":"response.output_item.added"}
+
+event: response.function_call_arguments.delta
+data: {"delta":"{\"","item_id":"id_3","obfuscation":"","output_index":0,"sequence_number":3,"type":"response.function_call_arguments.delta"}
+
+event: response.function_call_arguments.delta
+data: {"delta":"path","item_id":"id_3","obfuscation":"","output_index":0,"sequence_number":4,"type":"response.function_call_arguments.delta"}
+
+event: response.function_call_arguments.delta
+data: {"delta":"\":\"","item_id":"id_3","obfuscation":"","output_index":0,"sequence_number":5,"type":"response.function_call_arguments.delta"}
+
+event: response.function_call_arguments.delta
+data: {"delta":"po","item_id":"id_3","obfuscation":"","output_index":0,"sequence_number":6,"type":"response.function_call_arguments.delta"}
+
+event: response.function_call_arguments.delta
+data: {"delta":"em","item_id":"id_3","obfuscation":"","output_index":0,"sequence_number":7,"type":"response.function_call_arguments.delta"}
+
+event: response.function_call_arguments.delta
+data: {"delta":".txt","item_id":"id_3","obfuscation":"","output_index":0,"sequence_number":8,"type":"response.function_call_arguments.delta"}
+
+event: response.function_call_arguments.delta
+data: {"delta":"\",\"","item_id":"id_3","obfuscation":"","output_index":0,"sequence_number":9,"type":"response.function_call_arguments.delta"}
+
+event: response.function_call_arguments.delta
+data: {"delta":"content","item_id":"id_3","obfuscation":"","output_index":0,"sequence_number":10,"type":"response.function_call_arguments.delta"}
+
+event: response.function_call_arguments.delta
+data: {"delta":"\":\"","item_id":"id_3","obfuscation":"","output_index":0,"sequence_number":11,"type":"response.function_call_arguments.delta"}
+
+event: response.function_call_arguments.delta
+data: {"delta":"Morning","item_id":"id_3","obfuscation":"","output_index":0,"sequence_number":12,"type":"response.function_call_arguments.delta"}
+
+event: response.function_call_arguments.delta
+data: {"delta":" spills","item_id":"id_3","obfuscation":"","output_index":0,"sequence_number":13,"type":"response.function_call_arguments.delta"}
+
+event: response.function_call_arguments.delta
+data: {"delta":" across","item_id":"id_3","obfuscation":"","output_index":0,"sequence_number":14,"type":"response.function_call_arguments.delta"}
+
+event: response.function_call_arguments.delta
+data: {"delta":" the","item_id":"id_3","obfuscation":"","output_index":0,"sequence_number":15,"type":"response.function_call_arguments.delta"}
+
+event: response.function_call_arguments.delta
+data: {"delta":" hill","item_id":"id_3","obfuscation":"","output_index":0,"sequence_number":16,"type":"response.function_call_arguments.delta"}
+
+event: response.function_call_arguments.delta
+data: {"delta":"\\n","item_id":"id_3","obfuscation":"","output_index":0,"sequence_number":17,"type":"response.function_call_arguments.delta"}
+
+event: response.function_call_arguments.delta
+data: {"delta":"A","item_id":"id_3","obfuscation":"","output_index":0,"sequence_number":18,"type":"response.function_call_arguments.delta"}
+
+event: response.function_call_arguments.delta
+data: {"delta":" silver","item_id":"id_3","obfuscation":"","output_index":0,"sequence_number":19,"type":"response.function_call_arguments.delta"}
+
+event: response.function_call_arguments.delta
+data: {"delta":" mist","item_id":"id_3","obfuscation":"","output_index":0,"sequence_number":20,"type":"response.function_call_arguments.delta"}
+
+event: response.function_call_arguments.delta
+data: {"delta":" begins","item_id":"id_3","obfuscation":"","output_index":0,"sequence_number":21,"type":"response.function_call_arguments.delta"}
+
+event: response.function_call_arguments.delta
+data: {"delta":" to","item_id":"id_3","obfuscation":"","output_index":0,"sequence_number":22,"type":"response.function_call_arguments.delta"}
+
+event: response.function_call_arguments.delta
+data: {"delta":" rise","item_id":"id_3","obfuscation":"","output_index":0,"sequence_number":23,"type":"response.function_call_arguments.delta"}
+
+event: response.function_call_arguments.delta
+data: {"delta":"\\n","item_id":"id_3","obfuscation":"","output_index":0,"sequence_number":24,"type":"response.function_call_arguments.delta"}
+
+event: response.function_call_arguments.delta
+data: {"delta":"The","item_id":"id_3","obfuscation":"","output_index":0,"sequence_number":25,"type":"response.function_call_arguments.delta"}
+
+event: response.function_call_arguments.delta
+data: {"delta":" spar","item_id":"id_3","obfuscation":"","output_index":0,"sequence_number":26,"type":"response.function_call_arguments.delta"}
+
+event: response.function_call_arguments.delta
+data: {"delta":"rows","item_id":"id_3","obfuscation":"","output_index":0,"sequence_number":27,"type":"response.function_call_arguments.delta"}
+
+event: response.function_call_arguments.delta
+data: {"delta":" stitch","item_id":"id_3","obfuscation":"","output_index":0,"sequence_number":28,"type":"response.function_call_arguments.delta"}
+
+event: response.function_call_arguments.delta
+data: {"delta":" the","item_id":"id_3","obfuscation":"","output_index":0,"sequence_number":29,"type":"response.function_call_arguments.delta"}
+
+event: response.function_call_arguments.delta
+data: {"delta":" quiet","item_id":"id_3","obfuscation":"","output_index":0,"sequence_number":30,"type":"response.function_call_arguments.delta"}
+
+event: response.function_call_arguments.delta
+data: {"delta":" air","item_id":"id_3","obfuscation":"","output_index":0,"sequence_number":31,"type":"response.function_call_arguments.delta"}
+
+event: response.function_call_arguments.delta
+data: {"delta":"\\n","item_id":"id_3","obfuscation":"","output_index":0,"sequence_number":32,"type":"response.function_call_arguments.delta"}
+
+event: response.function_call_arguments.delta
+data: {"delta":"With","item_id":"id_3","obfuscation":"","output_index":0,"sequence_number":33,"type":"response.function_call_arguments.delta"}
+
+event: response.function_call_arguments.delta
+data: {"delta":" threads","item_id":"id_3","obfuscation":"","output_index":0,"sequence_number":34,"type":"response.function_call_arguments.delta"}
+
+event: response.function_call_arguments.delta
+data: {"delta":" of","item_id":"id_3","obfuscation":"","output_index":0,"sequence_number":35,"type":"response.function_call_arguments.delta"}
+
+event: response.function_call_arguments.delta
+data: {"delta":" song","item_id":"id_3","obfuscation":"","output_index":0,"sequence_number":36,"type":"response.function_call_arguments.delta"}
+
+event: response.function_call_arguments.delta
+data: {"delta":" beneath","item_id":"id_3","obfuscation":"","output_index":0,"sequence_number":37,"type":"response.function_call_arguments.delta"}
+
+event: response.function_call_arguments.delta
+data: {"delta":" the","item_id":"id_3","obfuscation":"","output_index":0,"sequence_number":38,"type":"response.function_call_arguments.delta"}
+
+event: response.function_call_arguments.delta
+data: {"delta":" skies","item_id":"id_3","obfuscation":"","output_index":0,"sequence_number":39,"type":"response.function_call_arguments.delta"}
+
+event: response.function_call_arguments.delta
+data: {"delta":"\\n","item_id":"id_3","obfuscation":"","output_index":0,"sequence_number":40,"type":"response.function_call_arguments.delta"}
+
+event: response.function_call_arguments.delta
+data: {"delta":"\\n","item_id":"id_3","obfuscation":"","output_index":0,"sequence_number":41,"type":"response.function_call_arguments.delta"}
+
+event: response.function_call_arguments.delta
+data: {"delta":"A","item_id":"id_3","obfuscation":"","output_index":0,"sequence_number":42,"type":"response.function_call_arguments.delta"}
+
+event: response.function_call_arguments.delta
+data: {"delta":" window","item_id":"id_3","obfuscation":"","output_index":0,"sequence_number":43,"type":"response.function_call_arguments.delta"}
+
+event: response.function_call_arguments.delta
+data: {"delta":" warms","item_id":"id_3","obfuscation":"","output_index":0,"sequence_number":44,"type":"response.function_call_arguments.delta"}
+
+event: response.function_call_arguments.delta
+data: {"delta":" with","item_id":"id_3","obfuscation":"","output_index":0,"sequence_number":45,"type":"response.function_call_arguments.delta"}
+
+event: response.function_call_arguments.delta
+data: {"delta":" amber","item_id":"id_3","obfuscation":"","output_index":0,"sequence_number":46,"type":"response.function_call_arguments.delta"}
+
+event: response.function_call_arguments.delta
+data: {"delta":" light","item_id":"id_3","obfuscation":"","output_index":0,"sequence_number":47,"type":"response.function_call_arguments.delta"}
+
+event: response.function_call_arguments.delta
+data: {"delta":"\\n","item_id":"id_3","obfuscation":"","output_index":0,"sequence_number":48,"type":"response.function_call_arguments.delta"}
+
+event: response.function_call_arguments.delta
+data: {"delta":"The","item_id":"id_3","obfuscation":"","output_index":0,"sequence_number":49,"type":"response.function_call_arguments.delta"}
+
+event: response.function_call_arguments.delta
+data: {"delta":" kettle","item_id":"id_3","obfuscation":"","output_index":0,"sequence_number":50,"type":"response.function_call_arguments.delta"}
+
+event: response.function_call_arguments.delta
+data: {"delta":" hum","item_id":"id_3","obfuscation":"","output_index":0,"sequence_number":51,"type":"response.function_call_arguments.delta"}
+
+event: response.function_call_arguments.done
+data: {"arguments":"{\"path\":\"poem.txt\",\"content\":\"Morning spills across the hill\\nA silver mist begins to rise\\nThe sparrows stitch the quiet air\\nWith threads of song beneath the skies\\n\\nA window warms with amber light\\nThe kettle hum","item_id":"id_3","output_index":0,"sequence_number":52,"type":"response.function_call_arguments.done"}
+
+event: response.output_item.done
+data: {"item":{"arguments":"{\"path\":\"poem.txt\",\"content\":\"Morning spills across the hill\\nA silver mist begins to rise\\nThe sparrows stitch the quiet air\\nWith threads of song beneath the skies\\n\\nA window warms with amber light\\nThe kettle hum","call_id":"call_2","id":"id_3","name":"write","status":"incomplete","type":"function_call"},"output_index":0,"sequence_number":53,"type":"response.output_item.done"}
+
+event: response.incomplete
+data: {"copilot_usage":{"token_details":[{"batch_size":1000000,"cost_per_batch":10000000000,"model":"gpt-6-luna","token_count":64,"token_type":"input"},{"batch_size":1000000,"cost_per_batch":1000000000,"model":"gpt-6-luna","token_count":0,"token_type":"cache_read"},{"batch_size":1000000,"cost_per_batch":12500000000,"model":"gpt-6-luna","token_count":0,"token_type":"cache_write"},{"batch_size":1000000,"cost_per_batch":50000000000,"model":"gpt-6-luna","token_count":60,"token_type":"output"}],"total_nano_aiu":3640000},"response":{"access_programs":null,"background":false,"completed_at":null,"created_at":1798200000,"error":null,"frequency_penalty":0,"id":"id_1","image":{"context_compression":"disabled"},"incomplete_details":{"reason":"max_output_tokens"},"input_transformations":[],"instructions":null,"max_output_tokens":60,"max_tool_calls":null,"metadata":{},"model":"gpt-6-luna","moderation":null,"object":"response","output":[{"arguments":"{\"path\":\"poem.txt\",\"content\":\"Morning spills across the hill\\nA silver mist begins to rise\\nThe sparrows stitch the quiet air\\nWith threads of song beneath the skies\\n\\nA window warms with amber light\\nThe kettle hum","call_id":"call_2","id":"id_4","name":"write","status":"incomplete","type":"function_call"}],"parallel_tool_calls":true,"presence_penalty":0,"previous_response_id":null,"prompt_cache_retention":"24h","reasoning":{"context":"all_turns","effort":"none","mode":"standard","summary":null},"safety_identifier":null,"service_tier":"default","status":"incomplete","store":false,"temperature":1,"text":{"format":{"type":"text"},"verbosity":"medium"},"tool_choice":"auto","tool_usage":{"image_gen":{"cached_tokens":0,"cached_tokens_details":{"cached_image_tokens":0,"cached_text_tokens":0},"input_tokens":0,"input_tokens_details":{"image_tokens":0,"text_tokens":0},"output_tokens":0,"output_tokens_details":{"image_tokens":0,"text_tokens":0},"total_tokens":0},"web_search":{"num_requests":0}},"tools":[{"description":"Creates or replaces a text file.","name":"write","output_schema":null,"parameters":{"properties":{"content":{"type":"string"},"path":{"type":"string"}},"required":["path","content"],"type":"object"},"strict":false,"type":"function"}],"top_logprobs":0,"top_p":0.98,"truncation":"disabled","usage":{"input_tokens":64,"input_tokens_details":{"cache_write_tokens":0,"cache_write_tokens_details":{"ttl_12h_tokens":0,"ttl_30m_tokens":0},"cached_tokens":0},"output_tokens":60,"output_tokens_details":{"reasoning_tokens":0},"total_tokens":124},"user":null},"sequence_number":54,"type":"response.incomplete"}
+

@@ -71,14 +71,14 @@ The desktop app, the extension processes and the supervisor get their own crates
 1. **Save before acting.** A prompt is saved before it's acknowledged, a tool call before it runs, and a result before it's shown.
 2. **Never re-run a command automatically.** If the host died while one was running, the model is told "outcome unknown, check before repeating".
 3. **A prompt is accepted exactly once.** Clients give each prompt an ID, and the host rejects repeats in the same transaction that saves it.
-4. **What was sent to the model stays frozen** within a stretch: system prompt, tools and earlier messages. This keeps the prompt cache valid. If anything before it changes, the newest Claude models also lose their earlier thinking, without an error.
+4. **What was sent to the model stays frozen** within a stretch: system prompt, tools and earlier messages. This keeps the prompt cache valid. If anything before it changes, the newest Claude and GPT models also lose their earlier thinking, without an error.
 5. **The UI thread does no blocking work** and never waits for the host or an extension.
 6. **The Copilot runtime is never loaded into a Kedge process** and never shipped with Kedge. It has its own proprietary licence. Kedge only starts `copilot-runtime`, never the `copilot` program, which would pass Kedge off as the official CLI.
 7. **The GitHub token stays in memory.** It never goes into a log, a file, an error message or an extension.
 
 ## Model access
 
-Kedge starts the official runtime as a separate process, asks it for the endpoint, headers and token of a model (`session.provider.getEndpoint`), and stops it again. It then streams from that endpoint directly, using the API reported for the model.
+Kedge starts the official runtime as a separate process, asks it for the model list and for the endpoint, headers and token of each model (`session.provider.getEndpoint`), and stops it again. That takes one to two seconds. Kedge then streams from the endpoints directly, using the API reported for each model, and only asks again when a token is refused or the list is old.
 
 **Two facts the owner has accepted:**
 
@@ -88,10 +88,14 @@ Kedge starts the official runtime as a separate process, asks it for the endpoin
 **How it works:**
 
 - **APIs.** Claude uses `/v1/messages`, GPT, Grok and MAI use `/responses`, Gemini uses `/chat/completions`. All stream over HTTP. WebSocket for GPT saves about 0.1 s per request and comes later.
-- **History.** Each reply is kept exactly as it came and sent back like that to every model with the same API. Models with another API get only the text and the tool calls.
+- **History.** Each reply is kept exactly as it came and sent back like that to every model with the same API. Models with another API get only the text and the tool calls. Models know only user messages, so a note from Kedge says that the user didn't write it.
+- **Same bytes.** A test compares requests with saved ones. If a new version of Kedge sent anything else, all running sessions would lose their prompt cache. Tests with real models use a strict mode, in which lost thinking is an error.
 - **Refused token.** Kedge asks the runtime once more, then asks the user to sign in.
-- **Runtime.** Each Kedge release pins one version. It's downloaded from GitHub on first use, checked against a known hash and started with its telemetry turned off.
-- **Machines without a keyring,** such as a headless server. The runtime saves the token as plain text there and can't sign out. It gets its own folder, which Kedge deletes on sign-out.
+- **Runtime.** Each Kedge release pins one stable version. It's downloaded from GitHub on first use, checked against a known hash and started with its telemetry turned off. Kedge speaks its protocol directly, without the SDK.
+- **No trace in Copilot.** Endpoints belong to a session, so the runtime has to create one. Kedge tells it that the session's files are stored in Kedge, and drops them. So nothing appears in the user's Copilot history, even if Kedge is killed.
+- **Sign-in.** Kedge uses the one of the user's Copilot programs, or else of the GitHub CLI. It can also make its own, with a code that the user enters on any device. That one has a separate folder, wins over the others, and is the only one that signing out removes.
+- **Machines without a keyring,** such as a headless server. If the user agrees, the runtime saves the token as plain text in that folder. The runtime can't sign out there, so Kedge deletes the folder. GitHub goes on accepting the token until the user revokes it.
+- **Time limits.** 5 minutes for the first byte and 3 minutes of silence after it. That's long because a model that gets cut off while it's thinking is paid for twice. Dead connections are noticed within 30 seconds, because Kedge checks every open one.
 
 Models come from the live catalogue, never from a hard-coded list. Providers and credential sources are separate interfaces, so later providers don't touch the loop. Kedge identifies itself honestly and never imitates another client.
 

@@ -1,0 +1,125 @@
+: Recorded on 26 December 2026. IDs, times and sealed parts are replaced.
+
+event: response.created
+data: {"response":{"access_programs":null,"background":false,"completed_at":null,"created_at":1798200000,"error":null,"frequency_penalty":0,"id":"id_1","incomplete_details":null,"input_transformations":[],"instructions":null,"max_output_tokens":1500,"max_tool_calls":null,"metadata":{},"model":"gpt-6.2-sol","moderation":null,"object":"response","output":[],"parallel_tool_calls":true,"presence_penalty":0,"previous_response_id":null,"prompt_cache_retention":"24h","reasoning":{"context":"all_turns","effort":"low","mode":"standard","summary":"detailed"},"safety_identifier":null,"service_tier":"auto","status":"in_progress","store":false,"temperature":1,"text":{"format":{"type":"text"},"verbosity":"medium"},"tool_choice":"auto","tool_usage":{"image_gen":{"input_tokens":0,"input_tokens_details":{"image_tokens":0,"text_tokens":0},"output_tokens":0,"output_tokens_details":{"image_tokens":0,"text_tokens":0},"total_tokens":0},"web_search":{"num_requests":0}},"tools":[{"description":"Returns the text of a file.","name":"read","output_schema":null,"parameters":{"properties":{"path":{"type":"string"}},"required":["path"],"type":"object"},"strict":false,"type":"function"}],"top_logprobs":0,"top_p":0.98,"truncation":"disabled","usage":null,"user":null},"sequence_number":0,"type":"response.created"}
+
+event: response.in_progress
+data: {"response":{"access_programs":null,"background":false,"completed_at":null,"created_at":1798200000,"error":null,"frequency_penalty":0,"id":"id_1","incomplete_details":null,"input_transformations":[],"instructions":null,"max_output_tokens":1500,"max_tool_calls":null,"metadata":{},"model":"gpt-6.2-sol","moderation":null,"object":"response","output":[],"parallel_tool_calls":true,"presence_penalty":0,"previous_response_id":null,"prompt_cache_retention":"24h","reasoning":{"context":"all_turns","effort":"low","mode":"standard","summary":"detailed"},"safety_identifier":null,"service_tier":"auto","status":"in_progress","store":false,"temperature":1,"text":{"format":{"type":"text"},"verbosity":"medium"},"tool_choice":"auto","tool_usage":{"image_gen":{"input_tokens":0,"input_tokens_details":{"image_tokens":0,"text_tokens":0},"output_tokens":0,"output_tokens_details":{"image_tokens":0,"text_tokens":0},"total_tokens":0},"web_search":{"num_requests":0}},"tools":[{"description":"Returns the text of a file.","name":"read","output_schema":null,"parameters":{"properties":{"path":{"type":"string"}},"required":["path"],"type":"object"},"strict":false,"type":"function"}],"top_logprobs":0,"top_p":0.98,"truncation":"disabled","usage":null,"user":null},"sequence_number":1,"type":"response.in_progress"}
+
+event: response.output_item.added
+data: {"item":{"content":[],"id":"id_2","phase":"final_answer","role":"assistant","status":"in_progress","type":"message"},"output_index":0,"sequence_number":2,"type":"response.output_item.added"}
+
+event: response.content_part.added
+data: {"content_index":0,"item_id":"id_2","output_index":0,"part":{"annotations":[],"logprobs":[],"text":"","type":"output_text"},"sequence_number":3,"type":"response.content_part.added"}
+
+event: response.output_text.delta
+data: {"content_index":0,"delta":"Yes","item_id":"id_2","logprobs":[],"obfuscation":"","output_index":0,"sequence_number":4,"type":"response.output_text.delta"}
+
+event: response.output_text.delta
+data: {"content_index":0,"delta":".","item_id":"id_2","logprobs":[],"obfuscation":"","output_index":0,"sequence_number":5,"type":"response.output_text.delta"}
+
+event: response.output_text.delta
+data: {"content_index":0,"delta":" The","item_id":"id_2","logprobs":[],"obfuscation":"","output_index":0,"sequence_number":6,"type":"response.output_text.delta"}
+
+event: response.output_text.delta
+data: {"content_index":0,"delta":" greatest","item_id":"id_2","logprobs":[],"obfuscation":"","output_index":0,"sequence_number":7,"type":"response.output_text.delta"}
+
+event: response.output_text.delta
+data: {"content_index":0,"delta":" common","item_id":"id_2","logprobs":[],"obfuscation":"","output_index":0,"sequence_number":8,"type":"response.output_text.delta"}
+
+event: response.output_text.delta
+data: {"content_index":0,"delta":" divisor","item_id":"id_2","logprobs":[],"obfuscation":"","output_index":0,"sequence_number":9,"type":"response.output_text.delta"}
+
+event: response.output_text.delta
+data: {"content_index":0,"delta":" of","item_id":"id_2","logprobs":[],"obfuscation":"","output_index":0,"sequence_number":10,"type":"response.output_text.delta"}
+
+event: response.output_text.delta
+data: {"content_index":0,"delta":" ","item_id":"id_2","logprobs":[],"obfuscation":"","output_index":0,"sequence_number":11,"type":"response.output_text.delta"}
+
+event: response.output_text.delta
+data: {"content_index":0,"delta":"107","item_id":"id_2","logprobs":[],"obfuscation":"","output_index":0,"sequence_number":12,"type":"response.output_text.delta"}
+
+event: response.output_text.delta
+data: {"content_index":0,"delta":"1","item_id":"id_2","logprobs":[],"obfuscation":"","output_index":0,"sequence_number":13,"type":"response.output_text.delta"}
+
+event: response.output_text.delta
+data: {"content_index":0,"delta":" and","item_id":"id_2","logprobs":[],"obfuscation":"","output_index":0,"sequence_number":14,"type":"response.output_text.delta"}
+
+event: response.output_text.delta
+data: {"content_index":0,"delta":" ","item_id":"id_2","logprobs":[],"obfuscation":"","output_index":0,"sequence_number":15,"type":"response.output_text.delta"}
+
+event: response.output_text.delta
+data: {"content_index":0,"delta":"462","item_id":"id_2","logprobs":[],"obfuscation":"","output_index":0,"sequence_number":16,"type":"response.output_text.delta"}
+
+event: response.output_text.delta
+data: {"content_index":0,"delta":" is","item_id":"id_2","logprobs":[],"obfuscation":"","output_index":0,"sequence_number":17,"type":"response.output_text.delta"}
+
+event: response.output_text.delta
+data: {"content_index":0,"delta":" **","item_id":"id_2","logprobs":[],"obfuscation":"","output_index":0,"sequence_number":18,"type":"response.output_text.delta"}
+
+event: response.output_text.delta
+data: {"content_index":0,"delta":"21","item_id":"id_2","logprobs":[],"obfuscation":"","output_index":0,"sequence_number":19,"type":"response.output_text.delta"}
+
+event: response.output_text.delta
+data: {"content_index":0,"delta":"**:","item_id":"id_2","logprobs":[],"obfuscation":"","output_index":0,"sequence_number":20,"type":"response.output_text.delta"}
+
+event: response.output_text.delta
+data: {"content_index":0,"delta":" the Eu","item_id":"id_2","logprobs":[],"obfuscation":"","output_index":0,"sequence_number":21,"type":"response.output_text.delta"}
+
+event: response.output_text.delta
+data: {"content_index":0,"delta":"clidean algorithm","item_id":"id_2","logprobs":[],"obfuscation":"","output_index":0,"sequence_number":22,"type":"response.output_text.delta"}
+
+event: response.output_text.delta
+data: {"content_index":0,"delta":" gives successive","item_id":"id_2","logprobs":[],"obfuscation":"","output_index":0,"sequence_number":23,"type":"response.output_text.delta"}
+
+event: response.output_text.delta
+data: {"content_index":0,"delta":" rema","item_id":"id_2","logprobs":[],"obfuscation":"","output_index":0,"sequence_number":24,"type":"response.output_text.delta"}
+
+event: response.output_text.delta
+data: {"content_index":0,"delta":"inders of","item_id":"id_2","logprobs":[],"obfuscation":"","output_index":0,"sequence_number":25,"type":"response.output_text.delta"}
+
+event: response.output_text.delta
+data: {"content_index":0,"delta":" 147","item_id":"id_2","logprobs":[],"obfuscation":"","output_index":0,"sequence_number":26,"type":"response.output_text.delta"}
+
+event: response.output_text.delta
+data: {"content_index":0,"delta":", 21","item_id":"id_2","logprobs":[],"obfuscation":"","output_index":0,"sequence_number":27,"type":"response.output_text.delta"}
+
+event: response.output_text.delta
+data: {"content_index":0,"delta":", and ","item_id":"id_2","logprobs":[],"obfuscation":"","output_index":0,"sequence_number":28,"type":"response.output_text.delta"}
+
+event: response.output_text.delta
+data: {"content_index":0,"delta":"0.\n\n`","item_id":"id_2","logprobs":[],"obfuscation":"","output_index":0,"sequence_number":29,"type":"response.output_text.delta"}
+
+event: response.output_text.delta
+data: {"content_index":0,"delta":"a.txt`","item_id":"id_2","logprobs":[],"obfuscation":"","output_index":0,"sequence_number":30,"type":"response.output_text.delta"}
+
+event: response.output_text.delta
+data: {"content_index":0,"delta":" contains **21","item_id":"id_2","logprobs":[],"obfuscation":"","output_index":0,"sequence_number":31,"type":"response.output_text.delta"}
+
+event: response.output_text.delta
+data: {"content_index":0,"delta":"**, which equals","item_id":"id_2","logprobs":[],"obfuscation":"","output_index":0,"sequence_number":32,"type":"response.output_text.delta"}
+
+event: response.output_text.delta
+data: {"content_index":0,"delta":" that divisor. It","item_id":"id_2","logprobs":[],"obfuscation":"","output_index":0,"sequence_number":33,"type":"response.output_text.delta"}
+
+event: response.output_text.delta
+data: {"content_index":0,"delta":" says it is the","item_id":"id_2","logprobs":[],"obfuscation":"","output_index":0,"sequence_number":34,"type":"response.output_text.delta"}
+
+event: response.output_text.delta
+data: {"content_index":0,"delta":" last file and names","item_id":"id_2","logprobs":[],"obfuscation":"","output_index":0,"sequence_number":35,"type":"response.output_text.delta"}
+
+event: response.output_text.delta
+data: {"content_index":0,"delta":" no other file.","item_id":"id_2","logprobs":[],"obfuscation":"","output_index":0,"sequence_number":36,"type":"response.output_text.delta"}
+
+event: response.output_text.done
+data: {"content_index":0,"item_id":"id_2","logprobs":[],"output_index":0,"sequence_number":37,"text":"Yes. The greatest common divisor of 1071 and 462 is **21**: the Euclidean algorithm gives successive remainders of 147, 21, and 0.\n\n`a.txt` contains **21**, which equals that divisor. It says it is the last file and names no other file.","type":"response.output_text.done"}
+
+event: response.content_part.done
+data: {"content_index":0,"item_id":"id_2","output_index":0,"part":{"annotations":[],"logprobs":[],"text":"Yes. The greatest common divisor of 1071 and 462 is **21**: the Euclidean algorithm gives successive remainders of 147, 21, and 0.\n\n`a.txt` contains **21**, which equals that divisor. It says it is the last file and names no other file.","type":"output_text"},"sequence_number":38,"type":"response.content_part.done"}
+
+event: response.output_item.done
+data: {"item":{"content":[{"annotations":[],"logprobs":[],"text":"Yes. The greatest common divisor of 1071 and 462 is **21**: the Euclidean algorithm gives successive remainders of 147, 21, and 0.\n\n`a.txt` contains **21**, which equals that divisor. It says it is the last file and names no other file.","type":"output_text"}],"id":"id_2","phase":"final_answer","role":"assistant","status":"completed","type":"message"},"output_index":0,"sequence_number":39,"type":"response.output_item.done"}
+
+event: response.completed
+data: {"copilot_usage":{"token_details":[{"batch_size":1000000,"cost_per_batch":200000000000,"model":"gpt-6.2-sol","token_count":156,"token_type":"input"},{"batch_size":1000000,"cost_per_batch":10000000000,"model":"gpt-6.2-sol","token_count":0,"token_type":"cache_read"},{"batch_size":1000000,"cost_per_batch":250000000000,"model":"gpt-6.2-sol","token_count":0,"token_type":"cache_write"},{"batch_size":1000000,"cost_per_batch":1000000000000,"model":"gpt-6.2-sol","token_count":68,"token_type":"output"}],"total_nano_aiu":99200000},"response":{"access_programs":null,"background":false,"completed_at":1798200001,"created_at":1798200000,"error":null,"frequency_penalty":0,"id":"id_1","incomplete_details":null,"input_transformations":[{"action":"removed","id":"id_3","reason":"prefix_mismatch","type":"reasoning"}],"instructions":null,"max_output_tokens":1500,"max_tool_calls":null,"metadata":{},"model":"gpt-6.2-sol","moderation":null,"object":"response","output":[{"content":[{"annotations":[],"logprobs":[],"text":"Yes. The greatest common divisor of 1071 and 462 is **21**: the Euclidean algorithm gives successive remainders of 147, 21, and 0.\n\n`a.txt` contains **21**, which equals that divisor. It says it is the last file and names no other file.","type":"output_text"}],"id":"id_2","phase":"final_answer","role":"assistant","status":"completed","type":"message"}],"parallel_tool_calls":true,"presence_penalty":0,"previous_response_id":null,"prompt_cache_retention":"24h","reasoning":{"context":"all_turns","effort":"low","mode":"standard","summary":"detailed"},"safety_identifier":null,"service_tier":"default","status":"completed","store":false,"temperature":1,"text":{"format":{"type":"text"},"verbosity":"medium"},"tool_choice":"auto","tool_usage":{"image_gen":{"input_tokens":0,"input_tokens_details":{"image_tokens":0,"text_tokens":0},"output_tokens":0,"output_tokens_details":{"image_tokens":0,"text_tokens":0},"total_tokens":0},"web_search":{"num_requests":0}},"tools":[{"description":"Returns the text of a file.","name":"read","output_schema":null,"parameters":{"properties":{"path":{"type":"string"}},"required":["path"],"type":"object"},"strict":false,"type":"function"}],"top_logprobs":0,"top_p":0.98,"truncation":"disabled","usage":{"input_tokens":156,"input_tokens_details":{"cache_write_tokens":0,"cached_tokens":0},"output_tokens":68,"output_tokens_details":{"reasoning_tokens":0},"total_tokens":224},"user":null},"sequence_number":40,"type":"response.completed"}
+

@@ -1,0 +1,39 @@
+[package]
+name = "kedge-models"
+description = "GitHub Copilot sign-in, the model catalogue and the three model APIs"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+kedge-core.workspace = true
+
+async-trait.workspace = true
+base64.workspace = true
+bytes.workspace = true
+flate2.workspace = true
+futures-util.workspace = true
+reqwest = { workspace = true, features = ["http2", "rustls", "system-proxy"] }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tar.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["fs", "io-util", "process", "rt", "sync", "time"] }
+tracing.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "test-util"] }
+
+# Stands in for the Copilot runtime in the tests. It isn't part of Kedge.
+[[bin]]
+name = "fake-copilot-runtime"
+path = "tests/provider/fake_runtime.rs"
+test = false
+doc = false
+
+[lints]
+workspace = true
