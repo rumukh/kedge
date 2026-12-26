@@ -1,0 +1,226 @@
+//! `kedge` in a real terminal, with someone typing.
+
+use std::{
+    io::{Read, Write},
+    num::NonZero,
+    sync::{Arc, Mutex},
+    thread,
+    time::{Duration, Instant},
+};
+
+use kedge_tests::script::{Step, call, prompt, say};
+use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
+use serde_json::json;
+use vt100::Parser;
+
+use crate::rig::{CLI, Rig, wait_until};
+
+const UP: &str = "\x1b[A";
+const CTRL_C: &str = "\x03";
+const CTRL_D: &str = "\x04";
+
+const ROWS: NonZero<u16> = NonZero::new(40).unwrap();
+const COLUMNS: NonZero<u16> = NonZero::new(160).unwrap();
+
+struct Terminal {
+    screen: Arc<Mutex<Parser>>,
+    /// Everything that has arrived, for when a test fails.
+    raw: Arc<Mutex<String>>,
+    keys: Arc<Mutex<Box<dyn Write + Send>>>,
+    child: Box<dyn Child + Send + Sync>,
+    /// The program loses its terminal with this.
+    _master: Box<dyn MasterPty + Send>,
+}
+
+impl Terminal {
+    fn start(rig: &Rig, arguments: &[&str]) -> Self {
+        let size = PtySize {
+            rows: ROWS.get(),
+            cols: COLUMNS.get(),
+            ..PtySize::default()
+        };
+        let pair = native_pty_system().openpty(size).unwrap();
+        let mut command = CommandBuilder::new(CLI);
+        command.args(arguments);
+        command.cwd(rig.project());
+        command.env("TERM", "xterm-256color");
+        for (name, value) in rig.environment() {
+            command.env(name, value);
+        }
+        let child = pair.slave.spawn_command(command).unwrap();
+        drop(pair.slave);
+
+        let screen = Arc::new(Mutex::new(Parser::new(ROWS, COLUMNS, 1000)));
+        let keys = Arc::new(Mutex::new(pair.master.take_writer().unwrap()));
+        let raw = Arc::new(Mutex::new(String::new()));
+        let mut output = pair.master.try_clone_reader().unwrap();
+        thread::spawn({
+            let (screen, keys, raw) = (screen.clone(), keys.clone(), raw.clone());
+            move || {
+                let mut buffer = [0; 4096];
+                while let Ok(count @ 1..) = output.read(&mut buffer) {
+                    let bytes = &buffer[..count];
+                    let text = format!("{:?}\n", String::from_utf8_lossy(bytes));
+                    raw.lock().unwrap().push_str(&text);
+                    let mut screen = screen.lock().unwrap();
+                    screen.process(bytes);
+                    // Windows wants to know where the cursor is before it starts.
+                    if bytes.windows(4).any(|it| it == b"\x1b[6n") {
+                        let (row, column) = screen.screen().cursor_position();
+                        let answer = format!("\x1b[{};{}R", row + 1, column + 1);
+                        keys.lock().unwrap().write_all(answer.as_bytes()).unwrap();
+                    }
+                }
+            }
+        });
+        Self {
+            screen,
+            raw,
+            keys,
+            child,
+            _master: pair.master,
+        }
+    }
+
+    fn press(&self, keys: &str) {
+        let mut writer = self.keys.lock().unwrap();
+        writer.write_all(keys.as_bytes()).unwrap();
+        writer.flush().unwrap();
+    }
+
+    /// The lines that aren't empty.
+    fn lines(&self) -> Vec<String> {
+        let screen = self.screen.lock().unwrap();
+        let text = screen.screen().contents();
+        let lines = text.lines().map(|line| line.trim_end().to_owned());
+        lines.filter(|line| !line.is_empty()).collect()
+    }
+
+    /// Waits until the last lines look like this. Only their starts count.
+    fn ends_with(&self, expected: &[&str]) {
+        let start = Instant::now();
+        loop {
+            let lines = self.lines();
+            let last = &lines[lines.len().saturating_sub(expected.len())..];
+            let mut pairs = last.iter().zip(expected);
+            if last.len() == expected.len() && pairs.all(|(line, start)| line.starts_with(start)) {
+                return;
+            }
+            assert!(
+                start.elapsed().as_secs() < 30,
+                "expected {expected:#?} at the end of\n{}\n\n{}",
+                lines.join("\n"),
+                self.raw.lock().unwrap()
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn wait_for_end(&mut self) -> u32 {
+        self.child.wait().unwrap().exit_code()
+    }
+}
+
+impl Drop for Terminal {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+    }
+}
+
+#[test]
+fn the_agent_speaks_while_the_user_writes() {
+    let rig = Rig::new();
+    let mut terminal = Terminal::start(&rig, &[]);
+    terminal.ends_with(&["New session in ", "/help shows what you can do.", ">"]);
+
+    // The text has five lines, and each comes in several pieces.
+    let text = "One.\nTwo.\nThree.\nFour.\nFive.\n";
+    let slow = Step {
+        say: text.into(),
+        pieces: 15,
+        pause: 100,
+        ..call("run", json!({ "id": "a", "ms": 60_000 }))
+    };
+    let prompt = prompt("Speak", &[slow]).replace('\n', "\\\r");
+    terminal.press(&format!("{prompt}\r"));
+    terminal.ends_with(&["One.", ">"]);
+    terminal.press("I'm still wri");
+    terminal.ends_with(&["One.", "Two.", "Three.", "> I'm still wri"]);
+    terminal.press("ting");
+    terminal.ends_with(&["Five.", "- Run a", "> I'm still writing"]);
+
+    // It steers the agent, and stays above what comes later.
+    terminal.press("\r");
+    terminal.ends_with(&[
+        "> I'm still writing",
+        "The agent gets this at its next step.",
+        ">",
+    ]);
+    // The first Ctrl+C is for the agent, and the others for this program.
+    wait_until("the command", || rig.ledger().contains_key("a"));
+    terminal.press(CTRL_C);
+    terminal.ends_with(&["- Run a was ended.", "Stopped.", ">"]);
+    terminal.press("/waiting\r");
+    terminal.ends_with(&["1. I'm still writing (steers)", ">"]);
+    terminal.press("/remove 1\r");
+    terminal.press(CTRL_C);
+    terminal.ends_with(&["Press Ctrl+C again to leave.", ">"]);
+    terminal.press(CTRL_C);
+    assert_eq!(terminal.wait_for_end(), 0);
+    assert_eq!(rig.ledger()["a"], (1, 0));
+
+    // The next one knows what was written before.
+    let mut terminal = Terminal::start(&rig, &["open", "last"]);
+    terminal.ends_with(&["/help shows what you can do.", ">"]);
+    terminal.press(UP);
+    terminal.ends_with(&["> /remove 1"]);
+    terminal.press(UP);
+    terminal.ends_with(&["> /waiting"]);
+    terminal.press(UP);
+    terminal.ends_with(&["> I'm still writing"]);
+    terminal.press("!\r");
+    terminal.ends_with(&[
+        "> I'm still writing!",
+        "Deterministic echo: I'm still writing!",
+        ">",
+    ]);
+    terminal.press(CTRL_D);
+    assert_eq!(terminal.wait_for_end(), 0);
+}
+
+#[test]
+fn a_single_command_asks_the_user_in_a_terminal() {
+    let rig = Rig::new();
+    let write = |name: &str| call("write", json!({ "path": name, "content": "new" }));
+    let text = prompt(
+        "Write",
+        &[write("a.txt"), write("b.txt"), say("That's it.")],
+    );
+    let mut terminal = Terminal::start(&rig, &["new", &text]);
+    terminal.ends_with(&[
+        "? Write a.txt",
+        "  {",
+        "  Needs",
+        "  Allow it? y, or n and why:",
+    ]);
+    terminal.press("what?\r");
+    terminal.ends_with(&["  Allow it?", "  Allow it?"]);
+    terminal.press("y\r");
+    terminal.ends_with(&[
+        "? Write b.txt",
+        "  {",
+        "  Needs",
+        "  Allow it? y, or n and why:",
+    ]);
+    // Somebody else may answer first.
+    let mut other = rig.kedge(&["deny", "last"]);
+    assert!(other.output().unwrap().status.success());
+    terminal.ends_with(&[
+        "Somebody else has answered.",
+        "- Write b.txt wasn't",
+        "That's it.",
+    ]);
+    assert_eq!(terminal.wait_for_end(), 0);
+    let exists = |name| rig.project().join(name).exists();
+    assert_eq!(["a.txt", "b.txt"].map(exists), [true, false]);
+}

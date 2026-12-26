@@ -2,12 +2,14 @@
 
 use std::{
     collections::BTreeMap,
+    ffi::OsStr,
     fs,
     future::Future,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{Mutex, PoisonError},
-    time::Duration,
+    thread,
+    time::{Duration, Instant},
 };
 
 use ahp_types::{
@@ -75,15 +77,19 @@ impl Rig {
         self.host.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    pub fn environment(&self) -> [(&str, &OsStr); 5] {
+        [
+            ("KEDGE_FOLDER", self.place.folder.as_os_str()),
+            ("KEDGE_PIPE", self.place.pipe.as_os_str()),
+            ("KEDGE_HOST", HOST.as_ref()),
+            ("KEDGE_TEST_PROBE", PROBE.as_ref()),
+            ("KEDGE_LOG", "debug".as_ref()),
+        ]
+    }
+
     fn command_for(&self, program: &str) -> Command {
         let mut command = Command::new(program);
-        command
-            .env("KEDGE_FOLDER", &self.place.folder)
-            .env("KEDGE_PIPE", &self.place.pipe)
-            .env("KEDGE_HOST", HOST)
-            .env("KEDGE_TEST_PROBE", PROBE)
-            .env("KEDGE_LOG", "debug")
-            .stdin(Stdio::null());
+        command.envs(self.environment()).stdin(Stdio::null());
         hide_window(&mut command);
         command
     }
@@ -181,7 +187,7 @@ impl Drop for Rig {
             let _ = host.wait();
         }
         self.kill_started_hosts();
-        if std::thread::panicking() {
+        if thread::panicking() {
             let log = self.log();
             let lines: Vec<&str> = log.lines().collect();
             let last = &lines[lines.len().saturating_sub(40)..];
@@ -438,6 +444,15 @@ pub async fn eventually<T, F: Future<Output = Option<T>>>(
     match timeout(PATIENCE, looking).await {
         Ok(found) => found,
         Err(_) => panic!("waited too long for {what}"),
+    }
+}
+
+/// The same for tests that only use processes.
+pub fn wait_until(what: &str, mut look: impl FnMut() -> bool) {
+    let start = Instant::now();
+    while !look() {
+        assert!(start.elapsed() < PATIENCE, "waited too long for {what}");
+        thread::sleep(Duration::from_millis(10));
     }
 }
 

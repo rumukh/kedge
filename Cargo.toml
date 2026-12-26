@@ -30,6 +30,7 @@ bytes = "1"
 clap = { version = "4.6", features = ["derive"] }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 jiff = { version = "0.2", default-features = false, features = ["std"] }
+portable-pty = "0.9"
 rusqlite = { version = "0.44", features = ["bundled"] }
 rustix = { version = "1", default-features = false, features = ["std"] }
 rustyline = { version = "19", default-features = false, features = ["with-file-history"] }
@@ -44,4 +45,5 @@ tokio-util = "0.7"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["env-filter", "fmt", "std"] }
 uuid = { version = "1", features = ["serde", "v7"] }
+vt100 = "0.18"
 windows-sys = "0.101"

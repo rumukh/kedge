@@ -3,14 +3,12 @@
 use std::{
     io::Write,
     process::{Child, Command, Stdio},
-    thread,
-    time::{Duration, Instant},
 };
 
 use kedge_tests::script::{self, Failure, Step, call, prompt, say};
 use serde_json::{Value, json};
 
-use crate::rig::Rig;
+use crate::rig::{Rig, wait_until};
 
 /// What a run of `kedge` has left behind.
 #[derive(Debug)]
@@ -75,14 +73,6 @@ fn chat(rig: &Rig, session: &str, prompts: impl Iterator<Item = String>) {
 
 fn new_session(rig: &Rig) -> String {
     fine(rig, &["new"]).trim().to_owned()
-}
-
-fn eventually(what: &str, mut look: impl FnMut() -> bool) {
-    let start = Instant::now();
-    while !look() {
-        assert!(start.elapsed().as_secs() < 60, "waited too long for {what}");
-        thread::sleep(Duration::from_millis(20));
-    }
 }
 
 /// A command that runs until it's stopped.
@@ -284,10 +274,10 @@ fn exit_codes_say_how_it_ended() {
 
     // Stopped, and what waited still waits.
     let first = start(&mut rig.kedge(&["prompt", &session, &prompt("Long", &[long("long")])]));
-    eventually("the command", || rig.ledger().contains_key("long"));
+    wait_until("the command", || rig.ledger().contains_key("long"));
     let next = start(&mut rig.kedge(&["prompt", &session, "--id", "next", "Next"]));
     let queue = || fine(&rig, &["queue", &session]);
-    eventually("the queue", || queue() == "1. Next\n");
+    wait_until("the queue", || queue() == "1. Next\n");
     fine(&rig, &["stop", &session]);
     let first = end(first);
     assert_eq!(first.code, 5, "{first:?}");
@@ -336,7 +326,7 @@ fn prompts_wait_in_a_queue() {
     let run = call("run", json!({ "id": "a" }));
     let text = prompt("Work", &[run, say("Halfway."), say("Never said")]);
     let id = fine(&rig, &["prompt", &session, "--no-wait", &text]);
-    eventually("the command", || rig.ledger().contains_key("a"));
+    wait_until("the command", || rig.ledger().contains_key("a"));
 
     let send = |arguments: &[&str]| {
         let all = [&["prompt", &session, "--no-wait"], arguments].concat();
@@ -480,7 +470,7 @@ fn models_can_be_chosen() {
 fn signing_in_shows_a_code() {
     let rig = Rig::new();
     let state = || json(&rig, &["status"])["host"]["signIn"].take();
-    eventually("the account", || state()["state"] == "signedOut");
+    wait_until("the account", || state()["state"] == "signedOut");
     let shown = fine(&rig, &["sign-in"]);
     assert_eq!(
         shown,
@@ -507,7 +497,7 @@ fn a_client_outlives_its_host() {
         say("All done."),
     ];
     let client = start(&mut rig.kedge(&["prompt", &session, &prompt("Work", &steps)]));
-    eventually("the second command", || rig.ledger().contains_key("during"));
+    wait_until("the second command", || rig.ledger().contains_key("during"));
     assert_eq!(rig.kill_started_hosts(), 1);
 
     let done = end(client);
@@ -581,7 +571,7 @@ fn a_talk_can_do_everything() {
     ];
     let client = start_talk(&rig, &["open", &session], &lines);
     let queue = || fine(&rig, &["queue", &session]);
-    eventually("the queue", || queue() == "1. Faster (steers)\n2. Later\n");
+    wait_until("the queue", || queue() == "1. Faster (steers)\n2. Later\n");
     rig.release("x");
     let done = end(client);
     assert_eq!(done.code, 0, "{done:?}");
@@ -665,7 +655,7 @@ fn an_impatient_user_can_leave() {
     let session = new_session(&rig);
     let text = prompt("Long", &[call("run", json!({ "id": "a", "ms": 1_000 }))]);
     let client = start(&mut rig.kedge(&["prompt", &session, &text]));
-    eventually("the command", || rig.ledger().contains_key("a"));
+    wait_until("the command", || rig.ledger().contains_key("a"));
     let sent = Command::new("kill")
         .args(["-INT", &client.id().to_string()])
         .status();

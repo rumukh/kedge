@@ -6,3 +6,4 @@ mod connections;
 mod raw;
 mod rig;
 mod sessions;
+mod terminal;
