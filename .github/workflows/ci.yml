@@ -33,6 +33,12 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
+      # The last line of the speed budgets in docs/design.md. One system is enough.
+      - name: 10,000 sessions with injected failures
+        if: runner.os == 'Linux'
+        env:
+          KEDGE_RUNS: 10000
+        run: cargo test -p kedge-store --test simulation --locked nothing_is_lost
 
   checks:
     if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name != github.repository
