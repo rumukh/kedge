@@ -1,0 +1,269 @@
+//! The connection to the host, and a copy of what it shows.
+
+use std::{collections::VecDeque, env, path::PathBuf, pin::pin};
+
+use ahp_types::{
+    actions::StateAction,
+    commands::ListSessionsResult,
+    common::ROOT_RESOURCE_URI,
+    errors::ahp_error_codes::SESSION_ALREADY_EXISTS,
+    state::{ChatState, SessionModelInfo, SessionState, SessionSummary, Turn},
+};
+use kedge_link::{
+    client::{Client, Event, Failure, HostProgram, Options},
+    extension::{Dispatched, HOST, HostState},
+    mirror::Mirror,
+    place::Place,
+};
+use serde::{Serialize, de::DeserializeOwned};
+use serde_json::{Value, json};
+use tokio::sync::mpsc::UnboundedReceiver;
+
+/// Why something didn't work, for the user.
+pub type Result<T> = std::result::Result<T, String>;
+
+pub struct Link {
+    client: Client,
+    mirror: Mirror,
+    events: UnboundedReceiver<Event>,
+    /// What happened while we were waiting for an answer.
+    missed: VecDeque<Event>,
+    /// If no host can be reached, a script wants to know at once. A person can do something about
+    /// it, and then it goes on.
+    pub is_patient: bool,
+}
+
+/// A session and its only chat.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Talk {
+    pub session: String,
+    pub chat: String,
+}
+
+impl Talk {
+    /// Every session of Kedge has a chat with the same name.
+    pub fn new(session: &str) -> Self {
+        let name = session.split_once(":/").map_or(session, |(_, name)| name);
+        Self {
+            session: format!("ahp-session:/{name}"),
+            chat: format!("ahp-chat:/{name}"),
+        }
+    }
+
+    pub fn id(&self) -> &str {
+        self.session.split_once(":/").map_or("", |(_, name)| name)
+    }
+}
+
+impl Link {
+    /// If there's no host, this starts one.
+    pub async fn connect() -> Result<Self> {
+        let place = Place::from_env().map_err(|error| error.to_string())?;
+        let host = HostProgram {
+            path: host_program()?,
+            arguments: Vec::new(),
+        };
+        Self::connect_to(place, Some(host)).await
+    }
+
+    pub async fn connect_to(place: Place, host: Option<HostProgram>) -> Result<Self> {
+        let options = Options {
+            place,
+            name: "kedge-cli".into(),
+            version: env!("CARGO_PKG_VERSION").into(),
+            host,
+        };
+        let (client, events) = Client::connect(options).await?;
+        let mut link = Self {
+            client,
+            mirror: Mirror::default(),
+            events,
+            missed: VecDeque::new(),
+            is_patient: false,
+        };
+        // Both come with the connection.
+        link.until(|mirror| (mirror.root.is_some() && mirror.host.is_some()).then_some(()))
+            .await?;
+        Ok(link)
+    }
+
+    /// The next thing that happens. It's already in the mirror.
+    pub async fn next(&mut self) -> Result<Event> {
+        let event = match self.missed.pop_front() {
+            Some(event) => event,
+            None => {
+                let event = self.events.recv().await;
+                self.take_in(event)?
+            }
+        };
+        match event {
+            Event::NoHost(problem) if !self.is_patient => Err(problem),
+            event => Ok(event),
+        }
+    }
+
+    fn take_in(&mut self, event: Option<Event>) -> Result<Event> {
+        let event = event.ok_or("The connection to the host was closed.")?;
+        self.mirror.apply(&event);
+        Ok(event)
+    }
+    /// Waits until another host has answered than before.
+    pub async fn restart(&mut self) {
+        while let Ok(event) = self.next().await {
+            if let Event::Connected {
+                restarted: true, ..
+            } = event
+            {
+                return;
+            }
+        }
+        std::future::pending().await
+    }
+
+    pub async fn until<T>(&mut self, look: impl Fn(&Mirror) -> Option<T>) -> Result<T> {
+        loop {
+            if let Some(found) = look(&self.mirror) {
+                return Ok(found);
+            }
+            self.next().await?;
+        }
+    }
+
+    /// Waits for an answer. Everything that led to it is in the mirror when this returns.
+    async fn hear<T>(
+        &mut self,
+        answer: impl Future<Output = std::result::Result<T, Failure>>,
+    ) -> Result<std::result::Result<T, Failure>> {
+        let mut answer = pin!(answer);
+        let answer = loop {
+            tokio::select! {
+                // If the host ends right after it, the answer still counts.
+                biased;
+                answer = &mut answer => break answer,
+                event = self.events.recv() => match self.take_in(event)? {
+                    // The user is waiting for the answer, too, and should know why there's none.
+                    Event::NoHost(problem) if self.is_patient => eprintln!("! {problem}"),
+                    Event::NoHost(problem) => return Err(problem),
+                    event => self.missed.push_back(event),
+                }
+            }
+        };
+        while let Ok(event) = self.events.try_recv() {
+            let event = self.take_in(Some(event))?;
+            self.missed.push_back(event);
+        }
+        Ok(answer)
+    }
+    pub async fn request<R: DeserializeOwned>(
+        &mut self,
+        method: &str,
+        params: impl Serialize,
+    ) -> Result<R> {
+        let client = self.client.clone();
+        let answer = self.hear(client.request(method, params)).await?;
+        answer.map_err(|failure| failure.to_string())
+    }
+
+    /// Asks something about the host itself.
+    pub async fn ask_host(&mut self, method: &str) -> Result<Value> {
+        self.request(method, json!({ "channel": HOST })).await
+    }
+
+    pub async fn act(&mut self, channel: &str, action: Value) -> Result<Dispatched> {
+        let action: StateAction =
+            serde_json::from_value(action).map_err(|error| error.to_string())?;
+        let client = self.client.clone();
+        let done = self.hear(client.dispatch(channel, &action)).await?;
+        done.map_err(|failure| failure.to_string())
+    }
+
+    pub async fn create(&mut self, talk: &Talk, folder: &str) -> Result<()> {
+        let params = json!({ "channel": talk.session, "workingDirectories": [folder] });
+        let client = self.client.clone();
+        match self.hear(client.request("createSession", params)).await? {
+            // Nobody else knows this name, so it was us, before the connection broke.
+            Err(failure) if failure.code() == Some(SESSION_ALREADY_EXISTS) => Ok(()),
+            done => done
+                .map(|_: Value| ())
+                .map_err(|failure| failure.to_string()),
+        }
+    }
+
+    /// Follows a session with its latest turns.
+    pub async fn open(&mut self, talk: &Talk, turns: u32) -> Result<()> {
+        let client = self.client.clone();
+        for (channel, turns) in [(&talk.session, None), (&talk.chat, Some(turns))] {
+            let open = self.hear(client.subscribe(channel, turns)).await?;
+            open.map_err(|failure| failure.to_string())?;
+        }
+        self.chat(talk).map(drop)
+    }
+    pub fn close(&mut self, talk: &Talk) {
+        for channel in [&talk.session, &talk.chat] {
+            self.client.unsubscribe(channel);
+        }
+        self.mirror.sessions.remove(&talk.session);
+        self.mirror.chats.remove(&talk.chat);
+    }
+
+    /// Loads older turns of an open chat. Returns false if there are none.
+    pub async fn load_more(&mut self, talk: &Talk) -> Result<bool> {
+        let Some(cursor) = self.chat(talk)?.turns_next_cursor.clone() else {
+            return Ok(false);
+        };
+        let params = json!({ "channel": talk.chat, "cursor": cursor });
+        self.request::<Value>("fetchTurns", params).await?;
+        Ok(true)
+    }
+
+    /// Looks for a turn, however old it is.
+    pub async fn find_turn(&mut self, talk: &Talk, id: &str) -> Result<Option<Turn>> {
+        loop {
+            let turns = &self.chat(talk)?.turns;
+            if let Some(turn) = turns.iter().find(|turn| turn.id == id) {
+                return Ok(Some(turn.clone()));
+            }
+            if !self.load_more(talk).await? {
+                return Ok(None);
+            }
+        }
+    }
+
+    pub fn chat(&self, talk: &Talk) -> Result<&ChatState> {
+        let chat = self.mirror.chats.get(&talk.chat);
+        chat.ok_or_else(|| "The session was deleted.".into())
+    }
+
+    pub fn session(&self, talk: &Talk) -> Result<&SessionState> {
+        let session = self.mirror.sessions.get(&talk.session);
+        session.ok_or_else(|| "The session was deleted.".into())
+    }
+
+    pub fn host(&self) -> &HostState {
+        self.mirror
+            .host
+            .as_ref()
+            .expect("it came with the connection")
+    }
+
+    pub fn models(&self) -> &[SessionModelInfo] {
+        let root = self.mirror.root.as_ref();
+        let agent = root.and_then(|root| root.agents.first());
+        agent.map_or(&[], |agent| &agent.models)
+    }
+
+    pub async fn list(&mut self) -> Result<Vec<SessionSummary>> {
+        let params = json!({ "channel": ROOT_RESOURCE_URI });
+        let list: ListSessionsResult = self.request("listSessions", params).await?;
+        Ok(list.items)
+    }
+}
+
+/// The host is installed next to this program.
+fn host_program() -> Result<PathBuf> {
+    if let Some(path) = env::var_os("KEDGE_HOST").filter(|path| !path.is_empty()) {
+        return Ok(path.into());
+    }
+    let program = env::current_exe().map_err(|error| error.to_string())?;
+    Ok(program.with_file_name(format!("kedge-host{}", env::consts::EXE_SUFFIX)))
+}

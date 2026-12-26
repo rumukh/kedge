@@ -3,6 +3,7 @@
 //! They start real hosts and clients as separate processes, each in a temporary folder of its
 //! own. Only the model, the account and the tools are fake.
 
+pub mod hosts;
 pub mod ledger;
 pub mod script;
 pub mod tools;

@@ -29,7 +29,8 @@ use futures_util::{
 };
 use kedge_core::id::SessionId;
 use kedge_link::{
-    extension::{self, Resume, TrustFolder, UseModel},
+    extension::{self, Dispatched, Resume, TrustFolder, UseModel},
+    files,
     pipe::{Lines, Stream},
 };
 use serde::Serialize;
@@ -47,7 +48,7 @@ use crate::{
     catalogue, content,
     host::Host,
     hub::{ConnectionId, Outbox, Outgoing, Reply, outbox},
-    models::PROVIDER,
+    models::{self, PROVIDER},
     names::{self, Channel},
     rpc::{self, Fault, Frame, Incoming, RequestId},
     session::{Job, Part, Subscriber},
@@ -60,7 +61,7 @@ pub const LONGEST_MESSAGE: usize = 128 * 1024 * 1024;
 const LONGEST_WRITE: Duration = Duration::from_secs(30);
 
 /// How long the last messages may take when the connection ends.
-const LONGEST_GOODBYE: Duration = Duration::from_secs(2);
+pub const LONGEST_GOODBYE: Duration = Duration::from_secs(2);
 
 pub enum Source {
     Pipe(Lines<ReadHalf<Stream>>),
@@ -136,6 +137,7 @@ impl Target {
 
 /// Serves a client until one of the two goes away.
 pub async fn serve(host: Arc<Host>, (mut source, target): (Source, Target)) {
+    let _connected = host.connections.token();
     let end = host.stop.child_token();
     let (outbox, outgoing) = outbox(end.clone());
     let writer = tokio::spawn(write(outgoing, target, end.clone()));
@@ -321,12 +323,19 @@ impl Client {
             }
             extension::USE_MODEL => {
                 let params: UseModel = rpc::params(params)?;
-                let Some(Channel::Chat(name)) = Channel::parse(&params.channel) else {
-                    return Err(no_channel());
-                };
-                if let Some(reply) = reply.take() {
-                    let job = Job::UseModel(params.model, reply);
-                    host.sessions.send(&host, names::session_id(name), job);
+                match Channel::parse(&params.channel) {
+                    Some(Channel::Chat(name)) => {
+                        if let Some(reply) = reply.take() {
+                            let job = Job::UseModel(params.model, reply);
+                            host.sessions.send(&host, names::session_id(name), job);
+                        }
+                    }
+                    Some(Channel::Host) => answer_later(&self.host, reply, move || {
+                        let known = host.remembered.get().models;
+                        host.prefer(models::choose(&params.model, &known)?);
+                        Ok(Dispatched { already: false })
+                    }),
+                    _ => return Err(no_channel()),
                 }
             }
             extension::SIGN_IN => {
@@ -446,7 +455,7 @@ impl Client {
                     false => PathStyle::Posix,
                 }),
             }),
-            default_directory: home.map(|home| names::file_uri(&home)),
+            default_directory: home.map(|home| files::uri(&home)),
             completion_trigger_characters: None,
             terminal_command_prefix: None,
             telemetry: None,
@@ -635,7 +644,7 @@ impl Client {
         }
         let folder = params.working_directories.iter().flatten().next();
         let folder = folder.map(|uri| {
-            names::file_path(uri).ok_or_else(|| {
+            files::path(uri).ok_or_else(|| {
                 Fault::invalid(format!("This isn't a folder on this computer: {uri}"))
             })
         });

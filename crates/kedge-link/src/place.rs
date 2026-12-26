@@ -1,8 +1,12 @@
 //! Where a host keeps its data, and where its clients find it.
 
 use std::{
-    env, fs, io,
+    env,
+    fs::{self, TryLockError},
+    io,
     path::{Path, PathBuf},
+    thread,
+    time::{Duration, Instant},
 };
 
 /// The folder decides the name of the pipe. So hosts with different folders, such as the ones that
@@ -44,6 +48,24 @@ impl Place {
 
     pub fn logs(&self) -> PathBuf {
         self.folder.join("logs")
+    }
+
+    /// Waits until no host uses the folder. Returns false if that takes too long. Blocks.
+    pub fn wait_until_unused(&self, patience: Duration) -> io::Result<bool> {
+        // A host keeps this file locked for as long as it lives.
+        let lock = match fs::File::open(self.folder.join("lock")) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(true),
+            lock => lock?,
+        };
+        let start = Instant::now();
+        loop {
+            match lock.try_lock_shared() {
+                Ok(()) => return Ok(true),
+                Err(TryLockError::Error(error)) => return Err(error),
+                Err(TryLockError::WouldBlock) if start.elapsed() > patience => return Ok(false),
+                Err(TryLockError::WouldBlock) => thread::sleep(Duration::from_millis(10)),
+            }
+        }
     }
 }
 

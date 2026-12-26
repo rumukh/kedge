@@ -5,7 +5,10 @@ use ahp_types::{
     state::{Message, ProjectInfo, SessionChatSummary, SessionStatus, SessionSummary},
 };
 use kedge_core::agent::Status;
-use kedge_link::extension::{self, SessionExtra};
+use kedge_link::{
+    extension::{self, SessionExtra},
+    files,
+};
 use kedge_store::{Listed, SessionInfo};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -77,7 +80,7 @@ pub fn status(status: Status, read: bool, archived: bool) -> u32 {
 pub fn project(info: &SessionInfo) -> ProjectInfo {
     let name = info.folder.file_name().unwrap_or(info.folder.as_os_str());
     ProjectInfo {
-        uri: names::file_uri(&info.folder),
+        uri: files::uri(&info.folder),
         display_name: name.to_string_lossy().into_owned(),
     }
 }
@@ -92,7 +95,7 @@ pub fn summary(info: &SessionInfo, marks: &Marks, activity: Option<String>) -> S
         activity,
         origin: None,
         project: Some(project(info)),
-        working_directories: Some(vec![names::file_uri(&info.folder)]),
+        working_directories: Some(vec![files::uri(&info.folder)]),
         annotations: None,
         resource: names::session_uri(&name),
         created_at: names::time(info.created),

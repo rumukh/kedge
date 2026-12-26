@@ -9,6 +9,9 @@ repository.workspace = true
 publish.workspace = true
 
 [[bin]]
+name = "kedge-test-cli"
+
+[[bin]]
 name = "kedge-test-host"
 
 [[bin]]
@@ -17,12 +20,19 @@ name = "kedge-test-probe"
 [dependencies]
 async-trait.workspace = true
 futures-util.workspace = true
+kedge-cli.workspace = true
 kedge-core.workspace = true
 kedge-host.workspace = true
 kedge-link.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, features = ["fs", "io-util", "macros", "process", "time"] }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true, features = ["process"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_Threading"] }
 
 [dev-dependencies]
 ahp-types.workspace = true

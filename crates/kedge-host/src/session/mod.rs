@@ -28,7 +28,7 @@ use kedge_core::{
     agent::Input,
     id::{ExecutionId, SessionId},
 };
-use kedge_link::extension::Dispatched;
+use kedge_link::{extension::Dispatched, files};
 use kedge_store::{NewSession, StoreError};
 use serde_json::Value;
 use tokio::sync::oneshot;
@@ -42,7 +42,6 @@ use crate::{
     names,
     rpc::Fault,
     sessions::{Inbox, Pulse},
-    settings,
 };
 
 /// A session that nobody watches is closed after this long without work.
@@ -329,7 +328,7 @@ impl Actor {
         let host = self.host.clone();
         let folder = folder.or_else(std::env::home_dir);
         let folder = folder.ok_or_else(|| Fault::invalid("The session needs a folder."))?;
-        let folder = settings::real_path(&folder)
+        let folder = files::real_path(&folder)
             .ok()
             .filter(|folder| folder.is_dir())
             .ok_or_else(|| Fault::invalid(format!("There's no folder {}.", folder.display())))?;

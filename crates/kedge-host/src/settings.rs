@@ -10,6 +10,8 @@ use std::{
 };
 
 use kedge_core::{agent::ModelChoice, model::ModelInfo};
+#[cfg(test)]
+use kedge_link::files::real_path;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 /// Changed only by the user, and read when the host starts.
@@ -86,16 +88,11 @@ impl Remembered {
     }
 
     /// Whether the user trusts this folder or one above it. It has to be written like the ones
-    /// from [`real_path`].
+    /// from [`real_path`](kedge_link::files::real_path).
     pub fn is_trusted(&self, folder: &Path) -> bool {
         let trusted = &self.lock().trusted_folders;
         trusted.iter().any(|trusted| is_within(folder, trusted))
     }
-}
-
-/// The one true spelling of a path, without links. Blocks.
-pub fn real_path(path: &Path) -> io::Result<PathBuf> {
-    fs::canonicalize(path).map(kedge_link::place::without_prefix)
 }
 
 fn is_within(folder: &Path, parent: &Path) -> bool {

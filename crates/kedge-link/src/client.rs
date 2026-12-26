@@ -64,6 +64,10 @@ const LONGEST_START: Duration = Duration::from_secs(60);
 /// A host that doesn't answer the first message for this long is as good as gone.
 const LONGEST_HELLO: Duration = Duration::from_secs(60);
 
+/// A host that's about to end may still accept a connection, only to drop it. After this long
+/// it's something else.
+const LONGEST_TROUBLE: Duration = Duration::from_secs(5);
+
 /// Snapshots of long chats can be huge.
 const LONGEST_MESSAGE: usize = 2 * 1024 * 1024 * 1024 - 2;
 
@@ -482,6 +486,19 @@ impl Driver {
     /// Finds or starts a host, picks up where the last connection ended, and sends again what has
     /// no answer.
     async fn connect(&mut self) -> Result<Connection, String> {
+        let start = Instant::now();
+        loop {
+            match self.try_connect().await {
+                Err(Problem::Passing(_)) if start.elapsed() < LONGEST_TROUBLE => {
+                    sleep(Duration::from_millis(10)).await;
+                }
+                Err(Problem::Passing(problem) | Problem::Lasting(problem)) => return Err(problem),
+                Ok(connection) => return Ok(connection),
+            }
+        }
+    }
+
+    async fn try_connect(&mut self) -> Result<Connection, Problem> {
         let stream = reach(&self.options).await?;
         let (read, write) = tokio::io::split(stream);
         let mut connection = Connection {
@@ -489,9 +506,8 @@ impl Driver {
             write,
         };
         let hello = timeout(LONGEST_HELLO, self.greet(&mut connection));
-        hello
-            .await
-            .map_err(|_| "The host doesn't answer.".to_owned())??;
+        let silent = |_| Problem::Lasting("The host doesn't answer.".into());
+        hello.await.map_err(silent)??;
         for (id, open) in &self.open {
             if !send(&mut connection, &open.message(*id)).await {
                 break;
@@ -500,19 +516,23 @@ impl Driver {
         Ok(connection)
     }
 
-    async fn greet(&mut self, connection: &mut Connection) -> Result<(), String> {
+    async fn greet(&mut self, connection: &mut Connection) -> Result<(), Problem> {
         let (method, params) = self.greeting();
         let message = json!({ "jsonrpc": "2.0", "id": 0, "method": method, "params": params });
         let is_sent = send(connection, &message).await;
         let line = match connection.lines.next().await {
             Ok(Some(line)) if is_sent => line,
-            Ok(_) => return Err("The host closed the connection.".into()),
-            Err(error) => return Err(format!("The connection to the host broke: {error}")),
+            Ok(_) => return Err(Problem::Passing("The host closed the connection.".into())),
+            Err(error) => {
+                let problem = format!("The connection to the host broke: {error}.");
+                return Err(Problem::Passing(problem));
+            }
         };
-        let strange = |error| format!("The host answered something strange: {error}");
+        let strange =
+            |error| Problem::Lasting(format!("The host answered something strange: {error}."));
         let answer: Message = serde_json::from_slice(line).map_err(strange)?;
         if let Some(error) = answer.error {
-            return Err(error.message);
+            return Err(Problem::Lasting(error.message));
         }
         let hello = answer.result.map_or("{}", RawValue::get);
         let hello: Hello = serde_json::from_str(hello).map_err(strange)?;
@@ -606,8 +626,15 @@ async fn send(connection: &mut Connection, message: &Value) -> bool {
     sent.is_ok() && connection.write.flush().await.is_ok()
 }
 
-/// Connects to the host, and starts one if necessary. The error is for the user.
-async fn reach(options: &Options) -> Result<Stream, String> {
+/// Why there's no connection, for the user.
+enum Problem {
+    /// It may work in a moment.
+    Passing(String),
+    Lasting(String),
+}
+
+/// Connects to the host, and starts one if necessary.
+async fn reach(options: &Options) -> Result<Stream, Problem> {
     let pipe = &options.place.pipe;
     let start = Instant::now();
     let mut pause = Duration::from_millis(1);
@@ -617,14 +644,17 @@ async fn reach(options: &Options) -> Result<Stream, String> {
         match pipe::connect(pipe).await {
             Ok(stream) => return Ok(stream),
             Err(error) if is_nobody_there(&error) => {}
-            Err(error) => return Err(format!("Can't connect to the Kedge host: {error}.")),
+            Err(error) => {
+                let problem = format!("Can't connect to the Kedge host: {error}.");
+                return Err(Problem::Passing(problem));
+            }
         }
         match (&mut starting, &options.host) {
-            (_, None) => return Err("No Kedge host is running.".into()),
+            (_, None) => return Err(Problem::Lasting("No Kedge host is running.".into())),
             (None, Some(program)) if !is_someone_elses => {
                 starting = Some(start_host(program, &options.place).map_err(|error| {
                     let path = program.path.display();
-                    format!("Can't start the Kedge host, {path}: {error}.")
+                    Problem::Lasting(format!("Can't start the Kedge host, {path}: {error}."))
                 })?);
             }
             (Some(host), _) => match host.try_wait() {
@@ -636,14 +666,16 @@ async fn reach(options: &Options) -> Result<Stream, String> {
                 Ok(Some(status)) => {
                     let reason = options.place.logs().join(START_PROBLEM);
                     let reason = fs::read_to_string(reason).unwrap_or_else(|_| status.to_string());
-                    return Err(format!("The Kedge host didn't start: {}", reason.trim()));
+                    let problem = format!("The Kedge host didn't start: {}", reason.trim());
+                    return Err(Problem::Lasting(problem));
                 }
                 _ => {}
             },
             _ => {}
         }
         if start.elapsed() > LONGEST_START {
-            return Err("The Kedge host was started, but it doesn't answer.".into());
+            let problem = "The Kedge host was started, but it doesn't answer.";
+            return Err(Problem::Lasting(problem.into()));
         }
         sleep(pause).await;
         pause = (pause * 2).min(Duration::from_millis(20));

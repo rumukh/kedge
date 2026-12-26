@@ -1,0 +1,201 @@
+//! What the user can write on the command line.
+
+use std::path::PathBuf;
+
+use clap::{Parser, Subcommand};
+
+/// Works with Kedge's agents from a terminal. Without a command, it opens the latest session of
+/// this folder and lets you talk to its agent.
+///
+/// The agents run in the background, so they go on when this program ends. A session is named by
+/// its ID, a unique part of its ID or its title, or `last`.
+#[derive(Debug, Parser)]
+#[command(name = "kedge", version, about, long_about, after_long_help = EXIT_CODES)]
+#[command(propagate_version = true, max_term_width = 100)]
+pub struct Arguments {
+    #[command(subcommand)]
+    pub command: Option<Command>,
+    /// Print JSON for scripts instead of text.
+    #[arg(long, global = true)]
+    pub json: bool,
+}
+
+const EXIT_CODES: &str = "\
+Exit codes:
+  0  done
+  1  it didn't work, or the host has refused
+  2  wrong arguments
+  3  the agent needs your approval
+  4  the turn has failed
+  5  the turn was stopped
+  6  the prompt is waiting, but the agent isn't working
+130  you pressed Ctrl+C while waiting. The agent goes on";
+
+#[derive(Debug, Subcommand)]
+pub enum Command {
+    /// List all sessions, the latest first.
+    #[command(visible_alias = "ls")]
+    List {
+        /// How many to show.
+        #[arg(short = 'n', long)]
+        limit: Option<usize>,
+    },
+    /// Create a session. Prints its ID, or the answer if you add a prompt.
+    New {
+        /// Where the agent works. The current folder if you leave it out.
+        #[arg(short, long)]
+        folder: Option<PathBuf>,
+        #[command(flatten)]
+        how: How,
+        /// The first prompt. `-` reads it from the standard input.
+        prompt: Vec<String>,
+    },
+    /// Open a session and talk to its agent.
+    Open {
+        session: String,
+    },
+    /// Send a prompt and print the answer.
+    Prompt {
+        session: String,
+        /// Steer the running agent: it gets the prompt at its next step. Otherwise the prompt
+        /// waits until the agent is done.
+        #[arg(short, long)]
+        steer: bool,
+        #[command(flatten)]
+        how: How,
+        /// The prompt. `-` reads it from the standard input.
+        #[arg(required = true)]
+        prompt: Vec<String>,
+    },
+    /// Wait until the agent is done, and print what it says from now on.
+    Wait {
+        session: String,
+        /// Only wait for this prompt.
+        prompt: Option<String>,
+        /// Approve everything the agent asks.
+        #[arg(short, long)]
+        yes: bool,
+    },
+    /// Show the latest turns of a session.
+    Show {
+        session: String,
+        /// How many turns to show.
+        #[arg(short = 'n', long, default_value_t = 3)]
+        turns: usize,
+        #[arg(short, long, conflicts_with = "turns")]
+        all: bool,
+    },
+    /// Print everything a call has returned.
+    Output {
+        session: String,
+        /// The ID of the call, or a unique part of it. See `kedge show --json`. Without it, the
+        /// last call.
+        call: Option<String>,
+    },
+    /// Approve the call that the agent wants to make.
+    #[command(visible_alias = "allow")]
+    Approve {
+        session: String,
+    },
+    /// Don't approve it. The agent goes on without it.
+    Deny {
+        session: String,
+        /// Why, or what the agent should do instead.
+        reason: Vec<String>,
+    },
+    /// Stop the agent. Waiting prompts stay.
+    Stop {
+        session: String,
+    },
+    /// Go on with a turn that has failed.
+    Resume {
+        session: String,
+    },
+    /// Show the waiting prompts, or change them.
+    Queue {
+        session: String,
+        #[command(subcommand)]
+        change: Option<QueueChange>,
+    },
+    /// Show the models, or choose one.
+    Model {
+        /// The model, and maybe how hard it thinks: `name` or `name:level`.
+        model: Option<String>,
+        /// For this session. Otherwise it's for new ones.
+        #[arg(short, long)]
+        session: Option<String>,
+    },
+    /// Give a session another title.
+    Rename {
+        session: String,
+        #[arg(required = true)]
+        title: Vec<String>,
+    },
+    /// Delete sessions with everything in them.
+    #[command(visible_alias = "rm")]
+    Delete {
+        #[arg(required = true)]
+        sessions: Vec<String>,
+    },
+    /// Sign in to GitHub Copilot, to use its models.
+    SignIn,
+    SignOut,
+    /// Let agents work in a folder and below it without asking, except for commands that can't be
+    /// undone.
+    Trust {
+        /// The current folder if you leave it out.
+        folder: Option<PathBuf>,
+    },
+    /// Take that back.
+    Untrust {
+        folder: Option<PathBuf>,
+    },
+    /// Show how the host is doing.
+    Status,
+    /// End the host. Commands that are running are stopped, and the agents go on when it starts
+    /// again.
+    StopHost,
+}
+
+#[derive(Clone, Debug, Subcommand)]
+pub enum QueueChange {
+    /// Start a waiting prompt now. Needed after the agent was stopped or has failed.
+    Start { prompt: String },
+    /// Take a prompt back.
+    Remove { prompt: String },
+    /// Put these first, in this order.
+    Order {
+        #[arg(required = true)]
+        prompts: Vec<String>,
+    },
+}
+
+/// How to send a prompt.
+#[derive(Clone, Debug, Default, clap::Args)]
+pub struct How {
+    /// Use this model from now on: `name` or `name:level`.
+    #[arg(short, long)]
+    pub model: Option<String>,
+    /// Return at once. Prints the ID of the prompt.
+    #[arg(long)]
+    pub no_wait: bool,
+    /// Approve everything the agent asks.
+    #[arg(short, long, conflicts_with = "no_wait")]
+    pub yes: bool,
+    /// The ID of the prompt, and of the session if it's a new one. If you run the same command
+    /// again with the same ID, the prompt still runs only once.
+    #[arg(long)]
+    pub id: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::CommandFactory;
+
+    use super::*;
+
+    #[test]
+    fn the_arguments_make_sense() {
+        Arguments::command().debug_assert();
+    }
+}

@@ -6,7 +6,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use ahp_types::{
     actions::{RootActiveSessionsChangedAction, RootAgentsChangedAction, StateAction},
     common::ROOT_RESOURCE_URI,
-    state::{RootState, Snapshot, SnapshotState},
+    state::{ModelSelection, RootState, Snapshot, SnapshotState},
 };
 use kedge_core::model::ModelInfo;
 use kedge_link::extension::{self, HostState, Identity, SignIn};
@@ -112,11 +112,16 @@ impl Root {
 pub struct About(Shared<HostState>);
 
 impl About {
-    pub fn new(identity: Identity, trusted_folders: Vec<String>) -> Self {
+    pub fn new(
+        identity: Identity,
+        trusted_folders: Vec<String>,
+        model: Option<ModelSelection>,
+    ) -> Self {
         let state = HostState {
             identity,
             sign_in: SignIn::Unknown,
             trusted_folders,
+            model,
         };
         Self(Shared::new(extension::HOST, state))
     }
@@ -135,6 +140,10 @@ impl About {
 
     pub fn set_sign_in(&self, hub: &Hub, sign_in: SignIn) {
         self.change(hub, |state| state.sign_in = sign_in);
+    }
+
+    pub fn set_model(&self, hub: &Hub, model: Option<ModelSelection>) {
+        self.change(hub, |state| state.model = model);
     }
 
     pub fn set_trusted(&self, hub: &Hub, folders: Vec<String>) {

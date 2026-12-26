@@ -15,6 +15,7 @@ publish = false
 unsafe_code = "deny"
 
 [workspace.dependencies]
+kedge-cli = { path = "crates/kedge-cli" }
 kedge-core = { path = "crates/kedge-core" }
 kedge-host = { path = "crates/kedge-host" }
 kedge-link = { path = "crates/kedge-link" }
@@ -22,13 +23,16 @@ kedge-store = { path = "crates/kedge-store" }
 
 ahp = "1.1"
 ahp-types = "1.1"
+anstream = "1"
 async-trait = "0.1"
 base64 = "0.23"
 bytes = "1"
+clap = { version = "4.6", features = ["derive"] }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 jiff = { version = "0.2", default-features = false, features = ["std"] }
 rusqlite = { version = "0.44", features = ["bundled"] }
 rustix = { version = "1", default-features = false, features = ["std"] }
+rustyline = { version = "19", default-features = false, features = ["with-file-history"] }
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = { version = "1", features = ["raw_value"] }
 sha2 = "0.11"

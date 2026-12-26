@@ -15,6 +15,7 @@ use kedge_core::{
     message::{Author, Part, UserMessage},
     model::ModelInfo,
 };
+use kedge_link::files;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
@@ -182,7 +183,7 @@ fn read_embedded(
 /// The agent can look at it with its tools.
 fn describe(resource: &MessageResourceAttachment) -> String {
     let lines = lines(resource.selection.as_ref());
-    match names::file_path(&resource.uri) {
+    match files::path(&resource.uri) {
         Some(path) => format!("Attached: {}{lines}", path.display()),
         None => format!("Attached: {} ({}){lines}", resource.label, resource.uri),
     }
@@ -281,7 +282,7 @@ pub fn show_waiting(prompt: &Prompt) -> Option<PendingMessage> {
 }
 
 fn show_choice(choice: &ModelChoice) -> ModelSelection {
-    models::selection(&choice.model, choice.effort.as_deref())
+    models::selection(choice)
 }
 
 pub fn pending_kind(delivery: Delivery) -> Option<PendingMessageKind> {

@@ -36,7 +36,10 @@ use kedge_core::{
     time::Timestamp,
     tool::Workplace,
 };
-use kedge_link::extension::{self, SessionExtra};
+use kedge_link::{
+    extension::{self, SessionExtra},
+    files,
+};
 use kedge_store::{Session, StoreError};
 
 use super::{
@@ -50,7 +53,6 @@ use crate::{
     models::{self, PROVIDER},
     names, prompts,
     sessions::Inbox,
-    settings,
     show::{self, Show},
 };
 
@@ -146,7 +148,7 @@ impl Open {
             draft: marks.draft.clone(),
             meta: None,
         };
-        let folder = settings::real_path(&info.folder).unwrap_or_else(|_| info.folder.clone());
+        let folder = files::real_path(&info.folder).unwrap_or_else(|_| info.folder.clone());
         let summary = summary::summary(info, &marks, None);
         let state = SessionState {
             provider: PROVIDER.into(),
@@ -579,7 +581,7 @@ impl Open {
         let model = self.agent.agent().model();
         extension::to_meta(&SessionExtra {
             trusted: Some(self.is_trusted()),
-            model: Some(models::selection(&model.model, model.effort.as_deref())),
+            model: Some(models::selection(model)),
             damaged: None,
         })
     }

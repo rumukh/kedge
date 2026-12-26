@@ -35,7 +35,7 @@ use kedge_core::{
     message::{CostUnit, Part, Usage, UserMessage},
     time::Timestamp,
 };
-use kedge_link::extension::{self, CallEnding, CallExtra, UsageExtra};
+use kedge_link::extension::{self, CallEnding, CallExtra, UsageExtra, select_model};
 use serde_json::{Map, Value, json};
 use std::time::Duration;
 
@@ -84,7 +84,7 @@ pub fn active_turn(session: SessionId, turn: &agent::Turn) -> ActiveTurn {
 }
 
 fn message(head: &TurnHead) -> ahp_types::state::Message {
-    let model = models::selection(&head.model, head.effort.as_deref());
+    let model = select_model(&head.model, head.effort.as_deref());
     prompts::show(&head.message, &head.extra, Some(model))
 }
 
@@ -852,7 +852,7 @@ fn turn_started(
     waited: bool,
 ) -> StateAction {
     let turn_id = prompts::name(turn, extra);
-    let model = models::selection(&model.model, model.effort.as_deref());
+    let model = models::selection(model);
     StateAction::ChatTurnStarted(ChatTurnStartedAction {
         started_at: names::time(at),
         message: prompts::show(message, extra, Some(model)),

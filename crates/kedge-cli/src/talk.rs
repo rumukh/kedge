@@ -1,0 +1,503 @@
+//! Talking to an agent.
+//!
+//! What the agent does appears above the line that the user is writing. Everything also works
+//! without a terminal: then each line of the standard input counts as one that was typed.
+
+use std::{
+    collections::HashMap,
+    io::{self, BufRead, IsTerminal},
+    path::{Path, PathBuf},
+    thread,
+    time::{Duration, Instant},
+};
+
+use ahp_types::state::SessionStatus;
+use kedge_link::{client::Event, extension, place::Place};
+use rustyline::{Config, DefaultEditor, ExternalPrinter, error::ReadlineError};
+use tokio::sync::{
+    mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel},
+    oneshot,
+};
+use uuid::Uuid;
+
+use crate::{
+    link::{Link, Result, Talk},
+    once::{self, DONE, NEEDS_APPROVAL, read_answer},
+    screen::Console,
+    transcript::{Progress, Screen, question, show_turn},
+    work::{self, End, Prompt},
+};
+
+const HELP: &str = "\
+Write a prompt and press Enter. If the agent is working, it gets the prompt at its next step.
+
+  /queue TEXT     send a prompt for when the agent is done
+  y, n WHY        answer when the agent asks for your approval
+  /stop           stop the agent
+  /resume         go on after a failure
+  /waiting        list the waiting prompts
+  /start N        start one of them now
+  /remove N       take one of them back
+  /model [NAME]   show the models, or choose one: name or name:level
+  /output         show everything that the last call has printed
+  /more           show older turns
+  /sessions       list all sessions
+  /open SESSION   switch to another session
+  /new [FOLDER]   start a new session
+  /rename TITLE   give this session another title
+  /delete         delete this session
+  /trust, /untrust     let the agent work in this folder without asking, or not
+  /sign-in, /sign-out  your GitHub Copilot account
+  /wait           wait until the agent is done, for scripts
+  /quit           leave. The agent goes on without you.
+
+If a line ends with \\, the next one belongs to it, too.
+Ctrl+C stops the agent, or leaves if it isn't working.";
+
+/// How many of the latest turns are shown when a session is opened.
+const FIRST_TURNS: u32 = 3;
+
+/// A second Ctrl+C within this time means it.
+const REALLY: Duration = Duration::from_secs(3);
+
+enum Line {
+    Text(String),
+    Interrupt,
+    End,
+}
+
+/// Reads lines on a thread of its own. It only goes on when the last line was dealt with, so that
+/// the terminal is in order when the program ends.
+struct Input {
+    lines: UnboundedReceiver<Line>,
+    next: std::sync::mpsc::Sender<()>,
+}
+
+struct Chatting {
+    link: Link,
+    talk: Talk,
+    progress: Progress,
+    console: Console,
+    is_terminal: bool,
+    interrupted: Option<Instant>,
+    /// What other sessions were doing.
+    others: HashMap<String, u32>,
+}
+
+enum Flow {
+    GoOn,
+    Quit,
+}
+
+/// Opens the latest session of this folder, or creates one.
+pub async fn latest_here(link: &mut Link) -> Result<Talk> {
+    let here = kedge_link::files::real_path(Path::new("."));
+    let here = here.map_err(|error| format!("Can't find the current folder: {error}."))?;
+    let uri = kedge_link::files::uri(&here);
+    let list = link.list().await?;
+    let is_here = |folders: &Option<Vec<String>>| folders.iter().flatten().next() == Some(&uri);
+    match list.iter().find(|it| is_here(&it.working_directories)) {
+        Some(session) => Ok(Talk::new(&session.resource)),
+        None => work::create(link, &here, None).await,
+    }
+}
+
+pub async fn run(mut link: Link, talk: Talk) -> Result<u8> {
+    let is_terminal = io::stdin().is_terminal() && io::stdout().is_terminal();
+    link.is_patient = is_terminal;
+    let (mut input, printer) = match is_terminal {
+        true => read_terminal().await?,
+        false => (read_pipe(), None),
+    };
+    let mut chatting = Chatting {
+        link,
+        talk: talk.clone(),
+        progress: Progress::default(),
+        console: Console::new(printer),
+        is_terminal,
+        interrupted: None,
+        others: HashMap::new(),
+    };
+    chatting.open(talk).await?;
+    if is_terminal {
+        chatting.console.note("/help shows what you can do.");
+    }
+    let _ = input.next.send(());
+    loop {
+        chatting.show_news();
+        tokio::select! {
+            line = input.lines.recv() => {
+                let flow = match line.unwrap_or(Line::End) {
+                    Line::Text(text) => match chatting.obey(&text).await {
+                        Ok(flow) => flow,
+                        Err(problem) => {
+                            chatting.console.note(&format!("! {problem}"));
+                            Flow::GoOn
+                        }
+                    },
+                    Line::Interrupt => chatting.interrupt().await,
+                    Line::End if is_terminal => Flow::Quit,
+                    // Whoever has written these lines wants to see what comes of them.
+                    Line::End => return chatting.wait().await,
+                };
+                if matches!(flow, Flow::Quit) {
+                    return Ok(DONE);
+                }
+                chatting.show_news();
+                let _ = input.next.send(());
+            }
+            event = chatting.link.next() => {
+                let event = event?;
+                chatting.notice(&event);
+            }
+        }
+    }
+}
+
+impl Chatting {
+    async fn open(&mut self, talk: Talk) -> Result<()> {
+        self.link.open(&talk, FIRST_TURNS).await?;
+        if talk != self.talk {
+            let old = std::mem::replace(&mut self.talk, talk);
+            self.link.close(&old);
+        }
+        let session = self.link.session(&self.talk)?;
+        let folder = session.working_directories.iter().flatten().next();
+        let folder = folder.and_then(|uri| kedge_link::files::path(uri));
+        let folder = folder
+            .map(|it| it.display().to_string())
+            .unwrap_or_default();
+        let model = work::current_model(&self.link, Some(&self.talk)).unwrap_or_default();
+        let head = format!("{} in {folder}, with {model}", session.title);
+        self.console.note(&head);
+
+        let chat = self.link.chat(&self.talk)?;
+        if chat.turns_next_cursor.is_some() {
+            self.console.note("There's more. /more shows it.");
+        }
+        chat.turns
+            .iter()
+            .for_each(|turn| show_turn(turn, &mut self.console));
+        self.progress = Progress::default();
+        if chat.active_turn.is_none() {
+            self.progress.skip(chat);
+        }
+        Ok(())
+    }
+
+    fn show_news(&mut self) {
+        if let Ok(chat) = self.link.chat(&self.talk) {
+            self.progress.follow(chat, &mut self.console);
+        }
+    }
+
+    fn notice(&mut self, event: &Event) {
+        match event {
+            Event::Lost => self.console.note("The connection to the host is lost."),
+            Event::NoHost(problem) => self.console.note(&format!("! {problem}")),
+            Event::Connected { restarted, .. } => self.console.note(match restarted {
+                true => "The host was restarted.",
+                false => "Connected again.",
+            }),
+            Event::Gone(channel) if *channel == self.talk.chat => {
+                self.console
+                    .note("This session was deleted. /open or /new shows another one.");
+            }
+            Event::SessionChanged { session, changes } if *session != self.talk.session => {
+                let Some(status) = changes.status else { return };
+                let before = self.others.insert(session.clone(), status).unwrap_or(0);
+                let asks = |status| SessionStatus(status).contains(SessionStatus::InputNeeded);
+                if asks(status) && !asks(before) {
+                    let id = Talk::new(session).id().to_owned();
+                    let id = &id[id.len().saturating_sub(8)..];
+                    self.console
+                        .note(&format!("Session {id} asks for your approval."));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    async fn interrupt(&mut self) -> Flow {
+        let is_working = self
+            .link
+            .chat(&self.talk)
+            .is_ok_and(|it| it.active_turn.is_some());
+        if is_working {
+            if let Err(problem) = work::stop(&mut self.link, &self.talk).await {
+                self.console.note(&format!("! {problem}"));
+            }
+            return Flow::GoOn;
+        }
+        let is_second = self.interrupted.is_some_and(|at| at.elapsed() < REALLY);
+        self.interrupted = Some(Instant::now());
+        if is_second {
+            return Flow::Quit;
+        }
+        self.console.note("Press Ctrl+C again to leave.");
+        Flow::GoOn
+    }
+
+    async fn obey(&mut self, line: &str) -> Result<Flow> {
+        let line = line.trim();
+        if line.is_empty() {
+            return Ok(Flow::GoOn);
+        }
+        let (link, talk) = (&mut self.link, &self.talk);
+        let Some(command) = line.strip_prefix('/') else {
+            if let Some(question) = question(link.chat(talk)?) {
+                let Some(answer) = read_answer(line) else {
+                    let hint = "The agent waits for your answer: y, or n and why. \
+                                /queue sends a prompt for later.";
+                    return Err(hint.into());
+                };
+                if !work::answer(link, talk, &question, &answer).await? {
+                    return Err("Somebody else has already answered.".into());
+                }
+                return Ok(Flow::GoOn);
+            }
+            self.prompt(line, true).await?;
+            return Ok(Flow::GoOn);
+        };
+        let (command, rest) = command
+            .split_once(char::is_whitespace)
+            .unwrap_or((command, ""));
+        let rest = rest.trim();
+        match command {
+            "help" | "?" => self.note_all(HELP.lines()),
+            "queue" if !rest.is_empty() => self.prompt(rest, false).await?,
+            "stop" => work::stop(link, talk).await?,
+            "resume" => drop(work::resume(link, talk).await?),
+            "waiting" | "queue" => {
+                let waiting = work::describe_waiting(link.chat(talk)?);
+                if waiting.is_empty() {
+                    self.console.note("Nothing is waiting.");
+                }
+                self.note_all(waiting.iter().map(String::as_str));
+            }
+            "start" => drop(work::start_waiting(link, talk, rest).await?),
+            "remove" => work::remove_waiting(link, talk, rest).await?,
+            "model" | "models" => {
+                if !rest.is_empty() {
+                    work::use_model(link, Some(talk), rest).await?;
+                }
+                let current = work::current_model(link, Some(talk));
+                let models = work::describe_models(link, current.as_deref());
+                let is_shown = |it: &&String| rest.is_empty() || it.starts_with('*');
+                self.note_all(models.iter().filter(is_shown).map(String::as_str));
+            }
+            "output" => {
+                let name = Some(rest).filter(|name| !name.is_empty());
+                let output = work::output(link, talk, name).await?;
+                self.console.say(&output);
+            }
+            "more" => {
+                let before = link.chat(talk)?.turns.len();
+                if !link.load_more(talk).await? {
+                    return Err("There's nothing older.".into());
+                }
+                let turns = &link.chat(talk)?.turns;
+                let new = &turns[..turns.len() - before];
+                new.iter()
+                    .for_each(|turn| show_turn(turn, &mut self.console));
+                self.console.note("Up to here, that was older.");
+            }
+            "sessions" => {
+                let list = link.list().await?;
+                let lines: Vec<String> = list.iter().map(work::describe_session).collect();
+                self.note_all(lines.iter().map(String::as_str));
+            }
+            "open" => {
+                let talk = work::find_session(link, rest).await?;
+                self.open(talk).await?;
+            }
+            "new" => {
+                let folder = match rest {
+                    "" => {
+                        let session = link.session(talk)?;
+                        let folder = session.working_directories.iter().flatten().next();
+                        folder
+                            .and_then(|uri| kedge_link::files::path(uri))
+                            .unwrap_or_default()
+                    }
+                    folder => PathBuf::from(folder),
+                };
+                let talk = work::create(link, &folder, None).await?;
+                self.open(talk).await?;
+            }
+            "rename" if !rest.is_empty() => work::rename(link, talk, rest).await?,
+            "delete" => {
+                work::delete(link, talk).await?;
+                let talk = latest_here(link).await?;
+                self.open(talk).await?;
+            }
+            "trust" | "untrust" => {
+                let session = link.session(talk)?;
+                let folder = session.working_directories.iter().flatten().next();
+                let folder = folder.and_then(|uri| kedge_link::files::path(uri));
+                let folder = folder.ok_or("This session has no folder.")?;
+                let folder = work::trust(link, &folder, command == "trust").await?;
+                self.console.note(&format!("Done: {folder}"));
+            }
+            "sign-in" => work::sign_in(link, &mut self.console).await?,
+            "sign-out" => drop(link.ask_host(extension::SIGN_OUT).await?),
+            "wait" => {
+                let (progress, console) = (&mut self.progress, &mut self.console);
+                work::wait(link, talk, None, false, progress, console).await?;
+            }
+            "quit" | "exit" => return Ok(Flow::Quit),
+            _ => {
+                return Err(format!(
+                    "There's no /{command}, or something is missing. See /help."
+                ));
+            }
+        }
+        Ok(Flow::GoOn)
+    }
+
+    async fn prompt(&mut self, text: &str, now: bool) -> Result<()> {
+        let is_working = self.link.chat(&self.talk)?.active_turn.is_some();
+        let prompt = Prompt {
+            id: Uuid::now_v7().to_string(),
+            text: text.to_owned(),
+            model: None,
+            steers: now && is_working,
+        };
+        if !is_working && self.is_terminal {
+            self.console.just_written = Some(prompt.id.clone());
+        }
+        let note = work::send(&mut self.link, &self.talk, &prompt).await?;
+        if let Some(note) = note {
+            self.console.note(note);
+        }
+        Ok(())
+    }
+
+    fn note_all<'a>(&mut self, lines: impl Iterator<Item = &'a str>) {
+        lines.for_each(|line| self.console.note(line));
+    }
+
+    /// For scripts: returns when the agent is done or needs the user.
+    async fn wait(mut self) -> Result<u8> {
+        let (progress, console) = (&mut self.progress, &mut self.console);
+        let end = work::wait(&mut self.link, &self.talk, None, false, progress, console).await?;
+        Ok(match end {
+            End::Turn(turn) => once::code_of(&turn),
+            End::Question(_) => NEEDS_APPROVAL,
+            End::Waiting => once::WAITING,
+            End::Idle => DONE,
+        })
+    }
+}
+
+fn read_pipe() -> Input {
+    let (lines, received) = unbounded_channel();
+    let (next, wait) = std::sync::mpsc::channel();
+    thread::spawn(move || {
+        let mut input = io::stdin().lock().lines();
+        while wait.recv().is_ok() {
+            let text = read_whole(|is_first| match input.next() {
+                Some(line) => line.ok(),
+                None => (!is_first).then(String::new),
+            });
+            let is_over = text.is_none();
+            let line = text.map_or(Line::End, Line::Text);
+            if lines.send(line).is_err() || is_over {
+                return;
+            }
+        }
+    });
+    Input {
+        lines: received,
+        next,
+    }
+}
+
+/// A backslash at the end of a line means that the text goes on. `read` gets to know whether it's
+/// about the first line.
+fn read_whole(mut read: impl FnMut(bool) -> Option<String>) -> Option<String> {
+    let mut text = String::new();
+    let mut is_first = true;
+    loop {
+        let line = read(is_first)?;
+        is_first = false;
+        match line.strip_suffix('\\') {
+            Some(line) => {
+                text.push_str(line);
+                text.push('\n');
+            }
+            None => {
+                text.push_str(&line);
+                return Some(text);
+            }
+        }
+    }
+}
+type Printer = Box<dyn ExternalPrinter + Send>;
+
+async fn read_terminal() -> Result<(Input, Option<Printer>)> {
+    let (lines, received) = unbounded_channel();
+    let (next, wait) = std::sync::mpsc::channel();
+    let (ready, printer) = oneshot::channel();
+    thread::spawn(move || {
+        let history = Place::from_env()
+            .map(|place| place.folder.join("cli-history.txt"))
+            .ok();
+        let config = Config::builder().auto_add_history(true).build();
+        let mut editor = match DefaultEditor::with_config(config) {
+            Ok(editor) => editor,
+            Err(error) => return drop(ready.send(Err(error.to_string()))),
+        };
+        let printer = editor.create_external_printer();
+        let printer = printer.map(|printer| Box::new(printer) as Printer);
+        if ready.send(Ok(printer.ok())).is_err() {
+            return;
+        }
+        if let Some(history) = &history {
+            let _ = editor.load_history(history);
+        }
+        while wait.recv().is_ok() {
+            if !read_line(&mut editor, &lines) {
+                return;
+            }
+            if let Some(history) = &history {
+                let _ = editor.save_history(history);
+            }
+        }
+    });
+    let printer = printer
+        .await
+        .map_err(|_| "Can't use this terminal.".to_owned())?;
+    let printer = printer.map_err(|error| format!("Can't use this terminal: {error}."))?;
+    let lines = received;
+    Ok((Input { lines, next }, printer))
+}
+
+/// Returns false when there won't be another line.
+fn read_line(editor: &mut DefaultEditor, lines: &UnboundedSender<Line>) -> bool {
+    let mut end = Line::End;
+    let text = read_whole(|is_first| {
+        let line = editor.readline(if is_first { "> " } else { "  " });
+        if let Err(ReadlineError::Interrupted) = line {
+            end = Line::Interrupt;
+        }
+        line.ok()
+    });
+    let line = text.map_or(end, Line::Text);
+    let is_last = matches!(line, Line::End);
+    lines.send(line).is_ok() && !is_last
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_text_can_have_several_lines() {
+        let mut lines = ["one", "two\\", "\\", "three", "four\\"].into_iter();
+        let mut read = || read_whole(|_| lines.next().map(str::to_owned));
+        assert_eq!(read().as_deref(), Some("one"));
+        assert_eq!(read().as_deref(), Some("two\n\nthree"));
+        assert_eq!(read(), None, "it isn't complete");
+    }
+}

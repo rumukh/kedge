@@ -28,7 +28,7 @@ use kedge_link::{
     pipe,
     place::Place,
 };
-use kedge_tests::{ledger, script::Request};
+use kedge_tests::{hosts, ledger, script::Request};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::{
@@ -38,6 +38,7 @@ use tokio::{
 };
 use uuid::Uuid;
 
+pub const CLI: &str = env!("CARGO_BIN_EXE_kedge-test-cli");
 pub const HOST: &str = env!("CARGO_BIN_EXE_kedge-test-host");
 pub const PROBE: &str = env!("CARGO_BIN_EXE_kedge-test-probe");
 
@@ -74,17 +75,35 @@ impl Rig {
         self.host.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    pub fn start_host(&self) {
-        let mut command = Command::new(HOST);
+    fn command_for(&self, program: &str) -> Command {
+        let mut command = Command::new(program);
         command
             .env("KEDGE_FOLDER", &self.place.folder)
             .env("KEDGE_PIPE", &self.place.pipe)
+            .env("KEDGE_HOST", HOST)
             .env("KEDGE_TEST_PROBE", PROBE)
             .env("KEDGE_LOG", "debug")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::inherit());
+            .stdin(Stdio::null());
         hide_window(&mut command);
+        command
+    }
+
+    /// `kedge` with these arguments, in the folder of the project. If it needs a host, it starts
+    /// one by itself.
+    pub fn kedge(&self, arguments: &[&str]) -> Command {
+        let mut command = self.command_for(CLI);
+        command.args(arguments).current_dir(self.project());
+        command
+    }
+
+    /// Kills all hosts that clients have started. Returns how many there were.
+    pub fn kill_started_hosts(&self) -> usize {
+        hosts::kill_all(&self.place.folder, Path::new(HOST))
+    }
+
+    pub fn start_host(&self) {
+        let mut command = self.command_for(HOST);
+        command.stdout(Stdio::null()).stderr(Stdio::inherit());
         let before = self.host().replace(command.spawn().unwrap());
         assert!(before.is_none(), "there's already a host");
     }
@@ -133,6 +152,15 @@ impl Rig {
         .await;
     }
 
+    /// This command won't end before [`Rig::release`].
+    pub fn hold(&self, id: &str) {
+        fs::write(self.place.folder.join(format!("{id}.hold")), "").unwrap();
+    }
+
+    pub fn release(&self, id: &str) {
+        fs::remove_file(self.place.folder.join(format!("{id}.hold"))).unwrap();
+    }
+
     /// What the model was asked.
     pub fn requests(&self) -> Vec<Request> {
         let log = fs::read_to_string(self.place.folder.join("requests.jsonl"));
@@ -152,6 +180,7 @@ impl Drop for Rig {
             let _ = host.kill();
             let _ = host.wait();
         }
+        self.kill_started_hosts();
         if std::thread::panicking() {
             let log = self.log();
             let lines: Vec<&str> = log.lines().collect();

@@ -14,7 +14,7 @@
 //! | [`CallExtra`] in tool calls | How long a command has been running, and whether it was cancelled or lost |
 //! | [`UsageExtra`] in the usage of turns | What a turn costs |
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use ahp_types::{
     actions::StateAction,
@@ -68,8 +68,8 @@ pub struct Dispatched {
     pub already: bool,
 }
 
-/// A request to the channel of a chat, with [`UseModel`]. It counts from the next question to the
-/// model on, also if the agent is working.
+/// A request with [`UseModel`]. For the channel of a chat, it counts from the next question to the
+/// model on, also if the agent is working. For [`HOST`], it's the model of new sessions.
 pub const USE_MODEL: &str = "x-kedge/useModel";
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -77,6 +77,20 @@ pub const USE_MODEL: &str = "x-kedge/useModel";
 pub struct UseModel {
     pub channel: Uri,
     pub model: ModelSelection,
+}
+
+/// How hard a model thinks. It's an ordinary setting of AHP: `configSchema` of the model has the
+/// possible values.
+pub const THINKING_LEVEL: &str = "thinkingLevel";
+
+/// A model, and maybe how hard it thinks.
+pub fn select_model(id: &str, level: Option<&str>) -> ModelSelection {
+    let setting = |level: &str| (THINKING_LEVEL.to_owned(), level.into());
+    ModelSelection {
+        id: id.to_owned(),
+        config: level.map(|level| HashMap::from([setting(level)])),
+        extra: Map::new(),
+    }
 }
 
 /// The channel for everything about the host itself. Its state is [`HostState`], and the only
@@ -95,6 +109,9 @@ pub struct HostState {
     /// The agent works in these and everything below them without asking, except for commands
     /// that can't be undone.
     pub trusted_folders: Vec<String>,
+    /// The model that new sessions get, which is the one that was chosen last.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<ModelSelection>,
 }
 
 impl HostState {
@@ -233,6 +250,7 @@ mod tests {
                 code: "ABCD-1234".into(),
             },
             trusted_folders: vec!["/work".into()],
+            model: None,
         };
 
         let sent = serde_json::to_string(&state.changed()).unwrap();

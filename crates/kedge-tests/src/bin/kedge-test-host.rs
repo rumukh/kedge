@@ -3,10 +3,11 @@
 use std::{process::ExitCode, sync::Arc};
 
 use kedge_host::Parts;
-use kedge_tests::{FakeAccount, script::ScriptedModel, tools};
+use kedge_tests::{FakeAccount, hosts, script::ScriptedModel, tools};
 
 fn main() -> ExitCode {
     kedge_host::main(|place| {
+        hosts::write_down(&place.folder).map_err(|error| error.to_string())?;
         let program = std::env::current_exe().map_err(|error| error.to_string())?;
         let probe =
             program.with_file_name(format!("kedge-test-probe{}", std::env::consts::EXE_SUFFIX));

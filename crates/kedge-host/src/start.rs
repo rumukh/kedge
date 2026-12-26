@@ -16,7 +16,7 @@ use kedge_link::{
 use kedge_store::{Store, StoreError};
 use tokio::{
     runtime::{Builder, Runtime},
-    time::{interval, sleep},
+    time::{interval, sleep, timeout},
 };
 use tokio_util::sync::CancellationToken;
 use tracing_subscriber::EnvFilter;
@@ -142,6 +142,7 @@ pub fn run(place: &Place, parts: Parts, stop: CancellationToken) -> Result<(), P
         tokio::spawn(listen(host.clone(), listener));
         tracing::info!(
             version = host.identity.version,
+            process = std::process::id(),
             folder = %place.folder.display(),
             time = ?start.elapsed(),
             "the host is ready"
@@ -171,9 +172,12 @@ pub fn run(place: &Place, parts: Parts, stop: CancellationToken) -> Result<(), P
             tracing::warn!("the host ends although some sessions haven't stopped");
         }
         watch.abort();
+        // Whoever has just asked for something still gets the answer.
+        host.connections.close();
+        let _ = timeout(connection::LONGEST_GOODBYE, host.connections.wait()).await;
     });
-    // What's left are connections that say goodbye, and tools that nobody waits for.
-    front.shutdown_timeout(Duration::from_secs(3));
+    // What's left are tools that nobody waits for.
+    front.shutdown_timeout(Duration::from_secs(1));
     work.shutdown_timeout(Duration::from_secs(1));
     tracing::info!("the host has ended");
     Ok(())

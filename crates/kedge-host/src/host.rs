@@ -14,19 +14,21 @@ use kedge_core::{
 };
 use kedge_link::{
     extension::{Identity, SignIn},
+    files,
     place::Place,
 };
 use kedge_store::Store;
 use tokio::{runtime::Handle, sync::Notify, task::AbortHandle};
-use tokio_util::sync::CancellationToken;
+use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 use crate::{
     Parts,
     hub::Hub,
+    models,
     rpc::Fault,
     session::Job,
     sessions::Sessions,
-    settings::{self, Remembered},
+    settings::{Memory, Remembered},
     shared::{About, Root},
     sign_in::Account,
     system,
@@ -47,6 +49,8 @@ pub struct Host {
     pub models: Arc<dyn ModelProvider>,
     pub tools: Tools,
     pub sessions: Sessions,
+    /// The clients that are connected.
+    pub connections: TaskTracker,
     /// Where models, tools and other slow things run. A tool that blocks its thread mustn't keep
     /// the host from answering.
     pub work: Handle,
@@ -77,7 +81,11 @@ impl Host {
         let first = crate::session::now().0 * 1000;
         Ok(Self {
             root: Root::new(&memory.models, sessions),
-            about: About::new(identity.clone(), show_folders(&memory.trusted_folders)),
+            about: About::new(
+                identity.clone(),
+                show_folders(&memory.trusted_folders),
+                next_model(&memory).as_ref().map(models::selection),
+            ),
             identity,
             hub: Arc::new(Hub::new(first)),
             store,
@@ -85,6 +93,7 @@ impl Host {
             models: parts.models,
             tools: Tools::new(parts.tools),
             sessions: Sessions::default(),
+            connections: TaskTracker::new(),
             work,
             stop,
             account: parts.account,
@@ -105,27 +114,24 @@ impl Host {
     // Models.
 
     pub fn default_model(&self) -> Result<ModelChoice, Fault> {
-        let memory = self.remembered.get();
-        let is_known = |choice: &ModelChoice| {
-            let mut models = memory.models.iter();
-            memory.models.is_empty() || models.any(|info| info.id == choice.model)
-        };
-        let choice = memory.model.clone().filter(is_known);
-        let first = || {
-            let first = memory.models.first();
-            first.map(|info| ModelChoice::new(info, None))
-        };
-        choice.or_else(first).ok_or_else(|| {
+        next_model(&self.remembered.get()).ok_or_else(|| {
             Fault::internal("Kedge doesn't know any models yet. Sign in to get them.")
         })
     }
 
-    /// The model for the next new session.
+    /// The model for the next new session. Blocks if it's another one.
     pub fn prefer(&self, model: ModelChoice) {
         let changed = self.remembered.change(|memory| memory.model = Some(model));
-        if let Err(error) = changed {
-            tracing::warn!(%error, "couldn't remember the chosen model");
+        match changed {
+            Ok(memory) => self.show_next_model(&memory),
+            Err(error) => tracing::warn!(%error, "couldn't remember the chosen model"),
         }
+    }
+
+    fn show_next_model(&self, memory: &Memory) {
+        let model = next_model(memory);
+        self.about
+            .set_model(&self.hub, model.as_ref().map(models::selection));
     }
 
     /// Keeps the list of models up to date. Runs as long as the host.
@@ -141,7 +147,8 @@ impl Host {
                             memory.models.clone_from(&models);
                         });
                         host.root.set_models(&host.hub, &models);
-                        saved
+                        host.show_next_model(&saved?);
+                        Ok::<(), std::io::Error>(())
                     });
                     if let Ok(Err(error)) = saved.await {
                         tracing::warn!(%error, "couldn't remember the models");
@@ -175,7 +182,7 @@ impl Host {
         if !folder.is_absolute() {
             return Err(Fault::invalid("The path of the folder has to be complete."));
         }
-        let real = settings::real_path(folder);
+        let real = files::real_path(folder);
         // It may be gone when the user takes the trust back.
         let real = match real {
             Ok(real) => real,
@@ -221,9 +228,13 @@ impl Host {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         let is_running = |task: &AbortHandle| !task.is_finished();
-        if signing_in.as_ref().is_some_and(is_running) {
+        let is_signed_in = matches!(self.about.get().sign_in, SignIn::SignedIn { .. });
+        if is_signed_in || signing_in.as_ref().is_some_and(is_running) {
             return;
         }
+        // Whatever went wrong last time is over. If it goes wrong again, everyone sees it.
+        let sign_in = SignIn::SignedOut { problem: None };
+        self.about.set_sign_in(&self.hub, sign_in);
         let host = self.clone();
         let task = self.work.spawn(async move {
             let show = {
@@ -272,6 +283,20 @@ impl Host {
             self.about.set_sign_in(&self.hub, sign_in);
         }
     }
+}
+
+fn next_model(memory: &Memory) -> Option<ModelChoice> {
+    let is_known = |choice: &&ModelChoice| {
+        let mut models = memory.models.iter();
+        memory.models.is_empty() || models.any(|info| info.id == choice.model)
+    };
+    let first = || Some(ModelChoice::new(memory.models.first()?, None));
+    memory
+        .model
+        .as_ref()
+        .filter(is_known)
+        .cloned()
+        .or_else(first)
 }
 
 fn show_folders(folders: &[std::path::PathBuf]) -> Vec<String> {

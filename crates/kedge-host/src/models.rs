@@ -6,15 +6,13 @@ use ahp_types::state::{
     AgentInfo, ConfigPropertySchema, ConfigSchema, ModelSelection, SessionModelInfo,
 };
 use kedge_core::{agent::ModelChoice, model::ModelInfo};
-use serde_json::{Map, Value};
+use kedge_link::extension::{THINKING_LEVEL, select_model};
+use serde_json::Value;
 
 use crate::rpc::Fault;
 
 /// The only agent there is.
 pub const PROVIDER: &str = "kedge";
-
-/// The setting for how hard a model thinks, in [`ModelSelection::config`].
-const THINKING: &str = "thinkingLevel";
 
 pub fn choose(selection: &ModelSelection, known: &[ModelInfo]) -> Result<ModelChoice, Fault> {
     let info = known.iter().find(|info| info.id == selection.id);
@@ -23,7 +21,7 @@ pub fn choose(selection: &ModelSelection, known: &[ModelInfo]) -> Result<ModelCh
         Fault::invalid(message)
     })?;
     let config = selection.config.as_ref();
-    let effort = match config.and_then(|config| config.get(THINKING)) {
+    let effort = match config.and_then(|config| config.get(THINKING_LEVEL)) {
         None | Some(Value::Null) => None,
         Some(Value::String(effort)) if info.efforts.contains(effort) => Some(effort.clone()),
         Some(other) => {
@@ -41,14 +39,9 @@ pub fn choose(selection: &ModelSelection, known: &[ModelInfo]) -> Result<ModelCh
     Ok(ModelChoice::new(info, effort))
 }
 
-pub fn selection(model: &str, effort: Option<&str>) -> ModelSelection {
-    ModelSelection {
-        id: model.to_owned(),
-        config: effort.map(|effort| HashMap::from([(THINKING.to_owned(), effort.into())])),
-        extra: Map::new(),
-    }
+pub fn selection(choice: &ModelChoice) -> ModelSelection {
+    select_model(&choice.model, choice.effort.as_deref())
 }
-
 pub fn agent(models: &[ModelInfo]) -> AgentInfo {
     AgentInfo {
         provider: PROVIDER.into(),
@@ -80,7 +73,7 @@ fn show(info: &ModelInfo) -> SessionModelInfo {
     };
     let schema = || ConfigSchema {
         r#type: "object".into(),
-        properties: HashMap::from([(THINKING.to_owned(), thinking())]),
+        properties: HashMap::from([(THINKING_LEVEL.to_owned(), thinking())]),
         required: None,
     };
     let count = |tokens: u64| i64::try_from(tokens).ok();
@@ -116,11 +109,11 @@ mod tests {
         };
         let known = [info.clone()];
 
-        let choice = choose(&selection("m", Some("high")), &known).unwrap();
+        let choice = choose(&select_model("m", Some("high")), &known).unwrap();
         assert_eq!(choice, ModelChoice::new(&info, Some("high".into())));
-        let choice = choose(&selection("m", None), &known).unwrap();
+        let choice = choose(&select_model("m", None), &known).unwrap();
         assert_eq!(choice.effort, None);
-        assert!(choose(&selection("m", Some("max")), &known).is_err());
-        assert!(choose(&selection("other", None), &known).is_err());
+        assert!(choose(&select_model("m", Some("max")), &known).is_err());
+        assert!(choose(&select_model("other", None), &known).is_err());
     }
 }
