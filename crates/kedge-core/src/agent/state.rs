@@ -202,22 +202,28 @@ pub(super) struct About {
     pub read_only: bool,
 }
 
+impl Carried {
+    pub(super) fn new(model: ModelChoice) -> Self {
+        Self {
+            model,
+            waiting: Vec::new(),
+            paused: false,
+            next: None,
+            turn: None,
+            failed: None,
+            trouble: Trouble::default(),
+            streak: Streak::default(),
+            cut_off: 0,
+            tool_states: BTreeMap::new(),
+            usage: Usage::default(),
+        }
+    }
+}
+
 impl State {
     pub fn new(model: ModelChoice, known: impl IntoIterator<Item = KnownPrompt>) -> Self {
         Self {
-            carried: Carried {
-                model,
-                waiting: Vec::new(),
-                paused: false,
-                next: None,
-                turn: None,
-                failed: None,
-                trouble: Trouble::default(),
-                streak: Streak::default(),
-                cut_off: 0,
-                tool_states: BTreeMap::new(),
-                usage: Usage::default(),
-            },
+            carried: Carried::new(model),
             stretch: None,
             history: Vec::new(),
             measured: None,
@@ -439,7 +445,7 @@ impl State {
         self.measured = None;
         self.calls.clear();
         if let Some(usage) = &stretch.summary {
-            add_usage(&mut self.carried.usage, usage);
+            self.carried.usage += *usage;
         }
     }
 
@@ -466,7 +472,7 @@ impl State {
             self.tell(Message::Assistant(reply.clone()));
         }
         if let Some(usage) = &reply.usage {
-            add_usage(&mut self.carried.usage, usage);
+            self.carried.usage += *usage;
             self.measured = Some(Measured {
                 tokens: usage.input + if kept { usage.output } else { 0 },
                 sent,
@@ -589,18 +595,4 @@ fn has_content(reply: &AssistantMessage) -> bool {
         AssistantPart::ToolCall(_) => true,
         AssistantPart::Thinking(_) => false,
     })
-}
-
-pub(super) fn add_usage(total: &mut Usage, more: &Usage) {
-    total.input += more.input;
-    total.cache_read += more.cache_read;
-    total.cache_write += more.cache_write;
-    total.output += more.output;
-    total.cost = match (total.cost, more.cost) {
-        (Some(mut cost), Some(more)) if cost.unit == more.unit => {
-            cost.nanos += more.nanos;
-            Some(cost)
-        }
-        (cost, more) => more.or(cost),
-    };
 }

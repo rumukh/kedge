@@ -1,0 +1,347 @@
+//! The store on a real disk.
+
+use std::{fs, path::Path, sync::Arc, time::Duration};
+
+use kedge_core::{
+    agent::{
+        Action, CallEnd, CallState, Delivery, Event, Input, Item, Limits, ModelChoice, Output,
+        Prompt, Setup, Status, Taken, TurnEnd, Work,
+    },
+    id::{PromptId, RequestId, SessionId},
+    message::{
+        AssistantMessage, AssistantPart, Author, Part, StopReason, ToolCall, Usage, UserMessage,
+    },
+    model::{ModelRequest, ReplyEvent},
+    time::Timestamp,
+    tool::{CallCheck, ToolOutcome, ToolSpec},
+};
+use kedge_store::{NewSession, Session, Store, StoreError};
+use serde_json::json;
+use uuid::Uuid;
+
+const NOW: Timestamp = Timestamp(1_800_000_000_000);
+
+fn setup() -> Setup {
+    Setup {
+        system: "You are Kedge.".into(),
+        tools: Arc::from([ToolSpec {
+            name: "shell".into(),
+            description: "Runs a command.".into(),
+            parameters: json!({"type": "object"}),
+        }]),
+        limits: Limits::default(),
+    }
+}
+
+fn session_id(number: u128) -> SessionId {
+    SessionId(Uuid::from_u128(number))
+}
+
+fn prompt_id(number: u128) -> PromptId {
+    PromptId(Uuid::from_u128(number))
+}
+
+fn new_session(number: u128) -> NewSession {
+    NewSession {
+        id: session_id(number),
+        title: format!("Session {number}"),
+        folder: "somewhere".into(),
+        model: ModelChoice {
+            model: "m".into(),
+            effort: None,
+            max_input_tokens: 0,
+            accepts_images: true,
+        },
+    }
+}
+
+fn open(folder: &Path) -> Store {
+    Store::open(folder, Duration::from_secs(5)).unwrap()
+}
+
+fn create(store: &Store, number: u128) -> Session {
+    let mut session = store.create(new_session(number), setup(), NOW).unwrap();
+    session.handle(NOW, Input::Release).unwrap();
+    session
+}
+
+fn reopen(store: &Store, number: u128) -> (Session, Output) {
+    store.session(session_id(number), setup(), NOW).unwrap()
+}
+
+fn prompt(number: u128, text: &str) -> Input {
+    Input::Prompt(Prompt {
+        id: prompt_id(number),
+        message: UserMessage {
+            author: Author::User,
+            parts: vec![Part::Text(text.into())],
+        },
+        delivery: Delivery::Queue,
+        model: None,
+        extra: json!({"client": "a"}),
+    })
+}
+
+fn the_request(output: &Output) -> (RequestId, ModelRequest) {
+    let requests = output.actions.iter().filter_map(|action| match action {
+        Action::Ask { id, request } => Some((*id, request.clone())),
+        _ => None,
+    });
+    requests.last().expect("nobody asks the model")
+}
+
+fn the_call(output: &Output) -> Work {
+    let calls = output.actions.iter().filter_map(|action| match action {
+        Action::Check(work) | Action::Run(work) => Some(work.clone()),
+        _ => None,
+    });
+    calls.last().expect("no call")
+}
+
+fn answer(session: &mut Session, request: RequestId, parts: Vec<AssistantPart>) -> Output {
+    let event = ReplyEvent::Finished(Box::new(AssistantMessage {
+        model: "m".into(),
+        parts,
+        native: None,
+        stop: StopReason::EndTurn,
+        usage: Some(Usage {
+            input: 100,
+            output: 10,
+            ..Usage::default()
+        }),
+    }));
+    let reply = Input::Reply { request, event };
+    session.handle(NOW, reply).unwrap()
+}
+
+fn say(text: &str) -> Vec<AssistantPart> {
+    vec![AssistantPart::Text(text.into())]
+}
+
+fn shell(arguments: &str) -> AssistantPart {
+    AssistantPart::ToolCall(ToolCall {
+        id: "0".into(),
+        name: "shell".into(),
+        arguments: arguments.into(),
+    })
+}
+
+/// Starts the call that the agent wants to have checked.
+fn start(session: &mut Session, output: &Output) -> Work {
+    let call = the_call(output).call;
+    let check = Ok(CallCheck {
+        title: "Run it".into(),
+        read_only: false,
+        needs_approval: None,
+    });
+    let output = session.handle(NOW, Input::Checked { call, check });
+    the_call(&output.unwrap())
+}
+
+fn end(session: &mut Session, work: &Work, text: &str) -> Output {
+    let outcome = ToolOutcome {
+        parts: vec![Part::Text(text.into())],
+        details: json!({"exit_code": 0}),
+        ..ToolOutcome::default()
+    };
+    let call = work.call;
+    session.handle(NOW, Input::Ran { call, outcome }).unwrap()
+}
+
+#[test]
+fn a_session_goes_on_after_a_restart_and_can_be_shown() {
+    let folder = tempfile::tempdir().unwrap();
+    let store = open(folder.path());
+    let mut session = create(&store, 1);
+    let output = session.handle(NOW, prompt(1, "first")).unwrap();
+    let (request, _) = the_request(&output);
+    let calls = vec![shell("{\"a\":1}"), shell("{}")];
+    let output = answer(&mut session, request, calls);
+    let first = start(&mut session, &output);
+    let output = end(&mut session, &first, &"x".repeat(9_000));
+    let second = start(&mut session, &output);
+    session.handle(NOW, prompt(2, "second")).unwrap();
+    assert_eq!(store.unfinished().unwrap(), [session_id(1)]);
+
+    // The host dies in the middle of the second call.
+    drop((session, store));
+    let store = open(folder.path());
+    assert_eq!(store.unfinished().unwrap(), [session_id(1)]);
+    let (mut session, output) = reopen(&store, 1);
+    assert!(output.actions.is_empty());
+    let [Event::CallChanged { call, .. }] = &output.events[..] else {
+        panic!("{:?}", output.events);
+    };
+    assert_eq!(call.id, second.call);
+    assert!(matches!(&call.state, CallState::Ended(it) if it.end == CallEnd::Unknown));
+    let output = session.handle(NOW, prompt(1, "first")).unwrap();
+    assert_eq!(output.answer, Ok(Taken::Already));
+    let output = session.handle(NOW, Input::Release).unwrap();
+    let (request, sent) = the_request(&output);
+    assert_eq!(sent.history.len(), 4);
+
+    // While it runs, someone looks at it. Large outputs come separately.
+    let reader = store.read(session_id(1)).unwrap();
+    let turn = reader.turn(prompt_id(1)).unwrap().unwrap();
+    assert!(turn.head.ended.is_none());
+    let Item::Call(call) = &turn.items[0] else {
+        panic!("not a call");
+    };
+    let CallState::Ended(result) = &call.state else {
+        panic!("not ended");
+    };
+    assert!(result.parts.is_empty() && result.left_out.parts > 9_000);
+    assert_eq!(result.details, json!({"exit_code": 0}));
+    let full = reader.call(first.call).unwrap().unwrap();
+    assert_eq!(full.parts, [Part::Text("x".repeat(9_000))]);
+
+    let event = ReplyEvent::Text("I'm".into());
+    let piece = Input::Reply { request, event };
+    session.handle(NOW, piece).unwrap();
+    let running = session.running_turn().unwrap().unwrap();
+    assert_eq!(running.items.len(), 3);
+    let output = answer(&mut session, request, say("I'm done"));
+    let (request, _) = the_request(&output);
+    answer(&mut session, request, say("again"));
+
+    let heads = reader.heads(None, 10).unwrap();
+    let ends: Vec<_> = heads
+        .iter()
+        .map(|head| (head.id, head.ended.clone().unwrap().end, head.usage.input))
+        .collect();
+    let expected = [
+        (prompt_id(1), TurnEnd::Completed, 200),
+        (prompt_id(2), TurnEnd::Completed, 100),
+    ];
+    assert_eq!(ends, expected);
+    assert_eq!(heads[0].extra, json!({"client": "a"}));
+    assert_eq!(heads[0].message.parts, [Part::Text("first".into())]);
+    let before = reader.heads(Some(prompt_id(2)), 10).unwrap();
+    assert_eq!(before, heads[..1]);
+    assert_eq!(reader.heads(None, 1).unwrap(), heads[1..]);
+    assert!(store.unfinished().unwrap().is_empty());
+}
+
+#[test]
+fn the_list_of_sessions_can_be_rebuilt() {
+    let folder = tempfile::tempdir().unwrap();
+    let store = open(folder.path());
+    create(&store, 1);
+    create(&store, 3);
+    let mut session = create(&store, 2);
+    session.set_title("Better".into()).unwrap();
+    session.set_extra("read", Some(json!(true))).unwrap();
+    let later = NOW + Duration::from_secs(9);
+    session.handle(later, prompt(1, "go")).unwrap();
+    let before = store.list().unwrap();
+    assert_eq!(before.len(), 3);
+    assert_eq!(before[0].info.title, "Better");
+    assert_eq!(before[0].info.status, Status::Working);
+    assert_eq!(before[0].info.extra["read"], json!(true));
+    drop((session, store));
+
+    // One file was deleted by hand, and the index is garbage.
+    let deleted = format!("sessions/{}.db", session_id(3));
+    fs::remove_file(folder.path().join(deleted)).unwrap();
+    for suffix in ["-wal", "-shm", ""] {
+        let _ = fs::remove_file(folder.path().join(format!("index.db{suffix}")));
+    }
+    fs::write(folder.path().join("index.db"), "garbage".repeat(1_000)).unwrap();
+    let store = open(folder.path());
+    let mut after = before.clone();
+    after.retain(|listed| listed.info.id != session_id(3));
+    assert_eq!(store.unfinished().unwrap(), [session_id(2)]);
+    assert_eq!(store.list().unwrap(), after);
+
+    store.delete(session_id(1)).unwrap();
+    let again = store.delete(session_id(1));
+    assert!(matches!(again, Err(StoreError::NotFound)));
+    assert_eq!(store.list().unwrap().len(), 1);
+}
+
+#[test]
+fn a_damaged_session_doesnt_keep_the_others_from_opening() {
+    let folder = tempfile::tempdir().unwrap();
+    let store = open(folder.path());
+    for number in 1..=3 {
+        let mut session = create(&store, number);
+        session.handle(NOW, prompt(number, "go")).unwrap();
+    }
+    drop(store);
+    let file = |number| {
+        let name = format!("sessions/{}.db", session_id(number));
+        folder.path().join(name)
+    };
+    fs::write(file(1), "garbage".repeat(5_000)).unwrap();
+    // Not all of it, only the page with the newest records.
+    let mut content = fs::read(file(2)).unwrap();
+    let place = content.windows(12).position(|it| it == b"turn_started");
+    let page = place.unwrap() / 4096 * 4096;
+    content[page..][..4096].fill(0xff);
+    fs::write(file(2), &content).unwrap();
+
+    let store = open(folder.path());
+    let mut damaged = 0;
+    for id in store.unfinished().unwrap() {
+        match store.session(id, setup(), NOW) {
+            Ok(_) => assert_eq!(id, session_id(3)),
+            Err(StoreError::Damaged(_)) => damaged += 1,
+            Err(error) => panic!("{error}"),
+        }
+    }
+    assert_eq!(damaged, 2);
+    // The next start doesn't stumble over them again, but they're still there.
+    assert_eq!(store.unfinished().unwrap(), [session_id(3)]);
+    let listed = store.list().unwrap();
+    let damaged = listed.iter().filter(|listed| listed.damaged.is_some());
+    assert_eq!(damaged.count(), 2);
+    assert_eq!(fs::read(file(2)).unwrap(), content);
+}
+
+#[test]
+fn everything_has_one_owner() {
+    let folder = tempfile::tempdir().unwrap();
+    let store = open(folder.path());
+    let session = create(&store, 1);
+    let second = Store::open(folder.path(), Duration::from_millis(50));
+    assert!(matches!(second, Err(StoreError::InUse)));
+    let again = store.session(session_id(1), setup(), NOW);
+    assert!(matches!(again, Err(StoreError::AlreadyOpen)));
+    let delete = store.delete(session_id(1));
+    assert!(matches!(delete, Err(StoreError::AlreadyOpen)));
+    drop(session);
+    let twice = store.create(new_session(1), setup(), NOW);
+    assert!(matches!(twice, Err(StoreError::AlreadyExists)));
+    reopen(&store, 1);
+}
+
+#[test]
+fn what_cant_be_saved_is_held_back_until_it_can() {
+    let folder = tempfile::tempdir().unwrap();
+    let store = open(folder.path());
+    let mut session = create(&store, 1);
+    let file = format!("sessions/{}.db", session_id(1));
+    let saboteur = rusqlite::Connection::open(folder.path().join(file)).unwrap();
+    let full = "CREATE TRIGGER full BEFORE INSERT ON log
+                BEGIN SELECT RAISE(ABORT, 'the disk is full'); END";
+    saboteur.execute_batch(full).unwrap();
+
+    let error = session.handle(NOW, prompt(1, "go")).unwrap_err();
+    assert!(matches!(error, StoreError::Disk(_)), "{error:?}");
+    // Nothing was acknowledged. But the index knows that there may be something.
+    assert_eq!(store.unfinished().unwrap(), [session_id(1)]);
+    assert!(session.handle(NOW, prompt(2, "more")).is_err());
+    assert!(session.save_again().is_err());
+
+    saboteur.execute_batch("DROP TRIGGER full").unwrap();
+    let output = session.save_again().unwrap();
+    let is_start = |event: &&Event| matches!(event, Event::TurnStarted { .. });
+    assert_eq!(output.events.iter().filter(is_start).count(), 1);
+    let (_, request) = the_request(&output);
+    assert_eq!(request.history.len(), 1);
+    let output = session.handle(NOW, prompt(2, "more")).unwrap();
+    assert_eq!(output.answer, Ok(Taken::Already));
+    drop(session);
+    let (session, _) = reopen(&store, 1);
+    assert_eq!(session.agent().waiting().len(), 1);
+}

@@ -31,8 +31,8 @@ pub struct Entry {
 ///
 /// **These types are stored, so they may only grow.** Add optional fields and new variants, but
 /// don't rename or remove anything, and don't give anything a new meaning. An older version
-/// skips the records it doesn't know. A new kind of record must therefore never change what the
-/// model gets, what's waiting or what's running. Use one of the existing kinds for that.
+/// skips the kinds it doesn't know, see [`Record::KINDS`]. A new kind must therefore never change
+/// what the model gets, what's waiting or what's running. Use one of the existing kinds for that.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Record {
@@ -121,6 +121,29 @@ pub enum Record {
     CallEnded(CallEnded),
 }
 
+impl Record {
+    /// The names of all kinds, as they're stored.
+    pub const KINDS: [&str; 17] = [
+        "model_chosen",
+        "prompt_accepted",
+        "prompt_removed",
+        "prompts_ordered",
+        "turn_started",
+        "turn_resumed",
+        "stop_wanted",
+        "turn_ended",
+        "noted",
+        "stretch_started",
+        "replied",
+        "cut_short",
+        "request_failed",
+        "approval_wanted",
+        "approved",
+        "call_started",
+        "call_ended",
+    ];
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CallEnded {
     pub call: ExecutionId,
@@ -170,8 +193,6 @@ impl LeftOut {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CallEnd {
-    /// The tool came to its end, with or without an error.
-    Finished,
     /// It was cancelled while it ran. Its output may be incomplete.
     Cancelled,
     /// Kedge died while it ran, or it didn't react when it was cancelled. Nobody knows what it
@@ -183,6 +204,10 @@ pub enum CallEnd {
     NotRun,
     /// It never got its turn, because the user stopped the agent or the model declined to go on.
     Skipped,
+    /// The tool came to its end, with or without an error.
+    // Also stands for anything a newer version may add, so it has to come last.
+    #[serde(other)]
+    Finished,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -192,12 +217,15 @@ pub enum TurnEnd {
     Completed,
     /// The user has steered the agent. The next turn takes over.
     Steered,
-    /// The user stopped it.
-    Stopped,
     /// The model declined to go on.
     Refused,
     /// Something went wrong. [`Input::Resume`](super::Input::Resume) goes on from here.
     Failed(Failure),
+    /// The user stopped it.
+    // Also stands for anything a newer version may add, so it has to come last. Nothing starts by
+    // itself after this.
+    #[serde(other)]
+    Stopped,
 }
 
 /// Something that went wrong, in words for the user.
@@ -221,6 +249,9 @@ pub enum FailureKind {
     OutputLimit,
     /// The agent kept making the same failing call.
     Repeating,
+    /// Something that only a newer version knows.
+    #[serde(other)]
+    Other,
 }
 
 impl From<ModelErrorKind> for FailureKind {
@@ -249,14 +280,16 @@ impl From<ModelError> for Failure {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum NoteReason {
-    /// It came as a [note](super::Delivery::Note).
-    Prompt,
     /// The agent repeats itself.
     Repeating,
     /// The output limit cut off a reply without tool calls.
     CutOff,
     /// The user stopped the turn. Clients that show the end of the turn don't need this.
     Stopped,
+    /// It came as a [note](super::Delivery::Note).
+    // Also stands for anything a newer version may add, so it has to come last.
+    #[serde(other)]
+    Prompt,
 }
 
 /// Everything a model gets until the next stretch starts, except what follows this record.
@@ -274,18 +307,35 @@ pub struct Stretch {
     pub carried: Carried,
 }
 
+impl Stretch {
+    /// Only what a [`Turn`](super::Turn) shows of it.
+    pub fn outline(&self) -> Self {
+        Self {
+            why: self.why,
+            system: Arc::from(""),
+            tools: Arc::from([]),
+            history: Vec::new(),
+            cleared: self.cleared,
+            summary: self.summary,
+            carried: Carried::new(self.carried.model.clone()),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StretchReason {
     /// The first request of the session.
     First,
-    /// The context was full.
-    Full,
     /// Kedge has other tools now.
     NewTools,
     /// The server had rejected the request, and the user wants to go on. So everything went out
     /// that a server could dislike: images and replies in their original form.
     Repair,
+    /// The context was full.
+    // Also stands for anything a newer version may add, so it has to come last.
+    #[serde(other)]
+    Full,
 }
 
 /// How long the model thought each time, by the [index](super::PartId::index) of the item.
