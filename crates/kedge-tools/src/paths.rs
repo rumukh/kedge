@@ -1,0 +1,161 @@
+//! Where things really are.
+
+use std::{
+    env, fs, io,
+    path::{Component, Path, PathBuf},
+};
+
+/// Makes a path from a model absolute. Relative ones start at `folder`, and `~` is the user's
+/// home folder.
+pub fn absolute(folder: &Path, path: &str) -> PathBuf {
+    let path = Path::new(path);
+    if let Ok(in_home) = path.strip_prefix("~")
+        && let Some(home) = env::home_dir()
+    {
+        return home.join(in_home);
+    }
+    folder.join(path)
+}
+
+/// The real name of something that exists: absolute, without links and as it's written on disk.
+pub fn real(path: &Path) -> io::Result<PathBuf> {
+    fs::canonicalize(path).map(without_prefix)
+}
+
+/// Where a path leads if links are followed, even if the last parts of it don't exist yet.
+pub fn target(path: &Path) -> io::Result<PathBuf> {
+    let problem = match real(path) {
+        Ok(real) => return Ok(real),
+        Err(problem) => problem,
+    };
+    let mut parts = path.components();
+    let last = parts.next_back();
+    let parent = parts.as_path();
+    if problem.kind() != io::ErrorKind::NotFound || parent.as_os_str().is_empty() {
+        return Err(problem);
+    }
+    match last {
+        Some(Component::Normal(name)) => {
+            if fs::symlink_metadata(path).is_ok() {
+                // It's a link to something that doesn't exist.
+                return Err(problem);
+            }
+            Ok(target(parent)?.join(name))
+        }
+        Some(Component::ParentDir) => {
+            let mut target = target(parent)?;
+            target.pop();
+            Ok(target)
+        }
+        Some(Component::CurDir) => target(parent),
+        _ => Err(problem),
+    }
+}
+
+/// How to show a path: without the folder that everything is in anyway.
+pub fn short<'a>(path: &'a Path, folder: &Path) -> std::path::Display<'a> {
+    match path.strip_prefix(folder) {
+        Ok(inside) if !inside.as_os_str().is_empty() => inside.display(),
+        _ => path.display(),
+    }
+}
+
+/// Windows returns real names in a form such as `\\?\C:\folder`, which many programs don't
+/// understand. It's only needed for names that would otherwise mean something else.
+#[cfg(windows)]
+fn without_prefix(path: PathBuf) -> PathBuf {
+    use std::path::Prefix;
+
+    let mut parts = path.components();
+    let Some(Component::Prefix(prefix)) = parts.next() else {
+        return path;
+    };
+    let start = match prefix.kind() {
+        Prefix::VerbatimDisk(letter) => format!("{}:", char::from(letter)).into(),
+        Prefix::VerbatimUNC(server, share) => {
+            let mut start = std::ffi::OsString::from(r"\\");
+            start.push(server);
+            start.push(r"\");
+            start.push(share);
+            start
+        }
+        _ => return path,
+    };
+    let mut plain = PathBuf::from(start);
+    plain.push(parts.as_path());
+    // This is what Windows would make of the plain name.
+    match std::path::absolute(&plain) {
+        Ok(same) if same == plain => plain,
+        _ => path,
+    }
+}
+
+#[cfg(not(windows))]
+fn without_prefix(path: PathBuf) -> PathBuf {
+    path
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_target_can_be_new() {
+        let folder = tempfile::tempdir().unwrap();
+        let root = real(folder.path()).unwrap();
+        fs::create_dir(root.join("a")).unwrap();
+        for (path, expected) in [
+            ("a", "a"),
+            ("a/new/file", "a/new/file"),
+            ("a/../a/./x", "a/x"),
+            ("new/../../x", "../x"),
+        ] {
+            let mut target_ = target(&root.join(path)).unwrap();
+            let mut expected = root.join(expected);
+            if let Ok(outside) = expected.strip_prefix(root.join("..")) {
+                expected = root.parent().unwrap().join(outside);
+            }
+            assert_eq!(target_, expected, "{path}");
+            target_.push("still a path");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_prefix_only_stays_where_its_needed() {
+        for (long, short) in [
+            (r"\\?\C:\a\b", r"C:\a\b"),
+            (r"\\?\UNC\server\share\a", r"\\server\share\a"),
+            // Windows would drop the dot, or take this for a device.
+            (r"\\?\C:\a.", r"\\?\C:\a."),
+            (r"\\?\C:\a\nul", r"\\?\C:\a\nul"),
+        ] {
+            assert_eq!(without_prefix(long.into()), Path::new(short));
+        }
+    }
+
+    #[test]
+    fn links_are_followed() {
+        let folder = tempfile::tempdir().unwrap();
+        let root = real(folder.path()).unwrap();
+        fs::create_dir(root.join("inside")).unwrap();
+        fs::create_dir(root.join("outside")).unwrap();
+        let link = root.join("inside").join("link");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(root.join("outside"), &link).unwrap();
+        #[cfg(windows)]
+        {
+            // Unlike other links, this kind needs no special rights.
+            let made = std::process::Command::new("cmd")
+                .args(["/d", "/c", "mklink", "/j"])
+                .args([&link, &root.join("outside")])
+                .output();
+            assert!(made.unwrap().status.success());
+        }
+        let expected = root.join("outside").join("new");
+        assert_eq!(target(&link.join("new")).unwrap(), expected);
+        // Windows takes `..` out before it looks at links.
+        let expected = root.join(if cfg!(windows) { "inside/x" } else { "x" });
+        assert_eq!(target(&link.join("new/../../x")).unwrap(), expected);
+    }
+}

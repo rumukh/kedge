@@ -1,0 +1,66 @@
+//! Runs a program so that it ends together with everything it has started.
+//!
+//! Nothing outlives the program, and nothing outlives this process either, even if it's killed.
+//! What can still get away is what another program starts on request, such as a scheduled task or
+//! a container.
+
+use std::{
+    ffi::{OsStr, OsString},
+    path::Path,
+    time::Duration,
+};
+
+mod variables;
+pub use variables::Variables;
+
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+pub use windows::{Running, Stop, no_error_dialogs};
+
+#[cfg(unix)]
+mod unix;
+#[cfg(unix)]
+pub use unix::{Running, Stop, no_error_dialogs};
+
+/// How to start a program. It gets no input, and its output and errors go into the same pipe.
+pub struct Launch<'a> {
+    pub program: &'a OsStr,
+    /// Gets the numbers under which the program finds the two pipes in [`Channels`].
+    pub arguments: &'a dyn Fn(Channels) -> Vec<OsString>,
+    pub folder: &'a Path,
+    /// All of them. Nothing is inherited.
+    pub variables: &'a Variables,
+}
+
+/// Two more pipes, next to the usual three. File descriptors on Unix, handles on Windows.
+#[derive(Clone, Copy)]
+pub struct Channels {
+    /// The program reads what [`Running::finish`] sends it.
+    pub message: usize,
+    /// What the program writes here comes back in [`Finished::notes`].
+    pub notes: usize,
+}
+
+pub struct Finished {
+    pub end: End,
+    pub notes: Vec<u8>,
+    /// Something didn't end within [`PATIENCE`], although the system was told to end it.
+    pub survivors: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum End {
+    /// By itself, with this exit code.
+    Exited(i32),
+    TimedOut,
+    /// Because of [`Stop::fire`].
+    Stopped,
+}
+
+/// How long to wait for processes that were told to end. It normally takes a few milliseconds,
+/// but a process that waits for a broken disk or network drive may never end.
+const PATIENCE: Duration = Duration::from_secs(5);
+
+/// How long the output has to be silent before `finish` says so.
+const PAUSE: Duration = Duration::from_millis(50);

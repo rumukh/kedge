@@ -16,6 +16,7 @@ unsafe_code = "deny"
 
 [workspace.dependencies]
 kedge-core = { path = "crates/kedge-core" }
+kedge-tools = { path = "crates/kedge-tools" }
 
 async-trait = "0.1"
 bytes = "1"

@@ -1,0 +1,704 @@
+//! Every program gets a guardian: a process that does nothing but wait for it and for us.
+//!
+//! On Linux the guardian adopts whatever the program and its descendants leave behind, also
+//! processes that have detached themselves. So it can find and end them all. It does that when the
+//! program ends, when it's told to, and when we end, even if we're killed. It needs neither root
+//! nor systemd. Elsewhere it can only end the program's process group.
+//!
+//! The guardian is a copy of this process that never returns from [`guard`]. Between `fork` and
+//! `exec` or `_exit` a copy of a program with threads may only use functions that are
+//! async-signal-safe: no memory allocation, no locks and no panics. That's why the code for both
+//! new processes looks the way it does.
+#![allow(unsafe_code)]
+
+use std::{
+    ffi::{CStr, CString, OsStr},
+    fs::File,
+    io,
+    mem::zeroed,
+    os::{
+        fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
+        unix::ffi::OsStrExt,
+    },
+    ptr::{null, null_mut},
+    time::{Duration, Instant},
+};
+
+use libc::{c_char, c_int, pid_t};
+
+use super::{Channels, End, Finished, Launch, PATIENCE, PAUSE};
+
+/// How long processes have to clean up after being asked to end. Then they're killed.
+const GRACE: Duration = Duration::from_millis(500);
+
+/// Dropping this ends the program and everything it has started.
+pub struct Running {
+    /// The guardian acts as soon as this is closed, whatever the reason.
+    control: OwnedFd,
+    status: OwnedFd,
+    message: OwnedFd,
+    notes: OwnedFd,
+    output: OwnedFd,
+    guardian: pid_t,
+}
+
+/// What the guardian reports: a letter and a number.
+const STARTED: u8 = b'S';
+const FAILED: u8 = b'F';
+const ENDED: u8 = b'E';
+const RECORD: usize = 5;
+
+impl Running {
+    pub fn start(launch: &Launch) -> io::Result<Running> {
+        let input = File::open("/dev/null")?;
+        let (their_message, message) = pipe()?;
+        let (notes, their_notes) = pipe()?;
+        let (output, their_output) = pipe()?;
+        let (their_control, control) = pipe()?;
+        let (status, their_status) = pipe()?;
+        for ours in [&message, &notes, &output, &status] {
+            never_block(ours)?;
+        }
+        // Scripts like to use the numbers from 3 to 9 themselves.
+        let their_message = move_up(&their_message)?;
+        let their_notes = move_up(&their_notes)?;
+
+        let program = text(launch.program)?;
+        let mut arguments = vec![program.clone()];
+        for argument in (launch.arguments)(Channels {
+            message: their_message.as_raw_fd() as usize,
+            notes: their_notes.as_raw_fd() as usize,
+        }) {
+            arguments.push(text(&argument)?);
+        }
+        let mut variables = Vec::new();
+        for (name, value) in launch.variables.iter() {
+            let pair = [name.as_bytes(), b"=", value.as_bytes()].concat();
+            variables.push(CString::new(pair)?);
+        }
+        let folder = text(launch.folder.as_os_str())?;
+        let arguments = pointers(&arguments);
+        let variables = pointers(&variables);
+        let plan = Plan {
+            program: &program,
+            arguments: &arguments,
+            variables: &variables,
+            folder: &folder,
+            input: input.as_raw_fd(),
+            output: their_output.as_raw_fd(),
+            message: their_message.as_raw_fd(),
+            notes: their_notes.as_raw_fd(),
+            control: their_control.as_raw_fd(),
+            status: their_status.as_raw_fd(),
+        };
+
+        // SAFETY: `plan` only refers to things that live until the end of this function, and the
+        // copy never gets there. Signals stay blocked while it exists, because our handlers would
+        // do the wrong thing in it.
+        let guardian = unsafe {
+            let (mut all, mut before) = (zeroed(), zeroed());
+            libc::sigfillset(&mut all);
+            libc::pthread_sigmask(libc::SIG_SETMASK, &all, &mut before);
+            let guardian = libc::fork();
+            if guardian == 0 {
+                guard(&plan);
+            }
+            let failure = (guardian < 0).then(io::Error::last_os_error);
+            libc::pthread_sigmask(libc::SIG_SETMASK, &before, null_mut());
+            if let Some(failure) = failure {
+                return Err(failure);
+            }
+            guardian
+        };
+        Ok(Running {
+            control,
+            status,
+            message,
+            notes,
+            output,
+            guardian,
+        })
+    }
+
+    /// Sends the program its message and waits until it has ended. Then ends what it left behind.
+    ///
+    /// `output` gets the output as it comes, and `None` when there's nothing new for a moment.
+    pub fn finish(
+        self,
+        mut message: &[u8],
+        limit: Duration,
+        stop: &Stop,
+        mut output: impl FnMut(Option<&[u8]>),
+    ) -> io::Result<Finished> {
+        let mut buffer = vec![0; 64 * 1024];
+        let mut until = Instant::now() + limit;
+        let mut control = Some(self.control);
+        let mut end = None;
+        let mut program = None;
+        let mut failure = None;
+        let mut reports = Vec::new();
+        let mut notes = Vec::new();
+        let mut quiet = true;
+        let mut survivors = false;
+        let [mut notes_open, mut output_open] = [true, true];
+
+        loop {
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                if control.take().is_none() {
+                    survivors = true;
+                    break;
+                }
+                end.get_or_insert(End::TimedOut);
+                until = Instant::now() + PATIENCE;
+                continue;
+            }
+            let mut waiting = [
+                wait_for(&self.status, libc::POLLIN, true),
+                wait_for(&stop.receiver, libc::POLLIN, control.is_some()),
+                wait_for(&self.message, libc::POLLOUT, !message.is_empty()),
+                wait_for(&self.notes, libc::POLLIN, notes_open),
+                wait_for(&self.output, libc::POLLIN, output_open),
+            ];
+            let wait = if quiet { left } else { left.min(PAUSE) };
+            if poll(&mut waiting, wait)? == 0 {
+                if !quiet {
+                    quiet = true;
+                    output(None);
+                }
+                continue;
+            }
+            let [
+                status_ready,
+                stopped,
+                message_ready,
+                notes_ready,
+                output_ready,
+            ] = waiting.map(|one| one.revents != 0);
+
+            if status_ready {
+                let length = read(&self.status, &mut buffer)?.unwrap_or(0);
+                reports.extend_from_slice(&buffer[..length]);
+                let (complete, _) = reports.as_chunks::<RECORD>();
+                for &[kind, a, b, c, d] in complete {
+                    let number = i32::from_ne_bytes([a, b, c, d]);
+                    match kind {
+                        STARTED => program = Some(number),
+                        FAILED => failure = Some(io::Error::from_raw_os_error(number)),
+                        _ => {
+                            end.get_or_insert(End::Exited(number));
+                            if control.take().is_some() {
+                                until = Instant::now() + PATIENCE;
+                            }
+                        }
+                    }
+                }
+                reports.drain(..complete.as_flattened().len());
+                if length == 0 {
+                    // The guardian has ended, and that means that everything has.
+                    break;
+                }
+            }
+            if stopped && control.take().is_some() {
+                end.get_or_insert(End::Stopped);
+                until = Instant::now() + PATIENCE;
+            }
+            if message_ready {
+                message = &message[write(&self.message, message)..];
+            }
+            if notes_ready {
+                match read(&self.notes, &mut buffer)? {
+                    Some(0) => notes_open = false,
+                    length => notes.extend_from_slice(&buffer[..length.unwrap_or(0)]),
+                }
+            }
+            if output_ready {
+                match read(&self.output, &mut buffer)? {
+                    Some(0) => output_open = false,
+                    length => {
+                        quiet = false;
+                        output(Some(&buffer[..length.unwrap_or(0)]));
+                    }
+                }
+            }
+        }
+
+        // Everything that was written is in the pipes by now.
+        while let Some(length @ 1..) = read(&self.notes, &mut buffer)? {
+            notes.extend_from_slice(&buffer[..length]);
+        }
+        while let Some(length @ 1..) = read(&self.output, &mut buffer)? {
+            output(Some(&buffer[..length]));
+        }
+        output(None);
+        if !survivors {
+            // SAFETY: The guardian is our child, and it's ending or has ended.
+            unsafe { libc::waitpid(self.guardian, null_mut(), 0) };
+        }
+        if let Some(failure) = failure {
+            return Err(failure);
+        }
+        let Some(end) = end else {
+            // Someone has killed the guardian, so what it watched over is on its own.
+            if let Some(program) = program {
+                // SAFETY: Only sends a signal, to the group that the program was started in.
+                unsafe { libc::kill(-program, libc::SIGKILL) };
+            }
+            return Err(io::Error::other("the process that watches it was killed"));
+        };
+        Ok(Finished {
+            end,
+            notes,
+            survivors,
+        })
+    }
+}
+
+/// Interrupts [`Running::finish`] from another thread.
+pub struct Stop {
+    receiver: OwnedFd,
+    sender: OwnedFd,
+}
+
+impl Stop {
+    pub fn new() -> io::Result<Stop> {
+        let (receiver, sender) = pipe()?;
+        never_block(&sender)?;
+        Ok(Stop { receiver, sender })
+    }
+
+    pub fn fire(&self) {
+        write(&self.sender, b"!");
+    }
+}
+
+/// Only Windows opens dialogs.
+pub fn no_error_dialogs() {}
+
+/// Everything that the new processes need, prepared so that they don't have to allocate.
+struct Plan<'a> {
+    program: &'a CStr,
+    arguments: &'a [*const c_char],
+    variables: &'a [*const c_char],
+    folder: &'a CStr,
+    input: RawFd,
+    output: RawFd,
+    message: RawFd,
+    notes: RawFd,
+    control: RawFd,
+    status: RawFd,
+}
+
+/// The life of a guardian.
+///
+/// # Safety
+/// Must be called in a process that was just forked, with all signals blocked.
+unsafe fn guard(plan: &Plan) -> ! {
+    // SAFETY: Only async-signal-safe functions, on descriptors that this process has.
+    unsafe {
+        // A signal to our group, such as Ctrl+C in a terminal, must not reach the guardian.
+        libc::setsid();
+        #[cfg(target_os = "linux")]
+        {
+            libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0);
+            libc::prctl(libc::PR_SET_NAME, c"kedge-guardian".as_ptr(), 0, 0, 0);
+        }
+        // Without a handler, a child that ends wouldn't interrupt `pselect`.
+        let mut action: libc::sigaction = zeroed();
+        action.sa_sigaction = ignore as *const () as usize;
+        libc::sigaction(libc::SIGCHLD, &action, null_mut());
+
+        let program = libc::fork();
+        if program == 0 {
+            become_program(plan);
+        }
+        if program < 0 {
+            report(plan.status, FAILED, errno());
+            libc::_exit(1);
+        }
+        // The program does the same. Whoever comes first, it's done before anyone relies on it.
+        libc::setpgid(program, program);
+
+        // Keep only these two. The rest belongs to us or to the program, and an open pipe looks
+        // as if it were still in use.
+        libc::dup2(plan.control, 0);
+        libc::dup2(plan.status, 1);
+        close_from(2);
+        report(1, STARTED, program);
+
+        let mut told: [pid_t; 256] = [0; 256];
+        let mut ending: Option<Instant> = None;
+        loop {
+            loop {
+                let mut status = 0;
+                let child = libc::waitpid(-1, &mut status, libc::WNOHANG);
+                if child == program {
+                    let code = if libc::WIFSIGNALED(status) {
+                        128 + libc::WTERMSIG(status)
+                    } else {
+                        libc::WEXITSTATUS(status)
+                    };
+                    report(1, ENDED, code);
+                    ending.get_or_insert_with(Instant::now);
+                } else if child == 0 {
+                    break;
+                } else if child < 0 {
+                    // Nobody is left. Elsewhere than on Linux that says nothing about
+                    // processes that the program has started and left behind.
+                    if cfg!(target_os = "linux") || libc::kill(-program, 0) != 0 {
+                        libc::_exit(0);
+                    }
+                    break;
+                }
+            }
+            let mut pause = libc::timespec {
+                tv_sec: 0,
+                tv_nsec: 5_000_000,
+            };
+            if let Some(since) = ending {
+                let elapsed = since.elapsed();
+                let signal = if elapsed < GRACE {
+                    libc::SIGTERM
+                } else {
+                    libc::SIGKILL
+                };
+                end_all(program, signal, &mut told);
+                if elapsed > PATIENCE {
+                    // Something can't be killed, for example because it belongs to root.
+                    pause.tv_sec = 1;
+                }
+            }
+            let pause = if ending.is_some() {
+                &raw const pause
+            } else {
+                null()
+            };
+
+            let mut waiting: libc::fd_set = zeroed();
+            let mut count = 0;
+            if ending.is_none() {
+                libc::FD_SET(0, &mut waiting);
+                count = 1;
+            }
+            let mut mask = zeroed();
+            libc::sigfillset(&mut mask);
+            libc::sigdelset(&mut mask, libc::SIGCHLD);
+            let ready = libc::pselect(count, &mut waiting, null_mut(), null_mut(), pause, &mask);
+            if ready > 0 {
+                // We've let go of the other end, or we're gone.
+                ending = Some(Instant::now());
+            }
+        }
+    }
+}
+
+/// # Safety
+/// As for [`guard`].
+unsafe fn become_program(plan: &Plan) -> ! {
+    // SAFETY: Only async-signal-safe functions. The pointers in `plan` are valid, and both lists
+    // end in a null pointer.
+    unsafe {
+        libc::setpgid(0, 0);
+        libc::dup2(plan.input, 0);
+        libc::dup2(plan.output, 1);
+        libc::dup2(plan.output, 2);
+        // These two keep their numbers. All others close by themselves.
+        libc::fcntl(plan.message, libc::F_SETFD, 0);
+        libc::fcntl(plan.notes, libc::F_SETFD, 0);
+        // Rust programs ignore this signal, and others would inherit that.
+        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+        let mut none = zeroed();
+        libc::sigemptyset(&mut none);
+        libc::sigprocmask(libc::SIG_SETMASK, &none, null_mut());
+        if libc::chdir(plan.folder.as_ptr()) == 0 {
+            libc::execve(
+                plan.program.as_ptr(),
+                plan.arguments.as_ptr(),
+                plan.variables.as_ptr(),
+            );
+        }
+        report(plan.status, FAILED, errno());
+        libc::_exit(127);
+    }
+}
+
+extern "C" fn ignore(_: c_int) {}
+
+/// # Safety
+/// As for [`guard`].
+unsafe fn report(status: RawFd, kind: u8, number: i32) {
+    let [a, b, c, d] = number.to_ne_bytes();
+    let record: [u8; RECORD] = [kind, a, b, c, d];
+    // SAFETY: Pointer and length describe `record`. A pipe takes something this short in one go.
+    unsafe { libc::write(status, record.as_ptr().cast(), RECORD) };
+}
+
+/// Sends a signal to the program's group and to every child of the guardian that isn't in it.
+/// Grandchildren become children once their parents have ended.
+///
+/// # Safety
+/// As for [`guard`].
+unsafe fn end_all(program: pid_t, signal: c_int, told: &mut [pid_t; 256]) {
+    // SAFETY: These only send signals.
+    let mut tell = |process: pid_t| unsafe {
+        if signal == libc::SIGTERM {
+            // Many programs give up cleaning up when they're asked twice.
+            if told.contains(&process) {
+                return;
+            }
+            if let Some(free) = told.iter_mut().find(|one| **one == 0) {
+                *free = process;
+            }
+        }
+        libc::kill(process, signal);
+    };
+    tell(-program);
+    #[cfg(target_os = "linux")]
+    // SAFETY: As for this function.
+    unsafe {
+        for_each_child(|child, group| {
+            if group != program || signal == libc::SIGKILL {
+                tell(child);
+            }
+        });
+    }
+}
+
+/// Goes through `/proc`. There's a file that lists the children, but not every kernel has it.
+///
+/// # Safety
+/// As for [`guard`].
+#[cfg(target_os = "linux")]
+unsafe fn for_each_child(mut found: impl FnMut(pid_t, pid_t)) {
+    // SAFETY: Every pointer comes with the length of the buffer behind it.
+    unsafe {
+        let own = libc::getpid();
+        let folder = libc::open(c"/proc".as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY);
+        if folder < 0 {
+            return;
+        }
+        #[repr(align(8))]
+        struct Entries([u8; 4096]);
+        let mut entries = Entries([0; 4096]);
+        loop {
+            let length = libc::syscall(
+                libc::SYS_getdents64,
+                folder,
+                entries.0.as_mut_ptr(),
+                entries.0.len(),
+            );
+            let Some(mut rest) = usize::try_from(length)
+                .ok()
+                .filter(|length| *length > 0)
+                .and_then(|length| entries.0.get(..length))
+            else {
+                break;
+            };
+            // Each entry: 8 bytes inode, 8 offset, 2 its own length, 1 type, then the name.
+            while let Some(&[low, high]) = rest.get(16..18) {
+                let name = rest.get(19..).unwrap_or_default();
+                if let Some(process) = number(name)
+                    && let Some((parent, group)) = parent_and_group(name)
+                    && parent == own
+                {
+                    found(process, group);
+                }
+                rest = rest
+                    .get(usize::from(u16::from_ne_bytes([low, high])).max(1)..)
+                    .unwrap_or_default();
+            }
+        }
+        libc::close(folder);
+    }
+}
+
+/// Reads `/proc/<process>/stat`. `name` starts with the process ID as text.
+///
+/// # Safety
+/// As for [`guard`].
+#[cfg(target_os = "linux")]
+unsafe fn parent_and_group(name: &[u8]) -> Option<(pid_t, pid_t)> {
+    let digits = name.iter().take_while(|byte| byte.is_ascii_digit()).count();
+    let mut path = [0u8; 32];
+    let pieces = [b"/proc/".as_slice(), name.get(..digits)?, b"/stat"];
+    let mut at = 0;
+    for piece in pieces {
+        path.get_mut(at..at + piece.len())?.copy_from_slice(piece);
+        at += piece.len();
+    }
+    path.get(at)?;
+    let mut stat = [0u8; 512];
+    // SAFETY: The path ends in a zero, because `path.get(at)` still is one. Pointer and length
+    // describe `stat`.
+    let length = unsafe {
+        let file = libc::open(path.as_ptr().cast(), libc::O_RDONLY);
+        if file < 0 {
+            return None;
+        }
+        let length = libc::read(file, stat.as_mut_ptr().cast(), stat.len());
+        libc::close(file);
+        length
+    };
+    let stat = stat.get(..usize::try_from(length).ok()?)?;
+    // `4711 (name) S 1 4711 ...`: state, parent, group. The name can contain anything.
+    let after_name = stat.iter().rposition(|byte| *byte == b')')?;
+    let mut fields = stat
+        .get(after_name + 1..)?
+        .split(|byte| *byte == b' ')
+        .filter(|field| !field.is_empty())
+        .skip(1);
+    Some((number(fields.next()?)?, number(fields.next()?)?))
+}
+
+/// The number that `text` starts with.
+#[cfg(target_os = "linux")]
+fn number(text: &[u8]) -> Option<pid_t> {
+    let digits = text.iter().take_while(|byte| byte.is_ascii_digit());
+    digits.fold(None, |number: Option<pid_t>, digit| {
+        number
+            .unwrap_or(0)
+            .checked_mul(10)?
+            .checked_add(pid_t::from(digit - b'0'))
+    })
+}
+
+/// # Safety
+/// As for [`guard`]. Closes descriptors that others may own.
+unsafe fn close_from(first: RawFd) {
+    // SAFETY: The copy of this process owns nothing that it still needs.
+    unsafe {
+        #[cfg(target_os = "linux")]
+        if libc::syscall(libc::SYS_close_range, first, c_int::MAX, 0) == 0 {
+            return;
+        }
+        let limit = libc::sysconf(libc::_SC_OPEN_MAX).clamp(256, 65_536);
+        for descriptor in first..limit as RawFd {
+            libc::close(descriptor);
+        }
+    }
+}
+
+fn errno() -> i32 {
+    // This only reads the number, so it's fine in a new process, too.
+    io::Error::last_os_error().raw_os_error().unwrap_or(0)
+}
+
+/// Returns the end to read from and the end to write to. Other programs don't inherit them.
+fn pipe() -> io::Result<(OwnedFd, OwnedFd)> {
+    let mut ends = [0; 2];
+    // SAFETY: Room for two descriptors. If the call succeeds, both are ours.
+    unsafe {
+        #[cfg(target_os = "linux")]
+        check(libc::pipe2(ends.as_mut_ptr(), libc::O_CLOEXEC))?;
+        #[cfg(not(target_os = "linux"))]
+        check(libc::pipe(ends.as_mut_ptr()))?;
+        let ends = ends.map(|end| OwnedFd::from_raw_fd(end));
+        #[cfg(not(target_os = "linux"))]
+        for end in &ends {
+            check(libc::fcntl(
+                end.as_raw_fd(),
+                libc::F_SETFD,
+                libc::FD_CLOEXEC,
+            ))?;
+        }
+        let [reader, writer] = ends;
+        Ok((reader, writer))
+    }
+}
+
+fn move_up(descriptor: &OwnedFd) -> io::Result<OwnedFd> {
+    // SAFETY: The descriptor is open. If the call succeeds, the new one is ours.
+    unsafe {
+        let copy = libc::fcntl(descriptor.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 100);
+        check(copy)?;
+        Ok(OwnedFd::from_raw_fd(copy))
+    }
+}
+
+fn never_block(descriptor: &OwnedFd) -> io::Result<()> {
+    // SAFETY: The descriptor is open.
+    unsafe {
+        let flags = libc::fcntl(descriptor.as_raw_fd(), libc::F_GETFL);
+        check(flags)?;
+        check(libc::fcntl(
+            descriptor.as_raw_fd(),
+            libc::F_SETFL,
+            flags | libc::O_NONBLOCK,
+        ))
+    }
+}
+
+fn wait_for(descriptor: &OwnedFd, events: i16, wanted: bool) -> libc::pollfd {
+    libc::pollfd {
+        // `poll` skips negative ones.
+        fd: if wanted { descriptor.as_raw_fd() } else { -1 },
+        events,
+        revents: 0,
+    }
+}
+
+/// Returns how many are ready.
+fn poll(waiting: &mut [libc::pollfd], limit: Duration) -> io::Result<usize> {
+    // Rounded up, or the last millisecond would become a busy loop.
+    let limit = limit.as_micros().div_ceil(1000);
+    let limit = c_int::try_from(limit).unwrap_or(c_int::MAX);
+    // SAFETY: Pointer and length describe `waiting`.
+    let ready = unsafe { libc::poll(waiting.as_mut_ptr(), waiting.len() as _, limit) };
+    match usize::try_from(ready) {
+        Ok(ready) => Ok(ready),
+        Err(_) if errno() == libc::EINTR => {
+            waiting.iter_mut().for_each(|one| one.revents = 0);
+            Ok(0)
+        }
+        Err(_) => Err(io::Error::last_os_error()),
+    }
+}
+
+/// Returns `None` if there's nothing at the moment, and 0 if the other end is closed.
+fn read(descriptor: &OwnedFd, buffer: &mut [u8]) -> io::Result<Option<usize>> {
+    // SAFETY: Pointer and length describe `buffer`.
+    let length = unsafe {
+        libc::read(
+            descriptor.as_raw_fd(),
+            buffer.as_mut_ptr().cast(),
+            buffer.len(),
+        )
+    };
+    match usize::try_from(length) {
+        Ok(length) => Ok(Some(length)),
+        Err(_) if matches!(errno(), libc::EAGAIN | libc::EINTR) => Ok(None),
+        Err(_) => Err(io::Error::last_os_error()),
+    }
+}
+
+/// Returns how much is done. If the reader is gone, that's everything.
+fn write(descriptor: &OwnedFd, bytes: &[u8]) -> usize {
+    // SAFETY: Pointer and length describe `bytes`.
+    let length = unsafe { libc::write(descriptor.as_raw_fd(), bytes.as_ptr().cast(), bytes.len()) };
+    match usize::try_from(length) {
+        Ok(length) => length,
+        Err(_) if matches!(errno(), libc::EAGAIN | libc::EINTR) => 0,
+        Err(_) => bytes.len(),
+    }
+}
+
+fn text(text: &OsStr) -> io::Result<CString> {
+    Ok(CString::new(text.as_bytes())?)
+}
+
+/// The form that `execve` wants. The result is only valid as long as `texts` is.
+fn pointers(texts: &[CString]) -> Vec<*const c_char> {
+    texts
+        .iter()
+        .map(|text| text.as_ptr())
+        .chain([null()])
+        .collect()
+}
+
+fn check(result: c_int) -> io::Result<()> {
+    if result < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}

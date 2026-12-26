@@ -1,0 +1,124 @@
+//! A session to try the tools in.
+
+use std::{
+    collections::HashMap,
+    io,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+};
+
+use bytes::Bytes;
+use kedge_core::{
+    blob::{BlobId, Blobs},
+    id::{ExecutionId, SessionId},
+    message::Part,
+    tool::{Tool, ToolContext, ToolOutcome, Workplace},
+};
+use serde_json::Value;
+use tempfile::TempDir;
+
+pub struct Session {
+    place: Workplace,
+    states: HashMap<String, Value>,
+    scratch: PathBuf,
+    pub blobs: Arc<Memory>,
+    pub live_output: Arc<dyn Fn(&str) + Send + Sync>,
+    _temporary: TempDir,
+}
+
+impl Session {
+    pub fn new() -> Self {
+        let temporary = tempfile::tempdir().unwrap();
+        // The shells report the real names of folders. On macOS and on GitHub's Windows machines
+        // the temporary folder has another one.
+        let root = crate::paths::real(temporary.path()).unwrap();
+        let folder = root.join("project");
+        let scratch = root.join("scratch");
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::create_dir(&scratch).unwrap();
+        Self {
+            place: Workplace {
+                folder,
+                trusted: true,
+                state: None,
+            },
+            states: HashMap::new(),
+            scratch,
+            blobs: Arc::default(),
+            live_output: Arc::new(|_| {}),
+            _temporary: temporary,
+        }
+    }
+
+    pub fn folder(&self) -> &Path {
+        &self.place.folder
+    }
+
+    pub fn set_folder(&mut self, folder: &Path) {
+        self.place.folder = folder.into();
+    }
+
+    pub fn scratch(&self) -> &Path {
+        &self.scratch
+    }
+
+    pub fn state(&self, tool: &dyn Tool) -> Option<&Value> {
+        self.states.get(&tool.spec().name)
+    }
+
+    pub fn place(&self, tool: &dyn Tool) -> Workplace {
+        Workplace {
+            state: self.state(tool).cloned(),
+            ..self.place.clone()
+        }
+    }
+
+    pub fn context(&self, tool: &dyn Tool) -> ToolContext {
+        ToolContext {
+            session: SessionId::new(),
+            execution: ExecutionId::new(),
+            place: self.place(tool),
+            scratch: self.scratch.clone(),
+            blobs: self.blobs.clone(),
+            cancel: Default::default(),
+            live_output: Arc::clone(&self.live_output),
+        }
+    }
+
+    /// Does what the loop does: check, run, remember.
+    pub async fn call(&mut self, tool: &dyn Tool, arguments: Value) -> ToolOutcome {
+        tool.check(&arguments, &self.place(tool)).unwrap();
+        let outcome = tool.run(arguments, self.context(tool)).await;
+        if let Some(state) = &outcome.state {
+            self.states.insert(tool.spec().name.clone(), state.clone());
+        }
+        outcome
+    }
+}
+
+pub fn text(outcome: &ToolOutcome) -> String {
+    let mut text = String::new();
+    for part in &outcome.parts {
+        if let Part::Text(part) = part {
+            text.push_str(part);
+        }
+    }
+    text
+}
+
+#[derive(Default)]
+pub struct Memory(Mutex<HashMap<BlobId, Bytes>>);
+
+impl Blobs for Memory {
+    fn read(&self, id: &BlobId) -> io::Result<Bytes> {
+        let blobs = self.0.lock().unwrap();
+        blobs.get(id).cloned().ok_or(io::ErrorKind::NotFound.into())
+    }
+
+    fn write(&self, content: &[u8]) -> io::Result<BlobId> {
+        let mut blobs = self.0.lock().unwrap();
+        let id = BlobId(format!("blob {}", blobs.len()));
+        blobs.insert(id.clone(), Bytes::copy_from_slice(content));
+        Ok(id)
+    }
+}

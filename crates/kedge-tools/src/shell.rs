@@ -1,0 +1,375 @@
+//! The `shell` tool.
+//!
+//! Every call is a new process. What carries over is the current folder and the environment
+//! variables: a command reports them when it ends, and the next one starts with them.
+
+use std::{
+    collections::BTreeMap,
+    fmt::Write,
+    path::{Path, PathBuf},
+    sync::Arc,
+    thread,
+    time::{Duration, Instant},
+};
+
+use async_trait::async_trait;
+use kedge_core::{
+    message::Part,
+    tool::{CallCheck, Tool, ToolContext, ToolOutcome, ToolSpec, Workplace},
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use tokio::sync::oneshot;
+
+use crate::{
+    arguments, failure,
+    process::{self, End, Finished, Stop, Variables},
+};
+
+mod output;
+use output::Output;
+
+#[cfg_attr(windows, path = "shell/powershell.rs")]
+#[cfg_attr(unix, path = "shell/bash.rs")]
+mod interpreter;
+use interpreter::Interpreter;
+#[cfg(test)]
+mod tests;
+
+/// Long enough for 99% of the commands that a developer's agent has run. A command that hangs is
+/// rare, and one that's stopped just before it's done has wasted all its time.
+const DEFAULT_LIMIT: Duration = Duration::from_secs(600);
+
+pub struct Shell {
+    spec: ToolSpec,
+    interpreter: Arc<Interpreter>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Arguments {
+    command: String,
+    timeout: Option<f64>,
+}
+
+/// What the next command has to know.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+struct State {
+    /// `None` until a command leaves the session's folder.
+    folder: Option<PathBuf>,
+    /// Those that commands have changed, or removed if there's no value.
+    variables: BTreeMap<String, Option<String>>,
+}
+
+struct Command<'a> {
+    text: &'a str,
+    folder: &'a Path,
+    /// What to change compared with our own variables.
+    variables: &'a BTreeMap<String, Option<String>>,
+}
+
+struct Ran {
+    end: End,
+    survivors: bool,
+    /// `None` if the command didn't get to report them.
+    changes: Option<Changes>,
+}
+
+struct Changes {
+    folder: PathBuf,
+    variables: BTreeMap<String, Option<String>>,
+}
+
+struct Snapshot {
+    folder: PathBuf,
+    variables: Variables,
+}
+
+impl Shell {
+    /// Uses PowerShell on Windows and bash everywhere else.
+    pub fn new() -> Result<Self, String> {
+        Ok(Self::with(Interpreter::find(variables())?))
+    }
+
+    fn with(interpreter: Interpreter) -> Self {
+        process::no_error_dialogs();
+        let description = format!(
+            "Runs a command in {} and returns its output, including errors, and its exit code. \
+             The current folder and environment variables carry over to the next call, nothing \
+             else does. When a call ends, everything it has started is stopped, so start a server \
+             in the same call that uses it. Nobody can answer prompts. The middle of long output \
+             is left out, and all of it is in a file.",
+            interpreter.description
+        );
+        Self {
+            spec: ToolSpec {
+                name: "shell".into(),
+                description,
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "command": { "type": "string" },
+                        "timeout": {
+                            "type": "integer",
+                            "description": format!(
+                                "Seconds until the command is stopped. {} if left out.",
+                                DEFAULT_LIMIT.as_secs()
+                            ),
+                        },
+                    },
+                    "required": ["command"],
+                    "additionalProperties": false,
+                }),
+            },
+            interpreter: Arc::new(interpreter),
+        }
+    }
+
+    /// Makes the next command start faster. Call this when one is likely to come soon.
+    pub fn warm_up(&self) {
+        self.interpreter.warm_up();
+    }
+}
+
+/// Those that commands start with.
+fn variables() -> Variables {
+    let mut variables = Variables::own();
+    // Git would wait for a password that nobody can type.
+    if variables.get("GIT_TERMINAL_PROMPT").is_none() {
+        variables.set("GIT_TERMINAL_PROMPT", "0");
+    }
+    variables
+}
+
+#[async_trait]
+impl Tool for Shell {
+    fn spec(&self) -> &ToolSpec {
+        &self.spec
+    }
+
+    fn check(&self, arguments: &Value, place: &Workplace) -> Result<CallCheck, String> {
+        let call = Call::new(arguments, place)?;
+        let mut lines = call.command.lines().filter(|line| !line.trim().is_empty());
+        let mut title = format!("Run {}", lines.next().unwrap_or_default().trim());
+        if lines.next().is_some() {
+            title.push_str(" ...");
+        }
+        Ok(CallCheck {
+            title,
+            read_only: false,
+            needs_approval: (!place.trusted).then(|| "This folder isn't trusted.".into()),
+        })
+    }
+
+    async fn run(&self, arguments: Value, context: ToolContext) -> ToolOutcome {
+        let call = match Call::new(&arguments, &context.place) {
+            Ok(call) => call,
+            Err(problem) => return failure(problem),
+        };
+        let stop = match Stop::new() {
+            Ok(stop) => Arc::new(stop),
+            Err(problem) => return failure(format!("The command wasn't started: {problem}")),
+        };
+        // If nobody waits for the result any more, the command has to end as well.
+        let _guard = FireOnDrop(Arc::clone(&stop));
+        let (sender, mut result) = oneshot::channel();
+        let interpreter = Arc::clone(&self.interpreter);
+        let started = {
+            let stop = Arc::clone(&stop);
+            let file = output::file(&context.scratch, context.execution);
+            let show = Arc::clone(&context.live_output);
+            // A thread of its own can wait for the process, its output and its time limit all at
+            // once, and it keeps the time limit even if everything else is busy.
+            thread::Builder::new().name("shell".into()).spawn(move || {
+                let _ = sender.send(call.run(&interpreter, &stop, Output::new(file, &*show)));
+            })
+        };
+        if let Err(problem) = started {
+            return failure(format!("The command wasn't started: {problem}"));
+        }
+        let result = tokio::select! {
+            result = &mut result => result,
+            () = context.cancel.cancelled() => {
+                stop.fire();
+                result.await
+            }
+        };
+        result.unwrap_or_else(|_| failure("Kedge failed while it ran the command."))
+    }
+}
+
+struct FireOnDrop(Arc<Stop>);
+
+impl Drop for FireOnDrop {
+    fn drop(&mut self) {
+        self.0.fire();
+    }
+}
+
+struct Call {
+    command: String,
+    limit: Duration,
+    session_folder: PathBuf,
+    state: State,
+}
+
+impl Call {
+    fn new(arguments_: &Value, place: &Workplace) -> Result<Self, String> {
+        let Arguments { command, timeout } = arguments(arguments_)?;
+        if command.contains('\0') {
+            return Err("The command contains a NUL character.".into());
+        }
+        let limit = match timeout {
+            None => DEFAULT_LIMIT,
+            Some(seconds) if seconds > 0.0 => {
+                Duration::try_from_secs_f64(seconds).unwrap_or(Duration::MAX)
+            }
+            Some(_) => return Err("`timeout` must be more than 0.".into()),
+        };
+        // If the state is from a version that did this differently, starting over is fine.
+        let state = place.state.clone().map(serde_json::from_value);
+        Ok(Self {
+            command,
+            // A day, so that nothing overflows.
+            limit: limit.min(Duration::from_secs(24 * 60 * 60)),
+            session_folder: place.folder.clone(),
+            state: state.and_then(Result::ok).unwrap_or_default(),
+        })
+    }
+
+    fn run(self, interpreter: &Interpreter, stop: &Stop, mut output: Output) -> ToolOutcome {
+        let mut notes = String::new();
+        let mut folder = self.state.folder.as_ref().unwrap_or(&self.session_folder);
+        if !folder.is_dir() {
+            if !self.session_folder.is_dir() {
+                return failure(format!(
+                    "The session's folder doesn't exist: {}",
+                    self.session_folder.display()
+                ));
+            }
+            let _ = writeln!(
+                notes,
+                "{} no longer exists, so the command started in {}.",
+                folder.display(),
+                self.session_folder.display()
+            );
+            folder = &self.session_folder;
+        }
+
+        let begun = Instant::now();
+        let ran = interpreter.run(
+            &Command {
+                text: &self.command,
+                folder,
+                variables: &self.state.variables,
+            },
+            self.limit,
+            stop,
+            |bytes| match bytes {
+                Some(bytes) => output.push(bytes),
+                None => output.show(),
+            },
+        );
+        let seconds = begun.elapsed().as_secs_f64();
+        let collected = output.finish();
+        let ran = match ran {
+            Ok(ran) => ran,
+            Err(problem) => {
+                return failure(format!(
+                    "{}The shell failed: {problem}",
+                    with_line_end(collected.text)
+                ));
+            }
+        };
+
+        let mut state = self.state.clone();
+        let changed = ran.changes.is_some_and(|changes| {
+            let moved = changes.folder != *folder;
+            if moved {
+                let _ = writeln!(notes, "Folder: {}", changes.folder.display());
+            }
+            if moved || state.folder.is_some() {
+                state.folder = Some(changes.folder);
+            }
+            state.variables.extend(changes.variables);
+            state != self.state
+        });
+        let _ = match ran.end {
+            End::Exited(code) if code < -0xffff => {
+                write!(notes, "Exit code: {code} (0x{:08X})", code.cast_unsigned())
+            }
+            End::Exited(code) => write!(notes, "Exit code: {code}"),
+            End::TimedOut => write!(
+                notes,
+                "The command was stopped after its limit of {} s, with everything it had started.",
+                self.limit.as_secs_f64()
+            ),
+            End::Stopped => write!(
+                notes,
+                "The command was interrupted, and everything it had started was stopped."
+            ),
+        };
+        if ran.survivors {
+            notes.push_str("\nSomething that the command had started couldn't be stopped.");
+        }
+        ToolOutcome {
+            parts: vec![Part::Text(with_line_end(collected.text) + &notes)],
+            is_error: ran.end != End::Exited(0),
+            details: json!({
+                "ended": match ran.end {
+                    End::Exited(_) => "exited",
+                    End::TimedOut => "timed_out",
+                    End::Stopped => "stopped",
+                },
+                "exit_code": match ran.end {
+                    End::Exited(code) => Some(code),
+                    _ => None,
+                },
+                "seconds": seconds,
+                "folder": state.folder.as_ref().unwrap_or(&self.session_folder),
+                "full_output": collected.file,
+            }),
+            state: changed.then(|| json!(state)),
+        }
+    }
+}
+
+impl Ran {
+    fn unchanged(finished: Finished) -> Self {
+        Self {
+            end: finished.end,
+            survivors: finished.survivors,
+            changes: None,
+        }
+    }
+}
+
+fn changes(before: &Variables, after: Snapshot) -> Changes {
+    let mut variables = BTreeMap::new();
+    for (name, value) in after.variables.iter() {
+        if before.get(name) != Some(value)
+            && let (Some(name), Some(value)) = (name.to_str(), value.to_str())
+        {
+            variables.insert(name.to_owned(), Some(value.to_owned()));
+        }
+    }
+    for (name, _) in before.iter() {
+        if after.variables.get(name).is_none()
+            && let Some(name) = name.to_str()
+        {
+            variables.insert(name.to_owned(), None);
+        }
+    }
+    Changes {
+        folder: after.folder,
+        variables,
+    }
+}
+
+fn with_line_end(mut text: String) -> String {
+    if !text.is_empty() && !text.ends_with('\n') {
+        text.push('\n');
+    }
+    text
+}

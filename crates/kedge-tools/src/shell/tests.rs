@@ -1,0 +1,732 @@
+//! These run real shells: both PowerShells on Windows, bash everywhere else.
+
+use std::{
+    env, fs,
+    path::PathBuf,
+    process::{Command, Stdio},
+    sync::Mutex,
+    thread,
+    time::{Duration, Instant},
+};
+
+use kedge_core::tool::ToolOutcome;
+use serde_json::json;
+use tempfile::TempDir;
+use tokio::sync::{Semaphore, SemaphorePermit};
+
+use super::*;
+use crate::testing::{Session, text};
+
+/// Shells take a lot of time to start if all tests do it at once. Hold the permit while a test
+/// runs.
+async fn turn() -> SemaphorePermit<'static> {
+    static TURNS: Semaphore = Semaphore::const_new(3);
+    TURNS.acquire().await.unwrap()
+}
+
+fn shells() -> Vec<Shell> {
+    #[cfg(windows)]
+    let all = [
+        Interpreter::new(&variables()),
+        Interpreter::old(variables()),
+    ];
+    #[cfg(unix)]
+    let all = [Interpreter::find(variables()).ok()];
+    let shells: Vec<Shell> = all.into_iter().flatten().map(Shell::with).collect();
+    assert!(!shells.is_empty());
+    shells
+}
+
+/// Picks the text for the shell of this system.
+fn on<'a>(powershell: &'a str, bash: &'a str) -> &'a str {
+    if cfg!(windows) { powershell } else { bash }
+}
+
+async fn run(session: &mut Session, shell: &Shell, command: &str) -> ToolOutcome {
+    session.call(shell, json!({ "command": command })).await
+}
+
+#[tokio::test]
+async fn output_errors_and_exit_code_come_back() {
+    let _turn = turn().await;
+    for shell in shells() {
+        let mut session = Session::new();
+        for (command, expected, code) in [
+            ("echo one", "one\nExit code: 0", 0),
+            ("", "Exit code: 0", 0),
+            (
+                on("'a'; exit 3; 'b'", "echo a; exit 3; echo b"),
+                "a\nExit code: 3",
+                3,
+            ),
+            (on("cmd /c exit 5", "(exit 5)"), "Exit code: 5", 5),
+            (
+                on("cmd /c 'echo err>&2& exit 7'", "echo err >&2; (exit 7)"),
+                "err\nExit code: 7",
+                7,
+            ),
+            // What counts is the last command, as in every shell.
+            (
+                on("cmd /c exit 5; 'fine'", "(exit 5); echo fine"),
+                "fine\nExit code: 0",
+                0,
+            ),
+        ] {
+            let outcome = run(&mut session, &shell, command).await;
+            assert_eq!(text(&outcome), expected, "{command}");
+            assert_eq!(outcome.details["exit_code"], json!(code), "{command}");
+            assert_eq!(outcome.is_error, code != 0, "{command}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_unknown_command_doesnt_stop_the_rest() {
+    let _turn = turn().await;
+    for shell in shells() {
+        let mut session = Session::new();
+        let outcome = run(&mut session, &shell, "nosuchcommand --x\necho after").await;
+        let text = text(&outcome);
+        assert!(text.contains("nosuchcommand"), "{text}");
+        assert!(text.ends_with("after\nExit code: 0"), "{text}");
+
+        let outcome = run(&mut session, &shell, "echo before\nnosuchcommand --x").await;
+        assert_eq!(
+            outcome.details["exit_code"],
+            on("1", "127").parse::<i32>().unwrap()
+        );
+
+        // The line numbers are those of the command.
+        let outcome = run(&mut session, &shell, "echo a\nif (\n").await;
+        let text = crate::testing::text(&outcome);
+        assert!(outcome.is_error && text.contains("line"), "{text}");
+        assert!(
+            text.contains(on("line:2", "line 2")) || text.contains("line 3"),
+            "{text}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn folder_and_variables_carry_over() {
+    let _turn = turn().await;
+    for shell in shells() {
+        let mut session = Session::new();
+        let sub = session.folder().join("sub dir");
+        fs::create_dir(&sub).unwrap();
+
+        let set = on(
+            "cd 'sub dir'; $env:KEDGE_A = 'x=1; ü \"q\"'; $env:KEDGE_B = 'b'; $local = 5",
+            "cd 'sub dir'; export KEDGE_A='x=1; ü \"q\"' KEDGE_B=b; local=5",
+        );
+        let outcome = run(&mut session, &shell, set).await;
+        assert!(text(&outcome).starts_with("Folder: "), "{}", text(&outcome));
+        let show = on(
+            "(Get-Location).Path; $env:KEDGE_A; \"$env:KEDGE_B\"; \"[$local]\"",
+            "pwd; echo \"$KEDGE_A\"; echo \"$KEDGE_B\"; echo \"[$local]\"",
+        );
+        let outcome = run(&mut session, &shell, show).await;
+        let expected = format!("{}\nx=1; ü \"q\"\nb\n[]\nExit code: 0", sub.display());
+        assert_eq!(text(&outcome), expected);
+        assert_eq!(outcome.state, None, "nothing has changed");
+
+        // Also after an early exit, and variables can go away again.
+        let leave = on(
+            "cd ..; Remove-Item env:KEDGE_B; $env:KEDGE_A = 'new'; exit 1",
+            "cd ..; unset KEDGE_B; export KEDGE_A=new; exit 1",
+        );
+        run(&mut session, &shell, leave).await;
+        let outcome = run(&mut session, &shell, show).await;
+        let expected = format!("{}\nnew\n\n[]\nExit code: 0", session.folder().display());
+        assert_eq!(text(&outcome), expected);
+
+        // The state is all that's left of a shell when the host is replaced.
+        let state = session.state(&shell).unwrap();
+        assert_eq!(state["variables"]["KEDGE_A"], "new");
+        assert_eq!(state["variables"]["KEDGE_B"], json!(null));
+        assert_eq!(
+            state["variables"].as_object().unwrap().len(),
+            if cfg!(windows) { 2 } else { 3 }
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_folder_that_is_gone_isnt_the_end() {
+    let _turn = turn().await;
+    for shell in shells() {
+        let mut session = Session::new();
+        run(&mut session, &shell, "mkdir gone; cd gone").await;
+        fs::remove_dir(session.folder().join("gone")).unwrap();
+        let outcome = run(&mut session, &shell, "echo on").await;
+        let text = text(&outcome);
+        assert!(
+            text.contains("no longer exists") && !outcome.is_error,
+            "{text}"
+        );
+        let outcome = run(&mut session, &shell, on("$pwd.Path", "pwd")).await;
+        assert!(crate::testing::text(&outcome).contains(session.folder().to_str().unwrap()));
+    }
+}
+
+#[tokio::test]
+async fn commands_arrive_as_they_were_written() {
+    let _turn = turn().await;
+    let powershell = [
+        (r#"'a"b'' c'"#, r#"a"b' c"#),
+        (r#""x `"y`" $(1 + 1) `$z""#, r#"x "y" 2 $z"#),
+        (
+            "@'\nline \"1\" $x\n  'two' \\\n'@",
+            "line \"1\" $x\n  'two' \\",
+        ),
+        (
+            r#"'{"a": "b\\c", "d": "%PATH%"}'"#,
+            r#"{"a": "b\\c", "d": "%PATH%"}"#,
+        ),
+        (r#"'ends with \'"#, r"ends with \"),
+        (
+            r#"[string]::Join('|', @('é', '日本', '😀', "`t"))"#,
+            "é|日本|😀|\t",
+        ),
+        ("'a' # it's a comment \"", "a"),
+        ("function f { param($x) \"<$x>\" }; f 'q'", "<q>"),
+    ];
+    let bash = [
+        (r#"echo 'a"b'"' c""#, r#"a"b' c"#),
+        (r#"echo "x \"y\" $((1 + 1)) \$z""#, r#"x "y" 2 $z"#),
+        (
+            "cat <<'X'\nline \"1\" $x\n  'two' \\\nX",
+            "line \"1\" $x\n  'two' \\",
+        ),
+        (r#"printf '%s\n' '{"a": "b\\c"}'"#, r#"{"a": "b\\c"}"#),
+        (r"echo 'ends with \'", r"ends with \"),
+        ("echo 'é|日本|😀|\t'", "é|日本|😀|\t"),
+        ("echo a # it's a comment \"", "a"),
+        ("f() { echo \"<$1>\"; }; f q", "<q>"),
+    ];
+    for shell in shells() {
+        let mut session = Session::new();
+        for (command, expected) in if cfg!(windows) { powershell } else { bash } {
+            let outcome = run(&mut session, &shell, command).await;
+            assert_eq!(
+                text(&outcome),
+                format!("{expected}\nExit code: 0"),
+                "{command}"
+            );
+        }
+        // More than fits into a command line on any system.
+        let long = format!("echo '{}'", "x".repeat(300_000));
+        let outcome = run(&mut session, &shell, &long).await;
+        let file = outcome.details["full_output"].as_str().unwrap();
+        assert_eq!(fs::read_to_string(file).unwrap().trim_end().len(), 300_000);
+    }
+}
+
+#[tokio::test]
+async fn unusual_folders_work() {
+    let _turn = turn().await;
+    for shell in shells() {
+        for name in ["grüße 日本 😀", "it's [a] $folder & `more`"] {
+            let mut session = Session::new();
+            let folder = session.folder().join(name);
+            fs::create_dir(&folder).unwrap();
+            fs::write(folder.join("ñ.txt"), "content").unwrap();
+            session.set_folder(&folder);
+            let show = on("$pwd.Path; (Get-ChildItem).Name", "pwd; ls");
+            let outcome = run(&mut session, &shell, show).await;
+            let expected = format!("{}\nñ.txt\nExit code: 0", folder.display());
+            assert_eq!(text(&outcome), expected);
+        }
+    }
+}
+
+#[tokio::test]
+async fn long_output_is_shortened_and_saved() {
+    let _turn = turn().await;
+    for shell in shells() {
+        let mut session = Session::new();
+        let command = on(
+            "1..20000 | ForEach-Object { \"line $_\" }",
+            "for i in $(seq 20000); do echo \"line $i\"; done",
+        );
+        let outcome = run(&mut session, &shell, command).await;
+        let text = text(&outcome);
+        assert!(text.len() < 25_000, "{}", text.len());
+        assert!(text.starts_with("line 1\nline 2\n"));
+        assert!(text.ends_with("line 19999\nline 20000\nExit code: 0"));
+        assert!(text.contains(" left out. Full output: "));
+        let file = PathBuf::from(outcome.details["full_output"].as_str().unwrap());
+        assert!(file.starts_with(session.scratch()));
+        assert_eq!(fs::read_to_string(&file).unwrap().lines().count(), 20_000);
+
+        // Short output leaves no file behind.
+        fs::remove_file(&file).unwrap();
+        run(&mut session, &shell, "echo short").await;
+        assert_eq!(fs::read_dir(session.scratch()).unwrap().count(), 0);
+    }
+}
+
+#[tokio::test]
+async fn binary_output_does_no_harm() {
+    let _turn = turn().await;
+    let bytes: Vec<u8> = (0..=255).cycle().take(100_000).collect();
+    for shell in shells() {
+        let mut session = Session::new();
+        fs::write(session.folder().join("all.bin"), &bytes).unwrap();
+        let command = on("cmd /c type all.bin", "cat all.bin");
+        let outcome = run(&mut session, &shell, command).await;
+        assert!(text(&outcome).ends_with("Exit code: 0"));
+        let file = outcome.details["full_output"].as_str().unwrap();
+        assert!(fs::read(file).unwrap() == bytes, "the file has every byte");
+    }
+}
+
+#[tokio::test]
+async fn nobody_waits_for_input() {
+    let _turn = turn().await;
+    for shell in shells() {
+        let mut session = Session::new();
+        let command = on(
+            "$input | ForEach-Object { $_ }; cmd /c 'set /p x='; Read-Host 'name'",
+            "cat; read -r name; read -r other </dev/tty",
+        );
+        let begun = Instant::now();
+        let outcome = run(&mut session, &shell, command).await;
+        assert!(begun.elapsed() < Duration::from_secs(120));
+        assert!(outcome.is_error, "{}", text(&outcome));
+    }
+}
+
+#[tokio::test]
+async fn output_shows_up_while_a_command_runs() {
+    let _turn = turn().await;
+    for shell in shells() {
+        let mut session = Session::new();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let begun = Instant::now();
+        session.live_output = {
+            let seen = Arc::clone(&seen);
+            Arc::new(move |text| {
+                seen.lock()
+                    .unwrap()
+                    .push((begun.elapsed(), text.to_owned()))
+            })
+        };
+        let command = on(
+            "'first'; Start-Sleep 2; 'second'",
+            "echo first; sleep 2; echo second",
+        );
+        run(&mut session, &shell, command).await;
+        let took = begun.elapsed();
+        let seen = seen.lock().unwrap();
+        let (when, first) = &seen[0];
+        assert!(first.starts_with("first"));
+        assert!(
+            took - *when > Duration::from_millis(1500),
+            "{when:?} of {took:?}"
+        );
+        let all: String = seen.iter().map(|(_, text)| text.as_str()).collect();
+        assert_eq!(all, "first\nsecond\n");
+    }
+}
+
+#[tokio::test]
+async fn nothing_outlives_a_call() {
+    let _turn = turn().await;
+    for shell in shells() {
+        let mut session = Session::new();
+        let hearts = Hearts::new();
+        let outcome = run(&mut session, &shell, &hearts.start_all()).await;
+        hearts.assert_none_beats("the command ended by itself");
+        assert_eq!(outcome.details["ended"], "exited");
+        assert!(!text(&outcome).contains("couldn't be stopped"));
+    }
+}
+
+#[tokio::test]
+async fn nothing_outlives_the_time_limit() {
+    let _turn = turn().await;
+    for shell in shells() {
+        let mut session = Session::new();
+        // How long everything takes to start depends on what else the computer has to do.
+        let mut seconds = 5;
+        loop {
+            let hearts = Hearts::new();
+            let command =
+                hearts.start_all() + on("; 'alive'; Start-Sleep 600", "\necho alive\nsleep 600");
+            let arguments = json!({ "command": command, "timeout": seconds });
+            let outcome = session.call(&shell, arguments).await;
+            assert_eq!(outcome.details["ended"], "timed_out");
+            assert!(outcome.is_error);
+            if text(&outcome).contains("alive") {
+                hearts.assert_none_beats("the time was up");
+                let expected = format!("after its limit of {seconds} s");
+                assert!(text(&outcome).contains(&expected), "{}", text(&outcome));
+                break;
+            }
+            seconds *= 2;
+            assert!(seconds < 100, "{}", text(&outcome));
+        }
+    }
+}
+
+#[tokio::test]
+async fn nothing_outlives_an_interruption() {
+    let _turn = turn().await;
+    for shell in shells() {
+        for is_dropped in [false, true] {
+            let session = Session::new();
+            let hearts = Hearts::new();
+            let command = hearts.start_all() + on("; Start-Sleep 600", "\nsleep 600");
+            let context = session.context(&shell);
+            let cancel = context.cancel.clone();
+            let mut call = shell.run(json!({ "command": command }), context);
+            tokio::select! {
+                outcome = &mut call => panic!("it should still run: {}", text(&outcome)),
+                () = hearts.wait_until_all_beat() => {}
+            }
+            if is_dropped {
+                // Nobody is left who could wait for the end.
+                drop(call);
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            } else {
+                cancel.cancel();
+                let outcome = call.await;
+                assert_eq!(outcome.details["ended"], "stopped");
+                assert!(text(&outcome).contains("was interrupted"));
+            }
+            hearts.assert_none_beats(is_dropped);
+        }
+    }
+}
+
+#[tokio::test]
+async fn nothing_outlives_a_killed_host() {
+    let _turn = turn().await;
+    for number in 0..shells().len() {
+        let hearts = Hearts::new();
+        let mut host = Command::new(env::current_exe().unwrap())
+            .args(ROLE)
+            .env("KEDGE_ROLE", format!("host {number}"))
+            .env(
+                "KEDGE_COMMAND",
+                hearts.start_all() + on("; Start-Sleep 600", "\nsleep 600"),
+            )
+            .stdout(fs::File::create(hearts.file("host.log")).unwrap())
+            .spawn()
+            .unwrap();
+        if !hearts.block_until_all_beat() {
+            host.kill().unwrap();
+            let log = fs::read_to_string(hearts.file("host.log")).unwrap();
+            panic!("{:?} didn't start:\n{log}", hearts.missing());
+        }
+        // Those outside of the job have to be found first.
+        thread::sleep(Duration::from_millis(500));
+        host.kill().unwrap();
+        host.wait().unwrap();
+        // Bigger than zero only on Unix, where processes get half a second to clean up.
+        thread::sleep(Duration::from_millis(if cfg!(windows) {
+            100
+        } else {
+            1500
+        }));
+        hearts.assert_none_beats(number);
+    }
+}
+
+/// How this test program is asked to be something else.
+const ROLE: [&str; 4] = [
+    "shell::tests::a_role_for_another_test",
+    "--exact",
+    "--ignored",
+    "--nocapture",
+];
+
+#[test]
+#[ignore = "only does something when another test starts it"]
+fn a_role_for_another_test() {
+    let role = env::var("KEDGE_ROLE").unwrap_or_default();
+    match role.split_once(' ') {
+        Some(("beat", file)) => {
+            // For three minutes, in case that a test fails.
+            for beat in 0..9000 {
+                fs::write(file, beat.to_string()).unwrap();
+                thread::sleep(Duration::from_millis(20));
+            }
+        }
+        // Starts another one and leaves it behind.
+        Some(("leave", file)) => {
+            let mut command = Command::new(env::current_exe().unwrap());
+            command
+                .args(ROLE)
+                .env("KEDGE_ROLE", format!("beat {file}"))
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                // As independent as a process can be: DETACHED_PROCESS and
+                // CREATE_NEW_PROCESS_GROUP.
+                command.creation_flags(0x8 | 0x200);
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::process::CommandExt;
+                command.process_group(0);
+            }
+            #[expect(clippy::zombie_processes, reason = "it's meant to outlive this one")]
+            command.spawn().unwrap();
+        }
+        Some(("host", number)) => {
+            let shell = shells().swap_remove(number.parse().unwrap());
+            let mut session = Session::new();
+            session.live_output = Arc::new(|text| print!("{text}"));
+            let runtime = tokio::runtime::Runtime::new().unwrap();
+            let arguments = json!({ "command": env::var("KEDGE_COMMAND").unwrap() });
+            let outcome = runtime.block_on(shell.run(arguments, session.context(&shell)));
+            panic!("the command should still run: {}", text(&outcome));
+        }
+        _ => {}
+    }
+}
+
+/// Processes that write to files of their own for as long as they live.
+struct Hearts {
+    folder: TempDir,
+    names: Vec<&'static str>,
+}
+
+impl Hearts {
+    fn new() -> Self {
+        let mut names = vec!["child", "left behind", "detached"];
+        if cfg!(target_os = "linux") {
+            names.push("new session");
+        }
+        // If PowerShell is from the Store, the system puts these outside of our job.
+        #[cfg(windows)]
+        if Interpreter::new(&variables()).is_some() {
+            names.extend(["child of another shell", "left behind by another shell"]);
+        }
+        Self {
+            folder: tempfile::tempdir().unwrap(),
+            names,
+        }
+    }
+
+    fn file(&self, name: &str) -> PathBuf {
+        self.folder.path().join(name)
+    }
+
+    /// A command that starts all of them and waits until they beat.
+    fn start_all(&self) -> String {
+        let program = env::current_exe().unwrap();
+        let program = program.display();
+        let arguments = ROLE.join(" ");
+        let role = |role: &str, name: &str| format!("{role} {}", self.file(name).display());
+        let mut lines = Vec::new();
+        if cfg!(windows) {
+            let quoted = ROLE.map(|argument| format!("'{argument}'")).join(",");
+            lines.push(format!(
+                "$env:KEDGE_ROLE = '{}'; $null = Start-Process '{program}' -ArgumentList {quoted} \
+                 -NoNewWindow -PassThru -RedirectStandardOutput '{}'",
+                role("beat", "child"),
+                self.file("child.log").display()
+            ));
+            lines.push(format!(
+                "$env:KEDGE_ROLE = '{}'; & '{program}' {arguments}",
+                role("leave", "left behind")
+            ));
+            // This one goes through the shell of Windows instead of being an ordinary child.
+            lines.push(format!(
+                "$env:KEDGE_ROLE = '{}'; Start-Process '{program}' -ArgumentList {quoted} \
+                 -WindowStyle Hidden",
+                role("beat", "detached")
+            ));
+            if self.names.contains(&"child of another shell") {
+                // The second one also loses its parent, so there's no trace of where it's from.
+                let script = self.file("other.ps1");
+                let text = format!(
+                    "$env:KEDGE_ROLE = '{}'; Start-Process '{program}' -ArgumentList {quoted} \
+                     -WindowStyle Hidden\n\
+                     $env:KEDGE_ROLE = '{}'; & '{program}' {arguments}\n",
+                    role("beat", "child of another shell"),
+                    role("leave", "left behind by another shell")
+                );
+                fs::write(&script, text).unwrap();
+                lines.push(format!(
+                    "Start-Process pwsh -WindowStyle Hidden \
+                     -ArgumentList '-NoProfile', '-File', '\"{}\"'",
+                    script.display()
+                ));
+            }
+            for name in &self.names {
+                lines.push(format!(
+                    "while (-not (Test-Path '{}')) {{ Start-Sleep -Milliseconds 20 }}",
+                    self.file(name).display()
+                ));
+            }
+        } else {
+            let mut start = |name: &str, kind: &str, before: &str, after: &str| {
+                lines.push(format!(
+                    "KEDGE_ROLE='{}' {before} '{program}' {arguments} >/dev/null 2>&1 {after}",
+                    role(kind, name)
+                ));
+            };
+            start("child", "beat", "", "&");
+            start("left behind", "leave", "", "");
+            start("detached", "beat", "nohup", "& disown");
+            if self.names.contains(&"new session") {
+                start("new session", "beat", "setsid -f", "");
+            }
+            for name in &self.names {
+                lines.push(format!(
+                    "while [ ! -e '{}' ]; do sleep 0.02; done",
+                    self.file(name).display()
+                ));
+            }
+        }
+        lines.join("\n")
+    }
+
+    fn all_beat(&self) -> bool {
+        self.missing().is_empty()
+    }
+
+    fn missing(&self) -> Vec<&'static str> {
+        let mut names = self.names.clone();
+        names.retain(|name| !self.file(name).exists());
+        names
+    }
+
+    async fn wait_until_all_beat(&self) {
+        while !self.all_beat() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    fn block_until_all_beat(&self) -> bool {
+        let begun = Instant::now();
+        while !self.all_beat() {
+            if begun.elapsed() > Duration::from_secs(120) {
+                return false;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        true
+    }
+
+    fn assert_none_beats(&self, when: impl std::fmt::Debug) {
+        let read = |name: &&str| fs::read_to_string(self.file(name)).unwrap();
+        let before: Vec<String> = self.names.iter().map(read).collect();
+        thread::sleep(Duration::from_millis(300));
+        for (name, before) in self.names.iter().zip(before) {
+            assert_eq!(read(name), before, "{name} is still alive: {when:?}");
+        }
+    }
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn powershell_keeps_its_ways() {
+    let _turn = turn().await;
+    for shell in shells() {
+        let mut session = Session::new();
+        // A table that's still being laid out at the end.
+        let outcome = run(
+            &mut session,
+            &shell,
+            "[pscustomobject]@{ First = 1; Second = 'x' * 130 }; Write-Warning careful",
+        )
+        .await;
+        let text_ = text(&outcome);
+        assert!(
+            text_.contains("First") && text_.contains(&"x".repeat(130)),
+            "{text_}"
+        );
+        assert!(text_.contains("WARNING: careful"), "{text_}");
+
+        // Nothing of ours is in the way of a command that looks at such things.
+        let outcome = run(
+            &mut session,
+            &shell,
+            "$Error.Count; $LASTEXITCODE; @(Get-Job).Count; @(Get-EventSubscriber).Count; \
+             Get-Job | Wait-Job; Set-StrictMode -Version Latest; return",
+        )
+        .await;
+        assert_eq!(text(&outcome), "0\n0\n0\n0\nExit code: 0");
+
+        // Modules load, even if we were started from the other PowerShell.
+        let outcome = run(
+            &mut session,
+            &shell,
+            "'x' > a.txt; (Get-FileHash a.txt).Hash.Length; (Get-ExecutionPolicy).GetType().Name",
+        )
+        .await;
+        assert_eq!(text(&outcome), "64\nExecutionPolicy\nExit code: 0");
+    }
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn a_spare_that_died_is_replaced() {
+    let _turn = turn().await;
+    for shell in shells() {
+        let mut session = Session::new();
+        shell.warm_up();
+        thread::sleep(Duration::from_secs(3));
+        shell.interpreter.kill_spares();
+        for _ in 0..3 {
+            let outcome = run(&mut session, &shell, "'once'").await;
+            assert_eq!(text(&outcome), "once\nExit code: 0");
+        }
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn bash_keeps_its_ways() {
+    let _turn = turn().await;
+    let shell = &shells()[0];
+    let mut session = Session::new();
+    for (command, expected, code) in [
+        ("set -e; false; echo no", "", 1),
+        ("set -eu; cd /; echo $NOPE", "NOPE", 1),
+        ("trap 'echo bye' EXIT; echo hi", "hi\nbye\n", 0),
+        ("IFS=,; set -f; export KEDGE_X=1,2", "", 0),
+        ("exec true", "", 0),
+        ("kill -9 $$", "", 137),
+    ] {
+        let outcome = run(&mut session, shell, command).await;
+        assert!(
+            text(&outcome).contains(expected),
+            "{command}: {}",
+            text(&outcome)
+        );
+        assert_eq!(outcome.details["exit_code"], code, "{command}");
+    }
+    let state = session.state(shell).unwrap();
+    assert_eq!(state["folder"], "/");
+    assert_eq!(state["variables"]["KEDGE_X"], "1,2");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn processes_get_time_to_clean_up() {
+    let _turn = turn().await;
+    let shell = &shells()[0];
+    let mut session = Session::new();
+    // One cleans up, the other one refuses to end.
+    let command = "bash -c 'trap \"sleep 0.1; echo clean > clean; exit\" TERM; echo > a; sleep 60 & wait' &\n\
+         bash -c 'trap \"\" TERM; echo > b; while true; do sleep 0.05; done' &\n\
+         while [ ! -e a ] || [ ! -e b ]; do sleep 0.02; done";
+    let begun = Instant::now();
+    let outcome = run(&mut session, shell, command).await;
+    assert_eq!(text(&outcome), "Exit code: 0");
+    assert!(
+        begun.elapsed() < Duration::from_secs(3),
+        "{:?}",
+        begun.elapsed()
+    );
+    assert!(session.folder().join("clean").exists());
+}
