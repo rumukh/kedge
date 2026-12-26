@@ -39,7 +39,7 @@
 //! | [`CallChanged`](Event::CallChanged) | See below |
 //! | [`ItemsDropped`](Event::ItemsDropped) | None. AHP can't take back a part. `chat/truncated` and a new `chat/turnStarted` with the same ID do it |
 //! | [`UsageChanged`](Event::UsageChanged) | `chat/usage` |
-//! | [`Retrying`](Event::Retrying) | `chat/activityChanged` |
+//! | [`Retrying`](Event::Retrying), [`Summarising`](Event::Summarising) | `chat/activityChanged` |
 //! | [`PromptWaiting`](Event::PromptWaiting) | `chat/pendingMessageSet` |
 //! | [`PromptRemoved`](Event::PromptRemoved) | `chat/pendingMessageRemoved` |
 //! | [`PromptsOrdered`](Event::PromptsOrdered) | `chat/queuedMessagesReordered` |
@@ -50,34 +50,36 @@
 //! | [`NeedsApproval`](CallState::NeedsApproval) | `chat/toolCallReady` without `confirmed` |
 //! | [`Approved`](CallState::Approved) | `chat/toolCallConfirmed` |
 //! | [`Running`](CallState::Running) | `chat/toolCallReady` with `confirmed: "not-needed"`, or nothing if it was `Approved` before |
-//! | [`Ended`](CallState::Ended) | `chat/toolCallComplete`. For `Denied`, `chat/toolCallConfirmed` with `approved: false`. A call that never got to `Running` needs a `chat/toolCallReady` first |
+//! | [`Ended`](CallState::Ended) | `chat/toolCallComplete`. For `Denied`, `chat/toolCallConfirmed` with `approved: false`, and the same for `Skipped` with `reason: "skipped"`. A call that never got to `Running` needs a `chat/toolCallReady` first |
 //!
 //! `toolCallId` is the [`ExecutionId`](crate::id::ExecutionId), never the ID from the model's
 //! server, because that may not be unique.
 
+mod context;
+mod ids;
 mod input;
+mod machine;
 mod output;
 mod record;
+mod reply;
 mod state;
 mod turn;
+mod words;
 
 use std::{sync::Arc, time::Duration};
 
 pub use self::{
     input::{Decision, Delivery, Input, ModelChoice, Prompt, Refusal, Taken},
+    machine::{Agent, NoBeginning, Saved},
     output::{Action, Event, Output, Step, Work},
     record::{
-        CallEnd, CallEnded, Entry, Failure, FailureKind, NoteReason, Record, Stretch,
-        StretchReason, Thought, TurnEnd,
+        CallEnd, CallEnded, Entry, Failure, FailureKind, LARGEST_SHOWN, LeftOut, NoteReason,
+        Record, Stretch, StretchReason, Thinking, Thought, TurnEnd,
     },
     state::{Carried, KnownPrompt},
     turn::{Call, CallResult, CallState, Ended, Item, PartId, Turn, TurnHead},
 };
-use crate::{
-    id::{PromptId, SessionId},
-    time::Timestamp,
-    tool::ToolSpec,
-};
+use crate::tool::ToolSpec;
 
 /// What an agent works with. It can differ from one start of the host to the next.
 #[derive(Clone, Debug)]
@@ -145,110 +147,4 @@ pub struct ContextUse {
     pub used: u64,
     /// Beyond this, a fresh stretch starts.
     pub limit: u64,
-}
-
-/// The loop of one session. See the [module documentation](self).
-#[derive(Debug)]
-pub struct Agent {
-    _todo: (),
-}
-
-/// Everything that was saved about a session, as far as an agent needs it.
-#[derive(Clone, Debug, Default)]
-pub struct Saved {
-    /// Every prompt that was ever accepted.
-    pub prompts: Vec<KnownPrompt>,
-    /// All records from the last [`Record::StretchStarted`] on, or from the beginning if there is
-    /// none.
-    pub entries: Vec<Entry>,
-}
-
-#[derive(Clone, Debug, thiserror::Error)]
-#[error("the session has no beginning")]
-pub struct NoBeginning;
-
-impl Agent {
-    /// Starts a new session, [on hold](Input::Hold).
-    ///
-    /// `seed` is for the IDs that the agent chooses. It should be random, except in tests.
-    pub fn new(
-        session: SessionId,
-        model: ModelChoice,
-        setup: Setup,
-        seed: u64,
-        now: Timestamp,
-    ) -> (Self, Step) {
-        let _ = (session, model, setup, seed, now);
-        todo!()
-    }
-
-    /// Goes on with a saved session, [on hold](Input::Hold).
-    ///
-    /// Calls that were running have an unknown outcome now. The step says so.
-    pub fn restore(
-        session: SessionId,
-        saved: Saved,
-        setup: Setup,
-        seed: u64,
-        now: Timestamp,
-    ) -> Result<(Self, Step), NoBeginning> {
-        let _ = (session, saved, setup, seed, now);
-        todo!()
-    }
-
-    pub fn handle(&mut self, now: Timestamp, input: Input) -> Step {
-        let _ = (now, input);
-        todo!()
-    }
-
-    /// Counts from the next request on, see [`Setup`].
-    pub fn set_setup(&mut self, setup: Setup) {
-        let _ = setup;
-        todo!()
-    }
-
-    pub fn status(&self) -> Status {
-        todo!()
-    }
-
-    /// Whether there's something to do that needs no user. Then the session has to be opened
-    /// again after a restart.
-    pub fn is_unfinished(&self) -> bool {
-        todo!()
-    }
-
-    /// Whether nothing is running: no request, no call. On hold, this means that the session can
-    /// be closed and handed over.
-    pub fn is_at_rest(&self) -> bool {
-        todo!()
-    }
-
-    pub fn model(&self) -> &ModelChoice {
-        todo!()
-    }
-
-    /// The running turn.
-    pub fn turn(&self) -> Option<PromptId> {
-        todo!()
-    }
-
-    /// The waiting prompts in their order. Steering ones go first all the same.
-    pub fn waiting(&self) -> &[Prompt] {
-        todo!()
-    }
-
-    /// The calls of the current step that need the user's approval.
-    pub fn questions(&self) -> Vec<Call> {
-        todo!()
-    }
-
-    /// What the model has written of its current reply. It isn't saved yet, so it's missing in a
-    /// turn that comes from the disk.
-    pub fn unsaved_items(&self) -> Vec<Item> {
-        todo!()
-    }
-
-    pub fn context(&self) -> ContextUse {
-        todo!()
-    }
 }

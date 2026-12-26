@@ -1,6 +1,6 @@
 //! What gets saved.
 
-use std::{collections::BTreeMap, sync::Arc};
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -55,6 +55,9 @@ pub enum Record {
         message: UserMessage,
         model: String,
         effort: Option<String>,
+        /// See [`Prompt::extra`].
+        #[serde(default, skip_serializing_if = "Value::is_null")]
+        extra: Value,
     },
     TurnResumed {
         turn: PromptId,
@@ -84,14 +87,15 @@ pub enum Record {
         reply: AssistantMessage,
         /// One for each tool call, in the same order.
         calls: Vec<ExecutionId>,
-        /// How long the model thought, by the number of the thinking part among the items shown.
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-        thinking: BTreeMap<u32, Thought>,
+        thinking: Thinking,
     },
-    /// What the model had said when the user stopped it.
+    /// What the model had written when the user stopped it, without unfinished calls.
     CutShort {
         request: RequestId,
-        text: AssistantMessage,
+        reply: AssistantMessage,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        thinking: Thinking,
     },
     RequestFailed {
         failure: Failure,
@@ -129,6 +133,38 @@ pub struct CallEnded {
     pub details: Value,
     /// What the tool wants to remember.
     pub state: Option<Value>,
+    /// Never saved.
+    #[serde(skip)]
+    pub left_out: LeftOut,
+}
+
+/// The size of what's missing in a call's result, in bytes. Zero means that it isn't missing.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LeftOut {
+    pub parts: u64,
+    pub details: u64,
+}
+
+/// Outputs of more bytes than this are left out where a whole turn is shown, so that a turn with
+/// hundreds of calls stays small. It counts for the parts and the details separately, as JSON.
+pub const LARGEST_SHOWN: usize = 2_000;
+
+impl LeftOut {
+    /// Empties whatever is larger than [`LARGEST_SHOWN`].
+    pub fn from_large(parts: &mut Vec<Part>, details: &mut Value) -> Self {
+        fn large<T: Serialize + Default>(value: &mut T) -> u64 {
+            let size = serde_json::to_vec(value).map_or(0, |json| json.len());
+            if size <= LARGEST_SHOWN {
+                return 0;
+            }
+            *value = T::default();
+            size as u64
+        }
+        Self {
+            parts: large(parts),
+            details: large(details),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -143,8 +179,10 @@ pub enum CallEnd {
     Unknown,
     /// The user didn't allow it. It never ran.
     Denied,
-    /// It couldn't run, for example because its arguments were broken, or it was too late.
+    /// It couldn't run, for example because its arguments were broken.
     NotRun,
+    /// It never got its turn, because the user stopped the agent or the model declined to go on.
+    Skipped,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -217,6 +255,8 @@ pub enum NoteReason {
     Repeating,
     /// The output limit cut off a reply without tool calls.
     CutOff,
+    /// The user stopped the turn. Clients that show the end of the turn don't need this.
+    Stopped,
 }
 
 /// Everything a model gets until the next stretch starts, except what follows this record.
@@ -248,9 +288,17 @@ pub enum StretchReason {
     Repair,
 }
 
-/// How long the model thought.
+/// How long the model thought each time, by the [index](super::PartId::index) of the item.
+pub type Thinking = BTreeMap<u32, Thought>;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Thought {
     pub started: Timestamp,
     pub millis: u64,
+}
+
+impl Thought {
+    pub fn took(&self) -> Duration {
+        Duration::from_millis(self.millis)
+    }
 }

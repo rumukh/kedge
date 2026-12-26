@@ -203,14 +203,20 @@ pub struct Reader {
 }
 
 impl Reader {
-    /// The newest turns without their content, oldest first.
-    pub fn heads(&self, newest: usize) -> Result<Vec<TurnHead>, StoreError> {
-        let _ = newest;
+    /// Turns without their content, oldest first: the newest ones, or the newest ones before
+    /// another turn.
+    pub fn heads(
+        &self,
+        before: Option<PromptId>,
+        newest: usize,
+    ) -> Result<Vec<TurnHead>, StoreError> {
+        let _ = (before, newest);
         todo!()
     }
 
-    /// One turn. So that it's quick even with hundreds of calls, large outputs are
-    /// [left out](kedge_core::agent::CallResult::left_out). [`Reader::call`] gets them.
+    /// One turn. So that it's quick even with hundreds of calls, outputs of more than
+    /// [`LARGEST_SHOWN`](kedge_core::agent::LARGEST_SHOWN) bytes are left out. [`Reader::call`]
+    /// gets them.
     pub fn turn(&self, id: PromptId) -> Result<Option<Turn>, StoreError> {
         let _ = id;
         todo!()

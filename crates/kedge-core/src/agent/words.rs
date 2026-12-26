@@ -1,0 +1,138 @@
+//! Everything Kedge itself says to a model.
+//!
+//! Changing a text is safe. What was already sent is saved word for word and stays as it was.
+
+use crate::message::{Author, Part, UserMessage};
+
+pub(super) fn note(text: impl Into<String>) -> UserMessage {
+    UserMessage {
+        author: Author::Kedge,
+        parts: vec![Part::Text(text.into())],
+    }
+}
+
+pub(super) fn lost(read_only: bool) -> String {
+    if read_only {
+        "Kedge stopped while this was running, so there's no result. It only reads, so you can \
+         repeat it."
+    } else {
+        "Outcome unknown: Kedge stopped while this was running. It may have been done completely, \
+         partly or not at all. Check before you repeat it."
+    }
+    .into()
+}
+
+pub(super) const NO_OUTPUT: &str = "(No output.)";
+
+pub(super) const NOT_STARTED: &str = "Not run: the user stopped you first.";
+
+pub(super) const CANCELLED_BY_USER: &str =
+    "The user stopped this before it was finished. What's above may be incomplete.";
+
+pub(super) const INTERRUPTED: &str = "Kedge had to stop this before it was finished, to restart \
+     itself. What's above may be incomplete. Check what was done before you repeat it.";
+
+pub(super) const UNRESPONSIVE: &str = "Outcome unknown: the user stopped this, but it didn't \
+     react. It may still be running.";
+
+pub(super) const CALL_CUT_OFF: &str = "Not run: your reply hit the output limit in the middle of \
+     this call. Make it smaller, for example by writing a file in several steps.";
+
+pub(super) const DECLINED: &str = "Not run, because you declined to go on.";
+
+pub(super) const TOOL_IS_GONE: &str = "Not run: this tool isn't available any more.";
+
+pub(super) fn denied(message: Option<&str>) -> String {
+    match message {
+        Some(message) => format!("Not run: the user didn't allow it. They say: {message}"),
+        None => "Not run: the user didn't allow it.".into(),
+    }
+}
+
+pub(super) fn broken_arguments(problem: &str) -> String {
+    format!("Not run: the arguments aren't a valid JSON object ({problem}).")
+}
+
+pub(super) fn unknown_tool<'a>(name: &str, tools: impl Iterator<Item = &'a str>) -> String {
+    let tools = tools.collect::<Vec<_>>().join(", ");
+    format!("Not run: there's no tool called \"{name}\". You have: {tools}.")
+}
+
+pub(super) fn repeating(tool: &str, calls: u32, failing: bool) -> String {
+    let what = if failing {
+        "and it keeps failing"
+    } else {
+        "and it won't tell you anything new"
+    };
+    format!(
+        "You've now made the same `{tool}` call {calls} times in a row, {what}. Think about why \
+         and try something else. If you can't get any further, tell the user what's in the way."
+    )
+}
+
+pub(super) const REPLY_CUT_OFF: &str = "Your last reply hit the output limit. Go on where it \
+     ended, in smaller steps.";
+
+pub(super) const STOPPED: &str =
+    "The user stopped you here. Don't go on with this unless they ask for it.";
+
+pub(super) const NO_IMAGES: &str = "[An image. You can't see images.]";
+
+pub(super) const IMAGE_CLEARED: &str = "[An image was here. It was cleared to save space.]";
+
+pub(super) fn output_cleared(bytes: usize, images: usize) -> String {
+    let images = match images {
+        0 => String::new(),
+        1 => " and an image".into(),
+        more => format!(" and {more} images"),
+    };
+    format!(
+        "[{}{images} of old output cleared to save space.]",
+        size(bytes)
+    )
+}
+
+pub(super) fn left_out(bytes: usize) -> String {
+    format!("\n[… {} left out to save space …]\n", size(bytes))
+}
+
+fn size(bytes: usize) -> String {
+    match bytes {
+        0..1_000 => format!("{bytes} bytes"),
+        _ => format!("{} KB", bytes / 1_000),
+    }
+}
+
+pub(super) const SUMMARISE: &str = "\
+This conversation has become too long. Write a summary that replaces everything up to here. You'll \
+go on working with nothing but this summary, the user's latest prompts and your most recent steps.
+
+Don't call any tools, and write only the summary. It has to say:
+
+- What the user wants, including every wish, decision and limit they have named.
+- What has been done and found out, with exact file paths, commands, names, numbers and error \
+messages.
+- What didn't work and why, so that nobody tries it again.
+- What's still open, and the next step.
+
+Leave out what can easily be looked up again, such as the content of files.";
+
+pub(super) fn summary(text: &str) -> String {
+    format!(
+        "The conversation became too long. This summary replaces its older part. The user's \
+         prompts before this message are in their own words.\n\n{text}\n\nThe most recent steps \
+         follow unchanged."
+    )
+}
+
+pub(super) const NO_SUMMARY: &str = "(There's no summary, because writing it failed. Look at the \
+     files to find out what has been done.)";
+
+/// For the user.
+pub(super) fn gave_up_repeating(tool: &str, calls: u32) -> String {
+    format!("The agent made the same `{tool}` call {calls} times in a row, and it always failed.")
+}
+
+/// For the user.
+pub(super) const GAVE_UP_CUT_OFF: &str =
+    "The model's replies hit the output limit several times in a row.";

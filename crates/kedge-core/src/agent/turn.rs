@@ -4,10 +4,16 @@ use std::{fmt, time::Duration};
 
 use serde_json::Value;
 
-use super::record::{CallEnd, Entry, StretchReason, TurnEnd};
+use super::{
+    record::{
+        CallEnd, CallEnded, Entry, LeftOut, NoteReason, Record, StretchReason, Thinking, Thought,
+        TurnEnd,
+    },
+    state::add_usage,
+};
 use crate::{
     id::{ExecutionId, PromptId, RequestId},
-    message::{Part, Usage, UserMessage},
+    message::{AssistantMessage, AssistantPart, Part, ToolCall, Usage, UserMessage},
     time::Timestamp,
 };
 
@@ -27,6 +33,8 @@ pub struct TurnHead {
     /// The model that was chosen when the turn started.
     pub model: String,
     pub effort: Option<String>,
+    /// See [`Prompt::extra`](super::Prompt::extra).
+    pub extra: Value,
     pub started: Timestamp,
     /// `None` while it's running.
     pub ended: Option<Ended>,
@@ -54,7 +62,10 @@ pub enum Item {
     },
     Call(Call),
     /// Something Kedge told the model.
-    Note(UserMessage),
+    Note {
+        message: UserMessage,
+        why: NoteReason,
+    },
     /// The model no longer gets everything that came before.
     FreshStretch {
         why: StretchReason,
@@ -119,17 +130,241 @@ pub struct CallResult {
     /// `None` if it never ran.
     pub took: Option<Duration>,
     pub approved: bool,
-    /// If `parts` and `details` were left out to save time, their size in bytes.
-    pub left_out: Option<u64>,
+    pub left_out: LeftOut,
+}
+
+impl CallResult {
+    /// Leaves out large outputs, exactly like a turn that's read from the disk.
+    pub fn leave_out_large(&mut self) {
+        let left_out = LeftOut::from_large(&mut self.parts, &mut self.details);
+        self.left_out.parts += left_out.parts;
+        self.left_out.details += left_out.details;
+    }
+}
+
+impl CallState {
+    /// Whether the user has approved the call.
+    pub fn is_approved(&self) -> bool {
+        match self {
+            Self::Approved => true,
+            Self::Running { approved, .. } => *approved,
+            Self::Ended(result) => result.approved,
+            _ => false,
+        }
+    }
+}
+
+impl Call {
+    pub(super) fn planned(id: ExecutionId, call: &ToolCall) -> Self {
+        Self {
+            id,
+            tool: call.name.clone(),
+            arguments: call.arguments.clone(),
+            title: None,
+            state: CallState::Planned,
+        }
+    }
+
+    pub(super) fn end(&mut self, at: Timestamp, ended: CallEnded) {
+        let took = match self.state {
+            CallState::Running { since, .. } => Some(at.since(since)),
+            _ => None,
+        };
+        self.state = CallState::Ended(CallResult {
+            end: ended.end,
+            is_error: ended.is_error,
+            parts: ended.parts,
+            details: ended.details,
+            took,
+            approved: self.state.is_approved(),
+            left_out: ended.left_out,
+        });
+    }
 }
 
 impl Turn {
     /// Puts a turn together from its records.
     ///
-    /// Takes everything from [`TurnStarted`](super::Record::TurnStarted) on. Records that
-    /// belong to another turn or to none are skipped. `None` if there's no such turn in there.
+    /// Takes everything from [`TurnStarted`](super::Record::TurnStarted) on, up to the next
+    /// turn. `None` if this turn isn't in there.
     pub fn from_entries(id: PromptId, entries: impl IntoIterator<Item = Entry>) -> Option<Turn> {
-        let _ = (id, entries.into_iter());
-        todo!()
+        let mut turn: Option<Turn> = None;
+        for Entry { at, record } in entries {
+            match (&mut turn, record) {
+                (
+                    None,
+                    Record::TurnStarted {
+                        turn: started,
+                        message,
+                        model,
+                        effort,
+                        extra,
+                    },
+                ) if started == id => {
+                    turn = Some(Turn {
+                        head: TurnHead {
+                            id,
+                            message,
+                            model,
+                            effort,
+                            extra,
+                            started: at,
+                            ended: None,
+                            usage: Usage::default(),
+                        },
+                        items: Vec::new(),
+                    });
+                }
+                (None, _) => {}
+                (Some(_), Record::TurnStarted { .. }) => break,
+                (Some(turn), record) => turn.add(at, record),
+            }
+        }
+        turn
     }
+
+    fn add(&mut self, at: Timestamp, record: Record) {
+        match record {
+            Record::TurnResumed { .. } => self.head.ended = None,
+            Record::TurnEnded { end, .. } => {
+                self.head.ended = Some(Ended {
+                    end,
+                    took: at.since(self.head.started),
+                });
+            }
+            Record::Noted { message, why, .. } => self.items.push(Item::Note { message, why }),
+            Record::StretchStarted(stretch) => {
+                if let Some(usage) = &stretch.summary {
+                    add_usage(&mut self.head.usage, usage);
+                }
+                self.items.extend(Item::fresh_stretch(
+                    stretch.why,
+                    stretch.cleared,
+                    stretch.summary.is_some(),
+                ));
+            }
+            Record::Replied {
+                request,
+                reply,
+                calls,
+                thinking,
+            } => {
+                if let Some(usage) = &reply.usage {
+                    add_usage(&mut self.head.usage, usage);
+                }
+                self.items
+                    .extend(reply_items(request, &reply, &calls, &thinking));
+            }
+            Record::CutShort {
+                request,
+                reply,
+                thinking,
+            } => {
+                self.items
+                    .extend(reply_items(request, &reply, &[], &thinking));
+            }
+            Record::ApprovalWanted {
+                call,
+                title,
+                reason,
+                ..
+            } => self.change(call, |call| {
+                call.title = Some(title);
+                call.state = CallState::NeedsApproval { reason };
+            }),
+            Record::Approved { call } => {
+                self.change(call, |call| call.state = CallState::Approved);
+            }
+            Record::CallStarted { call, title, .. } => self.change(call, |call| {
+                call.title = Some(title);
+                call.state = CallState::Running {
+                    since: at,
+                    approved: call.state.is_approved(),
+                };
+            }),
+            Record::CallEnded(ended) => self.change(ended.call, |call| call.end(at, ended)),
+            _ => {}
+        }
+    }
+
+    fn change(&mut self, id: ExecutionId, change: impl FnOnce(&mut Call)) {
+        let call = self.items.iter_mut().rev().find_map(|item| match item {
+            Item::Call(call) if call.id == id => Some(call),
+            _ => None,
+        });
+        if let Some(call) = call {
+            change(call);
+        }
+    }
+}
+
+impl Item {
+    /// The first stretch isn't worth a mention.
+    pub(super) fn fresh_stretch(
+        why: StretchReason,
+        cleared: u32,
+        summarised: bool,
+    ) -> Option<Self> {
+        (why != StretchReason::First).then_some(Self::FreshStretch {
+            why,
+            cleared,
+            summarised,
+        })
+    }
+}
+
+/// A part of a reply as it's shown: neighbours of the same kind are one, and empty ones are left
+/// out. While a reply is being written, nothing says where one ends and the next one starts.
+#[derive(Debug)]
+pub(super) enum Shown<'a> {
+    Text(String),
+    Thinking(String),
+    Call(&'a ToolCall),
+}
+
+pub(super) fn shown(reply: &AssistantMessage) -> Vec<Shown<'_>> {
+    let mut items = Vec::new();
+    for part in &reply.parts {
+        match part {
+            AssistantPart::Text(text) if !text.is_empty() => match items.last_mut() {
+                Some(Shown::Text(last)) => last.push_str(text),
+                _ => items.push(Shown::Text(text.clone())),
+            },
+            AssistantPart::Thinking(text) if !text.is_empty() => match items.last_mut() {
+                Some(Shown::Thinking(last)) => last.push_str(text),
+                _ => items.push(Shown::Thinking(text.clone())),
+            },
+            AssistantPart::ToolCall(call) => items.push(Shown::Call(call)),
+            AssistantPart::Text(_) | AssistantPart::Thinking(_) => {}
+        }
+    }
+    items
+}
+
+pub(super) fn reply_items(
+    request: RequestId,
+    reply: &AssistantMessage,
+    calls: &[ExecutionId],
+    thinking: &Thinking,
+) -> Vec<Item> {
+    let mut calls = calls.iter();
+    let items = shown(reply).into_iter().zip(0..);
+    items
+        .filter_map(|(item, index)| {
+            let id = PartId { request, index };
+            Some(match item {
+                Shown::Text(text) => Item::Text { id, text },
+                Shown::Thinking(text) => {
+                    let thought = thinking.get(&index);
+                    Item::Thinking {
+                        id,
+                        text,
+                        started: thought.map(|thought| thought.started),
+                        took: thought.map(Thought::took),
+                    }
+                }
+                Shown::Call(call) => Item::Call(Call::planned(*calls.next()?, call)),
+            })
+        })
+        .collect()
 }

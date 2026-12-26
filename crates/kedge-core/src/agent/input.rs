@@ -1,6 +1,7 @@
 //! What the agent is told.
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::{
     id::{ExecutionId, PromptId, RequestId},
@@ -16,8 +17,8 @@ use crate::{
 #[derive(Clone, Debug)]
 pub enum Input {
     // From the user.
-    /// A prompt. If one with this ID is still waiting, this replaces it. If it has started or
-    /// was removed, nothing happens, so a prompt can be sent again after a lost connection.
+    /// A prompt. If one with this ID is still waiting, this replaces it. If it has already
+    /// started, nothing happens, so a prompt can be sent again after a lost connection.
     Prompt(Prompt),
     /// Takes back a prompt that's still waiting.
     RemovePrompt(PromptId),
@@ -80,6 +81,12 @@ pub struct Prompt {
     pub id: PromptId,
     pub message: UserMessage,
     pub delivery: Delivery,
+    /// Counts from the turn on that this prompt starts. `None` leaves the model as it is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<ModelChoice>,
+    /// For the host. The agent never looks at it and gives it back when the turn starts.
+    #[serde(default, skip_serializing_if = "Value::is_null")]
+    pub extra: Value,
 }
 
 /// When a prompt gets to the model.
@@ -144,6 +151,8 @@ pub enum Refusal {
     Empty,
     #[error("The agent has already started on this prompt.")]
     AlreadyStarted,
+    #[error("This prompt was taken back. Send it with a new ID.")]
+    Removed,
     #[error("There's no such prompt.")]
     UnknownPrompt,
     #[error("This question isn't open any more.")]

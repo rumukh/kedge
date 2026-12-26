@@ -80,6 +80,8 @@ pub enum Event {
         at: Timestamp,
         message: UserMessage,
         model: ModelChoice,
+        /// See [`Prompt::extra`].
+        extra: Value,
         /// Clients saw this prompt as [waiting](Event::PromptWaiting) until now.
         waited: bool,
     },
@@ -130,6 +132,10 @@ pub enum Event {
     UsageChanged {
         turn: PromptId,
         usage: Usage,
+    },
+    /// The context is full, and the model writes a summary of the older part.
+    Summarising {
+        turn: PromptId,
     },
     /// The request failed. The next attempt is at this time.
     Retrying {
