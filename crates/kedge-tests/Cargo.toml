@@ -17,6 +17,14 @@ name = "kedge-test-host"
 [[bin]]
 name = "kedge-test-probe"
 
+[[bin]]
+name = "kedge-test-real-host"
+
+# Stands in for the Copilot runtime. The models have their own tests with it.
+[[bin]]
+name = "kedge-test-runtime"
+path = "../kedge-models/tests/provider/fake_runtime.rs"
+
 [dependencies]
 async-trait.workspace = true
 futures-util.workspace = true

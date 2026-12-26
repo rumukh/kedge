@@ -21,6 +21,7 @@ mod host;
 mod hub;
 mod models;
 mod names;
+mod program;
 mod prompts;
 mod rpc;
 mod session;
@@ -39,8 +40,9 @@ use std::sync::Arc;
 use kedge_core::{model::ModelProvider, tool::Tool};
 
 pub use self::{
+    program::main,
     sign_in::{Account, SignedIn, User},
-    start::main,
+    start::main_with,
 };
 
 /// What a host works with. Tests use others.

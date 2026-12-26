@@ -5,6 +5,7 @@ mod cli;
 mod connections;
 mod kills;
 mod raw;
+mod real;
 mod rig;
 mod sessions;
 mod speed;

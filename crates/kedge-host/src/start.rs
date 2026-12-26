@@ -61,8 +61,8 @@ Environment:
   KEDGE_COPILOT_RUNTIME
                 a `copilot-runtime` to use, instead of downloading the official one";
 
-/// The whole program. Only the parts can differ.
-pub fn main(parts: impl FnOnce(&Place, &Store) -> Result<Parts, String>) -> ExitCode {
+/// The whole program with these parts.
+pub fn main_with(parts: impl FnOnce(&Place, &Store) -> Result<Parts, String>) -> ExitCode {
     match std::env::args().nth(1).as_deref() {
         None => {}
         Some("--version" | "-V") => {

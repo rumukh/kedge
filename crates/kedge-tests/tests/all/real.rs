@@ -1,0 +1,258 @@
+//! Everything is real except GitHub: the command line, the host, the loop, the storage, the
+//! tools and what speaks to the models. A small server plays the model, and does what the
+//! script in the prompt says.
+
+use std::{
+    fs,
+    io::{Read, Write},
+    net::{TcpListener, TcpStream},
+    path::Path,
+    process::Stdio,
+    sync::{Arc, Mutex},
+    thread,
+};
+
+use kedge_tests::script::{Step, call, prompt, say};
+use serde_json::{Value, json};
+
+use crate::rig::{Rig, wait_until};
+
+const REAL_HOST: &str = env!("CARGO_BIN_EXE_kedge-test-real-host");
+const RUNTIME: &str = env!("CARGO_BIN_EXE_kedge-test-runtime");
+
+/// The bodies of all requests.
+type Requests = Arc<Mutex<Vec<Value>>>;
+
+/// Speaks the API that Copilot has for Gemini, because that's the simplest.
+fn start_model() -> (String, Requests) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = format!("http://{}", listener.local_addr().unwrap());
+    let requests = Requests::default();
+    let seen = requests.clone();
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            let seen = seen.clone();
+            thread::spawn(move || serve(stream.unwrap(), &seen));
+        }
+    });
+    (address, requests)
+}
+
+fn serve(mut stream: TcpStream, seen: &Requests) {
+    let mut received = Vec::new();
+    let mut buffer = [0; 4096];
+    let body = loop {
+        let count = stream.read(&mut buffer).unwrap();
+        if count == 0 {
+            return;
+        }
+        received.extend_from_slice(&buffer[..count]);
+        let text = String::from_utf8_lossy(&received).into_owned();
+        let Some((head, body)) = text.split_once("\r\n\r\n") else {
+            continue;
+        };
+        let head = head.to_lowercase();
+        let length = head
+            .lines()
+            .find_map(|it| it.strip_prefix("content-length: "));
+        if body.len() >= length.unwrap().parse().unwrap() {
+            break serde_json::from_str::<Value>(body).unwrap();
+        }
+    };
+    seen.lock().unwrap().push(body.clone());
+    let step = next_step(&body);
+    let mut events = Vec::new();
+    if !step.say.is_empty() {
+        events.push(json!({ "delta": { "role": "assistant", "content": step.say } }));
+    }
+    for (index, call) in step.calls.iter().enumerate() {
+        let id = format!("call_{}_{index}", seen.lock().unwrap().len());
+        let function = json!({ "name": call.tool, "arguments": call.arguments.to_string() });
+        let call = json!({ "id": id, "index": index, "type": "function", "function": function });
+        events.push(json!({ "delta": { "role": "assistant", "tool_calls": [call] } }));
+    }
+    let reason = if step.calls.is_empty() {
+        "stop"
+    } else {
+        "tool_calls"
+    };
+    events.push(json!({ "delta": {}, "finish_reason": reason }));
+    let mut answer = String::from(
+        "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n",
+    );
+    for mut choice in events {
+        choice["index"] = 0.into();
+        let usage = json!({ "prompt_tokens": 100, "completion_tokens": 10, "total_tokens": 110 });
+        let event =
+            json!({ "id": "1", "model": "gemini-fake", "choices": [choice], "usage": usage });
+        answer += &format!("data: {event}\n\n");
+    }
+    answer += "data: [DONE]\n\n";
+    stream.write_all(answer.as_bytes()).unwrap();
+}
+
+/// The step of the last prompt's script that's next.
+fn next_step(request: &Value) -> Step {
+    let messages = request["messages"].as_array().unwrap();
+    let text = |message: &Value| match &message["content"] {
+        Value::String(text) => text.clone(),
+        parts => parts[0]["text"].as_str().unwrap_or_default().to_owned(),
+    };
+    let is_prompt = |it: &Value| it["role"] == "user" && !text(it).starts_with("<note");
+    let at = messages.iter().rposition(is_prompt).unwrap();
+    let replies = messages[at..].iter().filter(|it| it["role"] == "assistant");
+    let prompt = text(&messages[at]);
+    let script = prompt.split_once("```script\n").unwrap().1;
+    let steps: Vec<Step> = serde_json::from_str(script.split_once("\n```").unwrap().0).unwrap();
+    steps[replies.count()].clone()
+}
+
+/// Puts a runtime into its own folder, together with what it should say.
+fn runtime(folder: &Path, url: &str) -> std::path::PathBuf {
+    let limits = json!({
+        "max_context_window_tokens": 200_000,
+        "max_output_tokens": 20_000,
+        "max_prompt_tokens": 180_000,
+    });
+    let model = json!({
+        "id": "gemini-fake",
+        "name": "Fake Gemini",
+        "capabilities": {
+            "limits": limits,
+            "supports": { "streaming": true, "toolCalls": true, "parallel_tool_calls": true },
+        },
+        "policy": { "state": "enabled" },
+        "vendor": "Kedge's tests",
+    });
+    let scenario = json!({
+        "protocol": 4,
+        "models": { "models": [model] },
+        "url": url,
+        "tokens": ["gho_madeup"],
+        "copilot_cli": null,
+        "github_cli": "octocat",
+        "offline": false,
+        "revoked": false,
+        "network_fails": false,
+        "keyring": "Works",
+        "sign_in": [],
+        "dies_at": null,
+        "hangs_at": null,
+    });
+    fs::create_dir(folder).unwrap();
+    fs::write(folder.join("scenario.json"), scenario.to_string()).unwrap();
+    let program = folder.join(Path::new(RUNTIME).file_name().unwrap());
+    fs::copy(RUNTIME, &program).unwrap();
+    program
+}
+
+struct Real {
+    rig: Rig,
+    runtime: std::path::PathBuf,
+    requests: Requests,
+}
+
+impl Real {
+    fn new() -> Self {
+        let rig = Rig::new();
+        let (url, requests) = start_model();
+        let runtime = runtime(&rig.project().with_file_name("runtime"), &url);
+        Self {
+            rig,
+            runtime,
+            requests,
+        }
+    }
+
+    /// Returns the exit code, the output and everything else that was shown.
+    fn kedge(&self, arguments: &[&str]) -> (i32, String, String) {
+        let mut command = self.rig.kedge(arguments);
+        command
+            .env("KEDGE_HOST", REAL_HOST)
+            .env("KEDGE_COPILOT_RUNTIME", &self.runtime)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let output = command.output().unwrap();
+        let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).replace("\r\n", "\n");
+        let code = output.status.code().unwrap_or(-1);
+        (code, text(&output.stdout), text(&output.stderr))
+    }
+
+    fn fine(&self, arguments: &[&str]) -> String {
+        let (code, out, err) = self.kedge(arguments);
+        assert_eq!(code, 0, "{arguments:?}: {out}{err}\n{}", self.rig.log());
+        out
+    }
+}
+
+impl Drop for Real {
+    fn drop(&mut self) {
+        // The rig can only end hosts that say which process they are.
+        self.kedge(&["stop-host"]);
+    }
+}
+
+#[test]
+fn an_agent_changes_files_with_the_real_tools() {
+    let real = Real::new();
+    let file = real.rig.project().join("greeting.txt");
+    let show = if cfg!(windows) { "Get-Content" } else { "cat" };
+    let steps = [
+        call(
+            "write",
+            json!({ "path": "greeting.txt", "content": "Hello\n" }),
+        ),
+        call(
+            "edit",
+            json!({ "path": "greeting.txt", "old_text": "Hello", "new_text": "Ahoy" }),
+        ),
+        call(
+            "shell",
+            json!({ "command": format!("{show} greeting.txt") }),
+        ),
+        say("It says Ahoy."),
+    ];
+    // Nobody trusts this folder yet, so the user has to agree to everything.
+    let text = prompt("Greet", &steps);
+    let (code, _, asked) = real.kedge(&["new", "--id", "greet", &text]);
+    assert_eq!(code, 3, "{asked}");
+    assert!(!file.exists());
+    assert_eq!(
+        real.fine(&["new", "--id", "greet", "--yes", &text]),
+        "It says Ahoy.\n\n"
+    );
+    assert_eq!(fs::read_to_string(&file).unwrap(), "Ahoy\n");
+    let output = real.fine(&["output", "greet"]);
+    assert!(output.contains("Ahoy"), "{output}");
+
+    // The model got what the command has printed.
+    let requests = real.requests.lock().unwrap().clone();
+    assert_eq!(requests.len(), 4);
+    let result = requests[3]["messages"].as_array().unwrap().last().unwrap();
+    assert_eq!(result["role"], "tool");
+    assert!(result["content"].to_string().contains("Ahoy"), "{result}");
+
+    let status = || real.fine(&["status"]);
+    wait_until("the account", || {
+        status().contains("signed in as octocat through the GitHub CLI")
+    });
+}
+
+#[test]
+fn trust_doesnt_cover_what_cant_be_undone() {
+    let real = Real::new();
+    real.fine(&["trust"]);
+    let steps = [
+        call("write", json!({ "path": "a.txt", "content": "a" })),
+        call("shell", json!({ "command": "git push --force" })),
+        say("Then not."),
+    ];
+    let (code, _, asked) = real.kedge(&["new", "--id", "push", &prompt("Push", &steps)]);
+    assert_eq!(code, 3, "{asked}");
+    assert!(asked.contains("git push --force"), "{asked}");
+    assert!(real.rig.project().join("a.txt").exists());
+    real.fine(&["deny", "push", "Never", "do", "that"]);
+    real.fine(&["wait", "push"]);
+    let last = real.requests.lock().unwrap().last().unwrap().to_string();
+    assert!(last.contains("Never do that"), "{last}");
+}
