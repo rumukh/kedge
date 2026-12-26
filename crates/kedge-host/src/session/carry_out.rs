@@ -109,6 +109,14 @@ impl Open {
 
     fn change_chat(&mut self, action: &StateAction) -> Result<Accepted, Fault> {
         match action {
+            StateAction::ChatTurnStarted(new) if new.queued_message_id.is_some() => {
+                if new.queued_message_id.as_ref() != Some(&new.turn_id) {
+                    let message = "In Kedge, a turn has the same ID as its prompt.";
+                    return Err(Fault::invalid(message));
+                }
+                let prompt = names::prompt_id(&new.turn_id);
+                return self.pass_on(Input::StartPrompt(prompt));
+            }
             StateAction::ChatTurnStarted(new) => {
                 let prompt = self.read_prompt(&new.turn_id, &new.message, Delivery::Queue)?;
                 let (accepted, events) = self.send(prompt)?;

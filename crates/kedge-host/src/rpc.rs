@@ -86,6 +86,7 @@ impl From<Refusal> for Fault {
     fn from(refusal: Refusal) -> Self {
         match refusal {
             Refusal::Empty | Refusal::UnknownPrompt => Self::invalid(refusal.to_string()),
+            Refusal::Busy => Self::new(ahp::TURN_IN_PROGRESS, refusal.to_string()),
             Refusal::AlreadyStarted
             | Refusal::Removed
             | Refusal::NotOpen

@@ -300,7 +300,7 @@ async fn a_client_can_end_the_host() {
     rig.start_host();
     let turn = client.end_of(&talk, "a").await;
     assert_eq!(
-        (turn.state.clone(), text(&turn)),
+        (turn.state, text(&turn)),
         (TurnState::Complete, "I had to stop.".into())
     );
     let call = json!(calls(&turn.response_parts).next().unwrap());

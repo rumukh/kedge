@@ -9,7 +9,7 @@ use kedge_tests::script::{Step, call, prompt, say};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use crate::rig::{Rig, calls, is_complete, text};
+use crate::rig::{Rig, calls, is_complete, text, turn_started};
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_reply_arrives_piece_by_piece() {
@@ -310,6 +310,57 @@ async fn the_user_can_stop_a_reply_and_a_command() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn prompts_stay_when_the_user_stops_the_agent() {
+    let rig = Rig::with_host();
+    let mut client = rig.client().await;
+    let talk = client.new_session(&rig).await;
+    let script = [call("run", json!({ "id": "asked", "ask": true }))];
+    client
+        .prompt(&talk, "a", &prompt("a", &script))
+        .await
+        .unwrap();
+    client.question(&talk).await;
+    let texts = ["b", "c"].map(|name| prompt(name, &[say(name)]));
+    for (name, text) in ["b", "c"].iter().zip(&texts) {
+        client.prompt(&talk, name, text).await.unwrap();
+    }
+    let start = |turn: &str| {
+        let mut action = turn_started(turn, &texts[1]);
+        if let StateAction::ChatTurnStarted(start) = &mut action {
+            start.queued_message_id = Some(turn.to_owned());
+        }
+        action
+    };
+    let busy = client.client.dispatch(&talk.chat, &start("c")).await;
+    assert_eq!(busy.unwrap_err().code(), Some(-32004));
+    client.stop(&talk, "a").await.unwrap();
+    client.end_of(&talk, "a").await;
+
+    // The user may want to change them first. Sending one again only means that the answer was
+    // lost.
+    let again = client.prompt(&talk, "b", &texts[0]).await.unwrap();
+    assert!(again.already);
+    assert_eq!(
+        client.chat(&talk).queued_messages.as_ref().unwrap().len(),
+        2
+    );
+    client
+        .client
+        .dispatch(&talk.chat, &start("c"))
+        .await
+        .unwrap();
+    client.end_of(&talk, "b").await;
+    let turns = client.chat(&talk).turns.iter().map(|turn| turn.id.as_str());
+    assert_eq!(turns.collect::<Vec<_>>(), ["a", "c", "b"]);
+    let again = client
+        .client
+        .dispatch(&talk.chat, &start("c"))
+        .await
+        .unwrap();
+    assert!(again.already);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_failed_turn_can_be_resumed() {
     let rig = Rig::with_host();
     let mut client = rig.client().await;
@@ -335,7 +386,7 @@ async fn a_failed_turn_can_be_resumed() {
         .await;
     let turn = client.end_of(&talk, "t").await;
     assert_eq!(
-        (turn.state.clone(), text(&turn)),
+        (turn.state, text(&turn)),
         (TurnState::Complete, "Fine.".into())
     );
     assert_eq!(rig.ledger()["once"], (1, 1), "nothing ran again");

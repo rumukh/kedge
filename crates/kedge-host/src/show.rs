@@ -139,6 +139,7 @@ fn part(item: &Item) -> Option<ResponsePart> {
             cleared,
             summarised,
         } => notification(fresh_stretch(*why, *cleared, *summarised)),
+        Item::Failed(failure) => ResponsePart::Error(error(failure)),
         Item::Call(_) => return None,
     })
 }

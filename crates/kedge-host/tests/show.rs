@@ -206,20 +206,6 @@ impl Conversation {
         let with_all = count != std::mem::replace(&mut self.compared, count);
         let (turns, mut active) = self.read_from_disk(with_all);
         let mut live = self.chat.clone();
-        // TEMPORARY
-        if let Some(turn) = &mut live.active_turn {
-            turn.response_parts
-                .retain(|part| !matches!(part, ResponsePart::Error(_)));
-        }
-        for turn in &mut live.turns {
-            let last = turn.response_parts.len().saturating_sub(1);
-            let mut index = 0;
-            turn.response_parts.retain(|part| {
-                index += 1;
-                (index > last && turn.state == ahp_types::state::TurnState::Error)
-                    || !matches!(part, ResponsePart::Error(_))
-            });
-        }
         for turn in [&mut live.active_turn, &mut active].into_iter().flatten() {
             turn.response_parts.iter_mut().for_each(hide_skipped);
         }
@@ -275,7 +261,11 @@ impl Conversation {
                 let id = self.dice.pick(&self.prompts);
                 self.give(Input::RemovePrompt(id));
             }
-            5 => {
+            5 if !self.prompts.is_empty() => {
+                let id = self.dice.pick(&self.prompts);
+                self.give(Input::StartPrompt(id));
+            }
+            6 if self.dice.one_in(2) => {
                 let model = self.dice.pick(&["m", "n"]);
                 self.give(Input::UseModel(choice(model)));
             }
@@ -284,8 +274,7 @@ impl Conversation {
     }
 
     fn prompt(&mut self) {
-        let is_new = self.prompts.is_empty() || !self.dice.one_in(5);
-        let id = match is_new {
+        let id = match self.prompts.is_empty() || !self.dice.one_in(5) {
             true => PromptId(self.dice.uuid()),
             false => self.dice.pick(&self.prompts),
         };
@@ -295,7 +284,8 @@ impl Conversation {
             Delivery::Steer,
             Delivery::Note,
         ];
-        let delivery = self.dice.pick(&deliveries[..if is_new { 4 } else { 3 }]);
+        let delivery = self.dice.pick(&deliveries);
+        self.prompts.retain(|known| *known != id);
         // Notes come from Kedge itself, so no client can send one again.
         if delivery != Delivery::Note {
             self.prompts.push(id);

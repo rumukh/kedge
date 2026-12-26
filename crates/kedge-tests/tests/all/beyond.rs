@@ -387,8 +387,12 @@ async fn a_running_command_shows_what_it_prints() {
         let event = format!("{event:?}");
         event.contains("ChatToolCallContentChanged")
     });
-    let changes = changes.count();
-    assert!((3..=20).contains(&changes), "{changes} updates in 1.5 s");
+    let changes = changes.count() as u64;
+    let time = call["_meta"]["kedge"]["duration"].as_u64().unwrap();
+    assert!(
+        (3..=time / 100 + 1).contains(&changes),
+        "{changes} updates in {time} ms"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

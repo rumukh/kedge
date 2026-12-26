@@ -440,7 +440,7 @@ impl Proxy {
             }
         });
         // Only the pipe is different.
-        std::mem::swap(&mut place.folder, &mut rig.place.folder.clone());
+        place.folder.clone_from(&rig.place.folder);
         Self { place, cuts }
     }
 
