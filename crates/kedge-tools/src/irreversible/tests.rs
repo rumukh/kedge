@@ -865,7 +865,7 @@ fn deleting_elsewhere() {
 
 #[test]
 fn changing_our_own_settings() {
-    const OWN: &str = "This changes Kedge's own settings.";
+    const OWN: &str = "This changes Kedge's own settings or instructions.";
     for command in [
         "echo '{}' > ~/.kedge/permissions.json",
         "echo x >> ~/.kedge/permissions.json",

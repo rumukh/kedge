@@ -9,6 +9,9 @@ use image::{
     DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits, codecs::jpeg::JpegEncoder,
     imageops::FilterType,
 };
+use memchr::memmem;
+
+use crate::text;
 
 /// The most pixels per side. Claude refuses larger ones when there are many images in a session,
 /// and all models shrink them anyway.
@@ -17,7 +20,8 @@ const LARGEST_SIDE: u32 = 2000;
 /// GitHub Copilot takes 3 MB per image for most models.
 const LARGEST_FILE: usize = 3_000_000;
 
-/// More than enough for a photo of 100 megapixels.
+/// How much memory the pixels of an image may take. That's more than enough for a photo of 100
+/// megapixels.
 const MEMORY: u64 = 512 << 20;
 
 pub struct Picture {
@@ -29,7 +33,27 @@ pub struct Picture {
 
 /// Whether a file starts like an image. SVG doesn't count, because that's text.
 pub fn format(start: &[u8]) -> Option<ImageFormat> {
-    image::guess_format(start).ok()
+    let format = image::guess_format(start).ok()?;
+    // Some kinds are recognised by letters that a text can start with, too, such as `BM`.
+    let is_certain = matches!(format, ImageFormat::Png | ImageFormat::Jpeg);
+    (is_certain || text::is_binary(start)).then_some(format)
+}
+
+/// Whether nothing is missing at the end. Decoders can be more tolerant than a model's server.
+fn is_complete(bytes: &[u8], format: ImageFormat) -> bool {
+    match format {
+        // A checksum comes after it.
+        ImageFormat::Png => memmem::rfind(bytes, b"IEND").is_some_and(|at| at + 8 <= bytes.len()),
+        ImageFormat::Jpeg => memmem::rfind(bytes, b"\xff\xd9").is_some_and(|end| {
+            // A preview inside of the image has an end of its own.
+            memmem::rfind(bytes, b"\xff\xda").is_none_or(|start| start < end)
+        }),
+        ImageFormat::WebP => bytes
+            .get(4..8)
+            .and_then(|length| length.try_into().ok())
+            .is_some_and(|length| u32::from_le_bytes(length) as usize + 8 <= bytes.len()),
+        _ => false,
+    }
 }
 
 pub fn prepare(bytes: Vec<u8>, format: ImageFormat) -> Result<Picture, String> {
@@ -52,10 +76,17 @@ pub fn prepare(bytes: Vec<u8>, format: ImageFormat) -> Result<Picture, String> {
     reader.limits(limits);
     let mut decoder = reader.into_decoder().map_err(problem)?;
     let (width, height) = decoder.dimensions();
+    // The limit from above only covers what the decoder needs for itself. A tiny file can claim to
+    // have any number of pixels, and running out of memory would end the whole process.
+    if decoder.total_bytes() > MEMORY {
+        return Err(format!("it's too large: {width} x {height} pixels"));
+    }
     let note = format!("Image, {width} x {height} pixels");
     let fits = width <= LARGEST_SIDE && height <= LARGEST_SIDE && bytes.len() <= LARGEST_FILE;
-    if fits && format != ImageFormat::Gif {
-        drop(decoder);
+    let orientation = decoder.orientation().map_err(problem)?;
+    // Also if it stays as it is: that's how to find out whether it's damaged.
+    let mut image = DynamicImage::from_decoder(decoder).map_err(problem)?;
+    if fits && format != ImageFormat::Gif && is_complete(&bytes, format) {
         return Ok(Picture {
             bytes,
             media_type,
@@ -63,8 +94,6 @@ pub fn prepare(bytes: Vec<u8>, format: ImageFormat) -> Result<Picture, String> {
         });
     }
 
-    let orientation = decoder.orientation().map_err(problem)?;
-    let mut image = DynamicImage::from_decoder(decoder).map_err(problem)?;
     image.apply_orientation(orientation);
     let mut side = LARGEST_SIDE;
     loop {
@@ -172,10 +201,47 @@ mod tests {
 
     #[test]
     fn what_isnt_an_image_doesnt_get_into_the_history() {
-        let mut damaged = picture(3000, 10, ImageFormat::Png);
-        damaged.truncate(100);
-        assert!(prepare(damaged, ImageFormat::Png).is_err());
-        assert!(prepare(b"BM".to_vec(), ImageFormat::Bmp).is_err());
-        assert_eq!(format(b"<svg xmlns="), None);
+        assert!(prepare(b"BM\0\0".to_vec(), ImageFormat::Bmp).is_err());
+        assert_eq!(format(b"BM\0\0\0\0"), Some(ImageFormat::Bmp));
+        for text in ["<svg xmlns=", "BM25 is a ranking", "P2P\n", "GIF89a is old"] {
+            assert_eq!(format(text.as_bytes()), None, "{text}");
+        }
+
+        // Whatever is missing: either that's an error, or the image is made anew.
+        for format in [ImageFormat::Png, ImageFormat::Jpeg, ImageFormat::WebP] {
+            let whole = picture(300, 200, format);
+            for part in [30, whole.len() / 2, whole.len() - 13, whole.len() - 1] {
+                let damaged = whole[..part].to_vec();
+                if let Ok(result) = prepare(damaged.clone(), format) {
+                    assert_ne!(result.bytes, damaged, "{format:?}, {part} bytes");
+                    image::load_from_memory(&result.bytes).unwrap();
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_tiny_file_cant_take_all_memory() {
+        // A million pixels on each side, and nothing else. The checksums are right.
+        let mut bytes = b"\x89PNG\r\n\x1a\n".to_vec();
+        for (kind, content) in [
+            (b"IHDR", &b"\0\x0f\x42\x40\0\x0f\x42\x40\x08\x06\0\0\0"[..]),
+            (b"IDAT", &b"\x78\x9c\x03\0\0\0\0\x01"[..]),
+            (b"IEND", b""),
+        ] {
+            let mut checksum = !0u32;
+            for byte in kind.iter().chain(content) {
+                checksum ^= u32::from(*byte);
+                for _ in 0..8 {
+                    checksum = (checksum >> 1) ^ (0xedb8_8320 * (checksum & 1));
+                }
+            }
+            bytes.extend((content.len() as u32).to_be_bytes());
+            bytes.extend(kind);
+            bytes.extend(content);
+            bytes.extend((!checksum).to_be_bytes());
+        }
+        let problem = prepare(bytes, ImageFormat::Png).err().unwrap();
+        assert!(problem.contains("1000000 x 1000000"), "{problem}");
     }
 }

@@ -21,12 +21,13 @@ use std::{
         unix::ffi::OsStrExt,
     },
     ptr::{null, null_mut},
+    sync::{Mutex, PoisonError},
     time::{Duration, Instant},
 };
 
 use libc::{c_char, c_int, pid_t};
 
-use super::{Channels, End, Finished, Launch, PATIENCE, PAUSE};
+use super::{A_LOT, Channels, End, Finished, GATHER, LAST_OUTPUT, Launch, PATIENCE, PAUSE};
 
 /// How long processes have to clean up after being asked to end. Then they're killed.
 const GRACE: Duration = Duration::from_millis(500);
@@ -39,7 +40,35 @@ pub struct Running {
     message: OwnedFd,
     notes: OwnedFd,
     output: OwnedFd,
-    guardian: pid_t,
+    guardian: Guardian,
+}
+
+/// Our child. It has to be waited for, or it stays in the list of processes after its end.
+struct Guardian(pid_t);
+
+/// Guardians that were still busy when nobody wanted to wait for them any more.
+static LEFT: Mutex<Vec<pid_t>> = Mutex::new(Vec::new());
+
+impl Guardian {
+    fn wait(self) {
+        // SAFETY: It's our child, and it's ending or has ended.
+        unsafe { libc::waitpid(self.0, null_mut(), 0) };
+        std::mem::forget(self);
+    }
+
+    /// Waits for those that have ended in the meantime.
+    fn clean_up() {
+        let mut left = LEFT.lock().unwrap_or_else(PoisonError::into_inner);
+        // SAFETY: They're our children. This returns 0 as long as one is still there.
+        left.retain(|guardian| unsafe { libc::waitpid(*guardian, null_mut(), libc::WNOHANG) == 0 });
+    }
+}
+
+impl Drop for Guardian {
+    fn drop(&mut self) {
+        let mut left = LEFT.lock().unwrap_or_else(PoisonError::into_inner);
+        left.push(self.0);
+    }
 }
 
 /// What the guardian reports: a letter and a number.
@@ -50,10 +79,21 @@ const RECORD: usize = 5;
 
 impl Running {
     pub fn start(launch: &Launch) -> io::Result<Running> {
+        Guardian::clean_up();
         let input = File::open("/dev/null")?;
         let (their_message, message) = pipe()?;
         let (notes, their_notes) = pipe()?;
         let (output, their_output) = pipe()?;
+        // If that's more than this user may have, it keeps its usual size.
+        // SAFETY: The descriptor is open.
+        #[cfg(target_os = "linux")]
+        unsafe {
+            libc::fcntl(
+                output.as_raw_fd(),
+                libc::F_SETPIPE_SZ,
+                super::PIPE_SIZE as c_int,
+            )
+        };
         let (their_control, control) = pipe()?;
         let (status, their_status) = pipe()?;
         for ours in [&message, &notes, &output, &status] {
@@ -116,7 +156,7 @@ impl Running {
             message,
             notes,
             output,
-            guardian,
+            guardian: Guardian(guardian),
         })
     }
 
@@ -138,13 +178,16 @@ impl Running {
         let mut failure = None;
         let mut reports = Vec::new();
         let mut notes = Vec::new();
-        let mut quiet = true;
         let mut survivors = false;
+        // When to take more output, and when to say that there's nothing new.
+        let mut next_output = None;
+        let mut next_silence = None;
         let [mut notes_open, mut output_open] = [true, true];
 
         loop {
-            let left = until.saturating_duration_since(Instant::now());
-            if left.is_zero() {
+            let now = Instant::now();
+            let is_due = |time: Option<Instant>| time.is_some_and(|time| time <= now);
+            if until <= now {
                 if control.take().is_none() {
                     survivors = true;
                     break;
@@ -153,19 +196,28 @@ impl Running {
                 until = Instant::now() + PATIENCE;
                 continue;
             }
+            if is_due(next_output) {
+                next_output = None;
+            }
+            if is_due(next_silence) {
+                next_silence = None;
+                output(None);
+            }
+            let next = [next_output, next_silence].into_iter().flatten();
+            let next = next.fold(until, Instant::min);
             let mut waiting = [
                 wait_for(&self.status, libc::POLLIN, true),
                 wait_for(&stop.receiver, libc::POLLIN, control.is_some()),
                 wait_for(&self.message, libc::POLLOUT, !message.is_empty()),
                 wait_for(&self.notes, libc::POLLIN, notes_open),
-                wait_for(&self.output, libc::POLLIN, output_open),
+                wait_for(
+                    &self.output,
+                    libc::POLLIN,
+                    output_open && next_output.is_none(),
+                ),
             ];
-            let wait = if quiet { left } else { left.min(PAUSE) };
+            let wait = next.saturating_duration_since(Instant::now());
             if poll(&mut waiting, wait)? == 0 {
-                if !quiet {
-                    quiet = true;
-                    output(None);
-                }
                 continue;
             }
             let [
@@ -216,24 +268,34 @@ impl Running {
                 match read(&self.output, &mut buffer)? {
                     Some(0) => output_open = false,
                     length => {
-                        quiet = false;
-                        output(Some(&buffer[..length.unwrap_or(0)]));
+                        let length = length.unwrap_or(0);
+                        output(Some(&buffer[..length]));
+                        let now = Instant::now();
+                        next_output = (length < A_LOT).then(|| now + GATHER);
+                        next_silence = Some(now + PAUSE);
                     }
                 }
             }
         }
 
         // Everything that was written is in the pipes by now.
-        while let Some(length @ 1..) = read(&self.notes, &mut buffer)? {
+        let mut left = LAST_OUTPUT;
+        while left > 0
+            && let Some(length @ 1..) = read(&self.notes, &mut buffer)?
+        {
+            left = left.saturating_sub(length);
             notes.extend_from_slice(&buffer[..length]);
         }
-        while let Some(length @ 1..) = read(&self.output, &mut buffer)? {
+        let mut left = LAST_OUTPUT;
+        while left > 0
+            && let Some(length @ 1..) = read(&self.output, &mut buffer)?
+        {
+            left = left.saturating_sub(length);
             output(Some(&buffer[..length]));
         }
         output(None);
         if !survivors {
-            // SAFETY: The guardian is our child, and it's ending or has ended.
-            unsafe { libc::waitpid(self.guardian, null_mut(), 0) };
+            self.guardian.wait();
         }
         if let Some(failure) = failure {
             return Err(failure);
@@ -327,6 +389,7 @@ unsafe fn guard(plan: &Plan) -> ! {
         report(1, STARTED, program);
 
         let mut told: [pid_t; 256] = [0; 256];
+        let mut has_group = true;
         let mut ending: Option<Instant> = None;
         loop {
             loop {
@@ -362,7 +425,7 @@ unsafe fn guard(plan: &Plan) -> ! {
                 } else {
                     libc::SIGKILL
                 };
-                end_all(program, signal, &mut told);
+                end_all(program, signal, &mut told, &mut has_group);
                 if elapsed > PATIENCE {
                     // Something can't be killed, for example because it belongs to root.
                     pause.tv_sec = 1;
@@ -436,23 +499,26 @@ unsafe fn report(status: RawFd, kind: u8, number: i32) {
 /// Sends a signal to the program's group and to every child of the guardian that isn't in it.
 /// Grandchildren become children once their parents have ended.
 ///
+/// `has_group` becomes `false` once the group is empty. From then on, another one may get its
+/// number.
+///
 /// # Safety
 /// As for [`guard`].
-unsafe fn end_all(program: pid_t, signal: c_int, told: &mut [pid_t; 256]) {
+unsafe fn end_all(program: pid_t, signal: c_int, told: &mut [pid_t; 256], has_group: &mut bool) {
     // SAFETY: These only send signals.
     let mut tell = |process: pid_t| unsafe {
         if signal == libc::SIGTERM {
             // Many programs give up cleaning up when they're asked twice.
             if told.contains(&process) {
-                return;
+                return true;
             }
             if let Some(free) = told.iter_mut().find(|one| **one == 0) {
                 *free = process;
             }
         }
-        libc::kill(process, signal);
+        libc::kill(process, signal) == 0 || errno() != libc::ESRCH
     };
-    tell(-program);
+    *has_group = *has_group && tell(-program);
     #[cfg(target_os = "linux")]
     // SAFETY: As for this function.
     unsafe {

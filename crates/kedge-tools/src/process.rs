@@ -16,7 +16,7 @@ pub use variables::Variables;
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
-pub use windows::{Running, Stop, no_error_dialogs};
+pub use windows::{MARK, Progress, Running, Stop, no_error_dialogs};
 
 #[cfg(unix)]
 mod unix;
@@ -64,3 +64,19 @@ const PATIENCE: Duration = Duration::from_secs(5);
 
 /// How long the output has to be silent before `finish` says so.
 const PAUSE: Duration = Duration::from_millis(50);
+
+/// How long to let output pile up before taking the next piece, unless a lot has just come.
+///
+/// Most programs write every line on its own. If each line woke us up, we'd get in the way of the
+/// program a thousand times a second. On a busy PC it then waits for its next turn every time, and
+/// that made it 50 times slower.
+const GATHER: Duration = Duration::from_millis(5);
+const A_LOT: usize = 16 * 1024;
+
+/// How much a pipe can hold in the meantime.
+#[cfg(any(windows, target_os = "linux"))]
+const PIPE_SIZE: u32 = 256 * 1024;
+
+/// How much output to take once everything has ended. It's more than a pipe can hold, so it's all
+/// there is. Something that couldn't be ended could go on writing forever.
+const LAST_OUTPUT: usize = 4 << 20;

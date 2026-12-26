@@ -6,6 +6,7 @@
 use std::{
     collections::BTreeMap,
     fmt::Write,
+    io,
     panic::{self, AssertUnwindSafe},
     path::{Path, PathBuf},
     sync::Arc,
@@ -44,6 +45,10 @@ mod tests;
 /// rare, and one that's stopped just before it's done has wasted all its time.
 const DEFAULT_LIMIT: Duration = Duration::from_secs(600);
 
+/// How long to wait for a command that was told to stop. Usually it takes a few milliseconds, and
+/// processes that can't be stopped are given up much earlier.
+const LONGEST_STOP: Duration = Duration::from_secs(20);
+
 pub struct Shell {
     spec: ToolSpec,
     interpreter: Arc<Interpreter>,
@@ -72,6 +77,19 @@ struct Command<'a> {
     folder: &'a Path,
     /// What to change compared with our own variables.
     variables: &'a BTreeMap<String, Option<String>>,
+}
+
+/// Why a command didn't run.
+enum Trouble {
+    /// Its folder can't be entered.
+    Folder,
+    Shell(io::Error),
+}
+
+impl From<io::Error> for Trouble {
+    fn from(problem: io::Error) -> Self {
+        Self::Shell(problem)
+    }
 }
 
 struct Ran {
@@ -130,6 +148,10 @@ impl Shell {
             interpreter: Arc::new(interpreter),
             own_settings,
         }
+    }
+
+    pub fn name(&self) -> &'static str {
+        self.interpreter.description
     }
 
     fn why_ask(&self, call: &Call, place: &Workplace) -> Option<String> {
@@ -219,7 +241,13 @@ impl Tool for Shell {
             result = &mut result => result,
             () = context.cancel.cancelled() => {
                 stop.fire();
-                result.await
+                // Only a folder on a drive that doesn't answer any more takes this long.
+                match tokio::time::timeout(LONGEST_STOP, result).await {
+                    Ok(result) => result,
+                    Err(_) => return failure(
+                        "The command was interrupted, but its folder doesn't answer any more.",
+                    ),
+                }
             }
         };
         result.unwrap_or_else(|_| failure("Kedge failed while it ran the command."))
@@ -265,33 +293,14 @@ impl Call {
         })
     }
 
-    /// Where the command starts: in the folder that the last one has left behind, if that still
-    /// exists.
+    /// Where the command starts: in the folder that the last one has left behind.
     fn folder(&self) -> &Path {
-        let last = self.state.folder.as_ref().filter(|folder| folder.is_dir());
-        last.unwrap_or(&self.session_folder)
+        self.state.folder.as_ref().unwrap_or(&self.session_folder)
     }
 
     fn run(self, interpreter: &Interpreter, stop: &Stop, mut output: Output) -> ToolOutcome {
         let mut notes = String::new();
         let folder = self.folder();
-        if let Some(last) = &self.state.folder
-            && last != folder
-        {
-            let _ = writeln!(
-                notes,
-                "{} no longer exists, so the command started in {}.",
-                last.display(),
-                folder.display()
-            );
-        }
-        if !folder.is_dir() {
-            return failure(format!(
-                "The session's folder doesn't exist: {}",
-                folder.display()
-            ));
-        }
-
         let begun = Instant::now();
         let ran = interpreter.run(
             &Command {
@@ -310,7 +319,29 @@ impl Call {
         let collected = output.finish();
         let ran = match ran {
             Ok(ran) => ran,
-            Err(problem) => {
+            // It was checked for this folder, so it can't just run in another one.
+            Err(Trouble::Folder) => {
+                let problem = format!(
+                    "The command didn't run, because its folder doesn't exist or can't be entered: \
+                     {}",
+                    folder.display()
+                );
+                if folder == self.session_folder {
+                    return failure(problem);
+                }
+                let state = State {
+                    folder: None,
+                    ..self.state.clone()
+                };
+                return ToolOutcome {
+                    state: Some(json!(state)),
+                    ..failure(format!(
+                        "{problem}\nThe next command starts in {}",
+                        self.session_folder.display()
+                    ))
+                };
+            }
+            Err(Trouble::Shell(problem)) => {
                 return failure(format!(
                     "{}The shell failed: {problem}",
                     with_line_end(collected.text)
@@ -324,8 +355,21 @@ impl Call {
             if moved {
                 let _ = writeln!(notes, "Folder: {}", changes.folder.display());
             }
-            if moved || state.folder.is_some() {
+            if changes.folder.to_str().is_none() {
+                notes.push_str(
+                    "The next command won't start there, because the name isn't UTF-8.\n",
+                );
+                state.folder = None;
+            } else if moved || state.folder.is_some() {
                 state.folder = Some(changes.folder);
+            }
+            if cfg!(windows) {
+                // `Foo` and `FOO` are the same variable there.
+                let changed = &changes.variables;
+                let is_kept = |name: &String, _: &mut Option<String>| {
+                    !changed.keys().any(|other| other.eq_ignore_ascii_case(name))
+                };
+                state.variables.retain(is_kept);
             }
             state.variables.extend(changes.variables);
             state != self.state
@@ -362,8 +406,8 @@ impl Call {
                     _ => None,
                 },
                 "seconds": seconds,
-                "folder": state.folder.as_ref().unwrap_or(&self.session_folder),
-                "full_output": collected.file,
+                "folder": state.folder.as_ref().unwrap_or(&self.session_folder).to_string_lossy(),
+                "full_output": collected.file.as_ref().map(|file| file.to_string_lossy()),
             }),
             state: changed.then(|| json!(state)),
         }

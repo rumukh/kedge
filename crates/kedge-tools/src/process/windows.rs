@@ -5,7 +5,7 @@ use std::{
     ffi::{OsStr, c_void},
     io,
     marker::PhantomData,
-    mem::{size_of, size_of_val, zeroed},
+    mem::{self, size_of, size_of_val, zeroed},
     os::windows::{
         ffi::OsStrExt,
         io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle},
@@ -34,21 +34,27 @@ use windows_sys::Win32::{
         IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED},
         Pipes::{CreateNamedPipeW, PIPE_REJECT_REMOTE_CLIENTS},
         Threading::{
-            CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateEventW,
-            CreateProcessW, DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT,
-            GetExitCodeProcess, INFINITE, InitializeProcThreadAttributeList,
+            ABOVE_NORMAL_PRIORITY_CLASS, BELOW_NORMAL_PRIORITY_CLASS, CREATE_NO_WINDOW,
+            CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateEventW, CreateProcessW,
+            DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess,
+            GetExitCodeProcess, GetPriorityClass, IDLE_PRIORITY_CLASS, INFINITE,
+            InitializeProcThreadAttributeList, NORMAL_PRIORITY_CLASS,
             PROC_THREAD_ATTRIBUTE_DESKTOP_APP_POLICY, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
             PROCESS_INFORMATION, ResumeThread, STARTF_USECOUNTCHARS, STARTF_USESTDHANDLES,
-            STARTUPINFOEXW, SetEvent, TerminateProcess, UpdateProcThreadAttribute,
-            WaitForMultipleObjects, WaitForSingleObject,
+            STARTUPINFOEXW, SetEvent, SetPriorityClass, TerminateProcess,
+            UpdateProcThreadAttribute, WaitForMultipleObjects, WaitForSingleObject,
         },
     },
 };
 
-use super::{Channels, End, Finished, Launch, PATIENCE, PAUSE, Variables};
+use super::{
+    A_LOT, Channels, End, Finished, GATHER, LAST_OUTPUT, Launch, PATIENCE, PAUSE, PIPE_SIZE,
+    Variables,
+};
 
 mod job;
 use job::Family;
+pub use job::MARK;
 
 /// PowerShell cuts tables off at the width of its console, even if nobody sees that one. The
 /// default of 120 cuts off many paths.
@@ -58,11 +64,22 @@ const CONSOLE_SIZE: (u32, u32) = (200, 9000);
 /// because looking at the wrong moment once kept programs from starting.
 const LOOK_INTERVAL: Duration = Duration::from_millis(if cfg!(test) { 100 } else { 1000 });
 
+/// What the notes of a program say about it.
+pub enum Progress {
+    /// Someone is waiting for it, so it goes ahead of other programs. On a busy PC that makes a
+    /// difference of seconds.
+    Starting,
+    Running,
+    /// Only the cleaning up is missing, and there's no need to wait for that.
+    Done(i32),
+}
+
 /// Dropping this ends the program and everything it has started.
 pub struct Running {
     // Goes first, so that nothing uses the pipes any more when they close.
     family: Family,
     process: OwnedHandle,
+    goes_ahead: bool,
     message: OwnedHandle,
     notes: Incoming,
     output: Incoming,
@@ -112,6 +129,14 @@ impl Running {
         let folder = wide(launch.folder.as_os_str());
         let variables = block(&variables);
 
+        // SAFETY: Only asks about this process.
+        let priority = match unsafe { GetPriorityClass(GetCurrentProcess()) } {
+            // Someone wants us to stay in the background, and that goes for our programs, too.
+            IDLE_PRIORITY_CLASS | BELOW_NORMAL_PRIORITY_CLASS => 0,
+            // What the program itself starts doesn't inherit this.
+            _ => ABOVE_NORMAL_PRIORITY_CLASS,
+        };
+
         // SAFETY: All strings end in a zero and outlive the call, and the command line is
         // writable, as required. So do the attributes.
         check(unsafe {
@@ -124,7 +149,8 @@ impl Running {
                 EXTENDED_STARTUPINFO_PRESENT
                     | CREATE_UNICODE_ENVIRONMENT
                     | CREATE_NO_WINDOW
-                    | CREATE_SUSPENDED,
+                    | CREATE_SUSPENDED
+                    | priority,
                 variables.as_ptr().cast(),
                 folder.as_ptr(),
                 (&raw const startup).cast(),
@@ -150,6 +176,7 @@ impl Running {
         Ok(Running {
             family,
             process,
+            goes_ahead: priority != 0,
             message,
             notes: Incoming::new(notes)?,
             output: Incoming::new(output)?,
@@ -170,14 +197,13 @@ impl Running {
     /// Sends the program its message and waits until it has ended. Then ends what it left behind.
     ///
     /// `output` gets the output as it comes, and `None` when there's nothing new for a moment.
-    /// `code` sees all notes so far. If it returns an exit code, the program is ended right away
-    /// instead of waiting until it has cleaned up behind itself.
+    /// `progress` sees all notes so far.
     pub fn finish(
         mut self,
         message: &[u8],
         limit: Duration,
         stop: &Stop,
-        code: impl Fn(&[u8]) -> Option<i32>,
+        progress: impl Fn(&[u8]) -> Progress,
         mut output: impl FnMut(Option<&[u8]>),
     ) -> io::Result<Finished> {
         let deadline = Instant::now() + limit;
@@ -187,34 +213,38 @@ impl Running {
         let message = Outgoing::start(&self.message, message)?;
         self.notes.start();
         self.output.start();
-        let mut quiet = true;
+        // When to take more output, and when to say that there's nothing new.
+        let mut next_output = None;
+        let mut next_silence = None;
 
         let end = loop {
-            let left = deadline.saturating_duration_since(Instant::now());
-            if left.is_zero() {
+            let now = Instant::now();
+            let is_due = |time: Option<Instant>| time.is_some_and(|time| time <= now);
+            if deadline <= now {
                 break End::TimedOut;
             }
-            let mut wait = next_look.saturating_duration_since(Instant::now());
-            if wait.is_zero() {
+            if next_look <= now {
                 // They'll be ended with the others anyway. But if this process is killed before
                 // that, only those that were found end with it.
                 self.family.look_for_strays(true);
                 next_look = Instant::now() + LOOK_INTERVAL;
-                wait = LOOK_INTERVAL;
             }
-            if !quiet {
-                wait = wait.min(PAUSE);
+            if is_due(next_output) {
+                next_output = None;
+                self.output.start();
             }
+            if is_due(next_silence) {
+                next_silence = None;
+                output(None);
+            }
+            let next = [next_output, next_silence].into_iter().flatten();
+            let next = next.fold(deadline.min(next_look), Instant::min);
             // If several are ready, the first one wins. A program that floods us with output
             // can't keep us from noticing the others.
             let mut handles = vec![self.process.as_raw_handle(), stop.0.as_raw_handle()];
             handles.extend(self.notes.event());
             handles.extend(self.output.event());
-            match wait_for_any(&handles, wait.min(left))? {
-                None if !quiet => {
-                    quiet = true;
-                    output(None);
-                }
+            match wait_for_any(&handles, next.saturating_duration_since(Instant::now()))? {
                 None => {}
                 Some(0) => {
                     let mut code = 0;
@@ -225,13 +255,27 @@ impl Running {
                 Some(1) => break End::Stopped,
                 Some(2) if self.notes.event().is_some() => {
                     self.notes.take(|bytes| notes.extend_from_slice(bytes));
-                    if let Some(code) = code(&notes) {
-                        break End::Exited(code);
+                    match progress(&notes) {
+                        Progress::Starting => {}
+                        Progress::Running => {
+                            if mem::take(&mut self.goes_ahead) {
+                                // SAFETY: The handle is valid for as long as `self` lives.
+                                let process = self.process.as_raw_handle();
+                                unsafe { SetPriorityClass(process, NORMAL_PRIORITY_CLASS) };
+                            }
+                        }
+                        Progress::Done(code) => break End::Exited(code),
                     }
+                    self.notes.start();
                 }
                 Some(_) => {
-                    quiet = false;
-                    self.output.take(|bytes| output(Some(bytes)));
+                    let length = self.output.take(|bytes| output(Some(bytes)));
+                    if length < A_LOT {
+                        next_output = Some(Instant::now() + GATHER);
+                    } else {
+                        self.output.start();
+                    }
+                    next_silence = Some(Instant::now() + PAUSE);
                 }
             }
         };
@@ -241,12 +285,8 @@ impl Running {
         // Everything that was written is in the pipes by now. This doesn't wait until they're
         // closed, because another thread may have started a program at the wrong moment, which
         // then got a copy of the other end.
-        while self.notes.is_ready() {
-            self.notes.take(|bytes| notes.extend_from_slice(bytes));
-        }
-        while self.output.is_ready() {
-            self.output.take(|bytes| output(Some(bytes)));
-        }
+        self.notes.take_rest(|bytes| notes.extend_from_slice(bytes));
+        self.output.take_rest(|bytes| output(Some(bytes)));
         output(None);
         Ok(Finished {
             end,
@@ -313,8 +353,12 @@ impl Incoming {
         })
     }
 
+    /// Asks for more, unless that has been done already.
     fn start(&mut self) {
         let transfer = &mut self.transfer;
+        if !self.is_open || transfer.is_pending {
+            return;
+        }
         // SAFETY: The handle is open. The buffer and the structure are on the heap, and
         // `Transfer` keeps them until Windows is done with them.
         let started = unsafe {
@@ -330,15 +374,25 @@ impl Incoming {
         self.is_open = transfer.is_pending;
     }
 
-    /// Hands over what has arrived and waits for more. Only call this once the event is signalled.
-    fn take(&mut self, receive: impl FnOnce(&[u8])) {
-        match self.transfer.result(&self.pipe) {
-            Some(length) => {
-                receive(&self.transfer.buffer[..length]);
-                self.start();
-            }
+    /// Hands over what has arrived and returns its length. Only call this once the event is
+    /// signalled.
+    fn take(&mut self, receive: impl FnOnce(&[u8])) -> usize {
+        let Some(length) = self.transfer.result(&self.pipe) else {
             // The other end is closed.
-            None => self.is_open = false,
+            self.is_open = false;
+            return 0;
+        };
+        receive(&self.transfer.buffer[..length]);
+        length
+    }
+
+    /// Hands over what's in the pipe, without waiting for more.
+    fn take_rest(&mut self, mut receive: impl FnMut(&[u8])) {
+        let mut left = LAST_OUTPUT;
+        self.start();
+        while left > 0 && self.is_ready() {
+            left = left.saturating_sub(self.take(&mut receive).max(1));
+            self.start();
         }
     }
 }
@@ -493,7 +547,6 @@ fn pipe(direction: u32, their_access: u32) -> io::Result<(OwnedHandle, OwnedHand
     let number = NUMBER.fetch_add(1, Ordering::Relaxed);
     let name = format!(r"\\.\pipe\kedge-tools-{}-{number}", std::process::id());
     let name = wide(OsStr::new(&name));
-    const SIZE: u32 = 64 * 1024;
     // SAFETY: The name ends in a zero, and the last argument may be null. The flag makes the call
     // fail if someone else already uses the name.
     let ours = own(unsafe {
@@ -502,8 +555,8 @@ fn pipe(direction: u32, their_access: u32) -> io::Result<(OwnedHandle, OwnedHand
             direction | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE,
             PIPE_REJECT_REMOTE_CLIENTS,
             1,
-            SIZE,
-            SIZE,
+            PIPE_SIZE,
+            PIPE_SIZE,
             0,
             null(),
         )

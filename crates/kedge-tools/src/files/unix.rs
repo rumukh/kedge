@@ -69,7 +69,7 @@ impl Draft {
     }
 
     /// Can be tried again if it fails.
-    pub fn put_in_place(&mut self, path: &Path) -> io::Result<()> {
+    pub fn put_in_place(&mut self, path: &Path, _guard: Option<File>) -> io::Result<()> {
         let temporary = self.folder.join(&self.temporary);
         #[cfg(target_os = "linux")]
         if !self.has_name {
@@ -127,6 +127,11 @@ fn attribute(file: &File, name: &CString) -> Option<Vec<u8>> {
     let length = fgetxattr(file, name, &mut value).ok()?;
     value.truncate(length);
     Some(value)
+}
+
+/// Only Windows can do that.
+pub fn keep_writers_out(_: &Path) -> io::Result<Option<File>> {
+    Ok(None)
 }
 
 pub fn check_writable(path: &Path, metadata: &Metadata) -> io::Result<()> {

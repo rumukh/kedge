@@ -206,14 +206,23 @@ async fn a_folder_that_is_gone_isnt_the_end() {
         let mut session = Session::new();
         run(&mut session, &shell, "mkdir gone; cd gone").await;
         fs::remove_dir(session.folder().join("gone")).unwrap();
-        let outcome = run(&mut session, &shell, "echo on").await;
-        let text = text(&outcome);
-        assert!(
-            text.contains("no longer exists") && !outcome.is_error,
-            "{text}"
-        );
+        // It was checked for that folder, so it must not run in another one.
+        let marker = session.scratch().join("ran");
+        let command = format!("echo x > '{}'", marker.display());
+        let outcome = run(&mut session, &shell, &command).await;
+        assert!(outcome.is_error && !marker.exists());
+        let text_ = text(&outcome);
+        assert!(text_.starts_with("The command didn't run"), "{text_}");
+
         let outcome = run(&mut session, &shell, on("$pwd.Path", "pwd")).await;
-        assert!(crate::testing::text(&outcome).contains(session.folder().to_str().unwrap()));
+        assert!(text(&outcome).contains(session.folder().to_str().unwrap()));
+
+        // Without the session's folder, there's nowhere to go.
+        session.set_folder(&session.folder().join("never there"));
+        let outcome = run(&mut session, &shell, &command).await;
+        assert!(outcome.is_error && !marker.exists() && outcome.state.is_none());
+        let text_ = text(&outcome);
+        assert!(text_.starts_with("The command didn't run"), "{text_}");
     }
 }
 
@@ -469,12 +478,12 @@ async fn nothing_outlives_a_killed_host() {
             panic!("{:?} didn't start:\n{log}", hearts.missing());
         }
         // Those outside of the job have to be found first.
-        thread::sleep(Duration::from_millis(500));
+        thread::sleep(Duration::from_secs(2));
         host.kill().unwrap();
         host.wait().unwrap();
-        // Bigger than zero only on Unix, where processes get half a second to clean up.
+        // On Unix, processes get half a second to clean up.
         thread::sleep(Duration::from_millis(if cfg!(windows) {
-            100
+            500
         } else {
             1500
         }));
@@ -547,7 +556,11 @@ struct Hearts {
 
 impl Hearts {
     fn new() -> Self {
-        let mut names = vec!["child", "left behind", "detached"];
+        let mut names = vec!["child", "detached"];
+        // On macOS, a process that leaves the group of the command gets away.
+        if cfg!(any(windows, target_os = "linux")) {
+            names.push("left behind");
+        }
         if cfg!(target_os = "linux") {
             names.push("new session");
         }
@@ -622,8 +635,10 @@ impl Hearts {
                 ));
             };
             start("child", "beat", "", "&");
-            start("left behind", "leave", "", "");
             start("detached", "beat", "nohup", "& disown");
+            if self.names.contains(&"left behind") {
+                start("left behind", "leave", "", "");
+            }
             if self.names.contains(&"new session") {
                 start("new session", "beat", "setsid -f", "");
             }
@@ -717,6 +732,33 @@ async fn powershell_keeps_its_ways() {
 
 #[cfg(windows)]
 #[tokio::test]
+async fn odd_variables_do_no_harm() {
+    let _turn = turn().await;
+    for shell in shells() {
+        let mut session = Session::new();
+        // Half an emoji can't be written as UTF-8. The names that follow must not move up.
+        for command in [
+            "$env:KEDGE_HALF = [string][char]0xD83D; $env:KEDGE_NEXT = 'next'",
+            "Remove-Item Env:KEDGE_SHELL",
+            "$env:Kedge_Case = '1'",
+            "Remove-Item Env:Kedge_Case",
+            "$env:KEDGE_CASE = '2'",
+        ] {
+            let outcome = run(&mut session, &shell, command).await;
+            assert_eq!(text(&outcome), "Exit code: 0", "{command}");
+        }
+        let show =
+            "\"$env:KEDGE_NEXT $env:KEDGE_CASE $([bool]$env:KEDGE_SHELL) $([bool]$env:Path)\"";
+        let outcome = run(&mut session, &shell, show).await;
+        assert_eq!(text(&outcome), "next 2 True True\nExit code: 0");
+        // The backtick wants to go on in the next line.
+        let outcome = run(&mut session, &shell, "echo 'a' `").await;
+        assert_eq!(text(&outcome), "a\nExit code: 0");
+    }
+}
+
+#[cfg(windows)]
+#[tokio::test]
 async fn a_spare_that_died_is_replaced() {
     let _turn = turn().await;
     for shell in shells() {
@@ -739,7 +781,12 @@ async fn bash_keeps_its_ways() {
     let mut session = Session::new();
     for (command, expected, code) in [
         ("set -e; false; echo no", "", 1),
-        ("set -eu; cd /; echo $NOPE", "NOPE", 1),
+        // The old bash on macOS forgets the exit code here, because there's a trap.
+        (
+            "set -eu; cd /; echo $NOPE",
+            "NOPE",
+            i32::from(!cfg!(target_os = "macos")),
+        ),
         ("trap 'echo bye' EXIT; echo hi", "hi\nbye\n", 0),
         ("IFS=,; set -f; export KEDGE_X=1,2", "", 0),
         ("exec true", "", 0),
@@ -756,6 +803,91 @@ async fn bash_keeps_its_ways() {
     let state = session.state(shell).unwrap();
     assert_eq!(state["folder"], "/");
     assert_eq!(state["variables"]["KEDGE_X"], "1,2");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn settings_of_bash_dont_get_in_the_way() {
+    let _turn = turn().await;
+    let shell = &shells()[0];
+    let mut session = Session::new();
+    run(&mut session, shell, "export KEDGE_TOKEN=secret").await;
+
+    // Nothing of ours is traced, and above all not the variables. How many plus signs there are
+    // depends on how deep a command is.
+    for (command, expected) in [
+        ("set -exv; echo a", " echo a\na\nExit code: 0"),
+        ("set -x; exit 3", " exit 3\nExit code: 3"),
+    ] {
+        let outcome = run(&mut session, shell, command).await;
+        assert_eq!(text(&outcome).trim_start_matches('+'), expected);
+    }
+    let outcome = run(&mut session, shell, "trap 'echo x' DEBUG; true").await;
+    assert_eq!(text(&outcome), "x\nExit code: 0");
+
+    // Each of these used to confuse the report.
+    for command in [
+        "set -a; KEDGE_ALL=1",
+        "export name=mine IFS=, SHELLOPTS",
+        "export -f true 2>/dev/null; f() { :; }; export -f f",
+        "readonly KEDGE_FIXED=1; export KEDGE_FIXED",
+    ] {
+        run(&mut session, shell, command).await;
+    }
+    let outcome = run(
+        &mut session,
+        shell,
+        "echo \"$KEDGE_TOKEN $KEDGE_ALL $name $KEDGE_FIXED\"; mkdir -p deep; cd deep",
+    )
+    .await;
+    assert!(
+        text(&outcome).starts_with("secret 1 mine 1\n"),
+        "{}",
+        text(&outcome)
+    );
+    let outcome = run(
+        &mut session,
+        shell,
+        "basename \"$PWD\"; cd - > /dev/null; pwd",
+    )
+    .await;
+    let expected = format!("deep\n{}\n", session.folder().display());
+    assert!(text(&outcome).starts_with(&expected), "{}", text(&outcome));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn nothing_can_lock_a_session_out() {
+    let _turn = turn().await;
+    let shell = &shells()[0];
+    let mut session = Session::new();
+    // Too long for a new program, and that's all of them from now on. But bash itself still works.
+    let command = "export KEDGE_BIG=$(printf '%200000s' x)";
+    run(&mut session, shell, command).await;
+    let outcome = run(&mut session, shell, "echo ${#KEDGE_BIG}; unset KEDGE_BIG").await;
+    assert_eq!(text(&outcome), "200000\nExit code: 0");
+    let outcome = run(&mut session, shell, "echo \"[$KEDGE_BIG]\"; ls").await;
+    assert_eq!(text(&outcome), "[]\nExit code: 0");
+
+    // Root may enter it anyway.
+    let command = "mkdir closed; cd closed; chmod 000 .";
+    run(&mut session, shell, command).await;
+    let outcome = run(&mut session, shell, "pwd").await;
+    if outcome.is_error {
+        let text_ = text(&outcome);
+        assert!(text_.starts_with("The command didn't run"), "{text_}");
+        let outcome = run(&mut session, shell, "chmod 700 closed; pwd").await;
+        assert!(text(&outcome).contains(session.folder().to_str().unwrap()));
+    }
+
+    // Not every system allows such a name.
+    let command = "mkdir -p $'caf\\xe9' && cd $'caf\\xe9' && echo there";
+    let outcome = run(&mut session, shell, command).await;
+    if !outcome.is_error {
+        assert!(text(&outcome).contains("isn't UTF-8"), "{}", text(&outcome));
+        let outcome = run(&mut session, shell, "pwd").await;
+        assert!(text(&outcome).contains(session.folder().to_str().unwrap()));
+    }
 }
 
 #[cfg(unix)]

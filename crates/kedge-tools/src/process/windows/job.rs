@@ -9,12 +9,16 @@
 //! Processes that have it but aren't in the job are strays, and each gets a job of its own.
 
 use std::{
+    collections::HashSet,
     ffi::OsString,
     io,
     mem::{size_of, zeroed},
     os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
     ptr::{null, null_mut},
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
     thread,
     time::{Duration, Instant, SystemTime},
 };
@@ -43,9 +47,10 @@ use windows_sys::{
 
 use super::{PATIENCE, Variables, check, own};
 
-const MARK: &str = "KEDGE_SHELL";
+/// The name of that variable.
+pub const MARK: &str = "KEDGE_SHELL";
 
-/// All processes of one program.
+/// All processes of one program. They end when this is dropped.
 pub struct Family {
     job: Job,
     /// The value of [`MARK`], as it's in the memory of the processes.
@@ -53,12 +58,33 @@ pub struct Family {
     /// Nothing older can belong to it.
     begun: SystemTime,
     strays: Vec<Stray>,
+    /// Those that don't belong to it: their number and when they were created. Looking into the
+    /// memory of thousands of processes once is enough.
+    strangers: HashSet<(usize, u64)>,
+    has_ended: bool,
 }
 
 struct Stray {
     process: OwnedHandle,
-    /// Ends the process if we can't do it any more. Windows doesn't always allow that.
-    _job: Option<Job>,
+    id: usize,
+    /// Ends the process and what it starts if we can't do it any more. Windows doesn't always
+    /// allow that.
+    job: Option<Job>,
+}
+
+impl Stray {
+    /// Whether it's still there, or anything that it has started.
+    fn is_alive(&self) -> bool {
+        is_alive(&self.process) || self.job.as_ref().is_some_and(|job| job.alive() > 0)
+    }
+
+    fn end(&self) {
+        if let Some(job) = &self.job {
+            job.terminate();
+        }
+        // SAFETY: The handle is open.
+        unsafe { TerminateProcess(self.process.as_raw_handle(), 1) };
+    }
 }
 
 impl Family {
@@ -83,6 +109,8 @@ impl Family {
             mark: mark.encode_utf16().flat_map(u16::to_ne_bytes).collect(),
             begun,
             strays: Vec::new(),
+            strangers: HashSet::new(),
+            has_ended: false,
         })
     }
 
@@ -101,29 +129,51 @@ impl Family {
     /// While the program runs, this only takes those that already run themselves. Windows is still
     /// busy with the others, and starting them would fail if they were in one of our jobs.
     pub fn look_for_strays(&mut self, only_running: bool) -> usize {
+        // A long build can have thousands of them.
+        self.strays.retain(Stray::is_alive);
         let before = self.strays.len();
         // The clock may have been set back a little in the meantime.
         let begun = file_time(self.begun - Duration::from_secs(2));
-        for process in Newest::default() {
-            if created(&process).is_none_or(|created| created < begun) {
-                break;
+        let processes = Processes::new();
+        let newest_first = processes.newest_first;
+        for process in processes {
+            let Some(created) = created(&process).filter(|created| *created >= begun) else {
+                if newest_first {
+                    break;
+                }
+                continue;
+            };
+            if self.job.has(&process) || !is_alive(&process) {
+                continue;
             }
-            if self.job.has(&process)
-                || !is_alive(&process)
-                || self
-                    .strays
-                    .iter()
-                    .any(|stray| is_same(&stray.process, &process))
-                || !Memory::of(&process).is_some_and(|memory| {
-                    (memory.is_running || !only_running) && contains(&memory.variables, &self.mark)
-                })
-            {
+            let Some(info) = basic_information(&process) else {
+                continue;
+            };
+            // While we have a handle to a process, its number can't be used again.
+            let id = info.UniqueProcessId;
+            let is_known = |stray: &Stray| {
+                stray.id == id || stray.job.as_ref().is_some_and(|job| job.has(&process))
+            };
+            if self.strangers.contains(&(id, created)) || self.strays.iter().any(is_known) {
+                continue;
+            }
+            let Some(memory) = Memory::of(&process, &info) else {
+                continue;
+            };
+            if !contains(&memory.variables, &self.mark) {
+                if memory.is_running {
+                    self.strangers.insert((id, created));
+                }
+                continue;
+            }
+            if only_running && !memory.is_running {
                 continue;
             }
             let job = Job::new().and_then(|job| job.add(&process).map(|()| job));
             self.strays.push(Stray {
                 process,
-                _job: job.ok(),
+                id,
+                job: job.ok(),
             });
         }
         self.strays.len() - before
@@ -132,7 +182,7 @@ impl Family {
     /// Ends everything and waits for it. Returns whether that worked.
     pub fn end(&mut self) -> bool {
         let start = Instant::now();
-        loop {
+        while !self.has_ended {
             let alive = self.job.alive();
             // Only look once the others can't start any more of them.
             let found = if alive == 0 {
@@ -140,20 +190,26 @@ impl Family {
             } else {
                 0
             };
-            self.strays.retain(|stray| is_alive(&stray.process));
+            self.strays.retain(Stray::is_alive);
             if alive == 0 && found == 0 && self.strays.is_empty() {
-                return true;
+                self.has_ended = true;
+                break;
             }
             if start.elapsed() > PATIENCE {
                 return false;
             }
             self.job.terminate();
-            for stray in &self.strays {
-                // SAFETY: The handle is open.
-                unsafe { TerminateProcess(stray.process.as_raw_handle(), 1) };
-            }
+            self.strays.iter().for_each(Stray::end);
             thread::sleep(Duration::from_millis(1));
         }
+        true
+    }
+}
+
+impl Drop for Family {
+    fn drop(&mut self) {
+        // Closing the jobs would do it for all but the strays that nobody has found yet.
+        self.end();
     }
 }
 
@@ -235,36 +291,49 @@ unsafe extern "system" {
     ) -> NTSTATUS;
 }
 
-/// The processes that we may look into, starting with the one created last.
-#[derive(Default)]
-struct Newest(Option<OwnedHandle>);
+/// The processes that we may look into.
+struct Processes {
+    last: Option<OwnedHandle>,
+    /// Starting with the one created last. That's quicker, but the first versions of Windows 10
+    /// can't do it.
+    newest_first: bool,
+}
 
-impl Iterator for Newest {
+impl Processes {
+    fn new() -> Self {
+        static CAN_GO_BACKWARDS: OnceLock<bool> = OnceLock::new();
+        // There's always at least one process: ours.
+        let can = CAN_GO_BACKWARDS.get_or_init(|| next_process(None, true).is_some());
+        Self {
+            last: None,
+            newest_first: *can,
+        }
+    }
+}
+
+impl Iterator for Processes {
     type Item = OwnedHandle;
 
     fn next(&mut self) -> Option<OwnedHandle> {
-        const BACKWARDS: u32 = 1;
-        const ACCESS: u32 = PROCESS_QUERY_INFORMATION
-            | PROCESS_VM_READ
-            | PROCESS_SET_QUOTA
-            | PROCESS_SYNCHRONIZE
-            | PROCESS_TERMINATE;
-        let last = self
-            .0
-            .as_ref()
-            .map_or(null_mut(), |last| last.as_raw_handle());
-        let mut next = null_mut();
-        // SAFETY: The first handle is open or null, which means "from the start". There's a place
-        // for the second one.
-        let status = unsafe { NtGetNextProcess(last, ACCESS, 0, BACKWARDS, &mut next) };
-        if status != STATUS_SUCCESS {
-            return None;
-        }
-        // SAFETY: The call succeeded, so this is an open handle that nobody else owns.
-        let next = unsafe { OwnedHandle::from_raw_handle(next) };
-        self.0 = next.try_clone().ok();
-        self.0.is_some().then_some(next)
+        let next = next_process(self.last.as_ref(), self.newest_first)?;
+        self.last = next.try_clone().ok();
+        self.last.is_some().then_some(next)
     }
+}
+
+fn next_process(last: Option<&OwnedHandle>, backwards: bool) -> Option<OwnedHandle> {
+    const ACCESS: u32 = PROCESS_QUERY_INFORMATION
+        | PROCESS_VM_READ
+        | PROCESS_SET_QUOTA
+        | PROCESS_SYNCHRONIZE
+        | PROCESS_TERMINATE;
+    let last = last.map_or(null_mut(), |last| last.as_raw_handle());
+    let mut next = null_mut();
+    // SAFETY: The first handle is open or null, which means "from the start". There's a place for
+    // the second one.
+    let status = unsafe { NtGetNextProcess(last, ACCESS, 0, u32::from(backwards), &mut next) };
+    // SAFETY: If the call succeeded, this is an open handle that nobody else owns.
+    (status == STATUS_SUCCESS).then(|| unsafe { OwnedHandle::from_raw_handle(next) })
 }
 
 /// In units of 100 ns since 1601, like all times of processes.
@@ -286,12 +355,6 @@ fn file_time(time: SystemTime) -> u64 {
 fn is_alive(process: &OwnedHandle) -> bool {
     // SAFETY: The handle is open.
     unsafe { WaitForSingleObject(process.as_raw_handle(), 0) == WAIT_TIMEOUT }
-}
-
-fn is_same(one: &OwnedHandle, other: &OwnedHandle) -> bool {
-    let id = |process| basic_information(process).map(|info| info.UniqueProcessId);
-    // While we have a handle to a process, its number can't be used again.
-    id(one).is_some_and(|one| id(other) == Some(one))
 }
 
 fn basic_information(process: &OwnedHandle) -> Option<PROCESS_BASIC_INFORMATION> {
@@ -320,7 +383,7 @@ struct Memory {
 
 impl Memory {
     /// These places are the same in every 64-bit Windows, and debuggers use them, too.
-    fn of(process: &OwnedHandle) -> Option<Memory> {
+    fn of(process: &OwnedHandle, info: &PROCESS_BASIC_INFORMATION) -> Option<Memory> {
         const LOADER: usize = 0x18;
         const PARAMETERS: usize = 0x20;
         const VARIABLES: usize = 0x80;
@@ -328,7 +391,7 @@ impl Memory {
         /// More than any real one, so that a strange process can't make us use up the memory.
         const LIMIT: usize = 1 << 20;
 
-        let base = basic_information(process)?.PebBaseAddress as usize;
+        let base = info.PebBaseAddress as usize;
         let number = |at: usize| {
             let bytes = read(process, at, size_of::<usize>())?;
             Some(usize::from_ne_bytes(bytes.try_into().ok()?))

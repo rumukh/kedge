@@ -9,26 +9,28 @@ use kedge_core::tool::Workplace;
 
 use crate::paths;
 
-/// The files and folders in which Kedge keeps what it's allowed to do. An agent may only change
+/// The files and folders that decide what an agent may do and what it's told. It may only change
 /// them with approval, wherever they are.
 #[derive(Clone, Default)]
 pub struct OwnSettings(Arc<[PathBuf]>);
 
 impl OwnSettings {
-    pub fn new(paths: Vec<PathBuf>) -> Self {
-        // They may not exist yet.
-        let real = |path: PathBuf| paths::target(&path).unwrap_or(path);
-        Self(paths.into_iter().map(real).collect())
+    pub fn new(mut paths: Vec<PathBuf>) -> Self {
+        // One that doesn't exist yet may become a link later, or stop being one.
+        let real = paths.iter().filter_map(|path| paths::target(path).ok());
+        let real: Vec<_> = real.filter(|path| !paths.contains(path)).collect();
+        paths.extend(real);
+        Self(paths.into())
     }
 
     /// Whether a path is one of them, or in one of them.
     pub fn contain(&self, target: &Path) -> bool {
-        self.0.iter().any(|own| target.starts_with(own))
+        self.0.iter().any(|own| paths::is_in(target, own))
     }
 
     /// Whether a folder has one of them in it.
     pub fn are_in(&self, folder: &Path) -> bool {
-        self.0.iter().any(|own| own.starts_with(folder))
+        self.0.iter().any(|own| paths::is_in(own, folder))
     }
 
     /// Whether it's worth finding out where a path leads. That takes much longer than this.
@@ -46,10 +48,11 @@ impl OwnSettings {
         if !place.trusted {
             return Some(UNTRUSTED.into());
         }
-        let is_inside = paths::real(&place.folder).is_ok_and(|folder| target.starts_with(folder));
+        let folder = paths::real(&place.folder);
+        let is_inside = folder.is_ok_and(|folder| paths::is_in(target, &folder));
         (!is_inside).then(|| format!("{} is outside the project.", target.display()))
     }
 }
 
 pub const UNTRUSTED: &str = "This folder isn't trusted.";
-pub const OWN: &str = "This changes Kedge's own settings.";
+pub const OWN: &str = "This changes Kedge's own settings or instructions.";
