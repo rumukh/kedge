@@ -33,8 +33,9 @@ use crate::{
 
 /// How often the context gets smaller because the server says it's too long.
 const MOST_SQUEEZES: u32 = 4;
-/// How many replies in a row may hit the output limit without a tool call.
+/// How many replies in a row may hit the output limit before a single call is complete.
 const MOST_CUT_OFF: u32 = 3;
+const LONGEST_PAUSE: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 /// If the clock is set back by more than this, waits are over.
 const CLOCK_TOLERANCE: Duration = Duration::from_secs(60);
 
@@ -293,6 +294,7 @@ impl Agent {
     fn take(&mut self, fx: &mut Effects, input: Input) -> Result<Taken, Refusal> {
         match input {
             Input::Prompt(prompt) => self.take_prompt(fx, prompt),
+            Input::StartPrompt(id) => self.start_prompt(fx, id),
             Input::RemovePrompt(id) => self.remove_prompt(fx, id),
             Input::OrderPrompts(order) => Ok(self.order_prompts(fx, &order)),
             Input::Decide { call, decision } => self.decide(fx, call, decision),
@@ -361,15 +363,17 @@ impl Agent {
             return Err(Refusal::Empty);
         }
         if let Some(waiting) = self.find_waiting(prompt.id) {
-            let is_same = *waiting == prompt;
-            // After a stop, sending it again means that it should start now.
-            let is_stopped = self.state.carried.paused && self.state.carried.turn.is_none();
-            if is_same && !(is_stopped && prompt.delivery != Delivery::Note) {
+            if *waiting == prompt {
                 return Ok(Taken::Already);
             }
+            let (id, before) = (prompt.id, waiting.delivery);
             self.save(fx, Record::PromptAccepted(prompt.clone()));
-            if !is_same && prompt.delivery != Delivery::Note {
+            if prompt.delivery != Delivery::Note {
                 fx.events.push(Event::PromptWaiting(prompt));
+            } else if before != Delivery::Note {
+                // Clients don't show notes.
+                let delivery = before;
+                fx.events.push(Event::PromptRemoved { id, delivery });
             }
             return Ok(Taken::Done);
         }
@@ -381,6 +385,27 @@ impl Agent {
             Some(_) => Err(Refusal::AlreadyStarted),
             None => {
                 fx.arrived = Some(prompt.id);
+                self.save(fx, Record::PromptAccepted(prompt));
+                Ok(Taken::Done)
+            }
+        }
+    }
+
+    fn start_prompt(&mut self, fx: &mut Effects, id: PromptId) -> Result<Taken, Refusal> {
+        let Some(prompt) = self.find_waiting(id).cloned() else {
+            return match self.state.known.get(&id) {
+                Some(known) if known.removed => Err(Refusal::Removed),
+                Some(_) => Ok(Taken::Already),
+                None => Err(Refusal::UnknownPrompt),
+            };
+        };
+        let carried = &self.state.carried;
+        match &carried.turn {
+            Some(turn) if turn.stop.is_none() => Err(Refusal::Busy),
+            // On hold. It will start by itself, so it only has to be the first one.
+            None if !carried.paused => Ok(self.order_prompts(fx, &[id])),
+            _ => {
+                // Saved once more, this counts like a new one that arrives after the stop.
                 self.save(fx, Record::PromptAccepted(prompt));
                 Ok(Taken::Done)
             }
@@ -520,14 +545,9 @@ impl Agent {
         match stop {
             StopReason::Refusal => self.end_turn(fx, TurnEnd::Refused),
             _ if !calls.is_empty() => {}
-            StopReason::OutputLimit if self.state.carried.cut_off <= MOST_CUT_OFF => {
+            StopReason::OutputLimit => {
                 self.note(fx, turn, words::REPLY_CUT_OFF, NoteReason::CutOff);
             }
-            StopReason::OutputLimit => self.fail_turn(
-                fx,
-                FailureKind::OutputLimit,
-                words::GAVE_UP_CUT_OFF.to_owned(),
-            ),
             _ => self.end_turn(fx, TurnEnd::Completed),
         }
     }
@@ -611,7 +631,9 @@ impl Agent {
         let factor = 1_u32.checked_shl(failures).unwrap_or(u32::MAX);
         let pause = limits.first_wait.saturating_mul(factor);
         let pause = pause.min(limits.longest_wait);
-        let pause = pause.max(retry_after.unwrap_or_default());
+        // Whatever a server says, nobody waits longer than a month.
+        let asked = retry_after.unwrap_or_default().min(LONGEST_PAUSE);
+        let pause = pause.max(asked);
         // Up to a tenth more, so that sessions that failed together don't come back together.
         pause + pause.mul_f64(self.ids.fraction() / 10.0)
     }
@@ -735,6 +757,11 @@ impl Agent {
             self.fail_turn(fx, FailureKind::Repeating, message);
             return Next::Again;
         }
+        if self.state.carried.cut_off > MOST_CUT_OFF {
+            let message = words::GAVE_UP_CUT_OFF.to_owned();
+            self.fail_turn(fx, FailureKind::OutputLimit, message);
+            return Next::Again;
+        }
         if let Some(wait) = self.state.carried.trouble.wait
             && !is_over(fx.now, wait.since, wait.until)
         {
@@ -801,7 +828,7 @@ impl Agent {
         let until = since + self.setup.limits.stop_grace;
         let gives_up = is_over(fx.now, since, until);
         let mut runs = false;
-        for planned in self.state.calls.clone() {
+        for planned in self.open_calls() {
             match planned.phase {
                 Phase::Ended(_) => {}
                 Phase::Started { .. } if !gives_up => runs = true,
@@ -828,7 +855,7 @@ impl Agent {
     fn work_on_calls(&mut self, fx: &mut Effects) -> Next {
         let wait = Next::Wait(None);
         let mut reading = 0;
-        for planned in self.state.calls.clone() {
+        for planned in self.open_calls() {
             let about = match planned.phase {
                 Phase::Ended(_) => continue,
                 Phase::Started { about, .. } if about.read_only => {
@@ -947,17 +974,10 @@ impl Agent {
     }
 
     fn take_notes(&mut self, fx: &mut Effects, turn: PromptId) {
-        let waiting = self.state.carried.waiting.clone();
-        for prompt in waiting {
-            if prompt.delivery == Delivery::Note {
-                self.tell(
-                    fx,
-                    turn,
-                    Some(prompt.id),
-                    prompt.message,
-                    NoteReason::Prompt,
-                );
-            }
+        let waiting = self.state.carried.waiting.iter();
+        let notes = waiting.filter(|prompt| prompt.delivery == Delivery::Note);
+        for Prompt { id, message, .. } in notes.cloned().collect::<Vec<_>>() {
+            self.tell(fx, turn, Some(id), message, NoteReason::Prompt);
         }
     }
 
@@ -1003,7 +1023,7 @@ impl Agent {
 
     /// Calls that were running when Kedge died. They're never run again.
     fn settle_lost_calls(&mut self, fx: &mut Effects) {
-        for planned in self.state.calls.clone() {
+        for planned in self.open_calls() {
             if let Phase::Started { about, .. } = planned.phase {
                 let text = words::lost(about.read_only);
                 self.end_unrun_call(fx, planned.id, CallEnd::Unknown, text);
@@ -1062,6 +1082,12 @@ impl Agent {
         );
         let item = Item::Note { message, why };
         fx.events.push(Event::ItemAdded { turn, item });
+    }
+
+    /// A copy, but not of those that have ended, because their outputs can be large.
+    fn open_calls(&self) -> Vec<PlannedCall> {
+        let is_open = |call: &&PlannedCall| !matches!(call.phase, Phase::Ended(_));
+        self.state.calls.iter().filter(is_open).cloned().collect()
     }
 
     fn find_call(&self, id: ExecutionId) -> Option<&PlannedCall> {

@@ -119,27 +119,29 @@ fn stretch(
     }
 }
 
+/// All of them in our own estimate, so that they can be compared with [`tokens`].
 struct Sizes {
     limit: u64,
     /// A fresh stretch should be this small, so that the next one isn't needed soon.
     target: u64,
     /// The system prompt and the tools.
     fixed: u64,
-    /// The least number of recent steps to keep unchanged.
+    /// The least number of recent steps to keep, even if they're large.
     steps: usize,
 }
 
 impl Sizes {
     fn new(state: &State, setup: &Setup) -> Self {
-        let limit = limit(state, setup);
+        let limit = (limit(state, setup) as f64 / error_of_estimate(state)) as u64;
         Self {
             limit,
             target: limit / 10 * 6,
             fixed: fixed(&setup.system, &setup.tools),
-            steps: if state.carried.trouble.too_long < 2 {
-                2
-            } else {
-                1
+            // At the end not even one, so that no single step can block a session for good.
+            steps: match state.carried.trouble.too_long {
+                0 | 1 => 2,
+                2 | 3 => 1,
+                _ => 0,
             },
         }
     }
@@ -169,6 +171,19 @@ impl Sizes {
         }
         start
     }
+}
+
+/// How many tokens the server has counted for each one we have estimated.
+///
+/// Without this, a fresh stretch could still be too large by the server's count. Then every step
+/// would start another one.
+fn error_of_estimate(state: &State) -> f64 {
+    let (Some(measured), Some(head)) = (state.measured, &state.stretch) else {
+        return 1.0;
+    };
+    let sent = &state.history[..measured.sent];
+    let estimate = fixed(&head.system, &head.tools) + tokens(sent);
+    (measured.input as f64 / estimate.max(1) as f64).clamp(0.3, 8.0)
 }
 
 /// The most tokens the next request may have.
@@ -325,7 +340,9 @@ fn prompts(old: &[Arc<Message>], budget: u64) -> Vec<Arc<Message>> {
 /// Cuts the longest texts until everything fits, or until nothing long is left. What the model
 /// has written itself stays.
 fn cut(mut history: Vec<Arc<Message>>, room: u64) -> Vec<Arc<Message>> {
-    let mut longest = usize::try_from(room.saturating_mul(2)).unwrap_or(usize::MAX);
+    let longest = usize::try_from(room.saturating_mul(2)).unwrap_or(usize::MAX);
+    // Even if there's no room at all, for example because the system prompt is huge, this helps.
+    let mut longest = longest.max(SHORTEST_CUT);
     while tokens(&history) > room && longest >= SHORTEST_CUT {
         for message in &mut history {
             let parts = match &**message {

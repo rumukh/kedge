@@ -20,6 +20,10 @@ pub enum Input {
     /// A prompt. If one with this ID is still waiting, this replaces it. If it has already
     /// started, nothing happens, so a prompt can be sent again after a lost connection.
     Prompt(Prompt),
+    /// Starts a waiting prompt now, before all others. For those that [stayed](super#turns) after
+    /// a turn was stopped or failed. Just sending it again doesn't do that, because a client
+    /// also does so after a lost connection.
+    StartPrompt(PromptId),
     /// Takes back a prompt that's still waiting.
     RemovePrompt(PromptId),
     /// A new order for the waiting prompts. IDs that aren't waiting are ignored, and prompts
@@ -70,7 +74,8 @@ pub enum Input {
     /// An agent starts on hold.
     Hold,
     Release,
-    /// Cancels what's running, but doesn't end the turn. For a handover that can't wait.
+    /// Cancels what's running, but doesn't end the turn. For a handover that can't wait. Without
+    /// [`Input::Hold`], the agent just goes on.
     Interrupt,
     /// The time of the last [`Action::Wake`](super::Action::Wake) has come.
     Wake,
@@ -157,6 +162,8 @@ pub enum Refusal {
     Removed,
     #[error("There's no such prompt.")]
     UnknownPrompt,
+    #[error("The agent is still working on something else.")]
+    Busy,
     #[error("This question isn't open any more.")]
     NotOpen,
     #[error("This turn isn't running.")]

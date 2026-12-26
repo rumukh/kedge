@@ -70,8 +70,8 @@ impl Blobs for BlobFiles {
         let id = hash(content);
         let path = self.path(&id)?;
         let folder = path.parent().unwrap_or(&self.folder);
-        // It gets this name only once it's complete.
-        let is_there = fs::metadata(&path).is_ok_and(|file| file.len() == content.len() as u64);
+        // If it was damaged, this repairs it.
+        let is_there = self.read(&id).is_ok();
         if !is_there {
             if !folder.exists() {
                 fs::create_dir_all(folder)?;
@@ -87,6 +87,7 @@ impl Blobs for BlobFiles {
             file.write_all(content)?;
             file.sync_all()?;
             drop(file);
+            // It gets its name only once it's complete.
             retry(|| fs::rename(&unfinished, &path))?;
         }
         sync_folder(folder)?;
@@ -121,6 +122,8 @@ mod tests {
         fs::write(blobs.path(&id).unwrap(), b"abd").unwrap();
         let error = blobs.read(&id).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        blobs.write(b"abc").unwrap();
+        assert_eq!(&blobs.read(&id).unwrap()[..], b"abc");
         let nonsense = BlobId("../../secret".into());
         let error = blobs.read(&nonsense).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidInput);

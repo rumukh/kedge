@@ -22,7 +22,7 @@ use kedge_core::{
 use crate::{
     Listed, NewSession, Reader, Session, SessionInfo, StoreError,
     blobs::BlobFiles,
-    disk::{retry, sync_folder},
+    disk::{Safety, retry, sync_folder},
     file::{SessionFile, parse_session_id},
     index::{Index, Listing},
 };
@@ -44,6 +44,7 @@ struct Inner {
     open: Mutex<HashSet<SessionId>>,
     /// Zero means random.
     seed: AtomicU64,
+    safety: Safety,
     /// Released when the store is dropped or the process dies.
     _lock: File,
 }
@@ -54,17 +55,32 @@ impl Store {
     /// After a handover, the previous host may need a moment to let go of it. This waits up to
     /// `patience` for that, then fails with [`StoreError::InUse`].
     pub fn open(folder: &Path, patience: Duration) -> Result<Store, StoreError> {
+        Self::open_with(folder, patience, Safety::PowerCut)
+    }
+
+    /// Doesn't wait for the disk, and agents choose the same IDs each time. For tests that only
+    /// pretend to crash.
+    #[doc(hidden)]
+    pub fn open_for_simulation(folder: &Path, seed: u64) -> Result<Store, StoreError> {
+        let store = Self::open_with(folder, Duration::ZERO, Safety::None)?;
+        store.0.seed.store(seed.max(1), Ordering::Relaxed);
+        Ok(store)
+    }
+
+    fn open_with(folder: &Path, patience: Duration, safety: Safety) -> Result<Store, StoreError> {
         let sessions = folder.join("sessions");
         fs::create_dir_all(&sessions)?;
         let lock = lock(&folder.join("lock"), patience)?;
         let blobs = BlobFiles::open(&folder.join("blobs"))?;
-        let index = Index::open(&folder.join("index.db"), &session_files(&sessions)?)?;
+        let files = session_files(&sessions)?;
+        let index = Index::open(&folder.join("index.db"), &files, safety)?;
         Ok(Store(Arc::new(Inner {
             folder: folder.to_owned(),
             blobs: Arc::new(blobs),
             index: Mutex::new(index),
             open: Mutex::default(),
             seed: AtomicU64::new(0),
+            safety,
             _lock: lock,
         })))
     }
@@ -80,7 +96,11 @@ impl Store {
         let ticket = self.reserve(new.id)?;
         let path = self.path(new.id);
         if path.exists() {
-            return Err(StoreError::AlreadyExists);
+            if SessionFile::open(&path, self.0.safety)?.is_some() {
+                return Err(StoreError::AlreadyExists);
+            }
+            // Creating it went wrong last time, for example because the disk was full.
+            remove_database(&path)?;
         }
         let info = SessionInfo {
             id: new.id,
@@ -93,7 +113,7 @@ impl Store {
         };
         self.index().mark(new.id)?;
         let (agent, step) = Agent::new(new.id, new.model, setup, self.seed(), now);
-        let file = SessionFile::create(&path, &info, &step.records)?;
+        let file = SessionFile::create(&path, &info, &step.records, self.0.safety)?;
         sync_folder(&self.0.folder.join("sessions"))?;
         self.update_index(&info, false);
         Ok(Session::new(self.clone(), ticket, file, agent, info, false))
@@ -124,6 +144,10 @@ impl Store {
             Ok(opened) => opened,
             Err(error) => return Err(self.set_aside_if_damaged(id, error)),
         };
+        if agent.is_unfinished() {
+            // Usually it's marked already, but not if it was set aside and somebody repaired it.
+            self.index().mark(id)?;
+        }
         let mut session = Session::new(self.clone(), ticket, file, agent, info, true);
         let output = session.save(step)?;
         Ok((session, output))
@@ -186,12 +210,6 @@ impl Store {
         Ok(path)
     }
 
-    /// Makes the IDs that agents choose repeatable.
-    #[doc(hidden)]
-    pub fn use_seed(&self, seed: u64) {
-        self.0.seed.store(seed, Ordering::Relaxed);
-    }
-
     fn seed(&self) -> u64 {
         match self.0.seed.load(Ordering::Relaxed) {
             // The second half of an ID is random.
@@ -239,7 +257,7 @@ impl Store {
             self.index().remove(id)?;
             return Err(StoreError::NotFound);
         }
-        match SessionFile::open(&path)? {
+        match SessionFile::open(&path, self.0.safety)? {
             Some(file) => Ok(file),
             // Kedge died while creating it, and nobody was told that it exists.
             None => Err(StoreError::NotFound),

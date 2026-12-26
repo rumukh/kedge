@@ -1,7 +1,7 @@
 //! Shows what a session contains.
 
 use kedge_core::{
-    agent::{CallEnded, Turn, TurnHead},
+    agent::{CallEnded, Entry, Turn, TurnHead},
     id::{ExecutionId, PromptId},
 };
 
@@ -42,6 +42,12 @@ impl Reader {
     /// [`Session::running_turn`](crate::Session::running_turn).
     pub fn turn(&self, id: PromptId) -> Result<Option<Turn>, StoreError> {
         read_turn(self.0.db(), id)
+    }
+
+    /// All records from this one on, complete. The first one is number 1.
+    #[doc(hidden)]
+    pub fn log(&self, first: i64) -> Result<Vec<Entry>, StoreError> {
+        self.0.entries(first)
     }
 
     /// Everything a call has returned. `None` if it hasn't ended.

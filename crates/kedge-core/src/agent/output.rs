@@ -85,7 +85,7 @@ pub enum Event {
         /// Clients saw this prompt as [waiting](Event::PromptWaiting) until now.
         waited: bool,
     },
-    /// A failed turn goes on.
+    /// A failed turn goes on. The failure stays in it, see [`Item::Failed`].
     TurnResumed {
         turn: PromptId,
     },

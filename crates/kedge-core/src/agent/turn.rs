@@ -5,8 +5,8 @@ use std::{fmt, time::Duration};
 use serde_json::Value;
 
 use super::record::{
-    CallEnd, CallEnded, Entry, LeftOut, NoteReason, Record, StretchReason, Thinking, Thought,
-    TurnEnd,
+    CallEnd, CallEnded, Entry, Failure, LeftOut, NoteReason, Record, StretchReason, Thinking,
+    Thought, TurnEnd,
 };
 use crate::{
     id::{ExecutionId, PromptId, RequestId},
@@ -70,6 +70,9 @@ pub enum Item {
         cleared: u32,
         summarised: bool,
     },
+    /// The turn failed here, and later the user resumed it. There's no event for this, because
+    /// clients already know it from [`Event::TurnEnded`](super::Event::TurnEnded).
+    Failed(Failure),
 }
 
 /// Names a piece of text or thinking. Unique within a session.
@@ -222,7 +225,15 @@ impl Turn {
 
     fn add(&mut self, at: Timestamp, record: Record) {
         match record {
-            Record::TurnResumed { .. } => self.head.ended = None,
+            Record::TurnResumed { .. } => {
+                if let Some(Ended {
+                    end: TurnEnd::Failed(failure),
+                    ..
+                }) = self.head.ended.take()
+                {
+                    self.items.push(Item::Failed(failure));
+                }
+            }
             Record::TurnEnded { end, .. } => {
                 self.head.ended = Some(Ended {
                     end,
