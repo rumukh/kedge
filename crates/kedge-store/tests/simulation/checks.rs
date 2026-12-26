@@ -5,8 +5,8 @@ use std::collections::{HashMap, HashSet};
 
 use kedge_core::{
     agent::{
-        Call, CallEnd, CallState, Delivery, Ended, Entry, Event, FailureKind, Item, Prompt, Record,
-        Turn, TurnEnd, TurnHead, Work,
+        Call, CallEnd, CallState, Delivery, Ended, Entry, Event, FailureKind, Item, NoteReason,
+        Prompt, Record, Turn, TurnEnd, TurnHead, Work,
     },
     id::{ExecutionId, PromptId},
     message::{AssistantPart, Message, Part, StopReason, Usage},
@@ -64,6 +64,7 @@ pub struct Counts {
     pub steered: usize,
     pub refused: usize,
     pub refused_again: usize,
+    pub too_early: usize,
     pub approvals: usize,
 }
 
@@ -90,6 +91,7 @@ impl Counts {
         self.steered += more.steered;
         self.refused += more.refused;
         self.refused_again += more.refused_again;
+        self.too_early += more.too_early;
         self.approvals += more.approvals;
     }
 }
@@ -152,9 +154,12 @@ impl Checks {
                 }
             }
             Record::Noted {
-                prompt, message, ..
+                prompt,
+                message,
+                why,
             } => {
                 assert!(self.turn.is_some());
+                self.counts.too_early += usize::from(*why == NoteReason::CutOff);
                 if let Some(prompt) = prompt {
                     self.starts(*prompt);
                 }
@@ -276,6 +281,10 @@ impl Checks {
         }
         let everything = lines.join("\n");
         assert!(!everything.contains(HALF_A_SUMMARY));
+        let summaries = everything
+            .matches("The conversation became too long")
+            .count();
+        assert!(summaries <= 1, "{summaries} summaries");
         for words in self.expected.drain(..) {
             let words = serde_json::to_string(&words).unwrap();
             let words = words.trim_matches('"');

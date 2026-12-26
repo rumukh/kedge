@@ -73,6 +73,12 @@ pub(super) fn repeating(tool: &str, calls: u32, failing: bool) -> String {
 pub(super) const REPLY_CUT_OFF: &str = "Your last reply hit the output limit. Go on where it \
      ended, in smaller steps.";
 
+pub(super) const NO_CALL: &str = "You stopped to call a tool, but there's no call in your last \
+     reply. Make it now. If you don't need it any more, finish your answer.";
+
+pub(super) const NO_REPLY: &str = "Your last reply was empty. If there's still something to do, \
+     go on. If not, tell the user how it ended.";
+
 pub(super) const STOPPED: &str =
     "The user stopped you here. Don't go on with this unless they ask for it.";
 
@@ -133,6 +139,9 @@ pub(super) fn summary(text: &str) -> String {
 pub(super) const NO_SUMMARY: &str = "(There's no summary, because writing it failed. Look at the \
      files to find out what has been done.)";
 
+pub(super) const NOTHING_SINCE: &str = "(What came after this summary is missing, because writing \
+     a new one failed. Look at the files to find out what has been done since.)";
+
 /// For the log.
 pub(super) const REFUSED_AGAIN: &str =
     "The model refused again, maybe because of what it had refused before.";
@@ -144,4 +153,4 @@ pub(super) fn gave_up_repeating(tool: &str, calls: u32) -> String {
 
 /// For the user.
 pub(super) const GAVE_UP_CUT_OFF: &str =
-    "The model's replies hit the output limit several times in a row.";
+    "The model's replies ended too early several times in a row.";

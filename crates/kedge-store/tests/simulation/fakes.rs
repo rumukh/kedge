@@ -86,7 +86,10 @@ pub struct Model {
 struct Grudge {
     model: String,
     message: String,
-    /// The refusal has arrived at the host.
+    /// It was in the last request, after the last answer of any model. If it's older, nobody can
+    /// know what the refusal is about.
+    is_new: bool,
+    /// The host got a refusal and could know what it's about.
     is_known: bool,
 }
 
@@ -136,9 +139,13 @@ impl Model {
             return self.fail(kind, pieces, retry_after);
         }
         let messages: Vec<String> = request.history.iter().map(|it| as_json(it)).collect();
-        let mut grudges = self.grudges.iter();
-        let grudge = grudges.find(|it| it.model == self.asked && messages.contains(&it.message));
-        if let Some(grudge) = grudge {
+        let last_answer = request.history.iter().rposition(|it| is_answer(it));
+        let mut grudges = self.grudges.iter_mut().filter_map(|grudge| {
+            let place = messages.iter().position(|it| *it == grudge.message)?;
+            (grudge.model == self.asked).then_some((grudge, place))
+        });
+        if let Some((grudge, place)) = grudges.next() {
+            grudge.is_new = last_answer.is_none_or(|last| place > last);
             self.refuses_again = grudge.is_known;
             return self.refuse(size);
         }
@@ -153,6 +160,7 @@ impl Model {
                 self.grudges.push(Grudge {
                     model: self.asked.clone(),
                     message,
+                    is_new: true,
                     is_known: false,
                 });
             }
@@ -173,8 +181,9 @@ impl Model {
 
     /// The host has saved that this model has refused.
     pub fn refusal_arrived(&mut self, model: &str) {
-        let grudges = self.grudges.iter_mut().filter(|it| it.model == model);
-        grudges.for_each(|grudge| grudge.is_known = true);
+        for grudge in &mut self.grudges {
+            grudge.is_known |= grudge.is_new && grudge.model == model;
+        }
     }
 
     fn fail(&mut self, kind: ModelErrorKind, pieces: u64, retry_after: Option<u64>) -> Stream {
@@ -243,6 +252,7 @@ impl Model {
         let stop = match self.rng.below(100) {
             _ if is_cut_off => StopReason::OutputLimit,
             0..2 => StopReason::Other("pause".into()),
+            2..10 if calls == 0 => StopReason::Other("tool_use".into()),
             _ if calls > 0 => StopReason::ToolCalls,
             _ => StopReason::EndTurn,
         };
@@ -356,7 +366,10 @@ fn as_json(message: &Message) -> String {
 }
 
 fn is_answer(message: &Message) -> bool {
-    matches!(message, Message::Assistant(reply) if reply.stop != StopReason::Refusal)
+    let is_complete = |stop: &StopReason| {
+        *stop != StopReason::Refusal && *stop != StopReason::Other("stopped".into())
+    };
+    matches!(message, Message::Assistant(reply) if is_complete(&reply.stop))
 }
 
 /// Prompts and outcomes all have their own words.
