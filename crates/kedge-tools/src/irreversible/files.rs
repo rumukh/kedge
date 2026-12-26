@@ -4,7 +4,7 @@ use super::{
     UNKNOWN,
     places::Harm,
     programs::{find_option, is_option},
-    rules::words,
+    rules::{RSYNC_VALUES, words},
     walk::MOST,
 };
 
@@ -68,10 +68,7 @@ pub fn harms(name: &str, arguments: &[String], input: &[String]) -> Vec<(Harm, S
         }
         "chmod" | "chown" | "chgrp" if has("-R") || has("--recursive") => {
             // The first one says who may do what.
-            (
-                Opens,
-                plain(arguments, "").split_off(1.min(arguments.len())),
-            )
+            (Opens, plain(arguments, "").into_iter().skip(1).collect())
         }
         "icacls" if flag("/t").is_some() => (Opens, first(1)),
         "takeown" if flag("/r").is_some() => {
@@ -83,10 +80,8 @@ pub fn harms(name: &str, arguments: &[String], input: &[String]) -> Vec<(Harm, S
         "remove-item" => {
             let mut paths = paths_or_input();
             // `rd /s /q` works in `cmd`, and there these aren't paths.
-            paths.retain(|path| {
-                let name = path.strip_prefix('/').unwrap_or_default();
-                name.len() != 1 && name.chars().nth(1) != Some(':')
-            });
+            let is_switch = |part: &str| part.len() == 1 || part.chars().nth(1) == Some(':');
+            paths.retain(|path| !path.starts_with('/') || !path.split('/').skip(1).all(is_switch));
             (Deletes, paths)
         }
         ".delete" | "[io.file]::delete" | "[io.directory]::delete" => (Deletes, arguments.into()),
@@ -135,9 +130,6 @@ pub fn harms(name: &str, arguments: &[String], input: &[String]) -> Vec<(Harm, S
     paths.into_iter().map(|path| (harm, path)).collect()
 }
 
-const RSYNC_VALUES: &str = "-e -f -M --rsh --exclude --include --filter --exclude-from \
-     --include-from --files-from --log-file --partial-dir --backup-dir --max-delete --bwlimit";
-
 /// What git does to a folder that isn't saved in the repository.
 fn git(arguments: &[String]) -> Vec<(Harm, String)> {
     let mut folder = String::from(".");
@@ -147,10 +139,21 @@ fn git(arguments: &[String]) -> Vec<(Harm, String)> {
             break;
         }
         rest = others;
-        if ["-C", "--work-tree"].contains(&&**first)
+        if [
+            "-C",
+            "--work-tree",
+            "-c",
+            "--git-dir",
+            "--namespace",
+            "--exec-path",
+            "--config-env",
+        ]
+        .contains(&&**first)
             && let [value, others @ ..] = rest
         {
-            folder = join(&folder, value);
+            if ["-C", "--work-tree"].contains(&&**first) {
+                folder = join(&folder, value);
+            }
             rest = others;
         }
     }
@@ -213,15 +216,23 @@ pub fn value(arguments: &[String], names: &[&str]) -> Option<String> {
     None
 }
 
-/// Where `find` searches, or rather what it finds there.
+/// What `find` finds: everything where it searches, or only something.
 pub fn found(arguments: &[String]) -> Vec<String> {
+    /// These don't care about names, times and the like.
+    const ALL: &str = "-type -maxdepth -mindepth -depth -d -xdev -mount -follow -print -print0 \
+         -printf -delete -exec -execdir -ok -okdir";
+    let is_all = arguments
+        .iter()
+        .filter(|argument| is_option(argument) && !["-H", "-L", "-P"].contains(&&***argument))
+        .all(|option| ALL.split_whitespace().any(|it| it == option));
+    let end = if is_all { '*' } else { UNKNOWN };
     let starts = arguments
         .iter()
         .skip_while(|argument| ["-H", "-L", "-P"].contains(&&***argument))
         .take_while(|argument| !is_option(argument) && *argument != "(" && *argument != "!");
-    let starts: Vec<String> = starts.map(|start| inside(start)).collect();
+    let starts: Vec<String> = starts.map(|start| format!("{start}/{end}")).collect();
     if starts.is_empty() {
-        return vec![inside(".")];
+        return vec![format!("./{end}")];
     }
     starts
 }
@@ -301,7 +312,7 @@ pub struct Parameters<'a> {
 /// Those that can make a difference here.
 const SWITCHES: &str = "recurse force verbose debug whatif confirm append noclobber nonewline \
      notypeinformation passthru container directory file hidden raw wait nonewwindow parent leaf \
-     leafbase resolve relative usebasicparsing";
+     leafbase resolve relative usebasicparsing ad af ah ar as";
 
 /// Those that take a value. Otherwise it would look like a path.
 const WITH_VALUES: &str = "path literalpath lp filepath destination destinationpath filter \

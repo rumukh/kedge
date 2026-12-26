@@ -304,9 +304,9 @@ mod tests {
     fn a_killed_process_leaves_no_half_file() {
         let folder = tempfile::tempdir().unwrap();
         let path = folder.path().join("a");
-        let is_complete = |content: Vec<u8>| {
-            CONTENTS.contains(&(content[0], content.len()))
-                && content.iter().all(|byte| *byte == content[0])
+        let is_complete = |content: &[u8]| {
+            let first = content.first().copied().unwrap_or_default();
+            CONTENTS.contains(&(first, content.len())) && content.iter().all(|byte| *byte == first)
         };
         let mut left_behind = 0;
         for round in 0..30 {
@@ -323,13 +323,14 @@ mod tests {
             thread::sleep(Duration::from_millis(100 + round * 7));
             writer.kill().unwrap();
             writer.wait().unwrap();
-            assert!(is_complete(fs::read(&path).unwrap()), "round {round}");
+            assert!(is_complete(&fs::read(&path).unwrap()), "round {round}");
             fs::remove_file(&path).unwrap();
-            // Drafts only stay if the process died between their last two steps, and then they're
-            // complete. macOS can't do that.
+            // Drafts only stay if the process died between their first two steps, when they're empty,
+            // or between their last two, when they're complete. macOS can't do that.
             for name in names(folder.path()) {
                 let draft = fs::read(folder.path().join(&name)).unwrap();
-                assert!(cfg!(target_os = "macos") || is_complete(draft), "{name}");
+                let is_whole = draft.is_empty() || is_complete(&draft);
+                assert!(cfg!(target_os = "macos") || is_whole, "{name}");
                 fs::remove_file(folder.path().join(&name)).unwrap();
                 left_behind += 1;
             }

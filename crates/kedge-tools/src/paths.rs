@@ -37,8 +37,11 @@ pub fn target(path: &Path) -> io::Result<PathBuf> {
         let parent = parts.as_path();
         let is_link =
             matches!(last, Some(Component::Normal(_))) && fs::symlink_metadata(start).is_ok();
+        // macOS refuses long names without having looked.
+        let is_missing =
+            [io::ErrorKind::NotFound, io::ErrorKind::InvalidFilename].contains(&problem.kind());
         // A link to something that doesn't exist leads nowhere.
-        if problem.kind() != io::ErrorKind::NotFound || parent.as_os_str().is_empty() || is_link {
+        if !is_missing || parent.as_os_str().is_empty() || is_link {
             return Err(problem);
         }
         missing.extend(last);

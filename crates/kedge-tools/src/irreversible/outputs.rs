@@ -25,6 +25,16 @@ impl Walker<'_> {
                 input.to_vec()
             }
         };
+        // `./*` was everything in the folder, and now it's something in there.
+        let passes_some_on = || -> Vec<String> {
+            let some = passes_on()
+                .into_iter()
+                .map(|item| match item.strip_suffix("/*") {
+                    Some(folder) => format!("{folder}/{UNKNOWN}"),
+                    None => item,
+                });
+            some.collect()
+        };
         let paths = || Parameters::new(arguments).paths();
         let absolute = |paths: Vec<String>| -> Vec<String> {
             paths.iter().map(|path| self.absolute(path)).collect()
@@ -91,7 +101,8 @@ impl Walker<'_> {
                 .take(1)
                 .map(|path| file_name(path))
                 .collect(),
-            "realpath" | "readlink" | "cygpath" | "wslpath" => plain(arguments, ""),
+            "realpath" | "readlink" => absolute(plain(arguments, "")),
+            "cygpath" | "wslpath" => plain(arguments, ""),
             "resolve-path" | "convert-path" | "get-item" | "new-item" | "mkdir" if !is_bash => {
                 absolute(paths())
             }
@@ -107,10 +118,21 @@ impl Walker<'_> {
             ".trim" | ".trimend" | ".tostring" => arguments.iter().take(1).cloned().collect(),
 
             "get-childitem" => {
-                let mut paths = paths();
-                // The second one is a pattern for names.
-                if paths.len() == 2 && paths[1].contains(['*', '?']) {
-                    paths.pop();
+                let parameters = Parameters::new(arguments);
+                let mut end = '*';
+                if ["filter", "include", "exclude"]
+                    .iter()
+                    .any(|name| parameters.get(name).is_some())
+                {
+                    end = UNKNOWN;
+                }
+                let mut paths = parameters.paths();
+                // The second one may be a pattern for names.
+                if paths.len() == 2 {
+                    end = UNKNOWN;
+                    if paths[1].contains(['*', '?']) {
+                        paths.pop();
+                    }
                 }
                 if paths.is_empty() {
                     paths.push(".".into());
@@ -121,7 +143,7 @@ impl Walker<'_> {
                         if file_name(&path).contains(['*', '?']) {
                             path
                         } else {
-                            format!("{path}/{UNKNOWN}")
+                            format!("{path}/{end}")
                         }
                     })
                     .collect()
@@ -144,10 +166,10 @@ impl Walker<'_> {
             }
             "git" => self.written_by_git(arguments),
 
-            "cat" | "get-content" | "tee" | "tee-object" | "where-object" | "select-object"
-            | "sort-object" | "get-unique" | "out-string" | "grep" | "egrep" | "fgrep" | "rg"
-            | "head" | "tail" | "sort" | "uniq" | "tac" | "sed" | "gsed" | "awk" | "gawk"
-            | "tr" | "cut" | "column" | "shuf" => passes_on(),
+            "cat" | "get-content" | "tee" | "tee-object" | "sort-object" | "get-unique"
+            | "out-string" | "sort" | "uniq" | "tac" | "column" | "shuf" => passes_on(),
+            "where-object" | "select-object" | "grep" | "egrep" | "fgrep" | "rg" | "head"
+            | "tail" | "sed" | "gsed" | "awk" | "gawk" | "tr" | "cut" => passes_some_on(),
             _ => unknown(),
         }
     }
