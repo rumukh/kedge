@@ -74,7 +74,7 @@ The desktop app, the extension processes and the supervisor get their own crates
 4. **What was sent to the model stays frozen** within a stretch: system prompt, tools and earlier messages. This keeps the prompt cache valid. If anything before it changes, the newest Claude and GPT models also lose their earlier thinking, without an error.
 5. **The UI thread does no blocking work** and never waits for the host or an extension.
 6. **The Copilot runtime is never loaded into a Kedge process** and never shipped with Kedge. It has its own proprietary licence. Kedge only starts `copilot-runtime`, never the `copilot` program, which would pass Kedge off as the official CLI.
-7. **The GitHub token stays in memory.** It never goes into a log, a file, an error message or an extension.
+7. **The GitHub token stays in memory.** Kedge never puts it into a log, a file, an error message or an extension. The Copilot runtime keeps its own copy, see [Model access](#model-access).
 
 ## Model access
 

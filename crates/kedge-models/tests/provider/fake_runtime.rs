@@ -12,7 +12,7 @@ use std::{
     time::Duration,
 };
 
-use scenario::{ACCOUNT, KEYRING, Keyring, LOG, SCENARIO, Scenario};
+use scenario::{ACCOUNT, KEYRING, Keyring, LOG, RELEASE, SCENARIO, Scenario};
 use serde_json::{Value, json};
 
 fn main() {
@@ -53,7 +53,10 @@ fn main() {
             process::exit(3);
         }
         if is_at(&runtime.scenario.hangs_at) {
-            thread::sleep(Duration::from_secs(600));
+            while !runtime.folder.join(RELEASE).exists() {
+                thread::sleep(Duration::from_millis(20));
+            }
+            process::exit(4);
         }
         let mut answer = json!({"jsonrpc": "2.0", "id": message["id"]});
         match runtime.answer(&method, &message["params"]) {

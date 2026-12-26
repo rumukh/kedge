@@ -61,8 +61,18 @@ impl Shared {
         self.options.folder.join("home-old")
     }
 
-    /// Puts the previous sign-in back if Kedge was killed while it was being replaced.
+    /// Where a sign-in is while it's being removed.
+    fn former_home(&self) -> PathBuf {
+        self.options.folder.join("home-former")
+    }
+
+    /// Finishes what was interrupted if Kedge was killed.
     pub async fn recover_home(&self) -> Result<(), ModelError> {
+        let former = self.former_home();
+        if let Err(reason) = self.forget(&former).await {
+            tracing::warn!(%reason, "can't remove the former sign-in yet");
+            self.set_aside(&former).await?;
+        }
         let (own, old) = (self.own_home(), self.old_home());
         if !exists(&own).await && exists(&old).await {
             move_to(&old, &own).await?;
@@ -86,7 +96,7 @@ impl Shared {
         let busy = self.busy.lock().await;
         self.recover_home().await?;
         drop(busy);
-        if let Err(reason) = self.clean_up().await {
+        if let Some(reason) = self.clean_up().await? {
             tracing::warn!(%reason, "the token of an earlier sign-in is still there");
         }
 
@@ -96,7 +106,13 @@ impl Shared {
             move || create_private(&new)
         })
         .await?;
-        let mut runtime = self.start(Home::Own(&new)).await?;
+        let mut runtime = match self.start(Home::Own(&new)).await {
+            Ok(runtime) => runtime,
+            Err(reason) => {
+                change(move || remove(&new)).await?;
+                return Err(reason);
+            }
+        };
         let result = authenticate(&mut runtime, user, &new, self.options.patience).await;
         runtime.stop().await;
         let account = match result {
@@ -144,33 +160,39 @@ impl Shared {
         let _busy = self.busy.lock().await;
         self.recover_home().await?;
         self.keep(None);
-        let leftovers = self.clean_up().await;
+        let left = self.clean_up().await?;
         let own = self.own_home();
         if exists(&own).await {
             // Out of the way in one step, so that nobody uses half a sign-in if Kedge is killed.
-            let aside = self.set_aside(&own).await?;
-            if let Err(reason) = self.forget(&aside).await {
+            let former = self.former_home();
+            move_to(&own, &former).await?;
+            if let Err(reason) = self.remove_token(&former).await {
                 // The token is still there, so the user is still signed in.
-                move_to(&aside, &own).await?;
+                move_to(&former, &own).await?;
                 return Err(reason);
             }
+            change(move || remove(&former)).await?;
         }
-        leftovers
+        left.map_or(Ok(()), Err)
     }
 
     /// Removes what earlier attempts have left behind. If a token can't be removed yet, its
-    /// folder stays for the next time, because nothing else knows about it.
-    async fn clean_up(&self) -> Result<(), ModelError> {
-        let mut result = Ok(());
+    /// folder stays for the next time, because nothing else knows about it. Then this returns the
+    /// reason. Only a folder that's in the way is a failure.
+    async fn clean_up(&self) -> Result<Option<ModelError>, ModelError> {
+        let in_the_way = [self.new_home(), self.old_home(), self.former_home()];
+        let (mut left, mut blocked) = (None, None);
         for home in self.leftovers().await? {
-            if let Err(reason) = self.forget(&home).await {
-                self.set_aside(&home).await?;
-                result = Err(reason);
+            let Err(reason) = self.forget(&home).await else {
+                continue;
+            };
+            left = Some(reason);
+            if in_the_way.contains(&home) {
+                blocked = blocked.or(self.set_aside(&home).await.err());
             }
         }
-        result
+        blocked.map_or(Ok(left), Err)
     }
-
     async fn leftovers(&self) -> Result<Vec<PathBuf>, ModelError> {
         let mut entries = match fs::read_dir(&self.options.folder).await {
             Err(reason) if reason.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -185,63 +207,67 @@ impl Shared {
         Ok(leftovers)
     }
 
-    /// Gives a folder a name that nobody uses. Returns its new place.
-    async fn set_aside(&self, home: &Path) -> Result<PathBuf, ModelError> {
+    /// Gives a folder a name that nobody needs.
+    async fn set_aside(&self, home: &Path) -> Result<(), ModelError> {
         let mut number = 1;
         loop {
             let aside = format!("{LEFTOVER}left-{number}");
             let aside = self.options.folder.join(aside);
             if !exists(&aside).await {
-                move_to(home, &aside).await?;
-                return Ok(aside);
+                return move_to(home, &aside).await;
             }
             number += 1;
         }
     }
 
     /// Removes a sign-in: first its token from the keyring, then its folder.
+    async fn forget(&self, home: &Path) -> Result<(), ModelError> {
+        if exists(home).await {
+            self.remove_token(home).await?;
+            let home = home.to_owned();
+            change(move || remove(&home)).await?;
+        }
+        Ok(())
+    }
+
+    /// Removes the token of a sign-in from the keyring, if it's there.
     ///
     /// The runtime names the entries of the keyring only after the account. So the token stays if
     /// one of the user's other programs has the same account, or Kedge's current sign-in.
-    async fn forget(&self, home: &Path) -> Result<(), ModelError> {
-        if !exists(home).await {
+    async fn remove_token(&self, home: &Path) -> Result<(), ModelError> {
+        if has_plain_text(home).await {
             return Ok(());
         }
-        let mut accounts = if has_plain_text(home).await {
-            Vec::new()
-        } else {
-            self.accounts(Home::Own(home)).await?
-        };
-        if !accounts.is_empty() {
-            let own = self.own_home();
-            let mut others = vec![Home::User];
-            if moved_home().is_some() {
-                others.push(Home::Default);
-            }
-            if own != home && exists(&own).await && !has_plain_text(&own).await {
-                others.push(Home::Own(&own));
-            }
-            for other in others {
-                let others = self.accounts(other).await?;
-                accounts.retain(|account| !others.iter().any(|other| other.is_same(account)));
-            }
+        let mut accounts = self.accounts(Home::Own(home)).await?;
+        if accounts.is_empty() {
+            return Ok(());
         }
-        if !accounts.is_empty() {
-            let mut runtime = self.start(Home::Own(home)).await?;
-            let mut result = Ok(());
-            for account in &accounts {
-                result = result.and(runtime.sign_out(account).await);
-            }
-            runtime.stop().await;
-            result.map_err(|reason| {
-                let message = format!("Can't remove the token from the keyring. {reason}");
-                error(ModelErrorKind::Rejected, message)
-            })?;
+        let own = self.own_home();
+        let mut others = vec![Home::User];
+        if moved_home().is_some() {
+            others.push(Home::Default);
         }
-        let home = home.to_owned();
-        change(move || remove(&home)).await
+        if own != home && exists(&own).await && !has_plain_text(&own).await {
+            others.push(Home::Own(&own));
+        }
+        for other in others {
+            let others = self.accounts(other).await?;
+            accounts.retain(|account| !others.iter().any(|other| other.is_same(account)));
+        }
+        if accounts.is_empty() {
+            return Ok(());
+        }
+        let mut runtime = self.start(Home::Own(home)).await?;
+        let mut result = Ok(());
+        for account in &accounts {
+            result = result.and(runtime.sign_out(account).await);
+        }
+        runtime.stop().await;
+        result.map_err(|reason| {
+            let message = format!("Can't remove the token from the keyring. {reason}");
+            error(ModelErrorKind::Rejected, message)
+        })
     }
-
     /// The accounts that are saved in a folder.
     async fn accounts(&self, home: Home<'_>) -> Result<Vec<SavedAccount>, ModelError> {
         let mut runtime = self.start(home).await?;

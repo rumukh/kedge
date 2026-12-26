@@ -174,6 +174,52 @@ async fn a_failed_sign_in_leaves_no_token() {
     assert!(computer.kept().is_empty());
 }
 
+#[tokio::test]
+async fn a_sign_in_that_does_not_even_start_leaves_nothing() {
+    let computer = Computer::new(Scenario {
+        dies_at: Some("connect".into()),
+        ..signed_in()
+    });
+    let copilot = computer.copilot();
+    copilot.sign_in(&mut User::default()).await.unwrap_err();
+    assert!(computer.kept().is_empty());
+}
+
+#[tokio::test]
+async fn an_interrupted_sign_out_is_finished_at_the_next_start() {
+    let computer = Computer::new(signed_in());
+    leave_behind(&computer, "home-former", "octo-kedge");
+
+    let account = computer.copilot().account().await.unwrap();
+
+    assert_eq!(account.source, SignInSource::Copilot);
+    assert_eq!(computer.keyring(), ["octo-user"]);
+    assert!(computer.kept().is_empty());
+}
+
+/// Otherwise the previous sign-in would come back after signing out.
+#[cfg(unix)]
+#[tokio::test]
+async fn nobody_is_signed_out_while_the_previous_sign_in_is_in_the_way() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let computer = Computer::new(signed_in());
+    let copilot = computer.copilot();
+    leave_behind(&computer, "home", "octo-kedge");
+    leave_behind(&computer, "home-old", "previous");
+    let kept = computer.folder.path().join(KEPT);
+    let allow = |mode| fs::set_permissions(&kept, fs::Permissions::from_mode(mode)).unwrap();
+
+    allow(0o500);
+    copilot.sign_out().await.unwrap_err();
+    assert_eq!(copilot.account().await.unwrap().login, "octo-kedge");
+
+    allow(0o700);
+    copilot.sign_out().await.unwrap();
+    assert!(computer.kept().is_empty());
+    assert_eq!(computer.keyring(), ["octo-user"]);
+}
+
 /// Over SSH, the keyring of the desktop can't be reached.
 #[tokio::test]
 async fn a_token_that_cannot_be_removed_yet_is_not_forgotten() {

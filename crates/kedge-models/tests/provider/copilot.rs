@@ -5,11 +5,10 @@ use std::{fs, path::Path, time::Duration};
 use kedge_models::copilot::{Copilot, Options};
 use serde_json::Value;
 use tempfile::TempDir;
-use tokio::time::timeout;
 
 use super::{
     replies::stream,
-    scenario::{KEYRING, LOG, SCENARIO, Scenario},
+    scenario::{KEYRING, LOG, RELEASE, SCENARIO, Scenario},
     server::*,
     *,
 };
@@ -236,6 +235,7 @@ async fn an_old_list_is_better_than_none() {
     let computer = Computer::new(signed_in());
     let copilot = Copilot::with_options(Options {
         refresh_after: Duration::ZERO,
+        longest_wait: Duration::from_secs(120),
         ..computer.options()
     });
     let count = copilot.models().await.unwrap().len();
@@ -334,6 +334,7 @@ async fn nobody_waits_long_for_a_newer_list() {
     let computer = Computer::new(signed_in());
     let copilot = Copilot::with_options(Options {
         refresh_after: Duration::ZERO,
+        longest_wait: Duration::from_millis(100),
         ..computer.options()
     });
     copilot.models().await.unwrap();
@@ -342,11 +343,15 @@ async fn nobody_waits_long_for_a_newer_list() {
         ..signed_in()
     });
 
-    let list = timeout(Duration::from_secs(30), copilot.models()).await;
+    for _ in 0..5 {
+        assert_eq!(copilot.models().await.unwrap().len(), 4);
+    }
 
-    assert_eq!(list.expect("it's still waiting").unwrap().len(), 4);
+    // All of them together have asked only once, so the others don't have to wait long either.
+    fs::write(computer.folder.path().join(RELEASE), "").unwrap();
+    copilot.account().await.unwrap();
+    assert_eq!(computer.starts().len(), 3);
 }
-
 /// It would look as if there were fewer models.
 #[tokio::test]
 async fn a_list_that_is_cut_short_by_the_network_is_no_list() {

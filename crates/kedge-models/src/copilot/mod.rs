@@ -15,7 +15,10 @@ use std::{
 
 use async_trait::async_trait;
 use kedge_core::model::{ModelError, ModelErrorKind};
-use tokio::{sync::Mutex, time::timeout};
+use tokio::{
+    sync::{Mutex, OwnedMutexGuard},
+    time::timeout,
+};
 
 pub use self::sign_in::{DeviceCode, SignIn};
 use self::{
@@ -52,7 +55,7 @@ struct Shared {
     offer: RwLock<Option<Arc<Offer>>>,
     /// Held while the runtime is in use with the current sign-in, so that there's only one at a
     /// time.
-    busy: Mutex<()>,
+    busy: Arc<Mutex<()>>,
     /// Held while somebody signs in or out.
     signing: Mutex<()>,
 }
@@ -69,6 +72,9 @@ pub struct Options {
     pub patience: Duration,
     /// How old the model list may be before the runtime is asked again.
     pub refresh_after: Duration,
+    /// How long to wait for a new model list if there's an old one. It usually takes 1 to 2
+    /// seconds, and goes on in the background if it takes longer.
+    pub longest_wait: Duration,
 }
 
 impl Options {
@@ -78,12 +84,10 @@ impl Options {
             runtime: None,
             patience: Duration::from_secs(60),
             refresh_after: Duration::from_secs(10 * 60),
+            longest_wait: Duration::from_secs(3),
         }
     }
 }
-
-/// How long to wait for a new model list if there's an old one. It usually takes 1 to 2 seconds.
-const LONGEST_WAIT: Duration = Duration::from_secs(3);
 
 /// What the runtime has said about the models.
 struct Offer {
@@ -122,7 +126,7 @@ impl Copilot {
             shared: Arc::new(Shared {
                 options,
                 offer: RwLock::default(),
-                busy: Mutex::default(),
+                busy: Arc::default(),
                 signing: Mutex::default(),
             }),
         }
@@ -164,7 +168,15 @@ impl Copilot {
 
     /// Asks the runtime, unless somebody else has done so since `known`.
     async fn refresh(&self, known: Option<Arc<Offer>>) -> Result<Arc<Offer>, ModelError> {
-        let _busy = self.shared.busy.lock().await;
+        let busy = self.shared.busy.clone().lock_owned().await;
+        self.refresh_now(known, busy).await
+    }
+
+    async fn refresh_now(
+        &self,
+        known: Option<Arc<Offer>>,
+        _busy: OwnedMutexGuard<()>,
+    ) -> Result<Arc<Offer>, ModelError> {
         if let Some(offer) = self.offer()
             && known.is_none_or(|known| !Arc::ptr_eq(&known, &offer))
         {
@@ -190,12 +202,14 @@ impl Access for Copilot {
         if known.since.elapsed() < self.shared.options.refresh_after {
             return Ok(known.models.clone());
         }
-        // The new list comes sooner or later, but an old one is better than a long wait.
-        let refresh = tokio::spawn({
+        // An old list is better than a long wait. Whoever has begun to refresh it goes on in the
+        // background, but nobody else queues up for that.
+        let refresh = async {
+            let busy = self.shared.busy.clone().lock_owned().await;
             let (copilot, known) = (self.clone(), known.clone());
-            async move { copilot.refresh(Some(known)).await }
-        });
-        match timeout(LONGEST_WAIT, refresh).await {
+            tokio::spawn(async move { copilot.refresh_now(Some(known), busy).await }).await
+        };
+        match timeout(self.shared.options.longest_wait, refresh).await {
             Ok(Ok(Ok(new))) => Ok(new.models.clone()),
             Ok(Ok(Err(reason))) if reason.kind == ModelErrorKind::SignInNeeded => Err(reason),
             Ok(Ok(Err(reason))) => {

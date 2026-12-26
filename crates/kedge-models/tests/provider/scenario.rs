@@ -37,6 +37,8 @@ pub enum Keyring {
 }
 
 pub const SCENARIO: &str = "scenario.json";
+/// As soon as there's a file with this name, a runtime that hangs ends.
+pub const RELEASE: &str = "release";
 pub const LOG: &str = "log.jsonl";
 /// The logins that have a token in the keyring, one per line.
 pub const KEYRING: &str = "keyring";
