@@ -1,0 +1,151 @@
+//! What the agent wants done and what it tells clients.
+
+use std::time::Duration;
+
+use serde_json::Value;
+
+use super::{
+    input::{Delivery, ModelChoice, Prompt, Refusal, Taken},
+    record::{Entry, Failure, TurnEnd},
+    turn::{Call, Item, PartId},
+};
+use crate::{
+    id::{ExecutionId, PromptId, RequestId},
+    message::{Usage, UserMessage},
+    model::ModelRequest,
+    time::Timestamp,
+};
+
+/// What follows from an [`Input`](super::Input).
+#[derive(Debug)]
+#[must_use = "the records have to be saved before anything else happens"]
+pub struct Step {
+    /// Save these in one transaction before you use `output`.
+    pub records: Vec<Entry>,
+    pub output: Output,
+}
+
+#[derive(Debug)]
+pub struct Output {
+    /// For whoever sent the input.
+    pub answer: Result<Taken, Refusal>,
+    /// For everyone who's watching the session, in this order.
+    pub events: Vec<Event>,
+    /// For the host to do, in this order.
+    pub actions: Vec<Action>,
+}
+
+/// Something the host has to do for the agent.
+#[derive(Clone, Debug)]
+pub enum Action {
+    /// Send this to the model. Report every [`ReplyEvent`](crate::model::ReplyEvent) with
+    /// [`Input::Reply`](super::Input::Reply), and a failure with
+    /// [`Input::ReplyFailed`](super::Input::ReplyFailed). Don't try again by yourself.
+    Ask {
+        id: RequestId,
+        request: ModelRequest,
+    },
+    /// Drop the reply stream of this request. There's nothing to report.
+    Abort { id: RequestId },
+    /// Ask the tool what this call would do, see [`Tool::check`](crate::tool::Tool::check).
+    /// Report it with [`Input::Checked`](super::Input::Checked).
+    Check(Work),
+    /// Run this call, see [`Tool::run`](crate::tool::Tool::run). Report the end with
+    /// [`Input::Ran`](super::Input::Ran). It's saved as started and will never be run again.
+    Run(Work),
+    /// Cancel this call. Its end still has to be reported.
+    Cancel { call: ExecutionId },
+    /// Send [`Input::Wake`](super::Input::Wake) at this time. This replaces any earlier wish.
+    Wake { at: Timestamp },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Work {
+    pub call: ExecutionId,
+    pub tool: String,
+    pub arguments: Value,
+    /// What the tool returned as [`ToolOutcome::state`](crate::tool::ToolOutcome::state) last
+    /// time.
+    pub state: Option<Value>,
+}
+
+/// A change that clients can show. The [module documentation](super) has the matching AHP
+/// actions.
+///
+/// Everything in here is saved, except for a reply that's still being written.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Event {
+    TurnStarted {
+        turn: PromptId,
+        at: Timestamp,
+        message: UserMessage,
+        model: ModelChoice,
+        /// Clients saw this prompt as [waiting](Event::PromptWaiting) until now.
+        waited: bool,
+    },
+    /// A failed turn goes on.
+    TurnResumed {
+        turn: PromptId,
+    },
+    TurnEnded {
+        turn: PromptId,
+        end: TurnEnd,
+        took: Duration,
+    },
+
+    /// Text and thinking may still grow.
+    ItemAdded {
+        turn: PromptId,
+        item: Item,
+    },
+    TextAdded {
+        turn: PromptId,
+        part: PartId,
+        text: String,
+    },
+    ThinkingEnded {
+        turn: PromptId,
+        part: PartId,
+        took: Duration,
+    },
+    /// The model goes on writing the arguments of a call.
+    ArgumentsAdded {
+        turn: PromptId,
+        call: ExecutionId,
+        json: String,
+    },
+    /// The new state of a call.
+    CallChanged {
+        turn: PromptId,
+        call: Call,
+    },
+    /// The reply broke off before it was complete. These items aren't part of the conversation,
+    /// and the model will be asked again.
+    ItemsDropped {
+        turn: PromptId,
+        parts: Vec<PartId>,
+        calls: Vec<ExecutionId>,
+    },
+    /// What the turn has used so far.
+    UsageChanged {
+        turn: PromptId,
+        usage: Usage,
+    },
+    /// The request failed. The next attempt is at this time.
+    Retrying {
+        turn: PromptId,
+        failure: Failure,
+        at: Timestamp,
+    },
+
+    /// A prompt waits, or a waiting one has changed.
+    PromptWaiting(Prompt),
+    /// The user took a waiting prompt back.
+    PromptRemoved {
+        id: PromptId,
+        delivery: Delivery,
+    },
+    /// The new order of all waiting prompts.
+    PromptsOrdered(Vec<PromptId>),
+    ModelChosen(ModelChoice),
+}
