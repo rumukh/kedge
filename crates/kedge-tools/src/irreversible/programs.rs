@@ -133,7 +133,7 @@ const WRAPPERS: &[(&str, &str, &str)] = &[
     ),
     ("env cross-env", "", "-u -C --unset --chdir"),
     (
-        "command builtin exec nohup setsid winpty busybox caffeinate",
+        "command builtin exec nohup setsid winpty busybox caffeinate corepack",
         "",
         "-a",
     ),
@@ -175,6 +175,9 @@ const WRAPPERS: &[(&str, &str, &str)] = &[
         "-p -c --env --project --config --env-file",
     ),
     ("bundle", "exec", ""),
+    ("conda mamba micromamba", "run", "-n -p --name --prefix"),
+    ("mise asdf volta fnm", "exec|run|x", "--using"),
+    ("systemd-run", "", "-u -p --unit --property --slice"),
     ("dotenv direnv", "exec|--", "-e -f"),
     ("wsl", "", "-d -u --distribution --user --cd --shell-type"),
     ("ssh", "", SSH_VALUES),
@@ -368,6 +371,8 @@ pub fn started(arguments: &[String]) -> (Vec<String>, Option<&str>) {
             }
             "-argumentlist" | "-args" | "-arg" | "-a" | "-wait" | "-nonewwindow" | "-passthru"
             | "-loaduserprofile" | "-usenewenvironment" => {}
+            // In `cmd` it's `start "title" /wait program`.
+            "" | "/b" | "/wait" | "/min" | "/max" if program.is_none() => {}
             // Everything else is for the program.
             _ if program.is_none() => program = Some(argument.clone()),
             _ => given.push(argument.as_str()),

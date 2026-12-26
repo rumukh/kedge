@@ -455,6 +455,7 @@ fn deleting_outside_in_powershell() {
         gci ~\x | % { $_.Delete() }                             ## `.Delete` deletes
         gci ~\x | % { [IO.File]::Delete($_) }                   ## `[IO.File]::Delete` deletes
         gci ~\x | % Delete                                      ## outside
+        gci ~\x | % FullName | rm                               ## outside
         gci ~\x\*.log | Remove-Item                             ## outside
         "$HOME\a", "$HOME\b" | Remove-Item                      ## outside
         foreach ($d in "$HOME\a", "$HOME\b") { rm $d }          ## outside
@@ -479,6 +480,7 @@ fn deleting_outside_in_powershell() {
         cmd /c rmdir /s /q "%USERPROFILE%\other"                ## outside
         cmd /c "if exist ..\other rd /s /q ..\other"            ## outside
         cmd /c "cd /d .. && del /q other\*"                     ## outside
+        cmd /c 'start "" /wait cmd /c rd /s /q ..\other'        ## outside
         robocopy build\empty ..\other /MIR /NFL                 ## outside
         npx rimraf ..\other                                     ## outside
         git -C ..\other clean -fdx                              ## outside
@@ -654,6 +656,7 @@ fn publishing() {
         npm --prefix packages/x publish                         ## publishes
         pnpm -r publish --no-git-checks                         ## publishes
         yarn npm publish                                        ## publishes
+        yarn workspaces foreach -A npm publish                  ## publishes
         npx changeset publish                                   ## publishes
         npx @changesets/cli@latest publish                      ## publishes
         npx --yes semantic-release                              ## publishes

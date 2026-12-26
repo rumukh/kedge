@@ -746,11 +746,15 @@ impl<'a> Walker<'a> {
                 self.line(replaced(&command, "{}", &found), &[], &[])?
             }
             "foreach-object" if blocks.is_empty() => {
-                // `% Delete` calls that method.
-                let Some(method) = Parameters::new(arguments).plain.first().copied() else {
+                // `% Delete` calls that method, and `% FullName` gets that property.
+                let parameters = Parameters::new(arguments);
+                let Some(member) = parameters.plain.first() else {
                     return Ok(Some(unknown()));
                 };
-                let mut line = vec![format!(".{method}")];
+                if powershell::is_path(member) {
+                    return Ok(Some(input.to_vec()));
+                }
+                let mut line = vec![format!(".{member}")];
                 line.extend_from_slice(input);
                 self.line(line, &[], &[])?
             }
