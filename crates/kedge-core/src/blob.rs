@@ -1,0 +1,25 @@
+//! Images and other content that is too large for a message.
+
+use std::{fmt, io};
+
+use bytes::Bytes;
+use serde::{Deserialize, Serialize};
+
+/// The SHA-256 of the content, in lowercase hexadecimal.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct BlobId(pub String);
+
+impl fmt::Display for BlobId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// Where such content is kept. Both calls block, so don't make them on an async thread.
+pub trait Blobs: Send + Sync {
+    fn read(&self, id: &BlobId) -> io::Result<Bytes>;
+
+    /// Returns once the content is safely on disk. Writing the same content again is cheap.
+    fn write(&self, content: &[u8]) -> io::Result<BlobId>;
+}

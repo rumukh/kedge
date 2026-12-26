@@ -2,7 +2,7 @@
 
 A native, open-source agent harness that can extend itself while it runs.
 
-> **Status: pre-alpha.** There is nothing to install yet. The riskiest assumptions are being tested first, see [docs/gates.md](docs/gates.md).
+> **Status: pre-alpha.** There is nothing to install yet. The riskiest assumptions have been [tested](docs/gates.md), and the core is being built.
 
 A kedge is a small anchor a boat uses to pull itself forward.
 

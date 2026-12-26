@@ -1,0 +1,163 @@
+//! A conversation, independent of any model API.
+//!
+//! These types are stored, so they may only grow: add optional fields and new variants, but don't
+//! rename or remove anything. The enums use serde's default form on purpose, because [`RawValue`]
+//! doesn't survive the other ones.
+
+use std::sync::Arc;
+
+use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
+
+use crate::blob::BlobId;
+
+/// One entry of the history that a model gets.
+///
+/// Once a message was sent to a model, it never changes. That keeps the prompt cache valid, and
+/// the newest Claude models lose their earlier thinking if anything before it changes.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Message {
+    User(UserMessage),
+    Assistant(AssistantMessage),
+    ToolResult(ToolResult),
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct UserMessage {
+    pub author: Author,
+    pub parts: Vec<Part>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Author {
+    User,
+    /// A note from Kedge itself, for example that an extension was rolled back. Models get it as
+    /// a user message.
+    Kedge,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Part {
+    Text(String),
+    Image { blob: BlobId, media_type: String },
+}
+
+/// A complete reply of a model.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AssistantMessage {
+    pub model: String,
+    /// In the order in which the model wrote them.
+    pub parts: Vec<AssistantPart>,
+    pub native: Option<NativeReply>,
+    pub stop: StopReason,
+    pub usage: Option<Usage>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AssistantPart {
+    /// Readable thinking, for people only. Models get their thinking back through
+    /// [`NativeReply`].
+    Thinking(String),
+    Text(String),
+    ToolCall(ToolCall),
+}
+
+/// The reply exactly as the server sent it.
+///
+/// Every model with the same API gets `body` back unchanged. A model with another API gets the
+/// text and the tool calls from [`AssistantMessage::parts`] instead.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct NativeReply {
+    /// The provider's name for the API, for example `anthropic-messages`.
+    pub api: String,
+    pub body: Arc<RawValue>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolCall {
+    /// Chosen by the model's server, and not always unique within a session.
+    pub id: String,
+    pub name: String,
+    /// JSON as the model wrote it. It may be invalid.
+    pub arguments: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ToolResult {
+    /// The [`ToolCall::id`] this answers.
+    pub call_id: String,
+    pub parts: Vec<Part>,
+    pub is_error: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StopReason {
+    /// The model has finished its turn.
+    EndTurn,
+    /// The model waits for the results of its tool calls.
+    ToolCalls,
+    /// The output limit cut the reply off. Its last tool call may be incomplete.
+    OutputLimit,
+    /// The model declined. The reply is billed like any other.
+    Refusal,
+    Other(String),
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Usage {
+    /// All input tokens, including the cached ones.
+    pub input: u64,
+    pub cache_read: u64,
+    pub cache_write: u64,
+    /// All output tokens, including thinking.
+    pub output: u64,
+    /// What the server says the request cost.
+    pub cost: Option<Cost>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Cost {
+    /// Billionths of one `unit`.
+    pub nanos: u64,
+    pub unit: CostUnit,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CostUnit {
+    CopilotAiCredit,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_native_reply_survives_storage_byte_for_byte() {
+        // Key order and number format matter, because the server's cache depends on them.
+        let body = r#"[{"type":"tool_use","input":{"b":1.0,"a":"\u00e9"}},  {"z":0}]"#;
+        let message = Message::Assistant(AssistantMessage {
+            model: "m".into(),
+            parts: vec![AssistantPart::Text("hi".into())],
+            native: Some(NativeReply {
+                api: "anthropic-messages".into(),
+                body: Arc::from(RawValue::from_string(body.into()).unwrap()),
+            }),
+            stop: StopReason::Other("pause".into()),
+            usage: None,
+        });
+
+        let stored = serde_json::to_string(&message).unwrap();
+        let Message::Assistant(loaded) = serde_json::from_str(&stored).unwrap() else {
+            panic!("not an assistant message");
+        };
+
+        assert_eq!(loaded.native.unwrap().body.get(), body);
+        assert_eq!(loaded.stop, StopReason::Other("pause".into()));
+    }
+}

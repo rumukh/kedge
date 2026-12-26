@@ -1,0 +1,99 @@
+//! What a model provider has to do.
+
+use std::{sync::Arc, time::Duration};
+
+use async_trait::async_trait;
+use futures_util::stream::BoxStream;
+
+use crate::{
+    message::{AssistantMessage, Message},
+    tool::ToolSpec,
+};
+
+#[async_trait]
+pub trait ModelProvider: Send + Sync {
+    /// The models the user can pick. Models that can't be called directly are left out.
+    async fn models(&self) -> Result<Vec<ModelInfo>, ModelError>;
+
+    /// Sends one request. Dropping the stream cancels it.
+    ///
+    /// The provider renews a refused token once by itself. It doesn't retry anything else,
+    /// because the agent loop owns the only retry budget.
+    async fn reply(&self, request: ModelRequest) -> Result<ReplyStream, ModelError>;
+}
+
+/// Ends with exactly one [`ReplyEvent::Finished`] or with an error.
+pub type ReplyStream = BoxStream<'static, Result<ReplyEvent, ModelError>>;
+
+/// Everything except the last event is only for showing progress.
+#[derive(Clone, Debug)]
+pub enum ReplyEvent {
+    Thinking(String),
+    Text(String),
+    ToolCallStarted { id: String, name: String },
+    ToolCallArguments { id: String, json: String },
+    Finished(Box<AssistantMessage>),
+}
+
+#[derive(Clone, Debug)]
+pub struct ModelRequest {
+    pub model: String,
+    /// One of the model's [`efforts`](ModelInfo::efforts). `None` leaves it to the server.
+    pub effort: Option<String>,
+    pub system: Arc<str>,
+    pub tools: Arc<[ToolSpec]>,
+    pub history: Vec<Arc<Message>>,
+    /// The same for all requests of a conversation, so that they reach the same prompt cache.
+    pub cache_key: String,
+    pub max_output_tokens: Option<u32>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ModelInfo {
+    pub id: String,
+    pub name: String,
+    pub vendor: String,
+    /// The most input tokens a request may have.
+    pub max_input_tokens: u64,
+    pub max_output_tokens: u64,
+    /// From lowest to highest. Empty if the model has no such setting.
+    pub efforts: Vec<String>,
+    pub accepts_images: bool,
+}
+
+#[derive(Clone, Debug, thiserror::Error)]
+#[error("{message}")]
+pub struct ModelError {
+    pub kind: ModelErrorKind,
+    /// For the user. Never contains a token, a header or the user's quota.
+    pub message: String,
+    /// How long the server asked us to wait.
+    pub retry_after: Option<Duration>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ModelErrorKind {
+    /// Only the user can fix this, by signing in.
+    SignInNeeded,
+    RateLimited,
+    /// The server has no capacity or failed.
+    Unavailable,
+    /// The connection failed, broke off or stayed silent for too long.
+    Connection,
+    /// The input doesn't fit the model.
+    InputTooLong,
+    /// The server rejected the request, and sending it again won't help.
+    Rejected,
+    /// The server sent something we don't understand.
+    Protocol,
+}
+
+impl ModelErrorKind {
+    /// Whether the same request may work later.
+    pub fn is_temporary(self) -> bool {
+        matches!(
+            self,
+            Self::RateLimited | Self::Unavailable | Self::Connection
+        )
+    }
+}
