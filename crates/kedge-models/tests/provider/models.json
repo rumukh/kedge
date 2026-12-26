@@ -1,0 +1,559 @@
+{
+ "models": [
+  {
+   "id": "auto",
+   "name": "Auto",
+   "capabilities": {},
+   "provider": {
+    "id": "copilot",
+    "label": "GitHub Copilot",
+    "kind": "copilot"
+   }
+  },
+  {
+   "id": "claude-opus-5.6",
+   "name": "Claude Opus 5.6",
+   "capabilities": {
+    "family": "claude-opus-5.6",
+    "limits": {
+     "max_context_window_tokens": 1000000,
+     "max_non_streaming_output_tokens": 16000,
+     "max_output_tokens": 128000,
+     "max_prompt_tokens": 1000000,
+     "vision": {
+      "max_prompt_image_size": 3145728,
+      "max_prompt_images": 1,
+      "supported_media_types": [
+       "image/jpeg",
+       "image/png",
+       "image/webp",
+       "image/gif",
+       "application/pdf"
+      ]
+     }
+    },
+    "object": "model_capabilities",
+    "supports": {
+     "adaptive_thinking": "adaptive_only",
+     "parallel_tool_calls": true,
+     "reasoning_effort": [
+      "low",
+      "medium",
+      "high",
+      "xhigh",
+      "max"
+     ],
+     "streaming": true,
+     "structured_outputs": true,
+     "vision": true,
+     "toolCalls": true,
+     "reasoningEffort": true
+    },
+    "tokenizer": "o200k_base",
+    "type": "chat"
+   },
+   "provider": {
+    "id": "copilot",
+    "label": "GitHub Copilot",
+    "kind": "copilot"
+   },
+   "policy": {
+    "state": "enabled"
+   },
+   "defaultReasoningEffort": "medium",
+   "supportedReasoningEfforts": [
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max"
+   ],
+   "vendor": "Anthropic",
+   "modelPickerCategory": "powerful",
+   "modelPickerPriceCategory": "high"
+  },
+  {
+   "id": "claude-haiku-4.5",
+   "name": "Claude Haiku 4.5",
+   "capabilities": {
+    "family": "claude-haiku-4.5",
+    "limits": {
+     "max_context_window_tokens": 200000,
+     "max_non_streaming_output_tokens": 16000,
+     "max_output_tokens": 64000,
+     "max_prompt_tokens": 136000,
+     "vision": {
+      "max_prompt_image_size": 3145728,
+      "max_prompt_images": 5,
+      "supported_media_types": [
+       "image/jpeg",
+       "image/png",
+       "image/webp",
+       "application/pdf"
+      ]
+     }
+    },
+    "object": "model_capabilities",
+    "supports": {
+     "max_thinking_budget": 32000,
+     "min_thinking_budget": 1024,
+     "parallel_tool_calls": true,
+     "streaming": true,
+     "adaptive_thinking": "unsupported",
+     "vision": true,
+     "toolCalls": true,
+     "reasoningEffort": false
+    },
+    "tokenizer": "o200k_base",
+    "type": "chat"
+   },
+   "provider": {
+    "id": "copilot",
+    "label": "GitHub Copilot",
+    "kind": "copilot"
+   },
+   "policy": {
+    "state": "enabled"
+   },
+   "vendor": "Anthropic",
+   "modelPickerCategory": "lightweight",
+   "modelPickerPriceCategory": "low"
+  },
+  {
+   "id": "gpt-6-luna",
+   "name": "GPT-6 Luna",
+   "capabilities": {
+    "family": "gpt-6-luna",
+    "limits": {
+     "max_context_window_tokens": 1000000,
+     "max_output_tokens": 128000,
+     "max_prompt_tokens": 872000,
+     "vision": {
+      "max_prompt_image_size": 3145728,
+      "max_prompt_images": 1,
+      "supported_media_types": [
+       "image/jpeg",
+       "image/png",
+       "image/webp",
+       "image/gif",
+       "application/pdf"
+      ]
+     }
+    },
+    "object": "model_capabilities",
+    "supports": {
+     "parallel_tool_calls": true,
+     "reasoning_effort": [
+      "none",
+      "low",
+      "medium",
+      "high",
+      "xhigh",
+      "max"
+     ],
+     "streaming": true,
+     "structured_outputs": true,
+     "adaptive_thinking": "unsupported",
+     "vision": true,
+     "toolCalls": true,
+     "reasoningEffort": true
+    },
+    "tokenizer": "o200k_base",
+    "type": "chat"
+   },
+   "provider": {
+    "id": "copilot",
+    "label": "GitHub Copilot",
+    "kind": "copilot"
+   },
+   "policy": {
+    "state": "enabled"
+   },
+   "defaultReasoningEffort": "medium",
+   "supportedReasoningEfforts": [
+    "none",
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max"
+   ],
+   "vendor": "OpenAI",
+   "modelPickerCategory": "lightweight",
+   "modelPickerPriceCategory": "low"
+  },
+  {
+   "id": "gemini-4-neon",
+   "name": "Gemini 4 Neon",
+   "capabilities": {
+    "family": "gemini-4-neon",
+    "limits": {
+     "max_context_window_tokens": 1048576,
+     "max_output_tokens": 65536,
+     "max_prompt_tokens": 983040,
+     "vision": {
+      "max_prompt_image_size": 3145728,
+      "max_prompt_images": 10,
+      "supported_media_types": [
+       "image/jpeg",
+       "image/png",
+       "image/webp",
+       "image/heic",
+       "image/heif",
+       "application/pdf"
+      ]
+     }
+    },
+    "object": "model_capabilities",
+    "supports": {
+     "parallel_tool_calls": true,
+     "reasoning_effort": [
+      "low",
+      "medium",
+      "high",
+      "xhigh"
+     ],
+     "streaming": true,
+     "adaptive_thinking": "unsupported",
+     "vision": true,
+     "toolCalls": true,
+     "reasoningEffort": true
+    },
+    "tokenizer": "o200k_base",
+    "type": "chat"
+   },
+   "provider": {
+    "id": "copilot",
+    "label": "GitHub Copilot",
+    "kind": "copilot"
+   },
+   "defaultReasoningEffort": "medium",
+   "supportedReasoningEfforts": [
+    "low",
+    "medium",
+    "high",
+    "xhigh"
+   ],
+   "vendor": "Google",
+   "modelPickerCategory": "versatile",
+   "modelPickerPriceCategory": "medium"
+  },
+  {
+   "id": "claude-turned-off",
+   "name": "Turned off",
+   "capabilities": {
+    "family": "claude-sonnet-5.6",
+    "limits": {
+     "max_context_window_tokens": 1000000,
+     "max_non_streaming_output_tokens": 16000,
+     "max_output_tokens": 128000,
+     "max_prompt_tokens": 936000,
+     "vision": {
+      "max_prompt_image_size": 3145728,
+      "max_prompt_images": 5,
+      "supported_media_types": [
+       "image/jpeg",
+       "image/png",
+       "image/webp",
+       "image/gif",
+       "application/pdf"
+      ]
+     }
+    },
+    "object": "model_capabilities",
+    "supports": {
+     "adaptive_thinking": "adaptive_only",
+     "parallel_tool_calls": true,
+     "reasoning_effort": [
+      "low",
+      "medium",
+      "high",
+      "xhigh",
+      "max"
+     ],
+     "streaming": true,
+     "structured_outputs": true,
+     "vision": true,
+     "toolCalls": true,
+     "reasoningEffort": true
+    },
+    "tokenizer": "o200k_base",
+    "type": "chat"
+   },
+   "provider": {
+    "id": "copilot",
+    "label": "GitHub Copilot",
+    "kind": "copilot"
+   },
+   "policy": {
+    "state": "disabled"
+   },
+   "defaultReasoningEffort": "medium",
+   "supportedReasoningEfforts": [
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max"
+   ],
+   "vendor": "Anthropic",
+   "modelPickerCategory": "versatile",
+   "modelPickerPriceCategory": "medium"
+  },
+  {
+   "id": "claude-not-accepted",
+   "name": "Not accepted",
+   "capabilities": {
+    "family": "claude-sonnet-5.6",
+    "limits": {
+     "max_context_window_tokens": 1000000,
+     "max_non_streaming_output_tokens": 16000,
+     "max_output_tokens": 128000,
+     "max_prompt_tokens": 936000,
+     "vision": {
+      "max_prompt_image_size": 3145728,
+      "max_prompt_images": 5,
+      "supported_media_types": [
+       "image/jpeg",
+       "image/png",
+       "image/webp",
+       "image/gif",
+       "application/pdf"
+      ]
+     }
+    },
+    "object": "model_capabilities",
+    "supports": {
+     "adaptive_thinking": "adaptive_only",
+     "parallel_tool_calls": true,
+     "reasoning_effort": [
+      "low",
+      "medium",
+      "high",
+      "xhigh",
+      "max"
+     ],
+     "streaming": true,
+     "structured_outputs": true,
+     "vision": true,
+     "toolCalls": true,
+     "reasoningEffort": true
+    },
+    "tokenizer": "o200k_base",
+    "type": "chat"
+   },
+   "provider": {
+    "id": "copilot",
+    "label": "GitHub Copilot",
+    "kind": "copilot"
+   },
+   "policy": {
+    "state": "unconfigured"
+   },
+   "defaultReasoningEffort": "medium",
+   "supportedReasoningEfforts": [
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max"
+   ],
+   "vendor": "Anthropic",
+   "modelPickerCategory": "versatile",
+   "modelPickerPriceCategory": "medium"
+  },
+  {
+   "id": "gpt-without-tools",
+   "name": "Without tools",
+   "capabilities": {
+    "family": "gpt-6-luna",
+    "limits": {
+     "max_context_window_tokens": 1000000,
+     "max_output_tokens": 128000,
+     "max_prompt_tokens": 872000,
+     "vision": {
+      "max_prompt_image_size": 3145728,
+      "max_prompt_images": 1,
+      "supported_media_types": [
+       "image/jpeg",
+       "image/png",
+       "image/webp",
+       "image/gif",
+       "application/pdf"
+      ]
+     }
+    },
+    "object": "model_capabilities",
+    "supports": {
+     "parallel_tool_calls": true,
+     "reasoning_effort": [
+      "none",
+      "low",
+      "medium",
+      "high",
+      "xhigh",
+      "max"
+     ],
+     "streaming": true,
+     "structured_outputs": true,
+     "adaptive_thinking": "unsupported",
+     "vision": true,
+     "toolCalls": false,
+     "reasoningEffort": true
+    },
+    "tokenizer": "o200k_base",
+    "type": "chat"
+   },
+   "provider": {
+    "id": "copilot",
+    "label": "GitHub Copilot",
+    "kind": "copilot"
+   },
+   "policy": {
+    "state": "enabled"
+   },
+   "defaultReasoningEffort": "medium",
+   "supportedReasoningEfforts": [
+    "none",
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max"
+   ],
+   "vendor": "OpenAI",
+   "modelPickerCategory": "lightweight",
+   "modelPickerPriceCategory": "low"
+  },
+  {
+   "id": "without-endpoint",
+   "name": "Without endpoint",
+   "capabilities": {
+    "family": "gpt-6-luna",
+    "limits": {
+     "max_context_window_tokens": 1000000,
+     "max_output_tokens": 128000,
+     "max_prompt_tokens": 872000,
+     "vision": {
+      "max_prompt_image_size": 3145728,
+      "max_prompt_images": 1,
+      "supported_media_types": [
+       "image/jpeg",
+       "image/png",
+       "image/webp",
+       "image/gif",
+       "application/pdf"
+      ]
+     }
+    },
+    "object": "model_capabilities",
+    "supports": {
+     "parallel_tool_calls": true,
+     "reasoning_effort": [
+      "none",
+      "low",
+      "medium",
+      "high",
+      "xhigh",
+      "max"
+     ],
+     "streaming": true,
+     "structured_outputs": true,
+     "adaptive_thinking": "unsupported",
+     "vision": true,
+     "toolCalls": true,
+     "reasoningEffort": true
+    },
+    "tokenizer": "o200k_base",
+    "type": "chat"
+   },
+   "provider": {
+    "id": "copilot",
+    "label": "GitHub Copilot",
+    "kind": "copilot"
+   },
+   "policy": {
+    "state": "enabled"
+   },
+   "defaultReasoningEffort": "medium",
+   "supportedReasoningEfforts": [
+    "none",
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max"
+   ],
+   "vendor": "OpenAI",
+   "modelPickerCategory": "lightweight",
+   "modelPickerPriceCategory": "low"
+  },
+  {
+   "id": "new-api",
+   "name": "New API",
+   "capabilities": {
+    "family": "gpt-6-luna",
+    "limits": {
+     "max_context_window_tokens": 1000000,
+     "max_output_tokens": 128000,
+     "max_prompt_tokens": 872000,
+     "vision": {
+      "max_prompt_image_size": 3145728,
+      "max_prompt_images": 1,
+      "supported_media_types": [
+       "image/jpeg",
+       "image/png",
+       "image/webp",
+       "image/gif",
+       "application/pdf"
+      ]
+     }
+    },
+    "object": "model_capabilities",
+    "supports": {
+     "parallel_tool_calls": true,
+     "reasoning_effort": [
+      "none",
+      "low",
+      "medium",
+      "high",
+      "xhigh",
+      "max"
+     ],
+     "streaming": true,
+     "structured_outputs": true,
+     "adaptive_thinking": "unsupported",
+     "vision": true,
+     "toolCalls": true,
+     "reasoningEffort": true
+    },
+    "tokenizer": "o200k_base",
+    "type": "chat"
+   },
+   "provider": {
+    "id": "copilot",
+    "label": "GitHub Copilot",
+    "kind": "copilot"
+   },
+   "policy": {
+    "state": "enabled"
+   },
+   "defaultReasoningEffort": "medium",
+   "supportedReasoningEfforts": [
+    "none",
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max"
+   ],
+   "vendor": "OpenAI",
+   "modelPickerCategory": "lightweight",
+   "modelPickerPriceCategory": "low"
+  },
+  {
+   "id": "odd",
+   "capabilities": "none"
+  }
+ ]
+}

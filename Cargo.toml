@@ -28,9 +28,11 @@ async-trait = "0.1"
 base64 = "0.23"
 bytes = "1"
 clap = { version = "4.6", features = ["derive"] }
+flate2 = "1"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 jiff = { version = "0.2", default-features = false, features = ["std"] }
 portable-pty = "0.9"
+reqwest = { version = "0.13", default-features = false }
 rusqlite = { version = "0.44", features = ["bundled"] }
 rustix = { version = "1", default-features = false, features = ["std"] }
 # Without `buffer-redux`, what is typed before the next line starts gets lost on Unix.
@@ -38,13 +40,14 @@ rustyline = { version = "19", default-features = false, features = ["buffer-redu
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = { version = "1", features = ["raw_value"] }
 sha2 = "0.11"
+tar = { version = "0.4", default-features = false }
 tempfile = "3"
 thiserror = "2"
 tokio = "1"
 tokio-tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
 tokio-util = "0.7"
 tracing = "0.1"
-tracing-subscriber = { version = "0.3", default-features = false, features = ["env-filter", "fmt", "std"] }
+tracing-subscriber = { version = "0.3", default-features = false }
 uuid = { version = "1", features = ["serde", "v7"] }
 vt100 = "0.18"
 windows-sys = "0.101"
