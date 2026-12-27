@@ -283,7 +283,12 @@ struct Walk<'a> {
 
 impl Blocks {
     fn parse(text: &str) -> Self {
-        let masked = mask_long_lines(text);
+        let mut masked = mask_long_lines(text);
+        // `[a]` can be a link because of a line `[a]: address` in any other section. Nobody would
+        // notice when that changes, so it's just a text.
+        if masked.contains("]:") {
+            masked = masked.replace("]:", "];").into();
+        }
         let starts: Vec<usize> = std::iter::once(0)
             .chain(text.match_indices('\n').map(|(at, _)| at + 1))
             .collect();

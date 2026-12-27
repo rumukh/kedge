@@ -10,6 +10,8 @@ use bytes::Bytes;
 use kedge_core::{blob::BlobId, id::PromptId};
 use serde::{Deserialize, Deserializer, Serialize, de::IgnoredAny};
 
+use crate::text::CHIP;
+
 /// What the user has written, from beginning to end.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -148,6 +150,9 @@ pub struct Draft {
     /// The waiting prompt that the user is changing while the rest waits.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) waiting: Option<Waiting>,
+    /// Other waiting prompts that the user has changed without sending that.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) left: Vec<Waiting>,
     /// Nobody has said yet what became of them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) sent: Vec<Outgoing>,
@@ -160,6 +165,9 @@ pub struct Draft {
 pub(crate) struct Waiting {
     /// How the app calls it.
     pub key: String,
+    /// What it said before the user has changed it.
+    #[serde(default)]
+    pub original: Prompt,
     pub prompt: Prompt,
     #[serde(default)]
     pub selection: Selection,
@@ -190,12 +198,14 @@ impl Draft {
     pub fn is_empty(&self) -> bool {
         self.prompt.parts.is_empty()
             && self.waiting.is_none()
+            && self.left.is_empty()
             && self.sent.is_empty()
             && self.unfinished.is_empty()
     }
 
     pub fn images(&self) -> impl Iterator<Item = &Image> {
-        let waiting = self.waiting.iter().map(|waiting| &waiting.prompt);
+        let waiting = self.waiting.iter().chain(&self.left);
+        let waiting = waiting.flat_map(|waiting| [&waiting.original, &waiting.prompt]);
         let sent = self.sent.iter().map(|sent| &sent.prompt);
         let prompts = std::iter::once(&self.prompt).chain(waiting).chain(sent);
         prompts.chain(&self.unfinished).flat_map(Prompt::images)
@@ -203,7 +213,8 @@ impl Draft {
 
     /// For the app to add their content after loading a draft.
     pub fn images_mut(&mut self) -> impl Iterator<Item = &mut Image> {
-        let waiting = self.waiting.iter_mut().map(|waiting| &mut waiting.prompt);
+        let waiting = self.waiting.iter_mut().chain(&mut self.left);
+        let waiting = waiting.flat_map(|waiting| [&mut waiting.original, &mut waiting.prompt]);
         let sent = self.sent.iter_mut().map(|sent| &mut sent.prompt);
         let prompts = std::iter::once(&mut self.prompt).chain(waiting).chain(sent);
         let prompts = prompts.chain(&mut self.unfinished);
@@ -211,10 +222,20 @@ impl Draft {
     }
 }
 
+/// With the cursor at the end.
 impl From<Prompt> for Draft {
     fn from(prompt: Prompt) -> Self {
+        let lengths = prompt.parts.iter().map(|part| match part {
+            Part::Text(text) => text.len(),
+            _ => CHIP.len_utf8(),
+        });
+        let end = lengths.sum();
         Self {
             prompt,
+            selection: Selection {
+                anchor: end,
+                head: end,
+            },
             ..Self::default()
         }
     }
@@ -273,9 +294,16 @@ mod tests {
             selection: Selection { anchor: 0, head: 4 },
             waiting: Some(Waiting {
                 key: "w".into(),
+                original: "waiting".into(),
                 prompt: "changed".into(),
                 selection: Selection { anchor: 1, head: 1 },
             }),
+            left: vec![Waiting {
+                key: "x".into(),
+                original: "x".into(),
+                prompt: "y".into(),
+                selection: Selection::default(),
+            }],
             sent: vec![Outgoing {
                 id: PromptId(uuid::Uuid::nil()),
                 replaces: Some("v".into()),
@@ -289,7 +317,10 @@ mod tests {
             r#"{"image":{"blob":"ab12","media_type":"image/png","width":640,"height":480,"name":"shot.png"}},"#,
             r#"{"session":{"id":"7","title":"Fix it"}},{"pasted":"log"}],"#,
             r#""selection":{"anchor":0,"head":4},"#,
-            r#""waiting":{"key":"w","prompt":[{"text":"changed"}],"selection":{"anchor":1,"head":1}},"#,
+            r#""waiting":{"key":"w","original":[{"text":"waiting"}],"prompt":[{"text":"changed"}],"#,
+            r#""selection":{"anchor":1,"head":1}},"#,
+            r#""left":[{"key":"x","original":[{"text":"x"}],"prompt":[{"text":"y"}],"#,
+            r#""selection":{"anchor":0,"head":0}}],"#,
             r#""sent":[{"id":"00000000-0000-0000-0000-000000000000","replaces":"v","#,
             r#""prompt":[{"text":"sent"}]}],"unfinished":[[{"text":"see"}]]}"#
         );
@@ -311,13 +342,16 @@ mod tests {
         let prompt = Prompt {
             parts: vec![Part::Image(image()), "x".into()],
         };
+        let waiting = Waiting {
+            key: String::new(),
+            original: prompt.clone(),
+            prompt: prompt.clone(),
+            selection: Selection::default(),
+        };
         let mut draft = Draft {
             prompt: prompt.clone(),
-            waiting: Some(Waiting {
-                key: String::new(),
-                prompt: prompt.clone(),
-                selection: Selection::default(),
-            }),
+            waiting: Some(waiting.clone()),
+            left: vec![waiting],
             sent: vec![Outgoing {
                 id: PromptId::new(),
                 replaces: None,
@@ -326,7 +360,7 @@ mod tests {
             unfinished: vec![prompt],
             ..Draft::default()
         };
-        assert_eq!(draft.images().count(), 4);
+        assert_eq!(draft.images().count(), 7);
         for image in draft.images_mut() {
             image.content = None;
         }

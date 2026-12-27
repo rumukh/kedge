@@ -208,6 +208,23 @@ pub async fn test(subject: &mut Subject, cx: &mut AsyncApp) {
     subject.compare("what other programs get", &text(), "one\r\ntwo");
     subject.clear(cx).await;
 
+    // An indentation is something, too.
+    subject.key("space", cx).await;
+    subject.key("space", cx).await;
+    subject.key("ctrl-a", cx).await;
+    subject.key("ctrl-x", cx).await;
+    subject.settle(cx).await;
+    subject.compare("spaces for other programs", &text(), "  ");
+    subject.key("ctrl-v", cx).await;
+    subject.wait_for("spaces", "  ", cx).await;
+    subject.clear(cx).await;
+    copy(&[plain("\t")]);
+    subject.key("ctrl-v", cx).await;
+    subject
+        .wait_for("a tab from another program", "\t", cx)
+        .await;
+    subject.clear(cx).await;
+
     let html = (format("HTML Format"), page("a <b>bold</b> word"));
     copy(&[plain("a bold word"), html.clone()]);
     subject.key("ctrl-v", cx).await;

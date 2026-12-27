@@ -218,10 +218,10 @@ The typing test showed what GPUI needs on Windows to stay fast:
 - **Nothing that was typed gets lost.** A sent prompt stays in the saved draft until the host has it. After a crash it's sent again with the same ID, which the host accepts only once. If it can't be sent, it goes back into the editor.
 - **The user never waits.** Lists, pasted content and images arrive in their place when they're ready, and typing goes on meanwhile. A prompt leaves when everything that belongs to it is there.
 - **Shortcuts work with every keyboard layout.** If a layout has other letters than Latin ones, the place of the key counts.
-- **Speed:** with 100,000 characters, it takes 1.9 ms from a key press until the frame is ready for the GPU, p99 3.1 ms. In a single line of that length, it's 4.2 and 5.6 ms. gpui-kit's own text area needs 40 and 74 ms. That was a release build on a busy PC, see `examples/speed.rs`.
+- **Speed:** with 100,000 characters, it takes 1.9 ms from a key press until the frame is ready for the GPU, p99 3.0 ms. In a single line of that length, it's 4.2 and 5.8 ms. gpui-kit's own text area needs 41 and 72 ms. While a reply streams, the editor adds 1 ms to a frame, p99 below 2 ms. That was a release build on a busy PC, see `examples/speed.rs`.
 - **None of this needs the screen.** Pictures, measurements and tests with real keys use a desktop that Windows never shows.
 
-Still missing: moving selected text with the mouse, the text itself for screen readers, and spell checking.
+Still missing: moving selected text with the mouse, going through the text with a screen reader, and spell checking.
 
 ## Importing Copilot sessions
 

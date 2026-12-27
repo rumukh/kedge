@@ -128,6 +128,11 @@ impl Chip {
         self.to_part().is_none()
     }
 
+    /// Whether it stands for this image. All copies of it share the same one.
+    pub fn is(&self, picture: &Picture) -> bool {
+        matches!(self, Self::Image(own) if std::ptr::eq(own.as_ref(), picture))
+    }
+
     /// What the chip says.
     pub fn label(&self) -> &str {
         match self {
@@ -258,6 +263,14 @@ impl Fragment {
     /// Whether an image is still missing.
     pub fn is_loading(&self) -> bool {
         self.chips.iter().any(Chip::is_loading)
+    }
+
+    /// Whether all images were read, so that it can be sent as it is.
+    pub fn is_complete(&self) -> bool {
+        !self
+            .chips
+            .iter()
+            .any(|chip| chip.is_loading() || chip.is_lost())
     }
 
     /// Whether there's nothing but spaces and empty lines.

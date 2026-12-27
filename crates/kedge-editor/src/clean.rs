@@ -68,15 +68,29 @@ fn is_variation_selector(character: char) -> bool {
     matches!(character, '\u{fe00}'..='\u{fe0f}' | '\u{e0100}'..='\u{e01ef}')
 }
 
-/// What follows a command to a terminal, such as the colour of the text after it.
+/// What follows a command to a terminal, such as the colour of the text after it. If the command
+/// has no end, it stays, because it could be anything.
 fn after_escape_sequence(rest: &str) -> &str {
-    let end = match rest.as_bytes().first() {
-        Some(b'[') => rest[1..].find(|c| matches!(c, '@'..='~')).map(|at| at + 2),
+    let end = match rest.as_bytes() {
+        [b'[', ..] => {
+            let end = 1 + rest[1..].find(|c| !matches!(c, ' '..='?')).unwrap_or(0);
+            matches!(rest.as_bytes().get(end), Some(b'@'..=b'~')).then_some(end + 1)
+        }
         // A title or a link. It ends with a bell or with another escape character and `\`.
-        Some(b']') => rest.find('\u{7}').map(|at| at + 1),
-        _ => Some(0),
+        [b']' | b'P' | b'^' | b'_', ..] => {
+            let end = rest.find(['\u{7}', '\u{1b}', '\n', '\r']);
+            end.and_then(|end| match &rest.as_bytes()[end..] {
+                [7, ..] => Some(end + 1),
+                [0x1b, b'\\', ..] => Some(end + 2),
+                _ => None,
+            })
+        }
+        // Another set of characters.
+        [b'(' | b')', b'0'..=b'9' | b'A'..=b'Z', ..] => Some(2),
+        [b'=' | b'>' | b'7' | b'8', ..] => Some(1),
+        _ => None,
     };
-    end.map_or(rest, |end| &rest[end..])
+    &rest[end.unwrap_or(0)..]
 }
 
 #[cfg(test)]
@@ -124,6 +138,16 @@ mod tests {
             clean("\u{1b}[1;31merror\u{1b}[0m: \u{1b}]0;title\u{7}no"),
             "error: no"
         );
+        assert_eq!(
+            clean(
+                "\u{1b}]8;;http://a\u{1b}\\link\u{1b}]8;;\u{1b}\\ text \u{1b}]0;title\u{7}\
+                 \u{1b}(B\u{1b}[m\u{1b}[?25hend"
+            ),
+            "link text end"
+        );
+        // Without an end, nobody knows what belongs to it.
         assert_eq!(clean("cut off\u{1b}["), "cut off[");
+        assert_eq!(clean("\u{1b}[3\nnext"), "[3\nnext");
+        assert_eq!(clean("\u{1b}]0;title\nnext\u{7}"), "]0;title\nnext");
     }
 }

@@ -284,6 +284,7 @@ impl Editor {
     ) -> Vec<AnyElement> {
         let row_height = self.field.shaper().row_height();
         let mut elements = Vec::new();
+        self.previews.start_frame();
         for shown in rows {
             for item in &shown.row.items {
                 if !matches!(item.what, What::Chip) {

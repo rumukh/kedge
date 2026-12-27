@@ -143,7 +143,7 @@ impl System for Windows {
 }
 
 /// After this time, the user learns what they're waiting for.
-const PATIENCE: Duration = Duration::from_millis(400);
+pub const PATIENCE: Duration = Duration::from_millis(400);
 /// After this time, nothing will come any more.
 const LONGEST: Duration = Duration::from_secs(10);
 
@@ -194,7 +194,7 @@ impl Editor {
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(PATIENCE).await;
             let _ = this.update(cx, |this, cx| {
-                if this.field.document().marked(mark).is_some() {
+                if this.field.is_pasting(mark) {
                     this.field.notify(WAITING);
                     cx.notify();
                 }

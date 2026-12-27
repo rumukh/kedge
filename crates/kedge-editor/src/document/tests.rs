@@ -55,6 +55,11 @@ fn numbers_below_a_new_item_go_up() {
     );
     // Someone who numbers everything with 1 wants to keep it like that.
     check("1. a‸\n1. b", Document::new_line, "1. a\n2. ‸\n1. b");
+    check(
+        "08. a‸\n09. b\n10. c\n12. d",
+        Document::new_line,
+        "08. a\n09. ‸\n10. b\n11. c\n12. d",
+    );
 }
 
 #[test]
@@ -157,8 +162,42 @@ fn bold_text_can_be_switched_on_and_off() {
         ("**«a**\n\n- **b»**", "«a\n\n- b»"),
         ("*«a»*", "***«a»***"),
         ("« »", "« »"),
+        // In code, these would only be signs.
+        ("«a\n```\nb\n```»", "**«a»**\n```\nb\n```"),
+        ("```\n«b»\n```", "```\n«b»\n```"),
+        ("```\nb ‸\n```", "```\nb ‸\n```"),
     ] {
         check(before, bold, after);
+    }
+}
+
+/// Otherwise the window would freeze for seconds with a few thousand lines.
+#[test]
+fn many_lines_are_one_change() {
+    type Command = fn(&mut Document);
+    let bold: Command = |document| document.toggle(Style::STRONG);
+    let new_item: Command = |document| {
+        document.move_to(4);
+        document.new_line();
+    };
+    let lines = |line: &dyn Fn(usize) -> String| (1..=50).map(line).collect::<String>();
+    let text = lines(&|number| format!("line {number}\n"));
+    let code = lines(&|number| format!("    line {number}\n"));
+    let list = lines(&|number| format!("{number}. a\n"));
+    for (text, command) in [
+        (&text, Document::indent as Command),
+        (&code, Document::outdent),
+        (&text, bold),
+        (&list, new_item),
+    ] {
+        let mut document = document(text);
+        document.select_all();
+        document.take_damage();
+        command(&mut document);
+        assert_ne!(document.text().as_str(), text);
+        assert!(document.take_damage().len() <= 2, "{text}");
+        assert!(document.undo());
+        assert_eq!(document.text().as_str(), text);
     }
 }
 
@@ -198,6 +237,29 @@ fn undo_takes_back_words() {
     assert_eq!(states, ["fix it.\nOk‸", "fix it.\n‸", "fix ‸", "‸"]);
     while document.redo() {}
     assert_eq!(marked(&document), "fix it.\nOk‸");
+}
+
+#[test]
+fn undo_takes_back_what_an_input_method_gave_at_once() {
+    let states = |words: &[&str]| {
+        let mut document = Document::default();
+        for word in words {
+            document.compose(word, None);
+            document.commit(word);
+        }
+        let mut states = Vec::new();
+        while document.undo() {
+            states.push(marked(&document));
+        }
+        states
+    };
+    assert_eq!(
+        states(&["今日は", "天気が", "いい"]),
+        ["今日は天気が‸", "今日は‸", "‸"]
+    );
+    // In Korean, it gives one syllable at a time, but there are spaces between the words.
+    assert_eq!(states(&["한", "국", "어"]), ["‸"]);
+    assert_eq!(states(&["caf", "é"]), ["‸"]);
 }
 
 #[test]
@@ -257,14 +319,37 @@ fn a_letter_before_a_loose_accent_becomes_one_character_with_it() {
 
 #[test]
 fn something_can_be_put_above_the_rest() {
-    let above = |document: &mut Document| document.insert_above(Fragment::from_text("x"));
+    let above =
+        |document: &mut Document| _ = document.insert_paragraph(0, Fragment::from_text("x"));
     check("a‸b", above, "x\n\na‸b");
     check("‸", above, "x‸");
     check(
         "a«b»",
-        |document| document.insert_above(Fragment::from_text("x\n")),
+        |document| _ = document.insert_paragraph(0, Fragment::from_text("x\n")),
         "x\n\na«b»",
     );
+}
+
+#[test]
+fn paragraphs_can_be_put_one_below_the_other() {
+    for (before, after) in [("‸", "x\n\ny‸"), ("a‸b", "x\n\ny\n\na‸b")] {
+        let mut document = document(before);
+        let end = document.insert_paragraph(0, Fragment::from_text("x"));
+        document.insert_paragraph(end, Fragment::from_text("y"));
+        assert_eq!(marked(&document), after);
+    }
+}
+
+#[test]
+fn a_document_brings_along_what_still_has_to_be_pasted_into_it() {
+    let mut document = document("a‸b");
+    let mut other = super::Document::new(&Fragment::from_text("xy"), Selection::default());
+    other.move_to(1);
+    let mark = other.mark();
+    document.put_above(other);
+    assert_eq!(marked(&document), "xy\n\na‸b");
+    document.fill(mark, Fragment::from_text("NEW"));
+    assert_eq!(marked(&document), "xNEWy\n\na‸b");
 }
 
 #[test]
@@ -299,7 +384,7 @@ fn nothing_interrupts_an_input_method_with_a_loss() {
         |document: &mut Document| document.move_to(0),
         |document: &mut Document| document.finish_composition(),
         |document: &mut Document| document.select_all(),
-        |document: &mut Document| document.insert_above(Fragment::from_text("x")),
+        |document: &mut Document| _ = document.insert_paragraph(0, Fragment::from_text("x")),
     ] {
         let mut document = document("a‸");
         document.compose("ㅎ", None);
@@ -340,6 +425,34 @@ fn what_arrives_late_still_gets_to_its_place() {
         document.fill(mark, Fragment::from_text("again"));
         assert_eq!(marked(&document), after, "{before:?}");
     }
+}
+
+#[test]
+fn several_pastes_stay_in_their_order() {
+    for (before, after) in [("a‸b", "aONETWO‸b"), ("a«b»c", "aONETWO‸c")] {
+        for is_first_late in [false, true] {
+            let mut document = document(before);
+            let one = (document.mark(), Fragment::from_text("ONE"));
+            let two = (document.mark(), Fragment::from_text("TWO"));
+            let (early, late) = if is_first_late {
+                (two, one)
+            } else {
+                (one, two)
+            };
+            document.fill(early.0, early.1);
+            document.fill(late.0, late.1);
+            assert_eq!(marked(&document), after, "{is_first_late}");
+        }
+    }
+}
+
+#[test]
+fn a_paste_isnt_glued_to_what_comes_above() {
+    let mut document = document("‸a");
+    let mark = document.mark();
+    document.insert_paragraph(0, Fragment::from_text("x"));
+    document.fill(mark, Fragment::from_text("NEW"));
+    assert_eq!(marked(&document), "x\n\nNEW‸a");
 }
 
 #[test]
@@ -402,7 +515,11 @@ fn act(document: &mut Document, random: &mut Random) {
         20 => {
             document.redo();
         }
-        21 => document.insert_above(random_chip(random)),
+        21 => {
+            let index = random.below(document.text().line_count());
+            let at = document.text().line_start(index);
+            document.insert_paragraph(at, random_chip(random));
+        }
         _ => {
             let anchor = random.position_in(&text);
             let head = random.below(text.len() + 9);

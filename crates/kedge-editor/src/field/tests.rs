@@ -631,6 +631,59 @@ fn what_the_user_has_changed_survives_the_waiting_prompt() {
 }
 
 #[test]
+fn the_user_learns_that_changes_werent_sent() {
+    let mut field = field("‸");
+    field.change("7".into(), "seven".into());
+    field.change("8".into(), "eight".into());
+    assert_eq!(field.notice(), None);
+    field.type_text("!");
+    field.change("7".into(), "seven".into());
+    assert_eq!(field.notice(), Some(LEFT));
+    field.run(Command::Escape);
+    assert_eq!(field.notice(), None);
+}
+
+#[test]
+fn a_paste_for_another_text_holds_up_nothing() {
+    let mut field = field("a‸");
+    let mark = field.start_paste();
+    field.change("7".into(), "waiting".into());
+    field.take_events();
+    field.paste(mark, plain("X"), false);
+    assert_eq!(field.take_events(), [Event::Changed]);
+    field.stop_changing();
+    assert_eq!(text(&field), "aX‸");
+    field.run(Command::Enter);
+    assert_eq!(sent(&mut field)[0].prompt, "aX".into());
+}
+
+#[test]
+fn only_what_the_user_has_seen_is_sent() {
+    let mut old = field("old‸");
+    let mut field = field("‸");
+    let mark = field.start_paste();
+    field.run(Command::Enter);
+    field.restore(old.draft());
+    field.paste(mark, plain("X"), false);
+    assert_eq!(sent(&mut field), []);
+    assert_eq!(text(&field), "old\n\nX‸");
+    old.run(Command::Enter);
+}
+
+#[test]
+fn a_click_never_sends() {
+    let mut field = field("a‸");
+    let mark = field.start_paste();
+    field.run(Command::Enter);
+    field.set_obstacle(Some("Not connected.".into()));
+    field.paste(mark, plain("X"), false);
+    assert_eq!(field.notice(), Some("Not connected."));
+    field.set_obstacle(None);
+    field.press(0., 0., 1, false);
+    assert_eq!(sent(&mut field), []);
+}
+
+#[test]
 fn the_app_learns_about_every_change_once() {
     let mut field = field("a‸");
     field.type_text("b");
@@ -684,10 +737,15 @@ fn an_image_can_be_sent_before_it_was_read() {
     field.insert_chips(vec![Chip::Image(picture.clone())]);
     field.run(Command::Enter);
     assert_eq!(sent(&mut field), []);
+    assert!(field.is_leaving());
+    // An input method can show its preview for as long as the user thinks.
+    field.compose("に", None);
     picture.arrived(Some(image()));
-    field.pictures_arrived();
+    assert!(field.picture_arrived(&picture));
     let expected = vec![Part::Text("a ".into()), Part::Image(image())];
     assert_eq!(sent(&mut field)[0].prompt.parts, expected);
+    assert!(!field.is_leaving());
+    assert!(!field.picture_arrived(&Picture::loading(None)));
 }
 
 #[test]
@@ -697,10 +755,20 @@ fn a_prompt_isnt_sent_without_its_image() {
     field.insert_chips(vec![Chip::Image(picture.clone())]);
     field.run(Command::Enter);
     picture.arrived(None);
-    field.pictures_arrived();
+    field.picture_arrived(&picture);
     assert_eq!(sent(&mut field), []);
     assert_eq!(text(&field), "a  ‸");
-    assert_eq!(field.notice(), Some("An image couldn't be read."));
+    assert_eq!(field.notice(), Some(UNREADABLE));
+
+    // Undo brings its chip back, and that one can't be sent either.
+    field.run(Command::Undo);
+    field.run(Command::Undo);
+    assert!(text(&field).contains('\u{fffc}'));
+    field.run(Command::Enter);
+    assert_eq!(sent(&mut field), []);
+    assert_eq!(field.notice(), Some(UNREADABLE));
+    field.run(Command::Enter);
+    assert_eq!(sent(&mut field)[0].prompt, "a".into());
 }
 
 #[test]
@@ -810,9 +878,9 @@ fn everything_works_in_any_order() {
                 }
                 19 => {
                     if let Some(picture) = unread.pop() {
-                        picture.arrived(None);
+                        picture.arrived((random.below(2) == 0).then(image));
+                        field.picture_arrived(&picture);
                     }
-                    field.pictures_arrived();
                 }
                 20 => {
                     field.type_text(random.one_of(&["@", "/", " @a"]));
@@ -821,7 +889,11 @@ fn everything_works_in_any_order() {
                         field.answer(id, suggestions, random.below(2) == 0);
                     }
                 }
-                21 => field.change(random.one_of(&["1", "2"]).into(), "waiting".into()),
+                21 => match random.below(4) {
+                    0 => field.stop_changing(),
+                    1 => field.stopped_waiting("It was sent.".into()),
+                    _ => field.change(random.one_of(&["1", "2"]).into(), "waiting".into()),
+                },
                 22 => field.restore(field.draft()),
                 _ => {
                     size = (
@@ -864,29 +936,49 @@ fn everything_works_in_any_order() {
             }
         }
 
-        let draft = field.draft();
-        let waiting = draft.waiting.iter().map(|waiting| &waiting.prompt);
-        let mut prompts = waiting.chain(&draft.unfinished).chain([&draft.prompt]);
-        if prompts.any(|prompt| Fragment::from_prompt(prompt).to_prompt() != *prompt) {
-            // Characters that were typed one by one can be too many together.
-            continue;
+        check_restart(&field.draft());
+
+        // Once everything has arrived, nothing holds up the next prompt.
+        for mark in marks {
+            field.paste(mark, plain("x"), false);
         }
-        let saved = serde_json::to_string(&draft).unwrap();
-        let mut restored = Field::new(Font::default());
-        restored.restore(serde_json::from_str(&saved).unwrap());
-        assert_eq!(sent(&mut restored), draft.sent);
-        let mut again = restored.draft();
-        if !draft.unfinished.is_empty() {
-            let text = again.prompt.plain_text();
-            for prompt in draft.unfinished.iter().chain([&draft.prompt]) {
-                assert!(
-                    text.contains(&prompt.plain_text()),
-                    "{prompt:?} in {text:?}"
-                );
-            }
-            (again.prompt, again.selection) = (draft.prompt.clone(), draft.selection);
-            again.unfinished = draft.unfinished.clone();
+        for picture in unread {
+            picture.arrived(Some(image()));
+            field.picture_arrived(&picture);
         }
-        assert_eq!(again, draft);
+        field.type_text("!");
+        field.take_events();
+        for _ in 0..2 {
+            // The first time, an image may be missing that undo has brought back.
+            field.run(Command::Send);
+        }
+        assert!(!sent(&mut field).is_empty() && !field.is_leaving());
     }
+}
+
+/// Nothing gets lost if the app ends now and starts again.
+#[track_caller]
+fn check_restart(draft: &Draft) {
+    let waiting = draft.waiting.iter().chain(&draft.left);
+    let waiting = waiting.map(|waiting| &waiting.prompt);
+    let mut prompts = waiting.chain(&draft.unfinished).chain([&draft.prompt]);
+    if prompts.any(|prompt| Fragment::from_prompt(prompt).to_prompt() != *prompt) {
+        // Characters that were typed one by one can be too many together.
+        return;
+    }
+    let saved = serde_json::to_string(draft).unwrap();
+    let mut restored = Field::new(Font::default());
+    restored.restore(serde_json::from_str(&saved).unwrap());
+    assert_eq!(sent(&mut restored), draft.sent);
+    let mut again = restored.draft();
+    if !draft.unfinished.is_empty() {
+        let text = again.prompt.plain_text();
+        for prompt in draft.unfinished.iter().chain([&draft.prompt]) {
+            let part = prompt.plain_text();
+            assert!(text.contains(&part), "{part:?} in {text:?}");
+        }
+        (again.prompt, again.selection) = (draft.prompt.clone(), draft.selection);
+        again.unfinished = draft.unfinished.clone();
+    }
+    assert_eq!(again, *draft);
 }

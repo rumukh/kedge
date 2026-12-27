@@ -18,11 +18,14 @@ use super::{
     clipboard::{Content, System, Text, answered},
     *,
 };
+use kedge_core::blob::BlobId;
+
 use crate::{
     content::{Image, Outgoing, Part},
+    fragment::{Chip, Picture},
     layout::{Face, Shaper as _},
     suggest::{Choice, Query},
-    testing::{Random, rounds},
+    testing::{Random, image, rounds},
 };
 
 fn text_system() -> Arc<dyn PlatformTextSystem> {
@@ -548,6 +551,80 @@ fn a_pasted_image_becomes_a_chip() {
     let source = crate::images::Source::File("broken".into());
     slow.answer(&mut test, Content::Image(source));
     assert_eq!(test.text(), " |");
+}
+
+#[test]
+fn an_image_arrives_even_if_the_editor_that_reads_it_is_gone() {
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("good.png");
+    std::fs::write(&path, png()).unwrap();
+    let mut test = open("see");
+    let mut chip = None;
+    test.cx.update(|window, cx| {
+        // That of another session, from where the user has copied the chip.
+        let other = cx.new(|cx| Editor::new(window, cx));
+        chip = Some(other.update(cx, |editor, cx| editor.chip_for(file(&path), cx)));
+    });
+    let chips = vec![chip.unwrap()];
+    test.cx.update(|_, cx| {
+        test.editor.update(cx, |editor, cx| {
+            editor.field.insert_chips(chips);
+            editor.send(cx);
+        });
+    });
+    assert_eq!(test.sent(), []);
+    assert_eq!(test.text(), "|");
+    test.cx.run_until_parked();
+    let prompt = test.sent().remove(0).prompt;
+    assert!(matches!(&prompt.parts[1], Part::Image(_)), "{prompt:?}");
+}
+
+#[test]
+fn the_user_learns_that_a_prompt_waits_for_its_image() {
+    let mut test = open("see");
+    let picture = Arc::new(Picture::loading(None));
+    let chips = vec![Chip::Image(picture.clone())];
+    test.update(|editor, _, _| editor.field.insert_chips(chips));
+    test.keys("enter");
+    let notice =
+        |test: &mut Test| test.update(|editor, _, _| editor.field.notice().map(str::to_owned));
+    assert_eq!(notice(&mut test), None);
+    test.wait(500);
+    assert_eq!(notice(&mut test).as_deref(), Some(LEAVING));
+    picture.arrived(Some(image()));
+    test.update(|editor, _, cx| editor.picture_arrived(&picture, cx));
+    assert_eq!(notice(&mut test), None);
+    assert_eq!(test.sent().len(), 1);
+}
+
+/// Otherwise they would push each other out, and be made again and again.
+#[test]
+fn all_previews_in_view_are_kept() {
+    let mut test = open("");
+    let images = (0..30).map(|number| {
+        Part::Image(Image {
+            blob: BlobId(number.to_string()),
+            content: Some(png().into()),
+            ..image()
+        })
+    });
+    let prompt = Prompt {
+        parts: images.collect(),
+    };
+    test.update(|editor, _, cx| editor.restore(prompt.into(), cx));
+    let count = |test: &mut Test| test.update(|editor, _, _| editor.previews.count());
+    assert_eq!(count(&mut test), 30);
+    // The others can go when new ones come.
+    test.keys("ctrl-a backspace");
+    let one = Prompt {
+        parts: vec![Part::Image(Image {
+            content: Some(png().into()),
+            blob: BlobId("new".into()),
+            ..image()
+        })],
+    };
+    test.update(|editor, _, cx| editor.restore(one.into(), cx));
+    assert_eq!(count(&mut test), 20);
 }
 
 #[test]

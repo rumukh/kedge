@@ -129,6 +129,98 @@ fn tables() {
 }
 
 #[test]
+fn tables_that_only_put_things_into_their_places() {
+    check(
+        "<table><tr><td><b>Name</b></td></tr><tr><td>Alice</td></tr><tr><td>Bob</td></tr></table>",
+        "**Name**\nAlice\nBob",
+    );
+    check(
+        "<p>Hi <b>Bob</b></p><table cellspacing='0'><tr><td><p>One</p><p>Two</p></td></tr></table>",
+        "Hi **Bob**\n\nOne\n\nTwo",
+    );
+    check(
+        "<table><tr><td>Logo</td><td><p>One</p><ul><li>a</li><li>b</li></ul></td></tr></table>",
+        "Logo\n\nOne\n\n- a\n- b",
+    );
+    // Here, it's a table that somebody wants to read.
+    check(
+        "<table border='1'><tr><td>a</td><td><p>One</p><p>Two</p></td></tr></table>",
+        "| a | One Two |\n| --- | --- |",
+    );
+}
+
+#[test]
+fn code_in_tables() {
+    // Pygments puts all numbers into one cell and all of the code into the next one.
+    let code = "```\ndef foo(bar: List[int]):\n    pass\n```";
+    check(
+        "<table class='highlighttable'><tr><td class='linenos'><div><pre>1\n2</pre></div></td>\
+         <td class='code'><div><pre><span></span><span class='k'>def</span> foo(bar: List[int]):\n    \
+         <span class='k'>pass</span>\n</pre></div></td></tr></table>",
+        code,
+    );
+    // Other pages have a row for each line.
+    let mono = "font-family: ui-monospace, monospace; white-space-collapse: preserve";
+    let line = |number: &str, code: &str| {
+        format!(
+            "<tr><td class='num'>{number}</td><td class='num'>{number}</td>\
+             <td class='code'><span style='{mono}'>{code}</span></td></tr>"
+        )
+    };
+    let lines = [
+        line("1", "def foo(bar: List[int]):"),
+        line("2", "    <b>pass</b>"),
+    ];
+    check(
+        &format!("<table><tbody>{}</tbody></table>", lines.concat()),
+        code,
+    );
+    let lines = [
+        line("1", "a = 1"),
+        line("2", ""),
+        line("3", "42"),
+        "<tr><td colspan='3'><p>Why <i>pass</i>?</p></td></tr>".into(),
+        line("4", "b"),
+    ]
+    .concat();
+    check(
+        &format!("<table><tbody>{lines}</tbody></table>"),
+        "```\na = 1\n\n42\n```\n\nWhy *pass*?\n\n```\nb\n```",
+    );
+    // Before and after, one next to the other.
+    check(
+        "<table><tr><th>Before</th><th>After</th></tr>\
+         <tr><td><pre>a\n  b</pre></td><td><pre>c\n  d</pre></td></tr></table>",
+        "Before\nAfter\n\n```\na\n  b\n```\n\n```\nc\n  d\n```",
+    );
+    // Names in a table are something else.
+    check(
+        "<table><tr><th>Name</th><th>Type</th></tr><tr><td><code>--a</code></td><td>Vec&lt;T&gt;</td>\
+         </tr><tr><td><code>--b</code></td><td></td></tr></table>",
+        "| Name | Type |\n| --- | --- |\n| `--a` | Vec\\<T\\> |\n| `--b` |  |",
+    );
+}
+
+#[test]
+fn nothing_on_a_page_is_overlooked() {
+    check(
+        "<p><b>Steps</b></p><ul><div><li>one</li><li>two</li></div>and <i>more</i><p>end</p></ul>",
+        "**Steps**\n\n- one\n- two\n  and *more*\n\n  end",
+    );
+    check(
+        "<h2><button>Is it free?</button></h2><p>Yes</p><button>Copy</button>",
+        "## Is it free?\n\nYes",
+    );
+    check(
+        "<table><caption>Sizes</caption><tr><th>a</th><th>b</th></tr></table>",
+        "Sizes\n\n| a | b |\n| --- | --- |",
+    );
+    // This is too much. The plain text has everything.
+    let html = format!("<p><b>a</b></p>{}deep", "<div>".repeat(200));
+    assert_eq!(to_markdown(&html), None);
+}
+
+#[test]
 fn excel() {
     let sheet = |rows: &str| {
         format!(
@@ -265,6 +357,9 @@ fn deep_nesting_does_no_harm() {
     to_markdown(&html);
     let html = "<ul><li>".repeat(5_000) + "a";
     to_markdown(&html);
+    // Whoever reads each table twice needs years for this one.
+    let html = "<table><tr><td>".repeat(35) + "<b>a</b>";
+    check(&html, "**a**");
 }
 
 /// Whatever comes: nothing panics, and no letter gets lost or is made up.
@@ -284,6 +379,12 @@ fn random_pages_keep_their_text() {
         "blockquote",
         "span",
         "em",
+        "table",
+        "tr",
+        "td",
+        "td",
+        "th",
+        "pre",
     ];
     let mut random = Random::new(31);
     for _ in 0..rounds(3_000) {
@@ -316,12 +417,18 @@ fn random_pages_keep_their_text() {
                 }
             }
         }
+        let blocks = read(&parse(&html));
+        assert_eq!(letters_of(&blocks), expected.len(), "{html}");
         if let Some(markdown) = to_markdown(&html) {
-            let letters: String = markdown.chars().filter(char::is_ascii_lowercase).collect();
-            // Lists only have items, so browsers wouldn't show other text in them in order.
-            if !html.contains("<ul>") && !html.contains("<ol>") {
-                assert_eq!(letters, expected, "{html}\n{markdown}");
+            let letters = markdown.chars().filter(char::is_ascii_lowercase);
+            let mut letters: Vec<char> = letters.collect();
+            let mut expected: Vec<char> = expected.chars().collect();
+            if html.contains("<t") {
+                // What's in the wrong place of a table comes before it.
+                letters.sort_unstable();
+                expected.sort_unstable();
             }
+            assert_eq!(letters, expected, "{html}\n{markdown}");
         }
     }
 }

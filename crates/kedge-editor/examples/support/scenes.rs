@@ -39,7 +39,7 @@ fn scene(name: &'static str, prompt: impl Into<Prompt>) -> Scene {
     Scene {
         name,
         mode: ThemeMode::Light,
-        height: 330.,
+        height: 180.,
         prompt: prompt.into(),
         typed: "",
         keys: &[],
@@ -126,12 +126,12 @@ fn picture() -> Image {
 fn scenes() -> Vec<Scene> {
     vec![
         Scene {
-            height: 470.,
+            height: 392.,
             ..scene("light", TEXT)
         },
         Scene {
             mode: ThemeMode::Dark,
-            height: 470.,
+            height: 392.,
             ..scene("dark", TEXT)
         },
         scene("chips", chips()),
@@ -142,15 +142,19 @@ fn scenes() -> Vec<Scene> {
         Scene {
             typed: "Look at @main",
             keys: &["down"],
-            height: 420.,
+            height: 376.,
             ..scene("list", "")
         },
         Scene {
             mode: ThemeMode::Dark,
             typed: "/re",
+            height: 238.,
             ..scene("commands", "")
         },
-        scene("languages", LANGUAGES),
+        Scene {
+            height: 200.,
+            ..scene("languages", LANGUAGES)
+        },
         Scene {
             keys: &[
                 "ctrl-home",
@@ -159,21 +163,17 @@ fn scenes() -> Vec<Scene> {
                 "ctrl-shift-down",
                 "ctrl-shift-right",
             ],
-            height: 470.,
+            height: 392.,
             ..scene("selection", TEXT)
         },
         Scene {
             is_waiting: true,
             ..scene("waiting", "Then run the tests **again**.")
         },
-        Scene {
-            height: 200.,
-            ..scene("empty", "")
-        },
+        scene("empty", ""),
         Scene {
             typed: "Done.",
             keys: &["enter"],
-            height: 200.,
             ..scene("obstacle", "")
         },
     ]

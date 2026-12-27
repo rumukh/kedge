@@ -13,7 +13,7 @@ use crate::{
     content::{Draft, Outgoing, Prompt},
     desk::Desk,
     document::{Document, DocumentId, Mark},
-    fragment::{Chip, Fragment},
+    fragment::{Chip, Fragment, Picture},
     layout::{Caret, Hit, Layout, Location, Shaper, Source, Visible},
     markdown::{Kind, Style},
     suggest::{Query, Suggestion, Suggestions},
@@ -321,7 +321,7 @@ impl<S: Shaper> Field<S> {
             Command::Tab if document.can_indent() => document.indent(),
             Command::ShiftTab if document.can_indent() => document.outdent(),
             Command::Tab | Command::ShiftTab => return false,
-            Command::Escape => return self.leave_waiting(),
+            Command::Escape => return self.stop_changing_now(),
             Command::DeleteBack => document.delete_back(),
             Command::DeleteForward => document.delete_forward(),
             Command::DeleteWordBack => document.delete_word_back(),
@@ -719,17 +719,25 @@ impl<S: Shaper> Field<S> {
     }
 
     fn send_now(&mut self) {
+        self.sends_later = false;
         self.suggestions.dismiss();
         if let Some(obstacle) = &self.obstacle {
             self.notice = Some(obstacle.clone());
-            return;
-        }
-        // What's still being pasted belongs to it.
-        self.sends_later = self.document().has_marks();
-        if !self.sends_later {
+        } else if self.document().has_marks() {
+            // What's still being pasted belongs to it.
+            self.sends_later = true;
+        } else if self.desk.drop_unreadable() {
+            // Undo can bring such an image back. The user has to see that it's missing.
+            self.notice = Some(UNREADABLE.into());
+        } else {
             let ready = self.desk.send();
             self.events.extend(ready.into_iter().map(Event::Send));
         }
+    }
+
+    /// Whether a prompt that the user has sent is still here, because it waits for an image.
+    pub fn is_leaving(&self) -> bool {
+        self.desk.is_leaving()
     }
 
     /// The app has a prompt, and nothing can happen to it any more.
@@ -747,9 +755,9 @@ impl<S: Shaper> Field<S> {
     /// changed something, that goes to the draft.
     pub fn stopped_waiting(&mut self, reason: String) {
         self.act(false, |this| {
-            if let Some((_, changed)) = this.stop_changing_now() {
+            this.turn_to_another();
+            if this.desk.stopped_waiting() {
                 this.notice = Some(reason);
-                this.desk.put_above(&changed.unwrap_or_default());
             }
         });
     }
@@ -760,7 +768,11 @@ impl<S: Shaper> Field<S> {
             return;
         }
         self.act(false, |this| {
-            this.leave_waiting();
+            if let Some((left, is_changed)) = this.leave_waiting() {
+                this.events.push(Event::Kept(left));
+                // Without a word, the user could think that they were sent.
+                this.notice = is_changed.then(|| LEFT.into());
+            }
             this.desk.document_mut().finish_composition();
             this.desk.change(key, prompt);
         });
@@ -772,22 +784,27 @@ impl<S: Shaper> Field<S> {
 
     /// Goes back to the draft. The waiting prompt stays as it was.
     pub fn stop_changing(&mut self) {
-        self.act(false, Self::leave_waiting);
+        self.act(false, Self::stop_changing_now);
     }
 
-    /// Returns whether there was one.
-    fn leave_waiting(&mut self) -> bool {
-        let kept = self.stop_changing_now().map(|(key, _)| Event::Kept(key));
+    /// Returns whether there was something to stop.
+    fn stop_changing_now(&mut self) -> bool {
+        let kept = self.leave_waiting().map(|(key, _)| Event::Kept(key));
         let was_changing = kept.is_some();
         self.events.extend(kept);
         was_changing
     }
 
-    fn stop_changing_now(&mut self) -> Option<(String, Option<Prompt>)> {
-        // What was about to happen isn't about the text that comes now.
+    /// Returns what [`Desk::leave`] says.
+    fn leave_waiting(&mut self) -> Option<(String, bool)> {
+        self.turn_to_another();
+        self.desk.leave()
+    }
+
+    /// What was about to happen isn't about the text that comes now.
+    fn turn_to_another(&mut self) {
         self.sends_later = false;
         self.chooses_later = false;
-        self.desk.stop_changing()
     }
 
     pub fn draft(&self) -> Draft {
@@ -857,15 +874,14 @@ impl<S: Shaper> Field<S> {
 
     /// `None` if there was nothing to paste.
     pub fn paste(&mut self, mark: Mark, copied: Option<Copied>, is_plain: bool) {
-        let Some(range) = self.document().marked(mark) else {
-            // The text that it was for isn't there any more.
+        let Some(document) = self.desk.marked(mark) else {
             return;
         };
+        let start = document.marked(mark).map_or(0, |range| range.start);
+        let line = document.text().line_at(start);
+        let is_code = document.style(line).kind.is_code();
         // Without what the user wanted to paste, it isn't what the user wanted to send.
         self.sends_later &= copied.is_some();
-        let document = self.document();
-        let line = document.text().line_at(range.start);
-        let is_code = document.style(line).kind.is_code();
         let new = copied.map(|copied| match copied {
             Copied {
                 original: Some(original),
@@ -886,42 +902,23 @@ impl<S: Shaper> Field<S> {
         self.act(false, |this| {
             this.desk.document_mut().finish_composition();
             let document = this.document();
-            let selected = document.selected();
-            let new = this.with_spaces(chips, &selected);
+            let new = with_spaces(chips, document, &document.selected());
             this.desk.document_mut().insert(new);
         });
     }
 
     /// The same for a paste, which comes to its own place.
     pub fn paste_chips(&mut self, mark: Mark, chips: Vec<Chip>) {
-        if let Some(range) = self.document().marked(mark) {
-            let new = self.with_spaces(chips, &range);
+        let document = self.desk.marked(mark);
+        if let Some((document, range)) = document.and_then(|it| Some((it, it.marked(mark)?))) {
+            let new = with_spaces(chips, document, &range);
             self.arrive_soon(Later::Fill(mark, new));
         }
     }
 
-    fn with_spaces(&self, chips: Vec<Chip>, range: &Range<usize>) -> Fragment {
-        let text = self.document().text().as_str();
-        let (before, after) = (&text[..range.start], &text[range.end..]);
-        let is_apart = before
-            .chars()
-            .next_back()
-            .is_none_or(|last| last.is_whitespace() || "([{\"'`".contains(last));
-        let space = || Fragment::from_text(" ");
-        let mut new = Fragment::default();
-        if !is_apart {
-            new.push(space());
-        }
-        for (index, chip) in chips.into_iter().enumerate() {
-            if index > 0 {
-                new.push(space());
-            }
-            new.push(Fragment::from_chip(chip));
-        }
-        if !after.starts_with(|next: char| next.is_whitespace() || next.is_ascii_punctuation()) {
-            new.push(space());
-        }
-        new
+    /// Whether something is still being pasted there.
+    pub fn is_pasting(&self, mark: Mark) -> bool {
+        self.desk.marked(mark).is_some()
     }
 
     /// Replaces the chip of a long pasted text with the text itself.
@@ -937,10 +934,18 @@ impl<S: Shaper> Field<S> {
         true
     }
 
-    /// Call this when an image was read, or turned out to be unreadable.
-    pub fn pictures_arrived(&mut self) {
-        self.arrive_soon(Later::DropUnreadable);
+    /// Call this when an image was read, or turned out to be unreadable. Returns whether it's from
+    /// here.
+    pub fn picture_arrived(&mut self, picture: &Picture) -> bool {
+        if !self.desk.has_picture(picture) {
+            return false;
+        }
         self.has_changed = true;
+        // An input method can show a preview for a long time, and that's no reason to wait.
+        let ready = self.desk.ready();
+        self.events.extend(ready.into_iter().map(Event::Send));
+        self.arrive_soon(Later::DropUnreadable);
+        true
     }
 
     fn arrive_soon(&mut self, later: Later) {
@@ -949,22 +954,58 @@ impl<S: Shaper> Field<S> {
     }
 
     fn arrive(&mut self, later: Later) {
+        // It may be for a text that isn't shown now.
+        self.has_changed = true;
         match later {
-            Later::Fill(mark, new) => self.desk.document_mut().fill(mark, new),
-            Later::PutBack(id) => _ = self.desk.put_back(id),
+            Later::Fill(mark, new) => self.desk.fill(mark, new),
+            Later::PutBack(id) => {
+                // The user hasn't seen this together with the rest.
+                self.sends_later = false;
+                self.desk.put_back(id);
+            }
             Later::Restore(draft) => {
+                self.sends_later = false;
                 let again = self.desk.restore(*draft);
                 self.events.extend(again.into_iter().map(Event::Send));
             }
             Later::DropUnreadable => {
                 if self.desk.drop_unreadable() {
-                    self.notice = Some("An image couldn't be read.".into());
+                    self.sends_later = false;
+                    self.notice = Some(UNREADABLE.into());
                 }
                 let ready = self.desk.ready();
                 self.events.extend(ready.into_iter().map(Event::Send));
             }
         }
     }
+}
+
+const UNREADABLE: &str = "An image couldn't be read.";
+const LEFT: &str = "Your changes to the other waiting prompt aren't sent, but they're still there.";
+
+/// Chips at a certain place, apart from the words around it.
+fn with_spaces(chips: Vec<Chip>, document: &Document, range: &Range<usize>) -> Fragment {
+    let text = document.text().as_str();
+    let (before, after) = (&text[..range.start], &text[range.end..]);
+    let is_apart = before
+        .chars()
+        .next_back()
+        .is_none_or(|last| last.is_whitespace() || "([{\"'`".contains(last));
+    let space = || Fragment::from_text(" ");
+    let mut new = Fragment::default();
+    if !is_apart {
+        new.push(space());
+    }
+    for (index, chip) in chips.into_iter().enumerate() {
+        if index > 0 {
+            new.push(space());
+        }
+        new.push(Fragment::from_chip(chip));
+    }
+    if !after.starts_with(|next: char| next.is_whitespace() || next.is_ascii_punctuation()) {
+        new.push(space());
+    }
+    new
 }
 
 /// A very long text as a chip, so that it doesn't bury the rest.

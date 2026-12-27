@@ -1,11 +1,14 @@
 //! Small pictures for the chips and larger ones for a closer look.
 
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     sync::Arc,
+    time::Duration,
 };
 
-use gpui_kit::{Context, RenderImage};
+use gpui_kit::{
+    App, AppContext as _, Context, Entity, EventEmitter, FutureExt as _, Global, RenderImage,
+};
 use image::{Frame, RgbaImage};
 use kedge_core::blob::BlobId;
 
@@ -19,8 +22,32 @@ use crate::{
 /// Whoever drops a larger file doesn't want to show it to a model.
 const LARGEST_FILE: u64 = 100 * 1024 * 1024;
 
-/// How many are kept. Each takes up to 3 MB, and they can be made again.
+/// How many are kept, if there aren't more of them in view. Each takes up to 3 MB, and they can be
+/// made again.
 const MOST: usize = 20;
+
+/// Nothing waits any longer for an image, for example from a drive that doesn't answer.
+const LONGEST: Duration = Duration::from_secs(60);
+
+/// Tells all editors about each image that was read or turned out to be unreadable. Copies of a chip
+/// can be in several editors, and the one that has started to read the image may be gone.
+pub struct Announcer;
+
+pub struct Arrived(pub Arc<Picture>);
+
+impl EventEmitter<Arrived> for Announcer {}
+
+struct Shared(Entity<Announcer>);
+
+impl Global for Shared {}
+
+pub fn announcer(cx: &mut App) -> Entity<Announcer> {
+    if !cx.has_global::<Shared>() {
+        let announcer = cx.new(|_| Announcer);
+        cx.set_global(Shared(announcer));
+    }
+    cx.global::<Shared>().0.clone()
+}
 
 #[derive(Default)]
 pub struct Previews {
@@ -28,6 +55,8 @@ pub struct Previews {
     known: HashMap<BlobId, Option<Preview>>,
     /// From old to new.
     order: VecDeque<BlobId>,
+    /// Those that the user sees. Without them, they would be made again for each frame.
+    visible: HashSet<BlobId>,
 }
 
 #[derive(Clone)]
@@ -65,11 +94,24 @@ impl Previews {
         self.order.retain(|known| *known != blob);
         self.order.push_back(blob.clone());
         self.known.insert(blob, Some(preview));
-        if self.order.len() > MOST
-            && let Some(oldest) = self.order.pop_front()
-        {
+        while self.order.len() > MOST {
+            let visible = &self.visible;
+            let oldest = self.order.iter().position(|it| !visible.contains(it));
+            let Some(oldest) = oldest.and_then(|index| self.order.remove(index)) else {
+                break;
+            };
             self.known.remove(&oldest);
         }
+    }
+
+    #[cfg(test)]
+    pub fn count(&self) -> usize {
+        self.order.len()
+    }
+
+    /// Call this before the requests for the chips of a frame.
+    pub fn start_frame(&mut self) {
+        self.visible.clear();
     }
 
     /// Makes the preview of an image that came with a draft or an earlier prompt.
@@ -80,6 +122,7 @@ impl Previews {
         let Some(Image { blob, content, .. }) = picture.image() else {
             return;
         };
+        self.visible.insert(blob.clone());
         let Some(content) = content.clone().filter(|_| !self.known.contains_key(blob)) else {
             return;
         };
@@ -135,18 +178,24 @@ impl Editor {
             let loaded = images::load(read()?, name)?;
             Some((loaded.image, Preview::from(loaded.previews)))
         });
+        let announcer = announcer(cx);
         cx.spawn(async move |editor, cx| {
-            let loaded = work.await;
-            let _ = editor.update(cx, |editor, cx| {
-                let image = loaded.map(|(image, preview)| {
-                    editor.previews.add(image.blob.clone(), preview);
-                    image
-                });
-                picture.arrived(image);
-                editor.field.pictures_arrived();
-                editor.follow_up(cx);
+            let executor = cx.background_executor().clone();
+            let loaded = work.with_timeout(LONGEST, &executor).await;
+            let image = loaded.ok().flatten().map(|(image, preview)| {
+                let blob = image.blob.clone();
+                let _ = editor.update(cx, |editor, _| editor.previews.add(blob, preview));
+                image
             });
+            picture.arrived(image);
+            announcer.update(cx, |_, cx| cx.emit(Arrived(picture)));
         })
         .detach();
+    }
+
+    pub(super) fn picture_arrived(&mut self, picture: &Picture, cx: &mut Context<Self>) {
+        if self.field.picture_arrived(picture) {
+            self.follow_up(cx);
+        }
     }
 }

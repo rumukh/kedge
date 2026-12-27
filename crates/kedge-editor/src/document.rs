@@ -14,8 +14,8 @@ use crate::{
         previous_word, word_at,
     },
     content::Selection,
-    fragment::{Chip, Fragment},
-    history::{Change, History, Kind},
+    fragment::{Chip, Fragment, Picture},
+    history::{Change, History, Kind, is_step_of_its_own},
     lists::{self, Lead},
     markdown::{self, Markdown, Style},
     text::{CHIP, LineChange, Text},
@@ -53,7 +53,7 @@ impl Default for DocumentId {
 
 /// A part of the text that something will take the place of later. It moves along when the text
 /// before it changes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Mark(u64);
 
 fn next_number() -> u64 {
@@ -260,6 +260,44 @@ impl Document {
         });
     }
 
+    /// Makes many replacements at once. One by one, each of them would look at everything around it
+    /// again. They are in the order of the text and don't overlap. The selection stays with its
+    /// text.
+    fn replace_all(&mut self, edits: Vec<(Range<usize>, Fragment)>) {
+        let (Some((first, _)), Some((last, _))) = (edits.first(), edits.last()) else {
+            return;
+        };
+        let whole = first.start..last.end;
+        let mut new = Fragment::default();
+        let mut at = whole.start;
+        let mut marks = self.marks.clone();
+        let mut selection = self.selection;
+        for (range, text) in &edits {
+            new.push(self.fragment(at..range.start));
+            new.push(text.clone());
+            at = range.end;
+        }
+        for (range, text) in edits.iter().rev() {
+            for (_, mark) in &mut marks {
+                *mark = moved_mark(mark, range, text.len());
+            }
+            let moved = |position: usize| {
+                if position < range.start || position == range.start && !range.is_empty() {
+                    position
+                } else {
+                    position.saturating_sub(range.len()).max(range.start) + text.len()
+                }
+            };
+            selection = Selection {
+                anchor: moved(selection.anchor),
+                head: moved(selection.head),
+            };
+        }
+        self.replace(whole, new);
+        self.marks = marks;
+        self.selection = selection;
+    }
+
     /// Everything that `work` does is taken back by one undo.
     fn step(&mut self, kind: Kind, work: impl FnOnce(&mut Self)) {
         self.finish_composition();
@@ -340,6 +378,16 @@ impl Document {
             // Nothing has arrived, so what was selected stays.
             return;
         }
+        let end = range.start + new.len();
+        self.fill_range(range.clone(), new);
+        for (later, place) in &mut self.marks {
+            if *later > mark && *place == (range.start..range.start) {
+                *place = end..end;
+            }
+        }
+    }
+
+    fn fill_range(&mut self, range: Range<usize>, new: Fragment) {
         if range == self.selected() {
             self.insert(new);
             return;
@@ -361,22 +409,45 @@ impl Document {
         });
     }
 
-    /// Puts something above everything else. The cursor stays with its text.
-    pub fn insert_above(&mut self, mut new: Fragment) {
+    /// Puts something between two paragraphs, or above everything else, and returns where it ends.
+    /// The cursor stays with its text.
+    pub fn insert_paragraph(&mut self, at: usize, mut new: Fragment) -> usize {
         if new.is_empty() {
-            return;
+            return at;
         }
-        let was_empty = self.is_empty();
-        if !was_empty {
-            let end = new.text().len() - new.text().trim_end_matches('\n').len();
-            new.push(Fragment::from_text(&"\n\n"[end.min(2)..]));
+        let missing = |text: &str| {
+            let there = text.len() - text.trim_end_matches('\n').len();
+            Fragment::from_text(&"\n\n"[there.min(2)..])
+        };
+        if at > 0 {
+            new.push_front(missing(&self.text.as_str()[..at]));
         }
+        // Something can also come below it that isn't there yet.
+        if at < self.text.len() || self.has_marks() {
+            new.push(missing(new.text()));
+        }
+        let len = new.len();
         self.step(Kind::Other, |this| {
-            let len = new.len();
-            this.replace(0..0, new);
-            this.selection.anchor += len;
-            this.selection.head += len;
+            this.replace(at..at, new);
+            let moved = |position: usize| position + if position >= at { len } else { 0 };
+            this.selection = Selection {
+                anchor: moved(this.selection.anchor),
+                head: moved(this.selection.head),
+            };
         });
+        // What still has to be pasted here belongs to the text below.
+        for (_, place) in &mut self.marks {
+            if *place == (at..at) {
+                *place = at + len..at + len;
+            }
+        }
+        at + len
+    }
+
+    /// Puts another document above this one, with everything that still has to be pasted into it.
+    pub fn put_above(&mut self, other: Self) {
+        self.insert_paragraph(0, other.content());
+        self.marks.extend(other.marks);
     }
 
     /// Empties the text and returns what was in it. Undo brings it back.
@@ -396,6 +467,10 @@ impl Document {
             this.replace(0..this.text.len(), content);
             this.put_cursor(len);
         });
+    }
+
+    pub fn has_picture(&self, picture: &Picture) -> bool {
+        self.chips.iter().any(|placed| placed.chip.is(picture))
     }
 
     /// Takes out chips of images that can't be read. Returns whether there were any.
@@ -584,9 +659,17 @@ impl Document {
             inserted: self.fragment(range),
             removed: replaced,
         };
-        if !change.inserted.is_empty() || !change.removed.is_empty() {
-            self.history
-                .record(Kind::Typing, vec![change], before, self.selection);
+        if change.inserted.is_empty() && change.removed.is_empty() {
+            return;
+        }
+        let is_apart = is_step_of_its_own(change.inserted.text());
+        if is_apart {
+            self.history.seal();
+        }
+        self.history
+            .record(Kind::Typing, vec![change], before, self.selection);
+        if is_apart {
+            self.history.seal();
         }
     }
 }
@@ -670,6 +753,9 @@ impl Document {
     fn parent(&self, index: usize) -> Option<usize> {
         let lead = Lead::of(self.text.line(index));
         let own = lists::width(lead.outer);
+        if own == 0 {
+            return None;
+        }
         (0..index).rev().find_map(|above| {
             let line = self.text.line(above);
             if line.trim().is_empty() {
@@ -686,27 +772,27 @@ impl Document {
 
     /// Below `index`, an item was added or removed. If the numbers there went on from `number`,
     /// they still do.
-    fn shift_numbers(&mut self, index: usize, number: u32, by: i64) {
+    fn shift_numbers(&mut self, index: usize, number: i64, by: i64) {
         let outer = Lead::of(self.text.line(index)).outer.to_owned();
         let mut expected = number;
+        let mut edits = Vec::new();
         for below in index + 1..self.text.line_count() {
             let line = self.text.line(below);
             let lead = Lead::of(line);
             if line.trim().is_empty() || lists::width(lead.outer) > lists::width(&outer) {
                 continue;
             }
-            let found = lead.item.and_then(|item| item.number());
-            if lead.outer != outer || found != Some(expected) {
-                return;
-            }
+            let digits = lead.item.and_then(|item| item.digits());
+            let digits = digits.filter(|digits| digits.parse() == Ok(expected));
+            let Some(digits) = digits.filter(|_| lead.outer == outer) else {
+                break;
+            };
             let start = self.text.line_start(below) + outer.len();
-            let digits = expected.to_string().len();
-            let new = i64::from(expected) + by;
-            let selection = self.selection;
-            self.replace(start..start + digits, Fragment::from_text(&new.to_string()));
-            self.selection = selection;
+            let new = Fragment::from_text(&lists::counted_on(digits, by));
+            edits.push((start..start + digits.len(), new));
             expected += 1;
         }
+        self.replace_all(edits);
     }
 
     /// Whether Tab should indent instead of leaving the editor.
@@ -714,16 +800,13 @@ impl Document {
         let selected = self.selected();
         let index = self.text.line_at(selected.start);
         let has_lines = self.text.as_str()[selected].contains('\n');
-        has_lines
-            || self.markdown.line(index).kind.is_code()
-            || Lead::of(self.text.line(index)).item.is_some()
+        has_lines || self.is_code(index) || Lead::of(self.text.line(index)).item.is_some()
     }
 
     pub fn indent(&mut self) {
         self.step(Kind::Other, |this| {
             let index = this.text.line_at(this.head());
-            let is_code = this.markdown.line(index).kind.is_code();
-            if is_code && !this.has_selection() {
+            if this.is_code(index) && !this.has_selection() {
                 this.replace_selection(Fragment::from_text("    "));
                 return;
             }
@@ -774,7 +857,7 @@ impl Document {
         });
     }
 
-    /// Makes one replacement at the start of each selected line. The selection stays with its text.
+    /// Makes one replacement at the start of each selected line.
     fn each_selected_line(&mut self, edit: impl Fn(&Self, usize) -> (Range<usize>, String)) {
         let selected = self.selected();
         let first = self.text.line_at(selected.start);
@@ -783,26 +866,13 @@ impl Document {
         if last > first && self.text.line_start(last) == selected.end {
             last -= 1;
         }
-        // All of them are decided before the first one is made, because they depend on each other.
-        let edits: Vec<_> = (first..=last)
+        let edits = (first..=last)
             .filter(|&index| !self.text.line(index).trim().is_empty() || first == last)
-            .map(|index| edit(self, index))
-            .collect();
-        for (range, new) in edits.into_iter().rev() {
-            let moved = |position: usize| {
-                if position <= range.start && !(range.is_empty() && position == range.start) {
-                    position
-                } else {
-                    position.saturating_sub(range.len()).max(range.start) + new.len()
-                }
-            };
-            let selection = Selection {
-                anchor: moved(self.selection.anchor),
-                head: moved(self.selection.head),
-            };
-            self.replace(range.clone(), Fragment::from_text(&new));
-            self.selection = selection;
-        }
+            .map(|index| {
+                let (range, new) = edit(self, index);
+                (range, Fragment::from_text(&new))
+            });
+        self.replace_all(edits.collect());
     }
 
     /// Makes the selection bold and so on, or takes that away again.
@@ -821,6 +891,9 @@ impl Document {
 
     fn toggle_here(&mut self, style: Style) {
         let head = self.head();
+        if self.is_code(self.text.line_at(head)) {
+            return;
+        }
         let signs = signs(style);
         if let Some(region) = self
             .styled(style, head)
@@ -856,39 +929,51 @@ impl Document {
         self.put_cursor(head + signs.len());
     }
 
+    fn is_code(&self, line: usize) -> bool {
+        self.markdown.line(line).kind.is_code()
+    }
+
     fn toggle_selection(&mut self, style: Style) {
         let selected = self.selected();
         let is_backwards = self.selection.head < self.selection.anchor;
         let lines = self.text.line_at(selected.start)..=self.text.line_at(selected.end);
-        // Formatting can't go over the end of a paragraph, so each line gets its own.
-        let parts: Vec<Range<usize>> = lines
+        // Formatting can't go over the end of a paragraph, so each line gets its own. In code, there
+        // is none.
+        let parts: Vec<(Range<usize>, Range<usize>)> = lines
+            .filter(|&index| !self.is_code(index))
             .filter_map(|index| {
                 let range = self.text.line_range(index);
                 let lead = Lead::of(self.text.line(index)).len();
                 let start = selected.start.max(range.start + lead);
                 let end = selected.end.min(range.end).max(start);
-                trimmed(self.text.as_str(), start..end)
+                Some((range, trimmed(self.text.as_str(), start..end)?))
             })
             .collect();
-        let is_on = parts.iter().all(|part| {
+        let is_on = parts.iter().all(|(_, part)| {
             let region = self.styled(style, part.start + 1);
             region.is_some_and(|region| region.start <= part.start && part.end <= region.end)
         });
 
         let mut selection: Option<Range<usize>> = None;
-        for part in parts.into_iter().rev() {
-            let before = self.text.len();
+        let mut edits = Vec::new();
+        let (mut removed, mut added) = (0, 0);
+        for (range, part) in parts {
+            // On its own, a line is much quicker to work with.
+            let mut line = Self::new(&self.fragment(range.clone()), Selection::default());
+            let part = part.start - range.start..part.end - range.start;
             let part = if is_on {
-                self.take_style(style, part)
+                line.take_style(style, part)
             } else {
-                self.give_style(style, part)
+                line.give_style(style, part)
             };
-            let end = match selection {
-                Some(below) => below.end + self.text.len() - before,
-                None => part.end,
-            };
-            selection = Some(part.start..end);
+            let start = range.start + added - removed;
+            let first = selection.map_or(start + part.start, |selection| selection.start);
+            selection = Some(first..start + part.end);
+            removed += range.len();
+            added += line.text.len();
+            edits.push((range, line.content()));
         }
+        self.replace_all(edits);
         let Range { start, end } = selection.unwrap_or(selected);
         let (anchor, head) = if is_backwards {
             (end, start)

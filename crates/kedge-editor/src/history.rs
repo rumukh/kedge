@@ -115,6 +115,15 @@ impl History {
     }
 }
 
+/// Chinese and Japanese have no spaces between words. There, whatever an input method gives in one
+/// go is a step.
+pub fn is_step_of_its_own(text: &str) -> bool {
+    text.contains(|character| {
+        matches!(character, '\u{3000}'..='\u{312f}' | '\u{3400}'..='\u{9fff}'
+            | '\u{f900}'..='\u{faff}' | '\u{20000}'..='\u{3ffff}')
+    })
+}
+
 /// Adds a change to the one before it, if both are parts of the same word or of the same deletion.
 fn join(last: &mut Change, next: &mut Change, kind: Kind) -> bool {
     match kind {

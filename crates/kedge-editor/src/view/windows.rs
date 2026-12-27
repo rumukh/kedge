@@ -185,14 +185,16 @@ pub fn read_clipboard(window: Handle) -> Option<Content> {
         let content = clipboard.read(format("HTML Format"))?;
         Some(html::from_clipboard(&content))
     };
-    let text = clipboard.read_text().filter(|text| !text.trim().is_empty());
-    if let Some(plain) = text {
-        let ticket = clipboard.read(ticket_format());
-        let ticket = ticket.and_then(|ticket| String::from_utf8(ticket).ok());
+    let plain = clipboard.read_text().unwrap_or_default();
+    let is_blank = plain.trim().is_empty();
+    let ticket = clipboard.read(ticket_format());
+    let ticket = ticket.and_then(|ticket| String::from_utf8(ticket).ok());
+    let ticket = ticket.map(|ticket| ticket.trim_end_matches('\0').to_owned());
+    if !is_blank {
         return Some(Content::Text(Text {
             plain,
             html: html(),
-            ticket: ticket.map(|ticket| ticket.trim_end_matches('\0').to_owned()),
+            ticket,
         }));
     }
     if let Some(png) = clipboard.read(format("PNG")) {
@@ -204,11 +206,18 @@ pub fn read_clipboard(window: Handle) -> Option<Content> {
         }
     }
     Some(match html() {
-        Some(html) => Content::Text(Text {
+        // Some programs only give an empty text together with it.
+        Some(html) if ticket.is_none() => Content::Text(Text {
             html: Some(html),
             ..Text::default()
         }),
-        None => Content::Nothing,
+        _ if plain.is_empty() => Content::Nothing,
+        // An indentation or an empty line.
+        _ => Content::Text(Text {
+            plain,
+            html: None,
+            ticket,
+        }),
     })
 }
 

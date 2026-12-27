@@ -10,7 +10,7 @@ pub struct Lead<'a> {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Item<'a> {
-    marker: Marker,
+    marker: Marker<'a>,
     /// The marker with the spaces after it, and the box of a task.
     pub text: &'a str,
     spaces: &'a str,
@@ -18,9 +18,10 @@ pub struct Item<'a> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Marker {
+enum Marker<'a> {
     Bullet(char),
-    Number(u32, char),
+    /// As it's written, for example with a zero before it.
+    Number(&'a str, char),
 }
 
 impl<'a> Lead<'a> {
@@ -67,7 +68,7 @@ impl<'a> Item<'a> {
         let marker = match characters.next()? {
             sign @ ('-' | '*' | '+') if digits == 0 => Marker::Bullet(sign),
             sign @ ('.' | ')') if (1..=9).contains(&digits) => {
-                Marker::Number(text[..digits].parse().ok()?, sign)
+                Marker::Number(&text[..digits], sign)
             }
             _ => return None,
         };
@@ -92,15 +93,20 @@ impl<'a> Item<'a> {
     fn next(&self) -> String {
         let marker = match self.marker {
             Marker::Bullet(sign) => sign.to_string(),
-            Marker::Number(number, sign) => format!("{}{sign}", number + 1),
+            Marker::Number(digits, sign) => format!("{}{sign}", counted_on(digits, 1)),
         };
         let task = if self.is_task { "[ ] " } else { "" };
         format!("{marker}{}{task}", self.spaces)
     }
 
-    pub fn number(&self) -> Option<u32> {
+    pub fn number(&self) -> Option<i64> {
+        self.digits()?.parse().ok()
+    }
+
+    /// The number as it's written.
+    pub fn digits(&self) -> Option<&'a str> {
         match self.marker {
-            Marker::Number(number, _) => Some(number),
+            Marker::Number(digits, _) => Some(digits),
             Marker::Bullet(_) => None,
         }
     }
@@ -110,6 +116,17 @@ impl<'a> Item<'a> {
         let task = if self.is_task { 4 } else { 0 };
         self.text.len() - task
     }
+}
+
+/// Another number, written in the same way.
+pub fn counted_on(digits: &str, by: i64) -> String {
+    let number = digits.parse::<i64>().unwrap_or(0) + by;
+    let width = if digits.starts_with('0') {
+        digits.len()
+    } else {
+        0
+    };
+    format!("{number:0width$}")
 }
 
 fn outer_len(line: &str) -> usize {

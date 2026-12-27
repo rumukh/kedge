@@ -43,7 +43,7 @@ use clipboard::{Clipboard, Private, Windows};
 use fonts::{Fonts, Typeface};
 use keys::{Copy, Cut, Paste, PastePlain, Run};
 use paint::Surface;
-use previews::Previews;
+use previews::{Arrived, Previews};
 use scroll::ScrollBar;
 
 /// The editor has room for this many rows, also if it's empty. That way, most prompts don't move
@@ -54,6 +54,8 @@ const LARGEST_SHARE: f32 = 0.4;
 
 /// Lists that come quickly shouldn't flicker.
 const PATIENCE: Duration = Duration::from_millis(200);
+
+const LEAVING: &str = "Your prompt is sent as soon as its image is ready.";
 
 /// Call this once, when the app starts, after gpui-kit's own `init`.
 pub fn init(cx: &mut App) {
@@ -123,10 +125,12 @@ pub struct Editor {
     /// Whether the app takes long to find something.
     waits_long: bool,
     waiting: Task<()>,
+    /// Tells the user that a sent prompt waits for its image.
+    leaving: Option<Task<()>>,
     list: list::Scroll,
     scroll_bar: ScrollBar,
     previews: Previews,
-    _subscriptions: [Subscription; 2],
+    _subscriptions: [Subscription; 3],
 }
 
 impl EventEmitter<Event> for Editor {}
@@ -142,7 +146,8 @@ impl Editor {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus = cx.focus_handle().tab_stop(true);
         let fonts = Fonts::new(window.text_system().clone(), Typeface::of(cx.theme()));
-        // GPUI also calls these when the whole window gets the focus or loses it.
+        let announcer = previews::announcer(cx);
+        // GPUI also calls the first two when the whole window gets the focus or loses it.
         let subscriptions = [
             cx.on_focus(&focus, window, |this, _, cx| {
                 this.is_focused = true;
@@ -154,6 +159,9 @@ impl Editor {
                 this.blinking = Task::ready(());
                 this.end_composition(cx);
                 this.follow_up(cx);
+            }),
+            cx.subscribe(&announcer, |this, _, Arrived(picture), cx| {
+                this.picture_arrived(picture, cx);
             }),
         ];
         Self {
@@ -170,6 +178,7 @@ impl Editor {
             improving: Task::ready(()),
             waits_long: false,
             waiting: Task::ready(()),
+            leaving: None,
             list: list::Scroll::default(),
             scroll_bar: ScrollBar::default(),
             previews: Previews::default(),
@@ -320,6 +329,20 @@ impl Editor {
                 _ => {}
             }
             cx.emit(event);
+        }
+        if !self.field.is_leaving() {
+            if self.leaving.take().is_some() && self.field.notice() == Some(LEAVING) {
+                self.field.clear_notice();
+            }
+        } else if self.leaving.is_none() {
+            self.leaving = Some(cx.spawn(async move |this, cx| {
+                let patience = clipboard::PATIENCE;
+                cx.background_executor().timer(patience).await;
+                let _ = this.update(cx, |this, cx| {
+                    this.field.notify(LEAVING);
+                    cx.notify();
+                });
+            }));
         }
         self.blink(cx);
         cx.notify();
