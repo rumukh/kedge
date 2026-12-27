@@ -202,7 +202,7 @@ fn everything_that_can_be_shown() {
         "  failed: No network.".into(),
         "  Both are done.".into(),
         "  fresh: Full".into(),
-        "= Completed after 20s".into(),
+        "= Completed after 21s".into(),
         "How is it going? [m-2 -]".into(),
         "  CutOff: Kedge: Copilot told the agent to go on, because it wasn't done yet.".into(),
         "  > Finish the task | Finished: (No output.)".into(),
@@ -282,7 +282,7 @@ fn everything_that_can_be_shown() {
     ];
     assert_eq!(left_out.collect::<Vec<_>>(), expected);
     let expected = Totals {
-        events: 55,
+        events: 56,
         turns: 9,
         replies: 11,
         calls: 9,
@@ -805,30 +805,55 @@ fn one_of_two_copies_can_be_deleted() {
             kedge.importer.leave_out(id, true).unwrap();
             kedge.store.delete(id).unwrap();
         };
-        let is_left_out = || kedge.importer.list().unwrap().sessions[0].is_left_out;
-        log.prompt("Three");
+        let found = || kedge.importer.list().unwrap().sessions.remove(0);
+        assert_eq!((found().id, found().state), (copy, FoundState::Imported));
 
         if wants_the_copy {
             // It still gets what's new.
             delete(id);
-            assert!(!is_left_out());
+            log.prompt("Three");
+            assert_eq!((found().id, found().is_left_out), (copy, false));
             assert_eq!(kedge.import(id).unwrap().session, copy);
-            assert_eq!(kedge.prompts(copy), ["One", "Two", "Three"]);
         }
+        let everything = kedge.prompts(copy);
         delete(copy);
-        assert!(is_left_out());
+        assert_eq!((found().id, found().is_left_out), (id, true));
         assert!(matches!(kedge.import(id), Err(ImportError::Stopped)));
         let left = kedge.store.list().unwrap().len();
         assert_eq!(left, if wants_the_copy { 0 } else { 1 });
 
-        kedge.importer.leave_out(id, false).unwrap();
-        assert!(!is_left_out());
+        // On second thoughts, the user wants it back.
+        kedge.importer.leave_out(copy, false).unwrap();
+        assert!(!found().is_left_out);
+        assert_ne!(found().state, FoundState::Imported);
         let back = kedge.import(id).unwrap().session;
         assert_eq!(back, if wants_the_copy { id } else { copy });
-        assert_eq!(kedge.prompts(back), ["One", "Two", "Three"]);
+        assert_eq!(kedge.prompts(back), everything);
     }
 }
 
+/// If the user deletes a session that can't be read any more, Copilot still has it.
+#[test]
+fn a_damaged_session_can_be_replaced() {
+    let copilot = Copilot::new();
+    let mut log = copilot.session(1);
+    log.prompt("One");
+    let kedge = Kedge::new(&copilot);
+    kedge.import(log.id).unwrap();
+    let file = format!("sessions/{}.db", log.id);
+    fs::write(kedge.folder.path().join(file), "nonsense").unwrap();
+    log.prompt("Two");
+    let state = || kedge.importer.list().unwrap().sessions.remove(0).state;
+    assert!(kedge.import(log.id).is_err());
+    assert!(matches!(state(), FoundState::Failed(_)));
+
+    kedge.importer.leave_out(log.id, true).unwrap();
+    kedge.store.delete(log.id).unwrap();
+    kedge.importer.leave_out(log.id, false).unwrap();
+    assert_eq!(state(), FoundState::New);
+    kedge.import(log.id).unwrap();
+    assert_eq!(kedge.prompts(log.id), ["One", "Two"]);
+}
 #[test]
 fn going_back_in_copilot_loses_nothing() {
     let copilot = Copilot::new();

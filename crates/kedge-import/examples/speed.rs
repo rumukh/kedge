@@ -130,6 +130,7 @@ fn import_all(importer: &Importer, times: &mut Times) {
     println!("Imported in {time:.1?}, {speed:.0} MB per second: {results:#?}\n{totals:#?}");
     drop(background);
 }
+
 fn size_of(folder: &Path) -> u64 {
     let entries = std::fs::read_dir(folder).into_iter().flatten().flatten();
     let sizes = entries.map(|entry| match entry.metadata() {

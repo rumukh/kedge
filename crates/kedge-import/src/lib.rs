@@ -79,7 +79,8 @@ pub struct List {
 /// A session that Copilot has.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Found {
-    /// The ID that it has in Kedge, or will have.
+    /// The ID that it has in Kedge, or will have. If Kedge has several [copies](Source::copy),
+    /// it's the one of the newest.
     pub id: SessionId,
     /// Empty if it has none. Once it's imported, it has the start of the first prompt as its title.
     pub title: String,

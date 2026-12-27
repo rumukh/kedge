@@ -276,6 +276,12 @@ pub fn write_everything(log: &mut Log) {
         "subagent.started",
         json!({ "toolCallId": "5", "agentDescription": "Bug hunter", "agentName": "explore" }),
     );
+    // In the rest of a longer log, this can come first.
+    log.add_for(
+        "agent-5",
+        "session.compaction_complete",
+        json!({ "success": true, "summaryContent": "It has looked everywhere." }),
+    );
     log.add_for(
         "agent-5",
         "user.message",

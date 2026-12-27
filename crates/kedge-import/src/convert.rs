@@ -586,6 +586,12 @@ impl<O: Output> Speaker<'_, O> {
                 let notification: event::Notification = event.data();
                 self.note(&notification.content, NoteReason::Prompt)
             }
+            // A sub-agent is only there once it has done something.
+            "session.compaction_complete" | "session.context_cleared"
+                if self.talk.about.is_some() && self.talk.turn.is_none() =>
+            {
+                Ok(())
+            }
             "session.compaction_complete" => self.take_summary(event.data()),
             "session.context_cleared" => {
                 let cleared: event::ContextCleared = event.data();
