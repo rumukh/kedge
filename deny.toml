@@ -42,6 +42,11 @@ allow-wildcard-paths = true
 
 [advisories]
 yanked = "deny"
+ignore = [
+    # Another program of the same user can cut Kedge off from D-Bus on Linux, so file dialogs would
+    # stop working. Only zbus 6.9 has the fix, and GPUI 0.3 needs zbus 5.
+    "RUSTSEC-2026-0724",
+]
 
 [sources]
 unknown-registry = "deny"

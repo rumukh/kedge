@@ -24,5 +24,5 @@ fn main() {
 
 #[cfg(not(windows))]
 fn main() {
-    eprintln!("There is only a view on Windows so far.");
+    eprintln!("This needs a desktop that nobody sees, which only Windows has.");
 }

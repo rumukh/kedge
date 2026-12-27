@@ -36,6 +36,7 @@ use crate::{
     driver::{Driver, Part, play_on_screen},
     marker::{CELL, HEIGHT, Marker},
     speed::{COUNT, write_sessions},
+    tests::is_called,
     windows,
 };
 
@@ -129,7 +130,7 @@ pub fn play() {
         app.write(&format!("Session {COUNT}"));
         app.press("enter");
         app.until_pane("the large session", |pane, cx| {
-            pane.title(cx) == format!("Session {COUNT}") && pane.state(cx).is_some()
+            is_called(pane, &format!("Session {COUNT}"), cx) && pane.state(cx).is_some()
         })
         .await;
         app.until_editor().await;

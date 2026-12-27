@@ -32,19 +32,27 @@ mod icons;
 mod input;
 mod keys;
 mod list;
+#[cfg(not(windows))]
+mod others;
 mod paint;
 mod previews;
 mod scroll;
 #[cfg(test)]
 mod tests;
+#[cfg(windows)]
 mod windows;
 
-use clipboard::{Clipboard, Private, Windows};
+use clipboard::{Clipboard, Private};
 use fonts::{Fonts, Typeface};
 use keys::{Copy, Cut, Paste, PastePlain, Run};
 use paint::Surface;
 use previews::{Arrived, Previews};
 use scroll::ScrollBar;
+
+#[cfg(not(windows))]
+use others as system;
+#[cfg(windows)]
+use windows as system;
 
 /// The editor has room for this many rows, also if it's empty. That way, most prompts don't move
 /// what's above it.
@@ -64,7 +72,8 @@ const LEAVING: &str = "Your prompt is sent as soon as its image is ready.";
 /// Call this once, when the app starts, after gpui-kit's own `init`.
 pub fn init(cx: &mut App) {
     keys::bind(cx);
-    Clipboard::install(Windows, cx);
+    system::listen(cx);
+    Clipboard::install(system::Shared, cx);
 }
 
 /// The same for tests. Copy and paste only work within the process, so that they never touch the
@@ -161,7 +170,7 @@ impl Editor {
             cx.on_focus(&focus, window, |this, _, cx| {
                 this.is_focused = true;
                 // It was for something else, such as a menu or a list of sessions.
-                this.held = windows::held_key().map(|key| (key, Instant::now()));
+                this.held = system::held_key().map(|key| (key, Instant::now()));
                 let is_new = this.left.is_none_or(|left| left.elapsed() > LONG_AGO);
                 if this.held.is_some() && is_new {
                     this.field.come_up();
@@ -345,6 +354,12 @@ impl Editor {
         self.follow_up(cx);
     }
 
+    /// Whether the user holds files over the text. The editor takes them where they're dropped, so
+    /// whatever is around it shouldn't.
+    pub fn is_dropping(&self) -> bool {
+        self.dropping.is_some()
+    }
+
     /// Whether there's nothing to send.
     pub fn is_empty(&self) -> bool {
         self.field.is_blank()
@@ -385,7 +400,7 @@ impl Editor {
     fn end_composition(&mut self, cx: &mut Context<Self>) {
         if self.field.finish_composition() {
             // It answers at once, but GPUI can't listen before this is done.
-            cx.spawn(async move |_, _| windows::cancel_composition())
+            cx.spawn(async move |_, _| system::cancel_composition())
                 .detach();
         }
     }
@@ -396,7 +411,7 @@ impl Editor {
         let held = self.held.take();
         // If nobody has told us that the key was released, it isn't stuck for long.
         let is_held = held.is_some_and(|(held, last)| {
-            key == Some(held) && last.elapsed() < Duration::from_millis(1_200)
+            key == Some(held) && last.elapsed() < system::FIRST_REPETITION
         });
         let is_done = if is_held {
             self.field.repeat(*command)
@@ -578,16 +593,17 @@ fn file(path: &Path) -> File {
 impl Editor {
     fn files_moved(&mut self, event: &DragMoveEvent<ExternalPaths>, cx: &mut Context<Self>) {
         let place = event.event.position;
-        self.dropping = event
-            .bounds
-            .contains(&place)
-            .then(|| (event.drag(cx).clone(), place));
+        let is_here = self.view.is_some_and(|view| view.contains(&place));
+        self.dropping = is_here.then(|| (event.drag(cx).clone(), place));
         cx.notify();
     }
 
-    /// GPUI's own `on_drop` ignores files if the last thing that the user did was typing.
-    fn drop_files(&mut self, cx: &mut Context<Self>) {
-        let Some((paths, place)) = self.dropping.take() else {
+    /// GPUI's own `on_drop` ignores files if the last thing that the user did was typing. If
+    /// something else is in front of the text, the files aren't meant for it.
+    fn drop_files(&mut self, is_in_front: bool, cx: &mut Context<Self>) {
+        cx.notify();
+        let dropped = self.dropping.take().filter(|_| is_in_front);
+        let Some((paths, place)) = dropped else {
             return;
         };
         let Some((x, y)) = self.point(place) else {

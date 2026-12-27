@@ -734,12 +734,16 @@ fn a_long_reply_doesnt_get_slower() {
     let paragraph = "Some **words** and `code` in a paragraph that isn't very long.\n\n- item\n";
     let mut times = Vec::new();
     for _ in 0..4 {
-        let start = std::time::Instant::now();
-        for _ in 0..500 {
-            text.push_str(paragraph);
-            markdown.update(&text, false);
-        }
-        times.push(start.elapsed());
+        let parts = (0..10).map(|_| {
+            let start = std::time::Instant::now();
+            for _ in 0..50 {
+                text.push_str(paragraph);
+                markdown.update(&text, false);
+            }
+            start.elapsed()
+        });
+        // The computer may be busy with something else for some of them.
+        times.push(parts.min().unwrap());
     }
     assert!(times[3] < times[0] * 5, "{times:?}");
 }

@@ -19,6 +19,8 @@ harness = false
 
 [dependencies]
 bytes.workspace = true
+futures-channel = "0.3.34"
+gpui-kit.workspace = true
 html5ever = "0.27.0"
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "tiff"] }
 kedge-core.workspace = true
@@ -31,11 +33,7 @@ unicode-bidi = "0.3.18"
 unicode-linebreak = "0.1.5"
 unicode-segmentation = "1.14.0"
 
-# The view. On Linux and macOS, GPUI brings a crate under a licence that the owner hasn't decided
-# about yet.
 [target.'cfg(windows)'.dependencies]
-futures-channel = "0.3.34"
-gpui-kit.workspace = true
 raw-window-handle = "0.6.2"
 windows-sys = { version = "0.101.0", features = [
     "Win32_Foundation",
@@ -48,8 +46,17 @@ windows-sys = { version = "0.101.0", features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 
-[target.'cfg(windows)'.dev-dependencies]
+[dev-dependencies]
 gpui-kit = { workspace = true, features = ["test-support"] }
+serde_json.workspace = true
+tempfile.workspace = true
+uuid.workspace = true
+
+# The fonts of macOS for tests. GPUI's platform only gives them to the main thread.
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+gpui_platform_apple = { version = "=0.3.0", features = ["font-kit"] }
+
+[target.'cfg(windows)'.dev-dependencies]
 windows-sys = { version = "0.101.0", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
@@ -62,11 +69,6 @@ windows-sys = { version = "0.101.0", features = [
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_WindowsAndMessaging",
 ] }
-
-[dev-dependencies]
-serde_json.workspace = true
-tempfile.workspace = true
-uuid.workspace = true
 
 [lints]
 workspace = true

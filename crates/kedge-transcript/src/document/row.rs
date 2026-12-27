@@ -197,8 +197,6 @@ pub struct Note {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tone {
     Quiet,
-    /// From here on, the model doesn't know everything any more that came before.
-    Border,
     Warning,
 }
 
@@ -273,10 +271,11 @@ impl Content {
                 | Detail::Note(text)
                 | Detail::Problem(text)
                 | Detail::Want(_, text)
+                | Detail::Change(text)
                 | Detail::Quote(text)
                 | Detail::Means(text) => Some(text),
                 Detail::Diff { piece, .. } => Some(&piece.text),
-                Detail::Fold(_) => None,
+                Detail::Fold(_) | Detail::Toggle { .. } => None,
             },
             Self::Question(question) => Some(&question.reason),
             Self::Note(note) => Some(&note.text),
