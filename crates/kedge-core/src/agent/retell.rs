@@ -35,8 +35,8 @@ impl Piece {
 /// older is missing, but never the `summary` of what came before.
 pub(super) fn retell(history: &[Arc<Message>], summary: Option<usize>, room: u64) -> String {
     let size = |pieces: &[Piece]| pieces.iter().map(Piece::size).sum::<u64>();
-    // Half of the room is more than enough for one.
-    let longest_summary = usize::try_from(room.saturating_mul(7) / 4).unwrap_or(usize::MAX);
+    // Half of the room is more than enough for one. That's in bytes.
+    let longest_summary = usize::try_from(room.saturating_mul(7) / 6).unwrap_or(usize::MAX);
     let mut told = Vec::new();
     for longest_output in LONGEST_OUTPUTS {
         told = tell(history, summary, longest_summary, longest_output);
@@ -90,7 +90,7 @@ fn tell(
                     Message::ToolResult(result) => Some(result),
                     _ => None,
                 });
-                step(reply, &results.collect::<Vec<_>>(), longest_output)
+                step(reply, results, longest_output)
             }
             // It's told with its call.
             Message::ToolResult(_) => return None,
@@ -100,8 +100,13 @@ fn tell(
     history.iter().enumerate().filter_map(tell).collect()
 }
 
-/// A reply and what came of its calls.
-fn step(reply: &AssistantMessage, results: &[&ToolResult], longest_output: usize) -> String {
+/// A reply and what came of its calls. The results have the same order, and nothing else says which
+/// is which, because some servers give all calls the same ID.
+fn step<'a>(
+    reply: &AssistantMessage,
+    mut results: impl Iterator<Item = &'a ToolResult>,
+    longest_output: usize,
+) -> String {
     let said = reply.parts.iter().filter_map(|part| match part {
         AssistantPart::Text(text) if !text.trim().is_empty() => Some(text.trim()),
         _ => None,
@@ -112,7 +117,7 @@ fn step(reply: &AssistantMessage, results: &[&ToolResult], longest_output: usize
         lines.push(words::told_reply(&shorten(&said, LONGEST_SAID)));
     }
     lines.extend(tool_calls(reply).map(|call| {
-        let result = results.iter().find(|result| result.call_id == call.id);
+        let result = results.next();
         let output = match result {
             Some(result) if longest_output > 0 => {
                 shorten(texts(&result.parts).trim(), longest_output)

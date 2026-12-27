@@ -161,13 +161,27 @@ In other folders, everything except reading needs approval.
 
 ## Context
 
-The budget is 200k tokens, or 95% of what the model accepts if that's less. Within a stretch, requests only grow. When one would exceed the budget, Kedge starts a fresh stretch in one go:
+**How long a conversation gets depends on the model.** It's 80% of what the model accepts. The rest is for what a single step can add, and for mistakes in the estimate. But with many models, every token of a request costs more once the request has a certain size. There, the conversation stays 10% below that size, unless the user chooses a **long context** for the session. Like how hard the model thinks, that's a part of the choice of the model.
 
-1. The most recent part stays as it is: up to 30% of the budget, but at least two steps.
-2. Older tool outputs are cleared if they have more than 1 KB or an image.
-3. If that still leaves more than 60% in use, the model writes a summary of the older part. If that fails, the previous summary stays. The user's own prompts stay word for word, up to 10% of the budget.
+| For example | Accepts | A long request costs | Normal | Long |
+|---|---|---|---|---|
+| Claude Opus 5.6 | 1,000,000 tokens | the same | 800,000 | |
+| GPT-6.2 Sol | 872,000 | twice as much above 272,000 | 245,000 | 698,000 |
+| Claude Haiku 5.5 | 936,000 | five times as much above 100,000 | 90,000 | 749,000 |
+| Claude Haiku 4.5 | 136,000 | the same | 109,000 | |
 
-- **If the server says that a request is too long,** Kedge halves the budget, up to four times in a row.
+Within a stretch, requests only grow, so nearly all of each one comes from the server's cache. When one would get too long, Kedge starts a fresh stretch in one go:
+
+1. The most recent part stays as it is: up to 30%, but at least two steps.
+2. Older tool outputs are cleared if they have more than 1 KB or an image. Older thinking goes out, too.
+3. If that still leaves more than 60%, the model writes a summary of the older part. If that fails, the previous summary stays. The user's own prompts stay word for word, up to 10%.
+
+**A fresh stretch starts small,** however much the model accepts, because nothing of it is in the cache. So these shares are of 400,000 tokens at most, and never of a long context. That way, it has up to 240,000 tokens and always starts at the normal price. In a replay of 1,158 steps of real work with Claude's prices, twice as much would have cost 14% more, and half as much only 5% less.
+
+- **Another model can take over at any time,** also one that accepts much less. It has nothing in its cache yet, so sending it the whole conversation would be expensive, even if it fits. If it has to write a summary, it's only told what has happened: what was said, each call, and the start and the end of its output, which get shorter the less room there is. So already its first request fits.
+- **Tokens are only estimated** until a server has counted them. For the same text, Claude Opus 5.6 counts 1.5 times as many as GPT-6. The estimate assumes the most.
+- **A note says what was cleared,** without any alarm, because it's normal upkeep.
+- **If the server says that a request is too long,** the next one has half of its size at most, and so on, up to four times in a row.
 - **If the server rejects a request** and the user resumes the turn, the next stretch goes without images and without the original form of the replies, because either could be the reason.
 - **If the model refuses to go on,** the turn ends. The model still gets everything with the next prompt, because the user may want to talk about it. But Claude then refuses everything else, too. So if a model refuses again, Kedge takes out what it had refused before and asks once more.
 - **Other tools,** for example after an update, or another folder also start a fresh stretch. A new system prompt waits for the next one.
@@ -365,6 +379,7 @@ Kedge brings over the sessions of the Copilot desktop app and CLI. It makes a co
 - **They're converted in the background,** the newest first. Kedge starts with that by itself, and looks for something new when a client connects or asks. With `{ "import_in_background": false }` in `settings.json`, only sessions that somebody opens are copied. The others are still in the list.
 - **One that isn't converted yet** shows its most recent part in less than a second. Kedge reads the log backwards for that. Everything gets its ID from Copilot's IDs, so what's shown first is still the same when the whole session is there. What the user does in the meantime waits, and then happens in the same order.
 - **The user can go on with every session.** Often its model or its folder is gone. Kedge says so, and the user chooses another one.
+- **A session keeps its model,** how hard that thinks, and whether it has a [long context](#context). Until somebody chooses in Kedge how long a conversation may get, new sessions get what was last chosen in Copilot.
 - **Importing again adds what's new.** If the user has gone on with a session in both programs, there are two from then on. The one from Copilot gets what's new there.
 - **Other chats of a session** show what its sub-agents did, and what Copilot doesn't have any more. Usually that's because the user went back to an earlier prompt there. They can only be read.
 - **A deleted session stays deleted,** even though Copilot still has it.
@@ -379,9 +394,9 @@ Kedge brings over the sessions of the Copilot desktop app and CLI. It makes a co
 - **A session has the same ID before and after its import.** So the list, the clients and the user never have to know where it is at the moment.
 - **An open session is imported, too.** Its thread closes the file for a moment and then tells clients what's different. It never waits for the import itself, so the user can still delete the session or go away.
 - **Nobody notices it.** An import works for 10 ms and then rests for as long, unless somebody waits for it. A thread with a low priority would never get on while the computer is busy.
-- **Copilot changes.** Unknown events and fields are normal. If a later version of Kedge understands more, it imports everything once more.
+- **Copilot changes.** Unknown events and fields are normal. If a later version of Kedge understands more, it imports everything once more. If that only matters for how the agent goes on, it just brings the end up to date.
 
-**When the user goes on with a session,** the model gets no calls of Copilot's tools, because it would try to make more of them. Notes say what they did. The most recent part has all outputs, up to 30% of the budget. Older steps are one line per call, as far as they fit. What's older still is replaced by Copilot's last summary, if there's one, and by the user's own prompts. This takes no model call. If the result is large, the agent soon writes a summary, as in any conversation that got too long. Files next to the session, such as its plan, aren't imported. But the model gets to know Copilot's folder with them, and can read them there.
+**When the user goes on with a session,** the model gets no calls of Copilot's tools, because it would try to make more of them. Notes say what they did. The most recent part has all outputs, with the same share as in any [fresh stretch](#context). Older steps are one line per call, as far as they fit. What's older still is replaced by Copilot's last summary, if there's one, and by the user's own prompts. This takes no model call. If the result is large, the agent soon writes a summary, as in any conversation that got too long. Files next to the session, such as its plan, aren't imported. But the model gets to know Copilot's folder with them, and can read them there.
 
 **What gets lost:** encrypted thinking, which only its own server can read, Copilot's system prompts and hooks, and who approved what.
 

@@ -265,6 +265,10 @@ fn the_model_knows_what_is_unfinished() {
 
 /// The first request of an agent that has adopted this.
 fn go_on(stretch: Stretch, setup: &Setup) -> ModelRequest {
+    go_on_with(stretch, setup, None)
+}
+
+fn go_on_with(stretch: Stretch, setup: &Setup, model: Option<ModelChoice>) -> ModelRequest {
     let saved = Saved {
         prompts: Vec::new(),
         entries: vec![Entry {
@@ -279,7 +283,7 @@ fn go_on(stretch: Stretch, setup: &Setup) -> ModelRequest {
         id: PromptId(Uuid::from_u128(100)),
         message: user("Go on."),
         delivery: Delivery::Queue,
-        model: None,
+        model,
         extra: Value::Null,
     };
     let step = agent.handle(NOW, Input::Prompt(prompt));
@@ -336,6 +340,34 @@ fn everything_fits_in_the_budget() {
         let old = "Kedge: What the tools of Theirs did next:\n\n- Read a.txt";
         assert!(sent.iter().any(|line| line == old));
     }
+}
+
+/// It was put together for a model that takes much more. Even its first request has to fit.
+#[test]
+fn a_smaller_model_can_go_on_with_it() {
+    let mut recording = Recording::default();
+    for number in 0..100 {
+        let turn = recording.turn(user(&format!("Prompt {number}")));
+        for _ in 0..5 {
+            recording.reply(&"words ".repeat(300), vec![output(&"line\n".repeat(900))]);
+        }
+        recording.end(turn, TurnEnd::Completed);
+    }
+    let limits = Limits::default();
+    let large = Adoption::new("Theirs", model(1_000_000), &limits, &small_images);
+    let stretch = recording.adopt(large);
+    assert!(stretch.size() > 136_000);
+
+    let setup = Setup {
+        system: "You are Kedge.".into(),
+        tools: Arc::from([]),
+        limits,
+    };
+    let request = go_on_with(stretch, &setup, Some(model(136_000)));
+    let bytes: usize = readable(&request.history).iter().map(String::len).sum();
+    // Claude has a token for every 2.3 bytes.
+    assert!(bytes * 10 / 23 < 136_000, "{bytes} bytes");
+    assert!(bytes > 100_000, "{bytes} bytes");
 }
 
 #[test]

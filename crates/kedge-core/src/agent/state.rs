@@ -16,7 +16,10 @@ use super::{
     context,
     input::{Delivery, ModelChoice, Prompt},
     output::DoneCall,
-    record::{CallEnd, CallEnded, Failure, FailureKind, NoteReason, Record, Stretch, TurnEnd},
+    record::{
+        CallEnd, CallEnded, Failure, FailureKind, NoteReason, Record, Stretch, StretchReason,
+        TurnEnd,
+    },
     turn::asked,
 };
 use crate::{
@@ -187,6 +190,9 @@ pub(super) struct Head {
     pub summary: Option<usize>,
     /// The part of [`Trouble::too_long`] that it already takes into account.
     pub too_long: u32,
+    /// The model for which it was made as small as it gets. `None` if it has started for another
+    /// reason, because then it has everything.
+    pub smallest_for: Option<ModelChoice>,
 }
 
 /// The size of a request, as the server counted it.
@@ -549,6 +555,10 @@ impl State {
             messages: stretch.history.len(),
             summary: stretch.summary_at.filter(|at| *at < stretch.history.len()),
             too_long: stretch.carried.trouble.too_long,
+            smallest_for: match stretch.why {
+                StretchReason::Full | StretchReason::TooLong => Some(stretch.carried.model.clone()),
+                StretchReason::First | StretchReason::NewTools | StretchReason::Repair => None,
+            },
         });
         self.history = stretch.history.clone();
         self.measured = None;
@@ -701,6 +711,7 @@ impl State {
                 "messages": head.messages,
                 "summary": head.summary,
                 "too_long": head.too_long,
+                "smallest_for": head.smallest_for,
             })),
             "history": self.history.iter().map(serde_json::to_string)
                 .collect::<Result<Vec<_>, _>>().unwrap_or_default(),

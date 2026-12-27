@@ -266,7 +266,7 @@ fn write_everything(folder: &Path) -> Vec<String> {
     ];
     player.reply(parts, Some(native));
     let read = player.check(true, None);
-    player.ran(read, "long ".repeat(500));
+    player.ran(read, "long ".repeat(2_000));
     let call = player.check(false, Some("It deletes files."));
     let decision = Decision::Approve;
     player.send(Input::Decide { call, decision });
@@ -304,6 +304,10 @@ fn write_everything(folder: &Path) -> Vec<String> {
         (NoteReason::News, "There are new tools."),
         (NoteReason::Advice, "An extension says: Hello."),
     ]);
+    // The server doesn't take all of it, so it starts over with less. The model may have forgotten
+    // what extensions have said, so they're asked once more.
+    player.fail(ModelErrorKind::InputTooLong);
+    player.advise(&[]);
     let (request, sent) = player.ask();
     player.actions.push(Action::Ask {
         id: request,
@@ -562,6 +566,9 @@ fn the_written_session_has_everything_in_it() {
         Record::StretchStarted(stretch) => Some(&**stretch),
         _ => None,
     });
-    let reasons: Vec<StretchReason> = stretches.map(|it: &Stretch| it.why).collect();
-    assert_eq!(reasons, [StretchReason::First]);
+    let stretches: Vec<_> = stretches
+        .map(|it: &Stretch| (it.why, it.cleared, it.cleared_images))
+        .collect();
+    let expected = [(StretchReason::First, 0, 0), (StretchReason::TooLong, 2, 2)];
+    assert_eq!(stretches, expected);
 }

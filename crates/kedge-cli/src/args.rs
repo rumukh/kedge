@@ -190,7 +190,8 @@ pub enum Command {
     /// Show the models, or choose one.
     #[command(visible_alias = "models")]
     Model {
-        /// The model, and maybe how hard it thinks: `name` or `name:level`.
+        /// The model, and maybe how hard it thinks and how long the conversation may get: `name`,
+        /// `name:high`, `name:long` or `name:high:long`.
         model: Option<String>,
         #[arg(short, long, help = session_help!("For this session. Otherwise it's for new ones. "))]
         session: Option<String>,
@@ -433,7 +434,8 @@ pub struct PanelAction {
 /// How to send a prompt.
 #[derive(Clone, Debug, Default, clap::Args)]
 pub struct How {
-    /// Use this model from now on: `name` or `name:level`.
+    /// Use this model from now on, for example `name` or `name:high`. `kedge model --help` says
+    /// more.
     #[arg(short, long)]
     pub model: Option<String>,
     /// Return at once. Prints the ID of the prompt.
