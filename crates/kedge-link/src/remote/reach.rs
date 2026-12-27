@@ -38,6 +38,12 @@ const LONGEST_PAUSE: Duration = Duration::from_secs(1);
 /// A host that's being restarted is there again in a moment.
 const FIRST_PAUSE: Duration = Duration::from_millis(50);
 
+/// If a computer says at once that nobody listens, or if there's no way to it from here, another try
+/// costs almost nothing. For the first minute, that's mostly because a host is being restarted, or
+/// because this device is about to get into a network. So these tries don't wait for the next round.
+const SHORT_PAUSE: Duration = Duration::from_millis(200);
+const SOON: Duration = Duration::from_secs(60);
+
 /// So many tries for the same address can be on their way at the same time. A new one only starts if
 /// the last one takes long. Otherwise, the other device would see many that break off for no reason.
 const MOST_TRIES: usize = 3;
@@ -108,10 +114,14 @@ async fn search(way: Way, mut tell: impl FnMut(String)) -> Stream {
     let mut under_way: HashMap<Address, UnderWay> = HashMap::new();
     let mut misses: HashMap<Address, Miss> = HashMap::new();
     let mut pause = FIRST_PAUSE;
+    let start = Instant::now();
     for round in 0_u32.. {
         // Each time from the file, because the user may have paired the two again or changed an
         // address.
-        match load(&way).await {
+        let loaded = load(&way).await;
+        let next = Instant::now() + pause;
+        pause = (pause * 2).min(LONGEST_PAUSE);
+        match loaded {
             Ok((me, device)) => {
                 for (address, it) in &under_way {
                     if it.count > 0 && it.since.elapsed() > LONG_SILENCE {
@@ -139,8 +149,9 @@ async fn search(way: Way, mut tell: impl FnMut(String)) -> Stream {
                         it.count += 1;
                         it.last = now;
                         let (address, me, them) = (address.clone(), me.clone(), device.key);
+                        let until = if start.elapsed() < SOON { next } else { now };
                         tries.spawn(async move {
-                            let result = knock(&address, &me, them).await;
+                            let result = knock_until(until, &address, &me, them).await;
                             (address, result)
                         });
                     }
@@ -148,8 +159,6 @@ async fn search(way: Way, mut tell: impl FnMut(String)) -> Stream {
             }
             Err(problem) => tell(problem),
         }
-        let next = Instant::now() + pause;
-        pause = (pause * 2).min(LONGEST_PAUSE);
         loop {
             let done = tokio::select! {
                 biased;
@@ -215,6 +224,25 @@ pub enum Miss {
 pub async fn knock(address: &Address, me: &DeviceKey, them: PublicKey) -> Result<Stream, Miss> {
     let reached = reach(address, me, them, Purpose::Talk).await;
     reached.map(|(stream, _)| stream)
+}
+
+/// The same, but it goes on until then if another try costs almost nothing. That isn't true for a
+/// name, because somebody has to look it up.
+async fn knock_until(
+    until: Instant,
+    address: &Address,
+    me: &DeviceKey,
+    them: PublicKey,
+) -> Result<Stream, Miss> {
+    loop {
+        let result = knock(address, me, them).await;
+        let is_cheap = matches!(result, Err(Miss::Closed | Miss::NoWay)) && address.ip().is_some();
+        let again = Instant::now() + SHORT_PAUSE;
+        if !is_cheap || again >= until {
+            return result;
+        }
+        sleep_until(again).await;
+    }
 }
 
 /// The same with the keys that come from a code.
@@ -447,6 +475,26 @@ mod tests {
         // A second, and some more on a busy computer.
         let took = start.elapsed();
         assert!(took < Duration::from_secs(4), "{took:?}");
+    }
+
+    /// As if the host was just being restarted.
+    #[tokio::test]
+    async fn an_address_where_nobody_listens_is_tried_until_somebody_does() {
+        let (gone, address) = listener().await;
+        drop(gone);
+        let (pair, way) = Pair::new(vec![address.clone()]);
+        let me = DeviceKey::load(&way.folder).unwrap();
+        let (them, now) = (pair.server.public(), Instant::now());
+        let once = knock_until(now, &address, &me, them).await;
+        assert_eq!(once.err(), Some(Miss::Closed));
+
+        let later = now + Duration::from_secs(600);
+        let there = (address.host.clone(), address.port);
+        let trying = async move { knock_until(later, &address, &me, them).await.is_ok() };
+        let trying = tokio::spawn(trying);
+        sleep(Duration::from_millis(500)).await;
+        pair.listen(TcpListener::bind(there).await.unwrap());
+        assert!(trying.await.unwrap());
     }
 
     /// The server has many addresses, and only the last one leads there from this network.

@@ -1270,15 +1270,15 @@ impl Driver {
 }
 
 /// A slow line needs more time than the `usual` one, and another connection wouldn't make it any
-/// faster. An outage also makes an answer slow, but only that one. If it counted, the next outage
-/// would be noticed much later. So it's the one in the middle that counts.
+/// faster. Outages also make answers slow, but not all of them. If they counted, the next one would
+/// be noticed much later. So it's the fastest answers that count, except for a single lucky one.
 fn longest_answer(usual: Duration, round_trips: &VecDeque<Duration>) -> Duration {
     let mut times: Vec<Duration> = round_trips.iter().copied().collect();
     times.sort();
     match times.len() {
         // Too few to tell the two apart.
         ..3 => usual,
-        count => usual.max((times[(count - 1) / 2] * 3).min(LONGEST_ANSWER)),
+        count => usual.max((times[count / 4] * 3).min(LONGEST_ANSWER)),
     }
 }
 
@@ -1774,9 +1774,16 @@ mod tests {
         assert_eq!(wait(&[5, 8, 7, 5, 6]), usual);
         assert_eq!(wait(&[5, 3_000, 7, 5, 6]), usual);
         assert_eq!(wait(&[4_000, 5, 3_000, 5, 6]), usual);
+        assert_eq!(
+            wait(&[4_000, 5, 3_000, 5, 6_000]),
+            usual,
+            "one after the other"
+        );
         // Every answer takes this long.
-        assert_eq!(wait(&[900, 700, 800]), Duration::from_millis(2_400));
+        assert_eq!(wait(&[900, 700, 800]), Duration::from_millis(2_100));
         assert_eq!(wait(&[9_000; 5]), LONGEST_ANSWER);
+        // One was lucky.
+        assert_eq!(wait(&[900, 5, 800, 700, 900]), Duration::from_millis(2_100));
     }
 
     #[test]
