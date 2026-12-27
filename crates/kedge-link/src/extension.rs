@@ -239,6 +239,16 @@ pub enum CallEnding {
     NotRun,
 }
 
+/// Under [`META`] in a system notification.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NoteExtra {
+    /// The user has steered the agent, so this turn has ended here, and the next one goes on with
+    /// its work. AHP would call it complete.
+    #[serde(default)]
+    pub steered: bool,
+}
+
 /// Under [`META`] in the usage of a turn.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

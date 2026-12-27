@@ -23,17 +23,12 @@ use kedge_link::{
 };
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
-use tokio::{
-    sync::mpsc::UnboundedReceiver,
-    time::{sleep, timeout},
-};
+use tokio::{sync::mpsc::UnboundedReceiver, task::JoinHandle, time::sleep};
 
 use crate::{screen, transcript};
 
 /// After this long, the user wants to know why there's no answer yet.
 const MOMENT: Duration = Duration::from_millis(700);
-
-const LONGEST_READ: Duration = Duration::from_secs(5);
 
 /// If the host can't open a session for this long, a script gives up.
 const LONGEST_TROUBLE: Duration = Duration::from_secs(30);
@@ -54,6 +49,14 @@ pub struct Link {
     no_host: Option<String>,
     /// Since when the host can't show something that we follow.
     trouble: Option<Instant>,
+    loading: Option<Loading>,
+}
+
+/// What a call would do, if that's so long that the host has only named it.
+struct Loading {
+    chat: String,
+    uri: String,
+    answer: JoinHandle<std::result::Result<Value, Failure>>,
 }
 
 /// A session and its only chat.
@@ -105,6 +108,7 @@ impl Link {
             is_patient: false,
             no_host: None,
             trouble: None,
+            loading: None,
         };
         // Both come with the connection.
         link.until(|mirror| (mirror.root.is_some() && mirror.host.is_some()).then_some(()))
@@ -112,16 +116,30 @@ impl Link {
         Ok(link)
     }
 
-    /// The next thing that happens. It's already in the mirror.
-    pub async fn next(&mut self) -> Result<Event> {
+    /// The next thing that happens. It's already in the mirror. `None` if it's something that
+    /// [`Link::load_question`] has loaded.
+    pub async fn next(&mut self) -> Result<Option<Event>> {
         if let Some(event) = self.missed.pop_front() {
-            return Ok(event);
+            return Ok(Some(event));
         }
         self.check()?;
-        let event = self.events.recv().await;
+        let loading = &mut self.loading;
+        let loaded = async {
+            match loading {
+                Some(loading) => (&mut loading.answer).await,
+                None => std::future::pending().await,
+            }
+        };
+        let event = tokio::select! {
+            event = self.events.recv() => event,
+            answer = loaded => {
+                self.take_in_question(answer.ok().and_then(std::result::Result::ok));
+                return Ok(None);
+            }
+        };
         let event = self.take_in(event)?;
         self.check()?;
-        Ok(event)
+        Ok(Some(event))
     }
 
     /// Fails if it makes no sense to wait for the host.
@@ -153,9 +171,9 @@ impl Link {
     /// Waits until another host has answered than before.
     pub async fn restart(&mut self) {
         while let Ok(event) = self.next().await {
-            if let Event::Connected {
+            if let Some(Event::Connected {
                 restarted: true, ..
-            } = event
+            }) = event
             {
                 return;
             }
@@ -296,31 +314,58 @@ impl Link {
     }
 
     /// The host only names the input of a call if it's very long. But a user who's asked for
-    /// approval has to see it. If that takes too long, call this again.
+    /// approval has to see it. This begins to load it, if necessary, and [`Link::next`] returns
+    /// when it's there.
+    pub fn load_question(&mut self, talk: &Talk) {
+        let Some(uri) = self.missing_input(&talk.chat) else {
+            return;
+        };
+        if self.loading.as_ref().is_some_and(|it| it.uri == uri) {
+            return;
+        }
+        let params = json!({ "channel": ROOT_RESOURCE_URI, "uri": uri });
+        let client = self.client.clone();
+        let answer = async move { client.request("resourceRead", params).await };
+        self.loading = Some(Loading {
+            chat: talk.chat.clone(),
+            uri,
+            answer: tokio::spawn(answer),
+        });
+    }
+
+    /// The same, but waits for it.
     pub async fn complete_question(&mut self, talk: &Talk) -> Result<()> {
         loop {
-            let chat = self.mirror.chats.get_mut(&talk.chat);
-            let input = chat.and_then(transcript::question_input);
-            let Some(Some(ToolInput::ContentRef(input))) = input else {
+            // It may be another one by now.
+            self.load_question(talk);
+            if self.missing_input(&talk.chat).is_none() {
                 return Ok(());
-            };
-            let uri = input.uri.clone();
-            let params = json!({ "channel": ROOT_RESOURCE_URI, "uri": uri });
-            let client = self.client.clone();
-            let read = client.request::<Value>("resourceRead", params);
-            let Ok(read) = timeout(LONGEST_READ, self.hear(read)).await else {
-                return Ok(());
-            };
-            let read = read?.ok();
-            let text = read.and_then(|read| Some(read["data"].as_str()?.to_owned()));
-            // In the meantime, the agent may ask something else.
-            let chat = self.mirror.chats.get_mut(&talk.chat);
-            if let Some(input) = chat.and_then(transcript::question_input)
-                && matches!(input, Some(ToolInput::ContentRef(input)) if input.uri == uri)
-            {
-                // Without it, the user can't approve the call.
-                *input = text.map(ToolInput::Inline);
             }
+            self.next().await?;
+        }
+    }
+
+    /// The name of what the agent asks for, if that's all we have.
+    fn missing_input(&mut self, chat: &str) -> Option<String> {
+        let chat = self.mirror.chats.get_mut(chat)?;
+        match transcript::question_input(chat)? {
+            Some(ToolInput::ContentRef(input)) => Some(input.uri.clone()),
+            _ => None,
+        }
+    }
+
+    fn take_in_question(&mut self, answer: Option<Value>) {
+        let Some(Loading { chat, uri, .. }) = self.loading.take() else {
+            return;
+        };
+        // In the meantime, the agent may have gone on to something else.
+        if self.missing_input(&chat) == Some(uri)
+            && let Some(chat) = self.mirror.chats.get_mut(&chat)
+            && let Some(input) = transcript::question_input(chat)
+        {
+            let text = answer.and_then(|answer| Some(answer["data"].as_str()?.to_owned()));
+            // Without it, nobody can approve the call.
+            *input = text.map(ToolInput::Inline);
         }
     }
 

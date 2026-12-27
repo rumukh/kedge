@@ -480,6 +480,38 @@ fn prompts_wait_in_a_queue() {
 }
 
 #[test]
+fn a_steered_agent_still_works_on_the_first_prompt() {
+    let rig = Rig::new();
+    let session = new_session(&rig);
+    let steer = |command: &str, steps: &[Step]| {
+        rig.hold(command);
+        let run = call("run", json!({ "id": command }));
+        let text = prompt("Work", &[run, say("Never said")]);
+        let work = start(&mut rig.kedge(&["prompt", &session, "--yes", "--json", &text]));
+        wait_until("the command", || rig.ledger().contains_key(command));
+        let hurry = prompt("Hurry", steps);
+        let steer = ["prompt", &session, "--steer", "--no-wait", &hurry];
+        fine(&rig, &steer);
+        rig.release(command);
+        let work = end(work);
+        let result: Value = serde_json::from_str(&work.out).unwrap();
+        (work.code, result)
+    };
+
+    // Whoever waits for it gets what the agent says in the end.
+    let (code, result) = steer("a", &[say("In a hurry.")]);
+    assert_eq!((code, &result["answer"]), (0, &json!("In a hurry.")));
+    let shown = fine(&rig, &["show", &session, "--turns", "2"]);
+    let note = "The agent goes on with the next message.\n";
+    assert!(shown.contains(note), "{shown}");
+
+    // The yes was only for the first prompt.
+    let (code, result) = steer("b", &[writes("a.txt")]);
+    assert_eq!(code, 3, "{result}");
+    assert_eq!(result["question"]["title"], "Write a.txt");
+}
+
+#[test]
 fn sessions_can_be_found_shown_and_deleted() {
     let rig = Rig::new();
     let first = new_session(&rig);

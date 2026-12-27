@@ -35,7 +35,7 @@ use kedge_core::{
     message::{CostUnit, Part, Usage, UserMessage},
     time::Timestamp,
 };
-use kedge_link::extension::{self, CallEnding, CallExtra, UsageExtra, select_model};
+use kedge_link::extension::{self, CallEnding, CallExtra, NoteExtra, UsageExtra, select_model};
 use serde_json::{Map, Value, json};
 use std::time::Duration;
 
@@ -58,6 +58,7 @@ pub fn turn(session: SessionId, turn: &agent::Turn) -> Turn {
     match head.ended.as_ref().map(|ended| &ended.end) {
         Some(TurnEnd::Failed(failure)) => parts.push(ResponsePart::Error(error(failure))),
         Some(TurnEnd::Refused) => parts.push(refused()),
+        Some(TurnEnd::Steered) => parts.push(steered()),
         _ => {}
     }
     Turn {
@@ -153,6 +154,13 @@ fn notification(text: impl Into<String>) -> ResponsePart {
 
 fn refused() -> ResponsePart {
     notification("The model declined to go on.")
+}
+
+fn steered() -> ResponsePart {
+    ResponsePart::SystemNotification(SystemNotificationResponsePart {
+        content: StringOrMarkdown::Plain("The agent goes on with the next message.".into()),
+        meta: extension::to_meta(&NoteExtra { steered: true }),
+    })
 }
 
 fn texts(parts: &[Part]) -> String {
@@ -871,7 +879,8 @@ fn turn_ended(turn_id: String, end: &TurnEnd, duration: i64) -> Vec<StateAction>
         })
     };
     match end {
-        TurnEnd::Completed | TurnEnd::Steered => vec![complete(turn_id)],
+        TurnEnd::Completed => vec![complete(turn_id)],
+        TurnEnd::Steered => vec![response_part(turn_id.clone(), steered()), complete(turn_id)],
         TurnEnd::Refused => vec![response_part(turn_id.clone(), refused()), complete(turn_id)],
         TurnEnd::Failed(failure) => vec![StateAction::ChatError(ChatErrorAction {
             turn_id,

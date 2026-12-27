@@ -32,7 +32,7 @@ use uuid::Uuid;
 use crate::{
     link::{Link, Result, Talk},
     screen::Silent,
-    transcript::{self, Input, Progress, Question, Screen, call_id, question, title},
+    transcript::{self, Input, Progress, Question, Screen, call_id, question, title, was_steered},
 };
 
 /// The shortest part of an ID that counts.
@@ -303,8 +303,14 @@ pub async fn answer(
 ) -> Result<bool> {
     if answer.is_ok() {
         only_for_users()?;
-        if !matches!(question.input, Input::Known(_)) {
-            let problem = "Nobody can approve this, because the host can't show what it would do.";
+        let problem = match question.input {
+            Input::Known(_) => None,
+            Input::Coming => Some("What it would do is still loading. Try again in a moment."),
+            Input::Hidden => {
+                Some("Nobody can approve this, because the host can't show what it would do.")
+            }
+        };
+        if let Some(problem) = problem {
             return Err(problem.into());
         }
     }
@@ -353,7 +359,28 @@ pub enum End {
 /// When one turn has ended, the next one starts at once. In between, nothing seems to go on.
 const MOMENT: Duration = Duration::from_millis(500);
 
-/// Shows what the agent does until this turn has ended, or until there's nothing more to do.
+/// The turn that takes over from a steered one follows at once, unless the computer is very busy.
+const LONGEST_HANDOVER: Duration = Duration::from_secs(10);
+
+/// The turn after this one, which has to be there. `None` if there's none.
+async fn next_turn(link: &mut Link, talk: &Talk, turn: &str) -> Result<Option<String>> {
+    loop {
+        let chat = link.chat(talk)?;
+        let ended = chat.turns.iter().map(|turn| &turn.id);
+        let active = chat.active_turn.iter().map(|turn| &turn.id);
+        let mut later = ended.chain(active).skip_while(|id| *id != turn).skip(1);
+        if let Some(next) = later.next() {
+            return Ok(Some(next.clone()));
+        }
+        match timeout(LONGEST_HANDOVER, link.next()).await {
+            Ok(event) => drop(event?),
+            Err(_) => return Ok(None),
+        }
+    }
+}
+
+/// Shows what the agent does until this turn has ended, or until there's nothing more to do. If
+/// the user steers the agent, the work of the turn goes on in the next one.
 pub async fn wait(
     link: &mut Link,
     talk: &Talk,
@@ -362,18 +389,29 @@ pub async fn wait(
     progress: &mut Progress,
     screen: &mut dyn Screen,
 ) -> Result<End> {
+    let prompted = turn;
+    let mut followed = turn.map(str::to_owned);
     let mut calm_since: Option<Instant> = None;
     loop {
-        link.complete_question(talk).await?;
+        link.load_question(talk);
+        let turn = followed.as_deref();
         let chat = link.chat(talk)?;
         progress.follow(chat, screen);
         let ended = turn.and_then(|id| chat.turns.iter().rev().find(|it| it.id == id));
-        if let Some(turn) = ended {
-            return Ok(End::Turn(Box::new(turn.clone())));
+        if let Some(ended) = ended {
+            let ended = Box::new(ended.clone());
+            if was_steered(&ended)
+                && let Some(next) = next_turn(link, talk, &ended.id).await?
+            {
+                progress.go_on_with(&next);
+                followed = Some(next);
+                continue;
+            }
+            return Ok(End::Turn(ended));
         }
         if let Some(question) = question(chat).filter(|it| it.input != Input::Coming) {
             // The user has only allowed what this prompt leads to.
-            let is_allowed = approve_all && turn.is_none_or(|turn| *turn == question.turn);
+            let is_allowed = approve_all && prompted.is_none_or(|turn| *turn == question.turn);
             if !is_allowed {
                 return Ok(End::Question(question));
             }
@@ -384,7 +422,7 @@ pub async fn wait(
         let active = chat.active_turn.as_ref().map(|turn| turn.id.as_str());
         let is_waiting = turn.is_some_and(|id| waiting(chat).iter().any(|it| it.id == id));
         let goes_on = active.is_some() && (turn.is_none() || active == turn || is_waiting);
-        let event = if goes_on {
+        let news = if goes_on {
             calm_since = None;
             Some(link.next().await?)
         } else {
@@ -395,12 +433,12 @@ pub async fn wait(
                 None => None,
             }
         };
-        if let Some(event) = event {
+        if let Some(event) = news {
             match event {
-                Event::Connected {
+                Some(Event::Connected {
                     restarted: true, ..
-                } => screen.note("The host was restarted."),
-                Event::Unavailable { channel, problem } if channel == talk.chat => {
+                }) => screen.note("The host was restarted."),
+                Some(Event::Unavailable { channel, problem }) if channel == talk.chat => {
                     screen.note(&format!("! {problem}"));
                 }
                 _ => {}

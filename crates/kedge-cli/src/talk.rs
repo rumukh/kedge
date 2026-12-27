@@ -24,7 +24,7 @@ use crate::{
     link::{Link, Result, Talk},
     once::{self, DONE, NEEDS_APPROVAL, NO_KEYRING, TOO_SOON, describe_answer, read_answer},
     screen::{Above, Console},
-    transcript::{Progress, Screen, question, show_turn},
+    transcript::{self, Progress, Screen, question, show_turn},
     work::{self, End, Prompt},
 };
 
@@ -133,7 +133,7 @@ pub async fn run(mut link: Link, talk: Talk) -> Result<u8> {
     }
     let _ = input.next.send(());
     loop {
-        chatting.show_news().await?;
+        chatting.show_news();
         tokio::select! {
             line = input.lines.recv() => {
                 let flow = match line.unwrap_or(Line::End) {
@@ -155,12 +155,13 @@ pub async fn run(mut link: Link, talk: Talk) -> Result<u8> {
                 if matches!(flow, Flow::Quit) {
                     return Ok(DONE);
                 }
-                chatting.show_news().await?;
+                chatting.show_news();
                 let _ = input.next.send(());
             }
             event = chatting.link.next() => {
-                let event = event?;
-                chatting.notice(&event);
+                if let Some(event) = event? {
+                    chatting.notice(&event);
+                }
             }
         }
     }
@@ -205,16 +206,22 @@ impl Chatting {
         Ok(())
     }
 
-    async fn show_news(&mut self) -> Result<()> {
-        self.link.complete_question(&self.talk).await?;
-        if let Ok(chat) = self.link.chat(&self.talk) {
-            self.progress.follow(chat, &mut self.console);
-            let asked = question(chat).map(|question| question.call);
-            if self.asked.as_ref().map(|(call, _)| call) != asked.as_ref() {
-                self.asked = asked.map(|call| (call, Instant::now()));
-            }
+    fn show_news(&mut self) {
+        self.link.load_question(&self.talk);
+        let Ok(chat) = self.link.chat(&self.talk) else {
+            return;
+        };
+        self.progress.follow(chat, &mut self.console);
+        let question = question(chat);
+        let is_same = |(call, _): &(String, Instant)| {
+            let question = question.as_ref();
+            question.is_some_and(|question| question.call == *call)
+        };
+        if !self.asked.as_ref().is_some_and(is_same) {
+            // It isn't on the screen before all of it is there.
+            let shown = question.filter(|it| it.input != transcript::Input::Coming);
+            self.asked = shown.map(|question| (question.call, Instant::now()));
         }
-        Ok(())
     }
 
     fn notice(&mut self, event: &Event) {

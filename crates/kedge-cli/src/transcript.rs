@@ -4,7 +4,7 @@ use ahp_types::state::{
     ChatState, ResponsePart, ToolCallCancellationReason, ToolCallState, ToolInput,
     ToolResultContent, Turn, TurnState,
 };
-use kedge_link::extension::{self, CallEnding, CallExtra};
+use kedge_link::extension::{self, CallEnding, CallExtra, NoteExtra};
 use serde_json::Value;
 
 /// How long a call may take before it's worth saying that it has ended.
@@ -71,6 +71,13 @@ impl Progress {
         Self {
             only: Some(turn.to_owned()),
             ..Self::default()
+        }
+    }
+
+    /// From now on, this turn matters instead.
+    pub fn go_on_with(&mut self, turn: &str) {
+        if let Some(only) = &mut self.only {
+            turn.clone_into(only);
         }
     }
 
@@ -273,6 +280,14 @@ pub fn call_id(call: &ToolCallState) -> &str {
     }
 }
 
+/// Whether the user has steered the agent in this turn, so that its work goes on in the next one.
+pub fn was_steered(turn: &Turn) -> bool {
+    let Some(ResponsePart::SystemNotification(note)) = turn.response_parts.last() else {
+        return false;
+    };
+    extension::from_meta::<NoteExtra>(note.meta.as_ref()).is_some_and(|extra| extra.steered)
+}
+
 /// A call that waits for the user.
 pub struct Question {
     pub turn: String,
@@ -299,9 +314,8 @@ impl Question {
         let mut lines = vec![format!("? {}", self.title)];
         match &self.input {
             Input::Known(input) => describe_input(input, &mut lines),
-            Input::Coming | Input::Hidden => {
-                lines.push("  The host can't show what exactly it would do.".into());
-            }
+            Input::Coming => lines.push("  What exactly it would do is still loading.".into()),
+            Input::Hidden => lines.push("  The host can't show what exactly it would do.".into()),
         }
         lines
     }

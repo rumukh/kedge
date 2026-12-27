@@ -8,7 +8,7 @@ use std::{
     future::Future,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    sync::{Mutex, PoisonError},
+    sync::{Arc, Mutex, PoisonError},
     thread,
     time::{Duration, Instant},
 };
@@ -36,8 +36,8 @@ use kedge_tests::{hosts::Hosts, ledger, script::Request};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::{
-    io::copy_bidirectional,
-    sync::{mpsc::UnboundedReceiver, watch},
+    io::{AsyncWriteExt, ReadHalf, WriteHalf, split},
+    sync::{Notify, mpsc::UnboundedReceiver, watch},
     time::timeout,
 };
 use uuid::Uuid;
@@ -502,28 +502,43 @@ pub fn wait_until(what: &str, mut look: impl FnMut() -> bool) {
     }
 }
 
-/// Sits between clients and the host, and can cut their connections.
+/// Sits between clients and the host. It can cut their connections, and hold a message back.
 pub struct Proxy {
     pub place: Place,
     cuts: watch::Sender<u32>,
+    held: Arc<Notify>,
 }
 
 impl Proxy {
     pub fn new(rig: &Rig) -> Self {
+        Self::start(rig, None)
+    }
+
+    /// Each connection gets the first message with this text only after [`Proxy::release`].
+    pub fn holding(rig: &Rig, text: &'static str) -> Self {
+        Self::start(rig, Some(text))
+    }
+
+    fn start(rig: &Rig, holds: Option<&'static str>) -> Self {
         let mut place = Place::new(&rig.folder.path().join("proxy")).unwrap();
         let mut listener = pipe::Listener::bind(&place.pipe).unwrap();
         let (cuts, _) = watch::channel(0);
-        let (target, cut) = (rig.place.pipe.clone(), cuts.clone());
+        let held = Arc::<Notify>::default();
+        let (target, cut, release) = (rig.place.pipe.clone(), cuts.clone(), held.clone());
         tokio::spawn(async move {
             loop {
-                let mut client = listener.accept().await.unwrap();
+                let client = listener.accept().await.unwrap();
                 let (target, mut cut) = (target.clone(), cut.subscribe());
+                let holds = holds.map(|text| (text, release.clone()));
                 tokio::spawn(async move {
-                    let Ok(mut host) = pipe::connect(&target).await else {
+                    let Ok(host) = pipe::connect(&target).await else {
                         return;
                     };
+                    let (from_client, to_client) = split(client);
+                    let (from_host, to_host) = split(host);
                     tokio::select! {
-                        _ = copy_bidirectional(&mut client, &mut host) => {}
+                        () = pass_on(from_client, to_host, None) => {}
+                        () = pass_on(from_host, to_client, holds) => {}
                         _ = cut.changed() => {}
                     }
                 });
@@ -531,17 +546,39 @@ impl Proxy {
         });
         // Only the pipe is different.
         place.folder.clone_from(&rig.place.folder);
-        Self { place, cuts }
+        Self { place, cuts, held }
     }
 
     pub fn cut(&self) {
         self.cuts.send_modify(|cuts| *cuts += 1);
     }
 
+    pub fn release(&self) {
+        self.held.notify_one();
+    }
+
     pub fn options(&self, rig: &Rig) -> Options {
         Options {
             place: self.place.clone(),
             ..rig.options()
+        }
+    }
+}
+
+async fn pass_on(
+    from: ReadHalf<pipe::Stream>,
+    mut to: WriteHalf<pipe::Stream>,
+    mut holds: Option<(&str, Arc<Notify>)>,
+) {
+    let mut lines = pipe::Lines::new(from, pipe::LONGEST_REQUEST);
+    while let Ok(Some(line)) = lines.next().await {
+        let has = |text: &str| line.windows(text.len()).any(|it| it == text.as_bytes());
+        if let Some((_, release)) = holds.take_if(|(text, _)| has(text)) {
+            release.notified().await;
+        }
+        let line = [line, b"\n"].concat();
+        if to.write_all(&line).await.is_err() || to.flush().await.is_err() {
+            return;
         }
     }
 }
