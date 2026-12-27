@@ -26,7 +26,7 @@ use kedge_core::{
     id::SessionId,
 };
 use kedge_import::{ImportError, Progress, Recent, Source};
-use kedge_link::extension::{self, SessionExtra};
+use kedge_link::extension::{self, ImportExtra, SessionExtra};
 use tokio_util::sync::CancellationToken;
 
 use super::{
@@ -63,6 +63,8 @@ pub struct Coming {
     look_at: Option<Instant>,
     waiting: VecDeque<Job>,
     import: Option<CancellationToken>,
+    /// Whether clients that have seen something of the session before will hear what's new.
+    is_settled: bool,
 }
 
 /// What clients see of a session that isn't open.
@@ -70,6 +72,8 @@ pub struct View {
     pub session: Uri,
     pub chat: ChatState,
     pub state: SessionState,
+    /// As it is in lists.
+    pub summary: SessionSummary,
     /// The connections of `state.active_clients`.
     pub clients: HashMap<String, ConnectionId>,
     /// Whether `chat` has enough for somebody who sees it for the first time. If not, it's only for
@@ -111,6 +115,7 @@ impl Coming {
             look_at,
             waiting: VecDeque::new(),
             import: None,
+            is_settled: false,
         };
         coming.start();
         coming
@@ -172,19 +177,40 @@ impl Coming {
         self.waiting.push_back(job);
     }
 
-    /// The client of this connection doesn't want to see this channel any more.
+    /// The client of this connection doesn't want to see this channel any more. That doesn't wait
+    /// for anything else, because it may come back at any time.
     pub fn unsubscribe(&mut self, connection: ConnectionId, part: Part) {
-        match &self.view {
-            Some(view) if self.waiting.is_empty() => {
-                self.host.hub.detach(connection, view.channel(part));
-            }
-            // It may not have got it yet.
-            _ => self.keep(Job::Unsubscribe { connection, part }),
+        let is_its_wish = |job: &Job| match job {
+            Job::Subscribe {
+                connection: other,
+                part: wanted,
+                ..
+            } => (*other, *wanted) == (connection, part),
+            _ => false,
+        };
+        if self.waiting.iter().any(is_its_wish) {
+            // It hasn't got yet what it doesn't want any more.
+            return self.keep(Job::Unsubscribe { connection, part });
+        }
+        self.host.hub.detach(connection, &self.channel(part));
+    }
+
+    /// Only sessions of other programs have to be imported, and their names are always their IDs.
+    fn channel(&self, part: Part) -> Uri {
+        let name = self.id.to_string();
+        match part {
+            Part::Session => names::session_uri(&name),
+            Part::Chat => names::chat_uri(&name),
         }
     }
 
     pub fn next_time(&self) -> Option<Instant> {
         self.look_at
+    }
+
+    /// Whether it doesn't go on by itself any more.
+    pub fn has_failed(&self) -> bool {
+        self.import.is_none()
     }
 
     pub fn on_time(&mut self) {
@@ -219,6 +245,8 @@ impl Coming {
     fn show_problem(&mut self, problem: Option<String>) {
         if let Some(view) = &mut self.view {
             view.show_problem(&self.host.hub, problem);
+            let summary = view.summary.clone();
+            self.host.sessions.remember(self.id, summary);
         }
     }
 
@@ -228,15 +256,17 @@ impl Coming {
             return;
         }
         let view = recent.and_then(|recent| View::new(&self.host, self.id, &recent));
-        let Some((view, summary)) = view else {
+        let Some(view) = view else {
             return;
         };
         // If this thread crashes, that's how others know who has to come back.
+        let summary = view.summary.clone();
         self.host.sessions.remember(self.id, summary);
         self.view = Some(view);
         for job in std::mem::take(&mut self.waiting) {
             match job {
                 Job::Subscribe { .. } => self.take(job),
+                Job::Unsubscribe { connection, part } => self.unsubscribe(connection, part),
                 job => self.waiting.push_back(job),
             }
         }
@@ -254,13 +284,27 @@ impl Coming {
             ..fault.clone()
         };
         for job in std::mem::take(&mut self.waiting) {
-            job.refuse(&self.host.hub, &fault);
+            match job {
+                Job::Unsubscribe { connection, part } => {
+                    self.host.hub.detach(connection, &self.channel(part));
+                }
+                job => job.refuse(&self.host.hub, &fault),
+            }
         }
     }
 
-    /// What clients have seen until now, and what they want.
+    /// The session is open. Returns what clients have seen until now, so that they hear what's
+    /// different, and what they want.
     pub fn into_parts(mut self) -> (Option<View>, VecDeque<Job>) {
-        (self.view.take(), std::mem::take(&mut self.waiting))
+        let view = self.view.take();
+        self.is_settled = view.is_some();
+        (view, std::mem::take(&mut self.waiting))
+    }
+
+    /// The user has deleted the session, or has tried to. Returns what clients want.
+    pub fn end(mut self, is_gone: bool) -> VecDeque<Job> {
+        self.is_settled = is_gone;
+        std::mem::take(&mut self.waiting)
     }
 }
 
@@ -270,16 +314,22 @@ impl Drop for Coming {
             import.cancel();
         }
         self.host.imports.set_coming(self.id, false);
+        if !self.is_settled {
+            // Whoever comes back would believe that nothing has happened.
+            for part in [Part::Session, Part::Chat] {
+                self.host.hub.reset(&self.channel(part));
+            }
+        }
     }
 }
 
-/// The same as before, but some of the session isn't here.
-fn coming(meta: Option<&JsonObject>, problem: Option<String>) -> Option<JsonObject> {
+/// Changes what clients know about the import.
+fn with_import(
+    meta: Option<&JsonObject>,
+    change: impl FnOnce(&mut ImportExtra),
+) -> Option<JsonObject> {
     let mut extra: SessionExtra = extension::from_meta(meta).unwrap_or_default();
-    if let Some(import) = &mut extra.import {
-        import.is_coming = true;
-        import.problem = problem;
-    }
+    extra.import.as_mut().map(change);
     extension::to_meta(&extra)
 }
 
@@ -295,8 +345,8 @@ fn importing(progress: Option<Progress>) -> String {
 }
 
 impl View {
-    /// Also returns its place in the list. `None` if the session is gone by now.
-    fn new(host: &Host, id: SessionId, recent: &Recent) -> Option<(Self, SessionSummary)> {
+    /// `None` if the session is gone by now.
+    fn new(host: &Host, id: SessionId, recent: &Recent) -> Option<Self> {
         let info = host.store.read(id).and_then(|reader| reader.info()).ok();
         let (summary, marks) = match info {
             Some(info) => {
@@ -331,15 +381,18 @@ impl View {
         chat.activity = Some(importing(None));
         let mut state = summary::state(&summary, vec![summary::chat_summary(&chat)]);
         state.activity.clone_from(&chat.activity);
-        state.meta = coming(state.meta.as_ref(), None);
-        let view = Self {
+        state.meta = with_import(state.meta.as_ref(), |import| {
+            import.is_coming = true;
+            import.problem = None;
+        });
+        Some(Self {
             session: summary.resource.clone(),
             chat,
             state,
+            summary,
             clients: HashMap::new(),
             is_recent: true,
-        };
-        Some((view, summary))
+        })
     }
 
     fn channel(&self, part: Part) -> &str {
@@ -386,7 +439,9 @@ impl View {
 
     /// Says why the rest isn't coming.
     fn show_problem(&mut self, hub: &Hub, problem: Option<String>) {
-        let meta = coming(self.state.meta.as_ref(), problem);
+        let set = |import: &mut ImportExtra| import.problem.clone_from(&problem);
+        self.summary.meta = with_import(self.summary.meta.as_ref(), set);
+        let meta = with_import(self.state.meta.as_ref(), set);
         if self.state.meta != meta {
             let action = SessionMetaChangedAction { meta };
             let action = StateAction::SessionMetaChanged(action);

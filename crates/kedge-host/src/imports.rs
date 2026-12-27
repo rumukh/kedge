@@ -52,6 +52,9 @@ pub struct Imports {
     state: Mutex<State>,
     /// Somebody may be waiting for a change of `state`.
     changed: Condvar,
+    /// Only one thread at a time may compare what's in the store with what clients know. It has to
+    /// wait for the disk, so it doesn't hold up those who only need `state`.
+    order: Mutex<()>,
 }
 
 #[derive(Default)]
@@ -82,6 +85,7 @@ struct Known {
     found: Found,
     /// What clients know, unless the session is open.
     summary: SessionSummary,
+    is_in_store: bool,
 }
 
 impl Imports {
@@ -110,6 +114,7 @@ impl Imports {
             background: Mutex::default(),
             state: Mutex::default(),
             changed: Condvar::new(),
+            order: Mutex::default(),
         }
     }
 
@@ -135,6 +140,10 @@ impl Imports {
 
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn order(&self) -> MutexGuard<'_, ()> {
+        self.order.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn background(&self) -> MutexGuard<'_, Option<Background>> {
@@ -187,6 +196,7 @@ impl Imports {
             News::Imported { session, imported } => {
                 self.has_imported(host, session, imported.session, imported.what);
                 self.one_less();
+                host.sessions.tell(imported.session, Job::Imported);
             }
             News::Skipped(_) => self.one_less(),
             News::Failed {
@@ -225,9 +235,11 @@ impl Imports {
     /// Takes in what a look has found, and tells clients what's different.
     fn compare(&self, host: &Host, list: List) {
         // Whoever imports a session in the meantime tells about it after this.
+        let order = self.order();
+        let listed = host.store.list();
         let mut state = self.lock();
         state.has_looked = true;
-        let listed = match host.store.list() {
+        let listed = match listed {
             Ok(listed) => listed,
             Err(error) => {
                 // The next look may have more luck.
@@ -254,18 +266,27 @@ impl Imports {
                 FoundState::Outdated => outdated.push(id),
                 FoundState::New => {}
             }
-            let summary = match own.get(&id) {
+            let own = own.get(&id);
+            let summary = match own {
                 Some(listed) => summary::listed(listed),
                 None => summary::found(&found, state.failed.get(&id).cloned()),
             };
-            known.insert(id, Known { found, summary });
+            let new = Known {
+                found,
+                summary,
+                is_in_store: own.is_some(),
+            };
+            known.insert(id, new);
         }
 
         let mut more = 0;
-        // Those in the store were in the list before.
-        for (id, new) in known.iter().filter(|(id, _)| !own.contains_key(id)) {
+        for (id, new) in &known {
             match state.known.get(id) {
+                // Whoever changes it tells about that.
+                Some(old) if old.is_in_store && new.is_in_store => {}
+                // Maybe it was imported a moment ago, and nobody has told yet.
                 Some(old) => tell_changes(host, &old.summary, &new.summary),
+                None if new.is_in_store => {}
                 None => {
                     more += 1;
                     tell_added(host, &new.summary);
@@ -282,6 +303,7 @@ impl Imports {
         state.known = known;
         state.problems = list.problems;
         drop(state);
+        drop(order);
         // Nobody else can import those that are open.
         for id in outdated {
             host.sessions.tell(id, Job::Outdated);
@@ -291,6 +313,7 @@ impl Imports {
     /// The store has more of `session` now. If the user has gone on with it in Kedge, that's in
     /// another one.
     fn has_imported(&self, host: &Host, found: SessionId, session: SessionId, what: What) {
+        let _order = self.order();
         let listed = host.store.list();
         let listed = listed.inspect_err(|error| {
             tracing::error!(%session, %error, "couldn't look at an imported session");
@@ -300,14 +323,18 @@ impl Imports {
             .filter(|listed| listed.info.id == session)
             .map(|listed| summary::listed(&listed))
             .next();
-        // Whoever has one of its sub-agents open comes back and gets what's there now.
-        let agents = names::branches_of(&session.to_string());
-        for chat in host.hub.channels_below(&agents) {
-            if what != What::Unchanged {
-                host.hub.reset(&chat);
-            }
-        }
+        let name = session.to_string();
         let mut state = self.lock();
+        if what != What::Unchanged {
+            // Whoever has one of its sub-agents open comes back and gets what's there now.
+            let mut outdated = host.hub.channels_below(&names::branches_of(&name));
+            // If somebody waits for the session, its thread tells everyone what's new. If not, some
+            // may still come back and believe that nothing has happened.
+            if !state.coming.contains(&session) {
+                outdated.extend([names::session_uri(&name), names::chat_uri(&name)]);
+            }
+            outdated.iter().for_each(|channel| host.hub.reset(channel));
+        }
         state.failed.remove(&found);
         state.imported.push(what);
         let Some(summary) = summary.filter(|_| !state.deleted.contains(&session)) else {
@@ -316,6 +343,7 @@ impl Imports {
         if let Some(known) = state.known.get_mut(&session) {
             tell_changes(host, &known.summary, &summary);
             known.summary = summary;
+            known.is_in_store = true;
         } else if what == What::Copied {
             tell_added(host, &summary);
             host.root.count_sessions(&host.hub, 1);
@@ -325,7 +353,12 @@ impl Imports {
                     id: session,
                     ..known.found
                 };
-                state.known.insert(session, Known { found, summary });
+                let known = Known {
+                    found,
+                    summary,
+                    is_in_store: true,
+                };
+                state.known.insert(session, known);
             }
         }
     }
@@ -504,6 +537,7 @@ impl Imports {
             return Ok(false);
         }
         state.deleted.insert(id);
+        state.failed.remove(&id);
         let removed = state.known.remove(&id);
         drop(state);
         match importer.leave_out(id, true) {

@@ -19,7 +19,8 @@ use ahp_types::{
         SessionChatRemovedAction, SessionChatUpdatedAction, SessionCustomizationsChangedAction,
         SessionInputNeededRemovedAction, SessionInputNeededSetAction,
         SessionIsArchivedChangedAction, SessionIsReadChangedAction, SessionMetaChangedAction,
-        SessionTitleChangedAction, SessionWorkingDirectoryReplacedAction, StateAction,
+        SessionTitleChangedAction, SessionWorkingDirectoryReplacedAction,
+        SessionWorkingDirectorySetAction, StateAction,
     },
     common::{ROOT_RESOURCE_URI, Uri},
     notifications::SessionSummaryChangedParams,
@@ -489,6 +490,9 @@ impl Open {
         if !self.save_again() {
             return Err(self.refuse_for_now().into());
         }
+        if self.agent.info().folder == folder {
+            return Ok(Accepted::Already);
+        }
         if self.agent.agent().turn().is_some() {
             return Err(Refusal::Busy.into());
         }
@@ -896,6 +900,11 @@ impl Open {
             let action = SessionActivityChangedAction { activity };
             self.tell_session(StateAction::SessionActivityChanged(action));
         }
+        let is_archived = SessionStatus(summary.status).contains(SessionStatus::IsArchived);
+        if SessionStatus(self.state.status).contains(SessionStatus::IsArchived) != is_archived {
+            let action = SessionIsArchivedChangedAction { is_archived };
+            self.tell_session(StateAction::SessionIsArchivedChanged(action));
+        }
         // Nothing in AHP says that a session isn't working any more. Clients look at its chats
         // for that. But those who come later should get the truth.
         self.state.status = summary.status;
@@ -919,18 +928,23 @@ impl Open {
         if old == new {
             return;
         }
-        if let (Some(directory), Some(replacement)) = (old, new) {
-            self.tell_session(StateAction::SessionWorkingDirectoryReplaced(
-                SessionWorkingDirectoryReplacedAction {
-                    directory,
-                    replacement,
-                },
-            ));
-        }
-        // AHP has no action for these.
-        self.state
-            .working_directories
-            .clone_from(&summary.working_directories);
+        let action = match (old, new) {
+            (Some(directory), Some(replacement)) => {
+                Some(StateAction::SessionWorkingDirectoryReplaced(
+                    SessionWorkingDirectoryReplacedAction {
+                        directory,
+                        replacement,
+                    },
+                ))
+            }
+            // An imported session may not have had one.
+            (None, Some(directory)) => Some(StateAction::SessionWorkingDirectorySet(
+                SessionWorkingDirectorySetAction { directory },
+            )),
+            (_, None) => None,
+        };
+        action.into_iter().for_each(|it| self.tell_session(it));
+        // AHP has no action for this.
         self.state.project.clone_from(&summary.project);
     }
 
@@ -1071,6 +1085,7 @@ impl Open {
             session: self.session_uri,
             chat: self.chat,
             state: self.state,
+            summary: self.summary,
             clients: self.clients,
             is_recent: false,
         })
@@ -1081,10 +1096,16 @@ impl Open {
         let chat = std::mem::replace(&mut self.chat, view.chat);
         let state = std::mem::replace(&mut self.state, view.state);
         self.clients = view.clients;
+        // Whoever has asked for the list in the meantime has got this.
+        self.summary = view.summary;
         if let Err(error) = self.compare_turns() {
             tracing::error!(session = %self.id, %error, "couldn't compare the turns of a session");
             self.host.hub.reset(&self.chat_uri);
         }
+        // The older ones are on the disk now.
+        let old = self.chat.turns.len().saturating_sub(1);
+        self.chat.turns.drain(..old);
+        self.chat.turns_next_cursor = None;
         if self.chat.activity != chat.activity {
             self.show_activity(chat.activity.clone());
         }
@@ -1129,17 +1150,24 @@ impl Open {
         // Whoever has got more than that shouldn't lose too much.
         page.fill(&reader, self.id.into())?;
         let was_read = SessionStatus(self.chat.status).contains(SessionStatus::IsRead);
-        let action = ChatTruncatedAction { turn_id: None };
-        self.tell_chat(StateAction::ChatTruncated(action));
         let turns_next_cursor = page.cursor();
         let mut turns = page.turns;
         let oldest = turns.first().map(|turn| turn.id.clone());
         // It takes the end of a turn to show that the session has failed.
         let failed = turns.pop_if(|turn| turn.state == TurnState::Error);
-        self.tell_chat(StateAction::ChatTurnsLoaded(ChatTurnsLoadedAction {
-            turns,
-            turns_next_cursor,
-        }));
+        let actions = [
+            StateAction::ChatTruncated(ChatTruncatedAction { turn_id: None }),
+            StateAction::ChatTurnsLoaded(ChatTurnsLoadedAction {
+                turns,
+                turns_next_cursor,
+            }),
+        ];
+        for action in &actions {
+            let outcome = apply_action_to_chat(&mut self.chat, action);
+            self.complain(&outcome, action);
+        }
+        let hub = &self.host.hub;
+        hub.replace_turns(&self.chat_uri, &actions, &oldest);
         for action in failed.iter().flat_map(show::once_more) {
             self.tell_chat(action);
         }
@@ -1147,8 +1175,6 @@ impl Open {
             let action = ChatIsReadChangedAction { is_read: true };
             self.tell_chat(StateAction::ChatIsReadChanged(action));
         }
-        let hub = &self.host.hub;
-        hub.set_oldest_turn_for_all(&self.chat_uri, &oldest);
         Ok(())
     }
 }

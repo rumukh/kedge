@@ -203,7 +203,9 @@ impl Importer {
         let mut found = self.found(id, &listed, newest.as_ref());
         let is_older = |newest: Source| SessionId(session_id(&newest.name, newest.copy)) != id;
         if has_gone_on || newest.is_some_and(is_older) {
+            // Whatever is being imported goes into another copy.
             found.state = FoundState::Imported;
+            found.is_running = false;
         }
         Ok(Some(found))
     }
