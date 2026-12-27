@@ -341,7 +341,10 @@ fn describe_input(input: &str, lines: &mut Vec<String>) {
         return lines.extend(input.lines().map(|line| format!("  {line}")));
     };
     for (name, value) in &arguments {
-        match value.as_str() {
+        // Every kind of line break counts, so that nothing looks like a part of something else.
+        let text = value.as_str();
+        let text = text.map(|text| text.replace("\r\n", "\n").replace('\r', "\n"));
+        match text.as_deref() {
             Some(text) if text.trim_end().contains('\n') => {
                 lines.push(format!("  {name}:"));
                 lines.extend(text.lines().map(|line| format!("    {line}")));
@@ -697,6 +700,11 @@ mod tests {
         let expected = "[? Run it]\n[  command:]\n[    a]\n[    b]\n[  folder: x]\n[  limit: 5]\n\
                         [  Needs your approval. ]\n";
         assert_eq!(paper.0, expected);
+
+        // PowerShell would run two commands.
+        let input = json!({ "command": "echo hi\rrm x" }).to_string();
+        let lines = question(&asking(input.into())).unwrap().describe_all();
+        assert_eq!(lines, ["? Run it", "  command:", "    echo hi", "    rm x"]);
     }
 
     #[test]

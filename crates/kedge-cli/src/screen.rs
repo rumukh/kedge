@@ -59,10 +59,14 @@ pub fn clean(text: &str) -> Cow<'_, str> {
         return Cow::Borrowed(text);
     }
     let mut clean = String::with_capacity(text.len());
-    for c in text.chars() {
+    let mut rest = text.chars().peekable();
+    while let Some(c) = rest.next() {
         match c {
-            // Half of a line break. Alone, it would go back to the start of the line.
-            '\r' => {}
+            // Half of a line break.
+            '\r' if rest.peek() == Some(&'\n') => {}
+            // It would go back to the start of the line and hide what's there. But for PowerShell,
+            // for example, another command follows.
+            '\r' => clean.push('\n'),
             c if is_tricky(c) => drop(write!(clean, "{}", c.escape_unicode())),
             c => clean.push(c),
         }
@@ -305,7 +309,7 @@ mod tests {
     fn nothing_that_a_model_writes_can_control_the_terminal() {
         let harmless = "Größe\t10 — 👩‍💻\n";
         assert_eq!(clean(harmless), harmless);
-        assert_eq!(clean("a\r\nb\rc"), "a\nbc");
+        assert_eq!(clean("a\r\nb\rc"), "a\nb\nc");
         assert_eq!(clean("\x1b[2Jrm\x08\x08ls"), "\\u{1b}[2Jrm\\u{8}\\u{8}ls");
         assert_eq!(clean("\u{202e}txt.exe"), "\\u{202e}txt.exe");
         assert_eq!(clean("\u{9b}31m"), "\\u{9b}31m");
