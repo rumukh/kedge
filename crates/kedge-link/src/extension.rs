@@ -355,6 +355,8 @@ pub enum CallEnding {
     Unknown,
     /// It couldn't run, for example because its arguments were broken.
     NotRun,
+    /// Another program was still running it when Kedge looked there.
+    Unfinished,
 }
 
 /// Under [`META`] in a system notification: what it's about. Its text says the same in words.
@@ -382,6 +384,9 @@ pub enum NoteExtra {
     Repeating,
     /// A reply ended too early, so the model was asked to go on.
     CutOff,
+    /// Another program was still at work on this turn when Kedge looked there, or it was closed in
+    /// the middle of it. AHP can only call the turn cancelled, but nobody has stopped it.
+    Unfinished,
     /// Anything else, also what a newer host may add.
     #[serde(other)]
     Other,

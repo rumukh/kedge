@@ -8,13 +8,14 @@ use std::{
 };
 
 use ahp_types::state::{
-    ChatInteractivity, ChatOrigin, ChatState, SessionStatus, SessionSummary, ToolCallState,
-    ToolResultContent, Turn,
+    ChatInteractivity, ChatOrigin, ChatState, ResponsePart, SessionStatus, SessionSummary,
+    ToolCallState, ToolResultContent, Turn, TurnState,
 };
 use kedge_link::{
     client::{Event, Failure},
     extension::{
-        self, ImportClient, ImportExtra, ImportReport, MessageExtra, SessionExtra, select_model,
+        self, CallEnding, CallExtra, ImportClient, ImportExtra, ImportReport, MessageExtra,
+        NoteExtra, SessionExtra, select_model,
     },
     files,
 };
@@ -519,13 +520,29 @@ async fn a_session_can_grow_while_its_imported() {
     let mut log = new_log(&copilot, &rig, 1);
     write_a_lot(&mut log);
     log.prompt("Wait");
+    log.call("wait", "powershell", json!({ "command": "sleep 1" }));
     rig.start_host();
     let mut client = rig.client().await;
     let talk = talk_of(&log);
     client.open(&talk, Some(3)).await;
     let early = client.chat(&talk).clone();
     assert!(client.is_coming(&talk));
-    assert_eq!(early.turns[2].message.text, "Wait");
+    let wait = &early.turns[2];
+    assert_eq!(wait.message.text, "Wait");
+    // Copilot is still at work on it, so nothing has failed.
+    assert_eq!(wait.state, TurnState::Cancelled);
+    assert!(!SessionStatus(early.status).contains(SessionStatus::Error));
+    let ToolCallState::Completed(call) = first_call(wait) else {
+        panic!("{wait:?}");
+    };
+    let call: CallExtra = extension::from_meta(call.meta.as_ref()).unwrap();
+    assert_eq!(call.end, Some(CallEnding::Unfinished));
+    let Some(ResponsePart::SystemNotification(note)) = wait.response_parts.last() else {
+        panic!("{wait:?}");
+    };
+    let about = extension::from_meta(note.meta.as_ref());
+    assert_eq!(about, Some(NoteExtra::Unfinished));
+    log.result("wait", "Done.");
     log.reply("I've waited.");
     log.prompt("Once more");
     log.add("session.error", json!({ "message": "No power." }));

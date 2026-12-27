@@ -5,7 +5,7 @@ use std::{collections::BTreeMap, ops::ControlFlow, sync::Arc};
 use kedge_core::{
     agent::{
         Action, Adoption, Agent, CallEnd, CallEnded, Delivery, Entry, Failure, FailureKind, Input,
-        LeftOut, Limits, ModelChoice, Prompt, Record, Saved, Setup, Stretch, TurnEnd,
+        LeftOut, Limits, ModelChoice, NoteReason, Prompt, Record, Saved, Setup, Stretch, TurnEnd,
     },
     blob::BlobId,
     id::{ExecutionId, PromptId, RequestId, SessionId},
@@ -227,6 +227,42 @@ fn the_model_gets_notes_instead_of_calls() {
         assert_eq!(history[..9], sent);
         assert_eq!(history[9..], ["User: Go on."]);
     }
+}
+
+/// The other program was still at work. The model must not believe that something has failed, or
+/// that the user wanted it to stop.
+#[test]
+fn the_model_knows_what_is_unfinished() {
+    let mut recording = Recording::default();
+    let turn = recording.turn(user("Build it."));
+    recording.reply(
+        "",
+        vec![(vec![Part::Text("It's still running.".into())], true)],
+    );
+    let Some(Record::CallEnded(ended)) = recording.records.last_mut() else {
+        panic!();
+    };
+    ended.end = CallEnd::Unfinished;
+    recording.records.push(Record::Noted {
+        prompt: None,
+        message: UserMessage {
+            author: Author::Kedge,
+            parts: vec![Part::Text("There's more of this elsewhere.".into())],
+        },
+        why: NoteReason::Unfinished,
+    });
+    recording.end(turn, TurnEnd::Unfinished);
+
+    let limits = Limits::default();
+    let adoption = Adoption::new("Theirs", model(0), &limits, &small_images);
+    let sent = readable(&recording.adopt(adoption).history);
+    let expected = [
+        "User: Build it.",
+        "Kedge: What the tools of Theirs did next:\n\n- Read a.txt\n`their_tool` with \
+         {\"path\":\"a.txt\"}\nIt's still running.",
+        "Kedge: There's more of this elsewhere.",
+    ];
+    assert_eq!(sent[1..], expected);
 }
 
 /// The first request of an agent that has adopted this.

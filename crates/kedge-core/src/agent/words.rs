@@ -204,19 +204,20 @@ pub(super) fn adopted_calls(from: &str, calls: &str) -> String {
     format!("What the tools of {from} did next:\n\n{}", calls.trim_end())
 }
 
-/// One of the most recent calls.
+/// One of the most recent calls. `has_failed` is `None` if it has no result.
 pub(super) fn adopted_call(
     title: &str,
     tool: &str,
     arguments: &str,
     output: &str,
-    is_error: bool,
+    has_failed: Option<bool>,
 ) -> String {
-    let result = match (output, is_error) {
-        ("", true) => "It failed.".to_owned(),
-        ("", false) => "It returned nothing.".to_owned(),
-        (output, true) => format!("It failed:\n{output}"),
-        (output, false) => format!("It returned:\n{output}"),
+    let result = match (output, has_failed) {
+        ("", Some(true)) => "It failed.".to_owned(),
+        ("", Some(false)) => "It returned nothing.".to_owned(),
+        (output, Some(true)) => format!("It failed:\n{output}"),
+        (output, Some(false)) => format!("It returned:\n{output}"),
+        (output, None) => output.to_owned(),
     };
     format!("- {title}\n`{tool}` with {arguments}\n{result}\n\n")
 }

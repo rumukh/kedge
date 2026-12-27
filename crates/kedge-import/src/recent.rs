@@ -228,7 +228,7 @@ fn show(task: &Task<'_>, end: &End) -> (Recent, Vec<BlobId>, Inline) {
         let _ = converter.read(line, true, &mut entries);
     }
     let ending = converter.ending(None);
-    entries.entries.extend(ending.calls);
+    entries.entries.extend(ending.loose_ends);
     entries.entries.extend(ending.end);
 
     let inline = std::mem::take(&mut entries.inline);

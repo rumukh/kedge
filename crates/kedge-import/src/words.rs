@@ -63,9 +63,12 @@ pub(crate) const EMPTY: &str = "(An empty message.)";
 
 pub(crate) const INTERRUPTED: &str = "Copilot was closed while the agent was working on this.";
 
-pub(crate) const UNFINISHED: &str = "The agent wasn't done yet when this was imported.";
+pub(crate) const STILL_WORKING: &str = "The agent was still working on this in Copilot when Kedge \
+     looked. Whatever it did after that is missing here.";
 
 pub(crate) const STOPPED_CALL: &str = "The user stopped this before it was finished.";
+
+pub(crate) const RUNNING_CALL: &str = "This was still running in Copilot when Kedge looked.";
 
 pub(crate) const LOST_CALL: &str = "Outcome unknown: Copilot has no result for this. It may have \
      been done completely, partly or not at all.";
