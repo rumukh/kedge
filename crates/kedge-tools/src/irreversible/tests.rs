@@ -108,6 +108,13 @@ fn little_exists(path: &Path) -> Found {
     }
 }
 
+/// Some characters need another one that can be seen: `⏎` is `\n`, `␍` is `\r`, and `⎵` is a space
+/// that no line breaks at.
+fn with_real_characters(command: &str) -> String {
+    let command = command.trim().replace('⏎', "\n");
+    command.replace('␍', "\r").replace('⎵', "\u{a0}")
+}
+
 /// Checks lines such as `command ## part of the reason`.
 #[track_caller]
 fn must_ask(language: Language, commands: &str) {
@@ -119,7 +126,7 @@ fn must_ask_where(look: &Look, language: Language, commands: &str) {
     let mut wrong = Vec::new();
     for line in commands.lines().filter(|line| !line.trim().is_empty()) {
         let (command, expected) = line.split_once(" ## ").expect(line);
-        let command = command.trim().replace('⏎', "\n");
+        let command = with_real_characters(command);
         let expected = expected.trim().replace('\\', "/");
         match ask_where(look, language, &command) {
             Some(reason) if reason.replace('\\', "/").contains(&expected) => {}
@@ -138,7 +145,7 @@ fn must_not_ask(language: Language, commands: &str) {
 fn must_not_ask_where(look: &Look, language: Language, commands: &str) {
     let mut wrong = Vec::new();
     for line in commands.lines().filter(|line| !line.trim().is_empty()) {
-        let command = line.trim().replace('⏎', "\n");
+        let command = with_real_characters(line);
         if let Some(reason) = ask_where(look, language, &command) {
             wrong.push(format!("{command}\n    {reason}"));
         }
@@ -204,6 +211,11 @@ fn force_pushes_in_bash() {
         if a; then F=--force; else F=-n; fi; git push $F        ## can remove commits
         if a; then git push -f; fi 2>&1 | tee log.txt           ## can remove commits
         printf 'a\nb\n' | xargs -I{} git -C {} push --force      ## can remove commits
+        echo a␍#b; git push --force                            ## can remove commits
+        echo a⎵#b; git push --force                            ## can remove commits
+        if a; then\⏎ git push --force; fi                      ## can remove commits
+        2>&-git push --force                                    ## can remove commits
+        $"git" push $"--force"                                  ## can remove commits
         "#,
     );
     must_not_ask(
@@ -241,6 +253,7 @@ fn force_pushes_in_bash() {
         man git push --force
         push() { git push "$@"; }; push origin main
         for x in --force; do echo git push $x; done
+        # a␍git push --force
         "#,
     );
 }
@@ -298,6 +311,24 @@ fn force_pushes_in_powershell() {
         & { param($p) git push $p } --force                     ## can remove commits
         $p = @{ FilePath = 'git'; ArgumentList = 'push -f' }; Start-Process @p ## can remove commits
         $a = @('push', '--force'); cmd /c "git $a"              ## can remove commits
+        # just a comment␍git push --force                      ## can remove commits
+        echo a # b␍⏎git push --force                          ## can remove commits
+        echo a`␍⏎git push --force                             ## can remove commits
+        git push `␍ --force                                    ## can remove commits
+        git⎵push `⎵--force                                     ## can remove commits
+        @'␍a'@; git push --force␍'@; git push --force         ## can remove commits
+        @‘⏎a⏎’@; git push --force                             ## can remove commits
+        echo 'it’; git push --force                             ## can remove commits
+        & “git” push ‘--force’                                  ## can remove commits
+        docker run -d`⏎git push --force                        ## can remove commits
+        git --% status && git push --force                      ## can remove commits
+        echo --%a; git push --force                             ## can remove commits
+        $# a; git push --force                                  ## can remove commits
+        $i––⏎git push --force                                  ## can remove commits
+        [Environment]::ExitCode = git push --force              ## can remove commits
+        :a foreach ($r in 'a') { git push --force; continue a } ## can remove commits
+        using namespace System.IO; git push --force             ## can remove commits
+        @{ a = b && git push --force }                          ## can remove commits
         $a = 'push', '-f'; if ($dry) { $a += '--dry-run' }; git @a ## can remove commits
         @'⏎'@ | Set-Content x; git push --force                ## can remove commits
         "#,
@@ -630,6 +661,14 @@ fn deleting_outside_in_powershell() {
         Push-Location ..; rm other -r; Pop-Location             ## outside
         cd ..⏎rd other -r                                      ## outside
         Invoke-Command { rm ~\other }                           ## outside
+        echo a␍Remove-Item -Recurse -Force ..\other            ## outside
+        Remove-Item –Recurse ‘..\other’ —Force                  ## outside
+        Remove-Item “$HOME\other” –r                            ## outside
+        gci ~\x –File | % { Remove-Item $_ }                    ## outside
+        Remove-Item {a},..\other                                ## outside
+        Remove-Item $PWD.Path\build -Recurse                    ## the whole project
+        cmd /c rd/s/q ..\other                                  ## outside
+        cmd /c "cd..&del/q other\*"                             ## outside
         cmd /c "rd /s /q ..\other"                              ## `rd` deletes
         cmd /c rmdir /s /q "%USERPROFILE%\other"                ## outside
         cmd /c "if exist ..\other rd /s /q ..\other"            ## outside
@@ -1441,6 +1480,16 @@ fn odd_input_does_no_harm() {
         "%a%",
         "^",
         "\u{2028}",
+        "\r",
+        "`\r\n",
+        "\u{2019}",
+        "\u{201d}",
+        "\u{2013}",
+        "-a:",
+        "--%",
+        "$#",
+        ":a ",
+        "[a]::b = ",
         "~",
         "/",
         "\\\\",
@@ -1483,6 +1532,10 @@ fn odd_input_does_no_harm() {
         "; $a += 1",
         "\n[a]",
         "=~",
+        " = b",
+        "[0] += b",
+        ",{a}",
+        " &. a",
     ] {
         scripts.push(format!("$a{}", part.repeat(2_000)));
     }

@@ -4,7 +4,7 @@ use std::{path::PathBuf, sync::Arc};
 
 use kedge_core::{
     message::Part,
-    tool::{Tool, ToolOutcome},
+    tool::{CallCheck, Tool, ToolOutcome},
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -30,12 +30,13 @@ use ext::Ext;
 use files::Permit;
 use read::Read;
 use shell::Shell;
-use trust::OwnSettings;
+use trust::CurrentSettings;
 
 /// All the tools of an agent. One set is enough for all sessions.
 pub struct Tools {
     shell: Arc<Shell>,
     all: Arc<[Arc<dyn Tool>]>,
+    own_settings: Arc<CurrentSettings>,
 }
 
 impl Tools {
@@ -45,19 +46,29 @@ impl Tools {
     ///
     /// Fails if there's no shell.
     pub fn new(own_settings: Vec<PathBuf>) -> Result<Self, String> {
-        let own_settings = OwnSettings::new(own_settings);
+        let own_settings = Arc::new(CurrentSettings::new(own_settings));
         let shell = Arc::new(Shell::new(own_settings.clone())?);
         let all: [Arc<dyn Tool>; 5] = [
             shell.clone(),
             Arc::new(Read::new()),
             Arc::new(Edit::new(own_settings.clone())),
-            Arc::new(Write::new(own_settings)),
+            Arc::new(Write::new(own_settings.clone())),
             Arc::new(Ext::new()),
         ];
         Ok(Self {
             shell,
             all: all.into(),
+            own_settings,
         })
+    }
+
+    /// Replaces the list of own settings, for all sessions at once. From then on, every check goes
+    /// by the new one.
+    ///
+    /// This finds out where each of them leads, so it can take as long as the disk needs. No call of
+    /// a tool has to wait for it.
+    pub fn protect(&self, own_settings: Vec<PathBuf>) {
+        self.own_settings.replace(own_settings);
     }
 
     /// The shell that commands are written for, in words for a model: `bash on Linux`.
@@ -75,6 +86,28 @@ impl Tools {
     pub fn warm_up(&self) {
         self.shell.warm_up();
     }
+}
+
+/// What a call would do, and why the user has to approve it. Each of them is one line.
+fn call_check(title: &str, read_only: bool, needs_approval: Option<&str>) -> CallCheck {
+    CallCheck {
+        title: in_one_line(title),
+        read_only,
+        needs_approval: needs_approval.map(in_one_line),
+    }
+}
+
+/// Some characters break up a line or turn its order around, and then a command could look like a
+/// different one to the person who approves it.
+fn in_one_line(text: &str) -> String {
+    let is_tricky = |char: char| {
+        char.is_control()
+            || matches!(
+                char,
+                '\u{61c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+            )
+    };
+    text.replace('\t', " ").replace(is_tricky, "\u{fffd}")
 }
 
 fn arguments<'a, T: Deserialize<'a>>(value: &'a Value) -> Result<T, String> {
@@ -142,5 +175,78 @@ fn failure(problem: impl Into<String>) -> ToolOutcome {
         parts: vec![Part::Text(problem.into())],
         is_error: true,
         ..ToolOutcome::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use kedge_core::tool::Workplace;
+    use serde_json::json;
+
+    use super::*;
+
+    fn check(tools: &Tools, folder: &std::path::Path, name: &str, arguments: Value) -> CallCheck {
+        let place = Workplace {
+            folder: folder.into(),
+            trusted: true,
+            state: None,
+        };
+        let mut all = tools.all().iter();
+        let tool = all.find(|tool| tool.spec().name == name).unwrap();
+        tool.check(&arguments, &place).unwrap()
+    }
+
+    #[test]
+    fn own_settings_can_be_replaced() {
+        let folder = tempfile::tempdir().unwrap();
+        let skill = folder.path().join("skill.md");
+        fs::write(&skill, "").unwrap();
+        let tools = Tools::new(Vec::new()).unwrap();
+        let asks = || {
+            [
+                ("write", json!({ "path": "skill.md", "content": "" })),
+                (
+                    "edit",
+                    json!({ "path": "skill.md", "old_text": "a", "new_text": "b" }),
+                ),
+                ("shell", json!({ "command": "echo a > skill.md" })),
+            ]
+            .map(|(name, arguments)| {
+                let check = check(&tools, folder.path(), name, arguments);
+                check.needs_approval.is_some()
+            })
+        };
+        assert_eq!(asks(), [false; 3]);
+        tools.protect(vec![skill]);
+        assert_eq!(asks(), [true; 3]);
+        tools.protect(Vec::new());
+        assert_eq!(asks(), [false; 3]);
+    }
+
+    #[test]
+    fn a_title_shows_what_is_there() {
+        let folder = tempfile::tempdir().unwrap();
+        let tools = Tools::new(Vec::new()).unwrap();
+        for (command, expected) in [
+            ("a b", "Run a b"),
+            ("\n a\tb \r\n\r\n", "Run a b"),
+            ("a\nb", "Run a ..."),
+            ("a\rb", "Run a ..."),
+            (
+                "a # \u{202e}b\u{2028}c\x08",
+                "Run a # \u{fffd}b\u{fffd}c\u{fffd}",
+            ),
+        ] {
+            let arguments = json!({ "command": command });
+            let check = check(&tools, folder.path(), "shell", arguments);
+            assert_eq!(check.title, expected);
+        }
+        let arguments = json!({ "path": "../a\u{202e}b", "content": "" });
+        let check = check(&tools, folder.path(), "write", arguments);
+        for text in [check.title, check.needs_approval.unwrap()] {
+            assert!(text.contains("a\u{fffd}b"), "{text}");
+        }
     }
 }

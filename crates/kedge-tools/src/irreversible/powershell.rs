@@ -1,8 +1,8 @@
 //! Takes PowerShell scripts apart.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
-use super::{Command, DEEPEST, Parameter, Piece, Reader, Step, Word, walk::MOST};
+use super::{Command, DEEPEST, Parameter, Piece, Reader, Step, Word, programs::split, walk::MOST};
 
 pub fn parse(script: &str, depth: usize) -> Vec<Step> {
     Parser::new(script, depth).steps(None)
@@ -33,6 +33,8 @@ struct Parser<'a> {
     /// The variables that have a text and not a list. `+=` makes a longer text of the one and adds
     /// something to the other.
     texts: HashSet<String>,
+    /// Where each `[` ends, for those that have an end. Only filled once it's needed.
+    brackets: Option<HashMap<usize, usize>>,
 }
 
 /// What an assignment does with the value that a variable had before.
@@ -43,6 +45,22 @@ enum Before {
     Stays,
     /// The new one comes behind it, in the same text.
     IsContinued,
+}
+
+/// Typographic quotes and dashes get into commands that were copied from a document, so PowerShell
+/// takes them for plain ones.
+fn plain(char: char) -> char {
+    match char {
+        '\u{2018}'..='\u{201b}' => '\'',
+        '\u{201c}'..='\u{201e}' => '"',
+        '\u{2013}'..='\u{2015}' => '-',
+        _ => char,
+    }
+}
+
+/// Nothing else does, whatever Unicode calls it. The rest of the white space is like a space.
+fn ends_line(char: char) -> bool {
+    matches!(char, '\r' | '\n')
 }
 
 fn is_name(char: char) -> bool {
@@ -60,6 +78,7 @@ impl<'a> Parser<'a> {
         Self {
             reader,
             texts: HashSet::new(),
+            brackets: None,
         }
     }
 
@@ -80,7 +99,7 @@ impl<'a> Parser<'a> {
                 break;
             }
             let start = self.reader.at;
-            if !matches!(next, ';' | '|' | ')' | '}' | ',') {
+            if !self.reader.eat("&&") && !matches!(next, ';' | '|' | ')' | '}' | ',') {
                 self.statement(&mut steps);
             }
             if self.reader.at == start {
@@ -92,6 +111,11 @@ impl<'a> Parser<'a> {
     }
 
     fn statement(&mut self, steps: &mut Vec<Step>) {
+        // `:name while (...) { ... }`
+        if self.reader.eat(":") {
+            self.reader.eat_while(is_name);
+            self.skip_lines();
+        }
         if ["if", "elseif", "else"]
             .iter()
             .any(|word| self.eat_word(word))
@@ -156,14 +180,18 @@ impl<'a> Parser<'a> {
             self.skip_spaces();
             return self.parameters(steps);
         }
+        let ends_statement = |char| ends_line(char) || matches!(char, ';' | '&' | '|');
         if self.eat_word("class") || self.eat_word("enum") {
-            self.reader.eat_while(|char| char != '{');
-            self.reader.next();
-            self.steps(Some('}'));
+            self.reader
+                .eat_while(|char| !ends_statement(char) && char != '{');
+            self.skip_lines();
+            if self.reader.eat("{") {
+                self.steps(Some('}'));
+            }
             return;
         }
         if self.eat_word("using") {
-            self.reader.eat_while(|char| char != '\n');
+            self.reader.eat_while(|char| !ends_statement(char));
             return;
         }
         // A block or a group on its own is part of a structure.
@@ -183,9 +211,10 @@ impl<'a> Parser<'a> {
     /// `foreach ($name in values) { ... }` or `for (...; ...; ...)`.
     fn each(&mut self, steps: &mut Vec<Step>) {
         self.skip_spaces();
-        if self.reader.starts_with("-") {
+        if self.peek() == Some('-') {
             // `foreach -parallel` or something else that's rare.
-            self.reader.eat_while(|char| char != '(' && char != '\n');
+            self.reader
+                .eat_while(|char| char != '(' && !ends_line(char));
         }
         if !self.reader.eat("(") {
             return;
@@ -302,10 +331,9 @@ impl<'a> Parser<'a> {
                 }
                 return Some((names, before));
             }
-            if ["-=", "*=", "/=", "%=", "??="]
-                .iter()
-                .any(|sign| self.reader.eat(sign))
-            {
+            let has_sign =
+                self.eat('-') || ["*", "/", "%", "??"].iter().any(|it| self.reader.eat(it));
+            if has_sign && self.reader.eat("=") {
                 return Some((names, Before::Stays));
             }
             if !self.reader.eat(",") {
@@ -376,14 +404,16 @@ impl<'a> Parser<'a> {
                 }
             }
         }
-        if ["switch", "for", "while", "do", "try"]
-            .iter()
-            .any(|word| self.is_at(word))
-        {
+        if self.is_at("for") || AROUND.iter().any(|word| self.is_at(word)) {
             self.statement(steps);
             return vec![unknown([])];
         }
-        values_of(self.pipeline())
+        let commands = self.pipeline();
+        while self.reader.eat("&&") || self.reader.eat("||") {
+            self.skip_lines();
+            steps.push(Step::Pipeline(self.pipeline()));
+        }
+        values_of(commands)
     }
 
     /// The inside of `@{ name = value; ... }`. The values may be commands.
@@ -456,19 +486,22 @@ impl<'a> Parser<'a> {
     /// A command, or an expression.
     fn element(&mut self) -> Command {
         let mut command = Command::default();
-        let Some(next) = self.reader.peek() else {
+        let Some(next) = self.peek() else {
             return command;
         };
-        let after = self.reader.rest()[next.len_utf8()..].chars().next();
-        let is_call = next == '&' && after != Some('&')
-            || next == '.' && after.is_none_or(|after| " \t'\"$({".contains(after));
-        if is_call {
+        let after = self.reader.rest().chars().map(plain).nth(1);
+        let is_type = next == '[' && !after.is_some_and(ends_line);
+        if next == '&' && after != Some('&') || self.is_at_dot() {
             self.reader.next();
             self.skip_spaces();
             if next == '&' && self.reader.starts_with("{") {
                 command.words.push(Word::text(CALL));
+            } else if self.is_at_dot() {
+                // The `&` was for what came before: `a &. b`
+                self.reader.next();
             }
-        } else if matches!(next, '$' | '(' | '@' | '[' | '"' | '\'' | '-' | '!' | '+')
+        } else if matches!(next, '$' | '(' | '@' | '"' | '\'' | '-' | '!' | '+')
+            || is_type
             || next.is_ascii_digit() && self.is_at_number()
         {
             let words = self.expression();
@@ -481,43 +514,55 @@ impl<'a> Parser<'a> {
         command
     }
 
+    /// Whether a `.` comes next that runs a script or a block: `. $x`.
+    fn is_at_dot(&self) -> bool {
+        let is_program = |after: char| after.is_whitespace() || "'\"$({".contains(plain(after));
+        let after = self.reader.rest().strip_prefix('.');
+        after.is_some_and(|after| after.chars().next().is_none_or(is_program))
+    }
+
     /// The program and what follows it, up to the end of the command.
     fn arguments(&mut self, command: &mut Command) {
+        let mut is_after_block = false;
         loop {
             self.skip_spaces();
             let rest = self.reader.rest();
             let Some(next) = self.reader.peek() else {
                 return;
             };
-            let stream = rest
-                .find(|char: char| !(char.is_ascii_digit() || char == '*'))
-                .unwrap_or(rest.len());
-            if stream <= 1 && rest[stream..].starts_with('>') {
-                self.reader.at += stream + 1;
+            // `2>` and `*>`
+            let after = rest.strip_prefix(|char| matches!(char, '1'..='6' | '*'));
+            if after.unwrap_or(rest).starts_with('>') {
+                self.reader.eat_while(|char| char != '>');
+                self.reader.next();
                 self.redirection(command);
                 continue;
             }
             match next {
                 '#' => {
-                    self.reader.eat_while(|char| char != '\n');
+                    self.reader.eat_while(|char| !ends_line(char));
                 }
                 ',' => {
                     self.reader.next();
                     self.skip_lines();
-                    self.list(&mut command.words);
+                    if !is_after_block {
+                        self.list(&mut command.words);
+                    }
                 }
                 '{' => {
                     self.reader.next();
                     command.blocks.push(self.steps(Some('}')));
+                    is_after_block = true;
+                    continue;
                 }
-                '\n' | ';' | '|' | '&' | ')' | '}' => return,
-                _ if self.reader.eat("--%") => {
-                    let line = self.reader.eat_while(|char| char != '\n' && char != '|');
-                    let words = line.split_whitespace();
-                    command.words.extend(words.map(Word::text));
+                '\r' | '\n' | ';' | '|' | '&' | ')' | '}' => return,
+                _ if self.eat_word("--%") => {
+                    let words = split(self.verbatim());
+                    command.words.extend(words.into_iter().map(Word::text));
                 }
                 _ => command.words.push(self.argument()),
             }
+            is_after_block = false;
         }
     }
 
@@ -546,7 +591,8 @@ impl<'a> Parser<'a> {
     fn redirection(&mut self, command: &mut Command) {
         let appends = self.reader.eat(">");
         if self.reader.eat("&") {
-            self.reader.eat_while(|char| char.is_ascii_digit());
+            // `2>&1`
+            self.reader.next();
             return;
         }
         self.skip_spaces();
@@ -559,18 +605,81 @@ impl<'a> Parser<'a> {
         list.push(target);
     }
 
-    /// One argument of a command. It can be made of several pieces, such as `$a\b"c d"`.
+    /// What comes after `--%`. The program gets the rest of the line as it is.
+    fn verbatim(&mut self) -> &'a str {
+        let rest = self.reader.rest();
+        let mut in_quotes = false;
+        let end = rest.char_indices().find(|(at, char)| {
+            in_quotes ^= plain(*char) == '"';
+            ends_line(*char) || !in_quotes && (*char == '|' || rest[*at..].starts_with("&&"))
+        });
+        let line = &rest[..end.map_or(rest.len(), |(at, _)| at)];
+        self.reader.at += line.len();
+        line
+    }
+
+    /// One argument of a command, or the name of a parameter with its value: `-Path:a`.
     fn argument(&mut self) -> Word {
-        let mut word = Word::default();
-        while let Some(next) = self.reader.peek() {
-            match next {
-                '(' => {
+        let rest = self.reader.rest();
+        let mut start = rest.chars();
+        let is_name = start.next().map(plain) == Some('-')
+            && start
+                .next()
+                .is_some_and(|char| char.is_alphabetic() || "_?".contains(char));
+        if !is_name {
+            return self.value_of_argument(Word::default());
+        }
+        self.reader.next();
+        // Not even a backtick or a `$` means anything in here.
+        let ends_name = |char| ends_word(char) || ".[:'\"".contains(plain(char));
+        let name = self.reader.eat_while(|char| !ends_name(char));
+        let mut word = Word {
+            pieces: vec![Piece::Text(format!("-{name}"))],
+            is_quoted: false,
+        };
+        match self.peek() {
+            Some(':') => {
+                self.reader.next();
+                word.push(':');
+                self.skip_spaces();
+                let value = self.value_of_argument(Word::default());
+                word.pieces.extend(value.pieces);
+                word
+            }
+            // Then it isn't a name after all.
+            Some('\'' | '"') => self.value_of_argument(word),
+            _ => word,
+        }
+    }
+
+    /// The rest of an argument. It can be made of several pieces, such as `$a\b"c d"`.
+    fn value_of_argument(&mut self, mut word: Word) -> Word {
+        if word.pieces.is_empty() {
+            // These end where they end. If something follows without a space, it's the next one.
+            match self.peek() {
+                Some('(' | '\'' | '"') => return self.operand(),
+                Some('@') if !self.is_at_package() => return self.operand(),
+                Some(']') => {
                     self.reader.next();
-                    let inner = output(self.steps(Some(')')));
-                    word.pieces.extend(self.members(inner).pieces);
-                    // After that comes the next argument, even without a space.
-                    break;
+                    return Word::text("]");
                 }
+                Some('$') => {
+                    let is_output = self.reader.starts_with("$(");
+                    let value = self.variable();
+                    let rest = self.reader.rest();
+                    let is_all = rest.starts_with(ends_word)
+                        || rest.starts_with(['.', '[', '='])
+                        || rest.starts_with("::");
+                    if is_output || is_all || rest.is_empty() {
+                        return self.members(value);
+                    }
+                    word = value;
+                }
+                _ => {}
+            }
+        }
+        while let Some(next) = self.reader.peek() {
+            match plain(next) {
                 next if ends_word(next) => break,
                 '"' | '\'' => {
                     word.is_quoted = true;
@@ -581,16 +690,7 @@ impl<'a> Parser<'a> {
                     word.pieces
                         .extend(self.reader.next().map(escape).map(Piece::Text));
                 }
-                '$' => {
-                    let inner = self.variable();
-                    let is_alone = word.pieces.is_empty();
-                    let inner = if is_alone { self.members(inner) } else { inner };
-                    word.pieces.extend(inner.pieces);
-                }
-                '@' if word.pieces.is_empty() && !self.is_at_package() => {
-                    let term = self.term();
-                    word.pieces.extend(term.pieces);
-                }
+                '$' => word.pieces.extend(self.variable().pieces),
                 _ => {
                     self.reader.next();
                     word.push(next);
@@ -616,20 +716,41 @@ impl<'a> Parser<'a> {
         loop {
             self.skip_spaces();
             let rest = self.reader.rest();
-            if self.reader.eat("++") || self.reader.eat("--") {
+            let mut start = rest.chars().map(plain);
+            let start = (start.next(), start.next());
+            if let (Some('+'), Some('+')) | (Some('-'), Some('-')) = start {
                 // Nothing has to come after it.
+                self.reader.next();
+                self.reader.next();
             } else if rest.starts_with('+') {
                 self.reader.next();
                 self.skip_lines();
                 let next = self.term();
                 current.pieces.extend(next.pieces);
             } else if rest.starts_with(['*', '/', '%', '=', '<', '?', ':'])
-                || rest.starts_with('-') && !rest.starts_with("->")
+                || start.0 == Some('-') && start.1 != Some('>')
             {
                 // Other operators, such as `-join`. What comes out is anyone's guess.
-                self.reader.next();
-                self.reader
-                    .eat_while(|char| char.is_alphanumeric() || "=.?".contains(char));
+                if self.eat('-') {
+                    self.reader.eat_while(char::is_alphanumeric);
+                }
+                let sign = self.reader.eat_while(|char| "*/%=<?:.".contains(char));
+                if sign.ends_with('=') {
+                    // `[a]::b = c` runs a command.
+                    self.reader.depth += 1;
+                    if self.reader.depth > DEEPEST {
+                        self.reader.give_up();
+                    }
+                    let mut steps = Vec::new();
+                    for value in self.value(&mut steps) {
+                        current = either(current, value);
+                    }
+                    if !steps.is_empty() {
+                        current = either(current, output(steps));
+                    }
+                    self.reader.depth -= 1;
+                    continue;
+                }
                 self.skip_lines();
                 let next = self.term();
                 current = either(current, next);
@@ -644,7 +765,7 @@ impl<'a> Parser<'a> {
         let mut is_changed = false;
         loop {
             self.skip_spaces();
-            if self.reader.starts_with("!") || self.reader.starts_with("-") {
+            if let Some('!' | '-') = self.peek() {
                 // `-not`
                 self.reader.next();
                 self.reader.eat_while(char::is_alphabetic);
@@ -666,7 +787,7 @@ impl<'a> Parser<'a> {
     }
 
     fn operand(&mut self) -> Word {
-        let Some(next) = self.reader.peek() else {
+        let Some(next) = self.peek() else {
             return Word::default();
         };
         match next {
@@ -682,6 +803,10 @@ impl<'a> Parser<'a> {
             }
             '$' => {
                 let inner = self.variable();
+                if inner.as_text().is_some() {
+                    // It isn't a variable, but a strange name such as `$#`.
+                    return self.value_of_argument(inner);
+                }
                 self.members(inner)
             }
             '"' | '\'' => {
@@ -697,7 +822,7 @@ impl<'a> Parser<'a> {
             _ => {
                 let text = self
                     .reader
-                    .eat_while(|char| !ends_word(char) && !"+*/%=".contains(char));
+                    .eat_while(|char| !ends_word(char) && !"+*/%=<>#'\"".contains(plain(char)));
                 if text.is_empty() {
                     Word::default()
                 } else if is_range(text) {
@@ -722,42 +847,55 @@ impl<'a> Parser<'a> {
         if self.reader.eat("@{") {
             return self.table();
         }
-        if self.reader.eat("@'") {
-            let text = self.lines_until("\n'@");
-            word.pieces.push(Piece::Text(text.into()));
-            return self.members(word);
-        }
-        if self.reader.eat("@\"") {
-            let text = self.lines_until("\n\"@");
-            Parser::new(text, self.reader.depth).quoted(&mut word, None);
-            return self.members(word);
-        }
         self.reader.next();
+        if let Some(quote @ ('\'' | '"')) = self.peek() {
+            let text = self.lines_until(quote);
+            if quote == '"' {
+                Parser::new(text, self.reader.depth).quoted(&mut word, None);
+            } else {
+                word.pieces.push(Piece::Text(text.into()));
+            }
+            return self.members(word);
+        }
         word.is_quoted = false;
         word.pieces.push(Piece::Variable(self.variable_name()));
         word
     }
 
-    /// The lines between the current one and `end`, which starts with a line break. There may be
+    /// The lines between the current one and the one that starts with `quote` and `@`. There may be
     /// none.
-    fn lines_until(&mut self, end: &str) -> &'a str {
-        self.reader.eat_while(|char| char != '\n');
-        let lines = self.reader.eat_until(end);
+    fn lines_until(&mut self, quote: char) -> &'a str {
+        self.reader.eat_while(|char| !ends_line(char));
+        let rest = self.reader.rest();
+        let is_end = |at: &usize| {
+            let mut start = rest[at + 1..].chars();
+            start.next().map(plain) == Some(quote) && start.next() == Some('@')
+        };
+        let mut line_ends = rest.match_indices(ends_line).map(|(at, _)| at);
+        let end = line_ends.find(is_end);
+        self.reader.at += end.map_or(rest.len(), |at| at + 1);
+        // The quote and the `@`.
+        self.reader.next();
+        self.reader.next();
+        let lines = &rest[..end.unwrap_or(rest.len())];
+        let lines = lines.strip_suffix('\r').unwrap_or(lines);
+        let lines = lines.strip_prefix('\r').unwrap_or(lines);
         lines.strip_prefix('\n').unwrap_or(lines)
     }
 
     /// Starts at a quote.
     fn string(&mut self, word: &mut Word) {
-        if self.reader.eat("\"") {
+        if self.eat('"') {
             self.quoted(word, Some('"'));
             return;
         }
         self.reader.next();
         loop {
-            let text = self.reader.eat_until("'");
+            let text = self.reader.eat_while(|char| plain(char) != '\'');
             word.pieces.push(Piece::Text(text.into()));
+            self.reader.next();
             // Two of them stand for one.
-            if !self.reader.eat("'") {
+            if !self.eat('\'') {
                 return;
             }
             word.push('\'');
@@ -773,8 +911,8 @@ impl<'a> Parser<'a> {
                 continue;
             }
             self.reader.next();
-            if Some(next) == end {
-                if self.reader.eat("\"") {
+            if Some(plain(next)) == end {
+                if self.eat('"') {
                     word.push('"');
                     continue;
                 }
@@ -849,7 +987,8 @@ impl<'a> Parser<'a> {
             }
             let is_static = rest.starts_with("::");
             let sign = if is_static { 2 } else { 1 };
-            if rest.starts_with(".'") || rest.starts_with(".\"") || rest.starts_with(".$") {
+            let mut start = rest.chars().map(plain);
+            if start.next() == Some('.') && matches!(start.next(), Some('\'' | '"' | '$')) {
                 // `$x.'a name'` and `$x.$name`
                 self.reader.next();
                 let mut name = Word::default();
@@ -901,13 +1040,15 @@ impl<'a> Parser<'a> {
                     command.words.push(Word::text(format!("{class}::{name}")));
                 } else {
                     command.words.push(Word::text(format!(".{name}")));
+                }
+                if !is_static || word.as_text().is_none() {
                     command.words.push(word);
                 }
                 command.words.extend(words);
                 word = output(vec![Step::Pipeline(vec![command])]);
-            } else if is_static {
+            } else if is_static && word.as_text().is_some() {
                 word = unknown([]);
-            } else if !is_path(name) {
+            } else if is_static || !is_path(name) {
                 word = match &*word.pieces {
                     [Piece::Variable(of)] => Word {
                         pieces: vec![Piece::Member(of.clone(), name.to_lowercase())],
@@ -919,19 +1060,23 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// `[...]` with everything in it.
+    /// `[...]` with everything in it, or only the first one if there's no end.
     fn eat_brackets(&mut self) {
-        let mut depth = 0;
-        while let Some(next) = self.reader.next() {
-            match next {
-                '[' => depth += 1,
-                ']' => depth -= 1,
-                _ => {}
+        let text = self.reader.text;
+        let brackets = self.brackets.get_or_insert_with(|| {
+            let mut open = Vec::new();
+            let mut ends = HashMap::new();
+            for (at, bracket) in text.match_indices(['[', ']']) {
+                if bracket == "[" {
+                    open.push(at);
+                } else if let Some(start) = open.pop() {
+                    ends.insert(start, at + 1);
+                }
             }
-            if depth == 0 {
-                return;
-            }
-        }
+            ends
+        });
+        let start = self.reader.at;
+        self.reader.at = brackets.get(&start).copied().unwrap_or(start + 1);
     }
 
     /// `@name` stands for a variable, but `@scope/name` for itself.
@@ -945,34 +1090,66 @@ impl<'a> Parser<'a> {
     /// `7` and `1.5` are numbers, but `7z` is a program.
     fn is_at_number(&self) -> bool {
         let rest = self.reader.rest();
-        let end = rest.find(|char| ends_word(char) || "+-*/%=<>".contains(char));
+        let end = rest.find(|char| ends_word(char) || "+-*/%=<>".contains(plain(char)));
         let word = rest[..end.unwrap_or(rest.len())].to_lowercase();
-        // `64MB` and `5L`
-        let number = word.trim_end_matches(['b', 'd', 'l']);
-        let number = number.trim_end_matches(['k', 'm', 'g', 't', 'p']);
-        number.parse::<f64>().is_ok() || is_range(&word)
+        // `64MB`
+        let sizes = ["kb", "mb", "gb", "tb", "pb"];
+        let number = sizes.iter().find_map(|size| word.strip_suffix(size));
+        // `5L`, `5ul` and `5n`
+        let number = number.unwrap_or(&word);
+        let number = number
+            .strip_suffix(['y', 's', 'l', 'n', 'd'])
+            .unwrap_or(number);
+        let number = number.strip_suffix('u').unwrap_or(number);
+        number.parse::<f64>().is_ok() || number.starts_with("0x") || is_range(&word)
     }
 
     fn skip_spaces(&mut self) {
         loop {
             self.reader
-                .eat_while(|char| char.is_whitespace() && char != '\n');
+                .eat_while(|char| char.is_whitespace() && !ends_line(char));
             if self.reader.eat("<#") {
                 self.reader.eat_until("#>");
-            } else if !self.reader.eat("`\n") && !self.reader.eat("`\r\n") {
+                continue;
+            }
+            // A backtick in front of a line end or a space takes it away.
+            let after = self.reader.rest().strip_prefix('`');
+            if !after.is_some_and(|after| after.starts_with(char::is_whitespace)) {
                 return;
             }
+            self.reader.next();
+            if !self.reader.eat("\r\n") {
+                self.reader.next();
+            }
         }
+    }
+
+    /// The next character, or the plain one that it stands for.
+    fn peek(&self) -> Option<char> {
+        self.reader.peek().map(plain)
+    }
+
+    /// Skips `char`, or one that stands for it, if it comes next.
+    fn eat(&mut self, char: char) -> bool {
+        let is_next = self.peek() == Some(char);
+        if is_next {
+            self.reader.next();
+        }
+        is_next
     }
 
     /// Skips empty lines and comments, too.
     fn skip_lines(&mut self) {
         loop {
             self.skip_spaces();
-            if self.reader.peek() == Some('#') {
-                self.reader.eat_while(|char| char != '\n');
-            } else if !self.reader.eat("\n") {
-                return;
+            match self.reader.peek() {
+                Some('#') => {
+                    self.reader.eat_while(|char| !ends_line(char));
+                }
+                Some(next) if ends_line(next) => {
+                    self.reader.next();
+                }
+                _ => return,
             }
         }
     }
@@ -1044,6 +1221,8 @@ fn values_of(mut commands: Vec<Command>) -> Vec<Word> {
     if let [command] = &mut *commands
         && command.words.first().and_then(Word::as_text) == Some(WRITE)
         && command.blocks.is_empty()
+        && command.outputs.is_empty()
+        && command.additions.is_empty()
     {
         return command.words.drain(1..).collect();
     }
@@ -1083,6 +1262,29 @@ mod tests {
         check("a b -c d", "a b -c d");
         check("a; b && c || d\ne | f |\n g", "a\nb\nc\nd\ne | f | g");
         check("a `\n  b # c; d\ne <# f\n g #> h", "a b\ne h");
+        // A lone `\r` is as good as any other line end.
+        for end in ["\r", "\r\n"] {
+            for script in [
+                "a b\nc d",
+                "a b # x\n\n#y\nc d",
+                "a `\nb\nc d",
+                "using x\na b\nc d",
+                "a --% b\nc d",
+                "a b\n| Out-Null; c d",
+                "a @'\nb\n'@\nc @\"\nd\n\"@",
+            ] {
+                let with_these = show(&parse(&script.replace('\n', end), 0));
+                assert_eq!(with_these, show(&parse(script, 0)), "{script}");
+            }
+        }
+        // In a word, a backtick only takes the first half of this one.
+        check("a b`\r\nc", "a b\nc");
+        check("a b`\nc", "a b\\nc");
+        // There are many other spaces. Some of them look like line ends, but only to Unicode.
+        check(
+            "a\u{a0}b\u{b}-c\u{2028}d #\u{85}e\nf\u{3000}#g\n.\u{2003}h ` i `\u{a0} j k#l",
+            "a b -c d\nf\nh i j k#l",
+        );
         check(
             "& 'a b' c; . $x d; & { e } f; . { g }",
             "a b c\n$x d\n& f {e}\n{g}",
@@ -1108,10 +1310,47 @@ mod tests {
         );
         check("a @'\nb \"c\"; d $e\n'@ f", "a b \"c\"; d $e f");
         check("a @\"\nb \"c\"; d $e\n\"@ f", "a b \"c\"; d $e f");
-        check("a --% b \"c; d", "a b \"c; d");
+        check(
+            "a --% b \"c | d\" $e; f && g --%h; i",
+            "a b c | d $e; f\ng --%h\ni",
+        );
+        // These end where they end, and the name of a parameter has no escapes.
+        check(
+            "a 'b'c \"d\"'e' $f.g\\h $(i)j $k\\l 'm'#n\no",
+            "a b c d e $f.g \\h $(i) j $k\\l m\no",
+        );
+        check(
+            "a -b`\nc -d:$e -f: g -h.i -j\"k $l\" -m$n 7>o 2>p",
+            "a -b`\nc -d:$e -f:g -h .i -jk $l -m$n 7>o > p",
+        );
         check("a @'\n'@ b; c @\"\n\"@; d", "a '' b\nc ''\nd");
         check("echo a`;b", "echo a;b");
-        check("64MB * 2 | a; 7zip b", "write-output ?{64MB 2} | a\n7zip b");
+        // Quotes and dashes from a document. Inside a text they stay what they are.
+        check(
+            "a \u{2018}b; c\u{2019} \u{201c}d\u{2019} $e\u{201d} \u{201e}f\" 'g\u{201b}'h\u{201a}; i",
+            "a b; c d\u{2019} $e f g'h\ni",
+        );
+        check(
+            "a \u{2013}B \u{2014}c:d e\u{2013}f \u{2013}\u{2013}g; $h \u{2015}join \u{2018}i\u{2019}",
+            "a -B -c:d e\u{2013}f \u{2013}\u{2013}g\nwrite-output ?{$h i}",
+        );
+        check(
+            "a @\u{2018}\nb'@\n\u{2019}@; c @\u{201c} \nd\n'@\n\"@; e; & \u{201c}f\u{201d} g",
+            "a b'@\nc d\\n'@\ne\nf g",
+        );
+        check(
+            "$a\u{2013}\u{2013}\nb; $c \u{2013}= 1\nd",
+            "write-output $a\nb\nc = $c 1\nd",
+        );
+        check(
+            "64MB * 2 | a; 7zip b; 7pm c",
+            "write-output ?{64MB 2} | a\n7zip b\n7pm c",
+        );
+        // What only looks like a comment, and brackets without an end.
+        check(
+            "$# a; b\n[\nc; [d",
+            "write-output $# a\nb\n[\nc\nwrite-output d",
+        );
     }
 
     #[test]
@@ -1133,6 +1372,15 @@ mod tests {
             "a = 1\nb = 1\nd = 2\nc = 2\nx = $x 3",
         );
         check("$a, $b = 1, $c", "a = 1\nb = $c");
+        check(
+            "[a]::b = c d; $e.f() += g; $h = i && j k; $l = 'm' > n",
+            "write-output ?{$(c d)}\nwrite-output ?{$(.f $e) $(g)}\nj k\nh = $(i)\n\
+             l = $(write-output m > n)",
+        );
+        check(
+            "$a = 2>'b c'; $d = @{ e = f || g }",
+            "a = $(write-output 2 > b c)\nd = @{e=$(f); =$(g)}",
+        );
         check(
             "$global:a = 'x'; $script:a += 'y'; $using:b",
             "script:a = x\nscript:a = $ay\nwrite-output $using:b",
@@ -1183,6 +1431,7 @@ mod tests {
         check("$a = @{ b = 1 }; c @a", "a = @{b=1}\nc $a");
         check("a (b", "a $(b)");
         check("a b, 'c',\n $d e, {f}", "a (b c $d) e {f}");
+        check("a {b},c {d}, {e} f", "a c f {b} {d} {e}");
     }
 
     #[test]
@@ -1196,6 +1445,10 @@ mod tests {
             "x = $([IO.Path]::Combine $a b)",
         );
         check("[void](rm x)", "write-output $(rm x)");
+        check(
+            "(a)::b; (c)::d(e)",
+            "write-output ?{$(a)}\nwrite-output $(::d $(c) e)",
+        );
     }
 
     #[test]
@@ -1243,6 +1496,9 @@ mod tests {
         );
         check("gci | % { rm $_ } | ? Name", "gci | % {rm $_} | ? Name");
         check("return a; exit 1", "a\nwrite-output 1");
+        check(":a while (b) { c; continue a }", "b\nc\na");
+        check("using module a; b\nclass c { d }; e", "b\ne");
+        check("a & . b; c &. d; e &&. f", "a\nb\nc\nd\ne\nf");
         check("$i++\na\n$i--; b", "write-output $i\na\nwrite-output $i\nb");
     }
 }

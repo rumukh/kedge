@@ -3,6 +3,7 @@
 use std::{
     borrow::Cow,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 use async_trait::async_trait;
@@ -15,21 +16,21 @@ use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 
 use crate::{
-    arguments, blocking,
+    arguments, blocking, call_check,
     diff::Diff,
     failure, files, paths,
     text::{self, Encoding},
-    trust::OwnSettings,
+    trust::CurrentSettings,
 };
 
 pub struct Edit {
     spec: ToolSpec,
-    own_settings: OwnSettings,
+    own_settings: Arc<CurrentSettings>,
 }
 
 pub struct Write {
     spec: ToolSpec,
-    own_settings: OwnSettings,
+    own_settings: Arc<CurrentSettings>,
 }
 
 #[derive(Deserialize)]
@@ -48,7 +49,7 @@ struct WriteArguments {
 }
 
 impl Edit {
-    pub fn new(own_settings: OwnSettings) -> Self {
+    pub fn new(own_settings: Arc<CurrentSettings>) -> Self {
         Self {
             spec: ToolSpec {
                 name: "edit".into(),
@@ -76,7 +77,7 @@ impl Edit {
 }
 
 impl Write {
-    pub fn new(own_settings: OwnSettings) -> Self {
+    pub fn new(own_settings: Arc<CurrentSettings>) -> Self {
         Self {
             spec: ToolSpec {
                 name: "write".into(),
@@ -210,14 +211,12 @@ fn check(
     action: &str,
     path: &str,
     place: &Workplace,
-    own_settings: &OwnSettings,
+    own_settings: &CurrentSettings,
 ) -> Result<CallCheck, String> {
     let path = target(path, place)?;
-    Ok(CallCheck {
-        title: format!("{action} {}", name(&path, place)),
-        read_only: false,
-        needs_approval: own_settings.why_ask(&path, place),
-    })
+    let title = format!("{action} {}", name(&path, place));
+    let why_ask = own_settings.get().why_ask(&path, place);
+    Ok(call_check(&title, false, why_ask.as_deref()))
 }
 
 /// The file that a path leads to.
@@ -565,7 +564,7 @@ mod tests {
     #[tokio::test]
     async fn edit_keeps_everything_else() {
         let mut session = Session::new();
-        let tool = Edit::new(OwnSettings::default());
+        let tool = Edit::new(Arc::default());
         let file = session.folder().join("a.txt");
         for (before, after) in [
             (
@@ -614,7 +613,7 @@ mod tests {
     #[tokio::test]
     async fn write_creates_and_replaces() {
         let mut session = Session::new();
-        let tool = Write::new(OwnSettings::default());
+        let tool = Write::new(Arc::default());
         let file = session.folder().join("new").join("ü.txt");
         let write = |content: &str| json!({ "path": "new/ü.txt", "content": content });
         let name = if cfg!(windows) {
@@ -664,7 +663,7 @@ mod tests {
         fs::write(real.join("a"), "one").unwrap();
         link_folder(&real, &session.folder().join("link"));
         let arguments = json!({ "path": "link/a", "old_text": "one", "new_text": "two" });
-        let tool = Edit::new(OwnSettings::default());
+        let tool = Edit::new(Arc::default());
         let outcome = session.call(&tool, arguments).await;
         assert!(!outcome.is_error, "{}", text(&outcome));
         assert_eq!(fs::read(real.join("a")).unwrap(), b"two");
@@ -674,7 +673,7 @@ mod tests {
             let link = session.folder().join("file link");
             std::os::unix::fs::symlink(real.join("a"), &link).unwrap();
             let arguments = json!({ "path": "file link", "content": "three" });
-            let tool = Write::new(OwnSettings::default());
+            let tool = Write::new(Arc::default());
             session.call(&tool, arguments).await;
             assert_eq!(fs::read(real.join("a")).unwrap(), b"three");
             assert!(fs::symlink_metadata(&link).unwrap().is_symlink());
@@ -688,7 +687,7 @@ mod tests {
         let settings = session.folder().join("settings");
         fs::create_dir(&settings).unwrap();
         link_folder(session.scratch(), &session.folder().join("way out"));
-        let own = OwnSettings::new(vec![settings.join("trust.json")]);
+        let own = Arc::new(CurrentSettings::new(vec![settings.join("trust.json")]));
         let (edit, write) = (Edit::new(own.clone()), Write::new(own));
 
         let mut place = session.place(&edit);

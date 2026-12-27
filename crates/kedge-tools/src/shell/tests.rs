@@ -35,7 +35,7 @@ fn shells() -> Vec<Shell> {
     let shells: Vec<Shell> = all
         .into_iter()
         .flatten()
-        .map(|interpreter| Shell::with(interpreter, OwnSettings::default()))
+        .map(|interpreter| Shell::with(interpreter, Arc::default()))
         .collect();
     assert!(!shells.is_empty());
     shells

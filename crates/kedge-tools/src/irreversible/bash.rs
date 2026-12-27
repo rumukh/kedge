@@ -3,8 +3,12 @@
 use super::{Command, DEEPEST, Piece, Reader, Step, Word};
 
 pub fn parse(script: &str, depth: usize) -> Vec<Step> {
-    let mut parser = Parser::new(script, depth);
-    parser.steps(End::Script)
+    // On Windows, bash mostly comes with Git, and that one drops them wherever they are. Elsewhere
+    // they're characters like any other.
+    if cfg!(windows) && script.contains('\r') {
+        return Parser::new(&script.replace('\r', ""), depth).steps(End::Script);
+    }
+    Parser::new(script, depth).steps(End::Script)
 }
 
 /// Words that are only there to tell the parts of a structure apart, and those that end one. The
@@ -48,7 +52,7 @@ fn is_name(char: char) -> bool {
 fn ends_word(char: char) -> bool {
     matches!(
         char,
-        ' ' | '\t' | '\r' | '\n' | ';' | '&' | '|' | '<' | '>' | '(' | ')'
+        ' ' | '\t' | '\n' | ';' | '&' | '|' | '<' | '>' | '(' | ')'
     )
 }
 
@@ -423,6 +427,10 @@ impl<'a> Parser<'a> {
             return false;
         }
         let number = &rest[..rest.len() - after.len()];
+        if !number.is_empty() && number.parse::<i32>().is_err() {
+            // That's too large, so it's an argument.
+            return false;
+        }
         self.reader.at += number.len();
 
         if after.starts_with('<') && !after.starts_with("<(") {
@@ -434,8 +442,12 @@ impl<'a> Parser<'a> {
             } else if self.reader.eat("<<") {
                 self.document(false)
             } else {
-                let _ = self.reader.eat("<>") || self.reader.eat("<&") || self.reader.eat("<");
+                let may_close = self.reader.eat("<&");
+                let _ = may_close || self.reader.eat("<>") || self.reader.eat("<");
                 self.skip_spaces();
+                if may_close && self.reader.eat("-") {
+                    return true;
+                }
                 if self.reader.eat("<(") {
                     let steps = self.steps(End::Bracket);
                     Word {
@@ -463,12 +475,16 @@ impl<'a> Parser<'a> {
             self.reader.eat("|");
             let may_be_number = self.reader.eat("&");
             self.skip_spaces();
+            // This closes the output. What comes next is a word of its own, even without a space.
+            if may_be_number && self.reader.eat("-") {
+                return true;
+            }
             let target = self.word();
-            // `>&2` and `>&-` aren't files.
+            // `>&2` isn't a file.
             let is_number = may_be_number
-                && target.as_text().is_some_and(|text| {
-                    text.chars().all(|char| char.is_ascii_digit()) || text == "-"
-                });
+                && target
+                    .as_text()
+                    .is_some_and(|text| text.chars().all(|char| char.is_ascii_digit()));
             if !is_number {
                 let list = if appends {
                     &mut command.additions
@@ -499,7 +515,7 @@ impl<'a> Parser<'a> {
         let mut at = start;
         let mut resume = text.len();
         for line in text[start..].split_inclusive('\n') {
-            let content = line.trim_end_matches(['\n', '\r']);
+            let content = line.trim_end_matches('\n');
             let content = if has_tabs {
                 content.trim_start_matches('\t')
             } else {
@@ -634,6 +650,9 @@ impl<'a> Parser<'a> {
         } else if !is_quoted && self.reader.eat("'") {
             word.is_quoted = true;
             Piece::Text(unescape(self.escaped()))
+        } else if !is_quoted && next == '"' {
+            // `$"text"` is a text that could be translated.
+            return;
         } else if next.is_ascii_alphabetic() || next == '_' {
             Piece::Variable(self.reader.eat_while(is_name).into())
         } else if next.is_ascii_digit() || "@*".contains(next) {
@@ -735,9 +754,8 @@ impl<'a> Parser<'a> {
 
     fn skip_spaces(&mut self) {
         loop {
-            self.reader
-                .eat_while(|char| matches!(char, ' ' | '\t' | '\r'));
-            if !self.reader.eat("\\\n") && !self.reader.eat("\\\r\n") {
+            self.reader.eat_while(|char| matches!(char, ' ' | '\t'));
+            if !self.reader.eat("\\\n") {
                 break;
             }
         }
@@ -768,10 +786,9 @@ impl<'a> Parser<'a> {
     }
 
     fn is_at(&self, word: &str) -> bool {
-        self.reader
-            .rest()
-            .strip_prefix(word)
-            .is_some_and(|rest| rest.is_empty() || rest.starts_with(ends_word))
+        self.reader.rest().strip_prefix(word).is_some_and(|rest| {
+            rest.is_empty() || rest.starts_with(ends_word) || rest.starts_with("\\\n")
+        })
     }
 
     fn eat_word(&mut self, word: &str) -> bool {
@@ -883,6 +900,15 @@ mod tests {
         check("(cd x; rm y) && z", "(cd x; rm y)\nz");
         check("", "");
         check(")(;;&|", "()");
+        // Other spaces are characters like any other, so this isn't a comment.
+        check("a\u{a0}b\u{b}c\u{2028}#d; e", "a\u{a0}b\u{b}c\u{2028}#d\ne");
+        if cfg!(windows) {
+            check("a b\r\nc\\\r\nd e\rf\r#g; h", "a b\ncd ef#g\nh");
+            check("a <<B\r\nc\r\nB\r\nd", "a < c\\n\nd");
+        } else {
+            check("a b\r\nc \\\r\nd e\r#g; h", "a b\nc\nd e\r#g\nh");
+            check("a <<B\nc\nB\r\nB\nd", "a < c\\nB\r\\n\nd");
+        }
     }
 
     #[test]
@@ -896,6 +922,7 @@ mod tests {
             r#"echo a "b" $c \d x'y '' #"#,
         );
         check("echo a#b 'open", "echo a#b open");
+        check(r#"$"a" "$" b$"c $d""#, "a $ bc $d");
     }
 
     #[test]
@@ -944,6 +971,8 @@ mod tests {
         check("{ a; } > b", "> b {a}");
         check("a < <(b c); d", "a < $(b c)\nd");
         check("a 3< <(b) 4<<X 0<c\ne\nX\nd", "a < ? {b}\nd");
+        check("2>&-a b >& -c <&-d; e", "a b c d\ne");
+        check("a 12345678901>b", "a 12345678901 > b");
     }
 
     #[test]
@@ -987,6 +1016,7 @@ mod tests {
             "< b\\n {while {read x; a}}\nc",
         );
         check("if a; then (b); fi | c", "{a; maybe {(b)}} | c");
+        check("if\\\n a; then\\\n b; fi", "a\nmaybe {b}");
         check(
             "case $x in a|b) c;; (*) d ;; esac; e",
             " = $x\nmaybe {c}\nmaybe {d}\ne",
