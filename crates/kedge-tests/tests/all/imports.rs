@@ -7,8 +7,8 @@ use std::{
 };
 
 use ahp_types::state::{
-    ChatInteractivity, ChatOrigin, ChatState, SessionState, SessionStatus, SessionSummary,
-    ToolCallState, ToolResultContent, Turn,
+    ChatInteractivity, ChatOrigin, ChatState, SessionStatus, SessionSummary, ToolCallState,
+    ToolResultContent, Turn,
 };
 use kedge_link::{
     client::{Event, Failure},
