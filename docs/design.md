@@ -76,6 +76,7 @@ A native agent harness that can extend itself while it runs, including its own U
 | `kedge-highlight` | Colours code, line by line. For the transcript and the prompt editor |
 | `kedge-transcript` | Everything that shows a conversation in the desktop app |
 | `kedge-tests` | Tests of the whole with real processes, a scripted model and harmless tools |
+| `kedge-package` | Puts together what Kedge ships, such as ripgrep and the licences of everything in it. It isn't shipped itself |
 
 The supervisor gets a crate of its own later.
 

@@ -30,6 +30,7 @@ kedge-import = { path = "crates/kedge-import" }
 kedge-instructions = { path = "crates/kedge-instructions" }
 kedge-link = { path = "crates/kedge-link" }
 kedge-models = { path = "crates/kedge-models" }
+kedge-package = { path = "crates/kedge-package" }
 kedge-store = { path = "crates/kedge-store" }
 kedge-tools = { path = "crates/kedge-tools" }
 kedge-transcript = { path = "crates/kedge-transcript" }
