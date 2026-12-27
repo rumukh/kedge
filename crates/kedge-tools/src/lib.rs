@@ -1,4 +1,5 @@
-//! What an agent can do: run commands, read and change files, and use what extensions add.
+//! What an agent can do: run commands, and read and change files. What extensions add has a tool of
+//! its own, see `kedge-extensions`.
 
 use std::{path::PathBuf, sync::Arc};
 
@@ -10,9 +11,9 @@ use serde::Deserialize;
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
+mod access;
 mod diff;
 mod edit;
-mod ext;
 mod files;
 mod image;
 mod irreversible;
@@ -25,8 +26,8 @@ mod testing;
 mod text;
 mod trust;
 
+pub use access::{Access, Ended, Program, Reach};
 use edit::{Edit, Write};
-use ext::Ext;
 use files::Permit;
 use read::Read;
 use shell::Shell;
@@ -48,12 +49,11 @@ impl Tools {
     pub fn new(own_settings: Vec<PathBuf>) -> Result<Self, String> {
         let own_settings = Arc::new(CurrentSettings::new(own_settings));
         let shell = Arc::new(Shell::new(own_settings.clone())?);
-        let all: [Arc<dyn Tool>; 5] = [
+        let all: [Arc<dyn Tool>; 4] = [
             shell.clone(),
             Arc::new(Read::new()),
             Arc::new(Edit::new(own_settings.clone())),
             Arc::new(Write::new(own_settings.clone())),
-            Arc::new(Ext::new()),
         ];
         Ok(Self {
             shell,
@@ -69,6 +69,11 @@ impl Tools {
     /// a tool has to wait for it.
     pub fn protect(&self, own_settings: Vec<PathBuf>) {
         self.own_settings.replace(own_settings);
+    }
+
+    /// For the code of extensions. The same own settings count for it.
+    pub fn access(&self) -> Access {
+        Access::new(self.own_settings.clone())
     }
 
     /// The shell that commands are written for, in words for a model: `bash on Linux`.
@@ -94,6 +99,7 @@ fn call_check(title: &str, read_only: bool, needs_approval: Option<&str>) -> Cal
         title: in_one_line(title),
         read_only,
         needs_approval: needs_approval.map(in_one_line),
+        details: Value::Null,
     }
 }
 
@@ -182,13 +188,14 @@ fn failure(problem: impl Into<String>) -> ToolOutcome {
 mod tests {
     use std::fs;
 
-    use kedge_core::tool::Workplace;
+    use kedge_core::{id::SessionId, tool::Workplace};
     use serde_json::json;
 
     use super::*;
 
     fn check(tools: &Tools, folder: &std::path::Path, name: &str, arguments: Value) -> CallCheck {
         let place = Workplace {
+            session: SessionId::new(),
             folder: folder.into(),
             trusted: true,
             state: None,

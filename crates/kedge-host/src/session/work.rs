@@ -13,23 +13,24 @@ use std::{
 
 use futures_util::{FutureExt, StreamExt};
 use kedge_core::{
-    agent::{Input, Work},
-    id::{ExecutionId, RequestId, SessionId},
+    agent::{Input, Moment, Work},
+    id::{ExecutionId, RequestId},
     message::Part,
     model::{ModelError, ModelErrorKind, ModelProvider, ModelRequest, ReplyEvent},
     tool::{ToolContext, ToolOutcome, Workplace},
 };
+use kedge_extensions as extensions;
 use tokio::task::AbortHandle;
 use tokio_util::sync::CancellationToken;
 
 use super::Job;
-use crate::{host::Host, sessions::Inbox};
+use crate::{extensions as desk, host::Host, sessions::Inbox};
 
 /// How much of a running command's output clients get, in bytes. They have the whole output when
 /// it has ended.
 const LIVE_OUTPUT: usize = 8_000;
 
-/// A request to a model. Dropping it cancels the request.
+/// A question to a model or to extensions. Dropping it cancels that.
 pub struct Asking(AbortHandle);
 
 impl Drop for Asking {
@@ -91,11 +92,54 @@ async fn relay(
     })
 }
 
-pub fn check(host: &Host, work: Work, place: Workplace, reports: Inbox) {
+/// Asks extensions whether they have something to say.
+pub fn consult(
+    host: &Host,
+    request: RequestId,
+    moment: Moment,
+    place: extensions::Place,
+    cancel: CancellationToken,
+    reports: Inbox,
+) -> Asking {
+    let all = host.extensions.all.clone();
+    let task = host.work.spawn(async move {
+        // They stop when nobody waits for them any more.
+        let _stop = cancel.clone().drop_guard();
+        let asked = desk::consult(&all, &moment, &place, &cancel);
+        let asked = AssertUnwindSafe(asked).catch_unwind();
+        let (notes, news) = match cancel.run_until_cancelled(asked).await {
+            None => return,
+            Some(Ok(said)) => said,
+            // The agent goes on without them.
+            Some(Err(panic)) => {
+                tracing::error!("asking extensions crashed: {}", words(&*panic));
+                (Vec::new(), None)
+            }
+        };
+        reports.send(Job::Advised {
+            request,
+            notes,
+            news,
+        });
+    });
+    Asking(task.abort_handle())
+}
+
+pub fn check(
+    host: &Arc<Host>,
+    work: Work,
+    place: Workplace,
+    cancel: CancellationToken,
+    reports: Inbox,
+) {
     let tool = host.tools.get(&work.tool);
+    let here = host.clone();
     host.work.spawn_blocking(move || {
         let check = catch_unwind(AssertUnwindSafe(|| match tool {
-            Some(tool) => tool.check(&work.arguments, &place),
+            Some(tool) => {
+                let check = tool.check(&work.arguments, &place)?;
+                desk::guard(&here, &work, &place, check, &cancel)
+            }
             None => Err(format!("There's no tool called \"{}\".", work.tool)),
         }));
         let check = check.unwrap_or_else(|panic| {
@@ -127,7 +171,6 @@ impl Drop for Running {
 
 pub fn run(
     host: &Host,
-    session: SessionId,
     work: Work,
     place: Workplace,
     scratch: PathBuf,
@@ -141,10 +184,10 @@ pub fn run(
         reports: reports.clone(),
     });
     let context = ToolContext {
-        session,
         execution: call,
         place,
         scratch,
+        approved: work.approved.clone(),
         blobs: host.store.blobs(),
         cancel: cancel.clone(),
         live_output: {

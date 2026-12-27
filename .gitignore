@@ -2,3 +2,4 @@ target/
 *.pdb
 .env
 .env.*
+node_modules/

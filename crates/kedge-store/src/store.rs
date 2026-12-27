@@ -23,6 +23,7 @@ use crate::{
     Listed, NewSession, Reader, Session, SessionInfo, StoreError,
     blobs::BlobFiles,
     disk::{Safety, remove_database, retry, sync_folder},
+    extensions::Extensions,
     file::{SessionFile, parse_session_id},
     index::{Index, Listing},
 };
@@ -208,6 +209,11 @@ impl Store {
         remove_database(&path)?;
         sync_folder(&self.0.folder.join("sessions"))?;
         self.index().remove(id)
+    }
+
+    /// Opens the file with the extensions. One per store is enough.
+    pub fn extensions(&self) -> Result<Extensions, StoreError> {
+        Extensions::open(&self.0.folder.join("extensions.db"), self.0.safety)
     }
 
     pub fn blobs(&self) -> Arc<dyn Blobs> {

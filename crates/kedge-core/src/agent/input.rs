@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use super::record::NoteReason;
 use crate::{
     id::{ExecutionId, PromptId, RequestId},
     message::UserMessage,
@@ -76,6 +77,14 @@ pub enum Input {
     Ran {
         call: ExecutionId,
         outcome: ToolOutcome,
+    },
+
+    /// What came of an [`Action::Consult`](super::Action::Consult). Each note goes to the model, and
+    /// a turn that was about to end goes on. The reasons are [`NoteReason::Advice`] and
+    /// [`NoteReason::News`].
+    Advised {
+        request: RequestId,
+        notes: Vec<(NoteReason, UserMessage)>,
     },
 
     // From the host.

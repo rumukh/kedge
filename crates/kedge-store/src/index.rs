@@ -8,14 +8,14 @@
 //! can leave too many marks, but never too few. If the whole index is lost, every session counts
 //! as marked until someone has looked at it.
 
-use std::{collections::HashSet, fs, path::Path};
+use std::{collections::HashSet, path::Path};
 
 use kedge_core::id::SessionId;
 use rusqlite::{Connection, params};
 
 use crate::{
     SessionInfo, StoreError,
-    disk::{Safety, begin, open_database, retry},
+    disk::{Safety, begin, open_database, set_aside},
     file::parse_session_id,
 };
 
@@ -183,18 +183,4 @@ fn open_checked(path: &Path, safety: Safety) -> Result<Connection, StoreError> {
         |_| Ok(()),
     )?;
     Ok(db)
-}
-
-fn set_aside(path: &Path) -> Result<(), StoreError> {
-    for suffix in ["-wal", "-shm", ""] {
-        let mut from = path.as_os_str().to_owned();
-        from.push(suffix);
-        let mut to = path.as_os_str().to_owned();
-        to.push(".damaged");
-        to.push(suffix);
-        if Path::new(&from).exists() {
-            retry(|| fs::rename(&from, &to))?;
-        }
-    }
-    Ok(())
 }

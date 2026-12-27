@@ -111,6 +111,9 @@ pub enum Record {
         title: String,
         read_only: bool,
         reason: String,
+        /// See [`CallCheck::details`](crate::tool::CallCheck::details).
+        #[serde(default, skip_serializing_if = "Value::is_null")]
+        details: Value,
     },
     Approved {
         call: ExecutionId,
@@ -122,11 +125,15 @@ pub enum Record {
         read_only: bool,
     },
     CallEnded(CallEnded),
+    /// Others were asked whether they have something to say, see
+    /// [`Action::Consult`](super::Action::Consult). Saved before that, so that nobody is asked about
+    /// the same twice.
+    Consulted,
 }
 
 impl Record {
     /// The names of all kinds, as they're stored.
-    pub const KINDS: [&str; 17] = [
+    pub const KINDS: [&str; 18] = [
         "model_chosen",
         "prompt_accepted",
         "prompt_removed",
@@ -144,6 +151,7 @@ impl Record {
         "approved",
         "call_started",
         "call_ended",
+        "consulted",
     ];
 }
 
@@ -296,6 +304,10 @@ pub enum NoteReason {
     CutOff,
     /// The user stopped the turn. Clients that show the end of the turn don't need this.
     Stopped,
+    /// Somebody who was [consulted](super::Action::Consult) had something to say.
+    Advice,
+    /// The same, but it only tells the model what it can do. Users don't need to read it.
+    News,
     /// Why there's no more of a turn that's [unfinished](TurnEnd::Unfinished).
     Unfinished,
     /// It came as a [note](super::Delivery::Note).

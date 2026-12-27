@@ -23,7 +23,7 @@ use crate::{
     irreversible::{Found, Language, Situation, may_change},
     paths,
     text::{self, Encoding},
-    trust::{CurrentSettings, OWN, OwnSettings, UNTRUSTED},
+    trust::{CurrentSettings, MOVED_AWAY, OWN, OwnSettings, UNTRUSTED, away},
 };
 
 pub struct Edit {
@@ -152,6 +152,9 @@ impl Tool for Write {
 
     fn check(&self, arguments_: &Value, place: &Workplace) -> Result<CallCheck, String> {
         let WriteArguments { path, .. } = arguments(arguments_)?;
+        if let Some(check) = check_away("Write", &path, place, &self.own_settings) {
+            return Ok(check);
+        }
         let is_new = !paths::absolute(&place.folder, &path).exists();
         let action = if is_new { "Create" } else { "Replace" };
         check(action, &path, place, &self.own_settings)
@@ -216,10 +219,31 @@ fn check(
     place: &Workplace,
     own_settings: &CurrentSettings,
 ) -> Result<CallCheck, String> {
+    if let Some(check) = check_away(action, path, place, own_settings) {
+        return Ok(check);
+    }
     let path = target(path, place)?;
     let title = format!("{action} {}", name(&path, place));
     let why_ask = why_ask(&path, place, &own_settings.get());
     Ok(call_check(&title, false, why_ask.as_deref()))
+}
+
+/// The check for a path on another computer, if it is one. Nobody looks there before the user has
+/// agreed, so this can't say whether there's something that would be replaced.
+fn check_away(
+    action: &str,
+    path: &str,
+    place: &Workplace,
+    own_settings: &CurrentSettings,
+) -> Option<CallCheck> {
+    let path = paths::absolute(&place.folder, path);
+    let name = paths::away_from(&place.folder, &path)?;
+    let title = format!("{action} {}", paths::short(&path, &place.folder));
+    let why_ask = match own_settings.get().contain(&path) {
+        true => OWN.into(),
+        false => away(&name, place.trusted),
+    };
+    Some(call_check(&title, false, Some(&why_ask)))
 }
 
 /// Why the user has to approve a change to a file. `target` is where the path really leads.
@@ -285,7 +309,15 @@ async fn change<A: DeserializeOwned + HasPath>(
     let cancel = context.cancel.clone();
     blocking(&cancel, move |permit| {
         let arguments: A = arguments(&arguments_)?;
-        let path = target(arguments.path(), &context.place)?;
+        let place = &context.place;
+        let is_away = || {
+            let path = paths::absolute(&place.folder, arguments.path());
+            paths::away_from(&place.folder, &path).is_some()
+        };
+        if context.approved.is_none() && is_away() {
+            return Err(format!("{}: {MOVED_AWAY}", arguments.path()));
+        }
+        let path = target(arguments.path(), place)?;
         let name = name(&path, &context.place);
         let changed = files::change(&path, &name, permit, |old| {
             let mut changed = make(&arguments, old, &name)?;
@@ -756,5 +788,41 @@ mod tests {
             assert!(reason.contains("isn't trusted"), "{path}: {reason}");
         }
         assert!(own(&place).contains("Kedge's own"));
+    }
+
+    /// Windows would sign in there before the user has agreed.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn nobody_looks_at_another_computer_first() {
+        let session = Session::new();
+        let path = r"\\kedge.invalid\share\a";
+        let own = Arc::new(CurrentSettings::new(Vec::new()));
+        let (edit, write) = (Edit::new(own.clone()), Write::new(own));
+        let change = json!({ "path": path, "old_text": "a", "new_text": "b" });
+        let content = json!({ "path": path, "content": "b" });
+        let tools: [(&dyn Tool, Value, &str); 2] =
+            [(&edit, change, "Edit"), (&write, content, "Write")];
+        for (tool, arguments, action) in tools {
+            for is_trusted in [true, false] {
+                let mut place = session.place(tool);
+                place.trusted = is_trusted;
+                let check = tool.check(&arguments, &place).unwrap();
+                assert_eq!(check.title, format!("{action} {path}"));
+                let reason = check.needs_approval.unwrap();
+                assert!(
+                    reason.contains("another computer (kedge.invalid)"),
+                    "{reason}"
+                );
+                assert_eq!(reason.starts_with(UNTRUSTED), !is_trusted, "{reason}");
+            }
+            // It could only lead there since the check.
+            let outcome = tool.run(arguments, session.context(tool)).await;
+            assert!(outcome.is_error);
+            assert!(
+                text(&outcome).contains("the user has to agree"),
+                "{}",
+                text(&outcome)
+            );
+        }
     }
 }

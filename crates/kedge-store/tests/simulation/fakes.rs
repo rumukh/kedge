@@ -440,6 +440,7 @@ pub fn check(work: &Work) -> Result<CallCheck, String> {
         title: format!("{} number {}", work.tool, work.arguments["n"]),
         read_only: flag(work, "read"),
         needs_approval: flag(work, "ask").then(|| "It's dangerous.".into()),
+        details: Default::default(),
     })
 }
 

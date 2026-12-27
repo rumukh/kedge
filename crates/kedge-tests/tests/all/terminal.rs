@@ -232,6 +232,52 @@ fn the_agent_speaks_while_the_user_writes() {
 }
 
 #[test]
+fn what_is_different_is_shown_before_a_secret_is_used_in_another_way() {
+    let rig = Rig::with_extensions();
+    let source = |text: &str| {
+        r#"
+import { extension } from "kedge";
+export default extension({
+  name: "key",
+  description: "Has a key.",
+  needs: {
+    network: { "api.example": "Asks" },
+    secrets: { KEY: { server: "api.example", why: "Asks" } },
+  },
+  tools: { a: { description: "A.", run: () => "TEXT" } },
+});
+"#
+        .replace("TEXT", text)
+    };
+    rig.file("key.ts", &source("one"));
+    let mut add = rig.kedge(&["extension", "add", "key.ts", "--yes"]);
+    assert!(add.output().unwrap().status.success());
+    rig.file("key.ts", &source("two"));
+    let mut terminal = Terminal::start(&rig, &["extension", "add", "key.ts"]);
+    terminal.ends_with(&["There's already an extension key.", "Go on? y or n:"]);
+    // Nobody can read as fast as this test.
+    thread::sleep(Duration::from_secs(1));
+    terminal.press("y\r");
+    terminal.ends_with(&[
+        "-  tools: { a: { description: \"A.\", run: () => \"one\" } },",
+        "+  tools: { a: { description: \"A.\", run: () => \"two\" } },",
+        " });",
+        "The extension key wants to:",
+        "- go on using the secret `KEY` for `api.example`.",
+        "What's different from the version before:",
+        "- Adds 1 line to its code and removes 1.",
+        "So it could send every file",
+        "Because it uses a secret, you're asked again",
+        "This is version 2 (",
+        "Go on? y or n:",
+    ]);
+    thread::sleep(Duration::from_secs(1));
+    terminal.press("y\r");
+    terminal.ends_with(&["Version 2 of key is live."]);
+    assert_eq!(terminal.wait_for_end(), 0);
+}
+
+#[test]
 fn a_single_command_asks_the_user_in_a_terminal() {
     let rig = Rig::new();
     let write = |name: &str| call("write", json!({ "path": name, "content": "new" }));

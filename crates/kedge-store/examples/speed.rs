@@ -154,6 +154,7 @@ fn run_turn(session: &mut Session, calls: usize, output: usize) -> PromptId {
                         title: "Run cat src/main.rs".into(),
                         read_only: false,
                         needs_approval: None,
+                        details: Value::Null,
                     });
                     let call = work.call;
                     inputs.push_back(Input::Checked { call, check });

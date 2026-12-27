@@ -493,6 +493,8 @@ impl Job {
             Self::UseModel(_, reply) | Self::MoveTo(_, reply) => {
                 Answer::Reply(reply).send(hub, Err(fault.clone()));
             }
+            Self::Prompt { answer, .. } => answer.send(hub, Err(fault.clone())),
+            Self::Where(work) => work(Err(fault.clone())),
             // It finds out by itself.
             Self::Then(work) => work(),
             _ => {}

@@ -14,8 +14,9 @@
 //! | [`IMPORT`] | Sessions of other programs are looked for now and then. This looks now |
 //! | [`SessionExtra`] in sessions | Whether the folder is trusted, which model is next, how full its context is, what everything has cost, where an imported session comes from, and what's wrong with one |
 //! | [`MessageExtra`] in messages | Which other agent has written one |
-//! | [`CallExtra`] in tool calls | How long a command has been running, and whether it was cancelled or lost |
+//! | [`CallExtra`] in tool calls | How long a command has been running, whether it was cancelled or lost, and which privileges an extension wants |
 //! | [`UsageExtra`] in the usage of turns | What a turn costs |
+//! | Everything in [`extensions`](crate::extensions) | Programs that add tools, panels, commands and themes while Kedge runs |
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -27,6 +28,8 @@ use ahp_types::{
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Map, Value};
 use uuid::Uuid;
+
+use crate::extensions::Question;
 
 /// The key in `_meta` objects.
 pub const META: &str = "kedge";
@@ -326,11 +329,12 @@ pub enum ImportClient {
     Other,
 }
 
-/// Under [`META`] in a message that the user hasn't written. Its `origin` says what has.
+/// Under [`META`] in a message that the user hasn't written. Its `origin` says what has: `agent`,
+/// `automation`, or `tool` for an extension.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MessageExtra {
-    /// The name of the agent or the automation.
+    /// The name of the agent, the automation or the extension.
     pub sender: String,
 }
 
@@ -358,6 +362,10 @@ pub struct CallExtra {
     /// Where the `structuredContent` of the result is, if it's too large to be in there.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub details: Option<ContentRef>,
+    /// The call publishes an extension, and the user is asked about its privileges, or was. `confirmationTitle` says the same in one text, for clients that don't know this. It can
+    /// have [other reasons](crate::extensions::other_reasons), too, and those have to be shown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub question: Option<Box<Question>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -398,6 +406,10 @@ pub enum NoteExtra {
     Repeating,
     /// A reply ended too early, so the model was asked to go on.
     CutOff,
+    /// An extension had something to say to the agent. The text says which one.
+    Extension,
+    /// The agent got to know what extensions can do for it. Users don't need to read that.
+    News,
     /// Another program was still at work on this turn when Kedge looked there, or it was closed in
     /// the middle of it. AHP can only call the turn cancelled, but nobody has stopped it.
     Unfinished,

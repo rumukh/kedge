@@ -38,6 +38,7 @@ pub trait Disk {
 pub trait SavedSession {
     fn handle(&mut self, now: Timestamp, input: Input) -> Output;
     fn agent(&self) -> &Agent;
+    fn consults(&mut self, consults: bool);
 }
 
 /// Ways to break a host. The checks have to notice every one of them.
@@ -198,6 +199,10 @@ impl SavedSession for MemorySession {
     fn agent(&self) -> &Agent {
         &self.agent
     }
+
+    fn consults(&mut self, consults: bool) {
+        self.agent.consults(consults);
+    }
 }
 
 /// The real store in a temporary folder.
@@ -286,6 +291,10 @@ impl SavedSession for FileSession {
 
     fn agent(&self) -> &Agent {
         self.session.as_ref().unwrap().agent()
+    }
+
+    fn consults(&mut self, consults: bool) {
+        self.session.as_mut().unwrap().consults(consults);
     }
 }
 

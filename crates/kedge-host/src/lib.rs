@@ -7,6 +7,7 @@
 //! - [`session`]: one thread for each open session, with its agent. [`sessions`] knows them all.
 //! - [`imports`]: the sessions that other programs have recorded.
 //! - [`branches`]: the chats of sub-agents, which can only be read.
+//! - [`extensions`]: programs in TypeScript that change Kedge while it runs.
 //! - [`shared`]: the channels that belong to no session.
 //! - [`hub`]: who gets which message, in which order, and what a client has missed.
 //!
@@ -20,6 +21,7 @@ mod catalogue;
 mod connection;
 mod content;
 mod customizations;
+mod extensions;
 mod history;
 mod host;
 mod hub;
@@ -43,7 +45,9 @@ mod websocket;
 use std::{path::PathBuf, sync::Arc, time::Duration};
 
 use kedge_core::{model::ModelProvider, tool::Tool};
+pub use kedge_extensions::Programs;
 use kedge_instructions::UserFolders;
+use kedge_tools::Access;
 
 pub use self::{
     program::main,
@@ -57,9 +61,14 @@ pub struct Parts {
     pub account: Arc<dyn Account>,
     /// What users should know while they wait for the first list of models.
     pub first_use: &'static str,
+    /// Without the one for extensions, which comes last.
     pub tools: Vec<Arc<dyn Tool>>,
     /// What runs commands, in words for a model.
     pub shell: &'static str,
+    /// Kedge's own programs that build and run extensions.
+    pub programs: Programs,
+    /// What extensions can do with files and programs, as far as the user has allowed it.
+    pub access: Access,
     /// Where the user's own instructions and skills are.
     pub user_folders: UserFolders,
     /// The folder of GitHub Copilot's own programs. Their sessions are in the list, too. `None` if
