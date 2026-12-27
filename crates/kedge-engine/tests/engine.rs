@@ -328,25 +328,25 @@ fn what_runs_too_long_or_needs_too_much_ends_the_version() {
         let task = json!({ "task": "tool", "name": "bad", "input": {} });
         host.try_start(1, task)
     };
-    for (body, kind) in [
-        ("while (true) {}", FailureKind::TooSlow),
-        (
-            "while (true) try { while (true) {} } catch {}",
-            FailureKind::TooSlow,
-        ),
+    use FailureKind::{TooMuchMemory, TooSlow};
+    for (body, kinds) in [
+        ("while (true) {}", &[TooSlow] as &[_]),
+        ("while (true) try { while (true) {} } catch {}", &[TooSlow]),
+        // Each of these promises waits for the next one, so on a fast computer the memory runs out
+        // before the time does.
         (
             "const go = () => Promise.resolve().then(go); return go();",
-            FailureKind::TooSlow,
+            &[TooSlow, TooMuchMemory],
         ),
-        ("/(a+)+$/.test('a'.repeat(40) + 'b');", FailureKind::TooSlow),
+        ("/(a+)+$/.test('a'.repeat(40) + 'b');", &[TooSlow]),
         (
             "const all = []; while (true) all.push(new Array(1000).fill(0));",
-            FailureKind::TooMuchMemory,
+            &[TooMuchMemory],
         ),
-        ("new Uint8Array(1e9);", FailureKind::TooMuchMemory),
+        ("new Uint8Array(1e9);", &[TooMuchMemory]),
     ] {
         let failure = bad(body).expect_err(body);
-        assert_eq!(failure.kind, kind, "{body}: {failure:?}");
+        assert!(kinds.contains(&failure.kind), "{body}: {failure:?}");
     }
     // This one is only an error of the call.
     let reply = bad("const deep = () => deep() + 1; return deep();").unwrap();

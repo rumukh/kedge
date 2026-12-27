@@ -47,6 +47,8 @@ const TO_ANSWER: Patience = Patience {
 const REFRESH: Duration = Duration::from_secs(30);
 /// How much an extension can do at once through the host.
 const MOST_WISHES: usize = 20;
+/// How many prompts one click can send.
+const MOST_PROMPTS: usize = 5;
 /// How many states of sessions are kept in the process.
 const MOST_STATES: usize = 32;
 
@@ -192,6 +194,7 @@ struct Work {
     session: SessionId,
     asking: Asking,
     may_prompt: bool,
+    prompts: usize,
     /// The panel that it gets new data for.
     refreshes: Option<PanelOf>,
     progress: Option<Progress>,
@@ -202,7 +205,7 @@ struct Work {
     until: Instant,
     /// How much of what it wants isn't done yet. It has only ended when that's over.
     open: usize,
-    result: Option<Outcome>,
+    result: Option<Box<RawValue>>,
     /// Why it was stopped. From then on, nothing new begins.
     stopped: Option<Trouble>,
 }
@@ -230,6 +233,8 @@ struct Actor {
     reports: UnboundedReceiver<Report>,
     works: BTreeMap<WorkId, Work>,
     next_work: WorkId,
+    /// Work that was stopped, and the engine doesn't know it yet.
+    stopped: Vec<WorkId>,
     states: HashMap<Option<SessionId>, Opened>,
     shown: BTreeMap<PanelOf, Shown>,
     wishes: Arc<Semaphore>,
@@ -262,6 +267,7 @@ impl Actor {
             reports,
             works: BTreeMap::new(),
             next_work: 1,
+            stopped: Vec::new(),
             states: HashMap::new(),
             shown: BTreeMap::new(),
             wishes: Arc::new(Semaphore::new(MOST_WISHES)),
@@ -431,6 +437,7 @@ impl Actor {
             session,
             asking,
             may_prompt,
+            prompts: 0,
             refreshes,
             progress,
             answer,
@@ -496,10 +503,12 @@ impl Actor {
             return;
         };
         work.cancel.cancel();
+        if work.stopped.is_some() {
+            self.stopped.push(id);
+        }
         let result = match (work.stopped, work.result) {
-            (Some(why), _) => Err(why),
-            (None, Some(result)) => result,
-            (None, None) => Err(Trouble::Stopped),
+            (None, Some(result)) => Ok(result),
+            (why, _) => Err(why.unwrap_or(Trouble::Stopped)),
         };
         if let Some(panel) = &work.refreshes {
             if let Err(trouble) = &result
@@ -687,6 +696,14 @@ impl Actor {
 
     /// Sends an order and deals with everything that follows from it.
     async fn order(&mut self, order: &Order) -> Result<(), End> {
+        if !self.stopped.is_empty() {
+            let works = std::mem::take(&mut self.stopped);
+            self.order_one(&Order::Forget { works }).await?;
+        }
+        self.order_one(order).await
+    }
+
+    async fn order_one(&mut self, order: &Order) -> Result<(), End> {
         let asked = self.process.ask(order, TO_ANSWER).await;
         let reply: Reply = asked.map_err(End::Failed)?;
         self.log(reply.log);
@@ -713,13 +730,15 @@ impl Actor {
             self.take_wish(wish);
         }
         for Ended { work, result } in reply.ended {
-            let result = match result {
-                Finish::Done(value) => Ok(value),
-                Finish::Threw(thrown) => Err(Trouble::Threw(self.explain(thrown))),
-            };
-            if let Some(known) = self.works.get_mut(&work) {
-                known.result = Some(result);
-                self.settle(work);
+            match result {
+                Finish::Done(value) => {
+                    if let Some(known) = self.works.get_mut(&work) {
+                        known.result = Some(value);
+                        self.settle(work);
+                    }
+                }
+                // Nobody needs what it has started any more.
+                Finish::Threw(thrown) => self.stop(work, Trouble::Threw(self.explain(thrown))),
             }
         }
         Ok(())
@@ -744,12 +763,19 @@ impl Actor {
                     progress(&text);
                 }
             }
-            Want::Prompt { text } => {
-                if work.may_prompt {
+            Want::Prompt { text } if work.may_prompt => {
+                work.prompts += 1;
+                if work.prompts <= MOST_PROMPTS {
                     let host = &self.owner.host;
                     host.prompt(work.session, &self.version.name, text);
+                } else if work.prompts == MOST_PROMPTS + 1 {
+                    self.log(vec![format!(
+                        "It wanted to send more than {MOST_PROMPTS} prompts at once, so the others \
+                         weren't sent."
+                    )]);
                 }
             }
+            Want::Prompt { .. } => {}
             want => {
                 work.open += 1;
                 let (owner, asking) = (self.owner.clone(), work.asking.clone());

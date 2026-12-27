@@ -1,8 +1,4 @@
-//! What happens to extensions from the first version on, with the real engine and the real builder.
-//! Only the host is a stand-in.
-
-mod programs;
-mod world;
+//! What happens to extensions from the first version on.
 
 use std::{
     fs,
@@ -14,7 +10,8 @@ use kedge_extension_messages::{Changed, Event, HookName, ListedStatus};
 use kedge_extensions::Suggestion;
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
-use world::{LINGER, World, text};
+
+use crate::world::{LINGER, World, text};
 
 /// Shows its name in front of the count, so that tests can tell versions apart.
 fn counter(version: &str) -> String {
@@ -79,7 +76,7 @@ async fn an_agent_adds_a_tool_and_a_panel_with_one_call() {
     let problem = session.err("todo.add", json!({})).await;
     assert!(problem.contains("no extension called todo"), "{problem}");
 
-    session.file("todo.ts", include_str!("../api/examples/todo.ts"));
+    session.file("todo.ts", include_str!("../../api/examples/todo.ts"));
     let begun = Instant::now();
     let published = session
         .ok("kedge.publish", json!({ "file": "todo.ts" }))
@@ -129,9 +126,9 @@ async fn an_agent_adds_a_tool_and_a_panel_with_one_call() {
 async fn every_example_passes_its_own_tests() {
     let world = World::new();
     for (name, source) in [
-        ("checks", include_str!("../api/examples/checks.ts")),
-        ("night", include_str!("../api/examples/night.ts")),
-        ("todo", include_str!("../api/examples/todo.ts")),
+        ("checks", include_str!("../../api/examples/checks.ts")),
+        ("night", include_str!("../../api/examples/night.ts")),
+        ("todo", include_str!("../../api/examples/todo.ts")),
     ] {
         world.publish(source).await;
         let listed = world.extensions.list();
@@ -517,7 +514,7 @@ async fn after_an_update_only_what_still_works_stays_on() {
     world.publish(&counter("v2")).await;
     world.publish(&counter("v3")).await;
     world
-        .publish(include_str!("../api/examples/night.ts"))
+        .publish(include_str!("../../api/examples/night.ts"))
         .await;
     world.session().ok("counter.add", json!({})).await;
     // The new Kedge doesn't have something any more that the last version needs.

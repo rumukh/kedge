@@ -102,6 +102,10 @@ pub enum Order {
     Close {
         session: String,
     },
+    /// The host has stopped these, so their wishes won't get an answer.
+    Forget {
+        works: Vec<WorkId>,
+    },
     Start {
         work: WorkId,
         session: Session,

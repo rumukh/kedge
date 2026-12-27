@@ -10,7 +10,7 @@ mod extension_commands;
 mod extensions;
 mod imports;
 mod kills;
-#[path = "../../../kedge-extensions/tests/programs/mod.rs"]
+#[path = "../../../kedge-extensions/tests/all/programs.rs"]
 mod programs;
 mod raw;
 mod real;

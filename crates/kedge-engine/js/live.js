@@ -14,6 +14,8 @@ const LARGEST_STATE = 1_000_000;
 /** For each order. */
 const MOST_LINES = 200;
 const LONGEST_LINE = 2_000;
+/** How much can be on its way at once. The host does a few of them at a time. */
+const MOST_WISHES = 1_000;
 /** Without anyone asking for others, a list has these. */
 const FIRST_ROWS = 100;
 
@@ -235,10 +237,16 @@ export function wish(want) {
         "handler such as `onClick`, or into `refresh`.",
     );
   }
+  if (!world && current === undefined) {
+    throw new Error("This only works in handlers, and not while the file is loaded.");
+  }
   checkNeeds(want);
   if (world) return Promise.resolve().then(() => world(want));
-  if (current === undefined) {
-    throw new Error("This only works in handlers, and not while the file is loaded.");
+  if (waiting.size >= MOST_WISHES) {
+    throw new Error(
+      `This waits for ${MOST_WISHES} things already. Use \`await\` for some of them before you ` +
+        `start more.`,
+    );
   }
   const id = nextWish++;
   const work = current;
@@ -251,6 +259,8 @@ export function wish(want) {
 /** The same for something that has no answer. */
 function tell(want) {
   if (isDrawing || world || current === undefined) return void wish(want);
+  // Nobody can read more than that.
+  if (wishes.length >= MOST_WISHES) return;
   wishes.push({ id: nextWish++, work: current, want });
 }
 
@@ -437,7 +447,13 @@ function start({ work, session, task }) {
   }
 }
 
+/** Nobody answers what these pieces of work still wait for. */
+function forget({ works }) {
+  for (const [id, { work }] of waiting) if (works.includes(work)) waiting.delete(id);
+}
+
 const orders = {
+  forget,
   open,
   merge,
   close: ({ session }) => states.delete(session),

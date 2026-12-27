@@ -32,6 +32,9 @@ const TURN_TIME: Duration = Duration::from_millis(250);
 
 pub const TEST_TIME: Duration = Duration::from_secs(1);
 
+/// What QuickJS calls it.
+const OUT_OF_MEMORY: &str = "out of memory";
+
 /// Counts only the time in which the engine really runs. A busy or sleeping computer doesn't make a
 /// good extension look stuck.
 #[derive(Default)]
@@ -104,7 +107,7 @@ impl Engine {
             install_native(ctx)?;
             import(ctx, "kedge:globals")?;
             let (module, done) = Module::declare(ctx.clone(), EXTENSION, javascript)?.eval()?;
-            drain(ctx, &clock)?;
+            drain(ctx)?;
             match done.state() {
                 PromiseState::Pending => {
                     let message = "The file waits for something while it's loaded. Only handlers \
@@ -137,7 +140,7 @@ impl Engine {
         self.enter(|ctx| {
             let (obey, finish) = (self.obey.clone(), self.finish.clone());
             obey.restore(ctx)?.call::<_, ()>((order,))?;
-            drain(ctx, &self.clock)?;
+            drain(ctx)?;
             self.note_lost(ctx)?;
             finish.restore(ctx)?.call(())
         })
@@ -175,7 +178,7 @@ impl Engine {
         let thrown: Option<String> = self.enter(|ctx| {
             let run: Function = import(ctx, "kedge:tests")?.get("runTest")?;
             let promise: Promise = run.call((name,))?;
-            drain(ctx, &self.clock)?;
+            drain(ctx)?;
             match promise.state() {
                 PromiseState::Pending => {
                     let message = "The test never comes to its end, because it waits for something \
@@ -283,7 +286,7 @@ fn failure(ctx: &Ctx, clock: &Clock, error: Error) -> Failure {
     if clock.has_stopped.get() {
         return too_slow(clock, stack);
     }
-    if out_of_memory || message.starts_with("InternalError: out of memory") {
+    if out_of_memory || message == format!("InternalError: {OUT_OF_MEMORY}") {
         return Failure {
             kind: FailureKind::TooMuchMemory,
             message: format!(
@@ -302,11 +305,19 @@ fn failure(ctx: &Ctx, clock: &Clock, error: Error) -> Failure {
 
 /// Lets everything run that was waiting for its turn. A promise that's still open after that waits
 /// for a later order.
-fn drain(ctx: &Ctx, clock: &Clock) -> rquickjs::Result<()> {
-    while let Err(error) = ctx.drain_jobs() {
+fn drain(ctx: &Ctx) -> rquickjs::Result<()> {
+    // An error in the author's code only rejects a promise. One that gets here has stopped the
+    // engine itself.
+    if let Err(error) = ctx.drain_jobs() {
         let error = error.into_value(ctx)?;
-        if clock.has_stopped.get() {
-            return Err(ctx.throw(error));
+        return Err(ctx.throw(error));
+    }
+    // If there's no memory for what comes next, the engine forgets it and only leaves this behind.
+    if ctx.has_exception() {
+        let left = ctx.catch();
+        let message = left.as_exception().and_then(|error| error.message());
+        if left.is_null() || message.is_some_and(|message| message == OUT_OF_MEMORY) {
+            return Err(ctx.throw(left));
         }
     }
     Ok(())
