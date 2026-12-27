@@ -1,0 +1,711 @@
+//! The list of sessions, on the left.
+
+use std::{ops::Range, path::PathBuf, time::Duration};
+
+use gpui_kit::{
+    AnyElement, App, AppContext as _, Context, Div, Entity, EventEmitter, FocusHandle, Focusable,
+    FontWeight, Hsla, InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Render,
+    ScrollStrategy, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task,
+    UniformListScrollHandle, Window,
+    component::{
+        ActiveTheme as _, Sizable as _,
+        button::{Button, ButtonVariants as _},
+        input::{Input, InputEvent, InputState},
+        scroll::Scrollbar,
+    },
+    div,
+    prelude::FluentBuilder as _,
+    px, uniform_list,
+};
+use jiff::Zoned;
+
+use super::{
+    commands::{self, tip},
+    hosts::{Changed, Hosts},
+    icon::Icon,
+    look::Look as _,
+};
+use crate::{
+    host::News,
+    key::SessionKey,
+    sessions::{By, Counts, Entry, Row, State, Wish, arrange},
+    words,
+};
+
+/// A row, as a multiple of the font's size.
+const ROW: f32 = 2.15;
+
+pub enum Wanted {
+    Open(SessionKey),
+    /// A new session, maybe in this folder.
+    Start(Option<PathBuf>),
+    /// The user is done with the search.
+    Leave,
+    Menu(SessionKey, Command),
+}
+
+/// What somebody can do with a session without opening it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Command {
+    Rename,
+    Archive(bool),
+    MarkUnread,
+    Delete,
+}
+
+/// A prompt in a session that doesn't exist yet.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Unsent {
+    pub key: SessionKey,
+    pub title: SharedString,
+    pub project: SharedString,
+}
+
+pub struct List {
+    hosts: Entity<Hosts>,
+    pub wish: Wish,
+    rows: Vec<Row>,
+    unsent: Vec<Unsent>,
+    counts: Counts,
+    /// The rows don't show everything yet that has happened.
+    is_old: bool,
+    /// What the window shows.
+    current: Option<SessionKey>,
+    /// The row of the current one has to be visible.
+    must_reveal: bool,
+    /// The row that Enter opens while the user searches.
+    chosen: usize,
+    search: Entity<InputState>,
+    scroll: UniformListScrollHandle,
+    /// Ages get older.
+    _clock: Task<()>,
+    _subscriptions: [Subscription; 2],
+}
+
+impl EventEmitter<Wanted> for List {}
+
+impl Focusable for List {
+    fn focus_handle(&self, cx: &App) -> FocusHandle {
+        self.search.focus_handle(cx)
+    }
+}
+
+impl List {
+    pub fn new(hosts: Entity<Hosts>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let search = cx.new(|cx| InputState::new(window, cx).placeholder("Find a session"));
+        let subscriptions = [
+            cx.subscribe(&hosts, |this, _, changed: &Changed, cx| {
+                if let News::List = changed.news {
+                    this.is_old = true;
+                    cx.notify();
+                }
+            }),
+            cx.subscribe(&search, |this, _, event: &InputEvent, cx| match event {
+                InputEvent::Change => this.searched(cx),
+                InputEvent::PressEnter { .. } => this.open_chosen(cx),
+                _ => {}
+            }),
+        ];
+        let clock = cx.spawn(async move |this, cx| {
+            loop {
+                let minute = Duration::from_secs(60);
+                cx.background_executor().timer(minute).await;
+                let is_there = this.update(cx, |this: &mut Self, cx| {
+                    // At midnight, today becomes yesterday.
+                    this.is_old = true;
+                    cx.notify();
+                });
+                if is_there.is_err() {
+                    return;
+                }
+            }
+        });
+        Self {
+            hosts,
+            wish: Wish::default(),
+            rows: Vec::new(),
+            unsent: Vec::new(),
+            counts: Counts::default(),
+            is_old: true,
+            current: None,
+            must_reveal: false,
+            chosen: 0,
+            search,
+            scroll: UniformListScrollHandle::new(),
+            _clock: clock,
+            _subscriptions: subscriptions,
+        }
+    }
+
+    pub fn set_current(&mut self, current: Option<SessionKey>, cx: &mut Context<Self>) {
+        if self.current != current {
+            self.current = current;
+            self.must_reveal = true;
+            cx.notify();
+        }
+    }
+
+    pub fn set_unsent(&mut self, unsent: Vec<Unsent>, cx: &mut Context<Self>) {
+        if self.unsent != unsent {
+            self.unsent = unsent;
+            cx.notify();
+        }
+    }
+
+    fn reveal_current(&mut self) {
+        let is_it =
+            |row: &Row| matches!(row, Row::Session(key) if Some(key) == self.current.as_ref());
+        if let Some(index) = self.rows.iter().position(is_it) {
+            let index = index + self.unsent.len();
+            self.scroll.scroll_to_item(index, ScrollStrategy::Nearest);
+            self.must_reveal = false;
+        }
+    }
+
+    pub fn focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.search.update(cx, |search, cx| {
+            search.focus(window, cx);
+            search.select_all(window, cx);
+        });
+    }
+
+    fn is_searching(&self) -> bool {
+        !self.wish.search.trim().is_empty()
+    }
+
+    fn searched(&mut self, cx: &mut Context<Self>) {
+        self.wish.search = self.search.read(cx).value().to_string();
+        self.chosen = 0;
+        self.scroll.scroll_to_item(0, ScrollStrategy::Top);
+        self.is_old = true;
+        cx.notify();
+    }
+
+    /// Shows all sessions again.
+    pub fn end_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.search
+            .update(cx, |search, cx| search.set_value("", window, cx));
+        self.wish.search.clear();
+        self.wish.only = None;
+        self.is_old = true;
+        cx.notify();
+    }
+
+    fn open_chosen(&mut self, cx: &mut Context<Self>) {
+        self.arrange(cx);
+        let sessions = self.rows.iter().filter_map(|row| match row {
+            Row::Session(key) => Some(key.clone()),
+            _ => None,
+        });
+        if let Some(key) = sessions.clone().nth(self.chosen).or(sessions.last()) {
+            cx.emit(Wanted::Open(key));
+        }
+    }
+
+    /// Moves what Enter opens.
+    fn choose(&mut self, is_next: bool, cx: &mut Context<Self>) {
+        self.arrange(cx);
+        let count = self.sessions().count();
+        self.chosen = match is_next {
+            true => (self.chosen + 1).min(count.saturating_sub(1)),
+            false => self.chosen.saturating_sub(1),
+        };
+        self.scroll
+            .scroll_to_item(self.chosen, ScrollStrategy::Nearest);
+        cx.notify();
+    }
+
+    /// The sessions in the list, from top to bottom.
+    fn sessions(&self) -> impl Iterator<Item = &SessionKey> {
+        self.rows.iter().filter_map(|row| match row {
+            Row::Session(key) => Some(key),
+            _ => None,
+        })
+    }
+
+    /// The session below or above the current one.
+    pub fn neighbour(&mut self, is_next: bool, cx: &App) -> Option<SessionKey> {
+        self.arrange(cx);
+        let all: Vec<&SessionKey> = self.sessions().collect();
+        let current = self.current.as_ref();
+        let here = all.iter().position(|key| Some(*key) == current);
+        let there = match (here, is_next) {
+            (None, _) => 0,
+            (Some(here), true) => here + 1,
+            (Some(here), false) => here.checked_sub(1)?,
+        };
+        all.get(there).map(|key| (*key).clone())
+    }
+
+    /// The next session that needs the user: first those that wait for an answer.
+    pub fn next_urgent(&mut self, cx: &App) -> Option<SessionKey> {
+        let hosts = self.hosts.read(cx);
+        let rank = |entry: &Entry| match entry.state {
+            State::Asks => Some(0),
+            State::Failed if !entry.is_read => Some(1),
+            State::New => Some(2),
+            _ => None,
+        };
+        let is_other = |entry: &&Entry| Some(&entry.key) != self.current.as_ref();
+        let urgent = hosts.entries().filter(is_other);
+        let urgent = urgent.filter_map(|entry| Some((rank(entry)?, entry)));
+        // Whoever has waited longest comes first.
+        let first = urgent.min_by_key(|(rank, entry)| (*rank, entry.changed));
+        first.map(|(_, entry)| entry.key.clone())
+    }
+
+    fn arrange(&mut self, cx: &App) {
+        if !self.is_old {
+            return;
+        }
+        self.is_old = false;
+        let hosts = self.hosts.read(cx);
+        self.rows = arrange(hosts.entries(), &self.wish, &Zoned::now());
+        self.counts = Counts::default();
+        for host in hosts.iter() {
+            self.counts.add(host.sessions.counts());
+        }
+    }
+
+    fn toggle(&mut self, key: &str, cx: &mut Context<Self>) {
+        if !self.wish.closed.remove(key) {
+            self.wish.closed.insert(key.to_owned());
+        }
+        self.is_old = true;
+        cx.notify();
+    }
+
+    fn show_all_of(&mut self, key: &str, cx: &mut Context<Self>) {
+        self.wish.full.insert(key.to_owned());
+        self.is_old = true;
+        cx.notify();
+    }
+
+    fn show_only(&mut self, state: State, cx: &mut Context<Self>) {
+        self.wish.only = match self.wish.only == Some(state) {
+            true => None,
+            false => Some(state),
+        };
+        self.scroll.scroll_to_item(0, ScrollStrategy::Top);
+        self.is_old = true;
+        cx.notify();
+    }
+
+    pub fn group_by(&mut self, by: By, cx: &mut Context<Self>) {
+        self.wish.by = by;
+        self.is_old = true;
+        cx.notify();
+    }
+
+    pub fn show_archived(&mut self, shows: bool, cx: &mut Context<Self>) {
+        self.wish.shows_archived = shows;
+        self.scroll.scroll_to_item(0, ScrollStrategy::Top);
+        self.is_old = true;
+        cx.notify();
+    }
+}
+
+/// How it looks.
+impl List {
+    fn row(&self, index: usize, now: &Zoned, cx: &mut Context<Self>) -> AnyElement {
+        if let Some(unsent) = self.unsent.get(index) {
+            return self.unsent_row(index, unsent, cx).into_any_element();
+        }
+        let hosts = self.hosts.read(cx);
+        match &self.rows[index - self.unsent.len()] {
+            Row::Head {
+                key,
+                name,
+                is_open,
+                folder,
+                ..
+            } => {
+                let head = self.head(index, key, name, *is_open, folder.clone(), cx);
+                head.into_any_element()
+            }
+            Row::Session(key) => match hosts.entry(key).cloned() {
+                Some(entry) => self.session(index, &entry, now, cx).into_any_element(),
+                None => div().into_any_element(),
+            },
+            Row::More { key, count } => {
+                let (key, text) = (key.clone(), format!("{count} more"));
+                self.line(cx)
+                    .id(("more", index))
+                    .text_color(cx.quiet())
+                    .child(div().w(cx.space(1.15)).flex_none())
+                    .child(text)
+                    .hover(|row| row.bg(cx.theme().list_hover))
+                    .on_click(cx.listener(move |this, _, _, cx| this.show_all_of(&key, cx)))
+                    .into_any_element()
+            }
+        }
+    }
+
+    /// What all rows have in common.
+    fn line(&self, cx: &App) -> Div {
+        div()
+            .h(cx.space(ROW))
+            .w_full()
+            .px(cx.space(0.55))
+            .flex()
+            .items_center()
+            .gap(cx.space(0.5))
+            .rounded(cx.theme().radius)
+            .text_size(cx.small())
+    }
+
+    fn head(
+        &self,
+        index: usize,
+        key: &str,
+        name: &str,
+        is_open: bool,
+        folder: Option<PathBuf>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let theme = cx.theme();
+        let quiet = cx.quiet();
+        let arrow = if is_open { Icon::Down } else { Icon::Right };
+        let toggled = key.to_owned();
+        let new = folder.map(|folder| {
+            let tooltip = format!("New session in {name}");
+            Button::new(("new-in", index))
+                .icon(Icon::New.in_button())
+                .xsmall()
+                .ghost()
+                .tab_stop(false)
+                .tooltip(tooltip)
+                .on_click(cx.listener(move |_, _, _, cx| {
+                    cx.stop_propagation();
+                    cx.emit(Wanted::Start(Some(folder.clone())));
+                }))
+        });
+        self.line(cx)
+            .id(("head", index))
+            .group("head")
+            .text_size(cx.smaller())
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(quiet)
+            .pt(cx.space(0.3))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .gap(cx.space(0.2))
+                    .child(div().truncate().child(name.to_owned()))
+                    .child(
+                        div()
+                            .invisible()
+                            .when(!is_open, |arrow| arrow.visible())
+                            .group_hover("head", |arrow| arrow.visible())
+                            .child(arrow.show(cx.space(0.9), quiet)),
+                    ),
+            )
+            .child(
+                div()
+                    .invisible()
+                    .group_hover("head", |new| new.visible())
+                    .children(new),
+            )
+            .hover(|row| row.text_color(theme.sidebar_foreground))
+            .on_click(cx.listener(move |this, _, _, cx| this.toggle(&toggled, cx)))
+    }
+
+    fn session(
+        &self,
+        index: usize,
+        entry: &Entry,
+        now: &Zoned,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let theme = cx.theme();
+        let is_current = self.current.as_ref() == Some(&entry.key);
+        let position = self.sessions().position(|key| *key == entry.key);
+        let is_chosen = self.is_searching() && position == Some(self.chosen);
+        let is_news = entry.state == State::New || entry.state == State::Failed && !entry.is_read;
+        let is_quiet = entry.is_archived || entry.state == State::Damaged;
+        let note: Option<(SharedString, _)> = match entry.state {
+            State::Asks => Some(("needs you".into(), theme.warning)),
+            State::Failed if !entry.is_read => Some(("failed".into(), theme.danger)),
+            State::Damaged => Some(("damaged".into(), theme.danger)),
+            _ => None,
+        };
+        let note = note.unwrap_or_else(|| {
+            let age = words::age(entry.changed, now);
+            (age.into(), cx.quiet())
+        });
+        // Then the rows don't say it any other way.
+        let project = (self.is_searching() || self.wish.only.is_some() || self.wish.by == By::Time)
+            .then(|| entry.project.name.clone());
+        let key = entry.key.clone();
+        self.line(cx)
+            .id(("session", index))
+            .debug_selector(|| format!("session {}", entry.key.id()))
+            .text_color(theme.sidebar_foreground)
+            .when(is_quiet, |row| row.text_color(cx.quiet()))
+            .when(is_news, |row| {
+                row.font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme.sidebar_accent_foreground)
+            })
+            .map(|row| match is_current || is_chosen {
+                true => row.bg(theme.sidebar_accent),
+                false => row.hover(|row| row.bg(theme.list_hover)),
+            })
+            .child(mark(entry, cx))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .gap(cx.space(0.5))
+                    .child(div().truncate().child(entry.title.clone()))
+                    .children(project.map(|project| {
+                        div()
+                            .flex_none()
+                            .max_w(cx.space(7.0))
+                            .truncate()
+                            .font_weight(FontWeight::NORMAL)
+                            .text_color(cx.quiet())
+                            .child(project)
+                    })),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .text_size(cx.smaller())
+                    .font_weight(FontWeight::NORMAL)
+                    .text_color(note.1)
+                    .child(note.0),
+            )
+            .on_click(cx.listener(move |_, _, _, cx| cx.emit(Wanted::Open(key.clone()))))
+    }
+
+    fn unsent_row(
+        &self,
+        index: usize,
+        unsent: &Unsent,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let theme = cx.theme();
+        let is_current = self.current.as_ref() == Some(&unsent.key);
+        let key = unsent.key.clone();
+        self.line(cx)
+            .id(("unsent", index))
+            .text_color(theme.sidebar_foreground)
+            .map(|row| match is_current {
+                true => row.bg(theme.sidebar_accent),
+                false => row.hover(|row| row.bg(theme.list_hover)),
+            })
+            .child(boxed(Icon::Pencil.show(cx.space(0.95), cx.quiet()), cx))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .child(unsent.title.clone()),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .max_w(cx.space(7.0))
+                    .truncate()
+                    .text_size(cx.smaller())
+                    .text_color(cx.quiet())
+                    .child(unsent.project.clone()),
+            )
+            .on_click(cx.listener(move |_, _, _, cx| cx.emit(Wanted::Open(key.clone()))))
+    }
+
+    /// Says how many sessions need the user or do something. A click shows only those.
+    fn summary(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let counts = &self.counts;
+        let all = [
+            (State::Asks, counts.asks, "need you", "needs you"),
+            (State::Failed, counts.failed, "failed", "failed"),
+            (State::New, counts.new, "new", "new"),
+            (State::Works, counts.works, "working", "working"),
+        ];
+        let shown = all
+            .into_iter()
+            .filter(|(state, count, ..)| *count > 0 || self.wish.only == Some(*state));
+        let chips: Vec<_> = shown
+            .map(|(state, count, many, one)| {
+                let theme = cx.theme();
+                let is_on = self.wish.only == Some(state);
+                let text = if count == 1 { one } else { many };
+                div()
+                    .id(text)
+                    .h(cx.space(1.6))
+                    .px(cx.space(0.3))
+                    .flex()
+                    .items_center()
+                    .gap(cx.space(0.25))
+                    .rounded(theme.radius)
+                    .text_size(cx.smaller())
+                    .text_color(theme.sidebar_foreground)
+                    .when(is_on, |chip| chip.bg(theme.sidebar_accent))
+                    .hover(|chip| chip.bg(theme.sidebar_accent))
+                    .child(sign(state, cx.space(0.5), color(state, cx)))
+                    .child(format!("{count} {text}"))
+                    .on_click(cx.listener(move |this, _, _, cx| this.show_only(state, cx)))
+            })
+            .collect();
+        (!chips.is_empty()).then(|| {
+            div()
+                .flex()
+                .flex_wrap()
+                .px(cx.space(0.8))
+                .pb(cx.space(0.4))
+                .children(chips)
+        })
+    }
+
+    fn empty(&self, cx: &App) -> Option<Div> {
+        if !self.rows.is_empty() || !self.unsent.is_empty() {
+            return None;
+        }
+        let is_known = self.hosts.read(cx).here().sessions.is_complete;
+        let text = if self.is_searching() {
+            "Nothing found."
+        } else if self.wish.only.is_some() {
+            "Nothing at the moment."
+        } else if self.wish.shows_archived {
+            "There are no archived sessions."
+        } else if is_known {
+            "Your sessions will be here."
+        } else {
+            return None;
+        };
+        Some(
+            div()
+                .px(cx.space(1.1))
+                .py(cx.space(0.6))
+                .text_size(cx.small())
+                .text_color(cx.quiet())
+                .child(text),
+        )
+    }
+}
+
+/// The colour of a state, everywhere in the window.
+pub fn color(state: State, cx: &App) -> Hsla {
+    let theme = cx.theme();
+    match state {
+        State::Asks => theme.warning,
+        State::Failed | State::Damaged => theme.danger,
+        State::Works | State::New => theme.primary,
+        State::Quiet => theme.muted_foreground,
+    }
+}
+
+fn boxed(mark: impl IntoElement, cx: &App) -> Div {
+    div()
+        .size(cx.space(1.15))
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(mark)
+}
+
+/// A small sign for a state. Each has a shape of its own, not only a colour.
+fn sign(state: State, size: Pixels, color: Hsla) -> AnyElement {
+    let dot = div().flex_none().size(size).rounded_full();
+    match state {
+        State::Asks => dot.size(size * 1.3).bg(color).into_any_element(),
+        State::Works => dot
+            .size(size * 1.3)
+            .border_2()
+            .border_color(color)
+            .into_any_element(),
+        State::New => dot.bg(color).into_any_element(),
+        State::Failed => Icon::Warning.show(size * 2.0, color).into_any_element(),
+        State::Damaged => Icon::Close.show(size * 1.8, color).into_any_element(),
+        State::Quiet => dot.into_any_element(),
+    }
+}
+
+/// The sign in front of a title.
+fn mark(entry: &Entry, cx: &App) -> Div {
+    let color = color(entry.state, cx);
+    let color = match entry.state == State::Failed && entry.is_read {
+        true => color.opacity(0.6),
+        false => color,
+    };
+    boxed(sign(entry.state, cx.space(0.55), color), cx)
+}
+
+impl Render for List {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.arrange(cx);
+        if self.must_reveal {
+            self.reveal_current();
+        }
+        let count = self.unsent.len() + self.rows.len();
+        let rows = uniform_list(
+            "sessions",
+            count,
+            cx.processor(|this, range: Range<usize>, _, cx| {
+                let now = Zoned::now();
+                let margin = cx.space(0.55);
+                let rows = range.map(|index| {
+                    let row = this.row(index, &now, cx);
+                    div().w_full().px(margin).child(row)
+                });
+                rows.collect()
+            }),
+        );
+        let search = Input::new(&self.search)
+            .small()
+            .cleanable(true)
+            .prefix(Icon::Search.show(cx.space(1.0), cx.quiet()));
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .key_context(commands::LIST)
+            .on_action(cx.listener(|this, _: &commands::Previous, _, cx| this.choose(false, cx)))
+            .on_action(cx.listener(|this, _: &commands::Next, _, cx| this.choose(true, cx)))
+            .on_action(cx.listener(|this, _: &commands::Leave, window, cx| {
+                this.end_search(window, cx);
+                cx.emit(Wanted::Leave);
+            }))
+            .child(
+                div()
+                    .px(cx.space(0.8))
+                    .pb(cx.space(0.6))
+                    .flex()
+                    .items_center()
+                    .gap(cx.space(0.4))
+                    .child(div().flex_1().min_w_0().child(search))
+                    .child(
+                        Button::new("new")
+                            .icon(Icon::New.in_button())
+                            .small()
+                            .outline()
+                            .tab_stop(false)
+                            .tooltip(tip("New session", &commands::NewSession))
+                            .on_click(cx.listener(|_, _, _, cx| cx.emit(Wanted::Start(None)))),
+                    ),
+            )
+            .children(self.summary(cx))
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .relative()
+                    .children(self.empty(cx))
+                    .child(rows.size_full().track_scroll(&self.scroll))
+                    .child(
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .left_auto()
+                            .w(px(12.0))
+                            .child(Scrollbar::vertical(&self.scroll)),
+                    ),
+            )
+    }
+}

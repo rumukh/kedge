@@ -1,0 +1,732 @@
+//! A session: the conversation, the prompts that wait, and the editor for the next one.
+//!
+//! Each chat of a session has a pane of its own. Panes of sessions that were open lately stay, so
+//! going back to them takes no time.
+
+use std::{
+    path::PathBuf,
+    rc::Rc,
+    time::{Duration, Instant},
+};
+
+use ahp_types::{
+    common::Uri,
+    state::{ChatState, ModelSelection, PendingMessage, PendingMessageKind},
+};
+use gpui_kit::{
+    AnyElement, App, AppContext as _, Context, Div, Entity, EventEmitter, FocusHandle, Focusable,
+    IntoElement, ParentElement as _, Render, SharedString, Styled as _, Subscription, Window,
+    component::ActiveTheme as _, div,
+};
+use kedge_core::id::PromptId;
+use kedge_editor::{Draft, Editor, Outgoing};
+use kedge_link::client::Failure;
+use kedge_transcript::{view::Transcript, want::Want};
+use tokio::sync::mpsc::unbounded_channel;
+
+use super::{
+    hosts::{Changed, Hosts},
+    look::Look as _,
+    start::{self, Start},
+};
+use crate::{
+    host::{self, Host, News},
+    key::SessionKey,
+    message,
+    settings::Settings,
+    work::When,
+};
+
+mod composer;
+mod waiting;
+
+/// How many turns come at first. The transcript asks for older ones when the user gets there.
+const TURNS: u32 = 10;
+
+/// Whatever takes longer than this needs a word. If it's faster, a word would only flicker.
+const PATIENCE: Duration = Duration::from_millis(400);
+
+/// Lines of text get hard to read if they're longer, as a multiple of the font's size. It's the
+/// same in the transcript.
+const WIDEST: f32 = 54.0;
+
+pub enum Event {
+    /// Something that should survive the end of the app is different.
+    Changed,
+    /// The session exists now.
+    Started,
+}
+
+pub struct Pane {
+    hosts: Entity<Hosts>,
+    pub key: SessionKey,
+    pub chat: Uri,
+    /// Only while there's no such session yet.
+    start: Option<Entity<Start>>,
+    transcript: Option<Entity<Transcript>>,
+    pub editor: Entity<Editor>,
+    /// When the next prompt that the user sends should reach the agent.
+    when: When,
+    /// Prompts that the host doesn't have yet.
+    sending: Vec<Sending>,
+    waiting: waiting::Waiting,
+    /// The model that the user has chosen for a session that doesn't exist yet.
+    model: Option<ModelSelection>,
+    /// The turn that the user has just stopped.
+    stopping: Option<String>,
+    /// Why there's nothing to see.
+    trouble: Option<SharedString>,
+    opened: Instant,
+    /// Something that the user wanted didn't work.
+    problem: Option<SharedString>,
+    placeholder: &'static str,
+    home: Option<PathBuf>,
+    _subscriptions: Vec<Subscription>,
+}
+
+struct Sending {
+    id: PromptId,
+    line: SharedString,
+    since: Instant,
+    when: When,
+    /// Why it takes a while.
+    problem: Option<SharedString>,
+}
+
+impl EventEmitter<Event> for Pane {}
+
+impl Focusable for Pane {
+    fn focus_handle(&self, cx: &App) -> FocusHandle {
+        match (&self.start, &self.transcript) {
+            (None, Some(transcript)) if self.is_read_only(cx) => transcript.focus_handle(cx),
+            _ => self.editor.focus_handle(cx),
+        }
+    }
+}
+
+impl Pane {
+    /// A session that the host has.
+    pub fn open(
+        hosts: Entity<Hosts>,
+        key: SessionKey,
+        chat: Uri,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let pane = Self::new(hosts, key, chat, None, window, cx);
+        pane.follow(cx);
+        pane
+    }
+
+    /// A session that comes into being with its first prompt.
+    pub fn start(
+        hosts: Entity<Hosts>,
+        key: SessionKey,
+        folder: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let host = key.host.clone();
+        let start = cx.new(|cx| Start::new(hosts.clone(), host, folder, window, cx));
+        let chat = key.chat();
+        let mut pane = Self::new(hosts, key, chat, Some(start.clone()), window, cx);
+        let heard = cx.subscribe_in(&start, window, |this, _, event, window, cx| {
+            this.look_for_obstacles(cx);
+            let start = this.start.as_ref();
+            let is_ready = start.is_some_and(|start| start.read(cx).obstacle(cx).is_none());
+            if let (start::Event::Chosen, true) = (event, is_ready) {
+                window.focus(&this.editor.focus_handle(cx), cx);
+            }
+            cx.emit(Event::Changed);
+            cx.notify();
+        });
+        pane._subscriptions.push(heard);
+        pane.look_for_obstacles(cx);
+        pane
+    }
+
+    fn new(
+        hosts: Entity<Hosts>,
+        key: SessionKey,
+        chat: Uri,
+        start: Option<Entity<Start>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let editor = cx.new(|cx| Editor::new(window, cx));
+        let subscriptions = vec![
+            cx.subscribe(&hosts, Self::host_changed),
+            cx.subscribe(&editor, Self::editor_changed),
+            cx.observe_global::<Settings>(Self::settings_changed),
+        ];
+        let mut pane = Self {
+            hosts,
+            key,
+            chat,
+            start,
+            transcript: None,
+            editor,
+            when: When::Now,
+            sending: Vec::new(),
+            waiting: waiting::Waiting::new(cx),
+            model: None,
+            stopping: None,
+            trouble: None,
+            opened: Instant::now(),
+            problem: None,
+            placeholder: "",
+            home: std::env::home_dir(),
+            _subscriptions: subscriptions,
+        };
+        pane.settings_changed(cx);
+        pane.look_at_chat(cx);
+        pane.tell_what_enter_does(cx);
+        pane.word_later(cx);
+        pane
+    }
+
+    fn settings_changed(&mut self, cx: &mut Context<Self>) {
+        let enter_sends = !cx.global::<Settings>().enter_is_new_line;
+        self.editor
+            .update(cx, |editor, _| editor.set_enter_sends(enter_sends));
+        cx.notify();
+    }
+
+    pub fn host<'a>(&self, cx: &'a App) -> &'a Host {
+        self.hosts.read(cx).get(&self.key.host)
+    }
+
+    pub fn state<'a>(&self, cx: &'a App) -> Option<&'a ChatState> {
+        self.host(cx).chat(&self.chat)
+    }
+
+    pub fn is_new(&self) -> bool {
+        self.start.is_some()
+    }
+
+    /// Whether the user has written nothing yet.
+    pub fn is_blank(&self, cx: &App) -> bool {
+        self.sending.is_empty() && self.editor.read(cx).is_empty()
+    }
+
+    /// Whether nothing gets lost if this isn't here any more.
+    pub fn can_close(&self, cx: &App) -> bool {
+        self.is_blank(cx) && self.editor.read(cx).changing().is_none()
+    }
+
+    pub fn title(&self, cx: &App) -> SharedString {
+        if self.start.is_some() {
+            let line = self.sending.first().map(|sending| sending.line.clone());
+            let line = line.unwrap_or_else(|| {
+                let draft = self.editor.read(cx).draft();
+                message::line(draft.prompt()).into()
+            });
+            return match line.is_empty() {
+                true => "New session".into(),
+                false => line,
+            };
+        }
+        let title = self
+            .hosts
+            .read(cx)
+            .entry(&self.key)
+            .map(|entry| &entry.title);
+        let title = title.or_else(|| Some(&self.host(cx).session(&self.key.session)?.title));
+        let title = title.filter(|title| !title.is_empty());
+        title.map_or("New session".into(), |title| title.clone().into())
+    }
+
+    /// Where keys go when the user comes here.
+    pub fn focus(&self, window: &mut Window, cx: &mut App) {
+        match &self.start {
+            Some(start) if start.read(cx).folder().is_none() => {
+                let start = start.clone();
+                start.update(cx, |start, cx| start.focus(window, cx));
+            }
+            _ => window.focus(&self.focus_handle(cx), cx),
+        }
+    }
+
+    /// Where the agent works, or will work.
+    pub fn folder(&self, cx: &App) -> Option<PathBuf> {
+        if let Some(start) = &self.start {
+            return start.read(cx).folder().map(PathBuf::from);
+        }
+        let entry = self.hosts.read(cx).entry(&self.key)?;
+        entry.folder.clone()
+    }
+
+    fn is_read_only(&self, cx: &App) -> bool {
+        let chat = self.state(cx);
+        chat.is_some_and(|chat| host::is_read_only(chat.interactivity.as_ref()))
+    }
+
+    /// The turn that the agent works on.
+    fn turn<'a>(&self, cx: &'a App) -> Option<&'a str> {
+        let turn = self.state(cx)?.active_turn.as_ref()?;
+        Some(&turn.id)
+    }
+
+    /// Whether the agent waits for an answer.
+    fn is_asking(&self, cx: &App) -> bool {
+        let transcript = self.transcript.as_ref();
+        transcript.is_some_and(|transcript| transcript.read(cx).document().question().is_some())
+    }
+
+    /// Asks the host for everything about the session, and for what changes in it.
+    fn follow(&self, cx: &mut Context<Self>) {
+        let link = self.host(cx).link.clone();
+        let channels = [
+            (self.key.session.clone(), None),
+            (self.chat.clone(), Some(TURNS)),
+        ];
+        cx.spawn(async move |this, cx| {
+            for (channel, turns) in channels {
+                if let Err(problem) = link.subscribe(&channel, turns).await {
+                    let _ = this.update(cx, |this, cx| {
+                        this.trouble = Some(problem.to_string().into());
+                        cx.notify();
+                    });
+                    return;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Says what's going on if it takes longer than usual.
+    fn word_later(&self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(PATIENCE).await;
+            let _ = this.update(cx, |_, cx| cx.notify());
+        })
+        .detach();
+    }
+
+    fn host_changed(&mut self, _: Entity<Hosts>, changed: &Changed, cx: &mut Context<Self>) {
+        if changed.host != self.key.host {
+            return;
+        }
+        match &changed.news {
+            News::Opened(chat) if *chat == self.chat => self.chat_opened(cx),
+            News::Chat(chat) if *chat == self.chat => self.chat_changed(cx),
+            News::Session(session) if *session == self.key.session => cx.notify(),
+            News::Gone(channel) if *channel == self.chat || *channel == self.key.session => {
+                self.trouble = Some("This session doesn't exist any more.".into());
+                self.transcript = None;
+                cx.notify();
+            }
+            News::Models => {
+                self.tell_models(cx);
+                cx.notify();
+            }
+            News::Connection => cx.notify(),
+            News::About => {
+                self.look_for_obstacles(cx);
+                cx.notify();
+            }
+            _ => {}
+        }
+    }
+
+    fn chat_opened(&mut self, cx: &mut Context<Self>) {
+        self.trouble = None;
+        self.look_at_chat(cx);
+        if self.start.take().is_some() {
+            self.look_for_obstacles(cx);
+            cx.emit(Event::Started);
+        }
+        cx.notify();
+    }
+
+    /// Shows the chat if the host has sent it.
+    fn look_at_chat(&mut self, cx: &mut Context<Self>) {
+        let (host, chat) = (self.key.host.clone(), self.chat.clone());
+        let document = self.hosts.update(cx, |hosts, _| {
+            let host = hosts.get_mut(&host);
+            host.take_document(&chat)
+        });
+        if let Some(transcript) = &self.transcript {
+            // It was there before. Taking a long one apart takes a while.
+            cx.background_spawn(async move { drop(document) }).detach();
+            transcript.update(cx, |transcript, cx| transcript.changed(cx));
+            return self.chat_changed(cx);
+        }
+        let Some(document) = document else { return };
+        let hosts = self.hosts.clone();
+        let source = Rc::new(move |cx: &App, show: &mut dyn FnMut(&ChatState)| {
+            if let Some(chat) = hosts.read(cx).get(&host).chat(&chat) {
+                show(chat);
+            }
+        });
+        let transcript = cx.new(|cx| Transcript::new(document, source, cx));
+        let heard = cx.subscribe(&transcript, |this, _, want: &Want, cx| {
+            this.carry_out(want.clone(), cx);
+        });
+        self._subscriptions.push(heard);
+        self.transcript = Some(transcript);
+        self.tell_models(cx);
+        self.chat_changed(cx);
+        self.learn_earlier_prompts(cx);
+    }
+
+    fn learn_earlier_prompts(&self, cx: &mut Context<Self>) {
+        let Some(chat) = self.state(cx) else { return };
+        let turns = chat.turns.iter().map(|turn| &turn.message);
+        let running = chat.active_turn.iter().map(|turn| &turn.message);
+        let earlier = message::earlier(turns.chain(running));
+        self.editor
+            .update(cx, |editor, _| editor.set_earlier(earlier));
+    }
+
+    fn tell_models(&self, cx: &mut Context<Self>) {
+        let Some(transcript) = &self.transcript else {
+            return;
+        };
+        let models = self.host(cx).models.iter();
+        let models = models.map(|model| (model.id.clone(), model.name.clone()));
+        let models = models.collect();
+        transcript.update(cx, |transcript, cx| transcript.set_models(models, cx));
+    }
+
+    /// Something has happened in the chat. While the agent writes, that's very often.
+    fn chat_changed(&mut self, cx: &mut Context<Self>) {
+        if let Some(transcript) = &self.transcript {
+            transcript.update(cx, |transcript, cx| transcript.changed(cx));
+        }
+        let turn = self.turn(cx).map(str::to_owned);
+        if self.stopping.is_some() && self.stopping != turn {
+            self.stopping = None;
+        }
+        self.tell_what_enter_does(cx);
+        // The user may be changing a prompt that the agent has just got.
+        let changing = self.editor.read(cx).changing();
+        let is_gone = changing.is_some_and(|id| self.find_waiting(id, cx).is_none());
+        if is_gone && self.state(cx).is_some() {
+            let reason = "The agent has just got this prompt. Your changes are here as a new one.";
+            self.editor
+                .update(cx, |editor, cx| editor.stopped_waiting(reason, cx));
+        }
+    }
+
+    fn look_for_obstacles(&mut self, cx: &mut Context<Self>) {
+        let start = self.start.as_ref();
+        let obstacle = start.and_then(|start| start.read(cx).obstacle(cx));
+        self.editor
+            .update(cx, |editor, cx| editor.set_obstacle(obstacle, cx));
+    }
+
+    /// The prompts that wait, in the order in which the agent gets them.
+    fn all_waiting<'a>(&self, cx: &'a App) -> Vec<&'a PendingMessage> {
+        let waiting = self
+            .state(cx)
+            .and_then(|chat| chat.queued_messages.as_ref());
+        let mut waiting: Vec<_> = waiting.into_iter().flatten().collect();
+        waiting.sort_by_key(|it| it.kind != Some(PendingMessageKind::Steering));
+        waiting
+    }
+
+    fn find_waiting<'a>(&self, id: &str, cx: &'a App) -> Option<&'a PendingMessage> {
+        let mut waiting = self.state(cx)?.queued_messages.iter().flatten();
+        waiting.find(|waiting| waiting.id == id)
+    }
+}
+
+/// What the user wants.
+impl Pane {
+    fn editor_changed(
+        &mut self,
+        _: Entity<Editor>,
+        event: &kedge_editor::Event,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            kedge_editor::Event::Changed => cx.emit(Event::Changed),
+            kedge_editor::Event::Send(outgoing) => self.send(outgoing.clone(), cx),
+            kedge_editor::Event::Query(query) => {
+                let id = query.id;
+                self.editor
+                    .update(cx, |editor, cx| editor.answer(id, Vec::new(), true, cx));
+            }
+            kedge_editor::Event::Kept(_) => {}
+        }
+        cx.notify();
+    }
+
+    /// Everything of the editor that has to be saved.
+    pub fn draft(&self, cx: &App) -> Draft {
+        self.editor.read(cx).draft()
+    }
+
+    /// Sends what's in the editor.
+    pub fn send_prompt(&mut self, when: When, cx: &mut Context<Self>) {
+        self.when = when;
+        self.editor.update(cx, |editor, cx| editor.send(cx));
+    }
+
+    fn send(&mut self, outgoing: Outgoing, cx: &mut Context<Self>) {
+        self.problem = None;
+        let when = std::mem::take(&mut self.when);
+        let id = outgoing.id;
+        if outgoing.replaces.is_none() {
+            self.sending.push(Sending {
+                id,
+                line: message::line(&outgoing.prompt).into(),
+                since: Instant::now(),
+                when,
+                problem: None,
+            });
+            if let Some(transcript) = &self.transcript {
+                transcript.update(cx, |transcript, cx| transcript.go_to_end(cx));
+            }
+            self.word_later(cx);
+        }
+        cx.emit(Event::Changed);
+        let (trouble, mut troubles) = unbounded_channel();
+        cx.spawn(async move |this, cx| {
+            while let Some(problem) = troubles.recv().await {
+                let _ = this.update(cx, |this, cx| {
+                    let mut sending = this.sending.iter_mut();
+                    if let Some(sending) = sending.find(|it| it.id == id) {
+                        sending.problem = Some(SharedString::from(problem));
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
+
+        let link = self.host(cx).link.clone();
+        let (session, chat) = (self.key.session.clone(), self.chat.clone());
+        // The first prompt brings the session into being.
+        let folder = self.start.as_ref().and_then(|start| {
+            let start = start.read(cx);
+            start.folder().map(PathBuf::from)
+        });
+        let model = self.model.clone().filter(|_| self.start.is_some());
+        let replaced = outgoing.replaces.as_ref().map(|waiting| {
+            let old = self.find_waiting(waiting, cx);
+            let when = old.map_or(When::Later, |old| When::of(old.kind));
+            let kept = old
+                .map(|old| message::kept(&old.message))
+                .unwrap_or_default();
+            (waiting.clone(), when, kept)
+        });
+        let done = cx.background_spawn(async move {
+            if let Some(folder) = folder {
+                link.create(&session, &folder).await?;
+                link.subscribe(&session, None).await?;
+                link.subscribe(&chat, Some(TURNS)).await?;
+            }
+            let prompt = &outgoing.prompt;
+            match replaced {
+                None => {
+                    let prompt = message::message(prompt, model, Vec::new());
+                    let trouble = |problem| drop(trouble.send(problem));
+                    link.prompt(&chat, &id.to_string(), prompt, when, trouble)
+                        .await
+                }
+                Some((waiting, when, _)) if prompt.is_empty() => {
+                    link.remove_waiting(&chat, &waiting, when).await
+                }
+                Some((waiting, when, kept)) => {
+                    let prompt = message::message(prompt, None, kept);
+                    link.change_waiting(&chat, &waiting, prompt, when).await
+                }
+            }
+        });
+        cx.spawn(async move |this, cx| {
+            let done = done.await;
+            let _ = this.update(cx, |this, cx| this.sent(id, done, cx));
+        })
+        .detach();
+    }
+
+    fn sent(&mut self, id: PromptId, done: Result<(), Failure>, cx: &mut Context<Self>) {
+        self.sending.retain(|sending| sending.id != id);
+        self.editor.update(cx, |editor, cx| match done {
+            Ok(()) => editor.arrived(id, cx),
+            Err(problem) => editor.failed(id, problem.to_string(), cx),
+        });
+        cx.emit(Event::Changed);
+        cx.notify();
+    }
+
+    /// What the user wants in the transcript.
+    fn carry_out(&mut self, want: Want, cx: &mut Context<Self>) {
+        let link = self.host(cx).link.clone();
+        let chat = self.chat.clone();
+        let Some(transcript) = self.transcript.as_ref().map(Entity::downgrade) else {
+            return;
+        };
+        match want {
+            Want::Read(read) => {
+                let params = read.params(chat);
+                let content = cx.background_spawn(async move { link.read(params).await });
+                cx.spawn(async move |_, cx| {
+                    let content = content.await.map_err(|problem| problem.to_string());
+                    let _ = transcript
+                        .update(cx, |transcript, cx| transcript.loaded(&read, content, cx));
+                })
+                .detach();
+            }
+            Want::Open(target) => super::files::open(target, self.folder(cx), cx),
+            want => {
+                let action = want.action();
+                let cursor = match &want {
+                    Want::LoadOlder { cursor } => Some(cursor.clone()),
+                    _ => None,
+                };
+                let done = cx.background_spawn(async move {
+                    match (action, cursor) {
+                        (Some(action), _) => link.dispatch(&chat, &action).await.map(drop),
+                        (None, Some(cursor)) => link.load_older(&chat, &cursor).await,
+                        (None, None) => link.sign_in(None).await,
+                    }
+                });
+                cx.spawn(async move |_, cx| {
+                    if let Err(problem) = done.await {
+                        let _ = transcript.update(cx, |transcript, cx| {
+                            transcript.failed(&want, problem.to_string(), cx);
+                        });
+                    }
+                })
+                .detach();
+            }
+        }
+    }
+
+    /// Stops the agent.
+    pub fn stop(&mut self, cx: &mut Context<Self>) {
+        self.stopping = self.turn(cx).map(str::to_owned);
+        if let Some(transcript) = &self.transcript {
+            transcript.update(cx, |transcript, cx| transcript.stop(cx));
+        }
+        cx.notify();
+    }
+
+    /// Does something with the host, and shows the reason if it doesn't work.
+    fn try_to<F>(&mut self, work: F, cx: &mut Context<Self>)
+    where
+        F: Future<Output = Result<(), Failure>> + Send + 'static,
+    {
+        self.problem = None;
+        let done = cx.background_spawn(work);
+        cx.spawn(async move |this, cx| {
+            if let Err(problem) = done.await {
+                let _ = this.update(cx, |this, cx| {
+                    this.problem = Some(problem.to_string().into());
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// The model of the next question, and how hard it thinks.
+    pub fn model(&self, cx: &App) -> Option<ModelSelection> {
+        let host = self.host(cx);
+        if self.start.is_some() {
+            return self.model.clone().or_else(|| host.chosen(None));
+        }
+        host.chosen(Some(&self.key.session))
+    }
+
+    pub fn choose_model(&mut self, model: ModelSelection, cx: &mut Context<Self>) {
+        if self.start.is_some() {
+            self.model = Some(model);
+            cx.emit(Event::Changed);
+            cx.notify();
+            return;
+        }
+        let (link, chat) = (self.host(cx).link.clone(), self.chat.clone());
+        self.try_to(async move { link.use_model(&chat, model).await }, cx);
+    }
+}
+
+/// How it looks.
+impl Pane {
+    fn empty(&self, cx: &App) -> Option<Div> {
+        let entry = self.hosts.read(cx).entry(&self.key);
+        let damage = entry.and_then(|entry| entry.damage.clone());
+        let damage = damage.map(|why| {
+            let text = format!("This session can't be opened. {why} Its file is still there.");
+            text.into()
+        });
+        let trouble = damage.or_else(|| self.trouble.clone());
+        let is_slow = self.opened.elapsed() >= PATIENCE;
+        let text = trouble.or_else(|| match self.host(cx).is_connected() {
+            true => is_slow.then(|| "Loading…".into()),
+            false => {
+                is_slow.then(|| "You'll see this session as soon as the host is there.".into())
+            }
+        })?;
+        Some(
+            div()
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .p(cx.space(2.0))
+                .text_color(cx.quiet())
+                .child(div().max_w(cx.space(30.0)).child(text)),
+        )
+    }
+
+    fn body(&self, cx: &mut Context<Self>) -> AnyElement {
+        if let Some(start) = &self.start {
+            let start = div().w_full().max_w(cx.space(WIDEST)).child(start.clone());
+            return div()
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .px(cx.space(1.5))
+                .child(start)
+                .into_any_element();
+        }
+        match &self.transcript {
+            Some(transcript) if self.trouble.is_none() => transcript.clone().into_any_element(),
+            _ => self.empty(cx).unwrap_or_else(div).into_any_element(),
+        }
+    }
+}
+
+impl Render for Pane {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let body = self.body(cx);
+        let can_write = self.start.is_some() || self.transcript.is_some() && !self.is_read_only(cx);
+        let below = can_write.then(|| {
+            div()
+                .w_full()
+                .flex()
+                .justify_center()
+                .px(cx.space(1.5))
+                .pb(cx.space(0.7))
+                .child(
+                    div()
+                        .w_full()
+                        .max_w(cx.space(WIDEST))
+                        .flex()
+                        .flex_col()
+                        .children(self.waiting_prompts(window, cx))
+                        .children(self.problem.clone().map(|problem| {
+                            div()
+                                .pb(cx.space(0.5))
+                                .text_size(cx.small())
+                                .text_color(cx.theme().danger)
+                                .child(problem)
+                        }))
+                        .child(self.composer(window, cx))
+                        .child(self.status_line(cx)),
+                )
+        });
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .child(div().flex_1().min_h_0().child(body))
+            .children(below)
+    }
+}

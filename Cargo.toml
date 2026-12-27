@@ -18,6 +18,7 @@ unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kedge_look)"] }
 [workspace.dependencies]
 kedge-cli = { path = "crates/kedge-cli" }
 kedge-core = { path = "crates/kedge-core" }
+kedge-desktop = { path = "crates/kedge-desktop" }
 kedge-editor = { path = "crates/kedge-editor" }
 kedge-highlight = { path = "crates/kedge-highlight" }
 kedge-host = { path = "crates/kedge-host" }

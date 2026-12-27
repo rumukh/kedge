@@ -214,6 +214,20 @@ pub struct SessionExtra {
     /// Why the session can't be opened. Its file is still there.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub damaged: Option<String>,
+    /// How full the model's memory is. Missing in lists, and before the first question.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<Context>,
+    /// What all turns together have cost. Missing in lists.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost: Option<Cost>,
+}
+
+/// What a model sees of a session, in tokens.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Context {
+    pub used: u64,
+    pub limit: u64,
 }
 
 /// Under [`META`] in a tool call.
