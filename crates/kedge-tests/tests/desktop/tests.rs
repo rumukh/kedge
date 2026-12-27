@@ -2,13 +2,16 @@
 
 use std::{
     env,
+    ffi::OsStr,
+    fs::File,
+    os::windows::fs::OpenOptionsExt as _,
     path::{Path, PathBuf},
     process::Command,
     time::{Duration, Instant},
 };
 
 use ahp_types::state::{ChatState, PendingMessageKind, ToolCallState, TurnState};
-use gpui_kit::App;
+use gpui_kit::{App, Window, point, px, test::TestWindowExt as _};
 use kedge_desktop::{
     sessions::State,
     settings::{Appearance, Settings, TextSize},
@@ -34,6 +37,49 @@ pub const ALL: &[Test] = &[
     ("the_user_allows_and_denies", || one_part("questions")),
     ("the_user_stops_the_agent", || one_part("stop")),
     ("a_session_gets_another_model", || one_part("models")),
+    ("files_are_dropped", || one_part("drops")),
+    ("trust_can_be_taken_back", || one_part("trust")),
+    ("a_session_can_be_tried_again", || {
+        let rig = Rig::with_host();
+        Process::start(&rig, "locked/before").finish();
+        rig.kill_host();
+        let mut files = std::fs::read_dir(rig.place.folder.join("sessions")).unwrap();
+        let file = files.next().unwrap().unwrap().path();
+        let lock = File::options().read(true).share_mode(0).open(file);
+        rig.start_host();
+        let part = Process::start(&rig, "locked/after");
+        rig.wait_for_file("seen");
+        drop(lock.unwrap());
+        std::fs::write(rig.place.folder.join("unlocked"), "").unwrap();
+        part.finish();
+    }),
+    ("a_host_can_come_late", || {
+        let rig = Rig::with_host();
+        Process::start(&rig, "late/before").finish();
+        rig.kill_host();
+        let part = start_alone(&rig, "late/after");
+        rig.wait_for_file("alone");
+        rig.start_host();
+        part.finish();
+    }),
+    ("prompts_go_out_in_order_or_not_at_all", || {
+        let rig = Rig::with_host();
+        let part = start_alone(&rig, "away");
+        rig.wait_for_file("trusted");
+        rig.kill_host();
+        rig.wait_for_file("sent");
+        rig.start_host();
+        part.finish();
+    }),
+    ("waiting_prompts_can_be_changed_without_a_host", || {
+        let rig = Rig::with_host();
+        let part = start_alone(&rig, "change");
+        rig.wait_for_file("waits");
+        rig.kill_host();
+        rig.wait_for_file("changed");
+        rig.start_host();
+        part.finish();
+    }),
     ("sessions_are_renamed_archived_and_deleted", || {
         one_part("sessions");
     }),
@@ -74,6 +120,11 @@ pub const ALL: &[Test] = &[
         part.finish();
     }),
 ];
+
+/// The app can't start a host, so there's only the one of the test.
+fn start_alone(rig: &Rig, name: &str) -> Process {
+    Process::start_with(rig, name, &[("KEDGE_HOST", OsStr::new("nothing"))])
+}
 
 /// These take long or cost money.
 pub const ON_REQUEST: &[Test] = &[
@@ -135,6 +186,14 @@ pub fn play(part: &str) {
         "questions" => play_with(questions),
         "stop" => play_with(stop),
         "models" => play_with(models),
+        "drops" => play_with(drops),
+        "trust" => play_with(trust),
+        "locked/before" => play_with(before_it_is_locked),
+        "locked/after" => play_with(while_it_is_locked),
+        "late/before" => play_with(one_session),
+        "late/after" => play_with(without_a_host),
+        "away" => play_with(send_without_a_host),
+        "change" => play_with(change_without_a_host),
         "sessions" => play_with(sessions),
         "suggestions" => play_with(suggestions),
         "alerts" => play_with(alerts),
@@ -182,12 +241,16 @@ fn release(id: &str) {
 async fn start(app: &mut Driver) {
     app.until_pane("page for the first session", |pane, _| pane.is_new())
         .await;
+    choose_folder(app).await;
+    app.click("trust");
+    app.until_editor().await;
+}
+
+async fn choose_folder(app: &mut Driver) {
     app.write(&project());
     app.press("enter");
     app.until_pane("folder", |pane, cx| pane.folder(cx).is_some())
         .await;
-    app.click("trust");
-    app.until_editor().await;
 }
 
 async fn send(app: &mut Driver, title: &str, steps: &[Step]) {
@@ -207,6 +270,31 @@ fn waiting_prompts(pane: &Pane, cx: &App) -> Vec<(String, PendingMessageKind)> {
         )
     });
     waiting.collect()
+}
+
+/// The first lines of the prompts that the agent has got.
+fn asked(pane: &Pane, cx: &App) -> Vec<String> {
+    let turns = pane.state(cx).into_iter().flat_map(|chat| &chat.turns);
+    let lines = turns.map(|turn| turn.message.text.lines().next().unwrap_or_default());
+    lines.map(str::to_owned).collect()
+}
+
+pub fn is_called(pane: &Pane, title: &str, cx: &App) -> bool {
+    pane.title(cx).is_some_and(|it| *it == *title)
+}
+
+fn is_connected(frame: &Frame, cx: &App) -> bool {
+    frame.hosts().read(cx).here().is_connected()
+}
+
+/// Whether the host says that the folder of these tests is trusted.
+fn is_trusted(frame: &Frame, cx: &App) -> bool {
+    let project = project();
+    frame.hosts().read(cx).here().trusts(Path::new(&project))
+}
+
+fn is_changing(pane: &Pane, cx: &App) -> bool {
+    pane.editor.read(cx).changing().is_some()
 }
 
 fn draft(pane: &Pane, cx: &App) -> String {
@@ -272,7 +360,7 @@ async fn a_whole_task(app: &mut Driver) {
     app.picture("3-prompt");
     app.press("enter");
     app.until_turns(1).await;
-    app.until_pane("title", |pane, cx| pane.title(cx) == "Have a look")
+    app.until_pane("title", |pane, cx| is_called(pane, "Have a look", cx))
         .await;
     // The user is looking at it, so it isn't news.
     app.until_it("a quiet list", |frame, cx| {
@@ -307,12 +395,7 @@ async fn now_or_later(app: &mut Driver) {
     app.picture("waiting");
     release("first");
     app.until_turns(3).await;
-    app.until_chat("right order", |chat| {
-        let turns = chat.turns.iter();
-        let titles = turns.map(|turn| turn.message.text.lines().next().unwrap_or_default());
-        titles.eq(["Start", "Now", "Later"])
-    })
-    .await;
+    assert_eq!(app.look(asked), ["Start", "Now", "Later"]);
 }
 
 async fn waiting(app: &mut Driver) {
@@ -339,6 +422,23 @@ async fn waiting(app: &mut Driver) {
     app.until_pane("three waiting prompts", is(&["One", "Two", "Three"]))
         .await;
 
+    // Changes that the user hasn't sent yet aren't lost.
+    app.press("alt-up");
+    app.press("enter");
+    app.until_pane("prompt in the editor", is_changing).await;
+    app.write("?");
+    app.press("escape");
+    app.until_pane("empty prompt", |pane, cx| {
+        !is_changing(pane, cx) && pane.is_blank(cx)
+    })
+    .await;
+    assert!(app.look(|pane, cx| !pane.can_close(cx)));
+    app.press("alt-up");
+    app.press("enter");
+    app.press("backspace");
+    app.press("enter");
+    app.until_pane("nothing to save", Pane::can_close).await;
+
     // The last one goes up, and the one below it is changed. The draft stays.
     app.write("A draft");
     app.press("alt-up");
@@ -347,10 +447,7 @@ async fn waiting(app: &mut Driver) {
         .await;
     app.press("down");
     app.press("enter");
-    app.until_pane("prompt in the editor", |pane, cx| {
-        pane.editor.read(cx).changing().is_some()
-    })
-    .await;
+    app.until_pane("prompt in the editor", is_changing).await;
     app.picture("changing");
     app.write(" and a half");
     app.press("enter");
@@ -358,10 +455,53 @@ async fn waiting(app: &mut Driver) {
         .await;
     app.until_pane("draft", |pane, cx| draft(pane, cx) == "A draft")
         .await;
+
+    // Whoever only changes the text doesn't change when the agent gets it.
+    let (now, later) = (PendingMessageKind::Steering, PendingMessageKind::Queued);
+    let has = |text: &'static str, kind: PendingMessageKind| {
+        move |pane: &Pane, cx: &App| waiting_prompts(pane, cx).contains(&(text.to_owned(), kind))
+    };
+    app.click(("when", 2_usize));
+    app.until_pane("one for now", has("Two and a half", now))
+        .await;
+    for (key, text, kind) in [
+        ("enter", "Two and a half!", now),
+        ("alt-enter", "Two and a half!!", later),
+    ] {
+        // It's the first one now.
+        app.press("alt-up");
+        app.press("up");
+        app.press("up");
+        app.press("enter");
+        app.until_pane("prompt in the editor", is_changing).await;
+        app.write("!");
+        app.press(key);
+        app.until_pane("changed prompt", has(text, kind)).await;
+    }
+    app.until_pane("same order", is(&["One", "Three", "Two and a half!!"]))
+        .await;
+
+    // If the host can't save it, it isn't lost, and it isn't sent twice.
+    let id = app.look(|pane, _| pane.key.id().to_owned());
+    let file = data().join("sessions").join(format!("{id}.db"));
+    let file = rusqlite::Connection::open(file).unwrap();
+    file.execute_batch("BEGIN EXCLUSIVE").unwrap();
+    app.press("alt-up");
+    app.press("enter");
+    app.until_pane("prompt in the editor", is_changing).await;
+    app.write("!");
+    app.press("enter");
+    app.wait(Duration::from_secs(8)).await;
+    app.picture("not-saved");
+    drop(file);
+    app.until_pane("same order", is(&["One", "Three", "Two and a half!!!"]))
+        .await;
+    assert_eq!(app.look(draft), "A draft");
+
     app.press("alt-up");
     app.press("up");
     app.press("delete");
-    app.until_pane("one prompt less", is(&["One", "Two and a half"]))
+    app.until_pane("one prompt less", is(&["One", "Two and a half!!!"]))
         .await;
     // Without the list, there's still a sign if another session needs the user.
     app.press("ctrl-shift-l");
@@ -513,13 +653,13 @@ async fn sessions(app: &mut Driver) {
     app.until_turns(1).await;
     app.press("ctrl-tab");
     app.until_pane("the first session", |pane, cx| {
-        pane.title(cx) == "Another name"
+        is_called(pane, "Another name", cx)
     })
     .await;
     app.press("ctrl-k");
     app.write("two");
     app.press("enter");
-    app.until_pane("the second session", |pane, cx| pane.title(cx) == "Two")
+    app.until_pane("the second session", |pane, cx| is_called(pane, "Two", cx))
         .await;
 
     // The other one doesn't have to be open for this. Below the name of the project, it's the
@@ -529,7 +669,7 @@ async fn sessions(app: &mut Driver) {
         state_of(frame, "Another name", cx).is_none()
     })
     .await;
-    app.until_pane("the second session", |pane, cx| pane.title(cx) == "Two")
+    app.until_pane("the second session", |pane, cx| is_called(pane, "Two", cx))
         .await;
 
     app.press("ctrl-shift-a");
@@ -547,28 +687,276 @@ async fn sessions(app: &mut Driver) {
         state_of(frame, "Two", cx) == Some(State::New)
     })
     .await;
+    ask_to_delete(app).await;
+    // Whoever presses Enter twice hasn't read the question.
+    app.press("enter");
+    app.wait(Duration::from_millis(500)).await;
+    app.until_pane("the session is still there", |pane, cx| {
+        is_called(pane, "Two", cx)
+    })
+    .await;
+    delete(app).await;
+    app.until_it("one session less", |frame, cx| {
+        state_of(frame, "Two", cx).is_none() && frame.pane().is_none()
+    })
+    .await;
+}
+
+/// Returns when the question is there.
+async fn ask_to_delete(app: &mut Driver) {
     app.press("f1");
     app.write("delete");
     app.press("enter");
     app.wait(Duration::from_millis(500)).await;
     app.picture("delete");
-    // Whoever presses Enter twice hasn't read the question.
-    app.press("enter");
-    app.wait(Duration::from_millis(500)).await;
-    app.until_pane("the session is still there", |pane, cx| {
-        pane.title(cx) == "Two"
-    })
-    .await;
-    app.press("f1");
-    app.write("delete");
-    app.press("enter");
-    app.wait(Duration::from_millis(500)).await;
+}
+
+async fn delete(app: &mut Driver) {
+    ask_to_delete(app).await;
     app.press("tab");
     app.press("enter");
-    app.until_it("one session less", |frame, cx| {
-        state_of(frame, "Two", cx).is_none() && frame.pane().is_none()
+}
+
+async fn drops(app: &mut Driver) {
+    let project = PathBuf::from(project());
+    let files = ["one.rs", "two.rs", "three.rs", "four.rs"].map(|name| project.join(name));
+    for file in &files {
+        std::fs::write(file, "").unwrap();
+    }
+    let beside_the_text = |window: &Window| {
+        let size = window.viewport_size();
+        point(size.width * 0.6, size.height * 0.2)
+    };
+    let into_the_text = |window: &Window| {
+        let button = window.find("send").bounds();
+        point(window.viewport_size().width * 0.6, button.top() - px(20.0))
+    };
+    app.until_pane("page for the first session", |pane, _| pane.is_new())
+        .await;
+    app.drop_files(std::slice::from_ref(&project), beside_the_text);
+    app.until_pane("folder", |pane, cx| pane.folder(cx).is_some())
+        .await;
+    app.click("trust");
+    app.until_editor().await;
+
+    // For GPUI, it matters whether the last thing was a key or the mouse.
+    app.press("x");
+    app.drop_files(&files[..1], beside_the_text);
+    app.press("x");
+    app.drop_files(&files[1..2], into_the_text);
+    app.window(|window, cx| window.hover("send", cx));
+    app.drop_files(&files[2..3], beside_the_text);
+    app.window(|window, cx| window.hover("send", cx));
+    app.drop_files(&files[3..], into_the_text);
+    // This is nothing but a click.
+    app.click("model");
+    app.press("escape");
+    app.picture("dropped");
+    let mut dropped = app.look(|pane, cx| {
+        let draft = pane.editor.read(cx).draft();
+        let files = draft.prompt().parts.iter().filter_map(|part| match part {
+            Part::File(file) => Some(file.label.clone()),
+            _ => None,
+        });
+        files.collect::<Vec<_>>()
+    });
+    dropped.sort();
+    assert_eq!(dropped, ["four.rs", "one.rs", "three.rs", "two.rs"]);
+
+    // The prompt waits until an image is read. It isn't lost if the user goes on somewhere else.
+    let picture = project.join("picture.png");
+    let window = app.window(|window, cx| {
+        window.draw(cx).clear(cx);
+        window.render_to_image()
+    });
+    window.unwrap().save(&picture).unwrap();
+    app.drop_files(&[picture], beside_the_text);
+    app.press("enter");
+    app.press("ctrl-n");
+    app.press("ctrl-tab");
+    app.until_turns(1).await;
+    app.until_chat("the image", |chat| {
+        let attached = chat.turns[0].message.attachments.as_ref();
+        attached.is_some_and(|attached| attached.len() == 1)
     })
     .await;
+}
+
+async fn trust(app: &mut Driver) {
+    start(app).await;
+    app.until_it("trust", is_trusted).await;
+    // Somebody takes it back, for example with `kedge`.
+    let hosts = app.hosts();
+    let link = app.window(|_, cx| hosts.read(cx).here().link.clone());
+    link.trust(Path::new(&project()), false).await.unwrap();
+    app.until_it("no trust", |frame, cx| !is_trusted(frame, cx))
+        .await;
+    app.until_there("trust").await;
+    send(app, "Hello", &[say("Hi")]).await;
+    app.wait(Duration::from_millis(300)).await;
+    app.picture("asks-again");
+    assert!(app.look(|pane, cx| pane.is_new() && draft(pane, cx).starts_with("Hello")));
+    app.press("alt-n");
+    app.press("enter");
+    app.until_turns(1).await;
+    app.until_pane("no trust", |pane, cx| pane.extra(cx).trusted == Some(false))
+        .await;
+}
+
+async fn one_session(app: &mut Driver) {
+    start(app).await;
+    send(app, "Remember me", &[say("Yes")]).await;
+    app.until_turns(1).await;
+}
+
+async fn before_it_is_locked(app: &mut Driver) {
+    one_session(app).await;
+    app.write("Half a sen");
+}
+
+async fn while_it_is_locked(app: &mut Driver) {
+    app.until_there("again").await;
+    app.picture("locked");
+    // Nothing goes out, but it's still there.
+    assert_eq!(app.look(draft), "Half a sen");
+    app.press("enter");
+    assert_eq!(app.look(draft), "Half a sen");
+    app.click("again");
+    app.wait(Duration::from_millis(100)).await;
+    app.until_there("again").await;
+    tell_the_rig("seen");
+    while !data().join("unlocked").exists() {
+        app.wait(Duration::from_millis(5)).await;
+    }
+    app.click("again");
+    app.until_turns(1).await;
+    app.until_editor().await;
+    app.write("tence");
+    app.press("enter");
+    app.until_turns(2).await;
+    assert_eq!(app.look(asked), ["Remember me", "Half a sentence"]);
+}
+
+/// The app is there before the host.
+async fn without_a_host(app: &mut Driver) {
+    app.until_pane("same session", |pane, _| !pane.is_new())
+        .await;
+    app.wait(Duration::from_millis(500)).await;
+    assert!(app.look(|pane, cx| pane.title(cx).is_none() && !is_called(pane, "", cx)));
+    // Nobody can give it another name before it's clear what it's called now.
+    app.press("f2");
+    app.until_editor().await;
+    ask_to_delete(app).await;
+    app.press("escape");
+    app.wait(Duration::from_millis(500)).await;
+
+    app.press("ctrl-n");
+    app.until_pane("page for a new session", |pane, _| pane.is_new())
+        .await;
+    choose_folder(app).await;
+    app.until_editor().await;
+    // The user has already said that it's trusted, but only the host knows that.
+    assert!(!app.is_there("trust"));
+    send(app, "Hello", &[say("Hi")]).await;
+    app.wait(Duration::from_millis(300)).await;
+    app.picture("waits");
+    assert!(app.look(|pane, cx| draft(pane, cx).starts_with("Hello")));
+    tell_the_rig("alone");
+    app.until_it("trust", is_trusted).await;
+    assert!(!app.is_there("trust"));
+    app.press("enter");
+    app.until_turns(1).await;
+}
+
+async fn send_without_a_host(app: &mut Driver) {
+    start(app).await;
+    app.until_it("trust", is_trusted).await;
+    tell_the_rig("trusted");
+    app.until_it("lost connection", |frame, cx| !is_connected(frame, cx))
+        .await;
+
+    // One that the user takes back.
+    send(app, "Never mind", &[say("Never said")]).await;
+    app.until_pane("prompt on its way", |pane, cx| {
+        draft(pane, cx).is_empty() && !pane.is_blank(cx)
+    })
+    .await;
+    app.wait(Duration::from_millis(600)).await;
+    app.picture("on-its-way");
+    assert!(app.is_there(("unsent", 0_usize)));
+    // It already goes into this folder, to this model.
+    app.click("change");
+    app.press("ctrl-m");
+    app.until_editor().await;
+    assert!(app.look(|pane, cx| pane.folder(cx).is_some()));
+    delete(app).await;
+    app.until_it("no session", |frame, _| frame.pane().is_none())
+        .await;
+
+    // The next ones arrive in their order.
+    app.press("ctrl-n");
+    app.until_pane("page for a new session", |pane, _| pane.is_new())
+        .await;
+    choose_folder(app).await;
+    app.until_editor().await;
+    for title in ["One", "Two", "Three"] {
+        send(app, title, &[say(title)]).await;
+    }
+    app.until_pane("empty prompt", |pane, cx| draft(pane, cx).is_empty())
+        .await;
+    tell_the_rig("sent");
+    app.until_turns(3).await;
+    assert_eq!(app.look(asked), ["One", "Two", "Three"]);
+    app.wait(Duration::from_millis(500)).await;
+    let count = app.frame_now(|frame, cx| frame.hosts().read(cx).entries().count());
+    assert_eq!(count, 1);
+}
+
+async fn change_without_a_host(app: &mut Driver) {
+    start(app).await;
+    hold("first");
+    hold("second");
+    let [first, second] = ["first", "second"].map(|id| call("run", json!({ "id": id })));
+    send(app, "Start", &[first, second, say("Done")]).await;
+    app.until_chat("work", |chat| chat.active_turn.is_some())
+        .await;
+    app.write(&prompt("Later", &[say("Fine")]));
+    app.press("alt-enter");
+    let waits = |line: &'static str| {
+        move |pane: &Pane, cx: &App| {
+            waiting_prompts(pane, cx) == [(line.to_owned(), PendingMessageKind::Queued)]
+        }
+    };
+    app.until_pane("waiting prompt", waits("Later")).await;
+    tell_the_rig("waits");
+    app.until_it("lost connection", |frame, cx| !is_connected(frame, cx))
+        .await;
+
+    app.press("alt-up");
+    app.press("enter");
+    app.until_pane("prompt in the editor", is_changing).await;
+    app.press("ctrl-home");
+    app.press("end");
+    app.write("!");
+    app.press("enter");
+    app.until_pane("empty prompt", |pane, cx| {
+        !is_changing(pane, cx) && draft(pane, cx).is_empty()
+    })
+    .await;
+    app.wait(Duration::from_millis(600)).await;
+    app.picture("on-its-way");
+    // The host still has the old text. Nobody wants to go on with that one.
+    app.press("alt-up");
+    app.press("enter");
+    app.press("delete");
+    assert!(app.look(|pane, cx| !is_changing(pane, cx)));
+    tell_the_rig("changed");
+    app.until_pane("changed prompt", waits("Later!")).await;
+    // The first one was lost with the host.
+    let _ = std::fs::remove_file(data().join("first.hold"));
+    release("second");
+    app.until_turns(2).await;
+    assert_eq!(app.look(asked), ["Start", "Later!"]);
 }
 
 async fn suggestions(app: &mut Driver) {
@@ -840,9 +1228,7 @@ async fn live_after(app: &mut Driver) {
 }
 
 async fn before_a_restart(app: &mut Driver) {
-    start(app).await;
-    send(app, "Remember me", &[say("Yes")]).await;
-    app.until_turns(1).await;
+    one_session(app).await;
     app.write("Half a sen");
     app.press("ctrl-shift-l");
     // A prompt for a session that doesn't exist yet.
@@ -852,14 +1238,16 @@ async fn before_a_restart(app: &mut Driver) {
     app.write("A new idea");
     app.press("ctrl-tab");
     app.until_pane("the first session", |pane, cx| {
-        pane.title(cx) == "Remember me"
+        is_called(pane, "Remember me", cx)
     })
     .await;
 }
 
 async fn after_a_restart(app: &mut Driver) {
-    app.until_pane("same session", |pane, cx| pane.title(cx) == "Remember me")
-        .await;
+    app.until_pane("same session", |pane, cx| {
+        is_called(pane, "Remember me", cx)
+    })
+    .await;
     app.until_turns(1).await;
     app.until_pane("draft", |pane, cx| draft(pane, cx) == "Half a sen")
         .await;
@@ -873,9 +1261,7 @@ async fn after_a_restart(app: &mut Driver) {
 }
 
 async fn before_a_crash(app: &mut Driver) {
-    start(app).await;
-    send(app, "Remember me", &[say("Yes")]).await;
-    app.until_turns(1).await;
+    one_session(app).await;
     // Nobody can write into a file as if it were a folder.
     let drafts = data().join("desktop").join("drafts");
     let aside = drafts.with_extension("aside");
@@ -889,6 +1275,13 @@ async fn before_a_crash(app: &mut Driver) {
     })
     .await;
     app.picture("not-saved");
+    // It only closes if the user knows what that means.
+    app.press("ctrl-q");
+    app.wait(Duration::from_millis(500)).await;
+    app.picture("close");
+    app.press("enter");
+    app.wait(Duration::from_millis(500)).await;
+    app.until_editor().await;
     std::fs::remove_file(&drafts).unwrap();
     std::fs::rename(&aside, &drafts).unwrap();
     app.until_it("disk that works", |frame, _| frame.not_saved().is_none())
