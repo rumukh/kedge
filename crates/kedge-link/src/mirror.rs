@@ -4,6 +4,7 @@ use std::collections::HashMap;
 
 use ahp::reducers::{apply_action_to_chat, apply_action_to_root, apply_action_to_session};
 use ahp_types::{
+    actions::StateAction,
     common::{ROOT_RESOURCE_URI, Uri},
     state::{ChatState, RootState, SessionState, SnapshotState},
 };
@@ -44,6 +45,9 @@ impl Mirror {
             }
             Event::Changed(change) if change.rejection_reason.is_none() => {
                 let (channel, action) = (&change.channel, &change.action);
+                if let StateAction::SessionChatRemoved(gone) = action {
+                    self.chats.remove(&gone.chat);
+                }
                 if let Some(chat) = self.chats.get_mut(channel) {
                     apply_action_to_chat(chat, action);
                 } else if let Some(session) = self.sessions.get_mut(channel) {
@@ -59,6 +63,12 @@ impl Mirror {
             Event::Gone(channel) => {
                 self.sessions.remove(channel);
                 self.chats.remove(channel);
+            }
+            Event::SessionRemoved(session) => {
+                let session = self.sessions.remove(session);
+                for chat in session.into_iter().flat_map(|it| it.chats) {
+                    self.chats.remove(&chat.resource);
+                }
             }
             _ => {}
         }

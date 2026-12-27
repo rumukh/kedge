@@ -203,8 +203,7 @@ fn check_thoughts(changes: &[Transformation], strict: bool) -> Result<(), ModelE
 
 /// JSON whose fields are always written in the same order.
 ///
-/// `serde_json` stops doing that as soon as another crate in the same program turns on its
-/// feature `preserve_order`.
+/// `serde_json` keeps the order in which they were added, because of its feature `preserve_order`.
 struct Sorted<'a>(&'a Value);
 
 impl Serialize for Sorted<'_> {
@@ -232,4 +231,18 @@ fn object(arguments: &str) -> &RawValue {
         .ok()
         .filter(|json| json.get().starts_with('{'))
         .unwrap_or_else(|| serde_json::from_str("{}").expect("this is JSON"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Otherwise, the same tools could become other bytes in the next version of Kedge, and every
+    /// running session would lose its prompt cache.
+    #[test]
+    fn the_order_of_fields_means_nothing() {
+        let schema: Value = serde_json::from_str(r#"{"b":[{"d":1,"c":2}],"a":3}"#).unwrap();
+        let json = serde_json::to_string(&Sorted(&schema)).unwrap();
+        assert_eq!(json, r#"{"a":3,"b":[{"c":2,"d":1}]}"#);
+    }
 }

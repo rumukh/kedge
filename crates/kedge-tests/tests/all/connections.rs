@@ -1,7 +1,9 @@
 //! Connections that break, hosts that restart, and several clients at once.
 
+use std::time::Duration;
+
 use ahp_types::{actions::StateAction, state::TurnState};
-use kedge_link::client::Event;
+use kedge_link::client::{Event, Options};
 use kedge_tests::script::{Step, call, prompt, say};
 use serde_json::{Value, json};
 
@@ -80,7 +82,7 @@ async fn two_clients_work_on_the_same_session() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_client_picks_up_in_the_middle_of_a_reply() {
     let rig = Rig::with_host();
-    let proxy = Proxy::new(&rig);
+    let proxy = Proxy::new(&rig).await;
     let mut client = Follower::connect(proxy.options(&rig)).await;
     let talk = client.new_session(&rig).await;
     client
@@ -126,7 +128,7 @@ async fn a_client_picks_up_in_the_middle_of_a_reply() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_prompt_sent_while_the_connection_is_down_arrives_once() {
     let rig = Rig::with_host();
-    let proxy = Proxy::new(&rig);
+    let proxy = Proxy::new(&rig).await;
     let mut client = Follower::connect(proxy.options(&rig)).await;
     let talk = client.new_session(&rig).await;
 
@@ -155,6 +157,30 @@ async fn a_prompt_sent_while_the_connection_is_down_arrives_once() {
     turns.sort_by_key(|text| text[1..].parse::<u32>().unwrap());
     let expected: Vec<_> = (0..20).map(|number| format!("p{number}")).collect();
     assert_eq!(turns, expected);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_doesnt_wait_for_ever_for_a_host_that_hangs() {
+    let rig = Rig::with_host();
+    let proxy = Proxy::new(&rig).await;
+    let mut client = Follower::connect(Options {
+        longest_silence: Duration::from_secs(2),
+        ..proxy.options(&rig)
+    })
+    .await;
+    let talk = client.new_session(&rig).await;
+    // A host that only has nothing to say is asked now and then, and that's all.
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    client.ask(&talk, "Hello").await;
+    let is_lost = |event: &Event| matches!(event, Event::Lost);
+    assert!(!client.events.iter().any(is_lost));
+
+    proxy.freeze();
+    client.prompt(&talk, "b", "Are you there?").await.unwrap();
+    let turn = client.end_of(&talk, "b").await;
+    assert_eq!(text(&turn), "Deterministic echo: Are you there?");
+    assert!(client.events.iter().any(is_lost));
+    assert_eq!(rig.requests().len(), 2);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -399,9 +425,12 @@ async fn plain_ahp_clients_get_one_answer_for_each_action() {
     }
 
     client.end_of(&talk, "a").await;
-    plain
-        .request("ping", json!({ "channel": "ahp-root://" }))
-        .await;
+    // The session does one after the other, so everything else is answered before this.
+    let last = json!({ "type": "chat/pendingMessageRemoved", "kind": "queued", "id": "c" });
+    let params = json!({ "channel": talk.chat, "clientSeq": 6, "action": last });
+    plain.notify("dispatchAction", params).await;
+    let is_last = |it: &Value| it["params"]["origin"]["clientSeq"] == 6;
+    plain.until("the last answer", is_last).await;
     let answers = plain.missed.iter().filter_map(|message| {
         let params = &message["params"];
         let number = params["origin"]["clientSeq"].as_u64()?;
@@ -435,7 +464,7 @@ async fn a_client_that_leaves_and_comes_back_at_once_misses_nothing() {
     while client.chat(&talk).turns.is_empty() {
         client.client.unsubscribe(&talk.chat);
         client.open(&talk, Some(5)).await;
-        tokio::time::sleep(std::time::Duration::from_millis(3)).await;
+        tokio::time::sleep(Duration::from_millis(3)).await;
     }
     assert_eq!(text(&client.end_of(&talk, "a").await), LONG);
     assert_up_to_date(&rig, &mut client, &talk).await;

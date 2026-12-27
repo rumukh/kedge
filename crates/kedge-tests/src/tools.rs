@@ -36,6 +36,17 @@ pub struct RunArguments {
     /// The process is killed from outside after this many milliseconds.
     pub killed_after: Option<u64>,
     pub fail: bool,
+    /// See [`look`].
+    pub look: Option<PathBuf>,
+}
+
+/// Something can happen while a tool looks at a call. It takes as long as this file exists, and
+/// says so in another one.
+fn look(file: &Path) {
+    std::fs::write(file.with_extension("seen"), "").expect("it's in a folder of the test");
+    while file.exists() {
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 pub fn all(ledger: PathBuf, probe: PathBuf) -> Vec<Arc<dyn Tool>> {
@@ -79,6 +90,7 @@ impl Tool for Run {
 
     fn check(&self, arguments: &Value, _: &Workplace) -> Result<CallCheck, String> {
         let arguments = RunArguments::deserialize(arguments).map_err(|error| error.to_string())?;
+        arguments.look.iter().for_each(|file| look(file));
         Ok(CallCheck {
             title: format!("Run {}", arguments.id),
             read_only: arguments.read_only,
@@ -170,6 +182,7 @@ impl Tool for Files {
 
     fn check(&self, arguments: &Value, place: &Workplace) -> Result<CallCheck, String> {
         let path = arguments["path"].as_str().ok_or("There's no path.")?;
+        arguments["look"].as_str().map(Path::new).map(look);
         let doing = if self.writes { "Write" } else { "Read" };
         let needs_approval = self.writes && !place.trusted;
         Ok(CallCheck {

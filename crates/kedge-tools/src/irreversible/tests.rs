@@ -108,6 +108,13 @@ fn little_exists(path: &Path) -> Found {
     }
 }
 
+/// Some characters need another one that can be seen: `⏎` is `\n`, `␍` is `\r`, and `⎵` is a space
+/// that no line breaks at.
+fn with_real_characters(command: &str) -> String {
+    let command = command.trim().replace('⏎', "\n");
+    command.replace('␍', "\r").replace('⎵', "\u{a0}")
+}
+
 /// Checks lines such as `command ## part of the reason`.
 #[track_caller]
 fn must_ask(language: Language, commands: &str) {
@@ -119,7 +126,7 @@ fn must_ask_where(look: &Look, language: Language, commands: &str) {
     let mut wrong = Vec::new();
     for line in commands.lines().filter(|line| !line.trim().is_empty()) {
         let (command, expected) = line.split_once(" ## ").expect(line);
-        let command = command.trim().replace('⏎', "\n");
+        let command = with_real_characters(command);
         let expected = expected.trim().replace('\\', "/");
         match ask_where(look, language, &command) {
             Some(reason) if reason.replace('\\', "/").contains(&expected) => {}
@@ -138,7 +145,7 @@ fn must_not_ask(language: Language, commands: &str) {
 fn must_not_ask_where(look: &Look, language: Language, commands: &str) {
     let mut wrong = Vec::new();
     for line in commands.lines().filter(|line| !line.trim().is_empty()) {
-        let command = line.trim().replace('⏎', "\n");
+        let command = with_real_characters(line);
         if let Some(reason) = ask_where(look, language, &command) {
             wrong.push(format!("{command}\n    {reason}"));
         }
@@ -198,8 +205,17 @@ fn force_pushes_in_bash() {
         cmd=(git push --force); "${cmd[@]}"                     ## can remove commits
         push() { git push "$@"; }; push --force                 ## can remove commits
         push() { git push --force; }                            ## can remove commits
+        run() { echo "+ $*"; bash -c "$*"; }; run git push --force ## can remove commits
+        ssh me@host -p 22 'cd /srv && git push --force'         ## can remove commits
+        F=; if a; then F=-n; fi; git push $F --force            ## can remove commits
+        if a; then F=--force; else F=-n; fi; git push $F        ## can remove commits
         if a; then git push -f; fi 2>&1 | tee log.txt           ## can remove commits
         printf 'a\nb\n' | xargs -I{} git -C {} push --force      ## can remove commits
+        echo a␍#b; git push --force                            ## can remove commits
+        echo a⎵#b; git push --force                            ## can remove commits
+        if a; then\⏎ git push --force; fi                      ## can remove commits
+        2>&-git push --force                                    ## can remove commits
+        $"git" push $"--force"                                  ## can remove commits
         "#,
     );
     must_not_ask(
@@ -237,6 +253,7 @@ fn force_pushes_in_bash() {
         man git push --force
         push() { git push "$@"; }; push origin main
         for x in --force; do echo git push $x; done
+        # a␍git push --force
         "#,
     );
 }
@@ -287,6 +304,33 @@ fn force_pushes_in_powershell() {
         'a', 'b' | % { git -C $_ push --force }                 ## can remove commits
         foreach ($r in 'a', 'b') { git -C $r push --force }     ## can remove commits
         function Push-It($Extra) { git push $Extra }; Push-It --force   ## can remove commits
+        function Push-It($Extra) { git push $Extra }; Push-It -Extra '--force' ## can remove commits
+        function Step($Name, $Do) { & $Do }; Step 'x' { git push -f } ## can remove commits
+        function Run($File, $With) { & $File $With }; Run git @('push', '-f') ## can remove commits
+        function Run($File, $With) { & $File $With }; Run -W 'push','-f' -File git ## can remove commits
+        & { param($p) git push $p } --force                     ## can remove commits
+        $p = @{ FilePath = 'git'; ArgumentList = 'push -f' }; Start-Process @p ## can remove commits
+        $a = @('push', '--force'); cmd /c "git $a"              ## can remove commits
+        # just a comment␍git push --force                      ## can remove commits
+        echo a # b␍⏎git push --force                          ## can remove commits
+        echo a`␍⏎git push --force                             ## can remove commits
+        git push `␍ --force                                    ## can remove commits
+        git⎵push `⎵--force                                     ## can remove commits
+        @'␍a'@; git push --force␍'@; git push --force         ## can remove commits
+        @‘⏎a⏎’@; git push --force                             ## can remove commits
+        echo 'it’; git push --force                             ## can remove commits
+        & “git” push ‘--force’                                  ## can remove commits
+        docker run -d`⏎git push --force                        ## can remove commits
+        git --% status && git push --force                      ## can remove commits
+        echo --%a; git push --force                             ## can remove commits
+        $# a; git push --force                                  ## can remove commits
+        $i––⏎git push --force                                  ## can remove commits
+        [Environment]::ExitCode = git push --force              ## can remove commits
+        :a foreach ($r in 'a') { git push --force; continue a } ## can remove commits
+        using namespace System.IO; git push --force             ## can remove commits
+        @{ a = b && git push --force }                          ## can remove commits
+        $a = 'push', '-f'; if ($dry) { $a += '--dry-run' }; git @a ## can remove commits
+        @'⏎'@ | Set-Content x; git push --force                ## can remove commits
         "#,
     );
     must_not_ask(
@@ -425,6 +469,27 @@ fn deleting_outside_in_bash() {
         git -c a=b -C ../other reset --hard                     ## throws away changes in
         yarn rimraf ~/other                                     ## outside
         npm exec -- rimraf ~/other                              ## outside
+        cd ~/other && for f in *; do rm -rf "$f"; done          ## outside
+        for d in *; do cd "$d"; make; cd ..; done; rm -rf ../other ## outside
+        for d in */; do cd "$d"; make; cd ..; done; rm -rf .git ## the project's history
+        ssh me@host -p 2222 -i key 'rm -rf /srv/x'              ## on another computer
+        ssh me@host -- rm -rf /srv/x                            ## on another computer
+        sshpass -p x ssh root@host 'rm -rf /srv/x'              ## on another computer
+        kubectl exec -it pod -c x -- rm -rf /data               ## on another computer
+        D=~/other; if [ "$CI" = 1 ]; then D=./other; fi; rm -rf "$D" ## outside
+        D=~/other; [ -n "$CI" ] && D=build; rm -rf "$D"         ## outside
+        D=~/other; case $x in a) D=build;; esac; rm -rf "$D"    ## outside
+        D=~/other; f() { local D=build; ls "$D"; }; f; rm -rf "$D" ## outside
+        f() { D=~/other; }; f; rm -rf "$D"                      ## outside
+        D=build; bash -c 'rm -rf "$D"/*'                        ## `rm` deletes /*, which is outside
+        export D=~/other; bash -c 'rm -rf "$D"'                 ## outside
+        D=~/other bash -c 'rm -rf "$D"'                         ## outside
+        printf 'x\nother\n' | while read -r d; do rm -rf ~/"$d"; done ## outside
+        echo -e 'x\n../other' | xargs rm -rf                    ## outside
+        f() { while [ $# -gt 0 ]; do rm "$1"; shift; done; }; f build ~/x ## outside
+        find ~/x -exec sh -c 'rm "$0"' {} \;                    ## outside
+        trap -- 'rm -rf ~/other' EXIT                           ## outside
+        d[0]=~/other; d[1]=build; rm -rf "${d[@]}"              ## outside
         "#,
     );
     must_not_ask(
@@ -516,6 +581,21 @@ fn deleting_outside_in_bash() {
         bash -n ../x.sh; python x.py ~/other
         chmod -R $MODE $DIR
         echo '~/x' | cat; echo --prefix=~/x
+        for ((i=0; i<3; i++)); do rm -rf "/tmp/$i"; done
+        ((n = 1)); rm -rf "/tmp/$n"; let m=2; rm -rf "/tmp/$m"
+        D=$(<dir.txt); rm -rf "$D/"*
+        while IFS='=' read -r k v; do export "$k=$v"; done < .env; rm -rf "$BUILD_DIR/"*
+        printf -v D '%s' build; rm -rf "$D"/*
+        D=build; f() { local D=~/other; ls "$D"; }; f; rm -rf "$D"
+        D=build; f() { ls "$1"; }; f ~/other; rm -rf "$D"
+        if [ -z "$D" ]; then D=build; fi; rm -rf "$D"/*
+        D=; if a; then D=build; elif b; then D=dist; fi; rm -rf "$D"/*
+        for d in */; do [ -d "$d/.git" ] || rm -rf "$d"; done
+        for d in *; do cd "$d"; make; cd ..; done; rm -rf target
+        rm -f *~ ._* src/*.*
+        ssh host -t 'rm -rf /tmp/x'; ssh host -p 22; kubectl exec pod -- ls /
+        kubectl --context kind-x exec pod -- rm -rf /data
+        set -a; D=build; bash -c 'rm -rf "$D"/*'
         "#,
     );
 }
@@ -581,6 +661,14 @@ fn deleting_outside_in_powershell() {
         Push-Location ..; rm other -r; Pop-Location             ## outside
         cd ..⏎rd other -r                                      ## outside
         Invoke-Command { rm ~\other }                           ## outside
+        echo a␍Remove-Item -Recurse -Force ..\other            ## outside
+        Remove-Item –Recurse ‘..\other’ —Force                  ## outside
+        Remove-Item “$HOME\other” –r                            ## outside
+        gci ~\x –File | % { Remove-Item $_ }                    ## outside
+        Remove-Item {a},..\other                                ## outside
+        Remove-Item $PWD.Path\build -Recurse                    ## the whole project
+        cmd /c rd/s/q ..\other                                  ## outside
+        cmd /c "cd..&del/q other\*"                             ## outside
         cmd /c "rd /s /q ..\other"                              ## `rd` deletes
         cmd /c rmdir /s /q "%USERPROFILE%\other"                ## outside
         cmd /c "if exist ..\other rd /s /q ..\other"            ## outside
@@ -604,6 +692,22 @@ fn deleting_outside_in_powershell() {
         function f { rm $args[0] -r }; f ~\other                ## outside
         function f { rm ~\other }                               ## outside
         $p = @{ Path = "$HOME\x"; Recurse = $true }; rm @p      ## outside
+        $path = "$HOME\x"; function Size($Path) { gci $Path }; Size build; rm $path ## outside
+        function Clear-It($Path, [switch]$Force) { rm $Path }; Clear-It -Force ~\x ## outside
+        function Clear-It([string]$Path = "$HOME\x") { rm $Path -r }; Clear-It ## outside
+        function Clear-It([string]$Path = "$HOME\x") { rm $Path -r } ## outside
+        & { param($p) rm $p -r } ~\other                        ## outside
+        Start-Job { param($p) rm $p -r } -ArgumentList ~\other  ## outside
+        $d = "$HOME\other"; Start-Job { rm $using:d -r }        ## outside
+        $d = 'build'; Start-Job { rm "$d\*" -r }                ## /*, which is outside
+        Invoke-Command -ComputerName srv { rm C:\inetpub\x -r } ## on another computer
+        function f { $script:d = "$HOME\other" }; f; rm $d -r   ## outside
+        function Tree($d) { gci $d | % { Tree $_ }; rm $d; Tree $d }; Tree ~\x ## outside
+        $paths = @{ cache = "$HOME\x"; b = 1 }; rm $paths.cache ## outside
+        $d = if ($x) { "$HOME\other" } else { 'build' }; rm $d  ## outside
+        $d = "$HOME\other"; if ($ci) { $d = 'build' }; rm $d -r ## outside
+        $env:D = "$HOME\other"; pwsh -c 'rm $env:D -r'          ## outside
+        gci -Exclude .git | rm -r                               ## the whole project
         gci ~\x -ad | rm -r                                     ## outside
         gci | Remove-Item -Recurse                              ## the whole project
         Get-ChildItem -Force | rm -r -fo                        ## the whole project
@@ -678,6 +782,20 @@ fn deleting_outside_in_powershell() {
         function Clear-It($Path) { rm $Path -r }; Clear-It build
         robocopy src ..\other /MIR /L
         cd €:\x; rm (Resolve-Path build)
+        Remove-Item * -Include *.doc -Recurse; rm * -Filter *.tmp
+        Get-ChildItem * -Include *.csv -Recurse | Remove-Item
+        $t = New-Item -ItemType Directory -Path $env:TEMP -Name x; rm $t -r
+        $dir = 'build'; function Show($Dir) { gci $Dir }; Show ~\x; rm $dir -r
+        $x, $y = 'build', "$HOME\other"; rm $x -r
+        function Tree($d) { Tree $d\a; Tree $d\b; Tree $d\c; Tree $d\e; rm $d }; Tree x
+        Set-Item env:D build; rm "$env:D\*"
+        [Environment]::SetEnvironmentVariable('D', 'build'); rm "$env:D\*"
+        Import-Module x; rm "$BuildDir\*"
+        $d = 'build'; 1..3 | % -Parallel { rm "$using:d\$_" }
+        $d = if ($x) { 'a' } else { 'b' }; rm $d -r
+        $d = $null; if ($x) { $d = 'build' }; rm "$d\*"
+        if ($d = "$HOME\x") { 1 }; $e = if ($d) { 'build' }; rm $e
+        Invoke-Command -ComputerName srv { rm $env:TEMP\x -r; Get-Service }
         Remove-Item
         "#,
     );
@@ -800,6 +918,8 @@ fn publishing() {
         twine upload dist/*                                     ## publishes
         python -m twine upload dist/*                           ## publishes
         uv run twine upload dist/*                              ## publishes
+        uv run --group dev twine upload dist/*                  ## publishes
+        cargo workspaces publish                                ## publishes
         uv publish                                              ## publishes
         poetry publish --build                                  ## publishes
         gem push x.gem                                          ## publishes
@@ -845,6 +965,11 @@ fn publishing() {
         make build deploy                                       ## sounds like
         make -j deploy                                          ## sounds like
         task -f deploy                                          ## sounds like
+        npx turbo run deploy                                    ## sounds like
+        nx run app:deploy                                       ## sounds like
+        mkdocs gh-deploy --force                                ## online
+        aws cloudformation deploy --stack-name x                ## online
+        gcloud beta run deploy x                                ## online
         pnpm wrangler deploy                                    ## online
         npx firebase-tools deploy                               ## `firebase-tools deploy` puts something online
         npx netlify-cli deploy --prod                           ## online
@@ -898,6 +1023,7 @@ fn publishing() {
         goreleaser release --skip=publish,sign
         pnpm deploy --filter x out; pnpm vite build; yarn install; bun test
         yarn workspace web build; yarn run build
+        npx turbo run build; nx build x; node --check deploy.js; php -l deploy.php
         bash -n scripts/deploy.sh; make -n deploy; make --no-print-directory
         python release_notes.py; node build.mjs; python setup.py sdist
         ./deploy-local.sh; bash scripts/test-deploy.sh; node publish-assets.mjs
@@ -909,6 +1035,13 @@ fn publishing() {
         must_ask(language, commands);
         must_not_ask(language, harmless);
     }
+    must_ask(
+        Language::Bash,
+        r#"
+        F=; if [ "$DRY" = 1 ]; then F=--dry-run; fi; npm publish $F ## publishes
+        F=(); if a; then F+=(--dry-run); fi; npm publish "${F[@]}" ## publishes
+        "#,
+    );
     must_ask(
         Language::PowerShell,
         r"
@@ -957,6 +1090,16 @@ fn deleting_elsewhere() {
         docker volume rm x                                      ## isn't part of the project
         docker system prune -a --volumes                        ## isn't part of the project
         docker compose down -v                                  ## isn't part of the project
+        docker stack rm x                                       ## on a server
+        rclone sync a remote:b                                  ## on a server
+        aws ecr batch-delete-image --repository-name x          ## on a server
+        ssh me@host 'redis-cli flushall'                        ## from a database
+        ssh me@host "psql app -c 'DROP TABLE users'"            ## from a database
+        ssh me@host 'curl -X DELETE http://localhost:9200/logs' ## on a server
+        curl -X DELETE 'https://api.example.com/x?a=http://localhost:3000' ## on a server
+        mysql -hdb.example.com -e 'DROP TABLE users'            ## from a database
+        mysql --defaults-file=/tmp/my.cnf -e 'DROP DATABASE app' ## from a database
+        echo 'DROP DATABASE app;' | psql -h db.example.com      ## from a database
         psql -h db.example.com -c 'DROP TABLE x'                ## `psql drop table` deletes data from a database.
         psql -c "drop database app"                             ## from a database
         psql -c "drop database latest"                          ## from a database
@@ -995,6 +1138,9 @@ fn deleting_elsewhere() {
         php artisan migrate:fresh --env=testing
         curl -X DELETE http://me@localhost:3000/x
         kubectl --context minikube delete ns x
+        sqlcmd -S '.\SQLEXPRESS' -Q 'drop table x'; sqlcmd -S . -Q 'drop table x'
+        curl -X DELETE "$BASE/items/1" -b cookies.txt
+        echo 'select 1' | psql -h db.example.com
         sqlite3 x.db 'drop table x'
         npm uninstall x; cargo remove x
         echo gh repo delete x
@@ -1011,6 +1157,7 @@ fn deleting_elsewhere() {
         systemctl poweroff                                      ## shuts the computer down
         sudo mkfs.ext4 /dev/sdb1                                ## isn't part of the project
         RAILS_ENV=production rails db:drop                      ## in the database
+        psql -h db.example.com <<'SQL'⏎DROP TABLE users;⏎SQL  ## from a database
         rm x; parted /dev/sda rm 1                              ## isn't part of the project
         ",
     );
@@ -1044,6 +1191,7 @@ fn deleting_elsewhere() {
         Restart-Computer -Force                                 ## shuts the computer down
         shutdown /r /t 0                                        ## shuts the computer down
         net user x /delete                                      ## isn't part of the project
+        @'⏎DROP TABLE users;⏎'@ | sqlcmd -S db.example.com    ## from a database
         ",
     );
     must_not_ask(
@@ -1087,6 +1235,9 @@ fn changing_our_own_settings() {
         "git -C ~/.copilot/skills pull",
         "sed -i s/a/b/ ~/.copilot/copilot-instructions.md",
         "find ~/.copilot/skills -name x -delete",
+        "cd ~/.copilot/skills/a && echo x > new.md",
+        "cd ~/.copilot/skills/a && touch new.md",
+        "yq -i '.a = 1' ~/.kedge/permissions.json",
     ] {
         assert_eq!(
             ask(Language::Bash, command).as_deref(),
@@ -1106,6 +1257,7 @@ fn changing_our_own_settings() {
         "New-Item ~\\.copilot\\skills\\new -ItemType Directory",
         "Copy-Item x ~\\.copilot\\skills -Recurse",
         "Add-Content ~\\.copilot\\copilot-instructions.md x",
+        "$p = @{ Path = \"$HOME\\.kedge\\permissions.json\" }; Add-Content @p",
     ] {
         let asked = ask(Language::PowerShell, command);
         assert_eq!(asked.as_deref(), Some(OWN), "{command}");
@@ -1120,6 +1272,8 @@ fn changing_our_own_settings() {
         python ~/.copilot/skills/a/run.py --data ~/.copilot/skills/a/x.json --out x.png
         bash ~/.copilot/skills/a/run.sh x; ~/.copilot/skills/a/run ~/.copilot/skills/a/x
         git -C ~/.copilot/skills log
+        cd ~/.copilot/skills/a && python fill.py ~/project/a.pdf --out ~/project/b.pdf
+        cd ~/.copilot/skills/a && node --version && curl -s https://example.com/x && pytest -q
         ",
     );
     must_not_ask(
@@ -1154,6 +1308,8 @@ fn paths_are_put_together() {
         echo x b | tr ' ' '\n' | xargs rm -rf ~/other           ## other
         printf '%s\n' x a | xargs -I{} rm -rf ~/other/{}        ## other/a
         A=~/other; A+=/b; rm -rf "$A"                           ## other/b
+        A=other.tar.gz; rm -rf ~/"${A%.tar.gz}"                 ## other
+        A=~/other/x; rm -rf "${A%/*}"                           ## other
         "#,
     );
     must_not_ask_where(
@@ -1230,6 +1386,27 @@ fn reasons_say_what_would_happen() {
     }
 }
 
+/// If something takes too long, the rest of it isn't left out silently.
+#[test]
+fn the_end_always_counts() {
+    let push = "git push --force";
+    let many = format!("{}{push}", "cp a b; ".repeat(2_000));
+    let long = format!("cat > x <<EOF\n{}EOF\n{push}", "a $X b $Y\n".repeat(5_000));
+    let nested = format!(
+        "{}a; {}{push}",
+        "for i in 1 2 3 4 5 6 7 8; do ".repeat(6),
+        "done; ".repeat(6)
+    );
+    for (script, expected) in [
+        (many, "can remove commits"),
+        (long, "can remove commits"),
+        (nested, "too long"),
+    ] {
+        let reason = ask(Language::Bash, &script).unwrap_or_default();
+        assert!(reason.contains(expected), "{reason}");
+    }
+}
+
 /// Whatever a model writes, it doesn't take long, and it doesn't overflow the stack.
 #[test]
 fn odd_input_does_no_harm() {
@@ -1303,6 +1480,16 @@ fn odd_input_does_no_harm() {
         "%a%",
         "^",
         "\u{2028}",
+        "\r",
+        "`\r\n",
+        "\u{2019}",
+        "\u{201d}",
+        "\u{2013}",
+        "-a:",
+        "--%",
+        "$#",
+        ":a ",
+        "[a]::b = ",
         "~",
         "/",
         "\\\\",
@@ -1345,10 +1532,26 @@ fn odd_input_does_no_harm() {
         "; $a += 1",
         "\n[a]",
         "=~",
+        " = b",
+        "[0] += b",
+        ",{a}",
+        " &. a",
     ] {
         scripts.push(format!("$a{}", part.repeat(2_000)));
     }
+    // Lower-case letters may take up more room.
+    scripts.push("function f($a) { $a }; f -a:İİİİ; f -İİ x".into());
     // Those that would take up all memory.
+    scripts.push(format!(
+        "{}$a = {}1",
+        "$a, ".repeat(3_000),
+        "1, ".repeat(3_000)
+    ));
+    scripts.push(format!(
+        "for i in {}; do pushd {}; done",
+        "1 ".repeat(64),
+        "a".repeat(100_000)
+    ));
     for twice in [
         "a=\"$a$a\"; ",
         "$a = \"$a$a\"; ",

@@ -309,7 +309,8 @@ impl Witness {
                 for call in calls_of(&turn.response_parts) {
                     if is_over(call) {
                         let key = (turn.id.clone(), id_of(call).to_owned());
-                        self.calls.insert(key, call.clone());
+                        let seen = self.calls.entry(key).or_insert_with(|| call.clone());
+                        assert_eq!(seen, call, "a call has changed after its end");
                     }
                 }
             }
@@ -419,7 +420,7 @@ async fn nothing_is_lost_and_nothing_runs_twice() {
         }),
         ..world.rig.options()
     };
-    let proxy = Proxy::new(&world.rig);
+    let proxy = Proxy::new(&world.rig).await;
     let witnesses_are_done = Arc::new(AtomicBool::new(false));
     let witnesses = [direct, proxy.options(&world.rig)]
         .map(|options| tokio::spawn(Witness::watch(options, witnesses_are_done.clone())));

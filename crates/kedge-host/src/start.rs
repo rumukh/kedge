@@ -4,7 +4,8 @@ use std::{
     fs, io,
     path::Path,
     process::ExitCode,
-    sync::{Arc, Mutex},
+    sync::Arc,
+    thread,
     time::{Duration, Instant},
 };
 
@@ -12,7 +13,7 @@ use kedge_link::{
     AGENT_MARK,
     client::{IN_USE, START_PROBLEM},
     pipe::{self, Listener},
-    place::{Place, is_administrator},
+    place::Place,
 };
 use kedge_store::{Store, StoreError};
 use tokio::{
@@ -20,11 +21,11 @@ use tokio::{
     time::{interval, sleep, timeout},
 };
 use tokio_util::sync::CancellationToken;
-use tracing_subscriber::EnvFilter;
 
 use crate::{
     Parts, connection,
     host::Host,
+    log::Log,
     session::Job,
     settings::{Remembered, Settings},
     websocket,
@@ -35,8 +36,6 @@ const LONGEST_WAIT: Duration = Duration::from_secs(30);
 
 /// How long everything that runs may take to stop. Sessions give up a little earlier.
 const LONGEST_END: Duration = Duration::from_secs(28);
-
-const LARGEST_LOG: u64 = 10 * 1024 * 1024;
 
 /// Why a host doesn't run.
 #[derive(Debug, thiserror::Error)]
@@ -100,11 +99,17 @@ pub fn main_with(parts: impl FnOnce(&Place, &Store) -> Result<Parts, String>) ->
             return ExitCode::FAILURE;
         }
     };
-    let _ = fs::create_dir_all(place.logs());
-    if let Err(error) = start_log(&place.logs()) {
+    // Before anything is written: in a folder that others can change, or as administrator, that
+    // could go anywhere.
+    if let Err(problem) = place.check() {
+        eprintln!("{problem}");
+        return ExitCode::FAILURE;
+    }
+    let log = Log::start(&place.logs());
+    if let Err(error) = &log {
         eprintln!("Can't write a log: {error}");
     }
-    match run(&place, parts) {
+    let code = match run(&place, parts) {
         Ok(()) => ExitCode::SUCCESS,
         Err(Problem::InUse) => {
             tracing::info!("another host is already there");
@@ -116,7 +121,11 @@ pub fn main_with(parts: impl FnOnce(&Place, &Store) -> Result<Parts, String>) ->
             let _ = fs::write(place.logs().join(START_PROBLEM), problem);
             ExitCode::FAILURE
         }
+    };
+    if let Ok(log) = log {
+        log.flush();
     }
+    code
 }
 
 /// Runs a host until a client or the system wants it to end.
@@ -130,17 +139,6 @@ fn run(
         tracing::error!("{problem} The host starts without these settings.");
         Settings::default()
     });
-    place.check_access().map_err(Problem::Other)?;
-    if is_administrator() && !settings.administrator {
-        let settings = place.folder.join("settings.json");
-        return Err(Problem::Other(format!(
-            "Kedge doesn't run as administrator, because its agents could then change everything \
-             on this computer. Start it from an ordinary terminal, or put {{ \"administrator\": \
-             true }} into {}.",
-            settings.display()
-        )));
-    }
-
     let runtime = |name: &str, threads: Option<usize>| -> io::Result<Runtime> {
         let mut builder = Builder::new_multi_thread();
         builder.enable_all().thread_name(name);
@@ -161,7 +159,7 @@ fn run(
     let work_here = work.handle().clone();
     let host = Host::new(store, remembered, parts, work_here, stop.clone())?;
     let host = Arc::new(host);
-    let listener = front.block_on(async { Listener::bind(&place.pipe) });
+    let listener = front.block_on(Listener::bind(&place.pipe));
     let listener = listener.map_err(|error| {
         let pipe = place.pipe.display();
         Problem::Other(format!("Can't open {pipe} for clients: {error}."))
@@ -264,16 +262,26 @@ async fn open_websocket(host: &Arc<Host>, folder: &Path, port: u16) {
     }
 }
 
-/// Sessions that weren't finished when the last host ended.
+/// Goes on with the sessions that weren't finished when the last host ended. Blocks until it's
+/// clear which ones that are.
 fn go_on(host: &Arc<Host>) {
-    match host.store.unfinished() {
-        Ok(sessions) => {
-            tracing::info!(count = sessions.len(), "going on with unfinished sessions");
-            for session in sessions {
-                host.sessions.send(host, session, Job::GoOn { failures: 0 });
+    let mut pause = Duration::from_secs(1);
+    let sessions = loop {
+        match host.store.unfinished() {
+            Ok(sessions) => break sessions,
+            Err(error) => {
+                tracing::error!(%error, "couldn't find out which sessions are unfinished");
             }
         }
-        Err(error) => tracing::error!(%error, "couldn't find out which sessions are unfinished"),
+        thread::sleep(pause);
+        pause = (pause * 2).min(Duration::from_secs(60));
+        if host.stop.is_cancelled() {
+            return;
+        }
+    };
+    tracing::info!(count = sessions.len(), "going on with unfinished sessions");
+    for session in sessions {
+        host.sessions.send(host, session, Job::GoOn { failures: 0 });
     }
 }
 
@@ -322,24 +330,4 @@ fn come_first() {
     };
     // SAFETY: The handle always refers to this process, and there are no pointers.
     unsafe { SetPriorityClass(GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS) };
-}
-
-/// Keeps the last log when the current one is full.
-fn start_log(folder: &Path) -> io::Result<()> {
-    let path = folder.join("host.log");
-    if fs::metadata(&path).is_ok_and(|log| log.len() > LARGEST_LOG) {
-        fs::rename(&path, folder.join("host.old.log"))?;
-    }
-    let file = fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&path)?;
-    let filter = EnvFilter::try_from_env("KEDGE_LOG").unwrap_or_else(|_| EnvFilter::new("info"));
-    tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_ansi(false)
-        .with_target(false)
-        .with_writer(Mutex::new(file))
-        .try_init()
-        .map_err(io::Error::other)
 }

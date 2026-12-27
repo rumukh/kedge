@@ -1,6 +1,6 @@
 //! The real program: GitHub Copilot's models and Kedge's own tools.
 
-use std::{env, process::ExitCode, sync::Arc};
+use std::{env, path::PathBuf, process::ExitCode, sync::Arc};
 
 use async_trait::async_trait;
 use kedge_core::model::ModelErrorKind;
@@ -35,10 +35,10 @@ fn parts(place: &Place, store: &Store) -> Result<Parts, String> {
         "settings.json",
         "websocket-key",
     ];
-    let mut own: Vec<_> = own.iter().map(|name| place.folder.join(name)).collect();
+    let own = own.map(|name| place.folder.join(name));
+    let protected = move |files: Vec<PathBuf>| own.iter().cloned().chain(files).collect();
     let user_folders = UserFolders::of_current_user(place.folder.clone());
-    own.extend(user_folders.files());
-    let tools = Tools::new(own)?;
+    let tools = Arc::new(Tools::new(protected(user_folders.files()))?);
     Ok(Parts {
         models: Arc::new(models.map_err(|error| error.message)?),
         account: Arc::new(CopilotAccount(copilot)),
@@ -46,6 +46,10 @@ fn parts(place: &Place, store: &Store) -> Result<Parts, String> {
         tools: tools.all().to_vec(),
         shell: tools.shell(),
         user_folders,
+        protect: Box::new({
+            let tools = tools.clone();
+            move |files| tools.protect(protected(files))
+        }),
         warm_up: Box::new(move || tools.warm_up()),
     })
 }

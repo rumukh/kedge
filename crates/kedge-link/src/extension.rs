@@ -48,12 +48,18 @@ pub struct Identity {
     pub process: u32,
 }
 
-/// How many of its newest turns the client wants of each chat, like `view.turns` in `subscribe`.
+/// What the host should know about a client that comes back.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Resume {
+    /// How many of its newest turns the client wants of each chat, like `view.turns` in
+    /// `subscribe`.
     #[serde(default)]
     pub turns: BTreeMap<Uri, u32>,
+    /// The [instance](Identity::instance) that it was connected to. Another one can't know what it
+    /// has missed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<Uuid>,
 }
 
 /// A request with the parameters of AHP's `dispatchAction` that does the same, but has an answer:

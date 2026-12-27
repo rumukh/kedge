@@ -32,6 +32,23 @@ pub fn print(text: &str) {
     }
 }
 
+/// Prints JSON. It has its own way to write what would do something to a terminal.
+pub fn print_json(json: &str) {
+    let mut text = String::with_capacity(json.len() + 1);
+    let is_seen = io::stdout().is_terminal();
+    for c in json.chars() {
+        if is_seen && is_tricky(c) {
+            for unit in c.encode_utf16(&mut [0; 2]) {
+                let _ = write!(text, "\\u{unit:04x}");
+            }
+        } else {
+            text.push(c);
+        }
+    }
+    text.push('\n');
+    write_out(&text);
+}
+
 /// Text with our own colours in it.
 fn write_out(text: &str) {
     let mut out = anstream::stdout().lock();
@@ -59,10 +76,14 @@ pub fn clean(text: &str) -> Cow<'_, str> {
         return Cow::Borrowed(text);
     }
     let mut clean = String::with_capacity(text.len());
-    for c in text.chars() {
+    let mut rest = text.chars().peekable();
+    while let Some(c) = rest.next() {
         match c {
-            // Half of a line break. Alone, it would go back to the start of the line.
-            '\r' => {}
+            // Half of a line break.
+            '\r' if rest.peek() == Some(&'\n') => {}
+            // It would go back to the start of the line and hide what's there. But for PowerShell,
+            // for example, another command follows.
+            '\r' => clean.push('\n'),
             c if is_tricky(c) => drop(write!(clean, "{}", c.escape_unicode())),
             c => clean.push(c),
         }
@@ -74,9 +95,14 @@ fn is_tricky(c: char) -> bool {
     match c {
         '\n' | '\t' => false,
         // These change the order in which text is shown.
-        '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' => true,
-        // An invisible copy of ASCII.
-        '\u{E0000}'..='\u{E007F}' => true,
+        '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' => true,
+        '\u{2066}'..='\u{2069}' => true,
+        // These are invisible. Emojis and some scripts need the joiners and the variation selectors,
+        // so those aren't among them.
+        '\u{00AD}' | '\u{034F}' | '\u{115F}' | '\u{1160}' | '\u{17B4}' | '\u{17B5}' => true,
+        '\u{180B}'..='\u{180F}' | '\u{200B}' | '\u{2060}'..='\u{2065}' => true,
+        '\u{206A}'..='\u{206F}' | '\u{3164}' | '\u{FEFF}' | '\u{FFA0}' => true,
+        '\u{FFF0}'..='\u{FFF8}' | '\u{E0000}'..='\u{E00FF}' | '\u{E01F0}'..='\u{E0FFF}' => true,
         c => c.is_control(),
     }
 }
@@ -305,9 +331,10 @@ mod tests {
     fn nothing_that_a_model_writes_can_control_the_terminal() {
         let harmless = "Größe\t10 — 👩‍💻\n";
         assert_eq!(clean(harmless), harmless);
-        assert_eq!(clean("a\r\nb\rc"), "a\nbc");
+        assert_eq!(clean("a\r\nb\rc"), "a\nb\nc");
         assert_eq!(clean("\x1b[2Jrm\x08\x08ls"), "\\u{1b}[2Jrm\\u{8}\\u{8}ls");
         assert_eq!(clean("\u{202e}txt.exe"), "\\u{202e}txt.exe");
         assert_eq!(clean("\u{9b}31m"), "\\u{9b}31m");
+        assert_eq!(clean("a\u{200b}.txt"), "a\\u{200b}.txt");
     }
 }

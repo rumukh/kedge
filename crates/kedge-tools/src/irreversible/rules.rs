@@ -5,7 +5,10 @@
 //! number of words, and `!x` for an option or a word that must not be there. Alternatives have `|`
 //! in between. `@x` in front of the pattern stands for a script with that name.
 
-use super::programs::{find_option, is_option};
+use super::{
+    files::value,
+    programs::{find_option, is_option},
+};
 
 struct Group {
     does: &'static str,
@@ -35,7 +38,10 @@ const GROUPS: &[Group] = &[
             ("semantic-release release-it np", ""),
             ("goreleaser", "release !--snapshot !--skip=publish"),
             ("release-plz", "release"),
-            ("cargo", "publish | release --execute | release -x"),
+            (
+                "cargo",
+                "publish | release --execute | release -x | workspaces publish | ws publish",
+            ),
             ("poetry uv flit hatch pdm maturin", "publish | upload"),
             ("twine", "upload"),
             ("setup.py", "... upload"),
@@ -95,6 +101,7 @@ const GROUPS: &[Group] = &[
             ("pnpm yarn bun", "publish:* | release | release:*"),
             ("make just task rake", "... publish*"),
             ("mise", "run publish* | run release"),
+            ("turbo nx lerna", "run publish* | run release*"),
             ("gh", "workflow run publish* | workflow run release*"),
             // Not `publish-assets.mjs`: such scripts often only copy something to another folder.
             ("@publish @release", ""),
@@ -117,7 +124,13 @@ const GROUPS: &[Group] = &[
             ("azd railway", "up"),
             ("sst", "deploy"),
             ("eas", "update | submit"),
-            ("gcloud", "app deploy | run deploy | functions deploy"),
+            (
+                "gcloud",
+                "... app deploy | ... run deploy | ... functions deploy",
+            ),
+            ("aws", "cloudformation deploy"),
+            ("mkdocs", "gh-deploy"),
+            ("mike", "deploy --push"),
             ("amplify", "push | publish"),
             ("az", "webapp up | webapp deploy | functionapp deploy"),
             ("clasp", "push | deploy"),
@@ -133,6 +146,7 @@ const GROUPS: &[Group] = &[
             ("pnpm yarn bun", "deploy:*"),
             ("make just task rake", "... deploy*"),
             ("mise", "run deploy*"),
+            ("turbo nx lerna", "run deploy* | run *:deploy | deploy"),
             ("gh", "workflow run deploy*"),
             ("@deploy*", ""),
         ],
@@ -190,11 +204,13 @@ const GROUPS: &[Group] = &[
                 "aws",
                 "* delete-* | * terminate-* | * purge-* | * deregister-* | * destroy-*",
             ),
+            ("aws", "* batch-delete-*"),
             ("gsutil", "rm | rb | rsync -d"),
             ("gcloud", "storage rm"),
             ("bq", "rm"),
             ("azcopy", "remove | rm"),
-            ("rclone", "delete | purge | deletefile"),
+            ("rclone", "delete | purge | deletefile | sync"),
+            ("docker", "stack rm | service rm"),
             ("s3cmd mc", "rm | rb | del"),
             ("azd", "down"),
             ("kubectl oc", "delete"),
@@ -348,6 +364,12 @@ const VALUES: &[(&str, &str)] = &[
     ),
     ("rsync", RSYNC_VALUES),
     (
+        "curl",
+        "-X -H -d -b -c -o -u -A -e -F -T -m -w --request --header --data --data-raw \
+         --data-binary --json --cookie --cookie-jar --output --user --user-agent --form \
+         --max-time --write-out --upload-file",
+    ),
+    (
         "kubectl oc",
         "-n --namespace --context --kubeconfig --cluster --user --token -s --server",
     ),
@@ -375,15 +397,24 @@ const VALUES: &[(&str, &str)] = &[
 pub const RSYNC_VALUES: &str = "-e -f -M --rsh --exclude --include --filter --exclude-from \
      --include-from --files-from --log-file --partial-dir --backup-dir --max-delete --bwlimit";
 
+/// What a program meets when it starts.
+pub struct Around<'a> {
+    /// The environment variables.
+    pub variable: &'a dyn Fn(&str) -> Option<String>,
+    /// What comes through the pipe.
+    pub input: &'a [String],
+    /// Whether it runs on another computer. There, that one is `localhost`.
+    pub is_remote: bool,
+}
+
 /// Returns what a program does that can't be undone, and the part of its arguments that says so.
-/// `variable` knows the environment variables.
 pub fn look_up(
     program: &str,
     arguments: &[String],
-    variable: &dyn Fn(&str) -> Option<String>,
+    around: &Around,
 ) -> Option<(String, &'static str)> {
     let words = words(program, arguments);
-    let is_harmless = concerns_only_this_computer(program, arguments);
+    let is_harmless = !around.is_remote && concerns_only_this_computer(program, arguments);
     for group in GROUPS {
         if group.is_remote && is_harmless {
             continue;
@@ -399,7 +430,7 @@ pub fn look_up(
             for pattern in patterns.split('|') {
                 if let Some(culprit) = matches(pattern, &words, arguments)
                     && !(group.is_guess && (is_for_practice(&culprit) || is_for_practice(program)))
-                    && !(group.does == DATABASE && is_for_tests(arguments, variable))
+                    && !(group.does == DATABASE && is_for_tests(arguments, around.variable))
                 {
                     return Some((culprit, group.does));
                 }
@@ -419,7 +450,11 @@ pub fn look_up(
         }
         "curl" | "wget" | "http" | "https" | "xh" | "invoke-restmethod" | "invoke-webrequest" => {
             // Without an address, nobody knows where it goes.
-            let is_known = arguments.iter().any(|argument| argument.contains('.'));
+            let has_name = |word: &str| word.split('/').next().unwrap_or_default().contains('.');
+            let mut addresses = arguments.iter().filter_map(|argument| host(argument));
+            let is_known = around.is_remote
+                || addresses.any(has_name)
+                || words.iter().any(|word| has_name(word));
             let deletes = is_known && !is_harmless && sends_delete(arguments);
             deletes.then(|| ("DELETE".into(), "deletes something on a server"))
         }
@@ -441,7 +476,7 @@ pub fn look_up(
             Some(((*drive).into(), "deletes everything on that drive"))
         }
         _ => {
-            let culprit = drops_data(program, &words, arguments, variable)?;
+            let culprit = drops_data(program, &words, arguments, around)?;
             Some((culprit, "deletes data from a database"))
         }
     }
@@ -482,22 +517,45 @@ pub fn is_only_a_test(program: &str, arguments: &[String]) -> bool {
 }
 
 /// Whether a server on this computer is meant.
-fn concerns_only_this_computer(program: &str, arguments: &[String]) -> bool {
+pub fn concerns_only_this_computer(program: &str, arguments: &[String]) -> bool {
+    const CLUSTERS: [&str; 4] = ["docker-desktop", "minikube", "rancher-desktop", "orbstack"];
     let is_kubernetes = ["kubectl", "oc", "helm"].contains(&program);
+    let is_local_cluster = |name: &str| {
+        CLUSTERS.contains(&name) || name.starts_with("kind-") || name.starts_with("k3d-")
+    };
     // Those with a space in them are texts.
     let mut arguments = arguments.iter().filter(|argument| !argument.contains(' '));
-    arguments.any(|argument| {
-        let mut parts = argument.split(['/', ':', '@', '=', ',', '\\']);
-        argument.contains("[::1]")
-            || parts.any(|part| {
-                ["localhost", "127.0.0.1", "0.0.0.0", "(localdb)"].contains(&&*part.to_lowercase())
-                    || is_kubernetes
-                        && (["docker-desktop", "minikube", "rancher-desktop", "orbstack"]
-                            .contains(&part)
-                            || part.starts_with("kind-")
-                            || part.starts_with("k3d-"))
-            })
+    arguments.any(|argument| match host(argument) {
+        Some(host) => is_this_computer(host),
+        None => argument
+            .split(['/', ':', '@', '=', ',', '\\'])
+            .any(|part| is_this_computer(part) || is_kubernetes && is_local_cluster(part)),
     })
+}
+
+/// The computer in an address such as `https://me@example.com:80/x`.
+fn host(address: &str) -> Option<&str> {
+    let (_, rest) = address.split_once("://")?;
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let host = rest[..end].rsplit('@').next()?;
+    match host.strip_prefix('[') {
+        Some(host) => host.split(']').next(),
+        None => host.split(':').next(),
+    }
+}
+
+fn is_this_computer(name: &str) -> bool {
+    let name = name.to_lowercase();
+    [
+        "localhost",
+        "127.0.0.1",
+        "0.0.0.0",
+        "::1",
+        "(localdb)",
+        "(local)",
+    ]
+    .contains(&&*name)
+        || name.ends_with(".localhost")
 }
 
 fn is_for_practice(name: &str) -> bool {
@@ -517,11 +575,13 @@ fn is_for_tests(arguments: &[String], variable: &dyn Fn(&str) -> Option<String>)
         "DATABASE_URL",
         "PGDATABASE",
     ];
+    // Of a path or an address, only the end is a name.
+    let is_name = |text: &str| says_test(text.rsplit(['/', '\\']).next().unwrap_or_default());
     let mut arguments = arguments.iter().filter(|argument| !argument.contains(' '));
-    arguments.any(|argument| says_test(argument))
+    arguments.any(|argument| is_name(argument))
         || NAMES
             .iter()
-            .any(|name| variable(name).is_some_and(|value| says_test(&value)))
+            .any(|name| variable(name).is_some_and(|value| is_name(&value)))
 }
 
 /// `app_test`, `testing` or `test1`, but not `latest`.
@@ -686,14 +746,20 @@ fn drops_data(
     program: &str,
     words: &[&str],
     arguments: &[String],
-    variable: &dyn Fn(&str) -> Option<String>,
+    around: &Around,
 ) -> Option<String> {
-    let is_for_tests = is_for_tests(arguments, variable);
-    let is_elsewhere = !concerns_only_this_computer(program, arguments)
-        && (arguments.iter().any(|argument| argument.contains("://"))
-            || ["-h", "--host", "-S", "-ServerInstance"]
-                .iter()
-                .any(|option| find_option(arguments, option).is_some()));
+    let is_for_tests = is_for_tests(arguments, around.variable);
+    // `.\SQLEXPRESS`, `/var/run/postgresql`
+    let is_other = |host: String| {
+        let name = host.split([',', '\\', ':']).next().unwrap_or_default();
+        !["", "."].contains(&name) && !is_this_computer(name) && !host.starts_with('/')
+    };
+    let mut addresses = arguments.iter().filter_map(|argument| host(argument));
+    let is_elsewhere = around.is_remote
+        || addresses.any(|host| !is_this_computer(host))
+        || value(arguments, &["-ServerInstance", "--host", "-S", "-h"]).is_some_and(is_other);
+    // The commands may also come through the pipe.
+    let texts = || arguments.iter().chain(around.input);
     match program {
         "dropdb" => words
             .first()
@@ -707,7 +773,9 @@ fn drops_data(
             flush.map(ToString::to_string)
         }
         "psql" | "mysql" | "mariadb" | "sqlcmd" | "invoke-sqlcmd" | "clickhouse-client" => {
-            let text = arguments.join(" ").to_lowercase();
+            let text = texts()
+                .map(|text| text.to_lowercase() + " ")
+                .collect::<String>();
             let words: Vec<&str> = text.split_whitespace().collect();
             let drop = words
                 .windows(2)
@@ -726,8 +794,7 @@ fn drops_data(
             drop.map(|(_, pair)| pair.join(" "))
         }
         "mongosh" | "mongo" if is_elsewhere => {
-            let mut arguments = arguments.iter();
-            let drops = arguments.any(|it| it.contains("dropDatabase") || it.contains(".drop("));
+            let drops = texts().any(|it| it.contains("dropDatabase") || it.contains(".drop("));
             drops.then(|| "drop".into())
         }
         _ => None,

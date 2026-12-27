@@ -14,25 +14,21 @@ pub fn real_path(path: &Path) -> io::Result<PathBuf> {
 }
 
 pub fn uri(path: &Path) -> String {
-    let path = path.to_string_lossy();
-    let path = match cfg!(windows) {
-        true => path.replace('\\', "/"),
-        false => path.into_owned(),
-    };
+    let path = bytes(path);
     let mut uri = String::from("file://");
     // `//server/share` already starts with the name of the server.
-    let path = match path.strip_prefix("//") {
+    let path = match path.strip_prefix(b"//") {
         Some(share) if cfg!(windows) => share,
-        _ if path.starts_with('/') => &path,
+        _ if path.starts_with(b"/") => &path,
         _ => {
             uri.push('/');
             &path
         }
     };
-    for byte in path.bytes() {
+    for byte in path {
         match byte {
-            b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' => uri.push(char::from(byte)),
-            b'/' | b':' | b'-' | b'.' | b'_' | b'~' => uri.push(char::from(byte)),
+            b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' => uri.push(char::from(*byte)),
+            b'/' | b':' | b'-' | b'.' | b'_' | b'~' => uri.push(char::from(*byte)),
             _ => _ = write!(uri, "%{byte:02X}"),
         }
     }
@@ -45,18 +41,41 @@ pub fn path(uri: &str) -> Option<PathBuf> {
     let (server, path) = rest.split_at(rest.find('/')?);
     let path = decode(path)?;
     let is_local = server.is_empty() || server.eq_ignore_ascii_case("localhost");
-    if !cfg!(windows) {
-        return is_local.then(|| path.into());
-    }
-    let path = match is_local {
-        true if path.as_bytes().get(2) == Some(&b':') => path[1..].to_owned(),
-        true => return None,
-        false => format!("//{}{path}", decode(server)?),
-    };
+    from_bytes(if !cfg!(windows) {
+        is_local.then_some(path)?
+    } else if !is_local {
+        [b"//", &*decode(server)?, &path].concat()
+    } else if path.get(2) == Some(&b':') {
+        path[1..].to_vec()
+    } else {
+        return None;
+    })
+}
+
+/// A name on Unix can have any bytes, also ones that aren't text.
+#[cfg(unix)]
+fn bytes(path: &Path) -> Vec<u8> {
+    std::os::unix::ffi::OsStrExt::as_bytes(path.as_os_str()).to_vec()
+}
+
+#[cfg(unix)]
+fn from_bytes(path: Vec<u8>) -> Option<PathBuf> {
+    let path: std::ffi::OsString = std::os::unix::ffi::OsStringExt::from_vec(path);
+    Some(path.into())
+}
+
+#[cfg(windows)]
+fn bytes(path: &Path) -> Vec<u8> {
+    path.to_string_lossy().replace('\\', "/").into_bytes()
+}
+
+#[cfg(windows)]
+fn from_bytes(path: Vec<u8>) -> Option<PathBuf> {
+    let path = String::from_utf8(path).ok()?;
     Some(path.replace('/', "\\").into())
 }
 
-fn decode(text: &str) -> Option<String> {
+fn decode(text: &str) -> Option<Vec<u8>> {
     let mut bytes = Vec::with_capacity(text.len());
     let mut rest = text.as_bytes();
     while let Some((first, more)) = rest.split_first() {
@@ -70,9 +89,7 @@ fn decode(text: &str) -> Option<String> {
         rest = &rest[2..];
     }
     // A zero ends a path early in some system calls.
-    String::from_utf8(bytes)
-        .ok()
-        .filter(|it| !it.contains('\0'))
+    (!bytes.contains(&0)).then_some(bytes)
 }
 
 #[cfg(test)]
@@ -100,6 +117,12 @@ mod tests {
             let work = path("file:///c%3A/work");
             assert_eq!(work.as_deref(), Some(Path::new(r"c:\work")));
             assert_eq!(path("file:///work"), None);
+        }
+        #[cfg(unix)]
+        {
+            let odd = from_bytes(b"/tmp/\xff".to_vec()).unwrap();
+            assert_eq!(uri(&odd), "file:///tmp/%FF");
+            assert_eq!(path("file:///tmp/%FF"), Some(odd));
         }
         assert_eq!(path("file:///C:/a%00b"), None);
         assert_eq!(path("https://example.com/a"), None);

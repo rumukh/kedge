@@ -9,6 +9,11 @@ use std::{
     time::{Duration, Instant},
 };
 
+use serde_json::Value;
+
+/// What the user can set, in the folder of the host.
+pub const SETTINGS: &str = "settings.json";
+
 /// The folder decides the name of the pipe. So hosts with different folders, such as the ones that
 /// tests start, never meet.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -50,9 +55,25 @@ impl Place {
         self.folder.join("logs")
     }
 
-    /// Whoever can change these files can make agents do anything. The error is for the user.
+    /// Whether a host may run here. Ask this before anything is written into the folder. The error
+    /// is for the user.
+    pub fn check(&self) -> Result<(), String> {
+        self.check_access()?;
+        if is_administrator() && !self.allows_administrator() {
+            return Err(format!(
+                "Kedge doesn't run as administrator, because its agents could then change \
+                 everything on this computer. Start it from an ordinary terminal, or put \
+                 {{ \"administrator\": true }} into {}.",
+                self.folder.join(SETTINGS).display()
+            ));
+        }
+        Ok(())
+    }
+
+    /// Whoever can change these files can make agents do anything, and whoever can read them knows
+    /// everything that the user has done.
     #[cfg(unix)]
-    pub fn check_access(&self) -> Result<(), String> {
+    fn check_access(&self) -> Result<(), String> {
         use std::os::unix::fs::MetadataExt;
         let folder = self.folder.display();
         let info = fs::metadata(&self.folder);
@@ -60,19 +81,26 @@ impl Place {
         if info.uid() != rustix::process::geteuid().as_raw() {
             return Err(format!("{folder} belongs to another user."));
         }
-        if info.mode() & 0o022 != 0 {
+        if info.mode() & 0o077 != 0 {
             return Err(format!(
-                "Other users can change files in {folder}. `chmod go-w` stops that."
+                "Other users can open {folder}. `chmod go-rwx` stops that."
             ));
         }
         Ok(())
     }
 
     #[cfg(windows)]
-    pub fn check_access(&self) -> Result<(), String> {
+    fn check_access(&self) -> Result<(), String> {
         // Every folder has rules that it gets from the ones above it, so there's no simple answer.
         // New ones get the right rules, see `create`.
         Ok(())
+    }
+
+    fn allows_administrator(&self) -> bool {
+        let settings = fs::read(self.folder.join(SETTINGS)).unwrap_or_default();
+        let settings = settings.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&settings);
+        let settings: Value = serde_json::from_slice(settings).unwrap_or_default();
+        settings["administrator"] == true
     }
 
     /// Waits until no host uses the folder. Returns false if that takes too long. Blocks.
@@ -96,7 +124,7 @@ impl Place {
 
 /// Whether this program runs "as administrator" on Windows. Then it can do more than the other
 /// programs of its user.
-pub fn is_administrator() -> bool {
+fn is_administrator() -> bool {
     #[cfg(windows)]
     return crate::windows::is_administrator().unwrap_or(false);
     #[cfg(not(windows))]
@@ -226,14 +254,16 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn a_folder_that_others_can_change_is_refused() {
+    fn a_folder_that_others_can_open_is_refused() {
         use std::os::unix::fs::PermissionsExt;
         let base = tempfile::tempdir().unwrap();
         let place = Place::new(&base.path().join("data")).unwrap();
-        assert_eq!(place.check_access(), Ok(()));
+        assert_eq!(place.check(), Ok(()));
 
-        fs::set_permissions(&place.folder, fs::Permissions::from_mode(0o770)).unwrap();
-        assert!(place.check_access().is_err());
+        for mode in [0o770, 0o755] {
+            fs::set_permissions(&place.folder, fs::Permissions::from_mode(mode)).unwrap();
+            assert!(place.check().is_err());
+        }
     }
 
     #[test]

@@ -25,6 +25,9 @@ pub const LANGUAGE: Language = Language::Bash;
 /// It only uses what's built into bash, even into the old one on macOS. The command may have changed
 /// how bash works, for example with `set -ex`, so that's undone before the report, without a trace
 /// of it in the output.
+///
+/// If the command ends in a function, that function's own variables are still there, and nobody can
+/// see those behind them. Then the report has `?` instead of the variables.
 const START: &str = "\
     IFS= read -r -d '' -u {message} __kedge_folder || exit; \
     cd -- \"$__kedge_folder\" 2>/dev/null || { printf '!\\0\\0' >&{notes}; exit 1; }; \
@@ -46,6 +49,7 @@ const START: &str = "\
         local IFS=$'\\n' __kedge_names __kedge_name; \
         __kedge_names=$(builtin compgen -e) || return; \
         builtin printf '%s\\0' \"$PWD\"; \
+        if [ ${#FUNCNAME[@]} -gt 1 ]; then builtin printf '?\\0'; __kedge_names=; fi; \
         for __kedge_name in $__kedge_names; do \
           if [ -n \"${!__kedge_name+set}\" ]; then \
             builtin printf '%s=%s\\0' \"$__kedge_name\" \"${!__kedge_name}\"; \
@@ -164,11 +168,15 @@ impl Interpreter {
         let mut before = self.variables.clone();
         before.change(command.variables);
         // Bash doesn't report the others, and that doesn't mean that they're gone.
-        let before = before
+        let before: Variables = before
             .iter()
             .filter(|(name, _)| name.to_str().is_some_and(is_ordinary))
             .collect();
-        let changes = snapshot(&finished.notes).map(|after| changes(&before, after));
+        let changes = snapshot(&finished.notes).map(|(folder, variables)| {
+            // What isn't known stays as it was.
+            let variables = variables.unwrap_or_else(|| before.clone());
+            changes(&before, Snapshot { folder, variables })
+        });
         Ok(Ran {
             changes,
             ..Ran::unchanged(finished)
@@ -192,19 +200,22 @@ fn is_complete(program: &Path) -> bool {
     })
 }
 
-/// Returns `None` if the report isn't complete.
-fn snapshot(notes: &[u8]) -> Option<Snapshot> {
+/// The folder and the variables. Returns `None` if the report isn't complete.
+fn snapshot(notes: &[u8]) -> Option<(PathBuf, Option<Variables>)> {
     let mut parts = notes.strip_suffix(b"\0\0")?.split(|byte| *byte == 0);
-    let folder = parts.next()?;
+    // It's empty after `unset PWD`.
+    let folder = parts.next().filter(|folder| folder.starts_with(b"/"))?;
+    let folder = PathBuf::from(OsStr::from_bytes(folder));
+    let mut parts = parts.peekable();
+    if parts.next_if_eq(&b"?".as_slice()).is_some() {
+        return Some((folder, None));
+    }
     let variables = parts.filter_map(|pair| {
         let at = pair.iter().position(|byte| *byte == b'=')?;
         let name = str::from_utf8(&pair[..at]).ok()?;
         is_ordinary(name).then(|| (name, OsStr::from_bytes(&pair[at + 1..])))
     });
-    Some(Snapshot {
-        folder: OsStr::from_bytes(folder).into(),
-        variables: variables.collect(),
-    })
+    Some((folder, Some(variables.collect())))
 }
 
 #[cfg(test)]
@@ -240,9 +251,11 @@ mod tests {
     #[test]
     fn half_a_report_counts_for_nothing() {
         let whole = b"/a\0PATH=/bin\0A=\0\0";
-        let snapshot_ = snapshot(whole).unwrap();
-        assert_eq!(snapshot_.folder, Path::new("/a"));
-        assert_eq!(snapshot_.variables.iter().count(), 2);
+        let (folder, variables) = snapshot(whole).unwrap();
+        assert_eq!(folder, Path::new("/a"));
+        assert_eq!(variables.unwrap().iter().count(), 2);
+        assert!(snapshot(b"/a\0?\0\0").is_some_and(|(_, variables)| variables.is_none()));
+        assert!(snapshot(b"\0A=\0\0").is_none());
         for length in 0..whole.len() {
             assert!(snapshot(&whole[..length]).is_none(), "{length} bytes");
         }

@@ -38,14 +38,22 @@ impl Drop for Asking {
     }
 }
 
-pub fn ask(host: &Host, request: RequestId, question: ModelRequest, reports: Inbox) -> Asking {
+pub fn ask(
+    host: &Host,
+    request: RequestId,
+    question: ModelRequest,
+    cancel: CancellationToken,
+    reports: Inbox,
+) -> Asking {
     let models = host.models.clone();
     let task = host.work.spawn(async move {
         let relayed = relay(&*models, request, question, &reports);
-        let error = match AssertUnwindSafe(relayed).catch_unwind().await {
-            Ok(Ok(())) => return,
-            Ok(Err(error)) => error,
-            Err(panic) => ModelError {
+        let relayed = AssertUnwindSafe(relayed).catch_unwind();
+        let error = match cancel.run_until_cancelled(relayed).await {
+            // The user has stopped the turn, so the agent is about to abort the request itself.
+            None | Some(Ok(Ok(()))) => return,
+            Some(Ok(Err(error))) => error,
+            Some(Err(panic)) => ModelError {
                 kind: ModelErrorKind::Protocol,
                 message: format!("Kedge's model client crashed: {}", words(&*panic)),
                 retry_after: None,
@@ -123,10 +131,10 @@ pub fn run(
     work: Work,
     place: Workplace,
     scratch: PathBuf,
+    cancel: CancellationToken,
     reports: Inbox,
 ) -> Running {
     let call = work.call;
-    let cancel = CancellationToken::new();
     let output = Arc::new(LiveOutput {
         call,
         text: Mutex::default(),
@@ -150,6 +158,8 @@ pub fn run(
         let start = Instant::now();
         let run = async {
             match tool {
+                // The user was faster than the disk.
+                _ if context.cancel.is_cancelled() => failed("It never started.".into()),
                 Some(tool) => tool.run(work.arguments, context).await,
                 None => failed(format!("There's no tool called \"{}\".", work.tool)),
             }

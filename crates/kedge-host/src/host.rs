@@ -3,7 +3,10 @@
 use std::{
     collections::HashMap,
     path::Path,
-    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    sync::{
+        Arc, Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -27,7 +30,7 @@ use tokio::{
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 use crate::{
-    Parts, WarmUp,
+    Parts, Protect, WarmUp,
     hub::Hub,
     models,
     rpc::Fault,
@@ -69,7 +72,10 @@ pub struct Host {
     first_use: &'static str,
     shell: &'static str,
     user_folders: UserFolders,
+    protect: Mutex<Protect>,
     signing_in: Mutex<Option<SigningIn>>,
+    /// How often somebody has signed in or out. Only changed together with what `about` says.
+    sign_ins: AtomicU64,
     ask_for_models: Notify,
     models_wanted: Mutex<ModelsWanted>,
 }
@@ -128,7 +134,9 @@ impl Host {
             first_use: parts.first_use,
             shell: parts.shell,
             user_folders: parts.user_folders,
+            protect: Mutex::new(parts.protect),
             signing_in: Mutex::default(),
+            sign_ins: AtomicU64::new(0),
             ask_for_models: Notify::new(),
             models_wanted: Mutex::default(),
         })
@@ -154,6 +162,14 @@ impl Host {
             date: &date,
         };
         SystemPrompt::new(&self.user_folders, &situation)
+    }
+
+    /// From now on, agents need the user's approval to change what the user's instructions and
+    /// skills are at the moment. Blocks for some milliseconds.
+    pub fn protect_user_files(&self) {
+        // One session after the other, so that the newest list is the one that stays.
+        let protect = self.protect.lock().unwrap_or_else(PoisonError::into_inner);
+        protect(self.user_folders.files());
     }
 
     // Models.
@@ -219,11 +235,26 @@ impl Host {
         });
     }
 
-    /// Keeps the list of models up to date. Runs as long as the host.
+    /// Keeps the list of models up to date. Runs as long as the host, whatever crashes in there.
     pub async fn follow_models(self: Arc<Self>) {
+        while let Err(crash) = tokio::spawn(self.clone().keep_models_current()).await
+            && crash.is_panic()
+        {
+            self.about.set_preparing(&self.hub, None);
+            {
+                let mut wanted = self.models_wanted();
+                wanted.answered = wanted.asked;
+                wanted.problem = "Something crashed. Kedge's log says more.".into();
+            }
+            tokio::time::sleep(FIRST_RETRY).await;
+        }
+    }
+
+    async fn keep_models_current(self: Arc<Self>) {
         let mut retry = FIRST_RETRY;
         loop {
             let asked = self.models_wanted().asked;
+            let sign_in = self.sign_in_number();
             let preparing = preparing(&self.remembered.get(), self.first_use);
             self.about.set_preparing(&self.hub, preparing);
             let answer = self.models.models().await;
@@ -249,7 +280,7 @@ impl Host {
                     tracing::warn!(%error, "couldn't get the list of models");
                     if error.kind == ModelErrorKind::SignInNeeded {
                         if self.about.get().sign_in != SignIn::Unknown {
-                            self.sign_in_has_ended(&error.message);
+                            self.sign_in_has_ended(sign_in, &error.message);
                         }
                         ("Sign in to get them.".into(), MODELS_EVERY)
                     } else {
@@ -365,7 +396,7 @@ impl Host {
                 plain_text: answer,
             };
             match host.account.sign_in(&mut client).await {
-                Ok(who) => host.about.set_sign_in(&host.hub, signed_in(who)),
+                Ok(who) => host.set_new_sign_in(signed_in(who)),
                 Err(problem) => {
                     let problem = Some(problem);
                     let failed = SignIn::SignedOut { problem };
@@ -389,9 +420,21 @@ impl Host {
         let signed_out = self.account.sign_out().await;
         // Also after a failure, because the attempt has ended.
         let sign_in = self.ask_who_is_signed_in().await;
-        self.about.set_sign_in(&self.hub, sign_in);
+        self.set_new_sign_in(sign_in);
         self.ask_for_models.notify_one();
         signed_out.map_err(Fault::internal)
+    }
+
+    fn set_new_sign_in(&self, sign_in: SignIn) {
+        self.about.change(&self.hub, |state| {
+            self.sign_ins.fetch_add(1, Ordering::Relaxed);
+            state.sign_in = sign_in;
+        });
+    }
+
+    /// Whoever asks the server should remember this, for [`Host::sign_in_has_ended`].
+    pub fn sign_in_number(&self) -> u64 {
+        self.sign_ins.load(Ordering::Relaxed)
     }
 
     fn signing_in(&self) -> MutexGuard<'_, Option<SigningIn>> {
@@ -404,14 +447,19 @@ impl Host {
         signing_in.as_ref().is_some_and(|it| !it.task.is_finished())
     }
 
-    /// The server doesn't accept our credentials any more.
-    pub fn sign_in_has_ended(&self, problem: &str) {
+    /// The server doesn't accept the credentials of this sign-in any more.
+    pub fn sign_in_has_ended(&self, number: u64, problem: &str) {
         // Whoever signs in at the moment already knows.
-        if !self.is_signing_in() {
-            let problem = Some(problem.to_owned());
-            let sign_in = SignIn::SignedOut { problem };
-            self.about.set_sign_in(&self.hub, sign_in);
+        if self.is_signing_in() {
+            return;
         }
+        self.about.change(&self.hub, |state| {
+            // The user may have signed in again before the server has answered.
+            if self.sign_in_number() == number {
+                let problem = Some(problem.to_owned());
+                state.sign_in = SignIn::SignedOut { problem };
+            }
+        });
     }
 
     /// The server has just accepted our credentials, wherever they come from.

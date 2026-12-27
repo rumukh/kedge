@@ -42,22 +42,28 @@ impl Drop for Local {
 
 /// The ID of the user this process runs as.
 pub fn user() -> io::Result<String> {
-    let answer = ask_token(TokenUser)?;
-    // SAFETY: That's what the answer starts with. Its pointer goes to the rest of the answer,
-    // which is alive until the end of this function.
+    let mut answer = Answer::default();
+    ask_token(TokenUser, &mut answer)?;
+    // SAFETY: That's what the answer starts with. Its pointer goes to the rest of `answer`, which
+    // stays where it is until the end of this function.
     text(unsafe { (*answer.as_ptr().cast::<TOKEN_USER>()).User.Sid })
 }
 
 /// Whether this process was started as administrator, and so can do more than other programs of
-/// the same user.
+/// the same user. If UAC is off, all of them can do the same, so it's false then.
 pub fn is_administrator() -> io::Result<bool> {
-    let answer = ask_token(TokenElevationType)?;
+    let mut answer = Answer::default();
+    ask_token(TokenElevationType, &mut answer)?;
     // SAFETY: That's what the answer is.
     let kind = unsafe { *answer.as_ptr().cast::<i32>() };
     Ok(kind == TokenElevationTypeFull)
 }
 
-fn ask_token(question: TOKEN_INFORMATION_CLASS) -> io::Result<[usize; 32]> {
+/// More than the 84 bytes of the longest answer, and aligned for the pointer in it.
+type Answer = [usize; 32];
+
+/// The answer may have a pointer to another part of itself, so it mustn't be moved.
+fn ask_token(question: TOKEN_INFORMATION_CLASS, answer: &mut Answer) -> io::Result<()> {
     let mut token = null_mut();
     // SAFETY: The first handle always refers to this process. The other one is a valid place to
     // write to.
@@ -65,8 +71,6 @@ fn ask_token(question: TOKEN_INFORMATION_CLASS) -> io::Result<[usize; 32]> {
     // SAFETY: The call succeeded, so this is a valid handle that nobody else owns.
     let token = unsafe { OwnedHandle::from_raw_handle(token) };
 
-    // More than the 84 bytes of the longest answer, and aligned for the pointer in it.
-    let mut answer = [0_usize; 32];
     let mut size = 0;
     // SAFETY: Pointer and size describe `answer`.
     check(unsafe {
@@ -74,11 +78,10 @@ fn ask_token(question: TOKEN_INFORMATION_CLASS) -> io::Result<[usize; 32]> {
             token.as_raw_handle(),
             question,
             answer.as_mut_ptr().cast(),
-            size_of_val(&answer) as u32,
+            size_of_val(answer) as u32,
             &mut size,
         )
-    })?;
-    Ok(answer)
+    })
 }
 
 /// The ID of the user who owns this pipe. Nobody can make a pipe that belongs to someone else,

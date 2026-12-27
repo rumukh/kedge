@@ -4,7 +4,7 @@
 //! gets, so that all copies stay the same.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::PathBuf,
     sync::Arc,
     time::{Duration, Instant, SystemTime},
@@ -112,7 +112,11 @@ pub struct Open {
     /// The model with which the newest turn has started.
     model: String,
     asks: HashMap<RequestId, Asking>,
+    /// The number of the sign-in that was used last.
+    sign_in: u64,
     runs: HashMap<ExecutionId, Running>,
+    /// Calls that may run without a question, but only because the user trusts the folder.
+    trusted_calls: HashSet<ExecutionId>,
     scratch: Option<PathBuf>,
     wake: Option<Wake>,
     reports: Inbox,
@@ -237,7 +241,9 @@ impl Open {
             has_old_instructions: false,
             model,
             asks: HashMap::new(),
+            sign_in: 0,
             runs: HashMap::new(),
+            trusted_calls: HashSet::new(),
             scratch: None,
             wake: None,
             reports,
@@ -279,6 +285,11 @@ impl Open {
                 event: ReplyEvent::Finished(_),
             } => drop(self.asks.remove(request)),
             Input::Ran { call, .. } => drop(self.runs.remove(call)),
+            // The user has to approve it anyway.
+            Input::Checked { call, check } if !matches!(check, Ok(it) if it.needs_approval.is_none()) =>
+            {
+                self.trusted_calls.remove(call);
+            }
             _ => {}
         }
         if let Ok((_, events)) = self.give(input) {
@@ -294,11 +305,10 @@ impl Open {
         }
     }
 
+    /// Also stops what the agent wanted to start before it can be saved.
     fn stop_work(&mut self) {
         self.asks.clear();
-        for run in self.runs.values() {
-            run.cancel.cancel();
-        }
+        self.reports.brake.pull(self.agent.agent().turn());
     }
 
     /// Passes on what a client wants, and shows what follows from it.
@@ -312,9 +322,7 @@ impl Open {
                 _ => return Err(self.refuse_for_now().into()),
             }
         }
-        // The first stretch is about to start. The user may have opened the session long ago.
-        let is_new = self.chat.turns.is_empty() && self.chat.active_turn.is_none();
-        if is_new && matches!(input, Input::Prompt(_)) {
+        if self.may_start_stretch(&input) {
             self.update_instructions();
         }
         let is_stop = matches!(input, Input::Stop { .. });
@@ -351,27 +359,43 @@ impl Open {
 
     fn start_work(&mut self, action: Action) {
         let reports = self.reports.clone();
+        let cancel = reports.brake.token(self.agent.agent().turn());
         match action {
             Action::Ask { id, request } => {
                 (self.host.warm_up)();
-                let asking = work::ask(&self.host, id, request, reports);
+                self.sign_in = self.host.sign_in_number();
+                let asking = work::ask(&self.host, id, request, cancel, reports);
                 self.asks.insert(id, asking);
             }
             Action::Abort { id } => drop(self.asks.remove(&id)),
             Action::Check(work) => {
                 let place = self.place(work.state.clone());
+                if place.trusted {
+                    self.trusted_calls.insert(work.call);
+                }
                 work::check(&self.host, work, place, reports);
             }
             Action::Run(work) => {
                 let call = work.call;
                 let place = self.place(work.state.clone());
-                match self.scratch() {
+                let was_trusted = self.trusted_calls.remove(&call);
+                let scratch = match self.scratch() {
+                    // It was about to run when the user took the trust back.
+                    Ok(_) if was_trusted && !place.trusted => Err(
+                        "It didn't run, because the user doesn't trust this folder any more. If \
+                         you still need it, make the same call again, so that they can approve it."
+                            .into(),
+                    ),
+                    Ok(scratch) => Ok(scratch),
+                    Err(error) => Err(format!("Kedge couldn't create its scratch folder. {error}")),
+                };
+                match scratch {
                     Ok(scratch) => {
-                        let run = work::run(&self.host, self.id, work, place, scratch, reports);
+                        let (host, id) = (&self.host, self.id);
+                        let run = work::run(host, id, work, place, scratch, cancel, reports);
                         self.runs.insert(call, run);
                     }
-                    Err(error) => {
-                        let problem = format!("Kedge couldn't create its scratch folder. {error}");
+                    Err(problem) => {
                         let outcome = work::failed(problem);
                         reports.send(Job::Report(Input::Ran { call, outcome }));
                     }
@@ -428,6 +452,22 @@ impl Open {
 
     // Instructions.
 
+    /// Whether this may start a turn with a fresh stretch, which has the instructions from before.
+    /// Reading them takes a while, so not for every prompt.
+    fn may_start_stretch(&self, input: &Input) -> bool {
+        if self.chat.active_turn.is_some() {
+            return false;
+        }
+        let context = self.agent.agent().context();
+        let is_nearly_full = context.used > context.limit / 4 * 3;
+        match input {
+            Input::Prompt(_) => self.chat.turns.is_empty() || is_nearly_full,
+            Input::StartPrompt(_) => is_nearly_full,
+            Input::Resume { .. } => true,
+            _ => false,
+        }
+    }
+
     /// Gives the agent the current instructions and skills. They count when its next stretch
     /// starts.
     fn read_instructions(&mut self) -> Vec<Customization> {
@@ -438,7 +478,9 @@ impl Open {
         shown
     }
 
+    /// Any call that comes next is checked after this.
     fn update_instructions(&mut self) {
+        self.host.protect_user_files();
         let customizations = self.read_instructions();
         if self.state.customizations.as_ref() != Some(&customizations) {
             let action = SessionCustomizationsChangedAction { customizations };
@@ -547,6 +589,8 @@ impl Open {
                 answer.send(hub, Err(Fault::internal(message)));
             }
         }
+        self.late
+            .retain(|late| late.asked.is_some() || late.answer.is_some());
     }
 
     // Time.
@@ -637,7 +681,7 @@ impl Open {
             } = &event
                 && failure.kind == FailureKind::SignInNeeded
             {
-                self.host.sign_in_has_ended(&failure.message);
+                self.host.sign_in_has_ended(self.sign_in, &failure.message);
             }
             let show = Show {
                 session: self.id,
@@ -703,6 +747,7 @@ impl Open {
         // Everyone else has all of them, but here one is enough.
         let old = self.chat.turns.len().saturating_sub(1);
         self.chat.turns.drain(..old);
+        self.update_list();
         let hub = &self.host.hub;
         hub.publish(&self.chat_uri, &action, origin.as_ref());
     }
@@ -711,8 +756,17 @@ impl Open {
         let origin = self.origin_of(&action);
         let outcome = apply_action_to_session(&mut self.state, &action);
         self.complain(&outcome, &action);
+        self.update_list();
         let hub = &self.host.hub;
         hub.publish(&self.session_uri, &action, origin.as_ref());
+    }
+
+    /// Whoever hears of a change may ask for the list at once, and has to find it there.
+    fn update_list(&self) -> SessionSummary {
+        let activity = self.chat.activity.clone();
+        let summary = summary::summary(self.agent.info(), &self.marks, activity);
+        self.host.sessions.remember(self.id, summary.clone());
+        summary
     }
 
     /// An action that changes nothing is a mistake of ours.
@@ -769,9 +823,6 @@ impl Open {
     /// Everything that follows from the chat and the agent: the session, and the list of all
     /// sessions.
     pub fn sync(&mut self) {
-        let info = self.agent.info();
-        let activity = self.chat.activity.clone();
-        let summary = summary::summary(info, &self.marks, activity.clone());
         // The end of a turn or a new one can change these, too.
         let status = SessionStatus(self.chat.status);
         let is_read = status.contains(SessionStatus::IsRead);
@@ -779,6 +830,8 @@ impl Open {
             self.marks.chat_read = is_read;
             self.marks_have_changed();
         }
+        let summary = self.update_list();
+        let activity = self.chat.activity.clone();
 
         if self.state.title != summary.title {
             let title = summary.title.clone();
@@ -804,7 +857,6 @@ impl Open {
         self.state.status = summary.status;
 
         if let Some(changes) = summary::changes(&self.summary, &summary) {
-            self.host.sessions.remember(self.id, summary.clone());
             let params = SessionSummaryChangedParams {
                 channel: ROOT_RESOURCE_URI.into(),
                 session: self.session_uri.clone(),

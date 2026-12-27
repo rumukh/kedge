@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, Parser, Subcommand};
 
 /// Works with Kedge's agents from a terminal. Without a command, it opens the latest session of
 /// this folder and lets you talk to its agent.
@@ -18,6 +18,23 @@ pub struct Arguments {
     /// Print JSON for scripts instead of text.
     #[arg(long, global = true)]
     pub json: bool,
+}
+
+impl Arguments {
+    /// Ends the program if they don't fit together.
+    pub fn read() -> Self {
+        let arguments = Self::parse();
+        let needs_person = matches!(
+            arguments.command,
+            None | Some(Command::Open { .. } | Command::SignIn { .. })
+        );
+        if arguments.json && needs_person {
+            let problem = "`--json` is for scripts, and this command needs a person.";
+            let kind = clap::error::ErrorKind::ArgumentConflict;
+            Self::command().error(kind, problem).exit();
+        }
+        arguments
+    }
 }
 
 const EXIT_CODES: &str = "\
@@ -86,8 +103,7 @@ pub enum Command {
     /// Print everything a call has returned.
     Output {
         session: String,
-        /// The ID of the call, or a unique part of it. See `kedge show --json`. Without it, the
-        /// last call.
+        /// The ID of the call, or its end. See `kedge show --json`. Without it, the last call.
         call: Option<String>,
     },
     /// Show everything about the call that the agent asks for.
@@ -96,8 +112,8 @@ pub enum Command {
     #[command(visible_alias = "allow")]
     Approve {
         session: String,
-        /// The ID of the call, or a part of it. `kedge question` shows it. In a terminal, you can
-        /// leave it out: then you see the question and can answer it.
+        /// The ID of the call, or its last 8 characters. `kedge question` shows it. In a terminal,
+        /// you can leave it out: then you see the question and can answer it.
         #[arg(short, long)]
         call: Option<String>,
     },
@@ -121,6 +137,7 @@ pub enum Command {
         change: Option<QueueChange>,
     },
     /// Show the models, or choose one.
+    #[command(visible_alias = "models")]
     Model {
         /// The model, and maybe how hard it thinks: `name` or `name:level`.
         model: Option<String>,
@@ -198,8 +215,6 @@ pub struct How {
 
 #[cfg(test)]
 mod tests {
-    use clap::CommandFactory;
-
     use super::*;
 
     #[test]

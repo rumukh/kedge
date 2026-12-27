@@ -3,6 +3,7 @@
 use std::{
     borrow::Cow,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 use async_trait::async_trait;
@@ -15,21 +16,21 @@ use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 
 use crate::{
-    arguments, blocking,
+    arguments, blocking, call_check,
     diff::Diff,
     failure, files, paths,
     text::{self, Encoding},
-    trust::OwnSettings,
+    trust::CurrentSettings,
 };
 
 pub struct Edit {
     spec: ToolSpec,
-    own_settings: OwnSettings,
+    own_settings: Arc<CurrentSettings>,
 }
 
 pub struct Write {
     spec: ToolSpec,
-    own_settings: OwnSettings,
+    own_settings: Arc<CurrentSettings>,
 }
 
 #[derive(Deserialize)]
@@ -48,7 +49,7 @@ struct WriteArguments {
 }
 
 impl Edit {
-    pub fn new(own_settings: OwnSettings) -> Self {
+    pub fn new(own_settings: Arc<CurrentSettings>) -> Self {
         Self {
             spec: ToolSpec {
                 name: "edit".into(),
@@ -76,7 +77,7 @@ impl Edit {
 }
 
 impl Write {
-    pub fn new(own_settings: OwnSettings) -> Self {
+    pub fn new(own_settings: Arc<CurrentSettings>) -> Self {
         Self {
             spec: ToolSpec {
                 name: "write".into(),
@@ -188,15 +189,14 @@ impl Tool for Write {
                         is_new: false,
                     });
                 }
-                let before = old
-                    .as_ref()
-                    .map(|old| format!(" instead of {}", count(old)));
+                let after = count(&new);
+                let size = match old.as_deref().map(count) {
+                    Some(before) if before == after => format!("It still has {after}."),
+                    Some(before) => format!("It had {before} and has {after} now."),
+                    None => format!("It has {after} now."),
+                };
                 Ok(Changed {
-                    message: format!(
-                        "Replaced {name}. It has {}{} now.",
-                        count(&new),
-                        before.unwrap_or_default()
-                    ),
+                    message: format!("Replaced {name}. {size}"),
                     diff: old.map(|old| Diff::new(&old, &new)),
                     content: Some(encoding.encode(new)),
                     is_new: false,
@@ -211,14 +211,12 @@ fn check(
     action: &str,
     path: &str,
     place: &Workplace,
-    own_settings: &OwnSettings,
+    own_settings: &CurrentSettings,
 ) -> Result<CallCheck, String> {
     let path = target(path, place)?;
-    Ok(CallCheck {
-        title: format!("{action} {}", name(&path, place)),
-        read_only: false,
-        needs_approval: own_settings.why_ask(&path, place),
-    })
+    let title = format!("{action} {}", name(&path, place));
+    let why_ask = own_settings.get().why_ask(&path, place);
+    Ok(call_check(&title, false, why_ask.as_deref()))
 }
 
 /// The file that a path leads to.
@@ -230,6 +228,16 @@ fn target(path: &str, place: &Workplace) -> Result<PathBuf, String> {
 fn name(path: &Path, place: &Workplace) -> String {
     let folder = paths::real(&place.folder).unwrap_or_else(|_| place.folder.clone());
     paths::short(path, &folder).to_string()
+}
+
+/// Whether it's a file of Linux, seen from Windows. There's no way to find out its permissions from
+/// there, so a new file in its place can't get them.
+fn is_in_wsl(path: &Path) -> bool {
+    let path = path.to_string_lossy().to_lowercase();
+    cfg!(windows)
+        && [r"\\wsl.localhost\", r"\\wsl$\"]
+            .iter()
+            .any(|start| path.starts_with(start))
 }
 
 struct Changed {
@@ -256,7 +264,14 @@ async fn change<A: DeserializeOwned + HasPath>(
         let name = name(&path, &context.place);
         let changed = files::change(&path, &name, permit, |old| {
             let mut changed = make(&arguments, old, &name)?;
-            Ok((changed.content.take(), changed))
+            let content = changed.content.take();
+            if content.is_some() && !changed.is_new && is_in_wsl(&path) {
+                changed.message.push_str(
+                    " It has the default permissions of Linux now, so a script has to be made \
+                     executable again.",
+                );
+            }
+            Ok((content, changed))
         })?;
         let diff = changed.diff.as_ref();
         Ok(ToolOutcome {
@@ -549,7 +564,7 @@ mod tests {
     #[tokio::test]
     async fn edit_keeps_everything_else() {
         let mut session = Session::new();
-        let tool = Edit::new(OwnSettings::default());
+        let tool = Edit::new(Arc::default());
         let file = session.folder().join("a.txt");
         for (before, after) in [
             (
@@ -582,10 +597,23 @@ mod tests {
         assert_eq!(text(&outcome), "nope: it doesn't exist");
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn files_of_linux_are_recognised() {
+        for (path, expected) in [
+            (r"\\wsl.localhost\Ubuntu\home\a", true),
+            (r"\\WSL$\Ubuntu\a", true),
+            (r"\\server\share\a", false),
+            (r"C:\wsl$\a", false),
+        ] {
+            assert_eq!(is_in_wsl(Path::new(path)), expected, "{path}");
+        }
+    }
+
     #[tokio::test]
     async fn write_creates_and_replaces() {
         let mut session = Session::new();
-        let tool = Write::new(OwnSettings::default());
+        let tool = Write::new(Arc::default());
         let file = session.folder().join("new").join("ü.txt");
         let write = |content: &str| json!({ "path": "new/ü.txt", "content": content });
         let name = if cfg!(windows) {
@@ -602,7 +630,7 @@ mod tests {
         // From now on it's a file with a mark and the line ends of Windows.
         fs::write(&file, b"\xef\xbb\xbfa\r\nb\r\n").unwrap();
         let outcome = session.call(&tool, write("a\nc\nd\n")).await;
-        let expected = format!("Replaced {name}. It has 3 lines instead of 2 lines now.");
+        let expected = format!("Replaced {name}. It had 2 lines and has 3 lines now.");
         assert_eq!(text(&outcome), expected);
         assert_eq!(fs::read(&file).unwrap(), b"\xef\xbb\xbfa\r\nc\r\nd\r\n");
         assert_eq!(outcome.details["diff"], "@@ -1,2 +1,3 @@\n a\n-b\n+c\n+d\n");
@@ -620,6 +648,11 @@ mod tests {
             format!("Replaced {name}. It has 1 line now.")
         );
         assert_eq!(outcome.details["diff"], json!(null));
+        let outcome = session.call(&tool, write("y")).await;
+        assert_eq!(
+            text(&outcome),
+            format!("Replaced {name}. It still has 1 line.")
+        );
     }
 
     #[tokio::test]
@@ -630,7 +663,7 @@ mod tests {
         fs::write(real.join("a"), "one").unwrap();
         link_folder(&real, &session.folder().join("link"));
         let arguments = json!({ "path": "link/a", "old_text": "one", "new_text": "two" });
-        let tool = Edit::new(OwnSettings::default());
+        let tool = Edit::new(Arc::default());
         let outcome = session.call(&tool, arguments).await;
         assert!(!outcome.is_error, "{}", text(&outcome));
         assert_eq!(fs::read(real.join("a")).unwrap(), b"two");
@@ -640,7 +673,7 @@ mod tests {
             let link = session.folder().join("file link");
             std::os::unix::fs::symlink(real.join("a"), &link).unwrap();
             let arguments = json!({ "path": "file link", "content": "three" });
-            let tool = Write::new(OwnSettings::default());
+            let tool = Write::new(Arc::default());
             session.call(&tool, arguments).await;
             assert_eq!(fs::read(real.join("a")).unwrap(), b"three");
             assert!(fs::symlink_metadata(&link).unwrap().is_symlink());
@@ -654,7 +687,7 @@ mod tests {
         let settings = session.folder().join("settings");
         fs::create_dir(&settings).unwrap();
         link_folder(session.scratch(), &session.folder().join("way out"));
-        let own = OwnSettings::new(vec![settings.join("trust.json")]);
+        let own = Arc::new(CurrentSettings::new(vec![settings.join("trust.json")]));
         let (edit, write) = (Edit::new(own.clone()), Write::new(own));
 
         let mut place = session.place(&edit);

@@ -16,7 +16,7 @@ use ahp_types::{
     state::{ChatState, SessionModelInfo, SessionState, SessionSummary, ToolInput, Turn},
 };
 use kedge_link::{
-    client::{Client, Event, Failure, HostProgram, Options},
+    client::{Client, Event, Failure, HostProgram, LONGEST_SILENCE, Options},
     extension::{Dispatched, HOST, HostState},
     mirror::Mirror,
     place::Place,
@@ -47,8 +47,8 @@ pub struct Link {
     pub is_patient: bool,
     /// Why there's no host at the moment.
     no_host: Option<String>,
-    /// Since when the host can't show something that we follow.
-    trouble: Option<Instant>,
+    /// Since when the host can't show something that we follow, and why.
+    trouble: Option<(Instant, String)>,
     loading: Option<Loading>,
 }
 
@@ -98,6 +98,7 @@ impl Link {
             name: "kedge-cli".into(),
             version: env!("CARGO_PKG_VERSION").into(),
             host,
+            longest_silence: LONGEST_SILENCE,
         };
         let (client, events) = Client::connect(options).await?;
         let mut link = Self {
@@ -111,8 +112,13 @@ impl Link {
             loading: None,
         };
         // Both come with the connection.
-        link.until(|mirror| (mirror.root.is_some() && mirror.host.is_some()).then_some(()))
-            .await?;
+        while link.mirror.root.is_none() || link.mirror.host.is_none() {
+            if let Some(Event::Gone(channel)) = link.next().await? {
+                return Err(format!(
+                    "This host doesn't have {channel}, so it isn't Kedge's."
+                ));
+            }
+        }
         Ok(link)
     }
 
@@ -138,13 +144,31 @@ impl Link {
             }
         };
         let event = self.take_in(event)?;
-        self.check()?;
+        self.take_in_the_rest();
+        // If there's no host any more, whoever called this still sees what came before that.
         Ok(Some(event))
+    }
+
+    /// What has arrived together is shown together.
+    fn take_in_the_rest(&mut self) {
+        // Not until there's nothing left, because the host may be faster.
+        for _ in 0..self.events.len() {
+            if let Ok(event) = self.events.try_recv() {
+                self.mirror_event(&event);
+                self.missed.push_back(event);
+            }
+        }
     }
 
     /// Fails if it makes no sense to wait for the host.
     fn check(&self) -> Result<()> {
-        match &self.no_host {
+        let is_long = |(since, _): &&(Instant, String)| since.elapsed() > LONGEST_TROUBLE;
+        let trouble = self.trouble.as_ref().filter(is_long);
+        match self
+            .no_host
+            .as_ref()
+            .or(trouble.map(|(_, problem)| problem))
+        {
             Some(problem) if !self.is_patient => Err(problem.clone()),
             _ => Ok(()),
         }
@@ -152,20 +176,22 @@ impl Link {
 
     fn take_in(&mut self, event: Option<Event>) -> Result<Event> {
         let event = event.ok_or("The connection to the host was closed.")?;
-        self.mirror.apply(&event);
-        match &event {
+        self.mirror_event(&event);
+        Ok(event)
+    }
+
+    fn mirror_event(&mut self, event: &Event) {
+        self.mirror.apply(event);
+        match event {
             Event::NoHost(problem) => self.no_host = Some(problem.clone()),
             Event::Connected { .. } => self.no_host = None,
             Event::Unavailable { problem, .. } => {
-                let since = self.trouble.get_or_insert_with(Instant::now);
-                if since.elapsed() > LONGEST_TROUBLE && !self.is_patient {
-                    return Err(problem.clone());
-                }
+                let since = self.trouble.take().map(|(since, _)| since);
+                self.trouble = Some((since.unwrap_or_else(Instant::now), problem.clone()));
             }
             Event::State(_) | Event::Gone(_) => self.trouble = None,
             _ => {}
         }
-        Ok(event)
     }
 
     /// Waits until another host has answered than before.
@@ -221,10 +247,7 @@ impl Link {
                 }
             }
         };
-        while let Ok(event) = self.events.try_recv() {
-            let event = self.take_in(Some(event))?;
-            self.missed.push_back(event);
-        }
+        self.take_in_the_rest();
         Ok(answer)
     }
 
@@ -251,14 +274,15 @@ impl Link {
         done.map_err(|failure| failure.to_string())
     }
 
-    pub async fn create(&mut self, talk: &Talk, folder: &str) -> Result<()> {
+    /// Returns false if there's a session with this name already. Maybe this has created it before
+    /// the connection broke.
+    pub async fn create(&mut self, talk: &Talk, folder: &str) -> Result<bool> {
         let params = json!({ "channel": talk.session, "workingDirectories": [folder] });
         let client = self.client.clone();
         match self.hear(client.request("createSession", params)).await? {
-            // Nobody else knows this name, so it was us, before the connection broke.
-            Err(failure) if failure.code() == Some(SESSION_ALREADY_EXISTS) => Ok(()),
+            Err(failure) if failure.code() == Some(SESSION_ALREADY_EXISTS) => Ok(false),
             done => done
-                .map(|_: Value| ())
+                .map(|_: Value| true)
                 .map_err(|failure| failure.to_string()),
         }
     }

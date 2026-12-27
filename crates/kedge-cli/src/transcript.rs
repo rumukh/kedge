@@ -10,6 +10,9 @@ use serde_json::Value;
 /// How long a call may take before it's worth saying that it has ended.
 const QUICK: i64 = 2_000;
 
+/// How many characters of a call's title are shown on a line after the call was shown.
+const SHORT_TITLE: usize = 60;
+
 /// How many lines of a failed call's output are shown.
 const OUTPUT_LINES: usize = 5;
 
@@ -39,6 +42,8 @@ pub struct Progress {
     only: Option<String>,
     /// The turn that was shown last.
     turn: String,
+    /// There was no turn yet when this began, so all of them are new.
+    saw_start: bool,
     /// How much of it was shown already.
     parts: Vec<Shown>,
     /// How it had ended then. A failed turn can go on.
@@ -83,7 +88,13 @@ impl Progress {
 
     /// Everything up to here is known, so only what follows is shown.
     pub fn skip(&mut self, chat: &ChatState) {
+        self.saw_start = chat.turns.is_empty() && chat.active_turn.is_none();
         self.follow(chat, &mut Nowhere);
+        self.asked = None;
+    }
+
+    /// Shows the open question once more, because something else has come after it.
+    pub fn ask_again(&mut self) {
         self.asked = None;
     }
 
@@ -109,7 +120,9 @@ impl Progress {
                 // It may have gone on before it ended.
                 Some(known) => &turns[known..],
                 // The first one that's shown is the latest.
-                None if self.turn.is_empty() => &turns[turns.len().saturating_sub(1)..],
+                None if self.turn.is_empty() && !self.saw_start => {
+                    &turns[turns.len().saturating_sub(1)..]
+                }
                 None => &turns[..],
             },
         };
@@ -341,7 +354,10 @@ fn describe_input(input: &str, lines: &mut Vec<String>) {
         return lines.extend(input.lines().map(|line| format!("  {line}")));
     };
     for (name, value) in &arguments {
-        match value.as_str() {
+        // Every kind of line break counts, so that nothing looks like a part of something else.
+        let text = value.as_str();
+        let text = text.map(|text| text.replace("\r\n", "\n").replace('\r', "\n"));
+        match text.as_deref() {
             Some(text) if text.trim_end().contains('\n') => {
                 lines.push(format!("  {name}:"));
                 lines.extend(text.lines().map(|line| format!("    {line}")));
@@ -413,6 +429,12 @@ impl Stage {
 
 fn describe(call: &ToolCallState, stage: Stage, is_new: bool, screen: &mut dyn Screen) {
     let title = title(call);
+    // When the call was already shown, its ending only needs a short name.
+    let ended = if is_new {
+        title.to_owned()
+    } else {
+        short_title(title)
+    };
     match (stage, call) {
         (Stage::Running, _) if is_new => screen.note(&format!("- {title}")),
         (Stage::Ended, ToolCallState::Completed(done)) => {
@@ -429,12 +451,17 @@ fn describe(call: &ToolCallState, stage: Stage, is_new: bool, screen: &mut dyn S
                 if is_new {
                     screen.note(&format!("- {title}"));
                 }
+                // The line above has just shown the whole title, if it was the first time.
                 if time >= QUICK {
-                    screen.note(&format!("  {title} {how} after {}.", duration(time)));
+                    screen.note(&format!(
+                        "  {} {how} after {}.",
+                        short_title(title),
+                        duration(time)
+                    ));
                 }
                 return;
             }
-            screen.note(&format!("- {title} {how}."));
+            screen.note(&format!("- {ended} {how}."));
             // In the other cases, what the model gets to read only says the same again.
             if matches!(extra.end, None | Some(CallEnding::NotRun)) {
                 for line in last_lines(done.content.as_deref().unwrap_or_default()) {
@@ -447,10 +474,20 @@ fn describe(call: &ToolCallState, stage: Stage, is_new: bool, screen: &mut dyn S
                 ToolCallCancellationReason::Skipped => "was skipped",
                 _ => "wasn't allowed",
             };
-            screen.note(&format!("- {title} {how}."));
+            screen.note(&format!("- {ended} {how}."));
         }
         _ => {}
     }
+}
+
+/// A title for a line that comes after the call was shown: at most 60 characters, the last one
+/// a "…" if something is missing.
+fn short_title(title: &str) -> String {
+    if title.chars().count() <= SHORT_TITLE {
+        return title.to_owned();
+    }
+    let kept: String = title.chars().take(SHORT_TITLE - 1).collect();
+    format!("{kept}…")
 }
 
 pub fn title(call: &ToolCallState) -> &str {
@@ -625,6 +662,91 @@ mod tests {
         assert_eq!(paper.0, expected.replace("[- Run it]\n", ""));
     }
 
+    fn long_call(status: &str, title: &str, millis: i64, success: bool) -> Value {
+        json!({ "kind": "toolCall", "toolCall": {
+            "status": status,
+            "toolCallId": "x",
+            "toolName": "shell",
+            "displayName": "shell",
+            "invocationMessage": title,
+            "pastTenseMessage": title,
+            "confirmed": "not-needed",
+            "success": success,
+            "content": [{ "type": "text", "text": "a\nb\n" }],
+            "_meta": { "kedge": { "duration": millis } },
+        } })
+    }
+
+    #[test]
+    fn a_title_is_cut_only_on_a_line_after_it_was_shown() {
+        let title = format!("{} tail", "x".repeat(70));
+        let short = format!("{}…", "x".repeat(59));
+
+        // Shown when it started, then it's slow and done: the second line has the short title.
+        let mut paper = Paper::default();
+        let mut progress = Progress::default();
+        let start = turn("1", "", json!([long_call("running", &title, 0, false)]));
+        progress.follow(&chat(json!([]), start), &mut paper);
+        let end = turn(
+            "1",
+            "",
+            json!([long_call("completed", &title, 65_000, true)]),
+        );
+        progress.follow(&chat(json!([]), end), &mut paper);
+        let expected = format!("> prompt 1\n[- {title}]\n[  {short} is done after 1 min 5 s.]\n");
+        assert_eq!(paper.0, expected);
+
+        // Shown when it started, then it fails: the same.
+        let mut paper = Paper::default();
+        let mut progress = Progress::default();
+        let start = turn("1", "", json!([long_call("running", &title, 0, false)]));
+        progress.follow(&chat(json!([]), start), &mut paper);
+        let end = turn(
+            "1",
+            "",
+            json!([long_call("completed", &title, 1_000, false)]),
+        );
+        progress.follow(&chat(json!([]), end), &mut paper);
+        let expected =
+            format!("> prompt 1\n[- {title}]\n[- {short} has failed.]\n[  | a]\n[  | b]\n");
+        assert_eq!(paper.0, expected);
+
+        // Seen for the first time when it has already failed: the whole title.
+        let mut paper = Paper::default();
+        let mut progress = Progress::default();
+        let only = turn(
+            "1",
+            "",
+            json!([long_call("completed", &title, 1_000, false)]),
+        );
+        progress.follow(&chat(json!([]), only), &mut paper);
+        let expected = format!("> prompt 1\n[- {title} has failed.]\n[  | a]\n[  | b]\n");
+        assert_eq!(paper.0, expected);
+
+        // Seen for the first time when it's done after a while: the line after the first is short.
+        let mut paper = Paper::default();
+        let mut progress = Progress::default();
+        let only = turn(
+            "1",
+            "",
+            json!([long_call("completed", &title, 65_000, true)]),
+        );
+        progress.follow(&chat(json!([]), only), &mut paper);
+        let expected = format!("> prompt 1\n[- {title}]\n[  {short} is done after 1 min 5 s.]\n");
+        assert_eq!(paper.0, expected);
+    }
+
+    #[test]
+    fn a_short_title_is_kept_whole() {
+        assert_eq!(short_title("Run it"), "Run it");
+        assert_eq!(short_title(&"ü".repeat(60)), "ü".repeat(60));
+        assert_eq!(short_title(&"ü".repeat(61)), format!("{}…", "ü".repeat(59)));
+        // Characters, not bytes: an emoji is one of them.
+        let cut = short_title(&"🙂".repeat(100));
+        assert_eq!(cut.chars().count(), 60);
+        assert_eq!(cut, format!("{}…", "🙂".repeat(59)));
+    }
+
     #[test]
     fn a_reply_that_broke_off_is_said_so() {
         let mut paper = Paper::default();
@@ -653,6 +775,23 @@ mod tests {
         let new = turn("2", "complete", json!([text("b", "New.")]));
         progress.follow(&chat(json!([old, new]), Value::Null), &mut paper);
         assert_eq!(paper.0, "> prompt 2\nNew.\n\n");
+    }
+
+    #[test]
+    fn whoever_was_there_from_the_start_sees_everything() {
+        let first = turn("1", "complete", json!([text("a", "One.")]));
+        let second = turn("2", "", json!([text("b", "Two.")]));
+        let now = chat(json!([first]), second);
+        let mut paper = Paper::default();
+        let mut progress = Progress::default();
+        progress.skip(&chat(json!([]), Value::Null));
+        progress.follow(&now, &mut paper);
+        assert_eq!(paper.0, "> prompt 1\nOne.\n\n> prompt 2\nTwo.");
+
+        // Someone who comes later only wants to know what's going on.
+        let mut paper = Paper::default();
+        Progress::default().follow(&now, &mut paper);
+        assert_eq!(paper.0, "> prompt 2\nTwo.");
     }
 
     #[test]
@@ -697,6 +836,11 @@ mod tests {
         let expected = "[? Run it]\n[  command:]\n[    a]\n[    b]\n[  folder: x]\n[  limit: 5]\n\
                         [  Needs your approval. ]\n";
         assert_eq!(paper.0, expected);
+
+        // PowerShell would run two commands.
+        let input = json!({ "command": "echo hi\rrm x" }).to_string();
+        let lines = question(&asking(input.into())).unwrap().describe_all();
+        assert_eq!(lines, ["? Run it", "  command:", "    echo hi", "    rm x"]);
     }
 
     #[test]

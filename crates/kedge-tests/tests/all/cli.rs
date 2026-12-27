@@ -182,6 +182,30 @@ fn the_first_session_waits_for_the_models() {
 }
 
 #[test]
+fn the_host_goes_on_looking_for_models_after_a_crash() {
+    let rig = Rig::new();
+    std::fs::write(rig.place.folder.join(script::CRASH), "").unwrap();
+    // Whoever asks before the crash gets to know about it, and everyone else has to wait a bit.
+    let hello = || kedge(&rig, &["new", "Hello"]).code == 0;
+    wait_until("an answer", hello);
+    let crash = "the test wants the list of models to crash";
+    assert!(rig.log().contains(crash));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_folder_that_others_can_open_stays_as_it_is() {
+    use std::os::unix::fs::PermissionsExt;
+    let rig = Rig::new();
+    let folder = &rig.place.folder;
+    std::fs::set_permissions(folder, PermissionsExt::from_mode(0o755)).unwrap();
+    let done = kedge(&rig, &["status"]);
+    assert_eq!(done.code, 1, "{done:?}");
+    assert!(done.err.contains("chmod go-rwx"), "{done:?}");
+    assert!(std::fs::read_dir(folder).unwrap().next().is_none());
+}
+
+#[test]
 fn a_prompt_prints_what_the_model_says() {
     let rig = Rig::new();
     let session = new_session(&rig);
@@ -234,6 +258,12 @@ fn the_same_id_runs_once() {
     let other = kedge(&rig, &["prompt", "my-task", "--id", "my-task", "Other"]);
     assert_eq!(other.code, 1);
     assert!(other.err.contains("already started"), "{other:?}");
+    // In another folder, it can't be the same.
+    let elsewhere = rig.place.folder.to_str().unwrap();
+    let other = [&arguments[..], &["--folder", elsewhere]].concat();
+    let other = kedge(&rig, &other);
+    assert_eq!(other.code, 1);
+    assert!(other.err.contains("exists already"), "{other:?}");
 
     assert_eq!(rig.ledger()["once"], (1, 1));
     assert_eq!(json(&rig, &["list"]).as_array().unwrap().len(), 1);
@@ -256,11 +286,11 @@ fn questions_are_answered_from_anywhere() {
     assert_eq!(question["title"], "Write a.txt");
     assert_eq!(
         question["input"],
-        "{\"content\":\"new\",\"path\":\"a.txt\"}"
+        "{\"path\":\"a.txt\",\"content\":\"new\"}"
     );
     assert_eq!(asked(&rig, &session), question);
     let expected = format!(
-        "? Write a.txt\n  content: new\n  path: a.txt\n  \
+        "? Write a.txt\n  path: a.txt\n  content: new\n  \
          Needs your approval. You don't trust this folder yet.\n\
          To allow it:  kedge approve {session} --call {call}\n\
          To refuse it: kedge deny {session} --call {call} WHY\n"
@@ -270,8 +300,11 @@ fn questions_are_answered_from_anywhere() {
     // A script has to know what it approves.
     for arguments in [
         &["approve", &session][..],
-        &["approve", &session, "--call", "another"],
-        &["deny", &session, "--call", "another"],
+        &["approve", &session, "--call", "another-call"],
+        &["deny", &session, "--call", "another-call"],
+        // The next call may start like this one.
+        &["approve", &session, "--call", &call[..13]],
+        &["approve", &session, "--call", &call[call.len() - 4..]],
     ] {
         assert_eq!(kedge(&rig, arguments).code, 1, "{arguments:?}");
     }
@@ -288,6 +321,7 @@ fn questions_are_answered_from_anywhere() {
     assert_eq!(kedge(&rig, &["prompt", &session, &text]).code, 3);
     let question = asked(&rig, &session);
     let call = question["call"].as_str().unwrap();
+    let call = &call[call.len() - 8..];
     assert_eq!(
         fine(&rig, &["approve", &session, "--call", call]),
         "Approved: Write a.txt\n"
@@ -306,7 +340,8 @@ fn questions_are_answered_from_anywhere() {
             &prompt("b", &[writes("b.txt")]),
         ],
     );
-    fine(&rig, &["trust"]);
+    let trusted = json(&rig, &["trust"]);
+    assert_eq!(trusted["trusted"], true);
     fine(
         &rig,
         &["prompt", &session, &prompt("c", &[writes("c.txt")])],
@@ -354,13 +389,14 @@ fn a_long_question_can_be_read_before_the_answer() {
     let write = call("write", json!({ "path": "long.txt", "content": content }));
     let done = kedge(&rig, &["prompt", &session, &prompt("Write", &[write])]);
     assert_eq!(done.code, 3);
-    assert!(done.err.contains("    This is 0\n"), "{done:?}");
+    let start = "  path: long.txt\n  content:\n    This is 0\n";
+    assert!(done.err.contains(start), "{done:?}");
     assert!(!done.err.contains("This is 399"));
     let hint = "This isn't all of it. `kedge question` shows the rest.";
     assert!(done.err.contains(hint), "{done:?}");
 
     let all = fine(&rig, &["question", &session]);
-    assert!(all.contains("    This is 399\n  path: long.txt\n"), "{all}");
+    assert!(all.contains("    This is 399\n  Needs"), "{all}");
     let question = json(&rig, &["question", &session]);
     let call = question["call"].as_str().unwrap();
     fine(&rig, &["approve", &session, "--call", call]);
@@ -440,6 +476,8 @@ fn exit_codes_say_how_it_ended() {
 
     let wrong = kedge(&rig, &["prompt", &session]);
     assert_eq!(wrong.code, 2);
+    let needs_person = kedge(&rig, &["open", &session, "--json"]);
+    assert_eq!(needs_person.code, 2);
     let unknown = kedge(&rig, &["wait", "nothing-like-this"]);
     assert_eq!(unknown.code, 1);
     assert!(unknown.err.contains("There's no session"), "{unknown:?}");
@@ -556,6 +594,22 @@ fn sessions_can_be_found_shown_and_deleted() {
 
     fine(&rig, &["delete", &first, &second]);
     assert_eq!(fine(&rig, &["list"]), "");
+}
+
+#[test]
+fn nobody_waits_for_a_session_that_is_gone() {
+    let rig = Rig::new();
+    let session = new_session(&rig);
+    let text = prompt("Long", &[long("long")]);
+    fine(&rig, &["prompt", &session, "--no-wait", &text]);
+    wait_until("the command", || rig.ledger().contains_key("long"));
+    let waits = start(&mut rig.kedge(&["prompt", &session, "Later"]));
+    let queue = || fine(&rig, &["queue", &session]);
+    wait_until("the queue", || queue() == "1. Later\n");
+    fine(&rig, &["delete", &session]);
+    let waits = end(waits);
+    assert_eq!(waits.code, 1, "{waits:?}");
+    assert!(waits.err.contains("The session was deleted."), "{waits:?}");
 }
 
 #[test]
@@ -773,7 +827,7 @@ fn a_talk_can_do_everything() {
     wait_until("the queue", || queue() == "1. Faster (steers)\n2. Later\n");
     rig.release("x");
     let done = end(client);
-    assert_eq!(done.code, 0, "{done:?}");
+    assert_eq!(done.code, 1, "some of it didn't work: {done:?}");
     assert_eq!(done.err, "");
     let mut rest = &*done.out;
     let project = rig.project().display().to_string();
@@ -817,6 +871,16 @@ fn a_talk_can_do_everything() {
 /// A talk takes a prompt line by line.
 fn one_line(title: &str, steps: &[Step]) -> String {
     script::prompt(title, steps).replace('\n', "\\\n")
+}
+
+#[test]
+fn half_a_text_isnt_a_prompt() {
+    let rig = Rig::new();
+    let session = new_session(&rig);
+    let done = talk(&rig, &["open", &session], &["Delete everything\\"]);
+    assert_eq!(done.code, 1, "{done:?}");
+    assert!(done.err.contains("it should go on"), "{done:?}");
+    assert!(rig.requests().is_empty());
 }
 
 #[test]

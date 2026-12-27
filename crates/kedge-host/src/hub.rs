@@ -24,6 +24,7 @@ use ahp_types::{
     common::Uri,
 };
 use serde::Serialize;
+use serde_json::value::RawValue;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio_util::sync::CancellationToken;
 
@@ -36,7 +37,7 @@ const LARGEST_LOG: usize = 16 * 1024 * 1024;
 /// After this long without subscribers, nobody comes back for the actions of a channel.
 const FORGET_CHANNEL: Duration = Duration::from_secs(600);
 
-/// If clients ask again after this many crashes in a row, it won't get better.
+/// If a client asks again after this many crashes in a row, it won't get better.
 const MOST_CRASHES: u32 = 5;
 const FORGET_CRASHES: Duration = Duration::from_secs(600);
 
@@ -68,7 +69,7 @@ struct Inner {
     closed: HashSet<Uri>,
     connections: HashMap<ConnectionId, Connection>,
     /// How often something has crashed that a client was waiting for, and when it did last.
-    crashes: (u32, Instant),
+    crashes: HashMap<Arc<str>, (u32, Instant)>,
 }
 
 struct Logged {
@@ -84,10 +85,21 @@ struct Channel {
     since: u64,
     subscribers: HashSet<ConnectionId>,
     left_alone: Option<Instant>,
-    /// The oldest turn that each client has, if it has any. Clients stay in here while they're
-    /// away.
-    oldest: HashMap<Arc<str>, Option<String>>,
+    /// Clients stay in here while they're away.
+    oldest: HashMap<Arc<str>, Oldest>,
 }
+
+/// How far back a client can look in a chat.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Oldest {
+    /// The place of the last state that the client has got, or is about to get.
+    state: u64,
+    /// `None` while that state is being written.
+    pub turn: Option<OldestTurn>,
+}
+
+/// `None` if the chat has no turns yet.
+pub type OldestTurn = Option<String>;
 
 struct Connection {
     client: Arc<str>,
@@ -151,11 +163,20 @@ pub fn outbox(end: CancellationToken) -> (Outbox, Outgoing) {
 
 impl Outbox {
     pub fn send(&self, frame: Frame) {
+        self.count(&frame);
+        self.pass_on(frame);
+    }
+
+    /// For everything that will be sent, also if it still has to wait.
+    fn count(&self, frame: &Frame) {
         let size = self.size.fetch_add(frame.len(), Ordering::Relaxed);
         if size > LARGEST_QUEUE && !self.end.is_cancelled() {
-            tracing::warn!("dropped a client that doesn't read what it gets");
+            tracing::warn!("dropped a client, because too much was waiting for it");
             self.end.cancel();
         }
+    }
+
+    fn pass_on(&self, frame: Frame) {
         let _ = self.queue.send(frame);
     }
 }
@@ -200,7 +221,7 @@ impl Hub {
                 channels: HashMap::new(),
                 closed: HashSet::new(),
                 connections: HashMap::new(),
-                crashes: (0, Instant::now()),
+                crashes: HashMap::new(),
             }),
             ids: AtomicU64::new(1),
             stop,
@@ -263,6 +284,7 @@ impl Hub {
         let mut inner = self.lock();
         let place = self.place(&mut inner, id)?;
         inner.join(id, channel);
+        inner.expect_state(&place, channel);
         Some(place)
     }
 
@@ -295,23 +317,42 @@ impl Hub {
         }
     }
 
-    /// Remembers how far back the client can look in a chat.
-    pub fn set_oldest_turn(&self, id: ConnectionId, channel: &str, turn: Option<String>) {
+    /// Says how far back the state goes that this place is for.
+    pub fn set_oldest_turn(&self, place: &Place, channel: &str, turn: OldestTurn) {
         let inner = &mut *self.lock();
-        let client = inner.connections.get(&id).map(|it| it.client.clone());
-        if let (Some(client), Some(channel)) = (client, inner.channels.get_mut(channel)) {
-            if channel.oldest.len() >= MOST_CLIENTS {
-                channel.oldest.clear();
-            }
-            channel.oldest.insert(client, turn);
+        if let Some(oldest) = inner.oldest_turn(place.connection, channel)
+            && oldest.state == place.id
+        {
+            oldest.turn = Some(turn);
         }
     }
 
     /// `None` if nobody knows it.
-    pub fn oldest_turn(&self, id: ConnectionId, channel: &str) -> Option<Option<String>> {
-        let inner = self.lock();
-        let client = &inner.connections.get(&id)?.client;
-        inner.channels.get(channel)?.oldest.get(client).cloned()
+    pub fn oldest_turn(&self, id: ConnectionId, channel: &str) -> Option<Oldest> {
+        self.lock().oldest_turn(id, channel).cloned()
+    }
+
+    /// Gives a client older turns, up to this one. `known` is how far back it could look when it
+    /// asked. Returns false if that has changed since then: there would be a hole.
+    pub fn add_older_turns(
+        &self,
+        id: ConnectionId,
+        channel: &str,
+        known: Option<&Oldest>,
+        turn: String,
+        action: &StateAction,
+    ) -> bool {
+        let action = rpc::json_of(action);
+        let inner = &mut *self.lock();
+        let mut oldest = inner.oldest_turn(id, channel);
+        if oldest.as_deref() != known {
+            return false;
+        }
+        if let Some(oldest) = &mut oldest {
+            oldest.turn = Some(Some(turn));
+        }
+        inner.tell(id, channel, &action, None, None);
+        true
     }
 
     /// The client doesn't want to follow the channel any more. Only for its owner.
@@ -358,12 +399,8 @@ impl Hub {
         inner.log(channel, frame, None);
     }
 
-    /// Tells only this client about an action. It gets it again if it has to reconnect.
-    pub fn publish_to(&self, id: ConnectionId, channel: &str, action: &StateAction) {
-        self.tell(id, channel, action, None, None);
-    }
-
-    /// Tells a client that its action hasn't changed anything, and why.
+    /// Tells a client that its action hasn't changed anything, and why. It gets this again if it
+    /// has to reconnect.
     pub fn reject(
         &self,
         id: ConnectionId,
@@ -372,27 +409,9 @@ impl Hub {
         origin: &ActionOrigin,
         reason: &str,
     ) {
-        self.tell(id, channel, action, Some(origin), Some(reason));
-    }
-
-    fn tell(
-        &self,
-        id: ConnectionId,
-        channel: &str,
-        action: &StateAction,
-        origin: Option<&ActionOrigin>,
-        reason: Option<&str>,
-    ) {
         let action = rpc::json_of(action);
-        let inner = &mut *self.lock();
-        let Some(connection) = inner.connections.get_mut(&id) else {
-            return;
-        };
-        inner.last += 1;
-        let frame = rpc::action(channel, &action, inner.last, origin, reason);
-        connection.send(frame.clone());
-        let client = connection.client.clone();
-        inner.log(channel, frame, Some(client));
+        let mut inner = self.lock();
+        inner.tell(id, channel, &action, Some(origin), Some(reason));
     }
 
     /// Sends a notification to everyone who has subscribed to the channel. Those who are away
@@ -447,10 +466,14 @@ impl Hub {
     /// client has to come back and ask again. Returns false if that makes no sense any more.
     fn hang_up(&self, id: ConnectionId) -> bool {
         let mut inner = self.lock();
-        let (count, last) = &mut inner.crashes;
-        if last.elapsed() > FORGET_CRASHES {
-            *count = 0;
-        }
+        // It may already have to come back, because of something else from the same crash.
+        let Some(connection) = inner.connections.get(&id) else {
+            return true;
+        };
+        let client = connection.client.clone();
+        let is_recent = |last: &Instant| last.elapsed() <= FORGET_CRASHES;
+        inner.crashes.retain(|_, (_, last)| is_recent(last));
+        let (count, last) = inner.crashes.entry(client).or_insert((0, Instant::now()));
         *count += 1;
         *last = Instant::now();
         if *count > MOST_CRASHES {
@@ -478,6 +501,7 @@ impl Connection {
         if self.queue.is_empty() {
             self.outbox.send(frame);
         } else {
+            self.outbox.count(&frame);
             self.queue.push_back(Queued::Message(frame));
         }
     }
@@ -510,14 +534,56 @@ impl Inner {
             return;
         };
         match frame {
-            Some(frame) => queue[index] = Queued::Message(frame),
+            Some(frame) => {
+                connection.outbox.count(&frame);
+                queue[index] = Queued::Message(frame);
+            }
             None => drop(queue.remove(index)),
         }
         while let Some(Queued::Message(frame)) =
             queue.pop_front_if(|first| matches!(first, Queued::Message(_)))
         {
-            connection.outbox.send(frame);
+            connection.outbox.pass_on(frame);
         }
+    }
+
+    fn tell(
+        &mut self,
+        id: ConnectionId,
+        channel: &str,
+        action: &RawValue,
+        origin: Option<&ActionOrigin>,
+        reason: Option<&str>,
+    ) {
+        let Some(connection) = self.connections.get_mut(&id) else {
+            return;
+        };
+        self.last += 1;
+        let frame = rpc::action(channel, action, self.last, origin, reason);
+        connection.send(frame.clone());
+        let client = connection.client.clone();
+        self.log(channel, frame, Some(client));
+    }
+
+    fn oldest_turn(&mut self, id: ConnectionId, channel: &str) -> Option<&mut Oldest> {
+        let client = &self.connections.get(&id)?.client;
+        self.channels.get_mut(channel)?.oldest.get_mut(client)
+    }
+
+    /// From now on, what the client knows about the channel is out of date.
+    fn expect_state(&mut self, place: &Place, channel: &str) {
+        let connection = self.connections.get(&place.connection);
+        let (Some(connection), Some(channel)) = (connection, self.channels.get_mut(channel)) else {
+            return;
+        };
+        if channel.oldest.len() >= MOST_CLIENTS {
+            channel.oldest.clear();
+        }
+        let oldest = Oldest {
+            state: place.id,
+            turn: None,
+        };
+        channel.oldest.insert(connection.client.clone(), oldest);
     }
 
     /// The channel's actions aren't logged any more. If it comes back, the next number is a new
@@ -528,7 +594,21 @@ impl Inner {
         Some(channel)
     }
 
+    /// Those that nobody comes back for.
+    fn forget_old_channels(&mut self) {
+        let is_over = |left: Instant| left.elapsed() > FORGET_CHANNEL;
+        let channels = self.channels.iter();
+        let old = channels.filter(|(_, channel)| channel.left_alone.is_some_and(is_over));
+        let old: Vec<Uri> = old.map(|(uri, _)| uri.clone()).collect();
+        for channel in old {
+            self.forget(&channel);
+        }
+    }
+
     fn join(&mut self, id: ConnectionId, channel: &str) {
+        if !self.channels.contains_key(channel) {
+            self.forget_old_channels();
+        }
         let last = self.last;
         self.closed.remove(channel);
         if let Some(connection) = self.connections.get_mut(&id) {
@@ -639,10 +719,15 @@ impl Drop for Reply {
         let Some(id) = self.id.take().filter(|_| !self.hub.stop.is_cancelled()) else {
             return;
         };
-        if thread::panicking() && self.hub.hang_up(self.connection) {
-            return;
-        }
-        let fault = Fault::internal("The host couldn't do this. Its log says more.");
+        let problem = match thread::panicking() {
+            true if self.hub.hang_up(self.connection) => return,
+            true => {
+                "The host crashes over this again and again. Maybe it's done all the same, so look \
+                 before you try once more. The host's log says why."
+            }
+            false => "The host couldn't do this. Its log says more.",
+        };
+        let fault = Fault::internal(problem);
         self.hub.send(self.connection, rpc::refusal(&id, &fault));
     }
 }
@@ -650,7 +735,7 @@ impl Drop for Reply {
 #[cfg(test)]
 mod tests {
     use ahp_types::actions::{RootActiveSessionsChangedAction, StateAction};
-    use serde_json::{Value, value::RawValue};
+    use serde_json::Value;
 
     use super::*;
 
@@ -754,7 +839,11 @@ mod tests {
         hub.publish("x", &action(1), None);
         hub.disconnect(id);
         hub.publish("x", &action(2), None);
-        hub.publish_to(other, "x", &action(3));
+        let origin = ActionOrigin {
+            client_id: "b".into(),
+            client_seq: 1,
+        };
+        hub.reject(other, "x", &action(3), &origin, "no");
         hub.publish("y", &action(4), None);
         hub.publish("x", &action(5), None);
 
@@ -771,17 +860,40 @@ mod tests {
     }
 
     #[test]
-    fn the_host_still_knows_how_far_back_a_client_could_look() {
+    fn older_turns_have_to_fit_what_the_client_has() {
         let hub = new_hub(100);
-        let (id, _outgoing) = connect(&hub, "a");
-        hub.attach(id, "x");
+        let (id, mut outgoing) = connect(&hub, "a");
+        let oldest = |id| hub.oldest_turn(id, "x").and_then(|it| it.turn);
+        let more = |id, known: &Oldest| {
+            hub.add_older_turns(id, "x", Some(known), "older".into(), &action(1))
+        };
         assert_eq!(hub.oldest_turn(id, "x"), None);
-        hub.set_oldest_turn(id, "x", Some("t".into()));
-        hub.disconnect(id);
+        let first = hub.attach(id, "x").unwrap();
+        assert_eq!(oldest(id), None);
+        hub.set_oldest_turn(&first, "x", Some("t".into()));
+        first.fill(state(1));
+        let known = hub.oldest_turn(id, "x").unwrap();
+        assert!(more(id, &known));
+        assert_eq!(oldest(id), Some(Some("older".into())));
+        assert!(!more(id, &known), "it has got them already");
 
+        // It subscribes twice, and the first state is ready last.
+        let known = hub.oldest_turn(id, "x").unwrap();
+        let second = hub.attach(id, "x").unwrap();
+        assert!(!more(id, &known), "they don't fit the new state");
+        let third = hub.attach(id, "x").unwrap();
+        hub.set_oldest_turn(&third, "x", None);
+        hub.set_oldest_turn(&second, "x", Some("t".into()));
+        assert_eq!(oldest(id), Some(None));
+        third.fill(state(3));
+        second.fill(state(2));
+        assert_eq!(arrived(&mut outgoing), [1, 101, 2, 3]);
+
+        // It's still known after a lost connection.
+        hub.disconnect(id);
         let (id, _outgoing) = connect(&hub, "a");
-        hub.resume(id, &["x".to_owned()], 100).unwrap();
-        assert_eq!(hub.oldest_turn(id, "x"), Some(Some("t".into())));
+        hub.resume(id, &["x".to_owned()], 101).unwrap();
+        assert_eq!(oldest(id), Some(None));
     }
 
     #[test]
@@ -829,6 +941,50 @@ mod tests {
         hub.attach(connect(&hub, "c").0, "x");
         assert!(!resume("x", last), "nobody has logged what happened since");
         assert!(resume("x", hub.last_number()));
+    }
+
+    #[test]
+    fn what_waits_for_a_state_counts_too() {
+        let hub = new_hub(0);
+        let (outbox, mut outgoing) = outbox(CancellationToken::new());
+        let size = outbox.size.clone();
+        let id = hub.connect(outbox);
+        let frame = state(1);
+        hub.send(id, frame.clone());
+        let place = hub.attach(id, "x").unwrap();
+        hub.send(id, frame.clone());
+        place.fill(frame.clone());
+        assert_eq!(size.load(Ordering::Relaxed), 3 * frame.len());
+        assert_eq!(arrived(&mut outgoing), [1, 1, 1]);
+        assert_eq!(size.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn whoever_is_hit_by_a_crash_asks_again_but_not_for_ever() {
+        let hub = new_hub(0);
+        let crash = |client| {
+            let (id, mut outgoing) = connect(&hub, client);
+            let replies: Vec<Reply> = ["1", "2"]
+                .map(|number| RawValue::from_string(number.into()).unwrap())
+                .map(|number| Reply::new(hub.clone(), id, number))
+                .into();
+            let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                let _replies = replies;
+                panic!("the test wants a crash");
+            }));
+            assert!(crashed.is_err());
+            let is_connected = hub.lock().connections.contains_key(&id);
+            (is_connected, outgoing.try_next().is_some())
+        };
+        for _ in 0..MOST_CRASHES {
+            assert_eq!(crash("a"), (false, false), "it has to come back");
+        }
+        assert_eq!(crash("a"), (true, true), "it gets an answer at last");
+        assert_eq!(
+            crash("b"),
+            (false, false),
+            "others have nothing to do with it"
+        );
     }
 
     #[test]

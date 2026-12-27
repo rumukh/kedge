@@ -236,8 +236,8 @@ fn a_single_command_asks_the_user_in_a_terminal() {
     let mut terminal = Terminal::start(&rig, &["new", &text]);
     terminal.ends_with(&[
         "? Write a.txt",
-        "  content: new",
         "  path: a.txt",
+        "  content: new",
         "  Needs",
         "  Allow it? y, or n and why:",
     ]);
@@ -249,8 +249,8 @@ fn a_single_command_asks_the_user_in_a_terminal() {
     terminal.ends_with(&[
         "  Approved: Write a.txt",
         "? Write b.txt",
-        "  content: new",
         "  path: b.txt",
+        "  content: new",
         "  Needs",
         "  Allow it? y, or n and why:",
     ]);
@@ -304,8 +304,8 @@ fn nobody_can_hide_what_they_want_to_do() {
     let terminal = Terminal::start(&rig, &["new", &prompt("Write", &[write])]);
     terminal.ends_with(&[
         r"? Write a\u{1b}[2K\u{1b}[1Gb\u{202e}.txt",
-        "  content: new",
         r"  path: a\u{1b}[2K\u{1b}[1Gb\u{202e}.txt",
+        "  content: new",
         "  Needs",
         "  Allow it?",
     ]);
@@ -315,27 +315,19 @@ fn nobody_can_hide_what_they_want_to_do() {
 async fn nobody_can_approve_what_isnt_on_the_screen_yet() {
     let rig = Rig::with_host();
     // Only the answer to `resourceRead` has this.
-    let proxy = Proxy::holding(&rig, "\"encoding\":");
+    let proxy = Proxy::holding(&rig, "\"encoding\":").await;
     let mut terminal = Terminal::start_with(&rig, &[], &proxy.place.pipe);
     terminal.ends_with(&["/help shows what you can do.", ">"]);
-    let write = json!({ "path": "long.txt", "content": "x".repeat(5_000) });
+    let content: Vec<String> = (1..=500).map(|number| format!("Line {number}")).collect();
+    let write = json!({ "path": "long.txt", "content": content.join("\n") });
     let prompt = prompt("Write", &[call("write", write)]).replace('\n', "\\\r");
     terminal.press(&format!("{prompt}\r"));
-    let asks = || {
-        let list = rig.kedge(&["list"]).output().unwrap();
-        String::from_utf8_lossy(&list.stdout).contains("asks you")
-    };
-    wait_until("the question", asks);
+    proxy.caught().await;
     terminal.press("y\r");
     terminal.ends_with(&["! The agent has only just asked this", ">"]);
 
     proxy.release();
-    terminal.ends_with(&[
-        "  path: long.txt",
-        "  This isn't all of it.",
-        "  Needs",
-        ">",
-    ]);
+    terminal.ends_with(&["    Line 27", "  This isn't all of it.", "  Needs", ">"]);
     let is_written = || rig.project().join("long.txt").exists();
     assert!(!is_written());
     // Nobody can read as fast as this test, so it has to wait a moment.

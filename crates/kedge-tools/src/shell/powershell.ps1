@@ -12,13 +12,18 @@
 $ProgressPreference = 'SilentlyContinue'
 if ($PSStyle) { $PSStyle.OutputRendering = 'PlainText' }
 
-# Everything of ours is in this one variable, so that commands don't run into it. The encoding
-# replaces what isn't valid, such as half an emoji. By default that would be an error.
-$__kedge = @{
+# Everything of ours is in this one variable, so that commands don't run into it, and none of them
+# can remove it. The encoding replaces what isn't valid, such as half an emoji. By default that would
+# be an error.
+New-Variable __kedge -Option Constant -Value @{
     in = [IO.Pipes.AnonymousPipeClientStream]::new('In', '{message}')
     out = [IO.BinaryWriter]::new([IO.Pipes.AnonymousPipeClientStream]::new('Out', '{notes}'), [Text.UTF8Encoding]::new($false))
     command = $null
     worked = $null
+    # An error from `Write-Error` shows the line that has called the command. Only for the first line
+    # of a script it doesn't, and so this one is a script of its own. With the explicit `Out-Default`,
+    # everything is written once it's done, even a table that PowerShell was still laying out.
+    run = [scriptblock]::Create('. $__kedge.command | Out-Default')
 
     # Reads a message, does what it says and returns the command. If anything goes wrong, nothing
     # may run.
@@ -43,11 +48,31 @@ $__kedge = @{
             throw
         }
         # The additional line keeps whether the last statement worked. That can't be seen from
-        # outside. It doesn't fit behind every command, so there's a second try without it. The
+        # outside. It doesn't fit behind every command, so there's another try without it. The
         # empty line in between is for a command that ends in a backtick.
-        foreach ($end in ([string]::new([char]10, 2) + '$__kedge.worked = $?'), '') {
+        $keep = '$__kedge.worked = $?'
+        $tries = @(($text + [string]::new([char]10, 2) + $keep), $text)
+        if ($text -match '\breturn\b') {
+            # That line would never run, so there's one in front of each `return`, too.
+            $tree = [Management.Automation.Language.Parser]::ParseInput($text, [ref]$null, [ref]$null)
+            $changed = $tries[0]
+            $returns = @($tree.FindAll({
+                param($it)
+                $it -is [Management.Automation.Language.ReturnStatementAst] -and
+                    ($it.Parent -is [Management.Automation.Language.StatementBlockAst] -or
+                        $it.Parent -is [Management.Automation.Language.NamedBlockAst])
+            }, $false))
+            [array]::Reverse($returns)
+            foreach ($return in $returns) {
+                $what = if ($return.Pipeline) { $return.Pipeline.Extent.Text + '; ' }
+                $start = $return.Extent.StartOffset
+                $changed = $changed.Remove($start, $return.Extent.EndOffset - $start).Insert($start, $what + $keep + '; return')
+            }
+            $tries = @($changed) + $tries
+        }
+        foreach ($try in $tries) {
             $problems = $null
-            $tree = [Management.Automation.Language.Parser]::ParseInput($text + $end, [ref]$null, [ref]$problems)
+            $tree = [Management.Automation.Language.Parser]::ParseInput($try, [ref]$null, [ref]$problems)
             if (-not $problems) { return $tree.GetScriptBlock() }
         }
         foreach ($problem in $problems) { [Console]::Error.WriteLine($problem) }
@@ -125,7 +150,11 @@ try { $__kedge.command = & $__kedge.prepare $__kedge.in } catch {
 # From here on, the command may have done something.
 $__kedge.out.Write('started')
 $__kedge.out.Flush()
-# With the explicit `Out-Default`, everything is written once this line is done, even a table that
-# PowerShell was still laying out.
-if ($__kedge.command) { . $__kedge.command | Out-Default }
-& $__kedge.report $__kedge.out $(if ($__kedge.worked -ne $false) { 0 } elseif ($LASTEXITCODE) { $LASTEXITCODE } else { 1 })
+if ($__kedge.command) { . $__kedge.run }
+& $__kedge.report $__kedge.out $(
+    if ($__kedge.worked -ne $false) { 0 }
+    elseif ($LASTEXITCODE) { $LASTEXITCODE }
+    # For Windows PowerShell, a program has failed as soon as it writes to a redirected `2>`.
+    elseif ($PSVersionTable.PSVersion.Major -lt 6 -and $Error.Count -and $Error[0].FullyQualifiedErrorId -like 'NativeCommandError*') { 0 }
+    else { 1 }
+)

@@ -1,12 +1,19 @@
 //! What may be deleted or replaced without asking, depending on where it is.
 
 use std::{
-    cell::OnceCell,
+    cell::{Cell, OnceCell, RefCell},
+    collections::HashMap,
     path::{Path, PathBuf},
 };
 
-use super::{Asks, Kind, Situation, UNKNOWN};
+use super::{Asks, Found, Kind, Situation, UNKNOWN, files::is_everything};
 use crate::trust;
+
+/// How many characters all the paths may have that are looked at. Looking at the disk takes longer
+/// than everything else here, above all if a path is long and doesn't exist.
+const LOOKS: usize = 200_000;
+/// A look costs at least as much as this many characters.
+const LOOK: usize = 100;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Harm {
@@ -44,6 +51,8 @@ pub struct Places<'a> {
     situation: &'a Situation<'a>,
     /// The real names of the folders for temporary files.
     temporary: OnceCell<Vec<PathBuf>>,
+    seen: RefCell<HashMap<PathBuf, Found>>,
+    left: Cell<usize>,
 }
 
 impl<'a> Places<'a> {
@@ -51,7 +60,33 @@ impl<'a> Places<'a> {
         Self {
             situation,
             temporary: OnceCell::new(),
+            seen: RefCell::default(),
+            left: Cell::new(LOOKS),
         }
+    }
+
+    pub fn look(&self, path: &Path) -> Found {
+        if let Some(found) = self.seen.borrow().get(path) {
+            return found.clone();
+        }
+        let cost = LOOK + path.as_os_str().len();
+        self.left.set(self.left.get().saturating_sub(cost));
+        let found = if self.are_enough() {
+            Found {
+                path: path.into(),
+                kind: Kind::Nothing,
+                is_recent: false,
+            }
+        } else {
+            (self.situation.look)(path)
+        };
+        self.seen.borrow_mut().insert(path.into(), found.clone());
+        found
+    }
+
+    /// Whether it would take too long to look at more of them.
+    pub fn are_enough(&self) -> bool {
+        self.left.get() == 0
     }
 
     /// Whether a program may do this to a path, which has to be absolute and have slashes.
@@ -101,14 +136,13 @@ impl<'a> Places<'a> {
         path: &Path,
         extent: Extent,
     ) -> Result<Option<&'static str>, String> {
-        let look = self.situation.look;
-        let mut found = look(path);
+        let mut found = self.look(path);
         if harm == Harm::Deletes
             && extent == Extent::Itself
             && let (Some(parent), Some(name)) = (path.parent(), path.file_name())
         {
             // Deleting a link doesn't touch what it leads to.
-            found.path = look(parent).path.join(name);
+            found.path = self.look(parent).path.join(name);
         }
         let path = &*found.path;
         let own = self.situation.own_settings;
@@ -158,7 +192,7 @@ impl<'a> Places<'a> {
             named
                 .chain(local)
                 .chain(usual.map(ToString::to_string))
-                .map(|folder| (self.situation.look)(Path::new(&folder)).path)
+                .map(|folder| self.look(Path::new(&folder)).path)
                 .collect()
         });
         folders.iter().any(|folder| {
@@ -213,8 +247,10 @@ impl<'a> Places<'a> {
             Some(at) => {
                 let start = path[..at].rfind('/').map_or(0, |slash| slash + 1);
                 let (folder, rest) = path.split_at(start);
-                let is_all = !rest.contains(|char: char| char.is_alphanumeric() || char == UNKNOWN);
-                let extent = if is_all {
+                let extent = if rest
+                    .split('/')
+                    .all(|part| part.is_empty() || is_everything(part))
+                {
                     Extent::Content
                 } else {
                     Extent::Something
