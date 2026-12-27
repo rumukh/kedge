@@ -80,6 +80,14 @@ impl Network {
             ip(&format!(
                 "link add eth0 netns {name} type veth peer name {there} netns {router}"
             ));
+            // Otherwise, Linux passes large blocks on in one piece, and a slow line would be silent
+            // for seconds in between. No real one is.
+            for (name, device) in [(name, "eth0"), (router, there)] {
+                ip(&format!("-n {name} link set {device} gso_max_segs 1"));
+                ip(&format!(
+                    "netns exec {name} ethtool -K {device} tso off gso off gro off"
+                ));
+            }
             ip(&format!("-n {name} addr add {address}/24 dev eth0"));
             ip(&format!("-n {router} addr add {net}.1/24 dev {there}"));
             ip(&format!("-n {name} link set eth0 up"));
@@ -459,6 +467,7 @@ fn a_long_talk_opens_over_a_slow_line() {
         let took = start.elapsed();
         println!("900 KB with 64 kbit/s: {took:?}");
         assert!(took > Duration::from_secs(95), "that was too easy");
+        assert!(took < Duration::from_secs(150), "it had to begin again");
         assert_eq!(text(&client.chat(&talk).turns[0]), text(&answer));
         let is_lost = |event: &Event| matches!(event, Event::Lost { .. });
         assert!(!client.events.iter().any(is_lost));

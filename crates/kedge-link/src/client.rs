@@ -832,7 +832,13 @@ impl Driver {
                 }
                 () = sleep_until(look_at_reason.into()), if is_searching && is_lost => {
                     look_at_reason = Instant::now() + LOOK_AT_REASON;
-                    if let Some(problem) = self.rescue.as_ref().and_then(Rescue::problem) {
+                    if connection.traffic.arrivals.last() > doubts_since {
+                        // Only a part of a long message, and the rest can take minutes. But somebody
+                        // is there again.
+                        self.rescue = None;
+                        self.asked = Some(Instant::now());
+                        self.tell_connected(false);
+                    } else if let Some(problem) = self.rescue.as_ref().and_then(Rescue::problem) {
                         self.tell_no_host(problem);
                     }
                 }
@@ -1676,6 +1682,33 @@ mod tests {
         // It has only slept.
         let is_back = async { matches!(events.recv().await, Some(Event::Connected { .. })) };
         assert!(line.answer_until(is_back).await);
+    }
+
+    /// A long message was stuck on its way. When it goes on, it can still take minutes until all of it
+    /// is there. But the user should know at once that there's a connection.
+    #[tokio::test]
+    async fn half_a_message_shows_that_somebody_is_there() {
+        let far = Far::new().await;
+        let (_client, mut events) = far.client();
+        let mut line = far.accept().await;
+        line.answer().await;
+        assert!(matches!(events.recv().await, Some(Event::Connected { .. })));
+        let Far { listener, .. } = far;
+        drop(listener);
+        line.say("{ ").await;
+        assert!(matches!(events.recv().await, Some(Event::Lost { .. })));
+        let going_on = async {
+            loop {
+                line.say(" ").await;
+                sleep(MOMENT / 2).await;
+            }
+        };
+        let is_back =
+            async { while !matches!(events.recv().await, Some(Event::Connected { .. })) {} };
+        let heard = async {
+            tokio::select! { () = is_back => {}, () = going_on => {} }
+        };
+        timeout(Duration::from_secs(10), heard).await.unwrap();
     }
 
     /// The answer got lost, and another host has started. By now, somebody else may have taken back

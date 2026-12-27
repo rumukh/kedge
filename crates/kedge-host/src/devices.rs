@@ -1009,7 +1009,9 @@ mod tests {
         let limit = Some(Rights::ViewOnly);
         let of_phone = devices.change(&place.hub, &phone.id(), None, limit, &asker);
         assert_eq!(of_phone.unwrap_err().code, PERMISSION_DENIED);
-        assert_eq!(place.open().shown.get().devices[1].rights, Rights::Full);
+        let saved = place.open().shown.get().devices;
+        let saved = saved.iter().find(|it| it.id == phone.id()).unwrap();
+        assert_eq!(saved.rights, Rights::Full);
     }
 
     /// The device hasn't got the answer, so it introduces itself again. At that moment, somebody
