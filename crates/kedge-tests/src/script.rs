@@ -17,7 +17,8 @@ use async_trait::async_trait;
 use futures_util::{StreamExt, stream};
 use kedge_core::{
     message::{
-        AssistantMessage, AssistantPart, Author, Message, Part, StopReason, ToolCall, Usage,
+        AssistantMessage, AssistantPart, Author, Cost, CostUnit, Message, Part, StopReason,
+        ToolCall, Usage,
     },
     model::{
         ModelError, ModelErrorKind, ModelInfo, ModelProvider, ModelRequest, ReplyEvent, ReplyStream,
@@ -273,6 +274,10 @@ fn write(model: String, step: Step, number: u64, breaks_off: bool) -> ReplyStrea
                 input: 1_000,
                 cache_read: 900,
                 output: 10,
+                cost: Some(Cost {
+                    nanos: 20_000_000,
+                    unit: CostUnit::CopilotAiCredit,
+                }),
                 ..Usage::default()
             }),
         }))));

@@ -14,12 +14,12 @@ use kedge_core::{
         TurnHead,
     },
     id::{ExecutionId, PromptId, SessionId},
-    message::{Part, Usage},
+    message::{Cost, Part, Usage},
     time::Timestamp,
 };
 use rusqlite::{Connection, OptionalExtension, Row, named_params, params};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::{
     Branch, SessionInfo, StoreError,
@@ -608,6 +608,19 @@ pub(crate) fn read_info(db: &Connection) -> Result<Option<(SessionInfo, bool)>, 
             .collect(),
     };
     Ok(Some((info, now.unfinished)))
+}
+
+pub(crate) fn read_cost(db: &Connection) -> Result<Option<Cost>, StoreError> {
+    let cost = db
+        .prepare_cached(
+            "SELECT usage ->> '$.cost.unit' AS unit, sum(usage ->> '$.cost.nanos') FROM turns
+             WHERE unit IS NOT NULL GROUP BY unit ORDER BY max(number) DESC LIMIT 1",
+        )?
+        .query_row([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .optional()?;
+    let cost = cost.map(|(unit, nanos): (String, i64)| json!({ "unit": unit, "nanos": nanos }));
+    // Only a newer version knows other units.
+    Ok(cost.and_then(|cost| serde_json::from_value(cost).ok()))
 }
 
 pub(crate) fn read_heads(

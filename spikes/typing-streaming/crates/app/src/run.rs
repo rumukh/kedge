@@ -156,6 +156,50 @@ pub fn run(options: &Options) -> Result<()> {
     Ok(())
 }
 
+/// Holds a key down in a window that's already open and paints the strip in its top left corner.
+pub fn watch(options: &Options) -> Result<()> {
+    use_physical_pixels();
+    keep_display_on();
+    let (hwnd, process) = options.target.context("--target is missing")?;
+    let area = client_area(hwnd)?;
+    let mut reader = ScreenReader::new(area.left, area.top)?;
+    let give_up_at = clock::now() + clock::ticks(Duration::from_secs(20));
+    loop {
+        ensure!(
+            clock::now() < give_up_at,
+            "the window's strip isn't visible"
+        );
+        if let Some(frame) = next_frame(&mut reader, 100, &mut 0)?
+            && frame.marker.is_some()
+        {
+            break;
+        }
+    }
+    let load = SystemLoad::now()?;
+    let plan = Plan::held_key(options.seconds);
+    let recording = record(&mut reader, hwnd, process, plan)?;
+    if let Some(path) = &options.samples {
+        fs::write(path, samples(&recording)?)
+            .with_context(|| format!("writing {}", path.display()))?;
+    }
+    let screen = analyse(&recording, GAP_LIMIT_MS);
+    println!("== {}", options.label);
+    if screen.keys_missing + screen.unreadable > 0 || screen.capture_restarts > 0 {
+        println!(
+            "NOT VALID: {} keys never became visible, the strip was covered in {} screen updates, \
+             the capture was interrupted {} times",
+            screen.keys_missing, screen.unreadable, screen.capture_restarts
+        );
+    }
+    print!("{}", describe_screen(&screen)?);
+    println!("the PC was {:.0} % busy", load.percent_since()?);
+    if let Some(path) = &options.out {
+        fs::write(path, serde_json::to_string_pretty(&screen)? + "\n")
+            .with_context(|| format!("writing {}", path.display()))?;
+    }
+    Ok(())
+}
+
 pub fn startup(options: &Options) -> Result<()> {
     use_physical_pixels();
     keep_display_on();
@@ -512,14 +556,9 @@ fn line(name: &str, summary: &Summary) -> String {
     )
 }
 
-fn describe(report: &Report) -> Result<String> {
+fn describe_screen(screen: &Analysis) -> Result<String> {
     let mut text = String::new();
-    let screen = &report.screen;
     let verdict = |passed: bool| if passed { "pass" } else { "FAIL" };
-    writeln!(text, "== {} {}", report.label, report.window.join(" "))?;
-    if !report.valid {
-        writeln!(text, "NOT VALID: {}", report.problems.join("; "))?;
-    }
     writeln!(
         text,
         "{:.0} s, {:.1} frames/s on screen, {} painted but not shown, refresh {:.2} ms, {} updates missed",
@@ -595,6 +634,16 @@ fn describe(report: &Report) -> Result<String> {
         screen.gaps_over_limit,
         screen.gaps_unsure
     )?;
+    Ok(text)
+}
+
+fn describe(report: &Report) -> Result<String> {
+    let mut text = String::new();
+    writeln!(text, "== {} {}", report.label, report.window.join(" "))?;
+    if !report.valid {
+        writeln!(text, "NOT VALID: {}", report.problems.join("; "))?;
+    }
+    text += &describe_screen(&report.screen)?;
     for (name, phase) in [
         ("idle before", &report.idle_before),
         ("streaming", &report.streaming),

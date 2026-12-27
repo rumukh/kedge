@@ -17,6 +17,8 @@ unsafe_code = "deny"
 [workspace.dependencies]
 kedge-cli = { path = "crates/kedge-cli" }
 kedge-core = { path = "crates/kedge-core" }
+kedge-desktop = { path = "crates/kedge-desktop" }
+kedge-editor = { path = "crates/kedge-editor" }
 kedge-highlight = { path = "crates/kedge-highlight" }
 kedge-host = { path = "crates/kedge-host" }
 kedge-import = { path = "crates/kedge-import" }
@@ -25,6 +27,7 @@ kedge-link = { path = "crates/kedge-link" }
 kedge-models = { path = "crates/kedge-models" }
 kedge-store = { path = "crates/kedge-store" }
 kedge-tools = { path = "crates/kedge-tools" }
+kedge-transcript = { path = "crates/kedge-transcript" }
 
 ahp = "1.1"
 ahp-types = "1.1"
