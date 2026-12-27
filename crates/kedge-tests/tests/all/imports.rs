@@ -88,7 +88,7 @@ impl Follower {
         import.is_some_and(|import| import.is_coming)
     }
 
-    async fn until_imported(&mut self, talk: &Talk) {
+    pub async fn until_imported(&mut self, talk: &Talk) {
         let is_done = |it: &Self| (!it.is_coming(talk)).then_some(());
         self.until("the whole session", is_done).await;
     }
@@ -99,7 +99,7 @@ impl Follower {
         self.until_imported(talk).await;
     }
 
-    async fn import(&self, all: bool) -> ImportReport {
+    pub async fn import(&self, all: bool) -> ImportReport {
         let params = json!({ "channel": extension::HOST, "all": all });
         let report = self.client.request(extension::IMPORT, params).await;
         report.unwrap()
