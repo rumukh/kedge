@@ -1,0 +1,314 @@
+//! The box with the editor, its buttons, and the line below.
+
+use std::path::PathBuf;
+
+use ahp_types::state::ModelSelection;
+use gpui_kit::{
+    App, Context, Div, Focusable as _, IntoElement, ParentElement as _, PathPromptOptions,
+    SharedString, Styled as _, Window,
+    component::{
+        ActiveTheme as _, Disableable as _, Sizable as _,
+        button::{Button, ButtonVariants as _},
+        menu::{DropdownMenu as _, PopupMenuItem},
+    },
+    div, px, relative,
+};
+use kedge_editor::File;
+
+use super::{Pane, When};
+use crate::{
+    host,
+    view::{
+        commands::{self, tip},
+        icon::Icon,
+        look::Look as _,
+    },
+    words,
+};
+
+/// So that there's room for the rest of the line. A tooltip has all of it.
+const LONGEST_PATH: usize = 48;
+
+/// From here on, it's worth knowing that the context gets full.
+const NEARLY_FULL: f32 = 0.8;
+
+impl Pane {
+    /// What Enter does now. An empty editor says it.
+    pub(super) fn tell_what_enter_does(&mut self, cx: &mut Context<Self>) {
+        let start = self.start.as_ref();
+        let text = if start.is_some_and(|start| start.read(cx).is_asking(cx)) {
+            "Alt+Y trusts the folder, with Alt+N the agent asks every time"
+        } else if start.is_some() {
+            "What should the agent do?"
+        } else if self.turn(cx).is_none() {
+            "What's next?"
+        } else if self.is_asking(cx) {
+            "Alt+Y allows it, Alt+N denies it. The agent gets what you write here after that."
+        } else {
+            "Enter tells the agent now, Alt+Enter after this turn"
+        };
+        if self.placeholder != text {
+            self.placeholder = text;
+            self.editor
+                .update(cx, |editor, cx| editor.set_placeholder(text, cx));
+        }
+    }
+
+    pub(super) fn composer(&self, window: &Window, cx: &mut Context<Self>) -> Div {
+        let model = div()
+            .relative()
+            .children(self.model_menu(cx))
+            .child(self.model_button(cx));
+        let send = self.send_buttons(cx);
+        let add = Button::new("add")
+            .ghost()
+            .small()
+            .icon(Icon::Attach.in_button())
+            .tooltip(tip("Add files and images", &commands::AddFiles))
+            .on_click(cx.listener(|this, _, _, cx| this.browse_files(cx)));
+        let theme = cx.theme();
+        let is_focused = self.editor.focus_handle(cx).is_focused(window);
+        div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .rounded(theme.radius_lg)
+            .border_1()
+            .border_color(match is_focused {
+                true => theme.ring,
+                false => theme.input,
+            })
+            .bg(match theme.mode.is_dark() {
+                true => theme.muted,
+                false => theme.popover,
+            })
+            .child(self.editor.clone())
+            .child(
+                div()
+                    .px(cx.space(0.5))
+                    .pb(cx.space(0.5))
+                    .flex()
+                    .items_center()
+                    .gap(cx.space(0.35))
+                    .child(add)
+                    .child(model)
+                    .child(div().flex_1())
+                    .children(send),
+            )
+    }
+
+    fn model_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let label: SharedString = match self.model(cx) {
+            Some(choice) => describe(&choice, self.host(cx)).into(),
+            None => "Choose a model".into(),
+        };
+        Button::new("model")
+            .ghost()
+            .small()
+            .label(label)
+            .dropdown_caret(true)
+            .tooltip(tip("Choose the model", &commands::ChooseModel))
+            .on_click(cx.listener(|this, _, window, cx| this.toggle_models(window, cx)))
+    }
+
+    /// While the agent works, they say where a prompt goes.
+    fn send_buttons(&self, cx: &mut Context<Self>) -> Vec<Button> {
+        let has_prompt = !self.editor.read(cx).is_empty();
+        let send = |id: &'static str, when: When| {
+            Button::new(id)
+                .small()
+                .disabled(!has_prompt)
+                .on_click(cx.listener(move |this, _, _, cx| this.send_prompt(when, cx)))
+        };
+        let now = send("send", When::Now).primary();
+        let later = send("later", When::Later).outline();
+        if self.turn(cx).is_none() {
+            let icon = Icon::Send.in_button();
+            return vec![now.icon(icon).tooltip("Send  Enter")];
+        }
+        let stop = Button::new("stop")
+            .outline()
+            .small()
+            .icon(Icon::Stop.in_button())
+            .label(match (&self.stopping, &self.interrupting) {
+                (Some(_), _) => "Stopping…",
+                (None, Some(_)) => "Escape again to stop",
+                (None, None) => "Stop",
+            })
+            .disabled(self.stopping.is_some())
+            .tooltip("Stop the agent  Escape, twice")
+            .on_click(cx.listener(|this, _, _, cx| this.stop(cx)));
+        if !has_prompt {
+            return vec![stop];
+        }
+        let label = match self.is_asking(cx) {
+            true => "Send after the answer",
+            false => "Send now",
+        };
+        vec![
+            stop,
+            later.label("After this turn").tooltip(tip(
+                "The agent gets it when it's done",
+                &commands::SendLater,
+            )),
+            now.label(label)
+                .tooltip("The agent gets it at its next step  Enter"),
+        ]
+    }
+
+    pub fn browse_files(&mut self, cx: &mut Context<Self>) {
+        let paths = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some("Add".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = paths.await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| this.add_files(&paths, cx));
+        })
+        .detach();
+    }
+
+    fn add_files(&mut self, paths: &[PathBuf], cx: &mut Context<Self>) {
+        let files = paths.iter().map(|path| File {
+            path: path.to_string_lossy().into_owned(),
+            label: words::folder(path),
+        });
+        let files = files.collect();
+        self.editor
+            .update(cx, |editor, cx| editor.add_files(files, cx));
+    }
+
+    /// The user has dropped them somewhere in the session. A new one takes a folder as its place.
+    pub(super) fn take_files(
+        &mut self,
+        paths: &[PathBuf],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(start) = &self.start
+            && start.read(cx).folder().is_none()
+        {
+            if let Some(path) = paths.first() {
+                start.update(cx, |start, cx| start.take(path.clone(), cx));
+            }
+            return;
+        }
+        if self.can_write(cx) {
+            self.add_files(paths, cx);
+            self.focus_editor(window, cx);
+        }
+    }
+
+    /// Where the agent works, whether it's trusted there, and how much it has used.
+    pub(super) fn status_line(&self, cx: &mut Context<Self>) -> Div {
+        let folder = self.folder(cx).filter(|_| self.start.is_none());
+        let folder = folder.map(|folder| {
+            let whole = words::path(&folder, self.home.as_deref());
+            let short = words::short_path(whole.clone(), LONGEST_PATH);
+            let mut button = Button::new("folder").ghost().xsmall().label(short);
+            button = button.tooltip(format!("Open {whole}"));
+            button.on_click(commands::run(commands::OpenFolder))
+        });
+        let extra = self.extra(cx);
+        let trust = extra
+            .trusted
+            .map(|is_trusted| self.trust_button(is_trusted, cx));
+        let context = extra.context.map(|context| {
+            let share = context.used as f32 / context.limit.max(1) as f32;
+            let (used, limit) = (words::tokens(context.used), words::tokens(context.limit));
+            div()
+                .flex()
+                .items_center()
+                .gap(cx.space(0.45))
+                .child(meter(share, cx))
+                .child(format!("{used} of {limit} tokens"))
+        });
+        let cost = extra.cost.as_ref().map(kedge_transcript::words::cost);
+        div()
+            .w_full()
+            .h(cx.space(2.0))
+            .pt(cx.space(0.4))
+            .px(cx.space(0.3))
+            .flex()
+            .items_center()
+            .gap(cx.space(0.4))
+            .text_size(cx.smaller())
+            .text_color(cx.quiet())
+            .children(folder)
+            .children(trust)
+            .child(div().flex_1())
+            .children(context)
+            .children(cost.map(|cost| div().pl(cx.space(0.6)).child(cost)))
+    }
+
+    fn trust_button(&self, is_trusted: bool, cx: &Context<Self>) -> impl IntoElement + use<> {
+        let (icon, label) = match is_trusted {
+            true => (Icon::Shield, "Trusted"),
+            false => (Icon::ShieldOff, "Asks before changes"),
+        };
+        let this = cx.entity().downgrade();
+        Button::new("trust")
+            .ghost()
+            .xsmall()
+            .icon(icon.in_button())
+            .label(label)
+            .dropdown_menu(move |menu, _, _| {
+                let explain = match is_trusted {
+                    true => "The agent works in this folder without asking.",
+                    false => "The agent asks before every change and every command.",
+                };
+                let change = match is_trusted {
+                    true => "Ask me every time",
+                    false => "Trust this folder",
+                };
+                let this = this.clone();
+                let change = PopupMenuItem::new(change).on_click(move |_, _, cx| {
+                    let _ = this.update(cx, |this, cx| this.trust(!is_trusted, cx));
+                });
+                menu.label(explain).separator().item(change)
+            })
+    }
+
+    pub(super) fn trust(&mut self, is_trusted: bool, cx: &mut Context<Self>) {
+        let Some(folder) = self.folder(cx) else {
+            return;
+        };
+        let link = self.host(cx).link.clone();
+        self.try_to(async move { link.trust(&folder, is_trusted).await }, cx);
+    }
+}
+
+/// A model and how hard it thinks, in words.
+pub fn describe(choice: &ModelSelection, host: &host::Host) -> String {
+    let model = host.model(&choice.id);
+    let name = model.map_or(&choice.id, |model| &model.name);
+    match host::level(choice) {
+        Some(level) => format!("{name} · {level}"),
+        None => name.clone(),
+    }
+}
+
+/// How full something is.
+fn meter(share: f32, cx: &App) -> Div {
+    let theme = cx.theme();
+    let color = match share >= NEARLY_FULL {
+        true => theme.warning,
+        false => theme.muted_foreground,
+    };
+    let full = div()
+        .h_full()
+        .w(relative(share.clamp(0.0, 1.0)))
+        .rounded_full()
+        .bg(color);
+    div()
+        .w(cx.space(2.6))
+        .h(px(4.0))
+        .rounded_full()
+        .overflow_hidden()
+        .bg(theme.border)
+        .child(full)
+}

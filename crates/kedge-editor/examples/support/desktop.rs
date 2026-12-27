@@ -22,7 +22,7 @@ use windows_sys::Win32::{
             WaitForSingleObject,
         },
     },
-    UI::WindowsAndMessaging::{PostMessageW, WA_ACTIVE, WM_ACTIVATE},
+    UI::WindowsAndMessaging::{PostMessageW, WA_ACTIVE, WA_INACTIVE, WM_ACTIVATE},
 };
 
 const NAME: &str = "kedge-hidden";
@@ -119,6 +119,12 @@ pub fn handle(window: &gpui_kit::Window) -> HWND {
 #[allow(dead_code)]
 pub fn activate(window: &gpui_kit::Window) {
     unsafe { PostMessageW(handle(window), WM_ACTIVATE, WA_ACTIVE as WPARAM, 0) };
+}
+
+/// Tells a window that the user has gone to another one.
+#[allow(dead_code)]
+pub fn deactivate(window: &gpui_kit::Window) {
+    unsafe { PostMessageW(handle(window), WM_ACTIVATE, WA_INACTIVE as WPARAM, 0) };
 }
 
 /// As the desktop app does it, so that other programs don't hold up the window.

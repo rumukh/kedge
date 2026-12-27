@@ -71,12 +71,13 @@ A native agent harness that can extend itself while it runs, including its own U
 | `kedge-link` | How host and clients find each other and talk, and what every client needs |
 | `kedge-host` | The host program: runs the loop and serves clients over AHP |
 | `kedge-cli` | `kedge`, a small command-line client |
+| `kedge-desktop` | The desktop app: the window with sessions, conversation and prompt. Its view only exists on Windows so far |
 | `kedge-editor` | The prompt editor of the desktop app. Its view only exists on Windows so far |
-| `kedge-tests` | Tests of the whole with real processes, a scripted model and harmless tools |
 | `kedge-highlight` | Colours code, line by line. For the transcript and the prompt editor |
 | `kedge-transcript` | Everything that shows a conversation in the desktop app |
+| `kedge-tests` | Tests of the whole with real processes, a scripted model and harmless tools |
 
-The rest of the desktop app and the supervisor get their own crates later.
+The supervisor gets a crate of its own later.
 
 ## Rules the code must keep
 
@@ -279,12 +280,53 @@ This protects against mistakes and bad code. It doesn't contain a malicious agen
 
 ## Desktop app
 
+`kedge-desktop` is the window in which the user works all day: the list of sessions, the conversation and the prompt. It's a client like `kedge`. What it shows comes from a host. It only keeps what the window looked like, the settings and the drafts.
+
+**What the user sees:**
+
+- **The list says who needs something:** who waits for an answer, who has failed, who works and what's new. It's grouped by project or by time, and chats without a project have a group of their own. Rows only change places when a turn starts, so they don't jump while somebody reads.
+- **Now or later.** While the agent works, there are two buttons. With "Send now", it gets the prompt at its next step, and with "After this turn", it finishes first. What waits is above the prompt. There the user can change, move, start and remove it.
+- **A new session starts with its folder,** and then with the question whether the agent may work there without asking. The session only comes into being with its first prompt.
+- **One list has all commands and their keys.** Everything works without a mouse. A key that stops or allows something can't do it by accident: Escape has to come twice, and a question only takes an answer once the user has seen all of it.
+- **A problem is a sentence and says what to do,** mostly with a button for it: no connection, a host that doesn't start, nobody signed in, the download before the first use, a model or a folder that's gone, a full disk.
+- **Notifications** come a second after an agent is done, has failed or asks for something, and only if the window isn't active. They lead to the session and go away when the user comes back.
+- **After a restart, it's as it was:** the window, the session, the place in the conversation and the drafts.
+
+**How it works:**
+
+- **The view only draws.** What decides is plain Rust that needs no window, such as which rows the list has or what happens to a prompt. It's tested on every system.
+- **The UI thread never waits.** Each host has a connection on other threads. They read what it says and turn a chat into rows, so the UI thread only gets the result. Even letting go of a long chat happens elsewhere, because that alone could take 50 ms.
+- **A prompt is on the disk before it goes out,** with the ID that it keeps. If the app or the host ends in between, it's sent again, and the host takes it once. If the disk is full, the app says so and sends it all the same.
+- **Each open chat has a pane.** The twelve latest ones stay, so going back takes no time. All others come from the host again, their last ten turns first.
+- **A session belongs to a host,** and the code never assumes that there's only one. So sessions on other devices only need a connection to them.
+- **Room for extensions.** Panels go next to the conversation, not around it, and commands into the list of all commands.
+- **One look.** Colours, fonts and sizes are only in gpui-kit's theme, which the editor and the transcript use, too.
+- **One app for each folder of Kedge.** Another start only shows the window that's already there.
+- **Starting** takes about 440 ms until the first picture, and 550 ms at p95 with the PC half busy. About 290 ms of that is the graphics driver. NVIDIA's checks the signature of its own 100 MB in every new process, and nothing can be drawn before. After that come GPUI's own device (30 ms), the window (70 ms) and the first picture (20 ms). So the driver starts before everything else. Meanwhile, other threads connect to the host, read the drafts and start the parts of Windows that the window will need. What's left could only be saved by an app that stays in memory after its window was closed.
+- **Little to do costs little.** The cursor stops blinking after a while, as everywhere in Windows, because each blink draws the window anew. An idle app needs 59 MB and 1 % of a core. That's GPUI, which wakes each window at every refresh of the screen.
+- **Speed,** with 300 sessions, one of them with 800 MB, on a PC that was busy for 50 to 99 %. Opening a session takes 22 to 34 ms, 35 to 66 ms at p95. The large one takes 46 to 78 ms, 66 to 166 ms at p95. Switching takes 6 to 8 ms, up to 14 ms at p95. While a reply comes in, a key is in the window after 6 ms, 26 ms at p99. After the host was killed, everything works again within 1.7 s. All of this ends when the window has painted. Windows shows it one or two refreshes later.
+- **Tests use the app like a person,** with keys, a mouse, a real host and a scripted model. The window is on a desktop that Windows never shows, so they don't disturb anybody. `cargo test --release -p kedge-tests --test desktop -- measure` measures how long people wait.
+
 The typing test showed what GPUI needs on Windows to stay fast:
 
 - Ask Windows for a paint after every change. GPUI alone can stop showing frames while keys arrive ([gpui#126](https://github.com/zed-industries/gpui/issues/126)).
 - Run the UI process above normal priority.
 - Update the transcript about once per screen refresh, split long replies into several rows and reuse rows that didn't change.
-- Put extension panels next to the transcript, not around it.
+
+### Prompt editor
+
+`kedge-editor` is a component of its own. The description of the crate says how the app uses it.
+
+- **Markdown gets its looks while the user types, and stays Markdown.** The markup remains visible but quiet, so nothing jumps, and what's shown is what's sent. Characters that no editor shows are taken out of pasted text.
+- **Files, sessions, images and long pasted texts are chips.** The model gets them where the user has put them, and images in a size and format that every model can read.
+- **Nothing that was typed gets lost.** A sent prompt stays in the saved draft until the host has it. After a crash it's sent again with the same ID, which the host accepts only once. If it can't be sent, it goes back into the editor.
+- **Only what the user has seen is sent.** If something has joined the text by itself, such as a prompt that couldn't be sent, Enter asks first. If the agent gets a waiting prompt while the user is still changing it, the text stays apart from the draft and becomes a new prompt.
+- **The user never waits.** Lists, pasted content and images arrive in their place when they're ready, and typing goes on meanwhile. A prompt leaves when everything that belongs to it is there.
+- **Shortcuts work with every keyboard layout.** If a layout has other letters than Latin ones, the place of the key counts.
+- **Speed:** with 100,000 characters, it takes about 2 ms from a key press until the frame is ready for the GPU, p99 below 5 ms. In a single line of that length, it's about 4 ms, p99 below 8 ms. gpui-kit's own text area needs 31 to 41 ms, p99 up to 72 ms. While a reply streams, the editor adds about 1 ms to a frame, p99 about 2 ms. Those were release builds on a busy PC, see `examples/speed.rs`. How long it takes to the screen hasn't been measured yet on a PC with a graphics card.
+- **None of this needs the screen.** Pictures, measurements and tests with real keys use a desktop that Windows never shows.
+
+Still missing: moving selected text with the mouse, going through the text with a screen reader, and spell checking.
 
 ### Transcript
 
@@ -303,21 +345,6 @@ It gets the state of a chat and says what the user wants, such as an approval. I
 - **Extensions.** An open call consists of parts, such as a command, a diff or an output. What an extension draws will be one more kind of part.
 
 Highlighting is our own, too. It goes line by line and needs only a few bytes from the line before, so only what has changed is looked at again. It knows less about each language than a grammar would, but it takes about a microsecond per line, never stops at broken code, and has no dependencies.
-
-### Prompt editor
-
-`kedge-editor` is a component of its own. The description of the crate says how the app uses it.
-
-- **Markdown gets its looks while the user types, and stays Markdown.** The markup remains visible but quiet, so nothing jumps, and what's shown is what's sent. Characters that no editor shows are taken out of pasted text.
-- **Files, sessions, images and long pasted texts are chips.** The model gets them where the user has put them, and images in a size and format that every model can read.
-- **Nothing that was typed gets lost.** A sent prompt stays in the saved draft until the host has it. After a crash it's sent again with the same ID, which the host accepts only once. If it can't be sent, it goes back into the editor.
-- **Only what the user has seen is sent.** If something has joined the text by itself, such as a prompt that couldn't be sent, Enter asks first. If the agent gets a waiting prompt while the user is still changing it, the text stays apart from the draft and becomes a new prompt.
-- **The user never waits.** Lists, pasted content and images arrive in their place when they're ready, and typing goes on meanwhile. A prompt leaves when everything that belongs to it is there.
-- **Shortcuts work with every keyboard layout.** If a layout has other letters than Latin ones, the place of the key counts.
-- **Speed:** with 100,000 characters, it takes about 2 ms from a key press until the frame is ready for the GPU, p99 below 5 ms. In a single line of that length, it's about 4 ms, p99 below 8 ms. gpui-kit's own text area needs 31 to 41 ms, p99 up to 72 ms. While a reply streams, the editor adds about 1 ms to a frame, p99 about 2 ms. Those were release builds on a busy PC, see `examples/speed.rs`. How long it takes to the screen hasn't been measured yet on a PC with a graphics card.
-- **None of this needs the screen.** Pictures, measurements and tests with real keys use a desktop that Windows never shows.
-
-Still missing: moving selected text with the mouse, going through the text with a screen reader, and spell checking.
 
 ## Importing Copilot sessions
 
@@ -367,7 +394,7 @@ Measured with release builds on a 60 Hz display.
 | Switching between open sessions | p95 ≤ 50 ms |
 | Opening a converted session, including an 800 MB one | p95 ≤ 150 ms |
 | Opening a session that isn't converted yet | ≤ 1 s to its most recent part |
-| App start to typing, host already running | p95 ≤ 500 ms. At risk: in the test, the window alone took 630 ms on a busy machine |
+| App start to typing, host already running | p95 ≤ 500 ms. Not met on a busy PC, see [Desktop app](#desktop-app) |
 | Delay Kedge adds before a request leaves | p95 ≤ 20 ms |
 | Typical panel extension from save to live | p95 ≤ 2 s |
 | Controls usable after a host restart or network return | p95 ≤ 2 s |

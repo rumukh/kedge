@@ -4114,6 +4114,36 @@ dependencies = [
 ]
 
 [[package]]
+name = "kedge-desktop"
+version = "0.0.0"
+dependencies = [
+ "ahp",
+ "ahp-types",
+ "base64",
+ "bytes",
+ "embed-resource",
+ "futures-util",
+ "gpui-kit",
+ "ignore",
+ "image",
+ "jiff 0.2.46",
+ "kedge-core",
+ "kedge-editor",
+ "kedge-link",
+ "kedge-transcript",
+ "raw-window-handle",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+ "windows 0.62.2",
+ "windows-sys 0.101.0",
+]
+
+[[package]]
 name = "kedge-editor"
 version = "0.0.0"
 dependencies = [
@@ -4312,14 +4342,18 @@ dependencies = [
  "async-trait",
  "base64",
  "futures-util",
+ "gpui-kit",
  "kedge-cli",
  "kedge-core",
+ "kedge-desktop",
+ "kedge-editor",
  "kedge-extensions",
  "kedge-host",
  "kedge-instructions",
  "kedge-link",
  "kedge-tools",
  "portable-pty",
+ "raw-window-handle",
  "rusqlite",
  "rustix",
  "serde",

@@ -1,6 +1,10 @@
 //! A session in a list, and what the host saves with it.
 
-use std::{collections::BTreeMap, path::Path};
+use std::{
+    collections::BTreeMap,
+    fs,
+    path::{Path, PathBuf},
+};
 
 use ahp_types::{
     common::Uri,
@@ -109,12 +113,48 @@ pub fn status(status: Status, read: bool, archived: bool) -> u32 {
     bits.bits()
 }
 
-/// What a session in this folder belongs to.
+/// What a session in this folder belongs to: the main checkout of its Git repository, also if the
+/// agent works in another worktree. Without one, it's the folder itself. Asks the disk.
 pub fn project_of(folder: &Path) -> Project {
+    named(
+        folder
+            .ancestors()
+            .find_map(repository)
+            .as_deref()
+            .unwrap_or(folder),
+    )
+}
+
+fn named(folder: &Path) -> Project {
     let name = folder.file_name().unwrap_or(folder.as_os_str());
+    let name = name.to_string_lossy();
+    // A repository without a checkout is called like this.
+    let name = name
+        .strip_suffix(".git")
+        .filter(|name| !name.is_empty())
+        .unwrap_or(&name);
     Project {
         folder: folder.to_owned(),
-        name: name.to_string_lossy().into_owned(),
+        name: name.to_owned(),
+    }
+}
+
+/// The main checkout of the repository that has its files in this folder.
+fn repository(folder: &Path) -> Option<PathBuf> {
+    let git = folder.join(".git");
+    if git.is_dir() {
+        return Some(folder.to_owned());
+    }
+    // In other worktrees and in submodules, it's a file that says where the rest is.
+    let link = fs::read_to_string(&git).ok()?;
+    let own = folder.join(link.strip_prefix("gitdir:")?.trim());
+    let Ok(common) = fs::read_to_string(own.join("commondir")) else {
+        return Some(folder.to_owned());
+    };
+    let common = files::real_path(&own.join(common.trim())).ok()?;
+    match common.file_name() {
+        Some(name) if name == ".git" => common.parent().map(Path::to_owned),
+        _ => Some(common),
     }
 }
 
@@ -124,7 +164,9 @@ fn project(info: &SessionInfo, marks: &Marks, source: Option<&Source>) -> Option
     if project.is_none() && source.is_some_and(|source| source.is_chat) {
         return None;
     }
-    let project = project.unwrap_or_else(|| project_of(&info.folder));
+    // The list of all sessions shouldn't wait for the disk. When somebody opens this one, the
+    // host finds out.
+    let project = project.unwrap_or_else(|| named(&info.folder));
     // Nobody may know where another program has worked.
     let is_known = !project.folder.as_os_str().is_empty();
     is_known.then(|| ProjectInfo {
@@ -345,5 +387,47 @@ pub fn chat_summary(chat: &ChatState) -> ChatSummary {
         interactivity: chat.interactivity,
         provider: None,
         working_directories: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn all_worktrees_of_a_repository_are_one_project() {
+        let folder = tempfile::tempdir().unwrap();
+        let root = files::real_path(folder.path()).unwrap();
+        let write = |path: &str, text: &str| {
+            let path = root.join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, text).unwrap();
+        };
+        write("shop/src/main.rs", "");
+        write("shop/.git/worktrees/fix/commondir", "../..\n");
+        write("shop/.git/modules/lib/config", "");
+        write("shop/lib/.git", "gitdir: ../.git/modules/lib\n");
+        let own = root.join("shop/.git/worktrees/fix");
+        write("trees/fix/.git", &format!("gitdir: {}\n", own.display()));
+        write("bare.git/worktrees/a/commondir", "../..");
+        write("trees/a/.git", "gitdir: ../../bare.git/worktrees/a");
+        write("trees/broken/.git", "gitdir: ../../gone/worktrees/a");
+        write("notes/today.md", "");
+
+        for (place, project, name) in [
+            ("shop", "shop", "shop"),
+            ("shop/src", "shop", "shop"),
+            ("trees/fix", "shop", "shop"),
+            ("shop/lib", "shop/lib", "lib"),
+            ("trees/a", "bare.git", "bare"),
+            ("trees/broken", "trees/broken", "broken"),
+        ] {
+            let found = project_of(&root.join(place));
+            let expected = root.join(project.replace('/', std::path::MAIN_SEPARATOR_STR));
+            assert_eq!((found.folder, &*found.name), (expected, name), "{place}");
+        }
+        // The folder for temporary files may be in a repository.
+        let alone = project_of(&root.join("notes")).folder;
+        assert!(root.join("notes").starts_with(alone));
     }
 }

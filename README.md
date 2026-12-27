@@ -2,7 +2,7 @@
 
 A native, open-source agent harness that can extend itself while it runs.
 
-> **Status: pre-alpha.** There is nothing to install yet. The riskiest assumptions have been [tested](docs/gates.md), and the core is being built.
+> **Status: pre-alpha.** The desktop app works on Windows and the command line everywhere, but there is no installer yet. Extensions and remote control are being built.
 
 A kedge is a small anchor a boat uses to pull itself forward.
 
@@ -31,9 +31,26 @@ cargo test
 
 The program that checks and compiles extensions has a workspace of its own. `cargo test` builds it when it needs it. To build it yourself, run `cargo build` in `crates/kedge-builder`.
 
+## The desktop app
+
+So far, it only runs on Windows.
+
+```sh
+cargo build --release
+target\release\kedge-desktop
+```
+
+Keep `kedge-desktop`, `kedge-host` and `kedge-engine` in the same folder, and put `kedge-builder` from `crates/kedge-builder/target/release` there, too. The app starts the host by itself, and the host goes on when you close the window, so your agents do, too.
+
+- **Your Copilot sessions are already in the list,** and you can go on with them. Kedge makes a copy in the background and never changes Copilot's files.
+- **Ctrl+N** starts a session, **Ctrl+K** finds one, and **F1** shows all commands and their keys.
+- **While an agent works,** Enter gives it your prompt at its next step, and Alt+Enter after it's done. Escape, twice, stops it.
+- **Trust:** Kedge asks for each new folder whether the agent may work there without asking. Even then, it asks before things that can't be undone.
+- **Closing it is safe.** Drafts, sessions and your place in them are there again the next time.
+
 ## The command line
 
-The desktop app doesn't exist yet, but `kedge` can already do everything that it will do with sessions. Put `kedge`, `kedge-host` and `kedge-engine` from `target/release` into the same folder, and `kedge-builder` from `crates/kedge-builder/target/release`.
+`kedge` can do everything with sessions that the app can. Put it into the same folder as `kedge-host`.
 
 ```sh
 kedge                          # talk to an agent in this folder

@@ -32,7 +32,7 @@ use kedge_core::{
         ModelChoice, NoteReason, PartId, StretchReason, TurnEnd, TurnHead,
     },
     id::{ExecutionId, PromptId},
-    message::{CostUnit, Part, Usage, UserMessage},
+    message::{Cost, CostUnit, Part, Usage, UserMessage},
     time::Timestamp,
 };
 use kedge_extensions::plain_title;
@@ -262,14 +262,7 @@ fn usage(usage: &Usage, model: &str) -> Option<UsageInfo> {
         return None;
     }
     let count = |tokens: u64| i64::try_from(tokens).ok();
-    let cost = usage.cost.map(|cost| UsageExtra {
-        cost: extension::Cost {
-            nanos: cost.nanos,
-            unit: match cost.unit {
-                CostUnit::CopilotAiCredit => "copilot_ai_credit".into(),
-            },
-        },
-    });
+    let cost = usage.cost.map(|it| UsageExtra { cost: cost(it) });
     Some(UsageInfo {
         input_tokens: count(usage.input),
         output_tokens: count(usage.output),
@@ -277,6 +270,15 @@ fn usage(usage: &Usage, model: &str) -> Option<UsageInfo> {
         cache_read_tokens: count(usage.cache_read),
         meta: cost.as_ref().and_then(extension::to_meta),
     })
+}
+
+pub fn cost(cost: Cost) -> extension::Cost {
+    extension::Cost {
+        nanos: cost.nanos,
+        unit: match cost.unit {
+            CostUnit::CopilotAiCredit => "copilot_ai_credit".into(),
+        },
+    }
 }
 
 fn millis(time: Duration) -> i64 {

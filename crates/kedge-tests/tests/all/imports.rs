@@ -717,7 +717,9 @@ async fn go_on_elsewhere(rig: &Rig, talk: &Talk, gone: &Path, was_archived: bool
     let list = client.list().await;
     let listed = list.iter().find(|it| it.resource == talk.session).unwrap();
     assert_eq!(listed.working_directories, Some(vec![expected.clone()]));
-    assert_eq!(listed.project.as_ref().unwrap().uri, expected);
+    // The new folder is in the repository of the project.
+    let repository = files::uri(&files::real_path(&rig.project()).unwrap());
+    assert_eq!(listed.project.as_ref().unwrap().uri, repository);
     let told = |event: &Event| match event {
         Event::SessionChanged { session, changes } => {
             *session == talk.session && changes.working_directories == Some(vec![expected.clone()])
