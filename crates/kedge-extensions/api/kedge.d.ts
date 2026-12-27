@@ -445,6 +445,7 @@ declare module "kedge" {
   /** Wants an error with this in its message: `await assertThrows(() => call("add", {}), "text")`. */
   export function assertThrows(action: () => unknown, part?: string): Promise<void>;
 
+  /** With 0, it's a break. Without one, code can run for 250 ms until Kedge stops it. */
   export function sleep(milliseconds: number): Promise<void>;
 
   // --- How the types above work. There's nothing to use in here.

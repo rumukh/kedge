@@ -481,7 +481,7 @@ async fn speed_of_extensions() {
         change: ExtensionChange::TurnOff,
     };
     let _: ChangedTo = client.ask_host(CHANGE_EXTENSION, off).await.unwrap();
-    let mut times = Vec::new();
+    let (mut times, mut cold) = (Vec::new(), Vec::new());
     for _ in 0..20 {
         rig.kill_host();
         let start = Instant::now();
@@ -490,9 +490,16 @@ async fn speed_of_extensions() {
         other.follow_extensions().await;
         other.extension("todo-19", |_| true).await;
         times.push(start.elapsed());
+        other.open(&talk, Some(1)).await;
+        let start = Instant::now();
+        other.open_panel(&todos).await;
+        let is_there = |it: &Follower| it.mirror.panels.get(&todos)?.tree.as_ref().map(drop);
+        other.until("the panel", is_there).await;
+        cold.push(start.elapsed());
     }
     sum_up(
         "starting a host with 24 extensions, until there's a list",
         times,
     );
+    sum_up("opening a panel whose extension isn't running", cold);
 }

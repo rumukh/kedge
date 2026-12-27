@@ -79,7 +79,7 @@ async fn an_agent_adds_a_tool_and_a_panel_with_one_call() {
     session.file("todo.ts", include_str!("../../api/examples/todo.ts"));
     let begun = Instant::now();
     let published = session
-        .ok("kedge.publish", json!({ "file": "todo.ts" }))
+        .ok("kedge.publish", json!({ "path": "todo.ts" }))
         .await;
     println!("published in {:?}", begun.elapsed());
     let start = "Version 1 of todo is live. All its tests have passed (3).";
@@ -161,7 +161,7 @@ export default extension({
 });
 "#;
     session.file("wrong.ts", source);
-    let publish = json!({ "file": "wrong.ts" });
+    let publish = json!({ "path": "wrong.ts" });
     let problems = session.err("kedge.publish", publish.clone()).await;
     for expected in [
         "wasn't published",
@@ -208,7 +208,7 @@ export default extension({
     assert!(!problems.contains("is fine"), "{problems}");
     assert_eq!(world.extensions.list(), []);
     let problem = session
-        .err("kedge.publish", json!({ "file": "no.ts" }))
+        .err("kedge.publish", json!({ "path": "no.ts" }))
         .await;
     assert!(problem.starts_with("no.ts: "), "{problem}");
 }
@@ -269,7 +269,7 @@ async fn switching_off_doesnt_undo_what_was_going_on() {
 async fn a_version_that_hangs_goes_back_with_its_state() {
     let world = World::new();
     let session = world.session();
-    let publish = json!({ "file": "counter.ts" });
+    let publish = json!({ "path": "counter.ts" });
     session.file("counter.ts", &counter("v1"));
     session.ok("kedge.publish", publish.clone()).await;
     session.show("counter.main");
@@ -392,7 +392,7 @@ async fn without_a_good_version_an_extension_is_off_and_nobody_else_is_harmed() 
 async fn a_state_that_does_not_fit_is_found_before_it_goes_live() {
     let world = World::new();
     let session = world.session();
-    let publish = json!({ "file": "list.ts" });
+    let publish = json!({ "path": "list.ts" });
     let first = r#"
 import { extension, text } from "kedge";
 export default extension({
@@ -445,11 +445,11 @@ async fn nobodys_work_gets_lost() {
     let world = World::new();
     let (mine, theirs) = (world.session(), world.session());
     mine.file("a.ts", &counter("mine"));
-    mine.ok("kedge.publish", json!({ "file": "a.ts" })).await;
+    mine.ok("kedge.publish", json!({ "path": "a.ts" })).await;
 
     // Another agent has never seen it.
     theirs.file("b.ts", &counter("theirs"));
-    let publish = json!({ "file": "b.ts", "change": "says theirs" });
+    let publish = json!({ "path": "b.ts", "change": "says theirs" });
     let problem = theirs.err("kedge.publish", publish.clone()).await;
     assert!(
         problem.contains("already an extension called counter"),
@@ -464,7 +464,7 @@ async fn nobodys_work_gets_lost() {
 
     // The first one gets to know what has changed, and then its next try counts.
     mine.file("a.ts", &counter("mine again"));
-    let problem = mine.err("kedge.publish", json!({ "file": "a.ts" })).await;
+    let problem = mine.err("kedge.publish", json!({ "path": "a.ts" })).await;
     for expected in [
         "version 2 of counter that you haven't seen",
         "\"says theirs\"",
@@ -472,7 +472,7 @@ async fn nobodys_work_gets_lost() {
     ] {
         assert!(problem.contains(expected), "{expected}\n---\n{problem}");
     }
-    let published = mine.ok("kedge.publish", json!({ "file": "a.ts" })).await;
+    let published = mine.ok("kedge.publish", json!({ "path": "a.ts" })).await;
     assert!(published.starts_with("Version 3"), "{published}");
 
     // All versions are still there, and one step leads back.
@@ -690,7 +690,7 @@ export default extension({
     };
     let network = r#"network: { "api.example.com": "Gets the weather" }"#;
     session.file("net.ts", &source(network, "one"));
-    let file = json!({ "file": "net.ts", "change": "first" });
+    let file = json!({ "path": "net.ts", "change": "first" });
     let checked = session.check("kedge.publish", file.clone()).unwrap();
     assert_eq!(checked.title, "Add the extension net: first");
     let reason = checked.needs_approval.unwrap();
@@ -826,7 +826,7 @@ export default extension({
         assert!(problem.contains(untrusted), "{problem}");
     }
     session.file("x.ts", &counter("x"));
-    let checked = session.check("kedge.publish", json!({ "file": "x.ts" }));
+    let checked = session.check("kedge.publish", json!({ "path": "x.ts" }));
     let reason = checked.unwrap().needs_approval.unwrap();
     assert!(reason.starts_with(untrusted), "{reason}");
 
@@ -990,7 +990,7 @@ async fn an_agent_hears_about_tools_once() {
     let mine = change(&counter("mine"), "\"counter\"", "\"mine\"");
     session.file("mine.ts", &mine);
     session
-        .ok("kedge.publish", json!({ "file": "mine.ts" }))
+        .ok("kedge.publish", json!({ "path": "mine.ts" }))
         .await;
     assert_eq!(news("b").await, None);
 

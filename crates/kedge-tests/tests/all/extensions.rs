@@ -32,7 +32,7 @@ pub fn ext(tool: &str, arguments: Value) -> Step {
 }
 
 pub fn publish(file: &str) -> Step {
-    ext("kedge.publish", json!({ "file": file }))
+    ext("kedge.publish", json!({ "path": file }))
 }
 
 /// What the calls of a turn have returned.

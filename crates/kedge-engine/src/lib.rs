@@ -8,6 +8,7 @@ use std::{
     borrow::Cow,
     collections::BTreeMap,
     io::{self, stdin, stdout},
+    time::Duration,
 };
 
 use kedge_contain::inside;
@@ -92,15 +93,15 @@ pub fn answer(engine: &mut Option<Engine>, json: &str) -> Result<String, Failure
     serde_json::to_string(&reply).map_err(strange)
 }
 
-/// All tests together may take this many times as long as a single one.
-const MOST_TESTS_TIME: u32 = 10;
+/// After this, no other test begins.
+const ALL_TESTS_TIME: Duration = Duration::from_secs(10);
 
 fn test(javascript: &str, saved: &[Saved]) -> Result<Tested, Failure> {
     let mut tested = Tested::default();
     let (engine, _) = Engine::load(javascript)?;
-    let mut used = std::time::Duration::ZERO;
+    let mut used = Duration::ZERO;
     for name in engine.test_names()? {
-        if used > engine::TEST_TIME * MOST_TESTS_TIME {
+        if used > ALL_TESTS_TIME {
             tested.failed.push(FailedTest {
                 name,
                 thrown: Thrown {

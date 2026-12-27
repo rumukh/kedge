@@ -5,8 +5,11 @@ import { wish, write } from "kedge:live";
 import { clean } from "kedge:parts";
 
 /** From the engine, because JavaScript has no way to do this. */
-const { toBase64, fromBase64 } = globalThis.kedgeNative;
+const { toBase64, fromBase64, takeBreak } = globalThis.kedgeNative;
 delete globalThis.kedgeNative;
+
+/** The time until the engine stops the code begins again. Only for tests. */
+export { takeBreak };
 
 globalThis.console = {
   debug: write,

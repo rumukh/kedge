@@ -16,9 +16,9 @@ What isn't declared below doesn't exist: no DOM, no Node, no packages, no timers
 - **What can get long** belongs into `list` or `table`. Only their visible rows are drawn.
 - **What can't be undone** needs a `confirm`, or Kedge refuses to do it.
 - **Needs** are shown to the user before the extension goes live. Ask only for what it really uses, and give reasons that somebody understands who can't read the code.
-- **Tests** are worth it, because they find out what the types can't. Two or three that do what you or the user will do are enough. There's no network and there are no files in them, so say with `fake` what's there.
+- **Tests** are worth it, because they find out what the types can't. Two or three that do what you or the user will do are enough. There's no network and there are no files in them, so say with `fake` what's there. Handlers have the same limits as live, and a whole test has 5 s of computing.
 - **New versions** keep the state. Keep the names of tools and the IDs of buttons and fields, too. If the shape of the state changes, `migrate` makes the old one fit.
 
-Limits: 250 ms of computing without a break, 64 MB of memory, 1 MB for a state, 10 s for a hook, 10 minutes for a tool, 1 minute for a click or a command. If a version breaks one of them or crashes, Kedge goes back to the last one that worked and tells you why.
+Limits: 250 ms of computing without a break (`await sleep(0)` is one), 64 MB of memory, 1 MB for a state, 10 s for a hook, 10 minutes for a tool, 1 minute for a click or a command. If a version breaks one of them or crashes, Kedge goes back to the last one that worked and tells you why.
 
 `kedge.guide` with `{"example": "checks"}` shows an extension that uses programs, the network and a secret, and `{"example": "night"}` one with a theme and a hook that asks before a call.

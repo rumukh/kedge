@@ -215,7 +215,7 @@ Extensions can add agent tools, loop hooks, commands, panels, transcript rendere
 **Privileges.**
 
 - **Without a question,** an extension can compute, keep a state and read the files in the folder of a session. Everything else needs the user: servers, secrets, programs, other folders, changing files, and seeing what the user and the agents write.
-- **The question says what it adds up to.** Next to each privilege is the author's reason. Then Kedge says in its own words what all of them together make possible, such as "So it could send every file in the folders of your sessions to api.github.com."
+- **The question says what it adds up to.** Next to each privilege is the author's reason. Then Kedge says in its own words what all of them together make possible, such as "So it could send every file in the folders of your sessions to `api.github.com`." Whatever comes from the author is marked as such, so an extension can't speak for Kedge.
 - **Only new privileges lead to a question.** A later version that wants the same goes live without one, and the first question says so.
 - **Secrets** are entered by the user and stay in the host. An extension only has a placeholder for one, which the host replaces on the way to the server that the secret is for. Redirects only lead to servers that were approved.
 - **In a folder that isn't trusted,** tools of extensions ask first like all others, unless they only read.

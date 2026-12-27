@@ -111,7 +111,7 @@ static OWN_TOOLS: LazyLock<Vec<(Own, ExtensionTool)>> = LazyLock::new(|| {
             "Checks an extension, runs its tests and puts it live. Returns everything that's wrong \
              with it, or what the user sees now.",
             json!([
-                { "name": "file", "type": "string", "description": "The path of the TypeScript file" },
+                { "name": "path", "type": "string", "description": "The TypeScript file" },
                 { "name": "change", "type": "string", "optional": true,
                   "description": "What's new in this version, in a few words for the user" },
             ]),
@@ -164,9 +164,14 @@ impl Ext {
         Self {
             spec: ToolSpec {
                 name: "ext".into(),
-                description: "Uses a tool that an extension has added to Kedge. Extensions can \
-                              add, change and remove tools at any time. Without `tool`, this \
-                              lists the tools there are and the arguments they take."
+                // In a trial, small models said that they can't change Kedge until this told them.
+                description: "Extends Kedge, the program that you run in and that the user sees. \
+                              If they want something new there, such as a panel, a command, a \
+                              theme or a tool for you, call `kedge.guide` and write it. It's \
+                              live at once, while everything keeps running. This is also how you \
+                              use the tools that extensions have added. They can come and go at \
+                              any time. Without `tool`, this lists all of them with their \
+                              arguments."
                     .into(),
                 parameters: json!({
                     "type": "object",
@@ -569,7 +574,7 @@ impl Ext {
     }
 
     async fn prepare(&self, input: &Value, folder: &Path) -> Result<Arc<Prepared>, String> {
-        let file = text(input, "file");
+        let file = text(input, "path");
         let path = folder.join(file);
         let read = {
             let path = path.clone();
@@ -747,9 +752,15 @@ impl Ext {
             );
         }
         for (panel, content) in panels {
+            let mut specs = manifest.panels.iter();
+            let loads = specs.any(|spec| spec.name == *panel && spec.refresh.is_some());
+            let when = match loads {
+                true => "before it has loaded its data, which it does as soon as it opens",
+                false => "at the beginning",
+            };
             let _ = write!(
                 text,
-                "\n\nThe panel {panel} at the beginning, with IDs in parentheses:\n{content}"
+                "\n\nThe panel {panel} {when}, with IDs in parentheses:\n{content}"
             );
         }
         for theme in &manifest.themes {

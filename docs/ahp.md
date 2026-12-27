@@ -43,13 +43,13 @@ The code of [extensions](design.md#extensions) only runs in the host. Clients dr
 | `x-kedge/extensionSuggested` | An agent wants to show a panel or a theme to the user. It's an action without a place in the state, so a client that connects later doesn't get it |
 | `x-kedge-panel:/{extension}/{panel}/{session}`, `x-kedge/panelChanged` | A panel for a session, as a tree of building blocks. It's only drawn while a client has subscribed to it. After each change, the whole tree comes again |
 | `x-kedge/showRows` | Which rows of a list the user can see. Without this, a list has its first 100 |
-| `x-kedge/panelEvent` | A click, a changed field or something that was sent. Whatever has changed in the panel arrives before the answer |
+| `x-kedge/panelEvent` | A click, a changed field, something that was sent, or the wish to see what's new. Whatever has changed in the panel arrives before the answer |
 | `x-kedge/runCommand`, `x-kedge/render` | A command of an extension, and a block of code that one can draw |
 | `x-kedge/publishExtension`, `x-kedge/changeExtension`, `x-kedge/setSecret` | What `kedge extension` does: adding a version, going back, switching on and off, removing, and entering a secret |
 | `x-kedge/extensionVersions`, `x-kedge/extensionSource`, `x-kedge/extensionLog` | Everything about one of them |
 
 - **Requests that change something have an ID** and happen once, also if a client repeats them after a lost connection. That ends with the host: if it was restarted in the meantime, nobody knows, and the client has to say so instead of asking again.
-- **A question about privileges is a tool call like any other** that waits for approval. `question` in its details has each privilege with the author's reason, and what they add up to. Clients that don't know it show the same as text.
+- **A question about privileges is a tool call like any other** that waits for approval. `question` in its details has each privilege with the author's reason, and what they add up to. Clients that don't know it show the same as text. Names that the author has chosen are between backticks there, because a folder could be called like a sentence of Kedge.
 - **Something needs a yes first?** Then the answer to `x-kedge/panelEvent` and `x-kedge/runCommand` is an error with the question, and the client sends it again with `confirmed`.
 - **A prompt from an extension** has the origin `tool`, and its details say which one it was. Notes of extensions for the agent and news about extensions are system notifications of their own kinds.
 

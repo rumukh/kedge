@@ -34,9 +34,9 @@ const TO_BUILD: Patience = Patience {
     cpu: Duration::from_secs(20),
     total: Duration::from_secs(180),
 };
-/// The engine gives each test a second, and all of them ten.
+/// The engine gives each test five seconds, and after ten seconds, no other one begins.
 const TO_TEST: Patience = Patience {
-    cpu: Duration::from_secs(20),
+    cpu: Duration::from_secs(25),
     total: Duration::from_secs(180),
 };
 

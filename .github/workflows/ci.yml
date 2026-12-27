@@ -77,7 +77,8 @@ jobs:
           echo "${SHA256}  gitleaks.tar.gz" | sha256sum --check --quiet
           tar -xzf gitleaks.tar.gz -C "${RUNNER_TEMP}" gitleaks
           rm gitleaks.tar.gz
-          "${RUNNER_TEMP}/gitleaks" git --redact --no-banner .
+          # Only this branch. Without that, a finding in any other one would fail here, too.
+          "${RUNNER_TEMP}/gitleaks" git --redact --no-banner --verbose --log-opts=HEAD .
 
   # One system at a time. For all of them at once, cargo-deny would follow GPUI from Windows, where
   # Kedge uses it, into the parts that only its other systems need.

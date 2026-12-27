@@ -3,6 +3,7 @@
 //
 // Nothing gets out of here: `fake` answers instead of the host.
 
+import { takeBreak } from "kedge:globals";
 import {
   contextOf,
   describe,
@@ -138,12 +139,26 @@ function fakeWorld() {
     prompt: ({ text }) => void prompts.push(text),
     progress: () => undefined,
   };
-  return { fake, answer: (want) => world[want.want](want) };
+  // Live, everything that follows from an answer has its time for itself, too.
+  const answer = (want) => {
+    takeBreak();
+    return world[want.want](want);
+  };
+  return { fake, answer };
 }
 
 // --- What a test gets
 
 const session = { id: "test", folder: "/project" };
+
+/** Runs a handler with the same limit as live. */
+async function handle(run) {
+  takeBreak();
+  const result = await run();
+  settleStates();
+  takeBreak();
+  return result;
+}
 
 const find = (kind, record, name) => {
   const found = record?.[name];
@@ -179,8 +194,8 @@ function testPanel(name) {
     if (!part[event] && !isIgnored) {
       throw new Error(`"${id}" is a ${part.kind}, and nothing happens on "${event}".`);
     }
-    await part[event]?.(event === "submit" ? (typed.get(id) ?? part.value ?? "") : value);
-    settleStates();
+    const given = event === "submit" ? (typed.get(id) ?? part.value ?? "") : value;
+    await handle(() => part[event]?.(given));
     look();
   };
   look();
@@ -194,8 +209,7 @@ function testPanel(name) {
     select: (id, key) => act(id, "select", clean(key)),
     refresh: async () => {
       if (!panel.refresh) throw new Error(`The panel "${name}" has no \`refresh\`.`);
-      await panel.refresh.run(contextOf(session));
-      settleStates();
+      await handle(() => panel.refresh.run(contextOf(session)));
       look();
     },
   };
@@ -209,8 +223,7 @@ function testContext(fake) {
   const { sessionState, sharedState } = contextOf(session);
   const hook = (name) => async (event) => {
     const run = find("hook", definition.hooks, name);
-    const result = await run.call(definition.hooks, event, contextOf(session));
-    settleStates();
+    const result = await handle(() => run.call(definition.hooks, event, contextOf(session)));
     return result ?? undefined;
   };
   return {
@@ -219,14 +232,13 @@ function testContext(fake) {
     async call(name, input) {
       const tool = find("tool", definition.tools, name);
       // The agent sends JSON, so nothing else gets through.
-      const result = await tool.run(parse(stringify(input ?? {})), contextOf(session, more));
-      settleStates();
+      const given = parse(stringify(input ?? {}));
+      const result = await handle(() => tool.run(given, contextOf(session, more)));
       return outcomeOf(result).text;
     },
     async command(name, text = "") {
       const command = find("command", definition.commands, name);
-      const result = await command.run(text, contextOf(session, more));
-      settleStates();
+      const result = await handle(() => command.run(text, contextOf(session, more)));
       return result ?? undefined;
     },
     panel: testPanel,

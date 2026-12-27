@@ -30,7 +30,9 @@ const LOAD_TIME: Duration = Duration::from_secs(1);
 /// would notice it.
 const TURN_TIME: Duration = Duration::from_millis(250);
 
-pub const TEST_TIME: Duration = Duration::from_secs(1);
+/// For one test with everything that it calls. Each handler in there has [`TURN_TIME`], as it would
+/// have live.
+pub const TEST_TIME: Duration = Duration::from_secs(5);
 
 /// What QuickJS calls it.
 const OUT_OF_MEMORY: &str = "out of memory";
@@ -39,22 +41,57 @@ const OUT_OF_MEMORY: &str = "out of memory";
 /// good extension look stuck.
 #[derive(Default)]
 struct Clock {
-    allowed: Cell<Duration>,
-    stop_at: Cell<Duration>,
-    has_stopped: Cell<bool>,
+    /// Until the next break.
+    stretch: Limit,
+    /// With all breaks.
+    total: Limit,
+    /// Which of them is over.
+    stopped_by: Cell<Option<Over>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Over {
+    Stretch,
+    Total,
+}
+
+#[derive(Default)]
+struct Limit {
+    time: Cell<Duration>,
+    ends: Cell<Duration>,
+}
+
+impl Limit {
+    fn begin(&self, time: Duration) {
+        self.time.set(time);
+        self.ends.set(thread_cpu_time() + time);
+    }
+
+    fn is_over(&self, now: Duration) -> bool {
+        now > self.ends.get()
+    }
 }
 
 impl Clock {
-    fn allow(&self, time: Duration) {
-        self.allowed.set(time);
-        self.stop_at.set(thread_cpu_time() + time);
-        self.has_stopped.set(false);
+    fn allow(&self, stretch: Duration, total: Duration) {
+        self.stretch.begin(stretch);
+        self.total.begin(total);
+        self.stopped_by.set(None);
+    }
+
+    fn take_break(&self) {
+        self.stretch.begin(self.stretch.time.get());
     }
 
     fn is_over(&self) -> bool {
-        let is_over = thread_cpu_time() > self.stop_at.get();
-        self.has_stopped.set(self.has_stopped.get() || is_over);
-        is_over
+        let now = thread_cpu_time();
+        let over = match (self.stretch.is_over(now), self.total.is_over(now)) {
+            (true, _) => Over::Stretch,
+            (false, true) => Over::Total,
+            (false, false) => return false,
+        };
+        self.stopped_by.set(self.stopped_by.get().or(Some(over)));
+        true
     }
 }
 
@@ -78,7 +115,7 @@ impl Engine {
         runtime.set_memory_limit(MEMORY);
         runtime.set_max_stack_size(STACK);
         let clock = Rc::new(Clock::default());
-        clock.allow(LOAD_TIME);
+        clock.allow(LOAD_TIME, LOAD_TIME);
         let interrupt = clock.clone();
         runtime.set_interrupt_handler(Some(Box::new(move || interrupt.is_over())));
         runtime.set_loader(BuiltIn, BuiltIn);
@@ -104,7 +141,7 @@ impl Engine {
         let context = Context::full(&runtime).map_err(no_memory)?;
 
         let (manifest, obey, finish) = enter(&context, &clock, |ctx| {
-            install_native(ctx)?;
+            install_native(ctx, &clock)?;
             import(ctx, "kedge:globals")?;
             let (module, done) = Module::declare(ctx.clone(), EXTENSION, javascript)?.eval()?;
             drain(ctx)?;
@@ -136,7 +173,7 @@ impl Engine {
 
     /// Runs whatever follows from an order. Returns the reply. Both are JSON.
     pub fn obey(&self, order: &str) -> Result<String, Failure> {
-        self.clock.allow(TURN_TIME);
+        self.clock.allow(TURN_TIME, TURN_TIME);
         self.enter(|ctx| {
             let (obey, finish) = (self.obey.clone(), self.finish.clone());
             obey.restore(ctx)?.call::<_, ()>((order,))?;
@@ -159,7 +196,7 @@ impl Engine {
     }
 
     pub fn take_log(&self) -> Vec<String> {
-        self.clock.allow(TURN_TIME);
+        self.clock.allow(TURN_TIME, TURN_TIME);
         let taken = self.enter(|ctx| {
             let take: Function = import(ctx, "kedge:live")?.get("takeLog")?;
             take.call(())
@@ -174,7 +211,7 @@ impl Engine {
 
     /// Runs one test. `None` if it's fine. Each needs an engine that hasn't done anything else.
     pub fn run_test(&self, name: &str) -> Result<Option<Thrown>, Failure> {
-        self.clock.allow(TEST_TIME);
+        self.clock.allow(TURN_TIME, TEST_TIME);
         let thrown: Option<String> = self.enter(|ctx| {
             let run: Function = import(ctx, "kedge:tests")?.get("runTest")?;
             let promise: Promise = run.call((name,))?;
@@ -204,7 +241,7 @@ impl Engine {
 
     /// Draws all panels once, with these states or with fresh ones.
     pub fn draw_all(&self, saved: &[Saved]) -> Result<Vec<(String, Finish)>, Failure> {
-        self.clock.allow(TEST_TIME);
+        self.clock.allow(TURN_TIME, TEST_TIME);
         let saved = serde_json::to_string(saved).unwrap_or_default();
         let drawn: String = self.call_tests("drawAll", (saved,))?;
         let drawn: serde_json::Map<String, serde_json::Value> =
@@ -241,18 +278,27 @@ fn enter<T>(
 ) -> Result<T, Failure> {
     context.with(|ctx| match act(&ctx) {
         // If it was stopped in the middle of a promise, that only looks like a rejected one.
-        Ok(_) if clock.has_stopped.get() => Err(too_slow(clock, String::new())),
+        Ok(_) if let Some(over) = clock.stopped_by.get() => {
+            Err(too_slow(clock, over, String::new()))
+        }
         Ok(done) => Ok(done),
         Err(error) => Err(failure(&ctx, clock, error)),
     })
 }
 
-fn too_slow(clock: &Clock, stack: String) -> Failure {
-    let message = format!(
-        "It ran for more than {} ms without a break. If that's not an endless loop, do less at once, \
-         for example by keeping results in the state.",
-        clock.allowed.get().as_millis()
-    );
+fn too_slow(clock: &Clock, over: Over, stack: String) -> Failure {
+    let message = match over {
+        Over::Stretch => format!(
+            "It ran for more than {} ms without a break. If that's not an endless loop, do less at \
+             once: `await sleep(0)` is a break, and results can stay in the state.",
+            clock.stretch.time.get().as_millis()
+        ),
+        Over::Total => format!(
+            "This needs more than {} s of computing altogether. Test it with less, such as a \
+             smaller number or a shorter list.",
+            clock.total.time.get().as_secs()
+        ),
+    };
     Failure {
         kind: FailureKind::TooSlow,
         message,
@@ -283,8 +329,8 @@ fn failure(ctx: &Ctx, clock: &Clock, error: Error) -> Failure {
     let is_own = |line: &&str| line.contains("extension:");
     let stack: Vec<&str> = stack.lines().filter(is_own).map(str::trim).collect();
     let stack = stack.join("\n");
-    if clock.has_stopped.get() {
-        return too_slow(clock, stack);
+    if let Some(over) = clock.stopped_by.get() {
+        return too_slow(clock, over, stack);
     }
     if out_of_memory || message == format!("InternalError: {OUT_OF_MEMORY}") {
         return Failure {
@@ -324,8 +370,11 @@ fn drain(ctx: &Ctx) -> rquickjs::Result<()> {
 }
 
 /// What JavaScript has no way to do.
-fn install_native(ctx: &Ctx) -> rquickjs::Result<()> {
+fn install_native(ctx: &Ctx, clock: &Rc<Clock>) -> rquickjs::Result<()> {
     let native = Object::new(ctx.clone())?;
+    let clock = clock.clone();
+    let take_break = Function::new(ctx.clone(), move || clock.take_break())?;
+    native.set("takeBreak", take_break)?;
     let to = Function::new(ctx.clone(), |text: String| BASE64_STANDARD.encode(text))?;
     let from = Function::new(ctx.clone(), |text: String| {
         let bytes = BASE64_STANDARD.decode(text).unwrap_or_default();

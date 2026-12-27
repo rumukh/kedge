@@ -459,6 +459,43 @@ fn test(fields: &str, saved: Value) -> (u64, Vec<(String, String)>) {
 }
 
 #[test]
+fn a_test_has_the_limits_that_count_live() {
+    let (passed, failed) = test(
+        r#"
+        tools: {
+          short: { description: "A.", run() { work(150); return "Done."; } },
+          long: { description: "A.", async run() {
+            for (let part = 0; part < 6; part += 1) { work(100); await kedge.sleep(0); }
+            return "Done.";
+          } },
+          greedy: { description: "A.", run() { work(3_000); return "Done."; } },
+        },
+        tests: {
+          "each call has its own time": async ({ call }) => {
+            for (let time = 0; time < 4; time += 1) await call("short", {});
+          },
+          "with breaks": async ({ call }) => kedge.assertEqual(await call("long", {}), "Done."),
+          "without a break": async ({ call }) => { await call("greedy", {}); },
+          "for ever": async () => { while (true) { work(50); await kedge.sleep(0); } },
+        },
+      });
+      function work(milliseconds) {
+        const end = Date.now() + milliseconds;
+        while (Date.now() < end) {}
+      }
+      void ({"#,
+        json!([]),
+    );
+    assert_eq!(passed, 2, "{failed:?}");
+    assert_eq!(failed.len(), 2, "{failed:?}");
+    assert!(failed[0].1.contains("250 ms without a break"), "{failed:?}");
+    assert!(
+        failed[1].1.contains("5 s of computing altogether"),
+        "{failed:?}"
+    );
+}
+
+#[test]
 fn tests_run_alone_and_without_the_world() {
     let (passed, failed) = test(
         r#"
