@@ -52,11 +52,11 @@ fn editor_link(path: &Path, line: Option<u32>) -> String {
     format!("vscode://file{path}{line}")
 }
 
-#[cfg(test)]
+// The paths are those of Windows.
+#[cfg(all(test, windows))]
 mod tests {
     use super::*;
 
-    #[cfg(windows)]
     #[test]
     fn the_editor_gets_the_line_too() {
         let link = editor_link(Path::new(r"C:\my work\a.rs"), Some(7));

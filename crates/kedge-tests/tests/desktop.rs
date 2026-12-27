@@ -27,7 +27,6 @@ mod driver;
 #[allow(dead_code, clippy::precedence)]
 #[path = "../../../spikes/typing-streaming/crates/measure/src/marker.rs"]
 mod marker;
-#[cfg(windows)]
 #[path = "../../kedge-extensions/tests/all/programs.rs"]
 mod programs;
 #[allow(dead_code)]
