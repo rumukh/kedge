@@ -1264,6 +1264,18 @@ fn deciding_for_the_user() {
         kedge delete old                                        ## `kedge delete` deletes sessions with everything in them.
         kedge rm old older                                      ## deletes sessions
         kedge stop-host                                         ## stops what all agents are doing
+        kedge pair                                              ## `kedge pair` changes which other devices can use the agents.
+        kedge pair --view-only                                  ## changes which other devices
+        kedge pair 192.168.1.20 K7QF-3M9T-XW2B-8HNC             ## changes which other devices
+        kedge devices revoke laptop                             ## `kedge devices revoke` changes
+        kedge devices rights phone full                         ## changes which other devices
+        kedge --on server pair                                  ## changes which other devices
+        kedge --on server trust ~/x                             ## `kedge trust` lets agents do more
+        kedge --on=server approve last --call 12345678          ## `kedge approve` lets
+        kedge trust --on server .                               ## lets agents do more
+        kedge --json --on server prompt last -y "Go on"         ## lets agents do more
+        kedge --on server delete old                            ## deletes sessions
+        echo y | kedge --on server                              ## lets agents do more
     "#;
     let harmless = r#"
         kedge; kedge list; kedge status; kedge --help; kedge trust --help
@@ -1273,6 +1285,7 @@ fn deciding_for_the_user() {
         cargo run -p kedge-cli -- list; cargo test -p kedge-cli trust; cargo run
         cargo run -p other -- trust x; cargo run -- trust x
         git commit -m "kedge trust asks"
+        kedge devices; kedge --on server list; kedge --on pair status; kedge --on server devices --json
     "#;
     for language in [Language::Bash, Language::PowerShell] {
         must_ask(language, commands);

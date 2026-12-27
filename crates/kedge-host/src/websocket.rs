@@ -3,7 +3,8 @@
 //! Other local agent servers were taken over because they trusted everyone who could reach them:
 //! web pages in the user's browser, and any other program (CVE-2026-22812, CVE-2026-25253). So
 //! this one is off unless the user turns it on, it only listens on this machine, it wants a key,
-//! and it turns away browsers. They can't leave out the `Origin` header.
+//! and it turns away web pages. They can't leave out the `Origin` header, and they can't choose
+//! what's in it.
 
 use std::{
     fs, io,
@@ -34,6 +35,10 @@ use crate::{
     connection::{self, Who},
     host::Host,
 };
+
+/// VS Code's own window is a web page as well, but one that comes from its installation. No website
+/// can have this origin, and what extensions show in a window has another one, too.
+const VS_CODE: &str = "vscode-file://vscode-app";
 
 const LONGEST_HANDSHAKE: Duration = Duration::from_secs(10);
 
@@ -134,7 +139,8 @@ async fn welcome(stream: TcpStream, key: &Key) -> Option<WebSocketStream<TcpStre
 
 fn check(request: &Request, key: &Key) -> Result<(), (StatusCode, &'static str)> {
     let header = |name| request.headers().get(name).map(|value| value.to_str());
-    if request.headers().contains_key(header::ORIGIN) {
+    let mut origins = request.headers().get_all(header::ORIGIN).iter();
+    if !origins.all(|origin| origin == VS_CODE) {
         return Err((StatusCode::FORBIDDEN, "Web pages can't use this."));
     }
     // A page could give this machine a name of its own, but not this one.
@@ -147,9 +153,10 @@ fn check(request: &Request, key: &Key) -> Result<(), (StatusCode, &'static str)>
     }
     let bearer = header(header::AUTHORIZATION).and_then(Result::ok);
     let bearer = bearer.and_then(|value| value.strip_prefix("Bearer "));
-    // Some clients can only be given an address.
+    // Some clients can only be given an address. VS Code says `tkn`.
     let pairs = request.uri().query().unwrap_or_default().split('&');
-    let in_address = pairs.filter_map(|pair| pair.strip_prefix("key="));
+    let pairs = pairs.filter_map(|pair| pair.split_once('='));
+    let in_address = pairs.filter_map(|(name, key)| matches!(name, "key" | "tkn").then_some(key));
     match bearer.into_iter().chain(in_address).any(|it| key.is(it)) {
         true => Ok(()),
         false => Err((StatusCode::UNAUTHORIZED, "The key is missing or wrong.")),
@@ -180,16 +187,29 @@ mod tests {
         assert_eq!(answer("/", &[host, right]), None);
         assert_eq!(answer("/", &[("Host", "localhost:4242"), right]), None);
         assert_eq!(answer(&format!("/?a=b&key={key}"), &[host]), None);
+        let vs_code = ("Origin", "vscode-file://vscode-app");
+        assert_eq!(answer(&format!("/?tkn={key}"), &[host, vs_code]), None);
 
         let wrong = Some(StatusCode::UNAUTHORIZED);
         assert_eq!(answer("/", &[host]), wrong);
         assert_eq!(answer("/?key=", &[host]), wrong);
         assert_eq!(answer("/", &[host, ("Authorization", "Bearer kkk")]), wrong);
+        assert_eq!(answer("/?tkn=k", &[host, vs_code]), wrong);
 
         let forbidden = Some(StatusCode::FORBIDDEN);
         let page = ("Origin", "https://example.com");
         assert_eq!(answer("/", &[host, right, page]), forbidden);
         assert_eq!(answer("/", &[host, right, ("Origin", "null")]), forbidden);
+        assert_eq!(answer("/", &[host, right, vs_code, page]), forbidden);
+        for other in [
+            "vscode-webview://0cc4d6e1-8b1c-4f0e-9d0c-1f7b1c9f0a5e",
+            "vscode-file://vscode-app.example.com",
+            "vscode-file://evil.example",
+            "https://vscode-app",
+        ] {
+            let other = answer("/", &[host, right, ("Origin", other)]);
+            assert_eq!(other, forbidden);
+        }
         assert_eq!(
             answer("/", &[("Host", "evil.example:4242"), right]),
             forbidden
