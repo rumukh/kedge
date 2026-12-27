@@ -148,8 +148,8 @@ fn import_all(importer: &Importer, wishes: &Wishes, news: &mut impl FnMut(News))
         match result {
             Ok(Ok(imported)) => news(News::Imported { session, imported }),
             Ok(Err(ImportError::Stopped)) => return,
-            // It's tried again the next time.
-            Ok(Err(ImportError::InUse)) => {}
+            // It's tried again the next time. Or it's gone by now, and nobody misses it.
+            Ok(Err(ImportError::InUse | ImportError::NotFound)) => {}
             Ok(Err(error)) => news(News::Failed {
                 session: Some(session),
                 problem: error.to_string(),

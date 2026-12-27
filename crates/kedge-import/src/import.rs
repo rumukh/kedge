@@ -55,7 +55,8 @@ const REPORT: Duration = Duration::from_millis(100);
 const WORK: Duration = Duration::from_millis(10);
 const LONGEST_REST: Duration = Duration::from_millis(100);
 
-/// What an import leaves for the next one, in the file of the session.
+/// What an import leaves for the next one, in the file of the session. All versions have to be
+/// able to read this, except for the state.
 #[derive(Serialize, Deserialize)]
 struct Saved {
     version: u32,
@@ -63,7 +64,15 @@ struct Saved {
     /// The number of the first record that's only true for now, and of the last one of all.
     tail: i64,
     last: i64,
-    state: State,
+    state: Value,
+}
+
+impl Saved {
+    /// `None` if it's from another version.
+    fn state(&self) -> Option<State> {
+        let state = State::deserialize(&self.state);
+        state.ok().filter(|_| self.version == VERSION)
+    }
 }
 
 /// The same for the conversation with a sub-agent.
@@ -120,21 +129,23 @@ impl Task<'_> {
                 // It has nothing to do with Copilot.
                 continue;
             };
-            let Ok(saved) = Saved::deserialize(Value::Object(saved)) else {
-                // A newer version of Kedge knows better.
-                return Err(ImportError::Newer);
-            };
+            // A newer version of Kedge knows better.
+            let saved = Saved::deserialize(Value::Object(saved)).ok();
+            let saved = saved.filter(|saved| saved.version <= VERSION);
+            let saved = saved.ok_or(ImportError::Newer)?;
+            let state = saved.state();
             let model = match session.since(saved.last)? {
                 Since::Nothing => None,
                 Since::Model(model) => Some(model),
-                Since::More if self.has_news(&saved, &journal, pace)? => continue,
-                Since::More => return Ok(target.unchanged(&saved.state)),
+                Since::More if self.has_news(&saved, state, &journal, pace)? => continue,
+                Since::More => return target.unchanged(&session),
             };
             let lines = Lines::from(journal.clone(), &saved.bookmark)?;
-            let Some(lines) = lines.filter(|_| saved.version == VERSION) else {
+            let Some((lines, state)) = lines.zip(state) else {
                 return self.import_again(&import, &target, session, journal, model, pace);
             };
-            return self.go_on(&import, &target, session, lines, saved, model, pace);
+            let tail = saved.tail;
+            return self.go_on(&import, &target, session, lines, (state, tail), model, pace);
         }
         Err(ImportError::NotFound)
     }
@@ -147,22 +158,24 @@ impl Task<'_> {
         target: &Target,
         mut session: Recording<'_>,
         mut lines: Lines,
-        saved: Saved,
+        (state, tail): (State, i64),
         model: Option<ModelChoice>,
         pace: &mut Pace<'_>,
     ) -> Result<Imported, ImportError> {
         let before = session.info()?.unwrap_or_else(|| self.info(target));
         let known = Source::of(&before);
-        session.take_back(saved.tail)?;
-        let events = saved.state.events;
-        let mut converter = self.converter(saved.state);
+        session.take_back(tail)?;
+        let events = state.events;
+        let mut converter = self.converter(state);
         let mut writer = Writer::new(self.store, import, session);
         read_all(&mut lines, &mut converter, &mut writer, pace)?;
         let is_same = known.is_some_and(|known| known.title == self.listed.title);
-        if converter.state.events == events && is_same {
-            return Ok(target.unchanged(&converter.state));
-        }
-        let what = What::Updated;
+        // Without any news, only the stamp isn't the same. If it stayed as it is, somebody would
+        // look into the log again and again.
+        let what = match converter.state.events == events && is_same {
+            true => What::Unchanged,
+            false => What::Updated,
+        };
         self.finish(target, writer, converter, &lines, Some(before), model, what)
     }
 
@@ -249,13 +262,18 @@ impl Task<'_> {
     fn has_news(
         &self,
         saved: &Saved,
+        state: Option<State>,
         journal: &Journal,
         pace: &mut Pace<'_>,
     ) -> Result<bool, ImportError> {
         let Some(mut lines) = Lines::from(journal.clone(), &saved.bookmark)? else {
             return Ok(true);
         };
-        let mut converter = self.converter(saved.state.clone());
+        let Some(state) = state else {
+            // This version can't tell what the new lines mean.
+            return Ok(lines.progress() < lines.size());
+        };
+        let mut converter = self.converter(state);
         let mut news = News(false);
         read_all(&mut lines, &mut converter, &mut news, pace)?;
 
@@ -382,7 +400,7 @@ impl Task<'_> {
             bookmark: lines.bookmark(),
             tail,
             last: session.last()?,
-            state: converter.state,
+            state: json!(converter.state),
         };
         session.finish(&info, &json!(saved))?;
         Ok(Imported {
@@ -456,12 +474,13 @@ struct Target {
 }
 
 impl Target {
-    fn unchanged(&self, state: &State) -> Imported {
-        Imported {
+    fn unchanged(&self, session: &Recording<'_>) -> Result<Imported, ImportError> {
+        let source = session.info()?.and_then(|info| Source::of(&info));
+        Ok(Imported {
             session: self.id,
             what: What::Unchanged,
-            totals: state.sum_up(),
-        }
+            totals: source.map(|source| source.totals).unwrap_or_default(),
+        })
     }
 }
 

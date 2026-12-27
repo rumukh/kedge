@@ -283,8 +283,10 @@ impl Importer {
         }
     }
 
-    /// The user doesn't want this session in Kedge, or wants it back. For a session that the user
-    /// deletes in Kedge, because otherwise the next import would bring it back.
+    /// The user doesn't want this session in Kedge, or wants it back.
+    ///
+    /// Has to be called before an imported session is deleted from the store. Otherwise the next
+    /// import would bring it back.
     pub fn leave_out(&self, id: SessionId, is_left_out: bool) -> Result<(), ImportError> {
         let name = match self.source(id)? {
             Some(source) => source.name,

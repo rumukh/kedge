@@ -464,6 +464,49 @@ fn what_earlier_versions_have_left_is_understood() {
     assert!(versions > 0);
 }
 
+/// Another version may understand more of a log, or remember something else.
+#[test]
+fn an_import_of_another_version_is_replaced_or_left_alone() {
+    let copilot = Copilot::new();
+    let mut log = copilot.session(1);
+    write_everything(&mut log);
+    let at_once = Kedge::new(&copilot);
+    at_once.import(log.id).unwrap();
+    // As if this version of Kedge had never imported it.
+    let as_from = |version: u32| {
+        let kedge = Kedge::new(&copilot);
+        kedge.import(log.id).unwrap();
+        let Kedge {
+            folder,
+            store,
+            importer,
+        } = kedge;
+        drop((store, importer));
+        let own = folder.path().join(format!("sessions/{}.db", log.id));
+        let db = Connection::open(own).unwrap();
+        let sql = "UPDATE info SET value = json_set(value, '$.version', ?1, '$.state', 'other')
+            WHERE key IN ('import', 'extra:import')";
+        assert_eq!(db.execute(sql, [version]).unwrap(), 2);
+        drop(db);
+        // It's rebuilt from the sessions.
+        fs::remove_file(folder.path().join("index.db")).unwrap();
+        Kedge::start(folder, &copilot)
+    };
+    let state = |kedge: &Kedge| kedge.importer.list().unwrap().sessions[0].state.clone();
+
+    let kedge = as_from(0);
+    assert_eq!(state(&kedge), FoundState::Outdated);
+    assert_eq!(kedge.import(log.id).unwrap().what, What::Updated);
+    assert_same(&kedge, &at_once, "");
+
+    let kedge = as_from(99);
+    assert_eq!(state(&kedge), FoundState::Imported);
+    assert_eq!(kedge.import(log.id).unwrap().what, What::Unchanged);
+    let shown = kedge.show(log.id);
+    log.prompt("New");
+    assert!(matches!(kedge.import(log.id), Err(ImportError::Newer)));
+    assert_eq!(kedge.show(log.id), shown);
+}
 /// Everything before the first sub-agent has said what it found.
 fn first_part(text: &[u8]) -> &[u8] {
     let is_it = |line: &&[u8]| line.windows(9).any(|part| part == b"No bugs.\"");

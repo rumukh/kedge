@@ -169,9 +169,9 @@ impl Source {
         Self::deserialize(info.extra.get(Self::KEY)?).ok()
     }
 
-    /// Whether there's nothing new since then.
+    /// Whether there's nothing new since then. A newer version of Kedge knew at least as much.
     fn is_up_to_date(&self, listed: &Listed) -> bool {
-        self.version == import::VERSION && self.stamp == listed.stamp && self.title == listed.title
+        self.version >= import::VERSION && self.stamp == listed.stamp && self.title == listed.title
     }
 }
 
