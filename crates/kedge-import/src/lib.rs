@@ -94,6 +94,8 @@ pub struct Found {
     pub is_archived: bool,
     /// `None` if nobody knows one.
     pub project: Option<Project>,
+    /// It never had one. Its folder is only for this session, somewhere in Copilot's own.
+    pub is_chat: bool,
     pub client: Client,
     /// The size of its log, in bytes.
     pub size: u64,
@@ -174,6 +176,9 @@ pub struct Source {
     pub is_archived: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project: Option<Project>,
+    /// See [`Found::is_chat`].
+    #[serde(default)]
+    pub is_chat: bool,
     /// Zero, unless the user went on with a session in both programs. Then this is the number of
     /// the copy.
     #[serde(default)]

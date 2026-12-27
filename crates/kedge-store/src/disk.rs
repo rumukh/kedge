@@ -84,10 +84,12 @@ fn try_open(path: &Path, flags: OpenFlags, safety: Safety) -> Result<Connection,
     }
     db.busy_timeout(Duration::from_secs(5))?;
     // The small cache is for the many sessions that can be open at once. The system caches the
-    // files anyway.
+    // files anyway. What SQLite only needs for a moment stays in memory, because it would put it
+    // into the user's temporary folder.
     db.execute_batch(
         "PRAGMA journal_mode = WAL;
          PRAGMA cache_size = -500;
+         PRAGMA temp_store = MEMORY;
          PRAGMA synchronous = FULL;
          PRAGMA fullfsync = ON;
          PRAGMA checkpoint_fullfsync = ON;
@@ -103,6 +105,7 @@ const UNFINISHED: &str = "
     PRAGMA journal_mode = OFF;
     PRAGMA synchronous = OFF;
     PRAGMA cache_size = -4000;
+    PRAGMA temp_store = MEMORY;
     PRAGMA trusted_schema = OFF;
 ";
 

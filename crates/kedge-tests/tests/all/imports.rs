@@ -1,6 +1,7 @@
 //! Sessions of GitHub Copilot, from a made-up folder of its own programs.
 
 use std::{
+    collections::HashSet,
     fs,
     path::Path,
     time::{Duration, Instant},
@@ -17,13 +18,16 @@ use kedge_link::{
     },
     files,
 };
-use kedge_tests::script::{prompt, say};
+use kedge_tests::{
+    LINGER,
+    script::{prompt, say},
+};
 use serde_json::{Value, json};
 use tokio::time::timeout;
 
 use crate::{
     copilot::{Copilot, Log},
-    rig::{Follower, Rig, Talk, calls, eventually, text},
+    rig::{Follower, Proxy, Rig, Talk, calls, eventually, text},
 };
 
 /// The setting. If it's off, a session is only imported when somebody opens it.
@@ -113,9 +117,11 @@ impl Follower {
     /// Whoever was here early has to see the same as somebody who comes now.
     async fn assert_up_to_date(&mut self, rig: &Rig, talk: &Talk) {
         fn session(it: &Follower, talk: &Talk) -> Value {
-            let mut session = json!(it.session(talk));
-            // AHP has no action that tells clients about these.
-            session["status"].take();
+            let state = it.session(talk);
+            let mut session = json!(state);
+            // AHP has no action that tells clients about the rest of these.
+            let known = SessionStatus::IsRead | SessionStatus::IsArchived;
+            session["status"] = json!(state.status & known.bits());
             session["project"].take();
             session
         }
@@ -146,7 +152,7 @@ async fn all_sessions_are_in_the_list_before_they_are_imported() {
     let copilot = Copilot::new();
     let rig = Rig::with_copilot(copilot.home());
     rig.set(&json!({ ONLY_WHEN_OPENED: false }));
-    let mut logs = [1, 2, 3].map(|number| new_log(&copilot, &rig, number));
+    let mut logs = [1, 2, 3, 4].map(|number| new_log(&copilot, &rig, number));
     logs.iter_mut().for_each(|log| log.prompt("Hi"));
     let app = copilot.database();
     let sql = format!(
@@ -159,22 +165,38 @@ async fn all_sessions_are_in_the_list_before_they_are_imported() {
         "client_name: github/autopilot",
     )
     .unwrap();
+    let chat = copilot.home().join("chats/2026-01-01/a-chat");
+    fs::write(
+        logs[3].folder.join("workspace.yaml"),
+        format!("cwd: {}\nname: A chat", chat.display()),
+    )
+    .unwrap();
     rig.start_host();
     let mut client = rig.client().await;
     let own = client.new_session(&rig).await;
 
     let list = client.list().await;
     let find = |talk: &Talk| list.iter().find(|it| it.resource == talk.session).unwrap();
-    assert_eq!(list.len(), 4);
-    let [first, second, third] = logs.each_ref().map(|log| find(&talk_of(log)));
+    assert_eq!(list.len(), 5);
+    let [first, second, third, fourth] = logs.each_ref().map(|log| find(&talk_of(log)));
     assert_eq!(
-        [first, second, third].map(|it| it.title.as_str()),
-        ["Session 1", "From the app", "Session from Copilot"]
+        [first, second, third, fourth].map(|it| it.title.as_str()),
+        [
+            "Session 1",
+            "From the app",
+            "Session from Copilot",
+            "A chat"
+        ]
     );
     let folder = files::uri(&rig.project());
     assert_eq!(first.working_directories, Some(vec![folder.clone()]));
     assert_eq!(first.project.as_ref().unwrap().uri, folder);
     assert_eq!(third.working_directories, None);
+    // Each of these has a folder of its own, which doesn't say what it's about.
+    let is_chat = |it: &SessionSummary| {
+        it.project.is_none() && it.working_directories == Some(vec![files::uri(&chat)])
+    };
+    assert!(is_chat(fourth), "{fourth:?}");
     let has = |it: &SessionSummary, bit| SessionStatus(it.status).contains(bit);
     let is_archived = |it| has(it, SessionStatus::IsArchived);
     assert_eq!(
@@ -197,7 +219,7 @@ async fn all_sessions_are_in_the_list_before_they_are_imported() {
     assert_eq!(import_of(third), expected(ImportClient::Desktop));
     assert_eq!(extra(find(&own).meta.as_ref()).import, None);
     let root = client.mirror.root.as_ref().unwrap();
-    assert_eq!(root.active_sessions, Some(4));
+    assert_eq!(root.active_sessions, Some(5));
 
     // Only the one that somebody opens gets into Kedge.
     client.open_all(&talk_of(&logs[0])).await;
@@ -208,16 +230,20 @@ async fn all_sessions_are_in_the_list_before_they_are_imported() {
     };
     assert!(!import_of(find(&logs[0])).is_coming);
     assert!(import_of(find(&logs[1])).is_coming);
-    assert_eq!((list.len(), client.import(false).await.new), (4, 0));
+    assert_eq!((list.len(), client.import(false).await.new), (5, 0));
     let report = client.import(true).await;
-    assert_eq!((report.sessions, report.new, report.updated), (3, 2, 0));
+    assert_eq!((report.sessions, report.new, report.updated), (4, 3, 0));
     assert_eq!(report.problems, []);
     let list = client.list().await;
     let coming = list.iter().filter(|it| {
         let import = extra(it.meta.as_ref()).import;
         import.is_some_and(|import| import.is_coming)
     });
-    assert_eq!((list.len(), coming.count()), (4, 0));
+    assert_eq!((list.len(), coming.count()), (5, 0));
+    let chat = list
+        .iter()
+        .find(|it| it.resource == talk_of(&logs[3]).session);
+    assert!(is_chat(chat.unwrap()));
     let last = list
         .iter()
         .find(|it| it.resource == talk_of(&logs[2]).session);
@@ -330,7 +356,7 @@ async fn a_large_session_shows_its_end_first() {
     assert_eq!(text(&answer), "Here.");
 
     let chat = client.chat(&talk);
-    assert_eq!(chat.turns.len(), 23);
+    assert_eq!((chat.turns.len(), &chat.turns_next_cursor), (23, &None));
     let same = &chat.turns[20..22];
     assert_eq!(same, early.turns, "they're still the same");
     let replaced = client.events.iter().any(|event| match event {
@@ -341,6 +367,138 @@ async fn a_large_session_shows_its_end_first() {
     client.assert_up_to_date(&rig, &talk).await;
     other.end_of(&talk, "next").await;
     other.assert_up_to_date(&rig, &talk).await;
+    let mut late = rig.client().await;
+    late.open(&talk, None).await;
+    let chat = late.chat(&talk);
+    assert_eq!((chat.turns.len(), &chat.turns_next_cursor), (23, &None));
+}
+
+/// Somebody looks at another session while one is still coming, and then comes back to it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_can_come_back_while_a_session_is_coming() {
+    let copilot = Copilot::new();
+    let rig = Rig::with_copilot(copilot.home());
+    rig.set(&json!({ ONLY_WHEN_OPENED: false }));
+    let mut log = new_log(&copilot, &rig, 1);
+    write_a_lot(&mut log);
+    log.prompt("Hi");
+    rig.start_host();
+    let mut client = rig.client().await;
+    let talk = talk_of(&log);
+    client.open(&talk, Some(1)).await;
+    assert!(client.is_coming(&talk));
+    let next = prompt("Next", &[say("Here.")]);
+    let come_back = async {
+        for channel in [&talk.session, &talk.chat] {
+            client.client.unsubscribe(channel);
+            client.client.subscribe(channel, Some(1)).await.unwrap();
+        }
+    };
+    let (prompted, ()) = tokio::join!(client.prompt(&talk, "next", &next), come_back);
+    prompted.unwrap();
+    assert_eq!(text(&client.end_of(&talk, "next").await), "Here.");
+    client.assert_up_to_date(&rig, &talk).await;
+}
+
+/// A session is closed when nobody needs it. If it's imported again after that, those who come
+/// back later still have to learn what's new.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_that_was_away_learns_what_an_import_has_changed() {
+    let copilot = Copilot::new();
+    let rig = Rig::with_copilot(copilot.home());
+    let mut log = new_log(&copilot, &rig, 1);
+    log.prompt("One");
+    rig.start_host_with(&[(LINGER, "100")]);
+    let client = rig.client().await;
+    let proxy = Proxy::new(&rig).await;
+    let mut away = Follower::connect(proxy.options(&rig)).await;
+    let talk = talk_of(&log);
+    away.open_all(&talk).await;
+    proxy.close();
+    until_closed(&rig).await;
+    log.prompt("Two");
+    assert_eq!(client.import(false).await.updated, 1);
+    proxy.open();
+    let has_both = |it: &Follower| {
+        let chat = it.mirror.chats.get(&talk.chat)?;
+        (prompts(chat) == ["One", "Two"]).then_some(())
+    };
+    away.until("what's new", has_both).await;
+    away.assert_up_to_date(&rig, &talk).await;
+}
+
+async fn until_closed(rig: &Rig) {
+    let is_closed = async || rig.log().contains("closed a session").then_some(());
+    eventually("the end of the session", is_closed).await;
+}
+
+/// Clients have already seen the end of a session when its import fails. If another one works
+/// later, everybody gets the rest, wherever they were in the meantime.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_import_can_work_later() {
+    let copilot = Copilot::new();
+    let rig = Rig::with_copilot(copilot.home());
+    rig.set(&json!({ ONLY_WHEN_OPENED: false }));
+    let mut log = new_log(&copilot, &rig, 1);
+    write_a_lot(&mut log);
+    log.prompt("Hi");
+    rig.start_host();
+    let mut client = rig.client().await;
+    let proxy = Proxy::new(&rig).await;
+    let mut away = Follower::connect(proxy.options(&rig)).await;
+    let talk = talk_of(&log);
+    // Nothing can be saved there.
+    let obstacle = rig.file_of(&talk);
+    fs::create_dir_all(&obstacle).unwrap();
+    for client in [&mut client, &mut away] {
+        client.open(&talk, Some(1)).await;
+        assert!(client.is_coming(&talk));
+    }
+    proxy.close();
+    let problem = |it: &Follower| extra(it.session(&talk).meta.as_ref()).import?.problem;
+    let problem = client.until("the problem", problem).await;
+    assert!(problem.contains("couldn't be imported"), "{problem}");
+    assert!(client.is_coming(&talk) && client.chat(&talk).activity.is_none());
+
+    fs::remove_dir(&obstacle).unwrap();
+    assert_eq!(client.import(true).await.new, 1);
+    client.until_imported(&talk).await;
+    client.assert_up_to_date(&rig, &talk).await;
+    proxy.open();
+    away.until_imported(&talk).await;
+    away.assert_up_to_date(&rig, &talk).await;
+}
+
+/// What's new in Copilot goes into another session. While that one is imported, the user can go on
+/// with this one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_that_goes_on_in_kedge_never_waits_for_copilot() {
+    let copilot = Copilot::new();
+    let rig = Rig::with_copilot(copilot.home());
+    let mut log = new_log(&copilot, &rig, 1);
+    log.prompt("One");
+    rig.start_host_with(&[(LINGER, "100")]);
+    let mut client = rig.client().await;
+    let talk = talk_of(&log);
+    client.open_all(&talk).await;
+    client.ask(&talk, "Two").await;
+    client.client.unsubscribe(&talk.chat);
+    client.client.unsubscribe(&talk.session);
+    until_closed(&rig).await;
+
+    write_a_lot(&mut log);
+    let other = rig.client().await;
+    let import = tokio::spawn(async move { other.import(true).await });
+    let begins = |it: &Follower| it.mirror.host.as_ref()?.importing;
+    client.until("the import", begins).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    client.open(&talk, None).await;
+    assert!(!client.is_coming(&talk));
+    assert_eq!(prompts(client.chat(&talk)), ["One", "Two"]);
+    client.ask(&talk, "Three").await;
+    let report = import.await.unwrap();
+    assert_eq!((report.sessions, report.updated), (1, 1));
+    assert_eq!(client.list().await.len(), 2);
 }
 
 /// Copilot goes on writing while Kedge reads. What clients have seen by then isn't the end.
@@ -457,23 +615,38 @@ async fn a_deleted_session_never_comes_back() {
 async fn a_session_without_its_model_and_its_folder_can_go_on() {
     let copilot = Copilot::new();
     let rig = Rig::with_copilot(copilot.home());
-    let mut log = new_log(&copilot, &rig, 1);
-    let folder = rig.project().join("gone");
-    fs::write(
-        log.folder.join("workspace.yaml"),
-        format!("cwd: {}\nname: Old", folder.display()),
-    )
-    .unwrap();
-    log.add("session.model_change", json!({ "newModel": "retired" }));
-    log.model = "retired";
-    log.prompt("Hi");
-    log.reply("Hello.");
+    let gone = rig.project().join("gone");
+    // Nobody knows where the second one has worked. It was put away, too.
+    let folders = [format!("cwd: {}\n", gone.display()), String::new()];
+    let logs = [1, 2].map(|number| {
+        let mut log = new_log(&copilot, &rig, number);
+        let about = format!("{}name: Old", folders[number as usize - 1]);
+        fs::write(log.folder.join("workspace.yaml"), about).unwrap();
+        log.add("session.model_change", json!({ "newModel": "retired" }));
+        log.model = "retired";
+        log.prompt("Hi");
+        log.reply("Hello.");
+        log
+    });
+    let sql = format!(
+        "INSERT INTO sessions VALUES ('{}', 'Old', '2026-01-01T00:00:00Z')",
+        logs[1].id
+    );
+    copilot.database().execute_batch(&sql).unwrap();
     rig.start_host();
+    for (log, is_archived) in logs.iter().zip([false, true]) {
+        go_on_elsewhere(&rig, &talk_of(log), &gone, is_archived).await;
+    }
+}
+
+async fn go_on_elsewhere(rig: &Rig, talk: &Talk, gone: &Path, was_archived: bool) {
     let mut client = rig.client().await;
-    let talk = talk_of(&log);
-    client.open_all(&talk).await;
+    client.open_all(talk).await;
+    let is_archived =
+        |it: &Follower| SessionStatus(it.session(talk).status).contains(SessionStatus::IsArchived);
+    assert_eq!(is_archived(&client), was_archived);
     let flags = |it: &Follower| {
-        let extra = extra(it.session(&talk).meta.as_ref());
+        let extra = extra(it.session(talk).meta.as_ref());
         (extra.model_missing, extra.folder_missing)
     };
     client
@@ -482,7 +655,7 @@ async fn a_session_without_its_model_and_its_folder_can_go_on() {
         })
         .await;
 
-    let refused = client.prompt(&talk, "1", "Go on").await.unwrap_err();
+    let refused = client.prompt(talk, "1", "Go on").await.unwrap_err();
     assert!(refused.to_string().contains("\"retired\""), "{refused}");
     let params = json!({
         "channel": talk.chat,
@@ -490,6 +663,9 @@ async fn a_session_without_its_model_and_its_folder_can_go_on() {
     });
     let chosen = client.client.request::<Value>(extension::USE_MODEL, params);
     chosen.await.unwrap();
+    // Nobody chooses a model for something that's over.
+    let is_back = |it: &Follower| (!is_archived(it)).then_some(());
+    client.until("the session in the list", is_back).await;
 
     let move_to = async |folder: &Path| {
         let params = json!({ "channel": talk.session, "folder": files::uri(folder) });
@@ -498,8 +674,8 @@ async fn a_session_without_its_model_and_its_folder_can_go_on() {
             .request::<Value>(extension::MOVE_SESSION, params);
         moved.await
     };
-    assert!(move_to(&folder).await.is_err());
-    let new = rig.project().join("new");
+    assert!(move_to(gone).await.is_err());
+    let new = rig.project().join(format!("new-{was_archived}"));
     fs::create_dir(&new).unwrap();
     fs::write(new.join("AGENTS.md"), "Be brief.").unwrap();
     move_to(&new).await.unwrap();
@@ -510,26 +686,27 @@ async fn a_session_without_its_model_and_its_folder_can_go_on() {
         })
         .await;
     let expected = files::uri(&files::real_path(&new).unwrap());
-    let session = client.session(&talk);
+    let session = client.session(talk);
     assert_eq!(session.working_directories, Some(vec![expected.clone()]));
     let list = client.list().await;
-    assert_eq!(list[0].working_directories, Some(vec![expected.clone()]));
+    let listed = list.iter().find(|it| it.resource == talk.session).unwrap();
+    assert_eq!(listed.working_directories, Some(vec![expected.clone()]));
     // The new folder is in the repository of the project.
     let repository = files::uri(&files::real_path(&rig.project()).unwrap());
-    assert_eq!(list[0].project.as_ref().unwrap().uri, repository);
+    assert_eq!(listed.project.as_ref().unwrap().uri, repository);
     let told = |event: &Event| match event {
-        Event::SessionChanged { changes, .. } => {
-            changes.working_directories == Some(vec![expected.clone()])
+        Event::SessionChanged { session, changes } => {
+            *session == talk.session && changes.working_directories == Some(vec![expected.clone()])
         }
         _ => false,
     };
     let is_told = |it: &Follower| it.events.iter().any(told).then_some(());
     client.until("the new folder in the list", is_told).await;
 
-    let answer = client.ask(&talk, &prompt("Go on", &[say("Yes.")])).await;
+    let answer = client.ask(talk, &prompt("Go on", &[say("Yes.")])).await;
     assert_eq!(text(&answer), "Yes.");
-    assert_eq!(rig.requests()[0].model, "scripted-small");
-    client.assert_up_to_date(&rig, &talk).await;
+    assert_eq!(rig.requests().last().unwrap().model, "scripted-small");
+    client.assert_up_to_date(rig, talk).await;
 }
 
 /// A prompt for which the agent has asked another one, "The one who looks".
@@ -634,17 +811,20 @@ fn first_call(turn: &Turn) -> &ToolCallState {
     calls(&turn.response_parts).next().unwrap()
 }
 
-/// It happens by itself, and nobody has to wait for it.
+/// It happens by itself, and nobody has to wait for it. It also doesn't need the temporary folder of
+/// the user, and leaves nothing there.
 #[tokio::test(flavor = "multi_thread")]
 async fn everything_is_imported_in_the_background() {
     let copilot = Copilot::new();
     let rig = Rig::with_copilot(copilot.home());
-    let logs = [1, 2, 3, 4, 5].map(|number| {
+    let mut logs = [1, 2, 3, 4, 5].map(|number| {
         let mut log = new_log(&copilot, &rig, number);
         write_a_lot(&mut log);
         log
     });
-    rig.start_host();
+    let nowhere = rig.project().join("nowhere");
+    let nowhere = nowhere.to_str().unwrap();
+    rig.start_host_with(&["TEMP", "TMP", "TMPDIR"].map(|name| (name, nowhere)));
     let mut client = rig.client().await;
     let own = client.new_session(&rig).await;
     let left = |it: &Follower| it.mirror.host.as_ref()?.importing;
@@ -672,13 +852,19 @@ async fn everything_is_imported_in_the_background() {
     };
     assert!(logs.iter().all(is_here));
     // Those who already had the list were told.
-    let told = client.events.iter().filter(|event| match event {
-        Event::SessionChanged { changes, .. } => extra(changes.meta.as_ref())
-            .import
-            .is_some_and(|import| !import.is_coming),
-        _ => false,
+    let told = client.events.iter().filter_map(|event| match event {
+        Event::SessionChanged { session, changes } => {
+            let import = extra(changes.meta.as_ref()).import?;
+            (!import.is_coming).then_some(session)
+        }
+        _ => None,
     });
-    assert_eq!(told.count(), 5);
+    assert_eq!(told.collect::<HashSet<_>>().len(), 5);
+
+    // The next time, only what's new.
+    logs[1].prompt("One more");
+    let report = client.import(false).await;
+    assert_eq!((report.updated, report.problems), (1, vec![]));
 }
 
 /// One bad session never affects the others, and the user learns why it's missing.
@@ -688,12 +874,18 @@ async fn what_cant_be_imported_is_explained() {
     let rig = Rig::with_copilot(copilot.home());
     let mut good = new_log(&copilot, &rig, 1);
     good.prompt("Hi");
-    let bad = new_log(&copilot, &rig, 2);
-    // It looks as if there was a prompt, but there's none.
-    bad.raw("{\"type\":\"x\",\"data\":\"\\\"user.message\\\" \",\"id\":\"1\"}\n");
-    bad.raw("{\"type\":\"session.title\",\"data\":{\"like\":\"user.message\"}}\n");
+    let [bad, unwanted] = [2, 3].map(|number| {
+        let log = new_log(&copilot, &rig, number);
+        // It looks as if there was a prompt, but there's none.
+        log.raw("{\"type\":\"x\",\"data\":\"\\\"user.message\\\" \",\"id\":\"1\"}\n");
+        log.raw("{\"type\":\"session.title\",\"data\":{\"like\":\"user.message\"}}\n");
+        log
+    });
     rig.start_host();
     let mut client = rig.client().await;
+    let report = client.import(true).await;
+    assert_eq!((report.sessions, report.problems.len()), (3, 2));
+    client.delete(&talk_of(&unwanted)).await.unwrap();
     let report = client.import(true).await;
     assert_eq!((report.sessions, report.problems.len()), (2, 1));
     let problem = &report.problems[0];

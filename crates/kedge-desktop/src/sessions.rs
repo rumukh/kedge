@@ -39,7 +39,7 @@ pub enum State {
     Damaged,
 }
 
-/// What sessions belong together.
+/// What sessions belong together. Those without one are only talks.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Project {
     /// The same for all sessions of a project.
@@ -352,6 +352,9 @@ pub enum Row {
     },
 }
 
+/// The group of sessions that don't belong to a project.
+const CHATS: &str = "Chats";
+
 /// A project shows so many sessions at first, so that others can be seen, too.
 const FEW: usize = 6;
 
@@ -388,7 +391,11 @@ pub fn arrange<'a>(entries: impl Iterator<Item = &'a Entry>, wish: &Wish, now: &
                 let project = &entry.project;
                 // Two hosts can have a project at the same place.
                 let key = format!("{} {}", entry.key.host.name(), project.key);
-                (key, project.name.clone(), files::path(&project.key))
+                let name = match project.key.is_empty() {
+                    true => CHATS.to_owned(),
+                    false => project.name.clone(),
+                };
+                (key, name, files::path(&project.key))
             }
             By::Time => {
                 let name = Period::of(entry.started, now).name();
@@ -568,6 +575,22 @@ mod tests {
             ..Wish::default()
         };
         assert_eq!(rows(&sessions, &archived), ["# a", "old"]);
+    }
+
+    #[test]
+    fn talks_without_a_project_are_together() {
+        let talk = |id: &str, day| {
+            let mut summary = summary(id, IDLE | READ, day, "");
+            summary.project = None;
+            summary
+        };
+        let mut sessions = Sessions::new(HostId::here());
+        let work = summary("work", IDLE | READ, 2, "p");
+        sessions.replace(vec![talk("a", 1), work, talk("b", 3)]);
+        assert_eq!(
+            rows(&sessions, &Wish::default()),
+            ["# Chats", "b", "a", "# p", "work"]
+        );
     }
 
     #[test]

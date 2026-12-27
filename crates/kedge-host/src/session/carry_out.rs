@@ -322,9 +322,6 @@ impl Open {
             .ok()
             .filter(|folder| folder.is_dir())
             .ok_or_else(|| Fault::invalid(format!("There's no folder {}.", folder.display())))?;
-        if self.agent.info().folder == folder {
-            return Ok(Accepted::Already);
-        }
         self.enter(folder)
     }
 

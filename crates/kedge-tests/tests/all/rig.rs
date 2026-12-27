@@ -8,7 +8,10 @@ use std::{
     future::Future,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    sync::{Arc, Mutex, PoisonError},
+    sync::{
+        Arc, Mutex, PoisonError,
+        atomic::{AtomicBool, Ordering},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -530,6 +533,7 @@ pub fn wait_until(what: &str, mut look: impl FnMut() -> bool) {
 /// more, and hold a message back.
 pub struct Proxy {
     pub place: Place,
+    is_closed: Arc<AtomicBool>,
     cuts: watch::Sender<u32>,
     freezes: watch::Sender<u32>,
     held: Arc<Held>,
@@ -560,9 +564,14 @@ impl Proxy {
         let held = Arc::<Held>::default();
         let (target, cut, hold) = (rig.place.pipe.clone(), cuts.clone(), held.clone());
         let freeze = freezes.clone();
+        let is_closed = Arc::<AtomicBool>::default();
+        let refuses = is_closed.clone();
         tokio::spawn(async move {
             loop {
                 let client = listener.accept().await.unwrap();
+                if refuses.load(Ordering::Relaxed) {
+                    continue;
+                }
                 let (target, mut cut) = (target.clone(), cut.subscribe());
                 let frozen = (freeze.subscribe(), freeze.subscribe());
                 let holds = holds.map(|text| (text, hold.clone()));
@@ -584,6 +593,7 @@ impl Proxy {
         place.folder.clone_from(&rig.place.folder);
         Self {
             place,
+            is_closed,
             cuts,
             freezes,
             held,
@@ -592,6 +602,16 @@ impl Proxy {
 
     pub fn cut(&self) {
         self.cuts.send_modify(|cuts| *cuts += 1);
+    }
+
+    /// Cuts all connections. Nobody gets through any more until [`Proxy::open`].
+    pub fn close(&self) {
+        self.is_closed.store(true, Ordering::Relaxed);
+        self.cut();
+    }
+
+    pub fn open(&self) {
+        self.is_closed.store(false, Ordering::Relaxed);
     }
 
     /// Looks like a host that hangs. New connections still work.

@@ -63,6 +63,8 @@ pub struct Host {
     /// Makes the next call start faster.
     pub warm_up: WarmUp,
     pub sessions: Sessions,
+    /// See [`Parts::linger`].
+    pub linger: Duration,
     /// The clients that are connected.
     pub connections: TaskTracker,
     /// Where models, tools and other slow things run. A tool that blocks its thread mustn't keep
@@ -140,6 +142,7 @@ impl Host {
             tools: Tools::new(parts.tools),
             warm_up: parts.warm_up,
             sessions: Sessions::default(),
+            linger: parts.linger,
             connections: TaskTracker::new(),
             work,
             stop,

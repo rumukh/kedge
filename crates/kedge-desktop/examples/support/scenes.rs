@@ -282,6 +282,7 @@ async fn take(scene: &'static Scene, appearance: Appearance, cx: &mut AsyncApp) 
             ..Settings::default()
         };
         view::look::apply(&settings, cx.window_appearance(), cx);
+        cx.set_global(settings);
         let options = WindowOptions {
             show: false,
             focus: false,

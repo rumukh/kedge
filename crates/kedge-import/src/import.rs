@@ -616,6 +616,7 @@ impl Task<'_> {
             title: self.listed.title.clone(),
             is_archived: self.listed.is_archived,
             project: self.listed.project.clone(),
+            is_chat: self.listed.is_chat,
             copy: target.copy,
             copy_of: self.listed.copy_of.clone(),
             changed: state.main.changed,

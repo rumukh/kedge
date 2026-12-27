@@ -221,7 +221,8 @@ pub enum Command {
         /// The new folder. It has to exist.
         folder: PathBuf,
     },
-    /// Delete sessions with everything in them.
+    /// Delete sessions with everything in them. Those of GitHub Copilot stay where they are, but
+    /// Kedge doesn't show them any more.
     #[command(visible_alias = "rm")]
     Delete {
         #[arg(required = true)]

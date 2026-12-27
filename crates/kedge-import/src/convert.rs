@@ -555,6 +555,22 @@ pub(crate) fn starts_turn(event: &Event<'_>) -> bool {
         && matches!(Sender::of(&event.data()), Sender::User | Sender::Other(..))
 }
 
+/// Whether an event says which model the main conversation goes on with, and how hard it thinks.
+pub(crate) fn chooses_model(event: &Event<'_>) -> bool {
+    let (model, _) = chosen_by(event);
+    event.agent.is_none() && model.is_some_and(|model| !model.is_empty())
+}
+
+/// For the start of a session and a change of its model.
+fn chosen_by(event: &Event<'_>) -> (Option<String>, Option<String>) {
+    if event.kind == "session.model_change" {
+        let change: event::ModelChange = event.data();
+        return (change.new_model, change.reasoning_effort);
+    }
+    let start: event::Start = event.data();
+    (start.selected_model, start.reasoning_effort)
+}
+
 /// Everything that's needed to take an event of one agent.
 struct Speaker<'a, O> {
     talk: &'a mut Talk,
@@ -574,13 +590,9 @@ struct Speaker<'a, O> {
 impl<O: Output> Speaker<'_, O> {
     fn take(&mut self, event: &Event<'_>) -> Result<(), ImportError> {
         match &*event.kind {
-            "session.start" | "session.resume" => {
-                let start: event::Start = event.data();
-                self.choose_model(start.selected_model, start.reasoning_effort)
-            }
-            "session.model_change" => {
-                let change: event::ModelChange = event.data();
-                self.choose_model(change.new_model, change.reasoning_effort)
+            "session.start" | "session.resume" | "session.model_change" => {
+                let (model, effort) = chosen_by(event);
+                self.choose_model(model, effort)
             }
             "user.message" => self.take_message(event.data()),
             "assistant.message" => self.take_reply(event.data()),

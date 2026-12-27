@@ -40,7 +40,7 @@ mod sign_in;
 mod start;
 mod websocket;
 
-use std::{path::PathBuf, sync::Arc};
+use std::{path::PathBuf, sync::Arc, time::Duration};
 
 use kedge_core::{model::ModelProvider, tool::Tool};
 use kedge_instructions::UserFolders;
@@ -70,7 +70,12 @@ pub struct Parts {
     pub protect: Protect,
     /// Called whenever it's likely that a tool is needed soon. It has to return at once.
     pub warm_up: WarmUp,
+    /// A session that nobody watches is closed after this long without work.
+    pub linger: Duration,
 }
+
+/// What users get.
+pub const LINGER: Duration = Duration::from_secs(60);
 
 pub type Protect = Box<dyn Fn(Vec<PathBuf>) + Send>;
 pub type WarmUp = Box<dyn Fn() + Send + Sync>;

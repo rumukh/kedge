@@ -161,6 +161,9 @@ fn repository(folder: &Path) -> Option<PathBuf> {
 fn project(info: &SessionInfo, marks: &Marks, source: Option<&Source>) -> Option<ProjectInfo> {
     let imported = || source.and_then(|source| source.project.clone());
     let project = marks.project.clone().or_else(imported);
+    if project.is_none() && source.is_some_and(|source| source.is_chat) {
+        return None;
+    }
     // The list of all sessions shouldn't wait for the disk. When somebody opens this one, the
     // host finds out.
     let project = project.unwrap_or_else(|| named(&info.folder));
@@ -275,6 +278,7 @@ pub fn found(found: &Found, problem: Option<String>) -> SessionSummary {
         project: found.project.clone(),
         ..Marks::default()
     };
+    let listed = summary(&info, &marks, None, None);
     SessionSummary {
         meta: extension::to_meta(&SessionExtra {
             import: Some(ImportExtra {
@@ -287,7 +291,8 @@ pub fn found(found: &Found, problem: Option<String>) -> SessionSummary {
             ..SessionExtra::default()
         }),
         chats: None,
-        ..summary(&info, &marks, None, None)
+        project: listed.project.filter(|_| !found.is_chat),
+        ..listed
     }
 }
 

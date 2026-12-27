@@ -51,9 +51,6 @@ use crate::{
     sessions::{Inbox, Pulse},
 };
 
-/// A session that nobody watches is closed after this long without work.
-const LINGER: Duration = Duration::from_secs(60);
-
 /// How long a session may take to stop everything before it's closed all the same. Agents give up
 /// a little earlier.
 const LONGEST_END: Duration = Duration::from_secs(25);
@@ -113,6 +110,8 @@ pub enum Job {
     ModelsChanged,
     /// The program that has recorded this session has more of it now.
     Outdated,
+    /// This session was imported in the background.
+    Imported,
     /// From the import of this session.
     Arrived(Arrival),
     /// The agent may have something left to do. Counts how often that didn't work.
@@ -280,7 +279,9 @@ impl Actor {
             self.go_on_ending();
             pulse.end();
             if self.may_leave() {
-                self.open = None;
+                if self.open.take().is_some() {
+                    tracing::debug!(session = %self.id, "closed a session");
+                }
                 self.coming = None;
                 if sessions.leave(self.id) {
                     return;
@@ -292,13 +293,14 @@ impl Actor {
     fn next_time(&self) -> Option<Instant> {
         // A session that's watched looks again now and then, because nobody tells it when the
         // last client leaves.
-        let later = Instant::now() + LINGER / 10;
+        let linger = self.host.linger;
+        let later = Instant::now() + linger / 10;
         if let Some(coming) = &self.coming {
             return Some(coming.next_time().unwrap_or(later));
         }
         let open = self.open.as_ref()?;
         let end = self.ending.as_ref().map(|(_, until)| *until);
-        let leave = open.is_idle().then(|| (self.last_job + LINGER).max(later));
+        let leave = open.is_idle().then(|| (self.last_job + linger).max(later));
         end.into_iter().chain(leave).chain(open.next_time()).min()
     }
 
@@ -308,7 +310,7 @@ impl Actor {
             (None, None) => true,
             (Some(open), None) => {
                 open.is_idle()
-                    && self.last_job.elapsed() >= LINGER
+                    && self.last_job.elapsed() >= self.host.linger
                     && self.ending.is_none()
                     && !open.is_watched()
             }
@@ -458,6 +460,12 @@ impl Actor {
             Job::Outdated => {
                 if self.open.as_ref().is_some_and(Open::may_be_replaced) {
                     self.expect(0);
+                }
+            }
+            // If this has tried it before in vain, clients still see that.
+            Job::Imported => {
+                if self.coming.as_ref().is_some_and(Coming::has_failed) {
+                    self.has_arrived(Ok(()));
                 }
             }
             Job::Arrived(Arrival::Progress(progress)) => {
@@ -680,8 +688,7 @@ impl Actor {
         };
         let deleted = self.delete_now();
         if let Some(coming) = self.coming.take() {
-            let (_, waiting) = coming.into_parts();
-            for job in waiting {
+            for job in coming.end(deleted.is_ok()) {
                 self.do_now(job);
             }
         }
@@ -790,10 +797,8 @@ fn add_older_turns(
         Ok(mut page) => {
             page.turns.append(&mut chat.turns);
             chat.turns = page.turns;
-            if page.has_older {
-                let first = chat.turns.first().map_or(oldest, |turn| &turn.id);
-                chat.turns_next_cursor = Some(history::cursor(first));
-            }
+            let first = chat.turns.first().map_or(oldest, |turn| &turn.id);
+            chat.turns_next_cursor = page.has_older.then(|| history::cursor(first));
         }
         Err(error) => {
             // The newest turn is better than nothing, and the client can ask for the others.
