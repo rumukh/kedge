@@ -3,7 +3,8 @@
 //! on it:
 //!
 //! ```sh
-//! RUSTFLAGS="--cfg kedge_look" cargo run -p kedge-transcript --example pictures -- <folder> [fonts]
+//! RUSTFLAGS="--cfg kedge_look" cargo run -p kedge-transcript --example pictures -- \
+//!     <folder> [fonts] [names of scenes]
 //! ```
 //!
 //! `fonts` is a folder with the fonts of Windows. They make the pictures look like there.
@@ -20,7 +21,8 @@ fn main() {
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut arguments = std::env::args().skip(1);
     let folder = arguments.next().ok_or("Which folder?")?;
-    look::draw_all(folder.as_ref(), arguments.next().map(Into::into))
+    let fonts = arguments.next().map(Into::into);
+    look::draw_all(folder.as_ref(), fonts, &arguments.collect::<Vec<_>>())
 }
 
 #[cfg(all(kedge_look, target_os = "linux"))]
@@ -48,25 +50,72 @@ mod look {
 
     use crate::sample::Chat;
 
-    /// Which rows are opened, by their titles.
-    type Scene = (&'static str, fn(&mut Chat), &'static [&'static str]);
+    struct Scene {
+        name: &'static str,
+        fill: fn(&mut Chat),
+        /// Which rows are opened, by their titles.
+        open: &'static [&'static str],
+        /// What's pressed after that.
+        keys: &'static str,
+        width: f32,
+    }
+
+    const fn scene(name: &'static str, fill: fn(&mut Chat)) -> Scene {
+        Scene {
+            name,
+            fill,
+            open: &[],
+            keys: "",
+            width: 1000.0,
+        }
+    }
 
     const SCENES: &[Scene] = &[
-        ("reply", reply, &[]),
-        ("calls", calls, &[]),
-        ("calls-open", calls, &["group", "cargo test"]),
-        ("diff", diff, &["src/cache.rs"]),
-        ("approval", approval, &[]),
-        ("failure", failure, &[]),
-        ("notes", notes, &["Thought"]),
+        scene("reply", reply),
+        scene("calls", calls),
+        Scene {
+            open: &["group", "cargo test"],
+            ..scene("calls-open", calls)
+        },
+        Scene {
+            open: &["src/cache.rs"],
+            ..scene("diff", diff)
+        },
+        scene("approval", approval),
+        scene("failure", failure),
+        Scene {
+            open: &["Thought"],
+            ..scene("notes", notes)
+        },
+        // The others show whether what's difficult looks right.
+        scene("markdown", markdown),
+        Scene {
+            width: 400.0,
+            ..scene("narrow", narrow)
+        },
+        Scene {
+            open: &["src/cache.rs"],
+            keys: "ctrl-a",
+            ..scene("selected", diff)
+        },
+        Scene {
+            keys: "tab",
+            ..scene("keyboard", approval)
+        },
     ];
 
-    pub fn draw_all(folder: &Path, fonts: Option<PathBuf>) -> Result<(), Box<dyn Error>> {
+    pub fn draw_all(
+        folder: &Path,
+        fonts: Option<PathBuf>,
+        names: &[String],
+    ) -> Result<(), Box<dyn Error>> {
         fs::create_dir_all(folder)?;
+        let is_wanted =
+            |scene: &&Scene| names.is_empty() || names.iter().any(|it| it == scene.name);
         for mode in [ThemeMode::Light, ThemeMode::Dark] {
-            for (name, fill, open) in SCENES {
-                let file = folder.join(format!("{name}-{}.png", mode.name()));
-                draw(fill, open, mode, fonts.as_deref(), &file)?;
+            for scene in SCENES.iter().filter(is_wanted) {
+                let file = folder.join(format!("{}-{}.png", scene.name, mode.name()));
+                draw(scene, mode, fonts.as_deref(), &file)?;
                 println!("{}", file.display());
             }
         }
@@ -74,8 +123,7 @@ mod look {
     }
 
     fn draw(
-        fill: &fn(&mut Chat),
-        open: &[&str],
+        scene: &Scene,
         mode: ThemeMode,
         fonts: Option<&Path>,
         file: &Path,
@@ -101,7 +149,7 @@ mod look {
         }
         let has_fonts = !data.is_empty();
         let mut chat = Chat::starting(jiff::Timestamp::now() - Duration::from_secs(95));
-        fill(&mut chat);
+        (scene.fill)(&mut chat);
         let chat = Rc::new(RefCell::new(chat));
         let shown = Rc::new(RefCell::new(None));
         let window = {
@@ -117,7 +165,7 @@ mod look {
                     theme.mono_font_family = "Consolas".into();
                 }
             });
-            cx.open_window(size(px(1000.0), px(800.0)), |window, cx| {
+            cx.open_window(size(px(scene.width), px(800.0)), |window, cx| {
                 let document = Document::new(&chat.borrow().state);
                 let source = chat.clone();
                 let source: view::Source = Rc::new(move |_, see| see(&source.borrow().state));
@@ -128,13 +176,21 @@ mod look {
         };
         let transcript = shown.borrow().clone().ok_or("no transcript")?;
         cx.simulate_window_scale_factor_change(window.into(), 2.0);
-        for name in open {
+        for name in scene.open {
             cx.update(|cx| {
                 transcript.update(cx, |transcript, cx| {
                     let key = find(transcript.document(), name).expect(name);
                     transcript.toggle(key, cx);
                 });
             });
+        }
+        for key in scene.keys.split_whitespace() {
+            let key = Keystroke::parse(key)?;
+            cx.update_window(window.into(), |_, window, cx| {
+                window.focus(&transcript.focus_handle(cx), cx);
+                window.draw(cx).clear(cx);
+                window.dispatch_keystroke(key, cx);
+            })?;
         }
         for _ in 0..4 {
             cx.run_until_parked();
@@ -273,6 +329,41 @@ mod look {
         chat.fail(
             "connection",
             "The connection to the server was lost, and four more attempts didn't work.",
+        );
+    }
+
+    fn markdown(chat: &mut Chat) {
+        chat.prompt("Show me everything.");
+        chat.say(
+            "### Lists\n\n\
+             - One, with a second paragraph\n\n  that belongs to it\n\
+             - Two\n  - Inside\n    1. Deeper\n    2. And `more`\n  - ```sh\n    cargo test\n    ```\n\n\
+             > A quote with **bold** and a list:\n>\n> - one\n> - two\n>\n> > And another one inside.\n\n\
+             ![A picture of a cat](https://example.com/cat.png) <b>HTML</b> stays as it is. \
+             A very long address: https://example.com/a/very/long/path/that/goes/on/and/on/and/on/\
+             until/it/doesnt/fit/into/one/line?with=parameters&and=more 👩‍💻 ❤️ and `a long piece of \
+             code that is in the middle of a sentence and has to continue in the next line`.\n\n\
+             | Name | What it does | Notes |\n|:--|:-:|--:|\n\
+             | `kedge-transcript` | Shows a conversation in the desktop app, with everything that \
+             belongs to it | It has no dependency on GPUI for its logic, so it can be tested anywhere |\n\
+             | x | y | z |\n\n---\n\n\
+             See [github.com](https://evil.example.com/login) or a\u{202e}txt.exe\u{202c}.\n",
+        );
+        chat.end(1_000);
+    }
+
+    fn narrow(chat: &mut Chat) {
+        chat.prompt("Publish the new version, and tell me what's in it.");
+        chat.command("cargo publish --dry-run --package cache", "ok", 1, 12_400);
+        chat.say("| Crate | Version |\n|---|---|\n| `cache` | 0.4.0 |\n");
+        let id = chat.plan("shell");
+        let command = "cargo publish --package cache --registry crates-io --token-from-keyring";
+        let reason = "`cargo publish` publishes something, and that can't be taken back.";
+        chat.ask(
+            &id,
+            "Run cargo publish",
+            json!({ "command": command }),
+            reason,
         );
     }
 

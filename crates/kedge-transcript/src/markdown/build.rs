@@ -45,6 +45,7 @@ pub fn build(text: &str, real: usize, is_tight: bool, number: Option<(u64, char)
         previous: number,
         built: Built::default(),
         nest: Vec::new(),
+        shared: 0,
         lists: Vec::new(),
         markers: Vec::new(),
         leaf: None,
@@ -109,6 +110,8 @@ struct Builder<'a> {
     previous: Option<(u64, char)>,
     built: Built,
     nest: Vec<Nest>,
+    /// How many of these contain the last block.
+    shared: usize,
     /// The number of the last item of each list that this is in.
     lists: Vec<Option<(u64, char)>>,
     /// Markers of items that nothing is shown of yet.
@@ -281,7 +284,7 @@ impl Builder<'_> {
             }
             TagEnd::BlockQuote(_) => {
                 self.end_text(None);
-                self.nest.pop();
+                self.leave();
             }
             TagEnd::List(_) => {
                 let last = self.lists.pop().flatten();
@@ -294,7 +297,7 @@ impl Builder<'_> {
                 if !self.markers.is_empty() {
                     self.block(Kind::Text(Rich::default()), range.start);
                 }
-                self.nest.pop();
+                self.leave();
             }
             TagEnd::CodeBlock => self.end_code(),
             TagEnd::TableHead | TagEnd::TableRow => {
@@ -460,6 +463,12 @@ impl Builder<'_> {
         self.built.last_text = Some(leaf.text);
     }
 
+    /// A list item or a quote ends.
+    fn leave(&mut self) {
+        self.nest.pop();
+        self.shared = self.shared.min(self.nest.len());
+    }
+
     fn block(&mut self, kind: Kind, start: usize) {
         let start = line_start(self.text, start);
         let is_tight = match start {
@@ -469,6 +478,7 @@ impl Builder<'_> {
         self.built.blocks.push(Block {
             kind,
             nest: self.nest.clone(),
+            shared: std::mem::replace(&mut self.shared, self.nest.len()),
             markers: std::mem::take(&mut self.markers),
             is_tight,
         });

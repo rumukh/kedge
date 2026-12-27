@@ -135,6 +135,20 @@ fn lists_and_quotes_become_flat() {
 }
 
 #[test]
+fn a_quote_knows_where_it_goes_on() {
+    let text = "> a\n>\n> - b\n>\n>   c\n> - d\n>\n> > e\n>\n> f\n\n> g";
+    let markdown = Markdown::new(text, true);
+    let shared: Vec<(usize, usize)> = markdown
+        .blocks()
+        .iter()
+        .map(|block| (block.nest.len(), block.shared))
+        .collect();
+    // a, b, c, d, e, f, and g, which is a quote of its own.
+    let expected = [(1, 0), (2, 1), (2, 2), (2, 1), (2, 1), (1, 1), (1, 0)];
+    assert_eq!(shared, expected);
+}
+
+#[test]
 fn code_stays_as_it_is() {
     check(
         &[

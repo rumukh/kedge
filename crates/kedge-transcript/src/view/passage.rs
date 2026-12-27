@@ -121,6 +121,8 @@ pub struct GutterLine {
 /// A text of a row.
 pub struct Passage {
     text: StyledText,
+    /// The same, for screen readers.
+    spoken: SharedString,
     key: Key,
     start: usize,
     texts: Texts,
@@ -129,6 +131,8 @@ pub struct Passage {
     /// Code in a sentence, and the colour behind it.
     chips: (Vec<Range<usize>>, Hsla),
     gutter: Option<(Gutter, Pixels)>,
+    /// If it's a single line that may be too long: how the end looks then.
+    end: Option<Look>,
 }
 
 impl Passage {
@@ -140,15 +144,25 @@ impl Passage {
         start: usize,
         texts: &Texts,
     ) -> Self {
+        let text = text.into();
         Self {
-            text: StyledText::new(text).with_runs(runs),
+            text: StyledText::new(text.clone()).with_runs(runs),
+            spoken: text,
             key,
             start,
             texts: texts.clone(),
             marked: Vec::new(),
             chips: (Vec::new(), transparent_black()),
             gutter: None,
+            end: None,
         }
+    }
+
+    /// It has only one line. If that doesn't fit, it ends with `…`. GPUI can do that, too, but
+    /// not for a text with several fonts.
+    pub fn in_one_line(mut self, end: Look) -> Self {
+        self.end = Some(end);
+        self
     }
 
     pub fn with_chips(mut self, chips: Vec<Range<usize>>, color: Hsla) -> Self {
@@ -175,6 +189,38 @@ impl Passage {
     }
 }
 
+/// Shows as much of a line as fits, and a sign that there's more. Returns where it ends.
+fn paint_end(
+    look: &Look,
+    layout: &TextLayout,
+    window: &mut Window,
+    cx: &mut App,
+) -> Option<Pixels> {
+    let bounds = layout.bounds();
+    let space = window.content_mask().bounds.right() - bounds.left();
+    let line = layout.line_layouts().into_iter().next()?;
+    let line = &line.unwrapped_layout;
+    // Rounding can make a difference of less than a pixel.
+    if line.width <= space + px(1.0) {
+        return None;
+    }
+    let run = look.run("…".len());
+    let text = window.text_system();
+    let sign = text.shape_line("…".into(), look.size, &[run], None);
+    let last = line.index_for_x((space - sign.width).max(Pixels::ZERO));
+    let end = bounds.left() + line.x_for_index(last.unwrap_or(0));
+    let origin = point(end, bounds.top());
+    let _ = sign.paint(
+        origin,
+        layout.line_height(),
+        TextAlign::Left,
+        None,
+        window,
+        cx,
+    );
+    Some(end)
+}
+
 fn paint_gutter(
     gutter: &Gutter,
     width: Pixels,
@@ -196,14 +242,7 @@ fn paint_gutter(
             window.paint_quad(fill(area, color));
         }
         let look = &gutter.look;
-        let run = TextRun {
-            len: beside.label.len(),
-            font: look.font.clone(),
-            color: look.color,
-            background_color: None,
-            underline: None,
-            strikethrough: None,
-        };
+        let run = look.run(beside.label.len());
         let text = window.text_system();
         let label = text.shape_line(beside.label.clone(), look.size, &[run], None);
         let _ = label.paint(point(left, top), height, TextAlign::Left, None, window, cx);
@@ -264,7 +303,15 @@ impl Element for Passage {
     type PrepaintState = ();
 
     fn id(&self) -> Option<ElementId> {
-        None
+        Some(("text", self.start).into())
+    }
+
+    fn a11y_role(&self) -> Option<Role> {
+        Some(Role::Label)
+    }
+
+    fn write_a11y_info(&self, node: &mut accesskit::Node) {
+        node.set_value(self.spoken.to_string());
     }
 
     fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
@@ -309,6 +356,20 @@ impl Element for Passage {
         if let Some((gutter, width)) = &self.gutter {
             paint_gutter(gutter, *width, layout, window, cx);
         }
+        let end = self.end.as_ref();
+        let end = end.and_then(|look| paint_end(look, layout, window, cx));
+        let mask = end.map(|end| {
+            let mut bounds = window.content_mask().bounds;
+            bounds.size.width = end - bounds.left();
+            ContentMask { bounds }
+        });
+        window.with_content_mask(mask, |window| self.paint_text(window, cx));
+    }
+}
+
+impl Passage {
+    fn paint_text(&self, window: &mut Window, cx: &mut App) {
+        let layout = self.text.layout();
         // Painting only fails if the text wasn't laid out before.
         let _ = layout.paint_background(window, cx);
         let (chips, color) = &self.chips;

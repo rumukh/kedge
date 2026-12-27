@@ -299,7 +299,12 @@ impl RowView {
         let palette = self.palette();
         let mut row = content;
         let mut markers = Some(&block.markers).filter(|markers| !markers.is_empty());
-        for nest in block.nest.iter().rev() {
+        // The space above it is inside of what also contains the row above.
+        let spaced = |row: Div| div().w_full().pt(self.space()).child(row);
+        for (depth, nest) in block.nest.iter().enumerate().rev() {
+            if depth + 1 == block.shared {
+                row = spaced(row);
+            }
             row = match nest {
                 Nest::Quote => div()
                     .w_full()
@@ -329,7 +334,10 @@ impl RowView {
                 }
             };
         }
-        row
+        match block.shared {
+            0 => spaced(row),
+            _ => row,
+        }
     }
 
     /// How far each list is indented.
@@ -512,6 +520,7 @@ impl RowView {
         runs.extend(palette.runs(&line.title, code..end, &self.look(Class::Code)));
         let text = SharedString::from(line.title.text().to_owned());
         let passage = Passage::new(text, runs, self.row.key, 0, &self.shared.texts)
+            .in_one_line(title.clone())
             .mark(self.state.selected.clone(), palette.selection);
         let chevron = line.is_open.map(|is_open| {
             let icon = if is_open { Icon::Open } else { Icon::Closed };
@@ -520,7 +529,7 @@ impl RowView {
         let can_open = line.is_open.is_some();
         div()
             .id("line")
-            .role(gpui_kit::Role::Button)
+            .role(accesskit::Role::Button)
             .aria_label(format!("{} {}", line.title.text(), line.note))
             .when_some(line.is_open, |row, is_open| row.aria_expanded(is_open))
             .w_full()
@@ -542,13 +551,15 @@ impl RowView {
                 sized(&title)
                     .min_w_0()
                     .flex_shrink_1()
-                    .truncate()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
                     .child(passage),
             )
             .when(!line.note.is_empty(), |row| {
                 let note = sized(&small)
                     .text_color(note_color)
-                    .min_w(px(60.0))
+                    .flex_none()
+                    .max_w(relative(0.5))
                     .truncate();
                 row.child(note.child(SharedString::from(line.note.clone())))
             })
@@ -882,6 +893,10 @@ impl Render for RowView {
         let row = div()
             .w_full()
             .pl(palette.space(1.5) * f32::from(self.row.level));
+        if let Content::Block { .. } = &*self.row.content {
+            // It has its space already.
+            return row.child(content);
+        }
         if !self.row.is_asked {
             return row.pt(space).child(content);
         }

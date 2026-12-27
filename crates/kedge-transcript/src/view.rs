@@ -9,6 +9,9 @@
 //! `source` shows it the chat. Whenever something in the chat has changed, call
 //! [`Transcript::changed`], as often as you like: the transcript looks at the chat at most once
 //! per frame. It never does anything itself, but says what the user wants with [`Want`].
+//!
+//! It fills the space that it gets. Don't put it into a cached view, because GPUI would draw all
+//! rows again whenever one of them changes. Each row is a cached view already.
 
 use std::{
     cell::RefCell,
@@ -22,6 +25,7 @@ use gpui_kit::{
     component::{
         ActiveTheme, Sizable, Theme,
         button::{Button, ButtonVariants},
+        menu::{ContextMenuExt, PopupMenu, PopupMenuItem},
         scroll::{Scrollbar, ScrollbarHandle},
     },
     prelude::*,
@@ -33,6 +37,7 @@ use crate::{
     contents::Read,
     document::{Change, Content, Document, Key, Models, Older, Row},
     guard::{Guard, Visible},
+    link::{Link, Target},
     markdown::Kind,
     scroll::{Item, Scroll},
     select::{Place, Selected, Selection, Unit, length},
@@ -159,6 +164,8 @@ pub struct Transcript {
     pause: Option<Task<()>>,
     auto_scroll: Option<Task<()>>,
     _theme: Subscription,
+    /// It's there as soon as there's a window.
+    blur: Option<Subscription>,
 }
 
 struct PressedMouse {
@@ -212,6 +219,7 @@ impl Transcript {
             pause: None,
             auto_scroll: None,
             _theme: cx.observe_global::<Theme>(Self::theme_changed),
+            blur: None,
         };
         let all = Change {
             old: 0..0,
@@ -762,7 +770,8 @@ impl Transcript {
         self.shared.palette.look(Class::Body).line
     }
 
-    fn scroll_by(&mut self, distance: Pixels, cx: &mut Context<Self>) {
+    /// Moves the view. A positive distance shows what's further down.
+    pub fn scroll_by(&mut self, distance: Pixels, cx: &mut Context<Self>) {
         self.scroll.scroll_by(distance.into());
         cx.notify();
     }
@@ -925,6 +934,29 @@ impl Transcript {
         Some(place.flex().justify_center().child(button))
     }
 
+    /// What a click with the right button offers.
+    fn menu(&self, menu: PopupMenu) -> PopupMenu {
+        let has_selection = self.selected.is_some();
+        let mut menu = menu.action_context(self.focus.clone()).menu_with_enable(
+            "Copy",
+            Box::new(Copy),
+            has_selection,
+        );
+        if let Some(link) = self.hovered.and_then(|(key, at)| self.link(key, at)) {
+            let address = link.target.describe();
+            let copy = PopupMenuItem::new("Copy link").on_click(move |_, _, cx| {
+                cx.write_to_clipboard(ClipboardItem::new_string(address.clone()));
+            });
+            menu = menu.item(copy);
+        }
+        menu.menu("Select all", Box::new(SelectAll))
+    }
+
+    fn link(&self, key: Key, at: usize) -> Option<&Link> {
+        let row = &self.document.rows()[self.document.find(key)?];
+        find_link(&row.content, at).map(|(_, link)| link)
+    }
+
     /// Where the link below the mouse leads, or the one that the keyboard has reached.
     fn link_target(&self) -> Option<impl IntoElement> {
         let by_keyboard = self.current.and_then(|(key, spot)| match spot {
@@ -932,8 +964,7 @@ impl Transcript {
             _ => None,
         });
         let (key, at) = self.hovered.or(by_keyboard)?;
-        let row = &self.document.rows()[self.document.find(key)?];
-        let (_, link) = find_link(&row.content, at)?;
+        let link = self.link(key, at)?;
         let mut text = link.target.describe();
         if !link.title.is_empty() {
             text = format!("{text} – {}", link.title);
@@ -967,7 +998,14 @@ impl Transcript {
 }
 
 impl Render for Transcript {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.blur.is_none() {
+            let focus = self.focus.clone();
+            let leave = |this: &mut Self, _: &mut Window, cx: &mut Context<Self>| {
+                this.set_current(None, cx);
+            };
+            self.blur = Some(cx.on_blur(&focus, window, leave));
+        }
         self.was_away = !self.scroll.is_following() && !self.scroll.is_end_visible();
         div()
             .id("transcript")
@@ -1021,6 +1059,13 @@ impl Render for Transcript {
             )
             .children(self.way_back(cx))
             .children(self.link_target())
+            .context_menu({
+                let transcript = cx.weak_entity();
+                move |menu, _, cx| match transcript.upgrade() {
+                    Some(transcript) => transcript.read(cx).menu(menu),
+                    None => menu,
+                }
+            })
     }
 }
 
@@ -1069,7 +1114,7 @@ fn state(
 }
 
 /// The link at a place in the text of a row, and where it starts.
-fn find_link(content: &Content, at: usize) -> Option<(usize, &crate::link::Link)> {
+fn find_link(content: &Content, at: usize) -> Option<(usize, &Link)> {
     if let Content::Block { block, .. } = content
         && let Kind::Table(table) = &block.kind
     {
@@ -1082,7 +1127,7 @@ fn find_link(content: &Content, at: usize) -> Option<(usize, &crate::link::Link)
     Some((link.shown.start, link))
 }
 
-fn link_at(content: &Content, at: usize) -> Option<crate::link::Target> {
+fn link_at(content: &Content, at: usize) -> Option<Target> {
     find_link(content, at).map(|(_, link)| link.target.clone())
 }
 

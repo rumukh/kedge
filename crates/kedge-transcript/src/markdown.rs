@@ -32,6 +32,8 @@ pub struct Block {
     pub kind: Kind,
     /// Everything it's in, from the outside to the inside.
     pub nest: Vec<Nest>,
+    /// How many of these contain the block before it, too.
+    pub shared: usize,
     /// If a list item starts with it. There can be several, as in `- 1. text`.
     pub markers: Vec<Marker>,
     /// There's no empty line before it.
@@ -387,6 +389,7 @@ impl Markdown {
             self.blocks.push(Arc::new(Block {
                 is_tight: *is_tight || !*is_first,
                 nest: Vec::new(),
+                shared: 0,
                 markers: Vec::new(),
                 kind: Kind::Code(Code {
                     fence: fence.clone(),

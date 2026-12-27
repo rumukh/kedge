@@ -28,6 +28,9 @@ gpui-kit.workspace = true
 
 [dev-dependencies]
 ahp.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
+uuid.workspace = true
 
 [target.'cfg(any(windows, kedge_look))'.dev-dependencies]
 gpui-kit = { workspace = true, features = ["test-support"] }

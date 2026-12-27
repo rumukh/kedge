@@ -433,7 +433,8 @@ fn older_turns_come_in_without_moving_anything(cx: &mut TestAppContext) {
     }
     let cursor = "before 20".to_owned();
     let want = Want::LoadOlder { cursor };
-    assert_eq!(user.wants(), [want.clone()]);
+    let wants = user.wants();
+    assert_eq!(wants, std::slice::from_ref(&want));
     user.update(|transcript, cx| transcript.failed(&want, "No connection".into(), cx));
     user.wait(1000);
     // It doesn't try again by itself.
@@ -466,6 +467,32 @@ fn links_say_where_they_lead(cx: &mut TestAppContext) {
     assert!(user.find("(evil.example.com)").is_some());
     let other = user.place("this");
     user.click(other);
+    assert_eq!(user.wants(), []);
+}
+
+#[gpui::test]
+fn the_right_button_offers_to_copy(cx: &mut TestAppContext) {
+    let mut user = User::new(cx, |chat| {
+        chat.prompt("Go");
+        chat.say("Some text and [a link](https://example.com/a).");
+        chat.end(10);
+    });
+    let text = user.place("Some");
+    user.click_times(text, 2);
+    let (link, none) = (user.place("a link"), Modifiers::none());
+    user.cx.simulate_mouse_move(link, None, none);
+    let copied = |user: &mut User, keys: &str| {
+        user.cx.simulate_mouse_down(link, MouseButton::Right, none);
+        user.cx.simulate_mouse_up(link, MouseButton::Right, none);
+        user.keys(keys);
+        let item = user.cx.read_from_clipboard();
+        item.and_then(|item| item.text()).unwrap_or_default()
+    };
+    assert_eq!(copied(&mut user, "down enter"), "Some");
+    assert_eq!(
+        copied(&mut user, "down down enter"),
+        "https://example.com/a"
+    );
     assert_eq!(user.wants(), []);
 }
 

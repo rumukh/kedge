@@ -4256,8 +4256,11 @@ dependencies = [
  "pulldown-cmark",
  "serde_json",
  "similar 3.3.0",
+ "tempfile",
+ "tokio",
  "unicode-segmentation",
  "url",
+ "uuid",
 ]
 
 [[package]]

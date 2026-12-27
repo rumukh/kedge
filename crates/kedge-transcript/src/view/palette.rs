@@ -18,6 +18,20 @@ pub struct Look {
     pub color: Hsla,
 }
 
+impl Look {
+    /// So many bytes of a text that all look like this.
+    pub fn run(&self, length: usize) -> TextRun {
+        TextRun {
+            len: length,
+            font: self.font.clone(),
+            color: self.color,
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Class {
     Body,
@@ -173,14 +187,7 @@ impl Palette {
     }
 
     fn run(&self, length: usize, style: Style, look: &Look) -> TextRun {
-        let mut run = TextRun {
-            len: length,
-            font: look.font.clone(),
-            color: look.color,
-            background_color: None,
-            underline: None,
-            strikethrough: None,
-        };
+        let mut run = look.run(length);
         if style.code {
             run.font.family = self.mono.family.clone();
         }
