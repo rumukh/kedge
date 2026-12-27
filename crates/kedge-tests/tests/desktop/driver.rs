@@ -32,25 +32,22 @@ const PATIENCE: Duration = Duration::from_secs(60);
 
 pub type Test = (&'static str, fn());
 
-/// Starts the names of tests with a real model. They cost money, so they only run if somebody asks
-/// for them.
-pub const LIVE: &str = "live_";
-
-/// Runs all tests with one of these words in their names, one after the other.
-pub fn run_all(tests: &[Test]) {
+/// Runs all tests with one of the words in their names that it was started with, one after the
+/// other. Without a word, it's all of these tests, but not the ones that only run on request.
+pub fn run_all(tests: &[Test], on_request: &[Test]) {
     let words: Vec<String> = env::args()
         .skip(1)
         .filter(|word| !word.starts_with('-'))
         .collect();
-    let is_wanted = |name: &str| match words.is_empty() {
-        true => !name.starts_with(LIVE),
-        false => words.iter().any(|word| name.contains(word)),
-    };
+    let is_wanted = |name: &str| words.iter().any(|word| name.contains(word));
+    let mut wanted: Vec<&Test> = tests.iter().chain(on_request).collect();
+    match words.is_empty() {
+        true => wanted.truncate(tests.len()),
+        false => wanted.retain(|(name, _)| is_wanted(name)),
+    }
     let mut failed = Vec::new();
-    let mut count = 0;
-    for (name, test) in tests.iter().filter(|(name, _)| is_wanted(name)) {
+    for (name, test) in &wanted {
         let start = Instant::now();
-        count += 1;
         let is_ok = panic::catch_unwind(test).is_ok();
         let result = if is_ok { "ok" } else { "FAILED" };
         println!(
@@ -62,7 +59,8 @@ pub fn run_all(tests: &[Test]) {
         }
     }
     println!(
-        "{count} tests of the desktop app, {} failed: {failed:?}",
+        "{} tests of the desktop app, {} failed: {failed:?}",
+        wanted.len(),
         failed.len()
     );
     std::process::exit(i32::from(!failed.is_empty()));

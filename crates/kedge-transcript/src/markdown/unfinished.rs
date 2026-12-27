@@ -12,7 +12,7 @@ pub fn build(text: &str, is_tight: bool, number: Option<(u64, char)>) -> Built {
     let Some(start) = built.last_text.filter(|start| *start < text.len()) else {
         return built;
     };
-    let (end, missing) = missing(&text[start..]);
+    let (end, missing) = missing(&build::for_parser(text)[start..]);
     if missing.is_empty() {
         return built;
     }

@@ -38,5 +38,7 @@ pub mod words;
 pub mod view;
 
 #[cfg(test)]
+mod random;
+#[cfg(test)]
 #[path = "../examples/sample/mod.rs"]
 mod sample;

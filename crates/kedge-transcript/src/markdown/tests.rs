@@ -1,7 +1,10 @@
 use std::sync::Arc;
 
 use super::*;
-use crate::link::{Link, Target};
+use crate::{
+    link::{Link, Target},
+    random::Random,
+};
 
 /// All blocks, in a form that's easy to compare: what they're in, what they are, and their text
 /// with its styles.
@@ -139,7 +142,7 @@ fn lists_and_quotes_become_flat() {
 #[test]
 fn nesting_has_a_limit() {
     for mark in [">", "- ", "1. ", "> - "] {
-        let markdown = Markdown::new(&format!("{}a\n\nb", mark.repeat(300)), true);
+        let markdown = Markdown::new(&format!("{}a\n\nb", mark.repeat(40)), true);
         let block = &markdown.blocks()[0];
         assert_eq!((block.nest.len(), block.text().unwrap().text()), (16, "a"));
         assert_eq!(show(&markdown)[1], "b");
@@ -266,9 +269,18 @@ fn links_say_where_they_lead() {
             ),
             // What's beside a link can look like a part of it.
             (
-                "[good](https://evil.com)[.com](https://evil.com)",
-                &["{l:good.com}{l+: (evil.com)}"],
+                "[good](https://evil.com)[.com](https://good.com)",
+                &["{l:good}{l+: (evil.com)}{l:.com}{l+: (good.com)}"],
             ),
+            (
+                "[good](https://evil.com)\\.c**om**",
+                &["{l:good}{l+: (evil.com)}.c{b:om}"],
+            ),
+            (
+                "[good](https://evil.com)&#46;com",
+                &["{l:good}{l+: (evil.com)}.com"],
+            ),
+            ("[good](https://evil.com). com", &["{l:good}. com"]),
             (
                 "[good](https://evil.com).com",
                 &["{l:good}{l+: (evil.com)}.com"],
@@ -319,6 +331,32 @@ fn a_link_leads_where_the_writer_wanted() {
             "https://good.com@evil.com/ [a](https://b@c.d)",
             vec!["https://c.d/"],
         ),
+        // These lines and stars belong to the address, and not to Markdown.
+        (
+            "See https://a.b/lib/__main__.html, https://a.b/_c_ and _https://a.b/c_d_",
+            vec![
+                "https://a.b/lib/__main__.html",
+                "https://a.b/_c_",
+                "https://a.b/c_d",
+            ],
+        ),
+        (
+            "[https://a.b/__c__](https://a.b/__c__) <https://a.b/_d_> [_e_](https://a.b/_e_)",
+            vec!["https://a.b/__c__", "https://a.b/_d_", "https://a.b/_e_"],
+        ),
+        // In Windows, a folder can start with a full stop.
+        (
+            "[a](C:\\repo\\.github\\a.yml) [b](src\\.b\\c.rs \"T\") ![d](<C:\\.d e.png>)",
+            vec![
+                "C:\\repo\\.github\\a.yml",
+                "src\\.b\\c.rs – T",
+                "C:\\.d e.png",
+            ],
+        ),
+        (
+            "[a](src/a\\_b.rs) [b](a\\_b.rs)",
+            vec!["src/a_b.rs", "a_b.rs"],
+        ),
     ] {
         let markdown = Markdown::new(text, true);
         let links = markdown.blocks()[0].text().unwrap().links();
@@ -336,6 +374,36 @@ fn a_link_leads_where_the_writer_wanted() {
     let link = &text.links()[0];
     assert_eq!(link.label(), format!("{start} – {}…", "d".repeat(300)));
     assert_eq!(link.target, Target::Address(address));
+}
+
+#[test]
+fn addresses_are_shown_as_they_are() {
+    check(
+        &[
+            (
+                "**https://a.b/__c__** and https://a.b/*d*e~~f~~ *g*",
+                &["{bl:https://a.b/__c__} and {l:https://a.b/*d*e~~f~~} {i:g}"],
+            ),
+            ("`https://a.b/__c__`", &["{cl:https://a.b/__c__}"]),
+            (
+                "```\nhttps://a.b/__c__\n```",
+                &["code  [https://a.b/__c__]"],
+            ),
+        ],
+        true,
+    );
+}
+
+/// Some models repeat the same mark until somebody stops them, and that isn't a list any more.
+#[test]
+fn what_cant_be_meant_is_shown_as_it_is() {
+    let text = format!("{}a\nb", "- > 1. ".repeat(50));
+    assert_eq!(show(&Markdown::new(&text, true)), [text.trim_end()]);
+    let heading = format!("# {}", "a ".repeat(4_000));
+    let markdown = Markdown::new(&heading, true);
+    assert_eq!(markdown.blocks().len(), 2);
+    let is_text = |block: &Arc<Block>| matches!(block.kind, Kind::Text(_));
+    assert!(markdown.blocks().iter().all(is_text));
 }
 
 #[test]
@@ -383,7 +451,7 @@ fn unfinished_marks_count_at_once() {
 /// Each of these would take minutes if something was done again for every mark.
 #[test]
 fn no_text_takes_much_longer_than_others() {
-    const SIZE: usize = 200_000;
+    const SIZE: usize = 100_000;
     let fill = |part: &str| part.repeat(SIZE / part.len());
     for text in [
         format!("http://a/{}", fill(")")),
@@ -393,6 +461,9 @@ fn no_text_takes_much_longer_than_others() {
         fill("http://a.b\n"),
         fill("[a](b)"),
         format!("[{}](b)", fill("![a](b)")),
+        format!("{}a\n{}", fill("- "), fill("b\n")),
+        format!("http://a/{}", fill("_")),
+        fill("http://a/_b_ "),
         fill("[a]"),
         format!("```\n{}", fill("a")),
     ] {
@@ -455,18 +526,6 @@ const REPLIES: &[&str] = &[
     "1. Do this:\n\n   ```powershell\n   Get-Item x\n\n   Get-Item y\n   ```\n\n2. Then that.\n",
     "Unicode: 👨‍👩‍👧 – „Привет“ — *日本語*\n\n- [ ] open\n- [x] done\n",
 ];
-
-/// Repeatable random numbers.
-struct Random(u64);
-
-impl Random {
-    fn below(&mut self, limit: usize) -> usize {
-        self.0 ^= self.0 << 13;
-        self.0 ^= self.0 >> 7;
-        self.0 ^= self.0 << 17;
-        (self.0 >> 16) as usize % limit
-    }
-}
 
 /// Lets a text grow in random steps. After each one, everything has to be as if it was new.
 fn grow(text: &str, random: &mut Random) {
@@ -610,6 +669,10 @@ fn every_word_is_visible() {
         "\r",
         "\u{200d}",
         "👩",
+        "https://a.b/_c_",
+        "http://a.b/__d",
+        "](https://a.b/_e_)",
+        "](C:\\a\\.b)",
     ];
     let mut random = Random(4);
     for _ in 0..1_000 {

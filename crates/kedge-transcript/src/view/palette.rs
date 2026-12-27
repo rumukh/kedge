@@ -223,6 +223,9 @@ impl Palette {
         if style.added {
             run.color = self.muted;
         }
+        if style.quiet {
+            run.color = self.muted.opacity(0.7);
+        }
         run
     }
 }

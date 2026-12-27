@@ -199,8 +199,14 @@ impl<K: Copy + Eq + Hash> Scroll<K> {
             (self.anchor, self.offset) = (0, self.margins.0);
             return;
         };
-        self.offset = self.expected_top(old);
-        self.share = None;
+        let top = self.expected_top(old);
+        // If nothing is left of what was visible, its place is in the middle of the view now.
+        self.offset = if top < self.height {
+            top
+        } else {
+            self.height * 0.5
+        };
+        self.share = self.share.filter(|_| old == self.anchor);
         self.anchor = new;
     }
 
@@ -439,6 +445,7 @@ impl<K: Copy + Eq + Hash> Scroll<K> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::random::Random;
 
     /// A list whose rows have real heights that only `measure` knows.
     struct List {
@@ -621,6 +628,44 @@ mod tests {
         assert!(list.scroll.is_following());
     }
 
+    /// Somebody closes a long group from its middle, with the keyboard, or a reply breaks off
+    /// while somebody reads it.
+    #[test]
+    fn if_all_of_it_disappears_its_surroundings_are_visible() {
+        let mut heights = vec![40.0; 8];
+        heights.extend([50.0; 100]);
+        heights.extend([40.0; 8]);
+        let mut list = List::new(&heights);
+        list.scroll.go_to(30);
+        list.lay_out();
+        assert_eq!(list.top(31), Some(TOP));
+        list.replace(8..108, &[]);
+        list.lay_out();
+        // The rows before and after it.
+        assert!(list.top(8).is_some_and(|top| top >= 0.0));
+        assert!(list.top(109).is_some_and(|top| top + 40.0 <= HEIGHT));
+
+        // If something is left of it, that stays.
+        let mut list = List::new(&heights);
+        list.scroll.go_to(105);
+        list.lay_out();
+        let top = list.top(109);
+        assert!(top.is_some());
+        list.replace(8..108, &[]);
+        list.lay_out();
+        assert_eq!(list.top(109), top);
+    }
+
+    /// Before the first picture, only the share of the row is known.
+    #[test]
+    fn a_place_in_a_row_that_changes_at_once_is_kept() {
+        let mut list = List::new(&[50.0; 40]);
+        list.scroll.go_to_place(20, 0.5);
+        list.replace(20..21, &[(21, 80.0)]);
+        list.lay_out();
+        assert_eq!(list.top(21), Some(-40.0));
+    }
+
     #[test]
     fn a_row_is_revealed_with_the_least_movement() {
         let mut list = List::new(&[40.0; 30]);
@@ -677,18 +722,6 @@ mod tests {
         list.scroll.resize(125.0, HEIGHT);
         list.lay_out();
         assert_eq!(list.scroll.placed()[0], same);
-    }
-
-    /// Repeatable random numbers.
-    struct Random(u64);
-
-    impl Random {
-        fn below(&mut self, limit: usize) -> usize {
-            self.0 ^= self.0 << 13;
-            self.0 ^= self.0 >> 7;
-            self.0 ^= self.0 << 17;
-            (self.0 >> 16) as usize % limit
-        }
     }
 
     /// Whatever is changed and wherever: as long as the user does nothing, a visible row that's

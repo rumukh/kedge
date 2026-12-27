@@ -68,6 +68,10 @@ pub const ALL: &[Test] = &[
         rig.start_host();
         part.finish();
     }),
+];
+
+/// These take long or cost money.
+pub const ON_REQUEST: &[Test] = &[
     ("measure", speed::measure),
     ("live_task", || {
         let rig = Rig::new();

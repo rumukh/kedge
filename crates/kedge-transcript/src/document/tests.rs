@@ -7,7 +7,8 @@ use super::*;
 use crate::{
     call::{Detail, Known},
     markdown::Kind,
-    sample::Chat,
+    random::{Random, Talk},
+    sample::{Chat, question},
 };
 
 /// All rows, in a form that's easy to read: the space above, how far it's indented, what it is.
@@ -34,7 +35,12 @@ fn show_content(content: &Content) -> String {
         Content::Older(older) => format!("older {older:?}"),
         Content::Prompt(prompt) => {
             let mut shown = format!("> {text}");
-            for more in prompt.author.iter().copied().chain(prompt.fold.as_deref()) {
+            for more in prompt
+                .author
+                .as_deref()
+                .into_iter()
+                .chain(prompt.fold.as_deref())
+            {
                 shown.push_str(&format!(" ({more})"));
             }
             for attachment in &prompt.attachments {
@@ -198,6 +204,36 @@ fn a_turn_becomes_rows() {
         ":Done claude-opus-5.6, 1 min 5 s, 1.3 credits",
     ];
     assert_eq!(show(&Document::new(&chat.state)), expected);
+}
+
+#[test]
+fn a_prompt_says_who_has_written_it() {
+    let long = "x".repeat(100);
+    let cut = format!("The extension {}…", "x".repeat(40));
+    for (kind, sender, expected) in [
+        ("user", Some("Somebody"), None),
+        ("tool", Some("checks"), Some("The extension checks")),
+        ("tool", None, Some("A tool")),
+        ("tool", Some(&*long), Some(&*cut)),
+        (
+            "agent",
+            Some("Boss\n\u{202e}"),
+            Some("Another agent, “Boss [U+202E]”"),
+        ),
+        ("automation", Some(" "), Some("An automation")),
+    ] {
+        let mut chat = Chat::default();
+        let mut message = json!({ "text": "Go", "origin": { "kind": kind } });
+        if let Some(sender) = sender {
+            message["_meta"] = json!({ "kedge": { "sender": sender } });
+        }
+        chat.start(message);
+        let document = Document::new(&chat.state);
+        let Content::Prompt(prompt) = &*document.rows()[0].content else {
+            panic!("{document:?}", document = show(&document));
+        };
+        assert_eq!(prompt.author.as_deref(), expected);
+    }
 }
 
 #[test]
@@ -449,6 +485,96 @@ fn a_question_stands_alone() {
     assert_eq!(follower.document.nearest(working), Some(last));
 }
 
+/// Whether there's an older file is what matters most about it.
+#[test]
+fn a_question_says_if_a_file_would_be_replaced() {
+    let mut chat = Chat::default();
+    chat.prompt("Go");
+    let id = chat.plan("write");
+    let arguments = json!({ "path": "notes.md", "content": "x" });
+    chat.ask(
+        &id,
+        "Replace notes.md",
+        arguments,
+        "It's in another folder.",
+    );
+    let title = "#? The agent wants to do this: Replace notes.md: It's in another folder.";
+    assert_eq!(show(&Document::new(&chat.state))[1], title);
+}
+
+/// It can be a whole list, for example of what an extension could do from then on.
+#[test]
+fn a_question_says_all_reasons() {
+    let mut chat = Chat::default();
+    chat.prompt("Go");
+    let id = chat.plan("publish");
+    let reason = format!("It wants to:\n- run `git`\n- {}", "x".repeat(5_000));
+    chat.ask(&id, "Publish it", json!({}), &reason);
+    let rows = show(&Document::new(&chat.state));
+    // The backticks are marks.
+    let shown = reason.replace('`', "");
+    let title = "#? The agent wants to do this: Publish it";
+    assert_eq!(rows[1], format!("{title}: {shown}"));
+}
+
+#[test]
+fn an_extension_says_what_it_wants() {
+    let mut chat = Chat::default();
+    let mut follower = Follower::new();
+    chat.prompt("Go");
+    let id = chat.plan("ext");
+    let others = "This folder isn't trusted.\nIt was switched off.";
+    chat.ask_extension(&id, &question(), others);
+    follower.check(&chat);
+    let asked = show(&follower.document);
+    let title = format!("#? The agent wants to add the extension checks: {others}");
+    let values = ",detail tool: kedge.publish\nfile: checks.ts\nchange: a panel for the checks";
+    let expected = [
+        "=> Go",
+        &title,
+        ",detail Its author says: “Shows the state of the GitHub checks for the current commit.”",
+        ",detail It wants to",
+        ",detail reach api.github.com",
+        ".detail “Reads the state of the checks”",
+        ",detail use the secret GITHUB_TOKEN, which you enter, for api.github.com",
+        ".detail “GitHub only shows the checks with it”",
+        ",detail run git",
+        ".detail “Finds out which repository and commit you work on”",
+        ":detail So it could send every file in the folders of your sessions to api.github.com.",
+        ",detail What git can do with your files and the internet, the extension can do, too: it \
+         runs with all your rights.",
+        ",detail If you allow it, that counts for version 1 only (3f9c2a41).",
+        values,
+        ":choice",
+        ":working asks",
+    ];
+    assert_eq!(asked, expected);
+    assert!(
+        follower.document.rows()[1..15]
+            .iter()
+            .all(|row| row.is_asked)
+    );
+
+    // Everybody can still see later what was decided.
+    chat.answer(&id, true);
+    chat.finish(&id, "Published.", json!({}), 200);
+    follower.check(&chat);
+    let line = follower.document.rows()[1].key;
+    let changes = follower.document.toggle(line);
+    follower.apply(changes);
+    let decided = show(&follower.document);
+    let title = "#v Done: Add the extension checks: a panel for the checks 200 ms";
+    assert_eq!(decided[1], title);
+    assert_eq!(decided[3], ",  detail You've allowed it to");
+    for (index, row) in expected.iter().enumerate().take(12).skip(4) {
+        assert_eq!(decided[index].replace("  detail", "detail"), *row);
+    }
+    assert_eq!(
+        decided[12],
+        ",  detail That counts for version 1 only (3f9c2a41)."
+    );
+}
+
 /// Several calls can ask at the same time.
 #[test]
 fn every_question_gets_its_contents() {
@@ -561,6 +687,7 @@ fn notes_say_what_happened() {
     chat.note("The older part was summarised.", full);
     chat.note("Go on.", json!({ "kind": "cutOff" }));
     chat.note("The model declined.", json!({ "kind": "refused" }));
+    chat.note("Tools of extensions: …", json!({ "kind": "news" }));
     chat.activity(Some("Trying again in 5 s."));
     let mut expected = vec![
         "=> Go",
@@ -575,6 +702,18 @@ fn notes_say_what_happened() {
     chat.note("The agent goes on.", json!({ "kind": "steered" }));
     chat.end(1_000);
     expected[4] = ":Steered claude-opus-5.6, 1 s";
+    assert_eq!(show(&Document::new(&chat.state)), expected);
+
+    // For AHP it was cancelled, but nobody has stopped it.
+    let mut chat = Chat::default();
+    chat.prompt("Go");
+    chat.note("Still at work.", json!({ "kind": "unfinished" }));
+    chat.stop(1_000);
+    let expected = [
+        "=> Go",
+        "#Quiet Still at work.",
+        ":Unfinished claude-opus-5.6, 1 s",
+    ];
     assert_eq!(show(&Document::new(&chat.state)), expected);
 }
 
@@ -751,115 +890,6 @@ fn a_position_is_right_after_a_restart() {
     assert_eq!(before.position(1_000, 0.0), None);
 }
 
-/// Repeatable random numbers.
-struct Random(u64);
-
-impl Random {
-    fn below(&mut self, limit: usize) -> usize {
-        self.0 ^= self.0 << 13;
-        self.0 ^= self.0 >> 7;
-        self.0 ^= self.0 << 17;
-        (self.0 >> 16) as usize % limit
-    }
-}
-
-/// Does something that could happen next in a real chat. `open` has what isn't over yet: 0 is a
-/// text, 1 a thought, 2 a planned call, 3 a running one, and 4 one that asks.
-fn go_on(chat: &mut Chat, open: &mut Vec<(String, u8)>, random: &mut Random) {
-    if !chat.is_live() {
-        open.clear();
-        let last = chat
-            .state
-            .turns
-            .last()
-            .and_then(|turn| turn.response_parts.last());
-        let has_failed = matches!(last, Some(ahp_types::state::ResponsePart::Error(_)));
-        match random.below(6) {
-            0 => chat.forget_older(1 + random.below(3)),
-            1 => chat.load_older(1 + random.below(4)),
-            2 if has_failed => chat.resume(),
-            _ => chat.prompt(["Go", "More\nlines", ""][random.below(3)]),
-        }
-        return;
-    }
-    let texts = [
-        "Some **text**. ",
-        "\n\n",
-        "- item\n",
-        "`code`",
-        "```\n",
-        "| a |\n",
-        "\n# Title\n",
-    ];
-    let text = texts[random.below(texts.len())];
-    let index = random.below(open.len().max(1));
-    if let Some((id, stage)) = open.get(index).cloned()
-        && random.below(3) > 0
-    {
-        match (stage, random.below(4)) {
-            (0, 0) => drop(open.remove(index)),
-            (0, _) => chat.more(&id, text),
-            (1, 0) => {
-                chat.thought(&id, "", Some(random.below(20_000) as i64));
-                open.remove(index);
-            }
-            (1, _) => chat.thought(&id, text, None),
-            (2, 0) => chat.write_arguments(&id, "{\"command\": \"ls"),
-            (2, 1) => {
-                chat.ask(&id, "Run ls", json!({ "command": "ls" }), "Why");
-                open[index].1 = 4;
-            }
-            (2, _) => {
-                chat.run(&id, "Run ls", json!({ "command": "ls" }));
-                open[index].1 = 3;
-            }
-            (3, 0) => chat.print(&id, text),
-            (3, 1) => {
-                chat.lose(&id, ["cancelled", "unknown", "notRun"][random.below(3)]);
-                open.remove(index);
-            }
-            (3, _) => {
-                let code = random.below(2);
-                chat.finish(&id, text, json!({ "exit_code": code }), 500);
-                open.remove(index);
-            }
-            (_, 0) => {
-                chat.answer(&id, false);
-                open.remove(index);
-            }
-            _ => {
-                chat.answer(&id, true);
-                open[index].1 = 3;
-            }
-        }
-        return;
-    }
-    match random.below(20) {
-        0..5 => open.push((chat.say(text), 0)),
-        5..7 => open.push((chat.think(""), 1)),
-        7..13 => open.push((
-            chat.plan(["shell", "edit", "read", "x"][random.below(4)]),
-            2,
-        )),
-        13 => {
-            let kind = ["repeating", "refused"][random.below(2)];
-            chat.note(
-                ["Something", "Else"][random.below(2)],
-                json!({ "kind": kind }),
-            );
-        }
-        14 => chat.usage(random.below(3) as u64 * 1_000_000_000),
-        15 => chat.activity([None, Some("Busy")][random.below(2)]),
-        16 => {
-            open.clear();
-            chat.start_again(random.below(3));
-        }
-        17 => chat.end(random.below(100_000) as i64),
-        18 => chat.stop(1_000),
-        _ => chat.fail("connection", "Lost"),
-    }
-}
-
 /// Whatever happens in a chat, and however much of it comes at once.
 #[test]
 fn following_a_chat_is_the_same_as_reading_it() {
@@ -867,10 +897,10 @@ fn following_a_chat_is_the_same_as_reading_it() {
     for _ in 0..60 {
         let mut chat = Chat::default();
         let mut follower = Follower::new();
-        let mut open = Vec::new();
+        let mut talk = Talk::default();
         for _ in 0..80 {
             for _ in 0..1 + random.below(4) {
-                go_on(&mut chat, &mut open, &mut random);
+                talk.go_on(&mut chat, &mut random);
             }
             follower.check(&chat);
         }
@@ -885,9 +915,9 @@ fn things_can_be_opened_at_any_time() {
     for _ in 0..40 {
         let mut chat = Chat::default();
         let mut follower = Follower::new();
-        let mut going = Vec::new();
+        let mut talk = Talk::default();
         for _ in 0..80 {
-            go_on(&mut chat, &mut going, &mut random);
+            talk.go_on(&mut chat, &mut random);
             follower.update(&chat);
             let rows = follower.document.rows().iter();
             let lines = rows.filter(

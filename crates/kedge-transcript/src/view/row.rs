@@ -20,7 +20,7 @@ use super::{
     passage::{Gutter, GutterLine, Passage, Texts, Wraps},
 };
 use crate::{
-    call::{Detail, Known, Role, Status, Tool},
+    call::{Detail, Known, Privilege, Role, Status, Tool},
     diff::{self, Change},
     document::{
         Choice, Content, End, Failure, Footer, Gap, Key, Line, Note, Older, Prompt, Question, Row,
@@ -38,8 +38,8 @@ use crate::{
 pub struct Shared {
     pub palette: Palette,
     pub texts: Texts,
-    /// Where the buttons of questions are.
-    buttons: RefCell<HashMap<Key, Vec<Hitbox>>>,
+    /// Where the rows of questions are.
+    places: RefCell<HashMap<Key, Hitbox>>,
     pub transcript: WeakEntity<Transcript>,
     zone: TimeZone,
 }
@@ -49,7 +49,7 @@ impl Shared {
         Rc::new(Self {
             palette: Palette::new(cx),
             texts: Texts::default(),
-            buttons: RefCell::default(),
+            places: RefCell::default(),
             transcript: cx.weak_entity(),
             zone: TimeZone::system(),
         })
@@ -58,28 +58,53 @@ impl Shared {
     /// Only these rows are still on the screen.
     pub fn keep(&self, is_there: impl Fn(Key) -> bool) {
         self.texts.keep(&is_there);
-        self.buttons.borrow_mut().retain(|key, _| is_there(*key));
+        self.places.borrow_mut().retain(|key, _| is_there(*key));
     }
 
-    /// Whether something else was above the buttons of a question in the last picture, such as a
+    /// Whether something else was above a part of a question's row in the last picture, such as a
     /// menu, or the transcript wasn't in there.
-    pub fn was_covered(&self, question: Key, window: &Window) -> bool {
-        let buttons = self.buttons.borrow();
-        let mut buttons = buttons.get(&question).into_iter().flatten();
-        buttons.any(|button| {
-            let inside = button.bounds.extend(Edges::all(px(-2.0)));
-            let corners = [
-                inside.origin,
-                inside.top_right(),
-                inside.bottom_left(),
-                inside.bottom_right(),
-                inside.center(),
-            ];
-            let is_free = |corner: &Point<Pixels>| button.is_hovered_at(*corner, window);
-            !corners.iter().all(is_free)
-        })
+    pub fn was_covered(&self, row: Key, part: Range<f32>, window: &Window) -> bool {
+        let places = self.places.borrow();
+        let Some(place) = places.get(&row) else {
+            return true;
+        };
+        // At the very edge, it could already be the next one.
+        let start = place.bounds.origin + point(px(1.0), px(part.start + 1.0));
+        let width = (f32::from(place.bounds.size.width) - 2.0).max(0.0);
+        let height = (part.end - part.start - 2.0).max(0.0);
+        let steps = |length: f32| (length / NARROW).ceil().max(1.0) as usize;
+        let (columns, lines) = (steps(width), steps(height));
+        let mut points = (0..=lines).flat_map(|line| {
+            let top = height * line as f32 / lines as f32;
+            (0..=columns).map(move |column| {
+                let left = width * column as f32 / columns as f32;
+                start + point(px(left), px(top))
+            })
+        });
+        !points.all(|point| place.is_hovered_at(point, window))
+    }
+
+    /// The same for the buttons of a question.
+    pub fn were_buttons_covered(&self, question: Key, window: &Window) -> bool {
+        let height = {
+            let places = self.places.borrow();
+            let place = places.get(&question);
+            place.map_or(0.0, |place| f32::from(place.bounds.size.height))
+        };
+        self.was_covered(question, 0.0..height - self.below_buttons(), window)
+    }
+
+    /// The space below the buttons of a question. It doesn't matter whether that's visible.
+    pub fn below_buttons(&self) -> f32 {
+        self.palette.space(0.6).into()
     }
 }
+
+/// The space between a sign and its text.
+const REMARK: f32 = 0.5;
+
+/// Nothing that covers something else is narrower than this.
+const NARROW: f32 = 24.0;
 
 /// What a row looks like besides its content.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -151,14 +176,21 @@ impl RowView {
         let runs = self.palette().runs(text, 0..text.text().len(), look);
         let shown = SharedString::from(text.text().to_owned());
         let codes = text.styles().iter().filter(|(_, style)| style.code);
-        let chips = codes.map(|(range, _)| range.clone()).collect();
-        Passage::new(
-            shown,
-            runs,
-            Place::new(&self.row, start),
-            &self.shared.texts,
-        )
-        .with_chips(chips, self.palette().chip)
+        let mut chips: Vec<Range<usize>> = Vec::new();
+        for (range, _) in codes {
+            match chips.last_mut().filter(|last| last.end == range.start) {
+                Some(last) => last.end = range.end,
+                None => chips.push(range.clone()),
+            }
+        }
+        let is_other_font = runs.iter().all(|run| run.font.family != look.font.family);
+        let place = Place::new(&self.row, start);
+        let passage = Passage::new(shown, runs, place, &self.shared.texts)
+            .with_chips(chips, self.palette().chip);
+        match is_other_font {
+            true => passage.level_with(look.clone()),
+            false => passage,
+        }
     }
 
     /// A text of this row that shows what's selected in it.
@@ -287,15 +319,14 @@ impl RowView {
             .child(button)
     }
 
-    /// Remembers where a button of a question is.
+    /// Remembers where the row is. It has to be above everything else in there.
     fn place(&self) -> impl IntoElement {
         let (shared, key) = (self.shared.clone(), self.row.key);
         let insert = |bounds: Bounds<Pixels>, window: &mut Window, _: &mut App| {
             window.insert_hitbox(bounds, HitboxBehavior::Normal)
         };
         let remember = move |_: Bounds<Pixels>, hitbox: Hitbox, _: &mut Window, _: &mut App| {
-            let mut buttons = shared.buttons.borrow_mut();
-            buttons.entry(key).or_default().push(hitbox);
+            shared.places.borrow_mut().insert(key, hitbox);
         };
         canvas(insert, remember).absolute().inset_0()
     }
@@ -305,29 +336,42 @@ impl RowView {
         let (small, radius) = (palette.space(0.6), palette.radius * 1.5);
         let now = Timestamp::now();
         let time = prompt.at.map(|at| words::time(at, now, &self.shared.zone));
-        let head = [prompt.author.map(str::to_owned), time];
+        let head = [prompt.author.clone(), time];
         let head: Vec<String> = head.into_iter().flatten().collect();
         let has_head = prompt.is_first && !head.is_empty();
-        let text = self.text(&prompt.text, Class::Body);
-        div()
+        let text = match prompt.code {
+            None => self.text(&prompt.text, Class::Body),
+            Some((is_first, is_last)) => {
+                let code = self.code(&prompt.text, prompt.continues);
+                let inside = palette.space(0.45);
+                let around = |row: Div, space: Pixels| {
+                    row.when(is_first, |row| row.pt(space))
+                        .when(is_last, |row| row.pb(space))
+                };
+                let code = around(div().w_full(), inside)
+                    .px(palette.space(0.8))
+                    .bg(palette.background.opacity(0.7))
+                    .when(is_first, |row| row.rounded_t(palette.radius))
+                    .when(is_last, |row| row.rounded_b(palette.radius))
+                    .child(code);
+                filled(around(div().w_full(), palette.space(0.3)), code)
+            }
+        };
+        let text = filled(div().flex_1().min_w_0(), text);
+        let line = div().w_full().flex().gap(palette.space(1.0)).child(text);
+        let line = line.when(has_head, |row| {
+            let head = self.label(head.join(" · "), Class::Small);
+            let line = self.look(Class::Body).line;
+            row.child(head.h(line).flex_none().flex().items_center())
+        });
+        let row = div()
             .w_full()
             .relative()
             .bg(palette.prompt)
             .px(palette.space(0.9))
             .when(prompt.is_first, |row| row.pt(small).rounded_t(radius))
-            .when(prompt.is_last, |row| row.pb(small).rounded_b(radius))
-            .child(
-                div()
-                    .w_full()
-                    .flex()
-                    .gap(palette.space(1.0))
-                    .child(div().flex_1().min_w_0().child(text))
-                    .when(has_head, |row| {
-                        let head = self.label(head.join(" · "), Class::Small);
-                        let line = self.look(Class::Body).line;
-                        row.child(head.h(line).flex_none().flex().items_center())
-                    }),
-            )
+            .when(prompt.is_last, |row| row.pb(small).rounded_b(radius));
+        filled(row, line)
             .when(!prompt.attachments.is_empty(), |row| {
                 let names = format!("Attached: {}", prompt.attachments.join(", "));
                 row.child(self.label(names, Class::Small).pt(palette.space(0.3)))
@@ -645,6 +689,7 @@ impl RowView {
             | Status::Cancelled
             | Status::Denied
             | Status::Skipped
+            | Status::Unfinished
             | Status::Unknown => palette.muted,
         }
     }
@@ -654,7 +699,31 @@ impl RowView {
         match detail {
             Detail::Caption(text) => self.text(text, Class::Small),
             Detail::Note(text) => self.text(text, Class::Small),
-            Detail::Problem(text) => self.remark(Icon::Warning, palette.warning, text),
+            Detail::Problem(text) => {
+                self.remark(Icon::Warning, palette.warning, text, Class::Small)
+            }
+            Detail::Want(privilege, text) => {
+                let icon = match privilege {
+                    Privilege::Network => Icon::Network,
+                    Privilege::Secret => Icon::Secret,
+                    Privilege::Program => Icon::Command,
+                    Privilege::Folder => Icon::Folder,
+                    Privilege::Conversation => Icon::Conversation,
+                    Privilege::Other => Icon::Other,
+                };
+                self.remark(icon, palette.text, text, Class::Body)
+            }
+            Detail::Quote(text) => {
+                let quote = div()
+                    .w_full()
+                    .pl(palette.space(0.6))
+                    .border_l_2()
+                    .border_color(palette.muted.opacity(0.4))
+                    .child(self.text(text, Class::Small));
+                // It belongs to the text above it, which has an icon before it.
+                filled(div().w_full().pl(palette.space(1.0 + REMARK)), quote)
+            }
+            Detail::Means(text) => self.remark(Icon::Info, palette.warning, text, Class::Body),
             Detail::Code {
                 text,
                 role,
@@ -803,11 +872,8 @@ impl RowView {
             .flex_wrap()
             .items_center()
             .gap(palette.space(0.3))
-            .child(
-                self.button(allow, Spot::Approve, is_ready)
-                    .child(self.place()),
-            )
-            .child(self.button(deny, Spot::Deny, is_ready).child(self.place()))
+            .child(self.button(allow, Spot::Approve, is_ready))
+            .child(self.button(deny, Spot::Deny, is_ready))
             .children(load)
             // It may come and go, but the height has to stay the same.
             .child(
@@ -832,7 +898,8 @@ impl RowView {
             Tone::Quiet => (Icon::Info, palette.muted),
             Tone::Border | Tone::Warning => (Icon::Warning, palette.warning),
         };
-        let text = self.remark(icon, color, &note.text).px(palette.space(0.35));
+        let text = self.remark(icon, color, &note.text, Class::Small);
+        let text = text.px(palette.space(0.35));
         match note.tone {
             // Everything above the line is what the model doesn't see any more.
             Tone::Border => div()
@@ -845,18 +912,15 @@ impl RowView {
         }
     }
 
-    /// A small text with a sign that says how important it is.
-    fn remark(&self, icon: Icon, color: Hsla, text: &Rich) -> Div {
-        let line = self.look(Class::Small).line;
+    /// A text with a sign that says what it is.
+    fn remark(&self, icon: Icon, color: Hsla, text: &Rich, class: Class) -> Div {
+        let line = self.look(class).line;
         let place = div().h(line).flex().items_center();
-        let text = div()
-            .flex_1()
-            .min_w_0()
-            .child(self.text(text, Class::Small));
+        let text = div().flex_1().min_w_0().child(self.text(text, class));
         div()
             .w_full()
             .flex()
-            .gap(self.palette().space(0.5))
+            .gap(self.palette().space(REMARK))
             .child(place.child(self.icon(icon, color)))
             .child(text)
     }
@@ -918,7 +982,7 @@ impl RowView {
 
     fn footer(&self, footer: &Footer) -> Div {
         let end = match footer.end {
-            End::Done => None,
+            End::Done | End::Unfinished => None,
             End::Stopped => Some("Stopped"),
             End::Failed => Some("Failed"),
             End::Steered => Some("Goes on with the next message"),
@@ -971,7 +1035,6 @@ impl RowView {
 impl Render for RowView {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         self.shared.texts.forget(self.row.key);
-        self.shared.buttons.borrow_mut().remove(&self.row.key);
         let palette = self.palette();
         let (space, content) = (self.space(), self.content());
         let row = div()
@@ -990,25 +1053,25 @@ impl Render for RowView {
         let is_first = matches!(&*self.row.content, Content::Question(_));
         let is_last = matches!(&*self.row.content, Content::Choice(_));
         let inside = palette.space(0.8);
-        row.when(is_first, |row| row.pt(space)).child(
-            div()
-                .w_full()
-                .flex_grow_1()
-                .flex()
-                .flex_col()
-                .px(inside)
-                .pt(if is_first { inside } else { space })
-                .bg(palette.warning.opacity(0.07))
-                .border_color(palette.warning.opacity(0.6))
-                .border_x_1()
-                .when(is_first, |row| row.border_t_1().rounded_t(palette.radius))
-                .when(is_last, |row| {
-                    row.border_b_1()
-                        .rounded_b(palette.radius)
-                        .pb(palette.space(0.6))
-                })
-                .child(content),
-        )
+        let row = row.relative().when(is_first, |row| row.pt(space));
+        let frame = div()
+            .w_full()
+            .flex_grow_1()
+            .flex()
+            .flex_col()
+            .px(inside)
+            .pt(if is_first { inside } else { space })
+            .bg(palette.warning.opacity(0.07))
+            .border_color(palette.warning.opacity(0.6))
+            .border_x_1()
+            .when(is_first, |row| row.border_t_1().rounded_t(palette.radius))
+            .when(is_last, |row| {
+                row.border_b_1()
+                    .rounded_b(palette.radius)
+                    .pb(px(self.shared.below_buttons()))
+            })
+            .child(content);
+        row.child(frame).child(self.place())
     }
 }
 

@@ -129,22 +129,31 @@ pub fn read(diff: &str, language: Option<Language>) -> Vec<Piece> {
 pub fn between(old: &str, new: &str, language: Option<Language>) -> Vec<Piece> {
     let count = |what: &str| old.matches(what).count() + new.matches(what).count();
     let shows_return = !matches!(count("\r\n"), returns if returns == 0 || returns == count("\n"));
-    // If one of them is empty, it's clear without this.
-    let has_both = !old.is_empty() && !new.is_empty();
-    let shows_end = has_both && old.ends_with('\n') != new.ends_with('\n');
+    // Both can start and end in the middle of a line. So if only one of them has a line end there,
+    // this divides a line, or it puts two of them together.
+    let starts_with_end = |text: &str| text.starts_with(['\n', '\r']);
+    let shows_first_end = starts_with_end(old) != starts_with_end(new);
+    let shows_end = old.ends_with('\n') != new.ends_with('\n');
 
     // For some programs, a lone carriage return ends a line. For others, it doesn't.
     let old: Vec<&str> = old.split_inclusive('\n').collect();
     let new: Vec<&str> = new.split_inclusive('\n').collect();
     let diff = TextDiff::from_slices(&old, &new);
     let mut lines = Vec::new();
-    for (index, group) in diff.grouped_ops(CONTEXT).iter().enumerate() {
-        if index > 0 {
+    // Up to this one, all old lines are there.
+    let mut done = 0;
+    for group in diff.grouped_ops(CONTEXT) {
+        let start = group.first().map_or(0, |op| op.old_range().start);
+        if start > done {
             lines.push(Raw::gap());
         }
+        done = group.last().map_or(0, |op| op.old_range().end);
         for change in group.iter().flat_map(|op| diff.iter_changes(op)) {
+            let is_first = change.old_index() == Some(0) || change.new_index() == Some(0);
             let is_last = change.old_index().is_some_and(|it| it + 1 == old.len())
                 || change.new_index().is_some_and(|it| it + 1 == new.len());
+            let shows_end = shows_end && is_last
+                || shows_first_end && is_first && { matches!(change.value(), "\n" | "\r\n") };
             lines.push(Raw {
                 change: match change.tag() {
                     ChangeTag::Equal => Change::Same,
@@ -153,9 +162,12 @@ pub fn between(old: &str, new: &str, language: Option<Language>) -> Vec<Piece> {
                 },
                 old: None,
                 new: None,
-                text: shown_line(change.value(), shows_return, shows_end && is_last).into(),
+                text: shown_line(change.value(), shows_return, shows_end).into(),
             });
         }
+    }
+    if done < old.len() && !lines.is_empty() {
+        lines.push(Raw::gap());
     }
     pieces(&lines, language)
 }
@@ -449,7 +461,13 @@ mod tests {
             // Without its end, the last line and the one after it become one.
             ("# a\n", "# a", vec!["-# a⏎", "+# a"]),
             ("a\nb", "a\nc\n", vec![" a", "-b", "+c⏎"]),
-            ("a\n", "", vec!["-a"]),
+            // The same if nothing takes its place, or at the start.
+            (": always\n", "", vec!["-: always⏎"]),
+            (": always", "", vec!["-: always"]),
+            ("\nverify", " verify", vec!["-⏎", "-verify", "+ verify"]),
+            ("\nverify", "\nverified", vec![" ", "-verify", "+verified"]),
+            // This only looks like a line end.
+            ("a\n", "a⏎", vec!["-a⏎", "+a[U+23CE]"]),
             ("a\r\n", "a\n", vec!["-a␍⏎", "+a"]),
             ("a\r\nb\r\n", "a\r\nc\r\n", vec![" a", "-b", "+c"]),
             ("a", "a", vec![]),
@@ -529,6 +547,8 @@ mod tests {
             "_ _  line 26",
             "_ _  line 27",
             "_ _  line 28",
+            // Something is left out here, too.
+            "_ _ @@",
         ];
         assert_eq!(shown, expected);
     }

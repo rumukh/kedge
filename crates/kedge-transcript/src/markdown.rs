@@ -23,6 +23,7 @@ use crate::{code, rich::Rich, safe};
 
 mod build;
 mod lines;
+pub mod prompt;
 mod unfinished;
 
 use lines::Start;

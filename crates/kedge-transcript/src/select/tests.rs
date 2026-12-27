@@ -1,7 +1,11 @@
 use serde_json::json;
 
 use super::*;
-use crate::{markdown::Markdown, sample::Chat};
+use crate::{
+    markdown::Markdown,
+    random::Random,
+    sample::{Chat, question},
+};
 
 /// Selects from one text to another, and copies that. `from` and `to` are in the texts of rows,
 /// and the first row that has them counts.
@@ -60,6 +64,31 @@ fn a_part_of_one_text_is_only_text() {
         ("all", "he", "`all` [he](https://a.b)"),
     ] {
         assert_eq!(copy(&document, from, to), expected, "{from}..{to}");
+    }
+}
+
+#[test]
+fn a_part_of_a_sentence_keeps_its_markdown() {
+    for (text, from, to, expected) in [
+        // In code, spaces count.
+        ("Use `  x` here", "se", "he", "se `  x` he"),
+        ("Use `x ` here", "se", "he", "se `x ` he"),
+        ("Use **x** `y` z.", "se", "z", "se **x** `y` z"),
+        // Only Kedge says where this leads.
+        (
+            "See [](https://a.b) now.",
+            "ee",
+            "now",
+            "ee [](https://a.b) now",
+        ),
+        (
+            "Text\n\n- ![Cat](https://a.b/c) sat.",
+            "ext",
+            "sa",
+            "ext\n\n- ![Cat](https://a.b/c) sa",
+        ),
+    ] {
+        assert_eq!(copy(&reply(text), from, to), expected, "{text}");
     }
 }
 
@@ -149,6 +178,17 @@ fn calls_and_prompts_can_be_told_apart() {
     assert_eq!(copy(&document, "ing.", "Done."), expected);
     // Without signs, because somebody may want to use the code.
     assert_eq!(copy(&document, "x\ny", "z"), "x\ny\n\tz");
+}
+
+#[test]
+fn what_an_extension_wants_is_a_list() {
+    let mut chat = Chat::default();
+    chat.prompt("Go");
+    let id = chat.plan("ext");
+    chat.ask_extension(&id, &question(), "");
+    let document = Document::new(&chat.state);
+    let expected = "wants to\n\n- reach api.github.com\n\n> “Reads";
+    assert_eq!(copy(&document, "wants to", "Reads"), expected);
 }
 
 #[test]
@@ -397,18 +437,6 @@ fn everything_can_be_copied() {
         .unwrap();
     assert_eq!(selected.copy(&document), "> Go\n\nSomething\n\nIt failed.");
     assert_eq!(Selection::all(&Document::default()), None);
-}
-
-/// Repeatable random numbers.
-struct Random(u64);
-
-impl Random {
-    fn below(&mut self, limit: usize) -> usize {
-        self.0 ^= self.0 << 13;
-        self.0 ^= self.0 >> 7;
-        self.0 ^= self.0 << 17;
-        (self.0 >> 16) as usize % limit
-    }
 }
 
 /// What was copied means the same again.

@@ -25,6 +25,11 @@ pub struct Position {
 impl Document {
     /// The position of a row, if this share of it is above the view.
     pub fn position(&self, row: usize, share: f32) -> Option<Position> {
+        // The row that stands for older turns isn't a place in the chat.
+        let (row, share) = match row < self.older_count() {
+            true => (self.older_count(), 0.0),
+            false => (row, share),
+        };
         let key = self.rows.get(row)?.key;
         let (index, _) = self.turn_of(key)?;
         let turn = &self.turns[index];

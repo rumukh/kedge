@@ -18,8 +18,11 @@ use crate::{
 };
 
 mod input;
+mod privileges;
 
 use input::Arguments;
+pub use privileges::Privilege;
+use privileges::Privileges;
 
 /// An output with more lines than this is folded.
 const LONG: usize = 60;
@@ -30,6 +33,9 @@ const END: usize = 36;
 
 /// How much the line of a call says about a problem, in characters.
 const LONGEST_PROBLEM: usize = 300;
+
+/// How much a question says about why it's asked.
+const LONGEST_REASON: usize = 10_000;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Status {
@@ -46,6 +52,8 @@ pub enum Status {
     Cancelled,
     /// Nobody knows what it has done.
     Lost,
+    /// Another program, from which the session comes, was still at it. That's no problem.
+    Unfinished,
     NotRun,
     Denied,
     Skipped,
@@ -88,6 +96,8 @@ pub struct Call {
     pub note: String,
     /// In milliseconds.
     pub took: Option<i64>,
+    /// It publishes an extension, and that wants to be allowed something.
+    privileges: Option<Privileges>,
 }
 
 /// A row in an open call.
@@ -112,6 +122,12 @@ pub enum Detail {
     Fold(Rich),
     Note(Rich),
     Problem(Rich),
+    /// Something that an extension wants to do.
+    Want(Privilege, Rich),
+    /// The words of its author. Nobody should take them for something that Kedge says.
+    Quote(Rich),
+    /// What it adds up to. Kedge says that.
+    Means(Rich),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -126,6 +142,7 @@ pub enum Role {
 /// same when other parts change.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Section {
+    Privileges,
     Place,
     Input,
     Diff,
@@ -151,11 +168,7 @@ pub type Details = Vec<(Section, u32, Detail)>;
 
 impl Call {
     pub fn new(state: &ToolCallState) -> Self {
-        let meta = match state {
-            ToolCallState::Running(call) => call.meta.as_ref(),
-            ToolCallState::Completed(call) => call.meta.as_ref(),
-            _ => None,
-        };
+        let meta = meta(state);
         let extra: CallExtra = extension::from_meta(meta).unwrap_or_default();
         let mut call = Self {
             tool: match name(state) {
@@ -169,6 +182,7 @@ impl Call {
             code: None,
             note: String::new(),
             took: extra.duration,
+            privileges: Privileges::read(meta),
             state: state.clone(),
         };
         call.title = call.find_title();
@@ -197,15 +211,33 @@ impl Call {
         self.status == Status::Asks
     }
 
+    /// What the agent wants to do, in general.
+    pub fn wish(&self) -> String {
+        if let Some(privileges) = &self.privileges {
+            return privileges.wish();
+        }
+        match self.tool {
+            Tool::Command => "The agent wants to run a command".into(),
+            // The title says whether there's something that would be lost.
+            Tool::Edit if name(&self.state) != "write" => "The agent wants to change a file".into(),
+            Tool::Read => "The agent wants to read a file".into(),
+            Tool::Edit | Tool::Other => format!("The agent wants to do this: {}", self.title),
+        }
+    }
+
     /// Why the user is asked.
     pub fn reason(&self) -> String {
-        let reason = match &self.state {
-            ToolCallState::PendingConfirmation(call) => call.confirmation_title.as_ref(),
-            _ => None,
+        let ToolCallState::PendingConfirmation(call) = &self.state else {
+            return String::new();
         };
-        reason.map_or(String::new(), |reason| {
-            safe::line(&safe::message(reason.as_text()))
-        })
+        let Some(reason) = &call.confirmation_title else {
+            return String::new();
+        };
+        let reason = match &self.privileges {
+            Some(privileges) => privileges.other_reasons(reason.as_text()),
+            None => reason.as_text().trim().to_owned(),
+        };
+        safe::text(&safe::ends(&reason, LONGEST_REASON)).into_owned()
     }
 
     fn find_title(&self) -> String {
@@ -250,6 +282,7 @@ impl Call {
             },
             Status::Cancelled => "Cancelled".into(),
             Status::Lost => "Lost, so nobody knows what it has done".into(),
+            Status::Unfinished => "Was still running".into(),
             Status::NotRun => match self.problem() {
                 Some(problem) => format!("Didn't run: {problem}"),
                 None => "Didn't run".into(),
@@ -284,7 +317,7 @@ impl Call {
         let Some(details) = extra.and_then(|extra| extra.details) else {
             return Map::new();
         };
-        match contents.get(&details.uri, details.size_hint) {
+        match contents.get(&details.uri, details.nonce.as_deref(), details.size_hint) {
             Content::Text(text, None) => serde_json::from_str(text).unwrap_or_default(),
             _ => Map::new(),
         }
@@ -309,6 +342,14 @@ impl Call {
         }
     }
 
+    fn arguments(&self, contents: &mut Contents) -> Arguments {
+        let mut arguments = Arguments::read(self.input(), contents);
+        if name(&self.state) == input::EXTENSION {
+            arguments.unfold();
+        }
+        arguments
+    }
+
     fn output(&self) -> &[ToolResultContent] {
         let output = match &self.state {
             ToolCallState::Running(call) => call.content.as_deref(),
@@ -326,8 +367,11 @@ impl Call {
             body.add(Section::Input, note("The agent is still writing this."));
             return body.rows;
         }
+        if let Some(privileges) = &self.privileges {
+            privileges.show(self.status, &mut body);
+        }
         let details = self.details(contents);
-        let arguments = Arguments::read(self.input(), contents);
+        let arguments = self.arguments(contents);
         let file = arguments.text("path").filter(|_| self.tool.has_file());
         let language = file.and_then(Language::of_file);
         if let Some(path) = file {
@@ -340,7 +384,7 @@ impl Call {
         let diff = details.get("diff").and_then(Value::as_str);
         match diff {
             Some(diff) => body.add_diff(diff::read(diff, language)),
-            None => self.show_input(&arguments, language, &details, &mut body),
+            None => self.show_input(&arguments, language, Some(&details), &mut body),
         }
         // Otherwise, it would only say again that the file has changed.
         if diff.is_none() || self.status != Status::Done {
@@ -355,25 +399,50 @@ impl Call {
         body.rows
     }
 
-    /// Everything that the user should know before the answer. Nothing is folded.
+    /// Everything that the user should know before the answer. Nothing is folded, and code has no
+    /// colours, because these could say that something is a comment although it runs.
     pub fn question(&self, contents: &mut Contents) -> (Details, Known) {
         let mut body = Body::default();
-        let arguments = Arguments::read(self.input(), contents);
-        let file = arguments.text("path").filter(|_| self.tool.has_file());
-        let language = file.and_then(Language::of_file);
-        if let Some(path) = file {
+        if let Some(privileges) = &self.privileges {
+            privileges.show(self.status, &mut body);
+        }
+        let arguments = self.arguments(contents);
+        if let Some(path) = arguments.text("path").filter(|_| self.tool.has_file()) {
             body.add(Section::Place, Detail::Caption(open_file(path, None)));
         }
-        self.show_input(&arguments, language, &Map::new(), &mut body);
-        if arguments.any_text(safe::has_hidden) {
-            let warning = "Some of this has characters that are usually invisible. They're shown \
-                           as marks such as `[U+200B]` or `␍`.";
+        self.show_input(&arguments, None, None, &mut body);
+
+        let mut warn = |warning: &str| {
             body.add(Section::Rest, Detail::Problem(Rich::sentence(warning)));
+        };
+        let mut texts = arguments.texts();
+        texts.extend(self.privileges.iter().flat_map(Privileges::titles));
+        let command = arguments.text("command");
+        let command = command.filter(|_| self.tool == Tool::Command);
+        let has_hidden = texts.iter().any(|text| safe::has_hidden(text));
+        if has_hidden || command.is_some_and(|command| command.contains('\r')) {
+            warn(
+                "Some of this has characters that are usually invisible. They're shown as marks \
+                 such as `[U+200B]` or `␍`.",
+            );
         }
-        if arguments.any_text(safe::has_right_to_left) {
-            let warning = "Some of this is written from right to left, so it may be shown in \
-                           another order than it has.";
-            body.add(Section::Rest, problem(warning));
+        if command.is_some_and(safe::has_signs) {
+            warn(
+                "Some quotation marks or dashes in this are special ones, and shown as marks such \
+                 as `[U+2019]`. PowerShell takes them for `'`, `\"` or `-`.",
+            );
+        }
+        if let Some(word) = texts.iter().find_map(|text| safe::look_alike(text)) {
+            warn(&format!(
+                "This isn't what it looks like, because some of its letters are from another \
+                 alphabet: `{word}`"
+            ));
+        }
+        if texts.iter().any(|text| safe::has_right_to_left(text)) {
+            warn(
+                "Some of this is written from right to left, so it may be shown in another order \
+                 than it has.",
+            );
         }
         let known = match arguments {
             Arguments::Named(_) | Arguments::Raw(_) => Known::All,
@@ -384,17 +453,20 @@ impl Call {
         (body.rows, known)
     }
 
+    /// `language` is the one of the file. `details` is what the host has said about what the call
+    /// did. In a question, there's neither of them.
     fn show_input(
         &self,
         arguments: &Arguments,
         language: Option<Language>,
-        details: &Map<String, Value>,
+        details: Option<&Map<String, Value>>,
         body: &mut Body,
     ) {
         let values = match arguments {
             Arguments::Named(values) => values,
             Arguments::Raw(text) => {
-                return body.add_code(Role::Values, text, Some(Language::Json));
+                let language = details.map(|_| Language::Json);
+                return body.add_code(Role::Values, &safe::code(text), language);
             }
             Arguments::Coming => return body.add(Section::Input, note("Loading…")),
             Arguments::Failed(why) => {
@@ -415,16 +487,29 @@ impl Call {
         if self.tool == Tool::Command
             && let Some(command) = text("command")
         {
-            let folder = details.get("folder").and_then(Value::as_str);
-            body.add_code(Role::Command, command, Some(input::shell(command, folder)));
+            let language = details.map(|details| {
+                let folder = details.get("folder").and_then(Value::as_str);
+                input::shell(command, folder)
+            });
+            let shown_command = match details {
+                Some(_) => safe::code(command),
+                None => safe::command(command),
+            };
+            body.add_code(Role::Command, &shown_command, language);
             shown.push("command");
         }
         if self.tool == Tool::Edit {
             if let (Some(old), Some(new)) = (text("old_text"), text("new_text")) {
-                body.add_diff(diff::between(old, new, language));
+                match old == new {
+                    true => body.add(
+                        Section::Input,
+                        note("The old and the new text are the same."),
+                    ),
+                    false => body.add_diff(diff::between(old, new, language)),
+                }
                 shown.extend(["old_text", "new_text"]);
             } else if let Some(content) = text("content") {
-                body.add_code(Role::File, content, language);
+                body.add_code(Role::File, &safe::code(content), language);
                 shown.push("content");
             }
         }
@@ -464,7 +549,7 @@ impl Call {
                         others.push(note(&describe(kind, size)));
                         continue;
                     }
-                    match contents.get(&part.uri, part.size_hint) {
+                    match contents.get(&part.uri, part.nonce.as_deref(), part.size_hint) {
                         Content::Coming => others.push(note("Loading…")),
                         Content::Text(start, None) => add(start),
                         Content::Text(start, Some((missing, end))) => {
@@ -542,8 +627,9 @@ impl Body {
         self.rows.push((section, number, detail));
     }
 
+    /// The text is safe already.
     fn add_code(&mut self, role: Role, text: &str, language: Option<Language>) {
-        let pieces = code::pieces(&safe::code(text), language);
+        let pieces = code::pieces(text, language);
         self.add_pieces(Section::Input, role, pieces, true, true);
     }
 
@@ -612,10 +698,13 @@ impl Body {
                     let text = safe::code(raw);
                     // In the list, its other lines would look like more values.
                     if text.trim_suffix('\n').contains('\n') {
-                        long.push((name, raw));
+                        long.push((name, text));
                         continue;
                     }
-                    safe::code_line(raw)
+                    match looks_like_other(raw) {
+                        true => format!("\"{}\"", safe::code_line(raw)).into(),
+                        false => safe::code_line(raw),
+                    }
                 }
                 Value::Array(_) | Value::Object(_) => {
                     let text = serde_json::to_string_pretty(value).unwrap_or_default();
@@ -642,9 +731,19 @@ impl Body {
         for (name, text) in long {
             let caption = Rich::title(&safe::code_line(name));
             self.add(Section::Input, Detail::Caption(caption));
-            self.add_code(Role::Values, text, None);
+            self.add_code(Role::Values, &text, None);
         }
     }
+}
+
+/// Whether a text without quotation marks would look like something else: a number, nothing at all,
+/// or a text without spaces around it.
+fn looks_like_other(text: &str) -> bool {
+    let is_value = || serde_json::from_str::<Value>(text).is_ok();
+    text.is_empty()
+        || text.starts_with(' ')
+        || text.ends_with(' ')
+        || text.len() < 100 && is_value()
 }
 
 /// Where a line starts. The first one has the number 0.
@@ -692,6 +791,7 @@ fn status(state: &ToolCallState, extra: &CallExtra) -> Status {
         ToolCallState::Completed(call) => match extra.end {
             Some(CallEnding::Cancelled) => Status::Cancelled,
             Some(CallEnding::Unknown) => Status::Lost,
+            Some(CallEnding::Unfinished) => Status::Unfinished,
             Some(CallEnding::NotRun) => Status::NotRun,
             None if call.success => Status::Done,
             None => Status::Failed,
@@ -719,6 +819,21 @@ fn name(state: &ToolCallState) -> &str {
         ToolCallState::Cancelled(call) => &call.tool_name,
         ToolCallState::Unknown(_) => "",
     }
+}
+
+/// What Kedge adds to it.
+fn meta(state: &ToolCallState) -> Option<&Map<String, Value>> {
+    let meta = match state {
+        ToolCallState::Streaming(call) => &call.meta,
+        ToolCallState::PendingConfirmation(call) => &call.meta,
+        ToolCallState::Running(call) => &call.meta,
+        ToolCallState::AuthRequired(call) => &call.meta,
+        ToolCallState::PendingResultConfirmation(call) => &call.meta,
+        ToolCallState::Completed(call) => &call.meta,
+        ToolCallState::Cancelled(call) => &call.meta,
+        ToolCallState::Unknown(_) => return None,
+    };
+    meta.as_ref()
 }
 
 pub fn id(state: &ToolCallState) -> &str {

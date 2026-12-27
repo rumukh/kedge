@@ -5,6 +5,9 @@
 //! without a break and without a click on anything else. Each question has a guard of its own, so
 //! the next one starts from the beginning, also if it's at the same place. If a question changes,
 //! it needs a new guard.
+//!
+//! Something can be above a question, such as a dialog. Whoever draws the question doesn't know
+//! that yet, so what a picture has shown only counts when the next one looks back at it.
 
 use std::{
     collections::HashMap,
@@ -34,7 +37,7 @@ pub enum Ready {
     /// There's something that the user hasn't seen yet.
     #[default]
     Unseen,
-    /// If nothing changes for this long.
+    /// If nothing changes for this long, and nothing is above the question.
     Soon(Duration),
     Now,
 }
@@ -42,12 +45,14 @@ pub enum Ready {
 #[derive(Debug)]
 pub struct Guard<K> {
     seen: HashMap<K, Seen>,
+    /// What was in the last picture.
+    shown: Vec<Visible<K>>,
     /// Where the buttons are in the window, and since when.
     place: Option<((f32, f32), Instant)>,
 }
 
 /// What somebody has seen of a row.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 struct Seen {
     height: f32,
     /// They don't touch each other.
@@ -58,12 +63,29 @@ impl<K> Default for Guard<K> {
     fn default() -> Self {
         Self {
             seen: HashMap::new(),
+            shown: Vec::new(),
             place: None,
         }
     }
 }
 
-impl<K: Eq + Hash> Guard<K> {
+impl<K: Copy + Eq + Hash> Guard<K> {
+    /// Call this before each picture. `was_covered` says whether something was above a part of a
+    /// row in the last one.
+    pub fn look_back(&mut self, was_covered: impl Fn(&Visible<K>) -> bool) {
+        for visible in std::mem::take(&mut self.shown) {
+            let seen = self.seen.entry(visible.row).or_default();
+            if seen.has(&visible) {
+                continue;
+            }
+            if was_covered(&visible) {
+                self.place = None;
+            } else {
+                seen.add(&visible);
+            }
+        }
+    }
+
     /// Call this for every picture that the question is in. `buttons` is where the buttons are in
     /// the window, if they're completely visible. `rows` are the rows of the question that are on
     /// the screen.
@@ -73,17 +95,7 @@ impl<K: Eq + Hash> Guard<K> {
         rows: impl IntoIterator<Item = Visible<K>>,
         now: Instant,
     ) {
-        for Visible { row, height, part } in rows {
-            let seen = self.seen.entry(row).or_default();
-            if (seen.height - height).abs() > TINY {
-                // Its lines are at other places now.
-                *seen = Seen {
-                    height,
-                    parts: Vec::new(),
-                };
-            }
-            seen.add(part);
-        }
+        self.shown = rows.into_iter().collect();
         let is_near =
             |a: (f32, f32), b: (f32, f32)| (a.0 - b.0).abs() < TINY && (a.1 - b.1).abs() < TINY;
         self.place = match (buttons, self.place) {
@@ -93,29 +105,51 @@ impl<K: Eq + Hash> Guard<K> {
         };
     }
 
-    /// The user has done something else, or there was a picture without the question.
+    /// The user has done something else, or something was above the buttons.
     pub fn look_away(&mut self) {
         self.place = None;
     }
 
     /// `rows` are all rows of the question.
     pub fn ready(&self, rows: impl IntoIterator<Item = K>, now: Instant) -> Ready {
-        let is_seen = |row: K| self.seen.get(&row).is_some_and(Seen::is_complete);
-        if !rows.into_iter().all(is_seen) {
-            return Ready::Unseen;
+        let mut is_sure = true;
+        for row in rows {
+            let mut seen = self.seen.get(&row).cloned().unwrap_or_default();
+            if seen.is_complete() {
+                continue;
+            }
+            is_sure = false;
+            let shown = self.shown.iter().filter(|visible| visible.row == row);
+            shown.for_each(|visible| seen.add(visible));
+            if !seen.is_complete() {
+                return Ready::Unseen;
+            }
         }
-        let Some((_, since)) = self.place else {
-            return Ready::Soon(PAUSE);
-        };
-        match PAUSE.saturating_sub(now.saturating_duration_since(since)) {
-            Duration::ZERO => Ready::Now,
+        let since = self.place.map(|(_, since)| since);
+        let passed = since.map_or(Duration::ZERO, |since| now.saturating_duration_since(since));
+        match PAUSE.saturating_sub(passed) {
+            Duration::ZERO if is_sure => Ready::Now,
             rest => Ready::Soon(rest),
         }
     }
 }
 
 impl Seen {
-    fn add(&mut self, mut part: Range<f32>) {
+    fn has(&self, visible: &Visible<impl Sized>) -> bool {
+        let part = &visible.part;
+        let is_in = |other: &Range<f32>| other.start <= part.start && part.end <= other.end;
+        (self.height - visible.height).abs() <= TINY && self.parts.iter().any(is_in)
+    }
+
+    fn add(&mut self, visible: &Visible<impl Sized>) {
+        if (self.height - visible.height).abs() > TINY {
+            // Its lines are at other places now.
+            *self = Self {
+                height: visible.height,
+                parts: Vec::new(),
+            };
+        }
+        let mut part = visible.part.clone();
         self.parts.retain(|other| {
             let touches = other.start <= part.end + TINY && part.start <= other.end + TINY;
             if touches {
@@ -129,6 +163,37 @@ impl Seen {
     fn is_complete(&self) -> bool {
         let is_all = |part: &Range<f32>| part.start <= TINY && part.end >= self.height - TINY;
         self.parts.iter().any(is_all)
+    }
+}
+
+/// Tells pressing a key from holding it down. GPUI repeats what a key does for as long as it's
+/// down, and doesn't say so.
+#[derive(Debug, Default)]
+pub struct Presses {
+    /// The last time, and whether the key was pressed then.
+    last: Option<(Instant, bool)>,
+}
+
+/// If a key is held down, the first repetition comes after this time at the latest. In Windows,
+/// people can choose up to a second.
+const FIRST_REPETITION: Duration = Duration::from_millis(1_200);
+
+/// The same for each one after that.
+const NEXT_REPETITION: Duration = Duration::from_millis(500);
+
+impl Presses {
+    /// The key has done something. Returns whether somebody has pressed it for that.
+    pub fn is_new(&mut self, now: Instant) -> bool {
+        let is_new = self.last.is_none_or(|(last, was_new)| {
+            let longest = if was_new {
+                FIRST_REPETITION
+            } else {
+                NEXT_REPETITION
+            };
+            now.saturating_duration_since(last) > longest
+        });
+        self.last = Some((now, is_new));
+        is_new
     }
 }
 
@@ -151,23 +216,33 @@ mod tests {
         rows.iter().map(|&it| row(it, 0.0..50.0)).collect()
     }
 
+    impl Guard<u32> {
+        /// Another picture, and nothing was above the last one.
+        fn see(&mut self, place: Option<(f32, f32)>, rows: Vec<Visible<u32>>, now: Instant) {
+            self.look_back(|_| false);
+            self.look(place, rows, now);
+        }
+    }
+
     #[test]
     fn a_click_only_counts_after_a_pause() {
         let start = Instant::now();
         let at = |millis| start + Duration::from_millis(millis);
         let mut guard = Guard::default();
         assert_eq!(guard.ready(ROWS, at(0)), Ready::Unseen);
-        guard.look(PLACE, all(&ROWS), at(0));
+        guard.see(PLACE, all(&ROWS), at(0));
         assert_eq!(guard.ready(ROWS, at(0)), Ready::Soon(PAUSE));
         let rest = PAUSE - Duration::from_millis(400);
         assert_eq!(guard.ready(ROWS, at(400)), Ready::Soon(rest));
-        guard.look(Some((40.5, 100.5)), all(&ROWS), at(500));
+        // Nobody has looked back yet.
+        assert_eq!(guard.ready(ROWS, at(900)), Ready::Soon(Duration::ZERO));
+        guard.see(Some((40.5, 100.5)), all(&ROWS), at(900));
         assert_eq!(guard.ready(ROWS, at(900)), Ready::Now);
 
         // They have moved in one direction or the other, so it starts again.
         let mut now = 1_000;
         for place in [Some((40.0, 60.0)), Some((90.0, 60.0)), None] {
-            guard.look(place, all(&[1]), at(now));
+            guard.see(place, all(&[1]), at(now));
             assert_eq!(guard.ready(ROWS, at(now)), Ready::Soon(PAUSE));
             assert_eq!(
                 guard.ready(ROWS, at(now + 900)) == Ready::Now,
@@ -175,10 +250,10 @@ mod tests {
             );
             now += 1_000;
         }
-        guard.look(PLACE, all(&[]), at(now));
+        guard.see(PLACE, all(&[]), at(now));
         assert_eq!(guard.ready(ROWS, at(now + 900)), Ready::Now);
         guard.look_away();
-        guard.look(PLACE, all(&[]), at(now + 5_000));
+        guard.see(PLACE, all(&[]), at(now + 5_000));
         assert_eq!(guard.ready(ROWS, at(now + 5_000)), Ready::Soon(PAUSE));
     }
 
@@ -188,7 +263,8 @@ mod tests {
         let later = start + PAUSE * 2;
         let mut guard = Guard::default();
         let mut look = |rows: Vec<Visible<u32>>| {
-            guard.look(PLACE, rows, start);
+            guard.see(PLACE, rows, start);
+            guard.see(PLACE, Vec::new(), start);
             guard.ready(ROWS, later)
         };
         assert_eq!(look(all(&[1, 3])), Ready::Unseen);
@@ -204,5 +280,47 @@ mod tests {
             ..row(2, 0.0..50.0)
         };
         assert_eq!(look(vec![higher]), Ready::Unseen);
+    }
+
+    /// As long as something is above a part of it, nobody has seen that part.
+    #[test]
+    fn covered_parts_dont_count() {
+        let start = Instant::now();
+        let at = |millis| start + Duration::from_millis(millis);
+        let mut guard = Guard::default();
+        guard.see(PLACE, all(&ROWS), at(0));
+        guard.look_back(|visible| visible.row == 2);
+        guard.look(PLACE, all(&[1, 3]), at(900));
+        assert_eq!(guard.ready(ROWS, at(900)), Ready::Unseen);
+        guard.see(PLACE, all(&ROWS), at(1_000));
+        guard.look_back(|visible| visible.row == 2);
+        guard.look(PLACE, all(&ROWS), at(2_000));
+        // Now it's free, so it starts from here.
+        assert_eq!(guard.ready(ROWS, at(2_000)), Ready::Soon(PAUSE));
+        guard.see(PLACE, all(&ROWS), at(2_900));
+        assert_eq!(guard.ready(ROWS, at(2_900)), Ready::Now);
+        // It has been seen before, so this is all right.
+        guard.look_back(|visible| visible.row == 2);
+        guard.look(PLACE, all(&ROWS), at(3_000));
+        assert_eq!(guard.ready(ROWS, at(3_000)), Ready::Now);
+    }
+
+    #[test]
+    fn holding_a_key_is_one_press() {
+        let start = Instant::now();
+        let new = |times: &[u64]| -> Vec<u64> {
+            let mut presses = Presses::default();
+            let is_new = |time: &&u64| presses.is_new(start + Duration::from_millis(**time));
+            times.iter().filter(is_new).copied().collect()
+        };
+        assert_eq!(new(&[0, 250, 283, 316, 349]), [0]);
+        assert_eq!(new(&[0, 1_000, 1_400, 1_800, 2_200]), [0]);
+        assert_eq!(
+            new(&[0, 1_000, 1_033, 1_066, 1_700, 3_000]),
+            [0, 1_700, 3_000]
+        );
+        // Nobody can say whether the second one is a repetition, but the third one isn't.
+        assert_eq!(new(&[0, 700, 1_400]), [0, 1_400]);
+        assert_eq!(new(&[0, 1_500, 3_000]), [0, 1_500, 3_000]);
     }
 }

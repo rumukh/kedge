@@ -18,7 +18,6 @@
 
 use std::{
     collections::HashMap,
-    ops::Range,
     rc::Rc,
     time::{Duration, Instant},
 };
@@ -33,7 +32,7 @@ use gpui_kit::{
 use crate::{
     contents::Read,
     document::{Change, Content, Document, Key, Models, Older, Position},
-    guard::{Guard, Ready},
+    guard::{Guard, Presses, Ready},
     link::Link,
     scroll::{Item, Scroll},
     select::{Selected, Selection},
@@ -72,9 +71,6 @@ const SHARE: u32 = 4;
 /// long that may take before it's shown.
 const RESTART: Duration = Duration::from_millis(60);
 
-/// A key that's held down repeats itself, at first after half a second. So an answer that comes
-/// sooner than this after another one doesn't count.
-const REPEAT: Duration = Duration::from_millis(600);
 const CONTEXT: &str = "Transcript";
 
 actions!(
@@ -159,7 +155,8 @@ pub struct Transcript {
     /// second one is [`Scroll::moves`].
     going_to: Option<(Position, usize)>,
     /// What was at the top of the view in the last picture, and which share of it was above that.
-    last_place: Option<(Key, f32)>,
+    /// The second one is [`Self::is_going`].
+    last_place: (Option<(Key, f32)>, bool),
     focus: FocusHandle,
     last_look: Option<Instant>,
     pace: Duration,
@@ -168,8 +165,12 @@ pub struct Transcript {
     clock: Option<Task<()>>,
     /// Until the buttons of a question count.
     pause: Option<Task<()>>,
-    /// When the app last wanted to answer a question.
-    last_answer: Option<Instant>,
+    /// The app's keys for the answers.
+    answers: Presses,
+    /// The questions that the last one of these wasn't about, although they were visible.
+    passed_over: Vec<Key>,
+    /// The key that opens and presses things.
+    enter: Presses,
     auto_scroll: Option<Task<()>>,
     _theme: Subscription,
     /// They're there as soon as there's a window.
@@ -220,7 +221,7 @@ impl Transcript {
             width,
             scale: 1.0,
             going_to: None,
-            last_place: None,
+            last_place: (None, false),
             focus: cx.focus_handle().tab_stop(true),
             last_look: None,
             pace: PACE,
@@ -228,13 +229,15 @@ impl Transcript {
             next_look: None,
             clock: None,
             pause: None,
-            last_answer: None,
+            answers: Presses::default(),
+            passed_over: Vec::new(),
+            enter: Presses::default(),
             auto_scroll: None,
             _theme: cx.observe_global::<Theme>(Self::theme_changed),
             window: None,
         };
         transcript.apply(&[all], cx);
-        transcript.look(cx);
+        transcript.changed(cx);
         transcript
     }
 
@@ -255,7 +258,8 @@ impl Transcript {
         cx.notify();
     }
 
-    /// The chat may be different now.
+    /// The chat may be different now. This never asks `source` at once, so the app can call it
+    /// while it changes what that reads.
     pub fn changed(&mut self, cx: &mut Context<Self>) {
         if self.next_look.is_some() {
             return;
@@ -265,7 +269,16 @@ impl Transcript {
             .last_look
             .map(|last| now.saturating_duration_since(last));
         match since.map_or(Duration::ZERO, |since| self.pace.saturating_sub(since)) {
-            Duration::ZERO => self.look(cx),
+            Duration::ZERO => {
+                self.next_look = Some(Task::ready(()));
+                let this = cx.weak_entity();
+                cx.defer(move |cx| {
+                    let _ = this.update(cx, |this, cx| {
+                        this.next_look = None;
+                        this.look(cx);
+                    });
+                });
+            }
             rest => self.look_after(rest, cx),
         }
     }
@@ -457,8 +470,7 @@ impl Transcript {
 
     /// Allows what the agent asks for, as a click on the button does, and only if that would
     /// count. If there are several questions in view, it only shows which one it's about, and
-    /// counts the next time. A key can be held down for as long as somebody likes, that only
-    /// counts once.
+    /// counts the next time. This is meant for a key, and holding that down counts once.
     pub fn approve(&mut self, window: &Window, cx: &mut Context<Self>) {
         self.answer(Spot::Approve, window, cx);
     }
@@ -469,28 +481,45 @@ impl Transcript {
     }
 
     fn answer(&mut self, spot: Spot, window: &Window, cx: &mut Context<Self>) {
-        let now = cx.background_executor().now();
-        let last = self.last_answer.replace(now);
-        if last.is_some_and(|last| now.saturating_duration_since(last) < REPEAT) {
+        if !self.answers.is_new(cx.background_executor().now()) {
             return;
         }
-        // Unlike a click, this could come while something is above them.
-        let is_in_view = |(key, rows): &(Key, Range<usize>)| {
-            let content = &self.document.rows()[rows.end - 1].content;
-            spots(content).contains(&spot)
-                && self.ready(*key, cx) == Ready::Now
-                && !self.shared.was_covered(*key, window)
+        // Also those that can't be answered at the moment, because the user could mean them.
+        let mut questions = self.document.questions();
+        questions.retain(|(_, rows)| rows.clone().any(|row| self.scroll.find(row).is_some()));
+        let questions: Vec<Key> = questions.into_iter().map(|(key, _)| key).collect();
+        let marked = self.current.filter(|(key, spot)| {
+            let is_visible = matches!(spot, Spot::Approve | Spot::Deny | Spot::Load);
+            is_visible && questions.contains(key)
+        });
+        let chosen = match (marked, &questions[..]) {
+            (Some((key, _)), _) => Some(key),
+            // If it was there the last time, this may still be about the other one.
+            (None, &[key]) if !self.passed_over.contains(&key) => Some(key),
+            _ => None,
         };
-        let questions = self.document.questions().into_iter().filter(is_in_view);
-        let questions: Vec<Key> = questions.map(|(key, _)| key).collect();
-        let current = self.current.map(|(key, _)| key);
-        match (
-            current.filter(|key| questions.contains(key)),
-            &questions[..],
-        ) {
-            (Some(key), _) | (None, &[key]) => self.act(key, spot, cx),
-            (None, &[first, ..]) => self.set_current(Some((first, spot)), cx),
-            (None, []) => {}
+        let about = chosen.or(questions.first().copied());
+        self.passed_over = questions;
+        self.passed_over.retain(|key| Some(*key) != about);
+        match (chosen, about) {
+            // Unlike a click, this could come while something is above it.
+            (Some(key), _) if self.shared.were_buttons_covered(key, window) => {}
+            (Some(key), _) => self.act(key, spot, cx),
+            (None, Some(key)) => self.set_current(Some((key, spot)), cx),
+            (None, None) => {}
+        }
+    }
+
+    /// Opens or presses what the keyboard has reached.
+    fn press(&mut self, _: &Press, _: &mut Window, cx: &mut Context<Self>) {
+        let Some((key, spot)) = self.current else {
+            cx.propagate();
+            return;
+        };
+        let is_new = self.enter.is_new(cx.background_executor().now());
+        // Everything else can only happen once, or does no harm.
+        if is_new || !matches!(spot, Spot::Link(_) | Spot::SignIn) {
+            self.act(key, spot, cx);
         }
     }
 
@@ -621,10 +650,7 @@ impl Render for Transcript {
             .on_action(cx.listener(|this, _: &PreviousSpot, window, cx| {
                 this.go_to_spot(false, window, cx);
             }))
-            .on_action(cx.listener(|this, _: &Press, _, cx| match this.current {
-                Some((key, spot)) => this.act(key, spot, cx),
-                None => cx.propagate(),
-            }))
+            .on_action(cx.listener(Self::press))
             .child(List::new(cx.entity()))
             .child(
                 div()
@@ -642,5 +668,7 @@ impl Render for Transcript {
                     None => menu,
                 }
             })
+            // Whoever clicks somewhere else only wants to close it.
+            .occlude(true)
     }
 }

@@ -110,12 +110,14 @@ pub enum Older {
 pub struct Prompt {
     pub text: Rich,
     /// Who wrote it, if it wasn't the user.
-    pub author: Option<&'static str>,
+    pub author: Option<String>,
     pub at: Option<Timestamp>,
     pub is_first: bool,
     pub is_last: bool,
     /// Its first line started in the piece before.
     pub continues: bool,
+    /// If it's in a block of code: whether it's the first and the last piece of that.
+    pub code: Option<(bool, bool)>,
     pub attachments: Vec<String>,
     /// If it's long: what a click on its last line does.
     pub fold: Option<String>,
@@ -237,6 +239,8 @@ pub enum End {
     Failed,
     /// The user has steered the agent, so its work goes on in the next turn.
     Steered,
+    /// Nobody has stopped it. The note above says what's behind that.
+    Unfinished,
 }
 
 /// The last row of a turn that isn't over.
@@ -267,7 +271,10 @@ impl Content {
                 Detail::Caption(text)
                 | Detail::Code { text, .. }
                 | Detail::Note(text)
-                | Detail::Problem(text) => Some(text),
+                | Detail::Problem(text)
+                | Detail::Want(_, text)
+                | Detail::Quote(text)
+                | Detail::Means(text) => Some(text),
                 Detail::Diff { piece, .. } => Some(&piece.text),
                 Detail::Fold(_) => None,
             },

@@ -6,11 +6,11 @@ use std::{cell::RefCell, rc::Rc, time::Duration};
 // Not everything, because GPUI's own `test` would replace the usual one.
 use ahp_types::commands::{ContentEncoding, ResourceReadResult};
 use gpui_kit::{
-    AppContext, Bounds, ClipboardItem, Context, Entity, FocusHandle, Focusable, InteractiveElement,
-    IntoElement, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, ParentElement, Pixels,
-    PlatformInput, Point, Render, ScrollDelta, ScrollEvent, Styled, TestAppContext,
-    VisualTestContext, Window,
-    component::{self, Root, Theme, ThemeMode},
+    App, AppContext, Bounds, ClipboardItem, Context, Entity, FocusHandle, Focusable,
+    InteractiveElement, IntoElement, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent,
+    ParentElement, Pixels, PlatformInput, Point, Render, ScrollDelta, ScrollEvent, Styled,
+    TestAppContext, VisualTestContext, Window, canvas,
+    component::{self, Root, Theme, ThemeMode, scroll::ScrollbarHandle},
     div, point, px, size,
 };
 use serde_json::json;
@@ -24,6 +24,8 @@ use crate::{
     want::Want,
 };
 
+mod anything;
+
 /// What an app has around the transcript.
 struct Frame {
     transcript: Entity<Transcript>,
@@ -31,11 +33,17 @@ struct Frame {
     is_hidden: bool,
     /// Something like a dialog is above it.
     is_covered: bool,
+    /// Something small is.
+    note: Option<Bounds<Pixels>>,
     /// How wide something is to its left.
     left: Pixels,
     /// Something else that can have the focus.
     other: FocusHandle,
+    /// Is called whenever there's a new picture.
+    watch: Option<Watch>,
 }
+
+type Watch = Rc<dyn Fn(&Window, &App)>;
 
 impl Render for Frame {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
@@ -44,12 +52,24 @@ impl Render for Frame {
         let cover = self
             .is_covered
             .then(|| div().absolute().inset_0().occlude());
+        let note = self.note.map(|bounds| {
+            let place = div().absolute().left(bounds.left()).top(bounds.top());
+            place.w(bounds.size.width).h(bounds.size.height).occlude()
+        });
+        let watch = self.watch.clone().map(|watch| {
+            let paint = move |_: Bounds<Pixels>, (): (), window: &mut Window, cx: &mut App| {
+                watch(window, cx);
+            };
+            canvas(|_, _, _| (), paint).absolute().size_0()
+        });
         div()
             .size_full()
             .flex()
             .child(left.track_focus(&self.other))
             .child(div().flex_1().min_w_0().h_full().children(transcript))
             .children(cover)
+            .children(note)
+            .children(watch)
     }
 }
 
@@ -86,8 +106,10 @@ impl<'a> User<'a> {
                 transcript: transcript.clone(),
                 is_hidden: false,
                 is_covered: false,
+                note: None,
                 left: px(0.0),
                 other: cx.focus_handle(),
+                watch: None,
             });
             *shown.borrow_mut() = Some((transcript, frame.clone()));
             Root::new(frame, window, cx)
@@ -167,11 +189,35 @@ impl<'a> User<'a> {
         self.cx.simulate_click(place, Modifiers::none());
     }
 
+    /// The middle of a button.
     #[track_caller]
-    fn press(&mut self, button: &'static str) {
+    fn middle(&mut self, button: &'static str) -> Point<Pixels> {
         let bounds = self.button(button);
         let bounds = bounds.unwrap_or_else(|| panic!("there's no button {button}"));
-        self.click(bounds.center());
+        bounds.center()
+    }
+
+    #[track_caller]
+    fn press(&mut self, button: &'static str) {
+        let place = self.middle(button);
+        self.click(place);
+    }
+
+    /// Presses a key of the app for one of the answers.
+    fn press_key(&mut self, approves: bool) {
+        let transcript = self.transcript.clone();
+        self.cx.update(|window, cx| {
+            transcript.update(cx, |transcript, cx| match approves {
+                true => transcript.approve(window, cx),
+                false => transcript.deny(window, cx),
+            });
+        });
+        self.cx.run_until_parked();
+    }
+
+    fn answer(&mut self, approves: bool) -> Vec<Want> {
+        self.press_key(approves);
+        self.wants()
     }
 
     /// Selects from one place to another.
@@ -483,6 +529,15 @@ fn buttons_wait_again_after_anything_unexpected(cx: &mut TestAppContext) {
     assert!(!user.can_approve());
     user.around(|frame| frame.is_covered = false);
     expect_pause(&mut user, "Something was above it.");
+    // The buttons are at the same place as before, but everything was drawn anew.
+    user.around(|frame| frame.is_hidden = true);
+    user.cx.simulate_resize(size(px(790.0), px(600.0)));
+    user.wait(5000);
+    user.around(|frame| frame.is_hidden = false);
+    expect_pause(
+        &mut user,
+        "There was something else, and it's narrower now.",
+    );
     user.around(|frame| frame.left = px(30.0));
     expect_pause(&mut user, "It has moved to the side.");
     // Nothing of that has happened.
@@ -497,51 +552,78 @@ fn the_app_can_answer_for_the_user(cx: &mut TestAppContext) {
         chat.prompt("Go");
         ask(chat);
     });
-    fn answer(user: &mut User, approves: bool) -> Vec<Want> {
-        let transcript = user.transcript.clone();
-        user.cx.update(|window, cx| {
-            transcript.update(cx, |transcript, cx| match approves {
-                true => transcript.approve(window, cx),
-                false => transcript.deny(window, cx),
-            });
-        });
-        user.cx.run_until_parked();
-        user.wants()
-    }
-    assert_eq!(answer(&mut user, true), []);
-    user.wait(1000);
+    assert_eq!(user.answer(true), []);
+    user.wait(2000);
     // Nobody can see the question.
     user.around(|frame| frame.is_hidden = true);
-    user.wait(1000);
-    assert_eq!(answer(&mut user, true), []);
+    user.wait(2000);
+    assert_eq!(user.answer(true), []);
     user.around(|frame| (frame.is_hidden, frame.is_covered) = (false, true));
-    user.wait(1000);
-    assert_eq!(answer(&mut user, true), []);
+    user.wait(2000);
+    assert_eq!(user.answer(true), []);
     user.around(|frame| frame.is_covered = false);
-    user.wait(1000);
-    let wants = answer(&mut user, true);
+    user.wait(2000);
+    let wants = user.answer(true);
     assert!(matches!(&wants[..], [Want::Approve { .. }]), "{wants:?}");
-    assert_eq!(answer(&mut user, true), []);
-    user.update(|transcript, cx| transcript.failed(&wants[0], "Lost".into(), cx));
-
-    // Which one of the two would it be?
-    user.change(ask);
-    user.wait(1000);
-    assert_eq!(answer(&mut user, false), []);
-    let (key, spot) = user.current().unwrap();
-    assert_eq!((key, spot), (user.key_of_question(0), Spot::Deny));
-    // This is what happens while the key is held down.
-    for pause in [500, 30, 30] {
-        user.wait(pause);
-        assert_eq!(answer(&mut user, false), []);
-    }
-    user.wait(1000);
-    let Want::Approve { turn, call } = wants[0].clone() else {
-        unreachable!()
-    };
-    assert_eq!(answer(&mut user, false), [Want::Deny { turn, call }]);
+    user.wait(2000);
+    assert_eq!(user.answer(true), []);
 }
 
+/// Each press is about what the user sees at that moment.
+#[gpui::test]
+fn a_key_only_answers_the_marked_question(cx: &mut TestAppContext) {
+    let mut user = User::new(cx, |chat| {
+        chat.prompt("Go");
+        ask(chat);
+        ask(chat);
+    });
+    user.wait(1000);
+    // Which one of the two would it be?
+    assert_eq!(user.answer(false), []);
+    let first = user.key_of_question(0);
+    assert_eq!(user.current(), Some((first, Spot::Deny)));
+    // This is what happens while the key is held down.
+    for pause in [1000, 30, 30] {
+        user.wait(pause);
+        assert_eq!(user.answer(false), []);
+    }
+    user.wait(2000);
+    let wants = user.answer(false);
+    let [want @ Want::Deny { call, .. }] = &wants[..] else {
+        panic!("{wants:?}");
+    };
+    // The host takes its time. Whoever presses again doesn't mean the other question.
+    user.wait(2000);
+    assert_eq!(user.answer(true), []);
+    // It got lost, so the first one is open again, but not for the first moment.
+    user.update(|transcript, cx| transcript.failed(want, "Lost".into(), cx));
+    user.wait(100);
+    assert_eq!(user.answer(true), []);
+    // Somebody else has answered it. Now it's clear which one is left, but was that one meant?
+    user.change(|chat| chat.answer(call, true));
+    user.wait(2000);
+    assert_eq!(user.answer(true), []);
+    let second = user.key_of_question(0);
+    assert_ne!(second, first);
+    assert_eq!(user.current(), Some((second, Spot::Approve)));
+    user.wait(2000);
+    let wants = user.answer(true);
+    assert!(matches!(&wants[..], [Want::Approve { .. }]), "{wants:?}");
+}
+
+/// A question that has just come can't be answered yet, but the user could mean it.
+#[gpui::test]
+fn a_key_never_answers_the_other_question(cx: &mut TestAppContext) {
+    let mut user = User::new(cx, |chat| {
+        chat.prompt("Go");
+        ask(chat);
+    });
+    user.wait(1000);
+    user.change(ask);
+    assert_eq!(user.answer(true), []);
+    let first = user.key_of_question(0);
+    assert_eq!(user.current(), Some((first, Spot::Approve)));
+}
 /// If a question is gone, the keyboard doesn't go on to another one by itself.
 #[gpui::test]
 fn an_answer_is_never_about_another_question(cx: &mut TestAppContext) {
@@ -558,6 +640,99 @@ fn an_answer_is_never_about_another_question(cx: &mut TestAppContext) {
     user.wait(1000);
     user.keys("enter");
     assert_eq!(user.wants(), []);
+    assert!(user.can_approve());
+}
+
+/// Something small can be enough to hide what matters.
+#[gpui::test]
+fn nobody_has_seen_what_was_covered(cx: &mut TestAppContext) {
+    let mut user = User::new(cx, |chat| {
+        chat.prompt("Go");
+        long(chat, "Before", 30);
+    });
+    // The end of the command is below it, and the buttons aren't.
+    user.change(ask);
+    let command = user.place(COMMAND);
+    user.chat.borrow_mut().stop(10);
+    user.change(|chat| chat.prompt("Again"));
+    let note = Bounds {
+        origin: command + point(px(60.0), px(-10.0)),
+        size: size(px(300.0), px(25.0)),
+    };
+    user.around(|frame| frame.note = Some(note));
+    user.change(|chat| {
+        long(chat, "Before", 30);
+        ask(chat);
+    });
+    let above_note = user.place(COMMAND).y - note.top();
+    assert!(
+        above_note > px(0.0) && above_note < px(25.0),
+        "{above_note:?}"
+    );
+    user.wait(5000);
+    assert!(!user.can_approve());
+    user.around(|frame| frame.note = None);
+    assert!(!user.can_approve());
+    user.wait(1000);
+    assert!(user.can_approve());
+}
+
+/// The question was only complete while a dialog was above it.
+#[gpui::test]
+fn what_was_below_a_dialog_has_to_be_seen(cx: &mut TestAppContext) {
+    let mut user = User::new(cx, |chat| {
+        chat.prompt("Go");
+        long(chat, "Before", 30);
+    });
+    user.cx.simulate_resize(size(px(800.0), px(260.0)));
+    user.around(|frame| frame.is_covered = true);
+    user.change(ask);
+    assert!(user.find("It can't be taken back.").is_some());
+    user.wait(1000);
+    // Something comes below it.
+    user.change(|chat| long(chat, "After", 3));
+    assert_eq!(user.find("It can't be taken back."), None);
+    user.around(|frame| frame.is_covered = false);
+    user.wait(1000);
+    assert!(user.button("hint").is_some());
+    assert!(!user.can_approve());
+}
+
+/// The mouse was pressed before the buttons counted.
+#[gpui::test]
+fn a_click_has_to_begin_when_the_buttons_count(cx: &mut TestAppContext) {
+    let mut user = User::new(cx, |chat| {
+        chat.prompt("Go");
+        ask(chat);
+    });
+    let (button, none) = (MouseButton::Left, Modifiers::none());
+    let place = user.middle("Approve");
+    user.wait(500);
+    user.cx.simulate_mouse_move(place, None, none);
+    user.cx.simulate_mouse_down(place, button, none);
+    user.wait(1000);
+    user.cx.simulate_mouse_up(place, button, none);
+    assert_eq!(user.wants(), []);
+    assert!(user.can_approve());
+}
+
+/// The click only closes the menu.
+#[gpui::test]
+fn a_click_beside_a_menu_approves_nothing(cx: &mut TestAppContext) {
+    let mut user = User::new(cx, |chat| {
+        chat.prompt("Go");
+        ask(chat);
+    });
+    user.wait(1000);
+    // The menu is far away from the buttons.
+    let beside = point(px(500.0), px(480.0));
+    let none = Modifiers::none();
+    user.cx
+        .simulate_mouse_down(beside, MouseButton::Right, none);
+    user.cx.simulate_mouse_up(beside, MouseButton::Right, none);
+    user.wait(1000);
+    assert!(!user.can_approve());
+    user.wait(1000);
     assert!(user.can_approve());
 }
 
@@ -875,6 +1050,77 @@ fn trying_again_happens_once(cx: &mut TestAppContext) {
     assert_eq!(user.wants(), wants);
 }
 
+/// While a key is held down, GPUI repeats what it does.
+#[gpui::test]
+fn holding_a_key_opens_a_link_once(cx: &mut TestAppContext) {
+    let mut user = User::new(cx, |chat| {
+        chat.prompt("Go");
+        chat.say("[one](https://example.com/1) and [two](https://example.com/2)");
+        chat.end(10);
+    });
+    user.keys("tab");
+    for _ in 0..10 {
+        user.keys("enter");
+        user.wait(30);
+    }
+    let open = |address: &str| Want::Open(Target::Address(address.into()));
+    assert_eq!(user.wants(), [open("https://example.com/1")]);
+    // This is another one, so it was pressed again.
+    user.keys("tab enter");
+    assert_eq!(user.wants(), [open("https://example.com/2")]);
+}
+
+/// How high everything is, is only an estimate at first.
+#[gpui::test]
+fn the_end_of_the_scroll_bar_is_the_end(cx: &mut TestAppContext) {
+    let mut user = User::new(cx, |chat| {
+        for _ in 0..30 {
+            chat.prompt("Go");
+            chat.say(&"many words ".repeat(300));
+            chat.end(10);
+        }
+    });
+    // Nobody has seen the end since the start of the app.
+    user.keys("home");
+    let position = user.position().unwrap();
+    user.restart(30, &position);
+    assert!(!user.is_following());
+    user.update(|transcript, cx| {
+        let height = transcript.bar.content_size().height - transcript.bounds.size.height;
+        transcript.bar.set_offset(point(px(0.0), -height));
+        cx.notify();
+    });
+    assert!(user.is_following());
+}
+
+/// The app changes what `source` reads, and says so while it's still at it.
+#[gpui::test]
+fn the_app_can_say_at_any_time_that_something_is_new(cx: &mut TestAppContext) {
+    let mut user = User::new(cx, |chat| chat.prompt("Go"));
+    let transcript = user.cx.update(|window, cx| {
+        let chat = cx.new(|_| {
+            let mut chat = Chat::default();
+            chat.prompt("Go");
+            chat
+        });
+        let read = chat.clone();
+        let source: Source = Rc::new(move |cx, see| see(&read.read(cx).state));
+        chat.update(cx, |chat, cx| {
+            let document = Document::new(&chat.state);
+            let transcript = cx.new(|cx| Transcript::new(document, source, cx));
+            chat.say("Here I am.");
+            for _ in 0..3 {
+                transcript.update(cx, |transcript, cx| transcript.changed(cx));
+            }
+            window.refresh();
+            transcript
+        })
+    });
+    user.transcript = transcript.clone();
+    user.around(|frame| frame.transcript = transcript);
+    assert!(user.find("Here I am.").is_some());
+}
+
 /// If it couldn't be loaded what a question is about, the user can try again.
 #[gpui::test]
 fn a_question_can_be_loaded_again(cx: &mut TestAppContext) {
@@ -1033,6 +1279,21 @@ fn it_says_when_the_place_is_another_one(cx: &mut TestAppContext) {
     user.change(|chat| long(chat, "Newer", 10));
     assert_eq!(news(), 0);
     user.press("end");
+    assert_eq!(news(), 1);
+
+    // It's on its way to a place that isn't loaded yet, and then the user doesn't want to wait.
+    let position = {
+        user.keys("home");
+        user.position().unwrap()
+    };
+    user.chat.borrow_mut().forget_older(2);
+    user.change(|_| {});
+    user.wants();
+    user.update(|transcript, cx| transcript.go_to(position.clone(), cx));
+    news();
+    assert_eq!(user.position(), Some(position.clone()));
+    user.scroll(-10.0);
+    assert_ne!(user.position(), Some(position));
     assert_eq!(news(), 1);
 }
 

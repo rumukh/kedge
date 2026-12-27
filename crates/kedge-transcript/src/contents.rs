@@ -21,12 +21,27 @@ const PART: u64 = 200_000;
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Read {
     pub uri: Uri,
+    /// It's another one if the content is.
+    nonce: Option<String>,
     /// Without these, it's all of it.
     pub position: Option<u64>,
     pub length: Option<u64>,
 }
 
+/// What tells contents apart.
+fn name(uri: &str, nonce: Option<&str>) -> String {
+    match nonce {
+        Some(nonce) => format!("{uri} {nonce}"),
+        None => uri.to_owned(),
+    }
+}
+
 impl Read {
+    /// The name of the content.
+    pub fn name(&self) -> String {
+        name(&self.uri, self.nonce.as_deref())
+    }
+
     /// The parameters of AHP's `resourceRead`. `channel` is the one of the chat.
     pub fn params(&self, channel: Uri) -> ResourceReadParams {
         let number = |number: Option<u64>| number.and_then(|number| i64::try_from(number).ok());
@@ -54,39 +69,42 @@ pub enum Content {
 
 #[derive(Debug, Default)]
 pub struct Contents {
-    known: HashMap<Uri, Content>,
+    /// By their names.
+    known: HashMap<String, Content>,
     wanted: Vec<Read>,
     /// What somebody has asked for since the last [`Self::take_used`].
-    used: Vec<Uri>,
+    used: Vec<String>,
     /// While this is set, what couldn't be loaded is wanted again.
     pub tries_again: bool,
 }
 
 impl Contents {
     /// If it isn't there, it's wanted from now on.
-    pub fn get(&mut self, uri: &str, size: Option<i64>) -> &Content {
-        self.used.push(uri.to_owned());
-        let is_there = match self.known.get(uri) {
+    pub fn get(&mut self, uri: &str, nonce: Option<&str>, size: Option<i64>) -> &Content {
+        let name = name(uri, nonce);
+        self.used.push(name.clone());
+        let is_there = match self.known.get(&name) {
             Some(Content::Failed(_)) => !self.tries_again,
             known => known.is_some(),
         };
         if !is_there {
-            self.want(uri, size);
+            self.known.insert(name.clone(), Content::Coming);
+            self.want(uri, nonce, size);
         }
-        &self.known[uri]
+        &self.known[&name]
     }
 
-    /// Which contents were asked for since the last time.
-    pub fn take_used(&mut self) -> Vec<Uri> {
+    /// The names of the contents that were asked for since the last time.
+    pub fn take_used(&mut self) -> Vec<String> {
         std::mem::take(&mut self.used)
     }
 
-    fn want(&mut self, uri: &str, size: Option<i64>) {
+    fn want(&mut self, uri: &str, nonce: Option<&str>, size: Option<i64>) {
         let size = size.and_then(|size| u64::try_from(size).ok());
         let is_large = size.is_some_and(|size| size > LARGE);
-        self.known.insert(uri.to_owned(), Content::Coming);
         self.wanted.push(Read {
             uri: uri.to_owned(),
+            nonce: nonce.map(str::to_owned),
             position: is_large.then_some(0),
             length: is_large.then_some(PART),
         });
@@ -99,18 +117,18 @@ impl Contents {
 
     /// Takes what the host has sent, or why it hasn't.
     pub fn loaded(&mut self, read: &Read, result: Result<ResourceReadResult, String>) {
+        let name = read.name();
         let result = match result {
             Ok(result) => result,
             Err(problem) => {
-                self.known
-                    .insert(read.uri.clone(), Content::Failed(problem));
+                self.known.insert(name, Content::Failed(problem));
                 return;
             }
         };
         let (text, length) = match text(&result, read.length.is_some()) {
             Ok(text) => text,
             Err(what) => {
-                self.known.insert(read.uri.clone(), Content::Other(what));
+                self.known.insert(name, Content::Other(what));
                 return;
             }
         };
@@ -118,23 +136,27 @@ impl Contents {
         let end = start.saturating_add(length);
         // Without a size, it's everything, whatever was asked for.
         let size = result.size.and_then(|size| u64::try_from(size).ok());
-        let content = match (size, self.known.remove(&read.uri)) {
+        let content = match (size, self.known.remove(&name)) {
             (Some(_), Some(Content::Text(first, _))) if start > 0 => {
                 let missing = start.saturating_sub(first.len() as u64);
                 Content::Text(first, Some((missing, text)))
             }
+            // Asking for more would only bring the same answer again.
+            (Some(size), _) if end < size && length == 0 => {
+                Content::Failed("The host has sent nothing.".into())
+            }
             (Some(size), _) if end < size => {
                 let position = size.saturating_sub(PART).max(end);
                 self.wanted.push(Read {
-                    uri: read.uri.clone(),
                     position: Some(position),
                     length: Some(PART),
+                    ..read.clone()
                 });
                 Content::Text(text, Some((size - end, String::new())))
             }
             _ => Content::Text(text, None),
         };
-        self.known.insert(read.uri.clone(), content);
+        self.known.insert(name, content);
     }
 }
 
@@ -189,27 +211,58 @@ mod tests {
     #[test]
     fn something_is_only_asked_for_once() {
         let mut contents = Contents::default();
-        assert_eq!(contents.get("a", Some(10)), &Content::Coming);
-        assert_eq!(contents.get("a", Some(10)), &Content::Coming);
+        assert_eq!(contents.get("a", None, Some(10)), &Content::Coming);
+        assert_eq!(contents.get("a", None, Some(10)), &Content::Coming);
         let wanted = contents.take_wanted();
         assert_eq!(wanted.len(), 1);
         assert_eq!((wanted[0].position, wanted[0].length), (None, None));
 
         contents.loaded(&wanted[0], Err("lost".into()));
-        assert_eq!(contents.get("a", None), &Content::Failed("lost".into()));
+        assert_eq!(
+            contents.get("a", None, None),
+            &Content::Failed("lost".into())
+        );
         assert_eq!(contents.take_wanted(), []);
         contents.tries_again = true;
-        assert_eq!(contents.get("a", None), &Content::Coming);
-        assert_eq!(contents.get("a", None), &Content::Coming);
+        assert_eq!(contents.get("a", None, None), &Content::Coming);
+        assert_eq!(contents.get("a", None, None), &Content::Coming);
         assert_eq!(contents.take_wanted().len(), 1);
         contents.loaded(&wanted[0], result("text", None));
-        assert_eq!(contents.get("a", None), &Content::Text("text".into(), None));
+        assert_eq!(
+            contents.get("a", None, None),
+            &Content::Text("text".into(), None)
+        );
+    }
+
+    #[test]
+    fn another_version_is_another_content() {
+        let mut contents = Contents::default();
+        contents.get("a", Some("1"), None);
+        let read = contents.take_wanted().remove(0);
+        contents.loaded(&read, result("one", None));
+        let one = Content::Text("one".into(), None);
+        assert_eq!(contents.get("a", Some("1"), None), &one);
+        assert_eq!(contents.get("a", Some("2"), None), &Content::Coming);
+        let names: Vec<String> = contents.take_wanted().iter().map(Read::name).collect();
+        assert_eq!(names, ["a 2"]);
+    }
+
+    /// The same question would only bring the same answer.
+    #[test]
+    fn nobody_asks_forever() {
+        let mut contents = Contents::default();
+        contents.get("a", None, Some(1_000));
+        let read = contents.take_wanted().remove(0);
+        contents.loaded(&read, result("", Some(1_000)));
+        assert_eq!(contents.take_wanted(), []);
+        let content = contents.get("a", None, None);
+        assert!(matches!(content, Content::Failed(_)), "{content:?}");
     }
 
     #[test]
     fn only_both_ends_of_something_huge_are_loaded() {
         let mut contents = Contents::default();
-        contents.get("a", Some(5_000_000));
+        contents.get("a", None, Some(5_000_000));
         let first = contents.take_wanted().remove(0);
         assert_eq!((first.position, first.length), (Some(0), Some(PART)));
 
@@ -219,11 +272,11 @@ mod tests {
         assert_eq!(last.position, Some(5_000_000 - PART));
         contents.loaded(&last, result("the end", Some(5_000_000)));
         let expected = Content::Text(start, Some((4_600_000, "the end".into())));
-        assert_eq!(contents.get("a", None), &expected);
+        assert_eq!(contents.get("a", None, None), &expected);
         assert_eq!(contents.take_wanted(), []);
 
         // Some hosts always send everything.
-        contents.get("b", Some(5_000_000));
+        contents.get("b", None, Some(5_000_000));
         contents.loaded(
             &Read {
                 uri: "b".into(),
@@ -231,7 +284,10 @@ mod tests {
             },
             result("all", None),
         );
-        assert_eq!(contents.get("b", None), &Content::Text("all".into(), None));
+        assert_eq!(
+            contents.get("b", None, None),
+            &Content::Text("all".into(), None)
+        );
     }
 
     /// The host only counts bytes. If a part starts or ends within a letter, it isn't text for it.
@@ -250,13 +306,13 @@ mod tests {
         };
         for cut in 0..4 {
             let mut contents = Contents::default();
-            contents.get("a", Some(size as i64));
+            contents.get("a", None, Some(size as i64));
             let first = contents.take_wanted().remove(0);
             contents.loaded(&first, part(0, PART + cut));
             let last = contents.take_wanted().remove(0);
             let start = last.position.unwrap() + cut;
             contents.loaded(&last, part(start, size));
-            let Content::Text(first, Some((missing, last))) = contents.get("a", None) else {
+            let Content::Text(first, Some((missing, last))) = contents.get("a", None, None) else {
                 panic!("{cut}");
             };
             assert!(whole.starts_with(first.as_str()) && whole.ends_with(last.as_str()));
@@ -270,7 +326,7 @@ mod tests {
     #[test]
     fn what_isnt_text_says_what_it_is() {
         let mut contents = Contents::default();
-        contents.get("a", None);
+        contents.get("a", None, None);
         let read = contents.take_wanted().remove(0);
         let image = ResourceReadResult {
             data: BASE64_STANDARD.encode([0xFF; 3000]),
@@ -280,6 +336,6 @@ mod tests {
         };
         contents.loaded(&read, Ok(image));
         let expected = Content::Other("image/png, 3 KB".into());
-        assert_eq!(contents.get("a", None), &expected);
+        assert_eq!(contents.get("a", None, None), &expected);
     }
 }

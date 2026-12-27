@@ -142,6 +142,9 @@ pub struct Passage {
     wraps: Option<Wraps>,
     /// If it's a single line that may be too long: how the end looks then.
     end: Option<Look>,
+    beside: Option<Look>,
+    /// How much lower it is than GPUI would put it.
+    shift: Pixels,
 }
 
 /// How it's visible that a line of code goes on in the next row of the screen. Otherwise, what's
@@ -174,7 +177,16 @@ impl Passage {
             gutter: None,
             wraps: None,
             end: None,
+            beside: None,
+            shift: Pixels::ZERO,
         }
+    }
+
+    /// None of it has the font of the texts beside it, which look like this. GPUI puts the font
+    /// into the middle of the line, so the letters wouldn't be at the same height as these.
+    pub fn level_with(mut self, look: Look) -> Self {
+        self.beside = Some(look);
+        self
     }
 
     /// It has only one line. If that doesn't fit, it ends with `…`. GPUI can do that, too, but
@@ -306,7 +318,7 @@ fn paint_gutter(
 }
 
 /// The area behind a part of a text, line by line.
-pub fn areas(layout: &TextLayout, range: &Range<usize>) -> Vec<Bounds<Pixels>> {
+fn areas(layout: &TextLayout, range: &Range<usize>) -> Vec<Bounds<Pixels>> {
     let bounds = layout.bounds();
     let height = layout.line_height();
     let mut areas = Vec::new();
@@ -392,6 +404,8 @@ impl Element for Passage {
         window: &mut Window,
         cx: &mut App,
     ) {
+        self.shift = self.shift(window);
+        let bounds = bounds + point(px(0.0), self.shift);
         self.text
             .prepaint(id, inspector, bounds, &mut (), window, cx);
         self.texts.add(&self.start, self.text.layout());
@@ -426,12 +440,32 @@ impl Element for Passage {
 }
 
 impl Passage {
+    /// See [`Self::level_with`].
+    fn shift(&self, window: &Window) -> Pixels {
+        let lines = self.text.layout().line_layouts();
+        let (Some(look), Some(line)) = (&self.beside, lines.first()) else {
+            return Pixels::ZERO;
+        };
+        let text = window.text_system();
+        let other = text.shape_line("x".into(), look.size, &[look.run(1)], None);
+        // From the middle of a line, its letters go down this far.
+        let below = |ascent: Pixels, descent: Pixels| (ascent - descent) * 0.5;
+        below(other.ascent, other.descent) - below(line.ascent(), line.descent())
+    }
+
+    /// The area behind a part of it, line by line.
+    fn areas(&self, range: &Range<usize>) -> impl Iterator<Item = Bounds<Pixels>> {
+        let up = point(px(0.0), -self.shift);
+        let areas = areas(self.text.layout(), range).into_iter();
+        areas.map(move |area| area + up)
+    }
+
     fn paint_text(&self, window: &mut Window, cx: &mut App) {
         let layout = self.text.layout();
         // Painting only fails if the text wasn't laid out before.
         let _ = layout.paint_background(window, cx);
         let (chips, color) = &self.chips;
-        for area in chips.iter().flat_map(|chip| areas(layout, chip)) {
+        for area in chips.iter().flat_map(|chip| self.areas(chip)) {
             // A bit lower than the line, so that it doesn't touch the next one.
             let edges = Edges {
                 top: area.size.height * -0.1,
@@ -442,7 +476,7 @@ impl Passage {
             window.paint_quad(fill(area.extend(edges), *color).corner_radii(px(4.0)));
         }
         for (range, color) in &self.marked {
-            for area in areas(layout, range) {
+            for area in self.areas(range) {
                 window.paint_quad(fill(area, *color));
             }
         }

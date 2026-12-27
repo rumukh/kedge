@@ -38,7 +38,7 @@ fn main() {
     desktop::hide();
     match std::env::var(driver::PART) {
         Ok(part) => tests::play(&part),
-        Err(_) => driver::run_all(tests::ALL),
+        Err(_) => driver::run_all(tests::ALL, tests::ON_REQUEST),
     }
 }
 
