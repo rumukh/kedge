@@ -142,6 +142,79 @@ pub(super) const NO_SUMMARY: &str = "(There's no summary, because writing it fai
 pub(super) const NOTHING_SINCE: &str = "(What came after this summary is missing, because writing \
      a new one failed. Look at the files to find out what has been done since.)";
 
+// What a model gets of a conversation that another program has recorded.
+
+/// Comes before the part that's still there.
+pub(super) fn adopted(
+    from: &str,
+    summary: Option<&str>,
+    is_cut: bool,
+    has_prompts: bool,
+) -> String {
+    let mut text = format!(
+        "This conversation began in {from}, and now it goes on in Kedge. You're the same agent, but \
+         your tools are different ones. Notes like this one say what the old tools did."
+    );
+    if has_prompts {
+        text += " The prompts before this message are older ones, in the user's own words.";
+    }
+    match (summary, is_cut) {
+        (Some(summary), _) => {
+            text += &format!(
+                " This summary replaces everything else from the older part:\n\n{summary}\n\n"
+            );
+            text += match is_cut {
+                true => {
+                    "Some of what was done after this summary is missing. Look at the files to find \
+                     out about it. The most recent part follows."
+                }
+                false => "What came after this summary follows.",
+            };
+        }
+        (None, true) => {
+            text += " Everything else from the older part is missing, because it was too long. Look \
+                     at the files to find out what was done. The most recent part follows.";
+        }
+        (None, false) => {}
+    }
+    text
+}
+
+pub(super) fn adopted_calls(from: &str, calls: &str) -> String {
+    format!("What the tools of {from} did next:\n\n{}", calls.trim_end())
+}
+
+/// One of the most recent calls.
+pub(super) fn adopted_call(
+    title: &str,
+    tool: &str,
+    arguments: &str,
+    output: &str,
+    is_error: bool,
+) -> String {
+    let result = match (output, is_error) {
+        ("", true) => "It failed.".to_owned(),
+        ("", false) => "It returned nothing.".to_owned(),
+        (output, true) => format!("It failed:\n{output}"),
+        (output, false) => format!("It returned:\n{output}"),
+    };
+    format!("- {title}\n`{tool}` with {arguments}\n{result}\n\n")
+}
+
+/// An older call. The model can look up again what it needs.
+pub(super) fn adopted_old_call(title: &str, is_failure: bool) -> String {
+    match is_failure {
+        true => format!("- {title} (failed)\n"),
+        false => format!("- {title}\n"),
+    }
+}
+
+pub(super) const ADOPTED_IMAGE: &str = "[An image. It's attached.]";
+
+pub(super) fn adopted_failure(problem: &str) -> String {
+    format!("Your work was interrupted here, because something went wrong: {problem}")
+}
+
 /// For the log.
 pub(super) const REFUSED_AGAIN: &str =
     "The model refused again, maybe because of what it had refused before.";

@@ -74,6 +74,7 @@
 //! `toolCallId` is the [`ExecutionId`](crate::id::ExecutionId), never the ID from the model's
 //! server, because that may not be unique.
 
+mod adopt;
 mod context;
 mod ids;
 mod input;
@@ -88,6 +89,7 @@ mod words;
 use std::{sync::Arc, time::Duration};
 
 pub use self::{
+    adopt::Adoption,
     input::{Decision, Delivery, Input, ModelChoice, Prompt, Refusal, Taken},
     machine::{Agent, NoBeginning, Saved},
     output::{Action, Event, Output, Step, Work},

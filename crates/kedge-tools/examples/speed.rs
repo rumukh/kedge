@@ -1,5 +1,6 @@
 //! Measures what the tools cost. Run it with `cargo run --release -p kedge-tools --example speed`.
-//! It works in the usual folder for temporary files, or in one that you name.
+//! It works in the usual folder for temporary files, or in one that you name. After that, `files` or
+//! `shell` only measures that part.
 
 use std::{
     env,
@@ -43,8 +44,14 @@ struct Lab {
 async fn main() -> Result<()> {
     let folder = env::args().nth(1).map_or_else(env::temp_dir, PathBuf::from);
     let folder = tempfile::tempdir_in(folder)?;
-    files(folder.path()).await?;
-    shell(folder.path()).await
+    let part = env::args().nth(2);
+    if part.as_deref() != Some("shell") {
+        files(folder.path()).await?;
+    }
+    if part.as_deref() != Some("files") {
+        shell(folder.path()).await?;
+    }
+    Ok(())
 }
 
 async fn files(folder: &Path) -> Result<()> {

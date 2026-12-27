@@ -7,7 +7,7 @@ use std::path::Path;
 
 use super::{
     Kind, Language, UNKNOWN,
-    files::{Parameters, found, plain, value},
+    files::{Parameters, found, new_items, one_of, plain, value},
     rules::words,
     walk::{MOST, Walker},
 };
@@ -25,16 +25,9 @@ impl Walker<'_> {
                 input.to_vec()
             }
         };
-        // `./*` was everything in the folder, and now it's something in there.
-        let passes_some_on = || -> Vec<String> {
-            let some = passes_on()
-                .into_iter()
-                .map(|item| match item.strip_suffix("/*") {
-                    Some(folder) => format!("{folder}/{UNKNOWN}"),
-                    None => item,
-                });
-            some.collect()
-        };
+        // Not everything any more.
+        let passes_some_on =
+            || -> Vec<String> { passes_on().iter().map(|item| one_of(item)).collect() };
         let paths = || Parameters::new(arguments).paths();
         let absolute = |paths: Vec<String>| -> Vec<String> {
             paths.iter().map(|path| self.absolute(path)).collect()
@@ -49,13 +42,22 @@ impl Walker<'_> {
                     .skip_while(is_option)
                     .map(String::as_str)
                     .collect();
-                vec![words.join(" ")]
+                let has_escapes = arguments
+                    .iter()
+                    .take_while(is_option)
+                    .any(|it| it.contains('e'));
+                let text = words.join(" ");
+                vec![if has_escapes { with_lines(&text) } else { text }]
             }
             "printf" => match arguments {
                 [format, values @ ..] if format.contains('%') => values.to_vec(),
-                [text, ..] => vec![text.clone()],
+                [text, ..] => vec![with_lines(text)],
                 [] => Vec::new(),
             },
+            "tr" if matches!(arguments, [from, to] if from == " " && to == "\\n") => passes_on()
+                .iter()
+                .map(|text| text.replace(' ', "\n"))
+                .collect(),
             "write-output" => arguments.to_vec(),
             "out-null" | "out-host" | "out-default" | "write-host" | "true" | "false" | "test"
             | "[" | "exit" | "return" | "wait" | "sleep" | "start-sleep" => Vec::new(),
@@ -101,9 +103,8 @@ impl Walker<'_> {
                 .collect(),
             "realpath" | "readlink" => absolute(plain(arguments, "")),
             "cygpath" | "wslpath" => plain(arguments, ""),
-            "resolve-path" | "convert-path" | "get-item" | "new-item" | "mkdir" if !is_bash => {
-                absolute(paths())
-            }
+            "resolve-path" | "convert-path" | "get-item" | "mkdir" if !is_bash => absolute(paths()),
+            "new-item" => absolute(new_items(&Parameters::new(arguments))),
             "[io.path]::getfullpath" => absolute(arguments.to_vec()),
             "[io.directory]::getfiles"
             | "[io.directory]::getdirectories"
@@ -117,17 +118,11 @@ impl Walker<'_> {
 
             "get-childitem" => {
                 let parameters = Parameters::new(arguments);
-                let mut end = '*';
-                if ["filter", "include", "exclude"]
-                    .iter()
-                    .any(|name| parameters.get(name).is_some())
-                {
-                    end = UNKNOWN;
-                }
+                let mut are_filtered = parameters.are_filtered();
                 let mut paths = parameters.paths();
                 // The second one may be a pattern for names.
                 if paths.len() == 2 {
-                    end = UNKNOWN;
+                    are_filtered = true;
                     if paths[1].contains(['*', '?']) {
                         paths.pop();
                     }
@@ -137,12 +132,11 @@ impl Walker<'_> {
                 }
                 absolute(paths)
                     .into_iter()
-                    .map(|path| {
-                        if file_name(&path).contains(['*', '?']) {
-                            path
-                        } else {
-                            format!("{path}/{end}")
+                    .map(|mut path| {
+                        if !file_name(&path).contains(['*', '?']) {
+                            path.push_str("/*");
                         }
+                        if are_filtered { one_of(&path) } else { path }
                     })
                     .collect()
             }
@@ -197,7 +191,7 @@ impl Walker<'_> {
     fn repository(&self, folder: &str) -> String {
         if !folder.contains(UNKNOWN) {
             for folder in Path::new(folder).ancestors() {
-                let found = (self.situation.look)(&folder.join(".git"));
+                let found = self.places.look(&folder.join(".git"));
                 if found.kind != Kind::Nothing {
                     return folder.to_string_lossy().into();
                 }
@@ -213,6 +207,11 @@ impl Walker<'_> {
         let folder = folder.unwrap_or_else(|| "/tmp".into());
         folder.trim_end_matches(['/', '\\']).into()
     }
+}
+
+/// What `\n` means in some texts.
+fn with_lines(text: &str) -> String {
+    text.replace("\\n", "\n").replace("\\t", "\t")
 }
 
 fn folder_of(path: &str) -> String {

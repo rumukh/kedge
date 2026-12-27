@@ -58,6 +58,7 @@ pub struct Situation<'a> {
 }
 
 /// What's at a path.
+#[derive(Clone)]
 pub struct Found {
     /// Where the path leads if links are followed.
     pub path: PathBuf,
@@ -113,8 +114,13 @@ pub fn why_ask(command: &str, situation: &Situation) -> Option<String> {
     walk::Walker::new(situation).look_at(command)
 }
 
-/// A script consists of these. Conditions don't matter here: what's behind them may run, so it's as
-/// if it always did.
+/// Whether a file may be changed without asking. The same goes for a command that replaces it, so
+/// that it makes no difference which way an agent takes.
+pub fn may_change(file: &Path, situation: &Situation) -> bool {
+    places::Places::new(situation).may_change(file)
+}
+
+/// A script consists of these.
 #[derive(Clone, Debug, PartialEq)]
 enum Step {
     Pipeline(Vec<Command>),
@@ -126,9 +132,20 @@ enum Step {
     For(String, Vec<Word>, Vec<Step>),
     /// A loop that goes on for as long as there's something to read.
     While(Vec<Step>),
+    /// What's behind a condition. It may run or not.
+    Maybe(Vec<Step>),
     Function(String, Rc<[Step]>),
     /// Names for the arguments of the current function.
-    Parameters(Vec<String>),
+    Parameters(Vec<Parameter>),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct Parameter {
+    /// In small letters.
+    name: String,
+    /// Whether it's only there or not, without a value.
+    is_switch: bool,
+    default: Option<Word>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -164,7 +181,8 @@ impl Command {
 #[derive(Clone, Debug, Default, PartialEq)]
 struct Word {
     pieces: Vec<Piece>,
-    /// Bash takes apart what isn't in quotes: `$x` may become several arguments.
+    /// Bash takes apart what isn't in quotes: `$x` may become several arguments. PowerShell makes
+    /// one text of everything that's in double quotes.
     is_quoted: bool,
 }
 
@@ -178,6 +196,12 @@ enum Piece {
     Default(String, Word),
     /// The same, but the variable also gets that value.
     Assigned(String, Word),
+    /// The variable without a certain end, as in `${file%.txt}`.
+    Without(String, String),
+    /// One value of a table: `$x.name`.
+    Member(String, String),
+    /// Several values as one argument: `a, b`.
+    List(Vec<Word>),
     /// What commands write, as in `$(...)`.
     Output(Vec<Step>),
     /// Values with names. As `@name`, PowerShell makes parameters of them.
@@ -299,8 +323,20 @@ fn show(steps: &[Step]) -> String {
                 ));
             }
             Step::While(body) => lines.push(format!("while {{{}}}", inside(body))),
+            Step::Maybe(body) => lines.push(format!("maybe {{{}}}", inside(body))),
             Step::Function(name, body) => lines.push(format!("{name}() {{{}}}", inside(body))),
-            Step::Parameters(names) => lines.push(format!("param {}", names.join(" "))),
+            Step::Parameters(parameters) => {
+                let parameters = parameters.iter().map(|parameter| {
+                    let switch = if parameter.is_switch { "!" } else { "" };
+                    let default = parameter.default.as_ref();
+                    let default = default.map(|word| format!("={}", show_word(word)));
+                    format!("{}{switch}{}", parameter.name, default.unwrap_or_default())
+                });
+                lines.push(format!(
+                    "param {}",
+                    parameters.collect::<Vec<_>>().join(" ")
+                ));
+            }
             Step::Pipeline(commands) => {
                 let commands: Vec<String> = commands
                     .iter()
@@ -338,6 +374,9 @@ fn show_word(word: &Word) -> String {
         Piece::Variable(name) => format!("${name}"),
         Piece::Default(name, default) => format!("${name}:{}", show_word(default)),
         Piece::Assigned(name, default) => format!("${name}:={}", show_word(default)),
+        Piece::Without(name, end) => format!("${name}%{end}"),
+        Piece::Member(of, name) => format!("${of}.{name}"),
+        Piece::List(words) => format!("({})", inner(words)),
         Piece::Output(steps) => format!("$({})", show(steps).replace('\n', "; ")),
         Piece::Table(entries) => {
             let entries = entries.iter();

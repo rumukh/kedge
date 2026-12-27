@@ -15,6 +15,8 @@ pub use variables::Variables;
 
 #[cfg(windows)]
 mod windows;
+#[cfg(all(windows, test))]
+pub use windows::settle;
 #[cfg(windows)]
 pub use windows::{MARK, Progress, Running, Stop, no_error_dialogs};
 

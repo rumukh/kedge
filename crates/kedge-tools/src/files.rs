@@ -6,7 +6,10 @@ use std::{
     fs::{self, File, Metadata},
     io::{self, Read, Write},
     path::{Path, PathBuf},
-    sync::{Condvar, Mutex, PoisonError, TryLockError},
+    sync::{
+        Condvar, Mutex, PoisonError, TryLockError,
+        atomic::{AtomicBool, AtomicU32, Ordering},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -38,47 +41,42 @@ pub fn open(path: &Path) -> io::Result<(File, Metadata)> {
 
 /// What it takes to change a file. It can be withdrawn until the last moment.
 #[derive(Default)]
-pub struct Permit(Mutex<State>);
-
-#[derive(Default)]
-enum State {
-    #[default]
-    Valid,
-    Used,
-    Withdrawn,
+pub struct Permit {
+    /// Locked while something is being changed.
+    is_used: Mutex<bool>,
+    is_withdrawn: AtomicBool,
 }
 
 impl Permit {
-    /// Does something that returns whether it has changed anything.
+    /// Does something that returns whether it has changed the file.
     fn spend(&self, change: impl FnOnce() -> io::Result<bool>) -> io::Result<bool> {
-        let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        if matches!(*state, State::Withdrawn) {
+        let mut is_used = self.is_used.lock().unwrap_or_else(PoisonError::into_inner);
+        if self.is_withdrawn.load(Ordering::SeqCst) {
             return Err(io::Error::other("the call was interrupted"));
         }
         let has_changed = change()?;
-        if has_changed {
-            *state = State::Used;
-        }
+        *is_used |= has_changed;
         Ok(has_changed)
     }
 
-    /// Returns `true` once it's certain that nothing has changed and nothing will. If the change is
+    /// From now on nothing changes any more, except for what's changing right now.
+    pub fn withdraw(&self) {
+        self.is_withdrawn.store(true, Ordering::SeqCst);
+    }
+
+    /// Withdraws it, and returns `true` once it's certain that nothing has changed. If the change is
     /// happening right now, this waits for a while. Then the other side should have a result.
-    pub async fn withdraw(&self) -> bool {
+    pub async fn is_unused(&self) -> bool {
+        self.withdraw();
         let begun = Instant::now();
         while begun.elapsed() < 2 * PATIENCE {
-            {
-                let state = match self.0.try_lock() {
-                    Ok(state) => Some(state),
-                    Err(TryLockError::Poisoned(state)) => Some(state.into_inner()),
-                    Err(TryLockError::WouldBlock) => None,
-                };
-                if let Some(mut state) = state
-                    && !matches!(*state, State::Used)
-                {
-                    *state = State::Withdrawn;
-                    return true;
-                }
+            let is_used = match self.is_used.try_lock() {
+                Ok(is_used) => Some(*is_used),
+                Err(TryLockError::Poisoned(is_used)) => Some(*is_used.into_inner()),
+                Err(TryLockError::WouldBlock) => None,
+            };
+            if is_used == Some(false) {
+                return true;
             }
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
@@ -183,7 +181,7 @@ fn replace(
             Some(metadata)
         }
         Err(problem) if problem.kind() == io::ErrorKind::NotFound => {
-            fs::create_dir_all(folder)?;
+            permit.spend(|| fs::create_dir_all(folder).map(|()| false))?;
             None
         }
         Err(problem) => return Err(problem),
@@ -238,8 +236,6 @@ fn patiently<T>(mut action: impl FnMut() -> io::Result<T>) -> io::Result<T> {
 
 /// A name for something that's only there for a moment.
 fn temporary_name(name: &OsStr) -> std::ffi::OsString {
-    use std::sync::atomic::{AtomicU32, Ordering};
-
     static NUMBER: AtomicU32 = AtomicU32::new(0);
     let number = NUMBER.fetch_add(1, Ordering::Relaxed);
     let mut temporary = std::ffi::OsString::from(".");
@@ -380,20 +376,51 @@ mod tests {
         let permit = Permit::default();
         // The call is cancelled while the new content is being made.
         let make = |_: Option<Vec<u8>>| {
-            let withdrawn = std::pin::pin!(permit.withdraw());
+            let withdrawn = std::pin::pin!(permit.is_unused());
             let mut context = std::task::Context::from_waker(std::task::Waker::noop());
             assert!(withdrawn.poll(&mut context).is_ready());
             Ok((Some(b"new".to_vec()), ()))
         };
         assert!(change(&path, "a", &permit, make).is_err());
         assert_eq!(fs::read(&path).unwrap(), b"old");
-        assert_eq!(names(folder.path()), ["a"]);
+        let new = folder.path().join("new").join("b");
+        let make = |_: Option<Vec<u8>>| Ok((Some(b"new".to_vec()), ()));
+        assert!(change(&new, "b", &permit, make).is_err());
+        assert_eq!(names(folder.path()), ["a"], "no new folder either");
 
         // Afterwards it's too late, and nobody may say that nothing has changed.
         let permit = Permit::default();
         change(&path, "a", &permit, |_| Ok((Some(b"new".to_vec()), ()))).unwrap();
-        assert!(!permit.withdraw().await);
+        assert!(!permit.is_unused().await);
         assert_eq!(fs::read(&path).unwrap(), b"new");
+    }
+
+    /// A call can also just disappear, together with the task that it's in.
+    #[tokio::test]
+    async fn a_dropped_call_changes_nothing() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("a");
+        let (started, mut begin) = tokio::sync::mpsc::unbounded_channel();
+        let (finish, wait) = std::sync::mpsc::channel::<()>();
+        let (end, mut ended) = tokio::sync::mpsc::unbounded_channel();
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let target = path.clone();
+        let call = crate::blocking(&cancel, move |permit| {
+            let result = change(&target, "a", permit, |_| {
+                started.send(()).unwrap();
+                wait.recv().unwrap();
+                Ok((Some(b"1".to_vec()), ()))
+            });
+            end.send(result.is_ok()).unwrap();
+            result
+        });
+        tokio::select! {
+            _ = call => panic!("it can't be done yet"),
+            _ = begin.recv() => {}
+        }
+        finish.send(()).unwrap();
+        assert_eq!(ended.recv().await, Some(false));
+        assert!(!path.exists());
     }
 
     #[test]

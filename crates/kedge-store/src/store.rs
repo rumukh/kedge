@@ -14,7 +14,7 @@ use std::{
 
 use kedge_core::{
     agent::{Agent, Output, Setup, Status},
-    blob::Blobs,
+    blob::{BlobId, Blobs},
     id::SessionId,
     time::Timestamp,
 };
@@ -22,13 +22,16 @@ use kedge_core::{
 use crate::{
     Listed, NewSession, Reader, Session, SessionInfo, StoreError,
     blobs::BlobFiles,
-    disk::{Safety, retry, sync_folder},
+    disk::{Safety, remove_database, retry, sync_folder},
     file::{SessionFile, parse_session_id},
     index::{Index, Listing},
 };
 
 /// How many files to look into at once.
 const READERS: usize = 8;
+
+/// The folder for files that don't count yet.
+const UNFINISHED: &str = "unfinished";
 
 /// A folder with sessions. Only one can be open for a folder at a time, on the whole machine.
 ///
@@ -71,6 +74,8 @@ impl Store {
         let sessions = folder.join("sessions");
         fs::create_dir_all(&sessions)?;
         let lock = lock(&folder.join("lock"), patience)?;
+        // Whatever a crash has left there.
+        remove_folder(&folder.join(UNFINISHED))?;
         let blobs = BlobFiles::open(&folder.join("blobs"))?;
         let files = session_files(&sessions)?;
         let index = Index::open(&folder.join("index.db"), &files, safety)?;
@@ -198,10 +203,8 @@ impl Store {
         if !path.exists() {
             return Err(StoreError::NotFound);
         }
-        let scratch = self.scratch_path(id);
-        if scratch.exists() {
-            retry(|| fs::remove_dir_all(&scratch))?;
-        }
+        remove_folder(&self.scratch_path(id))?;
+        remove_folder(&self.branches_folder(id))?;
         remove_database(&path)?;
         sync_folder(&self.0.folder.join("sessions"))?;
         self.index().remove(id)
@@ -209,6 +212,12 @@ impl Store {
 
     pub fn blobs(&self) -> Arc<dyn Blobs> {
         self.0.blobs.clone()
+    }
+
+    /// Whether there's content with this hash and size. Unlike [`Blobs::read`], it doesn't look
+    /// into it.
+    pub fn has_blob(&self, id: &BlobId, size: u64) -> bool {
+        self.0.blobs.has(id, size)
     }
 
     /// The folder for [`ToolContext::scratch`](kedge_core::tool::ToolContext::scratch). Creates
@@ -240,15 +249,27 @@ impl Store {
         }
     }
 
-    fn path(&self, id: SessionId) -> PathBuf {
+    pub(crate) fn path(&self, id: SessionId) -> PathBuf {
         self.0.folder.join("sessions").join(format!("{id}.db"))
+    }
+
+    pub(crate) fn branches_folder(&self, id: SessionId) -> PathBuf {
+        self.0.folder.join("branches").join(id.to_string())
+    }
+
+    pub(crate) fn unfinished_folder(&self) -> PathBuf {
+        self.0.folder.join(UNFINISHED)
+    }
+
+    pub(crate) fn safety(&self) -> Safety {
+        self.0.safety
     }
 
     fn scratch_path(&self, id: SessionId) -> PathBuf {
         self.0.folder.join("scratch").join(id.to_string())
     }
 
-    fn reserve(&self, id: SessionId) -> Result<Ticket, StoreError> {
+    pub(crate) fn reserve(&self, id: SessionId) -> Result<Ticket, StoreError> {
         let mut open = lock_open(&self.0);
         if !open.insert(id) {
             return Err(StoreError::AlreadyOpen);
@@ -367,6 +388,13 @@ fn lock(path: &Path, patience: Duration) -> Result<File, StoreError> {
     }
 }
 
+fn remove_folder(folder: &Path) -> Result<(), StoreError> {
+    if folder.exists() {
+        retry(|| fs::remove_dir_all(folder))?;
+    }
+    Ok(())
+}
+
 fn session_files(folder: &Path) -> Result<HashSet<SessionId>, StoreError> {
     let mut ids = HashSet::new();
     for file in fs::read_dir(folder)? {
@@ -375,18 +403,6 @@ fn session_files(folder: &Path) -> Result<HashSet<SessionId>, StoreError> {
         ids.extend(id.and_then(parse_session_id));
     }
     Ok(ids)
-}
-
-/// The log goes first. Alone, it could be taken for the log of a new file with the same name.
-fn remove_database(path: &Path) -> Result<(), StoreError> {
-    for suffix in ["-wal", "-shm", ""] {
-        let mut file = path.as_os_str().to_owned();
-        file.push(suffix);
-        if Path::new(&file).exists() {
-            retry(|| fs::remove_file(&file))?;
-        }
-    }
-    Ok(())
 }
 
 fn nothing_known(id: SessionId) -> SessionInfo {

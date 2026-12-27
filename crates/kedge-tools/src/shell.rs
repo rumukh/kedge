@@ -24,11 +24,11 @@ use serde_json::{Value, json};
 use tokio::sync::oneshot;
 
 use crate::{
-    arguments, failure,
+    arguments, call_check, failure,
     irreversible::{Found, Situation, why_ask},
     paths,
     process::{self, End, Finished, Stop, Variables},
-    trust::{OwnSettings, UNTRUSTED},
+    trust::{CurrentSettings, UNTRUSTED},
 };
 
 mod output;
@@ -52,7 +52,7 @@ const LONGEST_STOP: Duration = Duration::from_secs(20);
 pub struct Shell {
     spec: ToolSpec,
     interpreter: Arc<Interpreter>,
-    own_settings: OwnSettings,
+    own_settings: Arc<CurrentSettings>,
 }
 
 #[derive(Deserialize)]
@@ -111,11 +111,11 @@ struct Snapshot {
 
 impl Shell {
     /// Uses PowerShell on Windows and bash everywhere else.
-    pub fn new(own_settings: OwnSettings) -> Result<Self, String> {
+    pub fn new(own_settings: Arc<CurrentSettings>) -> Result<Self, String> {
         Ok(Self::with(Interpreter::find(variables())?, own_settings))
     }
 
-    fn with(interpreter: Interpreter, own_settings: OwnSettings) -> Self {
+    fn with(interpreter: Interpreter, own_settings: Arc<CurrentSettings>) -> Self {
         process::no_error_dialogs();
         let description = format!(
             "Runs a command in {} and returns its output, including errors, and its exit code. \
@@ -167,7 +167,7 @@ impl Shell {
                 project: &paths::real(&place.folder).unwrap_or_else(|_| place.folder.clone()),
                 folder: call.folder(),
                 variable: &|name| variables.get(name)?.to_str().map(Into::into),
-                own_settings: &self.own_settings,
+                own_settings: &self.own_settings.get(),
                 look: &Found::at,
             },
         )
@@ -197,18 +197,17 @@ impl Tool for Shell {
 
     fn check(&self, arguments: &Value, place: &Workplace) -> Result<CallCheck, String> {
         let call = Call::new(arguments, place)?;
-        let mut lines = call.command.lines().filter(|line| !line.trim().is_empty());
-        let mut title = format!("Run {}", lines.next().unwrap_or_default().trim());
+        // PowerShell takes a `\r` alone for the end of a line, too.
+        let lines = call.command.split(['\r', '\n']).map(str::trim);
+        let mut lines = lines.filter(|line| !line.is_empty());
+        let mut title = format!("Run {}", lines.next().unwrap_or_default());
         if lines.next().is_some() {
             title.push_str(" ...");
         }
         // If the check itself fails, it's better to ask than to run something nobody has looked at.
         let why_ask = panic::catch_unwind(AssertUnwindSafe(|| self.why_ask(&call, place)));
-        Ok(CallCheck {
-            title,
-            read_only: false,
-            needs_approval: why_ask.unwrap_or_else(|_| Some("Kedge couldn't check this.".into())),
-        })
+        let why_ask = why_ask.unwrap_or_else(|_| Some("Kedge couldn't check this.".into()));
+        Ok(call_check(&title, false, why_ask.as_deref()))
     }
 
     async fn run(&self, arguments: Value, context: ToolContext) -> ToolOutcome {
@@ -379,19 +378,22 @@ impl Call {
                 write!(notes, "Exit code: {code} (0x{:08X})", code.cast_unsigned())
             }
             End::Exited(code) => write!(notes, "Exit code: {code}"),
-            End::TimedOut => write!(
-                notes,
-                "The command was stopped after its limit of {} s, with everything it had started.",
-                self.limit.as_secs_f64()
-            ),
-            End::Stopped => write!(
-                notes,
-                "The command was interrupted, and everything it had started was stopped."
-            ),
+            End::TimedOut => {
+                let limit = self.limit.as_secs_f64();
+                write!(
+                    notes,
+                    "The command was stopped after its limit of {limit} s."
+                )
+            }
+            End::Stopped => write!(notes, "The command was interrupted."),
         };
-        if ran.survivors {
-            notes.push_str("\nSomething that the command had started couldn't be stopped.");
-        }
+        notes.push_str(match ran.end {
+            _ if ran.survivors => {
+                "\nSomething that the command had started didn't stop when it was told to."
+            }
+            End::Exited(_) => "",
+            End::TimedOut | End::Stopped => " Everything it had started was stopped, too.",
+        });
         ToolOutcome {
             parts: vec![Part::Text(with_line_end(collected.text) + &notes)],
             is_error: ran.end != End::Exited(0),

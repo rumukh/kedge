@@ -17,6 +17,7 @@ unsafe_code = "deny"
 [workspace.dependencies]
 kedge-core = { path = "crates/kedge-core" }
 kedge-highlight = { path = "crates/kedge-highlight" }
+kedge-import = { path = "crates/kedge-import" }
 kedge-instructions = { path = "crates/kedge-instructions" }
 kedge-store = { path = "crates/kedge-store" }
 kedge-tools = { path = "crates/kedge-tools" }
@@ -27,8 +28,9 @@ bytes = "1"
 flate2 = "1"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 gpui-kit = { version = "=1.1.0", default-features = false, features = ["component", "gpui-pre"] }
+memchr = "2"
 reqwest = { version = "0.13", default-features = false }
-rusqlite = { version = "0.44", features = ["bundled"] }
+rusqlite = { version = "0.44", features = ["backup", "bundled"] }
 serde = { version = "1", features = ["derive", "rc"] }
 # GPUI turns on `preserve_order`, which then counts for every crate that's built together with it.
 # Kedge has to do the same thing on every system, and with and without a window.
@@ -42,6 +44,7 @@ tokio-util = "0.7"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false }
 uuid = { version = "1", features = ["serde", "v7"] }
+windows-sys = "0.101"
 
 # It runs on every line of code that's shown, so debug builds would feel slow without this.
 [profile.dev.package.kedge-highlight]

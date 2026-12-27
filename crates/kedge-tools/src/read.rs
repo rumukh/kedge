@@ -16,7 +16,7 @@ use memchr::memchr_iter;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::{Count, arguments, blocking, failure, files, image, paths, text::Encoding};
+use crate::{Count, arguments, blocking, call_check, failure, files, image, paths, text::Encoding};
 
 /// How much text a model gets at once, in bytes. That's a long source file, and about 12,000
 /// tokens.
@@ -86,11 +86,8 @@ impl Tool for Read {
     fn check(&self, arguments_: &Value, place: &Workplace) -> Result<CallCheck, String> {
         let Arguments { path, .. } = arguments(arguments_)?;
         let path = paths::absolute(&place.folder, &path);
-        Ok(CallCheck {
-            title: format!("Read {}", paths::short(&path, &place.folder)),
-            read_only: true,
-            needs_approval: None,
-        })
+        let title = format!("Read {}", paths::short(&path, &place.folder));
+        Ok(call_check(&title, true, None))
     }
 
     async fn run(&self, arguments_: Value, context: ToolContext) -> ToolOutcome {

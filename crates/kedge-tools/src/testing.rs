@@ -96,6 +96,14 @@ impl Session {
     }
 }
 
+#[cfg(windows)]
+impl Drop for Session {
+    fn drop(&mut self) {
+        // Otherwise its folder can't be deleted.
+        crate::process::settle();
+    }
+}
+
 pub fn text(outcome: &ToolOutcome) -> String {
     let mut text = String::new();
     for part in &outcome.parts {
