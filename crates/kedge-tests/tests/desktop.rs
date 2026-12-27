@@ -20,9 +20,16 @@ mod desktop;
 #[path = "desktop/driver.rs"]
 mod driver;
 #[cfg(windows)]
+#[allow(dead_code, clippy::precedence)]
+#[path = "../../../spikes/typing-streaming/crates/measure/src/marker.rs"]
+mod marker;
+#[cfg(windows)]
 #[allow(dead_code)]
 #[path = "all/rig.rs"]
 mod rig;
+#[cfg(windows)]
+#[path = "desktop/screen.rs"]
+mod screen;
 #[cfg(windows)]
 #[path = "desktop/speed.rs"]
 mod speed;
@@ -35,7 +42,10 @@ mod windows;
 
 #[cfg(windows)]
 fn main() {
-    desktop::hide();
+    // With this, only the one test runs that's meant for the screen.
+    if std::env::var_os(screen::ON_SCREEN).is_none() {
+        desktop::hide();
+    }
     match std::env::var(driver::PART) {
         Ok(part) => tests::play(&part),
         Err(_) => driver::run_all(tests::ALL, tests::ON_REQUEST),

@@ -23,10 +23,14 @@ use kedge_desktop::{
         list::List,
         pane::Pane,
     },
+    work::When,
 };
 use kedge_link::{client::HostProgram, place::Place};
 
-use crate::{desktop, rig::Rig};
+use crate::{
+    desktop,
+    rig::{Rig, message},
+};
 
 /// In the environment of a process that plays a part.
 pub const PART: &str = "KEDGE_TEST_PART";
@@ -107,6 +111,18 @@ impl Drop for Part {
 /// Runs the app in this process while somebody does something with it.
 pub fn play(part: impl AsyncFnOnce(&mut Driver) + 'static) {
     desktop::assert_hidden();
+    play_with(|window, _| desktop::activate(window), part);
+}
+
+/// The same where everybody can see it. The window takes the focus.
+pub fn play_on_screen(part: impl AsyncFnOnce(&mut Driver) + 'static) {
+    play_with(|window, _| window.activate_window(), part);
+}
+
+fn play_with(
+    activate: impl FnOnce(&mut Window, &mut App) + 'static,
+    part: impl AsyncFnOnce(&mut Driver) + 'static,
+) {
     let place = Place::from_env().unwrap();
     program::start_log(&place.logs());
     let log = place.logs().join("desktop.log");
@@ -136,7 +152,7 @@ pub fn play(part: impl AsyncFnOnce(&mut Driver) + 'static) {
                 cx: cx.clone(),
                 patience: PATIENCE,
             };
-            driver.window(|window, _| desktop::activate(window));
+            driver.window(activate);
             part(&mut driver).await;
             driver.press("ctrl-q");
         })
@@ -274,6 +290,16 @@ impl Driver {
         for letter in text.chars() {
             self.write(&letter.to_string());
         }
+    }
+
+    /// Sends a prompt that nobody has written. Writing a long script would take minutes.
+    pub async fn send(&mut self, prompt: &str) {
+        let hosts = self.hosts();
+        let link = self.window(|_, cx| hosts.read(cx).here().link.clone());
+        let chat = self.look(|pane, _| pane.chat.clone());
+        let id = uuid::Uuid::now_v7().to_string();
+        let sent = link.prompt(&chat, &id, message(prompt), When::Now, |_| {});
+        sent.await.unwrap();
     }
 
     /// Answers the question of the agent with the keyboard.

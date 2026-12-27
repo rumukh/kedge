@@ -481,5 +481,6 @@ impl Render for Frame {
             )
             .children(handle)
             .children(self.picker(cx))
+            .children(self.overlay.clone())
     }
 }

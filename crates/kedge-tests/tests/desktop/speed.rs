@@ -42,7 +42,7 @@ use crate::{
 /// The size of the largest session, in MB.
 const LARGE: usize = 800;
 /// How many sessions there are, and how many of them have more than a few words.
-const COUNT: u128 = 300;
+pub const COUNT: u128 = 300;
 const ORDINARY: u128 = 40;
 
 /// For a quick look, `KEDGE_LARGE=20` makes the largest session smaller.
@@ -51,7 +51,8 @@ fn large() -> usize {
     large.map_or(LARGE, |large| large.parse().unwrap())
 }
 
-pub fn measure() {
+/// Without a host yet.
+pub fn write_sessions() -> (Rig, Copilot) {
     let copilot = Copilot::new();
     let rig = Rig::with_copilot(copilot.home());
     let start = Instant::now();
@@ -59,6 +60,11 @@ pub fn measure() {
         write_session(&copilot, &rig, number);
     }
     println!("{COUNT} sessions are written after {:.1?}", start.elapsed());
+    (rig, copilot)
+}
+
+pub fn measure() {
+    let (rig, _copilot) = write_sessions();
     rig.start_host();
     let load = Load::new();
     Part::start(&rig, "measure").finish();
@@ -311,8 +317,7 @@ async fn typing(app: &mut Driver) {
         pause: 8,
         ..Step::default()
     };
-    app.write(&prompt("Write a lot", &[reply]));
-    app.press("ctrl-enter");
+    app.send(&prompt("Write a lot", &[reply])).await;
     app.until_chat("the reply", |chat| {
         let turn = chat.active_turn.as_ref();
         turn.is_some_and(|turn| !turn.response_parts.is_empty())

@@ -7,8 +7,8 @@ use std::{
 
 use ahp_types::common::Uri;
 use gpui_kit::{
-    AppContext as _, Bounds, ClipboardItem, Context, Entity, FocusHandle, InteractiveElement,
-    SharedString, Subscription, Task, Window, WindowBounds,
+    AnyView, AppContext as _, Bounds, ClipboardItem, Context, Entity, FocusHandle,
+    InteractiveElement, SharedString, Subscription, Task, Window, WindowBounds,
     component::{WindowExt as _, notification::Notification},
 };
 use kedge_link::client::Failure;
@@ -81,6 +81,8 @@ pub struct Frame {
     not_saved: Option<String>,
     /// What Windows calls this window.
     title: SharedString,
+    /// Something above everything else, for measurements.
+    overlay: Option<AnyView>,
     focus: FocusHandle,
     _subscriptions: Vec<Subscription>,
 }
@@ -134,6 +136,7 @@ impl Frame {
             renaming: None,
             not_saved: None,
             title: "Kedge".into(),
+            overlay: None,
             focus: cx.focus_handle(),
             _subscriptions: subscriptions,
         };
@@ -154,6 +157,11 @@ impl Frame {
     /// The session on the screen.
     pub fn pane(&self) -> Option<&Entity<Pane>> {
         self.panes.first().filter(|_| !self.is_empty)
+    }
+
+    pub fn set_overlay(&mut self, overlay: AnyView, cx: &mut Context<Self>) {
+        self.overlay = Some(overlay);
+        cx.notify();
     }
 
     /// Why nothing gets to the disk at the moment.

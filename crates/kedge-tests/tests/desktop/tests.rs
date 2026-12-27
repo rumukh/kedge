@@ -23,7 +23,7 @@ use crate::{
     desktop,
     driver::{Driver, Part as Process, Test, play as play_with},
     rig::{Rig, calls},
-    speed, windows,
+    screen, speed, windows,
 };
 
 pub const ALL: &[Test] = &[
@@ -78,6 +78,7 @@ pub const ALL: &[Test] = &[
 /// These take long or cost money.
 pub const ON_REQUEST: &[Test] = &[
     ("measure", speed::measure),
+    ("on_screen", screen::on_screen),
     // For whoever wants to see their own sessions of Copilot in Kedge. `KEDGE_TEST_COPILOT` is
     // Copilot's folder. The pictures in `KEDGE_PICTURES` are as private as the sessions.
     ("look_at_copilot", || {
@@ -146,6 +147,7 @@ pub fn play(part: &str) {
         "crash/after" => play_with(after_a_crash),
         "host" => play_with(while_the_host_restarts),
         "measure" => speed::play_measure(),
+        "on_screen" => screen::play(),
         "look" => play_with(look_at_copilot),
         "live/before" => play_with(live_before),
         "live/after" => play_with(live_after),

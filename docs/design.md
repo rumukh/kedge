@@ -251,8 +251,9 @@ This protects against mistakes and bad code. It doesn't contain a malicious agen
 - **Room for extensions.** Panels go next to the conversation, not around it, and commands into the list of all commands.
 - **One look.** Colours, fonts and sizes are only in gpui-kit's theme, which the editor and the transcript use, too.
 - **One app for each folder of Kedge.** Another start only shows the window that's already there.
-- **Starting.** Most of the time goes into the graphics driver. Meanwhile, other threads connect to the host, read the drafts and start the parts of Windows that the window will need.
-- **Nothing to do costs nothing.** The cursor stops blinking after a while, as everywhere in Windows, because each blink draws the window anew.
+- **Starting** takes about 440 ms until the first picture, and 550 ms at p95 with the PC half busy. About 290 ms of that is the graphics driver. NVIDIA's checks the signature of its own 100 MB in every new process, and nothing can be drawn before. After that come GPUI's own device (30 ms), the window (70 ms) and the first picture (20 ms). So the driver starts before everything else. Meanwhile, other threads connect to the host, read the drafts and start the parts of Windows that the window will need. What's left could only be saved by an app that stays in memory after its window was closed.
+- **Little to do costs little.** The cursor stops blinking after a while, as everywhere in Windows, because each blink draws the window anew. An idle app needs 59 MB and 1 % of a core. That's GPUI, which wakes each window at every refresh of the screen.
+- **Speed,** with 300 sessions, one of them with 800 MB, on a PC that was busy for 50 to 99 %. Opening a session takes 22 to 34 ms, 35 to 66 ms at p95. The large one takes 46 to 78 ms, 66 to 166 ms at p95. Switching takes 6 to 8 ms, up to 14 ms at p95. While a reply comes in, a key is in the window after 6 ms, 26 ms at p99. After the host was killed, everything works again within 1.7 s. All of this ends when the window has painted. Windows shows it one or two refreshes later.
 - **Tests use the app like a person,** with keys, a mouse, a real host and a scripted model. The window is on a desktop that Windows never shows, so they don't disturb anybody. `cargo test --release -p kedge-tests --test desktop -- measure` measures how long people wait.
 
 The typing test showed what GPUI needs on Windows to stay fast:
@@ -342,7 +343,7 @@ Measured with release builds on a 60 Hz display.
 | Switching between open sessions | p95 ≤ 50 ms |
 | Opening a converted session, including an 800 MB one | p95 ≤ 150 ms |
 | Opening a session that isn't converted yet | ≤ 1 s to its most recent part |
-| App start to typing, host already running | p95 ≤ 500 ms. At risk: in the test, the window alone took 630 ms on a busy machine |
+| App start to typing, host already running | p95 ≤ 500 ms. Not met on a busy PC, see [Desktop app](#desktop-app) |
 | Delay Kedge adds before a request leaves | p95 ≤ 20 ms |
 | Typical panel extension from save to live | p95 ≤ 2 s |
 | Controls usable after a host restart or network return | p95 ≤ 2 s |

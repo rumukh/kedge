@@ -12,6 +12,8 @@ pub struct Options {
     pub stream: Duration,
     pub settle: Duration,
     pub launches: usize,
+    /// The handle of a window and its process.
+    pub target: Option<(isize, u32)>,
     pub label: String,
     pub out: Option<PathBuf>,
     pub samples: Option<PathBuf>,
@@ -29,6 +31,7 @@ pub fn parse(mut arguments: impl Iterator<Item = String>) -> Result<Options> {
         stream: Duration::from_secs(5),
         settle: Duration::from_secs(2),
         launches: 10,
+        target: None,
         label: String::new(),
         out: None,
         samples: None,
@@ -76,6 +79,10 @@ pub fn parse(mut arguments: impl Iterator<Item = String>) -> Result<Options> {
             "--stream-seconds" => options.stream = seconds(&value)?,
             "--settle-seconds" => options.settle = seconds(&value)?,
             "--launches" => options.launches = number(&value)?,
+            "--target" => {
+                let [handle, process] = pair::<i64>(&value, ',')?;
+                options.target = Some((handle as isize, process as u32));
+            }
             "--label" => options.label = value,
             "--out" => options.out = Some(value.into()),
             "--samples" => options.samples = Some(value.into()),
