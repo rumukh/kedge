@@ -60,6 +60,12 @@ fn numbers_below_a_new_item_go_up() {
         Document::new_line,
         "08. a\n09. ‸\n10. b\n11. c\n12. d",
     );
+    // Also if it belonged to the item above until now.
+    check(
+        "1. a\n   - ‸\n2. b\n3. c",
+        Document::new_line,
+        "1. a\n2. ‸\n3. b\n4. c",
+    );
 }
 
 #[test]
@@ -166,9 +172,31 @@ fn bold_text_can_be_switched_on_and_off() {
         ("«a\n```\nb\n```»", "**«a»**\n```\nb\n```"),
         ("```\n«b»\n```", "```\n«b»\n```"),
         ("```\nb ‸\n```", "```\nb ‸\n```"),
+        // It would be no heading any more.
+        ("«# a»", "# **«a»**"),
+        ("# **«a»**", "# «a»"),
+        // What's in a list has its own rules for spaces.
+        (
+            "«- a\n  - b\n    - c\n\t- d»",
+            "- **«a**\n  - **b**\n    - **c**\n\t- **d»**",
+        ),
+        (
+            "- **«a**\n  - **b**\n    - **c**\n\t- **d»**",
+            "- «a\n  - b\n    - c\n\t- d»",
+        ),
     ] {
         check(before, bold, after);
     }
+}
+
+#[test]
+fn what_changes_nothing_isnt_a_step() {
+    let mut document = document("«a\nb»");
+    document.type_text("c");
+    document.undo();
+    document.outdent();
+    assert!(document.redo(), "nothing has changed since");
+    assert_eq!(marked(&document), "c‸");
 }
 
 /// Otherwise the window would freeze for seconds with a few thousand lines.
@@ -219,6 +247,10 @@ fn italic_and_bold_dont_get_mixed_up() {
         ("``a‸``", "``a``‸"),
         ("x\n«a\nb»\ny", "x\n```\n«a\nb»\n```\ny"),
         ("«```\na\n```»", "````\n«```\na\n```»\n````"),
+        // These would tear a code block apart.
+        ("```\n«a\nb»\n```", "```\n«a\nb»\n```"),
+        ("«x\n```»\na\n```", "«x\n```»\na\n```"),
+        ("```\na\n«b\n```\nx»", "```\na\n«b\n```\nx»"),
     ] {
         check(before, code, after);
     }
@@ -299,16 +331,103 @@ fn typing_over_a_selection_is_one_step() {
 }
 
 #[test]
-fn undo_brings_back_what_was_taken() {
+fn undo_brings_back_what_was_sent() {
     let mut document = document("a ‸b");
     document.type_text("\u{fffc}");
     document.insert(Fragment::from_chip(Chip::file("src/main.rs")));
-    let taken = document.take();
-    assert_eq!(taken.to_plain_text(), "a src/main.rsb");
+    document.send(PromptId::new());
     assert!(document.is_empty());
     assert!(document.undo());
     assert_eq!(document.content().to_plain_text(), "a src/main.rsb");
     assert!(document.chip_at(2).is_some());
+}
+
+#[test]
+fn for_undo_a_send_that_fails_never_happened() {
+    let id = PromptId::new();
+    let sent = || {
+        let mut document = document("‸");
+        document.type_text("one ");
+        document.type_text("two");
+        document.select_all();
+        document.send(id);
+        document
+    };
+    let mut at_once = sent();
+    assert!(at_once.take_back(id));
+    check_consistency(&at_once);
+    assert_eq!(marked(&at_once), "one two‸", "nothing is selected");
+    assert!(!at_once.redo());
+    assert!(at_once.undo());
+    assert_eq!(marked(&at_once), "one ‸");
+
+    let mut undone = sent();
+    undone.undo();
+    undone.undo();
+    assert!(undone.take_back(id), "the user has already done it");
+    assert_eq!(marked(&undone), "one ‸");
+    assert!(undone.redo());
+    assert_eq!(marked(&undone), "one two‸");
+    assert!(!undone.redo());
+
+    // What was typed after it can still be done again.
+    let mut undone = sent();
+    undone.type_text("new");
+    undone.undo();
+    undone.undo();
+    assert!(undone.take_back(id));
+    assert_eq!(marked(&undone), "«one two»");
+    undone.redo();
+    undone.redo();
+    assert_eq!(marked(&undone), "new‸");
+    // Here, the user only sees the prompt before it.
+    let mut undone = sent();
+    undone.type_text("second");
+    let second = PromptId::new();
+    undone.send(second);
+    for _ in 0..3 {
+        undone.undo();
+    }
+    assert!(undone.take_back(id));
+    assert!(!undone.take_back(second));
+    check_consistency(&undone);
+
+    for (is_undone, expected) in [(false, "x\n\nnew‸"), (true, "x\n\n‸")] {
+        let mut later = sent();
+        later.type_text("new");
+        if is_undone {
+            later.undo();
+        }
+        assert!(!later.take_back(id));
+        check_consistency(&later);
+        later.put_on_top(0, Fragment::from_text("x"));
+        assert_eq!(marked(&later), expected);
+        assert_eq!(later.undo(), !is_undone);
+        assert_eq!(marked(&later), "x\n\n‸");
+        assert!(!later.undo());
+        assert!(later.redo());
+        assert_eq!(marked(&later), "x\n\nnew‸");
+    }
+}
+
+#[test]
+fn news_get_old() {
+    for (is_empty, is_late, is_news) in [
+        (true, false, true),
+        (true, true, false),
+        // The user may have been somewhere else in the meantime.
+        (false, true, true),
+    ] {
+        let mut document = document(if is_empty { "‸" } else { "a‸" });
+        document.note_news();
+        if is_late {
+            document.news.as_mut().unwrap().since -= 2 * READING;
+        }
+        document.type_text("b");
+        document.type_text("c");
+        assert_eq!(document.take_news(), is_news, "{is_empty} {is_late}");
+        assert!(!document.take_news());
+    }
 }
 
 #[test]
@@ -319,25 +438,40 @@ fn a_letter_before_a_loose_accent_becomes_one_character_with_it() {
 
 #[test]
 fn something_can_be_put_above_the_rest() {
-    let above =
-        |document: &mut Document| _ = document.insert_paragraph(0, Fragment::from_text("x"));
-    check("a‸b", above, "x\n\na‸b");
-    check("‸", above, "x‸");
-    check(
-        "a«b»",
-        |document| _ = document.insert_paragraph(0, Fragment::from_text("x\n")),
-        "x\n\na«b»",
-    );
+    for (before, new, after) in [
+        ("a‸b", "x", "x\n\na‸b"),
+        ("‸", "x", "x‸"),
+        ("a«b»", "x\n", "x\n\na«b»"),
+    ] {
+        let mut document = document(before);
+        document.put_on_top(0, Fragment::from_text(new));
+        assert_eq!(marked(&document), after);
+    }
 }
-
 #[test]
 fn paragraphs_can_be_put_one_below_the_other() {
     for (before, after) in [("‸", "x\n\ny‸"), ("a‸b", "x\n\ny\n\na‸b")] {
         let mut document = document(before);
-        let end = document.insert_paragraph(0, Fragment::from_text("x"));
-        document.insert_paragraph(end, Fragment::from_text("y"));
+        let end = document.put_on_top(0, Fragment::from_text("x"));
+        document.put_on_top(end, Fragment::from_text("y"));
         assert_eq!(marked(&document), after);
     }
+}
+
+/// Otherwise, undo for a wrong letter could remove a prompt that has just come back.
+#[test]
+fn undo_doesnt_touch_what_came_by_itself() {
+    let mut document = document("‸");
+    document.type_text("the ");
+    document.type_text("tset");
+    let end = document.put_on_top(0, Fragment::from_text("x"));
+    document.put_on_top(end, Fragment::from_text("y"));
+    assert_eq!(marked(&document), "x\n\ny\n\nthe tset‸");
+    assert!(document.undo());
+    assert_eq!(marked(&document), "x\n\ny\n\nthe ‸");
+    document.put_on_top(0, Fragment::from_text("z"));
+    assert!(document.redo());
+    assert_eq!(marked(&document), "z\n\nx\n\ny\n\nthe tset‸");
 }
 
 #[test]
@@ -384,7 +518,7 @@ fn nothing_interrupts_an_input_method_with_a_loss() {
         |document: &mut Document| document.move_to(0),
         |document: &mut Document| document.finish_composition(),
         |document: &mut Document| document.select_all(),
-        |document: &mut Document| _ = document.insert_paragraph(0, Fragment::from_text("x")),
+        |document: &mut Document| _ = document.put_on_top(0, Fragment::from_text("x")),
     ] {
         let mut document = document("a‸");
         document.compose("ㅎ", None);
@@ -447,10 +581,47 @@ fn several_pastes_stay_in_their_order() {
 }
 
 #[test]
+fn a_paste_keeps_its_place_in_a_line_that_gets_bold() {
+    let mut document = document("- one ‸two");
+    let mark = document.mark();
+    document.select(2, 5);
+    document.toggle(Style::STRONG);
+    assert_eq!(marked(&document), "- **«one»** two");
+    document.fill(mark, Fragment::from_text("NEW "));
+    assert_eq!(marked(&document), "- **«one»** NEW two");
+}
+
+#[test]
+fn a_paste_keeps_its_place_in_code_and_through_undo() {
+    let paste_after = |text: &str, act: &dyn Fn(&mut Document)| {
+        let mut document = document(text);
+        let mark = document.mark();
+        document.select_all();
+        act(&mut document);
+        document.fill(mark, Fragment::from_text("NEW "));
+        document.text().as_str().to_owned()
+    };
+    for (text, expected) in [
+        ("one ‸two\nthree", "```\none NEW two\nthree\n```"),
+        ("‸one\ntwo", "```\nNEW one\ntwo\n```"),
+    ] {
+        let code = paste_after(text, &|document| document.toggle(Style::CODE));
+        assert_eq!(code, expected);
+    }
+    for style in [Style::CODE, Style::STRONG] {
+        let undone = paste_after("one ‸two\nthree", &|document| {
+            document.toggle(style);
+            document.undo();
+        });
+        assert_eq!(undone, "one NEW two\nthree");
+    }
+}
+
+#[test]
 fn a_paste_isnt_glued_to_what_comes_above() {
     let mut document = document("‸a");
     let mark = document.mark();
-    document.insert_paragraph(0, Fragment::from_text("x"));
+    document.put_on_top(0, Fragment::from_text("x"));
     document.fill(mark, Fragment::from_text("NEW"));
     assert_eq!(marked(&document), "x\n\nNEW‸a");
 }
@@ -478,6 +649,7 @@ fn a_mark_covers_what_is_left_of_it() {
     assert_eq!(moved_mark(&(2..2), &(1..2), 1), 2..2);
     assert_eq!(moved_mark(&(2..2), &(1..3), 1), 1..1);
 }
+
 fn random_chip(random: &mut Random) -> Fragment {
     let mut fragment = Fragment::from_text(&random.text(3));
     fragment.push(Fragment::from_chip(Chip::file(&random.text(2))));
@@ -485,8 +657,8 @@ fn random_chip(random: &mut Random) -> Fragment {
     fragment
 }
 
-/// Does something that a user could do at any moment.
-fn act(document: &mut Document, random: &mut Random) {
+/// Does something that could happen at any moment. Returns how much was put above the rest.
+fn act(document: &mut Document, random: &mut Random) -> usize {
     let text = document.text().as_str().to_owned();
     match random.below(26) {
         0..=5 => document.type_text(&random.text(2)),
@@ -515,11 +687,7 @@ fn act(document: &mut Document, random: &mut Random) {
         20 => {
             document.redo();
         }
-        21 => {
-            let index = random.below(document.text().line_count());
-            let at = document.text().line_start(index);
-            document.insert_paragraph(at, random_chip(random));
-        }
+        21 => return document.put_on_top(0, random_chip(random)),
         _ => {
             let anchor = random.position_in(&text);
             let head = random.below(text.len() + 9);
@@ -527,6 +695,7 @@ fn act(document: &mut Document, random: &mut Random) {
             document.select(anchor, head);
         }
     }
+    0
 }
 
 #[track_caller]
@@ -535,6 +704,7 @@ fn check_consistency(document: &Document) {
     let signs: Vec<usize> = text.match_indices(CHIP).map(|(at, _)| at).collect();
     let chips: Vec<usize> = document.chips().iter().map(|chip| chip.at).collect();
     assert_eq!(chips, signs);
+    assert!(document.history.is_counted());
 
     let fresh = Document::new(&document.content(), document.selection());
     assert_eq!(
@@ -557,19 +727,29 @@ fn whatever_happens_everything_fits_together_and_can_be_undone() {
     let mut random = Random::new(5);
     for _ in 0..rounds(300) {
         let start = random_chip(&mut random);
+        let range = random.range_in(start.text());
         let mut document = Document::new(&start, Selection::default());
+        document.select(range.start, range.end);
+        let mark = document.mark();
+        let first_place = document.marked(mark).unwrap();
+        // Nobody can undo what they haven't done.
+        let mut above = 0;
         for _ in 0..random.below(80) {
-            act(&mut document, &mut random);
+            above += act(&mut document, &mut random);
             check_consistency(&document);
         }
         document.finish_composition();
         while document.redo() {}
         let end = document.text().as_str().to_owned();
+        let last_place = document.marked(mark);
         while document.undo() {
             check_consistency(&document);
         }
-        assert_eq!(document.text().as_str(), start.text());
+        assert_eq!(&document.text().as_str()[above..], start.text());
+        let first_place = first_place.start + above..first_place.end + above;
+        assert_eq!(document.marked(mark), Some(first_place));
         while document.redo() {}
         assert_eq!(document.text().as_str(), end);
+        assert_eq!(document.marked(mark), last_place);
     }
 }

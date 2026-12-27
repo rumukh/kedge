@@ -134,6 +134,9 @@ pub struct Outgoing {
     pub id: PromptId,
     /// The waiting prompt that this one takes the place of. It can be empty then, which means that
     /// the user doesn't want to send it any more.
+    ///
+    /// Let the host decide, also if that one isn't waiting any more: after a crash, the agent may
+    /// already have this text. Only if the agent has started with another one, this is a new prompt.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replaces: Option<String>,
     pub prompt: Prompt,
@@ -163,8 +166,10 @@ pub struct Draft {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Waiting {
-    /// How the app calls it.
-    pub key: String,
+    /// How the app calls it. `None` if it isn't waiting any more, so what the user makes of it is a
+    /// new prompt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
     /// What it said before the user has changed it.
     #[serde(default)]
     pub original: Prompt,
@@ -293,13 +298,13 @@ mod tests {
             },
             selection: Selection { anchor: 0, head: 4 },
             waiting: Some(Waiting {
-                key: "w".into(),
+                key: Some("w".into()),
                 original: "waiting".into(),
                 prompt: "changed".into(),
                 selection: Selection { anchor: 1, head: 1 },
             }),
             left: vec![Waiting {
-                key: "x".into(),
+                key: Some("x".into()),
                 original: "x".into(),
                 prompt: "y".into(),
                 selection: Selection::default(),
@@ -343,7 +348,7 @@ mod tests {
             parts: vec![Part::Image(image()), "x".into()],
         };
         let waiting = Waiting {
-            key: String::new(),
+            key: None,
             original: prompt.clone(),
             prompt: prompt.clone(),
             selection: Selection::default(),

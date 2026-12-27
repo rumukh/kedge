@@ -225,6 +225,13 @@ pub async fn test(subject: &mut Subject, cx: &mut AsyncApp) {
         .await;
     subject.clear(cx).await;
 
+    // Code editors and browsers also say what it looks like.
+    let html = (format("HTML Format"), page("<span>    </span>"));
+    copy(&[plain("    "), html]);
+    subject.key("ctrl-v", cx).await;
+    subject.wait_for("formatted spaces", "    ", cx).await;
+    subject.clear(cx).await;
+
     let html = (format("HTML Format"), page("a <b>bold</b> word"));
     copy(&[plain("a bold word"), html.clone()]);
     subject.key("ctrl-v", cx).await;

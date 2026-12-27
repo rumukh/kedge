@@ -6,7 +6,10 @@
 use std::{
     ops::Range,
     sync::atomic::{AtomicU64, Ordering},
+    time::{Duration, Instant},
 };
+
+use kedge_core::id::PromptId;
 
 use crate::{
     boundaries::{
@@ -15,7 +18,7 @@ use crate::{
     },
     content::Selection,
     fragment::{Chip, Fragment, Picture},
-    history::{Change, History, Kind, is_step_of_its_own},
+    history::{Change, History, Kind, Places, is_step_of_its_own},
     lists::{self, Lead},
     markdown::{self, Markdown, Style},
     text::{CHIP, LineChange, Text},
@@ -23,6 +26,9 @@ use crate::{
 
 #[cfg(test)]
 mod tests;
+
+/// How long it can take to notice something and to read it.
+pub const READING: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Default)]
 pub struct Document {
@@ -39,6 +45,17 @@ pub struct Document {
     damage: Vec<Damage>,
     revision: u64,
     marks: Vec<(Mark, Range<usize>)>,
+    news: Option<News>,
+}
+
+/// Something has joined the text or left it by itself, and the user may not know.
+#[derive(Clone, Copy, Debug)]
+struct News {
+    since: Instant,
+    /// The text as it was then.
+    revision: u64,
+    /// Whether there was nothing else. Then it's clear what's sent until the user types something.
+    is_alone: bool,
 }
 
 /// Different for every document.
@@ -73,7 +90,7 @@ struct Composition {
     range: Range<usize>,
     /// What was selected when it started.
     replaced: Fragment,
-    before: Selection,
+    before: Places,
 }
 
 /// What the lines on the screen have to catch up with, in this order.
@@ -217,6 +234,10 @@ impl Document {
 impl Document {
     /// Replaces a part of the text and returns it. Doesn't touch the selection and the history.
     fn apply(&mut self, range: Range<usize>, new: &Fragment) -> Fragment {
+        if self.is_empty() {
+            // What was here is long gone, so whatever comes now isn't meant for it.
+            self.news.take_if(|news| news.since.elapsed() > READING);
+        }
         let removed = self.fragment(range.clone());
         let lines = self.text.replace(range.clone(), new.text());
         let restyled = self
@@ -243,6 +264,9 @@ impl Document {
         }
         self.damage.push(Damage { lines, restyled });
         self.revision += 1;
+        if self.is_empty() {
+            self.news = None;
+        }
         removed
     }
 
@@ -263,7 +287,9 @@ impl Document {
     /// Makes many replacements at once. One by one, each of them would look at everything around it
     /// again. They are in the order of the text and don't overlap. The selection stays with its
     /// text.
-    fn replace_all(&mut self, edits: Vec<(Range<usize>, Fragment)>) {
+    fn replace_all(&mut self, mut edits: Vec<(Range<usize>, Fragment)>) {
+        // Undo shouldn't take back what nobody has seen.
+        edits.retain(|(range, new)| self.text.as_str()[range.clone()] != *new.text());
         let (Some((first, _)), Some((last, _))) = (edits.first(), edits.last()) else {
             return;
         };
@@ -301,7 +327,7 @@ impl Document {
     /// Everything that `work` does is taken back by one undo.
     fn step(&mut self, kind: Kind, work: impl FnOnce(&mut Self)) {
         self.finish_composition();
-        let before = self.selection;
+        let before = self.places();
         work(self);
         // A letter typed before a loose accent becomes one character with it.
         let text = self.text.as_str();
@@ -310,7 +336,23 @@ impl Document {
             head: ceil_character(text, self.selection.head),
         };
         let changes = std::mem::take(&mut self.step);
-        self.history.record(kind, changes, before, self.selection);
+        self.history.record(kind, changes, before, self.places());
+    }
+
+    fn places(&self) -> Places {
+        Places {
+            selection: self.selection,
+            marks: self.marks.clone(),
+        }
+    }
+
+    fn put_marks(&mut self, marks: Vec<(Mark, Range<usize>)>) {
+        for (mark, place) in marks {
+            // It may have been filled since.
+            if let Some((_, own)) = self.marks.iter_mut().find(|(own, _)| *own == mark) {
+                *own = place;
+            }
+        }
     }
 
     fn put_cursor(&mut self, position: usize) {
@@ -367,6 +409,38 @@ impl Document {
         !self.marks.is_empty()
     }
 
+    /// Whether the text has changed by itself since this was last asked, and somebody who is typing
+    /// may not have noticed. Ask this when the user looks at the text, or before it's sent.
+    pub fn take_news(&mut self) -> bool {
+        let news = self.news.take();
+        news.is_some_and(|news| !news.is_alone || news.revision != self.revision)
+    }
+
+    /// Call this if the user may be writing here without knowing it, or if something is missing.
+    pub fn note_news(&mut self) {
+        self.set_news(self.is_empty());
+    }
+
+    fn set_news(&mut self, is_alone: bool) {
+        self.news = Some(News {
+            since: Instant::now(),
+            revision: self.revision,
+            is_alone,
+        });
+    }
+
+    /// For a change that doesn't come from the user.
+    pub fn change_by_itself<R>(&mut self, change: impl FnOnce(&mut Self) -> R) -> R {
+        let before = self.revision;
+        let news = self.news.filter(|news| news.revision == before);
+        let is_alone = self.is_empty() && !self.has_marks() || news.is_some_and(|it| it.is_alone);
+        let result = change(self);
+        if self.revision != before && !self.is_empty() {
+            self.set_news(is_alone);
+        }
+        result
+    }
+
     /// Puts what has arrived to where the mark is. What the user has typed in the meantime follows
     /// after it, and the cursor stays where it is.
     pub fn fill(&mut self, mark: Mark, new: Fragment) {
@@ -378,43 +452,42 @@ impl Document {
             // Nothing has arrived, so what was selected stays.
             return;
         }
-        let end = range.start + new.len();
-        self.fill_range(range.clone(), new);
-        for (later, place) in &mut self.marks {
-            if *later > mark && *place == (range.start..range.start) {
-                *place = end..end;
-            }
-        }
-    }
-
-    fn fill_range(&mut self, range: Range<usize>, new: Fragment) {
-        if range == self.selected() {
-            self.insert(new);
-            return;
-        }
         self.step(Kind::Other, |this| {
+            let Range { start, end } = range;
+            let new_end = start + new.len();
             let moved = |position: usize| {
-                if position >= range.end {
-                    position - range.len() + new.len()
+                if position >= end {
+                    position - end + new_end
                 } else {
-                    position.min(range.start)
+                    position.min(start)
                 }
             };
             let selection = Selection {
                 anchor: moved(this.selection.anchor),
                 head: moved(this.selection.head),
             };
+            let is_selected = this.selected() == range;
             this.replace(range, new);
             this.selection = selection;
+            if is_selected {
+                this.put_cursor(new_end);
+            }
+            for (later, place) in &mut this.marks {
+                if *later > mark && *place == (start..start) {
+                    *place = new_end..new_end;
+                }
+            }
         });
     }
 
-    /// Puts something between two paragraphs, or above everything else, and returns where it ends.
-    /// The cursor stays with its text.
-    pub fn insert_paragraph(&mut self, at: usize, mut new: Fragment) -> usize {
+    /// Puts something above everything else, or right below what was put there before, and returns
+    /// where it ends. The cursor stays with its text. Undo doesn't take it back, and goes on with
+    /// what the user has done.
+    pub fn put_on_top(&mut self, at: usize, mut new: Fragment) -> usize {
         if new.is_empty() {
             return at;
         }
+        self.finish_composition();
         let missing = |text: &str| {
             let there = text.len() - text.trim_end_matches('\n').len();
             Fragment::from_text(&"\n\n"[there.min(2)..])
@@ -422,19 +495,18 @@ impl Document {
         if at > 0 {
             new.push_front(missing(&self.text.as_str()[..at]));
         }
-        // Something can also come below it that isn't there yet.
-        if at < self.text.len() || self.has_marks() {
+        // Something can also come below it that isn't there yet, for example with undo.
+        if at < self.text.len() || self.has_marks() || !self.history.is_empty() {
             new.push(missing(new.text()));
         }
         let len = new.len();
-        self.step(Kind::Other, |this| {
-            this.replace(at..at, new);
-            let moved = |position: usize| position + if position >= at { len } else { 0 };
-            this.selection = Selection {
-                anchor: moved(this.selection.anchor),
-                head: moved(this.selection.head),
-            };
-        });
+        self.apply(at..at, &new);
+        self.history.move_down(len);
+        let moved = |position: usize| position + if position >= at { len } else { 0 };
+        self.selection = Selection {
+            anchor: moved(self.selection.anchor),
+            head: moved(self.selection.head),
+        };
         // What still has to be pasted here belongs to the text below.
         for (_, place) in &mut self.marks {
             if *place == (at..at) {
@@ -446,18 +518,28 @@ impl Document {
 
     /// Puts another document above this one, with everything that still has to be pasted into it.
     pub fn put_above(&mut self, other: Self) {
-        self.insert_paragraph(0, other.content());
+        self.put_on_top(0, other.content());
         self.marks.extend(other.marks);
     }
 
-    /// Empties the text and returns what was in it. Undo brings it back.
-    pub fn take(&mut self) -> Fragment {
-        let content = self.content();
-        self.step(Kind::Other, |this| {
-            this.replace(0..this.text.len(), Fragment::default());
-            this.put_cursor(0);
-        });
-        content
+    /// Empties the text, because it was sent. Undo brings it back.
+    pub fn send(&mut self, id: PromptId) {
+        self.set(Fragment::default());
+        self.history.mark_sent(id);
+    }
+
+    /// Sending has failed, so for undo it never happened. If nothing has come after it, the text
+    /// comes back as well. Returns false if somebody else has to take care of that.
+    pub fn take_back(&mut self, id: PromptId) -> bool {
+        let Some(step) = self.history.find_sent(id) else {
+            return false;
+        };
+        if self.history.is_last(step) && !self.has_marks() {
+            self.undo();
+            // The next letter shouldn't replace anything.
+            self.put_cursor(self.text.len());
+        }
+        self.history.forget_sent(step)
     }
 
     /// Replaces everything.
@@ -570,14 +652,15 @@ impl Document {
         let Some(step) = self.history.undo() else {
             return false;
         };
-        let (changes, selection) = (step.changes.clone(), step.before);
+        let (changes, places) = (step.changes.clone(), step.before.clone());
         for change in changes.iter().rev() {
             self.apply(
                 change.at..change.at + change.inserted.len(),
                 &change.removed,
             );
         }
-        self.selection = selection;
+        self.selection = places.selection;
+        self.put_marks(places.marks);
         true
     }
 
@@ -586,14 +669,15 @@ impl Document {
         let Some(step) = self.history.redo() else {
             return false;
         };
-        let (changes, selection) = (step.changes.clone(), step.after);
+        let (changes, places) = (step.changes.clone(), step.after.clone());
         for change in &changes {
             self.apply(
                 change.at..change.at + change.removed.len(),
                 &change.inserted,
             );
         }
-        self.selection = selection;
+        self.selection = places.selection;
+        self.put_marks(places.marks);
         true
     }
 }
@@ -618,7 +702,7 @@ impl Document {
         } = composition.unwrap_or_else(|| Composition {
             range: self.selected(),
             replaced: self.fragment(self.selected()),
-            before: self.selection,
+            before: self.places(),
         });
         let start = range.start;
         let end = start + text.len();
@@ -667,7 +751,7 @@ impl Document {
             self.history.seal();
         }
         self.history
-            .record(Kind::Typing, vec![change], before, self.selection);
+            .record(Kind::Typing, vec![change], before, self.places());
         if is_apart {
             self.history.seal();
         }
@@ -735,10 +819,15 @@ impl Document {
         let range = self.text.line_range(index);
         let line = self.text.line(index);
         let lead = Lead::of(line);
+        let mut number = None;
         let new = match lead.item {
             Some(_) => match self.parent(index) {
                 // It becomes the next item of the list above.
-                Some(parent) => Lead::of(self.text.line(parent)).next().unwrap_or_default(),
+                Some(parent) => {
+                    let parent = Lead::of(self.text.line(parent));
+                    number = parent.item.and_then(|item| item.number());
+                    parent.next().unwrap_or_default()
+                }
                 None if lead.is_quote() => lead.outer.to_owned(),
                 None => String::new(),
             },
@@ -747,6 +836,9 @@ impl Document {
         let end = range.start + new.len();
         self.replace(range, Fragment::from_text(&new));
         self.put_cursor(end);
+        if let Some(number) = number {
+            self.shift_numbers(index, number + 1, 1);
+        }
     }
 
     /// The line with the item that an indented item belongs to.
@@ -861,11 +953,7 @@ impl Document {
     fn each_selected_line(&mut self, edit: impl Fn(&Self, usize) -> (Range<usize>, String)) {
         let selected = self.selected();
         let first = self.text.line_at(selected.start);
-        let mut last = self.text.line_at(selected.end);
-        // A selection that ends at the start of a line doesn't mean that line.
-        if last > first && self.text.line_start(last) == selected.end {
-            last -= 1;
-        }
+        let last = self.last_line(&selected);
         let edits = (first..=last)
             .filter(|&index| !self.text.line(index).trim().is_empty() || first == last)
             .map(|index| {
@@ -882,7 +970,9 @@ impl Document {
             if selected.is_empty() {
                 this.toggle_here(style);
             } else if style == Style::CODE && this.text.as_str()[selected.clone()].contains('\n') {
-                this.fence(selected);
+                if !this.cuts_code(&selected) {
+                    this.fence(selected);
+                }
             } else {
                 this.toggle_selection(style);
             }
@@ -933,6 +1023,28 @@ impl Document {
         self.markdown.line(line).kind.is_code()
     }
 
+    /// Whether a code block starts or ends outside of this range.
+    fn cuts_code(&self, range: &Range<usize>) -> bool {
+        use markdown::Kind;
+
+        let kind = |line: usize| {
+            let is_there = line < self.text.line_count();
+            is_there.then(|| self.markdown.line(line).kind)
+        };
+        let first = self.text.line_at(range.start);
+        let last = self.last_line(range);
+        kind(first) == Some(Kind::Code)
+            || matches!(kind(last), Some(Kind::Code | Kind::OpenFence))
+            || kind(last) == Some(Kind::Fence) && kind(last + 1) == Some(Kind::Code)
+    }
+
+    /// A selection that ends at the start of a line doesn't mean that line.
+    fn last_line(&self, range: &Range<usize>) -> usize {
+        let last = self.text.line_at(range.end);
+        let is_empty = range.start < range.end && self.text.line_start(last) == range.end;
+        last - usize::from(is_empty)
+    }
+
     fn toggle_selection(&mut self, style: Style) {
         let selected = self.selected();
         let is_backwards = self.selection.head < self.selection.anchor;
@@ -942,9 +1054,14 @@ impl Document {
         let parts: Vec<(Range<usize>, Range<usize>)> = lines
             .filter(|&index| !self.is_code(index))
             .filter_map(|index| {
-                let range = self.text.line_range(index);
+                let mut range = self.text.line_range(index);
+                let line = self.markdown.line(index);
                 let lead = Lead::of(self.text.line(index)).len();
-                let start = selected.start.max(range.start + lead);
+                range.start += match line.kind {
+                    markdown::Kind::Heading(_) => lead.max(line.prefix),
+                    _ => lead,
+                };
+                let start = selected.start.max(range.start);
                 let end = selected.end.min(range.end).max(start);
                 Some((range, trimmed(self.text.as_str(), start..end)?))
             })
@@ -956,10 +1073,18 @@ impl Document {
 
         let mut selection: Option<Range<usize>> = None;
         let mut edits = Vec::new();
+        let mut marks = Vec::new();
         let (mut removed, mut added) = (0, 0);
         for (range, part) in parts {
-            // On its own, a line is much quicker to work with.
+            // On its own, the content of a line is much quicker to work with.
             let mut line = Self::new(&self.fragment(range.clone()), Selection::default());
+            let inside = self
+                .marks
+                .iter()
+                .filter(|(_, place)| range.start <= place.start && place.end <= range.end);
+            let inside = inside
+                .map(|(mark, place)| (*mark, place.start - range.start..place.end - range.start));
+            line.marks = inside.collect();
             let part = part.start - range.start..part.end - range.start;
             let part = if is_on {
                 line.take_style(style, part)
@@ -972,8 +1097,11 @@ impl Document {
             removed += range.len();
             added += line.text.len();
             edits.push((range, line.content()));
+            let inside = line.marks.into_iter();
+            marks.extend(inside.map(|(mark, at)| (mark, start + at.start..start + at.end)));
         }
         self.replace_all(edits);
+        self.put_marks(marks);
         let Range { start, end } = selection.unwrap_or(selected);
         let (anchor, head) = if is_backwards {
             (end, start)
@@ -1108,13 +1236,11 @@ impl Document {
             _ => text.len() - text.trim_start_matches('`').len(),
         }
     }
+
     /// Makes whole lines a code block.
     fn fence(&mut self, selected: Range<usize>) {
         let first = self.text.line_at(selected.start);
-        let mut last = self.text.line_at(selected.end);
-        if self.text.line_start(last) == selected.end {
-            last -= 1;
-        }
+        let last = self.last_line(&selected);
         let range = self.text.line_start(first)..self.text.line_range(last).end;
         let code = self.fragment(range.clone());
         // The signs around the code must be longer than any in it.
@@ -1123,15 +1249,20 @@ impl Document {
             line.len() - line.trim_start_matches('`').len()
         });
         let signs = "`".repeat((longest.max().unwrap_or(0) + 1).max(3));
-        let mut new = Fragment::from_text(&format!("{signs}\n"));
-        let start = range.start + new.len();
-        let end = start + code.len();
-        new.push(code);
-        new.push(Fragment::from_text(&format!("\n{signs}")));
-        self.replace(range, new);
+        let Range { start, end } = range;
+        let above = Fragment::from_text(&format!("{signs}\n"));
+        let moved = above.len();
+        // The code itself stays, because something may still have to be pasted into it.
+        let marks = self.marks.clone();
+        self.replace(end..end, Fragment::from_text(&format!("\n{signs}")));
+        self.replace(start..start, above);
+        let inside = |place: &Range<usize>| start <= place.start && place.end <= end;
+        let marks = marks.into_iter().filter(|(_, place)| inside(place));
+        let marks = marks.map(|(mark, place)| (mark, place.start + moved..place.end + moved));
+        self.put_marks(marks.collect());
         self.selection = Selection {
-            anchor: start,
-            head: end,
+            anchor: start + moved,
+            head: end + moved,
         };
     }
 }

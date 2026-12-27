@@ -2,13 +2,14 @@
 // thread and its own window.
 #![allow(unsafe_code)]
 
-use std::ptr;
+use std::{ptr, time::Duration};
 
 use gpui_kit::AsyncApp;
 use windows_sys::Win32::UI::{
     Input::KeyboardAndMouse::{
         ActivateKeyboardLayout, GetKeyboardLayoutList, HKL, KLF_NOTELLSHELL, LoadKeyboardLayoutW,
-        SetKeyboardState, VK_CONTROL, VK_LCONTROL, VK_LSHIFT, VK_MENU, VK_RMENU, VK_SHIFT,
+        SetKeyboardState, VK_CONTROL, VK_LCONTROL, VK_LSHIFT, VK_MENU, VK_RETURN, VK_RMENU,
+        VK_SHIFT,
     },
     WindowsAndMessaging::{PostMessageW, WM_CHAR, WM_KEYDOWN, WM_KEYUP},
 };
@@ -40,6 +41,8 @@ const Z: Key = key(b'Z', 0x2c);
 const BACKSPACE: Key = key(0x08, 0x0e);
 const ENTER: Key = key(0x0d, 0x1c);
 const SPACE: Key = key(0x20, 0x39);
+/// The same in all of these layouts.
+const ONE: Key = key(b'1', 0x02);
 /// The key right of P. In German, it's an accent for the next letter.
 const ACCENT: Key = key(0xdd, 0x0d);
 
@@ -135,6 +138,54 @@ pub async fn test(subject: &mut Subject, cx: &mut AsyncApp) {
     subject.check("An emoji of two characters", "👍🏽", cx);
     press(subject, BACKSPACE, With::Nothing, cx).await;
     subject.check("One Backspace after it", "", cx);
+    test_held_key(subject, cx).await;
+}
+
+/// Windows says the same key again and again while it's held.
+async fn test_held_key(subject: &mut Subject, cx: &mut AsyncApp) {
+    press(subject, ONE, With::Nothing, cx).await;
+    subject.editor.update(cx, |editor, cx| {
+        editor.change("7", "waiting".into(), cx);
+    });
+    let Key { code, scan } = ENTER;
+    let first = 1 | scan << 16;
+    for state in [first, first | 1 << 30, first | 1 << 30] {
+        unsafe { PostMessageW(subject.handle, WM_KEYDOWN, code.into(), state) };
+        subject.settle(cx).await;
+    }
+    let sent = subject.sent();
+    subject.compare("Enter while it's held", &sent, "waiting");
+    unsafe { PostMessageW(subject.handle, WM_KEYUP, code.into(), first | 0b11 << 30) };
+    // Now the draft is on the screen, and the first time there's only a question.
+    press(subject, ENTER, With::Nothing, cx).await;
+    let time = Duration::from_millis(600);
+    cx.background_executor().timer(time).await;
+    let sent = subject.sent();
+    subject.compare("Enter after a change was sent", &sent, "");
+    press(subject, ENTER, With::Nothing, cx).await;
+    let sent = subject.sent();
+    subject.compare("Enter again", &sent, "1");
+
+    // Here, Enter was for something else, such as a menu, and is still down when the editor gets
+    // the focus back.
+    press(subject, ONE, With::Nothing, cx).await;
+    subject.focus(false, cx).await;
+    let mut state = [0_u8; 256];
+    state[usize::from(VK_RETURN)] = 0x80;
+    unsafe { SetKeyboardState(state.as_ptr()) };
+    subject.focus(true, cx).await;
+    unsafe { PostMessageW(subject.handle, WM_KEYDOWN, code.into(), first | 1 << 30) };
+    subject.settle(cx).await;
+    unsafe {
+        SetKeyboardState([0_u8; 256].as_ptr());
+        PostMessageW(subject.handle, WM_KEYUP, code.into(), first | 0b11 << 30);
+    }
+    subject.settle(cx).await;
+    let sent = subject.sent();
+    subject.compare("Enter that was for something else", &sent, "");
+    press(subject, ENTER, With::Nothing, cx).await;
+    let sent = subject.sent();
+    subject.compare("Enter for this text", &sent, "1");
 }
 
 async fn test_shortcuts(subject: &mut Subject, name: &str, letter: &str, cx: &mut AsyncApp) {

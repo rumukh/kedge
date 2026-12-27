@@ -142,10 +142,57 @@ fn tables_that_only_put_things_into_their_places() {
         "<table><tr><td>Logo</td><td><p>One</p><ul><li>a</li><li>b</li></ul></td></tr></table>",
         "Logo\n\nOne\n\n- a\n- b",
     );
+    check(
+        "<table><tr><td>&nbsp;</td><td><table><tr><td><b>a</b></td><td>b</td></tr>\
+         <tr><td>1</td><td>2</td></tr></table></td></tr></table>",
+        "| **a** | b |\n| --- | --- |\n| 1 | 2 |",
+    );
+    let two = "<p>One</p><p>Two</p>";
+    for hidden in ["border: 0", "border: 0px solid #000", "border: none"] {
+        check(
+            &format!(
+                "<table border='0'><tr><td style='{hidden}'><b>a</b></td><td>{two}</td></tr></table>"
+            ),
+            "**a**\n\nOne\n\nTwo",
+        );
+    }
+    check(
+        "<table><tr><td>&nbsp;</td><td style='border:1px solid #ddd'><p>Hi Bob,</p>\
+         <p>it's broken:</p><ul><li>a</li><li>b</li></ul></td></tr></table>",
+        "Hi Bob,\n\nit's broken:\n\n- a\n- b",
+    );
     // Here, it's a table that somebody wants to read.
     check(
-        "<table border='1'><tr><td>a</td><td><p>One</p><p>Two</p></td></tr></table>",
+        "<table border='1'><tr><td>a</td><td><p>One</p><p>Two</p></td></tr><tr><td></td></tr></table>",
         "| a | One Two |\n| --- | --- |",
+    );
+    let cell = "<td style='border-left:solid #000000 1pt;padding:5pt'>";
+    check(
+        &format!(
+            "<table style='border:none;border-collapse:collapse'><tr>{cell}<p><b>Name</b></p></td>\
+             {cell}<p>Notes</p></td></tr><tr>{cell}<p>A</p></td>{cell}<p>x</p><p>y</p></td></tr></table>"
+        ),
+        "| **Name** | Notes |\n| --- | --- |\n| A | x y |",
+    );
+}
+
+/// Mails use tables with one cell for buttons and to keep a distance.
+#[test]
+fn a_table_with_one_cell_changes_nothing_around_it() {
+    let link = "<a href='https://a.b/1'>the build</a>";
+    check(
+        &format!(
+            "<p>See {link}</p><table cellspacing='0'><tr><td>&nbsp;</td></tr></table><p><b>Bob</b></p>"
+        ),
+        "See [the build](https://a.b/1)\n\n**Bob**",
+    );
+    check(
+        &format!("<p><b>Hi</b></p><table cellspacing='0'><tr><td>{link}</td></tr></table>"),
+        "**Hi**\n\n[the build](https://a.b/1)",
+    );
+    check(
+        "<table cellspacing='0'><tr><td>&nbsp;</td></tr></table><p><b>Bob</b></p>",
+        "**Bob**",
     );
 }
 
@@ -178,20 +225,83 @@ fn code_in_tables() {
     let lines = [
         line("1", "a = 1"),
         line("2", ""),
-        line("3", "42"),
+        line("3", "  42"),
         "<tr><td colspan='3'><p>Why <i>pass</i>?</p></td></tr>".into(),
         line("4", "b"),
     ]
     .concat();
     check(
         &format!("<table><tbody>{lines}</tbody></table>"),
-        "```\na = 1\n\n42\n```\n\nWhy *pass*?\n\n```\nb\n```",
+        "```\na = 1\n\n  42\n```\n\nWhy *pass*?\n\n```\nb\n```",
     );
     // Before and after, one next to the other.
     check(
         "<table><tr><th>Before</th><th>After</th></tr>\
          <tr><td><pre>a\n  b</pre></td><td><pre>c\n  d</pre></td></tr></table>",
         "Before\nAfter\n\n```\na\n  b\n```\n\n```\nc\n  d\n```",
+    );
+    // GitHub's own pages only have classes, and browsers don't always add what they look like.
+    let line = |code: &str| {
+        format!(
+            "<tr><td data-line-number='1' class='blob-num'></td>\n\
+             <td class='blob-code js-file-line'>\n    <span class='blob-code-inner'>{code}</span></td></tr>"
+        )
+    };
+    let lines = [line("fn a() {"), line("    b(<i>1</i>);"), line("}")].concat();
+    check(
+        &format!("<table data-paste-markdown-skip>{lines}</table>"),
+        "```\nfn a() {\n    b(1);\n}\n```",
+    );
+    // It puts comments into such tables as well.
+    check(
+        "<table class='d-block' data-paste-markdown-skip><tr><td>\n\
+         <p>Please use <a href='https://a.b/1'>this helper</a>:</p>\n\
+         <ul><li><b>first</b></li><li>second</li></ul></td></tr></table>",
+        "Please use [this helper](https://a.b/1):\n\n- **first**\n- second",
+    );
+    check(
+        "<table data-paste-markdown-skip><tr><td class='d-block comment-body markdown-body'>\n\
+         <div class='email-fragment'>See <a href='https://a.b/1'>this</a></div></td></tr></table>",
+        "See [this](https://a.b/1)",
+    );
+    // Some scripts put a table into a code block to number its lines.
+    let line = |number: usize, code: &str| {
+        format!(
+            "<tr><td class='hljs-ln-numbers'><div data-line-number='{number}'></div></td>\
+             <td class='hljs-ln-code'>{code}</td></tr>"
+        )
+    };
+    let lines = [line(1, "if a:"), line(2, "    b()")].concat();
+    check(
+        &format!(
+            "<pre><code class='hljs language-python'><table><tbody>{lines}</tbody></table></code></pre>"
+        ),
+        "```python\nif a:\n    b()\n```",
+    );
+    check(
+        "<pre><code><table><tr><td><pre>1\n2\n</pre></td><td><pre>def a\nend\n</pre></td></tr>\
+         </table></code></pre>",
+        "```\ndef a\nend\n```",
+    );
+    // These numbers mean something.
+    let mono = "font-family: monospace; white-space: break-spaces";
+    let codes = |codes: &[(&str, &str)]| {
+        let rows = codes.iter().map(|(number, name)| {
+            format!("<tr><td>{number}</td><td><code style='{mono}'>{name}</code></td></tr>")
+        });
+        format!("<table>{}</table>", rows.collect::<String>())
+    };
+    check(
+        &codes(&[("0", "ok"), ("1", "error"), ("2", "usage")]),
+        "| 0 | `ok` |\n| --- | --- |\n| 1 | `error` |\n| 2 | `usage` |",
+    );
+    check(
+        &codes(&[("404", "  not_found"), ("500", "  internal")]),
+        "| 404 | `not_found` |\n| --- | --- |\n| 500 | `internal` |",
+    );
+    check(
+        &codes(&[("404", "  not_found")]),
+        "| 404 | `not_found` |\n| --- | --- |",
     );
     // Names in a table are something else.
     check(
@@ -360,6 +470,27 @@ fn deep_nesting_does_no_harm() {
     // Whoever reads each table twice needs years for this one.
     let html = "<table><tr><td>".repeat(35) + "<b>a</b>";
     check(&html, "**a**");
+    let html = "<b>a</b>".to_owned() + &"<table><tr><td>".repeat(20_000) + "b";
+    assert_eq!(to_markdown(&html), None, "a part is missing");
+    let html = "<b>a</b>".to_owned() + &"<div>".repeat(200) + "42";
+    assert_eq!(to_markdown(&html), None, "numbers matter as well");
+}
+
+#[test]
+fn cells_can_take_several_rows_and_columns() {
+    check(
+        "<table><tr><th>Team</th><th colspan='2'>Who</th></tr>\
+         <tr><td rowspan='2'>A</td><td>Ann</td><td>Lead</td></tr>\
+         <tr><td>Bob</td><td>Dev</td></tr><tr><td>B</td><td>Cem</td><td>Dev</td></tr></table>",
+        "| Team | Who |  |\n| --- | --- | --- |\n| A | Ann | Lead |\n|  | Bob | Dev |\n\
+         | B | Cem | Dev |",
+    );
+    // But not over the end of their part of the table.
+    check(
+        "<table><thead><tr><th rowspan='2'>A</th><th>B</th></tr></thead>\
+         <tbody><tr><td>1</td><td>2</td></tr></tbody></table>",
+        "| A | B |\n| --- | --- |\n| 1 | 2 |",
+    );
 }
 
 /// Whatever comes: nothing panics, and no letter gets lost or is made up.
@@ -390,7 +521,7 @@ fn random_pages_keep_their_text() {
     for _ in 0..rounds(3_000) {
         let mut html = String::new();
         let mut open = Vec::new();
-        let mut expected = String::new();
+        let (mut expected, mut digits) = (String::new(), 0);
         let mut last = 'a';
         for _ in 0..random.below(25) {
             match random.below(5) {
@@ -413,12 +544,15 @@ fn random_pages_keep_their_text() {
                     } else {
                         (last as u8 + 1) as char
                     };
-                    html += random.one_of(&["", " ", "*", "_", "~~", "1. "]);
+                    let after = random.one_of(&["", " ", "*", "_", "~~", "1. "]);
+                    digits += usize::from(after.starts_with('1'));
+                    html += after;
                 }
             }
         }
-        let blocks = read(&parse(&html));
-        assert_eq!(letters_of(&blocks), expected.len(), "{html}");
+        let page = parse(&html);
+        assert_eq!(letters_in(&page), expected.len() + digits, "{html}");
+        assert_eq!(letters_of(&read(&page)), letters_in(&page), "{html}");
         if let Some(markdown) = to_markdown(&html) {
             let letters = markdown.chars().filter(char::is_ascii_lowercase);
             let mut letters: Vec<char> = letters.collect();

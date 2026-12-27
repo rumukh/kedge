@@ -9,8 +9,8 @@ use std::{
 
 use gpui_kit::{
     App, Bounds, Context, DragMoveEvent, EventEmitter, ExternalPaths, FocusHandle, Focusable,
-    FontWeight, InteractiveElement as _, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent,
-    ParentElement as _, Pixels, Point, Render, ScrollEvent, SharedString,
+    FontWeight, InteractiveElement as _, IntoElement, KeyUpEvent, MouseButton, MouseDownEvent,
+    MouseMoveEvent, ParentElement as _, Pixels, Point, Render, ScrollEvent, SharedString,
     StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window,
     accesskit::Role,
     component::{ActiveTheme as _, menu::ContextMenuExt as _, scroll::Scrollbar},
@@ -54,6 +54,10 @@ const LARGEST_SHARE: f32 = 0.4;
 
 /// Lists that come quickly shouldn't flicker.
 const PATIENCE: Duration = Duration::from_millis(200);
+
+/// After this time without the focus, the user may not remember what's in the editor. No menu is
+/// open for that long.
+const LONG_AGO: Duration = Duration::from_secs(30);
 
 const LEAVING: &str = "Your prompt is sent as soon as its image is ready.";
 
@@ -116,6 +120,11 @@ pub struct Editor {
     view: Option<Bounds<Pixels>>,
     is_cursor_on: bool,
     blinking: Task<()>,
+    /// A key that has done something and wasn't released yet, and when it was last heard of. Windows
+    /// repeats keys that are held.
+    held: Option<(&'static str, Instant)>,
+    /// When the editor has lost the focus.
+    left: Option<Instant>,
     is_dragging: bool,
     /// Goes on scrolling while the mouse is outside of the view.
     dragging: Task<()>,
@@ -151,11 +160,19 @@ impl Editor {
         let subscriptions = [
             cx.on_focus(&focus, window, |this, _, cx| {
                 this.is_focused = true;
+                // It was for something else, such as a menu or a list of sessions.
+                this.held = windows::held_key().map(|key| (key, Instant::now()));
+                let is_new = this.left.is_none_or(|left| left.elapsed() > LONG_AGO);
+                if this.held.is_some() && is_new {
+                    this.field.come_up();
+                }
                 this.blink(cx);
                 cx.notify();
             }),
             cx.on_blur(&focus, window, |this, _, cx| {
                 this.is_focused = false;
+                this.held = None;
+                this.left = Some(Instant::now());
                 this.blinking = Task::ready(());
                 this.end_composition(cx);
                 this.follow_up(cx);
@@ -172,6 +189,8 @@ impl Editor {
             view: None,
             is_cursor_on: true,
             blinking: Task::ready(()),
+            held: None,
+            left: None,
             is_dragging: false,
             dragging: Task::ready(()),
             dropping: None,
@@ -245,6 +264,12 @@ impl Editor {
         self.follow_up(cx);
     }
 
+    /// Whether the user has sent a prompt that still waits for its image. Its [`Event::Send`] comes
+    /// later.
+    pub fn is_leaving(&self) -> bool {
+        self.field.is_leaving()
+    }
+
     /// The host has the prompt with this ID, so the draft doesn't have to keep it any more.
     pub fn arrived(&mut self, id: PromptId, cx: &mut Context<Self>) {
         self.field.arrived(id);
@@ -264,8 +289,8 @@ impl Editor {
     /// Puts a waiting prompt into the editor, so that the user can change it. The draft stays as it
     /// is and comes back afterwards. `key` is whatever the app calls it.
     ///
-    /// The changed prompt comes with an [`Event::Send`], and if the user leaves it as it was, there
-    /// is an [`Event::Kept`].
+    /// The changed prompt comes with an [`Event::Send`]. If the user leaves without sending, there's an
+    /// [`Event::Kept`], and what was changed is still there the next time.
     pub fn change(&mut self, key: impl Into<String>, prompt: Prompt, cx: &mut Context<Self>) {
         self.end_composition(cx);
         self.field.change(key.into(), prompt);
@@ -285,13 +310,15 @@ impl Editor {
         self.follow_up(cx);
     }
 
-    /// The waiting prompt that the user is changing isn't waiting any more, for example because the
-    /// agent has just got it. What the user has changed goes to the draft, and the user sees the
-    /// reason.
-    pub fn stopped_waiting(&mut self, reason: impl Into<String>, cx: &mut Context<Self>) {
-        self.end_composition(cx);
-        self.field.stopped_waiting(reason.into());
-        self.follow_up(cx);
+    /// The keys of all prompts that are waiting now. Call this as soon as the app knows them, and
+    /// again whenever one comes or goes. It costs nothing if they are still the same.
+    ///
+    /// The agent can get a prompt while the user is changing it. Then the user goes on with a new
+    /// prompt. Changes of a prompt that the user has left before go to the draft.
+    pub fn set_waiting(&mut self, keys: Vec<String>, cx: &mut Context<Self>) {
+        if self.field.set_waiting(keys) {
+            self.follow_up(cx);
+        }
     }
 
     /// Everything that would be lost if the app ended now.
@@ -365,10 +392,27 @@ impl Editor {
 
     fn run(&mut self, Run(command): &Run, _: &mut Window, cx: &mut Context<Self>) {
         self.end_composition(cx);
-        if !self.field.run(*command) {
+        let key = command.key_to_release();
+        let held = self.held.take();
+        // If nobody has told us that the key was released, it isn't stuck for long.
+        let is_held = held.is_some_and(|(held, last)| {
+            key == Some(held) && last.elapsed() < Duration::from_millis(1_200)
+        });
+        let is_done = if is_held {
+            self.field.repeat(*command)
+        } else {
+            self.field.run(*command)
+        };
+        if is_done {
+            self.held = key.map(|key| (key, Instant::now()));
+        } else {
             cx.propagate();
         }
         self.follow_up(cx);
+    }
+
+    fn key_up(&mut self, event: &KeyUpEvent) {
+        self.held.take_if(|(key, _)| *key == event.keystroke.key);
     }
 
     /// Where a point of the window is: how far from the left edge of the text, and how many rows
@@ -563,20 +607,20 @@ impl Render for Editor {
         let theme = cx.theme();
         let small = theme.font_size * 0.8125;
         let quiet = theme.muted_foreground;
-        let changing = self.changing().map(|_| {
-            let hint = div().text_color(quiet).child("Esc keeps it as it was");
+        // Without it, the user would wonder where the draft is.
+        let title = self.field.is_away().then(|| {
+            let (title, hint) = match self.changing() {
+                Some(_) => ("Changing a waiting prompt", "Esc keeps it as it was"),
+                None => ("New prompt", "Esc puts it into your draft"),
+            };
             div()
                 .flex()
                 .justify_between()
                 .px(paint::MARGIN_X)
                 .pt(paint::MARGIN_Y)
                 .text_size(small)
-                .child(
-                    div()
-                        .font_weight(FontWeight::MEDIUM)
-                        .child("Changing a waiting prompt"),
-                )
-                .child(hint)
+                .child(div().font_weight(FontWeight::MEDIUM).child(title))
+                .child(div().text_color(quiet).child(hint))
         });
         let notice = self.field.notice().map(|notice| {
             let mark = div().flex_none().size(small * 0.5).bg(theme.warning);
@@ -603,6 +647,7 @@ impl Render for Editor {
             .aria_placeholder(self.placeholder.clone())
             .when_some(text, |this, text| this.aria_value(text))
             .on_action(cx.listener(Self::run))
+            .on_key_up(cx.listener(|this, event, _, _| this.key_up(event)))
             .on_action(cx.listener(|this, _: &Cut, window, cx| this.cut(window, cx)))
             .on_action(cx.listener(|this, _: &Copy, window, cx| this.copy(window, cx)))
             .on_action(cx.listener(|this, _: &Paste, window, cx| this.paste(false, window, cx)))
@@ -617,7 +662,7 @@ impl Render for Editor {
             .flex_col()
             .w_full()
             .when(self.dropping.is_some(), |this| this.bg(theme.drop_target))
-            .children(changing)
+            .children(title)
             .child(
                 div()
                     .relative()

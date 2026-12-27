@@ -2,7 +2,11 @@
 //!
 //! The view passes on what happens, draws what's here, and gives the [`Event`]s to the app.
 
-use std::{ops::Range, sync::Arc};
+use std::{
+    ops::Range,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use kedge_core::id::PromptId;
 use kedge_highlight::Span;
@@ -10,9 +14,9 @@ use kedge_highlight::Span;
 use crate::{
     boundaries::{next_word, previous_word},
     code::Colours,
-    content::{Draft, Outgoing, Prompt},
-    desk::Desk,
-    document::{Document, DocumentId, Mark},
+    content::{Draft, Outgoing, Prompt, Selection},
+    desk::{Desk, Gone},
+    document::{Document, DocumentId, Mark, READING},
     fragment::{Chip, Fragment, Picture},
     layout::{Caret, Hit, Layout, Location, Shaper, Source, Visible},
     markdown::{Kind, Style},
@@ -24,6 +28,13 @@ mod tests;
 
 /// Pasted text with more lines or bytes than this becomes a chip.
 const LONG_PASTE: (usize, usize) = (40, 4_000);
+
+/// Somebody who hits a key twice does it faster than this.
+const DOUBLE_PRESS: Duration = Duration::from_millis(500);
+
+/// So long after a key has brought another text onto the screen, the user may hit it again for what
+/// was there before.
+const DOUBT: Duration = Duration::from_secs(3);
 
 /// What a key does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -45,6 +56,18 @@ pub enum Command {
     Undo,
     Redo,
     Toggle(Style),
+}
+
+impl Command {
+    /// The key, if this shouldn't happen again as long as it's held. After it has worked, there's
+    /// mostly another text on the screen.
+    pub fn key_to_release(self) -> Option<&'static str> {
+        match self {
+            Self::Enter | Self::ShiftEnter | Self::Send => Some("enter"),
+            Self::Escape => Some("escape"),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -114,15 +137,30 @@ pub struct Field<S: Shaper> {
     sends_later: bool,
     /// The user has chosen from a list that isn't there yet.
     chooses_later: bool,
+    /// What the user was asked instead of sending the text, and when.
+    asked: Option<(&'static str, Instant)>,
+    /// The text as it was when a key has brought it onto the screen, and when that was.
+    came_up: Option<(State, Instant)>,
+    /// Whether the last key has started a new line. Then it does so again as long as it's held.
+    starts_lines: bool,
     /// What has arrived while an input method shows its preview. It would lose track of the text.
     later: Vec<Later>,
     /// The size of the view when it was last shown, and whether the cursor was in it.
     shown: (f32, f32),
     has_shown_caret: bool,
-    notice: Option<String>,
+    notice: Option<Notice>,
     events: Vec<Event>,
     has_changed: bool,
 }
+
+struct Notice {
+    text: String,
+    /// The user may be in the middle of something, so it stays until then.
+    stays_until: Option<Instant>,
+}
+
+/// If two are the same, the user has done nothing to the text in between.
+type State = (DocumentId, u64, Selection);
 
 /// What a drag of the mouse goes on from.
 struct Dragged {
@@ -142,6 +180,7 @@ enum Later {
     Fill(Mark, Fragment),
     PutBack(PromptId),
     Restore(Box<Draft>),
+    SetWaiting(Vec<String>),
     DropUnreadable,
 }
 
@@ -163,6 +202,9 @@ impl<S: Shaper> Field<S> {
             obstacle: None,
             sends_later: false,
             chooses_later: false,
+            asked: None,
+            came_up: None,
+            starts_lines: false,
             later: Vec::new(),
             shown: (0., 0.),
             has_shown_caret: true,
@@ -204,15 +246,39 @@ impl<S: Shaper> Field<S> {
 
     /// Something that the user should know. It disappears with the next key.
     pub fn notice(&self) -> Option<&str> {
-        self.notice.as_deref()
+        self.notice.as_ref().map(|notice| notice.text.as_str())
     }
 
+    fn answer_user(&mut self, notice: impl Into<String>) {
+        self.notice = Some(Notice {
+            text: notice.into(),
+            stays_until: None,
+        });
+    }
+
+    /// For what the user doesn't expect. It stays for a while, also if the user goes on typing.
     pub fn notify(&mut self, notice: impl Into<String>) {
-        self.notice = Some(notice.into());
+        self.notice = Some(Notice {
+            text: notice.into(),
+            stays_until: Some(Instant::now() + READING),
+        });
     }
 
     pub fn clear_notice(&mut self) {
         self.notice = None;
+    }
+
+    /// Call this when the user does something.
+    fn turn_page(&mut self) {
+        self.notice.take_if(|notice| {
+            let end = notice.stays_until;
+            end.is_none_or(|end| end <= Instant::now())
+        });
+    }
+
+    fn state(&self) -> State {
+        let document = self.document();
+        (document.id(), document.revision(), document.selection())
     }
 
     fn caret(&self) -> Caret {
@@ -253,8 +319,9 @@ impl<S: Shaper> Field<S> {
 impl<S: Shaper> Field<S> {
     /// Returns false if the key means nothing here, so that others can have it.
     pub fn run(&mut self, command: Command) -> bool {
-        self.notice = None;
+        self.turn_page();
         self.sends_later = false;
+        self.starts_lines = false;
         let goal = self.goal.take();
         let has_typed = matches!(
             command,
@@ -266,6 +333,20 @@ impl<S: Shaper> Field<S> {
         });
         self.must_reveal |= is_done;
         is_done
+    }
+
+    /// The same for a key that has already done something here and that the user still holds.
+    pub fn repeat(&mut self, command: Command) -> bool {
+        let goes_on =
+            self.starts_lines && !self.sends(command) && self.suggestions.list().is_none();
+        command.key_to_release().is_some() && !goes_on || self.run(command)
+    }
+    fn sends(&self, command: Command) -> bool {
+        match command {
+            Command::Enter => self.enter_sends && !self.is_in_code(),
+            Command::ShiftEnter => !self.enter_sends,
+            _ => command == Command::Send,
+        }
     }
 
     fn run_in_list(&mut self, command: Command) -> bool {
@@ -308,16 +389,22 @@ impl<S: Shaper> Field<S> {
     }
 
     fn run_in_text(&mut self, command: Command, goal: Option<f32>) -> bool {
-        let enter_sends = self.enter_sends && !self.is_in_code();
+        if self.sends(command) {
+            self.send_now();
+            return true;
+        }
         let document = self.desk.document_mut();
         match command {
             Command::Move(to) => self.go(to, false, goal),
             Command::Select(to) => self.go(to, true, goal),
-            Command::SelectAll => document.select_all(),
-            Command::Enter if enter_sends => self.send_now(),
-            Command::ShiftEnter if !self.enter_sends => self.send_now(),
-            Command::Enter | Command::ShiftEnter => document.new_line(),
-            Command::Send => self.send_now(),
+            Command::SelectAll => {
+                document.select_all();
+                document.take_news();
+            }
+            Command::Enter | Command::ShiftEnter | Command::Send => {
+                document.new_line();
+                self.starts_lines = true;
+            }
             Command::Tab if document.can_indent() => document.indent(),
             Command::ShiftTab if document.can_indent() => document.outdent(),
             Command::Tab | Command::ShiftTab => return false,
@@ -350,6 +437,8 @@ impl<S: Shaper> Field<S> {
     }
 
     fn go(&mut self, to: To, is_selecting: bool, goal: Option<f32>) {
+        // Whoever moves the cursor looks at the text.
+        self.desk.document_mut().take_news();
         let is_vertical = matches!(to, To::Up | To::Down);
         if is_vertical && !is_selecting && self.desk.recall(to == To::Up) {
             return;
@@ -428,7 +517,7 @@ impl<S: Shaper> Field<S> {
 
     /// What the user types, also with an input method.
     pub fn type_text(&mut self, text: &str) {
-        self.notice = None;
+        self.turn_page();
         self.sends_later = false;
         self.goal = None;
         self.act(true, |this| {
@@ -444,7 +533,7 @@ impl<S: Shaper> Field<S> {
 
     /// Shows what an input method suggests. `cursor` counts bytes in the text.
     pub fn compose(&mut self, text: &str, cursor: Option<Range<usize>>) {
-        self.notice = None;
+        self.turn_page();
         self.sends_later = false;
         self.goal = None;
         self.act(true, |this| {
@@ -476,7 +565,7 @@ impl<S: Shaper> Field<S> {
 /// `y` counts in rows.
 impl<S: Shaper> Field<S> {
     pub fn press(&mut self, x: f32, y: f32, clicks: usize, is_extending: bool) {
-        self.notice = None;
+        self.turn_page();
         self.goal = None;
         self.act(false, |this| {
             let hit = this.hit(x, y);
@@ -493,6 +582,7 @@ impl<S: Shaper> Field<S> {
             };
             this.dragged = Some(Dragged { unit, first });
             this.drag_to_hit(&hit);
+            this.desk.document_mut().take_news();
         });
     }
 
@@ -705,7 +795,7 @@ impl<S: Shaper> Field<S> {
 
     /// `None` if prompts can be sent, or else why not.
     pub fn set_obstacle(&mut self, obstacle: Option<String>) {
-        if self.notice.is_some() && self.notice == self.obstacle {
+        if self.notice() == self.obstacle.as_deref() {
             self.notice = None;
         }
         self.obstacle = obstacle;
@@ -722,17 +812,59 @@ impl<S: Shaper> Field<S> {
         self.sends_later = false;
         self.suggestions.dismiss();
         if let Some(obstacle) = &self.obstacle {
-            self.notice = Some(obstacle.clone());
+            self.answer_user(obstacle.clone());
+        } else if let Some(question) = self.question() {
+            self.answer_user(question);
         } else if self.document().has_marks() {
             // What's still being pasted belongs to it.
             self.sends_later = true;
-        } else if self.desk.drop_unreadable() {
-            // Undo can bring such an image back. The user has to see that it's missing.
-            self.notice = Some(UNREADABLE.into());
+        } else if self.drop_unreadable() {
+            // Undo can bring such an image back. The user knows now that it's missing.
+            self.desk.document_mut().take_news();
+            self.asked = Some((UNREADABLE, Instant::now()));
         } else {
+            let before = self.document().id();
             let ready = self.desk.send();
             self.events.extend(ready.into_iter().map(Event::Send));
+            if self.document().id() != before {
+                self.come_up();
+            }
         }
+    }
+
+    /// Call this if Enter has brought this text onto the screen, and not something in it.
+    pub fn come_up(&mut self) {
+        self.came_up = Some((self.state(), Instant::now()));
+    }
+
+    /// What the user should think about before the text is sent. Only what the user has seen may go
+    /// out.
+    fn question(&mut self) -> Option<&'static str> {
+        let state = self.state();
+        let came_up = self.came_up.take();
+        let came_up = came_up.is_some_and(|(text, at)| text == state && at.elapsed() < DOUBT);
+        let question = if self.desk.document_mut().take_news() {
+            NEWS
+        } else if came_up && !self.is_blank() {
+            CAME_UP
+        } else {
+            // Nobody answers a question that fast.
+            let asked = self.asked.filter(|(_, at)| at.elapsed() < DOUBLE_PRESS);
+            return asked.map(|(question, _)| question);
+        };
+        self.asked = Some((question, Instant::now()));
+        Some(question)
+    }
+
+    fn drop_unreadable(&mut self) -> bool {
+        let kept = self.desk.drop_unreadable();
+        let has_some = kept.is_some();
+        if has_some {
+            self.notify(UNREADABLE);
+        }
+        let kept = kept.unwrap_or_default().into_iter();
+        self.events.extend(kept.map(Event::Kept));
+        has_some
     }
 
     /// Whether a prompt that the user has sent is still here, because it waits for an image.
@@ -747,19 +879,35 @@ impl<S: Shaper> Field<S> {
 
     /// The app couldn't do anything with a prompt.
     pub fn failed(&mut self, id: PromptId, reason: String) {
-        self.notice = Some(reason);
+        self.notify(reason);
         self.arrive_soon(Later::PutBack(id));
     }
 
-    /// The waiting prompt that the user is changing isn't waiting any more. If the user has already
-    /// changed something, that goes to the draft.
-    pub fn stopped_waiting(&mut self, reason: String) {
-        self.act(false, |this| {
-            this.turn_to_another();
-            if this.desk.stopped_waiting() {
-                this.notice = Some(reason);
+    /// See [`Desk::set_waiting`]. Returns false if that's nothing new.
+    pub fn set_waiting(&mut self, keys: Vec<String>) -> bool {
+        // Only the last list counts.
+        self.later
+            .retain(|later| !matches!(later, Later::SetWaiting(_)));
+        let is_new = !self.desk.are_waiting(&keys);
+        if is_new {
+            self.arrive_soon(Later::SetWaiting(keys));
+        }
+        is_new
+    }
+
+    /// For changes that don't come from the user. Nothing goes on then that was meant for the text
+    /// as it was before.
+    fn change_by_itself<R>(&mut self, change: impl FnOnce(&mut Self) -> R) -> R {
+        let state = |this: &Self| (this.document().id(), this.document().revision());
+        let before = state(self);
+        let result = change(self);
+        if state(self) != before {
+            if self.sends_later && self.notice.is_none() {
+                self.notify(NEWS);
             }
-        });
+            self.turn_to_another();
+        }
+        result
     }
 
     /// Shows a waiting prompt for the user to change, see [`Desk::change`].
@@ -768,14 +916,24 @@ impl<S: Shaper> Field<S> {
             return;
         }
         self.act(false, |this| {
+            this.turn_page();
             if let Some((left, is_changed)) = this.leave_waiting() {
-                this.events.push(Event::Kept(left));
-                // Without a word, the user could think that they were sent.
-                this.notice = is_changed.then(|| LEFT.into());
+                this.events.extend(left.map(Event::Kept));
+                if is_changed {
+                    // Without a word, the user could think that they were sent.
+                    this.answer_user(LEFT);
+                }
             }
             this.desk.document_mut().finish_composition();
-            this.desk.change(key, prompt);
+            if this.desk.change(key, prompt) {
+                this.answer_user(OUTDATED);
+            }
         });
+    }
+
+    /// See [`Desk::is_away`].
+    pub fn is_away(&self) -> bool {
+        self.desk.is_away()
     }
 
     pub fn changing(&self) -> Option<&str> {
@@ -789,14 +947,15 @@ impl<S: Shaper> Field<S> {
 
     /// Returns whether there was something to stop.
     fn stop_changing_now(&mut self) -> bool {
-        let kept = self.leave_waiting().map(|(key, _)| Event::Kept(key));
-        let was_changing = kept.is_some();
-        self.events.extend(kept);
+        let left = self.leave_waiting();
+        let was_changing = left.is_some();
+        let kept = left.and_then(|(key, _)| key);
+        self.events.extend(kept.map(Event::Kept));
         was_changing
     }
 
     /// Returns what [`Desk::leave`] says.
-    fn leave_waiting(&mut self) -> Option<(String, bool)> {
+    fn leave_waiting(&mut self) -> Option<(Option<String>, bool)> {
         self.turn_to_another();
         self.desk.leave()
     }
@@ -955,33 +1114,51 @@ impl<S: Shaper> Field<S> {
 
     fn arrive(&mut self, later: Later) {
         // It may be for a text that isn't shown now.
-        self.has_changed = true;
-        match later {
-            Later::Fill(mark, new) => self.desk.fill(mark, new),
-            Later::PutBack(id) => {
-                // The user hasn't seen this together with the rest.
-                self.sends_later = false;
-                self.desk.put_back(id);
+        self.has_changed |= !matches!(later, Later::SetWaiting(_));
+        let gone = match later {
+            // The user has asked for this one.
+            Later::Fill(mark, new) => {
+                self.desk.fill(mark, new);
+                None
             }
-            Later::Restore(draft) => {
-                self.sends_later = false;
-                let again = self.desk.restore(*draft);
-                self.events.extend(again.into_iter().map(Event::Send));
-            }
-            Later::DropUnreadable => {
-                if self.desk.drop_unreadable() {
-                    self.sends_later = false;
-                    self.notice = Some(UNREADABLE.into());
-                }
-                let ready = self.desk.ready();
-                self.events.extend(ready.into_iter().map(Event::Send));
-            }
+            Later::PutBack(id) => self.change_by_itself(|this| {
+                this.desk.put_back(id);
+                None
+            }),
+            Later::Restore(draft) => self.change_by_itself(|this| {
+                let again = this.desk.restore(*draft);
+                this.events.extend(again.into_iter().map(Event::Send));
+                this.desk.let_go()
+            }),
+            Later::SetWaiting(keys) => self.change_by_itself(|this| this.desk.set_waiting(keys)),
+            Later::DropUnreadable => self.change_by_itself(|this| {
+                this.drop_unreadable();
+                let ready = this.desk.ready();
+                this.events.extend(ready.into_iter().map(Event::Send));
+                None
+            }),
+        };
+        if let Some(gone) = gone {
+            self.has_changed = true;
+            self.notify(match gone {
+                Gone::NewPrompt => IS_NEW,
+                Gone::Closed => IS_CLOSED,
+                Gone::InDraft => IS_IN_DRAFT,
+            });
         }
     }
 }
 
+const NEWS: &str = "The text has changed by itself. Look at it, then send it again.";
+const CAME_UP: &str = "This is your draft from before. Send again if it's ready.";
 const UNREADABLE: &str = "An image couldn't be read.";
-const LEFT: &str = "Your changes to the other waiting prompt aren't sent, but they're still there.";
+const LEFT: &str = "What you were writing isn't sent, but it's still there.";
+const OUTDATED: &str =
+    "This prompt was changed somewhere else. What you made of it is in your draft now.";
+const IS_NEW: &str = "This prompt isn't waiting any more. What you send now will be a new one.";
+const IS_CLOSED: &str = "That prompt isn't waiting any more.";
+const IS_IN_DRAFT: &str =
+    "A prompt that you had changed isn't waiting any more. Your version is in the draft now.";
 
 /// Chips at a certain place, apart from the words around it.
 fn with_spaces(chips: Vec<Chip>, document: &Document, range: &Range<usize>) -> Fragment {

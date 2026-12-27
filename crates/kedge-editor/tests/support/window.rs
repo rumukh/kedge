@@ -32,7 +32,7 @@ thread_local! {
 pub struct Subject {
     window: AnyWindowHandle,
     pub handle: HWND,
-    editor: Entity<Editor>,
+    pub editor: Entity<Editor>,
     checks: usize,
     failures: usize,
 }
@@ -108,6 +108,18 @@ impl Subject {
         let _ = self.window.update(cx, |_, window, cx| {
             let key = Keystroke::parse(key).expect("the key exists");
             window.dispatch_keystroke(key, cx);
+        });
+        self.settle(cx).await;
+    }
+
+    /// Gives the editor the focus or takes it away.
+    pub async fn focus(&self, has_focus: bool, cx: &mut AsyncApp) {
+        let _ = self.window.update(cx, |_, window, cx| {
+            if has_focus {
+                window.focus(&self.editor.focus_handle(cx), cx);
+            } else {
+                window.blur(cx);
+            }
         });
         self.settle(cx).await;
     }

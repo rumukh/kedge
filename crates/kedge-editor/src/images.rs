@@ -27,6 +27,9 @@ const LONGEST_SIDE: u32 = 8_000;
 /// Models make larger images smaller before they look at them, so nothing gets lost with this.
 const USEFUL_SIDE: u32 = 2_048;
 
+/// Enough for a photo with 200 million pixels.
+const MOST_MEMORY: u64 = 800 * 1024 * 1024;
+
 /// For the chip. It's shown smaller than this, but there are screens with small pixels.
 pub const SMALL: (u32, u32) = (84, 56);
 /// For a closer look.
@@ -59,6 +62,7 @@ pub fn load(source: Source, name: Option<String>) -> Option<Loaded> {
             let format = image::guess_format(&content).ok()?;
             let reader = ImageReader::with_format(Cursor::new(&content), format);
             let mut decoder = reader.into_decoder().ok()?;
+            fits_into_memory(&decoder)?;
             let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
             let mut decoded = DynamicImage::from_decoder(decoder).ok()?;
             decoded.apply_orientation(orientation);
@@ -69,6 +73,7 @@ pub fn load(source: Source, name: Option<String>) -> Option<Loaded> {
         }
         Source::Bitmap(content) => {
             let decoder = BmpDecoder::new_without_file_header(Cursor::new(&content)).ok()?;
+            fits_into_memory(&decoder)?;
             let decoded = DynamicImage::from_decoder(decoder).ok()?;
             (with_visible_pixels(decoded), None)
         }
@@ -100,6 +105,11 @@ pub fn load(source: Source, name: Option<String>) -> Option<Loaded> {
         content: Some(content),
     };
     Some(Loaded { image, previews })
+}
+
+/// A small file can claim to be a huge image, and that mustn't take all of the memory.
+fn fits_into_memory(decoder: &impl ImageDecoder) -> Option<()> {
+    (decoder.total_bytes() <= MOST_MEMORY).then_some(())
 }
 
 /// For an image that was loaded before, and comes back with a draft.
@@ -326,6 +336,31 @@ mod tests {
         let tiny = previews(&drawn(5, 3));
         assert_eq!(tiny.small.dimensions(), SMALL);
         assert_eq!(tiny.large.dimensions(), (5, 3));
+    }
+
+    #[test]
+    fn a_small_file_cant_take_all_of_the_memory() {
+        let mut content = Vec::new();
+        let encoder = PngEncoder::new(&mut content);
+        let pixel = [0; 4];
+        let format = image::ExtendedColorType::Rgba8;
+        encoder.write_image(&pixel, 1, 1, format).unwrap();
+        // The size is right behind the start of the file, with a checksum below it.
+        content[16..20].copy_from_slice(&60_000_u32.to_be_bytes());
+        content[20..24].copy_from_slice(&60_000_u32.to_be_bytes());
+        let checksum = crc32(&content[12..29]);
+        content[29..33].copy_from_slice(&checksum.to_be_bytes());
+        let reader = ImageReader::with_format(Cursor::new(&content), ImageFormat::Png);
+        assert!(reader.into_decoder().is_ok(), "it looks like an image");
+        assert!(load(Source::File(content.into()), None).is_none());
+    }
+
+    fn crc32(bytes: &[u8]) -> u32 {
+        !bytes.iter().fold(!0, |sum, byte| {
+            (0..8).fold(sum ^ u32::from(*byte), |sum, _| {
+                sum >> 1 ^ if sum & 1 == 1 { 0xedb8_8320 } else { 0 }
+            })
+        })
     }
 
     #[test]

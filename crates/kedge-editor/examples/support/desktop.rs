@@ -104,6 +104,7 @@ pub fn hide() {
 pub fn assert_hidden() {
     assert_eq!(current(), NAME, "this would open a window on the screen");
 }
+
 /// What Windows calls a window.
 #[allow(dead_code)]
 pub fn handle(window: &gpui_kit::Window) -> HWND {

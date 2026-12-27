@@ -610,24 +610,267 @@ fn a_waiting_prompt_can_be_changed_and_left_alone() {
     assert_eq!(text(&field), "my draft‸");
 }
 
+/// As if some time had passed.
+fn wait(field: &mut Field<Font>) {
+    field.asked = None;
+    if let Some(notice) = &mut field.notice {
+        notice.stays_until = None;
+    }
+}
+
 #[test]
-fn what_the_user_has_changed_survives_the_waiting_prompt() {
+fn a_prompt_that_the_agent_has_got_goes_on_as_a_new_one() {
     let mut field = field("my draft‸");
+    field.set_waiting(vec!["7".into()]);
+    assert_eq!(field.take_events(), []);
     field.change("7".into(), "waiting".into());
     field.take_events();
-    field.stopped_waiting("It was just sent.".into());
+    field.set_waiting(vec![]);
     assert_eq!(text(&field), "my draft‸");
+    assert_eq!(field.notice(), Some(IS_CLOSED));
     assert_eq!(field.take_events(), [Event::Changed]);
+    assert!(!field.set_waiting(vec![]), "that's nothing new");
+    assert_eq!(field.take_events(), []);
 
     field.change("7".into(), "waiting".into());
-    field.type_text("!");
-    field.stopped_waiting("It was just sent.".into());
-    assert_eq!(text(&field), "waiting!\n\nmy draft‸");
-    assert_eq!(field.notice(), Some("It was just sent."));
+    // That's no reason to interrupt an input method.
+    field.compose("ni", None);
+    for keys in [vec![], vec!["7".into()], vec![]] {
+        field.set_waiting(keys);
+        assert_eq!(field.changing(), Some("7"));
+    }
+    field.type_text("に");
+    assert_eq!(field.changing(), None);
+    assert_eq!(text(&field), "waitingに‸");
+    assert_eq!(field.notice(), Some(IS_NEW));
+    field.run(Command::Enter);
+    let outgoing = sent(&mut field).remove(0);
+    assert_eq!(outgoing.replaces, None);
+    assert_eq!(outgoing.prompt, "waitingに".into());
+    assert_eq!(text(&field), "my draft‸");
+}
 
-    field.clear_notice();
-    field.stopped_waiting("It was just sent.".into());
-    assert_eq!(field.notice(), None, "the user wasn't changing anything");
+#[test]
+fn changes_from_before_a_restart_dont_get_out_of_reach() {
+    let mut before = field("draft‸");
+    before.change("7".into(), "seven".into());
+    before.type_text("!");
+    before.run(Command::Escape);
+    let mut after = field("‸");
+    after.set_waiting(vec!["8".into()]);
+    after.restore(before.draft());
+    assert_eq!(text(&after), "seven!\n\ndraft‸");
+    assert_eq!(after.notice(), Some(IS_IN_DRAFT));
+}
+
+#[test]
+fn a_waiting_prompt_stays_if_an_image_for_it_cant_be_read() {
+    let picture = std::sync::Arc::new(Picture::loading(None));
+    let mut field = field("‸");
+    field.change("7".into(), "seven".into());
+    field.insert_chips(vec![Chip::Image(picture.clone())]);
+    field.run(Command::Enter);
+    field.take_events();
+    picture.arrived(None);
+    field.picture_arrived(&picture);
+    let expected = [Event::Kept("7".into()), Event::Changed];
+    assert_eq!(field.take_events(), expected);
+}
+
+#[test]
+fn enter_for_a_prompt_that_is_gone_doesnt_send_the_draft() {
+    for (draft, typed) in [("half‸", ""), ("half‸", " b"), ("‸", " b")] {
+        let mut field = field(draft);
+        field.change("7".into(), "seven".into());
+        field.set_waiting(vec![]);
+        field.type_text(typed);
+        field.run(Command::Enter);
+        assert_eq!(sent(&mut field), []);
+        assert_eq!(field.notice(), Some(NEWS), "{draft:?} {typed:?}");
+    }
+}
+
+#[test]
+fn nobody_is_asked_about_what_they_know() {
+    let came_back = || {
+        let mut field = field("half‸");
+        field.change("7".into(), "seven".into());
+        field.type_text("!");
+        field
+    };
+    let is_sent = |field: &mut Field<Font>, expected: &str| {
+        field.take_events();
+        field.run(Command::Enter);
+        assert_eq!(sent(field)[0].prompt, expected.into());
+    };
+    // Much later.
+    let mut later = came_back();
+    later.run(Command::Enter);
+    later.came_up.as_mut().unwrap().1 -= DOUBT;
+    is_sent(&mut later, "half");
+    // The user has put them together.
+    let mut together = came_back();
+    together.set_waiting(vec![]);
+    together.run(Command::Escape);
+    is_sent(&mut together, "seven!\n\nhalf");
+    // Somebody who moves the cursor sees where it is.
+    let looks: [fn(&mut Field<Font>); 3] = [
+        |field| _ = field.run(go(To::Up)),
+        |field| _ = field.run(Command::SelectAll),
+        |field| field.press(0., 0., 1, false),
+    ];
+    for look in looks {
+        let mut field = field("a‸");
+        field.run(Command::Enter);
+        let id = sent(&mut field)[0].id;
+        field.type_text("b");
+        field.failed(id, "No connection.".into());
+        look(&mut field);
+        is_sent(&mut field, "a\n\nb");
+    }
+    // An earlier prompt is something else.
+    let mut earlier = field("‸");
+    earlier.set_earlier(vec!["again".into()]);
+    earlier.change("7".into(), "seven".into());
+    earlier.set_waiting(vec![]);
+    earlier.run(go(To::Up));
+    is_sent(&mut earlier, "again");
+}
+
+#[test]
+fn a_text_that_has_just_come_up_isnt_sent_by_the_same_key() {
+    let mut field = field("half‸");
+    field.come_up();
+    field.run(Command::Enter);
+    assert_eq!((sent(&mut field), field.notice()), (vec![], Some(CAME_UP)));
+}
+
+#[test]
+fn a_prompt_that_comes_back_isnt_replaced_by_the_next_letter() {
+    let mut field = field("«first»");
+    field.run(Command::Enter);
+    let id = sent(&mut field)[0].id;
+    field.failed(id, "No connection.".into());
+    field.type_text("n");
+    assert_eq!(text(&field), "firstn‸");
+}
+
+#[test]
+fn a_draft_that_comes_back_only_goes_out_if_the_user_means_it() {
+    let change = || {
+        let mut field = field("half a thought‸");
+        field.change("7".into(), "waiting".into());
+        field.type_text("!");
+        field.run(Command::Enter);
+        assert_eq!(sent(&mut field).len(), 1);
+        field
+    };
+    let mut twice = change();
+    twice.run(Command::Enter);
+    twice.send();
+    assert_eq!(sent(&mut twice), []);
+    assert_eq!(twice.notice(), Some(CAME_UP));
+    wait(&mut twice);
+    twice.run(Command::Enter);
+    assert_eq!(sent(&mut twice)[0].prompt, "half a thought".into());
+    // Whoever goes on with it knows what's there.
+    let mut again = change();
+    again.type_text("s");
+    again.run(Command::Enter);
+    assert_eq!(sent(&mut again)[0].prompt, "half a thoughts".into());
+}
+
+#[test]
+fn what_has_joined_the_text_by_itself_isnt_sent_without_a_question() {
+    let mut field = field("first‸");
+    field.run(Command::Enter);
+    let first = sent(&mut field)[0].id;
+    field.type_text("secon");
+    field.failed(first, "No connection.".into());
+    // Nobody reads that fast.
+    field.type_text("d");
+    assert_eq!(field.notice(), Some("No connection."));
+    wait(&mut field);
+    field.type_text("!");
+    assert_eq!(field.notice(), None);
+    assert_eq!(text(&field), "first\n\nsecond!‸");
+
+    field.set_obstacle(Some("Not connected.".into()));
+    field.run(Command::Enter);
+    field.set_obstacle(None);
+    for _ in 0..2 {
+        field.run(Command::Enter);
+        assert_eq!(sent(&mut field), []);
+        assert_eq!(field.notice(), Some(NEWS));
+    }
+    wait(&mut field);
+    field.run(Command::Enter);
+    let both = sent(&mut field)[0].id;
+    // In an empty editor, it's clear what's sent.
+    field.failed(both, "No connection.".into());
+    field.run(Command::Enter);
+    let again = sent(&mut field).remove(0);
+    assert_eq!(again.prompt, "first\n\nsecond!".into());
+    field.type_text("third");
+    field.run(Command::Enter);
+    let third = sent(&mut field)[0].id;
+    for id in [again.id, third] {
+        field.failed(id, "No connection.".into());
+    }
+    field.run(Command::Enter);
+    let again = sent(&mut field).remove(0);
+    assert_eq!(again.prompt, "first\n\nsecond!\n\nthird".into());
+
+    // Whoever has emptied the text knows what's in it.
+    field.type_text("x");
+    field.failed(again.id, "No connection.".into());
+    field.run(Command::SelectAll);
+    field.run(Command::DeleteBack);
+    field.type_text("y");
+    field.run(Command::Enter);
+    assert_eq!(sent(&mut field)[0].prompt, "y".into());
+
+    let picture = std::sync::Arc::new(Picture::loading(None));
+    field.insert_chips(vec![Chip::Image(picture.clone())]);
+    field.type_text("see above");
+    picture.arrived(None);
+    field.picture_arrived(&picture);
+    field.run(Command::Enter);
+    assert_eq!((sent(&mut field), field.notice()), (vec![], Some(NEWS)));
+}
+
+#[test]
+fn a_key_that_is_held_does_one_thing() {
+    let list = || {
+        let mut field = field("‸");
+        field.type_text("@a");
+        let query = query(&mut field);
+        field.answer(query.id, vec![file("a/b")], true);
+        field
+    };
+    let mut chosen = list();
+    chosen.run(Command::Enter);
+    let after = text(&chosen);
+    assert!(chosen.repeat(Command::Enter));
+    assert_eq!((text(&chosen), sent(&mut chosen)), (after, vec![]));
+
+    let mut waiting = list();
+    waiting.change("7".into(), "waiting @a".into());
+    waiting.type_text("b");
+    waiting.run(Command::Escape);
+    assert!(waiting.repeat(Command::Escape));
+    assert_eq!(waiting.changing(), Some("7"));
+
+    let mut code = field("```\na‸");
+    code.run(Command::Enter);
+    code.repeat(Command::Enter);
+    code.repeat(Command::DeleteBack);
+    assert_eq!(text(&code), "```\na\n‸");
+    code.change("7".into(), "seven".into());
+    code.type_text("!");
+    code.run(Command::Enter);
+    code.repeat(Command::Enter);
+    assert_eq!(text(&code), "```\na\n‸", "it was for the other text");
 }
 
 #[test]
@@ -639,10 +882,17 @@ fn the_user_learns_that_changes_werent_sent() {
     field.type_text("!");
     field.change("7".into(), "seven".into());
     assert_eq!(field.notice(), Some(LEFT));
+    field.type_text("!");
     field.run(Command::Escape);
     assert_eq!(field.notice(), None);
+    field.change("7".into(), "other".into());
+    assert_eq!(field.notice(), Some(OUTDATED));
+    field.run(Command::Escape);
+    assert_eq!(text(&field), "seven!‸");
+    field.set_waiting(vec![]);
+    assert_eq!(field.notice(), Some(IS_IN_DRAFT));
+    assert_eq!(text(&field), "eight!\n\nseven!‸");
 }
-
 #[test]
 fn a_paste_for_another_text_holds_up_nothing() {
     let mut field = field("a‸");
@@ -666,6 +916,7 @@ fn only_what_the_user_has_seen_is_sent() {
     field.restore(old.draft());
     field.paste(mark, plain("X"), false);
     assert_eq!(sent(&mut field), []);
+    assert_eq!(field.notice(), Some(NEWS));
     assert_eq!(text(&field), "old\n\nX‸");
     old.run(Command::Enter);
 }
@@ -759,16 +1010,37 @@ fn a_prompt_isnt_sent_without_its_image() {
     assert_eq!(sent(&mut field), []);
     assert_eq!(text(&field), "a  ‸");
     assert_eq!(field.notice(), Some(UNREADABLE));
+    // It isn't what the user has sent.
+    field.run(Command::Enter);
+    assert_eq!((sent(&mut field), field.notice()), (vec![], Some(NEWS)));
+    wait(&mut field);
 
     // Undo brings its chip back, and that one can't be sent either.
     field.run(Command::Undo);
-    field.run(Command::Undo);
+    field.run(go(To::End));
     assert!(text(&field).contains('\u{fffc}'));
     field.run(Command::Enter);
     assert_eq!(sent(&mut field), []);
-    assert_eq!(field.notice(), Some(UNREADABLE));
+    for _ in 0..2 {
+        assert_eq!(field.notice(), Some(UNREADABLE));
+        field.run(Command::Enter);
+        assert_eq!(sent(&mut field), []);
+    }
+    wait(&mut field);
     field.run(Command::Enter);
     assert_eq!(sent(&mut field)[0].prompt, "a".into());
+
+    let picture = std::sync::Arc::new(Picture::loading(None));
+    field.type_text("b");
+    field.insert_chips(vec![Chip::Image(picture.clone())]);
+    field.run(Command::Enter);
+    // Something else was there for a moment.
+    field.type_text("c");
+    field.run(Command::DeleteBack);
+    picture.arrived(None);
+    field.picture_arrived(&picture);
+    field.run(Command::Enter);
+    assert_eq!((sent(&mut field), field.notice()), (vec![], Some(NEWS)));
 }
 
 #[test]
@@ -891,7 +1163,10 @@ fn everything_works_in_any_order() {
                 }
                 21 => match random.below(4) {
                     0 => field.stop_changing(),
-                    1 => field.stopped_waiting("It was sent.".into()),
+                    1 => {
+                        let keys = ["1", "2"].map(str::to_owned).into_iter();
+                        field.set_waiting(keys.filter(|_| random.below(2) == 0).collect());
+                    }
                     _ => field.change(random.one_of(&["1", "2"]).into(), "waiting".into()),
                 },
                 22 => field.restore(field.draft()),
@@ -948,8 +1223,10 @@ fn everything_works_in_any_order() {
         }
         field.type_text("!");
         field.take_events();
-        for _ in 0..2 {
-            // The first time, an image may be missing that undo has brought back.
+        for _ in 0..3 {
+            // First there may be a question, and then an image may be missing that undo has brought
+            // back.
+            wait(&mut field);
             field.run(Command::Send);
         }
         assert!(!sent(&mut field).is_empty() && !field.is_leaving());

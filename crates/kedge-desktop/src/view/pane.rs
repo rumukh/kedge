@@ -495,12 +495,11 @@ impl Pane {
         }
         self.tell_what_enter_does(cx);
         // The user may be changing a prompt that the agent has just got.
-        let changing = self.editor.read(cx).changing();
-        let is_gone = changing.is_some_and(|id| self.find_waiting(id, cx).is_none());
-        if is_gone && self.state(cx).is_some() {
-            let reason = "The agent has just got this prompt. Your changes are here as a new one.";
+        if let Some(chat) = self.state(cx) {
+            let waiting = chat.queued_messages.iter().flatten();
+            let waiting = waiting.map(|waiting| waiting.id.clone()).collect();
             self.editor
-                .update(cx, |editor, cx| editor.stopped_waiting(reason, cx));
+                .update(cx, |editor, cx| editor.set_waiting(waiting, cx));
         }
     }
 
@@ -551,6 +550,16 @@ impl Pane {
     pub fn send_prompt(&mut self, when: When, cx: &mut Context<Self>) {
         self.when = when;
         self.editor.update(cx, |editor, cx| editor.send(cx));
+        // It doesn't always send something. For example, the user may have to look at it first.
+        // Then this doesn't count for the next prompt.
+        let this = cx.weak_entity();
+        cx.defer(move |cx| {
+            let _ = this.update(cx, |this, cx| {
+                if !this.editor.read(cx).is_leaving() {
+                    this.when = When::default();
+                }
+            });
+        });
     }
 
     fn send(&mut self, outgoing: Outgoing, cx: &mut Context<Self>) {
@@ -651,6 +660,16 @@ impl Pane {
     }
 
     fn sent(&mut self, id: PromptId, done: Result<(), Failure>, cx: &mut Context<Self>) {
+        // Nobody knows whether the host has it. So it stays in the draft, and the app sends it again
+        // after a restart. The host counts it once.
+        if let Err(problem @ (Failure::Closed | Failure::Strange(_))) = done {
+            let mut sending = self.sending.iter_mut();
+            if let Some(sending) = sending.find(|sending| sending.id == id) {
+                let text = format!("{problem} Kedge sends it again when it's started again.");
+                sending.problem = Some(text.into());
+            }
+            return cx.notify();
+        }
         self.sending.retain(|sending| sending.id != id);
         self.later.retain(|later| *later != id);
         self.editor.update(cx, |editor, cx| match done {
