@@ -402,7 +402,7 @@ impl Builder<'_> {
         self.links.push(OpenLink {
             start,
             address: written(address).into_owned(),
-            title: safe::line(&written(title)),
+            title: safe::title(&written(title)),
         });
     }
 
@@ -424,7 +424,7 @@ impl Builder<'_> {
             Some(target) => {
                 let text = writer.text(0..writer.end());
                 if text[start..].trim().is_empty() {
-                    writer.add(&target.describe());
+                    writer.add(&target.short());
                 } else if let Some(real) = link::surprise(&word(text, start, after), &target) {
                     writer.add(&format!(" ({real})"));
                 }
@@ -433,10 +433,11 @@ impl Builder<'_> {
                     // A picture in a link leads to where the link does. That says where the
                     // picture is.
                     Some(outer) => {
-                        let all = [&outer.title, &target.describe(), &title];
+                        let all = [&outer.title, &target.short(), &title];
                         let all: Vec<&str> = all.iter().map(|it| it.as_str()).collect();
                         let all = all.into_iter().filter(|it| !it.is_empty());
-                        outer.title = all.collect::<Vec<_>>().join(" – ");
+                        // There can be many of them.
+                        outer.title = safe::title(&all.collect::<Vec<_>>().join(" – "));
                     }
                     None => self.writer(range.start).link(Link {
                         shown,
@@ -448,14 +449,12 @@ impl Builder<'_> {
             // Only pictures get here. They can be in the address itself.
             None => {
                 let address = safe::line(&address);
-                let end = address.char_indices().nth(LONGEST_ADDRESS);
-                let short = end.map_or(&*address, |(end, _)| &address[..end]);
-                let dots = if end.is_some() { "…" } else { "" };
+                let short = safe::short(&address, LONGEST_ADDRESS);
                 let title = match title.is_empty() {
                     true => title,
                     false => format!(" – {title}"),
                 };
-                writer.add(&format!(" ({short}{dots}{title})"));
+                writer.add(&format!(" ({short}{title})"));
             }
         }
         self.writer(range.start).close(marks);
@@ -503,19 +502,25 @@ impl Builder<'_> {
 
     /// Adds a text, which is usually a single block.
     fn add_text(&mut self, mut text: Rich, start: usize) {
-        let mut continues = false;
-        loop {
-            let rest = shorten(&mut text);
-            self.block(Kind::Text(text), start);
-            let block = self.built.blocks.last_mut().expect("it was added");
-            block.continues = continues;
-            block.is_tight |= continues;
-            let Some(rest) = rest else {
-                return;
-            };
-            (text, continues) = (rest, true);
+        let mut parts = Vec::new();
+        for end in ends(text.text()).into_iter().rev() {
+            // One of the two is empty if something at this place can't be divided.
+            let part = text.split_off(end);
+            parts.extend((!part.is_empty()).then_some(part));
+            text.cut(text.text().trim_suffix('\n').len());
+        }
+        if !text.is_empty() || parts.is_empty() {
+            parts.push(text);
+        }
+        for (index, part) in parts.into_iter().rev().enumerate() {
+            self.block(Kind::Text(part), start);
+            if index > 0 {
+                let block = self.built.blocks.last_mut().expect("it was added");
+                (block.continues, block.is_tight) = (true, true);
+            }
         }
     }
+
     /// A list item or a quote ends.
     fn leave(&mut self) {
         self.nest.pop();
@@ -687,24 +692,19 @@ impl Builder<'_> {
     }
 }
 
-/// Takes away what's too much for one block, and returns it.
-fn shorten(text: &mut Rich) -> Option<Rich> {
-    let shown = text.text();
-    if shown.len() <= LONG_TEXT {
-        return None;
+/// Where a text has to be divided so that no block is too long.
+fn ends(text: &str) -> Vec<usize> {
+    let mut ends = Vec::new();
+    let mut start = 0;
+    while text.len() - start > LONG_TEXT {
+        let near = &text[start..text.floor_char_boundary(start + LONG_TEXT)];
+        // Where a line ends anyway, nobody notices it.
+        let mut places = [near.rfind('\n'), near.rfind(' ')].into_iter().flatten();
+        let place = places.find(|place| *place > LONG_TEXT / 2);
+        start += place.map_or(near.len(), |place| place + 1);
+        ends.push(start);
     }
-    let near = &shown[..shown.floor_char_boundary(LONG_TEXT)];
-    // Where a line ends anyway, nobody notices it.
-    let mut ends = [near.rfind('\n'), near.rfind(' ')].into_iter().flatten();
-    let end = ends.find(|end| *end > LONG_TEXT / 2).map(|end| end + 1);
-    let rest = text.split_off(end.unwrap_or(near.len()));
-    if text.is_empty() {
-        // All of it stands for something else, so it can't be divided.
-        *text = rest;
-        return None;
-    }
-    text.cut(text.text().trim_suffix('\n').len());
-    Some(rest)
+    ends
 }
 
 /// Which part of the source each part of some code comes from. The parser makes spaces of its line

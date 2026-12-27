@@ -22,9 +22,11 @@ use crate::{
 };
 
 mod item;
+mod position;
 mod row;
 mod turn;
 
+pub use position::Position;
 pub use row::{
     Choice, Content, End, Failure, Footer, Gap, Key, Line, Note, Older, Prompt, Question, Row,
     Time, Tone, Way, What, Working,
@@ -73,6 +75,7 @@ impl Sent {
         }
     }
 }
+
 /// Rows that were replaced. Several of these count one after the other.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Change {
@@ -99,6 +102,7 @@ struct Around {
     contents: Contents,
     models: Models,
     activity: Option<String>,
+    hides_stop: bool,
 }
 
 impl Document {
@@ -360,6 +364,12 @@ impl Document {
         }
         self.around.models = models;
         self.renew(|_| true)
+    }
+
+    /// Whether there's a button that stops the agent.
+    pub fn set_shows_stop(&mut self, shows_stop: bool) -> Vec<Change> {
+        self.around.hides_stop = !shows_stop;
+        self.renew(|turn| turn.is_live())
     }
 
     /// The turn that a row belongs to, and all rows of it.

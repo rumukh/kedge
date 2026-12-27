@@ -473,6 +473,7 @@ fn add_diff_lines(piece: &diff::Piece, part: &Range<usize>, lines: &mut String) 
         lines.push_str(&piece.text.written(line.range.clone()));
     }
 }
+
 fn in_backticks(code: &str) -> String {
     match code.contains('`') {
         true => format!("`` {code} ``"),

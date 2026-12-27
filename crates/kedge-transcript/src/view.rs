@@ -10,11 +10,15 @@
 //! [`Transcript::changed`], as often as you like: the transcript looks at the chat at most once
 //! per frame. It never does anything itself, but says what the user wants with [`Want`].
 //!
+//! Before a restart, [`Transcript::position`] says where the user is, and afterwards
+//! [`Transcript::go_to`] goes back there.
+//!
 //! It fills the space that it gets. Don't put it into a cached view, because GPUI would draw all
 //! rows again whenever one of them changes. Each row is a cached view already.
 
 use std::{
     collections::HashMap,
+    ops::Range,
     rc::Rc,
     time::{Duration, Instant},
 };
@@ -28,7 +32,7 @@ use gpui_kit::{
 
 use crate::{
     contents::Read,
-    document::{Change, Content, Document, Key, Models, Older},
+    document::{Change, Content, Document, Key, Models, Older, Position},
     guard::{Guard, Ready},
     link::Link,
     scroll::{Item, Scroll},
@@ -60,9 +64,17 @@ use row::{RowView, Shared};
 /// only cost time.
 const PACE: Duration = Duration::from_millis(16);
 
+/// If a look takes long, it comes less often: this many times as long. So there's always time for
+/// what the user does.
+const SHARE: u32 = 4;
+
 /// When a reply broke off, everything that's still true comes again, part by part. This is how
 /// long that may take before it's shown.
 const RESTART: Duration = Duration::from_millis(60);
+
+/// A key that's held down repeats itself, at first after half a second. So an answer that comes
+/// sooner than this after another one doesn't count.
+const REPEAT: Duration = Duration::from_millis(600);
 const CONTEXT: &str = "Transcript";
 
 actions!(
@@ -141,20 +153,35 @@ pub struct Transcript {
     bounds: Bounds<Pixels>,
     /// How wide the rows are.
     width: Pixels,
+    /// How many pixels the screen has for one of GPUI's.
+    scale: f32,
+    /// Where to go as soon as that's loaded, unless the user has gone somewhere else by then: the
+    /// second one is [`Scroll::moves`].
+    going_to: Option<(Position, usize)>,
+    /// What was at the top of the view in the last picture, and which share of it was above that.
+    last_place: Option<(Key, f32)>,
     focus: FocusHandle,
     last_look: Option<Instant>,
+    pace: Duration,
     has_waited: bool,
     next_look: Option<Task<()>>,
     clock: Option<Task<()>>,
     /// Until the buttons of a question count.
     pause: Option<Task<()>>,
+    /// When the app last wanted to answer a question.
+    last_answer: Option<Instant>,
     auto_scroll: Option<Task<()>>,
     _theme: Subscription,
     /// They're there as soon as there's a window.
     window: Option<[Subscription; 2]>,
 }
 
+/// The view shows another place now, so [`Transcript::position`] can be different.
+pub struct Scrolled;
+
 impl EventEmitter<Want> for Transcript {}
+
+impl EventEmitter<Scrolled> for Transcript {}
 
 impl Focusable for Transcript {
     fn focus_handle(&self, _: &App) -> FocusHandle {
@@ -191,12 +218,17 @@ impl Transcript {
             bar: Bar::default(),
             bounds: Bounds::default(),
             width,
+            scale: 1.0,
+            going_to: None,
+            last_place: None,
             focus: cx.focus_handle().tab_stop(true),
             last_look: None,
+            pace: PACE,
             has_waited: false,
             next_look: None,
             clock: None,
             pause: None,
+            last_answer: None,
             auto_scroll: None,
             _theme: cx.observe_global::<Theme>(Self::theme_changed),
             window: None,
@@ -232,7 +264,7 @@ impl Transcript {
         let since = self
             .last_look
             .map(|last| now.saturating_duration_since(last));
-        match since.map_or(Duration::ZERO, |since| PACE.saturating_sub(since)) {
+        match since.map_or(Duration::ZERO, |since| self.pace.saturating_sub(since)) {
             Duration::ZERO => self.look(cx),
             rest => self.look_after(rest, cx),
         }
@@ -249,6 +281,7 @@ impl Transcript {
     }
 
     fn look(&mut self, cx: &mut Context<Self>) {
+        let start = cx.background_executor().now();
         let source = self.source.clone();
         let mut changes = None;
         source(cx, &mut |chat| {
@@ -264,8 +297,13 @@ impl Transcript {
             return;
         };
         self.has_waited = false;
-        self.last_look = Some(cx.background_executor().now());
         self.apply(&changes, cx);
+        self.last_look = Some(start);
+        let took = cx
+            .background_executor()
+            .now()
+            .saturating_duration_since(start);
+        self.pace = PACE.max(took * SHARE);
     }
 
     /// Something has changed in the document.
@@ -292,6 +330,7 @@ impl Transcript {
             }
         }
         self.current = self.current.and_then(|current| self.follow(current));
+        self.go_on();
         self.selection_changed(cx);
     }
 
@@ -342,6 +381,51 @@ impl Transcript {
         cx.notify();
     }
 
+    /// Where the user is, to go back there after a restart. `None` if the view follows the end.
+    /// Asking takes no time worth mentioning, and [`Scrolled`] says when it can be different.
+    pub fn position(&self) -> Option<Position> {
+        match &self.going_to {
+            Some((position, _)) if self.is_going() => Some(position.clone()),
+            _ => {
+                let (row, share) = self.scroll.place()?;
+                self.document.position(row, share)
+            }
+        }
+    }
+
+    /// Goes back to where the user was. If that's loaded, nobody sees another place before it, also
+    /// right after [`Self::new`]. If it isn't, the transcript wants older turns until it's there or
+    /// until there are no more, unless the user goes somewhere else in the meantime.
+    pub fn go_to(&mut self, position: Position, cx: &mut Context<Self>) {
+        // As far as anybody knows, it's above everything that's there.
+        self.scroll.go_to(0);
+        self.going_to = Some((position, self.scroll.moves()));
+        self.go_on();
+        cx.notify();
+    }
+
+    /// Whether it's on its way to a place that isn't loaded yet.
+    fn is_going(&self) -> bool {
+        let going = self.going_to.as_ref();
+        going.is_some_and(|(_, moves)| *moves == self.scroll.moves())
+    }
+
+    /// Goes to the place that wasn't loaded, if it is now.
+    fn go_on(&mut self) {
+        let is_going = self.is_going();
+        let Some((position, moves)) = self.going_to.take().filter(|_| is_going) else {
+            return;
+        };
+        if let Some((row, share)) = self.document.find_position(&position) {
+            self.scroll.go_to_place(row, share);
+        } else if self.document.older_cursor().is_some() || self.document.rows().is_empty() {
+            self.going_to = Some((position, moves));
+        } else {
+            // The chat doesn't have this turn any more.
+            self.scroll.go_to_end();
+        }
+    }
+
     /// Moves the view. A positive distance shows what's further down.
     pub fn scroll_by(&mut self, distance: Pixels, cx: &mut Context<Self>) {
         self.scroll.scroll_by(distance.into());
@@ -355,8 +439,58 @@ impl Transcript {
 
     /// Stops the agent, if it's working.
     pub fn stop(&mut self, cx: &mut Context<Self>) {
-        if let Some(row) = self.document.rows().last() {
-            self.act(row.key, Spot::Stop, cx);
+        let last = self.document.rows().last().map(|row| row.content.clone());
+        if let Some(Content::Working(working)) = last.as_deref()
+            && !working.is_stopping
+        {
+            let turn = working.turn.clone();
+            self.decide(Want::Stop { turn }, cx);
+        }
+    }
+
+    /// Whether there's a button for that beside what the agent is doing. An app that has one
+    /// somewhere else can leave it out.
+    pub fn set_shows_stop(&mut self, shows_stop: bool, cx: &mut Context<Self>) {
+        let changes = self.document.set_shows_stop(shows_stop);
+        self.apply(&changes, cx);
+    }
+
+    /// Allows what the agent asks for, as a click on the button does, and only if that would
+    /// count. If there are several questions in view, it only shows which one it's about, and
+    /// counts the next time. A key can be held down for as long as somebody likes, that only
+    /// counts once.
+    pub fn approve(&mut self, window: &Window, cx: &mut Context<Self>) {
+        self.answer(Spot::Approve, window, cx);
+    }
+
+    /// The same for the other button.
+    pub fn deny(&mut self, window: &Window, cx: &mut Context<Self>) {
+        self.answer(Spot::Deny, window, cx);
+    }
+
+    fn answer(&mut self, spot: Spot, window: &Window, cx: &mut Context<Self>) {
+        let now = cx.background_executor().now();
+        let last = self.last_answer.replace(now);
+        if last.is_some_and(|last| now.saturating_duration_since(last) < REPEAT) {
+            return;
+        }
+        // Unlike a click, this could come while something is above them.
+        let is_in_view = |(key, rows): &(Key, Range<usize>)| {
+            let content = &self.document.rows()[rows.end - 1].content;
+            spots(content).contains(&spot)
+                && self.ready(*key, cx) == Ready::Now
+                && !self.shared.was_covered(*key, window)
+        };
+        let questions = self.document.questions().into_iter().filter(is_in_view);
+        let questions: Vec<Key> = questions.map(|(key, _)| key).collect();
+        let current = self.current.map(|(key, _)| key);
+        match (
+            current.filter(|key| questions.contains(key)),
+            &questions[..],
+        ) {
+            (Some(key), _) | (None, &[key]) => self.act(key, spot, cx),
+            (None, &[first, ..]) => self.set_current(Some((first, spot)), cx),
+            (None, []) => {}
         }
     }
 
@@ -407,13 +541,10 @@ impl Transcript {
                 let turn = failure.turn.clone();
                 self.decide(Want::Resume { turn }, cx);
             }
-            (Spot::Stop, Content::Working(working)) => {
-                let turn = working.turn.clone();
-                self.decide(Want::Stop { turn }, cx);
-            }
+            (Spot::Stop, _) => self.stop(cx),
             (Spot::SignIn, _) => cx.emit(Want::SignIn),
             (Spot::LoadOlder, _) => self.load_older(cx),
-            (Spot::Approve | Spot::Deny | Spot::Resume | Spot::Stop, _) => {}
+            (Spot::Approve | Spot::Deny | Spot::Resume, _) => {}
         }
     }
 

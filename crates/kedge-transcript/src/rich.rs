@@ -144,6 +144,7 @@ impl Rich {
         let is_same = self.source.as_bytes().get(..source) == old.source.as_bytes().get(..source);
         is_same.then(|| self.shown_at(source))
     }
+
     /// Shows the source, with spaces instead of tabs.
     fn show_all(&mut self) {
         if !self.source.contains('\t') {
@@ -396,6 +397,7 @@ impl Rich {
         }
     }
 }
+
 impl Piece {
     fn is_same(&self) -> bool {
         self.shown.len() == self.source.len()
@@ -527,75 +529,77 @@ impl Writer {
 
 impl Rich {
     /// Divides a text at about this place, and returns the second part. What's marked across it
-    /// keeps its style, but loses its marks.
+    /// keeps its style, but loses its marks. This only takes time for the second part.
     pub fn split_off(&mut self, at: usize) -> Self {
-        let (at, source) = match self.pieces.get(self.first_piece(at)) {
+        let first = self.first_piece(at);
+        let (at, source) = match self.pieces.get(first) {
             Some(piece) if piece.is_same() && piece.shown.start < at => {
                 (at, piece.source.start + at - piece.shown.start)
             }
             // A character that stands for several others can't be divided.
             Some(piece) => {
                 let at = piece.shown.start;
-                let marks = self.marks.iter().filter(|marks| marks.shown.start == at);
-                let start = marks.map(|marks| marks.before.start).min();
-                (
-                    at,
-                    start.map_or(piece.source.start, |start| start.min(piece.source.start)),
-                )
+                let marks = self.first_marks(at);
+                let start = self.marks.get(marks).map(|marks| marks.before.start);
+                let start = start.unwrap_or(piece.source.start);
+                (at, start.min(piece.source.start))
             }
             None => return Self::default(),
         };
-        let divide = |range: &Range<usize>, at: usize| {
-            let before = range.start.min(at)..range.end.min(at);
-            (before, range.start.max(at) - at..range.end.max(at) - at)
+        let shift = |range: &mut Range<usize>, by: usize| {
+            *range = range.start.max(by) - by..range.end.max(by) - by;
         };
-        let mut rest = Self {
+
+        let first = self.styles.partition_point(|(range, _)| range.end <= at);
+        let mut styles = self.styles.split_off(first);
+        if let Some((range, style)) = styles.first().filter(|(range, _)| range.start < at) {
+            self.styles.push((range.start..at, *style));
+        }
+        styles.iter_mut().for_each(|(range, _)| shift(range, at));
+
+        let first = self.links.partition_point(|link| link.shown.end <= at);
+        let mut links = self.links.split_off(first);
+        if let Some(link) = links.first().filter(|link| link.shown.start < at) {
+            let shown = link.shown.start..at;
+            self.links.push(Link {
+                shown,
+                ..link.clone()
+            });
+        }
+        links.iter_mut().for_each(|link| shift(&mut link.shown, at));
+
+        let mut pieces = self.pieces.split_off(self.first_piece(at));
+        if let Some(piece) = pieces.first().filter(|piece| piece.shown.start < at) {
+            self.pieces.push(Piece {
+                shown: piece.shown.start..at,
+                source: piece.source.start..source,
+            });
+        }
+        for piece in &mut pieces {
+            shift(&mut piece.shown, at);
+            shift(&mut piece.source, source);
+        }
+
+        let mut marks = self.marks.split_off(self.first_marks(at));
+        self.marks.retain(|marks| marks.shown.end <= at);
+        for marks in &mut marks {
+            shift(&mut marks.shown, at);
+            shift(&mut marks.before, source);
+            shift(&mut marks.after, source);
+        }
+        Self {
             text: self.text.split_off(at),
+            styles,
+            links,
             source: self.source.split_off(source),
-            ..Self::default()
-        };
-        for (range, style) in std::mem::take(&mut self.styles) {
-            let (before, after) = divide(&range, at);
-            self.styles
-                .extend((!before.is_empty()).then_some((before, style)));
-            rest.styles
-                .extend((!after.is_empty()).then_some((after, style)));
+            pieces,
+            marks,
         }
-        for link in std::mem::take(&mut self.links) {
-            let (before, after) = divide(&link.shown, at);
-            let part = |shown: Range<usize>| {
-                let target = link.target.clone();
-                let title = link.title.clone();
-                (!shown.is_empty()).then_some(Link {
-                    shown,
-                    target,
-                    title,
-                })
-            };
-            self.links.extend(part(before));
-            rest.links.extend(part(after));
-        }
-        for piece in std::mem::take(&mut self.pieces) {
-            let (before, after) = divide(&piece.shown, at);
-            let (from, to) = divide(&piece.source, source);
-            let part = |shown: Range<usize>, source| {
-                (!shown.is_empty()).then_some(Piece { shown, source })
-            };
-            self.pieces.extend(part(before, from));
-            rest.pieces.extend(part(after, to));
-        }
-        for marks in std::mem::take(&mut self.marks) {
-            if marks.shown.end <= at {
-                self.marks.push(marks);
-            } else if marks.shown.start >= at {
-                rest.marks.push(Marks {
-                    shown: divide(&marks.shown, at).1,
-                    before: divide(&marks.before, source).1,
-                    after: divide(&marks.after, source).1,
-                });
-            }
-        }
-        rest
+    }
+
+    /// The number of the first marks that begin at this place in the text or later.
+    fn first_marks(&self, at: usize) -> usize {
+        self.marks.partition_point(|marks| marks.shown.start < at)
     }
 
     /// Shows nothing after this place.

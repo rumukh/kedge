@@ -117,6 +117,8 @@ pub struct Gutter {
     pub look: Look,
     /// The space between the gutter and the box around everything.
     pub padding: Pixels,
+    /// The next row belongs to the same box, so nothing may be left out between the two.
+    pub goes_on: bool,
 }
 
 pub struct GutterLine {
@@ -277,13 +279,20 @@ fn paint_gutter(
     let (bounds, height) = (layout.bounds(), layout.line_height());
     let left = bounds.left() - width;
     let mut top = bounds.top();
-    for (line, beside) in layout.line_layouts().iter().zip(&gutter.lines) {
+    let count = gutter.lines.len();
+    for (index, (line, beside)) in layout.line_layouts().iter().zip(&gutter.lines).enumerate() {
         // A long line has several rows on the screen.
         let line_height = line.size(height).height;
         if let Some(color) = beside.color {
+            let bottom = match gutter.goes_on && index + 1 == count {
+                true => window.content_mask().bounds.bottom(),
+                false => window.pixel_snap(top + line_height),
+            };
+            let origin = point(left - gutter.padding, window.pixel_snap(top));
+            let width = bounds.right() - left + gutter.padding * 2.0;
             let area = Bounds {
-                origin: point(left - gutter.padding, top),
-                size: size(bounds.right() - left + gutter.padding * 2.0, line_height),
+                origin,
+                size: size(width, bottom - origin.y),
             };
             window.paint_quad(fill(area, color));
         }

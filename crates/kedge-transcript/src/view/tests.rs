@@ -6,7 +6,7 @@ use std::{cell::RefCell, rc::Rc, time::Duration};
 // Not everything, because GPUI's own `test` would replace the usual one.
 use ahp_types::commands::{ContentEncoding, ResourceReadResult};
 use gpui_kit::{
-    AppContext, Bounds, ClipboardItem, Context, Entity, FocusHandle, InteractiveElement,
+    AppContext, Bounds, ClipboardItem, Context, Entity, FocusHandle, Focusable, InteractiveElement,
     IntoElement, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, ParentElement, Pixels,
     PlatformInput, Point, Render, ScrollDelta, ScrollEvent, Styled, TestAppContext,
     VisualTestContext, Window,
@@ -15,9 +15,9 @@ use gpui_kit::{
 };
 use serde_json::json;
 
-use super::{Source, Transcript, init};
+use super::{Scrolled, Source, Transcript, init};
 use crate::{
-    document::{Document, Key},
+    document::{Document, Key, Position},
     link::Target,
     sample::Chat,
     spot::Spot,
@@ -239,6 +239,45 @@ impl<'a> User<'a> {
         })
     }
 
+    fn position(&mut self) -> Option<Position> {
+        self.cx.update(|_, cx| self.transcript.read(cx).position())
+    }
+
+    /// Starts the app again. At first, it only has the newest turns.
+    fn restart(&mut self, turns: usize, position: &Position) {
+        self.chat.borrow_mut().forget_older(turns);
+        let (chat, wants) = (self.chat.clone(), self.wants.clone());
+        let document = Document::new(&chat.borrow().state);
+        let source: Source = Rc::new(move |_, see| see(&chat.borrow().state));
+        let position = position.clone();
+        self.transcript = self.cx.update(|window, cx| {
+            let transcript = cx.new(|cx| {
+                let mut transcript = Transcript::new(document, source, cx);
+                transcript.go_to(position, cx);
+                transcript
+            });
+            cx.subscribe(&transcript, move |_, want: &Want, _| {
+                wants.borrow_mut().push(want.clone());
+            })
+            .detach();
+            window.focus(&transcript.focus_handle(cx), cx);
+            transcript
+        });
+        let transcript = self.transcript.clone();
+        self.around(|frame| frame.transcript = transcript);
+    }
+
+    /// Loads older turns as long as the transcript wants them. Returns how often that was.
+    fn load_older(&mut self, count: usize) -> usize {
+        let mut times = 0;
+        while let [want] = &self.wants()[..] {
+            assert!(matches!(want, Want::LoadOlder { .. }), "{want:?}");
+            self.change(|chat| chat.load_older(count));
+            times += 1;
+        }
+        times
+    }
+
     fn current(&mut self) -> Option<(Key, Spot)> {
         self.cx.update(|_, cx| self.transcript.read(cx).current)
     }
@@ -253,6 +292,13 @@ impl<'a> User<'a> {
             self.update(|transcript, cx| transcript.failed(want, "Lost".into(), cx));
         }
         !wants.is_empty()
+    }
+
+    /// The row with the buttons of a question.
+    fn key_of_question(&mut self, number: usize) -> Key {
+        let transcript = self.transcript.clone();
+        self.cx
+            .update(|_, cx| transcript.read(cx).document.questions()[number].0)
     }
 
     /// The row that has this text.
@@ -441,6 +487,77 @@ fn buttons_wait_again_after_anything_unexpected(cx: &mut TestAppContext) {
     expect_pause(&mut user, "It has moved to the side.");
     // Nothing of that has happened.
     user.around(|_| {});
+    assert!(user.can_approve());
+}
+
+/// An app can have keys for the answers. They work while the focus is somewhere else.
+#[gpui::test]
+fn the_app_can_answer_for_the_user(cx: &mut TestAppContext) {
+    let mut user = User::new(cx, |chat| {
+        chat.prompt("Go");
+        ask(chat);
+    });
+    fn answer(user: &mut User, approves: bool) -> Vec<Want> {
+        let transcript = user.transcript.clone();
+        user.cx.update(|window, cx| {
+            transcript.update(cx, |transcript, cx| match approves {
+                true => transcript.approve(window, cx),
+                false => transcript.deny(window, cx),
+            });
+        });
+        user.cx.run_until_parked();
+        user.wants()
+    }
+    assert_eq!(answer(&mut user, true), []);
+    user.wait(1000);
+    // Nobody can see the question.
+    user.around(|frame| frame.is_hidden = true);
+    user.wait(1000);
+    assert_eq!(answer(&mut user, true), []);
+    user.around(|frame| (frame.is_hidden, frame.is_covered) = (false, true));
+    user.wait(1000);
+    assert_eq!(answer(&mut user, true), []);
+    user.around(|frame| frame.is_covered = false);
+    user.wait(1000);
+    let wants = answer(&mut user, true);
+    assert!(matches!(&wants[..], [Want::Approve { .. }]), "{wants:?}");
+    assert_eq!(answer(&mut user, true), []);
+    user.update(|transcript, cx| transcript.failed(&wants[0], "Lost".into(), cx));
+
+    // Which one of the two would it be?
+    user.change(ask);
+    user.wait(1000);
+    assert_eq!(answer(&mut user, false), []);
+    let (key, spot) = user.current().unwrap();
+    assert_eq!((key, spot), (user.key_of_question(0), Spot::Deny));
+    // This is what happens while the key is held down.
+    for pause in [500, 30, 30] {
+        user.wait(pause);
+        assert_eq!(answer(&mut user, false), []);
+    }
+    user.wait(1000);
+    let Want::Approve { turn, call } = wants[0].clone() else {
+        unreachable!()
+    };
+    assert_eq!(answer(&mut user, false), [Want::Deny { turn, call }]);
+}
+
+/// If a question is gone, the keyboard doesn't go on to another one by itself.
+#[gpui::test]
+fn an_answer_is_never_about_another_question(cx: &mut TestAppContext) {
+    let mut user = User::new(cx, |chat| {
+        chat.prompt("Go");
+        ask(chat);
+        ask(chat);
+    });
+    user.keys("tab tab tab");
+    let second = (user.key_of_question(1), Spot::Deny);
+    assert_eq!(user.current(), Some(second));
+    user.change(|chat| chat.start_again(1));
+    user.wait(100);
+    user.wait(1000);
+    user.keys("enter");
+    assert_eq!(user.wants(), []);
     assert!(user.can_approve());
 }
 
@@ -842,6 +959,83 @@ fn it_follows_only_at_the_end(cx: &mut TestAppContext) {
     assert!(user.is_following());
 }
 
+fn turns(chat: &mut Chat, count: usize) {
+    for turn in 0..count {
+        chat.prompt(&format!("Prompt {turn}."));
+        long(chat, &format!("Reply {turn} line"), 12);
+        chat.end(10);
+    }
+}
+
+#[gpui::test]
+fn a_restart_keeps_the_place(cx: &mut TestAppContext) {
+    let mut user = User::new(cx, |chat| turns(chat, 30));
+    assert_eq!(user.position(), None);
+    user.keys("home");
+    let text = "Reply 9 line 5.";
+    while user.find(text).is_none() {
+        user.scroll(200.0);
+    }
+    user.scroll(70.0);
+    let place = user.place(text);
+    let position = user.position().unwrap();
+
+    // Everything is there, so the first picture is the right one.
+    user.restart(30, &position);
+    assert_eq!(user.place(text), place);
+    assert_eq!(user.position(), Some(position.clone()));
+    assert_eq!(user.wants(), []);
+
+    // Only the newest turns are. It still knows where it's going until it's there.
+    user.restart(3, &position);
+    assert_eq!(user.position(), Some(position.clone()));
+    assert_eq!(user.load_older(4), 5);
+    assert_eq!(user.place(text), place);
+    assert_eq!(user.position(), Some(position.clone()));
+
+    // If the user doesn't want to wait, it doesn't jump away later.
+    user.restart(3, &position);
+    user.keys("end");
+    assert_eq!(user.position(), None);
+    user.scroll(-300.0);
+    let line = user.place("Reply 29 line 5.");
+    user.change(|chat| chat.load_older(30));
+    assert_eq!(user.place("Reply 29 line 5."), line);
+
+    // The turn at the top doesn't exist any more.
+    user.wants();
+    user.chat.borrow_mut().state.turns.remove(8);
+    user.restart(3, &position);
+    assert_eq!(user.load_older(10), 3);
+    assert!(user.is_following());
+    assert_eq!(user.position(), None);
+}
+
+#[gpui::test]
+fn it_says_when_the_place_is_another_one(cx: &mut TestAppContext) {
+    let mut user = User::new(cx, |chat| {
+        turns(chat, 5);
+        chat.prompt("Go");
+    });
+    let count = Rc::new(RefCell::new(0));
+    let (transcript, all) = (user.transcript.clone(), count.clone());
+    user.cx.update(|_, cx| {
+        cx.subscribe(&transcript, move |_, _: &Scrolled, _| {
+            *all.borrow_mut() += 1
+        })
+        .detach();
+    });
+    let news = || std::mem::take(&mut *count.borrow_mut());
+    user.change(|chat| long(chat, "New", 10));
+    assert_eq!(news(), 0);
+    user.scroll(-200.0);
+    assert_eq!(news(), 1);
+    user.change(|chat| long(chat, "Newer", 10));
+    assert_eq!(news(), 0);
+    user.press("end");
+    assert_eq!(news(), 1);
+}
+
 #[gpui::test]
 fn older_turns_come_in_without_moving_anything(cx: &mut TestAppContext) {
     let mut user = User::new(cx, |chat| {
@@ -893,6 +1087,26 @@ fn links_say_where_they_lead(cx: &mut TestAppContext) {
     let other = user.place("this");
     user.click(other);
     assert_eq!(user.wants(), []);
+}
+
+/// However small the window is, and whatever the link says about itself.
+#[gpui::test]
+fn the_start_of_an_address_is_always_visible(cx: &mut TestAppContext) {
+    let title = "Good ".repeat(2_000);
+    let link = format!("[a link](https://evil.example.com/a \"{title}\")");
+    let mut user = User::new(cx, |chat| {
+        chat.prompt("Go");
+        chat.say(&link);
+        chat.end(10);
+    });
+    user.cx.simulate_resize(size(px(300.0), px(120.0)));
+    user.keys("tab");
+    let label = user.button("target").unwrap();
+    assert!(label.top() >= px(0.0), "{label:?}");
+    let link = user.place("a link");
+    user.cx.simulate_mouse_move(link, None, Modifiers::none());
+    let label = user.button("target").unwrap();
+    assert!(label.top() >= px(0.0), "{label:?}");
 }
 
 #[gpui::test]
@@ -971,6 +1185,22 @@ fn it_says_what_the_user_wants(cx: &mut TestAppContext) {
     assert_eq!(user.wants(), [Want::Stop { turn: turn.clone() }]);
     user.press("Stop");
     assert_eq!(user.wants(), []);
+
+    // An app can have its own button.
+    user.change(|chat| {
+        chat.stop(10);
+        chat.prompt("Go on");
+    });
+    let turn = user.chat.borrow().turn().to_owned();
+    user.update(|transcript, cx| transcript.set_shows_stop(false, cx));
+    assert_eq!(user.button("Stop"), None);
+    user.keys("tab enter");
+    assert_eq!(user.wants(), []);
+    for _ in 0..2 {
+        user.update(|transcript, cx| transcript.stop(cx));
+    }
+    assert_eq!(user.wants(), [Want::Stop { turn: turn.clone() }]);
+
     user.change(|chat| chat.fail("connection", "The connection was lost."));
     user.press("Resume");
     assert_eq!(user.wants(), [Want::Resume { turn }]);
@@ -980,6 +1210,27 @@ fn it_says_what_the_user_wants(cx: &mut TestAppContext) {
     });
     user.press("SignIn");
     assert_eq!(user.wants(), [Want::SignIn]);
+}
+
+/// Otherwise, two rows of the same box overlap or don't touch each other.
+#[gpui::test]
+fn rows_have_whole_pixels_on_every_screen(cx: &mut TestAppContext) {
+    let mut user = User::new(cx, |chat| {
+        chat.prompt("Go");
+        long(chat, "Before", 5);
+        ask(chat);
+    });
+    for scale in [1.0, 1.25, 1.6, 2.0, 1.5] {
+        user.cx.simulate_scale_factor_change(scale);
+        user.around(|_| {});
+        let heights: Vec<f32> = user.cx.update(|window, cx| {
+            assert_eq!(window.scale_factor(), scale);
+            let placed = user.transcript.read(cx).scroll.placed().iter();
+            placed.map(|row| row.height * scale).collect()
+        });
+        let is_whole = |height: &f32| (height - height.round()).abs() < 0.001;
+        assert!(heights.iter().all(is_whole), "{scale}: {heights:?}");
+    }
 }
 
 #[gpui::test]

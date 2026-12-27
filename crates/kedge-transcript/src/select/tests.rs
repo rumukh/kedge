@@ -333,6 +333,7 @@ fn what_is_selected_stays_the_same_while_a_reply_grows() {
     }
     assert!(survived > lost * 20, "{survived} {lost}");
 }
+
 fn letters(text: &str) -> String {
     text.chars().filter(|it| it.is_alphabetic()).collect()
 }

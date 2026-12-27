@@ -77,6 +77,7 @@ pub struct Scroll<K> {
     goal: Goal<K>,
     placed: Vec<Placed>,
     is_end_visible: bool,
+    moves: usize,
 }
 
 impl<K: Copy + Eq + Hash> Scroll<K> {
@@ -94,7 +95,18 @@ impl<K: Copy + Eq + Hash> Scroll<K> {
             goal: Goal::End,
             placed: Vec::new(),
             is_end_visible: true,
+            moves: 0,
         }
+    }
+
+    /// How often somebody has moved the view. What happens in the list doesn't count.
+    pub fn moves(&self) -> usize {
+        self.moves
+    }
+
+    fn aim(&mut self, goal: Goal<K>) {
+        self.goal = goal;
+        self.moves += 1;
     }
 
     pub fn is_following(&self) -> bool {
@@ -349,11 +361,28 @@ impl<K: Copy + Eq + Hash> Scroll<K> {
         }
         self.offset -= distance;
         self.share = None;
-        self.goal = Goal::StayOrEnd;
+        self.aim(Goal::StayOrEnd);
     }
 
     pub fn go_to_end(&mut self) {
-        self.goal = Goal::End;
+        self.aim(Goal::End);
+    }
+
+    /// The row at the top of the view, and which share of it is above that. `None` if the view
+    /// follows the end.
+    pub fn place(&self) -> Option<(usize, f32)> {
+        if self.is_following() {
+            return None;
+        }
+        let height = self.rows.get(self.anchor)?.item.height.max(1.0);
+        let share = self.share.unwrap_or(self.offset / height);
+        Some((self.anchor, (-share).clamp(0.0, 1.0)))
+    }
+
+    /// Goes to a place that [`Self::place`] has returned, maybe for another list like this one.
+    pub fn go_to_place(&mut self, index: usize, share: f32) {
+        (self.anchor, self.offset, self.share) = (index, 0.0, Some(-share));
+        self.aim(Goal::StayOrEnd);
     }
 
     /// Shows this row at the top of the view, if there's enough below it.
@@ -361,12 +390,12 @@ impl<K: Copy + Eq + Hash> Scroll<K> {
         self.anchor = index;
         self.offset = self.margins.0;
         self.share = None;
-        self.goal = Goal::StayOrEnd;
+        self.aim(Goal::StayOrEnd);
     }
 
     /// Moves the view only as far as it's necessary to show this row.
     pub fn reveal(&mut self, key: K) {
-        self.goal = Goal::Reveal(key);
+        self.aim(Goal::Reveal(key));
     }
 
     /// The user opens or closes something in this row. So this is the one that has to stay, also
@@ -375,7 +404,7 @@ impl<K: Copy + Eq + Hash> Scroll<K> {
         if let Some(&Placed { index, top, .. }) = self.find(index) {
             (self.anchor, self.offset, self.share) = (index, top, None);
         }
-        self.goal = Goal::StayOrEnd;
+        self.aim(Goal::StayOrEnd);
     }
 
     /// How high everything is, including the space around it.
@@ -398,7 +427,7 @@ impl<K: Copy + Eq + Hash> Scroll<K> {
             index += 1;
         }
         (self.anchor, self.offset, self.share) = (index, -rest as f32, None);
-        self.goal = Goal::StayOrEnd;
+        self.aim(Goal::StayOrEnd);
     }
 
     fn sum(&self, end: usize) -> f64 {

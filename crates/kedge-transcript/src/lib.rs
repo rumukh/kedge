@@ -11,7 +11,7 @@
 //! A [`document`] is a chat as a flat list of rows. It compares each new state of the chat with
 //! the one before, and says which rows have changed. [`scroll`] finds out which of them are
 //! visible and where, [`select`] what a selection copies, and [`guard`] when an approval counts.
-//! All of that needs no window. The [`view`] draws, and turns what the user does into a
+//! All of that needs no window. The view draws, and turns what the user does into a
 //! [`Want`](want::Want) for the app.
 //!
 //! Whatever comes from a model, a file or a command goes through [`safe`] first, so that it can't

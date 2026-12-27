@@ -41,7 +41,9 @@ pub fn spots(content: &Content) -> Vec<Spot> {
             Way::SignIn => spots.extend([Spot::SignIn, Spot::Resume]),
             Way::Over | Way::Prompt => {}
         },
-        Content::Working(working) if !working.is_stopping => spots.push(Spot::Stop),
+        Content::Working(working) if working.has_stop && !working.is_stopping => {
+            spots.push(Spot::Stop);
+        }
         _ => {}
     }
     spots

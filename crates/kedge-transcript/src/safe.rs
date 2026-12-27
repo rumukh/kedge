@@ -55,6 +55,14 @@ pub fn message(raw: &str) -> Cow<'_, str> {
     }
 }
 
+/// At most so many characters of a text, and `…` if there are more.
+pub fn short(text: &str, most: usize) -> Cow<'_, str> {
+    match text.char_indices().nth(most) {
+        Some((end, _)) => Cow::Owned(format!("{}…", text[..end].trim_end())),
+        None => Cow::Borrowed(text),
+    }
+}
+
 /// Whether [`code`] would replace some of it by marks.
 pub fn has_hidden(raw: &str) -> bool {
     let mut verdicts = verdicts_for_code(raw);
@@ -161,12 +169,7 @@ const LONGEST_TITLE: usize = 300;
 /// visible: PowerShell ends a comment at a carriage return, so what comes after it may be another
 /// command.
 pub fn title(raw: &str) -> String {
-    let raw = raw.trim_start();
-    let end = raw.char_indices().nth(LONGEST_TITLE).map(|(end, _)| end);
-    match end {
-        Some(end) => line(&raw[..end]) + "…",
-        None => line(raw),
-    }
+    line(&short(raw.trim_start(), LONGEST_TITLE))
 }
 
 /// The same without a limit.
@@ -191,11 +194,9 @@ pub fn line(raw: &str) -> String {
 /// The same for what's only read, such as the message of an error. The ends of its lines say
 /// nothing. If it has more characters than `most`, the rest isn't shown.
 pub fn joined(raw: &str, most: usize) -> String {
-    let raw = raw.trim_start();
-    let end = raw.char_indices().nth(most).map(|(end, _)| end);
-    let safe = text(&raw[..end.unwrap_or(raw.len())]);
-    let words: Vec<&str> = safe.split_whitespace().collect();
-    words.join(" ") + if end.is_some() { "…" } else { "" }
+    let shown = short(raw.trim_start(), most);
+    let words = text(&shown);
+    words.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// The same as [`code`] for a single line.

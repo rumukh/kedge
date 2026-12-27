@@ -646,6 +646,7 @@ impl Body {
         }
     }
 }
+
 /// Where a line starts. The first one has the number 0.
 fn nth_line(text: &str, number: usize) -> usize {
     let ends = text.match_indices('\n').map(|(end, _)| end + 1);

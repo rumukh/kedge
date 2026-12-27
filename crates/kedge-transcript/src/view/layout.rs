@@ -13,7 +13,7 @@ use gpui_kit::{
 };
 
 use super::{
-    Transcript,
+    Scrolled, Transcript,
     icon::Icon,
     mouse::link_at,
     palette::{Class, Palette},
@@ -53,6 +53,11 @@ impl Transcript {
         let (left, width) = column(bounds, &self.shared.palette);
         (self.bounds, self.width) = (bounds, width);
         self.scroll.resize(width.into(), bounds.size.height.into());
+        if self.scale != window.scale_factor() {
+            // On another screen, other heights have whole pixels.
+            self.scale = window.scale_factor();
+            self.scroll.forget_heights();
+        }
         if let Some(share) = self.bar.take_wanted() {
             let range = self.scroll.total() - f64::from(self.scroll.height());
             self.scroll.set_position(share * range.max(0.0));
@@ -63,9 +68,12 @@ impl Transcript {
 
         let document_rows = self.document.rows();
         let mut rows = Vec::with_capacity(self.scroll.placed().len());
+        // Heights have whole pixels of the screen. So if the first row starts with one, all do.
+        let first = self.scroll.placed().first().map_or(0.0, |row| row.top);
+        let shift = window.pixel_snap(bounds.top() + px(first)) - px(first);
         for placed in self.scroll.placed() {
             let row = &document_rows[placed.index];
-            let origin = point(left, window.pixel_snap(bounds.top() + px(placed.top)));
+            let origin = point(left, window.pixel_snap(shift + px(placed.top)));
             let measured = measured.remove(&placed.index);
             // Whether its buttons count wasn't known then.
             let is_choice = matches!(&*row.content, Content::Choice(_));
@@ -110,7 +118,7 @@ impl Transcript {
     fn measure(&mut self, window: &mut Window, cx: &mut App) -> HashMap<usize, AnyElement> {
         let rows = self.document.rows();
         let (views, shared, width) = (&mut self.views, &self.shared, self.width);
-        let (selected, current) = (self.selected, self.current);
+        let (selected, current, scale) = (self.selected, self.current, self.scale);
         let mut measured = HashMap::new();
         self.scroll.lay_out(|index| {
             let row = &rows[index];
@@ -129,11 +137,16 @@ impl Transcript {
             };
             let mut element = view.into_any_element();
             let space = size(AvailableSpace::Definite(width), AvailableSpace::MinContent);
-            let height = element.layout_as_root(space, window, cx).height;
+            let natural = element.layout_as_root(space, window, cx).height;
+            // Otherwise, the rows below would be between two pixels of the screen. The small
+            // difference is there because `f32` isn't exact.
+            let height = px((f32::from(natural) * scale - 0.01).ceil() / scale);
+            if height != natural {
+                let space = size(width, height).map(AvailableSpace::Definite);
+                element.layout_as_root(space, window, cx);
+            }
             measured.insert(index, element);
-            // Otherwise, the rows below would be between two pixels of the screen.
-            let scale = window.scale_factor();
-            (f32::from(height) * scale).ceil() / scale
+            height.into()
         });
         measured
     }
@@ -157,7 +170,8 @@ impl Transcript {
         }
         if let Some(mut label) = self.link_label() {
             let height = label.layout_as_root(space, window, cx).height;
-            let top = bounds.bottom() - height;
+            // What matters most is at its start.
+            let top = (bounds.bottom() - height).max(bounds.top());
             // It must not cover the link.
             let is_in_the_way = self.mouse.is_some_and(|mouse| mouse.y >= top);
             if is_in_the_way {
@@ -268,8 +282,15 @@ impl Transcript {
             self.clock = None;
         }
 
+        let place = self.scroll.place();
+        let place = place.map(|(row, share)| (self.document.rows()[row].key, share));
+        if place != self.last_place {
+            self.last_place = place;
+            cx.emit(Scrolled);
+        }
         let first = self.scroll.placed().first().map_or(0, |row| row.index);
-        let needs_older = first < ROWS_LEFT && self.document.wants_older().is_some();
+        let is_near = first < ROWS_LEFT || self.is_going();
+        let needs_older = is_near && self.document.wants_older().is_some();
         // Something else may be below the mouse now.
         let is_other_link = self.look_for_link();
         if needs_older || is_other_link {
@@ -310,7 +331,7 @@ impl Transcript {
             .tab_stop(false)
             .on_click(cx.listener(|this, _, _, cx| this.go_to_end(cx)));
         let button = match self.document.question() {
-            Some(_) => button.warning(),
+            Some(_) => button.primary(),
             None => button.outline(),
         };
         let button = div()
@@ -339,10 +360,6 @@ impl Transcript {
     /// Where that leads.
     fn link_label(&self) -> Option<AnyElement> {
         let link = self.link()?;
-        let mut text = link.target.describe();
-        if !link.title.is_empty() {
-            text = format!("{text} – {}", link.title);
-        }
         let palette = &self.shared.palette;
         let look = palette.look(Class::Small);
         let label = div()
@@ -358,7 +375,7 @@ impl Transcript {
             .text_size(look.size)
             .line_height(look.line)
             .text_color(look.color)
-            .child(text);
+            .child(link.label());
         let row = div().w(self.bounds.size.width).flex();
         Some(row.p(palette.space(0.2)).child(label).into_any_element())
     }

@@ -689,6 +689,68 @@ fn a_reply_that_starts_again_keeps_what_is_still_true() {
     assert_eq!(show(&follower.document), expected);
 }
 
+/// The app only loads a few turns at first, and nothing is open.
+#[test]
+fn a_position_is_right_after_a_restart() {
+    let mut chat = Chat::default();
+    for turn in 0..6 {
+        chat.prompt(&"line\n".repeat(turn * 20));
+        let thought = chat.think("Hm");
+        chat.thought(&thought, "", Some(3_000));
+        chat.say("First\n\n# Title\n\n- one\n- two");
+        for name in ["a", "b", "c", "d"] {
+            chat.command(name, "text", 0, 100);
+        }
+        chat.say("Done.");
+        chat.end(1_000);
+    }
+    let all = chat.state.clone();
+    let mut before = Document::new(&all);
+    let restart = |position: &Position| {
+        let saved = serde_json::to_string(position).unwrap();
+        let position: Position = serde_json::from_str(&saved).unwrap();
+        let mut chat = Chat::default();
+        chat.state.clone_from(&all);
+        chat.forget_older(1);
+        let mut after = Document::new(&chat.state);
+        while after.find_position(&position).is_none() {
+            assert!(after.older_cursor().is_some());
+            chat.load_older(1);
+            after.update(&chat.state);
+        }
+        let (row, share) = after.find_position(&position).unwrap();
+        (show_row(&after.rows()[row]), share)
+    };
+    for row in 0..before.rows().len() {
+        let position = before.position(row, 0.25).unwrap();
+        assert_eq!(before.find_position(&position), Some((row, 0.25)));
+        assert_eq!(restart(&position), (show_row(&before.rows()[row]), 0.25));
+    }
+
+    // What was open isn't any more, so it's at the line that stands for it.
+    let is_group = |row: &Row| show_row(row).contains("group");
+    let group = before.rows().iter().rposition(is_group).unwrap();
+    let closed = show_row(&before.rows()[group]);
+    before.toggle(before.rows()[group].key);
+    before.toggle(before.rows()[group + 2].key);
+    let expected = [
+        ".  > Done: Run a 100 ms",
+        ".  v Done: Run b 100 ms",
+        ",    detail b",
+        ",    detail text",
+    ];
+    for (row, expected) in (group + 1..).zip(expected) {
+        assert_eq!(show_row(&before.rows()[row]), expected);
+        let position = before.position(row, 0.25).unwrap();
+        assert_eq!(restart(&position), (closed.clone(), 0.0));
+    }
+
+    let gone = before.position(0, 0.0).unwrap();
+    chat.state.turns.remove(0);
+    assert_eq!(Document::new(&chat.state).find_position(&gone), None);
+    assert_eq!(before.position(1_000, 0.0), None);
+}
+
 /// Repeatable random numbers.
 struct Random(u64);
 

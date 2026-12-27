@@ -4273,6 +4273,7 @@ dependencies = [
  "kedge-highlight",
  "kedge-link",
  "pulldown-cmark",
+ "serde",
  "serde_json",
  "similar 3.3.0",
  "tempfile",

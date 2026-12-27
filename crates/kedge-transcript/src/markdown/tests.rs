@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use super::*;
+use crate::link::{Link, Target};
 
 /// All blocks, in a form that's easy to compare: what they're in, what they are, and their text
 /// with its styles.
@@ -321,12 +322,20 @@ fn a_link_leads_where_the_writer_wanted() {
     ] {
         let markdown = Markdown::new(text, true);
         let links = markdown.blocks()[0].text().unwrap().links();
-        let links = links.iter().map(|link| match link.title.is_empty() {
-            true => link.target.describe(),
-            false => format!("{} – {}", link.target.describe(), link.title),
-        });
-        assert_eq!(links.collect::<Vec<_>>(), expected, "{text}");
+        let links: Vec<String> = links.iter().map(Link::label).collect();
+        assert_eq!(links, expected, "{text}");
     }
+
+    // Nobody reads all of that, and it could push something else out of sight.
+    let address = format!("https://a.b/{}", "c".repeat(9_000));
+    let long = format!("[]({address} \"{}\")", "d".repeat(9_000));
+    let markdown = Markdown::new(&long, true);
+    let text = markdown.blocks()[0].text().unwrap();
+    let start = format!("{}…", &address[..300]);
+    assert_eq!(text.text(), start);
+    let link = &text.links()[0];
+    assert_eq!(link.label(), format!("{start} – {}…", "d".repeat(300)));
+    assert_eq!(link.target, Target::Address(address));
 }
 
 #[test]
@@ -383,6 +392,7 @@ fn no_text_takes_much_longer_than_others() {
         format!("{}{}", fill("_a "), fill("a* ")),
         fill("http://a.b\n"),
         fill("[a](b)"),
+        format!("[{}](b)", fill("![a](b)")),
         fill("[a]"),
         format!("```\n{}", fill("a")),
     ] {

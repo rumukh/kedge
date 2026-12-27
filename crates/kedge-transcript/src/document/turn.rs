@@ -310,7 +310,7 @@ impl Turn {
         }
 
         let (place, content) = match &self.seen {
-            None => (Place::Working, self.working(around.activity.as_deref())),
+            None => (Place::Working, self.working(around)),
             Some(seen) => (Place::Footer, self.footer(seen, &around.models)),
         };
         let key = Key {
@@ -404,14 +404,15 @@ impl Turn {
         pieces.collect()
     }
 
-    fn working(&self, activity: Option<&str>) -> Option<Content> {
+    fn working(&self, around: &Around) -> Option<Content> {
         let (is_stopping, problem) = Sent::progress(&self.stop, Wish::Stop);
         Some(Content::Working(Working {
             turn: self.id.clone(),
-            activity: activity.map(safe::title),
+            activity: around.activity.as_deref().map(safe::title),
             since: self.since,
             asks: self.question().is_some(),
             is_stopping,
+            has_stop: !around.hides_stop,
             problem,
         }))
     }

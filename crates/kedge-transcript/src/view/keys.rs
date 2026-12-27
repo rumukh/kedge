@@ -122,8 +122,10 @@ impl Transcript {
         let rows = self.document.rows();
         let Some(index) = self.document.find(key) else {
             let row = &rows[self.document.nearest(key)?];
-            let spots = spots(&row.content);
-            return Some((row.key, spots.first().copied().unwrap_or(Spot::Toggle)));
+            let mut spots = spots(&row.content).into_iter();
+            // It could be another question, and nobody wants to answer that by accident.
+            let spot = spots.find(|spot| matches!(spot, Spot::Toggle | Spot::Link(_)));
+            return Some((row.key, spot.unwrap_or(Spot::Toggle)));
         };
         let spots = spots(&rows[index].content);
         if spots.contains(&spot) {

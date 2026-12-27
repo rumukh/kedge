@@ -11,9 +11,22 @@ pub struct Link {
     /// The part of the text that can be clicked.
     pub shown: Range<usize>,
     pub target: Target,
-    /// Something that the writer wants to say about it. It's often empty.
+    /// Something that the writer wants to say about it. It's often empty, and never long.
     pub title: String,
 }
+
+impl Link {
+    /// Where it leads, and what its writer says about it.
+    pub fn label(&self) -> String {
+        match &*self.title {
+            "" => self.target.short(),
+            title => format!("{} – {title}", self.target.short()),
+        }
+    }
+}
+
+/// How much is shown of an address, in characters. What matters is at its start.
+const LONGEST: usize = 300;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Target {
@@ -48,6 +61,11 @@ impl Target {
                 format!("{}{}", safe::code_line(path), line.unwrap_or_default())
             }
         }
+    }
+
+    /// The same, but only the start of something that's very long.
+    pub fn short(&self) -> String {
+        safe::short(&self.describe(), LONGEST).into_owned()
     }
 }
 
@@ -157,7 +175,7 @@ pub fn surprise(text: &str, target: &Target) -> Option<String> {
     let Target::Address(address) = target else {
         // `main.rs` could also be the name of a computer, but this can't be anything else.
         let is_address = |word: &str| after_scheme(word).is_some() || word.starts_with("www.");
-        return words(text).any(is_address).then(|| target.describe());
+        return words(text).any(is_address).then(|| target.short());
     };
     let url = Url::parse(address).ok()?;
     let is_mail = url.scheme() == "mailto";
@@ -304,6 +322,7 @@ fn without_punctuation(address: &str) -> &str {
     };
     address.trim_end_matches(is_outside)
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;

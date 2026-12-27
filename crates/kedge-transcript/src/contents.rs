@@ -172,6 +172,7 @@ fn whole_letters(bytes: &[u8]) -> &[u8] {
         _ => bytes,
     }
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;

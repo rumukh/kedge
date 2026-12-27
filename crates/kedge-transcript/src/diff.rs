@@ -173,6 +173,7 @@ fn shown_line(line: &str, shows_return: bool, shows_end: bool) -> String {
     };
     format!("{}{end}", safe::code_line(text))
 }
+
 impl Raw<'_> {
     fn gap() -> Self {
         Raw {
@@ -293,6 +294,7 @@ impl Open {
         })
     }
 }
+
 /// For each line, the part that's different in the line that belongs to it.
 fn changed_parts(lines: &[Raw]) -> Vec<Range<usize>> {
     let mut changed = vec![0..0; lines.len()];

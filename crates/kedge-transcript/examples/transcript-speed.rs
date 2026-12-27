@@ -56,8 +56,11 @@ mod speed {
         repeat(
             &mut stage,
             "A reply of 200 KB, 60 characters every 16 ms",
-            streaming,
+            |stage| streaming(stage, REPLY),
         );
+        repeat(&mut stage, "The same in a single paragraph", |stage| {
+            streaming(stage, "and it goes **on** and `on` ")
+        });
         repeat(&mut stage, "A turn with 600 calls", many_calls);
         repeat(&mut stage, "An output with 6,000 lines", long_output);
         repeat(&mut stage, "Moving in 3,000 turns", moving);
@@ -93,6 +96,7 @@ mod speed {
             );
         }
     }
+
     /// A window that shows one of several transcripts, as the app does.
     struct Stage {
         cx: HeadlessAppContext,
@@ -139,6 +143,10 @@ mod speed {
 
         fn open(&mut self, chat: Chat) -> Open {
             let document = Document::new(&chat.state);
+            self.open_prepared(chat, document)
+        }
+
+        fn open_prepared(&mut self, chat: Chat, document: Document) -> Open {
             let chat = Rc::new(RefCell::new(chat));
             let source = chat.clone();
             let source: view::Source = Rc::new(move |_, see| see(&source.borrow().state));
@@ -203,6 +211,7 @@ mod speed {
         run();
         start.elapsed()
     }
+
     const REPLY: &str = "I looked at `Cache::insert`, and it **never removes** anything. So the \
         map grows with each request, and after a day it has about two gigabytes. There are three \
         ways to change that, and the second one is the simplest:\n\n\
@@ -276,13 +285,21 @@ mod speed {
                 time(|| stage.show(&open))
             },
         );
-        let (first, second) = (stage.open(all), stage.open(chat(3_000, 10)));
-        measure(&mut times, "Show 3,000 turns for the first time", 2, |at| {
-            let open = [&first, &second][at];
-            time(|| stage.show(open))
+        let mut opened = Vec::new();
+        let mut prepared = [all, chat(3_000, 10)].map(Some);
+        measure(&mut times, "Open 3,000 prepared turns", 2, |at| {
+            let chat = prepared[at].take().unwrap();
+            let document = Document::new(&chat.state);
+            time(|| {
+                opened.push(stage.open_prepared(chat, document));
+                stage.show(&opened[at]);
+            })
         });
+        let [first, second] = &opened[..] else {
+            unreachable!()
+        };
         measure(&mut times, "Switch between two of them", 200, |at| {
-            let open = [&first, &second][at % 2];
+            let open = [first, second][at % 2];
             time(|| stage.show(open))
         });
         measure(
@@ -294,14 +311,14 @@ mod speed {
         times
     }
 
-    fn streaming(stage: &mut Stage) -> Times {
+    fn streaming(stage: &mut Stage, reply: &str) -> Times {
         let mut times = Times::new();
-        let mut chat = chat(300, 10);
+        let mut chat = chat(3_000, 10);
         chat.prompt("Write a lot.");
         let part = chat.say("");
         let open = stage.open(chat);
         stage.show(&open);
-        let text = REPLY.repeat(200_000 / REPLY.len());
+        let text = reply.repeat(200_000 / reply.len());
         let chars: Vec<char> = text.chars().collect();
         let pieces: Vec<String> = chars
             .chunks(60)
@@ -333,7 +350,7 @@ mod speed {
 
     fn many_calls(stage: &mut Stage) -> Times {
         let mut times = Times::new();
-        let mut chat = chat(300, 10);
+        let mut chat = chat(3_000, 10);
         chat.prompt("Do a lot.");
         for _ in 0..150 {
             chat.command("cargo test --workspace", &output(30), 0, 4_100);

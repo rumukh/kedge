@@ -231,19 +231,17 @@ impl RowView {
 
     fn content(&self) -> AnyElement {
         match &*self.row.content {
-            Content::Older(older) => self.older(older).into_any_element(),
-            Content::Prompt(prompt) => self.prompt(prompt).into_any_element(),
-            Content::Block { block, is_thought } => {
-                self.block(block, *is_thought).into_any_element()
-            }
-            Content::Line(line) => self.line(line).into_any_element(),
-            Content::Detail(detail) => self.detail(detail).into_any_element(),
-            Content::Question(question) => self.question(question).into_any_element(),
-            Content::Choice(choice) => self.choice(choice).into_any_element(),
-            Content::Note(note) => self.note(note).into_any_element(),
-            Content::Failure(failure) => self.failure(failure).into_any_element(),
-            Content::Footer(footer) => self.footer(footer).into_any_element(),
-            Content::Working(working) => self.working(working).into_any_element(),
+            Content::Older(older) => grown(self.older(older)),
+            Content::Prompt(prompt) => grown(self.prompt(prompt)),
+            Content::Block { block, is_thought } => grown(self.block(block, *is_thought)),
+            Content::Line(line) => grown(self.line(line)),
+            Content::Detail(detail) => grown(self.detail(detail)),
+            Content::Question(question) => grown(self.question(question)),
+            Content::Choice(choice) => grown(self.choice(choice)),
+            Content::Note(note) => grown(self.note(note)),
+            Content::Failure(failure) => grown(self.failure(failure)),
+            Content::Footer(footer) => grown(self.footer(footer)),
+            Content::Working(working) => grown(self.working(working)),
         }
     }
 
@@ -361,11 +359,10 @@ impl RowView {
                 self.code_box(text, info, code.is_first, code.is_last)
             }
             Kind::Table(table) => self.table(table, block),
-            Kind::Rule => div()
-                .w_full()
-                .h(px(1.0))
-                .my(self.palette().space(0.4))
-                .bg(self.palette().border),
+            Kind::Rule => {
+                let line = div().w_full().h(px(1.0)).bg(self.palette().border);
+                div().w_full().py(self.palette().space(0.4)).child(line)
+            }
         };
         self.nested(block, content, line)
     }
@@ -376,18 +373,16 @@ impl RowView {
         let mut row = content;
         let mut markers = Some(&block.markers).filter(|markers| !markers.is_empty());
         // The space above it is inside of what also contains the row above.
-        let spaced = |row: Div| div().w_full().pt(self.space()).child(row);
+        let spaced = |row: Div| filled(div().w_full().pt(self.space()), row);
         for (depth, nest) in block.nest.iter().enumerate().rev() {
             if depth + 1 == block.shared {
                 row = spaced(row);
             }
             row = match nest {
-                Nest::Quote => div()
-                    .w_full()
-                    .pl(palette.space(0.8))
-                    .border_l_2()
-                    .border_color(palette.border)
-                    .child(row),
+                Nest::Quote => {
+                    let quote = div().w_full().pl(palette.space(0.8));
+                    filled(quote.border_l_2().border_color(palette.border), row)
+                }
                 Nest::List => {
                     let marker = markers.take().map(|markers| {
                         let markers = markers.iter().map(|marker| self.marker(*marker, line));
@@ -401,12 +396,8 @@ impl RowView {
                             .gap(palette.space(0.2))
                             .children(markers)
                     });
-                    div()
-                        .w_full()
-                        .relative()
-                        .pl(self.indent())
-                        .children(marker)
-                        .child(row)
+                    let item = div().w_full().relative().pl(self.indent());
+                    filled(item.children(marker), row)
                 }
             };
         }
@@ -663,13 +654,7 @@ impl RowView {
         match detail {
             Detail::Caption(text) => self.text(text, Class::Small),
             Detail::Note(text) => self.text(text, Class::Small),
-            Detail::Problem(text) => {
-                let look = Look {
-                    color: palette.warning,
-                    ..self.look(Class::Small)
-                };
-                self.text_with(text, look)
-            }
+            Detail::Problem(text) => self.remark(Icon::Warning, palette.warning, text),
             Detail::Code {
                 text,
                 role,
@@ -731,6 +716,7 @@ impl RowView {
         });
         let gutter = Gutter {
             lines: lines.collect(),
+            goes_on: !is_last,
             look: Look {
                 color: palette.muted,
                 ..look.clone()
@@ -800,10 +786,15 @@ impl RowView {
             }
             (None, Known::All, _) => "",
         };
-        let allow = Button::new("allow").label("Allow").primary();
+        let allow = Button::new("allow").label("Allow");
+        let allow = match choice.known {
+            Known::All | Known::Coming => allow.primary(),
+            // It shouldn't be the first thing to do.
+            Known::Failed | Known::Hidden => allow.outline(),
+        };
         let deny = Button::new("deny").label("Deny").outline();
         let load = (choice.is_open() && choice.known == Known::Failed).then(|| {
-            let button = Button::new("load").label("Load it again").outline();
+            let button = Button::new("load").label("Load it again").primary();
             self.button(button, Spot::Load, true)
         });
         div()
@@ -841,20 +832,7 @@ impl RowView {
             Tone::Quiet => (Icon::Info, palette.muted),
             Tone::Border | Tone::Warning => (Icon::Warning, palette.warning),
         };
-        let look = self.look(Class::Small);
-        let place = div().h(look.line).flex().items_center();
-        let text = div()
-            .w_full()
-            .flex()
-            .gap(palette.space(0.5))
-            .px(palette.space(0.35))
-            .child(place.child(self.icon(icon, color)))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .child(self.text_with(&note.text, look)),
-            );
+        let text = self.remark(icon, color, &note.text).px(palette.space(0.35));
         match note.tone {
             // Everything above the line is what the model doesn't see any more.
             Tone::Border => div()
@@ -865,6 +843,22 @@ impl RowView {
                 .child(text),
             Tone::Quiet | Tone::Warning => text,
         }
+    }
+
+    /// A small text with a sign that says how important it is.
+    fn remark(&self, icon: Icon, color: Hsla, text: &Rich) -> Div {
+        let line = self.look(Class::Small).line;
+        let place = div().h(line).flex().items_center();
+        let text = div()
+            .flex_1()
+            .min_w_0()
+            .child(self.text(text, Class::Small));
+        div()
+            .w_full()
+            .flex()
+            .gap(self.palette().space(0.5))
+            .child(place.child(self.icon(icon, color)))
+            .child(text)
     }
 
     fn failure(&self, failure: &Failure) -> Div {
@@ -967,7 +961,9 @@ impl RowView {
             .child(self.icon(Icon::Dot, color))
             .child(self.label(text, Class::Small))
             .children(time.map(|time| self.label(time, Class::Small)))
-            .child(self.button(stop, Spot::Stop, !working.is_stopping))
+            .when(working.has_stop, |row| {
+                row.child(self.button(stop, Spot::Stop, !working.is_stopping))
+            })
             .children(problem)
     }
 }
@@ -979,7 +975,9 @@ impl Render for RowView {
         let palette = self.palette();
         let (space, content) = (self.space(), self.content());
         let row = div()
-            .w_full()
+            .size_full()
+            .flex()
+            .flex_col()
             .pl(palette.space(1.5) * f32::from(self.row.level));
         if let Content::Block { .. } = &*self.row.content {
             // It has its space already.
@@ -995,6 +993,9 @@ impl Render for RowView {
         row.when(is_first, |row| row.pt(space)).child(
             div()
                 .w_full()
+                .flex_grow_1()
+                .flex()
+                .flex_col()
                 .px(inside)
                 .pt(if is_first { inside } else { space })
                 .bg(palette.warning.opacity(0.07))
@@ -1009,6 +1010,18 @@ impl Render for RowView {
                 .child(content),
         )
     }
+}
+
+/// Rows have whole pixels of the screen, and what's in them often hasn't. So a row can be a bit
+/// higher than what's in it, and that has to grow then. Otherwise, there would be a thin line
+/// between the rows of a box or a frame.
+fn grown(content: impl Styled + IntoElement) -> AnyElement {
+    content.flex_grow_1().into_any_element()
+}
+
+/// The same for something inside of something else.
+fn filled(outside: Div, inside: Div) -> Div {
+    outside.flex().flex_col().child(inside.flex_grow_1())
 }
 
 fn sized(look: &Look) -> Div {
