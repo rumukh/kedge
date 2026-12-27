@@ -47,12 +47,7 @@ fn new_session(number: u128) -> NewSession {
         id: session_id(number),
         title: format!("Session {number}"),
         folder: "somewhere".into(),
-        model: ModelChoice {
-            model: "m".into(),
-            effort: None,
-            max_input_tokens: 0,
-            accepts_images: true,
-        },
+        model: ModelChoice::unknown("m"),
     }
 }
 

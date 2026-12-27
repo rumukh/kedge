@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::{
+    context,
     input::{Delivery, ModelChoice, Prompt},
     output::DoneCall,
     record::{CallEnd, CallEnded, Failure, FailureKind, NoteReason, Record, Stretch, TurnEnd},
@@ -97,6 +98,9 @@ pub(super) struct Trouble {
     /// How often the server said that the input is too long.
     #[serde(default)]
     pub too_long: u32,
+    /// How large it was the first time, in tokens.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rejected: Option<u64>,
     /// The next stretch has to do without everything the server may have disliked.
     #[serde(default)]
     pub repair: bool,
@@ -186,8 +190,10 @@ pub(super) struct Head {
 }
 
 /// The size of a request, as the server counted it.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(super) struct Measured {
+    /// Others count in another way, and don't have the request in their cache.
+    pub model: String,
     pub input: u64,
     /// Including the reply.
     pub tokens: u64,
@@ -366,11 +372,15 @@ impl State {
                 retry_at,
                 usage,
             } => {
+                let size = context::size(self);
                 let trouble = &mut self.carried.trouble;
                 trouble.failures += 1;
                 trouble.wait = retry_at.map(|until| Wait { since: at, until });
                 match failure.kind {
-                    FailureKind::InputTooLong => trouble.too_long += 1,
+                    FailureKind::InputTooLong => {
+                        trouble.too_long += 1;
+                        trouble.rejected.get_or_insert(size);
+                    }
                     // The same request would only be rejected again.
                     FailureKind::Rejected => trouble.repair = true,
                     _ => {}
@@ -595,6 +605,7 @@ impl State {
         // No request is empty, so zero means that the server doesn't know.
         if usage.input > 0 {
             self.measured = Some(Measured {
+                model: reply.model.clone(),
                 input: usage.input,
                 tokens: usage.input + if kept { usage.output } else { 0 },
                 sent,
@@ -693,7 +704,7 @@ impl State {
             })),
             "history": self.history.iter().map(serde_json::to_string)
                 .collect::<Result<Vec<_>, _>>().unwrap_or_default(),
-            "measured": self.measured.map(|measured| format!("{measured:?}")),
+            "measured": self.measured.as_ref().map(|measured| format!("{measured:?}")),
             "refused": self.refused.as_ref().map(|refused| format!("{refused:?}")),
             "calls": self.calls.iter().map(|call| format!("{call:?}")).collect::<Vec<_>>(),
             "fresh": format!("{:?}", self.fresh),

@@ -106,12 +106,7 @@ fn serve(store: &Store, number: usize, folder: &Path, prompts: &Receiver<String>
             id,
             title: "Kill me".into(),
             folder: "somewhere".into(),
-            model: ModelChoice {
-                model: "m".into(),
-                effort: None,
-                max_input_tokens: 0,
-                accepts_images: true,
-            },
+            model: ModelChoice::unknown("m"),
         };
         store.create(new, setup(), now()).unwrap()
     };

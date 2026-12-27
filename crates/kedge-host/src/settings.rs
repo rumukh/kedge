@@ -9,7 +9,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-use kedge_core::{agent::ModelChoice, model::ModelInfo};
+use kedge_core::{
+    agent::ModelChoice,
+    model::{ModelInfo, PriceStep},
+};
 #[cfg(test)]
 use kedge_link::files::real_path;
 use kedge_link::place::SETTINGS;
@@ -60,6 +63,11 @@ pub struct Memory {
     pub trusted_folders: Vec<PathBuf>,
     /// The model for new sessions.
     pub model: Option<ModelChoice>,
+    /// Whether the user wanted a [long context](ModelChoice::long_context) the last time that there
+    /// was a choice. Counts for new sessions and for those that don't know.
+    pub long_context: Option<bool>,
+    /// The same for Copilot. It counts until the user has chosen in Kedge.
+    pub copilot_long_context: Option<bool>,
     /// The last known models, so that everything works at once after a start, even offline.
     #[serde(with = "models")]
     pub models: Vec<ModelInfo>,
@@ -136,14 +144,9 @@ impl Remembered {
         (!memory.models.is_empty()).then(|| models.any(|info| info.id == id))
     }
 
-    /// The same choice with what the model can do now. `None` if there's no such model.
+    /// See [`Memory::choose_again`].
     pub fn choose_again(&self, choice: &ModelChoice) -> Option<ModelChoice> {
-        let memory = self.lock();
-        let mut models = memory.models.iter();
-        let info = models.find(|info| info.id == choice.model)?;
-        let effort = choice.effort.clone();
-        let effort = effort.filter(|effort| info.efforts.contains(effort));
-        Some(ModelChoice::new(info, effort))
+        self.lock().choose_again(choice)
     }
 
     /// Whether the user trusts this folder or one above it. It has to be written like the ones
@@ -154,6 +157,40 @@ impl Remembered {
 }
 
 impl Memory {
+    /// What counts where nobody has said how long a conversation may get.
+    pub fn long_context(&self) -> Option<bool> {
+        self.long_context.or(self.copilot_long_context)
+    }
+
+    /// The same choice with what's known about the model now. `None` if there's no such model.
+    pub fn choose_again(&self, choice: &ModelChoice) -> Option<ModelChoice> {
+        let mut models = self.models.iter();
+        let info = models.find(|info| info.id == choice.model)?;
+        let effort = choice.effort.clone();
+        let effort = effort.filter(|effort| info.efforts.contains(effort));
+        let mut choice = ModelChoice::new(info, effort, choice.long_context);
+        if choice.has_long_context() {
+            choice.long_context = choice.long_context.or(self.long_context());
+        }
+        Some(choice)
+    }
+
+    /// The model for the next new session. If the last one doesn't exist any more, it's the first of
+    /// the list.
+    pub fn next_model(&self) -> Option<ModelChoice> {
+        let last = self.model.clone().map(|last| ModelChoice {
+            long_context: None,
+            ..last
+        });
+        if self.models.is_empty() {
+            // Nobody knows yet whether it still exists.
+            return last;
+        }
+        let first = || Some(ModelChoice::new(self.models.first()?, None, None));
+        let again = |choice: ModelChoice| self.choose_again(&choice);
+        last.and_then(again).or_else(|| again(first()?))
+    }
+
     /// The folder because of which the user trusts this one. If there are several, the topmost.
     pub fn trusted_folder(&self, folder: &Path) -> Option<&PathBuf> {
         let trusted = self.trusted_folders.iter();
@@ -222,6 +259,8 @@ mod models {
         max_output_tokens: u64,
         efforts: Vec<String>,
         accepts_images: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        price_step: Option<PriceStep>,
     }
 
     #[derive(Serialize, Deserialize)]
@@ -254,6 +293,11 @@ mod tests {
             max_output_tokens: 2,
             efforts: vec!["low".into()],
             accepts_images: true,
+            price_step: Some(PriceStep {
+                tokens: 1,
+                input: 2.0,
+                output: 1.5,
+            }),
         };
         let remembered = Remembered::open(folder.path()).unwrap();
         assert!(!remembered.is_trusted(&trusted));

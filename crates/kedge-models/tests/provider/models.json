@@ -70,7 +70,24 @@
    ],
    "vendor": "Anthropic",
    "modelPickerCategory": "powerful",
-   "modelPickerPriceCategory": "high"
+   "modelPickerPriceCategory": "high",
+   "billing": {
+    "tokenPrices": {
+     "inputPrice": 400,
+     "outputPrice": 2000,
+     "cacheReadPrice": 20,
+     "cacheWritePrice": 500,
+     "batchSize": 1000000,
+     "maxPromptTokens": 200000,
+     "longContext": {
+      "inputPrice": 400,
+      "outputPrice": 2000,
+      "cacheReadPrice": 20,
+      "cacheWritePrice": 500,
+      "maxPromptTokens": 1000000
+     }
+    }
+   }
   },
   {
    "id": "claude-haiku-4.5",
@@ -117,7 +134,16 @@
    },
    "vendor": "Anthropic",
    "modelPickerCategory": "lightweight",
-   "modelPickerPriceCategory": "low"
+   "modelPickerPriceCategory": "low",
+   "billing": {
+    "tokenPrices": {
+     "inputPrice": 100,
+     "outputPrice": 500,
+     "cacheReadPrice": 10,
+     "cacheWritePrice": 125,
+     "batchSize": 1000000
+    }
+   }
   },
   {
    "id": "gpt-6-luna",
@@ -180,7 +206,24 @@
    ],
    "vendor": "OpenAI",
    "modelPickerCategory": "lightweight",
-   "modelPickerPriceCategory": "low"
+   "modelPickerPriceCategory": "low",
+   "billing": {
+    "tokenPrices": {
+     "inputPrice": 100,
+     "outputPrice": 600,
+     "cacheReadPrice": 10,
+     "cacheWritePrice": 0,
+     "batchSize": 1000000,
+     "maxPromptTokens": 272000,
+     "longContext": {
+      "inputPrice": 200,
+      "outputPrice": 900.0,
+      "cacheReadPrice": 20,
+      "cacheWritePrice": 0,
+      "maxPromptTokens": 872000
+     }
+    }
+   }
   },
   {
    "id": "gemini-4-neon",
@@ -236,7 +279,24 @@
    ],
    "vendor": "Google",
    "modelPickerCategory": "versatile",
-   "modelPickerPriceCategory": "medium"
+   "modelPickerPriceCategory": "medium",
+   "billing": {
+    "tokenPrices": {
+     "inputPrice": 200,
+     "outputPrice": 1200,
+     "cacheReadPrice": 20,
+     "cacheWritePrice": 0,
+     "batchSize": 1000000,
+     "maxPromptTokens": 200000,
+     "longContext": {
+      "inputPrice": 200,
+      "outputPrice": 1200,
+      "cacheReadPrice": 20,
+      "cacheWritePrice": 0,
+      "maxPromptTokens": 983040
+     }
+    }
+   }
   },
   {
    "id": "claude-turned-off",

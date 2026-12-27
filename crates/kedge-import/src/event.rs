@@ -198,6 +198,8 @@ data! {
     Start {
         selected_model: Option<String>,
         reasoning_effort: Option<String>,
+        /// `default` or `long_context`.
+        context_tier: Option<String>,
         context: Context,
     }
 }
@@ -211,6 +213,8 @@ data! {
     ModelChange {
         new_model: Option<String>,
         reasoning_effort: Option<String>,
+        /// See [`Start`].
+        context_tier: Option<String>,
     }
 }
 

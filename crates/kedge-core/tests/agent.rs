@@ -49,10 +49,8 @@ fn setup() -> Setup {
 
 fn model(name: &str) -> ModelChoice {
     ModelChoice {
-        model: name.into(),
-        effort: None,
         max_input_tokens: 1_000_000,
-        accepts_images: true,
+        ..ModelChoice::unknown(name)
     }
 }
 

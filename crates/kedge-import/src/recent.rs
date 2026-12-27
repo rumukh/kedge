@@ -23,6 +23,7 @@ use memchr::memmem;
 
 use crate::{
     ImportError,
+    choice::{self, Choice},
     convert::{self, About, Converter, Output, State, starts_turn},
     event::{AssistantMessage, BinaryAsset, Event, mend},
     import::Task,
@@ -134,10 +135,10 @@ impl End {
         if !is_chosen {
             let until = until.min(Instant::now() + limits.choosing);
             let below = end.beginning.as_ref();
-            end.choice = tail.find_before(below, &CHOICES, chooses_model, until)?;
+            end.choice = tail.find_before(below, &choice::STARTS, chooses_model, until)?;
             if end.choice.is_none() {
                 // If there wasn't enough time, it's probably still as it was at the start.
-                end.choice = tail.find_at_start(&CHOICES, chooses_model)?;
+                end.choice = tail.find_at_start(&choice::STARTS, chooses_model)?;
             }
         }
         Ok(end)
@@ -282,16 +283,8 @@ fn note(text: &str) -> UserMessage {
     }
 }
 
-/// What the lines start with that can choose the model.
-const CHOICES: [&str; 3] = [
-    "{\"type\":\"session.model_change\"",
-    "{\"type\":\"session.resume\"",
-    "{\"type\":\"session.start\"",
-];
-
 fn chooses_model(line: &[u8]) -> bool {
-    let is_it = |start: &&str| line.starts_with(start.as_bytes());
-    CHOICES.iter().any(is_it) && Event::read(line).is_ok_and(|event| convert::chooses_model(&event))
+    Choice::of_line(line).is_some()
 }
 
 fn is_asset(line: &[u8]) -> bool {

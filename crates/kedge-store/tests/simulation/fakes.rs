@@ -42,10 +42,8 @@ impl Rng {
 
 pub fn model_choice(number: u64) -> ModelChoice {
     ModelChoice {
-        model: format!("model-{number}"),
         effort: (number % 2 == 1).then(|| "high".into()),
-        max_input_tokens: 0,
-        accepts_images: true,
+        ..ModelChoice::unknown(format!("model-{number}"))
     }
 }
 
