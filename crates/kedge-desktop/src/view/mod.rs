@@ -5,8 +5,9 @@
 
 use gpui_kit::App;
 
-use crate::settings::Settings;
+use crate::{settings::Settings, store::Store};
 
+pub mod app;
 pub mod commands;
 pub mod files;
 pub mod frame;
@@ -17,9 +18,10 @@ pub mod look;
 pub mod notice;
 pub mod pane;
 pub mod start;
-mod windows;
+pub mod system;
 
 impl gpui_kit::Global for Settings {}
+impl gpui_kit::Global for Store {}
 
 /// Call this once, when the app starts. `is_test` keeps it away from the clipboard of whoever is
 /// using the computer.

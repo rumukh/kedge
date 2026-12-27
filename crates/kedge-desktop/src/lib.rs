@@ -14,6 +14,7 @@ pub mod link;
 pub mod message;
 pub mod sessions;
 pub mod settings;
+pub mod store;
 #[cfg(windows)]
 pub mod view;
 pub mod words;

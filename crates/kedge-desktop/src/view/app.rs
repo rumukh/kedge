@@ -1,0 +1,173 @@
+//! The start of the app.
+//!
+//! GPUI keeps the UI thread busy for a few hundred milliseconds while it starts, most of them in
+//! the graphics driver. In the meantime, other threads connect to the host and read everything
+//! that the window needs.
+
+use std::{io, path::PathBuf, thread, time::Duration};
+
+use gpui_kit::{
+    App, AppContext as _, AsyncApp, Bounds, Entity, QuitMode, Size, TitlebarOptions, WindowBounds,
+    WindowOptions, point, px, size,
+};
+use kedge_link::{
+    client::{HostProgram, LONGEST_SILENCE, Options},
+    place::Place,
+};
+
+use super::{frame::Frame, hosts::Hosts, icon::Pictures, look::Fonts, system};
+use crate::{
+    host::Host,
+    key::HostId,
+    link::Engine,
+    store::{self, Loaded, Store},
+};
+
+/// The size of the window when the app is started for the first time.
+const FIRST_SIZE: (f32, f32) = (1_280.0, 860.0);
+const SMALLEST_SIZE: (f32, f32) = (560.0, 400.0);
+
+/// At the end, everything is written within a moment. If the disk doesn't answer for so long, it
+/// never will.
+const LONGEST_END: Duration = Duration::from_secs(5);
+
+/// What the app needs to know before it starts.
+pub struct Start {
+    pub place: Place,
+    /// `None` only waits for a host that somebody else starts.
+    pub host: Option<HostProgram>,
+    /// Keeps it away from the clipboard and the screen of whoever is using the computer.
+    pub is_test: bool,
+}
+
+/// Everything that belongs to a running app.
+#[derive(Clone)]
+pub struct Running {
+    pub hosts: Entity<Hosts>,
+    pub frame: Entity<Frame>,
+    pub window: gpui_kit::AnyWindowHandle,
+}
+
+/// Runs until the user closes the window. `then` is called once it's there.
+pub fn run(start: Start, then: impl FnOnce(Running, &mut AsyncApp) + 'static) -> io::Result<()> {
+    system::raise_priority();
+    let folder = folder(&start.place);
+    let reading = {
+        let folder = folder.clone();
+        thread::spawn(move || (store::load(&folder), Fonts::find()))
+    };
+    let engine = Engine::start()?;
+    let (link, updates) = engine.connect(Options {
+        place: start.place,
+        name: "kedge-desktop".into(),
+        version: env!("CARGO_PKG_VERSION").into(),
+        host: start.host,
+        longest_silence: LONGEST_SILENCE,
+    });
+    let application = gpui_kit::application()
+        .with_assets(Pictures)
+        .with_quit_mode(QuitMode::LastWindowClosed);
+    let store = Store::new(folder)?;
+    let writer = store.clone();
+    let is_test = start.is_test;
+    application.run(move |cx| {
+        let (loaded, fonts) = reading.join().unwrap_or_else(|_| {
+            // It has already written into the log why.
+            (Loaded::default(), Fonts::find())
+        });
+        super::init(loaded.settings.clone(), fonts, is_test, cx);
+        cx.set_global(store);
+        let hosts = cx.new(|_| Hosts::new(Host::new(HostId::here(), link)));
+        hosts.update(cx, |hosts, cx| hosts.follow(HostId::here(), updates, cx));
+        open(hosts, loaded, then, cx);
+    });
+    // The window is gone, and everything is given to the store. Now it goes to the disk.
+    let written = writer.written();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()?;
+    let end = runtime.block_on(async { tokio::time::timeout(LONGEST_END, written).await });
+    if end.is_err() {
+        tracing::error!("not everything could be saved at the end");
+    }
+    engine.stop();
+    Ok(())
+}
+
+/// Where the app keeps what only it knows.
+pub fn folder(place: &Place) -> PathBuf {
+    place.folder.join("desktop")
+}
+
+fn open(
+    hosts: Entity<Hosts>,
+    loaded: Loaded,
+    then: impl FnOnce(Running, &mut AsyncApp) + 'static,
+    cx: &mut App,
+) {
+    let options = WindowOptions {
+        window_bounds: Some(bounds(loaded.state.window, cx)),
+        window_min_size: Some(size(px(SMALLEST_SIZE.0), px(SMALLEST_SIZE.1))),
+        titlebar: Some(TitlebarOptions {
+            title: Some("Kedge".into()),
+            appears_transparent: true,
+            traffic_light_position: None,
+        }),
+        app_id: Some("Kedge".into()),
+        ..WindowOptions::default()
+    };
+    let known = hosts.clone();
+    let opening = gpui_kit::open_window(options, cx, move |window, cx| {
+        let frame = cx.new(|cx| Frame::new(hosts, window, cx));
+        frame.update(cx, |frame, cx| frame.restore(loaded, window, cx));
+        let closing = frame.downgrade();
+        window.on_window_should_close(cx, move |_, cx| {
+            let _ = closing.update(cx, |frame, cx| frame.save_all(cx));
+            true
+        });
+        frame
+    });
+    cx.spawn(async move |cx| match opening.await {
+        Ok((window, frame)) => {
+            let hosts = known;
+            let running = Running {
+                hosts,
+                frame,
+                window,
+            };
+            then(running, cx);
+        }
+        Err(error) => {
+            tracing::error!("can't open a window: {error:#}");
+            cx.update(|cx| cx.quit());
+        }
+    })
+    .detach();
+}
+
+/// Where the window was the last time, if there's still a screen.
+fn bounds(place: Option<store::Place>, cx: &App) -> WindowBounds {
+    let displays: Vec<Bounds<_>> = cx.displays().iter().map(|it| it.bounds()).collect();
+    let is_there = |place: &store::Place| {
+        // The user has to be able to get hold of it.
+        let handle = point(px(place.x + place.width / 2.0), px(place.y + 20.0));
+        displays.iter().any(|display| display.contains(&handle))
+    };
+    match place.filter(is_there) {
+        Some(place) => {
+            let bounds = Bounds {
+                origin: point(px(place.x), px(place.y)),
+                size: size(px(place.width), px(place.height)),
+            };
+            match place.is_maximized {
+                true => WindowBounds::Maximized(bounds),
+                false => WindowBounds::Windowed(bounds),
+            }
+        }
+        None => {
+            let (width, height) = FIRST_SIZE;
+            let size: Size<_> = size(px(width), px(height));
+            WindowBounds::Windowed(Bounds::centered(None, size, cx))
+        }
+    }
+}

@@ -111,6 +111,11 @@ impl Engine {
         Ok(Self { runtime })
     }
 
+    /// Ends all connections without waiting for anything.
+    pub fn stop(self) {
+        self.runtime.shutdown_background();
+    }
+
     /// Goes on trying for as long as somebody takes the updates.
     pub fn connect(&self, options: Options) -> (Link, UnboundedReceiver<Update>) {
         let (updates, received) = unbounded_channel();

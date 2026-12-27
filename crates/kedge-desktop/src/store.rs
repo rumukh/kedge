@@ -1,0 +1,603 @@
+//! What only the app knows, on the disk: settings, drafts, and what the window looked like.
+//!
+//! One thread writes everything, and only the newest state of each file. Each file is written anew
+//! and then takes the place of the old one, so there's never half of one.
+
+use std::{
+    collections::{BTreeMap, HashSet},
+    fs, io,
+    io::Write as _,
+    path::{Path, PathBuf},
+    sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError},
+    thread::{self, JoinHandle},
+    time::Duration,
+};
+
+use ahp_types::{common::Uri, state::ModelSelection};
+use bytes::Bytes;
+use kedge_core::{blob::BlobId, id::PromptId};
+use kedge_editor::{Draft, Image};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use tokio::sync::{oneshot, watch};
+
+use crate::{host::Skill, key::SessionKey, sessions::By, settings::Settings};
+
+const SETTINGS: &str = "settings.json";
+const STATE: &str = "window.json";
+const DRAFTS: &str = "drafts";
+const IMAGES: &str = "images";
+
+/// How long to wait before writing again what couldn't be written.
+const PAUSE: Duration = Duration::from_secs(1);
+
+/// The skills of so many folders are remembered.
+const MOST_FOLDERS: usize = 100;
+
+/// What the window looked like.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct State {
+    pub window: Option<Place>,
+    pub list: List,
+    /// The session that was on the screen, and its chat.
+    pub shown: Option<(SessionKey, Uri)>,
+    /// The skills that agents had in a folder, for a session that doesn't exist yet. The latest
+    /// come last.
+    pub skills: Vec<(PathBuf, Vec<Skill>)>,
+}
+
+/// Where the window was, as GPUI measures it.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Place {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+    #[serde(default)]
+    pub is_maximized: bool,
+}
+
+/// The list of sessions.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct List {
+    pub is_open: bool,
+    pub width: f32,
+    pub by: By,
+    /// The groups that the user has closed.
+    pub closed: Vec<String>,
+}
+
+impl Default for List {
+    fn default() -> Self {
+        Self {
+            is_open: true,
+            width: 280.0,
+            by: By::default(),
+            closed: Vec::new(),
+        }
+    }
+}
+
+impl State {
+    pub fn learn_skills(&mut self, folder: &Path, skills: &[Skill]) {
+        self.skills.retain(|(known, _)| known != folder);
+        self.skills.push((folder.to_owned(), skills.to_vec()));
+        let surplus = self.skills.len().saturating_sub(MOST_FOLDERS);
+        self.skills.drain(..surplus);
+    }
+
+    pub fn skills_in(&self, folder: &Path) -> &[Skill] {
+        let mut known = self.skills.iter();
+        let known = known.find(|(known, _)| known == folder);
+        known.map_or(&[], |(_, skills)| skills)
+    }
+}
+
+/// What the user was writing in a chat.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Saved {
+    pub session: SessionKey,
+    pub chat: Uri,
+    #[serde(default)]
+    pub draft: Draft,
+    /// Prompts on their way to the host that the agent should get when it's done, not at once.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub later: Vec<PromptId>,
+    /// The session doesn't exist before its first prompt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start: Option<Start>,
+}
+
+/// What the user has chosen for a new session.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Start {
+    pub folder: Option<PathBuf>,
+    /// The user doesn't want to trust the folder.
+    pub has_declined: bool,
+    pub model: Option<ModelSelection>,
+}
+
+impl Saved {
+    /// Whether nothing would be lost without it.
+    pub fn is_empty(&self) -> bool {
+        self.draft.is_empty()
+    }
+
+    fn file(&self) -> String {
+        file(&self.session, &self.chat)
+    }
+}
+
+fn file(session: &SessionKey, chat: &str) -> String {
+    let name = session.file_name();
+    match chat == session.chat() {
+        true => format!("{name}.json"),
+        false => {
+            let chat = SessionKey::new(&session.host, chat).file_name();
+            format!("{name}.{chat}.json")
+        }
+    }
+}
+
+/// Everything that was there when the app was started.
+#[derive(Debug, Default)]
+pub struct Loaded {
+    pub settings: Settings,
+    pub state: State,
+    /// Without the content of their images, see [`load_images`].
+    pub drafts: Vec<Saved>,
+}
+
+/// Reads everything. Blocks.
+pub fn load(folder: &Path) -> Loaded {
+    let mut drafts = Vec::new();
+    for entry in fs::read_dir(folder.join(DRAFTS))
+        .into_iter()
+        .flatten()
+        .flatten()
+    {
+        let path = entry.path();
+        if path.extension().is_some_and(|it| it == "json")
+            && let Some(saved) = read::<Saved>(&path)
+        {
+            drafts.push(saved);
+        }
+    }
+    drafts.sort_by(|a, b| a.session.cmp(&b.session));
+    remove_old_images(folder, &drafts);
+    Loaded {
+        settings: read(&folder.join(SETTINGS)).unwrap_or_default(),
+        state: read(&folder.join(STATE)).unwrap_or_default(),
+        drafts,
+    }
+}
+
+/// Something that can't be read is put aside instead of being overwritten.
+fn read<T: DeserializeOwned>(path: &Path) -> Option<T> {
+    let json = match fs::read(path) {
+        Ok(json) => json,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return None,
+        Err(error) => {
+            tracing::error!("can't read {}: {error}", path.display());
+            return None;
+        }
+    };
+    // Editors on Windows like to write one of these.
+    let json = json.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&json);
+    match serde_json::from_slice(json) {
+        Ok(value) => Some(value),
+        Err(error) => {
+            tracing::error!("{} is damaged: {error}", path.display());
+            let _ = fs::rename(path, path.with_extension("damaged"));
+            None
+        }
+    }
+}
+
+fn remove_old_images(folder: &Path, drafts: &[Saved]) {
+    let used = drafts.iter().flat_map(|saved| saved.draft.images());
+    let used: HashSet<&str> = used.map(|image| image.blob.0.as_str()).collect();
+    for entry in fs::read_dir(folder.join(IMAGES))
+        .into_iter()
+        .flatten()
+        .flatten()
+    {
+        if entry
+            .file_name()
+            .to_str()
+            .is_none_or(|name| !used.contains(name))
+        {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// Reads the images of a draft. Blocks.
+pub fn load_images(folder: &Path, draft: &mut Draft) {
+    for image in draft.images_mut() {
+        let path = image_path(folder, &image.blob);
+        image.content = path.and_then(|path| fs::read(path).ok()).map(Bytes::from);
+    }
+}
+
+fn image_path(folder: &Path, blob: &BlobId) -> Option<PathBuf> {
+    let is_plain = !blob.0.is_empty() && blob.0.bytes().all(|byte| byte.is_ascii_alphanumeric());
+    is_plain.then(|| folder.join(IMAGES).join(&blob.0))
+}
+
+/// Writes on a thread of its own, so nothing in here takes time. Everything that was given to it
+/// is on the disk before it ends. It's cheap to clone.
+#[derive(Clone)]
+pub struct Store {
+    shared: Arc<Shared>,
+    /// Ends the thread when the last one is gone.
+    _writer: Arc<Writer>,
+}
+
+struct Writer {
+    shared: Arc<Shared>,
+    thread: Option<JoinHandle<()>>,
+}
+
+struct Shared {
+    folder: PathBuf,
+    work: Mutex<Work>,
+    wake: Condvar,
+    problem: watch::Sender<Option<String>>,
+}
+
+#[derive(Default)]
+struct Work {
+    settings: Option<Settings>,
+    state: Option<State>,
+    /// By the names of their files. `None` removes one.
+    drafts: BTreeMap<String, Option<Saved>>,
+    /// They want to know when all of this is written.
+    waiting: Vec<oneshot::Sender<()>>,
+    is_over: bool,
+}
+
+impl Work {
+    fn is_empty(&self) -> bool {
+        self.settings.is_none()
+            && self.state.is_none()
+            && self.drafts.is_empty()
+            && self.waiting.is_empty()
+    }
+
+    /// Something couldn't be written. What came in the meantime is newer.
+    fn put_back(&mut self, old: Self) {
+        self.settings = self.settings.take().or(old.settings);
+        self.state = self.state.take().or(old.state);
+        for (name, draft) in old.drafts {
+            self.drafts.entry(name).or_insert(draft);
+        }
+        self.waiting.extend(old.waiting);
+    }
+}
+
+impl Store {
+    pub fn new(folder: PathBuf) -> io::Result<Self> {
+        let shared = Arc::new(Shared {
+            folder,
+            work: Mutex::default(),
+            wake: Condvar::new(),
+            problem: watch::channel(None).0,
+        });
+        let thread = {
+            let shared = shared.clone();
+            thread::Builder::new()
+                .name("store".into())
+                .spawn(move || shared.write())?
+        };
+        let writer = Writer {
+            shared: shared.clone(),
+            thread: Some(thread),
+        };
+        Ok(Self {
+            shared,
+            _writer: writer.into(),
+        })
+    }
+
+    pub fn folder(&self) -> &Path {
+        &self.shared.folder
+    }
+
+    /// Why nothing can be saved at the moment.
+    pub fn problem(&self) -> watch::Receiver<Option<String>> {
+        self.shared.problem.subscribe()
+    }
+
+    pub fn save_settings(&self, settings: &Settings) {
+        self.shared
+            .change(|work| work.settings = Some(settings.clone()));
+    }
+
+    pub fn save_state(&self, state: State) {
+        self.shared.change(|work| work.state = Some(state));
+    }
+
+    /// Removes the file if there's nothing left to save.
+    pub fn save_draft(&self, saved: Saved) {
+        let name = saved.file();
+        let saved = Some(saved).filter(|saved| !saved.is_empty());
+        self.shared
+            .change(|work| drop(work.drafts.insert(name, saved)));
+    }
+
+    pub fn remove_draft(&self, session: &SessionKey, chat: &str) {
+        let name = file(session, chat);
+        self.shared
+            .change(|work| drop(work.drafts.insert(name, None)));
+    }
+
+    /// Is ready when everything until now is on the disk.
+    pub fn written(&self) -> oneshot::Receiver<()> {
+        let (sender, written) = oneshot::channel();
+        self.shared.change(|work| work.waiting.push(sender));
+        written
+    }
+}
+
+impl Drop for Writer {
+    fn drop(&mut self) {
+        self.shared.change(|work| work.is_over = true);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+impl Shared {
+    fn work(&self) -> MutexGuard<'_, Work> {
+        self.work.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn change(&self, change: impl FnOnce(&mut Work)) {
+        change(&mut self.work());
+        self.wake.notify_one();
+    }
+
+    fn write(&self) {
+        // These are on the disk.
+        let mut images = HashSet::new();
+        loop {
+            let (mut work, is_over) = {
+                let mut work = self.work();
+                while work.is_empty() && !work.is_over {
+                    work = self.wake.wait(work).unwrap_or_else(PoisonError::into_inner);
+                }
+                let is_over = work.is_over;
+                (std::mem::take(&mut *work), is_over)
+            };
+            let problem = self.write_all(&mut work, &mut images).err();
+            if let Some(problem) = &problem {
+                tracing::error!("can't write to {}: {problem}", self.folder.display());
+                self.problem.send_replace(Some(problem.to_string()));
+            } else {
+                self.problem
+                    .send_if_modified(|shown| shown.take().is_some());
+                for waiting in work.waiting.drain(..) {
+                    let _ = waiting.send(());
+                }
+            }
+            if is_over {
+                return;
+            }
+            if problem.is_some() {
+                self.work().put_back(work);
+                thread::sleep(PAUSE);
+            }
+        }
+    }
+
+    /// Takes away what's written.
+    fn write_all(&self, work: &mut Work, images: &mut HashSet<BlobId>) -> io::Result<()> {
+        if let Some(settings) = &work.settings {
+            write_json(&self.folder.join(SETTINGS), settings)?;
+            work.settings = None;
+        }
+        while let Some(entry) = work.drafts.first_entry() {
+            let path = self.folder.join(DRAFTS).join(entry.key());
+            match entry.get() {
+                Some(saved) => {
+                    for image in saved.draft.images() {
+                        self.write_image(image, images)?;
+                    }
+                    write_json(&path, saved)?;
+                }
+                None => match fs::remove_file(&path) {
+                    Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+                    _ => {}
+                },
+            }
+            entry.remove();
+        }
+        if let Some(state) = &work.state {
+            write_json(&self.folder.join(STATE), state)?;
+            work.state = None;
+        }
+        Ok(())
+    }
+
+    fn write_image(&self, image: &Image, images: &mut HashSet<BlobId>) -> io::Result<()> {
+        if images.contains(&image.blob) {
+            return Ok(());
+        }
+        if let (Some(content), Some(path)) = (&image.content, image_path(&self.folder, &image.blob))
+        {
+            write_file(&path, content)?;
+            images.insert(image.blob.clone());
+        }
+        Ok(())
+    }
+}
+
+fn write_json(path: &Path, value: &impl Serialize) -> io::Result<()> {
+    write_file(path, &serde_json::to_vec_pretty(value)?)
+}
+
+fn write_file(path: &Path, content: &[u8]) -> io::Result<()> {
+    let folder = path.parent().unwrap_or(path);
+    fs::create_dir_all(folder)?;
+    let new = path.with_extension("new");
+    let mut file = fs::File::create(&new)?;
+    file.write_all(content)?;
+    // Otherwise, a power failure could leave an empty file with the right name.
+    file.sync_all()?;
+    drop(file);
+    fs::rename(&new, path)
+}
+
+#[cfg(test)]
+mod tests {
+    use kedge_editor::{Part, Prompt};
+
+    use super::*;
+    use crate::{key::HostId, settings::Appearance};
+
+    fn key(name: &str) -> SessionKey {
+        SessionKey::new(&HostId::here(), &format!("ahp-session:/{name}"))
+    }
+
+    fn saved(name: &str, prompt: impl Into<Prompt>) -> Saved {
+        let session = key(name);
+        Saved {
+            chat: session.chat(),
+            session,
+            draft: Draft::from(prompt.into()),
+            later: Vec::new(),
+            start: None,
+        }
+    }
+
+    fn picture(blob: &str) -> Part {
+        Part::Image(Image {
+            blob: BlobId(blob.into()),
+            media_type: "image/png".into(),
+            width: 1,
+            height: 1,
+            name: None,
+            content: Some(Bytes::from_static(b"png")),
+        })
+    }
+
+    #[test]
+    fn everything_is_there_again() {
+        let folder = tempfile::tempdir().unwrap();
+        let store = Store::new(folder.path().to_owned()).unwrap();
+        let settings = Settings {
+            appearance: Appearance::Dark,
+            ..Settings::default()
+        };
+        let mut state = State {
+            shown: Some((key("a"), "ahp-chat:/a".into())),
+            ..State::default()
+        };
+        let skill = Skill {
+            name: "review".into(),
+            description: "Looks".into(),
+        };
+        state.learn_skills(Path::new("/work"), std::slice::from_ref(&skill));
+        let first = saved("a", "Half a sen");
+        let mut second = saved("b", "Another");
+        second.start = Some(Start {
+            folder: Some("/work".into()),
+            ..Start::default()
+        });
+        store.save_settings(&settings);
+        store.save_state(state.clone());
+        store.save_draft(first.clone());
+        store.save_draft(second.clone());
+        drop(store);
+
+        let loaded = load(folder.path());
+        assert_eq!(loaded.settings, settings);
+        assert_eq!(loaded.state, state);
+        assert_eq!(loaded.state.skills_in(Path::new("/work")), [skill]);
+        assert_eq!(loaded.drafts, [first, second]);
+    }
+
+    #[test]
+    fn a_draft_without_anything_goes_away() {
+        let folder = tempfile::tempdir().unwrap();
+        let store = Store::new(folder.path().to_owned()).unwrap();
+        store.save_draft(saved("a", "Text"));
+        store.written().blocking_recv().unwrap();
+        assert_eq!(load(folder.path()).drafts.len(), 1);
+        store.save_draft(saved("a", Prompt::default()));
+        store.written().blocking_recv().unwrap();
+        assert_eq!(load(folder.path()).drafts, []);
+        store.remove_draft(&key("a"), &key("a").chat());
+        store.written().blocking_recv().unwrap();
+        assert_eq!(*store.problem().borrow(), None);
+    }
+
+    #[test]
+    fn images_are_saved_once_and_only_as_long_as_somebody_needs_them() {
+        let folder = tempfile::tempdir().unwrap();
+        let store = Store::new(folder.path().to_owned()).unwrap();
+        let prompt = |blob: &str| Prompt {
+            parts: vec![picture(blob)],
+        };
+        store.save_draft(saved("a", prompt("aa")));
+        store.save_draft(saved("b", prompt("bb")));
+        store.written().blocking_recv().unwrap();
+        let mut loaded = load(folder.path());
+        let draft = &mut loaded.drafts[0].draft;
+        assert_eq!(draft.images().next().unwrap().content, None);
+        load_images(folder.path(), draft);
+        assert_eq!(
+            draft.images().next().unwrap().content.as_deref(),
+            Some(&b"png"[..])
+        );
+
+        store.remove_draft(&key("a"), &key("a").chat());
+        store.written().blocking_recv().unwrap();
+        load(folder.path());
+        assert!(!folder.path().join("images/aa").exists());
+        assert!(folder.path().join("images/bb").exists());
+        assert_eq!(image_path(folder.path(), &BlobId("../../x".into())), None);
+    }
+
+    #[test]
+    fn what_cannot_be_read_is_put_aside() {
+        let folder = tempfile::tempdir().unwrap();
+        fs::write(folder.path().join(SETTINGS), "{ \"appearance\": ").unwrap();
+        fs::create_dir(folder.path().join(DRAFTS)).unwrap();
+        fs::write(folder.path().join("drafts/a.json"), "").unwrap();
+        let loaded = load(folder.path());
+        assert_eq!(
+            (loaded.settings, loaded.drafts),
+            (Settings::default(), vec![])
+        );
+        let aside = fs::read_to_string(folder.path().join("settings.damaged"));
+        assert_eq!(aside.unwrap(), "{ \"appearance\": ");
+        assert!(folder.path().join("drafts/a.damaged").exists());
+    }
+
+    #[test]
+    fn a_full_disk_is_no_reason_to_forget_something() {
+        let folder = tempfile::tempdir().unwrap();
+        // Nobody can write into a file as if it were a folder.
+        fs::write(folder.path().join(DRAFTS), "").unwrap();
+        let store = Store::new(folder.path().to_owned()).unwrap();
+        let mut problem = store.problem();
+        store.save_draft(saved("a", "Old"));
+        store.save_draft(saved("a", "New"));
+        let written = store.written();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            problem.wait_for(Option::is_some).await.unwrap();
+            fs::remove_file(folder.path().join(DRAFTS)).unwrap();
+            written.await.unwrap();
+        });
+        assert_eq!(*problem.borrow(), None);
+        assert_eq!(load(folder.path()).drafts, [saved("a", "New")]);
+    }
+}

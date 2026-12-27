@@ -38,7 +38,7 @@ pub fn open(target: Target, folder: Option<PathBuf>, cx: &mut App) {
 fn has_editor() -> bool {
     #[cfg(windows)]
     {
-        super::windows::is_registered("vscode")
+        super::system::is_registered("vscode")
     }
     #[cfg(not(windows))]
     {

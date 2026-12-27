@@ -25,6 +25,11 @@ name = "kedge-test-real-host"
 name = "kedge-test-runtime"
 path = "../kedge-models/tests/provider/fake_runtime.rs"
 
+# It needs the main thread for its window.
+[[test]]
+name = "desktop"
+harness = false
+
 [dependencies]
 async-trait.workspace = true
 futures-util.workspace = true
@@ -42,6 +47,19 @@ rustix = { workspace = true, features = ["process"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_Threading"] }
+
+[target.'cfg(windows)'.dev-dependencies]
+gpui-kit = { workspace = true, features = ["test-support"] }
+kedge-desktop.workspace = true
+raw-window-handle = "0.6.2"
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Security",
+    "Win32_System_StationsAndDesktops",
+    "Win32_System_Threading",
+    "Win32_UI_WindowsAndMessaging",
+] }
 
 [dev-dependencies]
 ahp-types.workspace = true

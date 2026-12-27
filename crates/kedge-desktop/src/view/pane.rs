@@ -13,13 +13,14 @@ use ahp_types::{
     common::Uri,
     state::{ChatState, ModelSelection, PendingMessage, PendingMessageKind},
 };
+use futures_util::future::select;
 use gpui_kit::{
     AnyElement, App, AppContext as _, Context, Div, Entity, EventEmitter, FocusHandle, Focusable,
-    IntoElement, ParentElement as _, Render, SharedString, Styled as _, Subscription, Window,
+    IntoElement, ParentElement as _, Render, SharedString, Styled as _, Subscription, Task, Window,
     component::ActiveTheme as _, div,
 };
 use kedge_core::id::PromptId;
-use kedge_editor::{Draft, Editor, Outgoing};
+use kedge_editor::{Editor, Outgoing};
 use kedge_link::client::Failure;
 use kedge_transcript::{view::Transcript, want::Want};
 use tokio::sync::mpsc::unbounded_channel;
@@ -34,6 +35,7 @@ use crate::{
     key::SessionKey,
     message,
     settings::Settings,
+    store::{self, Saved, Store},
     work::When,
 };
 
@@ -46,12 +48,18 @@ const TURNS: u32 = 10;
 /// Whatever takes longer than this needs a word. If it's faster, a word would only flicker.
 const PATIENCE: Duration = Duration::from_millis(400);
 
+/// How old the saved draft can be. With the time that the disk needs, it's less than a second.
+const SAVE_AFTER: Duration = Duration::from_millis(300);
+
+/// A prompt goes out after this, even if it isn't on the disk yet.
+const LONGEST_SAVE: Duration = Duration::from_secs(1);
+
 /// Lines of text get hard to read if they're longer, as a multiple of the font's size. It's the
 /// same in the transcript.
 const WIDEST: f32 = 54.0;
 
 pub enum Event {
-    /// Something that should survive the end of the app is different.
+    /// The list may have to show it in another way.
     Changed,
     /// The session exists now.
     Started,
@@ -69,6 +77,8 @@ pub struct Pane {
     when: When,
     /// Prompts that the host doesn't have yet.
     sending: Vec<Sending>,
+    /// Those of them that the agent should get when it's done.
+    later: Vec<PromptId>,
     waiting: waiting::Waiting,
     /// The model that the user has chosen for a session that doesn't exist yet.
     model: Option<ModelSelection>,
@@ -81,6 +91,11 @@ pub struct Pane {
     problem: Option<SharedString>,
     placeholder: &'static str,
     home: Option<PathBuf>,
+    /// The beginning of what the user is writing, as it was saved last.
+    line: SharedString,
+    saving: Option<Task<()>>,
+    /// The draft is still being read. Until it's here, nothing may take its place on the disk.
+    is_restoring: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -137,6 +152,7 @@ impl Pane {
             if let (start::Event::Chosen, true) = (event, is_ready) {
                 window.focus(&this.editor.focus_handle(cx), cx);
             }
+            this.save_soon(cx);
             cx.emit(Event::Changed);
             cx.notify();
         });
@@ -168,6 +184,7 @@ impl Pane {
             editor,
             when: When::Now,
             sending: Vec::new(),
+            later: Vec::new(),
             waiting: waiting::Waiting::new(cx),
             model: None,
             stopping: None,
@@ -176,6 +193,9 @@ impl Pane {
             problem: None,
             placeholder: "",
             home: std::env::home_dir(),
+            line: SharedString::default(),
+            saving: None,
+            is_restoring: false,
             _subscriptions: subscriptions,
         };
         pane.settings_changed(cx);
@@ -216,14 +236,13 @@ impl Pane {
 
     pub fn title(&self, cx: &App) -> SharedString {
         if self.start.is_some() {
-            let line = self.sending.first().map(|sending| sending.line.clone());
-            let line = line.unwrap_or_else(|| {
-                let draft = self.editor.read(cx).draft();
-                message::line(draft.prompt()).into()
-            });
+            let line = self
+                .sending
+                .first()
+                .map_or(&self.line, |sending| &sending.line);
             return match line.is_empty() {
                 true => "New session".into(),
-                false => line,
+                false => line.clone(),
             };
         }
         let title = self
@@ -441,7 +460,7 @@ impl Pane {
         cx: &mut Context<Self>,
     ) {
         match event {
-            kedge_editor::Event::Changed => cx.emit(Event::Changed),
+            kedge_editor::Event::Changed => self.save_soon(cx),
             kedge_editor::Event::Send(outgoing) => self.send(outgoing.clone(), cx),
             kedge_editor::Event::Query(query) => {
                 let id = query.id;
@@ -453,11 +472,6 @@ impl Pane {
         cx.notify();
     }
 
-    /// Everything of the editor that has to be saved.
-    pub fn draft(&self, cx: &App) -> Draft {
-        self.editor.read(cx).draft()
-    }
-
     /// Sends what's in the editor.
     pub fn send_prompt(&mut self, when: When, cx: &mut Context<Self>) {
         self.when = when;
@@ -466,8 +480,15 @@ impl Pane {
 
     fn send(&mut self, outgoing: Outgoing, cx: &mut Context<Self>) {
         self.problem = None;
-        let when = std::mem::take(&mut self.when);
         let id = outgoing.id;
+        // It may be from before the app was closed.
+        let when = match self.later.contains(&id) {
+            true => When::Later,
+            false => std::mem::take(&mut self.when),
+        };
+        if when == When::Later && !self.later.contains(&id) {
+            self.later.push(id);
+        }
         if outgoing.replaces.is_none() {
             self.sending.push(Sending {
                 id,
@@ -481,7 +502,10 @@ impl Pane {
             }
             self.word_later(cx);
         }
-        cx.emit(Event::Changed);
+        // It's saved before it's sent. But if the disk is full, that's no reason to keep it here.
+        self.save(cx);
+        let written = cx.try_global::<Store>().map(Store::written);
+        let patience = cx.background_executor().timer(LONGEST_SAVE);
         let (trouble, mut troubles) = unbounded_channel();
         cx.spawn(async move |this, cx| {
             while let Some(problem) = troubles.recv().await {
@@ -513,6 +537,9 @@ impl Pane {
             (waiting.clone(), when, kept)
         });
         let done = cx.background_spawn(async move {
+            if let Some(written) = written {
+                select(written, patience).await;
+            }
             if let Some(folder) = folder {
                 link.create(&session, &folder).await?;
                 link.subscribe(&session, None).await?;
@@ -544,11 +571,12 @@ impl Pane {
 
     fn sent(&mut self, id: PromptId, done: Result<(), Failure>, cx: &mut Context<Self>) {
         self.sending.retain(|sending| sending.id != id);
+        self.later.retain(|later| *later != id);
         self.editor.update(cx, |editor, cx| match done {
             Ok(()) => editor.arrived(id, cx),
             Err(problem) => editor.failed(id, problem.to_string(), cx),
         });
-        cx.emit(Event::Changed);
+        self.save(cx);
         cx.notify();
     }
 
@@ -624,6 +652,25 @@ impl Pane {
         cx.notify();
     }
 
+    pub fn archive(&mut self, is_archived: bool, cx: &mut Context<Self>) {
+        let (link, session) = (self.host(cx).link.clone(), self.key.session.clone());
+        self.try_to(async move { link.archive(&session, is_archived).await }, cx);
+    }
+
+    pub fn mark_unread(&mut self, cx: &mut Context<Self>) {
+        let (link, session) = (self.host(cx).link.clone(), self.key.session.clone());
+        self.try_to(async move { link.mark_read(&session, false).await }, cx);
+    }
+
+    /// From the prompt to the conversation, or back.
+    pub fn switch_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let transcript = self.transcript.as_ref().map(|it| it.focus_handle(cx));
+        match transcript.filter(|transcript| !transcript.contains_focused(window, cx)) {
+            Some(transcript) => window.focus(&transcript, cx),
+            None => self.focus_editor(window, cx),
+        }
+    }
+
     /// The model of the next question, and how hard it thinks.
     pub fn model(&self, cx: &App) -> Option<ModelSelection> {
         let host = self.host(cx);
@@ -636,12 +683,91 @@ impl Pane {
     pub fn choose_model(&mut self, model: ModelSelection, cx: &mut Context<Self>) {
         if self.start.is_some() {
             self.model = Some(model);
-            cx.emit(Event::Changed);
+            self.save_soon(cx);
             cx.notify();
             return;
         }
         let (link, chat) = (self.host(cx).link.clone(), self.chat.clone());
         self.try_to(async move { link.use_model(&chat, model).await }, cx);
+    }
+}
+
+/// What survives the end of the app.
+impl Pane {
+    fn save_soon(&mut self, cx: &mut Context<Self>) {
+        if self.saving.is_some() {
+            return;
+        }
+        self.saving = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(SAVE_AFTER).await;
+            let _ = this.update(cx, |this, cx| this.save(cx));
+        }));
+    }
+
+    /// Doesn't wait for the disk.
+    pub fn save(&mut self, cx: &mut Context<Self>) {
+        self.saving = None;
+        if self.is_restoring {
+            return;
+        }
+        let draft = self.editor.read(cx).draft();
+        let line = message::line(draft.prompt());
+        if *self.line != *line {
+            self.line = line.into();
+            cx.emit(Event::Changed);
+            cx.notify();
+        }
+        let start = self.start.as_ref().map(|start| {
+            let start = start.read(cx);
+            store::Start {
+                folder: start.folder().map(PathBuf::from),
+                has_declined: start.has_declined(),
+                model: self.model.clone(),
+            }
+        });
+        if let Some(store) = cx.try_global::<Store>() {
+            store.save_draft(Saved {
+                session: self.key.clone(),
+                chat: self.chat.clone(),
+                draft,
+                later: self.later.clone(),
+                start,
+            });
+        }
+    }
+
+    /// Brings back what the user was writing. Prompts that were on their way are sent again.
+    pub fn restore(&mut self, saved: Saved, cx: &mut Context<Self>) {
+        self.later = saved.later;
+        if let (Some(start), Some(saved)) = (&self.start, saved.start) {
+            self.model = saved.model;
+            start.update(cx, |start, cx| start.restore(saved.has_declined, cx));
+            self.look_for_obstacles(cx);
+        }
+        let mut draft = saved.draft;
+        let folder = cx
+            .try_global::<Store>()
+            .map(|store| store.folder().to_owned());
+        let Some(folder) = folder.filter(|_| draft.images().next().is_some()) else {
+            self.editor
+                .update(cx, |editor, cx| editor.restore(draft, cx));
+            return self.save_soon(cx);
+        };
+        self.is_restoring = true;
+        let read = cx.background_spawn(async move {
+            store::load_images(&folder, &mut draft);
+            draft
+        });
+        cx.spawn(async move |this, cx| {
+            let draft = read.await;
+            let _ = this.update(cx, |this, cx| {
+                this.is_restoring = false;
+                this.editor
+                    .update(cx, |editor, cx| editor.restore(draft, cx));
+                this.save_soon(cx);
+            });
+        })
+        .detach();
     }
 }
 

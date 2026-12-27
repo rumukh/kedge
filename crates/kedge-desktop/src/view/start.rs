@@ -4,7 +4,7 @@
 use std::path::{Path, PathBuf};
 
 use gpui_kit::{
-    AnyElement, AppContext as _, Context, Div, Entity, EventEmitter, Focusable, FontWeight,
+    AnyElement, App, AppContext as _, Context, Div, Entity, EventEmitter, Focusable, FontWeight,
     InteractiveElement as _, IntoElement, ParentElement as _, PathPromptOptions, Render,
     SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window,
     component::{
@@ -41,6 +41,8 @@ pub struct Start {
     folder: Option<PathBuf>,
     /// The user doesn't want to trust the folder, at least not now.
     has_declined: bool,
+    /// The host has just taken it. Its new state comes a moment later.
+    has_trusted: bool,
     /// Folders of other sessions, the latest first.
     recent: Vec<PathBuf>,
     /// The row that Enter takes.
@@ -89,6 +91,7 @@ impl Start {
             host,
             folder,
             has_declined: false,
+            has_trusted: false,
             recent: Vec::new(),
             selected: 0,
             search,
@@ -119,19 +122,15 @@ impl Start {
         self.recent = self.hosts.read(cx).get(&self.host).sessions.folders();
     }
 
-    fn is_trusted(&self, cx: &Context<Self>) -> bool {
-        let host = self.hosts.read(cx).get(&self.host);
-        self.folder
-            .as_ref()
-            .is_some_and(|folder| host.trusts(folder))
+    fn is_trusted(&self, folder: &Path, cx: &App) -> bool {
+        self.has_trusted || self.hosts.read(cx).get(&self.host).trusts(folder)
     }
 
     /// Why nothing can be sent yet.
-    pub fn obstacle(&self, cx: &gpui_kit::App) -> Option<String> {
-        let host = self.hosts.read(cx).get(&self.host);
+    pub fn obstacle(&self, cx: &App) -> Option<String> {
         match &self.folder {
             None => Some("Choose the folder first in which the agent should work.".into()),
-            Some(folder) if !host.trusts(folder) && !self.has_declined => {
+            Some(folder) if !self.is_trusted(folder, cx) && !self.has_declined => {
                 let name = words::folder(folder);
                 Some(format!(
                     "Say first whether you trust the folder \"{name}\"."
@@ -210,6 +209,7 @@ impl Start {
                     Ok(folder) => {
                         this.folder = Some(folder);
                         this.has_declined = false;
+                        this.has_trusted = false;
                         cx.emit(Event::Chosen);
                     }
                     Err(problem) => this.problem = Some(problem.into()),
@@ -241,6 +241,7 @@ impl Start {
     fn change_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.folder = None;
         self.has_declined = false;
+        self.has_trusted = false;
         self.focus(window, cx);
         cx.emit(Event::Changed);
         cx.notify();
@@ -255,8 +256,9 @@ impl Start {
         cx.spawn(async move |this, cx| {
             let done = done.await;
             let _ = this.update(cx, |this, cx| {
-                if let Err(problem) = done {
-                    this.problem = Some(problem.to_string().into());
+                match done {
+                    Ok(()) => this.has_trusted = true,
+                    Err(problem) => this.problem = Some(problem.to_string().into()),
                 }
                 cx.emit(Event::Chosen);
                 cx.notify();
@@ -367,7 +369,7 @@ impl Start {
     }
 
     fn chosen(&self, folder: &Path, cx: &mut Context<Self>) -> AnyElement {
-        let is_trusted = self.is_trusted(cx);
+        let is_trusted = self.is_trusted(folder, cx);
         let line = div()
             .h(cx.space(2.9))
             .px(cx.space(0.9))

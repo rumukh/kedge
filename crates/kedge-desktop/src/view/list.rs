@@ -41,16 +41,8 @@ pub enum Wanted {
     Start(Option<PathBuf>),
     /// The user is done with the search.
     Leave,
-    Menu(SessionKey, Command),
-}
-
-/// What somebody can do with a session without opening it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Command {
-    Rename,
-    Archive(bool),
-    MarkUnread,
-    Delete,
+    /// The user wants to see the list in another way, which should survive the end of the app.
+    Look,
 }
 
 /// A prompt in a session that doesn't exist yet.
@@ -272,6 +264,7 @@ impl List {
             self.wish.closed.insert(key.to_owned());
         }
         self.is_old = true;
+        cx.emit(Wanted::Look);
         cx.notify();
     }
 
@@ -294,6 +287,7 @@ impl List {
     pub fn group_by(&mut self, by: By, cx: &mut Context<Self>) {
         self.wish.by = by;
         self.is_old = true;
+        cx.emit(Wanted::Look);
         cx.notify();
     }
 
