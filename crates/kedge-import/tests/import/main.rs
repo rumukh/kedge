@@ -1387,7 +1387,8 @@ fn the_user_can_want_a_session_back_at_once() {
     let copilot = Copilot::new();
     let mut log = copilot.session(1);
     log.prompt("Hi");
-    let importer = Kedge::new(&copilot).importer;
+    let kedge = Kedge::new(&copilot);
+    let importer = &kedge.importer;
     let imported = importer.import(log.id, |_| {
         importer.leave_out(log.id, true).unwrap();
         importer.leave_out(log.id, false).unwrap();
