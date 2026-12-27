@@ -1,0 +1,393 @@
+//! Measures how long the transcript keeps the UI thread busy, with the fonts and the text shaping
+//! of Windows but without a visible window. What the graphics card and the screen need comes on
+//! top of that.
+//!
+//! ```sh
+//! cargo run --release -p kedge-transcript --example transcript-speed
+//! ```
+
+#[cfg(windows)]
+mod sample;
+
+#[cfg(not(windows))]
+fn main() {
+    eprintln!("This needs the text shaping of Windows.");
+}
+
+#[cfg(windows)]
+fn main() {
+    speed::run();
+}
+
+#[cfg(windows)]
+mod speed {
+    use std::{
+        cell::RefCell,
+        rc::Rc,
+        sync::Arc,
+        time::{Duration, Instant},
+    };
+
+    use gpui_kit::{component, prelude::*, *};
+    use kedge_transcript::{
+        document::{Content, Document, Key, What},
+        view::{self, Transcript},
+    };
+
+    use crate::sample::Chat;
+
+    /// How often everything is done.
+    const RUNS: usize = 5;
+
+    pub fn run() {
+        let mut stage = Stage::new();
+        let first = stage.open(chat(20, 10));
+        let fonts = time(|| stage.show(&first));
+        println!("The first picture, for which the fonts are loaded: {fonts:.0?}\n");
+        println!(
+            "{:<44} {:^31}   {:^15}",
+            "In milliseconds", "undisturbed", "as measured"
+        );
+        let columns = ["median", "p95", "p99", "most", "p99", "most"];
+        let columns = columns.map(|column| format!("{column:>7}")).join(" ");
+        println!("{:<44} {columns}", "");
+        repeat(&mut stage, "Opening and switching", long_chats);
+        repeat(
+            &mut stage,
+            "A reply of 200 KB, 60 characters every 16 ms",
+            streaming,
+        );
+        repeat(&mut stage, "A turn with 600 calls", many_calls);
+        repeat(&mut stage, "Moving in 3,000 turns", moving);
+    }
+
+    /// The time of each step, in milliseconds.
+    type Times = Vec<(&'static str, Vec<f64>)>;
+
+    /// Other programs disturb every run, but not always the same steps. So the fastest time of
+    /// each step says how long it really takes.
+    fn repeat(stage: &mut Stage, title: &str, scenario: fn(&mut Stage) -> Times) {
+        println!("\n{title}");
+        let runs: Vec<Times> = (0..RUNS).map(|_| scenario(stage)).collect();
+        for (index, (name, steps)) in runs[0].iter().enumerate() {
+            let mut all: Vec<f64> = runs.iter().flat_map(|run| run[index].1.clone()).collect();
+            let fastest = |step: usize| {
+                let times = runs.iter().map(|run| run[index].1[step]);
+                times.fold(f64::MAX, f64::min)
+            };
+            let mut fastest: Vec<f64> = (0..steps.len()).map(fastest).collect();
+            fastest.sort_by(f64::total_cmp);
+            all.sort_by(f64::total_cmp);
+            let at = |times: &[f64], share: f64| {
+                let index = (times.len() - 1) as f64 * share;
+                format!("{:>7.2}", times[index.round() as usize])
+            };
+            let undisturbed = [0.5, 0.95, 0.99, 1.0].map(|share| at(&fastest, share));
+            let measured = [0.99, 1.0].map(|share| at(&all, share));
+            println!(
+                "{name:<44} {} {}",
+                undisturbed.join(" "),
+                measured.join(" ")
+            );
+        }
+    }
+    /// A window that shows one of several transcripts, as the app does.
+    struct Stage {
+        cx: HeadlessAppContext,
+        window: WindowHandle<Shown>,
+    }
+
+    struct Shown {
+        transcript: Option<Entity<Transcript>>,
+        width: Pixels,
+    }
+
+    impl Render for Shown {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .w(self.width)
+                .h_full()
+                .children(self.transcript.clone())
+        }
+    }
+
+    struct Open {
+        chat: Rc<RefCell<Chat>>,
+        transcript: Entity<Transcript>,
+    }
+
+    impl Stage {
+        fn new() -> Self {
+            let text = platform::current_platform(false).text_system();
+            let mut cx = HeadlessAppContext::with_platform(text, Arc::new(()), || Ok(None));
+            cx.update(|cx| {
+                component::init(cx);
+                view::init(cx);
+            });
+            let size = size(px(1200.0), px(1300.0));
+            let window = cx.open_window(size, |_, cx| {
+                cx.new(|_| Shown {
+                    transcript: None,
+                    width: size.width,
+                })
+            });
+            let window = window.expect("a window that nobody sees");
+            Self { cx, window }
+        }
+
+        fn open(&mut self, chat: Chat) -> Open {
+            let document = Document::new(&chat.state);
+            let chat = Rc::new(RefCell::new(chat));
+            let source = chat.clone();
+            let source: view::Source = Rc::new(move |_, see| see(&source.borrow().state));
+            let transcript = self
+                .cx
+                .update(|cx| cx.new(|cx| Transcript::new(document, source, cx)));
+            Open { chat, transcript }
+        }
+
+        /// Changes what's around the transcript, and draws it.
+        fn change(&mut self, change: impl FnOnce(&mut Shown)) {
+            let shown = self.window.root(&mut self.cx).unwrap();
+            self.cx.update(|cx| {
+                shown.update(cx, |shown, cx| {
+                    change(shown);
+                    cx.notify();
+                });
+            });
+        }
+
+        fn show(&mut self, open: &Open) {
+            let transcript = open.transcript.clone();
+            self.change(|shown| shown.transcript = Some(transcript));
+        }
+
+        /// Changes the transcript, and draws it.
+        fn update(
+            &mut self,
+            open: &Open,
+            change: impl FnOnce(&mut Transcript, &mut Context<Transcript>),
+        ) {
+            let transcript = open.transcript.clone();
+            self.cx.update(|cx| transcript.update(cx, change));
+        }
+
+        fn wait(&mut self, milliseconds: u64) {
+            self.cx.advance_clock(Duration::from_millis(milliseconds));
+        }
+    }
+
+    fn measure(
+        times: &mut Times,
+        name: &'static str,
+        count: usize,
+        mut run: impl FnMut(usize) -> Duration,
+    ) {
+        let steps = (0..count).map(|step| run(step).as_secs_f64() * 1e3);
+        times.push((name, steps.collect()));
+    }
+
+    fn time(run: impl FnOnce()) -> Duration {
+        let start = Instant::now();
+        run();
+        start.elapsed()
+    }
+    const REPLY: &str = "I looked at `Cache::insert`, and it **never removes** anything. So the \
+        map grows with each request, and after a day it has about two gigabytes. There are three \
+        ways to change that, and the second one is the simplest:\n\n\
+        1. Give each entry an age, and drop the old ones from time to time.\n\
+        2. Limit how many there are.\n\
+        3. Use [a crate](https://docs.rs/moka) that does both.\n\n\
+        ```rust\npub fn insert(&mut self, key: Key, value: Value) {\n    \
+        // This is the only place where the map grows.\n    \
+        if self.entries.len() % 1_000 == 0 {\n        self.sweep(Instant::now());\n    }\n    \
+        self.entries.insert(key, Entry::new(value));\n}\n```\n\n\
+        | Entries | Before | After |\n|---|--:|--:|\n| 10,000 | 21 MB | 21 MB |\n\
+        | 1,000,000 | 2.1 GB | 38 MB |\n\nTell me which one you'd like.\n\n";
+
+    fn output(lines: usize) -> String {
+        let lines = (0..lines).map(|line| format!("test cache::tests::number_{line} ... ok\n"));
+        lines.collect()
+    }
+
+    const DIFF: &str = "@@ -41,4 +41,5 @@\n pub fn sweep(&mut self, now: Instant) {\n-    \
+        self.entries.retain(|_, entry| now - entry.added < limit);\n+    \
+        let limit = self.settings.oldest;\n+    \
+        self.entries.retain(|_, entry| now - entry.added <= limit);\n }\n";
+
+    fn turn(chat: &mut Chat, calls: usize) {
+        chat.prompt("The cache keeps growing. Can you find out why, and fix it?");
+        let thought = chat.think("**Looking at the cache**\n\nIt never removes anything.");
+        chat.thought(&thought, "", Some(6_400));
+        for call in 0..calls {
+            match call % 4 {
+                0 => chat.command("cargo test --workspace", &output(30), 0, 4_100),
+                1 => chat.read("src/cache.rs", &output(20)),
+                2 => chat.edit("src/cache.rs", DIFF),
+                _ => chat.command("rg -n 'retain' src", "src/cache.rs:44", 1, 60),
+            };
+            if call % 16 == 15 {
+                chat.say("Now I'll go on with the next one.");
+            }
+        }
+        chat.say(REPLY);
+        chat.usage(1_296_000_000);
+        chat.end(133_000);
+    }
+
+    fn chat(turns: usize, calls: usize) -> Chat {
+        let mut chat = Chat::default();
+        for _ in 0..turns {
+            turn(&mut chat, calls);
+        }
+        chat
+    }
+
+    fn long_chats(stage: &mut Stage) -> Times {
+        let mut times = Times::new();
+        let page = chat(20, 10);
+        measure(
+            &mut times,
+            "Prepare a page of 20 turns (any thread)",
+            20,
+            |_| time(|| drop(Document::new(&page.state))),
+        );
+        let all = chat(3_000, 10);
+        measure(&mut times, "Prepare 3,000 turns (any thread)", 5, |_| {
+            time(|| drop(Document::new(&all.state)))
+        });
+        measure(
+            &mut times,
+            "Show a page of 20 turns for the first time",
+            20,
+            |_| {
+                let open = stage.open(chat(20, 10));
+                time(|| stage.show(&open))
+            },
+        );
+        let (first, second) = (stage.open(all), stage.open(chat(3_000, 10)));
+        measure(&mut times, "Show 3,000 turns for the first time", 2, |at| {
+            let open = [&first, &second][at];
+            time(|| stage.show(open))
+        });
+        measure(&mut times, "Switch between two of them", 200, |at| {
+            let open = [&first, &second][at % 2];
+            time(|| stage.show(open))
+        });
+        measure(
+            &mut times,
+            "A key press in the editor beside it",
+            200,
+            |_| time(|| stage.change(|_| {})),
+        );
+        times
+    }
+
+    fn streaming(stage: &mut Stage) -> Times {
+        let mut times = Times::new();
+        let mut chat = chat(300, 10);
+        chat.prompt("Write a lot.");
+        let part = chat.say("");
+        let open = stage.open(chat);
+        stage.show(&open);
+        let text = REPLY.repeat(200_000 / REPLY.len());
+        let chars: Vec<char> = text.chars().collect();
+        let pieces: Vec<String> = chars
+            .chunks(60)
+            .map(|piece| piece.iter().collect())
+            .collect();
+        let part_of = |stage: &mut Stage, piece: &String| {
+            open.chat.borrow_mut().more(&part, piece);
+            stage.wait(16);
+            time(|| stage.update(&open, |transcript, cx| transcript.changed(cx)))
+        };
+        let third = pieces.len() / 3;
+        for (name, pieces) in [
+            ("The first third", &pieces[..third]),
+            ("The second third", &pieces[third..third * 2]),
+            ("The last third", &pieces[third * 2..]),
+        ] {
+            measure(&mut times, name, pieces.len(), |at| {
+                part_of(stage, &pieces[at])
+            });
+        }
+        stage.update(&open, |transcript, cx| {
+            transcript.scroll_by(px(-3_000.0), cx)
+        });
+        measure(&mut times, "While reading something above", 500, |at| {
+            part_of(stage, &pieces[at % pieces.len()])
+        });
+        times
+    }
+
+    fn many_calls(stage: &mut Stage) -> Times {
+        let mut times = Times::new();
+        let mut chat = chat(300, 10);
+        chat.prompt("Do a lot.");
+        for _ in 0..150 {
+            chat.command("cargo test --workspace", &output(30), 0, 4_100);
+            chat.read("src/cache.rs", &output(20));
+            chat.edit("src/cache.rs", DIFF);
+            chat.command("rg -n 'retain' src", "src/cache.rs:44", 1, 60);
+        }
+        let open = stage.open(chat);
+        stage.show(&open);
+        measure(&mut times, "One more call starts", 100, |_| {
+            let mut chat = open.chat.borrow_mut();
+            let id = chat.plan("shell");
+            let command = serde_json::json!({ "command": "cargo test" });
+            chat.run(&id, "Run cargo test", command);
+            drop(chat);
+            stage.wait(16);
+            time(|| stage.update(&open, |transcript, cx| transcript.changed(cx)))
+        });
+        let id = open.chat.borrow_mut().plan("shell");
+        let command = serde_json::json!({ "command": "cargo build" });
+        open.chat.borrow_mut().run(&id, "Run cargo build", command);
+        let mut printed = String::new();
+        measure(&mut times, "The running one prints a line", 300, |at| {
+            printed.push_str(&format!("   Compiling crate number {at}\n"));
+            open.chat.borrow_mut().print(&id, &printed);
+            stage.wait(16);
+            time(|| stage.update(&open, |transcript, cx| transcript.changed(cx)))
+        });
+        let group = |stage: &mut Stage| {
+            let key = stage.cx.update(|cx| {
+                let rows = open.transcript.read(cx).document().rows();
+                let is_group = |content: &Content| match content {
+                    Content::Line(line) => matches!(line.what, What::Group { .. }),
+                    _ => false,
+                };
+                let row = rows.iter().rev().find(|row| is_group(&row.content));
+                row.map(|row| row.key)
+            });
+            key.expect("a group")
+        };
+        let key: Key = group(stage);
+        measure(&mut times, "Open and close the whole group", 20, |_| {
+            time(|| stage.update(&open, |transcript, cx| transcript.toggle(key, cx)))
+        });
+        times
+    }
+
+    fn moving(stage: &mut Stage) -> Times {
+        let mut times = Times::new();
+        let open = stage.open(chat(3_000, 10));
+        stage.show(&open);
+        measure(&mut times, "The wheel, one notch", 1_000, |_| {
+            time(|| stage.update(&open, |transcript, cx| transcript.scroll_by(px(-78.0), cx)))
+        });
+        measure(&mut times, "One page", 200, |_| {
+            time(|| {
+                stage.update(&open, |transcript, cx| {
+                    transcript.scroll_by(px(-1_100.0), cx)
+                })
+            })
+        });
+        measure(&mut times, "Another width", 50, |at| {
+            let width = if at % 2 == 0 { 800.0 } else { 1200.0 };
+            time(|| stage.change(|shown| shown.width = px(width)))
+        });
+        times
+    }
+}

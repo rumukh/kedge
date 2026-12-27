@@ -1,0 +1,278 @@
+//! What the rows of a transcript are.
+
+use std::sync::Arc;
+
+use jiff::Timestamp;
+
+use crate::{
+    call::{Detail, Known, Section, Status, Tool},
+    markdown::Block,
+    rich::Rich,
+};
+
+/// Says which row it is. It stays the same for as long as the row exists, whatever happens to its
+/// text and to the rows around it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Key {
+    /// A number of its own for each turn. Later turns can have smaller ones.
+    pub(super) turn: u32,
+    /// The same for the parts of a turn.
+    pub(super) part: u32,
+    pub(super) place: Place,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) enum Place {
+    Older,
+    Prompt(u32),
+    Block(u32),
+    Line,
+    Detail(Section, u32),
+    Question,
+    Choice,
+    Group,
+    Footer,
+    Working,
+}
+
+/// One row of the list. It's cheap to copy.
+#[derive(Clone, Debug)]
+pub struct Row {
+    pub key: Key,
+    /// The space above it.
+    pub gap: Gap,
+    /// How far it's indented, because it belongs to something above it.
+    pub level: u8,
+    /// It's a part of what the user is asked, so it's inside the frame around that.
+    pub is_asked: bool,
+    pub content: Arc<Content>,
+}
+
+impl Row {
+    /// Whether nothing has changed. Contents that say the same, but aren't the same object, count
+    /// as different.
+    pub fn is_same(&self, other: &Row) -> bool {
+        self.key == other.key
+            && self.gap == other.gap
+            && self.level == other.level
+            && self.is_asked == other.is_asked
+            && Arc::ptr_eq(&self.content, &other.content)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Gap {
+    /// It continues the box or the text above it.
+    None,
+    /// Between the lines of several calls.
+    Tiny,
+    /// Between texts that belong together, such as the items of a list.
+    Small,
+    /// Between paragraphs.
+    Medium,
+    /// Before headings and other things that start something new.
+    Large,
+    /// Before a new turn.
+    Turn,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Content {
+    /// Stands for the turns before the first one that's loaded.
+    Older(Older),
+    Prompt(Prompt),
+    /// Text of a reply or of the model's thoughts.
+    Block {
+        block: Arc<Block>,
+        is_thought: bool,
+    },
+    Line(Line),
+    /// A part of an open call, or of what the user is asked about.
+    Detail(Detail),
+    Question(Question),
+    Choice(Choice),
+    Note(Note),
+    Failure(Failure),
+    Footer(Footer),
+    Working(Working),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Older {
+    /// They're loaded when the user gets here.
+    Waiting,
+    Loading,
+    Failed(String),
+}
+
+/// What started a turn, or a piece of it if it's long.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Prompt {
+    pub text: Rich,
+    /// Who wrote it, if it wasn't the user.
+    pub author: Option<&'static str>,
+    pub at: Option<Timestamp>,
+    pub is_first: bool,
+    pub is_last: bool,
+    /// Its first line started in the piece before.
+    pub continues: bool,
+    pub attachments: Vec<String>,
+    /// If it's long: what a click on its last line does.
+    pub fold: Option<String>,
+}
+
+/// Something that the agent did, in one line. It can be opened.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Line {
+    pub what: What,
+    /// For a call.
+    pub tool: Tool,
+    pub title: Rich,
+    /// The rest of the title, from this place on, is code.
+    pub code: Option<usize>,
+    /// Why it isn't just done.
+    pub note: String,
+    pub time: Option<Time>,
+    /// `None` if there's nothing more to see.
+    pub is_open: Option<bool>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum What {
+    Thought {
+        is_over: bool,
+    },
+    Call(Status),
+    Group {
+        /// The agent may still add something to it.
+        is_live: bool,
+        has_problem: bool,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Time {
+    /// In milliseconds.
+    Took(i64),
+    Since(Timestamp),
+}
+
+/// The start of what the user is asked. The next rows say what exactly it's about, and
+/// [`Choice`] comes last.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Question {
+    /// What the agent wants to do, in general.
+    pub title: String,
+    /// Why it isn't just done.
+    pub reason: Rich,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Choice {
+    pub turn: String,
+    pub call: String,
+    pub known: Known,
+    /// The answer that's on its way to the host.
+    pub answer: Option<bool>,
+    /// Why the last answer didn't get there.
+    pub problem: Option<String>,
+}
+
+impl Choice {
+    /// Whether the user can answer: everything is there, and no answer is on its way.
+    pub fn is_open(&self) -> bool {
+        self.answer.is_none() && self.known != Known::Coming
+    }
+}
+
+/// Something that the host says.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Note {
+    pub text: Rich,
+    pub tone: Tone,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tone {
+    Quiet,
+    /// From here on, the model doesn't know everything any more that came before.
+    Border,
+    Warning,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Failure {
+    pub turn: String,
+    pub text: Rich,
+    pub way: Way,
+    /// The user has chosen to go on, and the host hasn't answered yet.
+    pub is_resuming: bool,
+    /// Why that didn't work.
+    pub problem: Option<String>,
+}
+
+/// How it can go on after a failure.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Way {
+    /// It has gone on already.
+    Over,
+    /// Only with another prompt.
+    Prompt,
+    Resume,
+    SignIn,
+}
+
+/// What a turn took, below everything else in it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Footer {
+    pub end: End,
+    /// Such as the model, the time and the costs.
+    pub parts: Vec<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum End {
+    Done,
+    Stopped,
+    Failed,
+    /// The user has steered the agent, so its work goes on in the next turn.
+    Steered,
+}
+
+/// The last row of a turn that isn't over.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Working {
+    pub turn: String,
+    /// What the host says about it. Usually, that's nothing.
+    pub activity: Option<String>,
+    pub since: Option<Timestamp>,
+    /// It waits for an answer from the user.
+    pub asks: bool,
+    /// The user wants it to stop, and it hasn't stopped yet.
+    pub is_stopping: bool,
+    /// Why that didn't work.
+    pub problem: Option<String>,
+}
+
+impl Content {
+    /// The text that can be selected. Tables have none here, because they have one for each cell.
+    pub fn text(&self) -> Option<&Rich> {
+        match self {
+            Self::Prompt(prompt) => Some(&prompt.text),
+            Self::Block { block, .. } => block.text(),
+            Self::Line(line) => Some(&line.title),
+            Self::Detail(detail) => match detail {
+                Detail::Caption(text)
+                | Detail::Code { text, .. }
+                | Detail::Note(text)
+                | Detail::Problem(text) => Some(text),
+                Detail::Diff { piece, .. } => Some(&piece.text),
+                Detail::Fold(_) => None,
+            },
+            Self::Question(question) => Some(&question.reason),
+            Self::Note(note) => Some(&note.text),
+            Self::Failure(failure) => Some(&failure.text),
+            Self::Older(_) | Self::Choice(_) | Self::Footer(_) | Self::Working(_) => None,
+        }
+    }
+}

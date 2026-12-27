@@ -1,0 +1,752 @@
+use std::sync::Arc;
+
+use ahp_types::commands::ContentEncoding;
+use serde_json::json;
+
+use super::*;
+use crate::{
+    call::{Detail, Known},
+    markdown::Kind,
+    sample::Chat,
+};
+
+/// All rows, in a form that's easy to read: the space above, how far it's indented, what it is.
+fn show(document: &Document) -> Vec<String> {
+    document.rows().iter().map(show_row).collect()
+}
+
+fn show_row(row: &Row) -> String {
+    let gap = match row.gap {
+        Gap::None => "",
+        Gap::Tiny => ".",
+        Gap::Small => ",",
+        Gap::Medium => ":",
+        Gap::Large => "#",
+        Gap::Turn => "=",
+    };
+    let level = "  ".repeat(row.level.into());
+    format!("{gap}{level}{}", show_content(&row.content))
+}
+
+fn show_content(content: &Content) -> String {
+    let text = content.text().map_or("", |text| text.text());
+    match content {
+        Content::Older(older) => format!("older {older:?}"),
+        Content::Prompt(prompt) => {
+            let mut shown = format!("> {text}");
+            for more in prompt.author.iter().copied().chain(prompt.fold.as_deref()) {
+                shown.push_str(&format!(" ({more})"));
+            }
+            for attachment in &prompt.attachments {
+                shown.push_str(&format!(" [{attachment}]"));
+            }
+            shown
+        }
+        Content::Block { block, is_thought } => {
+            let kind = match &block.kind {
+                Kind::Text(_) => "text",
+                Kind::Heading(..) => "heading",
+                Kind::Code(_) => "code",
+                Kind::Table(_) => "table",
+                Kind::Rule => "rule",
+            };
+            let kind = if *is_thought { "thought" } else { kind };
+            format!("{kind} {text}")
+        }
+        Content::Line(line) => {
+            let open = match line.is_open {
+                None => " ",
+                Some(true) => "v",
+                Some(false) => ">",
+            };
+            let what = match line.what {
+                What::Thought { .. } => "thought".to_owned(),
+                What::Call(status) => format!("{status:?}").split('(').next().unwrap().to_owned(),
+                What::Group {
+                    is_live,
+                    has_problem,
+                } => {
+                    let live = if is_live { " live" } else { "" };
+                    let problem = if has_problem { " problem" } else { "" };
+                    format!("group{live}{problem}")
+                }
+            };
+            let time = match line.time {
+                Some(Time::Took(took)) => format!(" {took} ms"),
+                Some(Time::Since(_)) => " since".to_owned(),
+                None => String::new(),
+            };
+            let note = match line.note.is_empty() {
+                true => String::new(),
+                false => format!(" ({})", line.note),
+            };
+            format!("{open} {what}: {text}{note}{time}")
+        }
+        Content::Detail(Detail::Fold(text)) => format!("fold {}", text.text()),
+        Content::Detail(_) => format!("detail {text}"),
+        Content::Question(question) => format!("? {}: {text}", question.title),
+        Content::Choice(choice) => {
+            let known = match choice.known {
+                Known::All => "",
+                Known::Coming => " coming",
+                Known::Hidden => " hidden",
+            };
+            let answer = choice
+                .answer
+                .map_or(String::new(), |it| format!(" sent {it}"));
+            let problem = choice.problem.iter().map(|it| format!(" ({it})"));
+            format!("choice{known}{answer}{}", problem.collect::<String>())
+        }
+        Content::Note(note) => format!("{:?} {text}", note.tone),
+        Content::Failure(failure) => {
+            let resuming = if failure.is_resuming { " resuming" } else { "" };
+            format!("failure {:?}{resuming} {text}", failure.way)
+        }
+        Content::Footer(footer) => format!("{:?} {}", footer.end, footer.parts.join(", ")),
+        Content::Working(working) => {
+            let asks = if working.asks { " asks" } else { "" };
+            let stopping = if working.is_stopping { " stopping" } else { "" };
+            let activity = working.activity.as_deref().unwrap_or_default();
+            format!("working{asks}{stopping} {activity}")
+                .trim_end()
+                .to_owned()
+        }
+    }
+}
+
+/// Follows a chat, and checks after each step that everything is right.
+struct Follower {
+    document: Document,
+    /// What somebody has who only applies the changes.
+    copy: Vec<Row>,
+}
+
+impl Follower {
+    fn new() -> Self {
+        Self {
+            document: Document::default(),
+            copy: Vec::new(),
+        }
+    }
+
+    fn apply(&mut self, changes: Vec<Change>) {
+        let rows = self.document.rows();
+        let removed: usize = changes.iter().map(|change| change.old.len()).sum();
+        let added: usize = changes.iter().map(|change| change.new).sum();
+        assert_eq!(self.copy.len() + added - removed, rows.len());
+        // The changes come from the first row to the last one, so all rows before the end of one
+        // have their final place.
+        for change in changes {
+            let new = rows[change.old.start..change.old.start + change.new].to_vec();
+            self.copy.splice(change.old, new);
+        }
+        assert_eq!(self.copy.len(), rows.len());
+        for (copy, row) in self.copy.iter().zip(rows) {
+            assert!(copy.is_same(row), "{} {}", show_row(copy), show_row(row));
+        }
+        let mut keys = HashSet::new();
+        for (index, row) in rows.iter().enumerate() {
+            assert!(keys.insert(row.key), "{:?} is there twice", row.key);
+            assert_eq!(self.document.find(row.key), Some(index));
+        }
+    }
+
+    fn update(&mut self, chat: &Chat) {
+        let changes = self.document.update(&chat.state);
+        self.apply(changes);
+        assert_eq!(self.document.update(&chat.state), []);
+    }
+
+    /// The same, if the user hasn't opened anything.
+    fn check(&mut self, chat: &Chat) {
+        self.update(chat);
+        let new = Document::new(&chat.state);
+        assert_eq!(show(&self.document), show(&new));
+        for (row, new) in self.document.rows().iter().zip(new.rows()) {
+            assert_eq!(row.content, new.content);
+        }
+    }
+}
+
+#[test]
+fn a_turn_becomes_rows() {
+    let mut chat = Chat::default();
+    chat.start(json!({
+        "text": "Fix the test\n",
+        "origin": { "kind": "user" },
+        "attachments": [{ "type": "simple", "label": "a.png" }],
+    }));
+    let id = chat.think("**Hm**");
+    chat.thought(&id, "", Some(2_000));
+    chat.say("I'll look.\n\n# Plan\n\n- one\n- two");
+    chat.command("cargo test", "ok", 0, 1_500);
+    chat.say("Done.");
+    chat.usage(1_300_000_000);
+    chat.end(65_000);
+    let expected = [
+        "=> Fix the test [a.png]",
+        "#> thought: Thought for 2 s",
+        ":text I'll look.",
+        "#heading Plan",
+        ":text one",
+        ",text two",
+        ":> Done: Run cargo test 1500 ms",
+        ":text Done.",
+        ":Done claude-opus-5.6, 1 min 5 s, 1.3 credits",
+    ];
+    assert_eq!(show(&Document::new(&chat.state)), expected);
+}
+
+#[test]
+fn many_steps_become_a_group() {
+    let mut chat = Chat::default();
+    let mut follower = Follower::new();
+    chat.prompt("Go");
+    chat.command("one", "", 0, 100);
+    chat.read("a.rs", "x");
+    follower.check(&chat);
+    let expected = [
+        "=> Go",
+        "#> Done: Run one 100 ms",
+        ".> Done: Read a.rs 12 ms",
+        ":working",
+    ];
+    assert_eq!(show(&follower.document), expected);
+
+    // The last one stays until there's another one.
+    let id = chat.plan("shell");
+    follower.check(&chat);
+    let expected = [
+        "=> Go",
+        "#> group live: 2 commands, 1 read",
+        ".  > Writing: shell",
+        ":working",
+    ];
+    assert_eq!(show(&follower.document), expected);
+    chat.run(&id, "Run two", json!({ "command": "two" }));
+    follower.check(&chat);
+    let other = chat.plan("shell");
+    chat.run(&other, "Run three", json!({ "command": "three" }));
+    follower.check(&chat);
+    let expected = [
+        "=> Go",
+        "#> group live: 3 commands, 1 read",
+        ".  > Running: Run two since",
+        ".  > Running: Run three since",
+        ":working",
+    ];
+    assert_eq!(show(&follower.document), expected);
+
+    // Afterwards, only failures are left.
+    chat.finish(&id, "Exit code: 2", json!({ "exit_code": 2 }), 300);
+    chat.finish(&other, "", json!({ "exit_code": 0 }), 200);
+    chat.say("Done.");
+    chat.end(1_000);
+    follower.check(&chat);
+    let expected = [
+        "=> Go",
+        "#> group problem: 3 commands, 1 read (1 failed) 612 ms",
+        ".  > Failed: Run two (Exit code 2) 300 ms",
+        ":text Done.",
+        ":Done claude-opus-5.6, 1 s",
+    ];
+    assert_eq!(show(&follower.document), expected);
+}
+
+#[test]
+fn everything_can_be_opened() {
+    let mut chat = Chat::default();
+    chat.prompt(&(1..=30).map(|line| format!("{line}\n")).collect::<String>());
+    let thought = chat.think("Hm");
+    chat.thought(&thought, "", Some(100));
+    let output: String = (1..=100).map(|line| format!("{line}\n")).collect();
+    chat.command("one", &output, 0, 100);
+    chat.command("two", "", 0, 100);
+    chat.end(1_000);
+    let mut follower = Follower::new();
+    follower.update(&chat);
+    let closed = show(&follower.document);
+    assert_eq!(closed.len(), 3);
+    assert!(closed[0].ends_with("\n16 (Show all 30 lines)"));
+
+    let mut open = |row: usize| {
+        let key = follower.document.rows()[row].key;
+        let changes = follower.document.toggle(key);
+        follower.apply(changes);
+        show(&follower.document)
+    };
+    assert!(open(0)[0].ends_with("\n30 (Show less)"));
+    let expected = [
+        "#v group: 2 commands 300 ms",
+        ".  > thought: Thought",
+        ".  > Done: Run one 100 ms",
+        ".  > Done: Run two 100 ms",
+        ":Done claude-opus-5.6, 1 s",
+    ];
+    assert_eq!(open(1)[1..], expected);
+    assert_eq!(open(2)[3], ",    thought Hm");
+    let shown = open(4);
+    let details: Vec<&str> = shown[5..9]
+        .iter()
+        .map(|row| row.lines().next().unwrap())
+        .collect();
+    let expected = [
+        ",    detail one",
+        ",    detail 1",
+        "    fold 52 more lines",
+        "    detail 65",
+    ];
+    assert_eq!(details, expected);
+    // All lines, in pieces.
+    assert_eq!(open(7).len(), shown.len());
+    // And back.
+    for row in [7, 4, 2, 1, 0] {
+        open(row);
+    }
+    assert_eq!(show(&follower.document), closed);
+}
+
+#[test]
+fn a_content_appears_wherever_somebody_waits_for_it() {
+    let mut chat = Chat::default();
+    let mut follower = Follower::new();
+    for turn in 0..12 {
+        chat.prompt("Go");
+        let id = chat.plan("shell");
+        chat.run(&id, &format!("Run {turn}"), json!({ "command": "x" }));
+        chat.finish_large(&id, ["x:/1", "x:/2"][turn % 2], 90_000);
+        chat.end(1_000);
+    }
+    // These have higher numbers than the ones that come after them.
+    chat.forget_older(6);
+    follower.update(&chat);
+    chat.load_older(6);
+    follower.update(&chat);
+    let rows = follower.document.rows().iter();
+    let lines = rows.filter(|row| matches!(&*row.content, Content::Line(_)));
+    let lines: Vec<Key> = lines.map(|row| row.key).collect();
+    assert_eq!(lines.len(), 12);
+    for key in lines {
+        let changes = follower.document.toggle(key);
+        follower.apply(changes);
+    }
+    let reads = follower.document.take_wanted();
+    assert_eq!(reads.len(), 2);
+    let long = "One\n".repeat(60);
+    for (read, text) in reads.iter().zip([&long, "Two"]) {
+        let result = ResourceReadResult {
+            data: text.to_owned(),
+            encoding: ContentEncoding::Utf8,
+            content_type: None,
+            size: None,
+        };
+        let changes = follower.document.loaded(read, Ok(result));
+        assert_eq!(changes.len(), 6);
+        follower.apply(changes);
+    }
+    let shown = show(&follower.document);
+    let count = |text: &str| shown.iter().filter(|row| row.ends_with(text)).count();
+    // The long one has two rows.
+    assert_eq!((count("One"), count("Two")), (12, 6));
+}
+
+#[test]
+fn an_open_call_doesnt_disappear_in_a_group() {
+    let mut chat = Chat::default();
+    chat.prompt("Go");
+    chat.command("one", "text", 0, 100);
+    let mut follower = Follower::new();
+    follower.update(&chat);
+    let key = follower.document.rows()[1].key;
+    let changes = follower.document.toggle(key);
+    follower.apply(changes);
+    chat.command("two", "", 0, 100);
+    chat.command("three", "", 0, 100);
+    chat.end(1_000);
+    follower.update(&chat);
+    let expected = [
+        "=> Go",
+        "#> group: 3 commands 300 ms",
+        ".  v Done: Run one 100 ms",
+        ",    detail one",
+        ",    detail text",
+        ":Done claude-opus-5.6, 1 s",
+    ];
+    assert_eq!(show(&follower.document), expected);
+}
+
+#[test]
+fn a_question_stands_alone() {
+    let mut chat = Chat::default();
+    let mut follower = Follower::new();
+    chat.prompt("Go");
+    for name in ["one", "two", "three"] {
+        chat.command(name, "", 0, 100);
+    }
+    let id = chat.plan("shell");
+    let arguments = json!({ "command": "git push --force" });
+    chat.ask(
+        &id,
+        "Run git push --force",
+        arguments,
+        "It overwrites the branch.",
+    );
+    follower.check(&chat);
+    let mut expected = vec![
+        "=> Go",
+        "#> group: 3 commands 300 ms",
+        ":? The agent wants to run a command: It overwrites the branch.",
+        ",detail git push --force",
+        ":choice",
+        ":working asks",
+    ];
+    assert_eq!(show(&follower.document), expected);
+    let question = follower.document.question().unwrap();
+    assert_eq!(follower.document.find(question), Some(4));
+
+    let changes = follower.document.sent(&id, Wish::Approve, None);
+    follower.apply(changes);
+    expected[4] = ":choice sent true";
+    assert_eq!(show(&follower.document), expected);
+    let changes = follower
+        .document
+        .sent(&id, Wish::Approve, Some("No connection".into()));
+    follower.apply(changes);
+    expected[4] = ":choice (No connection)";
+    assert_eq!(show(&follower.document), expected);
+
+    chat.answer(&id, true);
+    follower.check(&chat);
+    let expected = [
+        "=> Go",
+        "#> group live: 4 commands",
+        ".  > Running: Run git push --force",
+        ":working",
+    ];
+    assert_eq!(show(&follower.document), expected);
+    assert_eq!(follower.document.question(), None);
+}
+
+#[test]
+fn a_failure_can_be_resumed_while_it_is_the_last_thing() {
+    let mut chat = Chat::default();
+    let mut follower = Follower::new();
+    chat.prompt("Go");
+    chat.say("Hel");
+    chat.fail("connection", "The connection was lost.");
+    follower.check(&chat);
+    let failed = [
+        "=> Go",
+        "#text Hel",
+        ":failure Resume The connection was lost.",
+        ":Failed claude-opus-5.6, 4 s",
+    ];
+    assert_eq!(show(&follower.document), failed);
+    let changes = follower.document.sent(chat.turn(), Wish::Resume, None);
+    follower.apply(changes);
+    assert_eq!(
+        show(&follower.document)[2],
+        ":failure Resume resuming The connection was lost."
+    );
+
+    chat.resume();
+    follower.check(&chat);
+    chat.say("Hello.");
+    chat.end(5_000);
+    follower.check(&chat);
+    let expected = [
+        "=> Go",
+        "#text Hel",
+        ":failure Over The connection was lost.",
+        ":text Hello.",
+        ":Done claude-opus-5.6, 5 s",
+    ];
+    assert_eq!(show(&follower.document), expected);
+
+    chat.prompt("More");
+    chat.fail("signInNeeded", "Please sign in.");
+    follower.check(&chat);
+    assert_eq!(
+        show(&follower.document)[6],
+        "#failure SignIn Please sign in."
+    );
+    chat.prompt("Again");
+    follower.check(&chat);
+    assert_eq!(show(&follower.document)[6], "#failure Over Please sign in.");
+}
+
+#[test]
+fn notes_say_what_happened() {
+    let mut chat = Chat::default();
+    chat.prompt("Go");
+    let full = json!({ "kind": "freshStretch", "why": "full", "cleared": 0, "summarised": true });
+    chat.note("The older part was summarised.", full);
+    chat.note("Go on.", json!({ "kind": "cutOff" }));
+    chat.note("The model declined.", json!({ "kind": "refused" }));
+    chat.activity(Some("Trying again in 5 s."));
+    let mut expected = vec![
+        "=> Go",
+        "#Border The older part was summarised.",
+        ":Quiet Go on.",
+        ":Warning The model declined.",
+        ":working Trying again in 5 s.",
+    ];
+    assert_eq!(show(&Document::new(&chat.state)), expected);
+
+    // The turn isn't really over, so it doesn't look as if it was.
+    chat.note("The agent goes on.", json!({ "kind": "steered" }));
+    chat.end(1_000);
+    expected[4] = ":Steered claude-opus-5.6, 1 s";
+    assert_eq!(show(&Document::new(&chat.state)), expected);
+}
+
+#[test]
+fn older_turns_come_before_the_others() {
+    let mut chat = Chat::default();
+    for index in 0..10 {
+        chat.prompt(&format!("Prompt {index}"));
+        chat.say("Reply");
+        chat.end(1_000);
+    }
+    chat.forget_older(2);
+    let mut follower = Follower::new();
+    follower.check(&chat);
+    let prompts = |document: &Document| {
+        let prompts = document.prompts();
+        let rows = prompts.map(|row| show_row(&document.rows()[row]));
+        rows.collect::<Vec<_>>()
+    };
+    assert_eq!(show(&follower.document)[0], "older Waiting");
+    assert_eq!(prompts(&follower.document), ["=> Prompt 8", "=> Prompt 9"]);
+    assert_eq!(follower.document.wants_older(), Some("before 8"));
+
+    let changes = follower.document.older(Older::Loading);
+    follower.apply(changes);
+    assert_eq!(follower.document.wants_older(), None);
+    let last = follower.document.rows().last().unwrap().key;
+    chat.load_older(3);
+    follower.check(&chat);
+    assert_eq!(prompts(&follower.document).len(), 5);
+    assert_eq!(
+        follower.document.find(last),
+        Some(follower.document.rows().len() - 1)
+    );
+    assert_eq!(follower.document.wants_older(), Some("before 5"));
+    chat.load_older(10);
+    follower.check(&chat);
+    assert_eq!(prompts(&follower.document).len(), 10);
+    assert_eq!(follower.document.wants_older(), None);
+}
+
+#[test]
+fn a_reply_that_starts_again_keeps_what_is_still_true() {
+    let mut chat = Chat::default();
+    let mut follower = Follower::new();
+    chat.prompt("Go");
+    chat.command("one", "", 0, 100);
+    chat.say("Hel");
+    follower.check(&chat);
+    let kept = follower.document.rows()[1].clone();
+    let mut middle = Chat::default();
+    middle.state.clone_from(&chat.state);
+    middle
+        .state
+        .active_turn
+        .as_mut()
+        .unwrap()
+        .response_parts
+        .clear();
+    assert!(follower.document.is_starting_again(&middle.state));
+
+    chat.start_again(1);
+    chat.say("Hello");
+    assert!(!follower.document.is_starting_again(&chat.state));
+    follower.check(&chat);
+    assert!(kept.is_same(&follower.document.rows()[1]));
+    let expected = [
+        "=> Go",
+        "#> Done: Run one 100 ms",
+        ":text Hello",
+        ":working",
+    ];
+    assert_eq!(show(&follower.document), expected);
+}
+
+/// Repeatable random numbers.
+struct Random(u64);
+
+impl Random {
+    fn below(&mut self, limit: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 >> 16) as usize % limit
+    }
+}
+
+/// Does something that could happen next in a real chat. `open` has what isn't over yet: 0 is a
+/// text, 1 a thought, 2 a planned call, 3 a running one, and 4 one that asks.
+fn go_on(chat: &mut Chat, open: &mut Vec<(String, u8)>, random: &mut Random) {
+    if !chat.is_live() {
+        open.clear();
+        let last = chat
+            .state
+            .turns
+            .last()
+            .and_then(|turn| turn.response_parts.last());
+        let has_failed = matches!(last, Some(ahp_types::state::ResponsePart::Error(_)));
+        match random.below(6) {
+            0 => chat.forget_older(1 + random.below(3)),
+            1 => chat.load_older(1 + random.below(4)),
+            2 if has_failed => chat.resume(),
+            _ => chat.prompt(["Go", "More\nlines", ""][random.below(3)]),
+        }
+        return;
+    }
+    let texts = [
+        "Some **text**. ",
+        "\n\n",
+        "- item\n",
+        "`code`",
+        "```\n",
+        "| a |\n",
+        "\n# Title\n",
+    ];
+    let text = texts[random.below(texts.len())];
+    let index = random.below(open.len().max(1));
+    if let Some((id, stage)) = open.get(index).cloned()
+        && random.below(3) > 0
+    {
+        match (stage, random.below(4)) {
+            (0, 0) => drop(open.remove(index)),
+            (0, _) => chat.more(&id, text),
+            (1, 0) => {
+                chat.thought(&id, "", Some(random.below(20_000) as i64));
+                open.remove(index);
+            }
+            (1, _) => chat.thought(&id, text, None),
+            (2, 0) => chat.write_arguments(&id, "{\"command\": \"ls"),
+            (2, 1) => {
+                chat.ask(&id, "Run ls", json!({ "command": "ls" }), "Why");
+                open[index].1 = 4;
+            }
+            (2, _) => {
+                chat.run(&id, "Run ls", json!({ "command": "ls" }));
+                open[index].1 = 3;
+            }
+            (3, 0) => chat.print(&id, text),
+            (3, 1) => {
+                chat.lose(&id, ["cancelled", "unknown", "notRun"][random.below(3)]);
+                open.remove(index);
+            }
+            (3, _) => {
+                let code = random.below(2);
+                chat.finish(&id, text, json!({ "exit_code": code }), 500);
+                open.remove(index);
+            }
+            (_, 0) => {
+                chat.answer(&id, false);
+                open.remove(index);
+            }
+            _ => {
+                chat.answer(&id, true);
+                open[index].1 = 3;
+            }
+        }
+        return;
+    }
+    match random.below(20) {
+        0..5 => open.push((chat.say(text), 0)),
+        5..7 => open.push((chat.think(""), 1)),
+        7..13 => open.push((
+            chat.plan(["shell", "edit", "read", "x"][random.below(4)]),
+            2,
+        )),
+        13 => chat.note("Something", json!({ "kind": "repeating" })),
+        14 => chat.usage(random.below(3) as u64 * 1_000_000_000),
+        15 => chat.activity([None, Some("Busy")][random.below(2)]),
+        16 => {
+            open.clear();
+            chat.start_again(random.below(3));
+        }
+        17 => chat.end(random.below(100_000) as i64),
+        18 => chat.stop(1_000),
+        _ => chat.fail("connection", "Lost"),
+    }
+}
+
+/// Whatever happens in a chat, and however much of it comes at once.
+#[test]
+fn following_a_chat_is_the_same_as_reading_it() {
+    let mut random = Random(7);
+    for _ in 0..60 {
+        let mut chat = Chat::default();
+        let mut follower = Follower::new();
+        let mut open = Vec::new();
+        for _ in 0..80 {
+            for _ in 0..1 + random.below(4) {
+                go_on(&mut chat, &mut open, &mut random);
+            }
+            follower.check(&chat);
+        }
+    }
+}
+
+/// The same while the user opens and closes things. There's nothing to compare it with, but the
+/// changes still have to be right.
+#[test]
+fn things_can_be_opened_at_any_time() {
+    let mut random = Random(11);
+    for _ in 0..40 {
+        let mut chat = Chat::default();
+        let mut follower = Follower::new();
+        let mut going = Vec::new();
+        for _ in 0..80 {
+            go_on(&mut chat, &mut going, &mut random);
+            follower.update(&chat);
+            let rows = follower.document.rows().iter();
+            let lines = rows.filter(
+                |row| matches!(&*row.content, Content::Line(line) if line.is_open.is_some()),
+            );
+            let lines: Vec<Key> = lines.map(|row| row.key).collect();
+
+            if !lines.is_empty() && random.below(3) == 0 {
+                let key = lines[random.below(lines.len())];
+                let changes = follower.document.toggle(key);
+                follower.apply(changes);
+                // What's closed again may be only a part of its group from then on.
+                let is_open = follower.document.is_open(key);
+                assert!(follower.document.find(key).is_some() || !is_open);
+            }
+        }
+    }
+}
+
+#[test]
+fn unchanged_rows_keep_their_contents() {
+    let mut chat = Chat::default();
+    let mut follower = Follower::new();
+    for _ in 0..3 {
+        chat.prompt("Go");
+        for _ in 0..200 {
+            chat.command("one", "text", 0, 100);
+        }
+        chat.say("Reply\n\nwith more");
+        chat.end(1_000);
+    }
+    chat.prompt("Go");
+    let id = chat.say("First\n\nSec");
+    follower.update(&chat);
+    let before = follower.document.rows().to_vec();
+    chat.more(&id, "ond");
+    let changes = follower.document.update(&chat.state);
+    let last = before.len() - 2;
+    let expected = Change {
+        old: last..last + 1,
+        new: 1,
+    };
+    assert_eq!(changes, [expected]);
+    for (index, (old, new)) in before.iter().zip(follower.document.rows()).enumerate() {
+        assert_eq!(Arc::ptr_eq(&old.content, &new.content), index != last);
+    }
+}
