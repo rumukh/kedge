@@ -8,8 +8,10 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+  # A new push to a branch replaces the run of the last one. On main every commit gets its own, so
+  # that none waits for another one that's waiting for a machine.
+  group: ${{ github.workflow }}-${{ github.ref == 'refs/heads/main' && github.sha || github.ref }}
+  cancel-in-progress: true
 
 env:
   CARGO_TERM_COLOR: always
@@ -33,6 +35,12 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
+      # The last line of the speed budgets in docs/design.md. One system is enough.
+      - name: 10,000 sessions with injected failures
+        if: runner.os == 'Linux'
+        env:
+          KEDGE_RUNS: 10000
+        run: cargo test -p kedge-store --test simulation --locked nothing_is_lost
 
   checks:
     if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name != github.repository
@@ -46,8 +54,6 @@ jobs:
       - name: Install the pinned Rust toolchain
         run: rustup toolchain install
       - run: cargo fmt --all --check
-      - name: Licences, advisories and sources
-        uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
       - name: Scan the history for secrets
         env:
           VERSION: 8.30.1
@@ -58,3 +64,22 @@ jobs:
           tar -xzf gitleaks.tar.gz -C "${RUNNER_TEMP}" gitleaks
           rm gitleaks.tar.gz
           "${RUNNER_TEMP}/gitleaks" git --redact --no-banner .
+
+  # One system at a time. For all of them at once, cargo-deny would follow GPUI from Windows, where
+  # Kedge uses it, into the parts that only its other systems need.
+  licences:
+    name: Licences, advisories and sources
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name != github.repository
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [x86_64-pc-windows-msvc, x86_64-unknown-linux-gnu, aarch64-apple-darwin]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
+        with:
+          arguments: --all-features --target ${{ matrix.target }}

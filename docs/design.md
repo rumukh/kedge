@@ -58,6 +58,7 @@ A native agent harness that can extend itself while it runs, including its own U
 | Crate | What it does |
 |---|---|
 | `kedge-core` | Types that all parts share, and the agent loop. No I/O |
+| `kedge-instructions` | The system prompt, with the instructions and skills of the user and the project |
 | `kedge-store` | Sessions and large content on disk |
 | `kedge-models` | Copilot sign-in, the model catalogue and the three model APIs |
 | `kedge-tools` | The agent tools and the check for irreversible commands |
@@ -71,14 +72,14 @@ The desktop app, the extension processes and the supervisor get their own crates
 1. **Save before acting.** A prompt is saved before it's acknowledged, a tool call before it runs, and a result before it's shown.
 2. **Never re-run a command automatically.** If the host died while one was running, the model is told "outcome unknown, check before repeating".
 3. **A prompt is accepted exactly once.** Clients give each prompt an ID, and the host rejects repeats in the same transaction that saves it.
-4. **What was sent to the model stays frozen** within a stretch: system prompt, tools and earlier messages. This keeps the prompt cache valid. If anything before it changes, the newest Claude models also lose their earlier thinking, without an error.
+4. **What was sent to the model stays frozen** within a stretch: system prompt, tools and earlier messages. This keeps the prompt cache valid. If anything before it changes, the newest Claude and GPT models also lose their earlier thinking, without an error.
 5. **The UI thread does no blocking work** and never waits for the host or an extension.
 6. **The Copilot runtime is never loaded into a Kedge process** and never shipped with Kedge. It has its own proprietary licence. Kedge only starts `copilot-runtime`, never the `copilot` program, which would pass Kedge off as the official CLI.
-7. **The GitHub token stays in memory.** It never goes into a log, a file, an error message or an extension.
+7. **The GitHub token stays in memory.** Kedge never puts it into a log, a file, an error message or an extension. The Copilot runtime keeps its own copy, see [Model access](#model-access).
 
 ## Model access
 
-Kedge starts the official runtime as a separate process, asks it for the endpoint, headers and token of a model (`session.provider.getEndpoint`), and stops it again. It then streams from that endpoint directly, using the API reported for the model.
+Kedge starts the official runtime as a separate process, asks it for the model list and for the endpoint, headers and token of each model (`session.provider.getEndpoint`), and stops it again. That takes one to two seconds. Kedge then streams from the endpoints directly, using the API reported for each model, and only asks again when a token is refused or the list is old.
 
 **Two facts the owner has accepted:**
 
@@ -88,12 +89,44 @@ Kedge starts the official runtime as a separate process, asks it for the endpoin
 **How it works:**
 
 - **APIs.** Claude uses `/v1/messages`, GPT, Grok and MAI use `/responses`, Gemini uses `/chat/completions`. All stream over HTTP. WebSocket for GPT saves about 0.1 s per request and comes later.
-- **History.** Each reply is kept exactly as it came and sent back like that to every model with the same API. Models with another API get only the text and the tool calls.
+- **History.** Each reply is kept exactly as it came and sent back like that to every model with the same API. Models with another API get only the text and the tool calls. Models know only user messages, so a note from Kedge says that the user didn't write it.
+- **Same bytes.** A test compares requests with saved ones. If a new version of Kedge sent anything else, all running sessions would lose their prompt cache. Tests with real models use a strict mode, in which lost thinking is an error.
+- **Cache lifetime.** Claude keeps its prompt cache for 5 minutes, or for an hour if asked to. Kedge asks for the hour. Writing then costs 2 times the normal price instead of 1.25 times, but people often pause for longer than 5 minutes, and without the cache the whole conversation has to be written again. GPT keeps its cache for about half an hour, and Copilot ignores the setting for more.
 - **Refused token.** Kedge asks the runtime once more, then asks the user to sign in.
-- **Runtime.** Each Kedge release pins one version. It's downloaded from GitHub on first use, checked against a known hash and started with its telemetry turned off.
-- **Machines without a keyring,** such as a headless server. The runtime saves the token as plain text there and can't sign out. It gets its own folder, which Kedge deletes on sign-out.
+- **Runtime.** Each Kedge release pins one stable version. It's downloaded from GitHub on first use, checked against a known hash and started with its telemetry turned off. Kedge speaks its protocol directly, without the SDK.
+- **No trace in Copilot.** Endpoints belong to a session, so the runtime has to create one. Kedge tells it that the session's files are stored in Kedge, and drops them. So nothing appears in the user's Copilot history, even if Kedge is killed.
+- **Sign-in.** Kedge uses the one of the user's Copilot programs, or else of the GitHub CLI. It can also make its own, with a code that the user enters on any device. That one has a separate folder, wins over the others, and is the only one that signing out removes. Its token is in the computer's keyring, which has only one for each account. If another of these programs has the same account, the token stays there. Kedge can't find programs that keep their Copilot folder in an unusual place, so those would have to sign in again.
+- **Machines without a keyring,** such as a headless server. If the user agrees, the runtime saves the token as plain text in that folder. The runtime can't sign out there, so Kedge deletes the folder.
+- **After signing out,** GitHub goes on accepting the token until the user revokes it.
+- **Time limits.** 5 minutes for the first byte and 3 minutes of silence after it. That's long because a model that gets cut off while it's thinking is paid for twice. A dead connection is noticed within 30 seconds, because HTTP/2 lets Kedge check it. Behind a proxy that only speaks HTTP/1.1, the time limits have to do.
 
 Models come from the live catalogue, never from a hard-coded list. Providers and credential sources are separate interfaces, so later providers don't touch the loop. Kedge identifies itself honestly and never imitates another client.
+
+## Agent loop
+
+- **Turns.** Every prompt starts a turn. A turn consists of steps: a reply of the model and the calls in it.
+- **While a turn runs,** a new prompt either waits for its end or steers. Then the running turn ends with its current step, and the new one takes over. The user can change, reorder and remove waiting prompts.
+- **After a turn was stopped or failed,** waiting prompts stay where they are until the user starts one or sends something new. They were written for a situation that no longer exists.
+- **Calls** run in the order in which the model wrote them. Neighbours that only read run side by side, up to eight. Broken arguments, unknown tools and a call that the output limit cut off go back to the model as errors.
+- **Failed requests** are sent again up to eight times. The wait grows from 1 second to 2 minutes and is never shorter than the server asks for. It survives a restart. After the last attempt the turn fails, and the user can resume it.
+- **Replies that end too early.** The output limit cut them off, the model announced a call but made none, or they're empty. Kedge then asks the model to go on. After four in a row the turn fails. An empty reply is only questioned once, because the model may have nothing more to say.
+- **Going round in circles.** After five identical calls in a row the model gets a hint. After eight that all failed, the turn ends.
+
+## What an agent knows first
+
+Each stretch begins with a system prompt: how to work, where the agent is, the instructions, and a list of the skills. Kedge's own part has about 900 tokens. The model gets it with every request, so each sentence needs a reason. Where that isn't obvious, it's next to the sentence in the code.
+
+| | From the user | From the project |
+|---|---|---|
+| Instructions | `~/.copilot/copilot-instructions.md`, and `AGENTS.md` in Kedge's folder | `AGENTS.md` and `.github/copilot-instructions.md`, from the root of the repository down to the session's folder |
+| Skills | `~/.copilot/skills`, `~/.agents/skills`, and `skills` in Kedge's folder | `.agents/skills`, `.github/skills` and `.claude/skills` in the same folders |
+
+- **Closer to the work counts more.** The project's instructions count more than the user's general ones, and those of a subfolder more than those above it. What the user says in the conversation counts most. If two skills have the same name, the closest one is used.
+- **Skills are only listed,** with name, description and file. The agent opens the file when it needs it.
+- **Trust.** Nothing from a folder gets in before the user trusts it, because a cloned repository could contain anything. An agent in such a folder is told that nothing in there is an instruction.
+- **Limits.** All instructions together can have 64 KB, and the list of skills 32 KB. If there are too many skills, their descriptions are cut first.
+- **Broken files never stop a session.** What's too large, damaged or unreadable is left out, and the user is told.
+- **It's put together again for each stretch,** which takes about 3 ms with 10 skills and 8 ms with 100 on Windows, and less on Linux. If the user trusts a folder in the middle of a stretch, the agent only gets its instructions with the next one. So it's better to ask before the first prompt.
 
 ## Agent tools
 
@@ -112,7 +145,27 @@ In other folders, everything except reading needs approval.
 
 ## Context
 
-The default budget is 200k tokens per session. When a session outgrows it, Kedge starts a fresh stretch in one go: it clears old bulky tool output first and summarises only if that isn't enough. Extension hooks can add to a request but never rewrite what was already sent.
+The budget is 200k tokens, or 95% of what the model accepts if that's less. Within a stretch, requests only grow. When one would exceed the budget, Kedge starts a fresh stretch in one go:
+
+1. The most recent part stays as it is: up to 30% of the budget, but at least two steps.
+2. Older tool outputs are cleared if they have more than 1 KB or an image.
+3. If that still leaves more than 60% in use, the model writes a summary of the older part. If that fails, the previous summary stays. The user's own prompts stay word for word, up to 10% of the budget.
+
+- **If the server says that a request is too long,** Kedge halves the budget, up to four times in a row.
+- **If the server rejects a request** and the user resumes the turn, the next stretch goes without images and without the original form of the replies, because either could be the reason.
+- **If the model refuses to go on,** the turn ends. The model still gets everything with the next prompt, because the user may want to talk about it. But Claude then refuses everything else, too. So if a model refuses again, Kedge takes out what it had refused before and asks once more.
+- **Other tools,** for example after an update, also start a fresh stretch. A new system prompt waits for the next one.
+
+Extension hooks can add to a request but never rewrite what was already sent.
+
+## Storage
+
+- **A session is a log** of everything that has happened: prompts, replies, calls and results. A running agent and one that comes back after a crash get their state from the same records, so the model gets the same bytes.
+- **Large sessions open quickly,** because each fresh stretch saves everything the agent needs. What's older is only read to show it, one turn at a time and without large outputs.
+- **The list of sessions** is a file of its own and can be rebuilt. A session is marked there before its file changes. So after a crash, the host knows which sessions may have unfinished work without opening all of them.
+- **The format only grows.** An older version skips what it doesn't know. A new kind of record must therefore never change what the model gets, what's waiting or what's running.
+- **If saving fails,** for example because the disk is full, nothing is confirmed, shown or run until it works again.
+- **Images of deleted sessions stay** for now. Each session lists the ones it needs, so a clean-up can be added later.
 
 ## Extensions
 

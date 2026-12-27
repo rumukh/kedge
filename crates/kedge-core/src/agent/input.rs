@@ -1,0 +1,173 @@
+//! What the agent is told.
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::{
+    id::{ExecutionId, PromptId, RequestId},
+    message::UserMessage,
+    model::{ModelError, ModelInfo, ReplyEvent},
+    tool::{CallCheck, ToolOutcome},
+};
+
+/// Something that has happened or that someone wants.
+///
+/// Reports about requests and calls that the agent has given up are ignored, so they may arrive
+/// late.
+#[derive(Clone, Debug)]
+pub enum Input {
+    // From the user.
+    /// A prompt. If one with this ID is still waiting, this replaces it. If it has already
+    /// started, nothing happens, so a prompt can be sent again after a lost connection.
+    Prompt(Prompt),
+    /// Starts a waiting prompt now, before all others. For those that [stayed](super#turns) after
+    /// a turn was stopped or failed. Just sending it again doesn't do that, because a client
+    /// also does so after a lost connection.
+    StartPrompt(PromptId),
+    /// Takes back a prompt that's still waiting.
+    RemovePrompt(PromptId),
+    /// A new order for the waiting prompts. IDs that aren't waiting are ignored, and prompts
+    /// that aren't named go to the end.
+    OrderPrompts(Vec<PromptId>),
+    /// The answer for a call that [needs approval](super::CallState::NeedsApproval).
+    Decide {
+        call: ExecutionId,
+        decision: Decision,
+    },
+    /// Ends the running turn. Calls that are running get cancelled first, so it takes a moment.
+    Stop {
+        turn: PromptId,
+    },
+    /// Goes on with the last turn after it [failed](super::TurnEnd::Failed).
+    Resume {
+        turn: PromptId,
+    },
+    /// Counts from the next request on.
+    UseModel(ModelChoice),
+
+    // From the model.
+    Reply {
+        request: RequestId,
+        event: ReplyEvent,
+    },
+    /// The request failed, or its stream ended without [`ReplyEvent::Finished`].
+    ReplyFailed {
+        request: RequestId,
+        error: ModelError,
+    },
+
+    // From the tools.
+    Checked {
+        call: ExecutionId,
+        check: Result<CallCheck, String>,
+    },
+    /// The call has ended, by itself or because it was cancelled.
+    Ran {
+        call: ExecutionId,
+        outcome: ToolOutcome,
+    },
+
+    // From the host.
+    /// Start nothing new until [`Input::Release`]. What's running goes on. Everything else is
+    /// still accepted and saved.
+    ///
+    /// An agent starts on hold.
+    Hold,
+    Release,
+    /// Cancels what's running, but doesn't end the turn. For a handover that can't wait. Without
+    /// [`Input::Hold`], the agent just goes on.
+    Interrupt,
+    /// The time of the last [`Action::Wake`](super::Action::Wake) has come.
+    Wake,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Prompt {
+    pub id: PromptId,
+    pub message: UserMessage,
+    pub delivery: Delivery,
+    /// Counts from the turn on that this prompt starts. `None` leaves the model as it is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<ModelChoice>,
+    /// For the host. The agent never looks at it and gives it back when the turn starts.
+    #[serde(default, skip_serializing_if = "Value::is_null")]
+    pub extra: Value,
+}
+
+/// When a prompt gets to the model.
+///
+/// If no turn is running, a prompt that arrives starts one at once.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Delivery {
+    /// At the end of the current step, before all queued ones.
+    Steer,
+    /// Together with the next request, whenever that is. It never starts a turn. Meant for notes
+    /// from Kedge itself.
+    Note,
+    /// When the agent has finished what it's doing.
+    // Also stands for anything a newer version may add, so it has to come last.
+    #[serde(other)]
+    Queue,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Decision {
+    Approve,
+    /// The model gets the message, if there is one, and goes on.
+    Deny {
+        message: Option<String>,
+    },
+}
+
+/// A model and what the agent has to know about it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ModelChoice {
+    pub model: String,
+    /// One of the model's [`efforts`](ModelInfo::efforts).
+    pub effort: Option<String>,
+    pub max_input_tokens: u64,
+    pub accepts_images: bool,
+}
+
+impl ModelChoice {
+    pub fn new(info: &ModelInfo, effort: Option<String>) -> Self {
+        Self {
+            model: info.id.clone(),
+            effort,
+            max_input_tokens: info.max_input_tokens,
+            accepts_images: info.accepts_images,
+        }
+    }
+}
+
+/// How an input was taken.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Taken {
+    Done,
+    /// The same had already been done, so nothing has changed.
+    Already,
+    /// It's about a request or a call that the agent has given up.
+    TooLate,
+}
+
+/// Why an input was refused. Nothing has changed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum Refusal {
+    #[error("The prompt is empty.")]
+    Empty,
+    #[error("The agent has already started on this prompt.")]
+    AlreadyStarted,
+    #[error("This prompt was taken back. Send it with a new ID.")]
+    Removed,
+    #[error("There's no such prompt.")]
+    UnknownPrompt,
+    #[error("The agent is still working on something else.")]
+    Busy,
+    #[error("This question isn't open any more.")]
+    NotOpen,
+    #[error("This turn isn't running.")]
+    NotRunning,
+    #[error("This turn can't be resumed.")]
+    NotResumable,
+}

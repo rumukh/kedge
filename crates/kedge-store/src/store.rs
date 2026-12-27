@@ -1,0 +1,402 @@
+//! The folder with all sessions.
+
+use std::{
+    collections::HashSet,
+    fs::{self, File, OpenOptions, TryLockError},
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicU64, Ordering},
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+use kedge_core::{
+    agent::{Agent, Output, Setup, Status},
+    blob::Blobs,
+    id::SessionId,
+    time::Timestamp,
+};
+
+use crate::{
+    Listed, NewSession, Reader, Session, SessionInfo, StoreError,
+    blobs::BlobFiles,
+    disk::{Safety, retry, sync_folder},
+    file::{SessionFile, parse_session_id},
+    index::{Index, Listing},
+};
+
+/// How many files to look into at once.
+const READERS: usize = 8;
+
+/// A folder with sessions. Only one can be open for a folder at a time, on the whole machine.
+///
+/// Cheap to clone.
+#[derive(Clone)]
+pub struct Store(Arc<Inner>);
+
+struct Inner {
+    folder: PathBuf,
+    blobs: Arc<BlobFiles>,
+    index: Mutex<Index>,
+    /// Two agents for one session would do everything twice.
+    open: Mutex<HashSet<SessionId>>,
+    /// Zero means random.
+    seed: AtomicU64,
+    safety: Safety,
+    /// Released when the store is dropped or the process dies.
+    _lock: File,
+}
+
+impl Store {
+    /// Opens the folder, and creates it if it's new.
+    ///
+    /// After a handover, the previous host may need a moment to let go of it. This waits up to
+    /// `patience` for that, then fails with [`StoreError::InUse`].
+    pub fn open(folder: &Path, patience: Duration) -> Result<Store, StoreError> {
+        Self::open_with(folder, patience, Safety::PowerCut)
+    }
+
+    /// Doesn't wait for the disk, and agents choose the same IDs each time. For tests that only
+    /// pretend to crash.
+    #[doc(hidden)]
+    pub fn open_for_simulation(folder: &Path, seed: u64) -> Result<Store, StoreError> {
+        let store = Self::open_with(folder, Duration::ZERO, Safety::None)?;
+        store.0.seed.store(seed.max(1), Ordering::Relaxed);
+        Ok(store)
+    }
+
+    fn open_with(folder: &Path, patience: Duration, safety: Safety) -> Result<Store, StoreError> {
+        let sessions = folder.join("sessions");
+        fs::create_dir_all(&sessions)?;
+        let lock = lock(&folder.join("lock"), patience)?;
+        let blobs = BlobFiles::open(&folder.join("blobs"))?;
+        let files = session_files(&sessions)?;
+        let index = Index::open(&folder.join("index.db"), &files, safety)?;
+        Ok(Store(Arc::new(Inner {
+            folder: folder.to_owned(),
+            blobs: Arc::new(blobs),
+            index: Mutex::new(index),
+            open: Mutex::default(),
+            seed: AtomicU64::new(0),
+            safety,
+            _lock: lock,
+        })))
+    }
+
+    /// Keeps the folder locked until the process ends, even if the store is dropped before. So
+    /// whoever gets the lock next knows that the process is gone and doesn't use its program
+    /// file any more.
+    pub fn lock_until_exit(&self) -> Result<(), StoreError> {
+        // Both handles share the lock, and nobody ever closes this one.
+        std::mem::forget(self.0._lock.try_clone()?);
+        Ok(())
+    }
+
+    /// Creates a session, [on hold](kedge_core::agent::Input::Hold). The client may choose the ID, and can't use
+    /// one twice.
+    pub fn create(
+        &self,
+        new: NewSession,
+        setup: Setup,
+        now: Timestamp,
+    ) -> Result<Session, StoreError> {
+        let ticket = self.reserve(new.id)?;
+        let path = self.path(new.id);
+        if path.exists() {
+            if SessionFile::open(&path, self.0.safety)?.is_some() {
+                return Err(StoreError::AlreadyExists);
+            }
+            // Creating it went wrong last time, for example because the disk was full.
+            remove_database(&path)?;
+        }
+        let info = SessionInfo {
+            id: new.id,
+            title: new.title,
+            folder: new.folder,
+            created: now,
+            changed: now,
+            status: Status::Idle,
+            extra: Default::default(),
+        };
+        self.index().mark(new.id)?;
+        let (agent, step) = Agent::new(new.id, new.model, setup, self.seed(), now);
+        let file = SessionFile::create(&path, &info, &step.records, self.0.safety)?;
+        sync_folder(&self.0.folder.join("sessions"))?;
+        self.update_index(&info, false);
+        Ok(Session::new(self.clone(), ticket, file, agent, info, false))
+    }
+
+    /// Opens a session to go on with it, [on hold](kedge_core::agent::Input::Hold). Fast even
+    /// for huge sessions, because it only reads what the model still gets.
+    ///
+    /// The output says which calls were lost when the last host died. Send
+    /// [`Input::Release`](kedge_core::agent::Input::Release) to let the agent go on.
+    ///
+    /// If the file is damaged, the session is set aside, and all others still work.
+    pub fn session(
+        &self,
+        id: SessionId,
+        setup: Setup,
+        now: Timestamp,
+    ) -> Result<(Session, Output), StoreError> {
+        let ticket = self.reserve(id)?;
+        let result = self.open_file(id).and_then(|file| {
+            let (info, _) = crate::file::read_info(file.db())?.ok_or(StoreError::NotFound)?;
+            let saved = file.saved()?;
+            let (agent, step) = Agent::restore(id, saved, setup, self.seed(), now)
+                .map_err(|error| StoreError::Damaged(error.to_string()))?;
+            Ok((file, info, agent, step))
+        });
+        let (file, info, agent, step) = match result {
+            Ok(opened) => opened,
+            Err(error) => return Err(self.set_aside_if_damaged(id, error)),
+        };
+        if agent.is_unfinished() {
+            // Usually it's marked already, but not if it was set aside and somebody repaired it.
+            self.index().mark(id)?;
+        }
+        let mut session = Session::new(self.clone(), ticket, file, agent, info, true);
+        let output = session.save(step)?;
+        Ok((session, output))
+    }
+
+    /// Opens a session only to show it. This also works while it's running.
+    pub fn read(&self, id: SessionId) -> Result<Reader, StoreError> {
+        let reader = self.open_file(id).map(Reader::new);
+        reader.map_err(|error| self.set_aside_if_damaged(id, error))
+    }
+
+    /// All sessions, the one that changed last first.
+    pub fn list(&self) -> Result<Vec<Listed>, StoreError> {
+        let mut listed: Vec<Listed> = self
+            .looked_into(|listing| listing.info.is_none() && listing.damaged.is_none())?
+            .into_iter()
+            .map(|listing| Listed {
+                info: listing.info.unwrap_or_else(|| nothing_known(listing.id)),
+                damaged: listing.damaged,
+            })
+            .collect();
+        listed.sort_by_key(|listed| std::cmp::Reverse((listed.info.changed, listed.info.id)));
+        Ok(listed)
+    }
+
+    /// The sessions that may have something left to do, without opening all of them. The host has
+    /// to open these when it starts. It may name too many, but never too few.
+    pub fn unfinished(&self) -> Result<Vec<SessionId>, StoreError> {
+        // After the index was lost, everything is marked, so this looks closer.
+        let listings = self.looked_into(|listing| listing.marked && listing.info.is_none())?;
+        let marked = listings.into_iter().filter(|listing| listing.marked);
+        Ok(marked.map(|listing| listing.id).collect())
+    }
+
+    /// Deletes a session and its files. It must not be open.
+    pub fn delete(&self, id: SessionId) -> Result<(), StoreError> {
+        let _ticket = self.reserve(id)?;
+        let path = self.path(id);
+        if !path.exists() {
+            return Err(StoreError::NotFound);
+        }
+        let scratch = self.scratch_path(id);
+        if scratch.exists() {
+            retry(|| fs::remove_dir_all(&scratch))?;
+        }
+        remove_database(&path)?;
+        sync_folder(&self.0.folder.join("sessions"))?;
+        self.index().remove(id)
+    }
+
+    pub fn blobs(&self) -> Arc<dyn Blobs> {
+        self.0.blobs.clone()
+    }
+
+    /// The folder for [`ToolContext::scratch`](kedge_core::tool::ToolContext::scratch). Creates
+    /// it if necessary.
+    pub fn scratch(&self, id: SessionId) -> Result<PathBuf, StoreError> {
+        let path = self.scratch_path(id);
+        fs::create_dir_all(&path)?;
+        Ok(path)
+    }
+
+    fn seed(&self) -> u64 {
+        match self.0.seed.load(Ordering::Relaxed) {
+            // The second half of an ID is random.
+            0 => SessionId::new().0.as_u64_pair().1,
+            _ => self.0.seed.fetch_add(1, Ordering::Relaxed),
+        }
+    }
+
+    pub(crate) fn index(&self) -> MutexGuard<'_, Index> {
+        // Every change is one SQL statement, so a panic can't leave anything half done.
+        let index = &self.0.index;
+        index.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// If this fails, the mark stays, and somebody will look into the file again.
+    pub(crate) fn update_index(&self, info: &SessionInfo, marked: bool) {
+        if let Err(error) = self.index().update(info, marked) {
+            tracing::warn!(session = %info.id, %error, "couldn't update the list of sessions");
+        }
+    }
+
+    fn path(&self, id: SessionId) -> PathBuf {
+        self.0.folder.join("sessions").join(format!("{id}.db"))
+    }
+
+    fn scratch_path(&self, id: SessionId) -> PathBuf {
+        self.0.folder.join("scratch").join(id.to_string())
+    }
+
+    fn reserve(&self, id: SessionId) -> Result<Ticket, StoreError> {
+        let mut open = lock_open(&self.0);
+        if !open.insert(id) {
+            return Err(StoreError::AlreadyOpen);
+        }
+        drop(open);
+        Ok(Ticket {
+            store: self.0.clone(),
+            id,
+        })
+    }
+
+    fn open_file(&self, id: SessionId) -> Result<SessionFile, StoreError> {
+        let path = self.path(id);
+        if !path.exists() {
+            self.index().remove(id)?;
+            return Err(StoreError::NotFound);
+        }
+        match SessionFile::open(&path, self.0.safety)? {
+            Some(file) => Ok(file),
+            // Kedge died while creating it, and nobody was told that it exists.
+            None => Err(StoreError::NotFound),
+        }
+    }
+
+    fn set_aside_if_damaged(&self, id: SessionId, error: StoreError) -> StoreError {
+        if let StoreError::Damaged(problem) = &error
+            && let Err(error) = self.index().set_damaged(id, problem)
+        {
+            tracing::warn!(session = %id, %error, "couldn't note that a session is damaged");
+        }
+        error
+    }
+
+    /// The index, after looking into the files that this is necessary for.
+    fn looked_into(
+        &self,
+        is_necessary: impl Fn(&Listing) -> bool,
+    ) -> Result<Vec<Listing>, StoreError> {
+        let listings = self.index().all()?;
+        let ids: Vec<SessionId> = listings
+            .iter()
+            .filter(|listing| is_necessary(listing))
+            .map(|listing| listing.id)
+            .collect();
+        if ids.is_empty() {
+            return Ok(listings);
+        }
+        let share = ids.len().div_ceil(READERS);
+        thread::scope(|scope| {
+            for ids in ids.chunks(share) {
+                scope.spawn(|| ids.iter().for_each(|id| self.look_into(*id)));
+            }
+        });
+        self.index().all()
+    }
+
+    fn look_into(&self, id: SessionId) {
+        let is_open = || lock_open(&self.0).contains(&id);
+        if is_open() {
+            return;
+        }
+        let info = self
+            .open_file(id)
+            .and_then(|file| crate::file::read_info(file.db()));
+        match info {
+            // Its owner knows better.
+            _ if is_open() => {}
+            Ok(Some((info, unfinished))) => self.update_index(&info, unfinished),
+            Ok(None) | Err(StoreError::NotFound) => {
+                if let Err(error) = self.index().remove(id) {
+                    tracing::warn!(session = %id, %error, "couldn't remove an empty session");
+                }
+            }
+            Err(error) => {
+                let error = self.set_aside_if_damaged(id, error);
+                tracing::warn!(session = %id, %error, "couldn't look into a session");
+            }
+        }
+    }
+}
+
+/// Keeps anyone else from opening the session.
+pub(crate) struct Ticket {
+    store: Arc<Inner>,
+    id: SessionId,
+}
+
+impl Drop for Ticket {
+    fn drop(&mut self) {
+        lock_open(&self.store).remove(&self.id);
+    }
+}
+
+fn lock_open(store: &Inner) -> MutexGuard<'_, HashSet<SessionId>> {
+    store.open.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn lock(path: &Path, patience: Duration) -> Result<File, StoreError> {
+    let file = retry(|| {
+        OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(path)
+    })?;
+    let start = Instant::now();
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(TryLockError::WouldBlock) if start.elapsed() < patience => {
+                thread::sleep(Duration::from_millis(2));
+            }
+            Err(TryLockError::WouldBlock) => return Err(StoreError::InUse),
+            Err(TryLockError::Error(error)) => return Err(error.into()),
+        }
+    }
+}
+
+fn session_files(folder: &Path) -> Result<HashSet<SessionId>, StoreError> {
+    let mut ids = HashSet::new();
+    for file in fs::read_dir(folder)? {
+        let name = file?.file_name();
+        let id = name.to_str().and_then(|name| name.strip_suffix(".db"));
+        ids.extend(id.and_then(parse_session_id));
+    }
+    Ok(ids)
+}
+
+/// The log goes first. Alone, it could be taken for the log of a new file with the same name.
+fn remove_database(path: &Path) -> Result<(), StoreError> {
+    for suffix in ["-wal", "-shm", ""] {
+        let mut file = path.as_os_str().to_owned();
+        file.push(suffix);
+        if Path::new(&file).exists() {
+            retry(|| fs::remove_file(&file))?;
+        }
+    }
+    Ok(())
+}
+
+fn nothing_known(id: SessionId) -> SessionInfo {
+    SessionInfo {
+        id,
+        title: String::new(),
+        folder: PathBuf::new(),
+        created: Timestamp::default(),
+        changed: Timestamp::default(),
+        status: Status::Idle,
+        extra: Default::default(),
+    }
+}

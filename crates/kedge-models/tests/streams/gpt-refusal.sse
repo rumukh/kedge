@@ -1,0 +1,26 @@
+: Written by hand after OpenAI's reference of streaming events.
+
+event: response.created
+data: {"response":{"error":null,"id":"id_1","incomplete_details":null,"input_transformations":[],"output":[],"status":"in_progress","usage":null},"sequence_number":0,"type":"response.created"}
+
+event: response.output_item.added
+data: {"item":{"content":[],"id":"id_2","role":"assistant","status":"in_progress","type":"message"},"output_index":0,"sequence_number":1,"type":"response.output_item.added"}
+
+event: response.content_part.added
+data: {"content_index":0,"item_id":"id_2","output_index":0,"part":{"refusal":"","type":"refusal"},"sequence_number":2,"type":"response.content_part.added"}
+
+event: response.refusal.delta
+data: {"content_index":0,"delta":"I can't help ","item_id":"id_2","output_index":0,"sequence_number":3,"type":"response.refusal.delta"}
+
+event: response.refusal.delta
+data: {"content_index":0,"delta":"with that.","item_id":"id_2","output_index":0,"sequence_number":4,"type":"response.refusal.delta"}
+
+event: response.refusal.done
+data: {"content_index":0,"item_id":"id_2","output_index":0,"refusal":"I can't help with that.","sequence_number":5,"type":"response.refusal.done"}
+
+event: response.output_item.done
+data: {"item":{"content":[{"refusal":"I can't help with that.","type":"refusal"}],"id":"id_2","role":"assistant","status":"completed","type":"message"},"output_index":0,"sequence_number":6,"type":"response.output_item.done"}
+
+event: response.completed
+data: {"response":{"error":null,"id":"id_1","incomplete_details":null,"input_transformations":[],"output":[],"status":"completed","usage":{"input_tokens":30,"input_tokens_details":{"cached_tokens":0},"output_tokens":9}},"sequence_number":7,"type":"response.completed"}
+
