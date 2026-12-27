@@ -21,7 +21,7 @@ use super::{
     hosts::{Changed, Hosts},
     icon::Pictures,
     look::Fonts,
-    system,
+    rest, system,
 };
 use crate::{
     host::{Host, News},
@@ -61,6 +61,7 @@ pub struct Running {
 pub fn run(start: Start, then: impl FnOnce(Running, &mut AsyncApp) + 'static) -> io::Result<()> {
     system::mark_start("app");
     system::raise_priority();
+    rest::install();
     let folder = folder(&start.place);
     let reading = {
         let folder = folder.clone();
@@ -172,9 +173,9 @@ fn open(
         };
         window.subscribe(&hosts, cx, mark_chat).detach();
         let closing = frame.downgrade();
-        window.on_window_should_close(cx, move |_, cx| {
-            let _ = closing.update(cx, |frame, cx| frame.save_all(cx));
-            true
+        window.on_window_should_close(cx, move |window, cx| {
+            let is_ready = closing.update(cx, |frame, cx| frame.is_ready_to_close(window, cx));
+            is_ready.unwrap_or(true)
         });
         frame
     });

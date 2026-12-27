@@ -200,9 +200,9 @@ impl Surface {
                     editor.update(cx, |editor, cx| editor.stop_dragging(cx));
                 }
                 // That's also what comes when files are dropped.
-                let is_drop = editor.read(cx).dropping.is_some();
-                if is_drop && hitbox.is_hovered_at(event.position, window) {
-                    editor.update(cx, |editor, cx| editor.drop_files(cx));
+                if editor.read(cx).is_dropping() {
+                    let is_in_front = hitbox.is_hovered_at(event.position, window);
+                    editor.update(cx, |editor, cx| editor.drop_files(is_in_front, cx));
                 }
             }
         });
