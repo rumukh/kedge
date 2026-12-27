@@ -22,7 +22,7 @@ Everything has a name that starts with `x-kedge`, or is under `kedge` in a `_met
 | Addition | Why AHP isn't enough |
 |---|---|
 | Who the host is, in the results of `initialize` and `reconnect` | Nothing says that a host was restarted, and that the reply it was writing is gone |
-| How many turns a client wants, in `reconnect` | A restarted host would send whole chats, with thousands of turns |
+| How many turns a client wants and which host it knew, in `reconnect` | A restarted host would send whole chats, with thousands of turns. And it can't know what the client has missed |
 | `x-kedge/dispatchAction` | `dispatchAction` has no answer, so after a lost connection nobody knows whether a prompt arrived. This one can be repeated until there is an answer, and still counts once |
 | `x-kedge/useModel` | AHP has a model for each message, but none for an agent that's already working |
 | The channel `x-kedge-host://` | Signing in, trusted folders and the model for new sessions |
@@ -32,7 +32,7 @@ Everything has a name that starts with `x-kedge`, or is under `kedge` in a `_met
 
 ## What works differently
 
-- **A turn has the ID of its prompt.** Sending the same prompt again with the same ID changes nothing.
+- **A turn has the ID of its prompt.** Sending the same prompt again with the same ID changes nothing, and another text with that ID is an error. Only `chat/pendingMessageSet` changes a waiting prompt.
 - **Everything arrives in the order in which it happened,** over all channels. So the number of the last action that a client has got is enough to continue after a lost connection.
 - **A prompt that can't be saved,** for example because the disk is full, isn't refused, because it runs as soon as it's saved. The answer comes then. If that takes more than ten seconds, the client gets an error that says so. Until it's saved, the session takes nothing new, except a wish to stop, and the activity of the chat says why.
 - **If something crashes** while a client waits for its answer, the host closes the connection instead of guessing. The client comes back and asks again.

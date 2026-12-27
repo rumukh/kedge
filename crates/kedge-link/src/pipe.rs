@@ -253,12 +253,17 @@ mod system {
         async fn nobody_else_is_in_the_access_list() {
             let name = format!(r"\\.\pipe\kedge-test-{}", uuid::Uuid::now_v7());
             let _listener = Listener::bind(Path::new(&name)).await.unwrap();
-            // `icacls` can't read pipes, but .NET can.
+            // `icacls` can't read pipes, but .NET can. It has a text form for all of this at once, but
+            // that has other names for some users, such as the administrator who runs the tests in CI.
             let script = format!(
                 "$ErrorActionPreference = 'Stop'; \
                  $pipe = [IO.Pipes.NamedPipeClientStream]::new('.', '{}', 'InOut'); \
                  $pipe.Connect(5000); \
-                 $pipe.GetAccessControl().GetSecurityDescriptorSddlForm('Access, Owner')",
+                 $id = [Security.Principal.SecurityIdentifier]; \
+                 $access = $pipe.GetAccessControl(); \
+                 $access.GetOwner($id).Value; \
+                 $access.GetAccessRules($true, $true, $id) | \
+                 ForEach-Object {{ \"$($_.AccessControlType) $($_.IdentityReference.Value)\" }}",
                 &name[r"\\.\pipe\".len()..]
             );
             let output = tokio::process::Command::new("powershell.exe")
@@ -266,12 +271,11 @@ mod system {
                 .output()
                 .await
                 .unwrap();
-            let rule = String::from_utf8_lossy(&output.stdout);
+            let access = String::from_utf8_lossy(&output.stdout);
             let user = windows::user().unwrap();
 
-            assert!(rule.starts_with(&format!("O:{user}")), "{rule}");
-            assert_eq!(rule.matches("(A;").count(), 1, "{rule}");
-            assert!(rule.contains(&format!(";;;{user})")), "{rule}");
+            let lines = access.lines().map(str::trim).collect::<Vec<_>>();
+            assert_eq!(lines, [user.clone(), format!("Allow {user}")]);
         }
     }
 }
