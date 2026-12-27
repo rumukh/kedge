@@ -759,15 +759,23 @@ pub fn describe_sign_in(state: &SignIn) -> String {
 }
 
 fn ago(time: &str) -> String {
+    ago_from(time, jiff::Timestamp::now())
+}
+
+/// How long before `now` the time was, as words. Only `now` depends on the clock.
+fn ago_from(time: &str, now: jiff::Timestamp) -> String {
     let Ok(time) = time.parse::<jiff::Timestamp>() else {
         return String::new();
     };
-    let seconds = jiff::Timestamp::now().as_second() - time.as_second();
+    let seconds = now.as_second() - time.as_second();
     match seconds {
         ..60 => "now".into(),
         60..3_600 => format!("{} min ago", seconds / 60),
         3_600..86_400 => format!("{} h ago", seconds / 3_600),
-        86_400..2_592_000 => format!("{} days ago", seconds / 86_400),
+        86_400..2_592_000 => match seconds / 86_400 {
+            1 => "1 day ago".into(),
+            days => format!("{days} days ago"),
+        },
         _ => time.strftime("%Y-%m-%d").to_string(),
     }
 }
@@ -813,6 +821,40 @@ mod tests {
         assert_eq!(fitting(&list, "alpha")[0].title, "2");
         assert_eq!(fitting(&list, "Alpha")[0].title, "1");
         assert_eq!([find("alpha"), find("ALPHA")], [1, 2]);
+    }
+
+    #[test]
+    fn ago_gives_every_form() {
+        let now: jiff::Timestamp = "2026-06-10T12:00:00Z".parse().unwrap();
+        let before = |secs: i64| {
+            jiff::Timestamp::from_second(now.as_second() - secs)
+                .unwrap()
+                .to_string()
+        };
+        let ago = |secs: i64| ago_from(&before(secs), now);
+
+        // Just now, and a time in the future, too.
+        assert_eq!(ago(0), "now");
+        assert_eq!(ago(59), "now");
+        assert_eq!(ago(-3_600), "now");
+        // Minutes, from one minute on.
+        assert_eq!(ago(60), "1 min ago");
+        assert_eq!(ago(119), "1 min ago");
+        assert_eq!(ago(3_599), "59 min ago");
+        // Hours.
+        assert_eq!(ago(3_600), "1 h ago");
+        assert_eq!(ago(86_399), "23 h ago");
+        // Days, singular and plural.
+        assert_eq!(ago(86_400), "1 day ago");
+        assert_eq!(ago(2 * 86_400 - 1), "1 day ago");
+        assert_eq!(ago(2 * 86_400), "2 days ago");
+        assert_eq!(ago(29 * 86_400), "29 days ago");
+        // Up to 30 days, counted in days. From then on, the date.
+        assert_eq!(ago(30 * 86_400 - 1), "29 days ago");
+        assert_eq!(ago(30 * 86_400), "2026-05-11");
+        assert_eq!(ago(31 * 86_400), "2026-05-10");
+        // Anything that isn't a time gives nothing.
+        assert_eq!(ago_from("yesterday", now), "");
     }
 
     #[test]
