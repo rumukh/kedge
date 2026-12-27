@@ -425,9 +425,12 @@ async fn plain_ahp_clients_get_one_answer_for_each_action() {
     }
 
     client.end_of(&talk, "a").await;
-    plain
-        .request("ping", json!({ "channel": "ahp-root://" }))
-        .await;
+    // The session does one after the other, so everything else is answered before this.
+    let last = json!({ "type": "chat/pendingMessageRemoved", "kind": "queued", "id": "c" });
+    let params = json!({ "channel": talk.chat, "clientSeq": 6, "action": last });
+    plain.notify("dispatchAction", params).await;
+    let is_last = |it: &Value| it["params"]["origin"]["clientSeq"] == 6;
+    plain.until("the last answer", is_last).await;
     let answers = plain.missed.iter().filter_map(|message| {
         let params = &message["params"];
         let number = params["origin"]["clientSeq"].as_u64()?;
