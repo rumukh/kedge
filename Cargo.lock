@@ -4032,6 +4032,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "kedge-highlight"
+version = "0.0.0"
+
+[[package]]
 name = "kedge-host"
 version = "0.0.0"
 

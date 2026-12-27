@@ -16,9 +16,9 @@
 //!
 //! Changing a text is safe. A conversation keeps what it has started with.
 
-use std::{env, fmt::Write, path::Path};
+use std::{env, fmt::Write, fs, path::Path};
 
-use crate::{Project, Situation, Skill, files::Files, instructions::Instructions};
+use crate::{Project, Situation, Skill, instructions::Instructions};
 
 const START: &str = "\
 You are an agent that works for the user on their computer, mostly on code. You run in Kedge, a \
@@ -213,8 +213,7 @@ fn system() -> String {
 
 /// Such as `Ubuntu 26.04 LTS`. It says which package manager there is.
 fn distribution() -> Option<String> {
-    let about = Files::new().read(Path::new("/etc/os-release"), 10_000);
-    let about = String::from_utf8(about.ok()??).ok()?;
+    let about = fs::read_to_string("/etc/os-release").ok()?;
     let mut names = about
         .lines()
         .filter_map(|line| line.strip_prefix("PRETTY_NAME="));
