@@ -65,7 +65,7 @@ pub fn cost(cost: &Cost) -> String {
         0.0 => "0".to_owned(),
         ..0.01 => return format!("less than 0.01 {many}"),
         ..10.0 => format!("{amount:.2}"),
-        _ => format!("{amount:.0}"),
+        _ => grouped(amount.round() as usize),
     };
     let amount = match amount.contains('.') {
         true => amount.trim_end_matches('0').trim_end_matches('.'),
@@ -137,6 +137,7 @@ mod tests {
             (1_296_000_000, "1.3 credits"),
             (450_000_000, "0.45 credits"),
             (120_400_000_000, "120 credits"),
+            (15_400_000_000_000, "15,400 credits"),
         ] {
             assert_eq!(credits(nanos), shown);
         }

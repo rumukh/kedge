@@ -60,8 +60,9 @@ use uuid::Uuid;
 pub use self::here::HostProgram;
 use self::rescue::Rescue;
 use crate::{
-    devices::CHANGE_DEVICE,
+    devices::{CHANGE_DEVICE, Rights},
     extension::{self, AddressesChanged, Dispatched, Identity, LISTENING, Resume, Welcome},
+    extensions::ONLY_ONCE,
     pipe::{self, LONGEST_REQUEST, Lines, Stream, Traffic},
     place::Place,
     remote::{
@@ -141,9 +142,6 @@ const LONGEST_MESSAGE: usize = 2 * 1024 * 1024 * 1024 - 2;
 /// fill up the memory here, where a message can need many times as much. Hosts take care that what
 /// they send to other devices is shorter.
 const LONGEST_FROM_THERE: usize = 128 * 1024 * 1024;
-
-/// Requests that can give somebody more rights. They say [who was asked](extension::ASKED_HOST).
-const WIDENING: [&str; 2] = [CHANGE_DEVICE, extension::TRUST_FOLDER];
 
 #[derive(Clone, Debug)]
 pub struct Options {
@@ -236,6 +234,12 @@ pub enum Failure {
     TooLarge,
     #[error("The connection to the host was closed.")]
     Closed,
+    /// Only for requests that must happen [only once](ONLY_ONCE).
+    #[error(
+        "The host was restarted in the meantime, so nobody knows whether this was done. Look before \
+         you try it again."
+    )]
+    Unclear,
 }
 
 impl Failure {
@@ -328,7 +332,8 @@ impl Client {
     }
 
     /// Sends a request until it has an answer, also across lost connections and restarts of the
-    /// host. So it has to be one that can be repeated.
+    /// host. So it has to be one that can be repeated. Those that must happen [only
+    /// once](ONLY_ONCE) fail with [`Failure::Unclear`] when the host was restarted.
     pub async fn request<R: DeserializeOwned>(
         &self,
         method: &str,
@@ -458,12 +463,12 @@ struct Connection {
 }
 
 impl Connection {
-    fn new(stream: Stream, longest_message: usize) -> Self {
+    fn new(stream: Stream, longest_message: usize, is_here: bool) -> Self {
         let traffic = stream.traffic();
         let (read, write) = tokio::io::split(stream);
         Self {
             lines: Lines::new(read, longest_message),
-            outgoing: Outgoing::new(write, traffic.clone()),
+            outgoing: Outgoing::new(write, traffic.clone(), is_here),
             traffic,
         }
     }
@@ -497,23 +502,27 @@ struct Outgoing {
 }
 
 impl Outgoing {
-    fn new(mut to: WriteHalf<Stream>, traffic: Traffic) -> Self {
+    fn new(mut to: WriteHalf<Stream>, traffic: Traffic, is_here: bool) -> Self {
         let (messages, mut queue) = unbounded_channel::<String>();
         let waiting = Arc::<AtomicUsize>::default();
         let writer = {
-            let (waiting, departures) = (waiting.clone(), traffic.departures.clone());
+            let (waiting, traffic) = (waiting.clone(), traffic.clone());
             tokio::spawn(async move {
+                let last = || match is_here {
+                    true => traffic.departures.last(),
+                    false => traffic.last(),
+                };
                 while let Some(message) = queue.recv().await {
                     let moved = |count| {
                         waiting.fetch_sub(count, Ordering::Relaxed);
                     };
                     let message = message.as_bytes();
                     let patience = LONGEST_HELLO;
-                    let write = pipe::write_all(&mut to, message, &departures, patience, moved);
+                    let write = pipe::write_all(&mut to, message, last, patience, moved);
                     if write.await.is_err() {
                         return;
                     }
-                    let flush = pipe::while_moving(to.flush(), &departures, patience);
+                    let flush = pipe::while_moving(to.flush(), last, patience);
                     if flush.await.is_err() {
                         return;
                     }
@@ -853,12 +862,7 @@ impl Driver {
                     self.last_dispatch += 1;
                     params["clientSeq"] = self.last_dispatch.into();
                 }
-                if let (Some(host), Some(params)) = (&self.host, params.as_object_mut())
-                    && WIDENING.contains(&&*method)
-                {
-                    let instance = json!(host.identity.instance);
-                    params.insert(extension::ASKED_HOST.into(), instance);
-                }
+
                 Open {
                     method,
                     params,
@@ -1200,8 +1204,16 @@ impl Driver {
         });
         let before = self.host.replace(host.clone());
         let is_other = |before: Welcome| before.identity.instance != host.identity.instance;
-        self.tell_connected(before.is_some_and(is_other));
+        let restarted = before.is_some_and(is_other);
+        self.tell_connected(restarted);
         self.remember(host);
+        if restarted {
+            for (_, open) in self.open.extract_if(.., |_, open| open.is_only_once()) {
+                if let Some(answer) = open.answer {
+                    let _ = answer.send(Err(Failure::Unclear));
+                }
+            }
+        }
 
         for channel in hello.missing {
             if self.channels.remove(&channel).is_some() {
@@ -1313,7 +1325,7 @@ async fn greet(
         true => (LONGEST_MESSAGE, Kind::Clear),
         false => (LONGEST_FROM_THERE, Kind::Unclear),
     };
-    let mut connection = Connection::new(stream, longest);
+    let mut connection = Connection::new(stream, longest, is_here);
     connection.outgoing.send(greeting.message);
     if !has_answer(&mut connection, patience).await? {
         return Err(Problem::new(silence, "The host doesn't answer."));
@@ -1400,6 +1412,16 @@ impl Open {
 
     fn is_ping(&self) -> bool {
         self.answer.is_none() && self.subscribes.is_none()
+    }
+
+    /// Whether another host mustn't do this once more. It can't know whether the last one has done it.
+    fn is_only_once(&self) -> bool {
+        match &*self.method {
+            // By now, somebody may have taken back what this gives.
+            CHANGE_DEVICE => self.params["rights"] == json!(Rights::Full),
+            extension::TRUST_FOLDER => self.params["trusted"] == true,
+            method => ONLY_ONCE.contains(&method),
+        }
     }
 
     fn message(&self, id: u64) -> String {
@@ -1659,36 +1681,41 @@ mod tests {
     /// The answer got lost, and another host has started. By now, somebody else may have taken back
     /// what the user has allowed.
     #[tokio::test]
-    async fn a_host_learns_who_was_asked_for_more_rights() {
+    async fn nobody_gets_more_rights_from_a_host_that_wasnt_asked() {
         let far = Far::new().await;
-        let (client, _events) = far.client();
-        let (first, second) = (Uuid::now_v7(), Uuid::now_v7());
+        let (client, mut events) = far.client();
         let mut line = far.accept().await;
-        line.say_hello(first).await;
-        let params = json!({ "folder": "/work", "trusted": true });
-        let mut asked = Box::pin(client.request::<Value>(extension::TRUST_FOLDER, &params));
-        let is_it = |message: &Value| message["method"] == extension::TRUST_FOLDER;
-        let mut heard = Vec::new();
-        for instance in [Some(second), None] {
-            let message = tokio::select! {
-                message = line.hear() => message,
-                _ = &mut asked => unreachable!("nobody has answered"),
-            };
-            if is_it(&message) {
-                heard.push(message["params"][extension::ASKED_HOST].clone());
+        line.say_hello(Uuid::now_v7()).await;
+        let trust = |trusted| {
+            let params = json!({ "folder": "/work", "trusted": trusted });
+            let client = client.clone();
+            async move {
+                client
+                    .request::<Value>(extension::TRUST_FOLDER, params)
+                    .await
             }
-            if let Some(instance) = instance {
-                drop(line);
-                line = tokio::select! {
-                    line = far.accept() => line,
-                    _ = &mut asked => unreachable!("nobody has answered"),
-                };
-                line.say_hello(instance).await;
-            }
+        };
+        let (more, less) = (tokio::spawn(trust(true)), tokio::spawn(trust(false)));
+        for _ in 0..2 {
+            while line.hear().await["method"] != extension::TRUST_FOLDER {}
         }
-        assert_eq!(heard, [json!(first), json!(first)]);
+        drop(line);
+        let mut line = far.accept().await;
+        line.say_hello(Uuid::now_v7()).await;
+        assert!(matches!(more.await.unwrap(), Err(Failure::Unclear)));
+        assert_eq!(line.answer_until(less).await.unwrap().unwrap(), json!({}));
+        let restarts = std::iter::from_fn(|| events.try_recv().ok());
+        let restarts = restarts.filter(|it| {
+            matches!(
+                it,
+                Event::Connected {
+                    restarted: true,
+                    ..
+                }
+            )
+        });
+        assert_eq!(restarts.count(), 1);
     }
-
     /// The host keeps the connection busy, but never says anything.
     #[tokio::test]
     async fn nobody_waits_for_a_host_without_a_reason() {

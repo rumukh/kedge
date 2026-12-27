@@ -160,6 +160,11 @@ impl Session {
         self.agent.set_setup(setup);
     }
 
+    /// See [`Agent::consults`].
+    pub fn consults(&mut self, consults: bool) {
+        self.agent.consults(consults);
+    }
+
     pub fn info(&self) -> &SessionInfo {
         &self.info
     }

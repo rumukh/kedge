@@ -12,14 +12,15 @@ use std::{
     time::{Duration, Instant},
 };
 
-use ahp_types::errors::ahp_error_codes::{CONFLICT, PERMISSION_DENIED};
+use ahp_types::errors::ahp_error_codes::PERMISSION_DENIED;
 use kedge_link::{
     client::{Event, Failure, Target},
     devices::{
         CHANGE_DEVICE, DEVICES, PAIR, PairingCode, REMOVE_DEVICE, Rights, STOP_PAIRING,
         StartPairing,
     },
-    extension::{self, ASKED_HOST, HOST, SignIn},
+    extension::{self, HOST, SignIn},
+    extensions::{self, EXTENSIONS, Panel},
     files,
     remote::{
         key::DeviceKey,
@@ -31,7 +32,6 @@ use kedge_link::{
 use kedge_tests::script::{Step, call, prompt, say};
 use serde_json::{Value, json};
 use tokio::{task::JoinSet, time::sleep};
-use uuid::Uuid;
 
 use crate::{
     cli::{Done, end, start},
@@ -325,7 +325,7 @@ async fn many_commands_in_a_row_all_get_through() {
 }
 
 /// Everything that somebody can ask a host for, except for what those who only watch may do.
-const FORBIDDEN: [&str; 20] = [
+const FORBIDDEN: [&str; 30] = [
     "createSession",
     "disposeSession",
     "resolveSessionConfig",
@@ -345,6 +345,16 @@ const FORBIDDEN: [&str; 20] = [
     STOP_PAIRING,
     CHANGE_DEVICE,
     REMOVE_DEVICE,
+    extensions::CHANGE_EXTENSION,
+    extensions::EXTENSION_LOG,
+    extensions::EXTENSION_SOURCE,
+    extensions::EXTENSION_VERSIONS,
+    extensions::PANEL_EVENT,
+    extensions::PUBLISH_EXTENSION,
+    extensions::RENDER,
+    extensions::RUN_COMMAND,
+    extensions::SET_SECRET,
+    extensions::SHOW_ROWS,
     // Whatever comes next isn't allowed either, unless somebody says so.
     "x-kedge/somethingNew",
 ];
@@ -406,8 +416,19 @@ async fn a_device_that_only_watches_sees_everything_and_changes_nothing() {
         .request::<Value>("resourceRead", &read)
         .await
         .unwrap();
-    let devices = viewer.client.subscribe(DEVICES, None).await;
-    assert_eq!(devices.unwrap_err().code(), Some(PERMISSION_DENIED));
+    let panel = Panel {
+        extension: "todo",
+        panel: "list",
+        session: talk.session.trim_start_matches("ahp-session:/"),
+    };
+    for channel in [DEVICES, &panel.uri()] {
+        let refused = viewer.client.subscribe(channel, None).await;
+        assert_eq!(refused.unwrap_err().code(), Some(PERMISSION_DENIED));
+    }
+    // Which extensions there are is no secret.
+    viewer.client.subscribe(EXTENSIONS, None).await.unwrap();
+    let list = |it: &Follower| it.mirror.extensions.clone();
+    assert_eq!(viewer.until("the extensions", list).await.extensions, []);
 
     // The same without an answer, the way other clients of AHP do it.
     let mut raw = Raw::over(pair.knock().await);
@@ -477,6 +498,7 @@ async fn a_lost_device_is_out_at_once() {
     let is_gone = |event: &Event| matches!(event, Event::Gone(channel) if channel == DEVICES);
     let is_gone = |it: &Follower| it.events.iter().any(is_gone).then_some(());
     lost.until("no list any more", is_gone).await;
+    assert_eq!(lost.mirror.devices, None);
     let stranger = Rig::new();
     let addresses = [pair.line.address.clone()];
     let code = code.code.parse().unwrap();
@@ -615,15 +637,7 @@ async fn a_repeated_request_undoes_nothing() {
     let answer = again.request(CHANGE_DEVICE, widen.clone()).await;
     assert!(answer["error"].is_null(), "{answer}");
     assert_eq!(rights(), "viewOnly");
-    // The host was restarted, so it doesn't know what the last one has done.
-    let mut late = widen.clone();
-    late[ASKED_HOST] = json!(Uuid::now_v7());
-    let answer = again.request(CHANGE_DEVICE, late.clone()).await;
-    assert_eq!(answer["error"]["code"], CONFLICT, "{answer}");
-    assert_eq!(rights(), "viewOnly");
-    late["rights"] = json!("viewOnly");
-    let answer = again.request(CHANGE_DEVICE, late).await;
-    assert!(answer["error"].is_null(), "it's no danger: {answer}");
+
     // If the user really wants it once more, that's another request.
     again.request(CHANGE_DEVICE, widen).await;
     assert_eq!(rights(), "full");

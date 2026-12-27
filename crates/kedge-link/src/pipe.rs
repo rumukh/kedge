@@ -81,6 +81,13 @@ pub struct Traffic {
     pub departures: Moment,
 }
 
+impl Traffic {
+    /// The last sign that somebody is there.
+    pub fn last(&self) -> Instant {
+        self.arrivals.last().max(self.departures.last())
+    }
+}
+
 /// If nothing has happened yet, it's when this was made.
 #[derive(Clone, Debug)]
 pub struct Moment(Arc<(Instant, AtomicU64)>);
@@ -163,24 +170,30 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Counted<S> {
 /// How much goes out in one piece, in bytes.
 const PIECE: usize = 16 * 1024;
 
-/// Waits until this has written something, however long that takes. It only fails if nothing leaves
-/// for `patience`. On a very slow line, even a small buffer can take a minute.
+/// Waits until this has written something, however long that takes. It only fails without a sign of
+/// life for `patience`, and `last` says when there was one.
+///
+/// If the other side is on the same computer, that's when something has [left](Traffic::departures).
+/// But the system says that there's room for more only when a third of its buffer is empty, and on a
+/// very slow line, that can take a minute. So if there's a network in between, whatever arrives has
+/// to count, too, see [`Traffic::last`].
 pub async fn while_moving<T>(
     write: impl Future<Output = io::Result<T>>,
-    departures: &Moment,
+    last: impl Fn() -> Instant,
     patience: Duration,
 ) -> io::Result<T> {
     let mut write = pin!(write);
-    let mut last = Instant::now();
+    let mut until = Instant::now() + patience;
     loop {
-        if let Ok(done) = timeout_at((last + patience).into(), &mut write).await {
+        if let Ok(done) = timeout_at(until.into(), &mut write).await {
             return done;
         }
-        if departures.last() <= last {
+        let next = last() + patience;
+        if next <= until {
             let problem = "the other side takes nothing";
             return Err(io::Error::new(io::ErrorKind::TimedOut, problem));
         }
-        last = departures.last();
+        until = next;
     }
 }
 
@@ -188,12 +201,12 @@ pub async fn while_moving<T>(
 pub async fn write_all(
     to: &mut (impl AsyncWrite + Unpin),
     message: &[u8],
-    departures: &Moment,
+    last: impl Fn() -> Instant,
     patience: Duration,
     mut moved: impl FnMut(usize),
 ) -> io::Result<()> {
     for piece in message.chunks(PIECE) {
-        while_moving(to.write_all(piece), departures, patience).await?;
+        while_moving(to.write_all(piece), &last, patience).await?;
         moved(piece.len());
     }
     Ok(())
@@ -544,7 +557,8 @@ mod tests {
     async fn a_very_slow_line_only_takes_longer() {
         let (near, mut far) = tokio::io::duplex(8);
         let mut near = Counted::new(near);
-        let departures = near.traffic.departures.clone();
+        let traffic = near.traffic.clone();
+        let left = || traffic.departures.last();
         let patience = Duration::from_millis(400);
         let slow = tokio::spawn(async move {
             let mut bytes = [0; 8];
@@ -555,14 +569,26 @@ mod tests {
             far
         });
         let start = Instant::now();
-        let written = write_all(&mut near, &[1; 80], &departures, patience, |_| {});
+        let written = write_all(&mut near, &[1; 80], left, patience, |_| {});
         written.await.unwrap();
         assert!(start.elapsed() > patience);
 
-        // Now nobody reads any more.
+        // Now nobody reads any more. If the other side still says something, that's different.
         let _far = slow.await.unwrap();
-        let written = write_all(&mut near, &[1; 80], &departures, patience, |_| {});
-        assert_eq!(written.await.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        for is_there in [true, false] {
+            let start = Instant::now();
+            let talking = async {
+                let until = start + if is_there { patience * 3 } else { patience / 2 };
+                while Instant::now() < until {
+                    tokio::time::sleep(patience / 4).await;
+                    traffic.arrivals.note();
+                }
+            };
+            let written = write_all(&mut near, &[1; 80], || traffic.last(), patience, |_| {});
+            let (written, ()) = tokio::join!(written, talking);
+            assert_eq!(written.unwrap_err().kind(), io::ErrorKind::TimedOut);
+            assert_eq!(start.elapsed() > patience * 3, is_there);
+        }
     }
 
     #[tokio::test]

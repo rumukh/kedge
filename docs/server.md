@@ -15,9 +15,11 @@ curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
 
 git clone https://github.com/rumukh/kedge ~/kedge
 cd ~/kedge
-cargo build --release --locked -p kedge-cli -p kedge-host
+cargo build --release --locked -p kedge-cli -p kedge-host -p kedge-engine
+(cd crates/kedge-builder && cargo build --release --locked)
 mkdir -p ~/.local/bin
-install target/release/kedge target/release/kedge-host ~/.local/bin/
+install target/release/kedge target/release/kedge-host target/release/kedge-engine \
+  crates/kedge-builder/target/release/kedge-builder ~/.local/bin/
 ```
 
 Log in again if `kedge --version` isn't found: many systems only look into `~/.local/bin` if it exists at the login.
@@ -97,8 +99,10 @@ That's all if the device could only watch, or if nobody else can have used it, f
 
 ```sh
 cd ~/kedge && git pull
-cargo build --release --locked -p kedge-cli -p kedge-host
-install target/release/kedge target/release/kedge-host ~/.local/bin/
+cargo build --release --locked -p kedge-cli -p kedge-host -p kedge-engine
+(cd crates/kedge-builder && cargo build --release --locked)
+install target/release/kedge target/release/kedge-host target/release/kedge-engine \
+  crates/kedge-builder/target/release/kedge-builder ~/.local/bin/
 kedge stop-host
 ```
 
@@ -113,7 +117,7 @@ The service starts the new version at once. Running commands of agents are stopp
    kedge sign-out
    kedge service remove
    kedge stop-host
-   rm ~/.local/bin/kedge ~/.local/bin/kedge-host
+   rm ~/.local/bin/kedge ~/.local/bin/kedge-host ~/.local/bin/kedge-engine ~/.local/bin/kedge-builder
    rm -r ~/.local/share/kedge      # all sessions, keys and settings
    rm -r ~/kedge
    ```

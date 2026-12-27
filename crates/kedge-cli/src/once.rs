@@ -2,12 +2,18 @@
 
 use std::{
     io::{self, Read, Write},
-    path::PathBuf,
+    path::{Path, PathBuf},
     time::{Duration, Instant},
 };
 
 use ahp_types::state::{ResponsePart, Turn, TurnState};
-use kedge_link::{client::Event, devices::Rights, extension, place::Place};
+use kedge_link::{
+    client::Event,
+    devices::Rights,
+    extension,
+    extensions::{ExtensionChange, PublishResult},
+    place::Place,
+};
 use serde::Serialize;
 use serde_json::{Value, json};
 use tokio::{
@@ -17,8 +23,9 @@ use tokio::{
 use uuid::Uuid;
 
 use crate::{
-    args::{Command, How, Origin, QueueChange},
+    args::{Command, ExtensionCommand, How, Origin, QueueChange},
     devices,
+    extensions::{self, asked_by},
     link::{Link, Result, Talk, is_quotable, is_word},
     screen::{self, Page, Script, Silent, has_user, print},
     transcript::{Input, Progress, Question, Screen, question, show_turn},
@@ -163,7 +170,7 @@ pub async fn run(link: &mut Link, command: Command, json: bool) -> Result<u8> {
                 Some(question) if json => print_json(&as_json(&question)),
                 Some(question) => {
                     question.describe_all().iter().for_each(|it| line(it));
-                    line(&format!("  Needs your approval. {}", question.reason));
+                    question.describe_reason().iter().for_each(|it| line(it));
                     line(&how_to_answer(link, &talk, &question));
                 }
                 None => return Err(NO_QUESTION.into()),
@@ -285,6 +292,7 @@ pub async fn run(link: &mut Link, command: Command, json: bool) -> Result<u8> {
                 false => line(&state),
             }
         }
+        Command::Extension { what } => return extension_command(link, what, json).await,
         Command::Trust { folder } => trust(link, folder, true, json).await?,
         Command::Untrust { folder } => trust(link, folder, false, json).await?,
         Command::Devices { change: None } => devices::list(link, json).await?,
@@ -299,6 +307,234 @@ pub async fn run(link: &mut Link, command: Command, json: bool) -> Result<u8> {
         | Command::StopHost => {}
     }
     Ok(DONE)
+}
+
+// Extensions.
+
+async fn extension_command(
+    link: &mut Link,
+    what: Option<ExtensionCommand>,
+    json: bool,
+) -> Result<u8> {
+    let show = |lines: Vec<String>| lines.iter().for_each(|it| line(it));
+    let Some(what) = what else {
+        let program = link.program();
+        let all = extensions::follow(link).await?;
+        match json {
+            true => print_json(all),
+            false => show(extensions::describe_all(all, &program)),
+        }
+        return Ok(DONE);
+    };
+    let change = match &what {
+        ExtensionCommand::Back { extension, number } => {
+            let change = number.map_or(ExtensionChange::Undo, ExtensionChange::Version);
+            Some((extension, change))
+        }
+        ExtensionCommand::Off { extension } => Some((extension, ExtensionChange::TurnOff)),
+        ExtensionCommand::On { extension } => Some((extension, ExtensionChange::TurnOn)),
+        ExtensionCommand::Remove { extension } => Some((extension, ExtensionChange::Remove)),
+        _ => None,
+    };
+    if let Some((extension, change)) = change {
+        extensions::find(link, extension).await?;
+        let done = extensions::change(link, extension, change).await?;
+        match json {
+            true => print_json(&extensions::follow(link).await?.get(extension)),
+            false => line(&done),
+        }
+        return Ok(DONE);
+    }
+    match what {
+        ExtensionCommand::Show { extension } => {
+            let listed = extensions::find(link, &extension).await?;
+            match json {
+                true => print_json(&listed),
+                false => show(extensions::describe_one(&listed, &link.program())),
+            }
+        }
+        ExtensionCommand::Versions { extension } => {
+            let current = extensions::find(link, &extension).await?.version;
+            let versions = extensions::versions(link, &extension).await?;
+            match json {
+                true => print_json(&versions),
+                false => show(extensions::describe_versions(&versions, current)),
+            }
+        }
+        ExtensionCommand::Diff { extension, number } => {
+            let diff = extensions::diff(link, &extension, number).await?;
+            match json {
+                true => print_json(&json!({ "diff": diff })),
+                false => print(&diff),
+            }
+        }
+        ExtensionCommand::Source { extension, number } => {
+            let source = extensions::source(link, &extension, number).await?;
+            match json {
+                true => print_json(&json!({ "source": source })),
+                false => print(&source),
+            }
+        }
+        ExtensionCommand::Log { extension } => {
+            let lines = extensions::log(link, &extension).await?;
+            match json {
+                true => print_json(&lines),
+                false => show(lines),
+            }
+        }
+        ExtensionCommand::Add { file, change, yes } => {
+            return add_extension(link, &file, change, yes, json).await;
+        }
+        ExtensionCommand::Secret {
+            extension,
+            secret,
+            forget,
+        } => {
+            let value = match forget {
+                true => None,
+                false => Some(read_secret(&secret).await?),
+            };
+            extensions::set_secret(link, &extension, &secret, value).await?;
+        }
+        ExtensionCommand::Panel {
+            panel,
+            session,
+            action,
+            yes,
+        } => {
+            let talk = work::find_session(link, &session).await?;
+            let mut state = extensions::open_panel(link, &talk, &panel).await?;
+            if let Some(event) = extensions::event_of(&action)? {
+                let mut confirmed = None;
+                state = loop {
+                    let event = event.clone();
+                    let used = extensions::use_panel(link, &talk, &panel, event, confirmed);
+                    match used.await? {
+                        Ok(state) => break state,
+                        Err(asked) if yes || may_go_on(&asked_by(&panel, &asked), json).await? => {
+                            confirmed = Some(asked);
+                        }
+                        Err(_) => return Ok(NEEDS_APPROVAL),
+                    }
+                };
+            }
+            match json {
+                true => print_json(&state),
+                false => show(extensions::describe_panel(&state)),
+            }
+        }
+        ExtensionCommand::Run {
+            command,
+            session,
+            text,
+            yes,
+        } => {
+            let talk = work::find_session(link, &session).await?;
+            let text = text.join(" ");
+            let mut confirmed = None;
+            let done = loop {
+                let done = extensions::run_command(link, &talk, &command, &text, confirmed);
+                match done.await? {
+                    Ok(done) => break done,
+                    Err(asked) if yes || may_go_on(&asked_by(&command, &asked), json).await? => {
+                        confirmed = Some(asked);
+                    }
+                    Err(_) => return Ok(NEEDS_APPROVAL),
+                }
+            };
+            match json {
+                true => print_json(&json!({ "text": done })),
+                false => done.iter().for_each(|it| line(it)),
+            }
+        }
+        // They were handled before.
+        ExtensionCommand::Back { .. }
+        | ExtensionCommand::Off { .. }
+        | ExtensionCommand::On { .. }
+        | ExtensionCommand::Remove { .. } => {}
+    }
+    Ok(DONE)
+}
+
+/// Asks the user, if there's one. Otherwise it says how a script can say yes.
+async fn may_go_on(question: &str, json: bool) -> Result<bool> {
+    if json {
+        print_json(&json!({ "question": question }));
+        return Ok(false);
+    }
+    screen::note(question);
+    if !has_user() {
+        screen::note("`--yes` says yes to that.");
+        return Ok(false);
+    }
+    confirm("Go on? y or n:").await
+}
+
+async fn add_extension(
+    link: &mut Link,
+    file: &Path,
+    change: String,
+    yes: bool,
+    json: bool,
+) -> Result<u8> {
+    let mut publishing = extensions::Publishing::new(file, change)?;
+    loop {
+        let result = publishing.go_on(link).await?;
+        let question = match &result {
+            PublishResult::Question(question) => {
+                // The question comes last, so that nobody has to look for it.
+                let diff = question.diff.as_deref().unwrap_or_default();
+                format!("{diff}{}", question.text())
+            }
+            PublishResult::Conflict { extension, newest } => {
+                extensions::describe_conflict(link, extension, *newest).await?
+            }
+            PublishResult::Published { extension, version } => {
+                match json {
+                    true => print_json(&result),
+                    false => line(&format!("Version {version} of {extension} is live.")),
+                }
+                return Ok(DONE);
+            }
+            PublishResult::Problems { problems } => {
+                if json {
+                    print_json(&result);
+                    return Ok(1);
+                }
+                return Err(format!("It isn't live.\n\n{}", problems.join("\n\n")));
+            }
+        };
+        if !yes {
+            if json {
+                print_json(&result);
+                return Ok(NEEDS_APPROVAL);
+            }
+            if !may_go_on(&question, false).await? {
+                return Ok(NEEDS_APPROVAL);
+            }
+        }
+        publishing.accept(&result);
+    }
+}
+
+/// The user enters it without anyone seeing it.
+async fn read_secret(name: &str) -> Result<String> {
+    let prompt = format!("{name} (it isn't shown): ");
+    let read = spawn_blocking(move || match has_user() {
+        true => screen::read_hidden(&prompt),
+        false => {
+            let mut text = String::new();
+            io::stdin().read_to_string(&mut text)?;
+            Ok(text)
+        }
+    });
+    let secret = read.await.map_err(|error| error.to_string())?;
+    let secret = secret.map_err(|error| format!("Can't read it: {error}."))?;
+    let secret = secret.trim();
+    match secret.is_empty() {
+        true => Err("There's nothing to save.".into()),
+        false => Ok(secret.to_owned()),
+    }
 }
 
 /// Returns when the host on another device has ended. Maybe something there starts a new one.

@@ -16,6 +16,7 @@ use kedge_core::{
     model::{ModelErrorKind, ModelProvider},
     tool::{Tool, ToolSpec},
 };
+use kedge_extensions::Ext;
 use kedge_instructions::{Situation, SystemPrompt, UserFolders};
 use kedge_link::{
     extension::{AboutDevice, HostState, Identity, SignIn, Welcome},
@@ -34,6 +35,7 @@ use crate::{
     Parts, Protect, WarmUp,
     connection::Who,
     devices::Devices,
+    extensions::{self, Extensions},
     finder::Finder,
     hub::Hub,
     imports::Imports,
@@ -61,6 +63,7 @@ pub struct Host {
     pub store: Store,
     pub settings: Settings,
     pub imports: Imports,
+    pub extensions: Extensions,
     pub remembered: Remembered,
     /// The other devices that may connect.
     pub devices: Arc<Devices>,
@@ -134,6 +137,16 @@ impl Host {
         // Higher than every number of an earlier host, as long as none has sent more than a
         // thousand actions in every millisecond of its life.
         let first = crate::session::now().0 * 1000;
+        let hub = Arc::new(Hub::new(first, stop.clone()));
+        let extensions = extensions::Parts {
+            programs: parts.programs,
+            access: parts.access,
+            are_off: !settings.extensions,
+            linger: parts.linger,
+        };
+        let extensions = Extensions::new(&store, folder, hub.clone(), work.clone(), extensions)?;
+        let mut tools = parts.tools;
+        tools.push(Arc::new(Ext::new(extensions.all.clone())));
         Ok(Self {
             root: Root::new(&memory.models, sessions),
             about: About::new(HostState {
@@ -145,16 +158,17 @@ impl Host {
                 importing: None,
             }),
             identity,
-            hub: Arc::new(Hub::new(first, stop.clone())),
+            hub,
             store,
             settings,
             imports,
+            extensions,
             remembered,
             devices: devices.into(),
             once: Arc::default(),
             finder: Finder::default(),
             models: parts.models,
-            tools: Tools::new(parts.tools),
+            tools: Tools::new(tools),
             warm_up: parts.warm_up,
             sessions: Sessions::default(),
             linger: parts.linger,
@@ -399,6 +413,8 @@ impl Host {
         changed.map_err(not_saved)?;
         self.show_memory();
         self.sessions.tell_all(|| Job::TrustChanged);
+        let is_trusted = |folder: &Path| self.remembered.is_trusted(folder);
+        self.extensions.all.trust_changed(is_trusted);
         Ok(())
     }
 

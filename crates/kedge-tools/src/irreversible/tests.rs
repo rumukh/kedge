@@ -1279,6 +1279,13 @@ fn deciding_for_the_user() {
         kedge --json --on server prompt last -y "Go on"         ## lets agents do more
         kedge --on server delete old                            ## deletes sessions
         echo y | kedge --on server                              ## lets agents do more
+        kedge extension add news.ts --yes                       ## `kedge extension add` lets
+        kedge extensions secret news API_KEY                    ## lets agents do more
+        kedge extension on news                                 ## lets agents do more
+        kedge extension run news.send                           ## lets agents do more
+        kedge extension remove news                             ## `kedge extension remove` deletes an extension
+        kedge extension rm news                                 ## deletes an extension
+        kedge --on server extension add news.ts --yes           ## lets agents do more
     "#;
     let harmless = r#"
         kedge; kedge list; kedge status; kedge --help; kedge trust --help
@@ -1290,6 +1297,8 @@ fn deciding_for_the_user() {
         cargo run -p other -- trust x; cargo run -- trust x
         git commit -m "kedge trust asks"
         kedge devices; kedge --on server list; kedge --on pair status; kedge --on server devices --json
+        kedge extension; kedge extensions; kedge extension show news; kedge extension diff news
+        kedge extension back news; kedge extension off news; kedge extension panel news.main
     "#;
     for language in [Language::Bash, Language::PowerShell] {
         must_ask(language, commands);

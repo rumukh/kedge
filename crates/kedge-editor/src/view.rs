@@ -251,11 +251,23 @@ impl Editor {
         self.follow_up(cx);
     }
 
+    /// What the list that's open offers. Empty if there's none.
+    pub fn suggested(&self) -> &[Suggestion] {
+        let list = self.field.suggestions().list();
+        list.map_or(&[], |list| list.items())
+    }
+
     /// Does the same as Ctrl+Enter, for a button.
     pub fn send(&mut self, cx: &mut Context<Self>) {
         self.end_composition(cx);
         self.field.send();
         self.follow_up(cx);
+    }
+
+    /// Whether the user has sent a prompt that still waits for its image. Its [`Event::Send`] comes
+    /// later.
+    pub fn is_leaving(&self) -> bool {
+        self.field.is_leaving()
     }
 
     /// The host has the prompt with this ID, so the draft doesn't have to keep it any more.

@@ -40,7 +40,7 @@ use kedge_link::{
         StartSignIn, StopHost, TrustFolder, UseModel,
     },
     files::STYLE,
-    pipe::{self, LONGEST_REQUEST, Lines, Moment, Stream},
+    pipe::{self, LONGEST_REQUEST, Lines, Moment, Stream, Traffic},
     remote::key::DeviceId,
 };
 use serde::{Deserialize, Serialize};
@@ -58,13 +58,12 @@ use tokio_tungstenite::{
     tungstenite::{self, Message},
 };
 use tokio_util::sync::CancellationToken;
-use uuid::Uuid;
 
 use crate::{
     branches, catalogue,
     content::{self, Content},
     devices::{Asker, Share, Visit},
-    files,
+    extensions, files,
     history::Limit,
     host::Host,
     hub::{ConnectionId, Outbox, Outgoing, Place, Reply, outbox},
@@ -87,7 +86,8 @@ const FOR_VIEWERS: [&str; 7] = [
     "subscribe",
 ];
 
-/// The same for the channels it can follow.
+/// The same for the channels it can follow. Panels of extensions aren't among them, because to show
+/// one, the host has to run its code.
 fn is_for_viewers(channel: &Channel) -> bool {
     matches!(
         channel,
@@ -96,14 +96,15 @@ fn is_for_viewers(channel: &Channel) -> bool {
             | Channel::Session(_)
             | Channel::Chat(_)
             | Channel::Branch(..)
+            | Channel::Extensions
     )
 }
 
-/// A client that takes nothing for this long is stuck.
+/// A client on this computer that takes nothing for this long is stuck.
 const LONGEST_WRITE: Duration = Duration::from_secs(30);
 
-/// A device that says nothing for this long is gone. Kedge's clients ask much more often whether
-/// the host is still there.
+/// Another device from which nothing arrives and that takes nothing for this long is gone. Kedge's
+/// clients say much more often that they're still there.
 const LONGEST_SILENCE: Duration = Duration::from_secs(90);
 
 /// How often a device hears that more of its long message has arrived.
@@ -197,14 +198,15 @@ pub enum Source {
 }
 
 pub enum Target {
-    /// Also when something has left.
-    Pipe(BufWriter<WriteHalf<Stream>>, Moment),
+    /// Also when something has moved.
+    Pipe(BufWriter<WriteHalf<Stream>>, Traffic),
+    Network(BufWriter<WriteHalf<Stream>>, Traffic),
     Web(SplitSink<WebSocketStream<TcpStream>, Message>),
 }
 
 pub fn over_pipe(stream: Stream) -> (Source, Target) {
-    let (lines, _, target) = split(stream, LONGEST_REQUEST);
-    (Source::Pipe(lines), target)
+    let (lines, traffic, write) = split(stream, LONGEST_REQUEST);
+    (Source::Pipe(lines), Target::Pipe(write, traffic))
 }
 
 pub fn over_network(stream: Stream, rights: Rights) -> (Source, Target) {
@@ -212,16 +214,22 @@ pub fn over_network(stream: Stream, rights: Rights) -> (Source, Target) {
         Rights::Full => LONGEST_REQUEST,
         Rights::ViewOnly => LONGEST_OF_VIEWER,
     };
-    let (lines, arrivals, target) = split(stream, longest);
-    (Source::Network(lines, arrivals), target)
+    let (lines, traffic, write) = split(stream, longest);
+    let source = Source::Network(lines, traffic.arrivals.clone());
+    (source, Target::Network(write, traffic))
 }
 
-fn split(stream: Stream, longest: usize) -> (Lines<ReadHalf<Stream>>, Moment, Target) {
+type Parts = (
+    Lines<ReadHalf<Stream>>,
+    Traffic,
+    BufWriter<WriteHalf<Stream>>,
+);
+
+fn split(stream: Stream, longest: usize) -> Parts {
     let traffic = stream.traffic();
     let (read, write) = tokio::io::split(stream);
     let write = BufWriter::with_capacity(64 * 1024, write);
-    let target = Target::Pipe(write, traffic.departures);
-    (Lines::new(read, longest), traffic.arrivals, target)
+    (Lines::new(read, longest), traffic, write)
 }
 
 pub fn over_websocket(stream: WebSocketStream<TcpStream>) -> (Source, Target) {
@@ -285,17 +293,12 @@ impl Target {
     /// nothing moves at all.
     async fn send(&mut self, frame: Frame, more: bool) -> io::Result<()> {
         match self {
-            Self::Pipe(pipe, departures) => {
-                let (frame, patience) = (frame.as_bytes(), LONGEST_WRITE);
-                pipe::write_all(pipe, frame, departures, patience, |_| {}).await?;
-                let end = async {
-                    pipe.write_all(b"\n").await?;
-                    match more {
-                        true => Ok(()),
-                        false => pipe.flush().await,
-                    }
-                };
-                pipe::while_moving(end, departures, patience).await
+            Self::Pipe(pipe, traffic) => {
+                let last = || traffic.departures.last();
+                send_line(pipe, &frame, more, last, LONGEST_WRITE).await
+            }
+            Self::Network(pipe, traffic) => {
+                send_line(pipe, &frame, more, || traffic.last(), LONGEST_SILENCE).await
             }
             Self::Web(messages) => {
                 let message = Message::text(&*frame);
@@ -314,10 +317,29 @@ impl Target {
 
     async fn close(&mut self) {
         let _ = match self {
-            Self::Pipe(pipe, _) => pipe.shutdown().await,
+            Self::Pipe(pipe, _) | Self::Network(pipe, _) => pipe.shutdown().await,
             Self::Web(messages) => messages.close().await.map_err(io::Error::other),
         };
     }
+}
+
+/// See [`pipe::while_moving`] for the last two.
+async fn send_line(
+    to: &mut BufWriter<WriteHalf<Stream>>,
+    line: &str,
+    more: bool,
+    last: impl Fn() -> std::time::Instant,
+    patience: Duration,
+) -> io::Result<()> {
+    pipe::write_all(to, line.as_bytes(), &last, patience, |_| {}).await?;
+    let end = async {
+        to.write_all(b"\n").await?;
+        match more {
+            true => Ok(()),
+            false => to.flush().await,
+        }
+    };
+    pipe::while_moving(end, &last, patience).await
 }
 
 /// Serves a client until one of the two goes away.
@@ -502,6 +524,8 @@ impl Client {
 
     fn leave(&mut self) {
         self.host.hub.disconnect(self.id);
+        // Only now, so that nobody shows it a panel after this.
+        self.host.extensions.all.hide_all(self.id);
         for session in std::mem::take(&mut self.active_in) {
             self.leave_session(session);
         }
@@ -716,9 +740,6 @@ impl Client {
                 }
             }
             extension::TRUST_FOLDER => {
-                if rpc::params::<TrustFolder>(params)?.trusted {
-                    self.check_asked_host(params)?;
-                }
                 let params: TrustFolder = rpc::params(params)?;
                 answer_later(&self.host, reply, move || {
                     host.trust(&params.folder, params.trusted)
@@ -745,11 +766,9 @@ impl Client {
                     let message = "Change either the name or the rights, not both at once.";
                     return Err(Fault::invalid(message));
                 }
-                match change.rights {
-                    Some(Rights::Full) => self.check_asked_host(params)?,
-                    // Right here, because other threads may have a lot to do.
-                    Some(Rights::ViewOnly) => host.devices.limit(&host.hub, &change.device)?,
-                    None => {}
+                // Right here, because other threads may have a lot to do.
+                if change.rights == Some(Rights::ViewOnly) {
+                    host.devices.limit(&host.hub, &change.device)?;
                 }
                 let (params, asker) = (change, self.who.asker());
                 answer_later(&self.host, reply, move || {
@@ -773,29 +792,13 @@ impl Client {
                 }
             }
             _ => {
-                let message = format!("Kedge doesn't have the method \"{method}\".");
-                return Err(Fault::new(code::METHOD_NOT_FOUND, message));
+                if !extensions::pass_on(&host, connection, method, params, reply)? {
+                    let message = format!("Kedge doesn't have the method \"{method}\".");
+                    return Err(Fault::new(code::METHOD_NOT_FOUND, message));
+                }
             }
         }
         Ok(())
-    }
-
-    /// For requests that give somebody more rights. If another host was asked first, it may have done
-    /// that before it ended, and by now somebody may have taken it back.
-    fn check_asked_host(&self, params: &RawValue) -> Result<(), Fault> {
-        #[derive(Deserialize)]
-        struct Asked {
-            #[serde(rename = "x-kedge/askedHost")]
-            host: Option<Uuid>,
-        }
-        let Asked { host } = rpc::params(params)?;
-        match host.is_none_or(|host| host == self.host.identity.instance) {
-            true => Ok(()),
-            false => Err(Fault::too_late(
-                "The host was restarted before it could answer. So it's not clear whether this was \
-                 done. Look at it, and ask again if you still want it.",
-            )),
-        }
     }
 
     fn find_files(&mut self, folder: PathBuf, params: FindFiles, reply: &mut Option<Reply>) {
@@ -868,6 +871,9 @@ impl Client {
     }
 
     fn unsubscribe(&mut self, channel: &str) {
+        if let Some(Channel::Panel(panel)) = Channel::parse(channel) {
+            return extensions::unsubscribe(&self.host, self.id, panel);
+        }
         let Some((part, name)) = part(channel) else {
             return self.host.hub.detach(self.id, channel);
         };
@@ -959,9 +965,12 @@ impl Client {
 
         // The host would have to refuse some of them.
         let is_too_much = self.who.share().is_some() && channels.len() > MOST_CHANNELS;
+        // What happens in panels isn't logged. Whoever comes back gets the newest state.
+        let is_panel = |uri: &Uri| matches!(Channel::parse(uri), Some(Channel::Panel(_)));
+        let (panels, logged): (Vec<Uri>, Vec<Uri>) = channels.iter().cloned().partition(is_panel);
         if !is_new_here
             && !is_too_much
-            && let Some(missed) = self.host.hub.resume(self.id, &channels, seen)
+            && let Some(missed) = self.host.hub.resume(self.id, &logged, seen)
         {
             let (missed, mut gone, place) = (missed.actions, missed.gone, missed.place);
             gone.extend(hidden);
@@ -986,6 +995,11 @@ impl Client {
                 }))
             };
             self.deliver(reply, vec![place], answer).await;
+            for uri in &panels {
+                if let Some(Channel::Panel(panel)) = Channel::parse(uri) {
+                    extensions::subscribe_again(&self.host, self.id, panel);
+                }
+            }
             return Ok(());
         }
 
@@ -1109,6 +1123,10 @@ impl Client {
                 Some(Channel::Root) => host.root.attach(&host.hub, self.id),
                 Some(Channel::Host) => host.about.attach(&host.hub, self.id, rights),
                 Some(Channel::Devices) => host.devices.shown.attach(&host.hub, self.id),
+                Some(Channel::Extensions) => host.extensions.attach(&host.hub, self.id),
+                Some(Channel::Panel(panel)) => {
+                    return extensions::subscribe(host, self.id, panel, to);
+                }
                 Some(Channel::Branch(name, branch)) => {
                     let (here, connection) = (host.clone(), self.id);
                     let session = names::session_id(name);
@@ -1196,7 +1214,12 @@ fn part(channel: &str) -> Option<(Part, &str)> {
     match Channel::parse(channel)? {
         Channel::Session(name) => Some((Part::Session, name)),
         Channel::Chat(name) => Some((Part::Chat, name)),
-        Channel::Root | Channel::Host | Channel::Devices | Channel::Branch(..) => None,
+        Channel::Root
+        | Channel::Host
+        | Channel::Devices
+        | Channel::Branch(..)
+        | Channel::Extensions
+        | Channel::Panel(_) => None,
     }
 }
 

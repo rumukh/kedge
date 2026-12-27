@@ -1,0 +1,362 @@
+//! Hands and eyes for the desktop app.
+
+use std::{
+    env,
+    ffi::OsStr,
+    panic,
+    path::PathBuf,
+    process::{Child, Command},
+    time::{Duration, Instant},
+};
+
+use ahp_types::state::{ChatState, TurnState};
+use gpui_kit::{
+    AnyWindowHandle, App, AsyncApp, ElementId, Entity, Focusable as _, Window,
+    test::TestWindowExt as _,
+};
+use kedge_desktop::{
+    program,
+    view::{
+        app::{self, Running, Start},
+        frame::Frame,
+        hosts::Hosts,
+        list::List,
+        pane::Pane,
+    },
+    work::When,
+};
+use kedge_link::{client::HostProgram, place::Place};
+
+use crate::{
+    desktop,
+    rig::{Rig, message},
+};
+
+/// In the environment of a process that plays a part.
+pub const PART: &str = "KEDGE_TEST_PART";
+
+/// Nothing takes this long, unless something is broken or the computer is very busy.
+const PATIENCE: Duration = Duration::from_secs(60);
+
+pub type Test = (&'static str, fn());
+
+/// Runs all tests with one of the words in their names that it was started with, one after the
+/// other. Without a word, it's all of these tests, but not the ones that only run on request.
+pub fn run_all(tests: &[Test], on_request: &[Test]) {
+    let words: Vec<String> = env::args()
+        .skip(1)
+        .filter(|word| !word.starts_with('-'))
+        .collect();
+    let is_wanted = |name: &str| words.iter().any(|word| name.contains(word));
+    let mut wanted: Vec<&Test> = tests.iter().chain(on_request).collect();
+    match words.is_empty() {
+        true => wanted.truncate(tests.len()),
+        false => wanted.retain(|(name, _)| is_wanted(name)),
+    }
+    let mut failed = Vec::new();
+    for (name, test) in &wanted {
+        let start = Instant::now();
+        let is_ok = panic::catch_unwind(test).is_ok();
+        let result = if is_ok { "ok" } else { "FAILED" };
+        println!(
+            "test {name} ... {result} ({:.1} s)",
+            start.elapsed().as_secs_f32()
+        );
+        if !is_ok {
+            failed.push(name);
+        }
+    }
+    println!(
+        "{} tests of the desktop app, {} failed: {failed:?}",
+        wanted.len(),
+        failed.len()
+    );
+    std::process::exit(i32::from(!failed.is_empty()));
+}
+
+/// Another process that uses the app.
+pub struct Part(Child);
+
+impl Part {
+    pub fn start(rig: &Rig, name: &str) -> Self {
+        Self::start_with(rig, name, &[])
+    }
+
+    pub fn start_with(rig: &Rig, name: &str, variables: &[(&str, &OsStr)]) -> Self {
+        let mut command = Command::new(env::current_exe().unwrap());
+        command.envs(rig.environment()).env(PART, name);
+        command.envs(variables.iter().copied());
+        Self(command.spawn().unwrap())
+    }
+
+    /// Waits for its end.
+    pub fn finish(mut self) {
+        let end = self.0.wait().unwrap();
+        assert!(end.success(), "a part of the test has failed: {end}");
+    }
+
+    /// Ends it without a warning, like a crash.
+    pub fn kill(mut self) {
+        self.0.kill().unwrap();
+        self.0.wait().unwrap();
+    }
+}
+
+impl Drop for Part {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+    }
+}
+
+/// Runs the app in this process while somebody does something with it.
+pub fn play(part: impl AsyncFnOnce(&mut Driver) + 'static) {
+    desktop::assert_hidden();
+    play_with(|window, _| desktop::activate(window), part);
+}
+
+/// The same where everybody can see it. The window takes the focus.
+pub fn play_on_screen(part: impl AsyncFnOnce(&mut Driver) + 'static) {
+    play_with(|window, _| window.activate_window(), part);
+}
+
+fn play_with(
+    activate: impl FnOnce(&mut Window, &mut App) + 'static,
+    part: impl AsyncFnOnce(&mut Driver) + 'static,
+) {
+    let place = Place::from_env().unwrap();
+    program::start_log(&place.logs());
+    let log = place.logs().join("desktop.log");
+    panic::set_hook(Box::new(move |problem| {
+        eprintln!("{problem}\n----- the end of the app's log -----");
+        let log = std::fs::read_to_string(&log).unwrap_or_default();
+        let lines: Vec<&str> = log.lines().collect();
+        for line in &lines[lines.len().saturating_sub(30)..] {
+            eprintln!("{line}");
+        }
+        std::process::exit(101);
+    }));
+    let host = HostProgram {
+        path: env::var_os("KEDGE_HOST").unwrap().into(),
+        arguments: Vec::new(),
+    };
+    let start = Start {
+        place,
+        host: Some(host),
+        is_test: true,
+    };
+    let end = app::run(start, |running, cx| {
+        cx.spawn(async move |cx| {
+            let mut driver = Driver {
+                frame: running.frame.clone(),
+                running,
+                cx: cx.clone(),
+                patience: PATIENCE,
+            };
+            driver.window(activate);
+            part(&mut driver).await;
+            driver.press("ctrl-q");
+        })
+        .detach();
+    });
+    end.unwrap();
+}
+
+/// With `KEDGE_TEST_TRACE`, a test says what it's doing.
+fn trace(what: &str) {
+    if env::var_os("KEDGE_TEST_TRACE").is_some() {
+        eprintln!("- {what}");
+    }
+}
+
+pub struct Driver {
+    pub frame: Entity<Frame>,
+    running: Running,
+    cx: AsyncApp,
+    pub patience: Duration,
+}
+
+impl Driver {
+    pub fn window<R>(&mut self, work: impl FnOnce(&mut Window, &mut App) -> R) -> R {
+        let window: AnyWindowHandle = self.running.window;
+        let done = window.update(&mut self.cx, |_, window, cx| work(window, cx));
+        done.expect("the window is open")
+    }
+
+    /// Looks at the session on the screen.
+    pub fn look<R>(&self, look: impl FnOnce(&Pane, &App) -> R) -> R {
+        self.frame.read_with(&self.cx, |frame, cx| {
+            let pane = frame.pane().expect("there's a session on the screen");
+            look(pane.read(cx), cx)
+        })
+    }
+
+    pub fn frame_now<R>(&self, look: impl FnOnce(&Frame, &App) -> R) -> R {
+        self.frame.read_with(&self.cx, |frame, cx| look(frame, cx))
+    }
+
+    pub fn list(&self) -> Entity<List> {
+        self.frame_now(|frame, _| frame.list().clone())
+    }
+
+    pub fn hosts(&self) -> Entity<Hosts> {
+        self.frame_now(|frame, _| frame.hosts().clone())
+    }
+
+    pub async fn wait(&self, time: Duration) {
+        self.cx.background_executor().timer(time).await;
+    }
+
+    /// Waits until this finds something.
+    pub async fn until<T>(&mut self, what: &str, look: impl Fn(&Frame, &App) -> Option<T>) -> T {
+        let start = Instant::now();
+        trace(&format!("waits for {what}"));
+        loop {
+            let found = self.frame.read_with(&self.cx, |frame, cx| look(frame, cx));
+            if let Some(found) = found {
+                return found;
+            }
+            if start.elapsed() > self.patience {
+                self.picture("trouble");
+                panic!("there was no {what}");
+            }
+            self.wait(Duration::from_millis(5)).await;
+        }
+    }
+
+    /// The same for something that is either so or not.
+    pub async fn until_it(&mut self, what: &str, look: impl Fn(&Frame, &App) -> bool) {
+        self.until(what, |frame, cx| look(frame, cx).then_some(()))
+            .await;
+    }
+
+    /// Waits until this is right for the session on the screen.
+    pub async fn until_pane(&mut self, what: &str, look: impl Fn(&Pane, &App) -> bool) {
+        self.until_it(what, |frame, cx| {
+            frame.pane().is_some_and(|pane| look(pane.read(cx), cx))
+        })
+        .await;
+    }
+
+    /// Waits until this is right for the chat on the screen.
+    pub async fn until_chat(&mut self, what: &str, look: impl Fn(&ChatState) -> bool) {
+        self.until_pane(what, |pane, cx| pane.state(cx).is_some_and(&look))
+            .await;
+    }
+
+    /// Waits until the agent has come to its end so many times.
+    pub async fn until_turns(&mut self, count: usize) {
+        self.until_chat("the end of a turn", |chat| {
+            chat.active_turn.is_none()
+                && chat.turns.len() == count
+                && chat.turns.iter().all(|turn| turn.state != TurnState::Error)
+        })
+        .await;
+    }
+
+    /// Waits until the keys go to the prompt.
+    pub async fn until_editor(&mut self) {
+        let start = Instant::now();
+        loop {
+            let pane = self
+                .frame
+                .read_with(&self.cx, |frame, _| frame.pane().cloned());
+            let is_there = self.window(|window, cx| {
+                let editor = pane.map(|pane| pane.read(cx).editor.focus_handle(cx));
+                editor.is_some_and(|editor| editor.is_focused(window))
+            });
+            if is_there {
+                return;
+            }
+            assert!(
+                start.elapsed() < self.patience,
+                "the prompt doesn't get the focus"
+            );
+            self.wait(Duration::from_millis(5)).await;
+        }
+    }
+
+    /// The user goes to another window. Returns when this one knows it.
+    pub async fn leave(&mut self) {
+        self.window(|window, _| desktop::deactivate(window));
+        while self.window(|window, _| window.is_window_active()) {
+            self.wait(Duration::from_millis(2)).await;
+        }
+    }
+
+    pub async fn come_back(&mut self) {
+        self.window(|window, _| desktop::activate(window));
+        while !self.window(|window, _| window.is_window_active()) {
+            self.wait(Duration::from_millis(2)).await;
+        }
+    }
+
+    pub fn press(&mut self, keys: &str) {
+        trace(&format!("presses {keys}"));
+        self.window(|window, cx| window.press(keys, cx));
+    }
+
+    /// All at once, as if it came from an input method.
+    pub fn write(&mut self, text: &str) {
+        self.window(|window, cx| window.input(text, cx));
+    }
+
+    /// One key after the other.
+    pub fn type_in(&mut self, text: &str) {
+        for letter in text.chars() {
+            self.write(&letter.to_string());
+        }
+    }
+
+    /// Sends a prompt that nobody has written. Writing a long script would take minutes.
+    pub async fn send(&mut self, prompt: &str) {
+        let hosts = self.hosts();
+        let link = self.window(|_, cx| hosts.read(cx).here().link.clone());
+        let chat = self.look(|pane, _| pane.chat.clone());
+        let id = uuid::Uuid::now_v7().to_string();
+        let sent = link.prompt(&chat, &id, message(prompt), When::Now, |_| {});
+        sent.await.unwrap();
+    }
+
+    /// Answers the question of the agent with the keyboard.
+    pub async fn answer(&mut self, is_allowed: bool) {
+        // The buttons don't count at once, so that nobody presses them by mistake.
+        self.wait(Duration::from_millis(1_200)).await;
+        self.press(if is_allowed { "alt-y" } else { "alt-n" });
+    }
+
+    pub fn click(&mut self, id: impl Into<ElementId>) {
+        self.window(|window, cx| {
+            window.render_frame(cx);
+            window.click(id, cx);
+        });
+    }
+
+    /// Opens the menu of something, and takes the entry at this place.
+    pub async fn choose_in_menu(&mut self, id: impl Into<ElementId>, place: usize) {
+        self.window(|window, cx| {
+            window.render_frame(cx);
+            window.right_click(id, cx);
+        });
+        self.wait(Duration::from_millis(300)).await;
+        self.picture("menu");
+        for _ in 0..=place {
+            self.press("down");
+        }
+        self.press("enter");
+    }
+
+    /// For people who want to see what a test sees.
+    pub fn picture(&mut self, name: &str) {
+        let Some(folder) = env::var_os("KEDGE_PICTURES").map(PathBuf::from) else {
+            return;
+        };
+        let picture = self.window(|window, cx| {
+            window.draw(cx).clear(cx);
+            window.render_to_image()
+        });
+        let part = env::var(PART).unwrap().replace(['/', ':'], "-");
+        std::fs::create_dir_all(&folder).unwrap();
+        let path = folder.join(format!("{part}-{name}.png"));
+        picture.unwrap().save(path).unwrap();
+    }
+}

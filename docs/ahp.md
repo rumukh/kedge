@@ -42,21 +42,44 @@ Everything has a name that starts with `x-kedge`, or is under `kedge` in a `_met
 | `x-kedge/import` | Kedge looks for [sessions of GitHub Copilot](design.md#importing-copilot-sessions) by itself. With this, a client can ask for it, and hears what couldn't be read |
 | `x-kedge/findFiles` | The files for `@` in a prompt. AHP's `completions` can't say that there's more to come |
 | `x-kedge/addFile` | A file from the user's device for an agent on another one. With `resourceWrite`, a client would have to know a good place for it, and a large file would hold up everything else |
+| The channel `x-kedge-extensions://`, and one for each open panel that starts with `x-kedge-panel:/` | [Extensions](#extensions): which there are, what they show, and what the user does with them |
 | The channel `x-kedge-host://` | Signing in, trusted folders, the model for new sessions, how many sessions are still being imported, and restarting the host |
 | The channel `x-kedge-devices://`, with `x-kedge/pair`, `stopPairing`, `changeDevice` and `removeDevice` | Which other devices may connect, and what they may do |
-| `x-kedge/askedHost`, in requests that give more rights | Which host was asked first. If its answer got lost and it was restarted, another one refuses, because nobody knows any more what has happened since |
 | `x-kedge/addressesChanged`, for other devices | Where the host can be reached from now on |
 | `x-kedge/listening`, from both sides between two devices | That a long message is still arriving, and so the other side hasn't gone |
 | Details of sessions, prompts, calls, notifications and costs | Whether a folder is trusted, where a session comes from and whether its model or folder is gone, whether a command was lost, what a notification is about, and what a turn costs |
 
-`crates/kedge-link/src/extension.rs` and `devices.rs` have the details, and `crates/kedge-link/src/client.rs` is a client that uses them.
+`crates/kedge-link/src/extension.rs`, `extensions.rs` and `devices.rs` have the details, and `crates/kedge-link/src/client.rs` is a client that uses them.
+
+### Extensions
+
+The code of [extensions](design.md#extensions) only runs in the host. Clients draw what they get and send back what the user has done, so the same extension works on every device.
+
+| Channel, action or request | What it does |
+|---|---|
+| `x-kedge-extensions://`, `x-kedge/extensionsChanged` | All extensions with their commands, panels, themes and problems. After each change, the whole list comes again |
+| `x-kedge/extensionSuggested` | An agent wants to show a panel or a theme to the user. It's an action without a place in the state, so a client that connects later doesn't get it |
+| `x-kedge-panel:/{extension}/{panel}/{session}`, `x-kedge/panelChanged` | A panel for a session, as a tree of building blocks. It's only drawn while a client has subscribed to it. After each change, the whole tree comes again |
+| `x-kedge/showRows` | Which rows of a list the user can see. Without this, a list has its first 100 |
+| `x-kedge/panelEvent` | A click, a changed field, something that was sent, or the wish to see what's new. Whatever has changed in the panel arrives before the answer |
+| `x-kedge/runCommand`, `x-kedge/render` | A command of an extension, and a block of code that one can draw |
+| `x-kedge/publishExtension`, `x-kedge/changeExtension`, `x-kedge/setSecret` | What `kedge extension` does: adding a version, going back, switching on and off, removing, and entering a secret |
+| `x-kedge/extensionVersions`, `x-kedge/extensionSource`, `x-kedge/extensionLog` | Everything about one of them |
+
+- **Requests that change something have an ID** and happen once, also if a client repeats them after a lost connection. That ends with the host: if it was restarted in the meantime, nobody knows, and the client has to say so instead of asking again.
+- **A question about privileges is a tool call like any other** that waits for approval. `question` in its details has each privilege with the author's reason, and what they add up to. For a new version of an extension, it also says what's different, with a diff of the code. Clients that don't know it show the same as text. Names that the author has chosen are between backticks there, because a folder could be called like a sentence of Kedge.
+- **Something needs a yes first?** Then the answer to `x-kedge/panelEvent` and `x-kedge/runCommand` is an error, and its `data` has the question and the version that asks it. Once the user has said yes, the client sends the same again with a new ID and that in `confirmed`. If there's another version or another question by then, the user is asked once more.
+- **A device that may only watch** gets the list, but no panels and no blocks of code that an extension draws. For those, the host would have to run its code.
+- **A prompt from an extension** has the origin `tool`, and its details say which one it was. Notes of extensions for the agent and news about extensions are system notifications of their own kinds.
+
+`crates/kedge-link/src/extensions.rs` has the types.
 
 ## What works differently
 
 - **A turn has the ID of its prompt.** Sending the same prompt again with the same ID changes nothing, and another text with that ID is an error. Only `chat/pendingMessageSet` changes a waiting prompt.
 - **Everything arrives in the order in which it happened,** over all channels. So the number of the last action that a client has got is enough to continue after a lost connection.
 - **A prompt that can't be saved,** for example because the disk is full, isn't refused, because it runs as soon as it's saved. The answer comes then. If that takes more than ten seconds, the client gets an error that says so. Until it's saved, the session takes nothing new, except a wish to stop, and the activity of the chat says why.
-- **Requests can be repeated with the same ID** after a lost connection, if the client comes back with the same `clientId`. If the host has done it before, the answer is the old one. A host that was restarted only knows that for prompts, approvals and files, because they have IDs of their own. The rest says how something should be, so doing it again only matters if somebody else has changed it in between. That's why requests for more rights have `x-kedge/askedHost`.
+- **Requests can be repeated with the same ID** after a lost connection, if the client comes back with the same `clientId`. If the host has done it before, the answer is the old one. A host that was restarted only knows that for prompts, approvals and files, because they have IDs of their own. The rest says how something should be, so doing it again only matters if somebody else has changed it in between. If it gives somebody more rights, better ask the user again.
 - **If something crashes** while a client waits for its answer, the host closes the connection instead of guessing. The client comes back and asks again.
 - **`fetchTurns` wants the newest cursor** that the client has got. With an older one, there would be a hole, so it's a conflict.
 - **`customizations`** has the folders with instructions and skills. If one is disabled, the user doesn't trust it. If one is degraded, something in it can't be used, and the message says why.

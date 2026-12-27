@@ -15,7 +15,11 @@ use std::{
 pub use kedge_link::text::clean;
 use kedge_link::text::is_tricky;
 use rustyline::{
-    ExternalPrinter, Helper, completion::Completer, highlight::Highlighter, hint::Hinter,
+    ColorMode, Config, Editor, ExternalPrinter, Helper,
+    completion::Completer,
+    highlight::{CmdKind, Highlighter},
+    hint::Hinter,
+    history::DefaultHistory,
     validate::Validator,
 };
 
@@ -265,6 +269,41 @@ impl Hinter for Above {
     type Hint = String;
 }
 impl Validator for Above {}
+
+/// Hides what the user writes.
+struct Hidden;
+
+impl Highlighter for Hidden {
+    fn highlight<'l>(&self, line: &'l str, _: usize) -> Cow<'l, str> {
+        Cow::Owned("*".repeat(line.chars().count()))
+    }
+
+    fn highlight_char(&self, _: &str, _: usize, _: CmdKind) -> bool {
+        true
+    }
+}
+
+impl Helper for Hidden {}
+impl Completer for Hidden {
+    type Candidate = String;
+}
+impl Hinter for Hidden {
+    type Hint = String;
+}
+impl Validator for Hidden {}
+
+/// Reads a line that nobody should see. Blocks.
+pub fn read_hidden(prompt: &str) -> io::Result<String> {
+    let config = Config::builder()
+        .auto_add_history(false)
+        // Without colours, it wouldn't ask how to show the line.
+        .color_mode(ColorMode::Forced)
+        .build();
+    let editor = Editor::<Hidden, DefaultHistory>::with_config(config);
+    let mut editor = editor.map_err(io::Error::other)?;
+    editor.set_helper(Some(Hidden));
+    editor.readline(prompt).map_err(io::Error::other)
+}
 
 /// Long prompts are the user's own, so their start is enough.
 fn quoted(text: &str) -> String {

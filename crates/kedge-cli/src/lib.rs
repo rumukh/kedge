@@ -1,10 +1,12 @@
 //! Kedge for the command line: `kedge`.
 //!
 //! It's a client like any other and only knows what the host tells it. [`work`] has everything
-//! the user can do. [`once`] does one of these things and ends, [`talk`] stays.
+//! the user can do, and [`extensions`] what they can do with those. [`once`] does one of these
+//! things and ends, [`talk`] stays.
 
 mod args;
 mod devices;
+mod extensions;
 mod link;
 mod once;
 mod screen;

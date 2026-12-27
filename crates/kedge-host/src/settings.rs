@@ -38,6 +38,9 @@ pub struct Settings {
     /// Whether the sessions of other programs are imported before anyone needs them. If not, they're
     /// still in the list, but Kedge only gets a copy of those that the user opens.
     pub import_in_background: bool,
+    /// Whether extensions start. If not, all of them are off until somebody switches them on. That
+    /// helps if one of them is in the way.
+    pub extensions: bool,
     // `administrator` is there as well, but `Place::check` reads it before there's a log.
 }
 
@@ -50,6 +53,7 @@ impl Default for Settings {
             network_public: false,
             network_announce: Vec::new(),
             import_in_background: true,
+            extensions: true,
         }
     }
 }

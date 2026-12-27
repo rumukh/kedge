@@ -2,7 +2,7 @@
 
 A native, open-source agent harness that can extend itself while it runs.
 
-> **Status: pre-alpha.** There is nothing to install yet. The riskiest assumptions have been [tested](docs/gates.md), and the core is being built.
+> **Status: pre-alpha.** The desktop app works on Windows and the command line everywhere, but there is no installer yet.
 
 A kedge is a small anchor a boat uses to pull itself forward.
 
@@ -29,9 +29,28 @@ cargo build
 cargo test
 ```
 
+The program that checks and compiles extensions has a workspace of its own. `cargo test` builds it when it needs it. To build it yourself, run `cargo build` in `crates/kedge-builder`.
+
+## The desktop app
+
+So far, it only runs on Windows.
+
+```sh
+cargo build --release
+target\release\kedge-desktop
+```
+
+Keep `kedge-desktop`, `kedge-host` and `kedge-engine` in the same folder, and put `kedge-builder` from `crates/kedge-builder/target/release` there, too. The app starts the host by itself, and the host goes on when you close the window, so your agents do, too.
+
+- **Your Copilot sessions are already in the list,** and you can go on with them. Kedge makes a copy in the background and never changes Copilot's files.
+- **Ctrl+N** starts a session, **Ctrl+K** finds one, and **F1** shows all commands and their keys.
+- **While an agent works,** Enter gives it your prompt at its next step, and Alt+Enter after it's done. Escape, twice, stops it.
+- **Trust:** Kedge asks for each new folder whether the agent may work there without asking. Even then, it asks before things that can't be undone.
+- **Closing it is safe.** Drafts, sessions and your place in them are there again the next time.
+
 ## The command line
 
-The desktop app doesn't exist yet, but `kedge` can already do everything that it will do with sessions. Put `kedge` and `kedge-host` from `target/release` into the same folder.
+`kedge` can do everything with sessions that the app can. Put it into the same folder as the others.
 
 ```sh
 kedge                          # talk to an agent in this folder
@@ -49,6 +68,7 @@ kedge --help
 - **On other devices:** `kedge pair` shows a command to run on your PC or laptop, and a code to enter there. From then on, each command there also works with `--on NAME`. Everything is encrypted. If the network is down, what you've asked for waits, and then happens once. [docs/server.md](docs/server.md) explains how to have your agents on a server.
 - **Signing in** isn't necessary if you use the Copilot CLI or the GitHub CLI. Otherwise `kedge sign-in` shows a code to enter on any device.
 - **Trust:** an agent asks before it changes anything, until you say `kedge trust` in the folder. Then it only asks before things that can't be undone, and it follows the project's own instructions, such as `AGENTS.md`. Best do that before the first prompt.
+- **Extensions:** ask an agent for what you miss, such as "Add a panel with all TODO comments". It's there a moment later, and it stays. While you talk to an agent, `/panel` shows one, `/extensions` all of them, and `/back` returns to an earlier version. `kedge extension --help` has everything else.
 - **Questions:** in a terminal, `kedge` asks you. Everywhere else, it prints what the agent wants to do and the command that allows it. `kedge question SESSION` shows all of it, however long it is.
 
 ## Licence

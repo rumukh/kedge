@@ -1030,6 +1030,13 @@ pub fn clock(at: SystemTime) -> String {
     at.strftime(format).to_string()
 }
 
+/// The same for a time in milliseconds since 1970.
+pub fn ago_since(millis: u64) -> String {
+    let millis = i64::try_from(millis).unwrap_or(i64::MAX);
+    let time = jiff::Timestamp::from_millisecond(millis).unwrap_or(jiff::Timestamp::MAX);
+    ago(&time.to_string())
+}
+
 pub fn ago(time: &str) -> String {
     ago_from(time, jiff::Timestamp::now())
 }

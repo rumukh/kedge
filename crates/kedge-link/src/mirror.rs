@@ -13,6 +13,7 @@ use crate::{
     client::Event,
     devices::{DEVICES, DevicesState},
     extension::{self, HostState},
+    extensions::{self, EXTENSIONS, ExtensionsState, Panel, PanelState},
 };
 
 /// Every channel the client has subscribed to.
@@ -23,6 +24,8 @@ pub struct Mirror {
     pub devices: Option<DevicesState>,
     pub sessions: HashMap<Uri, SessionState>,
     pub chats: HashMap<Uri, ChatState>,
+    pub extensions: Option<ExtensionsState>,
+    pub panels: HashMap<Uri, PanelState>,
 }
 
 impl Mirror {
@@ -45,6 +48,18 @@ impl Mirror {
                     SnapshotState::Unknown(state) if channel == DEVICES => {
                         self.devices = serde_json::from_value(state).ok();
                     }
+                    SnapshotState::Unknown(state) if channel == EXTENSIONS => {
+                        let unreadable = |error| ExtensionsState {
+                            problem: Some(format!("The host has sent something strange: {error}")),
+                            ..ExtensionsState::default()
+                        };
+                        let state = serde_json::from_value(state);
+                        self.extensions = Some(state.unwrap_or_else(unreadable));
+                    }
+                    SnapshotState::Unknown(state) if Panel::parse(&channel).is_some() => {
+                        self.panels
+                            .extend(extensions::read_panel(&state).map(|panel| (channel, panel)));
+                    }
                     _ => {}
                 }
             }
@@ -61,6 +76,13 @@ impl Mirror {
                     self.host = HostState::from_action(action).or(self.host.take());
                 } else if channel == DEVICES {
                     self.devices = DevicesState::from_action(action).or(self.devices.take());
+                } else if channel == EXTENSIONS {
+                    let new = ExtensionsState::from_action(action);
+                    self.extensions = new.or(self.extensions.take());
+                } else if let Some(panel) = self.panels.get_mut(channel) {
+                    if let Some(new) = extensions::panel_from_action(action) {
+                        *panel = new;
+                    }
                 } else if channel == ROOT_RESOURCE_URI
                     && let Some(root) = &mut self.root
                 {
@@ -70,11 +92,17 @@ impl Mirror {
             Event::Gone(channel) => {
                 self.sessions.remove(channel);
                 self.chats.remove(channel);
+                self.panels.remove(channel);
                 if channel == DEVICES {
                     self.devices = None;
                 }
             }
             Event::SessionRemoved(session) => {
+                let is_there = |channel: &Uri| {
+                    let panel = Panel::parse(channel);
+                    panel.is_none_or(|panel| !session.ends_with(&format!(":/{}", panel.session)))
+                };
+                self.panels.retain(|channel, _| is_there(channel));
                 let session = self.sessions.remove(session);
                 for chat in session.into_iter().flat_map(|it| it.chats) {
                     self.chats.remove(&chat.resource);

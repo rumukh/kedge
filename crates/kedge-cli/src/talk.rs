@@ -12,7 +12,12 @@ use std::{
 };
 
 use ahp_types::state::{SessionStatus, Turn};
-use kedge_link::{client::Event, devices::Rights, place::Place};
+use kedge_link::{
+    client::Event,
+    devices::Rights,
+    extensions::{Changed, Confirmation, Event as InPanel, ExtensionChange, ExtensionsState},
+    place::Place,
+};
 use rustyline::{ColorMode, Config, Editor, error::ReadlineError, history::DefaultHistory};
 use tokio::sync::{
     mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel},
@@ -21,6 +26,7 @@ use tokio::sync::{
 use uuid::Uuid;
 
 use crate::{
+    extensions,
     link::{IMPORTING, Link, Result, Talk},
     once::{self, DONE, NEEDS_APPROVAL, NO_KEYRING, TOO_SOON, describe_answer, read_answer},
     screen::{self, Above, Console},
@@ -50,6 +56,10 @@ Write a prompt and press Enter. If the agent is working, it gets the prompt at i
   /move FOLDER    let the agent work in another folder from now on
   /agents         list the sub-agents of an imported session
   /agent N        show what one of them did
+  /extensions [NAME]   list the extensions, or show all about one
+  /panel NAME [DO]     show a panel. DO is click ID, check ID, set ID TEXT and so on
+  /NAME.COMMAND [TEXT] run a command of an extension
+  /back NAME [VERSION] go back to an older version of an extension
   /trust, /untrust     let the agent work in this folder without asking, or not
   /sign-in, /sign-out  your GitHub Copilot account
   /wait           wait until the agent is done, for scripts
@@ -98,10 +108,20 @@ struct Chatting {
     missing: Option<Option<String>>,
     /// What other sessions were doing.
     others: HashMap<String, u32>,
+    /// The extensions that the user has heard of.
+    extensions: ExtensionsState,
+    /// What the user has to say yes to first.
+    unsure: Option<(Unsure, Confirmation)>,
     /// Something didn't work. For scripts.
     has_failed: bool,
     /// Somebody has deleted the session.
     is_gone: bool,
+}
+
+/// Something in an extension that the user has to say yes to first.
+enum Unsure {
+    Panel { panel: String, event: InPanel },
+    Command { name: String, text: String },
 }
 
 enum Flow {
@@ -160,10 +180,14 @@ pub async fn run(mut link: Link, talk: Talk) -> Result<u8> {
         oldest: None,
         missing: None,
         others: HashMap::new(),
+        extensions: ExtensionsState::default(),
+        unsure: None,
         has_failed: false,
         is_gone: false,
     };
     chatting.open(talk).await?;
+    let all = extensions::follow(&mut chatting.link).await?;
+    chatting.extensions = all.clone();
     if is_terminal {
         chatting.console.note("/help shows what you can do.");
     }
@@ -316,6 +340,12 @@ impl Chatting {
         if let Some(text) = self.link.describe_connection(event) {
             self.note(&text);
         }
+        for line in extensions::news(&self.extensions, event, &self.talk) {
+            self.note(&line);
+        }
+        if let Some(all) = &self.link.mirror().extensions {
+            self.extensions.clone_from(all);
+        }
         match event {
             Event::Gone(it) | Event::SessionRemoved(it)
                 if [&self.talk.chat, &self.talk.session].contains(&it) =>
@@ -368,6 +398,8 @@ impl Chatting {
         if line.is_empty() {
             return Ok(Flow::GoOn);
         }
+        // A yes only counts right after the question. Later, it could mean something else.
+        let unsure = self.unsure.take();
         self.progress.other_output_was_shown();
         let (link, talk) = (&mut self.link, &self.talk);
         let Some(command) = line.strip_prefix('/') else {
@@ -538,6 +570,50 @@ impl Chatting {
                 let state = work::sign_out(link).await?;
                 self.console.note(&state);
             }
+            "extensions" | "extension" => {
+                let program = link.program();
+                let lines = match rest {
+                    "" => extensions::describe_all(extensions::follow(link).await?, &program),
+                    name => {
+                        extensions::describe_one(&extensions::find(link, name).await?, &program)
+                    }
+                };
+                self.note_all(lines.iter().map(String::as_str));
+            }
+            "back" if !rest.is_empty() => {
+                let (name, version) = rest.split_once(' ').unwrap_or((rest, ""));
+                let change = match version.trim() {
+                    "" => ExtensionChange::Undo,
+                    version => {
+                        let number = version.parse();
+                        let problem = |_| format!("\"{version}\" isn't the number of a version.");
+                        ExtensionChange::Version(number.map_err(problem)?)
+                    }
+                };
+                let done = extensions::change(link, name, change).await?;
+                self.console.note(&done);
+            }
+            "panel" if !rest.is_empty() => {
+                let (panel, action) = rest.split_once(' ').unwrap_or((rest, ""));
+                let panel = panel.to_owned();
+                match read_action(action)? {
+                    None => self.show_panel(&panel).await?,
+                    Some(event) => self.use_panel(panel, event, None).await?,
+                }
+            }
+            "yes" => match unsure {
+                Some((Unsure::Panel { panel, event }, asked)) => {
+                    self.use_panel(panel, event, Some(asked)).await?;
+                }
+                Some((Unsure::Command { name, text }, asked)) => {
+                    self.run_command(name, text, Some(asked)).await?;
+                }
+                None => return Err("There's nothing to say yes to.".into()),
+            },
+            name if name.contains('.') => {
+                let (name, text) = (name.to_owned(), rest.to_owned());
+                self.run_command(name, text, None).await?;
+            }
             "wait" => {
                 link.wait_for_import(talk).await?;
                 self.show_news();
@@ -552,6 +628,65 @@ impl Chatting {
             }
         }
         Ok(Flow::GoOn)
+    }
+
+    // Extensions.
+
+    async fn show_panel(&mut self, panel: &str) -> Result<()> {
+        let (link, talk) = (&mut self.link, &self.talk);
+        let state = extensions::open_panel(link, talk, panel).await?;
+        extensions::close_panel(link, talk, panel);
+        let lines = extensions::describe_panel(&state);
+        self.note_all(lines.iter().map(String::as_str));
+        Ok(())
+    }
+
+    async fn use_panel(
+        &mut self,
+        panel: String,
+        event: InPanel,
+        confirmed: Option<Confirmation>,
+    ) -> Result<()> {
+        let (link, talk) = (&mut self.link, &self.talk);
+        extensions::open_panel(link, talk, &panel).await?;
+        let used = extensions::use_panel(link, talk, &panel, event.clone(), confirmed).await;
+        extensions::close_panel(link, talk, &panel);
+        match used? {
+            Ok(state) => {
+                let lines = extensions::describe_panel(&state);
+                self.note_all(lines.iter().map(String::as_str));
+            }
+            Err(asked) => {
+                let question = extensions::asked_by(&panel, &asked);
+                self.ask_first(&question, (Unsure::Panel { panel, event }, asked));
+            }
+        }
+        Ok(())
+    }
+
+    async fn run_command(
+        &mut self,
+        name: String,
+        text: String,
+        confirmed: Option<Confirmation>,
+    ) -> Result<()> {
+        let (link, talk) = (&mut self.link, &self.talk);
+        match extensions::run_command(link, talk, &name, &text, confirmed).await? {
+            Ok(done) => {
+                let done = done.unwrap_or_default();
+                self.note_all(done.lines());
+            }
+            Err(asked) => {
+                let question = extensions::asked_by(&name, &asked);
+                self.ask_first(&question, (Unsure::Command { name, text }, asked));
+            }
+        }
+        Ok(())
+    }
+
+    fn ask_first(&mut self, question: &str, unsure: (Unsure, Confirmation)) {
+        self.console.note(&format!("{question} /yes goes on."));
+        self.unsure = Some(unsure);
     }
 
     async fn prompt(&mut self, text: &str, now: bool) -> Result<()> {
@@ -595,6 +730,34 @@ fn session_folder(link: &Link, talk: &Talk) -> Result<String> {
     let folders = link.session(talk)?.working_directories.iter().flatten();
     let folder = folders.into_iter().next();
     folder.cloned().ok_or("This session has no folder.".into())
+}
+
+/// What comes after the name of a panel, such as `click tidy`.
+fn read_action(text: &str) -> Result<Option<InPanel>> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Ok(None);
+    }
+    let (what, rest) = text.split_once(' ').unwrap_or((text, ""));
+    let (id, value) = rest.trim().split_once(' ').unwrap_or((rest.trim(), ""));
+    let id = Some(id.to_owned()).filter(|id| !id.is_empty());
+    let id = id.ok_or("The ID is missing. It's in parentheses in the panel.")?;
+    let value = value.to_owned();
+    let change = |id, value| InPanel::Change { id, value };
+    Ok(Some(match what {
+        "click" => InPanel::Click { id },
+        "check" => change(id, Changed::Checked(true)),
+        "uncheck" => change(id, Changed::Checked(false)),
+        "set" => change(id, Changed::Text(value)),
+        "submit" => InPanel::Submit { id, value },
+        "select" => InPanel::Select { id, key: value },
+        _ => {
+            return Err(format!(
+                "Nobody can {what} something in a panel. There's click, check, uncheck, set, \
+                 submit and select."
+            ));
+        }
+    }))
 }
 
 fn read_pipe() -> Input {

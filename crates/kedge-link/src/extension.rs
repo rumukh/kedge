@@ -8,7 +8,6 @@
 //! | [`Identity`] in the results of `initialize` and `reconnect` | Nothing says that a host was restarted, and that the reply it was writing is gone |
 //! | [`Welcome`], in the same place | What a client on another device may do, and where the device can be reached |
 //! | [`ADDRESSES_CHANGED`] and [`LISTENING`], for other devices | Where the host can be reached from now on, and that it's still receiving a long message |
-//! | [`ASKED_HOST`] in requests that give somebody more rights | If the answer gets lost and the host is restarted, nobody knows whether it was done |
 //! | [`Resume`] in the parameters of `reconnect` | A restarted host doesn't know how much of a chat its client wanted. It would send thousands of turns |
 //! | [`DISPATCH`] | `dispatchAction` has no answer. After a lost connection, nobody knows whether a prompt arrived |
 //! | [`FIND_FILES`] | The files for `@` in a prompt. AHP's `completions` can't say that there's more to come |
@@ -17,11 +16,12 @@
 //! | [`MOVE_SESSION`] | AHP has an action for this, but only for agents that can work in several folders at once |
 //! | [`HOST`], a channel | Signing in through the host, and the folders the user trusts |
 //! | [`IMPORT`] | Sessions of other programs are looked for now and then. This looks now |
-//! | [`SessionExtra`] in sessions | Whether the folder is trusted, which model is next, where an imported session comes from, and what's wrong with one |
+//! | [`SessionExtra`] in sessions | Whether the folder is trusted, which model is next, how full its context is, what everything has cost, where an imported session comes from, and what's wrong with one |
 //! | [`MessageExtra`] in messages | Which other agent has written one |
-//! | [`CallExtra`] in tool calls | How long a command has been running, and whether it was cancelled or lost |
+//! | [`CallExtra`] in tool calls | How long a command has been running, whether it was cancelled or lost, and which privileges an extension wants |
 //! | [`UsageExtra`] in the usage of turns | What a turn costs |
 //! | Everything in [`devices`](crate::devices) | Pairing other devices, and what they may do |
+//! | Everything in [`extensions`](crate::extensions) | Programs that add tools, panels, commands and themes while Kedge runs |
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -35,7 +35,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Map, Value};
 use uuid::Uuid;
 
-use crate::{devices::Rights, remote::address::Address};
+use crate::{devices::Rights, extensions::Question, remote::address::Address};
 
 /// The key in `_meta` objects.
 pub const META: &str = "kedge";
@@ -123,12 +123,6 @@ pub struct AddressesChanged {
 /// gets it says this every now and then, on both sides. Otherwise, the other one would hear nothing
 /// for so long that it would take the connection for dead.
 pub const LISTENING: &str = "x-kedge/listening";
-
-/// In the parameters of requests that can give somebody more rights: the
-/// [instance](Identity::instance) of the host that was asked first. If its answer gets lost and
-/// another one has started since, nobody knows whether it was done, and somebody may have taken it
-/// back by now. So the other one refuses. [`Client`](crate::client::Client) puts this in by itself.
-pub const ASKED_HOST: &str = "x-kedge/askedHost";
 
 /// What the host should know about a client that comes back.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -451,6 +445,12 @@ pub struct SessionExtra {
     /// Missing if it's from Kedge.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub import: Option<ImportExtra>,
+    /// How full the model's memory is. Missing in lists, and before the first question.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<Context>,
+    /// What all turns together have cost. Missing in lists.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost: Option<Cost>,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -488,12 +488,21 @@ pub enum ImportClient {
     Other,
 }
 
-/// Under [`META`] in a message that the user hasn't written. Its `origin` says what has.
+/// Under [`META`] in a message that the user hasn't written. Its `origin` says what has: `agent`,
+/// `automation`, or `tool` for an extension.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MessageExtra {
-    /// The name of the agent or the automation.
+    /// The name of the agent, the automation or the extension.
     pub sender: String,
+}
+
+/// What a model sees of a session, in tokens.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Context {
+    pub used: u64,
+    pub limit: u64,
 }
 
 /// Under [`META`] in a tool call.
@@ -512,6 +521,10 @@ pub struct CallExtra {
     /// Where the `structuredContent` of the result is, if it's too large to be in there.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub details: Option<ContentRef>,
+    /// The call publishes an extension, and the user is asked about its privileges, or was. `confirmationTitle` says the same in one text, for clients that don't know this. It can
+    /// have [other reasons](crate::extensions::other_reasons), too, and those have to be shown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub question: Option<Box<Question>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -552,6 +565,10 @@ pub enum NoteExtra {
     Repeating,
     /// A reply ended too early, so the model was asked to go on.
     CutOff,
+    /// An extension had something to say to the agent. The text says which one.
+    Extension,
+    /// The agent got to know what extensions can do for it. Users don't need to read that.
+    News,
     /// Another program was still at work on this turn when Kedge looked there, or it was closed in
     /// the middle of it. AHP can only call the turn cancelled, but nobody has stopped it.
     Unfinished,

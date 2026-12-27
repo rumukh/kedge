@@ -3,6 +3,7 @@
 //! - [`place`]: the folder of a host, and the name of its pipe.
 //! - [`pipe`]: the local connection, which only the current user can open.
 //! - [`extension`]: what Kedge adds to the Agent Host Protocol.
+//! - [`extensions`]: the same for the extensions that agents and users write.
 //! - [`client`]: what every client needs. It starts a host, reconnects and never loses a prompt.
 //! - [`devices`]: what a host says about the devices that may connect to it.
 //! - [`files`]: names of files.
@@ -16,6 +17,7 @@
 pub mod client;
 pub mod devices;
 pub mod extension;
+pub mod extensions;
 pub mod files;
 pub mod mirror;
 pub mod pipe;

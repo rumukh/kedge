@@ -32,10 +32,15 @@ use kedge_core::{
         ModelChoice, NoteReason, PartId, StretchReason, TurnEnd, TurnHead,
     },
     id::{ExecutionId, PromptId},
-    message::{CostUnit, Part, Usage, UserMessage},
+    message::{Cost, CostUnit, Part, Usage, UserMessage},
     time::Timestamp,
 };
-use kedge_link::extension::{self, CallEnding, CallExtra, NoteExtra, UsageExtra, select_model};
+use kedge_extensions::plain_title;
+use kedge_link::{
+    extension::{self, CallEnding, CallExtra, NoteExtra, UsageExtra, select_model},
+    extensions::Question,
+};
+use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use std::time::Duration;
 
@@ -141,6 +146,8 @@ fn part(item: &Item) -> Option<ResponsePart> {
             let about = match why {
                 NoteReason::Repeating => NoteExtra::Repeating,
                 NoteReason::CutOff => NoteExtra::CutOff,
+                NoteReason::Advice => NoteExtra::Extension,
+                NoteReason::News => NoteExtra::News,
                 NoteReason::Unfinished => NoteExtra::Unfinished,
                 NoteReason::Stopped | NoteReason::Prompt => NoteExtra::Other,
             };
@@ -255,14 +262,7 @@ fn usage(usage: &Usage, model: &str) -> Option<UsageInfo> {
         return None;
     }
     let count = |tokens: u64| i64::try_from(tokens).ok();
-    let cost = usage.cost.map(|cost| UsageExtra {
-        cost: extension::Cost {
-            nanos: cost.nanos,
-            unit: match cost.unit {
-                CostUnit::CopilotAiCredit => "copilot_ai_credit".into(),
-            },
-        },
-    });
+    let cost = usage.cost.map(|it| UsageExtra { cost: cost(it) });
     Some(UsageInfo {
         input_tokens: count(usage.input),
         output_tokens: count(usage.output),
@@ -270,6 +270,15 @@ fn usage(usage: &Usage, model: &str) -> Option<UsageInfo> {
         cache_read_tokens: count(usage.cache_read),
         meta: cost.as_ref().and_then(extension::to_meta),
     })
+}
+
+pub fn cost(cost: Cost) -> extension::Cost {
+    extension::Cost {
+        nanos: cost.nanos,
+        unit: match cost.unit {
+            CostUnit::CopilotAiCredit => "copilot_ai_credit".into(),
+        },
+    }
 }
 
 fn millis(time: Duration) -> i64 {
@@ -288,8 +297,12 @@ impl ShowCall<'_> {
     }
 
     fn title(&self) -> StringOrMarkdown {
-        let title = self.call.title.as_ref().unwrap_or(&self.call.tool);
-        StringOrMarkdown::Plain(title.clone())
+        let call = self.call;
+        let title = call.title.clone().or_else(|| match &*call.tool {
+            "ext" => plain_title(&call.arguments),
+            _ => None,
+        });
+        StringOrMarkdown::Plain(title.unwrap_or_else(|| call.tool.clone()))
     }
 
     fn input(&self) -> Option<ToolInput> {
@@ -336,7 +349,7 @@ impl ShowCall<'_> {
                     display_name,
                     intention: None,
                     contributor: None,
-                    meta: None,
+                    meta: self.meta(CallExtra::default()),
                     invocation_message: self.title(),
                     tool_input: self.input(),
                     confirmation_title: Some(StringOrMarkdown::Plain(reason.clone())),
@@ -365,7 +378,7 @@ impl ShowCall<'_> {
                     display_name,
                     intention: None,
                     contributor: None,
-                    meta: None,
+                    meta: self.meta(CallExtra::default()),
                     invocation_message: self.title(),
                     tool_input: self.input(),
                     reason,
@@ -412,7 +425,7 @@ impl ShowCall<'_> {
             display_name: self.call.tool.clone(),
             intention: None,
             contributor: None,
-            meta: since.and_then(started),
+            meta: self.started(since),
             invocation_message: self.title(),
             tool_input: self.input(),
             confirmed: confirmed(approved),
@@ -479,14 +492,32 @@ impl ShowCall<'_> {
         }
     }
 
+    /// AHP's reducers keep what's in there until there's something else. So it always has all of it,
+    /// or clients that follow the chat would see something else than those that come later.
+    fn meta(&self, extra: CallExtra) -> Option<JsonObject> {
+        let asked = self.call.asked.as_deref();
+        let question = asked.and_then(|asked| asked.get("question"));
+        let question = question.and_then(|it| Box::<Question>::deserialize(it).ok());
+        let extra = CallExtra { question, ..extra };
+        (extra != CallExtra::default())
+            .then(|| extension::to_meta(&extra))
+            .flatten()
+    }
+
+    fn started(&self, since: Option<Timestamp>) -> Option<JsonObject> {
+        self.meta(CallExtra {
+            started_at: since.map(names::time),
+            ..CallExtra::default()
+        })
+    }
+
     fn result_meta(&self, result: &CallResult) -> Option<JsonObject> {
         let details = Content::Details {
             talk: self.talk,
             call: self.call.id,
         };
         let size = result.left_out.details;
-        let extra = CallExtra {
-            started_at: None,
+        self.meta(CallExtra {
             duration: result.took.map(millis),
             end: match result.end {
                 CallEnd::Cancelled => Some(CallEnding::Cancelled),
@@ -496,18 +527,9 @@ impl ShowCall<'_> {
                 CallEnd::Denied | CallEnd::Skipped | CallEnd::Finished => None,
             },
             details: (size > 0).then(|| reference(&details, size, "application/json")),
-        };
-        (extra != CallExtra::default())
-            .then(|| extension::to_meta(&extra))
-            .flatten()
+            ..CallExtra::default()
+        })
     }
-}
-
-fn started(since: Timestamp) -> Option<JsonObject> {
-    extension::to_meta(&CallExtra {
-        started_at: Some(names::time(since)),
-        ..CallExtra::default()
-    })
 }
 
 fn confirmed(approved: bool) -> ToolCallConfirmationReason {
@@ -744,11 +766,15 @@ impl Show<'_> {
             }
             CallState::NeedsApproval { reason } => {
                 let title = StringOrMarkdown::Plain(reason.clone());
-                vec![ready(None, Some(title), None)]
+                vec![ready(None, Some(title), show.started(None))]
             }
             CallState::Approved => vec![decided(true, None, None)],
             CallState::Running { since, approved } => {
-                vec![ready(Some(confirmed(*approved)), None, started(*since))]
+                vec![ready(
+                    Some(confirmed(*approved)),
+                    None,
+                    show.started(Some(*since)),
+                )]
             }
             CallState::Ended(result) => match result.end {
                 CallEnd::Denied => {

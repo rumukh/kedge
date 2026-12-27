@@ -341,6 +341,12 @@ const GROUPS: &[Group] = &[
         rules: &[
             // Another folder may be one that the user trusts.
             ("kedge", "trust | approve | allow | move"),
+            // For its own ones, an agent has the tool `ext`, which asks about privileges.
+            (
+                "kedge",
+                "extension add | extension on | extension run | extension secret | extensions add \
+                 | extensions on | extensions run | extensions secret",
+            ),
             (
                 "kedge",
                 "new --yes | new -y | prompt --yes | prompt -y | wait --yes | wait -y",
@@ -367,6 +373,15 @@ const GROUPS: &[Group] = &[
         is_remote: false,
         is_guess: false,
         rules: &[("kedge", "delete | rm")],
+    },
+    Group {
+        does: "deletes an extension with everything that it has saved",
+        is_remote: false,
+        is_guess: false,
+        rules: &[(
+            "kedge",
+            "extension remove | extension rm | extensions remove | extensions rm",
+        )],
     },
     Group {
         does: "stops what all agents are doing",

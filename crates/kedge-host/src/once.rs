@@ -5,9 +5,9 @@
 //! something that somebody else may have changed back by then, for example what a device may do. So
 //! the host remembers what came of the last ones.
 //!
-//! The next host knows nothing of this. It doesn't matter for most of them, because they say how
-//! something should be. If it's about more rights, that one refuses, see
-//! [`ASKED_HOST`](kedge_link::extension::ASKED_HOST).
+//! The next host knows nothing of this. For most of them, that doesn't matter, because they say how
+//! something should be. If it's about more rights, the client doesn't ask that one again. What
+//! extensions have to do has its own IDs, see [`extensions`](crate::extensions).
 
 use std::{
     collections::VecDeque,

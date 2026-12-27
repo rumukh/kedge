@@ -39,18 +39,18 @@ pub fn end(child: Child) -> Done {
     }
 }
 
-fn kedge(rig: &Rig, arguments: &[&str]) -> Done {
+pub fn kedge(rig: &Rig, arguments: &[&str]) -> Done {
     end(start(&mut rig.kedge(arguments)))
 }
 
 /// For everything that has to work.
-fn fine(rig: &Rig, arguments: &[&str]) -> String {
+pub fn fine(rig: &Rig, arguments: &[&str]) -> String {
     let done = kedge(rig, arguments);
     assert_eq!(done.code, 0, "{arguments:?}: {done:?}");
     done.out
 }
 
-fn json(rig: &Rig, arguments: &[&str]) -> Value {
+pub fn json(rig: &Rig, arguments: &[&str]) -> Value {
     let out = fine(rig, &[arguments, &["--json"]].concat());
     serde_json::from_str(&out).unwrap()
 }
@@ -65,7 +65,7 @@ fn start_talk(rig: &Rig, arguments: &[&str], lines: &[&str]) -> Child {
     child
 }
 
-fn talk(rig: &Rig, arguments: &[&str], lines: &[&str]) -> Done {
+pub fn talk(rig: &Rig, arguments: &[&str], lines: &[&str]) -> Done {
     end(start_talk(rig, arguments, lines))
 }
 
@@ -77,7 +77,7 @@ fn chat(rig: &Rig, session: &str, prompts: impl Iterator<Item = String>) {
     assert_eq!(done.code, 0, "{done:?}");
 }
 
-fn new_session(rig: &Rig) -> String {
+pub fn new_session(rig: &Rig) -> String {
     fine(rig, &["new"]).trim().to_owned()
 }
 

@@ -2,9 +2,10 @@
 
 use std::{fs, process::ExitCode, sync::Arc, time::Duration};
 
-use kedge_host::Parts;
+use kedge_host::{Parts, Programs};
 use kedge_instructions::UserFolders;
 use kedge_tests::{COPILOT, FakeAccount, LINGER, hosts, script::ScriptedModel, tools};
+use kedge_tools::Tools;
 
 fn main() -> ExitCode {
     kedge_host::main_with(|place, _| {
@@ -15,7 +16,16 @@ fn main() -> ExitCode {
         // Cargo doesn't always put all programs into the same folder.
         let probe = std::env::var_os("KEDGE_TEST_PROBE").map_or(probe, Into::into);
         let crash = place.folder.join("crash");
+        // Tests that need them say where they are.
+        let find = |variable, name: &str| {
+            std::env::var_os(variable).map_or(program.with_file_name(name), Into::into)
+        };
         Ok(Parts {
+            programs: Programs {
+                engine: find("KEDGE_ENGINE", "kedge-engine"),
+                builder: find("KEDGE_BUILDER", "kedge-builder"),
+            },
+            access: Tools::new(Vec::new())?.access(),
             models: Arc::new(ScriptedModel::new(place.folder.join("requests.jsonl"))),
             account: Arc::new(FakeAccount::default()),
             first_use: "Making up some models.",

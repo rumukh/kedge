@@ -21,6 +21,7 @@ use kedge_link::{
     client::{Client, Event, Failure, HostProgram, NOT_WELCOME, Options, Patience, Target},
     devices::{DEVICES, DevicesState},
     extension::{Dispatched, HOST, HostState, STOP_HOST, StopHost, Welcome},
+    extensions::{Confirmation, confirmation},
     files,
     mirror::Mirror,
     place::Place,
@@ -53,6 +54,9 @@ const LONGEST_OUTAGE: Duration = Duration::from_secs(300);
 
 /// Why something didn't work, for the user.
 pub type Result<T> = std::result::Result<T, String>;
+
+/// What came of something, or what the user has to say yes to first.
+pub type OrAsk<T> = std::result::Result<T, Confirmation>;
 
 pub struct Link {
     client: Client,
@@ -183,6 +187,22 @@ impl Link {
             }
         }
         Ok(link)
+    }
+
+    /// Follows a channel that isn't about a session or a chat.
+    pub async fn follow(&mut self, channel: &str) -> Result<()> {
+        let client = self.client.clone();
+        let followed = self.hear(client.subscribe(channel, None)).await?;
+        followed.map_err(|failure| failure.to_string())
+    }
+
+    pub fn leave(&mut self, channel: &str) {
+        self.client.unsubscribe(channel);
+        self.mirror.panels.remove(channel);
+    }
+
+    pub fn mirror(&self) -> &Mirror {
+        &self.mirror
     }
 
     // Which host it is.
@@ -480,6 +500,22 @@ impl Link {
         };
         let stopped = self.request::<Value>(STOP_HOST, params);
         stopped.await.map(drop)
+    }
+
+    /// The same for something in an extension that the user may have to say yes to first.
+    pub async fn request_or_ask<R: DeserializeOwned>(
+        &mut self,
+        method: &str,
+        params: impl Serialize,
+    ) -> Result<OrAsk<R>> {
+        let client = self.client.clone();
+        match self.hear(client.request(method, params)).await? {
+            Ok(done) => Ok(Ok(done)),
+            Err(failure) => match confirmation(&failure) {
+                Some(asked) => Ok(Err(asked)),
+                None => Err(failure.to_string()),
+            },
+        }
     }
 
     /// Asks something about the host itself.

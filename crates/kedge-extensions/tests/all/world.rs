@@ -1,0 +1,312 @@
+//! A stand-in for the host, and a session whose agent only does what tests want.
+
+use std::{
+    collections::HashMap,
+    fs, io,
+    path::PathBuf,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use bytes::Bytes;
+use futures_util::future::BoxFuture;
+use kedge_core::{
+    blob::{BlobId, Blobs},
+    id::{ExecutionId, SessionId},
+    message::Part,
+    tool::{CallCheck, Tool, ToolContext, ToolOutcome, Workplace},
+};
+use kedge_extension_messages::{Author, Event, PanelState, parts};
+use kedge_extensions::{Ext, Extensions, Host, PanelKey, Parts, Place, Published, Suggestion};
+use kedge_store::Store;
+use kedge_tools::Tools;
+use serde_json::{Value, json};
+use tempfile::TempDir;
+use tokio_util::sync::CancellationToken;
+
+use crate::programs;
+
+/// Writes down what extensions want from the host.
+#[derive(Default)]
+pub struct Noted {
+    pub panels: Mutex<HashMap<PanelKey, PanelState>>,
+    pub prompts: Mutex<Vec<String>>,
+    pub suggestions: Mutex<Vec<Suggestion>>,
+}
+
+impl Host for Noted {
+    fn changed(&self) {}
+
+    fn panel(&self, key: &PanelKey, state: &PanelState) {
+        let mut panels = self.panels.lock().unwrap();
+        panels.insert(key.clone(), state.clone());
+    }
+
+    fn prompt(
+        &self,
+        _: SessionId,
+        extension: &str,
+        text: String,
+    ) -> BoxFuture<'static, Result<(), String>> {
+        if text == "Refuse this" {
+            return Box::pin(async { Err("The prompt wasn't sent: There's no model.".into()) });
+        }
+        let mut prompts = self.prompts.lock().unwrap();
+        prompts.push(format!("{extension}: {text}"));
+        Box::pin(async { Ok(()) })
+    }
+
+    fn suggest(&self, _: SessionId, suggestion: Suggestion) {
+        self.suggestions.lock().unwrap().push(suggestion);
+    }
+
+    fn title(&self, _: SessionId) -> Option<String> {
+        Some("A session".into())
+    }
+}
+
+struct NoBlobs;
+
+impl Blobs for NoBlobs {
+    fn read(&self, _: &BlobId) -> io::Result<Bytes> {
+        Err(io::ErrorKind::NotFound.into())
+    }
+
+    fn write(&self, _: &[u8]) -> io::Result<BlobId> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+}
+
+pub struct World {
+    // The order matters, because the folder can only go when nobody uses it any more.
+    pub extensions: Extensions,
+    pub host: Arc<Noted>,
+    store: Store,
+    folder: TempDir,
+}
+
+pub const LINGER: Duration = Duration::from_millis(300);
+
+impl World {
+    pub fn new() -> Self {
+        Self::open(tempfile::tempdir().unwrap())
+    }
+
+    fn open(folder: TempDir) -> Self {
+        fs::create_dir_all(folder.path().join("project")).unwrap();
+        let store = Store::open(folder.path(), Duration::from_secs(10)).unwrap();
+        let host = Arc::new(Noted::default());
+        let extensions = Extensions::new(Parts {
+            store: store.extensions().unwrap(),
+            folder: folder.path().into(),
+            programs: programs::programs(),
+            access: Tools::new(Vec::new()).unwrap().access(),
+            host: host.clone(),
+            runtime: tokio::runtime::Handle::current(),
+            linger: LINGER,
+            are_off: false,
+        });
+        Self {
+            extensions,
+            host,
+            store,
+            folder,
+        }
+    }
+
+    async fn close(self) -> TempDir {
+        let Self {
+            extensions,
+            store,
+            folder,
+            ..
+        } = self;
+        drop((extensions, store));
+        // The tasks of extensions that still run need a moment.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        folder
+    }
+
+    /// Like the host after a restart.
+    pub async fn restart(self) -> Self {
+        Self::open(self.close().await)
+    }
+
+    /// As if this many minutes had passed since the last version was published.
+    pub async fn wait_minutes(self, minutes: i64) -> Self {
+        let change = "UPDATE versions SET created = created - ?1";
+        self.restart_with(change, [minutes * 60_000]).await
+    }
+
+    /// As if the last host had been an older one, in which this source was fine.
+    pub async fn update(self, version: u32, old_source: &str) -> Self {
+        let change = "UPDATE versions SET checked = 'old',
+                      source = CASE number WHEN ?1 THEN ?2 ELSE source END";
+        self.restart_with(change, (version, old_source)).await
+    }
+
+    async fn restart_with(self, change: &str, params: impl rusqlite::Params) -> Self {
+        let folder = self.close().await;
+        let db = rusqlite::Connection::open(folder.path().join("extensions.db")).unwrap();
+        db.execute(change, params).unwrap();
+        drop(db);
+        Self::open(folder)
+    }
+
+    pub fn session(&self) -> Session<'_> {
+        self.session_with(SessionId::new())
+    }
+
+    pub fn session_with(&self, id: SessionId) -> Session<'_> {
+        Session {
+            world: self,
+            place: Place {
+                session: id,
+                folder: self.folder.path().join("project"),
+                trusted: true,
+            },
+            ext: Ext::new(self.extensions.clone()),
+        }
+    }
+
+    /// Publishes something as the user. Whatever it wants is fine.
+    pub async fn publish(&self, source: &str) -> u32 {
+        let prepared = self.extensions.prepare(source, "test.ts").await;
+        let prepared = prepared.unwrap_or_else(|unfit| panic!("{}", unfit.problems.join("\n\n")));
+        let all = self.extensions.list();
+        let name = &prepared.manifest.name;
+        let known = all.iter().find(|it| it.manifest.name == *name);
+        let known = known.map(|it| it.newest);
+        let author = Author::default();
+        let published = self.extensions.publish(&prepared, &author, "", known);
+        match published.await {
+            Ok(Published::Version(version)) => version,
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
+/// A session and its agent.
+pub struct Session<'a> {
+    world: &'a World,
+    pub place: Place,
+    pub ext: Ext,
+}
+
+impl Session<'_> {
+    fn workplace(&self) -> Workplace {
+        Workplace {
+            session: self.place.session,
+            folder: self.place.folder.clone(),
+            trusted: self.place.trusted,
+            state: None,
+        }
+    }
+
+    pub fn context(&self, approved: Option<String>, cancel: CancellationToken) -> ToolContext {
+        ToolContext {
+            execution: ExecutionId::new(),
+            approved,
+            place: self.workplace(),
+            scratch: self.world.folder.path().join("scratch"),
+            blobs: Arc::new(NoBlobs),
+            cancel,
+            live_output: Arc::new(|_| {}),
+        }
+    }
+
+    pub fn check(&self, tool: &str, arguments: Value) -> Result<CallCheck, String> {
+        let arguments = json!({ "tool": tool, "arguments": arguments.to_string() });
+        let workplace = self.workplace();
+        // The host does this on a thread that may block, too.
+        tokio::task::block_in_place(|| self.ext.check(&arguments, &workplace))
+    }
+
+    /// Does what the loop does, with a user who allows everything. Returns whether it went well, and
+    /// the text for the agent.
+    pub async fn call(&self, tool: &str, arguments: Value) -> (bool, String) {
+        let checked = match self.check(tool, arguments.clone()) {
+            Ok(checked) => checked,
+            Err(problem) => return (false, problem),
+        };
+        let arguments = json!({ "tool": tool, "arguments": arguments.to_string() });
+        let context = self.context(checked.needs_approval, CancellationToken::new());
+        let outcome = self.ext.run(arguments, context).await;
+        (!outcome.is_error, text(&outcome))
+    }
+
+    pub async fn ok(&self, tool: &str, arguments: Value) -> String {
+        let (is_fine, text) = self.call(tool, arguments).await;
+        assert!(is_fine, "{tool}: {text}");
+        text
+    }
+
+    pub async fn err(&self, tool: &str, arguments: Value) -> String {
+        let (is_fine, text) = self.call(tool, arguments).await;
+        assert!(!is_fine, "{tool}: {text}");
+        text
+    }
+
+    /// Writes a file into the folder of the session.
+    pub fn file(&self, name: &str, source: &str) -> PathBuf {
+        let file = self.place.folder.join(name);
+        fs::write(&file, source).unwrap();
+        file
+    }
+
+    pub fn key(&self, panel: &str) -> PanelKey {
+        let (extension, panel) = panel.split_once('.').unwrap();
+        PanelKey {
+            session: self.place.session,
+            extension: extension.into(),
+            panel: panel.into(),
+        }
+    }
+
+    pub fn show(&self, panel: &str) {
+        let (key, place) = (self.key(panel), self.place.clone());
+        let extensions = &self.world.extensions;
+        extensions.show(key, place, 1, |_| ()).unwrap();
+    }
+
+    pub async fn click(&self, panel: &str, id: &str) -> Result<(), String> {
+        let event = Event::Click { id: id.into() };
+        let extensions = &self.world.extensions;
+        let done = extensions.event(&self.key(panel), event, None).await;
+        done.map_err(|trouble| trouble.to_string())
+    }
+
+    /// What the user sees in a panel, and the problem with it if there's one.
+    pub fn look(&self, panel: &str) -> String {
+        let panels = self.world.host.panels.lock().unwrap();
+        let Some(state) = panels.get(&self.key(panel)) else {
+            return String::new();
+        };
+        let tree = state.tree.as_ref().map(|tree| {
+            let part = parts::Part::read(tree.get()).unwrap();
+            parts::as_text(&part)
+        });
+        let problem = state.problem.clone().unwrap_or_default();
+        format!("{}\n{problem}", tree.unwrap_or_default())
+    }
+
+    /// Waits until the user sees this.
+    pub async fn sees(&self, panel: &str, expected: &str) {
+        for _ in 0..600 {
+            if self.look(panel).contains(expected) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let last = self.look(panel);
+        panic!("expected {expected:?} in {panel}, but there is:\n{last}");
+    }
+}
+
+pub fn text(outcome: &ToolOutcome) -> String {
+    let parts = outcome.parts.iter().map(|part| match part {
+        Part::Text(text) => text.as_str(),
+        Part::Image { .. } => "(image)",
+    });
+    parts.collect()
+}

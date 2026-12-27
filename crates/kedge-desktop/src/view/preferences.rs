@@ -1,0 +1,307 @@
+//! The page with the settings. There are only a few, see [`Settings`]. The rest is about the host:
+//! the folders that the user trusts, and the account.
+
+use std::path::{Path, PathBuf};
+
+use gpui_kit::{
+    App, AppContext as _, Context, Div, Entity, FontWeight, IntoElement, ParentElement as _,
+    Render, SharedString, Styled as _, Subscription, Window,
+    component::{
+        ActiveTheme as _, Selectable as _, Sizable as _, WindowExt as _,
+        button::{Button, ButtonGroup, ButtonVariants as _},
+    },
+    div,
+};
+use kedge_link::{client::Failure, extension::SignIn};
+
+use super::{
+    change_settings,
+    hosts::{Changed, Hosts},
+    icon::Icon,
+    look::Look as _,
+};
+use crate::{
+    host::News,
+    settings::{Appearance, Settings, TextSize},
+    words,
+};
+
+pub struct Preferences {
+    hosts: Entity<Hosts>,
+    home: Option<PathBuf>,
+    /// Something that the user wanted here didn't work.
+    problem: Option<SharedString>,
+    _subscriptions: [Subscription; 2],
+}
+
+impl Preferences {
+    pub fn open(hosts: &Entity<Hosts>, window: &mut Window, cx: &mut App) {
+        let page = cx.new(|cx| Self {
+            hosts: hosts.clone(),
+            home: std::env::home_dir(),
+            problem: None,
+            _subscriptions: [
+                cx.subscribe(hosts, |_, _, changed: &Changed, cx| {
+                    if matches!(changed.news, News::About | News::Connection) {
+                        cx.notify();
+                    }
+                }),
+                cx.observe_global::<Settings>(|_, cx| cx.notify()),
+            ],
+        });
+        window.open_dialog(cx, move |dialog, _, cx| {
+            let width = cx.space(44.0);
+            dialog.title("Settings").width(width).child(page.clone())
+        });
+    }
+
+    fn try_to<F>(&mut self, work: F, cx: &mut Context<Self>)
+    where
+        F: Future<Output = Result<(), Failure>> + Send + 'static,
+    {
+        self.problem = None;
+        let done = cx.background_spawn(work);
+        cx.spawn(async move |this, cx| {
+            if let Err(problem) = done.await {
+                let _ = this.update(cx, |this, cx| {
+                    this.problem = Some(problem.to_string().into());
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+}
+
+/// A setting with a few values, all of them visible.
+fn choice<T: Copy + PartialEq + 'static>(
+    id: &'static str,
+    values: &[(T, &'static str)],
+    current: T,
+    set: fn(&mut Settings, T),
+) -> ButtonGroup {
+    let buttons = values.iter().enumerate().map(|(index, (value, name))| {
+        let value = *value;
+        Button::new((id, index))
+            .label(*name)
+            .selected(value == current)
+            .on_click(move |_, _, cx| change_settings(cx, |settings| set(settings, value)))
+    });
+    ButtonGroup::new(id).outline().small().children(buttons)
+}
+
+fn row(
+    title: &'static str,
+    about: Option<SharedString>,
+    control: impl IntoElement,
+    cx: &App,
+) -> Div {
+    let about = about.map(|about| {
+        div()
+            .text_size(cx.small())
+            .text_color(cx.quiet())
+            .child(about)
+    });
+    div()
+        .w_full()
+        .py(cx.space(0.7))
+        .flex()
+        .items_center()
+        .gap(cx.space(1.2))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(cx.space(0.15))
+                .child(div().font_weight(FontWeight::MEDIUM).child(title))
+                .children(about),
+        )
+        .child(div().flex_none().child(control))
+}
+
+impl Preferences {
+    fn trusted_folder(&self, index: usize, folder: &str, cx: &mut Context<Self>) -> Div {
+        let path = PathBuf::from(folder);
+        let shown = words::path(&path, self.home.as_deref());
+        let forget = cx.listener(move |this, _, _, cx| {
+            let link = this.hosts.read(cx).here().link.clone();
+            let folder = path.clone();
+            this.try_to(async move { link.trust(&folder, false).await }, cx);
+        });
+        div()
+            .w_full()
+            .h(cx.space(1.9))
+            .flex()
+            .items_center()
+            .gap(cx.space(0.6))
+            .text_size(cx.small())
+            .child(Icon::Folder.show(cx.space(1.0), cx.quiet()))
+            .child(div().flex_1().min_w_0().truncate().child(shown))
+            .child(
+                Button::new(("forget", index))
+                    .ghost()
+                    .xsmall()
+                    .icon(Icon::Close.in_button())
+                    .tooltip("Don't trust it any more")
+                    .on_click(forget),
+            )
+    }
+
+    fn trusted_folders(&self, cx: &mut Context<Self>) -> Div {
+        let about = self.hosts.read(cx).here().about.as_ref();
+        let mut folders = about.map_or_else(Vec::new, |about| about.trusted_folders.clone());
+        folders.sort_by_key(|folder| Path::new(folder).to_string_lossy().to_lowercase());
+        let text = match folders.is_empty() {
+            true => "None yet. Kedge asks when you start a session in a new folder.",
+            false => {
+                "Agents work in these, and in everything below them, without asking. They only ask \
+                 before they do something that can't be undone."
+            }
+        };
+        let rows: Vec<Div> = folders
+            .iter()
+            .enumerate()
+            .map(|(index, folder)| self.trusted_folder(index, folder, cx))
+            .collect();
+        row("Folders you trust", Some(text.into()), div(), cx)
+            .flex_col()
+            .items_start()
+            .gap(cx.space(0.4))
+            .children(rows)
+    }
+
+    fn account(&self, cx: &mut Context<Self>) -> Div {
+        let about = self.hosts.read(cx).here().about.as_ref();
+        let sign_in = about.map(|about| about.sign_in.clone());
+        let (text, is_signed_in, has_own) = match sign_in {
+            Some(SignIn::SignedIn { account, through }) => {
+                let account = account.unwrap_or_else(|| "Signed in".into());
+                match through {
+                    Some(program) => (
+                        format!("{account}, with the sign-in of {program}"),
+                        true,
+                        false,
+                    ),
+                    None => (account, true, true),
+                }
+            }
+            Some(SignIn::Waiting { .. } | SignIn::NoKeyring) => (
+                "You're signing in. Kedge says above the conversation what to do.".into(),
+                false,
+                true,
+            ),
+            Some(SignIn::SignedOut { problem }) => (
+                problem.unwrap_or_else(|| "You aren't signed in.".into()),
+                false,
+                false,
+            ),
+            Some(SignIn::Unknown) | None => ("Kedge doesn't know yet.".into(), false, false),
+        };
+        let link = self.hosts.read(cx).here().link.clone();
+        // The sign-in of another program belongs to that program.
+        let button = match (is_signed_in, has_own) {
+            (_, true) => Button::new("sign-out")
+                .label("Sign out")
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    let link = link.clone();
+                    this.try_to(async move { link.sign_out().await }, cx);
+                })),
+            (is_signed_in, false) => {
+                let label = match is_signed_in {
+                    true => "Use another account",
+                    false => "Sign in with GitHub",
+                };
+                Button::new("sign-in").label(label).on_click(cx.listener(
+                    move |this, _, window, cx| {
+                        let link = link.clone();
+                        this.try_to(async move { link.sign_in(None).await }, cx);
+                        // The code comes above the conversation.
+                        window.close_dialog(cx);
+                    },
+                ))
+            }
+        };
+        row(
+            "GitHub Copilot",
+            Some(text.into()),
+            button.outline().small(),
+            cx,
+        )
+    }
+
+    fn host(&self, cx: &mut Context<Self>) -> Div {
+        let link = self.hosts.read(cx).here().link.clone();
+        let text = format!(
+            "Version {}. Agents work in a program of its own, so they go on without this window. If \
+             something is wrong with it, start it again: commands that are running are stopped, and \
+             the agents go on.",
+            env!("CARGO_PKG_VERSION")
+        );
+        let restart = Button::new("restart")
+            .label("Restart the host")
+            .outline()
+            .small()
+            .on_click(cx.listener(move |this, _, _, cx| {
+                let link = link.clone();
+                this.try_to(async move { link.stop_host().await }, cx);
+            }));
+        row("Kedge", Some(text.into()), restart, cx)
+    }
+}
+
+impl Render for Preferences {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let settings = cx.global::<Settings>().clone();
+        let appearance = choice(
+            "appearance",
+            &[
+                (Appearance::System, "Like Windows"),
+                (Appearance::Light, "Light"),
+                (Appearance::Dark, "Dark"),
+            ],
+            settings.appearance,
+            |settings, appearance| settings.appearance = appearance,
+        );
+        let sizes = TextSize::ALL.map(|size| (size, size.name()));
+        let text = choice("text", &sizes, settings.text, |settings, size| {
+            settings.text = size;
+        });
+        let enter = choice(
+            "enter",
+            &[(false, "Sends the prompt"), (true, "Starts a new line")],
+            settings.enter_is_new_line,
+            |settings, is_new_line| settings.enter_is_new_line = is_new_line,
+        );
+        let about_enter = match settings.enter_is_new_line {
+            true => "Ctrl+Enter and Shift+Enter send.",
+            false => "Shift+Enter starts a new line. Ctrl+Enter always sends.",
+        };
+        let color = cx.theme().border;
+        let line = || div().w_full().h_px().bg(color);
+        let problem = self.problem.clone().map(|problem| {
+            div()
+                .py(cx.space(0.5))
+                .text_size(cx.small())
+                .text_color(cx.theme().danger)
+                .child(problem)
+        });
+        div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .text_size(cx.theme().font_size)
+            .child(row("Colours", None, appearance, cx))
+            .child(row("Text", Some("Ctrl+= and Ctrl+-".into()), text, cx))
+            .child(row("Enter", Some(about_enter.into()), enter, cx))
+            .child(line())
+            .child(self.trusted_folders(cx))
+            .child(line())
+            .child(self.account(cx))
+            .child(line())
+            .child(self.host(cx))
+            .children(problem)
+    }
+}

@@ -23,7 +23,7 @@ A native agent harness that can extend itself while it runs, including its own U
 | Protocol | Agent Host Protocol (AHP) 1.1, local and remote | Open standard with other clients |
 | Storage | One SQLite file per session, large content stored separately by hash | Proven crash safety. Damage stays inside one session |
 | Permissions | Runs without asking in trusted folders, asks for irreversible commands | Fits unattended work |
-| Self-extension | Goes live after automatic checks, asks only for new privileges | Extending the app should feel instant |
+| Self-extension | Goes live after automatic checks, asks only for new privileges, and for each version that uses a secret or the conversations | Extending the app should feel instant |
 | Platforms for v1 | Windows desktop and headless Linux host. macOS and Linux desktops are untested previews | What can be tested today |
 | Licence | MIT OR Apache-2.0, no contributor agreement, no telemetry | Simple and open |
 
@@ -63,15 +63,21 @@ A native agent harness that can extend itself while it runs, including its own U
 | `kedge-models` | Copilot sign-in, the model catalogue and the three model APIs |
 | `kedge-import` | Brings sessions from the Copilot desktop app and CLI into Kedge |
 | `kedge-tools` | The agent tools and the check for irreversible commands |
+| `kedge-extensions` | Extensions in the host: versions, checks, approvals, going live and back, and what agents get to read about them |
+| `kedge-builder` | A program that checks and compiles the TypeScript of an extension. It has a workspace of its own, because it needs another version of a library than the desktop app |
+| `kedge-engine` | A program that runs one extension, with QuickJS |
+| `kedge-contain` | Starts such a program so that it can only compute, with a limit for its memory |
+| `kedge-extension-messages` | What these programs, the host and clients tell each other about extensions |
 | `kedge-link` | How host and clients find each other and talk, and what every client needs |
 | `kedge-host` | The host program: runs the loop and serves clients over AHP |
 | `kedge-cli` | `kedge`, a small command-line client |
+| `kedge-desktop` | The desktop app: the window with sessions, conversation and prompt. Its view only exists on Windows so far |
 | `kedge-editor` | The prompt editor of the desktop app. Its view only exists on Windows so far |
-| `kedge-tests` | Tests of the whole with real processes, a scripted model and harmless tools |
 | `kedge-highlight` | Colours code, line by line. For the transcript and the prompt editor |
 | `kedge-transcript` | Everything that shows a conversation in the desktop app |
+| `kedge-tests` | Tests of the whole with real processes, a scripted model and harmless tools |
 
-The rest of the desktop app, the extension processes and the supervisor get their own crates later.
+The supervisor gets a crate of its own later.
 
 ## Rules the code must keep
 
@@ -151,6 +157,8 @@ Each stretch begins with a system prompt: how to work, where the agent is, the i
 
 In other folders, everything except reading needs approval.
 
+**Paths on other computers.** Windows signs in on another computer as soon as anyone looks at a path that leads there, such as `\\server\share`. So a repository from the internet could make an agent give the user's sign-in to a stranger. In a folder that isn't trusted, `read` asks before it opens such a path. `edit` and `write` always do, and the check doesn't look there either, but says which computer it is. Links on the way count, too. If the project itself is on a network drive, everything on the same computer is normal.
+
 ## Context
 
 The budget is 200k tokens, or 95% of what the model accepts if that's less. Within a stretch, requests only grow. When one would exceed the budget, Kedge starts a fresh stretch in one go:
@@ -198,19 +206,63 @@ Extension hooks can add to a request but never rewrite what was already sent.
 
 ## Extensions
 
-Extensions can add agent tools, loop hooks, commands, panels, transcript renderers, themes and keybindings.
+Extensions can add agent tools, loop hooks, commands, panels, transcript renderers, themes and keybindings. Each one is a single TypeScript file.
 
-1. The agent saves a TypeScript file, which becomes an immutable version.
-2. Kedge type-checks and compiles it in a contained process, then loads it in a throwaway process and runs its tests. It has no file, network or process access except what was granted, both here and once live.
-3. If it wants new privileges, the user is asked once. The approval applies only to that exact version.
-4. It goes live: UI changes at once, tools and hooks at the next step of the loop. Calls already running finish on the old version.
-5. If it crashes, hangs or exceeds its limits, Kedge returns to the last good version and the state from before the swap. It tells the agent why, and the user that their last clicks were undone.
+1. The agent saves the file and publishes it with one call. A user can do the same with `kedge extension add`.
+2. Kedge type-checks and compiles it in a contained process, then loads it in a throwaway process, runs its tests and draws its panels, also with the states that are already there. It has no file, network or process access except what was granted, both here and once live. The answer has everything that's wrong, with its place and what to do about it.
+3. If it wants new privileges, or uses a secret or the conversations, the user is asked. The approval applies only to exactly this source.
+4. It becomes an immutable version and goes live: UI changes at once, tools and hooks at the next step of the loop. Calls already running finish on the old version.
+5. If it crashes, hangs or exceeds its limits, Kedge returns to the last good version and tells the agent why.
 
-`tsrs` checks and compiles the TypeScript. Microsoft's compiler is the fallback, and tests compare the two. Limits count CPU time, so that a busy machine doesn't stop good extensions, and the drawing time of a panel. Large changes are drawn in steps.
+`tsrs` checks and compiles the TypeScript. Microsoft's compiler is the fallback, and tests compare the two.
 
-**UI as data.** Extensions describe their UI with native building blocks (text, lists, inputs, tables, code, diffs, images) and a free-drawing surface. The app draws it, so typing and scrolling never wait for extension code. The same panels work against a remote host.
+**What an agent knows about it.** The tool list never changes, so all of this is behind `ext`: the tools of extensions, and Kedge's own such as `kedge.publish`. `kedge.guide` returns a short guide, the types and an example, in about 7,500 tokens. Until an agent asks for that, extensions cost it only the description of `ext`. With the next prompt, it hears which tools have come, changed or gone, and what has become of its own versions.
 
-Built-in panels use the same slots and can be replaced. Approval and trust prompts can't. The native versions always remain as a safe mode.
+**Privileges.**
+
+- **Without a question,** an extension can compute, keep a state and read the files in the folder of a session. Everything else needs the user: servers, secrets, programs, other folders, changing files, and seeing what the user and the agents write.
+- **The question says what it adds up to.** Next to each privilege is the author's reason. Then Kedge says in its own words what all of them together make possible, such as "So it could send every file in the folders of your sessions to `api.github.com`." Whatever comes from the author is marked as such, so an extension can't speak for Kedge.
+- **Later versions** only lead to a question if they want something new, because an agent could do the same with its shell. Secrets and conversations are different: nobody but an extension can use a secret, or see and comment on what happens in all sessions. Otherwise, an agent that somebody has misled could change an extension that the user has already approved, and do all of that without anybody noticing. So with one of those, the user is asked about every new version, and sees what has changed. The question says which of the two applies. Going back to a version that was approved before needs none.
+- **Secrets** are entered by the user and stay in the host. An extension only has a placeholder for one, which the host replaces on the way to the server that the secret is for. Redirects only lead to servers that were approved, and never take a secret along to another one. If a server sends it back, the host takes it out again. That's against mistakes: a server could still change it first.
+- **Other computers in the network** are only reached if an approved folder is there. Kedge finds that out before it looks at a path, because Windows would already sign in there.
+- **A yes counts once,** for exactly this question of exactly this version. While an extension only finds out what to ask, it can't send or change anything.
+- **What extensions say is never mistaken for Kedge's words,** neither by the user nor by the model. A prompt from an extension says who has sent it.
+- **In a folder that isn't trusted,** tools of extensions ask first like all others, unless they only read.
+
+**The same rules as for other tools.** A call is saved before it runs, and never runs again by itself. When it's stopped, so is everything it has started. Its output is limited. What can't be undone needs a `confirm` in the extension. If it runs a program or writes a file without one, Kedge's own check of commands still finds what can't be undone and refuses it.
+
+**States.** An extension has one state for each session and one for all of them. They're plain JSON objects that its code changes directly. Kedge saves them together after each handler, before anyone hears about its result, and then draws its panels again.
+
+- **A new version keeps them.** New fields start with their first value, and fields that it doesn't know stay. If the shape changes, the extension brings a function that makes the old one fit, and that's tried out before it goes live.
+- **If the old version is still busy** when the new one takes over, whatever it changes at its end is added to the new state, field by field. If that isn't possible any more, its work ends with an error, so nobody believes that it was saved.
+
+**Going back.** In its first ten minutes, one failure is enough. The states then become what they were before the version, because it may have ruined them. What's lost by that is kept in a file. A version that has worked for longer just starts again, and only goes back if it fails three times within ten minutes. The states stay as they are then. Without a version to go back to, the extension is switched off. The user can go back or forward to any version, or switch one off, in one step.
+
+- **An error in a handler** isn't a failure. Whoever has clicked or called the tool gets to see it, and everything the handler had started ends.
+- **After an update of Kedge,** all of them are checked again in the background. One that doesn't work any more goes back or is switched off. It never keeps the host or the app from starting, and neither does a damaged file with all of them.
+- **Safe mode.** With `{ "extensions": false }` in `settings.json`, all of them start switched off.
+
+**Nobody's work gets lost.** Every version stays, with its author and what has changed. Agents work on any extension, whoever has written it. If somebody else has published one in the meantime, the agent gets the difference first and puts both together. If the user removes an extension, only its last number stays. An agent has to ask before it brings that extension back, and its versions go on from there, so nobody mistakes them for the old ones.
+
+**Hooks** hear about each prompt, call and end of a turn, in all sessions. So each extension with one needs the privilege for conversations. They can add notes for the agent, or refuse a call or have the user asked about it, but they can't change or approve anything. All of them run side by side with a limit of ten seconds, and what they say comes in the order of their names. Without an answer, the agent goes on. After three reminders in a turn, it can stop without asking them again. The user can stop it at any time. If Kedge ends before it has their answer, it asks them again about the same call, because going on without it could be dangerous.
+
+**Limits.** The engine stops code that runs for more than 250 ms, or needs more than 64 MB. If it can't, the host ends the process after 750 ms, and the system when it needs more than 160 MB. Only CPU time counts, so a busy computer doesn't stop good extensions. Tools have 10 minutes, clicks and commands one.
+
+**Processes.** An extension only has one while somebody needs it, and for a minute after that. All of them end with the host. One needs 1.4 MB of memory of its own, and 3 MB with a panel of 100 rows.
+
+**Speed,** measured through the protocol with release builds on a busy PC, see `kedge-tests/tests/all/speed.rs`:
+
+| | Median | 95% |
+|---|---|---|
+| From publishing the source of a typical panel until a client has the new one | 83 ms | 136 ms |
+| From a click until the client has the changed panel, with 100 rows | 4 ms | 5 ms |
+| Opening a panel whose extension isn't running | 21 ms | 35 ms |
+| What three hooks add before a request leaves | 2 ms | 2 ms |
+| Starting a host with 24 extensions, until a client has their list | 67 ms | 86 ms |
+
+**UI as data.** Extensions describe their UI with native building blocks (text, lists, inputs, tables, code, diffs, images). The app draws it, so typing and scrolling never wait for extension code. Only the rows of a list that somebody can see are described. The same panels work against a remote host, and `kedge` shows them as text. A free-drawing surface comes later. The app limits how long it draws, too, and draws large changes in steps.
+
+Built-in panels use the same slots and can be replaced. Approval and trust prompts can't, and links in panels show where they really lead. The native versions always remain as a safe mode.
 
 This protects against mistakes and bad code. It doesn't contain a malicious agent, because the agent also has an unsandboxed shell.
 
@@ -229,12 +281,53 @@ This protects against mistakes and bad code. It doesn't contain a malicious agen
 
 ## Desktop app
 
+`kedge-desktop` is the window in which the user works all day: the list of sessions, the conversation and the prompt. It's a client like `kedge`. What it shows comes from a host. It only keeps what the window looked like, the settings and the drafts.
+
+**What the user sees:**
+
+- **The list says who needs something:** who waits for an answer, who has failed, who works and what's new. It's grouped by project or by time, and chats without a project have a group of their own. Rows only change places when a turn starts, so they don't jump while somebody reads.
+- **Now or later.** While the agent works, there are two buttons. With "Send now", it gets the prompt at its next step, and with "After this turn", it finishes first. What waits is above the prompt. There the user can change, move, start and remove it.
+- **A new session starts with its folder,** and then with the question whether the agent may work there without asking. The session only comes into being with its first prompt.
+- **One list has all commands and their keys.** Everything works without a mouse. A key that stops or allows something can't do it by accident: Escape has to come twice, and a question only takes an answer once the user has seen all of it.
+- **A problem is a sentence and says what to do,** mostly with a button for it: no connection, a host that doesn't start, nobody signed in, the download before the first use, a model or a folder that's gone, a full disk.
+- **Notifications** come a second after an agent is done, has failed or asks for something, and only if the window isn't active. They lead to the session and go away when the user comes back.
+- **After a restart, it's as it was:** the window, the session, the place in the conversation and the drafts.
+
+**How it works:**
+
+- **The view only draws.** What decides is plain Rust that needs no window, such as which rows the list has or what happens to a prompt. It's tested on every system.
+- **The UI thread never waits.** Each host has a connection on other threads. They read what it says and turn a chat into rows, so the UI thread only gets the result. Even letting go of a long chat happens elsewhere, because that alone could take 50 ms.
+- **A prompt is on the disk before it goes out,** with the ID that it keeps. If the app or the host ends in between, it's sent again, and the host takes it once. If the disk is full, the app says so and sends it all the same.
+- **Each open chat has a pane.** The twelve latest ones stay, so going back takes no time. All others come from the host again, their last ten turns first.
+- **A session belongs to a host,** and the code never assumes that there's only one. So sessions on other devices only need a connection to them.
+- **Room for extensions.** Panels go next to the conversation, not around it, and commands into the list of all commands.
+- **One look.** Colours, fonts and sizes are only in gpui-kit's theme, which the editor and the transcript use, too.
+- **One app for each folder of Kedge.** Another start only shows the window that's already there.
+- **Starting** takes about 440 ms until the first picture, and 550 ms at p95 with the PC half busy. About 290 ms of that is the graphics driver. NVIDIA's checks the signature of its own 100 MB in every new process, and nothing can be drawn before. After that come GPUI's own device (30 ms), the window (70 ms) and the first picture (20 ms). So the driver starts before everything else. Meanwhile, other threads connect to the host, read the drafts and start the parts of Windows that the window will need. What's left could only be saved by an app that stays in memory after its window was closed.
+- **Little to do costs little.** The cursor stops blinking after a while, as everywhere in Windows, because each blink draws the window anew. An idle app needs 59 MB and 1 % of a core. That's GPUI, which wakes each window at every refresh of the screen.
+- **Speed,** with 300 sessions, one of them with 800 MB, on a PC that was busy for 50 to 99 %. Opening a session takes 22 to 34 ms, 35 to 66 ms at p95. The large one takes 46 to 78 ms, 66 to 166 ms at p95. Switching takes 6 to 8 ms, up to 14 ms at p95. While a reply comes in, a key is in the window after 6 ms, 26 ms at p99. After the host was killed, everything works again within 1.7 s. All of this ends when the window has painted. Windows shows it one or two refreshes later.
+- **Tests use the app like a person,** with keys, a mouse, a real host and a scripted model. The window is on a desktop that Windows never shows, so they don't disturb anybody. `cargo test --release -p kedge-tests --test desktop -- measure` measures how long people wait.
+
 The typing test showed what GPUI needs on Windows to stay fast:
 
 - Ask Windows for a paint after every change. GPUI alone can stop showing frames while keys arrive ([gpui#126](https://github.com/zed-industries/gpui/issues/126)).
 - Run the UI process above normal priority.
 - Update the transcript about once per screen refresh, split long replies into several rows and reuse rows that didn't change.
-- Put extension panels next to the transcript, not around it.
+
+### Prompt editor
+
+`kedge-editor` is a component of its own. The description of the crate says how the app uses it.
+
+- **Markdown gets its looks while the user types, and stays Markdown.** The markup remains visible but quiet, so nothing jumps, and what's shown is what's sent. Characters that no editor shows are taken out of pasted text.
+- **Files, sessions, images and long pasted texts are chips.** The model gets them where the user has put them, and images in a size and format that every model can read.
+- **Nothing that was typed gets lost.** A sent prompt stays in the saved draft until the host has it. After a crash it's sent again with the same ID, which the host accepts only once. If it can't be sent, it goes back into the editor.
+- **Only what the user has seen is sent.** If something has joined the text by itself, such as a prompt that couldn't be sent, Enter asks first. If the agent gets a waiting prompt while the user is still changing it, the text stays apart from the draft and becomes a new prompt.
+- **The user never waits.** Lists, pasted content and images arrive in their place when they're ready, and typing goes on meanwhile. A prompt leaves when everything that belongs to it is there.
+- **Shortcuts work with every keyboard layout.** If a layout has other letters than Latin ones, the place of the key counts.
+- **Speed:** with 100,000 characters, it takes about 2 ms from a key press until the frame is ready for the GPU, p99 below 5 ms. In a single line of that length, it's about 4 ms, p99 below 8 ms. gpui-kit's own text area needs 31 to 41 ms, p99 up to 72 ms. While a reply streams, the editor adds about 1 ms to a frame, p99 about 2 ms. Those were release builds on a busy PC, see `examples/speed.rs`. How long it takes to the screen hasn't been measured yet on a PC with a graphics card.
+- **None of this needs the screen.** Pictures, measurements and tests with real keys use a desktop that Windows never shows.
+
+Still missing: moving selected text with the mouse, going through the text with a screen reader, and spell checking.
 
 ### Transcript
 
@@ -253,21 +346,6 @@ It gets the state of a chat and says what the user wants, such as an approval. I
 - **Extensions.** An open call consists of parts, such as a command, a diff or an output. What an extension draws will be one more kind of part.
 
 Highlighting is our own, too. It goes line by line and needs only a few bytes from the line before, so only what has changed is looked at again. It knows less about each language than a grammar would, but it takes about a microsecond per line, never stops at broken code, and has no dependencies.
-
-### Prompt editor
-
-`kedge-editor` is a component of its own. The description of the crate says how the app uses it.
-
-- **Markdown gets its looks while the user types, and stays Markdown.** The markup remains visible but quiet, so nothing jumps, and what's shown is what's sent. Characters that no editor shows are taken out of pasted text.
-- **Files, sessions, images and long pasted texts are chips.** The model gets them where the user has put them, and images in a size and format that every model can read.
-- **Nothing that was typed gets lost.** A sent prompt stays in the saved draft until the host has it. After a crash it's sent again with the same ID, which the host accepts only once. If it can't be sent, it goes back into the editor.
-- **Only what the user has seen is sent.** If something has joined the text by itself, such as a prompt that couldn't be sent, Enter asks first. If the agent gets a waiting prompt while the user is still changing it, the text stays apart from the draft and becomes a new prompt.
-- **The user never waits.** Lists, pasted content and images arrive in their place when they're ready, and typing goes on meanwhile. A prompt leaves when everything that belongs to it is there.
-- **Shortcuts work with every keyboard layout.** If a layout has other letters than Latin ones, the place of the key counts.
-- **Speed:** with 100,000 characters, it takes about 2 ms from a key press until the frame is ready for the GPU, p99 below 5 ms. In a single line of that length, it's about 4 ms, p99 below 8 ms. gpui-kit's own text area needs 31 to 41 ms, p99 up to 72 ms. While a reply streams, the editor adds about 1 ms to a frame, p99 about 2 ms. Those were release builds on a busy PC, see `examples/speed.rs`. How long it takes to the screen hasn't been measured yet on a PC with a graphics card.
-- **None of this needs the screen.** Pictures, measurements and tests with real keys use a desktop that Windows never shows.
-
-Still missing: moving selected text with the mouse, going through the text with a screen reader, and spell checking.
 
 ## Importing Copilot sessions
 
@@ -315,7 +393,7 @@ The user works with the sessions on another device as if they were here: in the 
 
 **What a device may do:**
 
-- **Full control** is everything that the user can do at the host itself. **View only** sees everything and changes nothing.
+- **Full control** is everything that the user can do at the host itself. **View only** sees everything and changes nothing. Only the panels of extensions are missing: to show one, the host has to run its code.
 - **The host only knows what a viewer may do,** in one list for all requests, actions and channels. Whatever somebody adds later needs full control, unless they put it into that list.
 - **A lost device** is locked out with `kedge devices revoke NAME`, also from another device: `kedge --on server devices revoke NAME`. That counts at once, even if the disk can't save it, or if the device keeps the host busy. It ends the device's connections, what the host hasn't started yet for it, and every code that's still good. `kedge` then shows who still gets in. More rights only count once they're saved.
 - **"Locked out" means that it's saved.** A device that locks itself out only hears it then. Otherwise, somebody could rely on it, the host dies, and the device is back in.
@@ -332,7 +410,7 @@ The user works with the sessions on another device as if they were here: in the 
 
 **When the network fails:**
 
-- **Whatever the user has asked for waits** on their device until the host has answered, and the host does it once. That goes for prompts, answers to questions and everything else. If a request comes again, it gets the answer that it would have got the first time. A host that was restarted only knows that for prompts, approvals and files, because they have IDs of their own. The rest says how something should be, so doing it again rarely matters. If it's about more rights, the new host refuses and says why, because somebody may have taken them back by now.
+- **Whatever the user has asked for waits** on their device until the host has answered, and the host does it once. That goes for prompts, answers to questions and everything else. If a request comes again, it gets the answer that it would have got the first time. A host that was restarted only knows that for prompts, approvals and files, because they have IDs of their own. The rest says how something should be, so doing it again rarely matters. If it's about more rights, or about something in an extension, the client doesn't ask the new host, and says that nobody knows whether it was done.
 - **Silence is noticed.** With each request, and after two seconds without a word, the client asks for a sign of life. If there's none after a second, or if the computer has slept, it looks for another connection, but it keeps the old one until the new one works.
 - **Slow isn't dead.** A line that always answers late gets more time, and an outage doesn't count for that. A long message holds up everything behind it, so whoever gets one says now and then that it's still coming. Each byte is a sign of life.
 - **A slow device holds nobody up.** It has a queue of its own, like every client.
@@ -350,7 +428,7 @@ Measured with release builds on a 60 Hz display.
 | Switching between open sessions | p95 ≤ 50 ms |
 | Opening a converted session, including an 800 MB one | p95 ≤ 150 ms |
 | Opening a session that isn't converted yet | ≤ 1 s to its most recent part |
-| App start to typing, host already running | p95 ≤ 500 ms. At risk: in the test, the window alone took 630 ms on a busy machine |
+| App start to typing, host already running | p95 ≤ 500 ms. Not met on a busy PC, see [Desktop app](#desktop-app) |
 | Delay Kedge adds before a request leaves | p95 ≤ 20 ms |
 | Typical panel extension from save to live | p95 ≤ 2 s |
 | Controls usable after a host restart or network return | p95 ≤ 2 s |

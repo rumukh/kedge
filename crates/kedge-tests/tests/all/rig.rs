@@ -27,6 +27,7 @@ use ahp_types::{
         ToolCallState, Turn, TurnState,
     },
 };
+use kedge_host::Programs;
 use kedge_link::{
     AGENT_MARK,
     client::{Client, Event, Failure, Options, Patience, Target},
@@ -45,6 +46,8 @@ use tokio::{
 };
 use uuid::Uuid;
 
+use crate::programs;
+
 pub const CLI: &str = env!("CARGO_BIN_EXE_kedge-test-cli");
 pub const HOST: &str = env!("CARGO_BIN_EXE_kedge-test-host");
 pub const PROBE: &str = env!("CARGO_BIN_EXE_kedge-test-probe");
@@ -56,6 +59,8 @@ pub struct Rig {
     pub place: Place,
     /// The folder of GitHub Copilot's own programs, if there are any.
     copilot: Option<PathBuf>,
+    /// For hosts that can build and run extensions.
+    programs: Option<Programs>,
     host: Mutex<Option<Child>>,
     /// Those that clients have started.
     started: Mutex<Hosts>,
@@ -75,6 +80,7 @@ impl Rig {
         Self {
             place: Place::new(&folder.path().join("data")).unwrap(),
             copilot: None,
+            programs: None,
             host: Mutex::new(None),
             started: Mutex::default(),
             folder,
@@ -86,6 +92,18 @@ impl Rig {
         let mut rig = Self::new();
         rig.copilot = Some(home.to_owned());
         rig
+    }
+
+    /// With everything that extensions need. Without a host yet.
+    pub fn with_extensions() -> Self {
+        let mut rig = Self::new();
+        rig.programs = Some(programs::programs());
+        rig
+    }
+
+    /// Writes a file into the folder of the project.
+    pub fn file(&self, name: &str, text: &str) {
+        fs::write(self.project().join(name), text).unwrap();
     }
 
     /// Adds this to what the user has written into `settings.json`. Counts for hosts that start after
@@ -121,6 +139,10 @@ impl Rig {
         ];
         let copilot = self.copilot.iter();
         variables.extend(copilot.map(|home| (COPILOT, home.as_os_str())));
+        if let Some(Programs { engine, builder }) = &self.programs {
+            variables.push(("KEDGE_ENGINE", engine.as_os_str()));
+            variables.push(("KEDGE_BUILDER", builder.as_os_str()));
+        }
         variables
     }
 

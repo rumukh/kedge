@@ -17,7 +17,9 @@ futures-util = { workspace = true, features = ["sink"] }
 if-addrs.workspace = true
 ignore.workspace = true
 jiff.workspace = true
+kedge-contain.workspace = true
 kedge-core.workspace = true
+kedge-extensions.workspace = true
 kedge-import.workspace = true
 kedge-instructions.workspace = true
 kedge-link.workspace = true

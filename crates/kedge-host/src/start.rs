@@ -107,6 +107,8 @@ pub fn main_with(parts: impl FnOnce(&Place, &Store) -> Result<Parts, String>) ->
     let _ = rustix::process::setsid();
     #[cfg(windows)]
     come_first();
+    // Later, the programs that it starts would be in the way.
+    kedge_contain::prepare();
 
     let place = match Place::from_env() {
         Ok(place) => place,
@@ -179,6 +181,7 @@ fn run(
     let folder = &place.folder;
     let host = Host::new(folder, settings, store, remembered, devices, parts, ends)?;
     let host = Arc::new(host);
+    host.extensions.connect(&host);
     let listener = front.block_on(Listener::bind(&place.pipe));
     let listener = listener.map_err(|error| {
         let pipe = place.pipe.display();
@@ -203,6 +206,10 @@ fn run(
         work.spawn_blocking({
             let host = host.clone();
             move || go_on(&host)
+        });
+        work.spawn({
+            let extensions = host.extensions.all.clone();
+            async move { extensions.check_again().await }
         });
         let watch = tokio::spawn(watch(host.clone()));
 

@@ -3,6 +3,8 @@
 //! ```text
 //! cargo test --release -p kedge-tests --test all -- --ignored --nocapture speed
 //! ```
+//!
+//! The one about extensions needs `KEDGE_ENGINE` and `KEDGE_BUILDER`, with release builds of both.
 
 use std::{
     collections::HashMap,
@@ -13,14 +15,20 @@ use std::{
 };
 
 use ahp_types::state::{SessionStatus, SessionSummary};
+use kedge_link::extensions::{
+    CHANGE_EXTENSION, ChangeExtension, Changed, ChangedTo, EXTENSIONS, Event, ExtensionChange,
+    PANEL_EVENT, PUBLISH_EXTENSION, PublishExtension, PublishResult,
+};
 use kedge_tests::{
     COPILOT,
     script::{Step, call, micros_now, prompt, say},
 };
 use serde_json::json;
+use uuid::Uuid;
 
 use crate::{
     copilot::Copilot,
+    extensions::{change, event_in, ext, panel, start},
     imports::{ONLY_WHEN_OPENED, new_log},
     rig::{Follower, Rig, Talk},
 };
@@ -415,4 +423,144 @@ async fn speed_with_real_sessions_of_copilot() {
         report.updated,
         report.problems.len(),
     );
+}
+
+/// Publishes something as the user. Whatever it wants is fine.
+async fn publish(client: &Follower, source: &str, newest: Option<u32>) -> u32 {
+    let mut wanted = PublishExtension {
+        id: Uuid::now_v7(),
+        channel: EXTENSIONS.into(),
+        source: source.into(),
+        file: None,
+        change: String::new(),
+        replaces: newest,
+        approved: None,
+    };
+    loop {
+        match client.ask_host(PUBLISH_EXTENSION, &wanted).await.unwrap() {
+            PublishResult::Published { version, .. } => return version,
+            PublishResult::Question(question) => {
+                wanted.id = Uuid::now_v7();
+                wanted.approved = Some(question.fingerprint);
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
+const HOOK: &str = r#"
+import { extension } from "kedge";
+export default extension({
+  name: "NAME",
+  description: "Has nothing to say.",
+  needs: { conversation: "It's a test" },
+  hooks: { beforePrompt: () => undefined },
+});
+"#;
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "it only measures"]
+async fn speed_of_extensions() {
+    let (rig, mut client, talk) = start().await;
+    print_head();
+    let times = prompts(&rig, &mut client, &talk, "without").await;
+    sum_up("from a prompt to the request, without extensions", times);
+
+    let source = include_str!("../../../kedge-extensions/api/examples/todo.ts");
+    let mut newest = Some(publish(&client, source, None).await);
+    let todos = panel(&talk, "todo.todos");
+    client.open_panel(&todos).await;
+    let mut times = Vec::new();
+    for number in 0..100 {
+        let title = format!("\"Number {number}\"");
+        let source = change(source, "\"Todo\"", &title);
+        let start = Instant::now();
+        newest = Some(publish(&client, &source, newest).await);
+        client
+            .until("the new version", |it| {
+                let state = it.mirror.panels.get(&todos)?;
+                (state.version == newest?).then_some(())
+            })
+            .await;
+        times.push(start.elapsed());
+        // An agent needs longer than this until it has the next one.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    sum_up("from a source to its panel in the client", times);
+
+    for number in 0..100 {
+        let add = ext("todo.add", json!({ "title": format!("Task {number}") }));
+        client.ask(&talk, &prompt("Add one", &[add])).await;
+    }
+    let mut times = Vec::new();
+    for number in 0..500 {
+        let tick = event_in(
+            &todos,
+            Event::Change {
+                id: "todos/1/done".into(),
+                value: Changed::Checked(number % 2 == 0),
+            },
+        );
+        let start = Instant::now();
+        // What has changed in the panel comes before the answer.
+        let done = client.ask_host::<serde_json::Value>(PANEL_EVENT, tick);
+        done.await.unwrap();
+        times.push(start.elapsed());
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    sum_up("from a click to what follows, with 100 rows", times);
+
+    let add = || ext("todo.add", json!({ "title": "Something" }));
+    let steps: Vec<Step> = (0..200).map(|_| add()).collect();
+    client.ask(&talk, &prompt("Add many", &steps)).await;
+    let requests = rig.requests().into_iter();
+    let requests: Vec<_> = requests.filter(|it| it.title == "Add many").collect();
+    let times = requests.windows(2);
+    let times = times.map(|pair| Duration::from_micros(pair[1].at - pair[0].at));
+    sum_up(
+        "a call of a tool, from one request to the next",
+        times.collect(),
+    );
+
+    for name in ["first", "second", "third"] {
+        publish(&client, &HOOK.replace("NAME", name), None).await;
+    }
+    // In this one, there's nothing to do, or the example would remind the agent of that.
+    let other = client.new_session(&rig).await;
+    let times = prompts(&rig, &mut client, &other, "with").await;
+    sum_up("from a prompt to the request, with three hooks", times);
+
+    // Another start, with all of them.
+    for number in 0..20 {
+        let source = change(source, "\"todo\"", &format!("\"todo-{number}\""));
+        publish(&client, &source, None).await;
+    }
+    let off = ChangeExtension {
+        id: Uuid::now_v7(),
+        channel: EXTENSIONS.into(),
+        extension: "third".into(),
+        change: ExtensionChange::TurnOff,
+    };
+    let _: ChangedTo = client.ask_host(CHANGE_EXTENSION, off).await.unwrap();
+    let (mut times, mut cold) = (Vec::new(), Vec::new());
+    for _ in 0..20 {
+        rig.kill_host();
+        let start = Instant::now();
+        rig.start_host();
+        let mut other = rig.client().await;
+        other.follow_extensions().await;
+        other.extension("todo-19", |_| true).await;
+        times.push(start.elapsed());
+        other.open(&talk, Some(1)).await;
+        let start = Instant::now();
+        other.open_panel(&todos).await;
+        let is_there = |it: &Follower| it.mirror.panels.get(&todos)?.tree.as_ref().map(drop);
+        other.until("the panel", is_there).await;
+        cold.push(start.elapsed());
+    }
+    sum_up(
+        "starting a host with 24 extensions, until there's a list",
+        times,
+    );
+    sum_up("opening a panel whose extension isn't running", cold);
 }
