@@ -339,7 +339,8 @@ const GROUPS: &[Group] = &[
         is_remote: false,
         is_guess: false,
         rules: &[
-            ("kedge", "trust | approve | allow"),
+            // Another folder may be one that the user trusts.
+            ("kedge", "trust | approve | allow | move"),
             (
                 "kedge",
                 "new --yes | new -y | prompt --yes | prompt -y | wait --yes | wait -y",
@@ -532,10 +533,11 @@ pub fn look_up(
 
 /// Finds what only the user should decide in the lines that a conversation with an agent gets.
 fn decision(said: &[String]) -> Option<(String, &'static str)> {
-    const DECISIONS: [(&str, &str); 6] = [
+    const DECISIONS: [(&str, &str); 7] = [
         ("y", RIGHTS),
         ("yes", RIGHTS),
         ("/trust", RIGHTS),
+        ("/move", RIGHTS),
         ("/sign-in", ACCOUNT),
         ("/sign-out", ACCOUNT),
         ("/delete", SESSIONS),

@@ -36,6 +36,7 @@ use crate::{
     devices::Devices,
     finder::Finder,
     hub::Hub,
+    imports::Imports,
     models, network,
     rpc::Fault,
     session::Job,
@@ -58,6 +59,7 @@ pub struct Host {
     pub hub: Arc<Hub>,
     pub store: Store,
     pub settings: Settings,
+    pub imports: Imports,
     pub remembered: Remembered,
     /// The other devices that may connect.
     pub devices: Arc<Devices>,
@@ -69,6 +71,8 @@ pub struct Host {
     /// Makes the next call start faster.
     pub warm_up: WarmUp,
     pub sessions: Sessions,
+    /// See [`Parts::linger`].
+    pub linger: Duration,
     /// The clients that are connected.
     pub connections: TaskTracker,
     /// Where models, tools and other slow things run. A tool that blocks its thread mustn't keep
@@ -101,17 +105,25 @@ struct ModelsWanted {
 }
 
 impl Host {
+    /// `folder` is where Kedge keeps everything.
     pub fn new(
-        store: Store,
+        folder: &Path,
         settings: Settings,
+        store: Store,
         remembered: Remembered,
         devices: Devices,
         parts: Parts,
-        work: Handle,
-        stop: CancellationToken,
+        (work, stop): (Handle, CancellationToken),
     ) -> Result<Self, kedge_store::StoreError> {
         let sessions = store.list()?.len();
         let memory = remembered.get();
+        let imports = Imports::new(
+            &store,
+            folder,
+            parts.copilot.as_deref(),
+            settings.import_in_background,
+            &memory.models,
+        );
         let identity = Identity {
             instance: uuid::Uuid::new_v4(),
             version: env!("CARGO_PKG_VERSION").into(),
@@ -128,11 +140,13 @@ impl Host {
                 trusted_folders: show_folders(&memory.trusted_folders),
                 model: next_model(&memory).as_ref().map(models::selection),
                 preparing: preparing(&memory, parts.first_use),
+                importing: None,
             }),
             identity,
             hub: Arc::new(Hub::new(first, stop.clone())),
             store,
             settings,
+            imports,
             remembered,
             devices: devices.into(),
             finder: Finder::default(),
@@ -140,6 +154,7 @@ impl Host {
             tools: Tools::new(parts.tools),
             warm_up: parts.warm_up,
             sessions: Sessions::default(),
+            linger: parts.linger,
             connections: TaskTracker::new(),
             work,
             stop,
@@ -301,8 +316,11 @@ impl Host {
                         let change = |memory: &mut Memory| memory.models.clone_from(&models);
                         let saved = host.remembered.change(change);
                         host.root.set_models(&host.hub, &models);
+                        host.imports.set_models(&models);
                         saved?;
                         host.show_memory();
+                        // One of them may have a model that doesn't exist any more.
+                        host.sessions.tell_all(|| Job::ModelsChanged);
                         Ok::<(), std::io::Error>(())
                     });
                     if let Ok(Err(error)) = saved.await {

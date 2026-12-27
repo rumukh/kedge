@@ -42,6 +42,8 @@ use crate::{screen, transcript, work};
 /// After this long, the user wants to know why there's no answer yet.
 const MOMENT: Duration = Duration::from_millis(700);
 
+pub const IMPORTING: &str = "Importing this session from Copilot.";
+
 /// If the host can't open a session for this long, a script gives up.
 const LONGEST_TROUBLE: Duration = Duration::from_secs(30);
 
@@ -81,7 +83,7 @@ struct Loading {
     answer: JoinHandle<std::result::Result<Value, Failure>>,
 }
 
-/// A session and its only chat.
+/// A session and one of its chats, usually the one with its agent.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Talk {
     pub session: String,
@@ -89,7 +91,7 @@ pub struct Talk {
 }
 
 impl Talk {
-    /// Every session of Kedge has a chat with the same name.
+    /// The chat with the agent has the same name as the session.
     pub fn new(session: &str) -> Self {
         let name = session.split_once(":/").map_or(session, |(_, name)| name);
         Self {
@@ -191,6 +193,11 @@ impl Link {
 
     pub fn welcome(&self) -> &Welcome {
         &self.welcome
+    }
+
+    /// For requests that take long, so that something else can happen in the meantime.
+    pub fn client(&self) -> Client {
+        self.client.clone()
     }
 
     /// A file or folder, the way it's written where the host is.
@@ -481,19 +488,55 @@ impl Link {
 
     /// Follows a session with its latest turns.
     pub async fn open(&mut self, talk: &Talk, turns: u32) -> Result<()> {
-        let client = self.client.clone();
-        for (channel, turns) in [(&talk.session, None), (&talk.chat, Some(turns))] {
-            let open = self.hear(client.subscribe(channel, turns)).await?;
-            open.map_err(|failure| failure.to_string())?;
-        }
+        self.subscribe(&talk.session, None).await?;
+        self.open_chat(talk, turns).await
+    }
+
+    /// Follows another chat of an open session.
+    pub async fn open_chat(&mut self, talk: &Talk, turns: u32) -> Result<()> {
+        self.subscribe(&talk.chat, Some(turns)).await?;
         self.chat(talk).map(drop)
     }
 
-    pub fn close(&mut self, talk: &Talk) {
-        for channel in [&talk.session, &talk.chat] {
-            self.client.unsubscribe(channel);
+    async fn subscribe(&mut self, channel: &str, turns: Option<u32>) -> Result<()> {
+        let client = self.client.clone();
+        let open = self.hear(client.subscribe(channel, turns)).await?;
+        open.map(drop).map_err(|failure| failure.to_string())
+    }
+
+    /// Waits until all of a session is here. If it was never opened before, the host has to import
+    /// it first, and only shows its end until then.
+    pub async fn wait_for_import(&mut self, talk: &Talk) -> Result<()> {
+        let mut patience = Some(Instant::now() + MOMENT);
+        loop {
+            match self.missing(talk)? {
+                None => return Ok(()),
+                Some(Some(problem)) => return Err(problem),
+                Some(None) => {}
+            }
+            if patience.take_if(|until| *until <= Instant::now()).is_some() {
+                screen::note(IMPORTING);
+            }
+            // The host says how it goes about once a second.
+            self.next().await?;
         }
+    }
+
+    /// Whether some of the session isn't here yet. If it isn't coming, this also says why.
+    pub fn missing(&self, talk: &Talk) -> Result<Option<Option<String>>> {
+        self.session(talk)?;
+        let import = work::import_of(self, talk).filter(|import| import.is_coming);
+        Ok(import.map(|import| import.problem))
+    }
+
+    pub fn close(&mut self, talk: &Talk) {
+        self.client.unsubscribe(&talk.session);
         self.mirror.sessions.remove(&talk.session);
+        self.close_chat(talk);
+    }
+
+    pub fn close_chat(&mut self, talk: &Talk) {
+        self.client.unsubscribe(&talk.chat);
         self.mirror.chats.remove(&talk.chat);
     }
 

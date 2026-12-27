@@ -17,7 +17,7 @@ use tokio::{
 use uuid::Uuid;
 
 use crate::{
-    args::{Command, How, QueueChange},
+    args::{Command, How, Origin, QueueChange},
     devices,
     link::{Link, Result, Talk},
     screen::{self, Page, Script, Silent, has_user, print},
@@ -44,14 +44,27 @@ pub const TOO_SOON: Duration = Duration::from_millis(800);
 
 pub async fn run(link: &mut Link, command: Command, json: bool) -> Result<u8> {
     match command {
-        Command::List { limit } => {
+        Command::List {
+            limit,
+            archived,
+            from,
+        } => {
             let mut list = link.list().await?;
+            list.retain(|it| from.is_none_or(|from| work::is_from(it, from)));
+            let all = list.len();
+            list.retain(|it| archived || !work::is_archived(it));
+            let hidden = all - list.len();
             list.truncate(limit.unwrap_or(usize::MAX));
             if json {
                 print_json(&list);
-            } else {
-                list.iter()
-                    .for_each(|it| line(&work::describe_session(link, it)));
+                return Ok(DONE);
+            }
+            list.iter()
+                .for_each(|it| line(&work::describe_session(link, it)));
+            if hidden > 0 && limit.is_none() {
+                Script.note(&format!(
+                    "Not shown because they're archived: {hidden}. `--archived` shows them."
+                ));
             }
         }
         Command::New {
@@ -112,12 +125,26 @@ pub async fn run(link: &mut Link, command: Command, json: bool) -> Result<u8> {
             session,
             turns,
             all,
+            agent,
         } => {
-            let talk = work::find_session(link, &session).await?;
+            let mut talk = work::find_session(link, &session).await?;
             let count = u32::try_from(turns).unwrap_or(u32::MAX).max(1);
             link.open(&talk, count).await?;
+            link.wait_for_import(&talk).await?;
+            if let Some(agent) = agent {
+                talk = work::find_agent(link, &talk, &agent)?;
+                link.open_chat(&talk, count).await?;
+            }
             while (all || link.chat(&talk)?.turns.len() < turns) && link.load_more(&talk).await? {}
             show(link, &talk, if all { usize::MAX } else { turns }, json)?;
+        }
+        Command::Agents { session } => {
+            let talk = open(link, &session).await?;
+            let agents = work::agents(link, &talk)?;
+            match json {
+                true => print_json(&agents),
+                false => work::describe_agents(agents).iter().for_each(|it| line(it)),
+            }
         }
         Command::Output { session, call } => {
             let talk = open(link, &session).await?;
@@ -213,6 +240,35 @@ pub async fn run(link: &mut Link, command: Command, json: bool) -> Result<u8> {
         Command::Rename { session, title } => {
             let talk = work::find_session(link, &session).await?;
             work::rename(link, &talk, &title.join(" ")).await?;
+        }
+        Command::Archive { session } => {
+            let talk = work::find_session(link, &session).await?;
+            work::archive(link, &talk, true).await?;
+        }
+        Command::Unarchive { session } => {
+            let talk = work::find_session(link, &session).await?;
+            work::archive(link, &talk, false).await?;
+        }
+        Command::Move { session, folder } => {
+            let talk = work::find_session(link, &session).await?;
+            let folder = work::move_to(link, &talk, &folder).await?;
+            match json {
+                true => print_json(&json!({ "session": talk.id(), "folder": folder })),
+                false => line(&format!("The agent works in {folder} now.")),
+            }
+        }
+        Command::Import => {
+            let report = match json {
+                true => work::import(link, &mut Silent).await?,
+                false => work::import(link, &mut Script).await?,
+            };
+            if json {
+                print_json(&report);
+                return Ok(DONE);
+            }
+            let list = link.list().await?;
+            let lines = work::describe_report(&report, &list);
+            lines.iter().for_each(|it| line(it));
         }
         Command::Delete { sessions } => {
             for session in sessions {
@@ -311,9 +367,11 @@ pub async fn stop_host_here() -> Result<u8> {
     }
 }
 
+/// Opens a session and waits until all of it is there.
 async fn open(link: &mut Link, session: &str) -> Result<Talk> {
     let talk = work::find_session(link, session).await?;
     link.open(&talk, 1).await?;
+    link.wait_for_import(&talk).await?;
     Ok(talk)
 }
 
@@ -336,6 +394,12 @@ async fn prompt_and_wait(
         text = read.map_err(|error| format!("Can't read the prompt: {error}."))?;
     }
     link.open(talk, 1).await?;
+    link.wait_for_import(talk).await?;
+    if !json {
+        let folder = format!("`{} move`", link.program());
+        let problems = work::describe_missing(link, talk, "`--model`", &folder);
+        problems.iter().for_each(|line| Script.note(line));
+    }
     let id = how.id.unwrap_or_else(|| Uuid::now_v7().to_string());
     let prompt = Prompt {
         id: id.clone(),
@@ -622,10 +686,12 @@ async fn decide(
 fn show(link: &Link, talk: &Talk, most: usize, json: bool) -> Result<()> {
     let chat = link.chat(talk)?;
     let turns = &chat.turns[chat.turns.len().saturating_sub(most)..];
+    let import = work::import_of(link, talk);
     if json {
         let state = json!({
             "session": talk.id(),
             "title": link.session(talk)?.title,
+            "import": import,
             "turns": turns,
             "activeTurn": chat.active_turn,
             "waiting": work::waiting(chat),
@@ -634,6 +700,9 @@ fn show(link: &Link, talk: &Talk, most: usize, json: bool) -> Result<()> {
         return Ok(());
     }
     let mut page = Page;
+    if let Some(problem) = import.and_then(|import| import.problem) {
+        page.note(&problem);
+    }
     turns.iter().for_each(|turn| show_turn(turn, &mut page));
     if chat.active_turn.is_some() {
         Progress::default().follow(chat, &mut page);
@@ -687,13 +756,22 @@ async fn status(link: &mut Link, json: bool) -> Result<()> {
             .count()
     };
     let (asking, working) = (count(Status::InputNeeded), count(Status::InProgress));
+    let copilot = list
+        .iter()
+        .filter(|it| work::is_from(it, Origin::Copilot))
+        .count();
     let host = link.host();
     if json {
         print_json(&json!({
             "device": link.there(),
             "rights": link.welcome().rights,
             "host": host,
-            "sessions": { "all": list.len(), "working": working, "asking": asking },
+            "sessions": {
+                "all": list.len(),
+                "working": working,
+                "asking": asking,
+                "fromCopilot": copilot,
+            },
         }));
         return Ok(());
     }
@@ -712,6 +790,14 @@ async fn status(link: &mut Link, json: bool) -> Result<()> {
         "{} sessions. {working} are working, and {asking} of those ask for your approval.",
         list.len()
     ));
+    if copilot > 0 {
+        let left = host.importing.map_or(String::new(), |left| {
+            format!(" {left} of them are still being imported.")
+        });
+        line(&format!(
+            "{copilot} of the sessions are from Copilot.{left}"
+        ));
+    }
     match host.trusted_folders[..] {
         [] => line("No trusted folders."),
         _ => line(&format!("Trusted: {}", host.trusted_folders.join(", "))),

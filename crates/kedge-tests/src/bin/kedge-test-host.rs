@@ -1,10 +1,10 @@
 //! A host with a scripted model and harmless tools. Everything else is the real one.
 
-use std::{fs, process::ExitCode, sync::Arc};
+use std::{fs, process::ExitCode, sync::Arc, time::Duration};
 
 use kedge_host::Parts;
 use kedge_instructions::UserFolders;
-use kedge_tests::{FakeAccount, hosts, script::ScriptedModel, tools};
+use kedge_tests::{COPILOT, FakeAccount, LINGER, hosts, script::ScriptedModel, tools};
 
 fn main() -> ExitCode {
     kedge_host::main_with(|place, _| {
@@ -27,11 +27,15 @@ fn main() -> ExitCode {
                 copilot: None,
                 shared: None,
             },
+            copilot: std::env::var_os(COPILOT).map(Into::into),
             protect: Box::new(|_| {}),
             // On the thread of a session, just before it asks the model.
             warm_up: Box::new(move || {
                 let is_wanted = fs::remove_file(&crash).is_ok();
                 assert!(!is_wanted, "the test wants a session to crash");
+            }),
+            linger: std::env::var(LINGER).map_or(kedge_host::LINGER, |ms| {
+                Duration::from_millis(ms.parse().expect("a number"))
             }),
         })
     })

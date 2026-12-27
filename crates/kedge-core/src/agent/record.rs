@@ -207,6 +207,8 @@ pub enum CallEnd {
     NotRun,
     /// It never got its turn, because the user stopped the agent or the model declined to go on.
     Skipped,
+    /// Another program was still running it when this conversation was imported.
+    Unfinished,
     /// The tool came to its end, with or without an error.
     // Also stands for anything a newer version may add, so it has to come last.
     #[serde(other)]
@@ -224,6 +226,10 @@ pub enum TurnEnd {
     Refused,
     /// Something went wrong. [`Input::Resume`](super::Input::Resume) goes on from here.
     Failed(Failure),
+    /// Nothing went wrong, and nobody stopped it, but there's no more of it. The conversation comes
+    /// from another program, which was still at work or was closed. A [note](NoteReason::Unfinished)
+    /// before this says so.
+    Unfinished,
     /// The user stopped it.
     // Also stands for anything a newer version may add, so it has to come last. Nothing starts by
     // itself after this.
@@ -290,6 +296,8 @@ pub enum NoteReason {
     CutOff,
     /// The user stopped the turn. Clients that show the end of the turn don't need this.
     Stopped,
+    /// Why there's no more of a turn that's [unfinished](TurnEnd::Unfinished).
+    Unfinished,
     /// It came as a [note](super::Delivery::Note).
     // Also stands for anything a newer version may add, so it has to come last.
     #[serde(other)]

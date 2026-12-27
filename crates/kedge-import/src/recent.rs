@@ -6,16 +6,17 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    sync::{Arc, Mutex, PoisonError, mpsc},
+    sync::{Arc, Mutex, PoisonError},
     thread,
     time::{Duration, Instant},
 };
 
 use base64::{Engine, prelude::BASE64_STANDARD};
 use kedge_core::{
-    agent::{CallState, Entry, Item, Record, Turn},
+    agent::{CallState, Entry, Item, NoteReason, Record, Turn},
     blob::BlobId,
     message::{Author, Part, UserMessage},
+    time::Timestamp,
 };
 use kedge_store::Store;
 use memchr::memmem;
@@ -25,7 +26,7 @@ use crate::{
     convert::{self, About, Converter, Output, State, starts_turn},
     event::{AssistantMessage, BinaryAsset, Event, mend},
     import::Task,
-    journal::{Journal, JournalError, Tail},
+    journal::{Journal, JournalError, Place, Tail},
     names::blob_id,
     priority::Hurry,
     words,
@@ -38,43 +39,59 @@ const PLENTY: usize = 16 * 1024 * 1024;
 
 /// How much is read at first. After that it's twice as much each time.
 const FIRST: usize = 1024 * 1024;
-/// More than that is never in memory. If a turn is even longer, its end has to do.
-const MOST: usize = 64 * 1024 * 1024;
 
-/// After this long, what's there has to do. Everything together has to stay below a second, even
-/// if the computer is busy with something else.
-const READING: Duration = Duration::from_millis(300);
-/// The same for the images, from the start of it all. The import gets those that are missing.
-const IMAGES: Duration = Duration::from_millis(600);
+/// Everything together has to stay below a second, even if the computer is busy with something else.
+const LIMITS: Limits = Limits {
+    most: 64 * 1024 * 1024,
+    reading: Duration::from_millis(300),
+    looking: Duration::from_millis(600),
+    choosing: Duration::from_millis(100),
+};
+
+#[derive(Clone, Copy)]
+struct Limits {
+    /// More than that is never in memory. If a turn is even longer, its end has to do.
+    most: usize,
+    /// After this long, what's there has to do.
+    reading: Duration,
+    /// The same for finding out where a very long turn starts, from the start of it all.
+    looking: Duration,
+    /// How long it may take to find out how hard the model was told to think. Hardly anybody looks
+    /// at that.
+    choosing: Duration,
+}
+
 /// How many images are saved at once. Mostly that's waiting for the disk.
 const SAVERS: usize = 4;
-
-/// Longer outputs are cut, in bytes, because all of this is shown at once.
-const LONGEST_OUTPUT: usize = 4_000;
 
 /// The end of a session that isn't imported yet.
 #[derive(Clone, Debug, Default)]
 pub struct Recent {
-    /// The newest turns, the oldest first. They get the same IDs when the session is imported.
+    /// The newest turns, the oldest first. When the session is imported, they're just the same.
     ///
-    /// If the newest turn is very long, only its end is here. Then its ID is another one, and a
-    /// message from Kedge stands in for the prompt.
+    /// Only if the newest turn is very long, its middle is missing, and a note says so. If it's so
+    /// long that even its start is out of reach, its ID is another one, and a message from Kedge
+    /// stands in for the prompt.
     pub turns: Vec<Turn>,
     /// Whether there's more before that.
     pub has_older: bool,
 }
 
 pub(crate) fn recent(task: &Task<'_>) -> Result<Recent, ImportError> {
+    recent_within(task, LIMITS)
+}
+
+fn recent_within(task: &Task<'_>, limits: Limits) -> Result<Recent, ImportError> {
     const ATTEMPTS: usize = 3;
     // Someone is waiting for this.
     let _hurry = Hurry::new();
     let start = Instant::now();
     for _ in 0..ATTEMPTS {
         let journal = Journal::find(&task.listed.place)?;
-        match read_tail(&journal, start) {
-            Ok((tail, starts)) => {
-                let (recent, images, inline) = show(task, &tail, &starts);
-                save_images(task.store, (tail, inline), images, start);
+        match End::read(&journal, start, limits) {
+            Ok(end) => {
+                let (recent, images, inline) = show(task, &end);
+                save_images(task.store, (end.tail, inline), images);
                 return Ok(recent);
             }
             Err(JournalError::Changed) => {}
@@ -84,9 +101,60 @@ pub(crate) fn recent(task: &Task<'_>) -> Result<Recent, ImportError> {
     Err(ImportError::Changing)
 }
 
-/// The end of the log, and the places in it where turns start, the newest first. If there are
-/// more than [`TURNS`], only the next one is there, too.
-fn read_tail(journal: &Journal, start: Instant) -> Result<(Tail, Vec<usize>), JournalError> {
+/// The end of a log.
+struct End {
+    tail: Tail,
+    /// The places in it where turns start, the newest first. If there are more than [`TURNS`],
+    /// only the next one is there, too.
+    starts: Vec<usize>,
+    /// If the newest turn starts before all of that, this is the line.
+    beginning: Option<Place>,
+    /// The same for the line that has chosen the model.
+    choice: Option<Place>,
+}
+
+impl End {
+    fn read(journal: &Journal, start: Instant, limits: Limits) -> Result<Self, JournalError> {
+        let (tail, starts) = read_tail(journal, start, limits)?;
+        let mut end = Self {
+            tail,
+            starts,
+            beginning: None,
+            choice: None,
+        };
+        let tail = &end.tail;
+        if tail.is_all() {
+            return Ok(end);
+        }
+        let until = start + limits.looking;
+        if end.starts.is_empty() {
+            end.beginning = tail.find_before(None, &["{\"type\":\"user."], is_start, until)?;
+        }
+        let is_chosen = tail.lines_before(end.first_shown()).any(chooses_model);
+        if !is_chosen {
+            let until = until.min(Instant::now() + limits.choosing);
+            let below = end.beginning.as_ref();
+            end.choice = tail.find_before(below, &CHOICES, chooses_model, until)?;
+            if end.choice.is_none() {
+                // If there wasn't enough time, it's probably still as it was at the start.
+                end.choice = tail.find_at_start(&CHOICES, chooses_model)?;
+            }
+        }
+        Ok(end)
+    }
+
+    /// Where the oldest turn starts that's shown. If that's missing, it's the start of it all.
+    fn first_shown(&self) -> usize {
+        let shown = &self.starts[..self.starts.len().min(TURNS)];
+        shown.last().copied().unwrap_or(0)
+    }
+}
+
+fn read_tail(
+    journal: &Journal,
+    start: Instant,
+    limits: Limits,
+) -> Result<(Tail, Vec<usize>), JournalError> {
     let mut tail = Tail::new(journal)?;
     let mut size = FIRST;
     loop {
@@ -102,8 +170,8 @@ fn read_tail(journal: &Journal, start: Instant) -> Result<(Tail, Vec<usize>), Jo
         // On a slow disk, the next piece must not take too long either.
         let time = start.elapsed();
         let per_second = tail.size() as f64 / time.as_secs_f64();
-        let possible = per_second * READING.saturating_sub(time).as_secs_f64();
-        let room = MOST.saturating_sub(tail.size());
+        let possible = per_second * limits.reading.saturating_sub(time).as_secs_f64();
+        let room = limits.most.saturating_sub(tail.size());
         size = (size * 2).min(possible as usize).min(room);
         if is_enough || size < FIRST {
             return Ok((tail, starts));
@@ -122,9 +190,9 @@ fn is_start(line: &[u8]) -> bool {
 type Inline = HashMap<BlobId, Vec<u8>>;
 
 /// Also returns the images that are needed, the newest first.
-fn show(task: &Task<'_>, tail: &Tail, starts: &[usize]) -> (Recent, Vec<BlobId>, Inline) {
-    let shown = &starts[..starts.len().min(TURNS)];
-    let place = shown.last().copied().unwrap_or(0);
+fn show(task: &Task<'_>, end: &End) -> (Recent, Vec<BlobId>, Inline) {
+    let (tail, starts) = (&end.tail, &end.starts);
+    let place = end.first_shown();
     let lines = || tail.lines_from(place).filter(|line| !is_asset(line));
     let folder = task.listed.folder.to_string_lossy();
     let mut converter = Converter::new(State::default(), &task.listed.name, &folder, task.models);
@@ -135,23 +203,31 @@ fn show(task: &Task<'_>, tail: &Tail, starts: &[usize]) -> (Recent, Vec<BlobId>,
     let mut entries = Entries::default();
     let middle = lines().find_map(|line| Event::read(line).ok());
     let middle = middle.filter(|_| starts.is_empty() && !tail.is_all());
-    for line in tail.lines_before(place).filter(|line| chooses_model(line)) {
+    let choice = end.choice.iter().map(|choice| choice.line.as_slice());
+    let choices = tail.lines_before(place).filter(|line| chooses_model(line));
+    for line in choice.chain(choices) {
         let _ = converter.read(line, true, &mut entries);
     }
-    let turn = middle.map(|event| {
-        let turn = convert::Turn::new(converter.id_in_the_middle(&event), event.at);
-        entries
-            .entries
-            .push(beginning_missing(&turn, model.clone()));
-        turn
-    });
-    converter.start_in_the_middle(model, turn);
+    match (middle, &end.beginning) {
+        (Some(first), Some(beginning)) => {
+            converter.start_in_the_middle(model, None);
+            let _ = converter.read(&beginning.line, true, &mut entries);
+            entries.entries.push(middle_missing(first.at));
+        }
+        (Some(first), None) => {
+            let turn = convert::Turn::new(converter.id_in_the_middle(&first), first.at);
+            let entry = beginning_missing(&turn, model.clone());
+            entries.entries.push(entry);
+            converter.start_in_the_middle(model, Some(turn));
+        }
+        (None, _) => converter.start_in_the_middle(model, None),
+    }
     for line in lines() {
         // Whatever goes wrong here goes wrong in the import, too, and that one tells.
         let _ = converter.read(line, true, &mut entries);
     }
     let ending = converter.ending(None);
-    entries.entries.extend(ending.calls);
+    entries.entries.extend(ending.loose_ends);
     entries.entries.extend(ending.end);
 
     let inline = std::mem::take(&mut entries.inline);
@@ -162,8 +238,8 @@ fn show(task: &Task<'_>, tail: &Tail, starts: &[usize]) -> (Recent, Vec<BlobId>,
             if let Item::Call(call) = item
                 && let CallState::Ended(result) = &mut call.state
             {
-                result.parts.iter_mut().for_each(shorten);
                 images.extend(result.parts.iter().filter_map(blob));
+                result.leave_out_large();
             }
         }
         images.extend(turn.head.message.parts.iter().filter_map(blob));
@@ -180,10 +256,7 @@ fn beginning_missing(turn: &convert::Turn, model: Option<String>) -> Entry {
         at: turn.started,
         record: Record::TurnStarted {
             turn: turn.id,
-            message: UserMessage {
-                author: Author::Kedge,
-                parts: vec![Part::Text(words::BEGINNING_MISSING.into())],
-            },
+            message: note(words::BEGINNING_MISSING),
             model: model.unwrap_or_default(),
             effort: None,
             extra: serde_json::Value::Null,
@@ -191,10 +264,34 @@ fn beginning_missing(turn: &convert::Turn, model: Option<String>) -> Entry {
     }
 }
 
+fn middle_missing(at: Timestamp) -> Entry {
+    Entry {
+        at,
+        record: Record::Noted {
+            prompt: None,
+            message: note(words::MIDDLE_MISSING),
+            why: NoteReason::Prompt,
+        },
+    }
+}
+
+fn note(text: &str) -> UserMessage {
+    UserMessage {
+        author: Author::Kedge,
+        parts: vec![Part::Text(text.into())],
+    }
+}
+
+/// What the lines start with that can choose the model.
+const CHOICES: [&str; 3] = [
+    "{\"type\":\"session.model_change\"",
+    "{\"type\":\"session.resume\"",
+    "{\"type\":\"session.start\"",
+];
+
 fn chooses_model(line: &[u8]) -> bool {
-    let kinds = ["session.start", "session.resume", "session.model_change"];
-    let line = line.strip_prefix(b"{\"type\":\"");
-    line.is_some_and(|line| kinds.iter().any(|kind| line.starts_with(kind.as_bytes())))
+    let is_it = |start: &&str| line.starts_with(start.as_bytes());
+    CHOICES.iter().any(is_it) && Event::read(line).is_ok_and(|event| convert::chooses_model(&event))
 }
 
 fn is_asset(line: &[u8]) -> bool {
@@ -208,40 +305,25 @@ fn blob(part: &Part) -> Option<BlobId> {
     }
 }
 
-fn shorten(part: &mut Part) {
-    if let Part::Text(text) = part
-        && text.len() > LONGEST_OUTPUT
-    {
-        let end = text.floor_char_boundary(LONGEST_OUTPUT);
-        *text = format!("{}{}", &text[..end], words::rest_missing(text.len() - end));
-    }
-}
-
-/// Saves as many as possible in time. Syncing a file can take long, so nobody waits for a thread
-/// that isn't done by then.
-fn save_images(store: &Store, content: (Tail, Inline), mut images: Vec<BlobId>, start: Instant) {
+/// Nobody waits for this, because syncing a file can take long. The import would get these last.
+fn save_images(store: &Store, content: (Tail, Inline), mut images: Vec<BlobId>) {
     let mut known = HashSet::new();
     images.retain(|blob| known.insert(blob.clone()));
     let savers = images.len().min(SAVERS);
     let left = Arc::new((content, Mutex::new(images.into_iter())));
-    let (done, all_done) = mpsc::channel::<()>();
     for _ in 0..savers {
-        let (store, left, done) = (store.clone(), left.clone(), done.clone());
+        let (store, left) = (store.clone(), left.clone());
         let work = move || {
             let (content, images) = &*left;
             let next = || images.lock().unwrap_or_else(PoisonError::into_inner).next();
-            while let Some(blob) = next().filter(|_| start.elapsed() < IMAGES) {
+            while let Some(blob) = next() {
                 save_image(&store, content, &blob);
             }
-            drop(done);
         };
         if let Err(error) = thread::Builder::new().spawn(work) {
             tracing::warn!(%error, "couldn't start to save images");
         }
     }
-    drop(done);
-    // Nobody ever sends anything. It fails as soon as no thread is left that could.
-    let _ = all_done.recv_timeout(IMAGES.saturating_sub(start.elapsed()));
 }
 
 fn save_image(store: &Store, (tail, inline): &(Tail, Inline), blob: &BlobId) {
@@ -313,5 +395,121 @@ impl Output for Entries {
     fn has_image(&self, _: &BlobId, _: Option<u64>) -> bool {
         // If it isn't here yet, the import gets it.
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{fs, ops::ControlFlow, path::PathBuf, sync::atomic::AtomicBool};
+
+    use kedge_core::id::SessionId;
+
+    use super::*;
+    use crate::{
+        Client, Models,
+        copilot::{Listed, Stamp},
+        names::session_id,
+    };
+
+    /// It's too long to be read as a whole, but the user still sees what it's about, and it doesn't
+    /// become another turn later.
+    #[test]
+    fn a_very_long_turn_has_its_real_start() {
+        let folder = tempfile::tempdir().unwrap();
+        let event = |number: u32, kind: &str, data: &str| {
+            let at = format!("2026-01-01T00:00:{number:02}Z");
+            format!(
+                "{{\"type\":\"{kind}\",\"data\":{data},\"id\":\"{number}\",\"timestamp\":\"{at}\"}}\n"
+            )
+        };
+        let reply = |text: &str| format!("{{\"content\":\"{text}\",\"model\":\"m\"}}");
+        let filler = "x".repeat(FIRST / 2);
+        let log: String = [
+            event(
+                0,
+                "session.start",
+                "{\"selectedModel\":\"m\",\"reasoningEffort\":\"high\"}",
+            ),
+            event(
+                1,
+                "session.model_change",
+                "{\"newModel\":\"m\",\"reasoningEffort\":\"low\"}",
+            ),
+            event(10, "session.resume", "{}"),
+            event(2, "user.message", "{\"content\":\"One\"}"),
+            event(3, "user.message", "{\"content\":\"Two\"}"),
+            // Neither of these starts a turn.
+            event(
+                4,
+                "user.message",
+                "{\"content\":\"\",\"source\":\"autopilot\"}",
+            ),
+            event(5, "assistant.message", &reply("user.message")),
+            event(6, "assistant.message", &reply(&filler)),
+            event(7, "assistant.message", &reply(&filler)),
+            event(8, "assistant.message", &reply(&filler)),
+            event(9, "assistant.message", &reply("The end.")),
+        ]
+        .concat();
+        fs::write(folder.path().join("events.jsonl"), log).unwrap();
+
+        let store = Store::open_for_simulation(&folder.path().join("own"), 1).unwrap();
+        let listed = Listed {
+            name: "a".into(),
+            place: folder.path().into(),
+            title: String::new(),
+            folder: PathBuf::new(),
+            created: Timestamp::default(),
+            changed: Timestamp::default(),
+            is_archived: false,
+            client: Client::Cli,
+            stamp: Stamp::default(),
+            copy_of: None,
+            project: None,
+            is_chat: false,
+            is_uncertain: false,
+        };
+        let task = Task {
+            store: &store,
+            listed: &listed,
+            models: &Models::default(),
+            limits: Default::default(),
+        };
+        let recent = |looking, choosing| {
+            let limits = Limits {
+                most: FIRST,
+                reading: Duration::from_secs(60),
+                looking: Duration::from_secs(looking),
+                choosing: Duration::from_secs(choosing),
+            };
+            recent_within(&task, limits).unwrap()
+        };
+        let Recent { turns, has_older } = recent(60, 60);
+        // It's still what was chosen at the start.
+        assert_eq!(recent(60, 0).turns, turns);
+        // Without enough time, there's only its end.
+        let hasty = recent(0, 0);
+
+        let go_on = &mut |_| ControlFlow::Continue(());
+        task.run(0, &AtomicBool::new(true), go_on).unwrap();
+        let reader = store.read(SessionId(session_id("a", 0))).unwrap();
+        let heads = reader.heads(None, 9).unwrap();
+        let imported = reader.turn(heads[1].id).unwrap().unwrap();
+        assert!(has_older && heads.len() == 2);
+        let [turn] = &turns[..] else {
+            panic!("{} turns", turns.len());
+        };
+        assert_eq!(turn.head, imported.head);
+        assert_eq!(turn.head.effort.as_deref(), Some("low"));
+        assert_eq!(turn.items.last(), imported.items.last());
+        let is_note = |item: &Item| {
+            let text = words::MIDDLE_MISSING;
+            matches!(item, Item::Note { message, .. } if *message == note(text))
+        };
+        assert!(is_note(&turn.items[0]) && turn.items.len() < imported.items.len());
+
+        assert_eq!(hasty.turns[0].items, turn.items[1..]);
+        assert_ne!(hasty.turns[0].head.id, turn.head.id);
+        assert_eq!(hasty.turns[0].head.message, note(words::BEGINNING_MISSING));
     }
 }

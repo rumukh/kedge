@@ -38,11 +38,13 @@ Everything has a name that starts with `x-kedge`, or is under `kedge` in a `_met
 | How many turns a client wants and which host it knew, in `reconnect` | A restarted host would send whole chats, with thousands of turns. And it can't know what the client has missed |
 | `x-kedge/dispatchAction` | `dispatchAction` has no answer, so after a lost connection nobody knows whether a prompt arrived. This one can be repeated until there is an answer, and still counts once |
 | `x-kedge/useModel` | AHP has a model for each message, but none for an agent that's already working |
-| The channel `x-kedge-host://` | Signing in, trusted folders and the model for new sessions |
+| `x-kedge/moveSession` | AHP only lets clients change folders if a session can have several. All clients then get its `session/workingDirectoryReplaced` |
+| `x-kedge/import` | Kedge looks for [sessions of GitHub Copilot](design.md#importing-copilot-sessions) by itself. With this, a client can ask for it, and hears what couldn't be read |
+| `x-kedge/findFiles` | The files for `@` in a prompt. AHP's `completions` can't say that there's more to come |
+| The channel `x-kedge-host://` | Signing in, trusted folders, the model for new sessions, and how many sessions are still being imported |
 | The channel `x-kedge-devices://`, with `x-kedge/pair`, `stopPairing`, `changeDevice` and `removeDevice` | Which other devices may connect, and what they may do |
 | `x-kedge/addressesChanged` and `x-kedge/listening`, for other devices | Where the host can be reached from now on, and that it's still receiving a long message |
-| `x-kedge/findFiles` | The files for `@` in a prompt. AHP's `completions` can't say that there's more to come |
-| Details of sessions, calls, notifications and costs | Whether a folder is trusted, whether a command was lost, what a notification is about, and what a turn costs |
+| Details of sessions, prompts, calls, notifications and costs | Whether a folder is trusted, where a session comes from and whether its model or folder is gone, whether a command was lost, what a notification is about, and what a turn costs |
 
 `crates/kedge-link/src/extension.rs` and `devices.rs` have the details, and `crates/kedge-link/src/client.rs` is a client that uses them.
 
@@ -56,7 +58,10 @@ Everything has a name that starts with `x-kedge`, or is under `kedge` in a `_met
 - **`customizations`** has the folders with instructions and skills. If one is disabled, the user doesn't trust it. If one is degraded, something in it can't be used, and the message says why.
 - **A steering message ends the running turn** after its current step and starts the next one, which goes on with the same work. AHP can only call the first one complete. So its last part is a system notification that says so, with the kind `steered`. Whoever waits for the end of the work should then wait for the next turn, as `kedge` does.
 - **If the agent isn't working, a steering message starts a turn at once.** AHP says to keep it until there's another turn. But then a message that arrives a moment after the end of a turn would wait until the user writes something else.
-- **A session has one chat.** Its title is always "Chat", because AHP has no action that changes the title of a chat. The session has the real title.
+- **A session has one chat with its agent.** Its title is always "Chat", because AHP has no action that changes the title of a chat. The session has the real title.
+- **Imported sessions can have more chats,** which can only be read. Their names have `/x-kedge-branch/` in them. Some sessions have hundreds, so the list of sessions leaves them out. The state of the session has them.
+- **An imported session may not be complete yet** when somebody opens it. Then `import.isComing` is set in its details, and the chat has its newest turns. Whatever a client wants gets its answer when the rest is there. Usually, nothing of what the client has changes then. If it does, for example because the last turn went on, the host sends `chat/truncated` and `chat/turnsLoaded`.
+- **A turn from another program can be unfinished,** mostly because that program is still at work on it. Nothing has failed, and nobody has stopped it, but AHP can only call it cancelled. So its last part is a system notification that says so, with the kind `unfinished`. A call that was still running then has the `end` `unfinished`.
 - **Files:** `resourceList`, `resourceResolve` and `resourceRead` work for everything that the user can open, except for Kedge's own folder. A device that may only watch gets nothing but the contents of sessions. Changing files is up to the agents.
 - **Large contents are left out** of the state: outputs of more than 2 KB, images and long arguments. Clients read them with `resourceRead` when somebody wants to see them.
 - **A client that asks for no limit** gets up to 64 MB of a chat, and the rest in pages.

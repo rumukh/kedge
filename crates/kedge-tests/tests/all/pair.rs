@@ -2,7 +2,6 @@
 //! do. Everything stays on this computer.
 
 use std::{
-    fs,
     future::pending,
     net::Ipv4Addr,
     pin::pin,
@@ -102,16 +101,20 @@ impl Pair {
 /// A device that others can only reach through the line. It has no host yet.
 pub async fn server() -> (Rig, Line) {
     let server = Rig::new();
+    let line = only_way_to(&server).await;
+    (server, line)
+}
+
+/// Counts for hosts that start after this.
+pub async fn only_way_to(server: &Rig) -> Line {
     let port = free_port();
     let line = Line::to(port).await;
-    let settings = json!({
+    server.set(&json!({
         "network_address": "127.0.0.1",
         "network_port": port,
         "network_announce": [line.address],
-    });
-    let file = server.place.folder.join("settings.json");
-    fs::write(file, settings.to_string()).unwrap();
-    (server, line)
+    }));
+    line
 }
 
 /// The host opens it a moment later, and once more after each restart. So it mustn't be one that the

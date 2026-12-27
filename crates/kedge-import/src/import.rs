@@ -34,14 +34,14 @@ use serde_json::{Value, json};
 use crate::{
     ImportError, Imported, Models, Progress, Source, What,
     convert::{About, Converter, Ending, Output, State},
-    copilot::Listed,
+    copilot::{self, Listed},
     journal::{Bookmark, Journal, JournalError, Line, Lines},
     names, words,
 };
 
 /// Counts the changes to the converter that make a difference. If it was a lower one, the session
 /// is imported from the start.
-pub(crate) const VERSION: u32 = 1;
+pub(crate) const VERSION: u32 = 2;
 
 /// How many records are written at once.
 const BATCH: usize = 200;
@@ -210,6 +210,13 @@ impl Task<'_> {
         let journal = Journal::find(&self.listed.place)?;
         for copy in newest.. {
             let id = SessionId(names::session_id(&self.listed.name, copy));
+            // This comes first, because nobody can import a session that's open in Kedge.
+            if let Some((info, has_news)) = self.gone_on(id, &journal, pace)? {
+                match has_news {
+                    true => continue,
+                    false => return Ok(unchanged(&info)),
+                }
+            }
             let import = self.store.import(id)?;
             let target = Target { id, copy };
             let Some(session) = import.session()? else {
@@ -228,8 +235,8 @@ impl Task<'_> {
             let model = match session.since(saved.last)? {
                 Since::Nothing => saved.model.clone(),
                 Since::Model(model) => Some(model),
-                Since::More if self.has_news(&saved, state, &journal, pace)? => continue,
-                Since::More => return target.unchanged(&session),
+                // The user has only just done that. The next attempt sees it at once.
+                Since::More => return Err(ImportError::Changing),
             };
             let before = Before {
                 info: session.info()?.ok_or(StoreError::NotFound)?,
@@ -238,9 +245,11 @@ impl Task<'_> {
             };
             // What's known is better than what couldn't be read this time.
             let listed = match Source::of(&before.info) {
-                Some(source) if self.listed.is_uncertain => {
-                    self.listed.with_known(source, &before.info)
-                }
+                Some(source) if self.listed.is_uncertain => Listed {
+                    changed: self.listed.changed,
+                    stamp: self.listed.stamp,
+                    ..Listed::known(self.listed.place.clone(), source, &before.info)
+                },
                 _ => self.listed.clone(),
             };
             let task = Task {
@@ -303,7 +312,7 @@ impl Task<'_> {
         let mut converter = self.converter(state);
         let mut writer = Writer::new(self.store, import, session);
         read_all(&mut lines, &mut converter, &mut writer, pace)?;
-        let is_same = known.is_some_and(|known| known.has_same_title(self.listed));
+        let is_same = known.is_some_and(|known| known.agrees_with(self.listed));
         // Without any news, only the stamp isn't the same. If it stayed as it is, somebody would
         // look into the log again and again.
         let what = match converter.state.events == events && is_same {
@@ -461,6 +470,31 @@ impl Task<'_> {
         Ok(import.add_branches(&kept)?)
     }
 
+    /// If the user has gone on with this session in Kedge, whether Copilot has anything new.
+    fn gone_on(
+        &self,
+        id: SessionId,
+        journal: &Journal,
+        pace: &mut Pace<'_>,
+    ) -> Result<Option<(SessionInfo, bool)>, ImportError> {
+        // If it can't be read, whoever wants to write to it finds out why.
+        let Ok(reader) = self.store.read(id) else {
+            return Ok(None);
+        };
+        let saved = reader.import_state()?.map(Saved::deserialize);
+        let saved = saved.and_then(Result::ok);
+        let Some(saved) = saved.filter(|saved| saved.version <= VERSION) else {
+            return Ok(None);
+        };
+        if reader.since(saved.last)? != Since::More {
+            return Ok(None);
+        }
+        let info = reader.info()?;
+        drop(reader);
+        let has_news = self.has_news(&saved, saved.state(), journal, pace)?;
+        Ok(Some((info, has_news)))
+    }
+
     /// Whether Copilot has anything new that the user would see.
     fn has_news(
         &self,
@@ -528,12 +562,15 @@ impl Task<'_> {
             branch.flush()?;
             branch.recording.resume()?;
             let tail = branch.recording.last()? + 1;
-            branch.recording.add(&ending.calls)?;
+            branch.recording.add(&ending.loose_ends)?;
             branch.recording.add(ending.end.as_slice())?;
             writer.main.recording.add_branch(&Branch {
                 id: about.id,
                 title: about.title.clone(),
-                origin: Origin::Agent { call: about.call },
+                origin: Origin::Agent {
+                    call: about.call,
+                    caller: about.caller,
+                },
                 created: about.created,
                 changed: talk.changed,
             })?;
@@ -560,7 +597,7 @@ impl Task<'_> {
         main.flush()?;
         let mut session = main.recording;
         let tail = session.last()? + 1;
-        session.add(&ending.calls)?;
+        session.add(&ending.loose_ends)?;
         let model = before.as_ref().and_then(|before| before.model.clone());
         let adopted = model.clone().unwrap_or_else(|| converter.model());
         let stretch = self.adopt(&session, &ending, adopted)?;
@@ -577,6 +614,9 @@ impl Task<'_> {
             name: self.listed.name.clone(),
             client: self.listed.client,
             title: self.listed.title.clone(),
+            is_archived: self.listed.is_archived,
+            project: self.listed.project.clone(),
+            is_chat: self.listed.is_chat,
             copy: target.copy,
             copy_of: self.listed.copy_of.clone(),
             changed: state.main.changed,
@@ -631,6 +671,10 @@ impl Task<'_> {
         if let Some(summary) = summary {
             adoption = adoption.with_summary(summary);
         }
+        let files = copilot::files_next_to(&self.listed.place);
+        if !files.is_empty() {
+            adoption = adoption.with_files(&self.listed.place.to_string_lossy(), &files);
+        }
         let is_cleared = summary.is_some_and(|summary| summary.starts_with(words::CLEARED));
         // It's added later, because it has to be the last record of the turn.
         if let Some(end) = &ending.end {
@@ -683,14 +727,12 @@ struct Target {
     copy: u32,
 }
 
-impl Target {
-    fn unchanged(&self, session: &Recording<'_>) -> Result<Imported, ImportError> {
-        let source = session.info()?.and_then(|info| Source::of(&info));
-        Ok(Imported {
-            session: self.id,
-            what: What::Unchanged,
-            totals: source.map(|source| source.totals).unwrap_or_default(),
-        })
+fn unchanged(info: &SessionInfo) -> Imported {
+    let source = Source::of(info);
+    Imported {
+        session: info.id,
+        what: What::Unchanged,
+        totals: source.map(|source| source.totals).unwrap_or_default(),
     }
 }
 

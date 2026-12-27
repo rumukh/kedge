@@ -1,5 +1,5 @@
 //! How long highlighting takes for files:
-//! `cargo run --release -p kedge-highlight --example speed -- src/main.rs script.ps1`
+//! `cargo run --release -p kedge-highlight --example highlight-speed -- src/main.rs script.ps1`
 
 use std::{env, error::Error, fs, time::Instant};
 

@@ -1,6 +1,10 @@
 //! Large content that clients fetch when they need it. Turns only have references to it.
 
-use std::fmt::Write;
+use std::{
+    fmt::{self, Write},
+    thread,
+    time::{Duration, Instant},
+};
 
 use ahp_types::{
     commands::{ContentEncoding, ResourceReadParams, ResourceReadResult},
@@ -15,32 +19,76 @@ use kedge_core::{
     message::Part,
 };
 use kedge_link::devices::Rights;
-use kedge_store::Store;
+use kedge_store::{Reader, Store, StoreError};
 use uuid::Uuid;
 
-use crate::{files, rpc::Fault};
+use crate::{files, host::Host, rpc::Fault};
 
 const SCHEME: &str = "x-kedge-content:/";
 
 const JSON: &str = "application/json";
 const TEXT: &str = "text/plain";
 
+/// A conversation on the disk.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Talk {
+    pub session: SessionId,
+    /// Missing if it's the one with the agent of the session, and not another one in there.
+    pub branch: Option<SessionId>,
+}
+
+impl Talk {
+    pub fn read(self, store: &Store) -> Result<Reader, StoreError> {
+        match self.branch {
+            Some(branch) => store.branch(self.session, branch),
+            None => store.read(self.session),
+        }
+    }
+
+    fn parse(text: &str) -> Option<Self> {
+        let id = |text: &str| Uuid::try_parse(text).ok().map(SessionId);
+        let (session, branch) = match text.split_once('.') {
+            Some((session, branch)) => (session, Some(id(branch)?)),
+            None => (text, None),
+        };
+        let session = id(session)?;
+        Some(Self { session, branch })
+    }
+}
+
+impl From<SessionId> for Talk {
+    fn from(session: SessionId) -> Self {
+        let branch = None;
+        Self { session, branch }
+    }
+}
+
+impl fmt::Display for Talk {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.session)?;
+        match self.branch {
+            Some(branch) => write!(f, ".{branch}"),
+            None => Ok(()),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Content {
     /// The arguments of a call. They're with the turn, so it takes both to find them.
     Input {
-        session: SessionId,
+        talk: Talk,
         turn: PromptId,
         call: ExecutionId,
     },
     /// What a call has told the model.
     Output {
-        session: SessionId,
+        talk: Talk,
         call: ExecutionId,
     },
     /// What a call has for the user interface, as JSON.
     Details {
-        session: SessionId,
+        talk: Talk,
         call: ExecutionId,
     },
     Blob(BlobId),
@@ -49,13 +97,9 @@ pub enum Content {
 impl Content {
     pub fn uri(&self) -> Uri {
         match self {
-            Self::Input {
-                session,
-                turn,
-                call,
-            } => format!("{SCHEME}input/{session}/{turn}/{call}"),
-            Self::Output { session, call } => format!("{SCHEME}output/{session}/{call}"),
-            Self::Details { session, call } => format!("{SCHEME}details/{session}/{call}"),
+            Self::Input { talk, turn, call } => format!("{SCHEME}input/{talk}/{turn}/{call}"),
+            Self::Output { talk, call } => format!("{SCHEME}output/{talk}/{call}"),
+            Self::Details { talk, call } => format!("{SCHEME}details/{talk}/{call}"),
             Self::Blob(id) => format!("{SCHEME}blob/{id}"),
         }
     }
@@ -64,17 +108,17 @@ impl Content {
         let parts: Vec<&str> = uri.strip_prefix(SCHEME)?.split('/').collect();
         let id = |text: &str| Uuid::try_parse(text).ok();
         Some(match parts[..] {
-            ["input", session, turn, call] => Self::Input {
-                session: SessionId(id(session)?),
+            ["input", talk, turn, call] => Self::Input {
+                talk: Talk::parse(talk)?,
                 turn: PromptId(id(turn)?),
                 call: ExecutionId(id(call)?),
             },
-            ["output", session, call] => Self::Output {
-                session: SessionId(id(session)?),
+            ["output", talk, call] => Self::Output {
+                talk: Talk::parse(talk)?,
                 call: ExecutionId(id(call)?),
             },
-            ["details", session, call] => Self::Details {
-                session: SessionId(id(session)?),
+            ["details", talk, call] => Self::Details {
+                talk: Talk::parse(talk)?,
                 call: ExecutionId(id(call)?),
             },
             ["blob", id] => Self::Blob(BlobId(id.to_owned())),
@@ -82,19 +126,24 @@ impl Content {
         })
     }
 
+    /// The session that has it. `None` if it could be any.
+    pub fn session(&self) -> Option<SessionId> {
+        match self {
+            Self::Input { talk, .. } | Self::Output { talk, .. } | Self::Details { talk, .. } => {
+                Some(talk.session)
+            }
+            Self::Blob(_) => None,
+        }
+    }
+
     /// The content and its type. Blocks.
     fn read(&self, store: &Store) -> Result<(Vec<u8>, String), Fault> {
         let gone = || Fault::new(code::NOT_FOUND, "This content doesn't exist any more.");
-        let result = |session: &SessionId, call: &ExecutionId| {
-            store.read(*session)?.call(*call)?.ok_or_else(gone)
-        };
+        let result =
+            |talk: &Talk, call: &ExecutionId| talk.read(store)?.call(*call)?.ok_or_else(gone);
         match self {
-            Self::Input {
-                session,
-                turn,
-                call,
-            } => {
-                let turn = store.read(*session)?.turn(*turn)?.ok_or_else(gone)?;
+            Self::Input { talk, turn, call } => {
+                let turn = talk.read(store)?.turn(*turn)?.ok_or_else(gone)?;
                 let arguments = turn.items.into_iter().find_map(|item| match item {
                     Item::Call(found) if found.id == *call => Some(found.arguments),
                     _ => None,
@@ -102,9 +151,9 @@ impl Content {
                 let arguments = arguments.ok_or_else(gone)?;
                 Ok((arguments.into_bytes(), JSON.into()))
             }
-            Self::Output { session, call } => {
+            Self::Output { talk, call } => {
                 let mut text = String::new();
-                for part in result(session, call)?.parts {
+                for part in result(talk, call)?.parts {
                     if !text.is_empty() {
                         text.push('\n');
                     }
@@ -117,8 +166,8 @@ impl Content {
                 }
                 Ok((text.into_bytes(), TEXT.into()))
             }
-            Self::Details { session, call } => {
-                let details = result(session, call)?.details;
+            Self::Details { talk, call } => {
+                let details = result(talk, call)?.details;
                 Ok((details.to_string().into_bytes(), JSON.into()))
             }
             Self::Blob(id) => {
@@ -133,20 +182,32 @@ impl Content {
     }
 }
 
+/// How long somebody waits for an image that an import may still bring.
+const LONGEST_WAIT: Duration = Duration::from_secs(30);
+
 /// Answers AHP's `resourceRead`. Blocks.
 pub fn read(
-    store: &Store,
+    host: &Host,
     params: &ResourceReadParams,
     rights: Rights,
 ) -> Result<ResourceReadResult, Fault> {
     let Some(content) = Content::parse(&params.uri) else {
         if rights == Rights::Full {
-            return files::read(store.folder(), params);
+            return files::read(host.store.folder(), params);
         }
         let message = "This device may only see what belongs to a session.";
         return Err(Fault::new(code::PERMISSION_DENIED, message));
     };
-    let (bytes, content_type) = content.read(store)?;
+    let start = Instant::now();
+    let (bytes, content_type) = loop {
+        let is_coming = || content.session().is_none() && host.imports.is_any_coming();
+        match content.read(&host.store) {
+            Err(_) if is_coming() && start.elapsed() < LONGEST_WAIT => {
+                thread::sleep(Duration::from_millis(50));
+            }
+            read => break read?,
+        }
+    };
     let size = bytes.len() as u64;
     let (start, length) = Range::of(params)?.within(size);
     // Both fit, because all of it is in the memory.
@@ -236,18 +297,21 @@ mod tests {
     #[test]
     fn a_reference_leads_back_to_its_content() {
         let (session, call) = (SessionId::new(), ExecutionId::new());
-        let all = [
-            Content::Input {
-                session,
-                turn: PromptId::new(),
-                call,
-            },
-            Content::Output { session, call },
-            Content::Details { session, call },
-            Content::Blob(BlobId("ab12".into())),
-        ];
-        for content in all {
-            assert_eq!(Content::parse(&content.uri()), Some(content));
+        let branch = Talk {
+            session,
+            branch: Some(SessionId::new()),
+        };
+        for talk in [session.into(), branch] {
+            let turn = PromptId::new();
+            let all = [
+                Content::Input { talk, turn, call },
+                Content::Output { talk, call },
+                Content::Details { talk, call },
+                Content::Blob(BlobId("ab12".into())),
+            ];
+            for content in all {
+                assert_eq!(Content::parse(&content.uri()), Some(content));
+            }
         }
         for uri in ["file:///etc/passwd", "x-kedge-content:/output/1/2", SCHEME] {
             assert_eq!(Content::parse(uri), None, "{uri}");

@@ -17,7 +17,8 @@
 //! | An image | A blob |
 //!
 //! Copilot has no event for the end of a turn. It only shows in hindsight, when the next one
-//! starts. So a turn stays open here, and [`Converter::ending`] says how it would end now.
+//! starts. So a turn stays open here, and [`Converter::ending`] says how it would end now. If the
+//! agent wasn't done, nothing has failed: usually it's still at work.
 //!
 //! The order of the lines is what counts. Every event also names the one before it. That looks like
 //! a tree with thousands of branches, but it only means that something was written in between.
@@ -131,8 +132,10 @@ pub(crate) struct Talk {
 pub(crate) struct About {
     pub id: SessionId,
     pub title: String,
-    /// The call that started it.
+    /// The call that started it, and the sub-agent that has made it, if it wasn't the main one.
     pub call: Option<ExecutionId>,
+    #[serde(default)]
+    pub caller: Option<SessionId>,
     pub created: Timestamp,
     /// What it was told to do. Older versions of Copilot only have that in the call.
     #[serde(default)]
@@ -169,8 +172,8 @@ struct Call {
 /// they aren't true any more.
 #[derive(Debug, Default)]
 pub(crate) struct Ending {
-    /// For the calls that have no result.
-    pub calls: Vec<Entry>,
+    /// For the calls that have no result, and for the turn if it's unfinished.
+    pub loose_ends: Vec<Entry>,
     pub turn: Option<(PromptId, Timestamp)>,
     /// The end of the turn.
     pub end: Option<Entry>,
@@ -326,12 +329,15 @@ impl<'a> Converter<'a> {
             return;
         };
         let call = started.tool_call_id.and_then(|call| self.find_call(&call));
-        let (call, task) = call.map(|call| (call.id, call.task.clone())).unzip();
+        let call = call.map(|(call, caller)| (call.id, call.task.clone(), caller));
         self.know_agent(&agent, event.at);
         let talk = self.state.agents.entry(agent).or_default();
         if let Some(about) = &mut talk.about {
-            about.call = call.or(about.call);
-            about.task = task.flatten().or(about.task.take());
+            if let Some((call, task, caller)) = call {
+                about.call = Some(call);
+                about.caller = caller;
+                about.task = task.or(about.task.take());
+            }
             let names = [
                 started.agent_description,
                 started.agent_display_name,
@@ -355,19 +361,24 @@ impl<'a> Converter<'a> {
         let about = About {
             id: SessionId(self.names.id(at, "agent", agent)),
             title: words::AGENT.into(),
-            call: call.map(|call| call.id),
+            call: call.map(|(call, _)| call.id),
+            caller: call.and_then(|(_, caller)| caller),
             created: at,
-            task: call.and_then(|call| call.task.clone()),
+            task: call.and_then(|(call, _)| call.task.clone()),
         };
         let talk = self.state.agents.entry(agent.to_owned()).or_default();
         talk.about = Some(about);
         self.state.totals.agents += 1;
     }
 
-    fn find_call(&self, call: &str) -> Option<&Call> {
+    /// The call, and the sub-agent that has made it.
+    fn find_call(&self, call: &str) -> Option<(&Call, Option<SessionId>)> {
         let talks = [&self.state.main].into_iter();
         let mut talks = talks.chain(self.state.agents.values());
-        talks.find_map(|talk| talk.calls.get(call))
+        talks.find_map(|talk| {
+            let caller = talk.about.as_ref().map(|about| about.id);
+            Some((talk.calls.get(call)?, caller))
+        })
     }
 
     fn take_asset(
@@ -437,9 +448,15 @@ impl Talk {
             return Ending::default();
         };
         let end = turn.end(None);
+        let note = turn.unfinished(&end);
+        let is_at_work = note.is_some() && !turn.is_interrupted;
         let calls = self.calls.values().filter(|call| !call.has_ended);
+        let calls = calls.map(|call| match is_at_work {
+            true => no_result(call, turn.changed, CallEnd::Unfinished, words::RUNNING_CALL),
+            false => lost(call, turn.changed, &end),
+        });
         Ending {
-            calls: calls.map(|call| lost(call, turn.changed, &end)).collect(),
+            loose_ends: calls.chain(note).collect(),
             turn: Some((turn.id, turn.started)),
             end: Some(Entry {
                 at: turn.changed,
@@ -468,18 +485,25 @@ impl Turn {
             (None, _) if self.is_done => TurnEnd::Completed,
             // Copilot doesn't say that the user steers if the agent only waited for an answer.
             (None, Some(_)) if !self.is_interrupted => TurnEnd::Steered,
-            (None, Some(_)) => failed(words::INTERRUPTED),
-            (None, None) if self.is_interrupted => failed(words::INTERRUPTED),
-            (None, None) => failed(words::UNFINISHED),
+            (None, _) => TurnEnd::Unfinished,
         }
     }
-}
 
-fn failed(message: &str) -> TurnEnd {
-    TurnEnd::Failed(Failure {
-        kind: FailureKind::Other,
-        message: message.into(),
-    })
+    /// Says why there's no more of it, if it ends like that.
+    fn unfinished(&self, end: &TurnEnd) -> Option<Entry> {
+        let text = match self.is_interrupted {
+            true => words::INTERRUPTED,
+            false => words::STILL_WORKING,
+        };
+        (*end == TurnEnd::Unfinished).then(|| Entry {
+            at: self.changed,
+            record: Record::Noted {
+                prompt: None,
+                message: note(text),
+                why: NoteReason::Unfinished,
+            },
+        })
+    }
 }
 
 /// The end of a call that never got a result.
@@ -488,6 +512,10 @@ fn lost(call: &Call, at: Timestamp, end: &TurnEnd) -> Entry {
         TurnEnd::Stopped => (CallEnd::Cancelled, words::STOPPED_CALL),
         _ => (CallEnd::Unknown, words::LOST_CALL),
     };
+    no_result(call, at, end, text)
+}
+
+fn no_result(call: &Call, at: Timestamp, end: CallEnd, text: &str) -> Entry {
     Entry {
         at,
         record: Record::CallEnded(CallEnded {
@@ -545,6 +573,22 @@ pub(crate) fn starts_turn(event: &Event<'_>) -> bool {
         && matches!(Sender::of(&event.data()), Sender::User | Sender::Other(..))
 }
 
+/// Whether an event says which model the main conversation goes on with, and how hard it thinks.
+pub(crate) fn chooses_model(event: &Event<'_>) -> bool {
+    let (model, _) = chosen_by(event);
+    event.agent.is_none() && model.is_some_and(|model| !model.is_empty())
+}
+
+/// For the start of a session and a change of its model.
+fn chosen_by(event: &Event<'_>) -> (Option<String>, Option<String>) {
+    if event.kind == "session.model_change" {
+        let change: event::ModelChange = event.data();
+        return (change.new_model, change.reasoning_effort);
+    }
+    let start: event::Start = event.data();
+    (start.selected_model, start.reasoning_effort)
+}
+
 /// Everything that's needed to take an event of one agent.
 struct Speaker<'a, O> {
     talk: &'a mut Talk,
@@ -564,13 +608,9 @@ struct Speaker<'a, O> {
 impl<O: Output> Speaker<'_, O> {
     fn take(&mut self, event: &Event<'_>) -> Result<(), ImportError> {
         match &*event.kind {
-            "session.start" | "session.resume" => {
-                let start: event::Start = event.data();
-                self.choose_model(start.selected_model, start.reasoning_effort)
-            }
-            "session.model_change" => {
-                let change: event::ModelChange = event.data();
-                self.choose_model(change.new_model, change.reasoning_effort)
+            "session.start" | "session.resume" | "session.model_change" => {
+                let (model, effort) = chosen_by(event);
+                self.choose_model(model, effort)
             }
             "user.message" => self.take_message(event.data()),
             "assistant.message" => self.take_reply(event.data()),
@@ -761,6 +801,9 @@ impl<O: Output> Speaker<'_, O> {
             if !call.has_ended {
                 self.lose_call(&call, turn.changed, &end)?;
             }
+        }
+        if let Some(Entry { at, record }) = turn.unfinished(&end) {
+            self.add(at, record)?;
         }
         self.add(turn.changed, Record::TurnEnded { turn: turn.id, end })
     }

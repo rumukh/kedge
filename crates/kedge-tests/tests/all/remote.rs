@@ -21,6 +21,8 @@ use serde_json::{Value, json};
 
 use crate::{
     cli::{Done, end, start},
+    copilot::Copilot,
+    imports::{ask_an_agent, new_log},
     pair::{self, Pair, Weather},
     raw::Raw,
     rig::{Follower, Rig, eventually, is_complete, text, turn_started},
@@ -244,6 +246,44 @@ async fn every_command_works_for_another_device() {
     assert!(gone.err.contains("Can't reach server"), "{gone:?}");
 }
 
+/// Nothing is special about the sessions of Copilot there, nor about what their sub-agents did.
+#[tokio::test(flavor = "multi_thread")]
+async fn imported_sessions_work_from_another_device() {
+    let copilot = Copilot::new();
+    let server = Rig::with_copilot(copilot.home());
+    let line = pair::only_way_to(&server).await;
+    let mut log = new_log(&copilot, &server, 1);
+    ask_an_agent(&mut log);
+    log.prompt("Thanks");
+    server.start_host();
+    let pair = Pair::between(server, line, Rights::ViewOnly).await;
+    let kedge = |arguments: &[&str]| run(&mut pair.kedge(arguments));
+    let fine = |arguments: &[&str]| fine(&mut pair.kedge(arguments));
+
+    let agents = fine(&["agents", "Session 1"]);
+    assert!(agents.ends_with("  The one who looks\n"), "{agents}");
+    let shown = fine(&["show", "Session 1", "--agent", "looks"]);
+    assert!(shown.starts_with("> Look.\n"), "{shown}");
+    let folder = pair.server.project().join("other");
+    std::fs::create_dir(&folder).unwrap();
+    let folder = files::real_path(&folder).unwrap();
+    let to_other = ["move", "Session 1", folder.to_str().unwrap()];
+    for forbidden in [&to_other[..], &["import"]] {
+        let refused = kedge(forbidden);
+        assert!(refused.err.contains("may only watch"), "{refused:?}");
+    }
+
+    let laptop = pair.laptop_id();
+    let allow = ["devices", "rights", laptop.as_str(), "full"];
+    self::fine(&mut pair.server.kedge(&allow));
+    let report = fine(&["import"]);
+    assert!(report.starts_with("1 session of Copilot."), "{report}");
+    let moved = format!("The agent works in {} now.\n", folder.display());
+    assert_eq!(fine(&to_other), moved);
+    let answer = fine(&["prompt", "Session 1", "Go on"]);
+    assert_eq!(answer, "Deterministic echo: Go on\n\n");
+}
+
 /// A script can be quick, and it can do several things at once. That mustn't look like somebody who
 /// tries to break in.
 #[tokio::test(flavor = "multi_thread")]
@@ -266,7 +306,7 @@ async fn many_commands_in_a_row_all_get_through() {
 }
 
 /// Everything that somebody can ask a host for, except for what those who only watch may do.
-const FORBIDDEN: [&str; 17] = [
+const FORBIDDEN: [&str; 19] = [
     "createSession",
     "disposeSession",
     "resolveSessionConfig",
@@ -274,6 +314,8 @@ const FORBIDDEN: [&str; 17] = [
     "resourceResolve",
     extension::DISPATCH,
     extension::FIND_FILES,
+    extension::IMPORT,
+    extension::MOVE_SESSION,
     extension::SIGN_IN,
     extension::SIGN_OUT,
     extension::STOP_HOST,

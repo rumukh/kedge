@@ -172,25 +172,20 @@ fn run(
     let parts = parts(place, &store).map_err(Problem::Other)?;
     let remembered = Remembered::open(&place.folder).map_err(Problem::Other)?;
     let stop = CancellationToken::new();
-    let work_here = work.handle().clone();
-    let devices = Devices::open(&place.folder, work_here.clone(), stop.clone());
+    let devices = Devices::open(&place.folder, work.handle().clone(), stop.clone());
     let devices = devices.map_err(Problem::Other)?;
     let websocket_port = settings.websocket_port;
-    let host = Host::new(
-        store,
-        settings,
-        remembered,
-        devices,
-        parts,
-        work_here,
-        stop.clone(),
-    )?;
+    let ends = (work.handle().clone(), stop.clone());
+    let folder = &place.folder;
+    let host = Host::new(folder, settings, store, remembered, devices, parts, ends)?;
     let host = Arc::new(host);
     let listener = front.block_on(Listener::bind(&place.pipe));
     let listener = listener.map_err(|error| {
         let pipe = place.pipe.display();
         Problem::Other(format!("Can't open {pipe} for clients: {error}."))
     })?;
+    // Before any client can ask for something that's in there.
+    host.imports.start(&host);
     front.block_on(async {
         tokio::spawn(listen(host.clone(), listener));
         tracing::info!(
@@ -219,7 +214,10 @@ fn run(
         host.sessions.tell_all(|| Job::Stop);
         let waiting = {
             let host = host.clone();
-            work.spawn_blocking(move || host.sessions.wait_until_empty(LONGEST_END))
+            work.spawn_blocking(move || {
+                host.imports.stop();
+                host.sessions.wait_until_empty(LONGEST_END)
+            })
         };
         if !waiting.await.unwrap_or(false) {
             tracing::warn!("the host ends although some sessions haven't stopped");

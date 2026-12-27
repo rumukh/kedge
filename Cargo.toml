@@ -13,6 +13,7 @@ publish = false
 
 [workspace.lints.rust]
 unsafe_code = "deny"
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kedge_look)"] }
 
 [workspace.dependencies]
 kedge-cli = { path = "crates/kedge-cli" }
@@ -37,12 +38,15 @@ bytes = "1"
 clap = { version = "4.6", features = ["derive"] }
 flate2 = "1"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
+# Later versions of the two have to be tried first, see docs/gates/typing-streaming.md.
+gpui = "=0.3.0"
+gpui-kit = { version = "=1.1.0", default-features = false, features = ["component", "gpui-pre"] }
 if-addrs = "0.16"
 ignore = "0.4.35"
-gpui-kit = { version = "=1.1.0", default-features = false, features = ["component", "gpui-pre"] }
 jiff = { version = "0.2", default-features = false, features = ["std", "tz-system", "tzdb-bundle-platform", "tzdb-zoneinfo"] }
 memchr = "2"
 portable-pty = "0.9"
+pulldown-cmark = { version = "0.13", default-features = false }
 reqwest = { version = "0.13", default-features = false }
 rusqlite = { version = "0.44", features = ["backup", "bundled"] }
 rustix = { version = "1", default-features = false, features = ["std"] }
@@ -54,6 +58,7 @@ serde = { version = "1", features = ["derive", "rc"] }
 # Kedge has to do the same thing on every system, and with and without a window.
 serde_json = { version = "1", features = ["preserve_order", "raw_value"] }
 sha2 = "0.11"
+similar = "3.3"
 socket2 = "0.6"
 tar = { version = "0.4", default-features = false }
 tempfile = "3"
@@ -64,6 +69,8 @@ tokio-tungstenite = { version = "0.30", default-features = false, features = ["h
 tokio-util = "0.7"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false }
+unicode-segmentation = "1"
+url = "2"
 uuid = { version = "1", features = ["serde", "v7"] }
 vt100 = "0.18"
 windows-sys = "0.101"

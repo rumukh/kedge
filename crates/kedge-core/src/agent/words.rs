@@ -2,6 +2,8 @@
 //!
 //! Changing a text is safe. What was already sent is saved word for word and stays as it was.
 
+use std::path::Path;
+
 use crate::message::{Author, Part, UserMessage};
 
 pub(super) fn note(text: impl Into<String>) -> UserMessage {
@@ -87,6 +89,15 @@ pub(super) const REFUSED: &str = "You declined to go on here. What you had got l
 
 pub(super) const OUTPUT_REFUSED: &str = "[Removed, because you declined to go on after this.]";
 
+pub(super) fn moved(from: &Path, to: &Path) -> String {
+    format!(
+        "The user has moved this session from {} to {}. Your commands and relative paths start \
+         there now. What you know about files in the old folder may be different in the new one.",
+        from.display(),
+        to.display()
+    )
+}
+
 pub(super) const NO_IMAGES: &str = "[An image. You can't see images.]";
 
 pub(super) const IMAGE_CLEARED: &str = "[An image was here. It was cleared to save space.]";
@@ -150,10 +161,11 @@ pub(super) fn adopted(
     summary: Option<&str>,
     is_cut: bool,
     has_prompts: bool,
+    files: &str,
 ) -> String {
     let mut text = format!(
         "This conversation began in {from}, and now it goes on in Kedge. You're the same agent, but \
-         your tools are different ones. Notes like this one say what the old tools did."
+         your tools are different ones. Notes like this one say what the old tools did.{files}"
     );
     if has_prompts {
         text += " The prompts before this message are older ones, in the user's own words.";
@@ -180,23 +192,32 @@ pub(super) fn adopted(
     text
 }
 
+pub(super) fn adopted_files(from: &str, folder: &str, names: &[&str]) -> String {
+    format!(
+        " {from} still keeps files that belong to this conversation in the folder {folder}: {}. \
+         Read them if you need them, but don't change anything in there.",
+        names.join(", ")
+    )
+}
+
 pub(super) fn adopted_calls(from: &str, calls: &str) -> String {
     format!("What the tools of {from} did next:\n\n{}", calls.trim_end())
 }
 
-/// One of the most recent calls.
+/// One of the most recent calls. `has_failed` is `None` if it has no result.
 pub(super) fn adopted_call(
     title: &str,
     tool: &str,
     arguments: &str,
     output: &str,
-    is_error: bool,
+    has_failed: Option<bool>,
 ) -> String {
-    let result = match (output, is_error) {
-        ("", true) => "It failed.".to_owned(),
-        ("", false) => "It returned nothing.".to_owned(),
-        (output, true) => format!("It failed:\n{output}"),
-        (output, false) => format!("It returned:\n{output}"),
+    let result = match (output, has_failed) {
+        ("", Some(true)) => "It failed.".to_owned(),
+        ("", Some(false)) => "It returned nothing.".to_owned(),
+        (output, Some(true)) => format!("It failed:\n{output}"),
+        (output, Some(false)) => format!("It returned:\n{output}"),
+        (output, None) => output.to_owned(),
     };
     format!("- {title}\n`{tool}` with {arguments}\n{result}\n\n")
 }

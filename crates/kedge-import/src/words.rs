@@ -1,5 +1,7 @@
 //! Everything that the import itself says to users and models.
 
+use crate::Totals;
+
 /// The name of the program that all of this comes from.
 pub(crate) const COPILOT: &str = "GitHub Copilot";
 
@@ -47,12 +49,8 @@ pub(crate) fn sender(kind: &str, name: Option<&str>) -> String {
 pub(crate) const BEGINNING_MISSING: &str =
     "The beginning of this turn follows when the import is done.";
 
-pub(crate) fn rest_missing(bytes: usize) -> String {
-    format!(
-        "\n[… {} KB more follow when the import is done …]",
-        bytes.div_ceil(1000)
-    )
-}
+/// The same for its middle.
+pub(crate) const MIDDLE_MISSING: &str = "The middle of this turn follows when the import is done.";
 
 /// The name of a sub-agent that nobody has named.
 pub(crate) const AGENT: &str = "Sub-agent";
@@ -65,9 +63,12 @@ pub(crate) const EMPTY: &str = "(An empty message.)";
 
 pub(crate) const INTERRUPTED: &str = "Copilot was closed while the agent was working on this.";
 
-pub(crate) const UNFINISHED: &str = "The agent wasn't done yet when this was imported.";
+pub(crate) const STILL_WORKING: &str = "The agent was still working on this in Copilot when Kedge \
+     looked. Whatever it did after that is missing here.";
 
 pub(crate) const STOPPED_CALL: &str = "The user stopped this before it was finished.";
+
+pub(crate) const RUNNING_CALL: &str = "This was still running in Copilot when Kedge looked.";
 
 pub(crate) const LOST_CALL: &str = "Outcome unknown: Copilot has no result for this. It may have \
      been done completely, partly or not at all.";
@@ -75,6 +76,35 @@ pub(crate) const LOST_CALL: &str = "Outcome unknown: Copilot has no result for t
 pub(crate) const NO_OUTPUT: &str = "(No output.)";
 
 pub(crate) const MISSING_IMAGE: &str = "[An image was here, but Copilot hasn't kept it.]";
+
+pub(crate) fn missing(totals: &Totals) -> Option<String> {
+    let parts = [
+        (
+            totals.images_missing,
+            "an image that Copilot hasn't kept",
+            "images that Copilot hasn't kept",
+        ),
+        (
+            totals.unreadable,
+            "an entry that can't be read",
+            "entries that can't be read",
+        ),
+        (
+            totals.surprises,
+            "a detail that Kedge doesn't know",
+            "details that Kedge doesn't know",
+        ),
+    ];
+    let parts = parts
+        .into_iter()
+        .filter_map(|(count, one, more)| match count {
+            0 => None,
+            1 => Some(one.to_owned()),
+            count => Some(format!("{count} {more}")),
+        });
+    let parts: Vec<String> = parts.collect();
+    (!parts.is_empty()).then(|| format!("Missing: {}.", parts.join(", ")))
+}
 
 /// What Copilot has put into the conversation without showing it to the user. For the list of
 /// what's left out.

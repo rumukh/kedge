@@ -1,7 +1,10 @@
 //! What must always hold. This looks only at the saved log, at what goes to the model and the
 //! tools, and at what clients are told, never at the inside of an agent.
 
-use std::collections::{HashMap, HashSet};
+use std::{
+    collections::{HashMap, HashSet},
+    path::Path,
+};
 
 use kedge_core::{
     agent::{
@@ -170,6 +173,10 @@ impl Checks {
                 self.stretches += 1;
                 self.counts.stretches += 1;
                 self.counts.summaries += usize::from(stretch.summary.is_some());
+                if self.turn.is_none() {
+                    // The session has moved, so the tools start over.
+                    self.tool_states.clear();
+                }
             }
             Record::Replied { reply, calls, .. } => {
                 self.all_calls_have_ended();
@@ -241,6 +248,12 @@ impl Checks {
             | Record::StopWanted { .. }
             | Record::CutShort { .. } => {}
         }
+    }
+
+    pub fn has_moved(&self, folder: &Path) -> bool {
+        let words = format!(" to {}. ", folder.display());
+        let mut accepted = self.accepted.values();
+        accepted.any(|prompt| text_of(&prompt.message).contains(&words))
     }
 
     fn starts(&mut self, prompt: PromptId) {

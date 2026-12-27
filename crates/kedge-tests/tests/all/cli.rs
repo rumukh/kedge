@@ -10,7 +10,11 @@ use std::{
 use kedge_tests::script::{self, Failure, Step, call, prompt, say};
 use serde_json::{Value, json};
 
-use crate::rig::{Rig, wait_until};
+use crate::{
+    copilot::Copilot,
+    imports::{ONLY_WHEN_OPENED, ask_an_agent, new_log},
+    rig::{Rig, wait_until},
+};
 
 /// What a run of `kedge` has left behind.
 #[derive(Debug)]
@@ -419,6 +423,7 @@ fn agents_cant_widen_what_they_may_do() {
         &["trust"][..],
         &["approve", &session, "--call", &call],
         &["wait", &session, "--yes"],
+        &["move", &session, "."],
         &["sign-in"],
         &["sign-out"],
     ] {
@@ -597,6 +602,162 @@ fn sessions_can_be_found_shown_and_deleted() {
 
     fine(&rig, &["delete", &first, &second]);
     assert_eq!(fine(&rig, &["list"]), "");
+}
+
+/// Sessions of Copilot are in the list like all others, but they don't get in the way.
+#[test]
+fn sessions_of_copilot_can_be_told_apart() {
+    let copilot = Copilot::new();
+    let rig = Rig::with_copilot(copilot.home());
+    let mut logs = [1, 2, 3].map(|number| new_log(&copilot, &rig, number));
+    logs.iter_mut().for_each(|log| log.prompt("Hi"));
+    let sql = format!(
+        "INSERT INTO sessions VALUES ('{}', 'Old', '2026-01-01T00:00:00Z')",
+        logs[2].id
+    );
+    copilot.database().execute_batch(&sql).unwrap();
+
+    let list = kedge(&rig, &["list"]);
+    let is_marked = |line: &str| line.ends_with(", from the Copilot CLI)");
+    assert_eq!(list.out.lines().filter(|line| is_marked(line)).count(), 2);
+    assert_eq!(list.out.lines().count(), 2);
+    assert!(list.err.contains("archived: 1."), "{list:?}");
+    let all = fine(&rig, &["list", "--archived"]);
+    let archived = all.lines().find(|line| line.contains("Old")).unwrap();
+    assert!(archived.ends_with(", from the Copilot CLI, archived)"));
+    assert_eq!(all.lines().count(), 3);
+    assert_eq!(json(&rig, &["status"])["sessions"]["fromCopilot"], 3);
+
+    // Nobody is taken into one of them without asking for it.
+    let done = talk(&rig, &[], &["Hello"]);
+    assert_eq!(done.code, 0, "{done:?}");
+    assert!(
+        done.err.contains("Copilot has 2 in this folder."),
+        "{done:?}"
+    );
+    assert!(done.out.ends_with("Deterministic echo: Hello\n\n"));
+    let own = json(&rig, &["show", "last"])["session"].take();
+    let own = own.as_str().unwrap();
+    let count = |from: &str| fine(&rig, &["list", "--from", from]).lines().count();
+    assert_eq!([count("kedge"), count("copilot")], [1, 2]);
+
+    fine(&rig, &["archive", own]);
+    assert_eq!([count("kedge"), count("copilot")], [0, 2]);
+    fine(&rig, &["unarchive", own]);
+    assert_eq!([count("kedge"), count("copilot")], [1, 2]);
+
+    // The next time, it's the one of Kedge, whatever is newer.
+    let done = talk(&rig, &[], &["Hello again"]);
+    assert!(done.out.contains("> Hello\n"), "{done:?}");
+    assert_eq!(count("kedge"), 1);
+}
+
+#[test]
+fn a_session_goes_on_with_another_model_in_another_folder() {
+    let copilot = Copilot::new();
+    let rig = Rig::with_copilot(copilot.home());
+    let mut log = new_log(&copilot, &rig, 1);
+    let gone = rig.project().join("gone");
+    let about = format!("cwd: {}\nname: Old\n", gone.display());
+    std::fs::write(log.folder.join("workspace.yaml"), about).unwrap();
+    log.add("session.model_change", json!({ "newModel": "retired" }));
+    log.model = "retired";
+    log.prompt("Hi");
+    log.reply("Hello.");
+    assert_eq!(fine(&rig, &["show", "old"]), "> Hi\n\nHello.\n\n");
+    let refused = kedge(&rig, &["prompt", "old", "Go on"]);
+    assert_eq!(refused.code, 1);
+    for hint in [
+        "! Its model retired doesn't exist any more. `--model` chooses another one.\n",
+        "! Its folder doesn't exist any more. `kedge move` chooses another one.\n",
+        "\"retired\", doesn't exist any more. Choose another one first.\n",
+    ] {
+        assert!(refused.err.contains(hint), "{refused:?}");
+    }
+
+    let gone = gone.to_str().unwrap();
+    assert_eq!(kedge(&rig, &["move", "old", gone]).code, 1);
+    let folder = kedge_link::files::real_path(&rig.project()).unwrap();
+    let folder = folder.to_str().unwrap();
+    let moved = fine(&rig, &["move", "old", "."]);
+    assert_eq!(moved, format!("The agent works in {folder} now.\n"));
+    let done = kedge(&rig, &["prompt", "old", "--model", "small", "Go on"]);
+    assert_eq!(done.out, "Deterministic echo: Go on\n\n", "{done:?}");
+    let done = kedge(&rig, &["prompt", "old", "And on"]);
+    assert_eq!((done.code, &*done.err), (0, ""));
+    assert!(fine(&rig, &["list"]).contains(folder));
+
+    // The same in a conversation.
+    let other = rig.project().join("other");
+    std::fs::create_dir(&other).unwrap();
+    let done = talk(&rig, &["open", "old"], &["/move other", "/move nowhere"]);
+    let moved = format!(
+        "The agent works in {folder}{}other now.\n",
+        std::path::MAIN_SEPARATOR
+    );
+    assert!(done.out.contains(&moved), "{done:?}");
+    assert!(
+        done.out.contains("! There's no folder nowhere."),
+        "{done:?}"
+    );
+}
+
+#[test]
+fn the_work_of_sub_agents_can_be_read() {
+    let copilot = Copilot::new();
+    let rig = Rig::with_copilot(copilot.home());
+    let mut log = new_log(&copilot, &rig, 1);
+    ask_an_agent(&mut log);
+    log.prompt("Thanks");
+    let agents = fine(&rig, &["agents", "Session 1"]);
+    assert!(agents.starts_with("  1. "), "{agents}");
+    assert!(agents.ends_with("  The one who looks\n"), "{agents}");
+    let expected = "> Look.\n\nI'll look.\n\n- Read a\nI see.\n\n";
+    for agent in ["1", "looks"] {
+        let shown = fine(&rig, &["show", "Session 1", "--agent", agent]);
+        assert_eq!(shown, expected);
+    }
+    let lines = ["/agents", "/agent 1", "/agent 2"];
+    let done = talk(&rig, &["open", "Session 1"], &lines);
+    let last = done.out.split("> Look.\n").last().unwrap();
+    assert!(done.out.contains(&agents), "{done:?}");
+    assert!(last.contains("I see.\n"), "{done:?}");
+    assert!(
+        last.contains("that was \"The one who looks\".\n"),
+        "{done:?}"
+    );
+    assert!(
+        last.contains("! This session has no sub-agent \"2\".\n"),
+        "{done:?}"
+    );
+}
+
+#[test]
+fn an_import_says_what_it_has_done() {
+    let copilot = Copilot::new();
+    let rig = Rig::with_copilot(copilot.home());
+    rig.set(&json!({ ONLY_WHEN_OPENED: false }));
+    new_log(&copilot, &rig, 1).prompt("Hi");
+    let bad = new_log(&copilot, &rig, 2);
+    // It looks as if there was a prompt, but there's none.
+    bad.raw("{\"type\":\"session.title\",\"data\":{\"like\":\"user.message\"}}\n");
+    let done = fine(&rig, &["import"]);
+    let start = "2 sessions of Copilot. 1 was imported now, 0 had something new.\n! Session 2: ";
+    assert!(done.starts_with(start), "{done}");
+    assert_eq!(done.lines().count(), 2, "{done}");
+    let report = json(&rig, &["import"]);
+    assert_eq!([&report["sessions"], &report["new"]], [2, 0]);
+    let refused = kedge(&rig, &["show", "Session 2"]);
+    assert_eq!(refused.code, 1);
+    let problem = report["problems"][0]["problem"].as_str().unwrap();
+    assert!(refused.err.contains(problem), "{refused:?}");
+
+    let rig = Rig::new();
+    let done = fine(&rig, &["import"]);
+    assert_eq!(
+        done,
+        "! There are no sessions of GitHub Copilot on this computer.\n"
+    );
 }
 
 #[test]

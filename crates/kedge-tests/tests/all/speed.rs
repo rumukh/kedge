@@ -6,14 +6,31 @@
 
 use std::{
     collections::HashMap,
+    env, fs,
+    path::Path,
     process::Stdio,
     time::{Duration, Instant},
 };
 
-use kedge_tests::script::{Step, call, micros_now, prompt, say};
+use ahp_types::state::{SessionStatus, SessionSummary};
+use kedge_tests::{
+    COPILOT,
+    script::{Step, call, micros_now, prompt, say},
+};
 use serde_json::json;
 
-use crate::rig::{Follower, Rig, Talk};
+use crate::{
+    copilot::Copilot,
+    imports::{ONLY_WHEN_OPENED, new_log},
+    rig::{Follower, Rig, Talk},
+};
+
+fn print_head() {
+    println!(
+        "{:<58} {:>7} {:>7} {:>7}",
+        "in milliseconds", "median", "95%", "longest"
+    );
+}
 
 /// The median, what 95% stay below, and the longest, in milliseconds.
 fn sum_up(what: &str, mut times: Vec<Duration>) -> Duration {
@@ -55,10 +72,7 @@ async fn prompts(rig: &Rig, client: &mut Follower, talk: &Talk, name: &str) -> V
 async fn speed_from_a_prompt_to_the_request() {
     let rig = Rig::with_host();
     let mut client = rig.client().await;
-    println!(
-        "{:<58} {:>7} {:>7} {:>7}",
-        "in milliseconds", "median", "95%", "longest"
-    );
+    print_head();
 
     let talk = client.new_session(&rig).await;
     let times = prompts(&rig, &mut client, &talk, "short").await;
@@ -106,6 +120,64 @@ async fn speed_from_a_prompt_to_the_request() {
     sum_up("from a question to the answer, at the same time", waits);
 }
 
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "it only measures"]
+async fn speed_during_an_import() {
+    let copilot = Copilot::new();
+    let rig = Rig::with_copilot(copilot.home());
+    rig.set(&json!({ ONLY_WHEN_OPENED: false }));
+    let output = "All of this was printed by a command.\n".repeat(250);
+    let mut random: u64 = 1;
+    for number in 1..=20 {
+        let mut log = new_log(&copilot, &rig, number);
+        // Real ones are just as different.
+        let turns = if number == 10 { 150 } else { 10 };
+        for turn in 0..turns {
+            log.prompt(&format!("Old prompt {turn}"));
+            // Images are more than half of what's in real sessions.
+            for call in 0..8 {
+                let is_large = (turn % 4, call) == (0, 0);
+                let content: Vec<u8> = std::iter::repeat_with(|| {
+                    random = random.wrapping_mul(6_364_136_223_846_793_005) + 1;
+                    (random >> 56) as u8
+                })
+                .take(if is_large { 1_000_000 } else { 60_000 })
+                .collect();
+                log.image(&content);
+                let id = format!("{turn}-{call}");
+                log.call(&id, "view", json!({ "path": "a.txt" }));
+                log.result(&id, &output.repeat(4));
+            }
+        }
+    }
+    rig.start_host();
+    let mut client = rig.client().await;
+    assert_eq!(client.list().await.len(), 20);
+    let talk = client.new_session(&rig).await;
+    print_head();
+    let mut quiet = prompts(&rig, &mut client, &talk, "before").await;
+    let importing = tokio::spawn({
+        let other = rig.client().await;
+        async move { other.import(true).await }
+    });
+    let left = |it: &Follower| it.mirror.host.as_ref()?.importing;
+    client.until("the import", left).await;
+    let mut times = Vec::new();
+    for round in 0.. {
+        let name = format!("import {round}");
+        let new = prompts(&rig, &mut client, &talk, &name).await;
+        if left(&client).is_none() {
+            break;
+        }
+        times.extend(new);
+    }
+    assert_eq!(importing.await.unwrap().new, 20);
+    // Other programs may be busy, more or less so over time.
+    quiet.extend(prompts(&rig, &mut client, &talk, "after").await);
+    sum_up("from a prompt to the request, without an import", quiet);
+    sum_up("the same during an import", times);
+}
+
 #[test]
 #[ignore = "it only measures"]
 fn speed_of_starting_the_client() {
@@ -117,10 +189,7 @@ fn speed_of_starting_the_client() {
         assert!(command.status().unwrap().success());
         start.elapsed()
     };
-    println!(
-        "{:<58} {:>7} {:>7} {:>7}",
-        "in milliseconds", "median", "95%", "longest"
-    );
+    print_head();
     run(&["list"]);
     sum_up(
         "`kedge --version`, to compare",
@@ -157,10 +226,7 @@ async fn speed_of_opening_a_long_session() {
             .ask(&talk, &prompt(&format!("Heavy {turn}"), &steps))
             .await;
     }
-    println!(
-        "{:<58} {:>7} {:>7} {:>7}",
-        "in milliseconds", "median", "95%", "longest"
-    );
+    print_head();
     for turns in [1, 3, 20] {
         let mut times = Vec::new();
         for _ in 0..20 {
@@ -174,4 +240,179 @@ async fn speed_of_opening_a_long_session() {
             times,
         );
     }
+}
+
+/// Opens sessions one after another.
+#[derive(Default)]
+struct Opened {
+    /// How long it took until there was something to see.
+    first: Vec<Duration>,
+    /// And until all of it was there.
+    whole: Vec<Duration>,
+    /// The size of the largest session, and both times for that one.
+    largest: (u64, Duration, Duration),
+    /// How many turns were there from the start and are still the same, and how many aren't.
+    same: usize,
+    different: usize,
+    /// How many turns were there from the start and are gone, or have another ID.
+    gone: usize,
+    failed: usize,
+}
+
+impl Opened {
+    /// `size` is the one of Copilot's log.
+    async fn open(&mut self, client: &mut Follower, summary: &SessionSummary, size: u64) {
+        let (_, name) = summary.resource.split_once(":/").unwrap();
+        let talk = Talk::named(name);
+        client.events.clear();
+        let start = Instant::now();
+        for (channel, turns) in [(&talk.session, None), (&talk.chat, Some(3))] {
+            if client.client.subscribe(channel, turns).await.is_err() {
+                self.failed += 1;
+                return;
+            }
+        }
+        let is_there = |it: &Follower| it.mirror.chats.contains_key(&talk.chat).then_some(());
+        client.until("the chat", is_there).await;
+        let first = start.elapsed();
+        let early = client.chat(&talk).turns.clone();
+        client.until_imported(&talk).await;
+        let whole = start.elapsed();
+        self.first.push(first);
+        self.whole.push(whole);
+        self.largest = self.largest.max((size, first, whole));
+        let turns = &client.chat(&talk).turns;
+        for early in &early {
+            match turns.iter().find(|turn| turn.id == early.id) {
+                Some(turn) if turn == early => self.same += 1,
+                Some(_) => self.different += 1,
+                None => self.gone += 1,
+            }
+        }
+        for channel in [&talk.session, &talk.chat] {
+            client.client.unsubscribe(channel);
+        }
+    }
+
+    fn print(self, what: &str) {
+        let (size, first, whole) = self.largest;
+        println!(
+            "{what}: {} didn't open. The largest has {} MB and needs {first:.1?}, and {whole:.1?} for \
+             all of it. Of the first turns, {} stay the same, {} change and {} go away.",
+            self.failed,
+            size / 1_000_000,
+            self.same,
+            self.different,
+            self.gone,
+        );
+        sum_up(&format!("{what}: something to see"), self.first);
+        sum_up(&format!("{what}: all of it"), self.whole);
+    }
+}
+
+/// The size of everything in this folder that has such a name, in MB.
+fn size_of(folder: &Path, is_it: fn(&str) -> bool) -> u64 {
+    fn bytes(folder: &Path, is_it: fn(&str) -> bool) -> u64 {
+        let entries = fs::read_dir(folder).into_iter().flatten().flatten();
+        let sizes = entries.map(|entry| match entry.metadata() {
+            Ok(it) if it.is_dir() => bytes(&entry.path(), is_it),
+            Ok(it) if is_it(&entry.file_name().to_string_lossy()) => it.len(),
+            _ => 0,
+        });
+        sizes.sum()
+    }
+    bytes(folder, is_it) / 1_000_000
+}
+
+/// Uses the sessions of whoever runs this, and only prints numbers. `KEDGE_TEST_COPILOT` is
+/// Copilot's folder. The copies are in `KEDGE_TEST_FOLDER` until this ends.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "it only measures"]
+async fn speed_with_real_sessions_of_copilot() {
+    let home = env::var_os(COPILOT).expect("KEDGE_TEST_COPILOT is missing");
+    let home = Path::new(&home);
+    let size = |summary: &SessionSummary| {
+        let (_, id) = summary.resource.split_once(":/").unwrap();
+        let log = home.join("session-state").join(id).join("events.jsonl");
+        fs::metadata(log).map_or(0, |it| it.len())
+    };
+
+    // At first, only what somebody opens is imported.
+    let rig = Rig::with_copilot(home);
+    rig.set(&json!({ ONLY_WHEN_OPENED: false }));
+    let start = Instant::now();
+    rig.start_host();
+    let mut client = rig.client().await;
+    let list = client.list().await;
+    println!("The list was there after {:.1?}.", start.elapsed());
+    let count =
+        |is_it: &dyn Fn(&SessionSummary) -> bool| list.iter().filter(|it| is_it(it)).count();
+    println!(
+        "It has {} sessions. {} are archived, {} have no title, {} no folder, and {} a repository \
+         with another name than their folder.",
+        list.len(),
+        count(&|it| SessionStatus(it.status).contains(SessionStatus::IsArchived)),
+        count(&|it| it.title == "Session from Copilot"),
+        count(&|it| it.working_directories.is_none()),
+        count(&|it| {
+            let folder = it.working_directories.iter().flatten().next();
+            it.project.as_ref().map(|project| &project.uri) != folder
+        }),
+    );
+    print_head();
+    let own = client.new_session(&rig).await;
+    let times = prompts(&rig, &mut client, &own, "quiet").await;
+    sum_up("from a prompt to the request, without an import", times);
+    let mut opened = Opened::default();
+    for summary in &list {
+        opened.open(&mut client, summary, size(summary)).await;
+    }
+    opened.print("For the first time");
+    rig.kill_host();
+    rig.start_host();
+    let mut client = rig.client().await;
+    let mut opened = Opened::default();
+    for summary in &list {
+        opened.open(&mut client, summary, size(summary)).await;
+    }
+    opened.print("Once it's imported");
+    drop(client);
+    drop(rig);
+
+    // Now everything is imported in the background, while the user does something else.
+    let rig = Rig::with_copilot(home);
+    let start = Instant::now();
+    rig.start_host();
+    let mut client = rig.client().await;
+    let mut oldest = client.list().await.into_iter().rev().step_by(5);
+    let left = |it: &Follower| it.mirror.host.as_ref()?.importing;
+    client.until("the import", left).await;
+    let (mut times, mut opened) = (Vec::new(), Opened::default());
+    for round in 0.. {
+        let own = client.new_session(&rig).await;
+        times.extend(prompts(&rig, &mut client, &own, &format!("import {round}")).await);
+        if left(&client).is_none() {
+            break;
+        }
+        if let Some(summary) = oldest.next() {
+            opened.open(&mut client, &summary, size(&summary)).await;
+        }
+    }
+    let took = start.elapsed();
+    sum_up("from a prompt to the request, during the import", times);
+    opened.print("During the import");
+    println!(
+        "Everything was imported after {took:.1?}. Kedge's folder has {} MB, of which {} are \
+         sessions.",
+        size_of(&rig.place.folder, |_| true),
+        size_of(&rig.place.folder, |name| name.contains(".db")),
+    );
+    let start = Instant::now();
+    let report = client.import(false).await;
+    println!(
+        "Another look took {:.1?}. {} sessions had something new, and there are {} problems.",
+        start.elapsed(),
+        report.updated,
+        report.problems.len(),
+    );
 }
