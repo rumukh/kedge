@@ -172,9 +172,9 @@ fn open(
         };
         window.subscribe(&hosts, cx, mark_chat).detach();
         let closing = frame.downgrade();
-        window.on_window_should_close(cx, move |_, cx| {
-            let _ = closing.update(cx, |frame, cx| frame.save_all(cx));
-            true
+        window.on_window_should_close(cx, move |window, cx| {
+            let is_ready = closing.update(cx, |frame, cx| frame.is_ready_to_close(window, cx));
+            is_ready.unwrap_or(true)
         });
         frame
     });

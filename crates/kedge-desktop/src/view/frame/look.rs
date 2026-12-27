@@ -236,7 +236,7 @@ impl Frame {
                         .min_w_0()
                         .truncate()
                         .font_weight(FontWeight::MEDIUM)
-                        .child(pane.title(cx)),
+                        .children(pane.title(cx)),
                 )
                 .children(project.map(|project| {
                     div()

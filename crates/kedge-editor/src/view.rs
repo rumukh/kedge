@@ -345,6 +345,12 @@ impl Editor {
         self.follow_up(cx);
     }
 
+    /// Whether the user holds files over the text. The editor takes them where they're dropped, so
+    /// whatever is around it shouldn't.
+    pub fn is_dropping(&self) -> bool {
+        self.dropping.is_some()
+    }
+
     /// Whether there's nothing to send.
     pub fn is_empty(&self) -> bool {
         self.field.is_blank()
@@ -578,16 +584,17 @@ fn file(path: &Path) -> File {
 impl Editor {
     fn files_moved(&mut self, event: &DragMoveEvent<ExternalPaths>, cx: &mut Context<Self>) {
         let place = event.event.position;
-        self.dropping = event
-            .bounds
-            .contains(&place)
-            .then(|| (event.drag(cx).clone(), place));
+        let is_here = self.view.is_some_and(|view| view.contains(&place));
+        self.dropping = is_here.then(|| (event.drag(cx).clone(), place));
         cx.notify();
     }
 
-    /// GPUI's own `on_drop` ignores files if the last thing that the user did was typing.
-    fn drop_files(&mut self, cx: &mut Context<Self>) {
-        let Some((paths, place)) = self.dropping.take() else {
+    /// GPUI's own `on_drop` ignores files if the last thing that the user did was typing. If
+    /// something else is in front of the text, the files aren't meant for it.
+    fn drop_files(&mut self, is_in_front: bool, cx: &mut Context<Self>) {
+        cx.notify();
+        let dropped = self.dropping.take().filter(|_| is_in_front);
+        let Some((paths, place)) = dropped else {
             return;
         };
         let Some((x, y)) = self.point(place) else {

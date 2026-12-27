@@ -9,7 +9,7 @@ use ahp_types::common::Uri;
 use gpui_kit::{
     AnyView, AppContext as _, Bounds, ClipboardItem, Context, Entity, FocusHandle,
     InteractiveElement, SharedString, Subscription, Task, Window, WindowBounds,
-    component::{WindowExt as _, notification::Notification},
+    component::{WindowExt as _, button::ButtonVariant, notification::Notification},
 };
 use kedge_link::client::Failure;
 
@@ -188,7 +188,8 @@ impl Frame {
 
     /// For whoever looks for it among other windows.
     fn tell_title(&mut self, window: &mut Window, cx: &Context<Self>) {
-        let title: SharedString = match self.pane().map(|pane| pane.read(cx).title(cx)) {
+        let title = self.pane().and_then(|pane| pane.read(cx).title(cx));
+        let title: SharedString = match title {
             Some(title) => format!("{title} – Kedge").into(),
             None => "Kedge".into(),
         };
@@ -490,6 +491,7 @@ impl Frame {
         }
         self.list
             .update(cx, |list, cx| list.set_current(Some(key), cx));
+        self.with_pane(cx, Pane::try_again);
         self.tell_unsent(cx);
         self.focus_pane(window, cx);
         self.close_old(cx);
@@ -530,7 +532,7 @@ impl Frame {
             let project = || pane.folder(cx).map(|folder| words::folder(&folder));
             is_shown.then(|| Unsent {
                 key: pane.key.clone(),
-                title: pane.title(cx),
+                title: pane.title(cx).unwrap_or_default(),
                 project: project().unwrap_or_default().into(),
             })
         });
@@ -606,6 +608,33 @@ impl Frame {
             pane.update(cx, |pane, cx| pane.save(cx));
         }
         self.save(cx);
+    }
+
+    /// Saves everything, and says whether the window can go. If nothing gets to the disk, that's
+    /// for the user to decide.
+    pub fn is_ready_to_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        self.save_all(cx);
+        let Some(problem) = self.not_saved.clone() else {
+            return true;
+        };
+        window.close_all_dialogs(cx);
+        window.open_alert_dialog(cx, move |dialog, _, _| {
+            dialog
+                .title("Close it without saving?")
+                .description(format!(
+                    "Kedge can't save what you've written. {problem} If you close it now, that will \
+                     be gone. Your sessions are safe."
+                ))
+                .show_cancel(true)
+                .cancel_text("Keep it open")
+                .ok_text("Close it")
+                .ok_variant(ButtonVariant::Danger)
+                .on_ok(|_, _, cx| {
+                    cx.quit();
+                    true
+                })
+        });
+        false
     }
 }
 
@@ -719,9 +748,10 @@ impl Frame {
             .on_action(cx.listener(|_, _: &commands::NormalText, _, cx| {
                 change_settings(cx, |settings| settings.text = TextSize::default());
             }))
-            .on_action(cx.listener(|this, _: &commands::Quit, _, cx| {
-                this.save_all(cx);
-                cx.quit();
+            .on_action(cx.listener(|this, _: &commands::Quit, window, cx| {
+                if this.is_ready_to_close(window, cx) {
+                    cx.quit();
+                }
             }))
     }
 

@@ -24,15 +24,15 @@ pub fn open(
                 _ => path,
             };
             let find = cx.background_spawn(async move {
-                let has_editor = has_editor();
-                (path.exists(), has_editor, path)
+                let is_for_editor = path.is_file() && has_editor();
+                (path.exists(), is_for_editor, path)
             });
             cx.spawn(async move |cx| {
-                let (exists, has_editor, path) = find.await;
-                cx.update(|cx| match (exists, has_editor) {
+                let (exists, is_for_editor, path) = find.await;
+                cx.update(|cx| match (exists, is_for_editor) {
                     (false, _) => missing(&path, cx),
-                    (true, true) if path.is_file() => cx.open_url(&editor_link(&path, line)),
-                    (true, _) => cx.reveal_path(&path),
+                    (true, true) => cx.open_url(&editor_link(&path, line)),
+                    (true, false) => cx.reveal_path(&path),
                 })
             })
             .detach();
