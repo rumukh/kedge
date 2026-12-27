@@ -611,6 +611,7 @@ impl List {
         let key = unsent.key.clone();
         self.line(cx)
             .id(("unsent", index))
+            .test_support()
             .text_color(theme.sidebar_foreground)
             .map(|row| match is_current {
                 true => row.bg(theme.sidebar_accent),

@@ -10,10 +10,14 @@ use std::{
     ffi::OsString,
     os::windows::ffi::OsStringExt as _,
     path::PathBuf,
-    ptr, slice, thread,
+    ptr, slice,
+    sync::{Mutex, PoisonError, mpsc},
+    thread,
     time::{Duration, Instant},
 };
 
+use futures_channel::oneshot;
+use gpui_kit::{App, Window};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows_sys::Win32::{
     Foundation::{GlobalFree, HANDLE, HWND},
@@ -35,15 +39,64 @@ use windows_sys::Win32::{
     },
 };
 
-use super::clipboard::{Content, Text};
+use super::clipboard::{Content, System, Text};
 use crate::{html, images::Source};
+
+/// The clipboard that all programs share.
+pub struct Shared;
+
+type Job = Box<dyn FnOnce() + Send>;
+
+/// Does one thing after the other, so that a paste after a copy gets what was copied.
+static THREAD: Mutex<Option<mpsc::Sender<Job>>> = Mutex::new(None);
+
+impl Shared {
+    fn run<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> oneshot::Receiver<T> {
+        let (sender, receiver) = oneshot::channel();
+        let job: Job = Box::new(move || {
+            // Maybe nobody waits for it any more.
+            let _ = sender.send(work());
+        });
+        let mut thread = THREAD.lock().unwrap_or_else(PoisonError::into_inner);
+        let jobs = thread.get_or_insert_with(|| {
+            let (sender, jobs) = mpsc::channel::<Job>();
+            thread::spawn(move || jobs.into_iter().for_each(|job| job()));
+            sender
+        });
+        let _ = jobs.send(job);
+        receiver
+    }
+}
+
+impl System for Shared {
+    fn read(&self, window: &Window, _: &App) -> oneshot::Receiver<Option<Content>> {
+        let window = Handle::of(window);
+        Self::run(move || read_clipboard(window))
+    }
+
+    fn write(
+        &self,
+        text: String,
+        ticket: String,
+        window: &Window,
+        _: &App,
+    ) -> oneshot::Receiver<bool> {
+        let window = Handle::of(window);
+        Self::run(move || write_clipboard(&text, &ticket, window))
+    }
+
+    /// Leaves a thread alone that some other program doesn't let go on.
+    fn give_up(&self) {
+        *THREAD.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    }
+}
 
 /// What Windows calls a window.
 #[derive(Clone, Copy)]
-pub struct Handle(isize);
+struct Handle(isize);
 
 impl Handle {
-    pub fn of(window: &gpui_kit::Window) -> Self {
+    fn of(window: &Window) -> Self {
         let handle = HasWindowHandle::window_handle(window).map(|handle| handle.as_raw());
         Self(match handle {
             Ok(RawWindowHandle::Win32(handle)) => handle.hwnd.get(),
@@ -60,6 +113,13 @@ impl Handle {
         window
     }
 }
+
+/// If a key is held down, it repeats after this time at the latest. People can choose up to a
+/// second.
+pub const FIRST_REPETITION: Duration = Duration::from_millis(1_200);
+
+/// Windows can be asked at any time.
+pub fn listen(_: &mut App) {}
 
 /// Enter or Escape, if the user holds it at the moment.
 pub fn held_key() -> Option<&'static str> {
@@ -188,7 +248,7 @@ fn ticket_format() -> u32 {
 }
 
 /// `None` if some other program doesn't let go of the clipboard.
-pub fn read_clipboard(window: Handle) -> Option<Content> {
+fn read_clipboard(window: Handle) -> Option<Content> {
     let clipboard = Clipboard::open(window)?;
     let files = clipboard.read_files();
     if !files.is_empty() {
@@ -231,7 +291,7 @@ pub fn read_clipboard(window: Handle) -> Option<Content> {
 }
 
 /// Returns false if some other program doesn't let go of the clipboard.
-pub fn write_clipboard(text: &str, ticket: &str, window: Handle) -> bool {
+fn write_clipboard(text: &str, ticket: &str, window: Handle) -> bool {
     let Some(clipboard) = Clipboard::open(window) else {
         return false;
     };

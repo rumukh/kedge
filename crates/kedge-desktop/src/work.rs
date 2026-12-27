@@ -27,7 +27,7 @@ use tokio::time::sleep;
 
 use crate::link::Link;
 
-/// How long to wait before a prompt is sent again that the host couldn't save.
+/// How long to wait before something is sent again that the host couldn't save.
 const PAUSES: [Duration; 4] = [
     Duration::from_millis(300),
     Duration::from_secs(1),
@@ -68,6 +68,29 @@ fn action(action: Value) -> StateAction {
 }
 
 type Done = Result<(), Failure>;
+
+/// Goes on with something until the host has saved it or doesn't want it. Tells `trouble` why that
+/// takes a while.
+///
+/// If the host can't save it, maybe it has done so all the same, or does it as soon as there's
+/// space on the disk again. So it isn't certain that the host doesn't have it.
+pub async fn insist<F: Future<Output = Done>>(
+    mut work: impl FnMut() -> F,
+    mut trouble: impl FnMut(String),
+) -> Done {
+    let mut pauses = PAUSES.into_iter();
+    let mut pause = PAUSES[0];
+    loop {
+        match work().await {
+            Err(failure) if failure.code() == Some(INTERNAL_ERROR) => {
+                trouble(failure.to_string());
+                pause = pauses.next().unwrap_or(pause);
+                sleep(pause).await;
+            }
+            done => return done,
+        }
+    }
+}
 
 /// Sessions.
 impl Link {
@@ -127,17 +150,7 @@ impl Link {
 
 /// Prompts.
 impl Link {
-    /// Sends a prompt until the host has it or doesn't want it. Tell `trouble` if somebody should
-    /// know why that takes a while.
-    pub async fn prompt(
-        &self,
-        chat: &str,
-        id: &str,
-        message: Message,
-        when: When,
-        mut trouble: impl FnMut(String),
-    ) -> Done {
-        let message = json!(message);
+    pub async fn prompt(&self, chat: &str, id: &str, message: &Message, when: When) -> Done {
         // If the agent isn't working, both start a turn.
         let prompt = action(match when {
             When::Now => json!({
@@ -153,24 +166,17 @@ impl Link {
                 "message": message,
             }),
         });
-        let mut pauses = PAUSES.into_iter();
-        let mut pause = PAUSES[0];
-        loop {
-            match self.dispatch(chat, &prompt).await {
-                // Maybe the host has saved it all the same, or does it as soon as there's space on
-                // the disk again. So it isn't certain that it doesn't have it.
-                Err(failure) if failure.code() == Some(INTERNAL_ERROR) => {
-                    trouble(failure.to_string());
-                    pause = pauses.next().unwrap_or(pause);
-                    sleep(pause).await;
-                }
-                done => return done.map(drop),
-            }
-        }
+        self.dispatch(chat, &prompt).await.map(drop)
     }
 
     /// Changes a waiting prompt, or when the agent gets it.
-    pub async fn change_waiting(&self, chat: &str, id: &str, message: Message, when: When) -> Done {
+    pub async fn change_waiting(
+        &self,
+        chat: &str,
+        id: &str,
+        message: &Message,
+        when: When,
+    ) -> Done {
         let change = json!({
             "type": "chat/pendingMessageSet",
             "kind": when.kind(),
@@ -281,7 +287,44 @@ impl Link {
 
 #[cfg(test)]
 mod tests {
+    use ahp_types::messages::JsonRpcError;
+
     use super::*;
+
+    fn refused(code: i32) -> Failure {
+        Failure::Refused(JsonRpcError {
+            code,
+            message: "The disk is full.".into(),
+            data: None,
+        })
+    }
+
+    #[tokio::test]
+    async fn a_full_disk_is_no_reason_to_give_up() {
+        let mut answers = vec![Ok(()), Err(refused(INTERNAL_ERROR))];
+        let mut heard = Vec::new();
+        let done = insist(
+            || std::future::ready(answers.pop().expect("it goes on after the end")),
+            |problem| heard.push(problem),
+        );
+        done.await.unwrap();
+        assert_eq!(heard, ["The disk is full."]);
+    }
+
+    #[tokio::test]
+    async fn a_refusal_is_the_last_word() {
+        let mut count = 0;
+        let done = insist(
+            || {
+                count += 1;
+                std::future::ready(Err(refused(CONFLICT)))
+            },
+            |_| panic!("nobody has to wait"),
+        );
+        let failure = done.await.unwrap_err();
+        assert_eq!(failure.code(), Some(CONFLICT));
+        assert_eq!(count, 1);
+    }
 
     #[test]
     fn the_host_knows_every_action() {

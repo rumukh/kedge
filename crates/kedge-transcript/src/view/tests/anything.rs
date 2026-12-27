@@ -122,7 +122,7 @@ fn act(user: &mut User, talk: &mut Talk, random: &mut Random) -> u64 {
             let after = user.current().filter(is_answer);
             assert!(after.is_none() || after == before, "{before:?} {after:?}");
         }
-        12 if user.chat.borrow().is_live() => user.change(|chat| talk.publish(chat)),
+        12 if user.chat.borrow().is_live() => user.change(|chat| talk.publish(chat, random)),
         13 if user.chat.borrow().is_live() => {
             let lines = [1, 3, 60][random.below(3)];
             let command: Vec<String> = (0..lines).map(|line| format!("echo {line}")).collect();
@@ -146,6 +146,8 @@ fn act(user: &mut User, talk: &mut Talk, random: &mut Random) -> u64 {
                 "Resume",
                 "Load",
                 "LoadOlder",
+                "Toggle",
+                "Toggle",
                 "end",
             ];
             let name = name[random.below(name.len())];

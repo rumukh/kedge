@@ -12,6 +12,7 @@ use gpui_kit::{
     *,
 };
 use jiff::{Timestamp, tz::TimeZone};
+use kedge_link::extensions::PrivilegeKind;
 
 use super::{
     Transcript,
@@ -20,7 +21,7 @@ use super::{
     passage::{Gutter, GutterLine, Passage, Texts, Wraps},
 };
 use crate::{
-    call::{Detail, Known, Privilege, Role, Status, Tool},
+    call::{Detail, Known, Role, Status, Tool},
     diff::{self, Change},
     document::{
         Choice, Content, End, Failure, Footer, Gap, Key, Line, Note, Older, Prompt, Question, Row,
@@ -37,6 +38,8 @@ use crate::{
 /// What all rows have in common.
 pub struct Shared {
     pub palette: Palette,
+    /// See [`Palette::breadth`]. Measuring takes a moment.
+    breadth: f32,
     pub texts: Texts,
     /// Where the rows of questions are.
     places: RefCell<HashMap<Key, Hitbox>>,
@@ -46,8 +49,10 @@ pub struct Shared {
 
 impl Shared {
     pub fn new(cx: &Context<Transcript>) -> Rc<Self> {
+        let palette = Palette::new(cx);
         Rc::new(Self {
-            palette: Palette::new(cx),
+            breadth: palette.breadth(cx),
+            palette,
             texts: Texts::default(),
             places: RefCell::default(),
             transcript: cx.weak_entity(),
@@ -547,7 +552,8 @@ impl RowView {
             .count();
         let quotes = block.nest.len() - lists;
         let outside = self.indent() * lists as f32 + palette.space(0.95) * quotes as f32;
-        let widths = widths(table, self.width - outside, palette.size, padding * 2.0);
+        let size = palette.size * self.shared.breadth;
+        let widths = widths(table, self.width - outside, size, padding * 2.0);
         let look = self.look(Class::Body);
         let mut head = look.clone();
         head.font.weight = FontWeight::SEMIBOLD;
@@ -704,14 +710,27 @@ impl RowView {
             }
             Detail::Want(privilege, text) => {
                 let icon = match privilege {
-                    Privilege::Network => Icon::Network,
-                    Privilege::Secret => Icon::Secret,
-                    Privilege::Program => Icon::Command,
-                    Privilege::Folder => Icon::Folder,
-                    Privilege::Conversation => Icon::Conversation,
-                    Privilege::Other => Icon::Other,
+                    PrivilegeKind::Network => Icon::Network,
+                    PrivilegeKind::Secret => Icon::Secret,
+                    PrivilegeKind::Program => Icon::Command,
+                    PrivilegeKind::Folder => Icon::Folder,
+                    PrivilegeKind::Conversation => Icon::Conversation,
+                    PrivilegeKind::Other => Icon::Other,
                 };
                 self.remark(icon, palette.text, text, Class::Body)
+            }
+            Detail::Change(text) => self.remark(Icon::Edit, palette.text, text, Class::Body),
+            Detail::Toggle { text, is_open } => {
+                let icon = if *is_open { Icon::Open } else { Icon::Closed };
+                let button = Button::new("toggle").label(text.clone()).small().outline();
+                let button = button.icon(icon.in_button());
+                let button = self.button(button, Spot::Toggle, true);
+                // It belongs to the text above it, which has an icon before it.
+                div()
+                    .w_full()
+                    .flex()
+                    .pl(palette.space(1.0 + REMARK) - px(2.0))
+                    .child(button)
             }
             Detail::Quote(text) => {
                 let quote = div()
@@ -896,20 +915,10 @@ impl RowView {
         let palette = self.palette();
         let (icon, color) = match note.tone {
             Tone::Quiet => (Icon::Info, palette.muted),
-            Tone::Border | Tone::Warning => (Icon::Warning, palette.warning),
+            Tone::Warning => (Icon::Warning, palette.warning),
         };
         let text = self.remark(icon, color, &note.text, Class::Small);
-        let text = text.px(palette.space(0.35));
-        match note.tone {
-            // Everything above the line is what the model doesn't see any more.
-            Tone::Border => div()
-                .w_full()
-                .border_t_1()
-                .border_color(palette.warning.opacity(0.6))
-                .pt(palette.space(0.5))
-                .child(text),
-            Tone::Quiet | Tone::Warning => text,
-        }
+        text.px(palette.space(0.35))
     }
 
     /// A text with a sign that says what it is.
@@ -1105,7 +1114,8 @@ fn tool_icon(tool: Tool) -> Icon {
 }
 
 /// How wide the columns of a table are. If there isn't enough space, those with much text get
-/// more of it, but each has at least enough for its longest word, if that's possible.
+/// more of it, but each has at least enough for its longest word, if that's possible. `size` is
+/// the one of the font, or more if that's a wide one.
 fn widths(table: &Table, space: Pixels, size: Pixels, padding: Pixels) -> Vec<Pixels> {
     let columns = table.columns.iter();
     let sizes = columns.map(|column| {

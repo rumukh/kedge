@@ -268,8 +268,12 @@ fn shortened(text: &str, kept: usize) -> String {
     format!("{start}…{end}")
 }
 
-/// Makes the text around it run from right to left. GPUI always starts from the left.
+/// Makes the text after it run from right to left. GPUI always starts from the left.
 const RIGHT_TO_LEFT: char = '\u{200f}';
+/// Does the same for the end of the text before it. It has to be a letter, because macOS leaves out
+/// the space at the end of a line, also if there's something invisible after it. No letter changes
+/// its form beside this one.
+const LAST: char = '\u{5d0}';
 
 impl Shaper for Fonts {
     type Glyphs = Vec<Glyph>;
@@ -278,14 +282,14 @@ impl Shaper for Fonts {
         if !is_rtl {
             let layout = self.layout(text, face);
             return Shaped {
-                widths: widths(&layout.glyphs, layout.width),
+                widths: widths(&layout.glyphs, layout.width, false),
                 glyphs: layout.glyphs,
             };
         }
-        let layout = self.layout(&format!("{RIGHT_TO_LEFT}{text}{RIGHT_TO_LEFT}"), face);
+        let layout = self.layout(&format!("{RIGHT_TO_LEFT}{text}{LAST}"), face);
         let mark = RIGHT_TO_LEFT.len_utf8();
-        let mut widths = widths(&layout.glyphs, layout.width);
-        // How far the mark at the end has moved everything to the right.
+        let mut widths = widths(&layout.glyphs, layout.width, true);
+        // How far the letter at the end has moved everything to the right.
         let is_last = |index: usize| index == mark + text.len();
         let offset = widths
             .iter()
@@ -335,12 +339,23 @@ impl Shaper for Fonts {
 }
 
 /// How wide the glyphs of each character are, in the order of the text.
-fn widths(glyphs: &[Glyph], width: Pixels) -> Vec<(usize, f32)> {
+fn widths(glyphs: &[Glyph], width: Pixels, is_rtl: bool) -> Vec<(usize, f32)> {
     let mut places: Vec<(usize, f32)> = glyphs
         .iter()
         .map(|glyph| (glyph.index, glyph.x.into()))
         .collect();
-    places.sort_by(|(_, one), (_, other)| one.total_cmp(other));
+    places.sort_by(|(index, one), (after, other)| {
+        // A mark without a width can be at the same place as a letter. From right to left, what comes
+        // later in the text is further left.
+        let order = one.total_cmp(other);
+        order.then_with(|| {
+            if is_rtl {
+                after.cmp(index)
+            } else {
+                index.cmp(after)
+            }
+        })
+    });
     let ends = places.iter().skip(1).map(|(_, x)| *x);
     let ends: Vec<f32> = ends.chain([width.into()]).collect();
     // What's left of the first glyph belongs to it.

@@ -42,6 +42,9 @@ impl Pane {
         if self.models.menu.is_some() {
             return self.close_models(window, cx);
         }
+        if self.is_locked() {
+            return;
+        }
         let is_same_click = |closed: Instant| closed.elapsed() < SAME_CLICK;
         if self.models.closed.take().is_some_and(is_same_click) {
             return;
