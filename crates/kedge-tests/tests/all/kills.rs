@@ -309,7 +309,8 @@ impl Witness {
                 for call in calls_of(&turn.response_parts) {
                     if is_over(call) {
                         let key = (turn.id.clone(), id_of(call).to_owned());
-                        self.calls.insert(key, call.clone());
+                        let seen = self.calls.entry(key).or_insert_with(|| call.clone());
+                        assert_eq!(seen, call, "a call has changed after its end");
                     }
                 }
             }

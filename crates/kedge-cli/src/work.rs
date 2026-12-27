@@ -26,7 +26,7 @@ use kedge_link::{
     mirror::Mirror,
 };
 use serde_json::{Value, json};
-use tokio::time::timeout;
+use tokio::time::{timeout, timeout_at};
 use uuid::Uuid;
 
 use crate::{
@@ -76,12 +76,17 @@ pub async fn find_session(link: &mut Link, name: &str) -> Result<Talk> {
 
 /// All sessions that the user could mean.
 fn fitting<'a>(list: &'a [SessionSummary], name: &str) -> Vec<&'a SessionSummary> {
-    let name = name.trim().to_lowercase();
+    let name = name.trim();
+    let is_id = |it: &&SessionSummary| Talk::new(&it.resource).id() == name || it.resource == name;
+    if let Some(exact) = list.iter().find(is_id) {
+        return vec![exact];
+    }
+    let name = name.to_lowercase();
     let id = |it: &SessionSummary| Talk::new(&it.resource).id().to_lowercase();
     let title = |it: &SessionSummary| it.title.trim().to_lowercase();
-    let by_id = |it: &&SessionSummary| id(it) == name || it.resource.to_lowercase() == name;
-    if let Some(exact) = list.iter().find(by_id) {
-        return vec![exact];
+    let by_id: Vec<_> = list.iter().filter(|it| id(it) == name).collect();
+    if !by_id.is_empty() {
+        return by_id;
     }
     let by_title: Vec<_> = list.iter().filter(|it| title(it) == name).collect();
     if !by_title.is_empty() {
@@ -135,8 +140,24 @@ pub async fn create(link: &mut Link, folder: &Path, id: Option<&str>) -> Result<
     let folder = files::real_path(folder).map_err(missing)?;
     let id = id.map_or_else(|| Uuid::now_v7().to_string(), str::to_owned);
     let talk = Talk::new(&id);
-    link.create(&talk, &files::uri(&folder)).await?;
-    Ok(talk)
+    let folder = files::uri(&folder);
+    if link.create(&talk, &folder).await? {
+        return Ok(talk);
+    }
+    // The same command again is fine, but the agent mustn't work somewhere else than it says.
+    let list = link.list().await?;
+    let known = list.iter().find(|it| it.resource == talk.session);
+    let known = known.and_then(|it| it.working_directories.as_ref()?.first());
+    match known.filter(|known| **known != folder) {
+        None => Ok(talk),
+        Some(other) => {
+            let other = files::path(other).unwrap_or_default();
+            let other = other.display();
+            Err(format!(
+                "The session {id} exists already, and it works in {other}."
+            ))
+        }
+    }
 }
 
 pub async fn rename(link: &mut Link, talk: &Talk, title: &str) -> Result<()> {
@@ -362,9 +383,14 @@ const MOMENT: Duration = Duration::from_millis(500);
 /// The turn that takes over from a steered one follows at once, unless the computer is very busy.
 const LONGEST_HANDOVER: Duration = Duration::from_secs(10);
 
-/// The turn after this one, which has to be there. `None` if there's none.
+/// The turn after this one. `None` if there's none.
 async fn next_turn(link: &mut Link, talk: &Talk, turn: &str) -> Result<Option<String>> {
+    let until = tokio::time::Instant::now() + LONGEST_HANDOVER;
     loop {
+        // After a lost connection, the client may only have the latest turns.
+        if link.find_turn(talk, turn).await?.is_none() {
+            return Ok(None);
+        }
         let chat = link.chat(talk)?;
         let ended = chat.turns.iter().map(|turn| &turn.id);
         let active = chat.active_turn.iter().map(|turn| &turn.id);
@@ -372,7 +398,7 @@ async fn next_turn(link: &mut Link, talk: &Talk, turn: &str) -> Result<Option<St
         if let Some(next) = later.next() {
             return Ok(Some(next.clone()));
         }
-        match timeout(LONGEST_HANDOVER, link.next()).await {
+        match timeout_at(until, link.next()).await {
             Ok(event) => drop(event?),
             Err(_) => return Ok(None),
         }
@@ -565,7 +591,7 @@ pub async fn output(link: &mut Link, talk: &Talk, name: Option<&str>) -> Result<
                 ToolCallState::Completed(_) | ToolCallState::Running(_)
             )
         };
-        if let Some(call) = calls.find(|it| call_id(it).contains(name) && has_output(it)) {
+        if let Some(call) = calls.find(|it| call_id(it).ends_with(name) && has_output(it)) {
             break call.clone();
         }
         if !link.load_more(talk).await? {
@@ -781,6 +807,12 @@ mod tests {
         assert_eq!(find("fix"), ["Fix"]);
         assert_eq!(find("0198c2de").len(), 3);
         assert_eq!(find("nothing"), [""; 0]);
+
+        let list = [session("Alpha", "1"), session("alpha", "2")];
+        let find = |name: &str| fitting(&list, name).len();
+        assert_eq!(fitting(&list, "alpha")[0].title, "2");
+        assert_eq!(fitting(&list, "Alpha")[0].title, "1");
+        assert_eq!([find("alpha"), find("ALPHA")], [1, 2]);
     }
 
     #[test]

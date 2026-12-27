@@ -66,7 +66,8 @@ pub const START_PROBLEM: &str = "start-problem.txt";
 /// A host starts within a second, but a virus scanner can take much longer with a new program.
 const LONGEST_START: Duration = Duration::from_secs(60);
 
-/// A host that doesn't answer the first message for this long is as good as gone.
+/// A host that doesn't answer the first message for this long is as good as gone. The same goes
+/// for one that doesn't take a message.
 const LONGEST_HELLO: Duration = Duration::from_secs(60);
 
 /// How long it's worth trying again if nobody knows what's wrong.
@@ -76,9 +77,9 @@ const LONGEST_TROUBLE: Duration = Duration::from_secs(5);
 /// end, and on a busy computer the next one needs some time.
 const LONGEST_CHANGE: Duration = Duration::from_secs(30);
 
-/// If another host is using the folder, it answers within this time. If not, it's about to end, or
-/// somebody has killed it.
-const LONGEST_SILENCE: Duration = Duration::from_secs(2);
+/// If another host is using the folder, it lets clients in within this time. If not, it's about to
+/// end, or somebody has killed it.
+const LONGEST_ENTRY: Duration = Duration::from_secs(2);
 
 /// How long to wait before asking again for a channel that the host couldn't show. It doubles each
 /// time.
@@ -96,7 +97,13 @@ pub struct Options {
     pub version: String,
     /// How to start a host if there's none. `None` waits until someone else does.
     pub host: Option<HostProgram>,
+    /// After this long without a word from the host, the client asks whether it's still there. If
+    /// there's no answer after twice that time, it connects again.
+    pub longest_silence: Duration,
 }
+
+/// Good for a host on the same computer, which may be very busy.
+pub const LONGEST_SILENCE: Duration = Duration::from_secs(15);
 
 #[derive(Clone, Debug)]
 pub struct HostProgram {
@@ -202,6 +209,8 @@ impl Client {
             last_request: 0,
             open: BTreeMap::new(),
             last_dispatch: 0,
+            last_word: Instant::now(),
+            asked: None,
         };
         let connection = driver.connect().await?;
         tokio::spawn(driver.run(connection));
@@ -287,6 +296,10 @@ struct Driver {
     /// Requests without an answer, in the order in which they were sent.
     open: BTreeMap<u64, Open>,
     last_dispatch: i64,
+    /// When the host has said something.
+    last_word: Instant,
+    /// When we've asked whether it's still there, if there's no answer yet.
+    asked: Option<Instant>,
 }
 
 #[derive(Default)]
@@ -362,7 +375,7 @@ impl Driver {
                         sleep(Duration::from_secs(1)).await;
                     }
                 }
-                if self.events.is_closed() {
+                if self.queue.is_closed() {
                     return;
                 }
             };
@@ -375,7 +388,14 @@ impl Driver {
 
     /// Returns false when nobody needs the client any more, and true when the connection is lost.
     async fn serve(&mut self, connection: &mut Connection) -> bool {
+        self.last_word = Instant::now();
+        self.asked = None;
         loop {
+            let silence = self.options.longest_silence;
+            let too_quiet = match self.asked {
+                None => self.last_word + silence,
+                Some(asked) => asked + silence * 2,
+            };
             let next = self.missing.values().filter_map(|it| it.next).min();
             let look_again = async {
                 match next {
@@ -384,6 +404,8 @@ impl Driver {
                 }
             };
             tokio::select! {
+                // What has already arrived shows that the host is still there.
+                biased;
                 order = self.queue.recv() => {
                     let Some(order) = order else {
                         let _ = connection.write.shutdown().await;
@@ -393,8 +415,15 @@ impl Driver {
                         return true;
                     }
                 }
+                () = look_again => {
+                    if !self.ask_for_missing(connection).await {
+                        return true;
+                    }
+                }
                 line = connection.lines.next() => match line {
                     Ok(Some(line)) => {
+                        self.last_word = Instant::now();
+                        self.asked = None;
                         if let Err(error) = self.hear(line) {
                             tracing::warn!("ignored a message of the host: {error}");
                         }
@@ -405,8 +434,13 @@ impl Driver {
                         return true;
                     }
                 },
-                () = look_again => {
-                    if !self.ask_for_missing(connection).await {
+                () = sleep_until(too_quiet.into()) => {
+                    if self.asked.is_some() {
+                        tracing::warn!("the host doesn't answer any more");
+                        return true;
+                    }
+                    self.asked = Some(Instant::now());
+                    if !self.ask(connection, Open::ping()).await {
                         return true;
                     }
                 }
@@ -441,10 +475,16 @@ impl Driver {
             Order::Unsubscribe { channel } => {
                 self.channels.remove(&channel);
                 self.missing.remove(&channel);
-                self.open.retain(|_, open| {
+                let is_it = |_: &u64, open: &mut Open| {
                     let subscribes = open.subscribes.as_ref();
-                    open.answer.is_some() || subscribes.is_none_or(|(it, _)| *it != channel)
-                });
+                    subscribes.is_some_and(|(it, _)| *it == channel)
+                };
+                // A state that comes too late would bring the channel back.
+                for (_, open) in self.open.extract_if(.., is_it) {
+                    if let Some(answer) = open.answer {
+                        let _ = answer.send(Ok(RawValue::NULL.to_owned()));
+                    }
+                }
                 let message = json!({
                     "jsonrpc": "2.0",
                     "method": "unsubscribe",
@@ -609,6 +649,7 @@ impl Driver {
             // chance.
             let _ = started.start_kill();
         }
+        self.open.retain(|_, open| !open.is_ping());
         for (id, open) in &self.open {
             if !send(&mut connection, open.message(*id)).await {
                 break;
@@ -667,6 +708,7 @@ impl Driver {
             channel,
             meta: extension::to_meta(&Resume {
                 turns: turns.collect(),
+                host: self.host.as_ref().map(|host| host.instance),
             }),
             client_id: self.id.clone(),
             last_seen_server_seq: i64::try_from(self.seen).unwrap_or(i64::MAX),
@@ -735,6 +777,19 @@ impl Open {
         }
     }
 
+    fn ping() -> Self {
+        Self {
+            method: "ping".into(),
+            params: json!({ "channel": ROOT_RESOURCE_URI }),
+            answer: None,
+            subscribes: None,
+        }
+    }
+
+    fn is_ping(&self) -> bool {
+        self.answer.is_none() && self.subscribes.is_none()
+    }
+
     fn message(&self, id: u64) -> String {
         let (method, params) = (&self.method, &self.params);
         json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }).to_string()
@@ -745,8 +800,11 @@ impl Open {
 /// again.
 async fn send(connection: &mut Connection, mut line: String) -> bool {
     line.push('\n');
-    let sent = connection.write.write_all(line.as_bytes()).await;
-    sent.is_ok() && connection.write.flush().await.is_ok()
+    let send = async {
+        connection.write.write_all(line.as_bytes()).await?;
+        connection.write.flush().await
+    };
+    matches!(timeout(LONGEST_HELLO, send).await, Ok(Ok(())))
 }
 
 /// Why there's no connection, for the user.
@@ -779,9 +837,7 @@ async fn reach(options: &Options) -> Result<(Stream, Option<Child>), Problem> {
         }
         match (&mut starting, &options.host) {
             (_, None) => return Err(Problem::Clear("No Kedge host is running.".into())),
-            (None, Some(program))
-                if taken.is_none_or(|since| since.elapsed() > LONGEST_SILENCE) =>
-            {
+            (None, Some(program)) if taken.is_none_or(|since| since.elapsed() > LONGEST_ENTRY) => {
                 options.place.check().map_err(Problem::Clear)?;
                 let (program, place) = (program.clone(), options.place.clone());
                 let path = program.path.clone();

@@ -26,7 +26,7 @@ use ahp_types::{
 };
 use kedge_link::{
     AGENT_MARK,
-    client::{Client, Event, Failure, Options},
+    client::{Client, Event, Failure, LONGEST_SILENCE, Options},
     extension::Dispatched,
     mirror::Mirror,
     pipe,
@@ -154,6 +154,7 @@ impl Rig {
             name: "a test".into(),
             version: "1".into(),
             host: None,
+            longest_silence: LONGEST_SILENCE,
         }
     }
 
@@ -502,10 +503,12 @@ pub fn wait_until(what: &str, mut look: impl FnMut() -> bool) {
     }
 }
 
-/// Sits between clients and the host. It can cut their connections, and hold a message back.
+/// Sits between clients and the host. It can cut their connections, or let nothing through any
+/// more, and hold a message back.
 pub struct Proxy {
     pub place: Place,
     cuts: watch::Sender<u32>,
+    freezes: watch::Sender<u32>,
     held: Arc<Notify>,
 }
 
@@ -523,12 +526,15 @@ impl Proxy {
         let mut place = Place::new(&rig.folder.path().join("proxy")).unwrap();
         let mut listener = pipe::Listener::bind(&place.pipe).await.unwrap();
         let (cuts, _) = watch::channel(0);
+        let (freezes, _) = watch::channel(0);
         let held = Arc::<Notify>::default();
         let (target, cut, release) = (rig.place.pipe.clone(), cuts.clone(), held.clone());
+        let freeze = freezes.clone();
         tokio::spawn(async move {
             loop {
                 let client = listener.accept().await.unwrap();
                 let (target, mut cut) = (target.clone(), cut.subscribe());
+                let frozen = (freeze.subscribe(), freeze.subscribe());
                 let holds = holds.map(|text| (text, release.clone()));
                 tokio::spawn(async move {
                     let Ok(host) = pipe::connect(&target).await else {
@@ -537,8 +543,8 @@ impl Proxy {
                     let (from_client, to_client) = split(client);
                     let (from_host, to_host) = split(host);
                     tokio::select! {
-                        () = pass_on(from_client, to_host, None) => {}
-                        () = pass_on(from_host, to_client, holds) => {}
+                        () = pass_on(from_client, to_host, frozen.0, None) => {}
+                        () = pass_on(from_host, to_client, frozen.1, holds) => {}
                         _ = cut.changed() => {}
                     }
                 });
@@ -546,11 +552,21 @@ impl Proxy {
         });
         // Only the pipe is different.
         place.folder.clone_from(&rig.place.folder);
-        Self { place, cuts, held }
+        Self {
+            place,
+            cuts,
+            freezes,
+            held,
+        }
     }
 
     pub fn cut(&self) {
         self.cuts.send_modify(|cuts| *cuts += 1);
+    }
+
+    /// Looks like a host that hangs. New connections still work.
+    pub fn freeze(&self) {
+        self.freezes.send_modify(|freezes| *freezes += 1);
     }
 
     pub fn release(&self) {
@@ -568,10 +584,17 @@ impl Proxy {
 async fn pass_on(
     from: ReadHalf<pipe::Stream>,
     mut to: WriteHalf<pipe::Stream>,
+    mut frozen: watch::Receiver<u32>,
     mut holds: Option<(&str, Arc<Notify>)>,
 ) {
     let mut lines = pipe::Lines::new(from, pipe::LONGEST_REQUEST);
-    while let Ok(Some(line)) = lines.next().await {
+    loop {
+        let line = tokio::select! {
+            biased;
+            _ = frozen.changed() => return std::future::pending().await,
+            line = lines.next() => line,
+        };
+        let Ok(Some(line)) = line else { return };
         let has = |text: &str| line.windows(text.len()).any(|it| it == text.as_bytes());
         if let Some((_, release)) = holds.take_if(|(text, _)| has(text)) {
             release.notified().await;

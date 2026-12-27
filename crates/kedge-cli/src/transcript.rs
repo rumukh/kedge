@@ -39,6 +39,8 @@ pub struct Progress {
     only: Option<String>,
     /// The turn that was shown last.
     turn: String,
+    /// There was no turn yet when this began, so all of them are new.
+    saw_start: bool,
     /// How much of it was shown already.
     parts: Vec<Shown>,
     /// How it had ended then. A failed turn can go on.
@@ -83,7 +85,13 @@ impl Progress {
 
     /// Everything up to here is known, so only what follows is shown.
     pub fn skip(&mut self, chat: &ChatState) {
+        self.saw_start = chat.turns.is_empty() && chat.active_turn.is_none();
         self.follow(chat, &mut Nowhere);
+        self.asked = None;
+    }
+
+    /// Shows the open question once more, because something else has come after it.
+    pub fn ask_again(&mut self) {
         self.asked = None;
     }
 
@@ -109,7 +117,9 @@ impl Progress {
                 // It may have gone on before it ended.
                 Some(known) => &turns[known..],
                 // The first one that's shown is the latest.
-                None if self.turn.is_empty() => &turns[turns.len().saturating_sub(1)..],
+                None if self.turn.is_empty() && !self.saw_start => {
+                    &turns[turns.len().saturating_sub(1)..]
+                }
                 None => &turns[..],
             },
         };
@@ -656,6 +666,23 @@ mod tests {
         let new = turn("2", "complete", json!([text("b", "New.")]));
         progress.follow(&chat(json!([old, new]), Value::Null), &mut paper);
         assert_eq!(paper.0, "> prompt 2\nNew.\n\n");
+    }
+
+    #[test]
+    fn whoever_was_there_from_the_start_sees_everything() {
+        let first = turn("1", "complete", json!([text("a", "One.")]));
+        let second = turn("2", "", json!([text("b", "Two.")]));
+        let now = chat(json!([first]), second);
+        let mut paper = Paper::default();
+        let mut progress = Progress::default();
+        progress.skip(&chat(json!([]), Value::Null));
+        progress.follow(&now, &mut paper);
+        assert_eq!(paper.0, "> prompt 1\nOne.\n\n> prompt 2\nTwo.");
+
+        // Someone who comes later only wants to know what's going on.
+        let mut paper = Paper::default();
+        Progress::default().follow(&now, &mut paper);
+        assert_eq!(paper.0, "> prompt 2\nTwo.");
     }
 
     #[test]

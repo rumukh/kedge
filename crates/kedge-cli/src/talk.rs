@@ -72,7 +72,8 @@ enum Line {
 /// Reads lines on a thread of its own. It only goes on when the last line was dealt with, so that
 /// the terminal is in order when the program ends.
 struct Input {
-    lines: UnboundedReceiver<Line>,
+    /// Each with the time when it was complete.
+    lines: UnboundedReceiver<(Line, Instant)>,
     next: std::sync::mpsc::Sender<()>,
 }
 
@@ -89,6 +90,10 @@ struct Chatting {
     oldest: Option<String>,
     /// What other sessions were doing.
     others: HashMap<String, u32>,
+    /// Something didn't work. For scripts.
+    has_failed: bool,
+    /// Somebody has deleted the session.
+    is_gone: bool,
 }
 
 enum Flow {
@@ -109,8 +114,12 @@ pub async fn latest_here(link: &mut Link) -> Result<Talk> {
     }
 }
 
+pub fn has_terminal() -> bool {
+    io::stdin().is_terminal() && io::stdout().is_terminal()
+}
+
 pub async fn run(mut link: Link, talk: Talk) -> Result<u8> {
-    let is_terminal = io::stdin().is_terminal() && io::stdout().is_terminal();
+    let is_terminal = has_terminal();
     link.is_patient = is_terminal;
     let (mut input, above) = match is_terminal {
         true => read_terminal().await?,
@@ -126,6 +135,8 @@ pub async fn run(mut link: Link, talk: Talk) -> Result<u8> {
         asked: None,
         oldest: None,
         others: HashMap::new(),
+        has_failed: false,
+        is_gone: false,
     };
     chatting.open(talk).await?;
     if is_terminal {
@@ -136,10 +147,12 @@ pub async fn run(mut link: Link, talk: Talk) -> Result<u8> {
         chatting.show_news();
         tokio::select! {
             line = input.lines.recv() => {
-                let flow = match line.unwrap_or(Line::End) {
-                    Line::Text(text) => match chatting.obey(&text).await {
+                let (line, at) = line.unwrap_or((Line::End, Instant::now()));
+                let flow = match line {
+                    Line::Text(text) => match chatting.obey(&text, at).await {
                         Ok(flow) => flow,
                         Err(problem) => {
+                            chatting.has_failed = true;
                             chatting.console.note(&format!("! {problem}"));
                             Flow::GoOn
                         }
@@ -170,6 +183,7 @@ pub async fn run(mut link: Link, talk: Talk) -> Result<u8> {
 impl Chatting {
     async fn open(&mut self, talk: Talk) -> Result<()> {
         self.link.open(&talk, FIRST_TURNS).await?;
+        self.is_gone = false;
         if talk != self.talk {
             let old = std::mem::replace(&mut self.talk, talk);
             self.link.close(&old);
@@ -232,9 +246,14 @@ impl Chatting {
                 true => "The host was restarted.",
                 false => "Connected again.",
             }),
-            Event::Gone(channel) if *channel == self.talk.chat => {
-                self.console
-                    .note("This session was deleted. /open or /new shows another one.");
+            Event::Gone(it) | Event::SessionRemoved(it)
+                if [&self.talk.chat, &self.talk.session].contains(&it) =>
+            {
+                if !self.is_gone {
+                    self.is_gone = true;
+                    self.console
+                        .note("This session was deleted. /open or /new shows another one.");
+                }
             }
             Event::Unavailable { channel, problem } if *channel == self.talk.chat => {
                 self.console.note(&format!("! {problem}"));
@@ -274,8 +293,9 @@ impl Chatting {
         Flow::GoOn
     }
 
-    async fn obey(&mut self, line: &str) -> Result<Flow> {
-        let line = line.trim();
+    /// `at` is when the user was done with the line.
+    async fn obey(&mut self, text: &str, at: Instant) -> Result<Flow> {
+        let line = text.trim();
         if line.is_empty() {
             return Ok(Flow::GoOn);
         }
@@ -288,7 +308,7 @@ impl Chatting {
                     return Err(hint.into());
                 };
                 let is_read = |(call, since): &(String, Instant)| {
-                    *call == question.call && since.elapsed() > TOO_SOON
+                    *call == question.call && at.duration_since(*since) > TOO_SOON
                 };
                 if self.is_terminal && !self.asked.as_ref().is_some_and(is_read) {
                     let hint = "The agent has only just asked this, so your answer doesn't count. \
@@ -301,7 +321,7 @@ impl Chatting {
                 self.console.note(&describe_answer(&question, &answer));
                 return Ok(Flow::GoOn);
             }
-            self.prompt(line, true).await?;
+            self.prompt(text, true).await?;
             return Ok(Flow::GoOn);
         };
         let (command, rest) = command
@@ -342,6 +362,9 @@ impl Chatting {
                 let name = Some(rest).filter(|name| !name.is_empty());
                 let output = work::output(link, talk, name).await?;
                 self.console.say(&output);
+                // The output may look like a question of its own.
+                self.progress.ask_again();
+                self.asked = None;
             }
             "more" => {
                 // If the host was restarted, the client has fewer turns than the screen. Then the
@@ -436,7 +459,8 @@ impl Chatting {
             id: Uuid::now_v7().to_string(),
             text: text.to_owned(),
             model: None,
-            steers: now && is_working,
+            // If the agent isn't working any more, or not yet, this starts it.
+            steers: now,
         };
         if !is_working && self.is_terminal {
             self.console.just_written = Some(prompt.id.clone());
@@ -457,10 +481,10 @@ impl Chatting {
         let (progress, console) = (&mut self.progress, &mut self.console);
         let end = work::wait(&mut self.link, &self.talk, None, false, progress, console).await?;
         Ok(match end {
-            End::Turn(turn) => once::code_of(&turn),
+            End::Turn(turn) if once::code_of(&turn) != DONE => once::code_of(&turn),
             End::Question(_) => NEEDS_APPROVAL,
             End::Waiting => once::WAITING,
-            End::Idle => DONE,
+            End::Turn(_) | End::Idle => u8::from(self.has_failed),
         })
     }
 }
@@ -478,11 +502,16 @@ fn read_pipe() -> Input {
                     end = Line::Broken(error);
                     None
                 }
-                None => (!is_first).then(String::new),
+                None if is_first => None,
+                None => {
+                    let problem = "it should go on after a line that ends with \\";
+                    end = Line::Broken(io::Error::new(io::ErrorKind::UnexpectedEof, problem));
+                    None
+                }
             });
             let is_over = text.is_none();
             let line = text.map_or(end, Line::Text);
-            if lines.send(line).is_err() || is_over {
+            if lines.send((line, Instant::now())).is_err() || is_over {
                 return;
             }
         }
@@ -518,6 +547,13 @@ async fn read_terminal() -> Result<(Input, Option<Above>)> {
     let (lines, received) = unbounded_channel();
     let (next, wait) = std::sync::mpsc::channel();
     let (ready, above) = oneshot::channel();
+    // While the user writes, it's a key like all others. This is for the moments in between.
+    let interrupts = lines.clone();
+    tokio::spawn(async move {
+        while tokio::signal::ctrl_c().await.is_ok()
+            && interrupts.send((Line::Interrupt, Instant::now())).is_ok()
+        {}
+    });
     thread::spawn(move || {
         let history = Place::from_env()
             .map(|place| place.folder.join("cli-history.txt"))
@@ -557,7 +593,10 @@ async fn read_terminal() -> Result<(Input, Option<Above>)> {
 }
 
 /// Returns false when there won't be another line.
-fn read_line(editor: &mut Editor<Above, DefaultHistory>, lines: &UnboundedSender<Line>) -> bool {
+fn read_line(
+    editor: &mut Editor<Above, DefaultHistory>,
+    lines: &UnboundedSender<(Line, Instant)>,
+) -> bool {
     let mut end = Line::End;
     let text = read_whole(|is_first| {
         let line = editor.readline(if is_first { "> " } else { "  " });
@@ -571,7 +610,7 @@ fn read_line(editor: &mut Editor<Above, DefaultHistory>, lines: &UnboundedSender
     });
     let line = text.map_or(end, Line::Text);
     let is_last = matches!(line, Line::End);
-    lines.send(line).is_ok() && !is_last
+    lines.send((line, Instant::now())).is_ok() && !is_last
 }
 
 #[cfg(test)]

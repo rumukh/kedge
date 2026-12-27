@@ -29,7 +29,7 @@ pub const NEEDS_APPROVAL: u8 = 3;
 const FAILED: u8 = 4;
 const STOPPED: u8 = 5;
 pub const WAITING: u8 = 6;
-const INTERRUPTED: u8 = 130;
+pub const INTERRUPTED: u8 = 130;
 
 /// Commands that are running have some time to stop.
 const LONGEST_END: Duration = Duration::from_secs(60);
@@ -38,19 +38,7 @@ const LONGEST_END: Duration = Duration::from_secs(60);
 /// just writing something else.
 pub const TOO_SOON: Duration = Duration::from_millis(800);
 
-/// Ctrl+C only ends this program.
 pub async fn run(link: &mut Link, command: Command, json: bool) -> Result<u8> {
-    tokio::select! {
-        biased;
-        Ok(()) = tokio::signal::ctrl_c() => {
-            screen::note("If the agent is working, it goes on. `kedge stop` stops it.");
-            Ok(INTERRUPTED)
-        }
-        code = obey(link, command, json) => code,
-    }
-}
-
-async fn obey(link: &mut Link, command: Command, json: bool) -> Result<u8> {
     match command {
         Command::List { limit } => {
             let mut list = link.list().await?;
@@ -143,7 +131,7 @@ async fn obey(link: &mut Link, command: Command, json: bool) -> Result<u8> {
         }
         Command::Approve { session, call } => {
             let talk = open(link, &session).await?;
-            decide(link, &talk, call.as_deref(), Ok(()), json).await?;
+            return decide(link, &talk, call.as_deref(), Ok(()), json).await;
         }
         Command::Deny {
             session,
@@ -152,7 +140,7 @@ async fn obey(link: &mut Link, command: Command, json: bool) -> Result<u8> {
         } => {
             let talk = open(link, &session).await?;
             let reason = Some(reason.join(" ")).filter(|reason| !reason.is_empty());
-            decide(link, &talk, call.as_deref(), Err(reason), json).await?;
+            return decide(link, &talk, call.as_deref(), Err(reason), json).await;
         }
         Command::Stop { session } => {
             let talk = open(link, &session).await?;
@@ -221,9 +209,15 @@ async fn obey(link: &mut Link, command: Command, json: bool) -> Result<u8> {
             }
         }
         Command::SignIn { plain_text } => sign_in(link, plain_text).await?,
-        Command::SignOut => line(&work::sign_out(link).await?),
-        Command::Trust { folder } => trust(link, folder, true).await?,
-        Command::Untrust { folder } => trust(link, folder, false).await?,
+        Command::SignOut => {
+            let state = work::sign_out(link).await?;
+            match json {
+                true => print_json(&json!({ "signIn": link.host().sign_in })),
+                false => line(&state),
+            }
+        }
+        Command::Trust { folder } => trust(link, folder, true, json).await?,
+        Command::Untrust { folder } => trust(link, folder, false, json).await?,
         Command::Status => status(link, json).await?,
         // These two are handled before this.
         Command::Open { .. } | Command::StopHost => {}
@@ -416,7 +410,37 @@ struct User {
     /// The call that's on the screen, and since when.
     seen: Option<(String, Instant)>,
     /// The next line that the user writes, and which call it's about.
-    line: Option<(String, JoinHandle<io::Result<String>>)>,
+    line: Option<(String, JoinHandle<io::Result<Written>>)>,
+}
+
+/// A line, and when the user pressed Enter.
+struct Written {
+    line: String,
+    at: Instant,
+}
+
+fn read_line() -> io::Result<Written> {
+    let mut line = String::new();
+    io::stdin().read_line(&mut line)?;
+    let at = Instant::now();
+    Ok(Written { line, at })
+}
+
+/// Asks something else than whether a call is fine. Without an answer, it's a no.
+async fn confirm(question: &str) -> Result<bool> {
+    loop {
+        let _ = write!(anstream::stderr(), "{question} ");
+        let asked = Instant::now();
+        let written = spawn_blocking(read_line).await;
+        let written = written.map_err(|error| error.to_string())?;
+        let written = written.map_err(|error| format!("Can't read your answer: {error}."))?;
+        if written.line.is_empty() {
+            return Ok(false);
+        }
+        if written.at.duration_since(asked) > TOO_SOON {
+            return Ok(read_answer(&written.line).is_some_and(|answer| answer.is_ok()));
+        }
+    }
 }
 
 impl User {
@@ -431,27 +455,25 @@ impl User {
             self.seen = Some((question.call.clone(), Instant::now()));
         }
         loop {
-            let is_read = |(_, since): &(String, Instant)| since.elapsed() > TOO_SOON;
             let (call, line) = self.line.get_or_insert_with(|| {
                 let _ = write!(anstream::stderr(), "  Allow it? y, or n and why: ");
                 let _ = io::stderr().flush();
-                let read = || {
-                    let mut line = String::new();
-                    io::stdin().read_line(&mut line).map(|_| line)
-                };
-                (question.call.clone(), spawn_blocking(read))
+                (question.call.clone(), spawn_blocking(read_line))
             });
             tokio::select! {
-                line = line => {
-                    // Whoever wrote this may not have seen what it's about now.
-                    let is_about_this =
-                        *call == question.call && self.seen.as_ref().is_some_and(is_read);
+                written = line => {
+                    let is_about_this = *call == question.call;
                     self.line = None;
-                    let Ok(Ok(line)) = line else { return Ok(false) };
+                    let Ok(Ok(Written { line, at })) = written else { return Ok(false) };
                     if line.is_empty() {
                         return Ok(false);
                     }
-                    let Some(answer) = read_answer(&line).filter(|_| is_about_this) else {
+                    // Whoever wrote this may not have seen what it's about now.
+                    let is_read = self.seen.as_ref().is_some_and(|(_, since)| {
+                        at.duration_since(*since) > TOO_SOON
+                    });
+                    let answer = read_answer(&line).filter(|_| is_about_this && is_read);
+                    let Some(answer) = answer else {
                         continue;
                     };
                     if work::answer(link, talk, question, &answer).await? {
@@ -492,25 +514,35 @@ pub fn read_answer(text: &str) -> Option<Answer> {
     }
 }
 
+/// How much of the ID of a call has to be there. It's the end that counts: the start is the time, so
+/// calls that follow each other have the same.
+const SHORTEST_CALL: usize = 8;
+
 async fn decide(
     link: &mut Link,
     talk: &Talk,
     call: Option<&str>,
     answer: Answer,
     json: bool,
-) -> Result<()> {
+) -> Result<u8> {
     link.complete_question(talk).await?;
     let question = question(link.chat(talk)?).ok_or(NO_QUESTION)?;
     match call {
-        Some(call) if call.is_empty() || !question.call.contains(call) => {
+        Some(call) if call.len() < SHORTEST_CALL => {
+            return Err(format!(
+                "That's too short. Give the ID of the call, or at least its last {SHORTEST_CALL} \
+                 characters."
+            ));
+        }
+        Some(call) if !question.call.ends_with(call) => {
             return Err("The agent asks for another call now, or somebody has answered.".into());
         }
         None if answer.is_ok() && has_user() && !json => {
             let (lines, reason) = (question.describe_all(), &question.reason);
             lines.iter().for_each(|line| Script.note(line));
             Script.note(&format!("  Needs your approval. {reason}"));
-            User::default().decide(link, talk, &question).await?;
-            return Ok(());
+            let has_answered = User::default().decide(link, talk, &question).await?;
+            return Ok(if has_answered { DONE } else { NEEDS_APPROVAL });
         }
         // Between looking and approving, the agent may have gone on to something else.
         None if answer.is_ok() => {
@@ -530,7 +562,7 @@ async fn decide(
         })),
         false => line(&describe_answer(&question, &answer)),
     }
-    Ok(())
+    Ok(DONE)
 }
 
 fn show(link: &Link, talk: &Talk, most: usize, json: bool) -> Result<()> {
@@ -562,9 +594,13 @@ fn show(link: &Link, talk: &Talk, most: usize, json: bool) -> Result<()> {
     Ok(())
 }
 
-async fn trust(link: &mut Link, folder: Option<PathBuf>, trusted: bool) -> Result<()> {
+async fn trust(link: &mut Link, folder: Option<PathBuf>, trusted: bool, json: bool) -> Result<()> {
     let folder = folder.unwrap_or_else(|| PathBuf::from("."));
     let folder = work::trust(link, Path::new(&folder), trusted).await?;
+    if json {
+        print_json(&json!({ "folder": folder, "trusted": trusted }));
+        return Ok(());
+    }
     let now = if trusted {
         "Trusted"
     } else {
@@ -582,14 +618,7 @@ async fn sign_in(link: &mut Link, plain_text: bool) -> Result<()> {
         link.ask_host(extension::SIGN_OUT).await?;
         return Err(format!("{NO_KEYRING} `--plain-text` allows that."));
     }
-    let _ = write!(anstream::stderr(), "{NO_KEYRING} Is that fine? ");
-    let read = spawn_blocking(|| {
-        let mut answer = String::new();
-        io::stdin().read_line(&mut answer).map(|_| answer)
-    });
-    let read = read.await.map_err(|error| error.to_string())?;
-    let answer = read.map_err(|error| format!("Can't read your answer: {error}."))?;
-    let is_fine = read_answer(&answer).is_some_and(|answer| answer.is_ok());
+    let is_fine = confirm(&format!("{NO_KEYRING} Is that fine?")).await?;
     work::sign_in(link, &mut Page, Some(is_fine))
         .await
         .map(drop)
@@ -629,7 +658,7 @@ async fn status(link: &mut Link, json: bool) -> Result<()> {
 }
 
 fn print_json(value: &impl Serialize) {
-    line(&serde_json::to_string_pretty(value).unwrap_or_default());
+    screen::print_json(&serde_json::to_string_pretty(value).unwrap_or_default());
 }
 
 fn line(text: &str) {

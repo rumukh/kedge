@@ -155,6 +155,14 @@ impl Open {
             }
             StateAction::ChatTurnStarted(new) => {
                 let prompt = self.read_prompt(&new.turn_id, &new.message, Delivery::Queue)?;
+                // Only `chat/pendingMessageSet` changes a waiting prompt. Somebody else may have
+                // done that, and then this one comes again because its first answer got lost.
+                let mut waiting = self.agent.agent().waiting().iter();
+                let waiting = waiting.find(|waiting| waiting.id == prompt.id);
+                if waiting.is_some_and(|waiting| waiting.message != prompt.message) {
+                    let message = "A prompt with this ID is already waiting, with another text.";
+                    return Err(Fault::invalid(message).into());
+                }
                 return self.pass_on(Input::Prompt(prompt));
             }
             StateAction::ChatPendingMessageSet(new) => {

@@ -13,15 +13,13 @@ mod work;
 
 use std::process::ExitCode;
 
-use clap::Parser;
-
 use self::{
     args::{Arguments, Command},
-    link::{Link, Result},
+    link::{Link, Result, Talk},
 };
 
 pub fn main() -> ExitCode {
-    let arguments = Arguments::parse();
+    let arguments = Arguments::read();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -46,14 +44,47 @@ pub fn main() -> ExitCode {
 }
 
 async fn run(arguments: Arguments) -> Result<u8> {
+    match or_ctrl_c(start(arguments)).await? {
+        None => Ok(once::INTERRUPTED),
+        Some(Next::End(code)) => Ok(code),
+        // There, Ctrl+C is for the agent first.
+        Some(Next::Talk(link, talk)) if talk::has_terminal() => talk::run(*link, talk).await,
+        Some(Next::Talk(link, talk)) => {
+            let code = or_ctrl_c(talk::run(*link, talk)).await?;
+            Ok(code.unwrap_or(once::INTERRUPTED))
+        }
+    }
+}
+
+enum Next {
+    End(u8),
+    Talk(Box<Link>, Talk),
+}
+
+async fn start(arguments: Arguments) -> Result<Next> {
     if let Some(Command::StopHost) = arguments.command {
-        return once::stop_host().await;
+        return once::stop_host().await.map(Next::End);
     }
     let mut link = Link::connect().await?;
     let talk = match arguments.command {
         None => talk::latest_here(&mut link).await?,
         Some(Command::Open { session }) => work::find_session(&mut link, &session).await?,
-        Some(command) => return once::run(&mut link, command, arguments.json).await,
+        Some(command) => {
+            let code = once::run(&mut link, command, arguments.json).await?;
+            return Ok(Next::End(code));
+        }
     };
-    talk::run(link, talk).await
+    Ok(Next::Talk(Box::new(link), talk))
+}
+
+/// Ctrl+C only ends this program. Then the result is `None`.
+async fn or_ctrl_c<T>(work: impl Future<Output = Result<T>>) -> Result<Option<T>> {
+    tokio::select! {
+        biased;
+        Ok(()) = tokio::signal::ctrl_c() => {
+            screen::note("If the agent is working, it goes on. `kedge stop` stops it.");
+            Ok(None)
+        }
+        done = work => done.map(Some),
+    }
 }

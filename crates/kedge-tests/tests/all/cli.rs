@@ -258,6 +258,12 @@ fn the_same_id_runs_once() {
     let other = kedge(&rig, &["prompt", "my-task", "--id", "my-task", "Other"]);
     assert_eq!(other.code, 1);
     assert!(other.err.contains("already started"), "{other:?}");
+    // In another folder, it can't be the same.
+    let elsewhere = rig.place.folder.to_str().unwrap();
+    let other = [&arguments[..], &["--folder", elsewhere]].concat();
+    let other = kedge(&rig, &other);
+    assert_eq!(other.code, 1);
+    assert!(other.err.contains("exists already"), "{other:?}");
 
     assert_eq!(rig.ledger()["once"], (1, 1));
     assert_eq!(json(&rig, &["list"]).as_array().unwrap().len(), 1);
@@ -294,8 +300,11 @@ fn questions_are_answered_from_anywhere() {
     // A script has to know what it approves.
     for arguments in [
         &["approve", &session][..],
-        &["approve", &session, "--call", "another"],
-        &["deny", &session, "--call", "another"],
+        &["approve", &session, "--call", "another-call"],
+        &["deny", &session, "--call", "another-call"],
+        // The next call may start like this one.
+        &["approve", &session, "--call", &call[..13]],
+        &["approve", &session, "--call", &call[call.len() - 4..]],
     ] {
         assert_eq!(kedge(&rig, arguments).code, 1, "{arguments:?}");
     }
@@ -312,6 +321,7 @@ fn questions_are_answered_from_anywhere() {
     assert_eq!(kedge(&rig, &["prompt", &session, &text]).code, 3);
     let question = asked(&rig, &session);
     let call = question["call"].as_str().unwrap();
+    let call = &call[call.len() - 8..];
     assert_eq!(
         fine(&rig, &["approve", &session, "--call", call]),
         "Approved: Write a.txt\n"
@@ -330,7 +340,8 @@ fn questions_are_answered_from_anywhere() {
             &prompt("b", &[writes("b.txt")]),
         ],
     );
-    fine(&rig, &["trust"]);
+    let trusted = json(&rig, &["trust"]);
+    assert_eq!(trusted["trusted"], true);
     fine(
         &rig,
         &["prompt", &session, &prompt("c", &[writes("c.txt")])],
@@ -464,6 +475,8 @@ fn exit_codes_say_how_it_ended() {
 
     let wrong = kedge(&rig, &["prompt", &session]);
     assert_eq!(wrong.code, 2);
+    let needs_person = kedge(&rig, &["open", &session, "--json"]);
+    assert_eq!(needs_person.code, 2);
     let unknown = kedge(&rig, &["wait", "nothing-like-this"]);
     assert_eq!(unknown.code, 1);
     assert!(unknown.err.contains("There's no session"), "{unknown:?}");
@@ -580,6 +593,22 @@ fn sessions_can_be_found_shown_and_deleted() {
 
     fine(&rig, &["delete", &first, &second]);
     assert_eq!(fine(&rig, &["list"]), "");
+}
+
+#[test]
+fn nobody_waits_for_a_session_that_is_gone() {
+    let rig = Rig::new();
+    let session = new_session(&rig);
+    let text = prompt("Long", &[long("long")]);
+    fine(&rig, &["prompt", &session, "--no-wait", &text]);
+    wait_until("the command", || rig.ledger().contains_key("long"));
+    let waits = start(&mut rig.kedge(&["prompt", &session, "Later"]));
+    let queue = || fine(&rig, &["queue", &session]);
+    wait_until("the queue", || queue() == "1. Later\n");
+    fine(&rig, &["delete", &session]);
+    let waits = end(waits);
+    assert_eq!(waits.code, 1, "{waits:?}");
+    assert!(waits.err.contains("The session was deleted."), "{waits:?}");
 }
 
 #[test]
@@ -797,7 +826,7 @@ fn a_talk_can_do_everything() {
     wait_until("the queue", || queue() == "1. Faster (steers)\n2. Later\n");
     rig.release("x");
     let done = end(client);
-    assert_eq!(done.code, 0, "{done:?}");
+    assert_eq!(done.code, 1, "some of it didn't work: {done:?}");
     assert_eq!(done.err, "");
     let mut rest = &*done.out;
     let project = rig.project().display().to_string();
@@ -841,6 +870,16 @@ fn a_talk_can_do_everything() {
 /// A talk takes a prompt line by line.
 fn one_line(title: &str, steps: &[Step]) -> String {
     script::prompt(title, steps).replace('\n', "\\\n")
+}
+
+#[test]
+fn half_a_text_isnt_a_prompt() {
+    let rig = Rig::new();
+    let session = new_session(&rig);
+    let done = talk(&rig, &["open", &session], &["Delete everything\\"]);
+    assert_eq!(done.code, 1, "{done:?}");
+    assert!(done.err.contains("it should go on"), "{done:?}");
+    assert!(rig.requests().is_empty());
 }
 
 #[test]

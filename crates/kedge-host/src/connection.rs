@@ -555,11 +555,13 @@ impl Client {
         let params: HelloAgain = rpc::params(params)?;
         self.introduce(params.client_id)?;
         let resume: Option<Resume> = extension::from_meta(params.meta.as_ref());
+        let before = resume.as_ref().and_then(|resume| resume.host);
+        let is_new_here = before.is_some_and(|host| host != self.host.identity.instance);
         let seen = u64::try_from(params.last_seen_server_seq).unwrap_or(0);
         let channels = unique(params.subscriptions);
         let meta = extension::to_meta(&self.host.identity);
 
-        if let Some(missed) = self.host.hub.resume(self.id, &channels, seen) {
+        if !is_new_here && let Some(missed) = self.host.hub.resume(self.id, &channels, seen) {
             let (missed, gone, place) = (missed.actions, missed.gone, missed.place);
             let answer = move |reply: Reply| {
                 #[derive(Serialize)]
