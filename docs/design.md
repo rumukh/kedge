@@ -415,6 +415,19 @@ The user works with the sessions on another device as if they were here: in the 
 - **Slow isn't dead.** A line that always answers late gets more time, and an outage doesn't count for that. A long message holds up everything behind it, so whoever gets one says now and then that it's still coming. Each byte is a sign of life.
 - **A slow device holds nobody up.** It has a queue of its own, like every client.
 
+**How long it takes,** measured with real packets between two network namespaces of Linux and with debug builds, on a PC that other programs kept 100% busy. See `kedge-tests/tests/all/network.rs`. 20 times each:
+
+| | Median | 95% | Longest |
+|---|---|---|---|
+| The server's cable was out for 1 to 10 s: from then on until the controls work | 0.25 s | 0.83 s | 0.99 s |
+| The same with the laptop's Wi-Fi | 0.15 s | 0.33 s | 0.45 s |
+| The host was killed: from the start of the next one until the controls work | 0.34 s | 0.99 s | 1.01 s |
+| The laptop suddenly has another address | 1.02 s | 1.03 s | 1.07 s |
+| A prompt and its answer if 5% of all packets get lost | 0.32 s | 0.53 s | 0.78 s |
+| The same with 15%, and some of the others damaged | 0.82 s | 2.21 s | 2.88 s |
+
+If the laptop sleeps for 5 to 100 seconds, the first request after that takes 0.02 to 0.22 s, even if the network has forgotten the connection. Here, sleeping means that its process is stopped. While a long chat needs two minutes for a line with 64 kbit/s, a client on the server itself gets its answers after 2 ms, 2.5 ms at p95.
+
 What an attacker in the same network can still do: see that two devices talk to each other, when and how much. Cut the connection. Keep strangers' places at the door busy, so that a new device has to wait. Whoever holds an unlocked device with full control can do everything on the other one, until somebody revokes it. The keys are files that only the user can read.
 
 ## Speed budgets

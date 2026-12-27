@@ -453,7 +453,7 @@ async fn a_lost_device_is_out_at_once() {
     let mut lost = pair.client().await;
     // Its owner has another one.
     let phone = Rig::new();
-    let id = pair::introduce(&pair.server, &pair.line, &phone, Rights::Full).await;
+    let id = pair::introduce(&pair.server, &pair.line.address, &phone, Rights::Full).await;
     assert_eq!(id, pair.way.device);
     let talk = lost.new_session(&pair.server).await;
     let slowly = Step {
@@ -648,7 +648,7 @@ async fn nobody_hears_that_theyre_out_if_they_arent() {
     let pair = Pair::new().await;
     let laptop = pair.laptop_id();
     // The host waits for this one, so it's always there to say no to the other one.
-    pair::introduce(&pair.server, &pair.line, &Rig::new(), Rights::Full).await;
+    pair::introduce(&pair.server, &pair.line.address, &Rig::new(), Rights::Full).await;
     for round in 0..5 {
         let revoking = start(&mut pair.kedge(&["devices", "revoke", laptop.as_str()]));
         sleep(Duration::from_millis(70 * round)).await;
@@ -660,7 +660,7 @@ async fn nobody_hears_that_theyre_out_if_they_arent() {
         println!("round {round}: {}, out: {is_out}", done.code);
         assert_eq!(done.code == 0, is_out, "{done:?}");
         if is_out {
-            pair::introduce(&pair.server, &pair.line, &pair.laptop, Rights::Full).await;
+            pair::introduce(&pair.server, &pair.line.address, &pair.laptop, Rights::Full).await;
         }
     }
 }

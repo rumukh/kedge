@@ -63,7 +63,7 @@ impl Pair {
     /// The server needs a host already.
     pub async fn between(server: Rig, line: Line, rights: Rights) -> Self {
         let laptop = Rig::new();
-        let id = introduce(&server, &line, &laptop, rights).await;
+        let id = introduce(&server, &line.address, &laptop, rights).await;
         let way = Way {
             folder: laptop.place.folder.clone(),
             device: id,
@@ -116,14 +116,26 @@ pub async fn server() -> (Rig, Line) {
 }
 
 /// Counts for hosts that start after this, together with these other settings.
-pub async fn only_way_to(server: &Rig, mut settings: Value) -> Line {
+pub async fn only_way_to(server: &Rig, settings: Value) -> Line {
     let port = free_port();
     let line = Line::to(port).await;
+    listen(server, port, &line.address, settings);
+    line
+}
+
+/// The same with nothing in between.
+pub fn direct_way_to(server: &Rig) -> Address {
+    let port = free_port();
+    let address = Address::new("127.0.0.1", port);
+    listen(server, port, &address, json!({}));
+    address
+}
+
+fn listen(server: &Rig, port: u16, address: &Address, mut settings: Value) {
     settings["network_address"] = json!("127.0.0.1");
     settings["network_port"] = json!(port);
-    settings["network_announce"] = json!([line.address]);
+    settings["network_announce"] = json!([address]);
     server.set(&settings);
-    line
 }
 
 /// The host opens it a moment later, and once more after each restart. So it mustn't be one that the
@@ -141,18 +153,18 @@ fn free_port() -> u16 {
 }
 
 /// Pairs the two like their users would, but without `kedge`.
-pub async fn introduce(server: &Rig, line: &Line, laptop: &Rig, rights: Rights) -> DeviceId {
+pub async fn introduce(server: &Rig, address: &Address, laptop: &Rig, rights: Rights) -> DeviceId {
     let there = server.client().await;
     let params = StartPairing {
         channel: DEVICES.into(),
         rights,
     };
     let code: PairingCode = there.client.request(PAIR, params).await.unwrap();
-    assert_eq!(code.addresses, [line.address.to_string()]);
+    assert_eq!(code.addresses, [address.to_string()]);
     let folder = &laptop.place.folder;
-    let addresses = [line.address.clone()];
+    let addresses = std::slice::from_ref(address);
     let code = code.code.parse().unwrap();
-    let device = pair(folder, &addresses, &code, "laptop").await.unwrap();
+    let device = pair(folder, addresses, &code, "laptop").await.unwrap();
     let id = device.id();
     Known::new(folder).rename(&id, "server").unwrap();
     id
