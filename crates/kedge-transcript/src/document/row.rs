@@ -250,6 +250,8 @@ pub struct Working {
     pub asks: bool,
     /// The user wants it to stop, and it hasn't stopped yet.
     pub is_stopping: bool,
+    /// Whether there's a button for that. The app may have one somewhere else.
+    pub has_stop: bool,
     /// Why that didn't work.
     pub problem: Option<String>,
 }

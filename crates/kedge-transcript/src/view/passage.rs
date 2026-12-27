@@ -5,7 +5,7 @@ use std::{cell::RefCell, collections::HashMap, ops::Range, rc::Rc};
 use gpui_kit::*;
 
 use super::palette::Look;
-use crate::document::Key;
+use crate::{document::Key, select::Place};
 
 /// All texts on the screen, by the rows that they're in.
 #[derive(Clone, Default)]
@@ -13,19 +13,19 @@ pub struct Texts(Rc<RefCell<HashMap<Key, Vec<Laid>>>>);
 
 struct Laid {
     /// Where it starts in the text of its row, which can have several in a table.
-    start: usize,
+    start: Place,
     layout: TextLayout,
 }
 
 impl Texts {
-    fn add(&self, key: Key, start: usize, layout: &TextLayout) {
+    fn add(&self, start: &Place, layout: &TextLayout) {
         let mut texts = self.0.borrow_mut();
-        let texts = texts.entry(key).or_default();
-        let layout = layout.clone();
-        match texts.iter_mut().find(|laid| laid.start == start) {
-            Some(laid) => laid.layout = layout,
-            None => texts.push(Laid { start, layout }),
-        }
+        let texts = texts.entry(start.key).or_default();
+        texts.retain(|laid| laid.start.at != start.at);
+        texts.push(Laid {
+            start: start.clone(),
+            layout: layout.clone(),
+        });
     }
 
     /// The row is drawn again, maybe with other texts.
@@ -51,7 +51,7 @@ impl Texts {
     }
 
     /// The place in any text that's nearest to a point.
-    pub fn nearest(&self, point: Point<Pixels>) -> Option<(Key, usize)> {
+    pub fn nearest(&self, point: Point<Pixels>) -> Option<Place> {
         let texts = self.0.borrow();
         let distance = |laid: &Laid| {
             let bounds = laid.layout.bounds();
@@ -62,26 +62,33 @@ impl Texts {
             // Texts below each other are told apart before those beside each other.
             beside(point.y, bounds.top(), bounds.bottom()) * 10_000.0 + across
         };
-        let all = texts
-            .iter()
-            .flat_map(|(key, laid)| laid.iter().map(|laid| (*key, laid)));
-        let (key, laid) = all.min_by(|(_, a), (_, b)| distance(a).total_cmp(&distance(b)))?;
-        Some((key, laid.start + laid.nearest(point)))
+        let mut all = texts.values().flatten();
+        let first = all.next()?;
+        let laid = all.fold(first, |best, laid| match distance(laid) < distance(best) {
+            true => laid,
+            false => best,
+        });
+        Some(laid.place(laid.nearest(point)))
     }
 
     /// The place of the character at a point, if there's one.
-    pub fn exact(&self, key: Key, point: Point<Pixels>) -> Option<usize> {
+    pub fn exact(&self, point: Point<Pixels>) -> Option<Place> {
         let texts = self.0.borrow();
-        let laid = texts.get(&key)?;
-        let laid = laid
-            .iter()
-            .find(|laid| laid.layout.bounds().contains(&point))?;
+        let mut all = texts.values().flatten();
+        let laid = all.find(|laid| laid.layout.bounds().contains(&point))?;
         let at = laid.layout.index_for_position(point).ok()?;
-        Some(laid.start + at)
+        Some(laid.place(at))
     }
 }
 
 impl Laid {
+    fn place(&self, at: usize) -> Place {
+        Place {
+            at: self.start.at + at,
+            ..self.start.clone()
+        }
+    }
+
     fn nearest(&self, point: Point<Pixels>) -> usize {
         let bounds = self.layout.bounds();
         if point.y < bounds.top() {
@@ -110,6 +117,8 @@ pub struct Gutter {
     pub look: Look,
     /// The space between the gutter and the box around everything.
     pub padding: Pixels,
+    /// The next row belongs to the same box, so nothing may be left out between the two.
+    pub goes_on: bool,
 }
 
 pub struct GutterLine {
@@ -123,16 +132,27 @@ pub struct Passage {
     text: StyledText,
     /// The same, for screen readers.
     spoken: SharedString,
-    key: Key,
-    start: usize,
+    start: Place,
     texts: Texts,
     /// Parts of the text with a colour behind them. Later ones cover earlier ones.
     marked: Vec<(Range<usize>, Hsla)>,
     /// Code in a sentence, and the colour behind it.
     chips: (Vec<Range<usize>>, Hsla),
     gutter: Option<(Gutter, Pixels)>,
+    wraps: Option<Wraps>,
     /// If it's a single line that may be too long: how the end looks then.
     end: Option<Look>,
+}
+
+/// How it's visible that a line of code goes on in the next row of the screen. Otherwise, what's
+/// there could look like a line of its own, although it's the rest of a comment, for example.
+#[derive(Clone, Copy)]
+pub struct Wraps {
+    pub color: Hsla,
+    /// How far to the left of the text it is.
+    pub distance: Pixels,
+    /// The first line of the text has started in the text before.
+    pub continues: bool,
 }
 
 impl Passage {
@@ -140,20 +160,19 @@ impl Passage {
     pub fn new(
         text: impl Into<SharedString>,
         runs: Vec<TextRun>,
-        key: Key,
-        start: usize,
+        start: Place,
         texts: &Texts,
     ) -> Self {
         let text = text.into();
         Self {
             text: StyledText::new(text.clone()).with_runs(runs),
             spoken: text,
-            key,
             start,
             texts: texts.clone(),
             marked: Vec::new(),
             chips: (Vec::new(), transparent_black()),
             gutter: None,
+            wraps: None,
             end: None,
         }
     }
@@ -170,6 +189,11 @@ impl Passage {
         self
     }
 
+    pub fn with_wraps(mut self, wraps: Wraps) -> Self {
+        self.wraps = Some(wraps);
+        self
+    }
+
     /// The gutter is this wide, and it's to the left of the text.
     pub fn with_gutter(mut self, gutter: Gutter, width: Pixels) -> Self {
         self.gutter = Some((gutter, width));
@@ -179,8 +203,8 @@ impl Passage {
     /// Puts a colour behind a part of it. The range is in the text of the row.
     pub fn mark(mut self, range: Option<Range<usize>>, color: Hsla) -> Self {
         if let Some(range) = range {
-            let start = range.start.saturating_sub(self.start);
-            let end = range.end.saturating_sub(self.start);
+            let start = range.start.saturating_sub(self.start.at);
+            let end = range.end.saturating_sub(self.start.at);
             if start < end {
                 self.marked.push((start..end, color));
             }
@@ -221,6 +245,30 @@ fn paint_end(
     Some(end)
 }
 
+/// Paints a small hook beside every row of the screen that isn't the start of a line.
+fn paint_wraps(wraps: Wraps, layout: &TextLayout, window: &mut Window) {
+    let (bounds, height) = (layout.bounds(), layout.line_height());
+    let left = window.pixel_snap(bounds.left() - wraps.distance);
+    let (size, thin) = (height * 0.25, px(1.0));
+    let mut top = bounds.top();
+    for (index, line) in layout.line_layouts().iter().enumerate() {
+        let is_start = index > 0 || !wraps.continues;
+        for row in usize::from(is_start)..=line.wrap_boundaries().len() {
+            let top = window.pixel_snap(top + height * (row as f32 + 0.3));
+            let mut paint = |top: Pixels, width: Pixels, height: Pixels| {
+                let area = Bounds {
+                    origin: point(left, top),
+                    size: gpui_kit::size(width, height),
+                };
+                window.paint_quad(fill(area, wraps.color));
+            };
+            paint(top, thin, size);
+            paint(top + size, size, thin);
+        }
+        top += line.size(height).height;
+    }
+}
+
 fn paint_gutter(
     gutter: &Gutter,
     width: Pixels,
@@ -231,13 +279,20 @@ fn paint_gutter(
     let (bounds, height) = (layout.bounds(), layout.line_height());
     let left = bounds.left() - width;
     let mut top = bounds.top();
-    for (line, beside) in layout.line_layouts().iter().zip(&gutter.lines) {
+    let count = gutter.lines.len();
+    for (index, (line, beside)) in layout.line_layouts().iter().zip(&gutter.lines).enumerate() {
         // A long line has several rows on the screen.
         let line_height = line.size(height).height;
         if let Some(color) = beside.color {
+            let bottom = match gutter.goes_on && index + 1 == count {
+                true => window.content_mask().bounds.bottom(),
+                false => window.pixel_snap(top + line_height),
+            };
+            let origin = point(left - gutter.padding, window.pixel_snap(top));
+            let width = bounds.right() - left + gutter.padding * 2.0;
             let area = Bounds {
-                origin: point(left - gutter.padding, top),
-                size: size(bounds.right() - left + gutter.padding * 2.0, line_height),
+                origin,
+                size: size(width, bottom - origin.y),
             };
             window.paint_quad(fill(area, color));
         }
@@ -303,7 +358,7 @@ impl Element for Passage {
     type PrepaintState = ();
 
     fn id(&self) -> Option<ElementId> {
-        Some(("text", self.start).into())
+        Some(("text", self.start.at).into())
     }
 
     fn a11y_role(&self) -> Option<Role> {
@@ -339,7 +394,7 @@ impl Element for Passage {
     ) {
         self.text
             .prepaint(id, inspector, bounds, &mut (), window, cx);
-        self.texts.add(self.key, self.start, self.text.layout());
+        self.texts.add(&self.start, self.text.layout());
     }
 
     fn paint(
@@ -355,6 +410,9 @@ impl Element for Passage {
         let layout = self.text.layout();
         if let Some((gutter, width)) = &self.gutter {
             paint_gutter(gutter, *width, layout, window, cx);
+        }
+        if let Some(wraps) = self.wraps {
+            paint_wraps(wraps, layout, window);
         }
         let end = self.end.as_ref();
         let end = end.and_then(|look| paint_end(look, layout, window, cx));

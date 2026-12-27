@@ -6,22 +6,22 @@ use crate::{markdown::Markdown, sample::Chat};
 /// Selects from one text to another, and copies that. `from` and `to` are in the texts of rows,
 /// and the first row that has them counts.
 fn copy(document: &Document, from: &str, to: &str) -> String {
-    let find = |text: &str| {
-        let rows = document.rows().iter();
-        let mut places = rows.filter_map(|row| {
-            let at = linear(&row.content).find(text)?;
-            Some((row.key, at))
-        });
-        places
-            .next()
-            .unwrap_or_else(|| panic!("{text} isn't there"))
-    };
-    let (key, at) = find(from);
-    let mut selection = Selection::new(document, Place { key, at }, Unit::Character);
-    let (key, at) = find(to);
-    let at = at + to.len();
-    selection.extend(Place { key, at });
+    let start = place(document, from, 0);
+    let mut selection = Selection::new(document, start, Unit::Character).unwrap();
+    selection.extend(place(document, to, to.len()));
     selection.resolve(document).unwrap().copy(document)
+}
+
+/// So many bytes after the start of a text.
+fn place(document: &Document, text: &str, after: usize) -> Place {
+    let rows = document.rows().iter();
+    let mut places = rows.filter_map(|row| {
+        let at = linear(&row.content).find(text)?;
+        Some(Place::new(row, at + after))
+    });
+    places
+        .next()
+        .unwrap_or_else(|| panic!("{text} isn't there"))
 }
 
 fn linear(content: &Content) -> String {
@@ -172,9 +172,9 @@ fn words_and_lines_are_selected_as_a_whole() {
     let select = |row: usize, text: &str, unit| {
         let content = linear(&rows[row].content);
         let at = content.find(text).unwrap() + 1;
-        let key = rows[row].key;
-        let selection = Selection::new(&document, Place { key, at }, unit);
-        selection.resolve(&document).unwrap().copy(&document)
+        let selection = Selection::new(&document, Place::new(&rows[row], at), unit);
+        let selected = selection.unwrap().resolve(&document);
+        selected.unwrap().copy(&document)
     };
     assert_eq!(select(1, "example", Unit::Word), "example.com");
     assert_eq!(select(1, "foo", Unit::Word), "foo_bar");
@@ -187,13 +187,8 @@ fn words_and_lines_are_selected_as_a_whole() {
     assert_eq!(select(2, "name", Unit::Line), "self.name = a");
 
     // Both ends grow by whole words, in both directions.
-    let key = rows[1].key;
-    let text = linear(&rows[1].content);
-    let place = |text_part: &str| Place {
-        key,
-        at: text.find(text_part).unwrap(),
-    };
-    let mut selection = Selection::new(&document, place("ample"), Unit::Word);
+    let place = |text: &str| place(&document, text, 0);
+    let mut selection = Selection::new(&document, place("ample"), Unit::Word).unwrap();
     selection.extend(place("bar"));
     let copy = |selection: &Selection| selection.resolve(&document).unwrap().copy(&document);
     assert_eq!(copy(&selection), "example.com or foo_bar");
@@ -210,11 +205,9 @@ fn a_selection_stays_while_others_change() {
     chat.prompt("Go on");
     let id = chat.say("Two");
     let mut document = Document::new(&chat.state);
-    let place = |document: &Document, row: usize, at| Place {
-        key: document.rows()[row].key,
-        at,
-    };
-    let mut selection = Selection::new(&document, place(&document, 1, 1), Unit::Character);
+    let place = |document: &Document, row: usize, at| Place::new(&document.rows()[row], at);
+    let start = place(&document, 1, 1);
+    let mut selection = Selection::new(&document, start, Unit::Character).unwrap();
     assert_eq!(selection.resolve(&document), None);
     selection.extend(place(&document, 4, 2));
     let before = selection.resolve(&document).unwrap().copy(&document);
@@ -229,6 +222,166 @@ fn a_selection_stays_while_others_change() {
     chat.start_again(1);
     document.update(&chat.state);
     assert_eq!(selection.resolve(&document), None);
+}
+
+/// Marks that aren't closed yet are hidden, and come back if nobody closes them.
+#[test]
+fn a_selection_moves_along_with_its_text() {
+    for (start, word, end) in [
+        ("Это займёт ~50 минут, потом", "минут", "\n\n"),
+        ("Alle *.rs und ähnliche", "ähnliche", " Dateien\n\n"),
+        ("see [the docs](https://a.b/c", "docs", ") for more"),
+        ("ключ | _знач", "знач", "ение_\n---|---\n"),
+        ("```\nкод *", "код", "\nещё\n```\n"),
+    ] {
+        let mut chat = Chat::default();
+        chat.prompt("Go");
+        let id = chat.say(start);
+        let mut document = Document::new(&chat.state);
+        let copy = |selection: &Selection, document: &Document| {
+            let selected = selection.resolve(document);
+            selected.map(|selected| selected.copy(document))
+        };
+        let place = place(&document, word, 0);
+        let selection = Selection::new(&document, place.clone(), Unit::Word).unwrap();
+        assert_eq!(copy(&selection, &document).as_deref(), Some(word));
+        chat.more(&id, end);
+        document.update(&chat.state);
+        let after = copy(&selection, &document);
+        // It can also become something else, such as a table. Then nothing is selected.
+        assert!(
+            after.is_none() || after.as_deref() == Some(word),
+            "{after:?}"
+        );
+        assert_eq!(after.is_none(), start.contains('|'), "{start}");
+        // The click was about the old text, and only the new one is there.
+        let late = Selection::new(&document, place, Unit::Character);
+        assert_eq!(late.is_none(), after.is_none());
+    }
+}
+
+/// Marks can become visible or hidden, but the same letters stay selected.
+#[test]
+fn what_is_selected_stays_the_same_while_a_reply_grows() {
+    // Whatever may be hidden at some time has no letters.
+    const PIECES: &[&str] = &[
+        "слово ",
+        "ein Wört ",
+        "~",
+        "~~",
+        "*",
+        "**",
+        "_",
+        "`",
+        "[",
+        "](/-/)",
+        "\n",
+        "\n\n",
+        "- ",
+        "| a | ö |\n",
+        "|---|---|\n",
+        "```\n",
+        "&#8211; ",
+        "\\* ",
+        "\t",
+        "# ",
+        "> ",
+        "https://c.d ",
+    ];
+    let mut random = Random(5);
+    let (mut survived, mut lost) = (0, 0);
+    for _ in 0..150 {
+        let mut chat = Chat::default();
+        chat.prompt("Go");
+        let id = chat.say("Start ");
+        let mut document = Document::new(&chat.state);
+        let mut selections: Vec<(Selection, String)> = Vec::new();
+        for _ in 0..40 {
+            let rows = document.rows();
+            let row = &rows[1 + random.below(rows.len() - 2)];
+            let text = linear(&row.content);
+            let mut place = || {
+                let at = random.below(text.len() + 1);
+                Place::new(row, text.floor_char_boundary(at))
+            };
+            let mut selection = Selection::new(&document, place(), Unit::Character).unwrap();
+            selection.extend(place());
+            // Whoever selects several cells gets whole rows.
+            let is_one_text = |selected: &Selected| {
+                let number = |place: (usize, usize)| text_at(&row.content, place.1).unwrap().0;
+                number(selected.start) == number(selected.end)
+            };
+            let selected = selection.resolve(&document).filter(is_one_text);
+            let selected = selected.map(|selected| letters(&selected.copy(&document)));
+            // Spaces at the end of a text can disappear when it goes on.
+            if let Some(letters) = selected.filter(|letters| !letters.is_empty()) {
+                selections.push((selection, letters));
+            }
+            chat.more(&id, PIECES[random.below(PIECES.len())]);
+            document.update(&chat.state);
+            selections.retain(|(selection, before)| {
+                let Some(selected) = selection.resolve(&document) else {
+                    lost += 1;
+                    return false;
+                };
+                let after = letters(&selected.copy(&document));
+                assert_eq!(&after, before, "{:?}", chat.state);
+                survived += 1;
+                true
+            });
+        }
+    }
+    assert!(survived > lost * 20, "{survived} {lost}");
+}
+
+fn letters(text: &str) -> String {
+    text.chars().filter(|it| it.is_alphabetic()).collect()
+}
+
+#[test]
+fn a_character_that_is_no_mark_stays_one() {
+    let document = reply("One \\*not it\\* and `a`.\n\nTwo");
+    assert_eq!(
+        copy(&document, "*not", "Two"),
+        "\\*not it\\* and `a`.\n\nTwo"
+    );
+    assert_eq!(copy(&document, "not", "Two"), "not it\\* and `a`.\n\nTwo");
+}
+
+#[test]
+fn long_texts_and_lines_are_copied_as_they_were_written() {
+    // There's nowhere to divide it but between two words.
+    let words = "**some** words ".repeat(800);
+    let written = format!(
+        "> {}\n\n> {}\n\nend",
+        words.trim_end(),
+        "a line\n> ".repeat(1_000)
+    );
+    let document = reply(&written);
+    assert!(document.rows().len() > 5);
+    assert_eq!(
+        copy(&document, "some", "end"),
+        written.replace("line\n> \n", "line\n")
+    );
+    let part = copy(&document, "words", "end");
+    assert!(
+        written.replace("line\n> \n", "line\n").ends_with(&part),
+        "{part}"
+    );
+
+    let line = "x".repeat(5_000);
+    let mut chat = Chat::default();
+    chat.prompt("Go");
+    let id = chat.plan("edit");
+    let (old, new) = ("a\nb".to_owned(), format!("a\n{line}\nc"));
+    let arguments = json!({ "path": "a.rs", "old_text": old, "new_text": new });
+    chat.ask(&id, "Edit a.rs", arguments, "Why");
+    let document = Document::new(&chat.state);
+    let copied = copy(&document, "a.rs", "c");
+    assert!(
+        copied.ends_with(&format!("```diff\n a\n-b\n+{line}\n+c\n```")),
+        "{copied}"
+    );
 }
 
 #[test]
@@ -284,20 +437,16 @@ fn copied_markdown_shows_the_same() {
             let row = 1 + random.below(rows.len() - 2);
             let text = linear(&rows[row].content);
             let at = text.floor_char_boundary(random.below(text.len() + 1));
-            Place {
-                key: rows[row].key,
-                at,
-            }
+            Place::new(&rows[row], at)
         };
-        let mut selection = Selection::new(&document, place(&mut random), Unit::Character);
+        let start = place(&mut random);
+        let mut selection = Selection::new(&document, start, Unit::Character).unwrap();
         selection.extend(place(&mut random));
         let Some(selected) = selection.resolve(&document) else {
             continue;
         };
         let copied = selected.copy(&document);
         // Every letter that was selected is visible again.
-        let letters =
-            |text: &str| -> String { text.chars().filter(|it| it.is_alphanumeric()).collect() };
         let parts = (selected.start.0..=selected.end.0).filter_map(|row| {
             let part = selected.part(row, &rows[row].content)?;
             Some(letters(&linear(&rows[row].content)[part]))

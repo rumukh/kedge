@@ -1,12 +1,13 @@
 //! What the user has selected, and what copying it gives.
 //!
-//! A selection knows rows by their keys, so it stays right while other rows come and go, and it
-//! can be larger than what's visible.
+//! A selection knows rows by their keys, and it knows what they said when somebody chose them. So
+//! it stays right while a reply grows and other rows come and go, and it can be larger than what's
+//! visible.
 //!
 //! A part of a single text is copied as that text, and a part of some code as code. Everything
 //! larger becomes Markdown, and as far as possible it's exactly what was written.
 
-use std::ops::Range;
+use std::{ops::Range, sync::Arc};
 
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -20,10 +21,12 @@ use crate::{
 
 /// A place in the text of a row, in bytes. The cells of a table follow each other with one byte
 /// between them, see [`Table::cells`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Place {
     pub key: Key,
     pub at: usize,
+    /// What `at` is about. The row can say something else by now.
+    pub content: Arc<Content>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -49,15 +52,41 @@ pub struct Selected {
     pub end: (usize, usize),
 }
 
-impl Selection {
-    pub fn new(document: &Document, place: Place, unit: Unit) -> Self {
-        let around = around(document, place, unit);
-        let place_at = |at| Place { at, ..place };
+impl Place {
+    pub fn new(row: &Row, at: usize) -> Self {
         Self {
-            unit,
-            start: (place_at(around.start), place_at(around.end)),
-            end: place,
+            key: row.key,
+            at,
+            content: row.content.clone(),
         }
+    }
+
+    /// The row and the place in its text now. `None` if the row is gone, or if the text before the
+    /// place is another one. `is_end` says that something ends there.
+    fn now(&self, document: &Document, is_end: bool) -> Option<(usize, usize)> {
+        let index = document.find(self.key)?;
+        let content = &document.rows()[index].content;
+        if Arc::ptr_eq(content, &self.content) {
+            return Some((index, self.at));
+        }
+        let (number, old, start) = text_at(&self.content, self.at)?;
+        let (new, new_start) = text(content, number)?;
+        let at = new.moved(old, self.at.saturating_sub(start), is_end)?;
+        Some((index, new_start + at))
+    }
+}
+
+impl Selection {
+    /// `None` if the place doesn't exist any more.
+    pub fn new(document: &Document, place: Place, unit: Unit) -> Option<Self> {
+        let (index, at) = place.now(document, false)?;
+        let row = &document.rows()[index];
+        let around = around(&row.content, at, unit);
+        Some(Self {
+            unit,
+            start: (Place::new(row, around.start), Place::new(row, around.end)),
+            end: Place::new(row, at),
+        })
     }
 
     pub fn all(document: &Document) -> Option<Self> {
@@ -65,17 +94,11 @@ impl Selection {
         let mut texts = rows.iter().filter(|row| length(&row.content) > 0);
         let first = texts.next()?;
         let last = texts.next_back().unwrap_or(first);
-        let start = Place {
-            key: first.key,
-            at: 0,
-        };
+        let start = Place::new(first, 0);
         Some(Self {
             unit: Unit::Character,
-            start: (start, start),
-            end: Place {
-                key: last.key,
-                at: length(&last.content),
-            },
+            start: (start.clone(), start),
+            end: Place::new(last, length(&last.content)),
         })
     }
 
@@ -86,17 +109,17 @@ impl Selection {
 
     /// `None` if it's empty, or if one of its ends isn't there any more.
     pub fn resolve(&self, document: &Document) -> Option<Selected> {
-        let find = |place: Place| {
-            let row = document.find(place.key)?;
-            let length = length(&document.rows()[row].content);
-            Some((row, place.at.min(length)))
+        let start = self.start.0.now(document, false)?;
+        let stop = self.start.1.now(document, true)?;
+        // It can be before the start, so nobody knows yet which of the two it is.
+        let end = |is_end: bool| {
+            let (index, at) = self.end.now(document, is_end)?;
+            let around = around(&document.rows()[index].content, at, self.unit);
+            Some((index, if is_end { around.end } else { around.start }))
         };
-        let around = around(document, self.end, self.unit);
-        let end = |at| find(Place { at, ..self.end });
-        let (start, stop) = (find(self.start.0)?, find(self.start.1)?);
         let selected = Selected {
-            start: start.min(end(around.start)?),
-            end: stop.max(end(around.end)?),
+            start: start.min(end(false)?),
+            end: stop.max(end(true)?),
         };
         (selected.start < selected.end).then_some(selected)
     }
@@ -147,25 +170,37 @@ pub fn length(content: &Content) -> usize {
     }
 }
 
+/// One of the texts of a row, and where it starts. Only tables have several.
+fn text(content: &Content, number: usize) -> Option<(&Rich, usize)> {
+    if let Content::Block { block, .. } = content
+        && let Kind::Table(table) = &block.kind
+    {
+        let cell = table.cells().nth(number)?;
+        return Some((cell.text, cell.start));
+    }
+    let text = content.text().filter(|_| number == 0)?;
+    Some((text, 0))
+}
+
+/// The text at a place, with its number and its start.
+fn text_at(content: &Content, at: usize) -> Option<(usize, &Rich, usize)> {
+    if let Content::Block { block, .. } = content
+        && let Kind::Table(table) = &block.kind
+    {
+        let mut cells = table.cells().enumerate();
+        let (number, cell) = cells.find(|(_, cell)| at <= cell.end())?;
+        return Some((number, cell.text, cell.start));
+    }
+    Some((0, content.text()?, 0))
+}
+
 /// What belongs together around a place.
-fn around(document: &Document, place: Place, unit: Unit) -> Range<usize> {
-    let nothing = place.at..place.at;
-    let Some(row) = document.find(place.key) else {
-        return nothing;
+fn around(content: &Content, at: usize, unit: Unit) -> Range<usize> {
+    let Some((_, text, start)) = text_at(content, at) else {
+        return at..at;
     };
-    let content = &document.rows()[row].content;
-    let (text, start) = match &**content {
-        Content::Block { block, .. } if let Kind::Table(table) = &block.kind => {
-            let mut cells = table.cells();
-            let cell = cells.find(|cell| place.at <= cell.end());
-            match cell {
-                Some(cell) => (cell.text.text(), cell.start),
-                None => return nothing,
-            }
-        }
-        content => (content.text().map_or("", |text| text.text()), 0),
-    };
-    let at = place.at.saturating_sub(start).min(text.len());
+    let text = text.text();
+    let at = text.floor_char_boundary(at.saturating_sub(start));
     let range = match unit {
         Unit::Character => at..at,
         Unit::Word => word(text, at, is_code(content)),
@@ -247,7 +282,7 @@ fn is_same_box(before: &Row, row: &Row) -> bool {
         (Content::Block { .. }, Content::Block { block, .. }) => match &block.kind {
             Kind::Code(code) => !code.is_first,
             Kind::Table(table) => !table.is_first,
-            _ => false,
+            _ => block.continues,
         },
         (Content::Detail(_), Content::Detail(detail)) => match detail {
             Detail::Code { is_first, .. } | Detail::Diff { is_first, .. } => !is_first,
@@ -271,7 +306,7 @@ fn is_close(before: &Content, content: &Content) -> bool {
 fn copy_alone(parts: &[Part]) -> String {
     let [(row, part)] = parts else {
         return match &*parts[0].0.content {
-            Content::Block { block, .. } if let Kind::Table(_) = &block.kind => copy_box(parts),
+            Content::Block { block, .. } if !matches!(block.kind, Kind::Code(_)) => copy_box(parts),
             _ => join_code(parts),
         };
     };
@@ -312,7 +347,7 @@ fn join_code(parts: &[Part]) -> String {
                 text, continues, ..
             }) => (text.written(part.clone()), *continues),
             Content::Detail(Detail::Diff { piece, .. }) => {
-                (piece.text.written(part.clone()), false)
+                (piece.text.written(part.clone()), piece.continues)
             }
             Content::Detail(Detail::Fold(text)) => (format!("[{}]", text.text()), false),
             _ => continue,
@@ -351,13 +386,13 @@ fn copy_box(parts: &[Part]) -> String {
             }
         }
         Content::Detail(Detail::Diff { .. }) => {
-            let mut lines = Vec::new();
+            let mut lines = String::new();
             for (row, part) in parts {
                 if let Content::Detail(Detail::Diff { piece, .. }) = &*row.content {
-                    lines.extend(diff_lines(piece, part));
+                    add_diff_lines(piece, part, &mut lines);
                 }
             }
-            in_fence(&lines.join("\n"), "diff")
+            in_fence(&lines, "diff")
         }
         Content::Detail(Detail::Code { .. }) => in_fence(&join_code(parts), ""),
         content => content
@@ -367,15 +402,27 @@ fn copy_box(parts: &[Part]) -> String {
 }
 
 fn copy_block(block: &Block, parts: &[Part]) -> String {
-    let part = &parts[0].1;
     match &block.kind {
         Kind::Rule => "---".to_owned(),
-        Kind::Text(text) | Kind::Heading(_, text) => {
-            if *part == (0..text.text().len()) {
-                return text.source().to_owned();
+        Kind::Text(_) | Kind::Heading(..) => {
+            let mut markdown = String::new();
+            for (row, part) in parts {
+                let Some(text) = row.content.text() else {
+                    continue;
+                };
+                if *part == (0..text.text().len()) {
+                    markdown.push_str(text.source());
+                    continue;
+                }
+                if part.start == 0 {
+                    markdown.push_str(text.lead());
+                }
+                markdown.push_str(&text.markdown(part.clone()));
+                if part.end == text.text().len() {
+                    markdown.push_str(text.tail());
+                }
             }
-            let marks = if part.start == 0 { text.lead() } else { "" };
-            format!("{marks}{}", text.markdown(part.clone()))
+            markdown
         }
         Kind::Code(code) => copy_code(code, parts),
         Kind::Table(table) => {
@@ -410,17 +457,21 @@ fn copy_code(code: &Code, parts: &[Part]) -> String {
     lines.join("\n")
 }
 
-/// The lines of a diff that this touches, with their signs.
-fn diff_lines(piece: &diff::Piece, part: &Range<usize>) -> Vec<String> {
-    let lines = piece
-        .lines
-        .iter()
-        .filter(|line| line.range.start <= part.end && part.start <= line.range.end);
-    let lines = lines.map(|line| {
-        let text = piece.text.written(line.range.clone());
-        format!("{}{text}", line.change.sign())
-    });
-    lines.collect()
+/// Adds the lines of a diff that this touches, with their signs.
+fn add_diff_lines(piece: &diff::Piece, part: &Range<usize>, lines: &mut String) {
+    for (index, line) in piece.lines.iter().enumerate() {
+        if line.range.start > part.end || line.range.end < part.start {
+            continue;
+        }
+        let continues = index == 0 && piece.continues && !lines.is_empty();
+        if !continues {
+            if !lines.is_empty() {
+                lines.push('\n');
+            }
+            lines.push_str(line.change.sign());
+        }
+        lines.push_str(&piece.text.written(line.range.clone()));
+    }
 }
 
 fn in_backticks(code: &str) -> String {

@@ -8,7 +8,7 @@
 //! Rows are measured when they become visible. Until then, their heights are estimates. Only the
 //! scroll bar and long jumps use these.
 
-use std::{collections::HashMap, hash::Hash};
+use std::{collections::HashMap, hash::Hash, ops::Range};
 
 use crate::document::Change;
 
@@ -50,7 +50,7 @@ impl Placed {
 
 /// What the next layout has to achieve.
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum Goal {
+enum Goal<K> {
     /// The anchor stays where it is.
     Stay,
     /// The end of the last row is at the end of the view, now and later.
@@ -58,8 +58,8 @@ enum Goal {
     /// The user has done something. So the anchor stays where it is, but if the end is visible
     /// then, the view follows from now on.
     StayOrEnd,
-    /// This row becomes visible as a whole.
-    Reveal(usize),
+    /// This row becomes visible as a whole. If the end is visible then, the view follows.
+    Reveal(K),
 }
 
 #[derive(Debug)]
@@ -72,25 +72,41 @@ pub struct Scroll<K> {
     anchor: usize,
     /// How far the top of the anchor is below the top of the view. It's usually negative.
     offset: f32,
-    goal: Goal,
+    /// The same as a share of the anchor's height, while that isn't known.
+    share: Option<f32>,
+    goal: Goal<K>,
     placed: Vec<Placed>,
     is_end_visible: bool,
+    moves: usize,
 }
 
 impl<K: Copy + Eq + Hash> Scroll<K> {
-    /// It's at the end until the user scrolls.
-    pub fn new(margins: (f32, f32)) -> Self {
+    /// It's at the end until the user scrolls. Until somebody knows better, estimates are for this
+    /// width.
+    pub fn new(margins: (f32, f32), width: f32) -> Self {
         Self {
             rows: Vec::new(),
-            width: 0.0,
+            width,
             height: 0.0,
             margins,
             anchor: 0,
             offset: margins.0,
+            share: None,
             goal: Goal::End,
             placed: Vec::new(),
             is_end_visible: true,
+            moves: 0,
         }
+    }
+
+    /// How often somebody has moved the view. What happens in the list doesn't count.
+    pub fn moves(&self) -> usize {
+        self.moves
+    }
+
+    fn aim(&mut self, goal: Goal<K>) {
+        self.goal = goal;
+        self.moves += 1;
     }
 
     pub fn is_following(&self) -> bool {
@@ -102,7 +118,7 @@ impl<K: Copy + Eq + Hash> Scroll<K> {
         self.is_end_visible
     }
 
-    /// What was visible the last time.
+    /// What was visible the last time, without rows that are gone by now.
     pub fn placed(&self) -> &[Placed] {
         &self.placed
     }
@@ -132,11 +148,33 @@ impl<K: Copy + Eq + Hash> Scroll<K> {
                 })
                 .collect();
             self.move_anchor(old.start, old.end, &rows);
+            self.move_placed(old, &rows);
             self.rows.splice(old.clone(), rows);
         }
-        if !changes.is_empty() {
-            self.placed.clear();
-        }
+    }
+
+    /// What's on the screen is still there, but it has other numbers.
+    fn move_placed(&mut self, old: &Range<usize>, new: &[Row<K>]) {
+        let mut inside = self.placed.iter().filter(|row| old.contains(&row.index));
+        let places: HashMap<K, usize> = match inside.next() {
+            Some(_) => {
+                let keys = new.iter().map(|row| row.item.key);
+                keys.zip(old.start..).collect()
+            }
+            None => HashMap::new(),
+        };
+        let rows = &self.rows;
+        self.placed.retain_mut(|row| {
+            if row.index >= old.end {
+                row.index = row.index - old.end + old.start + new.len();
+            } else if row.index >= old.start {
+                match places.get(&rows[row.index].item.key) {
+                    Some(index) => row.index = *index,
+                    None => return false,
+                }
+            }
+            true
+        });
     }
 
     /// Finds a row that can be the anchor when some rows are replaced. It has to be where it was.
@@ -162,6 +200,7 @@ impl<K: Copy + Eq + Hash> Scroll<K> {
             return;
         };
         self.offset = self.expected_top(old);
+        self.share = None;
         self.anchor = new;
     }
 
@@ -186,17 +225,21 @@ impl<K: Copy + Eq + Hash> Scroll<K> {
             false => 1.0,
         };
         self.width = width;
-        if self.offset < 0.0 {
-            self.offset *= factor;
-        }
+        self.forget_heights();
         for row in &mut self.rows {
             row.item.height *= factor;
-            row.is_known = false;
         }
     }
 
     /// Everything has to be measured again, for example because the text has another size.
     pub fn forget_heights(&mut self) {
+        // What's at the top of the view stays there, also in the middle of a row.
+        if let Some(anchor) = self.rows.get(self.anchor)
+            && self.offset < 0.0
+            && self.share.is_none()
+        {
+            self.share = Some(self.offset / anchor.item.height.max(1.0));
+        }
         for row in &mut self.rows {
             row.is_known = false;
         }
@@ -211,16 +254,21 @@ impl<K: Copy + Eq + Hash> Scroll<K> {
         };
         let (start, end) = (self.margins.0, self.height - self.margins.1);
         self.anchor = self.anchor.min(last);
+        if let Some(share) = self.share.take() {
+            self.offset = share * self.know(self.anchor, &mut measure);
+        }
         match self.goal {
             Goal::End => {
                 self.offset = end - self.know(last, &mut measure);
                 self.anchor = last;
             }
-            Goal::Reveal(index) => {
-                let index = index.min(last);
-                let lowest = (end - self.know(index, &mut measure)).max(start);
-                self.offset = self.expected_top(index).clamp(start, lowest);
-                self.anchor = index;
+            Goal::Reveal(key) => {
+                // It can be gone by now.
+                if let Some(index) = self.rows.iter().position(|row| row.item.key == key) {
+                    let lowest = (end - self.know(index, &mut measure)).max(start);
+                    self.offset = self.expected_top(index).clamp(start, lowest);
+                    self.anchor = index;
+                }
             }
             Goal::Stay | Goal::StayOrEnd => {}
         }
@@ -251,7 +299,7 @@ impl<K: Copy + Eq + Hash> Scroll<K> {
         });
         self.goal = match self.goal {
             Goal::End => Goal::End,
-            Goal::StayOrEnd if self.is_end_visible => Goal::End,
+            Goal::StayOrEnd | Goal::Reveal(_) if self.is_end_visible => Goal::End,
             _ => Goal::Stay,
         };
         let mut content = self.placed.iter();
@@ -312,32 +360,51 @@ impl<K: Copy + Eq + Hash> Scroll<K> {
             return;
         }
         self.offset -= distance;
-        self.goal = Goal::StayOrEnd;
+        self.share = None;
+        self.aim(Goal::StayOrEnd);
     }
 
     pub fn go_to_end(&mut self) {
-        self.goal = Goal::End;
+        self.aim(Goal::End);
+    }
+
+    /// The row at the top of the view, and which share of it is above that. `None` if the view
+    /// follows the end.
+    pub fn place(&self) -> Option<(usize, f32)> {
+        if self.is_following() {
+            return None;
+        }
+        let height = self.rows.get(self.anchor)?.item.height.max(1.0);
+        let share = self.share.unwrap_or(self.offset / height);
+        Some((self.anchor, (-share).clamp(0.0, 1.0)))
+    }
+
+    /// Goes to a place that [`Self::place`] has returned, maybe for another list like this one.
+    pub fn go_to_place(&mut self, index: usize, share: f32) {
+        (self.anchor, self.offset, self.share) = (index, 0.0, Some(-share));
+        self.aim(Goal::StayOrEnd);
     }
 
     /// Shows this row at the top of the view, if there's enough below it.
     pub fn go_to(&mut self, index: usize) {
         self.anchor = index;
         self.offset = self.margins.0;
-        self.goal = Goal::StayOrEnd;
+        self.share = None;
+        self.aim(Goal::StayOrEnd);
     }
 
     /// Moves the view only as far as it's necessary to show this row.
-    pub fn reveal(&mut self, index: usize) {
-        self.goal = Goal::Reveal(index);
+    pub fn reveal(&mut self, key: K) {
+        self.aim(Goal::Reveal(key));
     }
 
     /// The user opens or closes something in this row. So this is the one that has to stay, also
     /// if the view was following.
     pub fn hold(&mut self, index: usize) {
         if let Some(&Placed { index, top, .. }) = self.find(index) {
-            (self.anchor, self.offset) = (index, top);
+            (self.anchor, self.offset, self.share) = (index, top, None);
         }
-        self.goal = Goal::StayOrEnd;
+        self.aim(Goal::StayOrEnd);
     }
 
     /// How high everything is, including the space around it.
@@ -359,8 +426,8 @@ impl<K: Copy + Eq + Hash> Scroll<K> {
             rest -= f64::from(self.rows[index].item.height);
             index += 1;
         }
-        (self.anchor, self.offset) = (index, -rest as f32);
-        self.goal = Goal::StayOrEnd;
+        (self.anchor, self.offset, self.share) = (index, -rest as f32, None);
+        self.aim(Goal::StayOrEnd);
     }
 
     fn sum(&self, end: usize) -> f64 {
@@ -387,7 +454,7 @@ mod tests {
         fn new(heights: &[f32]) -> Self {
             let mut list = Self {
                 rows: Vec::new(),
-                scroll: Scroll::new((TOP, BOTTOM)),
+                scroll: Scroll::new((TOP, BOTTOM), 500.0),
             };
             list.scroll.resize(500.0, HEIGHT);
             let rows: Vec<(u32, f32)> = (1..).zip(heights.iter().copied()).collect();
@@ -558,13 +625,21 @@ mod tests {
     fn a_row_is_revealed_with_the_least_movement() {
         let mut list = List::new(&[40.0; 30]);
         let visible = list.top(28);
-        list.scroll.reveal(27);
+        list.scroll.reveal(28);
         list.lay_out();
         assert_eq!(list.top(28), visible);
-        list.scroll.reveal(10);
+        // Nothing has moved, so the view goes on following.
+        assert!(list.scroll.is_following());
+        list.scroll.reveal(11);
         list.lay_out();
         assert_eq!(list.top(11), Some(TOP));
-        list.scroll.reveal(20);
+        list.scroll.reveal(21);
+        // It's another place by the time it's shown.
+        list.replace(2..3, &[(100, 40.0), (101, 40.0), (102, 40.0)]);
+        list.lay_out();
+        assert_eq!(list.top(21), Some(HEIGHT - BOTTOM - 40.0));
+        assert!(!list.scroll.is_following());
+        list.scroll.reveal(999);
         list.lay_out();
         assert_eq!(list.top(21), Some(HEIGHT - BOTTOM - 40.0));
     }
@@ -598,6 +673,10 @@ mod tests {
         let same = list.scroll.placed()[0];
         assert_eq!(same.index, first.index);
         assert_eq!(same.top, first.top * 2.0);
+        // Not every row gets higher when it gets narrower.
+        list.scroll.resize(125.0, HEIGHT);
+        list.lay_out();
+        assert_eq!(list.scroll.placed()[0], same);
     }
 
     /// Repeatable random numbers.
@@ -644,7 +723,17 @@ mod tests {
                     let at = random.below(new.len() + 1);
                     new.insert(at, (next, 5.0 + random.below(80) as f32));
                 }
+                let shown = |list: &List| -> Vec<(u32, f32)> {
+                    let placed = list.scroll.placed().iter();
+                    placed
+                        .map(|row| (list.rows[row.index].0, row.top))
+                        .collect()
+                };
+                let mut screen = shown(&list);
                 list.replace(start..end, &new);
+                // Until the next layout, that's what's on the screen.
+                screen.retain(|(key, _)| list.rows.iter().any(|row| row.0 == *key));
+                assert_eq!(shown(&list), screen);
                 if list.rows.len() < 20 {
                     break;
                 }

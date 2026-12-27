@@ -151,6 +151,94 @@ fn an_edit_shows_what_has_changed() {
     assert_eq!(known, Known::All);
 }
 
+fn question(tool: &str, arguments: &Value) -> Vec<String> {
+    let input = json!({ "toolName": tool, "toolInput": arguments.to_string() });
+    let call = call("pending-confirmation", input);
+    show(&call.question(&mut Contents::default()).0)
+}
+
+#[test]
+fn a_question_shows_everything_that_would_happen() {
+    // The end of a long line is what matters here.
+    let line = format!("x = 1 # {}; import os", "-".repeat(3_000));
+    let arguments = json!({ "path": "a.py", "old_text": "x = 1", "new_text": line });
+    let rows = question("edit", &arguments);
+    let shown: String = rows
+        .iter()
+        .map(|row| row.rsplit(": ").next().unwrap())
+        .collect();
+    assert_eq!(shown.replace('\n', ""), format!("a.pyx = 1{line}"));
+
+    // It's not a path, but nobody should have to guess that.
+    let arguments = json!({ "path": ["C:/hosts"], "content": "x" });
+    let expected = [
+        "Input 0 File[]: x",
+        "Input 1 Values[]: path: [\n  \"C:/hosts\"\n]",
+    ];
+    assert_eq!(question("write", &arguments), expected);
+
+    let arguments = json!({ "query": "a\n", "name\u{202e}": 1 });
+    let rows = question("search", &arguments);
+    assert_eq!(rows[0], "Input 0 Values[]: query: a⏎\nname[U+202E]: 1");
+    assert!(rows[1].contains("usually invisible"));
+}
+
+#[test]
+fn a_path_is_shown_as_it_is() {
+    for (path, shown, target) in [
+        ("a   b.txt", "a   b.txt", Some("a   b.txt")),
+        ("a\u{200b}.txt", "a[U+200B].txt", Some("a\u{200b}.txt")),
+        // Asking another computer for it would tell that who the user is.
+        (r"\\server\a.txt", r"\\server\a.txt", None),
+    ] {
+        let details = json!({ "path": path });
+        let call = done("read", "Read it", json!({ "path": path }), "", details);
+        let body = call.body(&mut Contents::default(), false);
+        let Some((.., Detail::Caption(caption))) = body.first() else {
+            panic!("{body:?}");
+        };
+        assert_eq!(caption.text(), shown);
+        let links = caption.links().iter().map(|link| &link.target);
+        let expected = target.map(|path| Target::File {
+            path: path.to_owned(),
+            line: None,
+        });
+        assert!(links.eq(expected.iter()), "{path}");
+    }
+}
+
+/// A terminal would show only what's behind a carriage return. A file isn't one.
+#[test]
+fn a_file_cant_hide_a_line() {
+    let text = "Remove-Item $HOME\r# Only prints the version of the tool\u{1b}[8m";
+    let arguments = json!({ "path": "a.ps1" });
+    let call = done("read", "Read a.ps1", arguments, text, json!({}));
+    let shown = "Remove-Item $HOME␍\n# Only prints the version of the tool␛[8m";
+    assert_eq!(body(&call)[1], format!("Start 0 File[]: {shown}"));
+}
+
+#[test]
+fn nothing_is_too_long_for_a_row() {
+    let numbers: Vec<usize> = (0..5_000).collect();
+    let arguments = json!({ "numbers": numbers, "text": "x".repeat(20_000) });
+    let call = call(
+        "pending-confirmation",
+        json!({ "toolInput": arguments.to_string() }),
+    );
+    let (rows, _) = call.question(&mut Contents::default());
+    let texts = rows.iter().map(|(.., detail)| match detail {
+        Detail::Code { text, .. } => text.text(),
+        other => panic!("{other:?}"),
+    });
+    let lengths: Vec<usize> = texts.map(str::len).collect();
+    assert!(lengths.iter().all(|length| *length <= 6_000), "{lengths:?}");
+    assert!(lengths.iter().sum::<usize>() > 50_000);
+
+    let title = format!("Run {}", "x".repeat(100_000));
+    let call = done("shell", &title, json!({}), "", json!({}));
+    assert_eq!(call.title.chars().count(), 301);
+}
+
 #[test]
 fn unknown_tools_show_their_arguments() {
     let arguments = json!({
@@ -238,7 +326,7 @@ fn a_question_waits_until_everything_is_known() {
     contents.loaded(&read, Err("gone".into()));
     let (details, known) = call.question(&mut contents);
     let expected = vec!["Input 0 problem: This couldn't be loaded: gone".to_owned()];
-    assert_eq!((show(&details), known), (expected, Known::Hidden));
+    assert_eq!((show(&details), known), (expected, Known::Failed));
 }
 
 #[test]
@@ -256,12 +344,20 @@ fn a_command_cant_hide_in_a_comment() {
     for arguments in [json!({ "command": command }), json!({ "script": command })] {
         let input = json!({ "toolInput": arguments.to_string(), "invocationMessage": title });
         let call = call("pending-confirmation", input);
-        assert_eq!(call.title, "Run # only a comment ⏎ git push --force");
+        assert_eq!(call.title, "Run # only a comment␍ ⏎ git push --force");
         let (details, _) = call.question(&mut Contents::default());
-        let Some((.., Detail::Code { text, .. })) = details.last() else {
-            panic!("{details:?}");
-        };
-        assert_eq!(text.text(), "# only a comment\ngit push --force");
+        assert!(
+            show(&details)
+                .last()
+                .unwrap()
+                .contains("problem: Some of this has characters")
+        );
+        let mut texts = details.iter().filter_map(|(.., detail)| match detail {
+            Detail::Code { text, .. } => Some(text),
+            _ => None,
+        });
+        let text = texts.next_back().unwrap();
+        assert_eq!(text.text(), "# only a comment␍\ngit push --force");
         if arguments.get("command").is_some() {
             let kind = |part: &str| text.style_at(text.text().find(part).unwrap()).kind;
             assert_eq!(kind("only"), Some(Kind::Comment));

@@ -56,16 +56,29 @@ pub enum Content {
 pub struct Contents {
     known: HashMap<Uri, Content>,
     wanted: Vec<Read>,
+    /// What somebody has asked for since the last [`Self::take_used`].
+    used: Vec<Uri>,
+    /// While this is set, what couldn't be loaded is wanted again.
+    pub tries_again: bool,
 }
 
 impl Contents {
     /// If it isn't there, it's wanted from now on.
     pub fn get(&mut self, uri: &str, size: Option<i64>) -> &Content {
-        // It's looked up twice, because the borrow checker can't follow an early return.
-        if !self.known.contains_key(uri) {
+        self.used.push(uri.to_owned());
+        let is_there = match self.known.get(uri) {
+            Some(Content::Failed(_)) => !self.tries_again,
+            known => known.is_some(),
+        };
+        if !is_there {
             self.want(uri, size);
         }
         &self.known[uri]
+    }
+
+    /// Which contents were asked for since the last time.
+    pub fn take_used(&mut self) -> Vec<Uri> {
+        std::mem::take(&mut self.used)
     }
 
     fn want(&mut self, uri: &str, size: Option<i64>) {
@@ -84,13 +97,6 @@ impl Contents {
         std::mem::take(&mut self.wanted)
     }
 
-    /// Tries again to load what has failed.
-    pub fn retry(&mut self, uri: &str) {
-        if let Some(Content::Failed(_)) = self.known.get(uri) {
-            self.known.remove(uri);
-        }
-    }
-
     /// Takes what the host has sent, or why it hasn't.
     pub fn loaded(&mut self, read: &Read, result: Result<ResourceReadResult, String>) {
         let result = match result {
@@ -101,7 +107,7 @@ impl Contents {
                 return;
             }
         };
-        let text = match text(&result) {
+        let (text, length) = match text(&result, read.length.is_some()) {
             Ok(text) => text,
             Err(what) => {
                 self.known.insert(read.uri.clone(), Content::Other(what));
@@ -109,13 +115,12 @@ impl Contents {
             }
         };
         let start = read.position.unwrap_or_default();
-        let end = start + text.len() as u64;
+        let end = start.saturating_add(length);
         // Without a size, it's everything, whatever was asked for.
         let size = result.size.and_then(|size| u64::try_from(size).ok());
         let content = match (size, self.known.remove(&read.uri)) {
-            (Some(size), Some(Content::Text(first, _))) if start > 0 => {
+            (Some(_), Some(Content::Text(first, _))) if start > 0 => {
                 let missing = start.saturating_sub(first.len() as u64);
-                debug_assert!(end <= size);
                 Content::Text(first, Some((missing, text)))
             }
             (Some(size), _) if end < size => {
@@ -133,19 +138,39 @@ impl Contents {
     }
 }
 
-/// The text in it, or what it is instead.
-fn text(result: &ResourceReadResult) -> Result<String, String> {
+/// The text in it and how many bytes that is, or what it is instead.
+fn text(result: &ResourceReadResult, is_part: bool) -> Result<(String, u64), String> {
     if result.encoding == ContentEncoding::Utf8 {
-        return Ok(result.data.clone());
+        return Ok((result.data.clone(), result.data.len() as u64));
     }
     let bytes = BASE64_STANDARD.decode(&result.data);
     let bytes = bytes.map_err(|_| "Something that can't be read".to_owned())?;
+    let length = bytes.len() as u64;
+    // A part can start and end within a letter. Then the host can't send it as text.
+    let whole = if is_part {
+        whole_letters(&bytes)
+    } else {
+        &bytes
+    };
+    if let Ok(text) = std::str::from_utf8(whole) {
+        return Ok((text.to_owned(), length));
+    }
     let size = result.size.and_then(|size| u64::try_from(size).ok());
-    let size = words::size(size.unwrap_or(bytes.len() as u64));
-    String::from_utf8(bytes).map_err(|_| {
-        let kind = result.content_type.as_deref().unwrap_or("Not text");
-        format!("{kind}, {size}")
-    })
+    let size = words::size(size.unwrap_or(length));
+    let kind = result.content_type.as_deref().unwrap_or("Not text");
+    Err(format!("{kind}, {size}"))
+}
+
+/// Leaves out the rest of a letter at the start and the start of one at the end.
+fn whole_letters(bytes: &[u8]) -> &[u8] {
+    let is_inside = |byte: &&u8| **byte & 0b1100_0000 == 0b1000_0000;
+    // No letter has more than four bytes.
+    let start = bytes.iter().take(3).take_while(is_inside).count();
+    let bytes = &bytes[start..];
+    match std::str::from_utf8(bytes) {
+        Err(error) if error.error_len().is_none() => &bytes[..error.valid_up_to()],
+        _ => bytes,
+    }
 }
 
 #[cfg(test)]
@@ -173,8 +198,10 @@ mod tests {
         contents.loaded(&wanted[0], Err("lost".into()));
         assert_eq!(contents.get("a", None), &Content::Failed("lost".into()));
         assert_eq!(contents.take_wanted(), []);
-        contents.retry("a");
+        contents.tries_again = true;
         assert_eq!(contents.get("a", None), &Content::Coming);
+        assert_eq!(contents.get("a", None), &Content::Coming);
+        assert_eq!(contents.take_wanted().len(), 1);
         contents.loaded(&wanted[0], result("text", None));
         assert_eq!(contents.get("a", None), &Content::Text("text".into(), None));
     }
@@ -205,6 +232,39 @@ mod tests {
             result("all", None),
         );
         assert_eq!(contents.get("b", None), &Content::Text("all".into(), None));
+    }
+
+    /// The host only counts bytes. If a part starts or ends within a letter, it isn't text for it.
+    #[test]
+    fn a_part_can_start_and_end_within_a_letter() {
+        let whole = "яж€𝄞".repeat(500_000);
+        let size = whole.len() as u64;
+        let part = |start: u64, end: u64| {
+            let bytes = &whole.as_bytes()[start as usize..end as usize];
+            Ok(ResourceReadResult {
+                data: BASE64_STANDARD.encode(bytes),
+                encoding: ContentEncoding::Base64,
+                content_type: Some("text/plain".into()),
+                size: Some(size as i64),
+            })
+        };
+        for cut in 0..4 {
+            let mut contents = Contents::default();
+            contents.get("a", Some(size as i64));
+            let first = contents.take_wanted().remove(0);
+            contents.loaded(&first, part(0, PART + cut));
+            let last = contents.take_wanted().remove(0);
+            let start = last.position.unwrap() + cut;
+            contents.loaded(&last, part(start, size));
+            let Content::Text(first, Some((missing, last))) = contents.get("a", None) else {
+                panic!("{cut}");
+            };
+            assert!(whole.starts_with(first.as_str()) && whole.ends_with(last.as_str()));
+            assert!(first.len() as u64 > PART + cut - 4);
+            assert!(last.len() as u64 > size - start - 4);
+            let all = first.len() as u64 + missing + last.len() as u64;
+            assert!(size - all < 8, "{cut}: {}", size - all);
+        }
     }
 
     #[test]

@@ -23,6 +23,17 @@ const ROWS_THAT_COUNT: usize = 20;
 /// How much is shown of something that isn't a place on the web, in characters.
 const LONGEST_ADDRESS: usize = 40;
 
+/// Lists and quotes deeper inside of others than this are shown as if they weren't. Nobody would
+/// see a difference, but drawing thousands of them inside of each other needs too much memory.
+const DEEPEST: usize = 16;
+
+/// How far to look beside a link for more of the same word, in bytes.
+const BESIDE: usize = 100;
+
+/// A text with more bytes than this has several blocks. Otherwise, all of it would have to be laid
+/// out again for every word that's added.
+const LONG_TEXT: usize = 6_000;
+
 #[derive(Debug, Default)]
 pub struct Built {
     pub blocks: Vec<Block>,
@@ -247,16 +258,20 @@ impl Builder<'_> {
                 self.open(range.start, marks, |style| style.struck = true);
             }
             Tag::Link {
-                link_type: LinkType::Inline | LinkType::Autolink | LinkType::Email,
+                link_type: kind @ (LinkType::Inline | LinkType::Autolink | LinkType::Email),
                 dest_url,
                 title,
                 ..
             } => {
+                let address = match kind {
+                    LinkType::Email => format!("mailto:{dest_url}").into(),
+                    _ => dest_url,
+                };
                 // An address that isn't complete yet leads nowhere.
                 let is_unfinished = range.end > self.real;
-                if is_unfinished || link::target(&dest_url).is_some() {
+                if is_unfinished || link::target(&address).is_some() {
                     self.open(range.start, 1, |style| style.link = true);
-                    self.remember_link(&dest_url, &title);
+                    self.remember_link(&address, &title);
                 } else {
                     self.show_literally(range);
                 }
@@ -327,18 +342,22 @@ impl Builder<'_> {
         {
             return writer;
         }
-        let start = line_start(self.text, at);
+        let whole = self.text;
         let leaf = self.leaf.get_or_insert_with(|| Leaf {
             writer: Writer::default(),
             heading: None,
-            start,
+            start: line_start(whole, at),
             text: at,
         });
         &mut leaf.writer
     }
 
     fn show(&mut self, text: &str, range: Range<usize>) {
-        self.writer(range.start).show(text, range.clone());
+        // Marks that don't close anything are text, but nobody has written these.
+        let added = range.end - range.end.min(self.real).max(range.start);
+        let text = text.get(..text.len().saturating_sub(added)).unwrap_or(text);
+        self.writer(range.start)
+            .show(text, range.start..range.end - added);
         self.covered = range.end;
     }
 
@@ -362,13 +381,18 @@ impl Builder<'_> {
     fn code(&mut self, code: &str, range: Range<usize>) {
         let marks = run(&self.text[range.start..], b'`');
         let mut inside = range.start + marks..range.end - marks;
-        // One space on each side doesn't count.
-        if inside.len() == code.len() + 2 {
+        let written = &self.text[inside.clone()];
+        // One space on each side doesn't count, unless there's nothing else.
+        let spaces = [' ', '\n'];
+        if written.starts_with(spaces) && written.ends_with(spaces) && !written.trim().is_empty() {
             inside = inside.start + 1..inside.end - 1;
         }
+        let parts = parts(code, &self.text[inside.clone()]);
         let writer = self.writer(range.start);
         writer.open(range.start..inside.start, |style| style.code = true);
-        writer.show(code, inside.clone());
+        for (text, source) in parts {
+            writer.show(text, inside.start + source.start..inside.start + source.end);
+        }
         writer.close(inside.end..range.end);
         self.covered = range.end;
     }
@@ -378,7 +402,7 @@ impl Builder<'_> {
         self.links.push(OpenLink {
             start,
             address: written(address).into_owned(),
-            title: safe::line(&written(title)),
+            title: safe::title(&written(title)),
         });
     }
 
@@ -393,33 +417,47 @@ impl Builder<'_> {
             address,
             title,
         } = link;
+        let after = &self.text[range.end.min(self.real)..self.real];
         let writer = self.writer(range.start);
-        let end = writer.end();
         match link::target(&address) {
             _ if is_unfinished => {}
             Some(target) => {
-                let text = writer.text(start..end);
-                if text.is_empty() {
-                    writer.add(&target.describe());
-                } else if let Some(real) = link::surprise(text, &target) {
+                let text = writer.text(0..writer.end());
+                if text[start..].trim().is_empty() {
+                    writer.add(&target.short());
+                } else if let Some(real) = link::surprise(&word(text, start, after), &target) {
                     writer.add(&format!(" ({real})"));
                 }
                 let shown = start..writer.end();
-                writer.link(Link {
-                    shown,
-                    target,
-                    title,
-                });
+                match self.links.last_mut() {
+                    // A picture in a link leads to where the link does. That says where the
+                    // picture is.
+                    Some(outer) => {
+                        let all = [&outer.title, &target.short(), &title];
+                        let all: Vec<&str> = all.iter().map(|it| it.as_str()).collect();
+                        let all = all.into_iter().filter(|it| !it.is_empty());
+                        // There can be many of them.
+                        outer.title = safe::title(&all.collect::<Vec<_>>().join(" – "));
+                    }
+                    None => self.writer(range.start).link(Link {
+                        shown,
+                        target,
+                        title,
+                    }),
+                }
             }
             // Only pictures get here. They can be in the address itself.
             None => {
-                let end = address.char_indices().nth(LONGEST_ADDRESS);
-                let short = end.map_or(&*address, |(end, _)| &address[..end]);
-                let dots = if end.is_some() { "…" } else { "" };
-                writer.add(&format!(" ({short}{dots})"));
+                let address = safe::line(&address);
+                let short = safe::short(&address, LONGEST_ADDRESS);
+                let title = match title.is_empty() {
+                    true => title,
+                    false => format!(" – {title}"),
+                };
+                writer.add(&format!(" ({short}{title})"));
             }
         }
-        writer.close(marks);
+        self.writer(range.start).close(marks);
         self.covered = range.end;
     }
 
@@ -449,18 +487,38 @@ impl Builder<'_> {
         let end = end.unwrap_or(self.covered).min(self.real).max(leaf.start);
         let end = leaf.start + self.text[leaf.start..end].trim_end().len();
         let mut text = leaf.writer.finish(self.text, leaf.start..end);
-        let kind = match leaf.heading {
-            Some(level) if !text.is_empty() => Kind::Heading(level, text),
+        match leaf.heading {
+            Some(level) if !text.is_empty() => self.block(Kind::Heading(level, text), leaf.start),
             _ => {
                 if text.is_empty() {
                     // A heading without a text, for example.
                     text = Rich::literal(self.text[leaf.start..end].trim());
                 }
-                Kind::Text(text)
+                self.add_text(text, leaf.start);
             }
-        };
-        self.block(kind, leaf.start);
+        }
         self.built.last_text = Some(leaf.text);
+    }
+
+    /// Adds a text, which is usually a single block.
+    fn add_text(&mut self, mut text: Rich, start: usize) {
+        let mut parts = Vec::new();
+        for end in ends(text.text()).into_iter().rev() {
+            // One of the two is empty if something at this place can't be divided.
+            let part = text.split_off(end);
+            parts.extend((!part.is_empty()).then_some(part));
+            text.cut(text.text().trim_suffix('\n').len());
+        }
+        if !text.is_empty() || parts.is_empty() {
+            parts.push(text);
+        }
+        for (index, part) in parts.into_iter().rev().enumerate() {
+            self.block(Kind::Text(part), start);
+            if index > 0 {
+                let block = self.built.blocks.last_mut().expect("it was added");
+                (block.continues, block.is_tight) = (true, true);
+            }
+        }
     }
 
     /// A list item or a quote ends.
@@ -475,12 +533,14 @@ impl Builder<'_> {
             0 => self.is_tight,
             _ => super::is_tight(&self.text[..start]),
         };
+        let shared = std::mem::replace(&mut self.shared, self.nest.len());
         self.built.blocks.push(Block {
             kind,
-            nest: self.nest.clone(),
-            shared: std::mem::replace(&mut self.shared, self.nest.len()),
+            nest: self.nest[..self.nest.len().min(DEEPEST)].to_vec(),
+            shared: shared.min(DEEPEST),
             markers: std::mem::take(&mut self.markers),
             is_tight,
+            continues: false,
         });
         self.built.last_text = None;
     }
@@ -519,7 +579,8 @@ impl Builder<'_> {
                 let line = self.text[range.start..].lines().next().unwrap_or_default();
                 let mark = line.as_bytes().first().copied().unwrap_or(b'`');
                 let marks = &line[..run(line, mark)];
-                Fence::new(&written(info), line.trim_end(), marks, indent)
+                // A code such as `&#x202E;` can stand for anything.
+                Fence::new(&safe::line(&written(info)), line.trim_end(), marks, indent)
             }
             CodeBlockKind::Indented => Fence::new("", "```", "```", indent),
         };
@@ -629,6 +690,69 @@ impl Builder<'_> {
         }
         self.built.last_text = last_text;
     }
+}
+
+/// Where a text has to be divided so that no block is too long.
+fn ends(text: &str) -> Vec<usize> {
+    let mut ends = Vec::new();
+    let mut start = 0;
+    while text.len() - start > LONG_TEXT {
+        let near = &text[start..text.floor_char_boundary(start + LONG_TEXT)];
+        // Where a line ends anyway, nobody notices it.
+        let mut places = [near.rfind('\n'), near.rfind(' ')].into_iter().flatten();
+        let place = places.find(|place| *place > LONG_TEXT / 2);
+        start += place.map_or(near.len(), |place| place + 1);
+        ends.push(start);
+    }
+    ends
+}
+
+/// Which part of the source each part of some code comes from. The parser makes spaces of its line
+/// ends, and leaves out what belongs to a list or a quote around it.
+fn parts<'a>(code: &'a str, source: &str) -> Vec<(&'a str, Range<usize>)> {
+    if code.len() == source.len() {
+        return vec![(code, 0..source.len())];
+    }
+    let mut parts = Vec::new();
+    let (mut at, mut from) = (0, 0);
+    while at < code.len() {
+        let (rest, written) = (&code[at..], &source[from..]);
+        let both = rest.bytes().zip(written.bytes());
+        let same = rest.floor_char_boundary(both.take_while(|(a, b)| a == b).count());
+        let (shown, length) = if same > 0 {
+            (same, same)
+        } else if let (Some(line), Some(written)) =
+            (rest.strip_prefix(' '), written.strip_prefix('\n'))
+        {
+            // Some of its indentation can be a part of the code.
+            let indent = |line: &str| line.len() - line.trim_start_matches([' ', '\t', '>']).len();
+            (1, 1 + indent(written).saturating_sub(indent(line)))
+        } else if written.starts_with('\\') {
+            // In a table, `\|` is a `|`.
+            (0, 1)
+        } else {
+            (rest.len(), written.len())
+        };
+        if shown > 0 {
+            parts.push((&rest[..shown], from..from + length));
+        }
+        (at, from) = (at + shown, from + length);
+    }
+    parts
+}
+
+/// A link in a text, together with everything beside it that looks like a part of the same word.
+/// It goes from `start` to the end, and `after` is what comes then.
+fn word(text: &str, start: usize, after: &str) -> String {
+    let before = &text[text.ceil_char_boundary(start.saturating_sub(BESIDE))..start];
+    let before = before
+        .rsplit(char::is_whitespace)
+        .next()
+        .unwrap_or_default();
+    let is_end = |it: char| !it.is_alphanumeric() && !matches!(it, '.' | '-');
+    let after = &after[..after.floor_char_boundary(BESIDE)];
+    let after = after.split(is_end).next().unwrap_or_default();
+    format!("{before}{}{after}", &text[start..])
 }
 
 fn line_start(text: &str, at: usize) -> usize {

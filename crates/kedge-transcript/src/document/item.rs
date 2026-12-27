@@ -5,7 +5,10 @@ use std::{
     sync::Arc,
 };
 
-use ahp_types::state::{ReasoningResponsePart, ResponsePart};
+use ahp_types::{
+    common::Uri,
+    state::{ReasoningResponsePart, ResponsePart},
+};
 use jiff::Timestamp;
 use kedge_link::extension::{self, NoteExtra};
 
@@ -33,19 +36,8 @@ pub struct Context<'a> {
     /// Everything that the user has opened.
     pub open: &'a HashSet<Key>,
     pub contents: &'a mut Contents,
-    pub sent: &'a HashMap<String, Sent>,
-    /// The turn has failed, and nothing has come after it.
-    pub has_failed: bool,
-}
-
-impl Context<'_> {
-    /// Whether this wish of the user is on its way to the host, and why it didn't get there.
-    pub fn progress(&self, id: &str, wish: Wish) -> (bool, Option<String>) {
-        match self.sent.get(id).filter(|sent| sent.wish == wish) {
-            Some(sent) => (sent.problem.is_none(), sent.problem.clone()),
-            None => (false, None),
-        }
-    }
+    /// The part whose failure has ended the turn, if nothing has come after that.
+    pub failure: Option<u32>,
 }
 
 /// How a part is found again.
@@ -66,6 +58,10 @@ pub struct Item {
     stale: Option<usize>,
     /// Something is different since its turn was laid out.
     pub has_changed: bool,
+    /// What the user has decided about it. Whatever the host says about it after that is newer.
+    sent: Option<Sent>,
+    /// The large contents that its rows are made of.
+    used: Vec<Uri>,
 }
 
 pub enum Kind {
@@ -192,6 +188,8 @@ impl Item {
             rows: Vec::new(),
             stale: Some(0),
             has_changed: true,
+            sent: None,
+            used: Vec::new(),
         }
     }
 
@@ -202,8 +200,21 @@ impl Item {
 
     /// Nobody can see it at the moment, so it needs no rows.
     pub fn hide(&mut self) {
-        self.rows = Vec::new();
+        (self.rows, self.used) = Default::default();
         (self.stale, self.has_changed) = (Some(0), false);
+    }
+
+    pub fn uses(&self, content: &str) -> bool {
+        self.used.iter().any(|used| used == content)
+    }
+
+    /// The user has decided something about it, see [`Sent::replace`].
+    pub fn sent(&mut self, wish: Wish, problem: Option<String>) -> bool {
+        let is_news = Sent::replace(&mut self.sent, wish, problem);
+        if is_news {
+            self.forget();
+        }
+        is_news
     }
 
     fn update(&mut self, part: &ResponsePart, can_grow: bool) -> bool {
@@ -221,16 +232,20 @@ impl Item {
                 }
                 (!is_same).then_some(0)
             }
-            // These get an answer at some time.
-            (kind, ResponsePart::InputRequest(_)) => {
-                *kind = Kind::new(part, can_grow);
-                Some(0)
+            // Usually, nothing of the others changes. But a reply can also come again with
+            // something else under the same name.
+            (kind, _) => {
+                let new = Kind::new(part, can_grow);
+                (!kind.says_the_same(&new)).then(|| {
+                    *kind = new;
+                    0
+                })
             }
-            // Nothing of the others changes.
-            _ => None,
         };
         self.stale = [self.stale, first].into_iter().flatten().min();
-        self.has_changed |= first.is_some();
+        if first.is_some() {
+            (self.has_changed, self.sent) = (true, None);
+        }
         first.is_some()
     }
 
@@ -243,13 +258,13 @@ impl Item {
         }
     }
 
-    /// Whether it waits for the user in some way.
-    pub fn can_be_answered(&self) -> bool {
-        match &self.kind {
-            Kind::Call(call) => call.asks(),
-            Kind::Failure { .. } => true,
-            _ => false,
-        }
+    /// Whether it's a call with this ID that waits for the user.
+    pub fn asks_about(&self, call: &str) -> bool {
+        matches!(&self.kind, Kind::Call(it) if it.asks() && it.id() == call)
+    }
+
+    pub fn is_failure(&self) -> bool {
+        matches!(self.kind, Kind::Failure { .. })
     }
 
     /// Whether there's nothing of it to see.
@@ -285,6 +300,7 @@ impl Item {
             Kind::Text(text) => self.text_rows(context.turn, text, first, false),
             _ => self.make_rows(context),
         };
+        self.used = context.contents.take_used();
         keep_same(&old, &mut new);
         self.rows.extend(new);
         (&self.rows, first)
@@ -316,8 +332,8 @@ impl Item {
             Kind::Call(call) if call.asks() => {
                 let (details, known) = call.question(context.contents);
                 let id = call.id().to_owned();
-                let approve = context.progress(&id, Wish::Approve);
-                let deny = context.progress(&id, Wish::Deny);
+                let approve = Sent::progress(&self.sent, Wish::Approve);
+                let deny = Sent::progress(&self.sent, Wish::Deny);
                 let head = Content::Question(Question {
                     title: call.wish(),
                     reason: Rich::sentence(&call.reason()),
@@ -342,7 +358,7 @@ impl Item {
                 let line = Content::Line(Line {
                     what: What::Call(call.status),
                     tool: call.tool,
-                    title: Rich::literal(&call.title),
+                    title: Rich::title(&call.title),
                     code: call.code,
                     note: call.note.clone(),
                     time: call.time(),
@@ -373,7 +389,7 @@ impl Item {
                 needs_sign_in,
                 can_resume,
             } => {
-                let way = if !context.has_failed {
+                let way = if context.failure != Some(self.part) {
                     Way::Over
                 } else if *needs_sign_in {
                     Way::SignIn
@@ -385,7 +401,7 @@ impl Item {
                 let (is_resuming, problem) = match way {
                     // The host knows it by now.
                     Way::Over => (false, None),
-                    _ => context.progress(context.turn_id, Wish::Resume),
+                    _ => Sent::progress(&self.sent, Wish::Resume),
                 };
                 let failure = Content::Failure(Failure {
                     turn: context.turn_id.to_owned(),
@@ -420,7 +436,7 @@ impl Item {
 impl Kind {
     fn new(part: &ResponsePart, can_grow: bool) -> Self {
         let note = |text: &str, tone| Note {
-            text: Rich::sentence(&safe::text(text)),
+            text: Rich::sentence(&safe::message(text)),
             tone,
         };
         let other = |text: &str| Self::Note(note(text, Tone::Quiet), NoteExtra::Other);
@@ -447,7 +463,7 @@ impl Kind {
                 Self::Note(note(part.content.as_text(), tone), about)
             }
             ResponsePart::Error(part) => Self::Failure {
-                text: Rich::literal(&safe::text(part.error.message.trim())),
+                text: Rich::literal(&safe::message(&part.error.message)),
                 needs_sign_in: part.error.error_type == "signInNeeded",
                 can_resume: part.resumable == Some(true),
             },
@@ -474,6 +490,28 @@ impl Kind {
                 )
             }
             ResponsePart::Unknown(_) => other("Something that this version of Kedge doesn't know"),
+        }
+    }
+}
+
+impl Kind {
+    /// For those that don't change on their own.
+    fn says_the_same(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Note(note, about), Self::Note(other, same)) => note == other && about == same,
+            (
+                Self::Failure {
+                    text,
+                    needs_sign_in,
+                    can_resume,
+                },
+                Self::Failure {
+                    text: other,
+                    needs_sign_in: needs,
+                    can_resume: can,
+                },
+            ) => text == other && needs_sign_in == needs && can_resume == can,
+            _ => false,
         }
     }
 }
@@ -507,7 +545,7 @@ impl Thought {
                 is_over: self.is_over,
             },
             tool: Tool::Other,
-            title: Rich::literal(&title),
+            title: Rich::title(&title),
             code: None,
             note: String::new(),
             time: self.since.filter(|_| !self.is_over).map(Time::Since),
@@ -537,6 +575,7 @@ impl Call {
 
 fn block_gap(block: &markdown::Block) -> Gap {
     match &block.kind {
+        _ if block.continues => Gap::None,
         markdown::Kind::Code(code) if !code.is_first => Gap::None,
         markdown::Kind::Table(table) if !table.is_first => Gap::None,
         markdown::Kind::Heading(..) => Gap::Large,

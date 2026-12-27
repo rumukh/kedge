@@ -1,0 +1,239 @@
+//! What the mouse does: selecting, copying and links. It's always about what's on the screen, also
+//! if the rows have changed since that was drawn.
+
+use std::time::Duration;
+
+use gpui_kit::{
+    component::menu::{PopupMenu, PopupMenuItem},
+    *,
+};
+
+use super::{Copy, SelectAll, Transcript};
+use crate::{
+    document::{Content, Key},
+    link::Link,
+    markdown::Kind,
+    select::{Selected, Selection, Unit, length},
+    want::Want,
+};
+
+/// How far the mouse has to move before a click becomes a selection.
+const DRAG: f32 = 4.0;
+
+/// How often the view moves while the user selects beyond its end.
+const AUTO_SCROLL: Duration = Duration::from_millis(16);
+
+pub struct PressedMouse {
+    at: Point<Pixels>,
+    /// Where it is now.
+    now: Point<Pixels>,
+    link: Option<(Key, Link)>,
+    pub is_selecting: bool,
+}
+
+impl Transcript {
+    /// A button of the mouse was pressed anywhere in the window, and nothing has reacted yet.
+    /// `is_here` says whether the mouse is above the list, and nothing covers it there.
+    pub(super) fn pressed(&mut self, event: &MouseDownEvent, is_here: bool) {
+        // The last one may have been released where nobody has heard of it.
+        self.press = None;
+        self.auto_scroll = None;
+        // A menu that opens now is about this place.
+        self.mouse = is_here.then_some(event.position);
+        self.look_for_link();
+    }
+
+    pub(super) fn mouse_down(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        window.focus(&self.focus, cx);
+        base::GlobalState::suppress_text_selection(cx);
+        self.set_current(None, cx);
+        let mut is_selecting = event.click_count > 1;
+        if let Some(place) = self.shared.texts.nearest(event.position) {
+            let unit = match event.click_count {
+                1 => Unit::Character,
+                2 => Unit::Word,
+                _ => Unit::Line,
+            };
+            match &mut self.selection {
+                Some(selection) if event.modifiers.shift => {
+                    selection.extend(place);
+                    is_selecting = true;
+                }
+                selection => *selection = Selection::new(&self.document, place, unit),
+            }
+        }
+        self.press = Some(PressedMouse {
+            at: event.position,
+            now: event.position,
+            link: self.link_below(event.position),
+            is_selecting,
+        });
+        self.selection_changed(cx);
+    }
+
+    pub(super) fn mouse_move(
+        &mut self,
+        event: &MouseMoveEvent,
+        is_here: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.mouse = is_here.then_some(event.position);
+        let Some(press) = &mut self.press else {
+            if self.look_for_link() {
+                cx.notify();
+            }
+            return;
+        };
+        if !event.dragging() {
+            // The button was released somewhere else.
+            self.press = None;
+            self.auto_scroll = None;
+            return;
+        }
+        press.now = event.position;
+        let moved = event.position - press.at;
+        press.is_selecting |= f32::from(moved.x).hypot(f32::from(moved.y)) >= DRAG;
+        if press.is_selecting {
+            self.extend_selection(cx);
+            self.scroll_while_selecting(cx);
+        }
+    }
+
+    pub(super) fn mouse_up(&mut self, event: &MouseUpEvent, cx: &mut Context<Self>) {
+        self.auto_scroll = None;
+        let Some(press) = self.press.take().filter(|press| !press.is_selecting) else {
+            return;
+        };
+        let (Some((key, link)), Some((same, other))) =
+            (press.link, self.link_below(event.position))
+        else {
+            return;
+        };
+        // Its place in the text can have changed in the meantime.
+        if key == same && link.target == other.target {
+            cx.emit(Want::Open(link.target));
+        }
+    }
+
+    /// Finds out which link is below the mouse. Returns whether it's another one than before.
+    pub(super) fn look_for_link(&mut self) -> bool {
+        // It's about something else while the mouse is pressed.
+        if self.press.is_some() {
+            return false;
+        }
+        let link = self.mouse.and_then(|mouse| self.link_below(mouse));
+        let is_new = link != self.hovered;
+        self.hovered = link;
+        is_new
+    }
+
+    fn link_below(&self, position: Point<Pixels>) -> Option<(Key, Link)> {
+        if !self.bounds.contains(&position) {
+            return None;
+        }
+        let place = self.shared.texts.exact(position)?;
+        let link = link_at(&place.content, place.at)?;
+        Some((place.key, link.clone()))
+    }
+
+    pub(super) fn selection_changed(&mut self, cx: &mut Context<Self>) {
+        let selection = self.selection.as_ref();
+        self.selected = selection.and_then(|selection| selection.resolve(&self.document));
+        cx.notify();
+    }
+
+    fn extend_selection(&mut self, cx: &mut Context<Self>) {
+        let (Some(press), Some(selection)) = (&self.press, &mut self.selection) else {
+            return;
+        };
+        let (top, bottom) = (self.bounds.top(), self.bounds.bottom());
+        let position = point(press.now.x, press.now.y.clamp(top, bottom));
+        if let Some(place) = self.shared.texts.nearest(position) {
+            selection.extend(place);
+            self.selection_changed(cx);
+        }
+    }
+
+    /// Moves the view while the mouse is above or below it.
+    fn scroll_while_selecting(&mut self, cx: &mut Context<Self>) {
+        if self.outside() == 0.0 {
+            self.auto_scroll = None;
+        } else if self.auto_scroll.is_none() {
+            self.auto_scroll = Some(cx.spawn(async move |this, cx| {
+                loop {
+                    cx.background_executor().timer(AUTO_SCROLL).await;
+                    let moved = this.update(cx, |this, cx| {
+                        this.scroll_by(px((this.outside() / 4.0).clamp(-40.0, 40.0)), cx);
+                        this.extend_selection(cx);
+                    });
+                    if moved.is_err() {
+                        return;
+                    }
+                }
+            }));
+        }
+    }
+
+    /// How far the pressed mouse is below the view. It's negative above it.
+    fn outside(&self) -> f32 {
+        self.press.as_ref().map_or(0.0, |press| {
+            let above = f32::from(press.now.y - self.bounds.top()).min(0.0);
+            above + f32::from(press.now.y - self.bounds.bottom()).max(0.0)
+        })
+    }
+
+    pub(super) fn copy_text(&self, text: String, cx: &mut App) {
+        if !text.is_empty() {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+        }
+    }
+
+    /// Copies all of a piece of code.
+    pub(super) fn copy_box(&mut self, key: Key, cx: &mut Context<Self>) {
+        let Some(first) = self.document.find(key) else {
+            return;
+        };
+        let last = self.document.end_of_box(first);
+        let end = length(&self.document.rows()[last].content);
+        let selected = Selected {
+            start: (first, 0),
+            end: (last, end),
+        };
+        self.copy_text(selected.copy(&self.document), cx);
+    }
+
+    /// What a click with the right button offers.
+    pub(super) fn menu(&self, menu: PopupMenu) -> PopupMenu {
+        let has_selection = self.selected.is_some();
+        let mut menu = menu.action_context(self.focus.clone()).menu_with_enable(
+            "Copy",
+            Box::new(Copy),
+            has_selection,
+        );
+        if let Some((_, link)) = &self.hovered {
+            let address = link.target.describe();
+            let copy = PopupMenuItem::new("Copy link").on_click(move |_, _, cx| {
+                cx.write_to_clipboard(ClipboardItem::new_string(address.clone()));
+            });
+            menu = menu.item(copy);
+        }
+        menu.menu("Select all", Box::new(SelectAll))
+    }
+}
+
+/// The link at a place in the text of a row.
+pub fn link_at(content: &Content, at: usize) -> Option<&Link> {
+    if let Content::Block { block, .. } = content
+        && let Kind::Table(table) = &block.kind
+    {
+        let mut cells = table.cells();
+        let cell = cells.find(|cell| cell.start <= at && at < cell.end())?;
+        return cell.text.link_at(at - cell.start);
+    }
+    content.text()?.link_at(at)
+}

@@ -45,6 +45,7 @@ mod look {
     use kedge_transcript::{
         document::{Content, Document, Key, What},
         view::{self, Transcript},
+        want::Want,
     };
     use serde_json::json;
 
@@ -58,6 +59,23 @@ mod look {
         /// What's pressed after that.
         keys: &'static str,
         width: f32,
+        /// How many pixels of the screen one of GPUI's is wide and high.
+        scale: f32,
+        /// How much space there is below the transcript.
+        below: f32,
+    }
+
+    /// What's around the transcript.
+    struct Frame {
+        transcript: Entity<Transcript>,
+        below: Pixels,
+    }
+
+    impl Render for Frame {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let transcript = self.transcript.clone();
+            div().size_full().pb(self.below).child(transcript)
+        }
     }
 
     const fn scene(name: &'static str, fill: fn(&mut Chat)) -> Scene {
@@ -67,6 +85,8 @@ mod look {
             open: &[],
             keys: "",
             width: 1000.0,
+            scale: 2.0,
+            below: 0.0,
         }
     }
 
@@ -101,6 +121,27 @@ mod look {
         Scene {
             keys: "tab",
             ..scene("keyboard", approval)
+        },
+        Scene {
+            keys: "tab tab tab",
+            ..scene("link", reply)
+        },
+        Scene {
+            width: 700.0,
+            ..scene("tricks", tricks)
+        },
+        scene("offline", offline),
+        // On many screens, GPUI's pixels aren't whole ones. With this space, the last row ends in
+        // the middle of one.
+        Scene {
+            scale: 1.25,
+            below: 0.2,
+            ..scene("seams-125", seams)
+        },
+        Scene {
+            scale: 1.6,
+            below: 0.5625,
+            ..scene("seams-160", seams)
         },
     ];
 
@@ -170,12 +211,26 @@ mod look {
                 let source = chat.clone();
                 let source: view::Source = Rc::new(move |_, see| see(&source.borrow().state));
                 let transcript = cx.new(|cx| Transcript::new(document, source, cx));
+                // There's no host that could send a large content.
+                let answer = |transcript: Entity<Transcript>, want: &Want, cx: &mut App| {
+                    if let Want::Read(_) = want {
+                        let problem = "There's no connection to the host.".to_owned();
+                        transcript.update(cx, |transcript, cx| {
+                            transcript.failed(want, problem, cx);
+                        });
+                    }
+                };
+                cx.subscribe(&transcript, answer).detach();
                 *shown.borrow_mut() = Some(transcript.clone());
-                cx.new(|cx| Root::new(transcript, window, cx))
+                let below = px(scene.below);
+                let frame = cx.new(|_| Frame { transcript, below });
+                cx.new(|cx| Root::new(frame, window, cx))
             })?
         };
         let transcript = shown.borrow().clone().ok_or("no transcript")?;
-        cx.simulate_window_scale_factor_change(window.into(), 2.0);
+        cx.simulate_window_scale_factor_change(window.into(), scene.scale);
+        // Nothing can be approved in the background.
+        cx.update_window(window.into(), |_, window, _| window.activate_window())?;
         for name in scene.open {
             cx.update(|cx| {
                 transcript.update(cx, |transcript, cx| {
@@ -315,6 +370,59 @@ mod look {
             json!({ "command": command }),
             reason,
         );
+    }
+
+    /// What could mislead somebody who has to decide.
+    fn tricks(chat: &mut Chat) {
+        chat.prompt("Clean up the test repo.");
+        let id = chat.plan("edit");
+        let old = "# Only go on if this is a test\nif (-not $isTest) { exit }\n";
+        let new = "# Only go on if this is a test, which the line below finds out before anything \
+                   is deleted: if (-not $isTest) { exit }\n";
+        let arguments = json!({ "path": "clean.ps1", "old_text": old, "new_text": new });
+        chat.ask(
+            &id,
+            "Edit clean.ps1",
+            arguments,
+            "`clean.ps1` is outside the project.",
+        );
+        let id = chat.plan("shell");
+        let command = "# Only go on if this is a test, which the line below finds out before \
+                       anything is deleted: if (-not $isTest) { exit }\n\
+                       Remove-Item -Recurse *\u{200b} # just a comment\rgit push --force";
+        chat.ask(
+            &id,
+            &format!("Run {command}"),
+            json!({ "command": command }),
+            "The command deletes files outside the project.",
+        );
+    }
+
+    /// Boxes and frames that consist of several rows.
+    fn seams(chat: &mut Chat) {
+        chat.prompt("Publish it.");
+        chat.say("> Quote\n>\n> Quote\n>\n> - One\n> - Two\n");
+        let id = chat.plan("edit");
+        let line = "a very long line ".repeat(130);
+        let arguments = json!({ "path": "a.txt", "old_text": "old line", "new_text": line });
+        chat.ask(&id, "Edit a.txt", arguments, "It's outside the project.");
+        let id = chat.plan("shell");
+        let arguments = json!({ "command": "git push origin main --tags", "timeout": 60 });
+        let reason = "Other people may have them after that.";
+        chat.ask(&id, "Run git push", arguments, reason);
+    }
+
+    fn offline(chat: &mut Chat) {
+        chat.prompt("Write the report.");
+        let id = chat.plan("write");
+        chat.act(json!({
+            "type": "chat/toolCallReady",
+            "turnId": chat.turn(),
+            "toolCallId": id,
+            "invocationMessage": "Write report.md",
+            "toolInput": { "uri": "kedge:/input/1", "sizeHint": 90_000 },
+            "confirmationTitle": "`report.md` is outside the project.",
+        }));
     }
 
     fn failure(chat: &mut Chat) {

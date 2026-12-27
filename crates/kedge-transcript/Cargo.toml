@@ -15,6 +15,7 @@ jiff.workspace = true
 kedge-highlight.workspace = true
 kedge-link.workspace = true
 pulldown-cmark.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 similar.workspace = true
 unicode-segmentation.workspace = true
