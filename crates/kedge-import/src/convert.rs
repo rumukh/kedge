@@ -149,6 +149,8 @@ struct Call {
     id: ExecutionId,
     tool: String,
     title: String,
+    #[serde(default)]
+    has_started: bool,
     has_ended: bool,
     /// What a sub-agent is told to do.
     #[serde(default)]
@@ -860,6 +862,7 @@ impl<O: Output> Speaker<'_, O> {
                     id: ExecutionId(self.names.id(self.at, "call", &name)),
                     tool: request.name.clone(),
                     title,
+                    has_started: false,
                     has_ended: false,
                     task: arguments["prompt"].as_str().map(str::to_owned),
                 },
@@ -954,15 +957,18 @@ impl<O: Output> Speaker<'_, O> {
         }
         self.need_turn(words::WENT_ON)?;
         self.touch();
-        let read_only = start.read_only;
-        let read_only = read_only.unwrap_or_else(|| is_read_only(&start.tool_name));
-        let Some(call) = self.talk.calls.get(&start.tool_call_id) else {
+        self.note_start(&start.tool_call_id, start.read_only)
+    }
+
+    fn note_start(&mut self, id: &str, read_only: Option<bool>) -> Result<(), ImportError> {
+        let Some(call) = self.talk.calls.get_mut(id) else {
             return Ok(());
         };
+        call.has_started = true;
         let record = Record::CallStarted {
             call: call.id,
             title: call.title.clone(),
-            read_only,
+            read_only: read_only.unwrap_or_else(|| is_read_only(&call.tool)),
         };
         self.add(self.at, record)
     }
@@ -975,7 +981,13 @@ impl<O: Output> Speaker<'_, O> {
             return Ok(());
         };
         call.has_ended = true;
+        let has_started = call.has_started;
         let (id, tool) = (call.id, call.tool.clone());
+
+        if !has_started {
+            // Some versions don't say so.
+            self.note_start(&complete.tool_call_id, None)?;
+        }
 
         let is_error = complete.success == Some(false) || complete.error.is_some();
         let mut parts = Vec::new();

@@ -1,6 +1,7 @@
 //! What the importer makes of a made-up Copilot folder.
 
 mod copilot;
+mod kill;
 
 use std::{
     fs,
@@ -203,7 +204,7 @@ fn everything_that_can_be_shown() {
             "general-purpose",
             vec![
                 "Write. [m-3 -]",
-                "  > grep | Finished: 3 matches",
+                "  > Search for test | Finished: 3 matches",
                 "= Failed: Too many tests.",
             ],
         ),
@@ -514,7 +515,7 @@ fn nothing_in_a_log_can_stop_an_import() {
         "  Fine",
         "= Completed after 1s",
         "(An empty message.) [m-1 high]",
-        "  > view | Unknown error: Outcome unknown: Copilot has no result for this. It may have",
+        "  > View | Unknown error: Outcome unknown: Copilot has no result for this. It may have",
         "= Completed after 3s",
     ];
     let shown = kedge.show(log.id);

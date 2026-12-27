@@ -32,11 +32,34 @@ pub(crate) fn describe(tool: &str, arguments: &Value, hint: Option<&str>, folder
         _ => None,
     };
     let title = title.or_else(|| hint.map(first_line).filter(|hint| !hint.is_empty()));
-    let title = title.unwrap_or_else(|| tool.to_owned());
+    let title = title.unwrap_or_else(|| {
+        // Nobody here knows this tool. One of these probably says the most.
+        let about = [
+            "description",
+            "title",
+            "name",
+            "message",
+            "query",
+            "url",
+            "path",
+        ];
+        let name = in_words(tool);
+        argument(&about).map_or_else(|| name.clone(), |about| format!("{name}: {about}"))
+    });
     match title.char_indices().nth(LONGEST) {
         Some((end, _)) => format!("{}…", title[..end].trim_end()),
         None => title,
     }
+}
+
+/// Makes `Send message` of `send_message`.
+fn in_words(tool: &str) -> String {
+    let words = tool.replace(['_', '-'], " ");
+    let mut letters = words.chars();
+    let first = letters
+        .next()
+        .map(|letter| letter.to_uppercase().to_string());
+    first.unwrap_or_default() + letters.as_str()
 }
 
 /// The files that a patch changes. It's a text of its own format, not JSON.
@@ -157,7 +180,16 @@ mod tests {
         ] {
             assert_eq!(title(tool, arguments), expected);
         }
-        assert_eq!(describe("t", &Value::Null, None, ""), "t");
+        for (arguments, expected) in [
+            (
+                json!({"id": "1", "message": "Hi.\nHow are you?"}),
+                "Send message: Hi. ...",
+            ),
+            (json!({"id": "1", "message": 2}), "Send message"),
+            (Value::Null, "Send message"),
+        ] {
+            assert_eq!(describe("send_message", &arguments, None, ""), expected);
+        }
         let long = title("bash", json!({"command": "é".repeat(500)}));
         assert_eq!(long.chars().count(), LONGEST + 1);
     }

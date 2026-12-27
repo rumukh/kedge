@@ -341,7 +341,7 @@ impl Task<'_> {
         let tail = session.last()? + 1;
         session.add(&ending.calls)?;
         let adopted = model.clone().unwrap_or_else(|| converter.model());
-        let stretch = adopt(&session, &ending, adopted, &self.limits)?;
+        let stretch = self.adopt(&session, &ending, adopted)?;
         let at = ending.end.as_ref().map_or(state.main.changed, |end| end.at);
         let record = Record::StretchStarted(Box::new(stretch));
         // The end of the turn has to be its last record.
@@ -390,6 +390,62 @@ impl Task<'_> {
             what,
             totals,
         })
+    }
+
+    /// What the agent gets when the user goes on with this session.
+    fn adopt(
+        &self,
+        session: &Recording<'_>,
+        ending: &Ending,
+        model: ModelChoice,
+    ) -> Result<Stretch, ImportError> {
+        let blobs = self.store.blobs();
+        let image_size = |blob: &BlobId| Some(blobs.read(blob).ok()?.len() as u64);
+        let mut adoption = Adoption::new(words::COPILOT, model, &self.limits, &image_size);
+        let summarised = session.newest_stretch()?;
+        if let Some(summary) = summarised.as_ref().and_then(Stretch::summary_text) {
+            adoption = adoption.with_summary(summary);
+        }
+        // It's added later, because it has to be the last record of the turn.
+        if let Some(end) = &ending.end {
+            let _ = adoption.add(end.clone());
+        }
+        let mut oldest = None;
+        session.go_back(|mut entry| {
+            let mut turn = None;
+            match &mut entry.record {
+                Record::StretchStarted(_) => return ControlFlow::Break(()),
+                Record::TurnStarted {
+                    turn: id,
+                    message,
+                    extra,
+                    ..
+                } => {
+                    turn = Some(*id);
+                    name_sender(message, extra);
+                }
+                _ => {}
+            }
+            adoption.add(entry)?;
+            oldest = turn.or(oldest);
+            ControlFlow::Continue(())
+        })?;
+
+        /// How many prompts are read at once.
+        const PAGE: usize = 50;
+        let mut before = oldest;
+        'pages: loop {
+            let heads = session.heads(before, PAGE)?;
+            let Some(first) = heads.first() else { break };
+            before = Some(first.id);
+            for mut head in heads.into_iter().rev() {
+                name_sender(&mut head.message, &head.extra);
+                if adoption.add_older_prompt(head.message).is_break() {
+                    break 'pages;
+                }
+            }
+        }
+        Ok(adoption.finish(ending.turn))
     }
 }
 
@@ -610,60 +666,6 @@ impl Count for Writer<'_> {
     fn next_event(&mut self, number: u64) {
         self.event = number;
     }
-}
-
-/// What the agent gets when the user goes on with this session.
-fn adopt(
-    session: &Recording<'_>,
-    ending: &Ending,
-    model: ModelChoice,
-    limits: &Limits,
-) -> Result<Stretch, ImportError> {
-    let mut adoption = Adoption::new(words::COPILOT, model, limits);
-    let summarised = session.newest_stretch()?;
-    if let Some(summary) = summarised.as_ref().and_then(Stretch::summary_text) {
-        adoption = adoption.with_summary(summary);
-    }
-    // It's added later, because it has to be the last record of the turn.
-    if let Some(end) = &ending.end {
-        let _ = adoption.add(end.clone());
-    }
-    let mut oldest = None;
-    session.go_back(|mut entry| {
-        let mut turn = None;
-        match &mut entry.record {
-            Record::StretchStarted(_) => return ControlFlow::Break(()),
-            Record::TurnStarted {
-                turn: id,
-                message,
-                extra,
-                ..
-            } => {
-                turn = Some(*id);
-                name_sender(message, extra);
-            }
-            _ => {}
-        }
-        adoption.add(entry)?;
-        oldest = turn.or(oldest);
-        ControlFlow::Continue(())
-    })?;
-
-    /// How many prompts are read at once.
-    const PAGE: usize = 50;
-    let mut before = oldest;
-    'pages: loop {
-        let heads = session.heads(before, PAGE)?;
-        let Some(first) = heads.first() else { break };
-        before = Some(first.id);
-        for mut head in heads.into_iter().rev() {
-            name_sender(&mut head.message, &head.extra);
-            if adoption.add_older_prompt(head.message).is_break() {
-                break 'pages;
-            }
-        }
-    }
-    Ok(adoption.finish(ending.turn))
 }
 
 /// Tells the model if a prompt wasn't written by the user.

@@ -44,6 +44,10 @@ fn image() -> Part {
     }
 }
 
+fn small_images(_: &BlobId) -> Option<u64> {
+    Some(1_000)
+}
+
 /// What another program has recorded.
 #[derive(Default)]
 struct Recording {
@@ -183,7 +187,7 @@ fn the_model_gets_notes_instead_of_calls() {
     };
     recording.end(turn, TurnEnd::Failed(failure));
 
-    let adoption = Adoption::new("Theirs", model(0), &Limits::default());
+    let adoption = Adoption::new("Theirs", model(0), &Limits::default(), &small_images);
     let stretch = recording.adopt(adoption);
     let sent = readable(&stretch.history);
     assert!(sent[0].starts_with("Kedge: This conversation began in Theirs"));
@@ -258,9 +262,9 @@ fn go_on(stretch: Stretch, setup: &Setup) -> ModelRequest {
 
 #[test]
 fn everything_fits_in_the_budget() {
-    for max_input_tokens in [32_000, 120_000, 1_000_000] {
+    for max_input_tokens in [64_000, 128_000, 1_000_000] {
         let mut recording = Recording::default();
-        for number in 0..200 {
+        for number in 0..1_000 {
             let turn = recording.turn(user(&format!("Prompt {number}. {}", "please ".repeat(30))));
             for step in 0..5 {
                 let text = format!("{number}/{step} {}", "line\n".repeat(900));
@@ -271,15 +275,15 @@ fn everything_fits_in_the_budget() {
         }
         let limits = Limits::default();
         let model = model(max_input_tokens);
-        let stretch = recording.adopt(Adoption::new("Theirs", model, &limits));
+        let stretch = recording.adopt(Adoption::new("Theirs", model, &limits, &small_images));
         let limit = limits.context.min(max_input_tokens);
-        assert!(stretch.size() <= limit / 2, "{} of {limit}", stretch.size());
-        assert!(stretch.size() >= limit / 4, "{} of {limit}", stretch.size());
+        let share = stretch.size() * 100 / limit;
+        assert!((30..=90).contains(&share), "{share}% of {limit}");
 
         let sent = readable(&stretch.history);
         let images = |line: &str| line.matches(" +").count();
         assert!(sent.iter().map(|line| images(line)).sum::<usize>() <= 8);
-        assert!(sent.last().unwrap().contains("199/4"), "the newest output");
+        assert!(sent.last().unwrap().contains("999/4"), "the newest output");
         let about = sent
             .iter()
             .position(|line| line.contains("began in Theirs"));
@@ -291,11 +295,9 @@ fn everything_fits_in_the_budget() {
                 .iter()
                 .all(|line| line.starts_with("User: Prompt"))
         );
-        if max_input_tokens > 120_000 {
-            // What's in between only has the titles of the calls.
-            let old = "Kedge: What the tools of Theirs did next:\n\n- Read a.txt";
-            assert!(sent.iter().any(|line| line == old));
-        }
+        // What's in between only has the titles of the calls.
+        let old = "Kedge: What the tools of Theirs did next:\n\n- Read a.txt";
+        assert!(sent.iter().any(|line| line == old));
     }
 }
 
@@ -305,7 +307,7 @@ fn a_summary_stands_for_what_is_older() {
     recording.turn(user("Now the tests."));
     recording.reply("Done.", vec![]);
     let limits = Limits::default();
-    let adoption = || Adoption::new("Theirs", model(0), &limits);
+    let adoption = || Adoption::new("Theirs", model(0), &limits, &small_images);
     let stretch = recording.adopt(adoption().with_summary("  The code is written. "));
     let sent = readable(&stretch.history);
     assert!(sent[0].contains("\n\nThe code is written.\n\n"));
@@ -315,7 +317,7 @@ fn a_summary_stands_for_what_is_older() {
     // However long it is, there's room for the rest.
     let long = "word ".repeat(2_000_000);
     let stretch = recording.adopt(adoption().with_summary(&long));
-    assert!(stretch.size() <= limits.context / 2);
+    assert!(stretch.size() <= limits.context / 10 * 9);
     let sent = readable(&stretch.history);
     assert_eq!(sent[1..], ["User: Now the tests.", "Assistant: Done."]);
 }

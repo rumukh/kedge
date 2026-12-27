@@ -4,9 +4,10 @@
 //! make more of them. So it only gets notes that say what was done. What the user and the model have
 //! said stays as it was.
 //!
-//! The most recent part has everything. What's older comes without the outputs of the tools. What's
-//! older still is replaced by a summary, if the other program has written one, and by the user's
-//! own prompts. The shares are about the same as in any other [fresh stretch](super::context).
+//! The most recent part has everything, with the same share as in any other
+//! [fresh stretch](super::context). What's older comes without the outputs of the tools. What's older
+//! still is replaced by a summary, if the other program has written one, and by the user's own
+//! prompts. If the result is large, the agent writes a summary of its own soon after it goes on.
 
 use std::{collections::HashMap, ops::ControlFlow, sync::Arc};
 
@@ -19,10 +20,10 @@ use super::{
     words,
 };
 use crate::{
+    blob::BlobId,
     id::{ExecutionId, PromptId},
     message::{
-        AssistantMessage, AssistantPart, Author, Message, Part, StopReason, ToolCall, Usage,
-        UserMessage,
+        AssistantMessage, AssistantPart, Message, Part, StopReason, ToolCall, Usage, UserMessage,
     },
     time::Timestamp,
 };
@@ -34,13 +35,15 @@ const LONGEST_ARGUMENTS: usize = 2_000;
 const LONGEST_OUTPUT: usize = 8_000;
 /// Only the newest images stay. Screenshots are large, and servers don't take requests of any size.
 const MOST_IMAGES: usize = 8;
+const MOST_IMAGE_BYTES: u64 = 10_000_000;
 /// The most bytes of a note that isn't recent.
 const LONGEST_OLD_NOTE: usize = 500;
+/// How many tokens the introduction has, without the summary.
+const INTRODUCTION: u64 = 300;
 
 /// Puts together the stretch with which an agent can go on. It takes the records of the
 /// conversation from the newest to the oldest, as many as fit.
-#[derive(Debug)]
-pub struct Adoption {
+pub struct Adoption<'a> {
     /// The name of the other program.
     from: String,
     model: ModelChoice,
@@ -56,6 +59,9 @@ pub struct Adoption {
     size: u64,
     steps: usize,
     images: usize,
+    image_bytes: u64,
+    /// See [`Adoption::new`].
+    image_size: &'a dyn Fn(&BlobId) -> Option<u64>,
     /// How the calls ended whose reply hasn't come yet.
     ended: HashMap<ExecutionId, CallEnded>,
     titles: HashMap<ExecutionId, String>,
@@ -75,22 +81,30 @@ enum Piece {
     },
 }
 
-impl Adoption {
-    /// `from` is the name of the program that has recorded the conversation.
-    pub fn new(from: impl Into<String>, model: ModelChoice, limits: &Limits) -> Self {
+impl<'a> Adoption<'a> {
+    /// `from` is the name of the program that has recorded the conversation. `image_size` says how
+    /// many bytes an image has, or `None` if it isn't there.
+    pub fn new(
+        from: impl Into<String>,
+        model: ModelChoice,
+        limits: &Limits,
+        image_size: &'a dyn Fn(&BlobId) -> Option<u64>,
+    ) -> Self {
         let limit = model_limit(&model, limits);
         Self {
             from: from.into(),
             model,
-            // The rest is for the system prompt, the tools and the next steps.
-            most: limit / 2,
+            // The rest is for the system prompt, the tools and the next prompt.
+            most: limit / 10 * 9,
             most_recent: limit / 10 * 3,
             most_prompts: limit / 10,
             summary: None,
             pieces: Vec::new(),
-            size: 0,
+            size: INTRODUCTION,
             steps: 0,
             images: 0,
+            image_bytes: 0,
+            image_size,
             ended: HashMap::new(),
             titles: HashMap::new(),
             prompts: Vec::new(),
@@ -175,9 +189,7 @@ impl Adoption {
             Arc::new(match piece {
                 Piece::Message(message) => message,
                 Piece::Done { text, images } => {
-                    let mut note = words::note(words::adopted_calls(&self.from, &text));
-                    note.parts.extend(images);
-                    Message::User(note)
+                    done(words::adopted_calls(&self.from, &text), images)
                 }
             })
         }));
@@ -249,21 +261,19 @@ impl Adoption {
 
     /// If the reply after these calls said nothing, its calls and these ones share a note.
     fn push_done(&mut self, mut text: String, mut images: Vec<Part>) {
-        let message = Message::User(UserMessage {
-            author: Author::Kedge,
-            parts: [vec![Part::Text(text.clone())], images.clone()].concat(),
-        });
-        self.size += message_tokens(&message);
         if let Some(Piece::Done {
             text: later,
             images: later_images,
         }) = self.pieces.last_mut()
         {
+            self.size += message_tokens(&done(text.clone(), images.clone()));
             text.push_str(later);
             *later = text;
             images.append(later_images);
             *later_images = images;
         } else {
+            let whole = words::adopted_calls(&self.from, &text);
+            self.size += message_tokens(&done(whole, images.clone()));
             self.pieces.push(Piece::Done { text, images });
         }
     }
@@ -271,16 +281,25 @@ impl Adoption {
     /// Keeps the newest images. The last one of a message is the newest.
     fn limit_images(&mut self, parts: &mut [Part], is_recent: bool) {
         for part in parts.iter_mut().rev() {
-            if !matches!(part, Part::Image { .. }) {
+            let Part::Image { blob, .. } = part else {
                 continue;
-            }
-            if is_recent && self.images < MOST_IMAGES {
-                self.images += 1;
-            } else {
-                *part = Part::Text(words::IMAGE_CLEARED.into());
+            };
+            let size = (self.image_size)(blob).filter(|_| is_recent && self.images < MOST_IMAGES);
+            match size.map(|size| self.image_bytes + size) {
+                Some(bytes) if bytes <= MOST_IMAGE_BYTES => {
+                    self.images += 1;
+                    self.image_bytes = bytes;
+                }
+                _ => *part = Part::Text(words::IMAGE_CLEARED.into()),
             }
         }
     }
+}
+
+fn done(text: String, images: Vec<Part>) -> Message {
+    let mut note = words::note(text);
+    note.parts.extend(images);
+    Message::User(note)
 }
 
 fn describe(call: &ToolCall, title: &str, parts: &[Part], ended: Option<&CallEnded>) -> String {
