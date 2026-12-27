@@ -4,7 +4,7 @@
 //! the graphics driver. In the meantime, other threads connect to the host and read everything
 //! that the window needs.
 
-use std::{cell::Cell, io, path::PathBuf, thread, time::Duration};
+use std::{cell::Cell, io, path::PathBuf, sync::Arc, thread, time::Duration};
 
 use gpui_kit::{
     App, AppContext as _, AsyncApp, Bounds, Entity, QuitMode, Size, TitlebarOptions, Window,
@@ -21,7 +21,7 @@ use super::{
     hosts::{Changed, Hosts},
     icon::Pictures,
     look::Fonts,
-    system,
+    rest, system,
 };
 use crate::{
     host::{Host, News},
@@ -61,15 +61,16 @@ pub struct Running {
 pub fn run(start: Start, then: impl FnOnce(Running, &mut AsyncApp) + 'static) -> io::Result<()> {
     system::mark_start("app");
     system::raise_priority();
+    rest::install();
     let folder = folder(&start.place);
     let reading = {
         let folder = folder.clone();
         thread::spawn(move || (store::load(&folder), Fonts::find()))
     };
     let engine = Engine::start()?;
-    let (shown, mut started_again) = unbounded_channel();
-    let pipe = start.place.pipe.clone();
-    engine.spawn(async move { single::listen(&pipe, shown).await });
+    let shown = Arc::new(single::Shown::new());
+    let (pipe, known) = (start.place.pipe.clone(), shown.clone());
+    engine.spawn(async move { single::listen(&pipe, &known).await });
     let (link, updates) = engine.connect(Options {
         place: start.place,
         name: "kedge-desktop".into(),
@@ -100,11 +101,17 @@ pub fn run(start: Start, then: impl FnOnce(Running, &mut AsyncApp) + 'static) ->
         }
         let then = move |running: Running, cx: &mut AsyncApp| {
             let window = running.window;
+            let (starts, mut started_again) = unbounded_channel::<single::Again>();
+            let _ = shown.set(starts);
             cx.spawn(async move |cx| {
-                while started_again.recv().await.is_some() {
-                    let show = |_, window: &mut Window, _: &mut App| window.activate_window();
-                    if !is_test && window.update(cx, show).is_err() {
-                        return;
+                while let Some(again) = started_again.recv().await {
+                    let show = |_, window: &mut Window, _: &mut App| {
+                        if !is_test {
+                            window.activate_window();
+                        }
+                    };
+                    if window.update(cx, show).is_ok() {
+                        let _ = again.send(());
                     }
                 }
             })
@@ -172,9 +179,9 @@ fn open(
         };
         window.subscribe(&hosts, cx, mark_chat).detach();
         let closing = frame.downgrade();
-        window.on_window_should_close(cx, move |_, cx| {
-            let _ = closing.update(cx, |frame, cx| frame.save_all(cx));
-            true
+        window.on_window_should_close(cx, move |window, cx| {
+            let is_ready = closing.update(cx, |frame, cx| frame.is_ready_to_close(window, cx));
+            is_ready.unwrap_or(true)
         });
         frame
     });

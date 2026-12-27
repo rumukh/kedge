@@ -3,19 +3,12 @@
 //! Programs may only make what was copied from them when somebody asks for it, and some take
 //! seconds. So all of this happens on a thread of its own, and the user can go on typing.
 
-use std::{
-    cell::RefCell,
-    path::PathBuf,
-    rc::Rc,
-    sync::{Arc, Mutex, PoisonError, mpsc},
-    thread,
-    time::Duration,
-};
+use std::{cell::RefCell, path::PathBuf, rc::Rc, sync::Arc, time::Duration};
 
 use futures_channel::oneshot;
 use gpui_kit::{App, Context, FutureExt as _, Global, Window};
 
-use super::{Editor, windows::Handle};
+use super::Editor;
 use crate::{
     document::Mark,
     field::Copied,
@@ -45,10 +38,19 @@ pub struct Text {
 /// The clipboard of the system, or something else in tests. It wants to know who's asking.
 pub trait System: 'static {
     /// The answer is `None` if the clipboard can't be read.
-    fn read(&self, window: &Window) -> oneshot::Receiver<Option<Content>>;
+    fn read(&self, window: &Window, cx: &App) -> oneshot::Receiver<Option<Content>>;
 
     /// The answer says whether it worked.
-    fn write(&self, text: String, ticket: String, window: &Window) -> oneshot::Receiver<bool>;
+    fn write(
+        &self,
+        text: String,
+        ticket: String,
+        window: &Window,
+        cx: &App,
+    ) -> oneshot::Receiver<bool>;
+
+    /// There was no answer for so long that nobody waits for it any more.
+    fn give_up(&self) {}
 }
 
 /// All editors share it. Without it, they can't copy and paste.
@@ -76,7 +78,7 @@ impl Clipboard {
 pub struct Private(RefCell<Option<(String, String)>>);
 
 impl System for Private {
-    fn read(&self, _: &Window) -> oneshot::Receiver<Option<Content>> {
+    fn read(&self, _: &Window, _: &App) -> oneshot::Receiver<Option<Content>> {
         let content = self.0.borrow().clone().map(|(plain, ticket)| {
             Content::Text(Text {
                 plain,
@@ -87,7 +89,7 @@ impl System for Private {
         answered(Some(content.unwrap_or_default()))
     }
 
-    fn write(&self, text: String, ticket: String, _: &Window) -> oneshot::Receiver<bool> {
+    fn write(&self, text: String, ticket: String, _: &Window, _: &App) -> oneshot::Receiver<bool> {
         self.0.replace(Some((text, ticket)));
         answered(true)
     }
@@ -97,49 +99,6 @@ pub fn answered<T>(answer: T) -> oneshot::Receiver<T> {
     let (sender, receiver) = oneshot::channel();
     let _ = sender.send(answer);
     receiver
-}
-
-/// The real one.
-pub struct Windows;
-
-type Job = Box<dyn FnOnce() + Send>;
-
-/// Does one thing after the other, so that a paste after a copy gets what was copied.
-static THREAD: Mutex<Option<mpsc::Sender<Job>>> = Mutex::new(None);
-
-impl Windows {
-    fn run<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> oneshot::Receiver<T> {
-        let (sender, receiver) = oneshot::channel();
-        let job: Job = Box::new(move || {
-            // Maybe nobody waits for it any more.
-            let _ = sender.send(work());
-        });
-        let mut thread = THREAD.lock().unwrap_or_else(PoisonError::into_inner);
-        let jobs = thread.get_or_insert_with(|| {
-            let (sender, jobs) = mpsc::channel::<Job>();
-            thread::spawn(move || jobs.into_iter().for_each(|job| job()));
-            sender
-        });
-        let _ = jobs.send(job);
-        receiver
-    }
-
-    /// Leaves a thread alone that some other program doesn't let go on.
-    fn give_up() {
-        *THREAD.lock().unwrap_or_else(PoisonError::into_inner) = None;
-    }
-}
-
-impl System for Windows {
-    fn read(&self, window: &Window) -> oneshot::Receiver<Option<Content>> {
-        let window = Handle::of(window);
-        Self::run(move || super::windows::read_clipboard(window))
-    }
-
-    fn write(&self, text: String, ticket: String, window: &Window) -> oneshot::Receiver<bool> {
-        let window = Handle::of(window);
-        Self::run(move || super::windows::write_clipboard(&text, &ticket, window))
-    }
 }
 
 /// After this time, the user learns what they're waiting for.
@@ -163,7 +122,8 @@ impl Editor {
         clipboard.count += 1;
         let ticket = format!("{} {}", std::process::id(), clipboard.count);
         clipboard.last = Some((ticket.clone(), selected));
-        let done = clipboard.system.write(text, ticket, window);
+        let system = clipboard.system.clone();
+        let done = system.write(text, ticket, window, cx);
         cx.spawn(async move |this, cx| {
             if !done.await.unwrap_or(false) {
                 let _ = this.update(cx, |this, cx| {
@@ -190,7 +150,8 @@ impl Editor {
         self.end_composition(cx);
         let mark = self.field.start_paste();
         self.follow_up(cx);
-        let content = cx.global::<Clipboard>().system.read(window);
+        let system = cx.global::<Clipboard>().system.clone();
+        let content = system.read(window, cx);
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(PATIENCE).await;
             let _ = this.update(cx, |this, cx| {
@@ -205,7 +166,7 @@ impl Editor {
             let executor = cx.background_executor().clone();
             let content = content.with_timeout(LONGEST, &executor).await;
             if content.is_err() {
-                Windows::give_up();
+                system.give_up();
             }
             let content = content.ok().and_then(Result::ok).flatten();
             // Turning formatted text into Markdown can take a while as well.

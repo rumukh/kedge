@@ -79,12 +79,56 @@ struct Raw<'a> {
     text: Cow<'a, str>,
 }
 
+/// Who has made a diff.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Maker {
+    /// Kedge's host, for a question about a new version of an extension.
+    Host,
+    Unknown,
+}
+
+/// The lines of a diff.
+///
+/// Kedge's host takes a lone carriage return for the end of a line, too. Then the next line follows
+/// it at once, and for others, both are one. The heads say how many lines there are, so they tell
+/// which it is. Somebody can write a file for which both fit, and then it depends on the maker.
+pub fn lines(diff: &str, maker: Maker) -> Vec<&str> {
+    let usual: Vec<&str> = diff.lines().collect();
+    let has_return = usual.iter().any(|line| line.contains('\r'));
+    if !has_return || maker == Maker::Unknown && is_complete(&usual) {
+        return usual;
+    }
+    let more = usual.iter().flat_map(|line| line.split_inclusive('\r'));
+    let more: Vec<&str> = more.collect();
+    if is_complete(&more) { more } else { usual }
+}
+
+/// Whether each part has as many lines as its head says.
+fn is_complete(lines: &[&str]) -> bool {
+    let mut missing = Some((0, 0));
+    for line in lines {
+        let Some((old, new)) = missing else {
+            return false;
+        };
+        let without = |old: Option<u32>, new: Option<u32>| Some((old?, new?));
+        missing = match line.chars().next() {
+            // Every line of a file has a sign before it, so this is always a head.
+            Some('@') => sizes(line).filter(|_| (old, new) == (0, 0)),
+            Some('\\') => missing,
+            Some('+') => without(Some(old), new.checked_sub(1)),
+            Some('-') => without(old.checked_sub(1), Some(new)),
+            _ => without(old.checked_sub(1), new.checked_sub(1)),
+        };
+    }
+    missing == Some((0, 0))
+}
+
 /// Reads what agents' tools say about a change. It has no names of files. Nothing in a line can
 /// make it look like several ones.
-pub fn read(diff: &str, language: Option<Language>) -> Vec<Piece> {
+pub fn read(diff: &str, maker: Maker, language: Option<Language>) -> Vec<Piece> {
     let mut lines = Vec::new();
     let (mut old, mut new) = (1, 1);
-    for text in diff.lines() {
+    for text in self::lines(diff, maker) {
         let (mark, rest) = match text.chars().next() {
             Some(mark @ ('+' | '-' | ' ' | '\\')) => (mark, &text[1..]),
             Some('@') => {
@@ -104,7 +148,10 @@ pub fn read(diff: &str, language: Option<Language>) -> Vec<Piece> {
             change: Change::Same,
             old: Some(old),
             new: Some(new),
-            text: safe::code_line(rest),
+            text: match rest.strip_suffix('\r') {
+                Some(rest) => format!("{}{}", safe::code_line(rest), safe::RETURN).into(),
+                None => safe::code_line(rest),
+            },
         };
         match mark {
             '+' => {
@@ -199,12 +246,26 @@ impl Raw<'_> {
 
 /// The first line of the old and the new part, from a line such as `@@ -10,5 +10,6 @@`.
 fn places(line: &str) -> Option<(u32, u32)> {
+    let [old, new] = numbers(line)?;
+    Some((old.0, new.0))
+}
+
+/// How many lines the two parts have, from the same line.
+fn sizes(line: &str) -> Option<(u32, u32)> {
+    let [old, new] = numbers(line)?;
+    Some((old.1, new.1))
+}
+
+/// The first line and the number of lines, for the old and the new part.
+fn numbers(line: &str) -> Option<[(u32, u32); 2]> {
     let mut parts = line.split(' ').skip(1);
-    let mut place = |sign| {
+    let mut read = |sign| {
         let part = parts.next()?.strip_prefix(sign)?;
-        part.split(',').next()?.parse().ok()
+        let mut numbers = part.split(',').map(|number| number.parse().ok());
+        // A single line needs no number.
+        Some((numbers.next()??, numbers.next().unwrap_or(Some(1))?))
     };
-    Some((place('-')?, place('+')?))
+    Some([read('-')?, read('+')?])
 }
 
 fn pieces(lines: &[Raw], language: Option<Language>) -> Vec<Piece> {
@@ -427,19 +488,120 @@ mod tests {
             "30 _ -x",
             "_ 31 +y",
         ];
-        assert_eq!(show(&read(diff, None)), expected);
+        assert_eq!(show(&read(diff, Maker::Unknown, None)), expected);
         // A new file starts with its first line.
         assert_eq!(
-            show(&read("@@ -0,0 +1,2 @@\n+a\n+b\n", None)),
+            show(&read("@@ -0,0 +1,2 @@\n+a\n+b\n", Maker::Unknown, None)),
             ["_ 1 +a", "_ 2 +b"]
         );
-        assert_eq!(show(&read("", None)), [""; 0]);
+        assert_eq!(show(&read("", Maker::Unknown, None)), [""; 0]);
     }
 
     #[test]
     fn a_line_cant_look_like_two() {
-        let shown = show(&read("@@ -1 +1 @@\n+a\r-b\u{202e}\r\n", None));
+        let shown = show(&read(
+            "@@ -0,0 +1 @@\n+a\r-b\u{202e}\r\n",
+            Maker::Unknown,
+            None,
+        ));
         assert_eq!(shown, ["_ 1 +a␍⏎-b[U+202E]"]);
+        // Somebody could write a file like this, so that it looks as if something was removed.
+        let line = "a\r@@ -5 +5 @@\r-b\r+c";
+        let shown = show(&read(
+            &format!("@@ -0,0 +1 @@\n+{line}\n"),
+            Maker::Unknown,
+            None,
+        ));
+        assert_eq!(shown, ["_ 1 +a␍⏎@@ -5 +5 @@␍⏎-b␍⏎+c"]);
+        // A backslash at the start of a line would mean that the rest is only about line ends.
+        let shown = show(&read("@@ -0,0 +1 @@\n+a\r\\b\n", Maker::Unknown, None));
+        assert_eq!(shown, ["_ 1 +a␍⏎\\b"]);
+    }
+
+    /// And two can't look like one. The library that Kedge's host uses ends a line at a lone
+    /// carriage return, too, and then it puts no line feed after that.
+    #[test]
+    fn two_lines_cant_look_like_one() {
+        let diff = |old: &str, new: &str| {
+            let diff = TextDiff::from_lines(old, new);
+            diff.unified_diff().context_radius(1).to_string()
+        };
+        let old = "a\nlet x = 1;\rb\r\nc\nd\ne\nf\r";
+        let new = "a\nlet x = 2; //\rb\r\nc\nd\ne\nf";
+        let changed = diff(old, new);
+        assert!(changed.contains("-let x = 1;\r+let x = 2; //\r b\r\n"));
+        assert_eq!(
+            show(&read(&changed, Maker::Host, None)),
+            [
+                "1 1  a",
+                "2 _ -let x = 1;␍ <1;>",
+                "_ 2 +let x = 2; //␍ <2; //>",
+                "3 3  b",
+                "_ _ @@",
+                "6 6  e",
+                "7 _ -f␍ <␍>",
+                "_ 7 +f",
+            ]
+        );
+
+        // If nobody knows who made it, the numbers alone tell it. Here, they'd also fit if the
+        // second head was a line of the file.
+        let unknown = "@@ -1,3 +1,3 @@\n a\r b\r-c\n+d\n@@ -9 +8,0 @@\n-e\n";
+        assert_eq!(
+            show(&read(unknown, Maker::Unknown, None)),
+            ["1 1  a␍", "2 2  b␍", "3 _ -c", "_ 3 +d", "_ _ @@", "9 _ -e"]
+        );
+
+        // Whatever is in there, each line keeps its sign.
+        let parts = [
+            "a",
+            "+",
+            "-",
+            " ",
+            "@@ -1 +1 @@",
+            "\n",
+            "\n",
+            "\r",
+            "\r\n",
+            "\\",
+        ];
+        let mut random = crate::random::Random(7);
+        for round in 0..6_000 {
+            let mut text = |most: usize| -> Vec<&str> {
+                let count = random.below(most);
+                (0..count)
+                    .map(|_| parts[random.below(parts.len())])
+                    .collect()
+            };
+            // In a longer text, only a few places are different.
+            let is_long = round % 2 == 1;
+            let old = text(if is_long { 60 } else { 9 });
+            let mut new = text(9);
+            if is_long {
+                let more = std::mem::replace(&mut new, old.clone());
+                for part in more {
+                    new.insert(random.below(new.len() + 1), part);
+                }
+            }
+            let (old, new) = (old.concat(), new.concat());
+            let expected = TextDiff::from_lines(&old, &new);
+            let count = |tag| {
+                let changes = expected.iter_all_changes();
+                changes.filter(|change| change.tag() == tag).count()
+            };
+            let pieces = read(&diff(&old, &new), Maker::Host, None);
+            let lines: Vec<Change> = pieces
+                .iter()
+                .flat_map(|piece| piece.lines.iter().map(|line| line.change))
+                .collect();
+            let shown = |change| lines.iter().filter(|it| **it == change).count();
+            let counts = (count(ChangeTag::Insert), count(ChangeTag::Delete));
+            assert_eq!(
+                (shown(Change::Added), shown(Change::Removed)),
+                counts,
+                "{old:?} {new:?}"
+            );
+        }
     }
 
     /// Whoever only sees what's different after everything invisible has been replaced misses these.
@@ -486,6 +648,7 @@ mod tests {
     fn numbers_cant_overflow() {
         let shown = show(&read(
             "@@ -4294967295 +4294967295 @@\n a\n b\n-c\n+d\n",
+            Maker::Unknown,
             None,
         ));
         let last = u32::MAX;
@@ -520,7 +683,7 @@ mod tests {
             "_ 2 +        note(limit);",
             "_ 3 +        keep(now <= limit); <=>",
         ];
-        assert_eq!(show(&read(diff, None)), expected);
+        assert_eq!(show(&read(diff, Maker::Unknown, None)), expected);
     }
 
     #[test]
@@ -556,7 +719,7 @@ mod tests {
     #[test]
     fn long_diffs_and_lines_have_several_pieces() {
         let sizes = |diff: &str| -> Vec<usize> {
-            let pieces = read(diff, None);
+            let pieces = read(diff, Maker::Unknown, None);
             pieces.iter().map(|piece| piece.lines.len()).collect()
         };
         assert_eq!(sizes(&"+x\n".repeat(100)), [40, 40, 20]);
@@ -592,7 +755,7 @@ mod tests {
     #[test]
     fn old_and_new_code_have_their_own_colours() {
         let diff = "-/* old\n+let a;\n-still old */\n+let b;\n";
-        let pieces = read(diff, Some(Language::Rust));
+        let pieces = read(diff, Maker::Unknown, Some(Language::Rust));
         let kind = |line: usize| {
             let start = pieces[0].lines[line].range.start;
             pieces[0].text.style_at(start).kind

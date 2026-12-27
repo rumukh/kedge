@@ -293,6 +293,8 @@ fn is_same_box(before: &Row, row: &Row) -> bool {
             | Detail::Note(_)
             | Detail::Problem(_)
             | Detail::Want(..)
+            | Detail::Change(_)
+            | Detail::Toggle { .. }
             | Detail::Quote(_)
             | Detail::Means(_) => false,
         },
@@ -402,7 +404,9 @@ fn copy_box(parts: &[Part]) -> String {
             in_fence(&lines, "diff")
         }
         Content::Detail(Detail::Code { .. }) => in_fence(&join_code(parts), ""),
-        Content::Detail(Detail::Want(_, text)) => format!("- {}", text.markdown(part.clone())),
+        Content::Detail(Detail::Want(_, text) | Detail::Change(text)) => {
+            format!("- {}", text.markdown(part.clone()))
+        }
         Content::Detail(Detail::Quote(text)) => format!("> {}", text.markdown(part.clone())),
         content => content
             .text()

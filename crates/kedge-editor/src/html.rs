@@ -11,6 +11,7 @@ use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
 
 /// The page in what Windows calls the "HTML Format". Before it, there are a few lines that say where
 /// its parts are.
+#[cfg_attr(not(windows), allow(dead_code))]
 pub fn from_clipboard(content: &[u8]) -> String {
     let start = content.iter().position(|byte| *byte == b'<');
     let page = &content[start.unwrap_or(content.len())..];

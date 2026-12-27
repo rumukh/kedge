@@ -10,8 +10,7 @@ use ahp_types::{
     state::{ReasoningResponsePart, ResponsePart},
 };
 use jiff::Timestamp;
-use kedge_link::extension::{self, NoteExtra};
-use serde_json::{Map, Value};
+use kedge_link::extension::{self, NoteExtra, StretchReason};
 
 use super::{
     Sent, Wish,
@@ -20,11 +19,11 @@ use super::{
     },
 };
 use crate::{
-    call::{self, Call, Detail, Details, Section, Tool},
+    call::{self, Call, Detail, Details, Tool},
     contents::Contents,
     markdown::{self, Markdown},
     rich::Rich,
-    safe, words,
+    safe, sentence, words,
 };
 
 /// Thinking without a text is only worth a line if it took as long as this, in milliseconds.
@@ -342,7 +341,11 @@ impl Item {
                 rows
             }
             Kind::Call(call) if call.asks() => {
-                let (details, known) = call.question(context.contents);
+                let is_open = |section| {
+                    let key = self.key(context.turn, Place::Detail(section, 0));
+                    context.open.contains(&key)
+                };
+                let (details, known) = call.question(context.contents, is_open);
                 let id = call.id().to_owned();
                 let approve = Sent::progress(&self.sent, Wish::Approve);
                 let deny = Sent::progress(&self.sent, Wish::Deny);
@@ -376,9 +379,11 @@ impl Item {
                 });
                 let mut rows = vec![row(Place::Line, Gap::Small, 0, line)];
                 if is_open {
-                    let fold = self.key(context.turn, Place::Detail(Section::Fold, 0));
-                    let is_unfolded = context.open.contains(&fold);
-                    let details = call.body(context.contents, is_unfolded);
+                    let is_open = |section| {
+                        let key = self.key(context.turn, Place::Detail(section, 0));
+                        context.open.contains(&key)
+                    };
+                    let details = call.body(context.contents, is_open);
                     rows.extend(detail_rows(details, |place, gap, detail| {
                         row(place, gap, 1, Content::Detail(detail))
                     }));
@@ -445,7 +450,7 @@ impl Item {
 impl Kind {
     fn new(part: &ResponsePart, can_grow: bool) -> Self {
         let note = |text: &str, tone| Note {
-            text: Rich::sentence(&safe::message(text)),
+            text: Rich::sentence(&sentence::with_clear_quotes(&safe::message(text))),
             tone,
         };
         let other = |text: &str| Self::Note(note(text, Tone::Quiet), About::Other);
@@ -465,14 +470,19 @@ impl Kind {
             ResponsePart::SystemNotification(part) => {
                 let extra = extension::from_meta(part.meta.as_ref()).unwrap_or(NoteExtra::Other);
                 let tone = match extra {
-                    NoteExtra::FreshStretch { .. } => Tone::Border,
-                    NoteExtra::Refused => Tone::Warning,
+                    // The model lacks something that the user may count on.
+                    NoteExtra::FreshStretch {
+                        why: StretchReason::Repair,
+                        ..
+                    }
+                    | NoteExtra::Refused => Tone::Warning,
+                    // It's normal that older parts of a long conversation are cleared or summarised.
                     _ => Tone::Quiet,
                 };
                 let about = match extra {
                     NoteExtra::Steered => About::Steering,
                     NoteExtra::Unfinished => About::Unfinished,
-                    _ if is_news(part.meta.as_ref()) => About::News,
+                    NoteExtra::News => About::News,
                     _ => About::Other,
                 };
                 Self::Note(note(part.content.as_text(), tone), about)
@@ -578,12 +588,6 @@ impl Call {
     }
 }
 
-/// Newer hosts have this kind of note.
-fn is_news(meta: Option<&Map<String, Value>>) -> bool {
-    let kind = meta.and_then(|meta| meta.get(extension::META)?.get("kind")?.as_str());
-    kind == Some("news")
-}
-
 fn block_gap(block: &markdown::Block) -> Gap {
     match &block.kind {
         _ if block.continues => Gap::None,
@@ -611,11 +615,13 @@ fn detail_rows(details: Details, row: impl Fn(Place, Gap, Detail) -> Row) -> Vec
             | Detail::Note(_)
             | Detail::Problem(_)
             | Detail::Want(..)
+            | Detail::Change(_)
+            | Detail::Toggle { .. }
             | Detail::Quote(_)
             | Detail::Means(_) => Gap::Small,
         };
         was_want = match &detail {
-            Detail::Want(..) => true,
+            Detail::Want(..) | Detail::Change(_) | Detail::Toggle { .. } => true,
             Detail::Quote(_) => was_want,
             _ => false,
         };

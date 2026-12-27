@@ -107,6 +107,7 @@ impl Pane {
             .small()
             .label(label)
             .dropdown_caret(true)
+            .disabled(self.is_locked())
             .tooltip(tip("Choose the model", &commands::ChooseModel))
             .on_click(cx.listener(|this, _, window, cx| this.toggle_models(window, cx)))
     }
@@ -120,11 +121,23 @@ impl Pane {
                 .disabled(!has_prompt)
                 .on_click(cx.listener(move |this, _, _, cx| this.send_prompt(when, cx)))
         };
+        // When the agent gets a waiting prompt is up to the buttons next to that one.
+        let change = self.editor.read(cx).changing().map(|_| {
+            Button::new("save-change")
+                .small()
+                .primary()
+                .label("Save")
+                .disabled(!has_prompt)
+                .tooltip("Save what you've changed  Enter")
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.editor.update(cx, |editor, cx| editor.send(cx));
+                }))
+        });
         let now = send("send", When::Now).primary();
         let later = send("later", When::Later).outline();
         if self.turn(cx).is_none() {
             let icon = Icon::Send.in_button();
-            return vec![now.icon(icon).tooltip("Send  Enter")];
+            return vec![change.unwrap_or_else(|| now.icon(icon).tooltip("Send  Enter"))];
         }
         let stop = Button::new("stop")
             .outline()
@@ -140,6 +153,9 @@ impl Pane {
             .on_click(cx.listener(|this, _, _, cx| this.stop(cx)));
         if !has_prompt {
             return vec![stop];
+        }
+        if let Some(change) = change {
+            return vec![stop, change];
         }
         let label = match self.is_asking(cx) {
             true => "Send after the answer",

@@ -827,11 +827,14 @@ impl Open {
                     | Event::ThinkingEnded { .. }
             );
             self.gauges.is_old |= !is_writing;
-            let is_news = matches!(event, Event::TurnStarted { .. } | Event::TurnResumed { .. });
-            if is_news && self.marks.read {
+            let starts = matches!(event, Event::TurnStarted { .. } | Event::TurnResumed { .. });
+            let ends = matches!(event, Event::TurnEnded { .. });
+            // Whoever looks at a session may say so a moment late, when its next turn is already
+            // running. So the end of that one is news again.
+            if (starts || ends) && self.marks.read {
                 self.set_read(false);
             }
-            if is_news {
+            if starts {
                 self.want_back();
             }
             let title = match &event {
