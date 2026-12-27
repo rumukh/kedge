@@ -328,6 +328,7 @@ mod look {
         for (command, code) in [("cargo update", 0), ("cargo build --workspace", 0)] {
             chat.command(command, "    Updating crates.io index", code, 8_300);
         }
+        chat.search_in_vain("rg -n 'serde_yaml' src");
         chat.read("Cargo.toml", "[package]");
         chat.edit(
             "Cargo.toml",
