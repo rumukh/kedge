@@ -9,8 +9,11 @@
 //! | [`Resume`] in the parameters of `reconnect` | A restarted host doesn't know how much of a chat its client wanted. It would send thousands of turns |
 //! | [`DISPATCH`] | `dispatchAction` has no answer. After a lost connection, nobody knows whether a prompt arrived |
 //! | [`USE_MODEL`] | AHP only has a model for each message, so a running agent can't be given another one |
+//! | [`MOVE_SESSION`] | AHP has an action for this, but only for agents that can work in several folders at once |
 //! | [`HOST`], a channel | Signing in through the host, and the folders the user trusts |
-//! | [`SessionExtra`] in sessions | Whether the folder is trusted, which model is next, and why a session can't be opened |
+//! | [`IMPORT`] | Sessions of other programs are looked for now and then. This looks now |
+//! | [`SessionExtra`] in sessions | Whether the folder is trusted, which model is next, where an imported session comes from, and what's wrong with one |
+//! | [`MessageExtra`] in messages | Which other agent has written one |
 //! | [`CallExtra`] in tool calls | How long a command has been running, and whether it was cancelled or lost |
 //! | [`UsageExtra`] in the usage of turns | What a turn costs |
 
@@ -87,6 +90,20 @@ pub struct UseModel {
     pub model: ModelSelection,
 }
 
+/// A request with [`MoveSession`]. From then on, the agent works in another folder. Only while it
+/// isn't working. Everyone who follows the session gets AHP's `session/workingDirectoryReplaced`.
+///
+/// Old sessions often need this, because their folder doesn't exist any more.
+pub const MOVE_SESSION: &str = "x-kedge/moveSession";
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MoveSession {
+    /// The session.
+    pub channel: Uri,
+    pub folder: Uri,
+}
+
 /// How hard a model thinks. It's an ordinary setting of AHP: `configSchema` of the model has the
 /// possible values.
 pub const THINKING_LEVEL: &str = "thinkingLevel";
@@ -124,6 +141,10 @@ pub struct HostState {
     /// before it's used for the first time. New sessions wait for this.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preparing: Option<String>,
+    /// How many sessions of other programs are still to be imported. Missing if nothing is being
+    /// imported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub importing: Option<u32>,
 }
 
 impl HostState {
@@ -197,6 +218,43 @@ pub struct TrustFolder {
     pub trusted: bool,
 }
 
+/// A request to [`HOST`] with [`ImportSessions`]. The host looks at once whether other programs have
+/// recorded anything new. It answers with an [`ImportReport`] when everything of it is imported,
+/// which can take minutes the first time. In the meantime, [`HostState::importing`] says how it goes.
+pub const IMPORT: &str = "x-kedge/import";
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportSessions {
+    pub channel: Uri,
+    /// Import everything. Otherwise it depends on the user's settings: some only want those
+    /// sessions that they open. All of them are in the list in any case.
+    #[serde(default)]
+    pub all: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportReport {
+    /// How many sessions the other programs have, except for those that the user has deleted in
+    /// Kedge.
+    pub sessions: u32,
+    /// How many of them were imported now for the first time, and how many have got something new.
+    pub new: u32,
+    pub updated: u32,
+    pub problems: Vec<ImportProblem>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportProblem {
+    /// Missing if it isn't about a single one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<Uri>,
+    /// In words for the user.
+    pub problem: String,
+}
+
 /// A request to [`HOST`] without other parameters. The host ends as soon as it has answered.
 /// Commands that are running are stopped, and the agents go on when a host starts again.
 pub const STOP_HOST: &str = "x-kedge/stopHost";
@@ -214,6 +272,60 @@ pub struct SessionExtra {
     /// Why the session can't be opened. Its file is still there.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub damaged: Option<String>,
+    /// Its model doesn't exist any more, so the user has to choose another one before the agent can
+    /// go on. Never set in lists.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub model_missing: bool,
+    /// Its folder doesn't exist any more. [`MOVE_SESSION`] gives it another one. Never set in
+    /// lists.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub folder_missing: bool,
+    /// Missing if it's from Kedge.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub import: Option<ImportExtra>,
+}
+
+fn is_false(value: &bool) -> bool {
+    !value
+}
+
+/// About a session that another program has recorded.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportExtra {
+    /// So far only `copilot`, which stands for everything from GitHub Copilot.
+    pub from: String,
+    pub client: ImportClient,
+    /// The user has gone on with it in Kedge.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub continued: bool,
+    /// Kedge doesn't have all of it yet. The rest comes when somebody opens it, or in the
+    /// background. In the state of a session, the chat only shows its end until then.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub is_coming: bool,
+    /// What's missing in it, or why it can't be imported, in words for the user.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub problem: Option<String>,
+}
+
+/// The program that was used.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ImportClient {
+    /// The GitHub Copilot app for the desktop.
+    Desktop,
+    /// The Copilot CLI.
+    Cli,
+    #[serde(other)]
+    Other,
+}
+
+/// Under [`META`] in a message that the user hasn't written. Its `origin` says what has.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MessageExtra {
+    /// The name of the agent or the automation.
+    pub sender: String,
 }
 
 /// Under [`META`] in a tool call.
@@ -326,6 +438,7 @@ mod tests {
             trusted_folders: vec!["/work".into()],
             model: None,
             preparing: None,
+            importing: Some(3),
         };
 
         let sent = serde_json::to_string(&state.changed()).unwrap();

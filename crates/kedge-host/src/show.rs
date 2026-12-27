@@ -31,7 +31,7 @@ use kedge_core::{
         self, Call, CallEnd, CallResult, CallState, Delivery, Event, Failure, FailureKind, Item,
         ModelChoice, NoteReason, PartId, StretchReason, TurnEnd, TurnHead,
     },
-    id::{ExecutionId, PromptId, SessionId},
+    id::{ExecutionId, PromptId},
     message::{CostUnit, Part, Usage, UserMessage},
     time::Timestamp,
 };
@@ -39,7 +39,10 @@ use kedge_link::extension::{self, CallEnding, CallExtra, NoteExtra, UsageExtra, 
 use serde_json::{Map, Value, json};
 use std::time::Duration;
 
-use crate::{content::Content, models, names, prompts};
+use crate::{
+    content::{Content, Talk},
+    models, names, prompts,
+};
 
 /// Inputs of more bytes than this are only referenced.
 const LARGEST_INPUT: usize = 4_000;
@@ -48,9 +51,9 @@ const LARGEST_INPUT: usize = 4_000;
 const LONGEST_ERROR: usize = 200;
 
 /// A turn that has ended.
-pub fn turn(session: SessionId, turn: &agent::Turn) -> Turn {
+pub fn turn(talk: Talk, turn: &agent::Turn) -> Turn {
     let head = &turn.head;
-    let mut parts = parts(session, turn);
+    let mut parts = parts(talk, turn);
     let (state, took) = match &head.ended {
         Some(ended) => (turn_state(&ended.end), ended.took),
         None => (TurnState::Cancelled, Duration::ZERO),
@@ -73,13 +76,13 @@ pub fn turn(session: SessionId, turn: &agent::Turn) -> Turn {
 }
 
 /// A turn that's still running.
-pub fn active_turn(session: SessionId, turn: &agent::Turn) -> ActiveTurn {
+pub fn active_turn(talk: Talk, turn: &agent::Turn) -> ActiveTurn {
     let head = &turn.head;
     ActiveTurn {
         id: prompts::name(head.id, &head.extra),
         started_at: names::time(head.started),
         message: message(head),
-        response_parts: parts(session, turn),
+        response_parts: parts(talk, turn),
         usage: usage(&head.usage, &head.model),
     }
 }
@@ -89,14 +92,14 @@ fn message(head: &TurnHead) -> ahp_types::state::Message {
     prompts::show(&head.message, &head.extra, Some(model))
 }
 
-fn parts(session: SessionId, turn: &agent::Turn) -> Vec<ResponsePart> {
+fn parts(talk: Talk, turn: &agent::Turn) -> Vec<ResponsePart> {
     let is_over = turn.head.ended.is_some();
     let items = turn.items.iter();
     items
         .filter_map(|item| match item {
             Item::Call(call) => {
                 let show = ShowCall {
-                    session,
+                    talk,
                     turn: turn.head.id,
                     call,
                 };
@@ -273,7 +276,7 @@ fn millis(time: Duration) -> i64 {
 }
 
 struct ShowCall<'a> {
-    session: SessionId,
+    talk: Talk,
     turn: PromptId,
     call: &'a Call,
 }
@@ -294,7 +297,7 @@ impl ShowCall<'_> {
             ToolInput::Inline(arguments.clone())
         } else {
             let content = Content::Input {
-                session: self.session,
+                talk: self.talk,
                 turn: self.turn,
                 call: self.call.id,
             };
@@ -437,7 +440,7 @@ impl ShowCall<'_> {
             }),
             size => {
                 let content = Content::Output {
-                    session: self.session,
+                    talk: self.talk,
                     call: self.call.id,
                 };
                 let output = ToolResultContent::Resource(ToolResultResourceContent {
@@ -477,7 +480,7 @@ impl ShowCall<'_> {
 
     fn result_meta(&self, result: &CallResult) -> Option<JsonObject> {
         let details = Content::Details {
-            session: self.session,
+            talk: self.talk,
             call: self.call.id,
         };
         let size = result.left_out.details;
@@ -543,7 +546,7 @@ fn problem(result: &CallResult) -> String {
 
 /// Makes actions from events. They depend on what clients see at the moment.
 pub struct Show<'a> {
-    pub session: SessionId,
+    pub talk: Talk,
     pub chat: &'a ChatState,
     /// The model that the running turn has started with.
     pub model: &'a str,
@@ -687,7 +690,7 @@ impl Show<'_> {
             result.leave_out_large();
         }
         let show = ShowCall {
-            session: self.session,
+            talk: self.talk,
             turn,
             call: &call,
         };
@@ -804,38 +807,8 @@ impl Show<'_> {
             };
             id.is_some_and(|id| gone.contains(id))
         };
-        let turn_id = &turn.id;
-        let mut actions = vec![StateAction::ChatTurnStarted(ChatTurnStartedAction {
-            turn_id: turn_id.clone(),
-            started_at: turn.started_at.clone(),
-            message: turn.message.clone(),
-            queued_message_id: None,
-            meta: None,
-        })];
-        for part in turn.response_parts.iter().filter(|part| !is_gone(part)) {
-            match part {
-                // Such a part can't be added directly.
-                ResponsePart::Error(part) => actions.extend([
-                    StateAction::ChatError(ChatErrorAction {
-                        turn_id: turn_id.clone(),
-                        duration: 0,
-                        part: part.clone(),
-                        meta: None,
-                    }),
-                    StateAction::ChatTurnResume(ChatTurnResumeAction {
-                        turn_id: turn_id.clone(),
-                    }),
-                ]),
-                part => actions.push(response_part(turn_id.clone(), part.clone())),
-            }
-        }
-        actions.extend(turn.usage.clone().map(|usage| {
-            StateAction::ChatUsage(ChatUsageAction {
-                turn_id: turn_id.clone(),
-                usage,
-                meta: None,
-            })
-        }));
+        let parts = turn.response_parts.iter().filter(|part| !is_gone(part));
+        let mut actions = start_again(turn, parts);
         // A new turn counts as unread, but this one isn't new.
         if SessionStatus(self.chat.status).contains(SessionStatus::IsRead) {
             let read = ChatIsReadChangedAction { is_read: true };
@@ -858,6 +831,68 @@ impl Show<'_> {
         let mut waiting = self.chat.queued_messages.iter().flatten();
         waiting.find(|waiting| names::prompt_id(&waiting.id) == id)
     }
+}
+
+/// Everything that leads to a running turn with these parts, from its start on.
+fn start_again<'a>(
+    turn: &ActiveTurn,
+    parts: impl Iterator<Item = &'a ResponsePart>,
+) -> Vec<StateAction> {
+    let turn_id = &turn.id;
+    let mut actions = vec![StateAction::ChatTurnStarted(ChatTurnStartedAction {
+        turn_id: turn_id.clone(),
+        started_at: turn.started_at.clone(),
+        message: turn.message.clone(),
+        queued_message_id: None,
+        meta: None,
+    })];
+    for part in parts {
+        match part {
+            // Such a part can't be added directly.
+            ResponsePart::Error(part) => actions.extend([
+                StateAction::ChatError(ChatErrorAction {
+                    turn_id: turn_id.clone(),
+                    duration: 0,
+                    part: part.clone(),
+                    meta: None,
+                }),
+                StateAction::ChatTurnResume(ChatTurnResumeAction {
+                    turn_id: turn_id.clone(),
+                }),
+            ]),
+            part => actions.push(response_part(turn_id.clone(), part.clone())),
+        }
+    }
+    actions.extend(turn.usage.clone().map(|usage| {
+        StateAction::ChatUsage(ChatUsageAction {
+            turn_id: turn_id.clone(),
+            usage,
+            meta: None,
+        })
+    }));
+    actions
+}
+
+/// Everything that leads to this turn, which has failed.
+pub fn once_more(turn: &Turn) -> Vec<StateAction> {
+    let Some((ResponsePart::Error(part), parts)) = turn.response_parts.split_last() else {
+        return Vec::new();
+    };
+    let started = ActiveTurn {
+        id: turn.id.clone(),
+        started_at: turn.started_at.clone().unwrap_or_default(),
+        message: turn.message.clone(),
+        response_parts: Vec::new(),
+        usage: turn.usage.clone(),
+    };
+    let mut actions = start_again(&started, parts.iter());
+    actions.push(StateAction::ChatError(ChatErrorAction {
+        turn_id: started.id,
+        duration: turn.duration.unwrap_or_default(),
+        part: part.clone(),
+        meta: None,
+    }));
+    actions
 }
 
 pub fn tool_call_id(call: &ToolCallState) -> Option<&String> {

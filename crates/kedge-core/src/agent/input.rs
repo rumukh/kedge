@@ -1,5 +1,7 @@
 //! What the agent is told.
 
+use std::path::PathBuf;
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -44,6 +46,15 @@ pub enum Input {
     },
     /// Counts from the next request on.
     UseModel(ModelChoice),
+    /// The session works in another folder now. Its [`Setup`](super::Setup) has to be the new one
+    /// already. A fresh stretch starts, because the old system prompt is about the old folder, the
+    /// tools forget what they remember, and the model is told with the next request.
+    ///
+    /// Refused while a turn is running.
+    Moved {
+        from: PathBuf,
+        to: PathBuf,
+    },
 
     // From the model.
     Reply {

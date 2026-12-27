@@ -188,9 +188,11 @@ fn the_model_gets_notes_instead_of_calls() {
     recording.end(turn, TurnEnd::Failed(failure));
 
     let adoption = Adoption::new("Theirs", model(0), &Limits::default(), &small_images);
+    let adoption = adoption.with_files("/theirs/1", &["plan.md", "research"]);
     let stretch = recording.adopt(adoption);
     let sent = readable(&stretch.history);
     assert!(sent[0].starts_with("Kedge: This conversation began in Theirs"));
+    assert!(sent[0].contains("/theirs/1: plan.md, research."));
     assert_eq!(sent[1..3], ["User: Read it.", "Assistant: I'll look."]);
     let call = "- Read a.txt\n`their_tool` with {\"path\":\"a.txt\"}\n";
     assert_eq!(

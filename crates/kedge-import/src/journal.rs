@@ -12,9 +12,10 @@
 use std::{
     io,
     path::{Path, PathBuf},
+    time::Instant,
 };
 
-use memchr::{memchr, memrchr};
+use memchr::{memchr, memmem, memrchr};
 use serde::{Deserialize, Serialize, de::IgnoredAny};
 use sha2::{Digest, Sha256};
 
@@ -294,6 +295,24 @@ impl Lines {
     }
 }
 
+/// The line that starts here, unless it's very long.
+fn read_line(file: &Path, start: u64) -> io::Result<Option<Vec<u8>>> {
+    const FIRST: usize = 64 * 1024;
+    const MOST: usize = 16 * 1024 * 1024;
+    let mut line = vec![0; FIRST];
+    loop {
+        let (read, _) = read_at(file, start, &mut line)?;
+        if let Some(end) = memchr(b'\n', &line[..read]) {
+            line.truncate(end);
+            return Ok(Some(line));
+        }
+        if read < line.len() || line.len() >= MOST {
+            return Ok(None);
+        }
+        line.resize(line.len() * 4, 0);
+    }
+}
+
 fn lines_of(text: &[u8]) -> impl Iterator<Item = &[u8]> {
     let mut rest = text;
     let lines = std::iter::from_fn(move || {
@@ -352,6 +371,36 @@ impl Tail {
         self.text = text;
         self.offset = offset;
         Ok(())
+    }
+
+    /// Looks through what comes before all of this, without keeping it: for the newest line that
+    /// has this start and fits. `None` if there's none, or if it takes until after this time.
+    pub fn find_before(
+        &self,
+        start: &[u8],
+        fits: impl Fn(&[u8]) -> bool,
+        until: Instant,
+    ) -> Result<Option<Vec<u8>>, JournalError> {
+        let start = [b"\n", start].concat();
+        let finder = memmem::FinderRev::new(&start);
+        let mut text = vec![0; PIECE + start.len()];
+        let mut end = self.offset;
+        while end > 0 && Instant::now() < until {
+            let offset = end.saturating_sub(PIECE as u64);
+            // A little more, because half of it could be in what was read before.
+            let size = (end - offset) as usize + start.len() - 1;
+            let (read, _) = read_at(&self.file, offset, &mut text[..size])?;
+            let mut rest = &text[..read];
+            while let Some(found) = finder.rfind(rest) {
+                let line = read_line(&self.file, offset + found as u64 + 1)?;
+                if let Some(line) = line.filter(|line| fits(line)) {
+                    return Ok(Some(line));
+                }
+                rest = &rest[..found];
+            }
+            end = offset;
+        }
+        Ok(None)
     }
 
     /// All complete lines, the newest first, with the place where each starts.
