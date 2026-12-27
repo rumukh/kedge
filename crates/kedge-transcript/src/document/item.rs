@@ -252,10 +252,12 @@ impl Item {
     }
 
     fn make_rows(&self, context: &mut Context) -> Vec<Row> {
+        let is_asked = matches!(&self.kind, Kind::Call(call) if call.asks());
         let row = |place, gap, level, content| Row {
             key: self.key(context.turn, place),
             gap,
             level,
+            is_asked,
             content: Arc::new(content),
         };
         let is_open = context.open.contains(&self.key(context.turn, Place::Line));
@@ -279,7 +281,7 @@ impl Item {
                 let deny = context.progress(&id, Wish::Deny);
                 let head = Content::Question(Question {
                     title: call.wish(),
-                    reason: Rich::literal(&call.reason()),
+                    reason: Rich::sentence(&call.reason()),
                 });
                 let mut rows = vec![row(Place::Question, Gap::Medium, 0, head)];
                 for (section, number, detail) in details {
@@ -294,12 +296,13 @@ impl Item {
                     answer: (approve.0 || deny.0).then_some(approve.0),
                     problem: approve.1.or(deny.1),
                 });
-                rows.push(row(Place::Choice, Gap::Small, 0, choice));
+                rows.push(row(Place::Choice, Gap::Medium, 0, choice));
                 rows
             }
             Kind::Call(call) => {
                 let line = Content::Line(Line {
                     what: What::Call(call.status),
+                    tool: call.tool,
                     title: Rich::literal(&call.title),
                     code: call.code,
                     note: call.note.clone(),
@@ -364,6 +367,7 @@ impl Item {
                 key: self.key(turn, Place::Block(index as u32)),
                 gap: block_gap(block),
                 level: is_thought.into(),
+                is_asked: false,
                 content: Arc::new(Content::Block {
                     block: block.clone(),
                     is_thought,
@@ -376,7 +380,7 @@ impl Item {
 impl Kind {
     fn new(part: &ResponsePart, can_grow: bool) -> Self {
         let note = |text: &str, tone| Note {
-            text: Rich::literal(&safe::text(text)),
+            text: Rich::sentence(&safe::text(text)),
             tone,
         };
         let other = |text: &str| Self::Note(note(text, Tone::Quiet), NoteExtra::Other);
@@ -460,6 +464,7 @@ impl Thought {
             what: What::Thought {
                 is_over: self.is_over,
             },
+            tool: Tool::Other,
             title: Rich::literal(&title),
             code: None,
             note: String::new(),

@@ -78,6 +78,23 @@ impl Rich {
         rich
     }
 
+    /// A sentence that Kedge has written, with code between backticks. Everything else is shown
+    /// as it is.
+    pub fn sentence(text: &str) -> Self {
+        let mut writer = Writer::default();
+        let mut marks = text.match_indices('`').map(|(at, _)| at);
+        let mut at = 0;
+        while let (Some(start), Some(end)) = (marks.next(), marks.next()) {
+            writer.show(&text[at..start], at..start);
+            writer.open(start..start + 1, |style| style.code = true);
+            writer.show(&text[start + 1..end], start + 1..end);
+            writer.close(end..end + 1);
+            at = end + 1;
+        }
+        writer.show(&text[at..], at..text.len());
+        writer.finish(text, 0..text.len())
+    }
+
     /// A text that's a link as a whole.
     pub fn linked(text: &str, target: Target) -> Self {
         let mut rich = Self::literal(text);
@@ -315,6 +332,7 @@ impl Rich {
         add(done..range.end, changed(Style::default()));
     }
 }
+
 impl Piece {
     fn is_same(&self) -> bool {
         self.shown.len() == self.source.len()
@@ -444,6 +462,7 @@ impl Writer {
         self.rich
     }
 }
+
 impl Rich {
     /// Shows nothing after this place.
     fn cut(&mut self, end: usize) {
@@ -521,6 +540,15 @@ mod tests {
             })
             .collect();
         assert_eq!(shown, ["01c", "2bc", "3b", "45bi", "6b", "7bl", "89l"]);
+    }
+
+    #[test]
+    fn sentences_can_have_code() {
+        let rich = Rich::sentence("`git push` is *final*, and so is `x");
+        assert_eq!(rich.text(), "git push is *final*, and so is `x");
+        assert!(rich.style_at(0).code && !rich.style_at(9).code);
+        assert_eq!(rich.markdown(4..11), "`push` is");
+        assert_eq!(Rich::sentence("a``b").text(), "ab");
     }
 
     #[test]

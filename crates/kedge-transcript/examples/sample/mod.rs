@@ -3,11 +3,14 @@
 
 #![allow(dead_code)]
 
+use std::time::Duration;
+
 use ahp::reducers::apply_action_to_chat;
 use ahp_types::{
     actions::StateAction,
     state::{ChatState, Turn},
 };
+use jiff::Timestamp;
 use serde_json::{Value, json};
 
 pub struct Chat {
@@ -18,10 +21,18 @@ pub struct Chat {
     turn: String,
     /// Turns that the client hasn't loaded, from the oldest to the newest.
     older: Vec<Turn>,
+    /// When it has started. Turns come one minute after the other.
+    start: Timestamp,
 }
 
 impl Default for Chat {
     fn default() -> Self {
+        Self::starting("2026-12-28T09:00:00Z".parse().unwrap())
+    }
+}
+
+impl Chat {
+    pub fn starting(start: Timestamp) -> Self {
         let state = json!({
             "resource": "ahp-chat:/1",
             "title": "Chat",
@@ -34,11 +45,10 @@ impl Default for Chat {
             count: 0,
             turn: String::new(),
             older: Vec::new(),
+            start,
         }
     }
-}
 
-impl Chat {
     pub fn act(&mut self, action: Value) {
         let action: StateAction = serde_json::from_value(action).unwrap();
         assert!(!matches!(action, StateAction::Unknown(_)), "{action:?}");
@@ -48,6 +58,12 @@ impl Chat {
     fn name(&mut self) -> String {
         self.count += 1;
         format!("id-{}", self.count)
+    }
+
+    /// When the turn has started.
+    fn now(&self) -> String {
+        let turn = self.state.active_turn.as_ref();
+        turn.map_or(String::new(), |turn| turn.started_at.clone())
     }
 
     pub fn turn(&self) -> &str {
@@ -69,13 +85,12 @@ impl Chat {
 
     pub fn start(&mut self, message: Value) {
         self.turn = self.name();
-        // One a minute, so that they aren't all the same.
-        let minutes = 60 * 9 + self.count % 600;
-        let time = format!("2026-12-28T{:02}:{:02}:00.000Z", minutes / 60, minutes % 60);
+        let before = self.state.turns.len() + self.older.len();
+        let time = self.start + Duration::from_secs(60 * before as u64);
         self.act(json!({
             "type": "chat/turnStarted",
             "turnId": self.turn,
-            "startedAt": time,
+            "startedAt": time.to_string(),
             "message": message,
         }));
     }
@@ -106,7 +121,7 @@ impl Chat {
             "kind": "reasoning",
             "id": id,
             "content": text,
-            "startedAt": "2026-12-28T09:00:00.000Z",
+            "startedAt": self.start.to_string(),
         }));
         id
     }
@@ -154,7 +169,7 @@ impl Chat {
             "invocationMessage": title,
             "toolInput": arguments.to_string(),
             "confirmed": "not-needed",
-            "_meta": { "kedge": { "startedAt": "2026-12-28T09:00:00.000Z" } },
+            "_meta": { "kedge": { "startedAt": self.now() } },
         }));
     }
 
@@ -213,6 +228,21 @@ impl Chat {
             "toolCallId": id,
             "result": result,
             "_meta": { "kedge": { "duration": took } },
+        }));
+    }
+
+    /// The same, but its output has to be loaded from this address.
+    pub fn finish_large(&mut self, id: &str, uri: &str, size: i64) {
+        self.act(json!({
+            "type": "chat/toolCallComplete",
+            "turnId": self.turn,
+            "toolCallId": id,
+            "result": {
+                "success": true,
+                "pastTenseMessage": self.title(id),
+                "content": [{ "type": "resource", "uri": uri, "sizeHint": size }],
+            },
+            "_meta": { "kedge": { "duration": 100 } },
         }));
     }
 

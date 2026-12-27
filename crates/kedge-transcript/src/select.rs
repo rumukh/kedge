@@ -223,15 +223,18 @@ fn copy(parts: &[Part]) -> String {
         return copy_alone(parts);
     }
     let mut markdown = String::new();
+    let mut before = None;
     for parts in boxes {
         let text = copy_box(parts);
         if text.is_empty() {
             continue;
         }
-        if !markdown.is_empty() {
-            let is_close = is_close(&parts[0].0.content) && !text.starts_with("```");
+        let content = &*parts[0].0.content;
+        if let Some(before) = before {
+            let is_close = is_close(before, content) && !text.starts_with("```");
             markdown.push_str(if is_close { "\n" } else { "\n\n" });
         }
+        before = Some(content);
         markdown.push_str(&text);
     }
     markdown
@@ -255,11 +258,11 @@ fn is_same_box(before: &Row, row: &Row) -> bool {
     }
 }
 
-/// Whether there's no empty line before it.
-fn is_close(content: &Content) -> bool {
+/// Whether there's no empty line between the two.
+fn is_close(before: &Content, content: &Content) -> bool {
     match content {
         Content::Block { block, .. } => block.is_tight,
-        Content::Line(_) => true,
+        Content::Line(_) => matches!(before, Content::Line(_)),
         _ => false,
     }
 }
@@ -341,9 +344,10 @@ fn copy_box(parts: &[Part]) -> String {
                 }
                 _ => line.title.plain(part.clone()),
             };
+            // A list of the agent usually has another mark, so this isn't a part of it.
             match line.note.is_empty() {
-                true => format!("- {text}"),
-                false => format!("- {text} ({})", line.note),
+                true => format!("* {text}"),
+                false => format!("* {text} ({})", line.note),
             }
         }
         Content::Detail(Detail::Diff { .. }) => {

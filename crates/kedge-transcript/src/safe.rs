@@ -83,17 +83,43 @@ pub fn output(raw: &str) -> Cow<'_, str> {
     }
     Cow::Owned(text(&lines).into_owned())
 }
-/// The same for something that has only one line, such as a title.
+
+/// Stands for the end of a line where there's only one.
+const LINE_END: &str = "⏎";
+
+/// The same for something that has only one line, such as a title. If there are more, that's
+/// visible: PowerShell ends a comment at a carriage return, so what comes after it may be another
+/// command.
 pub fn line(raw: &str) -> String {
     let safe = text(raw.trim());
     let mut line = String::with_capacity(safe.len());
-    for word in safe.split_whitespace() {
-        if !line.is_empty() {
+    for (index, part) in safe.split('\n').enumerate() {
+        if index > 0 {
             line.push(' ');
+            line.push_str(LINE_END);
         }
-        line.push_str(word);
+        for word in part.split_whitespace() {
+            if !line.is_empty() {
+                line.push(' ');
+            }
+            line.push_str(word);
+        }
     }
     line
+}
+
+/// The same for what's only read, such as the message of an error. The ends of its lines say
+/// nothing.
+pub fn joined(raw: &str) -> String {
+    text(raw).split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// The same for a line of code, which keeps all its spaces.
+pub fn code_line(raw: &str) -> Cow<'_, str> {
+    match text(raw) {
+        safe if safe.contains('\n') => Cow::Owned(safe.replace('\n', LINE_END)),
+        safe => safe,
+    }
 }
 
 /// Whether some of it is written from right to left. Then even harmless characters are shown in
@@ -305,7 +331,12 @@ mod tests {
 
     #[test]
     fn titles_have_one_line() {
-        assert_eq!(line("  Run  a\n\tb\r\n"), "Run a b");
-        assert_eq!(line("a\u{2028}b\u{200b}"), "a b[U+200B]");
+        assert_eq!(line("  Run  a\tb\r\n"), "Run a b");
+        assert_eq!(line("a\u{2028}b\u{200b}"), "a ⏎ b[U+200B]");
+        assert_eq!(
+            line("# only a comment\rgit push"),
+            "# only a comment ⏎ git push"
+        );
+        assert_eq!(code_line("  a\rb"), "  a⏎b");
     }
 }

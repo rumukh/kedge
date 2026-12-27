@@ -1,11 +1,11 @@
 //! Changes in a file, line by line.
 
-use std::ops::Range;
+use std::{borrow::Cow, ops::Range};
 
 use kedge_highlight::{Language, Span, State};
 use similar::{ChangeTag, TextDiff};
 
-use crate::rich::Rich;
+use crate::{rich::Rich, safe};
 
 /// How many lines a piece has at most, so that it can be shown quickly.
 const MOST_LINES: usize = 40;
@@ -18,6 +18,12 @@ const CONTEXT: usize = 3;
 
 /// If less than this part of two lines is the same, it's not worth marking what's different.
 const LEAST_COMMON: f32 = 0.35;
+
+/// If more than this part of two lines is the same, one of them has probably replaced the other.
+const ALIKE: f32 = 0.5;
+
+/// Finding out which lines have replaced each other isn't worth more comparisons than this.
+const MOST_COMPARISONS: usize = 1_000;
 
 /// Some lines that follow each other.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -65,10 +71,11 @@ struct Raw<'a> {
     change: Change,
     old: Option<u32>,
     new: Option<u32>,
-    text: &'a str,
+    text: Cow<'a, str>,
 }
 
-/// Reads what agents' tools say about a change. It has no names of files.
+/// Reads what agents' tools say about a change. It has no names of files. Nothing in a line can
+/// make it look like several ones.
 pub fn read(diff: &str, language: Option<Language>) -> Vec<Piece> {
     let mut lines = Vec::new();
     let (mut old, mut new) = (1, 1);
@@ -92,7 +99,7 @@ pub fn read(diff: &str, language: Option<Language>) -> Vec<Piece> {
             change: Change::Same,
             old: Some(old),
             new: Some(new),
-            text: rest,
+            text: safe::code_line(rest),
         };
         match mark {
             '+' => {
@@ -132,7 +139,7 @@ pub fn between(old: &str, new: &str, language: Option<Language>) -> Vec<Piece> {
                 },
                 old: None,
                 new: None,
-                text: change.value().trim_end_matches(['\n', '\r']),
+                text: change.value().trim_end_matches(['\n', '\r']).into(),
             });
         }
     }
@@ -145,7 +152,7 @@ impl Raw<'_> {
             change: Change::Gap,
             old: None,
             new: None,
-            text: "",
+            text: "".into(),
         }
     }
 }
@@ -232,14 +239,12 @@ fn changed_parts(lines: &[Raw]) -> Vec<Range<usize>> {
         };
         let removed = count(at, Change::Removed);
         let added = count(at + removed, Change::Added);
-        // Otherwise, nobody knows which lines belong together.
-        if removed == added {
-            for index in at..at + removed {
-                let (old, new) = (lines[index].text, lines[index + removed].text);
-                if let Some((old, new)) = difference(old, new) {
-                    changed[index] = old;
-                    changed[index + removed] = new;
-                }
+        let (old, rest) = lines[at..].split_at(removed);
+        for (one, other) in pairs(old, &rest[..added]) {
+            let (common, old, new) = difference(&old[one].text, &rest[other].text);
+            if common >= LEAST_COMMON {
+                changed[at + one] = old;
+                changed[at + removed + other] = new;
             }
         }
         at += (removed + added).max(1);
@@ -247,9 +252,32 @@ fn changed_parts(lines: &[Raw]) -> Vec<Range<usize>> {
     changed
 }
 
-/// What's between the same start and the same end of two lines, in whole words. `None` if they
-/// have too little in common.
-fn difference(old: &str, new: &str) -> Option<(Range<usize>, Range<usize>)> {
+/// Which lines have replaced each other.
+fn pairs(old: &[Raw], new: &[Raw]) -> Vec<(usize, usize)> {
+    if old.len() == new.len() {
+        return (0..old.len()).map(|index| (index, index)).collect();
+    }
+    if old.len() * new.len() > MOST_COMPARISONS {
+        return Vec::new();
+    }
+    let is_long = |line: &Raw| line.text.len() > LONGEST_LINE;
+    let mut pairs = Vec::new();
+    let mut rest = 0..new.len();
+    for (index, line) in old.iter().enumerate().filter(|(_, line)| !is_long(line)) {
+        let others = rest.clone().filter(|other| !is_long(&new[*other]));
+        let others = others.map(|other| (difference(&line.text, &new[other].text).0, other));
+        let best = others.max_by(|(a, one), (b, other)| a.total_cmp(b).then(other.cmp(one)));
+        if let Some((_, other)) = best.filter(|(common, _)| *common >= ALIKE) {
+            pairs.push((index, other));
+            rest.start = other + 1;
+        }
+    }
+    pairs
+}
+
+/// What's between the same start and the same end of two lines, in whole words. The number says
+/// how much they have in common, from 0 to 1.
+fn difference(old: &str, new: &str) -> (f32, Range<usize>, Range<usize>) {
     let both = old.chars().zip(new.chars());
     let same = both.take_while(|(a, b)| a == b);
     let mut start: usize = same.map(|(char, _)| char.len_utf8()).sum();
@@ -265,9 +293,11 @@ fn difference(old: &str, new: &str) -> Option<(Range<usize>, Range<usize>)> {
         end = a[a.len() - end..].trim_start_matches(is_word).len();
     }
 
-    let common = (start + end) as f32 / old.len().min(new.len()).max(1) as f32;
-    let (old, new) = (start..old.len() - end, start..new.len() - end);
-    (common >= LEAST_COMMON).then_some((old, new))
+    // Lines aren't alike only because they start with the same spaces.
+    let indent = old[..start].len() - old[..start].trim_start().len();
+    let shortest = old.len().min(new.len()) - indent;
+    let common = (start + end - indent) as f32 / shortest.max(1) as f32;
+    (common, start..old.len() - end, start..new.len() - end)
 }
 
 fn is_word(char: char) -> bool {
@@ -277,6 +307,7 @@ fn is_word(char: char) -> bool {
 fn splits_word(text: &str, at: usize) -> bool {
     text[..at].ends_with(is_word) && text[at..].starts_with(is_word)
 }
+
 #[cfg(test)]
 mod tests {
     use kedge_highlight::Kind;
@@ -307,8 +338,8 @@ mod tests {
         let expected = [
             "_ _ @@",
             "10 10  a",
-            "11 _ -let b = 1;",
-            "_ 11 +let b = 2;",
+            "11 _ -let b = 1; <1>",
+            "_ 11 +let b = 2; <2>",
             "_ 12 +    c",
             "12 13  ",
             "_ _ @@",
@@ -325,6 +356,12 @@ mod tests {
     }
 
     #[test]
+    fn a_line_cant_look_like_two() {
+        let shown = show(&read("@@ -1 +1 @@\n+a\r-b\u{202e}\r\n", None));
+        assert_eq!(shown, ["_ 1 +a⏎-b[U+202E]"]);
+    }
+
+    #[test]
     fn changed_words_are_marked() {
         for (old, new, expected) in [
             ("let a = foo(1);", "let a = food(1);", Some(("foo", "food"))),
@@ -335,10 +372,24 @@ mod tests {
             ("one", "two", None),
             ("completely different here", "nothing alike", None),
         ] {
-            let found = difference(old, new);
-            let found = found.map(|(a, b)| (&old[a], &new[b]));
+            let (common, a, b) = difference(old, new);
+            let found = (common >= LEAST_COMMON).then(|| (&old[a], &new[b]));
             assert_eq!(found, expected, "{old:?} {new:?}");
         }
+    }
+
+    #[test]
+    fn a_line_finds_the_one_that_replaced_it() {
+        let diff = "@@ -1,2 +1,3 @@\n-        let limit = 60;\n-        keep(now < limit);\n\
+                    +        let oldest = 60;\n+        note(limit);\n+        keep(now <= limit);\n";
+        let expected = [
+            "1 _ -        let limit = 60; <limit>",
+            "2 _ -        keep(now < limit);",
+            "_ 1 +        let oldest = 60; <oldest>",
+            "_ 2 +        note(limit);",
+            "_ 3 +        keep(now <= limit); <=>",
+        ];
+        assert_eq!(show(&read(diff, None)), expected);
     }
 
     #[test]

@@ -20,8 +20,17 @@ similar.workspace = true
 unicode-segmentation.workspace = true
 url.workspace = true
 
+# Only Windows has the view yet, because GPUI needs a crate under MPL-2.0 on other systems. To look
+# at it there anyway, build with `RUSTFLAGS="--cfg kedge_look"`.
+[target.'cfg(any(windows, kedge_look))'.dependencies]
+gpui.workspace = true
+gpui-kit.workspace = true
+
 [dev-dependencies]
 ahp.workspace = true
+
+[target.'cfg(any(windows, kedge_look))'.dev-dependencies]
+gpui-kit = { workspace = true, features = ["test-support"] }
 
 [lints]
 workspace = true

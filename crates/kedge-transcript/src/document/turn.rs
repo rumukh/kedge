@@ -172,8 +172,13 @@ impl Turn {
         self.is_last && seen.is_some_and(|seen| seen.end == TurnState::Error)
     }
 
-    pub fn forget_prompt(&mut self) {
-        self.prompt.clear();
+    /// The rows of the part with this key have to be made again.
+    pub fn forget(&mut self, key: Key) {
+        if let Place::Prompt(_) = key.place {
+            self.prompt.clear();
+        } else if let Some(item) = self.items.iter_mut().find(|item| item.part == key.part) {
+            item.is_stale = true;
+        }
     }
 
     /// Makes all rows. Those that are the same as before keep their contents.
@@ -252,6 +257,7 @@ impl Turn {
             key,
             gap: Gap::Medium,
             level: 0,
+            is_asked: false,
             content: same.map_or_else(|| Arc::new(content), |row| row.content.clone()),
         }
     }
@@ -305,6 +311,7 @@ impl Turn {
                 key: key(index as u32),
                 gap: if index == 0 { Gap::Turn } else { Gap::None },
                 level: 0,
+                is_asked: false,
                 content: Arc::new(Content::Prompt(prompt)),
             }
         });
@@ -380,8 +387,7 @@ impl Rows {
 /// The space between two parts of a turn.
 fn gap(before: &Row, row: &Row) -> Gap {
     match (&*before.content, &*row.content) {
-        // Lines and what belongs to them stay together.
-        (Content::Line(_), Content::Line(_)) => Gap::Small,
+        (Content::Line(_), Content::Line(_)) => Gap::Tiny,
         (Content::Prompt(_), _) => Gap::Large,
         (_, Content::Note(note)) if note.tone == super::row::Tone::Border => Gap::Large,
         (_, Content::Block { .. }) if row.gap == Gap::Large => Gap::Large,
@@ -439,6 +445,7 @@ fn group(items: &[Item], is_last: bool) -> Option<Line> {
             is_live,
             has_problem: calls.clone().any(|call| call.status.is_problem()),
         },
+        tool: Tool::Other,
         title: Rich::literal(&title),
         code: None,
         note,

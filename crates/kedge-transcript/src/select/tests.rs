@@ -123,7 +123,7 @@ fn calls_and_prompts_can_be_told_apart() {
     chat.say("Sure.");
     chat.end(1_000);
     let mut document = Document::new(&chat.state);
-    let expected = "> Fix it\n> now\n\nLooking.\n- Run `cargo test` (Exit code 1)\n- Edit \
+    let expected = "> Fix it\n> now\n\nLooking.\n\n* Run `cargo test` (Exit code 1)\n* Edit \
                     src/a.rs\n\nDone.\n\n> Thanks\n\nSu";
     assert_eq!(copy(&document, "Fix", "Su"), expected);
     assert_eq!(copy(&document, "it", "no"), "it\nno");
@@ -144,8 +144,8 @@ fn calls_and_prompts_can_be_told_apart() {
     for key in keys {
         document.toggle(key);
     }
-    let expected = "ing.\n- Run `cargo test` (Exit code 1)\n\n```\ncargo test\n```\n\n```\nfailed\n\
-                    ```\n- Edit src/a.rs\n\n/work/app/src/a.rs\n\n```diff\n x\n-y\n+\tz\n```\n\nDone.";
+    let expected = "ing.\n\n* Run `cargo test` (Exit code 1)\n\n```\ncargo test\n```\n\n```\nfailed\n\
+                    ```\n\n* Edit src/a.rs\n\n/work/app/src/a.rs\n\n```diff\n x\n-y\n+\tz\n```\n\nDone.";
     assert_eq!(copy(&document, "ing.", "Done."), expected);
     // Without signs, because somebody may want to use the code.
     assert_eq!(copy(&document, "x\ny", "z"), "x\ny\n\tz");

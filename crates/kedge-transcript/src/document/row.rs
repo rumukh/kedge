@@ -5,7 +5,7 @@ use std::sync::Arc;
 use jiff::Timestamp;
 
 use crate::{
-    call::{Detail, Known, Section, Status},
+    call::{Detail, Known, Section, Status, Tool},
     markdown::Block,
     rich::Rich,
 };
@@ -43,6 +43,8 @@ pub struct Row {
     pub gap: Gap,
     /// How far it's indented, because it belongs to something above it.
     pub level: u8,
+    /// It's a part of what the user is asked, so it's inside the frame around that.
+    pub is_asked: bool,
     pub content: Arc<Content>,
 }
 
@@ -53,6 +55,7 @@ impl Row {
         self.key == other.key
             && self.gap == other.gap
             && self.level == other.level
+            && self.is_asked == other.is_asked
             && Arc::ptr_eq(&self.content, &other.content)
     }
 }
@@ -61,7 +64,9 @@ impl Row {
 pub enum Gap {
     /// It continues the box or the text above it.
     None,
-    /// Between lines that belong together, such as the items of a list.
+    /// Between the lines of several calls.
+    Tiny,
+    /// Between texts that belong together, such as the items of a list.
     Small,
     /// Between paragraphs.
     Medium,
@@ -120,6 +125,8 @@ pub struct Prompt {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Line {
     pub what: What,
+    /// For a call.
+    pub tool: Tool,
     pub title: Rich,
     /// The rest of the title, from this place on, is code.
     pub code: Option<usize>,

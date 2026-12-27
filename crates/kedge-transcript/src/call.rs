@@ -262,7 +262,7 @@ impl Call {
         };
         let error = call.error.as_ref()?;
         let text = error["message"].as_str().or(error.as_str())?;
-        Some(safe::line(text)).filter(|text| !text.is_empty())
+        Some(safe::joined(text)).filter(|text| !text.is_empty())
     }
 
     /// What Kedge's tools say about what they did.
@@ -332,7 +332,7 @@ impl Call {
         }
         let diff = details.get("diff").and_then(Value::as_str);
         match diff {
-            Some(diff) => body.add_diff(diff::read(&safe::text(diff), language)),
+            Some(diff) => body.add_diff(diff::read(diff, language)),
             None => self.show_input(&arguments, language, &details, &mut body),
         }
         // Otherwise, it would only say again that the file has changed.
@@ -599,15 +599,19 @@ impl Body {
         let mut long = Vec::new();
         for (name, value) in values {
             let text = match value {
-                Value::String(text) if text.trim_end().contains('\n') => {
-                    long.push((name, text));
-                    continue;
-                }
-                Value::String(text) => text.trim_end().to_owned(),
+                Value::String(text) => match safe::text(text.trim_end()) {
+                    // In the list, its other lines would look like more values.
+                    text if text.contains('\n') => {
+                        long.push((name, text));
+                        continue;
+                    }
+                    text => text,
+                },
                 Value::Array(_) | Value::Object(_) => {
-                    serde_json::to_string_pretty(value).unwrap_or_default()
+                    let text = serde_json::to_string_pretty(value).unwrap_or_default();
+                    safe::text(&text).into_owned().into()
                 }
-                other => other.to_string(),
+                other => other.to_string().into(),
             };
             if !list.is_empty() {
                 list.push('\n');
@@ -619,7 +623,7 @@ impl Body {
                 kind: Kind::Property,
             });
             list.push_str(": ");
-            list.push_str(&safe::text(&text));
+            list.push_str(&text);
         }
         if !list.is_empty() {
             let code = Detail::Code {
@@ -634,7 +638,7 @@ impl Body {
         for (name, text) in long {
             let caption = Rich::literal(&safe::line(name));
             self.add(Section::Input, Detail::Caption(caption));
-            self.add_code(Role::Values, text, None);
+            self.add_code(Role::Values, &text, None);
         }
     }
 }

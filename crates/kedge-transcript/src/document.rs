@@ -14,7 +14,11 @@ use std::{
 
 use ahp_types::{commands::ResourceReadResult, state::ChatState};
 
-use crate::contents::{Contents, Read};
+use crate::{
+    call::{Detail, Section},
+    contents::{Contents, Read},
+    markdown::Kind,
+};
 
 mod item;
 mod row;
@@ -110,6 +114,51 @@ impl Document {
         starts.into_iter()
     }
 
+    /// All questions that wait for an answer: the row with the buttons, which is the last one,
+    /// and all rows.
+    pub fn questions(&self) -> Vec<(Key, Range<usize>)> {
+        let Some(turn) = self.turns.last() else {
+            return Vec::new();
+        };
+        let first = self.rows.len() - turn.count;
+        let mut questions = Vec::new();
+        let mut start = first;
+        for (index, row) in self.rows.iter().enumerate().skip(first) {
+            match &*row.content {
+                Content::Question(_) => start = index,
+                Content::Choice(_) => questions.push((row.key, start..index + 1)),
+                _ => {}
+            }
+        }
+        questions
+    }
+
+    /// The row that has to stay where it is when this one is opened or closed.
+    pub fn held_by(&self, index: usize) -> usize {
+        match self.rows[index].key.place {
+            // The hidden lines appear below the ones before it.
+            Place::Detail(Section::Fold, _) => index.saturating_sub(1),
+            Place::Prompt(number) => index - (number as usize).min(index),
+            _ => index,
+        }
+    }
+
+    /// The last row of a box around code that starts with this row.
+    pub fn end_of_box(&self, first: usize) -> usize {
+        let rest = self.rows[first + 1..].iter();
+        let same = rest.take_while(|row| match &*row.content {
+            Content::Detail(Detail::Code { is_first, .. } | Detail::Diff { is_first, .. }) => {
+                !is_first
+            }
+            Content::Detail(Detail::Fold(_)) => true,
+            Content::Block { block, .. } => {
+                matches!(&block.kind, Kind::Code(code) if !code.is_first)
+            }
+            _ => false,
+        });
+        first + same.count()
+    }
+
     /// The row with the buttons of the first question that waits for an answer.
     pub fn question(&self) -> Option<Key> {
         self.turns.last()?.question()
@@ -190,7 +239,7 @@ impl Document {
         if !self.open.remove(&key) {
             self.open.insert(key);
         }
-        self.renew(key)
+        self.renew(&[key])
     }
 
     pub fn is_open(&self, key: Key) -> bool {
@@ -210,9 +259,9 @@ impl Document {
     ) -> Vec<Change> {
         self.contents.loaded(read, result);
         // Only what's open can have waited for it, and questions.
-        let open: Vec<Key> = self.open.iter().copied().collect();
-        let keys = open.into_iter().chain(self.question());
-        keys.flat_map(|key| self.renew(key)).collect()
+        let open = self.open.iter().copied();
+        let keys: Vec<Key> = open.chain(self.question()).collect();
+        self.renew(&keys)
     }
 
     /// Remembers what the user has decided about a call or a turn, until the host knows it. If
@@ -230,7 +279,7 @@ impl Document {
             part: 0,
             place: Place::Working,
         };
-        self.renew(key)
+        self.renew(&[key])
     }
 
     /// Older turns are being loaded, or that didn't work.
@@ -250,6 +299,11 @@ impl Document {
             Some((cursor, Older::Waiting)) => Some(cursor),
             _ => None,
         }
+    }
+
+    /// The same, also if somebody has asked for them already.
+    pub fn older_cursor(&self) -> Option<&str> {
+        self.older.as_ref().map(|(cursor, _)| &**cursor)
     }
 
     pub fn set_models(&mut self, models: Models) -> Vec<Change> {
@@ -281,29 +335,29 @@ impl Document {
         None
     }
 
-    /// Makes the rows of a part again, because something else that they depend on has changed.
-    fn renew(&mut self, key: Key) -> Vec<Change> {
-        let Some((index, rows)) = self.turn_of(key) else {
-            return Vec::new();
-        };
-        let mut turns = std::mem::take(&mut self.turns);
-        let turn = &mut turns[index];
-        match key.place {
-            Place::Prompt(_) => turn.forget_prompt(),
-            _ => {
-                let mut items = turn.items.iter_mut();
-                if let Some(item) = items.find(|item| item.part == key.part) {
-                    item.is_stale = true;
-                }
-            }
-        }
-        let new = self.lay_out(turn);
-        self.turns = turns;
+    /// Makes the rows of some parts again, because something else that they depend on has changed.
+    fn renew(&mut self, keys: &[Key]) -> Vec<Change> {
         let mut edit = Edit::default();
-        edit.keep(rows.start);
-        edit.replace(rows.len(), new);
+        edit.keep(self.older_count());
+        let mut turns = std::mem::take(&mut self.turns);
+        for turn in &mut turns {
+            let (count, number) = (turn.count, turn.number);
+            let mut keys = keys.iter().filter(|key| key.turn == number).peekable();
+            if keys.peek().is_none() {
+                edit.keep(count);
+                continue;
+            }
+            for key in keys {
+                turn.forget(*key);
+            }
+            edit.replace(count, self.lay_out(turn));
+            // Not together with the next turn, because there's more that stays between them.
+            edit.flush();
+        }
+        self.turns = turns;
         edit.finish(&mut self.rows)
     }
+
     fn lay_out(&mut self, turn: &mut Turn) -> Vec<Row> {
         let id = turn.id.clone();
         let mut context = Context {
@@ -347,6 +401,7 @@ impl Document {
             },
             gap: Gap::None,
             level: 0,
+            is_asked: false,
             content: Arc::new(Content::Older(state.clone())),
         });
         row.into_iter().collect()

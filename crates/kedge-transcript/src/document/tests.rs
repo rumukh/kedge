@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use ahp_types::commands::ContentEncoding;
 use serde_json::json;
 
 use super::*;
@@ -17,7 +18,8 @@ fn show(document: &Document) -> Vec<String> {
 fn show_row(row: &Row) -> String {
     let gap = match row.gap {
         Gap::None => "",
-        Gap::Small => ".",
+        Gap::Tiny => ".",
+        Gap::Small => ",",
         Gap::Medium => ":",
         Gap::Large => "#",
         Gap::Turn => "=",
@@ -187,7 +189,7 @@ fn a_turn_becomes_rows() {
         ":text I'll look.",
         "#heading Plan",
         ":text one",
-        ".text two",
+        ",text two",
         ":> Done: Run cargo test 1500 ms",
         ":text Done.",
         ":Done claude-opus-5.6, 1 min 5 s, 1.3 credits",
@@ -282,15 +284,15 @@ fn everything_can_be_opened() {
         ":Done claude-opus-5.6, 1 s",
     ];
     assert_eq!(open(1)[1..], expected);
-    assert_eq!(open(2)[3], ".    thought Hm");
+    assert_eq!(open(2)[3], ",    thought Hm");
     let shown = open(4);
     let details: Vec<&str> = shown[5..9]
         .iter()
         .map(|row| row.lines().next().unwrap())
         .collect();
     let expected = [
-        ".    detail one",
-        ".    detail 1",
+        ",    detail one",
+        ",    detail 1",
         "    fold 52 more lines",
         "    detail 65",
     ];
@@ -302,6 +304,50 @@ fn everything_can_be_opened() {
         open(row);
     }
     assert_eq!(show(&follower.document), closed);
+}
+
+#[test]
+fn a_content_appears_wherever_somebody_waits_for_it() {
+    let mut chat = Chat::default();
+    let mut follower = Follower::new();
+    for turn in 0..12 {
+        chat.prompt("Go");
+        let id = chat.plan("shell");
+        chat.run(&id, &format!("Run {turn}"), json!({ "command": "x" }));
+        chat.finish_large(&id, ["x:/1", "x:/2"][turn % 2], 90_000);
+        chat.end(1_000);
+    }
+    // These have higher numbers than the ones that come after them.
+    chat.forget_older(6);
+    follower.update(&chat);
+    chat.load_older(6);
+    follower.update(&chat);
+    let rows = follower.document.rows().iter();
+    let lines = rows.filter(|row| matches!(&*row.content, Content::Line(_)));
+    let lines: Vec<Key> = lines.map(|row| row.key).collect();
+    assert_eq!(lines.len(), 12);
+    for key in lines {
+        let changes = follower.document.toggle(key);
+        follower.apply(changes);
+    }
+    let reads = follower.document.take_wanted();
+    assert_eq!(reads.len(), 2);
+    let long = "One\n".repeat(60);
+    for (read, text) in reads.iter().zip([&long, "Two"]) {
+        let result = ResourceReadResult {
+            data: text.to_owned(),
+            encoding: ContentEncoding::Utf8,
+            content_type: None,
+            size: None,
+        };
+        let changes = follower.document.loaded(read, Ok(result));
+        assert_eq!(changes.len(), 6);
+        follower.apply(changes);
+    }
+    let shown = show(&follower.document);
+    let count = |text: &str| shown.iter().filter(|row| row.ends_with(text)).count();
+    // The long one has two rows.
+    assert_eq!((count("One"), count("Two")), (12, 6));
 }
 
 #[test]
@@ -322,8 +368,8 @@ fn an_open_call_doesnt_disappear_in_a_group() {
         "=> Go",
         "#> group: 3 commands 300 ms",
         ".  v Done: Run one 100 ms",
-        ".    detail one",
-        ".    detail text",
+        ",    detail one",
+        ",    detail text",
         ":Done claude-opus-5.6, 1 s",
     ];
     assert_eq!(show(&follower.document), expected);
@@ -350,8 +396,8 @@ fn a_question_stands_alone() {
         "=> Go",
         "#> group: 3 commands 300 ms",
         ":? The agent wants to run a command: It overwrites the branch.",
-        ".detail git push --force",
-        ".choice",
+        ",detail git push --force",
+        ":choice",
         ":working asks",
     ];
     assert_eq!(show(&follower.document), expected);
@@ -360,13 +406,13 @@ fn a_question_stands_alone() {
 
     let changes = follower.document.sent(&id, Wish::Approve, None);
     follower.apply(changes);
-    expected[4] = ".choice sent true";
+    expected[4] = ":choice sent true";
     assert_eq!(show(&follower.document), expected);
     let changes = follower
         .document
         .sent(&id, Wish::Approve, Some("No connection".into()));
     follower.apply(changes);
-    expected[4] = ".choice (No connection)";
+    expected[4] = ":choice (No connection)";
     assert_eq!(show(&follower.document), expected);
 
     chat.answer(&id, true);

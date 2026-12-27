@@ -154,9 +154,9 @@ fn an_edit_shows_what_has_changed() {
 #[test]
 fn unknown_tools_show_their_arguments() {
     let arguments = json!({
-        "query": "a\u{202e}b",
-        "limit": 5,
         "filter": { "kind": ["x"] },
+        "limit": 5,
+        "query": "a\u{202e}b",
         "text": "one\ntwo",
     });
     let call = done("search", "Search the web", arguments, "Found", json!({}));
@@ -246,4 +246,26 @@ fn a_question_warns_of_text_in_another_direction() {
     let input = json!({ "toolInput": json!({ "command": "rm א ב" }).to_string() });
     let (details, _) = call("pending-confirmation", input).question(&mut Contents::default());
     assert!(show(&details)[1].starts_with("Rest 0 problem: Some of this is written from right"));
+}
+
+/// PowerShell ends a comment at a carriage return, so this is a push.
+#[test]
+fn a_command_cant_hide_in_a_comment() {
+    let command = "# only a comment\rgit push --force";
+    let title = format!("Run {command}");
+    for arguments in [json!({ "command": command }), json!({ "script": command })] {
+        let input = json!({ "toolInput": arguments.to_string(), "invocationMessage": title });
+        let call = call("pending-confirmation", input);
+        assert_eq!(call.title, "Run # only a comment ⏎ git push --force");
+        let (details, _) = call.question(&mut Contents::default());
+        let Some((.., Detail::Code { text, .. })) = details.last() else {
+            panic!("{details:?}");
+        };
+        assert_eq!(text.text(), "# only a comment\ngit push --force");
+        if arguments.get("command").is_some() {
+            let kind = |part: &str| text.style_at(text.text().find(part).unwrap()).kind;
+            assert_eq!(kind("only"), Some(Kind::Comment));
+            assert_ne!(kind("git"), Some(Kind::Comment));
+        }
+    }
 }
