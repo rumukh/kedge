@@ -13,6 +13,9 @@ const QUICK: i64 = 2_000;
 /// How many characters of a call's title are shown on a line after the call was shown.
 const SHORT_TITLE: usize = 60;
 
+/// How many more lines of a command are shown after the first one.
+const COMMAND_LINES: usize = 6;
+
 /// How many lines of a failed call's output are shown.
 const OUTPUT_LINES: usize = 5;
 
@@ -51,7 +54,7 @@ pub struct Progress {
     /// The text that may still go on.
     in_text: Option<String>,
     activity: Option<String>,
-    /// The call whose title or command lines are the last transcript output.
+    /// The call whose lines were shown last, if nothing has come after them.
     last_call: Option<String>,
     /// The call that the last question was about.
     asked: Option<String>,
@@ -100,7 +103,7 @@ impl Progress {
         self.asked = None;
     }
 
-    /// Forgets the last call line when another part of the client writes to the same screen.
+    /// Something else was shown, so what comes next has to say which call it's about.
     pub fn other_output_was_shown(&mut self) {
         self.last_call = None;
     }
@@ -450,51 +453,41 @@ fn describe(
     last_call: &mut Option<String>,
     screen: &mut dyn Screen,
 ) {
-    let title = title(call);
-    let id = call_id(call);
-    let was_last = last_call.as_deref() == Some(id);
-    // When the call was already shown, its ending only needs a short name.
-    let ended = if is_new {
-        title.to_owned()
-    } else {
-        short_title(title)
+    if stage < Stage::Running {
+        return;
+    }
+    if is_new {
+        screen.note(&format!("- {}", title(call)));
+        for line in command_lines(call) {
+            screen.note(&format!("    {line}"));
+        }
+        *last_call = Some(call_id(call).to_owned());
+    }
+    // Right below its own lines, it's clear which call is meant.
+    let is_below = last_call.as_deref() == Some(call_id(call));
+    let short = short_title(title(call));
+    let ends = |how: &str| match is_below {
+        true => format!("  It {how}."),
+        false => format!("- {short} {how}."),
     };
-    match (stage, call) {
-        (Stage::Running, _) if is_new => show_call(call, last_call, screen),
-        (Stage::Ended, ToolCallState::Completed(done)) => {
-            if is_new {
-                show_call(call, last_call, screen);
-            }
-            let ends_with_it = was_last || is_new;
+    match call {
+        ToolCallState::Completed(done) => {
             let extra: CallExtra = extension::from_meta(done.meta.as_ref()).unwrap_or_default();
             let time = extra.duration.unwrap_or_default();
-            let how = match (extra.end, done.success) {
-                (Some(CallEnding::Cancelled), _) => "was ended",
-                (Some(CallEnding::Unknown), _) => "was lost, so its outcome is unknown",
-                (Some(CallEnding::NotRun), _) => "couldn't run",
-                (None, true) => "is done",
-                (None, false) => "has failed",
-            };
             if done.success {
                 if time >= QUICK {
-                    if ends_with_it {
-                        screen.note(&format!("  It {how} after {}.", duration(time)));
-                    } else {
-                        screen.note(&format!(
-                            "  {} {how} after {}.",
-                            short_title(title),
-                            duration(time)
-                        ));
-                    }
+                    let name = if is_below { "It" } else { &short };
+                    screen.note(&format!("  {name} is done after {}.", duration(time)));
                     *last_call = None;
                 }
                 return;
             }
-            if ends_with_it {
-                screen.note(&format!("  It {how}."));
-            } else {
-                screen.note(&format!("- {ended} {how}."));
-            }
+            screen.note(&ends(match extra.end {
+                Some(CallEnding::Cancelled) => "was ended",
+                Some(CallEnding::Unknown) => "was lost, so its outcome is unknown",
+                Some(CallEnding::NotRun) => "couldn't run",
+                None => "has failed",
+            }));
             *last_call = None;
             // In the other cases, what the model gets to read only says the same again.
             if matches!(extra.end, None | Some(CallEnding::NotRun)) {
@@ -503,57 +496,37 @@ fn describe(
                 }
             }
         }
-        (Stage::Ended, ToolCallState::Cancelled(gone)) => {
-            if is_new {
-                show_call(call, last_call, screen);
-            }
-            let how = match gone.reason {
+        ToolCallState::Cancelled(gone) => {
+            screen.note(&ends(match gone.reason {
                 ToolCallCancellationReason::Skipped => "was skipped",
                 _ => "wasn't allowed",
-            };
-            if was_last || is_new {
-                screen.note(&format!("  It {how}."));
-            } else {
-                screen.note(&format!("- {ended} {how}."));
-            }
+            }));
             *last_call = None;
         }
         _ => {}
     }
 }
 
-fn show_call(call: &ToolCallState, last_call: &mut Option<String>, screen: &mut dyn Screen) {
-    screen.note(&format!("- {}", title(call)));
-    for line in command_lines(call) {
-        screen.note(&format!("    {line}"));
-    }
-    *last_call = Some(call_id(call).to_owned());
-}
-
-/// A few more lines from a call's command, when its inline JSON input is available.
+/// The lines of a command after the first one, which is the title. There are none if the host has
+/// left out the input because it's too long.
 fn command_lines(call: &ToolCallState) -> Vec<String> {
     let input = match call {
-        ToolCallState::PendingConfirmation(call) => call.tool_input.as_ref(),
-        ToolCallState::Running(call) => call.tool_input.as_ref(),
-        ToolCallState::AuthRequired(call) => call.tool_input.as_ref(),
-        ToolCallState::PendingResultConfirmation(call) => call.tool_input.as_ref(),
-        ToolCallState::Completed(call) => call.tool_input.as_ref(),
-        ToolCallState::Cancelled(call) => call.tool_input.as_ref(),
-        _ => None,
+        ToolCallState::Running(call) => &call.tool_input,
+        ToolCallState::AuthRequired(call) => &call.tool_input,
+        ToolCallState::PendingResultConfirmation(call) => &call.tool_input,
+        ToolCallState::Completed(call) => &call.tool_input,
+        ToolCallState::Cancelled(call) => &call.tool_input,
+        _ => &None,
     };
     let Some(ToolInput::Inline(input)) = input else {
         return Vec::new();
     };
-    let Ok(Value::Object(arguments)) = serde_json::from_str(input) else {
-        return Vec::new();
-    };
-    let Some(command) = arguments.get("command").and_then(Value::as_str) else {
-        return Vec::new();
-    };
-    let command = command.replace("\r\n", "\n").replace('\r', "\n");
-    let mut lines = command.lines().filter(|line| !line.trim().is_empty());
-    lines.next(); // The title already stands for the first non-empty command line.
-    let mut shown: Vec<String> = lines.by_ref().take(6).map(str::to_owned).collect();
+    let input: Value = serde_json::from_str(input).unwrap_or_default();
+    let command = input["command"].as_str().unwrap_or_default();
+    let lines = command.split(['\r', '\n']);
+    let mut lines = lines.filter(|line| !line.trim().is_empty()).skip(1);
+    let shown = lines.by_ref().take(COMMAND_LINES);
+    let mut shown: Vec<String> = shown.map(str::to_owned).collect();
     if lines.next().is_some() {
         shown.push("…".into());
     }
