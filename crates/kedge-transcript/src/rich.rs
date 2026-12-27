@@ -232,10 +232,14 @@ impl Rich {
 
     /// What comes before the text in the source, such as the mark of a list item.
     pub fn lead(&self) -> &str {
-        let text = self.pieces.first().map_or(0, |piece| piece.source.start);
+        // What Kedge has added has no source.
+        let mut pieces = self.pieces.iter();
+        let text = pieces.find(|piece| !piece.source.is_empty());
+        let text = text.map(|piece| piece.source.start);
         let marks = self.marks.first().filter(|marks| marks.shown.start == 0);
-        let start = marks.map_or(text, |marks| marks.before.start.min(text));
-        &self.source[..start]
+        let marks = marks.map(|marks| marks.before.start);
+        let start = text.into_iter().chain(marks).min();
+        &self.source[..start.unwrap_or_default()]
     }
 
     /// What comes after the text in the source, if this is a part of a longer one.
@@ -286,17 +290,20 @@ impl Rich {
             let is_escaped =
                 marks.is_some_and(|marks| marks.ends_with('\\')) && part.start == piece.shown.start;
             done = piece.source.end;
-            if piece.source.is_empty() {
-                continue;
-            }
             while let Some(marks) = open.pop_if(|marks| marks.shown.end <= part.start) {
                 self.close(marks, &mut markdown);
             }
+            // It's empty for what Kedge has added, but its marks count, as in `[](address)`.
             let written = &self.source[piece.source_of(&part)];
-            let text = written.trim_start_matches(' ');
-            markdown.push_str(&written[..written.len() - text.len()]);
+            let mut text = written;
             while let Some(marks) = next.next_if(|marks| marks.shown.start <= part.start) {
                 if part.start < marks.shown.end {
+                    // Marks don't count before a space, but in code, that belongs to it.
+                    if !self.is_code(marks) {
+                        let rest = text.trim_start_matches(' ');
+                        markdown.push_str(&text[..text.len() - rest.len()]);
+                        text = rest;
+                    }
                     markdown.push_str(&self.source[marks.before.clone()]);
                     open.push(marks);
                 }
@@ -313,9 +320,16 @@ impl Rich {
     }
 
     fn close(&self, marks: &Marks, markdown: &mut String) {
-        // Marks don't count after a space.
-        let end = markdown.trim_end_matches(' ').len();
+        // Marks don't count after a space, either.
+        let end = match self.is_code(marks) {
+            true => markdown.len(),
+            false => markdown.trim_end_matches(' ').len(),
+        };
         markdown.insert_str(end, &self.source[marks.after.clone()]);
+    }
+
+    fn is_code(&self, marks: &Marks) -> bool {
+        self.source[marks.before.clone()].starts_with('`')
     }
 
     /// The number of the piece with this place in the text.

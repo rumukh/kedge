@@ -2,7 +2,7 @@
 
 use std::ops::Range;
 
-use url::{Host, Url};
+use url::{Host, Position, Url};
 
 use crate::safe;
 
@@ -67,6 +67,19 @@ impl Target {
     pub fn short(&self) -> String {
         safe::short(&self.describe(), LONGEST).into_owned()
     }
+
+    /// Only the name of the computer, if it's on another one.
+    pub fn place(&self) -> String {
+        let url = match self {
+            Self::Address(address) => Url::parse(address).ok(),
+            Self::File { .. } => None,
+        };
+        let place = url.as_ref().and_then(|url| match url.scheme() {
+            "mailto" => url.path().rsplit('@').next(),
+            _ => url.host_str(),
+        });
+        place.map_or_else(|| self.short(), str::to_owned)
+    }
 }
 
 /// What a link leads to. `None` if it's nothing that Kedge would open, for example because it
@@ -108,7 +121,7 @@ pub fn target(link: &str) -> Option<Target> {
 }
 
 /// Whether it starts like `C:\` or `C:/`.
-fn is_drive(path: &str) -> bool {
+pub fn is_drive(path: &str) -> bool {
     let bytes = path.as_bytes();
     matches!(bytes, [letter, b':', b'\\' | b'/', ..] if letter.is_ascii_alphabetic())
 }
@@ -120,9 +133,10 @@ fn is_line(text: &str) -> bool {
 }
 
 fn file(link: &str) -> Option<Target> {
-    let (path, place) = match link.split_once('#') {
-        Some((path, place)) => (path, Some(place)),
-        None => (link, None),
+    // In `src/C#/a.cs`, it's a part of the path.
+    let (path, place) = match link.rsplit_once('#') {
+        Some((path, place)) if !place.contains(['/', '\\']) => (path, Some(place)),
+        _ => (link, None),
     };
     // A question mark stands for a web page.
     if path.is_empty() || path.contains('?') {
@@ -172,32 +186,64 @@ fn percent_decode(text: &str) -> String {
 
 /// If the text of a link looks like the address of something else: where the link really leads.
 pub fn surprise(text: &str, target: &Target) -> Option<String> {
+    // Browsers take these for full stops, or people do.
+    let text = text.replace(['\u{3002}', '\u{FF0E}', '\u{FF61}', '\u{2024}'], ".");
     let Target::Address(address) = target else {
         // `main.rs` could also be the name of a computer, but this can't be anything else.
-        let is_address = |word: &str| after_scheme(word).is_some() || word.starts_with("www.");
-        return words(text).any(is_address).then(|| target.short());
+        let is_address = |word: &str| {
+            word.contains("://") || after_scheme(word).is_some() || word.starts_with("www.")
+        };
+        return words(&text).any(is_address).then(|| target.short());
     };
     let url = Url::parse(address).ok()?;
     let is_mail = url.scheme() == "mailto";
-    let real = match is_mail {
-        true => url.path().rsplit('@').next()?.to_owned(),
-        false => url.host_str()?.to_owned(),
-    };
-    // `README.md` could be a computer in Moldova, but not if the link leads to such a file.
-    let is_file = |name: &str| {
-        let is_known = name
-            .rsplit('.')
-            .next()
-            .is_some_and(|end| FILES.contains(&end));
-        is_known && url.path().ends_with(&format!("/{name}"))
-    };
-    let is_other = |name: &str| {
+    let real = target.place();
+    let mut claims = words(&text).flat_map(|word| claims(word, is_mail));
+    claims.find_map(|claim| {
+        // `README.md` could be a computer in Moldova, but not if the link leads to such a file.
+        let end = claim.name.rsplit('.').next().unwrap_or_default();
+        let is_known = !claim.is_sure && FILES.contains(&end);
+        if is_known && url.path().ends_with(&format!("/{}", claim.name)) {
+            return None;
+        }
         // `аpple.com` with a letter from another alphabet looks the same.
-        let host = as_host(name).filter(|_| name.is_ascii());
-        !is_file(name) && host.is_none_or(|host| bare(&host) != bare(&real))
-    };
-    let mut names = words(text).flat_map(|word| names(word, is_mail));
-    names.any(is_other).then_some(real)
+        let host = as_host(claim.name).filter(|_| claim.name.is_ascii());
+        match host.is_some_and(|host| bare(&host) == bare(&real)) {
+            false => Some(real.clone()),
+            // On many computers, only the path says whose page it is.
+            true => (!is_mail && !claim.is_about(&url)).then(|| target.short()),
+        }
+    })
+}
+
+/// What the text of a link says about where it leads.
+struct Claim<'a> {
+    /// The name of a computer. It's empty if there's something in front of an `@`, because that's
+    /// only there to deceive.
+    name: &'a str,
+    /// Everything after it.
+    rest: &'a str,
+    /// It comes after `https://`, so it can't be anything else.
+    is_sure: bool,
+}
+
+impl Claim<'_> {
+    /// Whether an address on the same computer is the one in the text, or something below it.
+    fn is_about(&self, url: &Url) -> bool {
+        // Long addresses are often cut.
+        let rest = self.rest.split('…').next().unwrap_or_default();
+        let rest = rest.split("...").next().unwrap_or_default();
+        let Ok(claimed) = Url::parse(&format!("{}://x{rest}", url.scheme())) else {
+            return false;
+        };
+        let port = Url::port_or_known_default;
+        if rest.starts_with(':') && port(&claimed) != port(url) {
+            return false;
+        }
+        let path = claimed[Position::BeforePath..].trim_end_matches(['/', '.', ':', '!', '?']);
+        let start = url[Position::BeforePath..].get(..path.len());
+        start.is_some_and(|start| start.eq_ignore_ascii_case(path))
+    }
 }
 
 /// How the names of files end that agents often have links to.
@@ -210,37 +256,57 @@ fn words(text: &str) -> impl Iterator<Item = &str> {
     text.split(is_end)
 }
 
-/// What follows `https:` and its slashes. Browsers don't care how many there are, or which ones.
-fn after_scheme(word: &str) -> Option<&str> {
-    let mut schemes = ["https:", "http:"].into_iter();
-    let rest = schemes.find_map(|scheme| {
-        let start = word.get(..scheme.len())?;
-        start
-            .eq_ignore_ascii_case(scheme)
-            .then(|| &word[scheme.len()..])
-    });
-    let rest = rest.filter(|rest| !rest.is_empty())?;
-    Some(rest.trim_start_matches(['/', '\\']))
+/// The names of all computers that a word seems to be about.
+fn claims(word: &str, is_mail: bool) -> Vec<Claim<'_>> {
+    // Some of these only look like a slash.
+    let slashes = [
+        '/', '\\', '?', '#', '\u{2044}', '\u{2215}', '\u{29F8}', '\u{FF0F}', '\u{FF3C}',
+    ];
+    let divide = |text: &str| text.find(slashes).unwrap_or(text.len());
+    let (before, address) = match after_scheme(word) {
+        Some(address) => (&word[..word.len() - address.len()], address),
+        None => (word, ""),
+    };
+    let mut claims = Vec::new();
+    if !address.is_empty() {
+        let place = &address[..divide(address)];
+        let end = place.find(':').unwrap_or(place.len());
+        let end = if place.contains('@') { 0 } else { end };
+        claims.push(Claim {
+            name: &address[..end],
+            rest: &address[end..],
+            is_sure: true,
+        });
+    }
+    let (mut place, rest) = before.split_at(divide(before));
+    if is_mail {
+        // The rest is a person.
+        place = place.rsplit('@').next().unwrap_or_default();
+    }
+    let names = place.split(|it: char| !it.is_alphanumeric() && !"-_.".contains(it));
+    let names = names.map(|name| name.trim_matches(['-', '_', '.']));
+    claims.extend(names.filter(|name| is_name(name)).map(|name| Claim {
+        name,
+        rest: if name == place { rest } else { "" },
+        is_sure: false,
+    }));
+    claims
 }
 
-/// The names of all computers that a word seems to be about.
-fn names(word: &str, is_mail: bool) -> impl Iterator<Item = &str> {
-    let address = after_scheme(word);
-    let place = address.unwrap_or(word);
-    let place = place
-        .split(['/', '\\', '?', '#'])
-        .next()
-        .unwrap_or_default();
-    let mut parts = place.rsplit('@').map(|part| {
-        let name = part.split(':').next().unwrap_or_default();
-        name.trim_matches(|it: char| !it.is_alphanumeric())
+/// What follows `https:`, or two slashes, wherever that is in a word. Browsers don't care how many
+/// slashes there are, or which ones.
+fn after_scheme(word: &str) -> Option<&str> {
+    let lower = word.to_ascii_lowercase();
+    let schemes = ["https:", "http:"].into_iter().filter_map(|scheme| {
+        let start = lower.find(scheme)?;
+        Some(start + scheme.len())
     });
-    let last = parts
-        .next()
-        .filter(|name| address.is_some() || is_name(name));
-    // What's in front of the last `@` only looks like one. For a mail, it's a person.
-    let others = parts.filter(move |name| !is_mail && is_name(name));
-    last.into_iter().chain(others)
+    let is_slash = |byte: &u8| matches!(byte, b'/' | b'\\');
+    let mut pairs = word.as_bytes().windows(2);
+    let double = pairs.position(|pair| pair.iter().all(is_slash));
+    let start = schemes.chain(double).min()?;
+    let rest = word[start..].trim_start_matches(['/', '\\']);
+    (!rest.is_empty()).then_some(rest)
 }
 
 /// Whether it could be the name of a computer, without anything else that says so.
@@ -262,7 +328,6 @@ fn as_host(name: &str) -> Option<String> {
 fn bare(host: &str) -> &str {
     host.strip_prefix("www.").unwrap_or(host)
 }
-
 /// Finds addresses in ordinary text, without the punctuation after them.
 pub fn addresses(text: &str) -> Vec<(Range<usize>, Target)> {
     let mut found = Vec::new();
@@ -290,37 +355,85 @@ pub fn addresses(text: &str) -> Vec<(Range<usize>, Target)> {
             .find(is_end)
             .map_or(text.len(), |end| from + end);
         let address = without_punctuation(&text[start..end]);
+        // Nobody could see where it leads if there was a name before an `@`, or a letter that only
+        // looks like another.
         let place = &address[(at + 3 - start).min(address.len())..];
-        let place = place.split(['/', '?', '#']).next().unwrap_or_default();
-        // Nobody could see where it leads if there was a name before an `@`.
-        if !place.is_empty() && !place.contains('@') {
-            let target = target(address);
-            found.extend(target.map(|target| (start..start + address.len(), target)));
-        }
+        let is_clear = |target: &Target| {
+            let host = target.place();
+            let name = place.get(..host.len());
+            let after = place.get(host.len()..).and_then(|rest| rest.chars().next());
+            name.is_some_and(|name| name.eq_ignore_ascii_case(&host))
+                && matches!(after, None | Some(':' | '/' | '?' | '#'))
+        };
+        let target = target(address).filter(is_clear);
+        found.extend(target.map(|target| (start..start + address.len(), target)));
         from = end;
     }
     found
 }
 
 /// An address without what follows it in a sentence.
-fn without_punctuation(address: &str) -> &str {
+fn without_punctuation(mut address: &str) -> &str {
     // A bracket at the end belongs to the address if it was opened in there.
     let mut brackets = [('(', ')'), ('[', ']'), ('{', '}')].map(|(open, close)| {
         let count = |bracket: char| address.matches(bracket).count();
         (close, count(open), count(close))
     });
-    let is_outside = |char: char| {
-        let bracket = brackets.iter_mut().find(|(close, ..)| *close == char);
-        match bracket {
-            Some((_, opened, closed)) => {
+    while let Some(last) = address.chars().next_back() {
+        let bracket = brackets.iter_mut().find(|(close, ..)| *close == last);
+        let outside = match (last, bracket) {
+            (_, Some((_, opened, closed))) => {
                 let is_outside = *closed > *opened;
                 *closed -= usize::from(is_outside);
-                is_outside
+                usize::from(is_outside)
             }
-            None => ".,;:!?'*_…»«“”‘’›‹。，、；：！？）」』】》".contains(char),
+            // The same for lines, as in `/__tests__`.
+            ('_', _) => {
+                let before = address.trim_end_matches('_');
+                let lines = &address[before.len()..];
+                let mut others = before.match_indices(lines);
+                let is_opened = others.any(|(at, _)| {
+                    let before = before[..at].chars().next_back();
+                    before.is_some_and(|before| !before.is_alphanumeric() && before != '_')
+                });
+                if is_opened { 0 } else { lines.len() }
+            }
+            _ if ".,;:!?'*…»«“”‘’›‹。，、；：！？）」』】》".contains(last) => {
+                last.len_utf8()
+            }
+            _ => 0,
+        };
+        if outside == 0 {
+            break;
         }
-    };
-    address.trim_end_matches(is_outside)
+        address = &address[..address.len() - outside];
+    }
+    address
+}
+
+/// Where addresses are in a text that isn't parsed yet, without links that have a text of their
+/// own. There, a parser would take what's in an address for marks.
+pub fn bare_addresses(text: &str) -> Vec<Range<usize>> {
+    let mut found = Vec::new();
+    for (at, slashes) in text.match_indices("://") {
+        let before = &text[..at];
+        let Some(before) = ["https", "http"]
+            .iter()
+            .find_map(|it| before.strip_suffix(*it))
+        else {
+            continue;
+        };
+        if before.ends_with('<') || before.ends_with("](") {
+            continue;
+        }
+        let from = at + slashes.len();
+        let is_end = |it: char| it.is_whitespace() || "<>\"`|\\[]".contains(it);
+        let length = text[from..].find(is_end).unwrap_or(text.len() - from);
+        let start = before.len();
+        let address = without_punctuation(&text[start..from + length]);
+        found.push(start..start + address.len());
+    }
+    found
 }
 
 #[cfg(test)]
@@ -354,6 +467,8 @@ mod tests {
             ),
             ("src/main.rs", file("src/main.rs", None)),
             ("src/main.rs#L10-L20", file("src/main.rs", Some(10))),
+            ("src/C#/a.cs", file("src/C#/a.cs", None)),
+            ("src/C#/a.cs#L3", file("src/C#/a.cs", Some(3))),
             ("./a%20b.rs:12:5", file("./a b.rs", Some(12))),
             (r"C:\a\b.rs:7", file(r"C:\a\b.rs", Some(7))),
             ("file:///C:/a/b.rs#L3", file("C:/a/b.rs", Some(3))),
@@ -402,6 +517,19 @@ mod tests {
             ("http://10.0.0.1:80/", "http://10.0.0.1/"),
             // Many parts of programs look like the name of a computer.
             ("Rich.links", "src/rich.rs"),
+            // A part of the address is enough.
+            ("docs.rs/moka", "https://docs.rs/moka/latest/moka/"),
+            (
+                "github.com/Good/…/a.rs",
+                "https://github.com/good/tool/blob/main/a.rs",
+            ),
+            ("https://a.b/c/.", "https://a.b/c?d"),
+            ("main.rs:12", "https://a.b/src/main.rs#L12"),
+            (
+                "rust-lang/rust#123",
+                "https://github.com/rust-lang/rust/issues/123",
+            ),
+            ("localhost", "http://localhost:3000"),
         ] {
             assert_eq!(check(text, link), None, "{text}");
         }
@@ -419,6 +547,44 @@ mod tests {
             ("https://good.com/setup", "setup.exe", "setup.exe"),
             // The first letter is Cyrillic.
             ("аpple.com", "https://аpple.com", "xn--pple-43d.com"),
+            // It can be anywhere in a word.
+            ("Docs:https://good.com", "https://evil.com", "evil.com"),
+            ("Docs:good.com", "https://evil.com", "evil.com"),
+            ("ftp://good.com/a.zip", "https://evil.com", "evil.com"),
+            ("//good.com/login", "https://evil.com", "evil.com"),
+            (
+                "http://good.com/https://evil.com",
+                "https://evil.com",
+                "evil.com",
+            ),
+            ("Docs:https://good.com", "setup.exe", "setup.exe"),
+            // Something else looks like a slash or a full stop.
+            ("good.com\u{2044}login", "https://evil.com", "evil.com"),
+            ("good\u{3002}com", "https://evil.com", "evil.com"),
+            // Nobody writes this to tell the truth.
+            (
+                "https://good.com-login@evil.com",
+                "https://evil.com",
+                "evil.com",
+            ),
+            // These aren't files.
+            ("https://docs.rs", "https://evil.com/docs.rs", "evil.com"),
+            // The same computer, but somebody else's page.
+            (
+                "https://github.com/good/tool",
+                "https://github.com/evil/tool",
+                "https://github.com/evil/tool",
+            ),
+            (
+                "github.com/good/tool",
+                "https://github.com/evil/tool",
+                "https://github.com/evil/tool",
+            ),
+            (
+                "http://localhost:3000",
+                "http://localhost:9000",
+                "http://localhost:9000/",
+            ),
         ] {
             assert_eq!(check(text, link).as_deref(), Some(real), "{text}");
         }
@@ -444,6 +610,11 @@ mod tests {
             ("见 https://a.b/c。", vec!["https://a.b/c"]),
             // That's not where it leads.
             ("https://good.com@evil.com/", vec![]),
+            // The first letter is Cyrillic, and the slash is none.
+            ("https://аpple.com/", vec![]),
+            ("https://good.com\u{2044}a.evil.com", vec![]),
+            ("http://[::1]:3000/a", vec!["http://[::1]:3000/a"]),
+            ("HTTP://a.b https://A.b/C", vec!["https://A.b/C"]),
         ] {
             let found = addresses(text);
             let found: Vec<&str> = found.into_iter().map(|(it, _)| &text[it]).collect();

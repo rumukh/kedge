@@ -39,6 +39,81 @@ pub fn code(raw: &str) -> Cow<'_, str> {
     replace(raw, verdicts_for_code(raw))
 }
 
+/// The same as [`code`] for a command. For a shell, some characters mean more than what they look
+/// like: in PowerShell, `’` ends a text that starts with `'`, and for bash, a carriage return is a
+/// part of the last word in its line.
+pub fn command(raw: &str) -> Cow<'_, str> {
+    if raw.bytes().all(is_harmless) {
+        return Cow::Borrowed(raw);
+    }
+    let verdicts = verdicts_for_code(raw).map(|(at, char, verdict)| match verdict {
+        Verdict::Keep if is_sign(char) => (at, char, Verdict::Mark),
+        Verdict::Leave => (at, char, Verdict::Mark),
+        _ => (at, char, verdict),
+    });
+    replace(raw, verdicts)
+}
+
+/// Whether PowerShell takes some of the quotation marks or dashes in there for `'`, `"` or `-`.
+pub fn has_signs(text: &str) -> bool {
+    text.contains(is_sign)
+}
+
+fn is_sign(char: char) -> bool {
+    matches!(char, '\u{2013}'..='\u{2015}' | '\u{2018}'..='\u{201E}')
+}
+
+/// A word that isn't what it looks like, because it has letters from two alphabets. All that only
+/// look like others are marks in there, such as the first one of `аpple`. In the name of a
+/// computer, that's any letter that isn't an ordinary one.
+pub fn look_alike(text: &str) -> Option<String> {
+    if text.is_ascii() {
+        return None;
+    }
+    let marked = |word: &str, is_other: fn(char) -> bool| {
+        let mut marked = String::new();
+        for char in word.chars() {
+            match is_other(char) {
+                true => marked.push_str(&format!("[U+{:04X}]", u32::from(char))),
+                false => marked.push(char),
+            }
+        }
+        marked
+    };
+    let mut words = text.split(|char: char| !char.is_alphanumeric());
+    let is_mixed = |word: &&str| {
+        word.contains(|char: char| char.is_ascii_alphabetic()) && word.contains(looks_like_another)
+    };
+    if let Some(word) = words.find(is_mixed) {
+        return Some(marked(word, looks_like_another));
+    }
+    let hosts = text.split("://").skip(1).filter_map(|after| {
+        let is_end = |char: char| matches!(char, '/' | '\\' | '?' | '#') || char.is_whitespace();
+        after.split(is_end).next()
+    });
+    let mut others = hosts.filter(|host| !host.is_ascii());
+    others
+        .next()
+        .map(|host| marked(host, |char| !char.is_ascii()))
+}
+
+/// Letters of alphabets that share some of their shapes with ours.
+fn looks_like_another(char: char) -> bool {
+    matches!(char,
+        '\u{250}'..='\u{2AF}'
+        | '\u{370}'..='\u{58F}'
+        | '\u{13A0}'..='\u{13FF}'
+        | '\u{1D00}'..='\u{1D7F}'
+        | '\u{1F00}'..='\u{1FFF}'
+        | '\u{2100}'..='\u{214F}'
+        | '\u{2C80}'..='\u{2CFF}'
+        | '\u{A4D0}'..='\u{A4FF}'
+        | '\u{A640}'..='\u{A69F}'
+        | '\u{AB30}'..='\u{ABBF}'
+        | '\u{FF10}'..='\u{FF5A}'
+        | '\u{1D400}'..='\u{1D7FF}')
+}
+
 /// How much is shown of what a host says, in characters. Sometimes, a whole web page comes instead
 /// of the message of an error.
 const LONGEST_MESSAGE: usize = 2_000;
@@ -102,6 +177,10 @@ fn verdicts_for_code(text: &str) -> impl Iterator<Item = Judged> {
     verdicts(text).map(|(at, char, verdict)| match verdict {
         // PowerShell takes many of them for a space, but bash doesn't.
         Verdict::Keep if !char.is_ascii() && char.is_whitespace() => (at, char, Verdict::Mark),
+        // It would look like one of our own marks.
+        Verdict::Keep if matches!(char, '\u{23CE}' | '\u{2400}'..='\u{2426}') => {
+            (at, char, Verdict::Mark)
+        }
         _ => (at, char, verdict),
     })
 }
@@ -432,6 +511,27 @@ mod tests {
         assert!(has_hidden("rm a\u{a0}b"));
         for harmless in ["rm a b\n\tc", "a\r\nb", "echo ü 👍🏽"] {
             assert!(!has_hidden(harmless), "{harmless:?}");
+        }
+    }
+
+    #[test]
+    fn letters_can_look_like_others() {
+        for (text, word) in [
+            ("аpple.com", Some("[U+0430]pple")),
+            ("run ｇit push", Some("[U+FF47]it")),
+            (
+                "see https://пока.рф/a",
+                Some("[U+043F][U+043E][U+043A][U+0430].[U+0440][U+0444]"),
+            ),
+            (
+                "https://good.com\u{2044}b.evil.com",
+                Some("good.com[U+2044]b.evil.com"),
+            ),
+            ("git push", None),
+            ("Привет, мир! my_папка/файл.txt, 5 км, 3D-модель", None),
+            ("https://example.com/пока, straße, naïve, 使用git", None),
+        ] {
+            assert_eq!(look_alike(text).as_deref(), word, "{text}");
         }
     }
 

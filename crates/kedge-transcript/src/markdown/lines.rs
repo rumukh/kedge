@@ -97,6 +97,22 @@ fn item(text: &str, marker: usize, indent: usize, interrupts: bool) -> Start {
     }
 }
 
+/// How many marks of quotes and list items follow each other at the start of a line. It stops
+/// counting at `most`.
+pub fn depth(line: &str, most: usize) -> usize {
+    let mut rest = line.trim_start();
+    for depth in 0..most {
+        rest = match rest.strip_prefix('>') {
+            Some(after) => after.trim_start(),
+            None => match start(rest) {
+                Start::Item { content, .. } => rest[content.min(rest.len())..].trim_start(),
+                _ => return depth,
+            },
+        };
+    }
+    most
+}
+
 /// How many of these follow each other at the start.
 pub fn run(text: &str, mark: u8) -> usize {
     text.bytes().take_while(|&byte| byte == mark).count()

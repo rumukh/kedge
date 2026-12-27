@@ -566,6 +566,8 @@ impl Call {
     fn wish(&self) -> String {
         match self.tool {
             Tool::Command => "The agent wants to run a command".into(),
+            // The title says whether there's something that would be lost.
+            Tool::Edit if self.is_write() => format!("The agent wants to do this: {}", self.title),
             Tool::Edit => "The agent wants to change a file".into(),
             Tool::Read => "The agent wants to read a file".into(),
             Tool::Other => format!("The agent wants to do this: {}", self.title),

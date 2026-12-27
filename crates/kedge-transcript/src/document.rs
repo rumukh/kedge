@@ -321,7 +321,8 @@ impl Document {
         result: Result<ResourceReadResult, String>,
     ) -> Vec<Change> {
         self.around.contents.loaded(read, result);
-        self.renew(|turn| turn.forget_content(&read.uri))
+        let name = read.name();
+        self.renew(|turn| turn.forget_content(&name))
     }
 
     /// Remembers what the user has decided about a call or a turn, until the host knows it. If

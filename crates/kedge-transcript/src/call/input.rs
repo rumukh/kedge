@@ -21,12 +21,14 @@ impl Arguments {
     pub fn read(input: Option<&ToolInput>, contents: &mut Contents) -> Self {
         let text = match input {
             Some(ToolInput::Inline(text)) => text,
-            Some(ToolInput::ContentRef(input)) => match contents.get(&input.uri, input.size_hint) {
-                Content::Text(text, None) => text,
-                Content::Coming => return Self::Coming,
-                Content::Failed(problem) => return Self::Failed(problem.clone()),
-                Content::Text(_, Some(_)) | Content::Other(_) => return Self::Hidden,
-            },
+            Some(ToolInput::ContentRef(input)) => {
+                match contents.get(&input.uri, input.nonce.as_deref(), input.size_hint) {
+                    Content::Text(text, None) => text,
+                    Content::Coming => return Self::Coming,
+                    Content::Failed(problem) => return Self::Failed(problem.clone()),
+                    Content::Text(_, Some(_)) | Content::Other(_) => return Self::Hidden,
+                }
+            }
             None => return Self::Hidden,
         };
         match serde_json::from_str(text) {
@@ -46,13 +48,15 @@ impl Arguments {
         self.get(name)?.as_str()
     }
 
-    /// Whether something is true for any text in there.
-    pub fn any_text(&self, check: fn(&str) -> bool) -> bool {
+    /// All texts in there, also the names.
+    pub fn texts(&self) -> Vec<&str> {
+        let mut texts = Vec::new();
         match self {
-            Self::Named(values) => any_in_object(values, check),
-            Self::Raw(text) => check(text),
-            Self::Coming | Self::Failed(_) | Self::Hidden => false,
+            Self::Named(values) => add_object(values, &mut texts),
+            Self::Raw(text) => texts.push(text),
+            Self::Coming | Self::Failed(_) | Self::Hidden => {}
         }
+        texts
     }
 
     pub fn number(&self, name: &str) -> Option<u32> {
@@ -63,17 +67,19 @@ impl Arguments {
     }
 }
 
-fn any_in_object(values: &Map<String, Value>, check: fn(&str) -> bool) -> bool {
-    let mut values = values.iter();
-    values.any(|(name, value)| check(name) || any_text(value, check))
+fn add_object<'a>(values: &'a Map<String, Value>, texts: &mut Vec<&'a str>) {
+    for (name, value) in values {
+        texts.push(name);
+        add_value(value, texts);
+    }
 }
 
-fn any_text(value: &Value, check: fn(&str) -> bool) -> bool {
+fn add_value<'a>(value: &'a Value, texts: &mut Vec<&'a str>) {
     match value {
-        Value::String(text) => check(text),
-        Value::Array(values) => values.iter().any(|value| any_text(value, check)),
-        Value::Object(values) => any_in_object(values, check),
-        Value::Null | Value::Bool(_) | Value::Number(_) => false,
+        Value::String(text) => texts.push(text),
+        Value::Array(values) => values.iter().for_each(|value| add_value(value, texts)),
+        Value::Object(values) => add_object(values, texts),
+        Value::Null | Value::Bool(_) | Value::Number(_) => {}
     }
 }
 

@@ -5,7 +5,10 @@ use std::{borrow::Cow, ops::Range, sync::Arc};
 use kedge_highlight::Language;
 use pulldown_cmark::{CodeBlockKind, Event, LinkType, Options, Parser, Tag, TagEnd};
 
-use super::{Alignment, Block, Code, Column, Fence, Kind, Marker, Nest, Table, lines::run};
+use super::{
+    Alignment, Block, Code, Column, Fence, Kind, Marker, Nest, Table,
+    lines::{self, run},
+};
 use crate::{
     code,
     link::{self, Link},
@@ -26,6 +29,10 @@ const LONGEST_ADDRESS: usize = 40;
 /// Lists and quotes deeper inside of others than this are shown as if they weren't. Nobody would
 /// see a difference, but drawing thousands of them inside of each other needs too much memory.
 const DEEPEST: usize = 16;
+
+/// A line that starts with more marks of lists and quotes than this isn't meant as Markdown. The
+/// parser would look at all of them again for each line that follows.
+const MOST_MARKS: usize = 100;
 
 /// How far to look beside a link for more of the same word, in bytes.
 const BESIDE: usize = 100;
@@ -66,23 +73,56 @@ pub fn build(text: &str, real: usize, is_tight: bool, number: Option<(u64, char)
         literal: 0,
         covered: 0,
     };
-    let parsed = without_definitions(text);
+    if text
+        .lines()
+        .any(|line| lines::depth(line, MOST_MARKS) == MOST_MARKS)
+    {
+        builder.start_text(None, &(0..text.len()));
+        builder.show(text, 0..text.len());
+        builder.end_text(Some(text.len()));
+        return builder.built;
+    }
+    let parsed = for_parser(text);
     for (event, range) in Parser::new_ext(&parsed, options).into_offset_iter() {
         builder.take(event, range);
     }
     builder.built
 }
 
-/// Stands for a `:` that the parser shouldn't see. Control characters don't get this far.
-const COLON: char = '\u{1}';
+/// What the parser shouldn't see, and what it sees instead. Control characters don't get this far,
+/// so there are no others of these.
+const HIDDEN: [(char, char); 4] = [
+    (':', '\u{1}'),
+    ('_', '\u{2}'),
+    ('*', '\u{3}'),
+    ('~', '\u{4}'),
+];
 
-/// `[text]: address` defines a link, and the parser wouldn't say anything about it. So nobody
-/// would know that it's there. This hides what makes it a definition.
-fn without_definitions(text: &str) -> Cow<'_, str> {
-    if !text.contains("]:") {
+/// The text without what the parser would misunderstand. Everything stays at its place.
+pub fn for_parser(text: &str) -> Cow<'_, str> {
+    let has_address = text.contains("://") && text.contains(['_', '*', '~']);
+    if !has_address && !text.contains("]:") {
         return Cow::Borrowed(text);
     }
     let mut parsed = text.to_owned();
+    // In `/__init__.py`, nothing is bold.
+    for range in link::bare_addresses(text) {
+        let mut hidden = text[range.clone()].to_owned();
+        for (mark, other) in &HIDDEN[1..] {
+            hidden = hidden.replace(*mark, other.encode_utf8(&mut [0]));
+        }
+        parsed.replace_range(range, &hidden);
+    }
+    hide_definitions(text, &mut parsed);
+    Cow::Owned(parsed)
+}
+
+/// `[text]: address` defines a link, and the parser wouldn't say anything about it. So nobody
+/// would know that it's there. This hides what makes it a definition.
+fn hide_definitions(text: &str, parsed: &mut String) {
+    if !text.contains("]:") {
+        return;
+    }
     let mut start = 0;
     for line in text.split_inclusive('\n') {
         // It can be in lists and quotes, too.
@@ -98,20 +138,23 @@ fn without_definitions(text: &str) -> Cow<'_, str> {
             if let Some(end) = end.map(|end| label + end)
                 && text[end..].starts_with("]:")
             {
-                parsed.replace_range(end + 1..end + 2, COLON.encode_utf8(&mut [0]));
+                parsed.replace_range(end + 1..end + 2, HIDDEN[0].1.encode_utf8(&mut [0]));
             }
         }
         start += line.len();
     }
-    Cow::Owned(parsed)
 }
 
 /// What was really written.
 fn written<'a>(text: &'a str) -> Cow<'a, str> {
-    match text.contains(COLON) {
-        true => Cow::Owned(text.replace(COLON, ":")),
-        false => Cow::Borrowed(text),
+    if !text.contains(HIDDEN.map(|(_, other)| other)) {
+        return Cow::Borrowed(text);
     }
+    let real = |char| {
+        let hidden = HIDDEN.iter().find(|(_, other)| *other == char);
+        hidden.map_or(char, |(real, _)| *real)
+    };
+    Cow::Owned(text.chars().map(real).collect())
 }
 
 struct Builder<'a> {
@@ -264,8 +307,8 @@ impl Builder<'_> {
                 ..
             } => {
                 let address = match kind {
-                    LinkType::Email => format!("mailto:{dest_url}").into(),
-                    _ => dest_url,
+                    LinkType::Email => format!("mailto:{dest_url}"),
+                    _ => self.address(&dest_url, &range),
                 };
                 // An address that isn't complete yet leads nowhere.
                 let is_unfinished = range.end > self.real;
@@ -282,9 +325,10 @@ impl Builder<'_> {
                 title,
                 ..
             } => {
-                let leads_somewhere = link::target(&dest_url).is_some();
+                let address = self.address(&dest_url, &range);
+                let leads_somewhere = link::target(&address).is_some();
                 self.open(range.start, 2, |style| style.link = leads_somewhere);
-                self.remember_link(&dest_url, &title);
+                self.remember_link(&address, &title);
                 self.writer(range.start).add("Image: ");
             }
             Tag::Link { .. } | Tag::Image { .. } => self.show_literally(range),
@@ -397,11 +441,44 @@ impl Builder<'_> {
         self.covered = range.end;
     }
 
+    /// The address of a link, with all backslashes if it's the path of a file in Windows. In
+    /// Markdown, the one in `\.github` would only say that the full stop isn't a mark.
+    fn address(&self, parsed: &str, range: &Range<usize>) -> String {
+        let link = &self.text[range.start..range.end.min(self.real)];
+        let is_path = |written: &&str| {
+            let mut parts = written.split('\\').skip(1);
+            let is_folder = |part: &str| part.starts_with(char::is_alphanumeric);
+            !written.contains('/') && (link::is_drive(written) || parts.any(is_folder))
+        };
+        let is_same = |written: &&str| {
+            let mut plain = String::new();
+            let mut chars = written.chars().peekable();
+            while let Some(char) = chars.next() {
+                let is_mark = |it: &char| it.is_ascii_punctuation();
+                plain.push(match char {
+                    '\\' => chars.next_if(is_mark).unwrap_or(char),
+                    _ => char,
+                });
+            }
+            plain == parsed
+        };
+        // It's the last one, unless the title has another.
+        let addresses = link.rmatch_indices("](").take(3).filter_map(|(at, marks)| {
+            let rest = link[at + marks.len()..].trim_start().strip_suffix(')')?;
+            match rest.strip_prefix('<') {
+                Some(rest) => rest.split('>').next(),
+                None => rest.split_whitespace().next(),
+            }
+        });
+        let path = addresses.filter(is_path).find(is_same);
+        path.unwrap_or(&written(parsed)).to_owned()
+    }
+
     fn remember_link(&mut self, address: &str, title: &str) {
         let start = self.writer(self.covered).end();
         self.links.push(OpenLink {
             start,
-            address: written(address).into_owned(),
+            address: address.to_owned(),
             title: safe::title(&written(title)),
         });
     }
@@ -425,7 +502,10 @@ impl Builder<'_> {
                 let text = writer.text(0..writer.end());
                 if text[start..].trim().is_empty() {
                     writer.add(&target.short());
-                } else if let Some(real) = link::surprise(&word(text, start, after), &target) {
+                } else if let Some(real) = match word(text, start, after) {
+                    Some(word) => link::surprise(&word, &target),
+                    None => Some(target.place()),
+                } {
                     writer.add(&format!(" ({real})"));
                 }
                 let shown = start..writer.end();
@@ -488,7 +568,10 @@ impl Builder<'_> {
         let end = leaf.start + self.text[leaf.start..end].trim_end().len();
         let mut text = leaf.writer.finish(self.text, leaf.start..end);
         match leaf.heading {
-            Some(level) if !text.is_empty() => self.block(Kind::Heading(level, text), leaf.start),
+            // Nobody writes such a long title, and only a text can be divided.
+            Some(level) if !text.is_empty() && text.text().len() <= LONG_TEXT => {
+                self.block(Kind::Heading(level, text), leaf.start);
+            }
             _ => {
                 if text.is_empty() {
                     // A heading without a text, for example.
@@ -742,17 +825,21 @@ fn parts<'a>(code: &'a str, source: &str) -> Vec<(&'a str, Range<usize>)> {
 }
 
 /// A link in a text, together with everything beside it that looks like a part of the same word.
-/// It goes from `start` to the end, and `after` is what comes then.
-fn word(text: &str, start: usize, after: &str) -> String {
+/// It goes from `start` to the end, and `after` is what's written there. `None` if nobody can say
+/// yet what that is.
+fn word(text: &str, start: usize, after: &str) -> Option<String> {
     let before = &text[text.ceil_char_boundary(start.saturating_sub(BESIDE))..start];
     let before = before
         .rsplit(char::is_whitespace)
         .next()
         .unwrap_or_default();
-    let is_end = |it: char| !it.is_alphanumeric() && !matches!(it, '.' | '-');
-    let after = &after[..after.floor_char_boundary(BESIDE)];
+    // Marks aren't shown.
+    let after =
+        after[..after.floor_char_boundary(BESIDE)].replace(['\\', '*', '_', '~', '`', '['], "");
+    let is_end = |it: char| !it.is_alphanumeric() && !matches!(it, '.' | '-' | '&');
     let after = after.split(is_end).next().unwrap_or_default();
-    format!("{before}{}{after}", &text[start..])
+    // A code such as `&#46;` can stand for anything.
+    (!after.contains('&')).then(|| format!("{before}{}{after}", &text[start..]))
 }
 
 fn line_start(text: &str, at: usize) -> usize {

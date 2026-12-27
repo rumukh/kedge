@@ -64,6 +64,31 @@ fn a_part_of_one_text_is_only_text() {
 }
 
 #[test]
+fn a_part_of_a_sentence_keeps_its_markdown() {
+    for (text, from, to, expected) in [
+        // In code, spaces count.
+        ("Use `  x` here", "se", "he", "se `  x` he"),
+        ("Use `x ` here", "se", "he", "se `x ` he"),
+        ("Use **x** `y` z.", "se", "z", "se **x** `y` z"),
+        // Only Kedge says where this leads.
+        (
+            "See [](https://a.b) now.",
+            "ee",
+            "now",
+            "ee [](https://a.b) now",
+        ),
+        (
+            "Text\n\n- ![Cat](https://a.b/c) sat.",
+            "ext",
+            "sa",
+            "ext\n\n- ![Cat](https://a.b/c) sa",
+        ),
+    ] {
+        assert_eq!(copy(&reply(text), from, to), expected, "{text}");
+    }
+}
+
+#[test]
 fn whole_blocks_are_copied_as_they_were_written() {
     let written = "# Title\n\nSome *text*\nin two lines.\n\n1. One\n   - Twix\n2. Three\n\n> A \
                    quote\n> goes on\n\n```rust\nlet a = 1;\n```\n\n| a | b |\n|---|--:|\n| 1 | \

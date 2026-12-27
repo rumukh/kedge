@@ -451,6 +451,26 @@ fn a_question_stands_alone() {
 }
 
 /// Several calls can ask at the same time.
+/// Whether there's an older file is what matters most about it.
+#[test]
+fn a_question_says_if_a_file_would_be_replaced() {
+    let mut chat = Chat::default();
+    chat.prompt("Go");
+    let id = chat.plan("write");
+    let arguments = json!({ "path": "notes.md", "content": "x" });
+    chat.ask(
+        &id,
+        "Replace notes.md",
+        arguments,
+        "It's in another folder.",
+    );
+    let title = ":? The agent wants to do this: Replace notes.md: It's in another folder.";
+    assert_eq!(
+        show(&Document::new(&chat.state))[1],
+        title.replacen(':', "#", 1)
+    );
+}
+
 #[test]
 fn every_question_gets_its_contents() {
     let mut chat = Chat::default();
