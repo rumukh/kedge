@@ -10,6 +10,7 @@ use std::{
     borrow::Cow,
     collections::{HashMap, HashSet},
     io,
+    path::PathBuf,
     sync::Arc,
     time::Duration,
 };
@@ -18,8 +19,8 @@ use ahp_types::{
     actions::{ActionOrigin, StateAction},
     commands::{
         CreateSessionParams, DispatchActionParams, DisposeSessionParams, FetchTurnsParams,
-        HostEnvironment, Implementation, InitializeResult, ListSessionsParams, PathStyle,
-        ResourceReadParams, SubscribeView, UnsubscribeParams,
+        HostEnvironment, Implementation, InitializeResult, ListSessionsParams, ResourceListParams,
+        ResourceReadParams, ResourceResolveParams, SubscribeView, UnsubscribeParams,
     },
     common::Uri,
     errors::{ahp_error_codes as ahp, json_rpc_error_codes as code},
@@ -33,8 +34,10 @@ use futures_util::{
 use kedge_core::id::SessionId;
 use kedge_link::{
     devices::{self, ChangeDevice, RemoveDevice, Rights, StartPairing, StopPairing},
-    extension::{self, Dispatched, Resume, StartSignIn, TrustFolder, UseModel},
-    files,
+    extension::{
+        self, Dispatched, FindFiles, FoundFiles, Resume, StartSignIn, TrustFolder, UseModel,
+    },
+    files::STYLE,
     pipe::{self, LONGEST_REQUEST, Lines, Stream, Traffic},
 };
 use serde::{Deserialize, Serialize};
@@ -56,6 +59,7 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     catalogue, content,
     devices::Visit,
+    files,
     host::Host,
     hub::{ConnectionId, Outbox, Outgoing, Place, Reply, outbox},
     models::{self, PROVIDER},
@@ -247,6 +251,7 @@ pub async fn serve(host: Arc<Host>, (mut source, target): (Source, Target), who:
         host,
         id,
         who,
+        looking_for: None,
         outbox,
         name: None,
         active_in: HashSet::new(),
@@ -352,6 +357,8 @@ struct Client {
     host: Arc<Host>,
     id: ConnectionId,
     who: Who,
+    /// The last files that the client was looking for. The search ends when this is dropped.
+    looking_for: Option<((PathBuf, String), oneshot::Sender<()>)>,
     outbox: Outbox,
     /// What it calls itself. `None` until it has said hello.
     name: Option<String>,
@@ -473,9 +480,23 @@ impl Client {
             }
             "resourceRead" => {
                 let params: ResourceReadParams = rpc::params(params)?;
+                let rights = self.who.rights();
                 answer_later(&self.host, reply, move || {
-                    content::read(&host.store, &params)
+                    content::read(&host.store, &params, rights)
                 });
+            }
+            "resourceList" => {
+                let params: ResourceListParams = rpc::params(params)?;
+                answer_later(&self.host, reply, move || files::list(&params));
+            }
+            "resourceResolve" => {
+                let params: ResourceResolveParams = rpc::params(params)?;
+                answer_later(&self.host, reply, move || files::resolve(&params));
+            }
+            extension::FIND_FILES => {
+                let params: FindFiles = rpc::params(params)?;
+                let folder = path(&params.folder)?;
+                self.find_files(folder, params, reply);
             }
             extension::DISPATCH => {
                 let params = rpc::action_params(params)?;
@@ -561,6 +582,25 @@ impl Client {
             }
         }
         Ok(())
+    }
+
+    fn find_files(&mut self, folder: PathBuf, params: FindFiles, reply: &mut Option<Reply>) {
+        let Some(reply) = reply.take() else { return };
+        let question = (folder.clone(), params.text.clone());
+        let (over, is_over) = oneshot::channel::<()>();
+        let before = self.looking_for.replace((question.clone(), over));
+        // This also ends the last one.
+        let is_again = before.is_some_and(|(before, _)| before == question);
+        let host = self.host.clone();
+        self.host.work.spawn(async move {
+            let most = usize::try_from(params.most).unwrap_or(usize::MAX);
+            let find = host.finder.find(&folder, params.text, most, is_again);
+            let found = tokio::select! {
+                found = find => found,
+                _ = is_over => FoundFiles::default(),
+            };
+            reply.send(Ok(found));
+        });
     }
 
     fn notification(&mut self, method: &str, params: &RawValue) {
@@ -668,12 +708,9 @@ impl Client {
             meta: extension::to_meta(&host.welcome(&self.who).await),
             snapshots,
             environment: Some(HostEnvironment {
-                path_style: Some(match cfg!(windows) {
-                    true => PathStyle::Windows,
-                    false => PathStyle::Posix,
-                }),
+                path_style: Some(STYLE),
             }),
-            default_directory: home.map(|home| files::uri(&home)),
+            default_directory: home.map(|home| kedge_link::files::uri(&home)),
             completion_trigger_characters: None,
             terminal_command_prefix: None,
             telemetry: None,
@@ -875,12 +912,7 @@ impl Client {
             return Err(Fault::new(ahp::PROVIDER_NOT_FOUND, message));
         }
         let folder = params.working_directories.iter().flatten().next();
-        let folder = folder.map(|uri| {
-            files::path(uri).ok_or_else(|| {
-                Fault::invalid(format!("This isn't a folder on this computer: {uri}"))
-            })
-        });
-        let folder = folder.transpose()?;
+        let folder = folder.map(|uri| path(uri)).transpose()?;
         let session = names::session_id(&name);
         if let Some(client) = &params.active_client {
             if self.name.as_ref() != Some(&client.client_id) {
@@ -922,6 +954,11 @@ fn session_name(uri: &str) -> Result<&str, Fault> {
 fn only_for_watching() -> Fault {
     let message = "This device may only watch. Another one with full control can change that.";
     Fault::new(ahp::PERMISSION_DENIED, message)
+}
+
+fn path(uri: &str) -> Result<PathBuf, Fault> {
+    let no_folder = || Fault::invalid(format!("This isn't a folder on this computer: {uri}"));
+    kedge_link::files::path(uri).ok_or_else(no_folder)
 }
 
 fn no_channel() -> Fault {

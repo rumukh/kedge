@@ -1,0 +1,248 @@
+//! The files on this computer, for clients on other ones. Somebody there wants to choose a folder, or
+//! to see a file that an agent has written about.
+//!
+//! These aren't for devices that may only watch. Everyone else can do all of this through an agent
+//! anyway.
+
+use std::{
+    fs, io,
+    io::{Read, Seek, SeekFrom},
+    path::{Path, PathBuf},
+    time::SystemTime,
+};
+
+use ahp_types::{
+    commands::{
+        DirectoryEntry, ResourceListParams, ResourceListResult, ResourceReadParams,
+        ResourceReadResult, ResourceResolveParams, ResourceResolveResult, ResourceType,
+    },
+    errors::ahp_error_codes as ahp,
+};
+use kedge_link::files;
+
+use crate::{content, names, rpc::Fault};
+
+/// If there are more, the first ones are enough. Nobody scrolls that far.
+const MOST_ENTRIES: usize = 20_000;
+
+/// In bytes. More has to be read in parts.
+const LONGEST_FILE: u64 = 16 * 1024 * 1024;
+
+/// Answers AHP's `resourceList`, folders first. Blocks.
+pub fn list(params: &ResourceListParams) -> Result<ResourceListResult, Fault> {
+    #[cfg(windows)]
+    if params.uri == "file:///" {
+        let drives = files::drives().into_iter();
+        let entries = drives.map(|name| entry(name, true)).collect();
+        return Ok(ResourceListResult { entries });
+    }
+    let path = path_of(&params.uri)?;
+    let fault = |error| fault_of(&path, &error);
+    if !fs::metadata(&path).map_err(fault)?.is_dir() {
+        return Err(Fault::invalid(format!(
+            "{} isn't a folder.",
+            path.display()
+        )));
+    }
+    let mut entries = Vec::new();
+    for found in fs::read_dir(&path).map_err(fault)?.flatten() {
+        // Other names can't be written as text, so nobody could ask for them.
+        let Ok(name) = found.file_name().into_string() else {
+            continue;
+        };
+        let is_folder = match found.file_type() {
+            // Where the link leads is what counts.
+            Ok(kind) if kind.is_symlink() => fs::metadata(found.path()).is_ok_and(|it| it.is_dir()),
+            kind => kind.is_ok_and(|it| it.is_dir()),
+        };
+        entries.push((!is_folder, name.to_lowercase(), name));
+    }
+    entries.sort_unstable();
+    if entries.len() > MOST_ENTRIES {
+        tracing::warn!(path = %path.display(), count = entries.len(), "didn't list everything");
+        entries.truncate(MOST_ENTRIES);
+    }
+    let entries = entries.into_iter();
+    let entries = entries.map(|(is_file, _, name)| entry(name, !is_file));
+    Ok(ResourceListResult {
+        entries: entries.collect(),
+    })
+}
+
+fn entry(name: String, is_folder: bool) -> DirectoryEntry {
+    let r#type = if is_folder { "directory" } else { "file" };
+    let r#type = r#type.into();
+    DirectoryEntry { name, r#type }
+}
+
+/// Answers AHP's `resourceResolve`. Blocks.
+pub fn resolve(params: &ResourceResolveParams) -> Result<ResourceResolveResult, Fault> {
+    let path = path_of(&params.uri)?;
+    let fault = |error| fault_of(&path, &error);
+    let (real, info) = if params.follow_symlinks.unwrap_or(true) {
+        let real = files::real_path(&path).map_err(fault)?;
+        let info = fs::metadata(&real).map_err(fault)?;
+        (real, info)
+    } else {
+        (path.clone(), fs::symlink_metadata(&path).map_err(fault)?)
+    };
+    let time = |time: io::Result<SystemTime>| time.ok().map(|time| names::time(time.into()));
+    Ok(ResourceResolveResult {
+        uri: files::uri(&real),
+        r#type: match info.file_type() {
+            kind if kind.is_symlink() => ResourceType::Symlink,
+            kind if kind.is_dir() => ResourceType::Directory,
+            _ => ResourceType::File,
+        },
+        size: info
+            .is_file()
+            .then_some(info.len())
+            .and_then(|size| i64::try_from(size).ok()),
+        mtime: time(info.modified()),
+        ctime: time(info.created()),
+        content_type: None,
+        etag: None,
+    })
+}
+
+/// Answers AHP's `resourceRead` for a file. Blocks.
+pub fn read(params: &ResourceReadParams) -> Result<ResourceReadResult, Fault> {
+    let path = path_of(&params.uri)?;
+    let fault = |error| fault_of(&path, &error);
+    // Reading from a pipe or a device could take forever.
+    let info = fs::metadata(&path).map_err(fault)?;
+    if !info.is_file() {
+        return Err(Fault::invalid(format!("{} isn't a file.", path.display())));
+    }
+    let range = content::Range::of(params)?;
+    let (start, length) = range.within(info.len());
+    if length > LONGEST_FILE {
+        let limit = LONGEST_FILE / (1024 * 1024);
+        return Err(Fault::invalid(format!(
+            "{} is too large to be read at once. The limit is {limit} MB.",
+            path.display()
+        )));
+    }
+    let mut file = fs::File::open(&path).map_err(fault)?;
+    file.seek(SeekFrom::Start(start)).map_err(fault)?;
+    let mut bytes = Vec::new();
+    file.take(length).read_to_end(&mut bytes).map_err(fault)?;
+    let kind = content::image_type(&bytes).map(str::to_owned);
+    Ok(content::answer(params, &bytes, info.len(), kind))
+}
+
+fn path_of(uri: &str) -> Result<PathBuf, Fault> {
+    let path = files::path(uri).filter(|path| path.is_absolute());
+    path.ok_or_else(|| Fault::invalid(format!("This isn't a file on this computer: {uri}")))
+}
+
+fn fault_of(path: &Path, error: &io::Error) -> Fault {
+    let path = path.display();
+    match error.kind() {
+        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory => {
+            Fault::new(ahp::NOT_FOUND, format!("There's no {path}."))
+        }
+        io::ErrorKind::PermissionDenied => Fault::new(
+            ahp::PERMISSION_DENIED,
+            format!("You aren't allowed to open {path}."),
+        ),
+        _ => Fault::internal(format!("Can't read {path}: {error}.")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ahp_types::{commands::ContentEncoding, common::Uri};
+    use serde_json::json;
+
+    use super::*;
+
+    fn params<T: serde::de::DeserializeOwned>(uri: &Uri, more: serde_json::Value) -> T {
+        let mut params = json!({ "channel": "ahp-root://", "uri": uri });
+        for (name, value) in more.as_object().into_iter().flatten() {
+            params[name] = value.clone();
+        }
+        serde_json::from_value(params).unwrap()
+    }
+
+    #[test]
+    fn a_folder_shows_its_folders_first() {
+        let folder = tempfile::tempdir().unwrap();
+        for name in ["b", "Zoo", ".hidden"] {
+            fs::create_dir(folder.path().join(name)).unwrap();
+        }
+        fs::write(folder.path().join("a.txt"), "text").unwrap();
+        let list = |path: &Path| list(&params(&files::uri(path), json!({})));
+        let entries = list(folder.path()).unwrap().entries;
+        let entries: Vec<_> = entries.iter().map(|it| (&*it.name, &*it.r#type)).collect();
+        let expected = [
+            (".hidden", "directory"),
+            ("b", "directory"),
+            ("Zoo", "directory"),
+            ("a.txt", "file"),
+        ];
+        assert_eq!(entries, expected);
+
+        let missing = list(&folder.path().join("missing")).unwrap_err();
+        assert_eq!(missing.code, ahp::NOT_FOUND);
+        assert!(list(&folder.path().join("a.txt")).is_err());
+    }
+
+    /// Somebody may want to go to another drive.
+    #[cfg(windows)]
+    #[test]
+    fn above_everything_are_the_drives() {
+        let drives = list(&params(&"file:///".into(), json!({})))
+            .unwrap()
+            .entries;
+        let system = std::env::var("SystemDrive").unwrap();
+        assert!(drives.iter().any(|it| it.name == system), "{drives:?}");
+        let inside = list(&params(&format!("file:///{system}"), json!({})));
+        let inside = inside.unwrap().entries;
+        assert!(inside.iter().any(|it| it.name == "Windows"), "{inside:?}");
+    }
+
+    #[test]
+    fn a_file_can_be_read_in_parts() {
+        let folder = tempfile::tempdir().unwrap();
+        let file = folder.path().join("file");
+        fs::write(&file, "0123456789").unwrap();
+        let uri = files::uri(&file);
+        let read = |more| read(&params(&uri, more));
+        assert_eq!(read(json!({})).unwrap().data, "0123456789");
+        let part = read(json!({ "position": 3, "length": 4 })).unwrap();
+        assert_eq!((&*part.data, part.size), ("3456", Some(10)));
+        assert_eq!(read(json!({ "position": 99 })).unwrap().data, "");
+        assert!(read(json!({ "position": -1 })).is_err());
+
+        fs::write(&file, [0xFF, 0xD8, 0xFF, 0]).unwrap();
+        let image = read(json!({})).unwrap();
+        assert_eq!(image.encoding, ContentEncoding::Base64);
+        assert_eq!(image.content_type.as_deref(), Some("image/jpeg"));
+
+        let resolved = resolve(&params(&uri, json!({}))).unwrap();
+        assert_eq!(
+            (resolved.r#type, resolved.size),
+            (ResourceType::File, Some(4))
+        );
+        assert!(super::read(&params(&files::uri(folder.path()), json!({}))).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_leads_to_its_target() {
+        let folder = tempfile::tempdir().unwrap();
+        let real = files::real_path(folder.path()).unwrap().join("real");
+        fs::create_dir(&real).unwrap();
+        let link = folder.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let resolve = |more| resolve(&params(&files::uri(&link), more)).unwrap();
+        let target = resolve(json!({}));
+        assert_eq!(target.uri, files::uri(&real));
+        assert_eq!(target.r#type, ResourceType::Directory);
+        let itself = resolve(json!({ "followSymlinks": false }));
+        assert_eq!(itself.r#type, ResourceType::Symlink);
+        let entries = list(&params(&files::uri(folder.path()), json!({}))).unwrap();
+        assert!(entries.entries.iter().all(|it| it.r#type == "directory"));
+    }
+}

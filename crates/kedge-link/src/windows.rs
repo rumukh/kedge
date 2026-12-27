@@ -25,7 +25,7 @@ use windows_sys::Win32::{
         SECURITY_ATTRIBUTES, TOKEN_INFORMATION_CLASS, TOKEN_QUERY, TOKEN_USER, TokenElevationType,
         TokenElevationTypeFull, TokenUser,
     },
-    Storage::FileSystem::CreateDirectoryW,
+    Storage::FileSystem::{CreateDirectoryW, GetLogicalDrives},
     System::Threading::{GetCurrentProcess, OpenProcessToken},
 };
 
@@ -47,6 +47,12 @@ pub fn user() -> io::Result<String> {
     // SAFETY: That's what the answer starts with. Its pointer goes to the rest of `answer`, which
     // stays where it is until the end of this function.
     text(unsafe { (*answer.as_ptr().cast::<TOKEN_USER>()).User.Sid })
+}
+
+/// The letters of all drives. The first bit is `A`.
+pub fn drives() -> u32 {
+    // SAFETY: It has no requirements.
+    unsafe { GetLogicalDrives() }
 }
 
 /// Whether this process was started as administrator, and so can do more than other programs of

@@ -9,6 +9,7 @@
 //! | [`Welcome`], in the same place | What a client on another device may do, and where the device can be reached |
 //! | [`Resume`] in the parameters of `reconnect` | A restarted host doesn't know how much of a chat its client wanted. It would send thousands of turns |
 //! | [`DISPATCH`] | `dispatchAction` has no answer. After a lost connection, nobody knows whether a prompt arrived |
+//! | [`FIND_FILES`] | The files for `@` in a prompt. AHP's `completions` can't say that there's more to come |
 //! | [`USE_MODEL`] | AHP only has a model for each message, so a running agent can't be given another one |
 //! | [`HOST`], a channel | Signing in through the host, and the folders the user trusts |
 //! | [`SessionExtra`] in sessions | Whether the folder is trusted, which model is next, and why a session can't be opened |
@@ -149,6 +150,41 @@ pub const USE_MODEL: &str = "x-kedge/useModel";
 pub struct UseModel {
     pub channel: Uri,
     pub model: ModelSelection,
+}
+
+/// A request to [`HOST`] with [`FindFiles`], answered with [`FoundFiles`]. It's for `@` in a prompt.
+///
+/// Reading a large project takes a while, so the answer has what's known after a moment. If that
+/// isn't complete, ask the same again. With another question, the last one gets an empty answer at
+/// once, because nobody needs it any more.
+pub const FIND_FILES: &str = "x-kedge/findFiles";
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FindFiles {
+    pub channel: Uri,
+    pub folder: Uri,
+    /// A part of a name or of a path, or some of its letters. Without it, it's what's at the top.
+    pub text: String,
+    /// How many to return.
+    pub most: u32,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FoundFiles {
+    /// The best ones first.
+    pub files: Vec<FoundFile>,
+    /// If not, they may be old, or there may be better ones.
+    pub is_complete: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FoundFile {
+    /// From the folder on, with `/`.
+    pub path: String,
+    pub is_folder: bool,
 }
 
 /// How hard a model thinks. It's an ordinary setting of AHP: `configSchema` of the model has the

@@ -19,6 +19,8 @@ mod connection;
 mod content;
 mod customizations;
 mod devices;
+mod files;
+mod finder;
 mod history;
 mod host;
 mod hub;

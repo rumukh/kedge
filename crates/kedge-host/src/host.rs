@@ -10,7 +10,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-use ahp_types::commands::PathStyle;
 use async_trait::async_trait;
 use kedge_core::{
     agent::{Limits, ModelChoice, Setup},
@@ -35,6 +34,7 @@ use crate::{
     Parts, Protect, WarmUp,
     connection::Who,
     devices::Devices,
+    finder::Finder,
     hub::Hub,
     models, network,
     rpc::Fault,
@@ -61,6 +61,7 @@ pub struct Host {
     pub remembered: Remembered,
     /// The other devices that may connect.
     pub devices: Arc<Devices>,
+    pub finder: Finder,
     pub root: Root,
     pub about: About,
     pub models: Arc<dyn ModelProvider>,
@@ -134,6 +135,7 @@ impl Host {
             settings,
             remembered,
             devices: devices.into(),
+            finder: Finder::default(),
             models: parts.models,
             tools: Tools::new(parts.tools),
             warm_up: parts.warm_up,
@@ -170,10 +172,7 @@ impl Host {
             identity: self.identity.clone(),
             rights: who.rights(),
             home: home.map(|home| files::uri(&home)),
-            path_style: Some(match cfg!(windows) {
-                true => PathStyle::Windows,
-                false => PathStyle::Posix,
-            }),
+            path_style: Some(files::STYLE),
             device,
         }
     }

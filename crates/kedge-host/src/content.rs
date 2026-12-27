@@ -14,10 +14,11 @@ use kedge_core::{
     id::{ExecutionId, PromptId, SessionId},
     message::Part,
 };
+use kedge_link::devices::Rights;
 use kedge_store::Store;
 use uuid::Uuid;
 
-use crate::rpc::Fault;
+use crate::{files, rpc::Fault};
 
 const SCHEME: &str = "x-kedge-content:/";
 
@@ -133,24 +134,58 @@ impl Content {
 }
 
 /// Answers AHP's `resourceRead`. Blocks.
-pub fn read(store: &Store, params: &ResourceReadParams) -> Result<ResourceReadResult, Fault> {
+pub fn read(
+    store: &Store,
+    params: &ResourceReadParams,
+    rights: Rights,
+) -> Result<ResourceReadResult, Fault> {
     let Some(content) = Content::parse(&params.uri) else {
-        // Everyone who can connect may read files anyway, but this isn't what the host is for.
-        let message = "Kedge only gives out content that belongs to its sessions.";
+        if rights == Rights::Full {
+            return files::read(params);
+        }
+        let message = "This device may only see what belongs to a session.";
         return Err(Fault::new(code::PERMISSION_DENIED, message));
     };
     let (bytes, content_type) = content.read(store)?;
-    let limit = |number: Option<i64>, name: &str| match number.map(usize::try_from) {
-        None => Ok(None),
-        Some(Ok(number)) => Ok(Some(number)),
-        Some(Err(_)) => Err(Fault::invalid(format!("`{name}` can't be negative."))),
-    };
-    let start = limit(params.position, "position")?.unwrap_or(0);
-    let start = start.min(bytes.len());
-    let length = limit(params.length, "length")?.unwrap_or(usize::MAX);
-    let end = start.saturating_add(length).min(bytes.len());
-    let wanted = &bytes[start..end];
+    let size = bytes.len() as u64;
+    let (start, length) = Range::of(params)?.within(size);
+    // Both fit, because all of it is in the memory.
+    let wanted = &bytes[start as usize..][..length as usize];
+    Ok(answer(params, wanted, size, Some(content_type)))
+}
 
+/// The part that a client wants.
+pub struct Range {
+    start: u64,
+    length: u64,
+}
+
+impl Range {
+    pub fn of(params: &ResourceReadParams) -> Result<Self, Fault> {
+        let read = |number: Option<i64>, usual: u64, name: &str| {
+            let number = number.map_or(Ok(usual), u64::try_from);
+            number.map_err(|_| Fault::invalid(format!("`{name}` can't be negative.")))
+        };
+        Ok(Self {
+            start: read(params.position, 0, "position")?,
+            length: read(params.length, u64::MAX, "length")?,
+        })
+    }
+
+    /// Where it starts and how long it is, if there's so much of it.
+    pub fn within(&self, size: u64) -> (u64, u64) {
+        let start = self.start.min(size);
+        (start, self.length.min(size - start))
+    }
+}
+
+/// `wanted` is the part that the client wants, and `size` is how much there is.
+pub fn answer(
+    params: &ResourceReadParams,
+    wanted: &[u8],
+    size: u64,
+    content_type: Option<String>,
+) -> ResourceReadResult {
     let text = match params.encoding {
         Some(ContentEncoding::Base64) => None,
         _ => str::from_utf8(wanted).ok(),
@@ -160,13 +195,13 @@ pub fn read(store: &Store, params: &ResourceReadParams) -> Result<ResourceReadRe
         None => (BASE64_STANDARD.encode(wanted), ContentEncoding::Base64),
     };
     let is_range = params.position.is_some() || params.length.is_some();
-    let size = i64::try_from(bytes.len()).ok();
-    Ok(ResourceReadResult {
+    let size = i64::try_from(size).ok();
+    ResourceReadResult {
         data,
         encoding,
-        content_type: Some(content_type),
+        content_type,
         size: size.filter(|_| is_range),
-    })
+    }
 }
 
 /// The types of images that models can see, by how their files start.
