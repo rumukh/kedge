@@ -505,9 +505,7 @@ async fn sessions(app: &mut Driver) {
         .await;
 
     // The other one doesn't have to be open for this. Below the name of the project, it's the
-    // second one.
-    app.press("ctrl-k");
-    app.press("escape");
+    // second one, because the search is over.
     app.choose_in_menu(("session", 2_usize), 3).await;
     app.until_it("an archived session", |frame, cx| {
         state_of(frame, "Another name", cx).is_none()

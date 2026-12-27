@@ -109,11 +109,15 @@ impl List {
                     cx.notify();
                 }
             }),
-            cx.subscribe(&search, |this, _, event: &InputEvent, cx| match event {
-                InputEvent::Change => this.searched(cx),
-                InputEvent::PressEnter { .. } => this.open_chosen(cx),
-                _ => {}
-            }),
+            cx.subscribe_in(
+                &search,
+                window,
+                |this, _, event: &InputEvent, window, cx| match event {
+                    InputEvent::Change => this.searched(cx),
+                    InputEvent::PressEnter { .. } => this.open_chosen(window, cx),
+                    _ => {}
+                },
+            ),
         ];
         let clock = cx.spawn(async move |this, cx| {
             loop {
@@ -201,13 +205,15 @@ impl List {
         cx.notify();
     }
 
-    fn open_chosen(&mut self, cx: &mut Context<Self>) {
+    /// Whoever searches and presses Enter has found it.
+    fn open_chosen(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.arrange(cx);
         let mut sessions = self.rows.iter().filter_map(|row| match row {
             Row::Session(key) => Some(key.clone()),
             _ => None,
         });
         if let Some(key) = sessions.clone().nth(self.chosen).or(sessions.next_back()) {
+            self.end_search(window, cx);
             cx.emit(Wanted::Open(key));
         }
     }
@@ -532,8 +538,7 @@ impl List {
     ) -> impl IntoElement {
         let theme = cx.theme();
         let is_current = self.current.as_ref() == Some(&entry.key);
-        let position = self.sessions().position(|key| *key == entry.key);
-        let is_chosen = self.is_searching() && position == Some(self.chosen);
+        let is_chosen = self.is_searching() && self.sessions().nth(self.chosen) == Some(&entry.key);
         let has_menu = self.menu.as_ref().is_some_and(|menu| menu.key == entry.key);
         let is_news = entry.state == State::New || entry.state == State::Failed && !entry.is_read;
         let is_quiet = entry.is_archived || entry.state == State::Damaged;

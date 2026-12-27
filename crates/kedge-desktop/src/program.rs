@@ -69,7 +69,7 @@ fn host_program() -> PathBuf {
 }
 
 /// Without a log, the app works all the same.
-fn start_log(folder: &Path) {
+pub fn start_log(folder: &Path) {
     let path = folder.join("desktop.log");
     let _ = fs::create_dir_all(folder);
     if fs::metadata(&path).is_ok_and(|log| log.len() > LARGEST_LOG) {

@@ -14,12 +14,15 @@ use gpui_kit::{
     AnyWindowHandle, App, AsyncApp, ElementId, Entity, Focusable as _, Window,
     test::TestWindowExt as _,
 };
-use kedge_desktop::view::{
-    app::{self, Running, Start},
-    frame::Frame,
-    hosts::Hosts,
-    list::List,
-    pane::Pane,
+use kedge_desktop::{
+    program,
+    view::{
+        app::{self, Running, Start},
+        frame::Frame,
+        hosts::Hosts,
+        list::List,
+        pane::Pane,
+    },
 };
 use kedge_link::{client::HostProgram, place::Place};
 
@@ -104,8 +107,16 @@ impl Drop for Part {
 /// Runs the app in this process while somebody does something with it.
 pub fn play(part: impl AsyncFnOnce(&mut Driver) + 'static) {
     desktop::assert_hidden();
-    panic::set_hook(Box::new(|problem| {
-        eprintln!("{problem}");
+    let place = Place::from_env().unwrap();
+    program::start_log(&place.logs());
+    let log = place.logs().join("desktop.log");
+    panic::set_hook(Box::new(move |problem| {
+        eprintln!("{problem}\n----- the end of the app's log -----");
+        let log = std::fs::read_to_string(&log).unwrap_or_default();
+        let lines: Vec<&str> = log.lines().collect();
+        for line in &lines[lines.len().saturating_sub(30)..] {
+            eprintln!("{line}");
+        }
         std::process::exit(101);
     }));
     let host = HostProgram {
@@ -113,7 +124,7 @@ pub fn play(part: impl AsyncFnOnce(&mut Driver) + 'static) {
         arguments: Vec::new(),
     };
     let start = Start {
-        place: Place::from_env().unwrap(),
+        place,
         host: Some(host),
         is_test: true,
     };

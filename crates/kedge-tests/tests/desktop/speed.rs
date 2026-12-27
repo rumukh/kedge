@@ -44,6 +44,12 @@ const LARGE: usize = 800;
 const COUNT: u128 = 300;
 const ORDINARY: u128 = 40;
 
+/// For a quick look, `KEDGE_LARGE=20` makes the largest session smaller.
+fn large() -> usize {
+    let large = env::var("KEDGE_LARGE").ok();
+    large.map_or(LARGE, |large| large.parse().unwrap())
+}
+
 pub fn measure() {
     let copilot = Copilot::new();
     let rig = Rig::with_copilot(copilot.home());
@@ -131,7 +137,7 @@ fn write_session(copilot: &Copilot, rig: &Rig, number: u128) {
             &mut log,
             400,
             50,
-            &line.repeat(LARGE * 1_000_000 / 20_000 / line.len()),
+            &line.repeat(large() * 1_000_000 / 20_000 / line.len()),
         ),
         _ if number > COUNT - ORDINARY => write_turns(&mut log, 30, 12, &line.repeat(60)),
         _ => write_turns(&mut log, 2, 1, line),
