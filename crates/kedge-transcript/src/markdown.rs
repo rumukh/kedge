@@ -26,6 +26,7 @@ mod lines;
 pub mod prompt;
 mod unfinished;
 
+pub use build::breadth;
 use lines::Start;
 
 #[derive(Clone, Debug, PartialEq)]

@@ -52,6 +52,7 @@ pub enum Source {
     /// The content of an image file.
     File(Bytes),
     /// What Windows calls a device-independent bitmap: a BMP file without its first 14 bytes.
+    #[cfg_attr(not(windows), allow(dead_code))]
     Bitmap(Bytes),
 }
 

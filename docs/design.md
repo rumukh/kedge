@@ -72,7 +72,7 @@ A native agent harness that can extend itself while it runs, including its own U
 | `kedge-host` | The host program: runs the loop and serves clients over AHP |
 | `kedge-cli` | `kedge`, a small command-line client |
 | `kedge-desktop` | The desktop app: the window with sessions, conversation and prompt. Its view only exists on Windows so far |
-| `kedge-editor` | The prompt editor of the desktop app. Its view only exists on Windows so far |
+| `kedge-editor` | The prompt editor of the desktop app |
 | `kedge-highlight` | Colours code, line by line. For the transcript and the prompt editor |
 | `kedge-transcript` | Everything that shows a conversation in the desktop app |
 | `kedge-tests` | Tests of the whole with real processes, a scripted model and harmless tools |
@@ -330,21 +330,29 @@ Still missing: moving selected text with the mouse, going through the text with 
 
 ### Transcript
 
-It gets the state of a chat and says what the user wants, such as an approval. It never does anything itself. Everything that decides something is plain Rust that needs no window, so it's tested on every system. The view only draws. For now, only Windows has it, because GPUI needs a crate under MPL-2.0 on other systems.
+It gets the state of a chat and says what the user wants, such as an approval. It never does anything itself. Everything that decides something is plain Rust that needs no window, so it's tested on every system. The view only draws.
 
 - **Rows.** Each paragraph, call or piece of code is a row, and long ones are split. A row is measured when it becomes visible, and drawn again only when it changes or moves. The app must not put the transcript into a cached view, or GPUI would draw all rows again for each change.
 - **Nothing moves while somebody reads.** The first visible row stays where it is, whatever changes above or below it. Only at the end, the view follows what's new, and only the user can bring it back there. The place can be saved. It names the turn, the part and the row, so it's still right after a restart, also if older turns have to be loaded first.
 - **Long chats.** An update only looks at the end of a growing reply. While one streams, an update takes 2 ms of the UI thread, and 3.5 ms at p99, whether the reply has 10 KB or 200 KB. With 3,000 loaded turns, switching to another open session takes 2 ms, and opening a prepared one 17 ms. A document can be prepared on another thread, and it's freed on one, because each of the two would take longer than a frame. `cargo run --release -p kedge-transcript --example transcript-speed` measures this without a window, so the graphics card and the screen come on top.
 - **Calm.** A call is one line. From three steps on, they become a group, which still shows what's running and the last failures.
 - **Prompts look as in the editor.** Their markup is still there, but quiet. People paste logs and scripts, and as finished Markdown, `__init__` would lose its lines and a comment would become a title.
-- **Text can't deceive.** Characters that are invisible or change the direction of writing become marks such as `[U+202E]`. If the text of a link looks like another address than the one it leads to, the real one is next to it. Pictures from the web aren't loaded, and no link opens a file on another computer, because that would tell it who the user is.
+- **Text can't deceive.** Characters that are invisible or change the direction of writing become marks such as `[U+202E]`. If the text of a link looks like another address than the one it leads to, the real one is next to it. Pictures from the web aren't loaded, and no link opens a file on another computer, because that would tell it who the user is. If Kedge quotes somebody in a sentence, such as the author of an extension, their words look different up to the end of the quote.
 - **Lines are what they look like.** PowerShell takes a lone carriage return as the end of a line, and bash doesn't. So it's shown as a new line with a mark. Where a long line of code goes on in the next row of the screen, there's a small hook beside it. Otherwise, the rest of a comment could look like a command.
-- **Approvals don't happen by accident.** A question shows everything that would happen, uncut, and an edit shows every difference, also if both texts look the same. Code in it has no colours, because they could say that something is a comment although it runs. The buttons count once every part of it was visible, and after they were at the same place in the window for 0.9 seconds with nothing above them. With the keyboard, "Deny" comes first. A key of the app only answers the question that's marked, or the only one on the screen. A test lets a chat and its user do anything at random, and has its own idea of what the user has seen.
-- **What an extension wants is always visible.** If an agent publishes one that needs new privileges, the question lists them and says what they add up to. What the author says about them is a quote, so nobody takes it for something that Kedge says. The call still shows it later.
+- **Approvals don't happen by accident.** A question shows everything that would happen, uncut, and an edit shows every difference, also if both texts look the same. Code in it has no colours, because they could say that something is a comment although it runs. The buttons count once every part of it was visible, and after they were at the same place in the window for 0.9 seconds with nothing above them. If something in it changes, only that has to be seen again. With the keyboard, "Deny" comes first. A key of the app only answers the question that's marked, or the only one on the screen. A test lets a chat and its user do anything at random, and has its own idea of what the user has seen.
+- **What an extension wants is always visible.** If an agent publishes one that needs new privileges, the question lists them and says what they add up to. What the author says about them is a quote, so nobody takes it for something that Kedge says. For a new version, it also says what's different from the one before. The same for its code is one click away, because most people can't read that. The call still shows all of it later.
 - **Selections** go across everything, also beyond what's visible. They copy the Markdown as it was written, or just the text if it's a part of one paragraph.
 - **Extensions.** An open call consists of parts, such as a command, a diff or an output. What an extension draws will be one more kind of part.
 
 Highlighting is our own, too. It goes line by line and needs only a few bytes from the line before, so only what has changed is looked at again. It knows less about each language than a grammar would, but it takes about a microsecond per line, never stops at broken code, and has no dependencies.
+
+### Previews on Linux and macOS
+
+The transcript and the prompt editor are the same there as on Windows, with the usual keys of macOS. CI builds them and runs their tests. The window around them is still missing there, so nobody works with them yet.
+
+- **What's missing in the editor.** GPUI's clipboard has no formatted text there. If another program is slow to say what was copied from it, the window waits. GPUI doesn't say which keys are held either. So if Enter has just opened a session, the editor may ignore the next one, because it could be the same.
+- **Licences.** GPUI brings two crates under MPL-2.0, and the owner has agreed to both. `option-ext` becomes a part of the program, and `cbindgen` only runs while GPUI is built for macOS. MPL-2.0 is about their own files only.
+- **A known vulnerability** on Linux, [RUSTSEC-2026-0724](https://rustsec.org/advisories/RUSTSEC-2026-0724.html): another program of the same user can cut Kedge off from D-Bus. Then file dialogs, opening links and screen readers stop working until Kedge starts again. GPUI needs `zbus` 5, and only version 6.9 has the fix. The exception in `deny.toml` has to go with the first GPUI that uses that.
 
 ## Importing Copilot sessions
 
