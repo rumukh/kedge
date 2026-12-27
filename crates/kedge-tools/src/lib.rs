@@ -1,7 +1,10 @@
 //! What an agent can do: run commands, and read and change files. What extensions add has a tool of
 //! its own, see `kedge-extensions`.
 
-use std::{path::PathBuf, sync::Arc};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use kedge_core::{
     message::Part,
@@ -30,13 +33,14 @@ pub use access::{Access, Ended, Program, Reach};
 use edit::{Edit, Write};
 use files::Permit;
 use read::Read;
-use shell::Shell;
+use shell::{OwnPrograms, Shell};
 use trust::CurrentSettings;
 
 /// All the tools of an agent. One set is enough for all sessions.
 pub struct Tools {
     shell: Arc<Shell>,
     all: Arc<[Arc<dyn Tool>]>,
+    own_programs: OwnPrograms,
     own_settings: Arc<CurrentSettings>,
 }
 
@@ -47,8 +51,19 @@ impl Tools {
     ///
     /// Fails if there's no shell.
     pub fn new(own_settings: Vec<PathBuf>) -> Result<Self, String> {
+        Self::with_programs(own_settings, None)
+    }
+
+    /// The same, but commands also find the programs in a folder. It comes last in `PATH`, so they're
+    /// only for computers that don't have them. If the folder isn't there, everything else works.
+    pub fn with_programs(
+        own_settings: Vec<PathBuf>,
+        folder: Option<&Path>,
+    ) -> Result<Self, String> {
         let own_settings = Arc::new(CurrentSettings::new(own_settings));
-        let shell = Arc::new(Shell::new(own_settings.clone())?);
+        let own_programs = OwnPrograms::new(folder);
+        let shell = Shell::new(own_programs.clone(), own_settings.clone())?;
+        let shell = Arc::new(shell);
         let all: [Arc<dyn Tool>; 4] = [
             shell.clone(),
             Arc::new(Read::new()),
@@ -58,6 +73,7 @@ impl Tools {
         Ok(Self {
             shell,
             all: all.into(),
+            own_programs,
             own_settings,
         })
     }
@@ -71,9 +87,9 @@ impl Tools {
         self.own_settings.replace(own_settings);
     }
 
-    /// For the code of extensions. The same own settings count for it.
+    /// For the code of extensions. The same own settings and programs count for it.
     pub fn access(&self) -> Access {
-        Access::new(self.own_settings.clone())
+        Access::new(self.own_settings.clone(), &self.own_programs)
     }
 
     /// The shell that commands are written for, in words for a model: `bash on Linux`.
@@ -197,6 +213,7 @@ mod tests {
         let place = Workplace {
             session: SessionId::new(),
             folder: folder.into(),
+            scratch: folder.join("scratch"),
             trusted: true,
             state: None,
         };

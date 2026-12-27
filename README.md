@@ -29,7 +29,7 @@ cargo build
 cargo test
 ```
 
-The program that checks and compiles extensions has a workspace of its own. `cargo test` builds it when it needs it. To build it yourself, run `cargo build` in `crates/kedge-builder`.
+The program that checks and compiles extensions has a workspace of its own. `cargo test` builds it when it needs it. To build it yourself, run `cargo build` in `crates/kedge-builder`. The tests also download [ripgrep](https://github.com/BurntSushi/ripgrep) once, which Kedge ships.
 
 ## The desktop app
 

@@ -79,8 +79,9 @@ New-Variable __kedge -Option Constant -Value @{
         $__kedge.worked = $false
     }
 
-    # Writes an exit code, if it's known, then the current folder and all environment variables.
-    # A loop over the variables would take several milliseconds.
+    # Writes an exit code, if it's known, then the current folder and all environment variables. A `!`
+    # behind the code means that it's about PowerShell itself, and not from a program. A loop over the
+    # variables would take several milliseconds.
     report = {
         param($out, $code)
         $all = [Environment]::GetEnvironmentVariables()
@@ -156,5 +157,5 @@ if ($__kedge.command) { . $__kedge.run }
     elseif ($LASTEXITCODE) { $LASTEXITCODE }
     # For Windows PowerShell, a program has failed as soon as it writes to a redirected `2>`.
     elseif ($PSVersionTable.PSVersion.Major -lt 6 -and $Error.Count -and $Error[0].FullyQualifiedErrorId -like 'NativeCommandError*') { 0 }
-    else { 1 }
+    else { '1!' }
 )
