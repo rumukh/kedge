@@ -463,8 +463,12 @@ pub async fn wait(
             match event {
                 Some(Event::Connected {
                     restarted: true, ..
-                }) => screen.note("The host was restarted."),
+                }) => {
+                    progress.other_output_was_shown();
+                    screen.note("The host was restarted.");
+                }
                 Some(Event::Unavailable { channel, problem }) if channel == talk.chat => {
+                    progress.other_output_was_shown();
                     screen.note(&format!("! {problem}"));
                 }
                 _ => {}

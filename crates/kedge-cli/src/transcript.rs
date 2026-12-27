@@ -51,6 +51,8 @@ pub struct Progress {
     /// The text that may still go on.
     in_text: Option<String>,
     activity: Option<String>,
+    /// The call whose title or command lines are the last transcript output.
+    last_call: Option<String>,
     /// The call that the last question was about.
     asked: Option<String>,
 }
@@ -98,6 +100,11 @@ impl Progress {
         self.asked = None;
     }
 
+    /// Forgets the last call line when another part of the client writes to the same screen.
+    pub fn other_output_was_shown(&mut self) {
+        self.last_call = None;
+    }
+
     /// Shows what's new.
     pub fn follow(&mut self, chat: &ChatState, screen: &mut dyn Screen) {
         let ended = chat.turns.iter().map(|turn| View {
@@ -134,6 +141,7 @@ impl Progress {
             self.activity.clone_from(&chat.activity);
             if let Some(activity) = &chat.activity {
                 self.end_text(screen);
+                self.last_call = None;
                 screen.note(activity);
             }
         }
@@ -142,6 +150,7 @@ impl Progress {
             && self.asked.as_ref() != Some(&question.call)
         {
             self.end_text(screen);
+            self.last_call = None;
             let (lines, is_all) = question.describe();
             lines.iter().for_each(|line| screen.note(line));
             if !is_all {
@@ -156,6 +165,7 @@ impl Progress {
     fn show(&mut self, turn: &View, screen: &mut dyn Screen) {
         if self.turn != turn.id {
             self.end_text(screen);
+            self.last_call = None;
             self.turn = turn.id.to_owned();
             self.parts.clear();
             self.end = None;
@@ -167,6 +177,7 @@ impl Progress {
         let same = same.take_while(|(shown, id)| shown.id == **id).count();
         if same < self.parts.len() {
             self.end_text(screen);
+            self.last_call = None;
             screen.note("The reply broke off. The model starts again.");
             self.parts.truncate(same);
         }
@@ -182,6 +193,7 @@ impl Progress {
             self.end_text(screen);
         }
         if turn.end == Some(TurnState::Cancelled) && self.end != turn.end {
+            self.last_call = None;
             screen.note("Stopped.");
         }
         self.end = turn.end;
@@ -199,6 +211,7 @@ impl Progress {
             ResponsePart::Markdown(text) => {
                 let new = text.content.get(before..).unwrap_or_default();
                 if !new.is_empty() {
+                    self.last_call = None;
                     screen.say(new);
                     self.in_text = Some(text.id.clone());
                 }
@@ -212,17 +225,19 @@ impl Progress {
                 if before < stage as usize {
                     self.end_text(screen);
                     let is_new = before < Stage::Known as usize;
-                    describe(&call.tool_call, stage, is_new, screen);
+                    describe(&call.tool_call, stage, is_new, &mut self.last_call, screen);
                 }
                 stage as usize
             }
             ResponsePart::SystemNotification(note) if before == 0 => {
                 self.end_text(screen);
+                self.last_call = None;
                 screen.note(note.content.as_text());
                 1
             }
             ResponsePart::Error(error) if before == 0 => {
                 self.end_text(screen);
+                self.last_call = None;
                 screen.note(&format!("The turn has failed: {}", error.error.message));
                 1
             }
@@ -230,6 +245,7 @@ impl Progress {
             ResponsePart::Reasoning(thinking) if before == 0 => match thinking.duration {
                 Some(time) if time >= QUICK => {
                     self.end_text(screen);
+                    self.last_call = None;
                     screen.note(&format!("Thought for {}.", duration(time)));
                     1
                 }
@@ -427,8 +443,16 @@ impl Stage {
     }
 }
 
-fn describe(call: &ToolCallState, stage: Stage, is_new: bool, screen: &mut dyn Screen) {
+fn describe(
+    call: &ToolCallState,
+    stage: Stage,
+    is_new: bool,
+    last_call: &mut Option<String>,
+    screen: &mut dyn Screen,
+) {
     let title = title(call);
+    let id = call_id(call);
+    let was_last = last_call.as_deref() == Some(id);
     // When the call was already shown, its ending only needs a short name.
     let ended = if is_new {
         title.to_owned()
@@ -436,8 +460,12 @@ fn describe(call: &ToolCallState, stage: Stage, is_new: bool, screen: &mut dyn S
         short_title(title)
     };
     match (stage, call) {
-        (Stage::Running, _) if is_new => screen.note(&format!("- {title}")),
+        (Stage::Running, _) if is_new => show_call(call, last_call, screen),
         (Stage::Ended, ToolCallState::Completed(done)) => {
+            if is_new {
+                show_call(call, last_call, screen);
+            }
+            let ends_with_it = was_last || is_new;
             let extra: CallExtra = extension::from_meta(done.meta.as_ref()).unwrap_or_default();
             let time = extra.duration.unwrap_or_default();
             let how = match (extra.end, done.success) {
@@ -448,20 +476,26 @@ fn describe(call: &ToolCallState, stage: Stage, is_new: bool, screen: &mut dyn S
                 (None, false) => "has failed",
             };
             if done.success {
-                if is_new {
-                    screen.note(&format!("- {title}"));
-                }
-                // The line above has just shown the whole title, if it was the first time.
                 if time >= QUICK {
-                    screen.note(&format!(
-                        "  {} {how} after {}.",
-                        short_title(title),
-                        duration(time)
-                    ));
+                    if ends_with_it {
+                        screen.note(&format!("  It {how} after {}.", duration(time)));
+                    } else {
+                        screen.note(&format!(
+                            "  {} {how} after {}.",
+                            short_title(title),
+                            duration(time)
+                        ));
+                    }
+                    *last_call = None;
                 }
                 return;
             }
-            screen.note(&format!("- {ended} {how}."));
+            if ends_with_it {
+                screen.note(&format!("  It {how}."));
+            } else {
+                screen.note(&format!("- {ended} {how}."));
+            }
+            *last_call = None;
             // In the other cases, what the model gets to read only says the same again.
             if matches!(extra.end, None | Some(CallEnding::NotRun)) {
                 for line in last_lines(done.content.as_deref().unwrap_or_default()) {
@@ -470,14 +504,60 @@ fn describe(call: &ToolCallState, stage: Stage, is_new: bool, screen: &mut dyn S
             }
         }
         (Stage::Ended, ToolCallState::Cancelled(gone)) => {
+            if is_new {
+                show_call(call, last_call, screen);
+            }
             let how = match gone.reason {
                 ToolCallCancellationReason::Skipped => "was skipped",
                 _ => "wasn't allowed",
             };
-            screen.note(&format!("- {ended} {how}."));
+            if was_last || is_new {
+                screen.note(&format!("  It {how}."));
+            } else {
+                screen.note(&format!("- {ended} {how}."));
+            }
+            *last_call = None;
         }
         _ => {}
     }
+}
+
+fn show_call(call: &ToolCallState, last_call: &mut Option<String>, screen: &mut dyn Screen) {
+    screen.note(&format!("- {}", title(call)));
+    for line in command_lines(call) {
+        screen.note(&format!("    {line}"));
+    }
+    *last_call = Some(call_id(call).to_owned());
+}
+
+/// A few more lines from a call's command, when its inline JSON input is available.
+fn command_lines(call: &ToolCallState) -> Vec<String> {
+    let input = match call {
+        ToolCallState::PendingConfirmation(call) => call.tool_input.as_ref(),
+        ToolCallState::Running(call) => call.tool_input.as_ref(),
+        ToolCallState::AuthRequired(call) => call.tool_input.as_ref(),
+        ToolCallState::PendingResultConfirmation(call) => call.tool_input.as_ref(),
+        ToolCallState::Completed(call) => call.tool_input.as_ref(),
+        ToolCallState::Cancelled(call) => call.tool_input.as_ref(),
+        _ => None,
+    };
+    let Some(ToolInput::Inline(input)) = input else {
+        return Vec::new();
+    };
+    let Ok(Value::Object(arguments)) = serde_json::from_str(input) else {
+        return Vec::new();
+    };
+    let Some(command) = arguments.get("command").and_then(Value::as_str) else {
+        return Vec::new();
+    };
+    let command = command.replace("\r\n", "\n").replace('\r', "\n");
+    let mut lines = command.lines().filter(|line| !line.trim().is_empty());
+    lines.next(); // The title already stands for the first non-empty command line.
+    let mut shown: Vec<String> = lines.by_ref().take(6).map(str::to_owned).collect();
+    if lines.next().is_some() {
+        shown.push("…".into());
+    }
+    shown
 }
 
 /// A title for a line that comes after the call was shown: at most 60 characters, the last one
@@ -644,7 +724,7 @@ mod tests {
             ),
         ];
         // An older text doesn't disturb the one that's being written.
-        let expected = "> prompt 1\nLet me see.\n\n[- Run it]\n[- Run it has failed.]\n[  | a]\n\
+        let expected = "> prompt 1\nLet me see.\n\n[- Run it]\n[  It has failed.]\n[  | a]\n\
                         [  | b]\nDone.\n\n> prompt 2\n";
         let mut paper = Paper::default();
         let mut progress = Progress::default();
@@ -659,7 +739,7 @@ mod tests {
         let mut progress = Progress::default();
         progress.follow(&steps[1], &mut paper);
         progress.follow(steps.last().unwrap(), &mut paper);
-        assert_eq!(paper.0, expected.replace("[- Run it]\n", ""));
+        assert_eq!(paper.0, expected);
     }
 
     fn long_call(status: &str, title: &str, millis: i64, success: bool) -> Value {
@@ -677,12 +757,117 @@ mod tests {
         } })
     }
 
+    fn running_with_input(input: Value) -> Value {
+        let mut call = call("running");
+        call["toolCall"]["toolInput"] = input;
+        call
+    }
+
+    #[test]
+    fn a_running_command_shows_six_nonempty_continuation_lines() {
+        let call = running_with_input(json!({
+            "command": "cd C:\\some\\folder ...\r\ncargo fmt --all\r\n\r\ncargo test -p kedge-cli\rthird\rfourth\r\nfifth\nsixth\nseventh"
+        }).to_string().into());
+        let active = turn("1", "", json!([call]));
+        let mut paper = Paper::default();
+        Progress::default().follow(&chat(json!([]), active), &mut paper);
+        assert_eq!(
+            paper.0,
+            "> prompt 1\n[- Run it]\n[    cargo fmt --all]\n[    cargo test -p kedge-cli]\n[    third]\n[    fourth]\n[    fifth]\n[    sixth]\n[    …]\n"
+        );
+    }
+
+    #[test]
+    fn a_running_command_doesnt_load_long_or_noncommand_input() {
+        for input in [
+            json!({ "uri": "file:///large-input", "sizeHint": 100_000 }),
+            json!({ "command": "just one line" }).to_string().into(),
+            json!({ "other": "first\\nsecond" }).to_string().into(),
+        ] {
+            let call = running_with_input(input);
+            let active = turn("1", "", json!([call]));
+            let mut paper = Paper::default();
+            Progress::default().follow(&chat(json!([]), active), &mut paper);
+            assert_eq!(paper.0, "> prompt 1\n[- Run it]\n");
+        }
+    }
+
+    #[test]
+    fn a_leading_blank_doesnt_repeat_the_first_command_line() {
+        let mut call = running_with_input(
+            json!({ "command": "\ncd C:\\some\\folder ...\ncargo fmt --all" })
+                .to_string()
+                .into(),
+        );
+        call["toolCall"]["invocationMessage"] = "Run cd C:\\some\\folder ...".into();
+        let active = turn("1", "", json!([call]));
+        let mut paper = Paper::default();
+        Progress::default().follow(&chat(json!([]), active), &mut paper);
+        assert_eq!(
+            paper.0,
+            "> prompt 1\n[- Run cd C:\\some\\folder ...]\n[    cargo fmt --all]\n"
+        );
+    }
+
+    #[test]
+    fn show_includes_the_command_when_a_call_is_already_completed() {
+        let mut call = call("completed");
+        call["toolCall"]["toolInput"] = json!({
+            "command": "cd C:\\some\\folder ...\ncargo fmt --all\n\ncargo test -p kedge-cli"
+        })
+        .to_string()
+        .into();
+        let turn: Turn = serde_json::from_value(turn("1", "complete", json!([call]))).unwrap();
+        let mut paper = Paper::default();
+        show_turn(&turn, &mut paper);
+        assert_eq!(
+            paper.0,
+            "> prompt 1\n[- Run it]\n[    cargo fmt --all]\n[    cargo test -p kedge-cli]\n[  It has failed.]\n[  | a]\n[  | b]\n"
+        );
+    }
+
+    #[test]
+    fn a_new_quick_completion_has_no_ending_line() {
+        let quick = turn(
+            "1",
+            "complete",
+            json!([long_call("completed", "Run quick", 1_000, true)]),
+        );
+        let turn: Turn = serde_json::from_value(quick).unwrap();
+        let mut paper = Paper::default();
+        show_turn(&turn, &mut paper);
+        assert_eq!(paper.0, "> prompt 1\n[- Run quick]\n");
+    }
+
+    #[test]
+    fn a_call_uses_it_only_if_it_was_the_last_transcript_output() {
+        let first = call("running");
+        let mut second = call("running");
+        second["toolCall"]["toolCallId"] = "y".into();
+        second["toolCall"]["invocationMessage"] = "Run next".into();
+        let mut paper = Paper::default();
+        let mut progress = Progress::default();
+        progress.follow(
+            &chat(
+                json!([]),
+                turn("1", "", json!([first.clone(), second.clone()])),
+            ),
+            &mut paper,
+        );
+        progress.follow(
+            &chat(json!([]), turn("1", "", json!([call("completed"), second]))),
+            &mut paper,
+        );
+        assert_eq!(
+            paper.0,
+            "> prompt 1\n[- Run it]\n[- Run next]\n[- Run it has failed.]\n[  | a]\n[  | b]\n"
+        );
+    }
+
     #[test]
     fn a_title_is_cut_only_on_a_line_after_it_was_shown() {
         let title = format!("{} tail", "x".repeat(70));
-        let short = format!("{}…", "x".repeat(59));
-
-        // Shown when it started, then it's slow and done: the second line has the short title.
+        // Shown when it started, then it's slow and done: the ending refers to it as "It".
         let mut paper = Paper::default();
         let mut progress = Progress::default();
         let start = turn("1", "", json!([long_call("running", &title, 0, false)]));
@@ -693,7 +878,7 @@ mod tests {
             json!([long_call("completed", &title, 65_000, true)]),
         );
         progress.follow(&chat(json!([]), end), &mut paper);
-        let expected = format!("> prompt 1\n[- {title}]\n[  {short} is done after 1 min 5 s.]\n");
+        let expected = format!("> prompt 1\n[- {title}]\n[  It is done after 1 min 5 s.]\n");
         assert_eq!(paper.0, expected);
 
         // Shown when it started, then it fails: the same.
@@ -707,11 +892,10 @@ mod tests {
             json!([long_call("completed", &title, 1_000, false)]),
         );
         progress.follow(&chat(json!([]), end), &mut paper);
-        let expected =
-            format!("> prompt 1\n[- {title}]\n[- {short} has failed.]\n[  | a]\n[  | b]\n");
+        let expected = format!("> prompt 1\n[- {title}]\n[  It has failed.]\n[  | a]\n[  | b]\n");
         assert_eq!(paper.0, expected);
 
-        // Seen for the first time when it has already failed: the whole title.
+        // Seen for the first time when it has already failed: title, then its ending.
         let mut paper = Paper::default();
         let mut progress = Progress::default();
         let only = turn(
@@ -720,7 +904,7 @@ mod tests {
             json!([long_call("completed", &title, 1_000, false)]),
         );
         progress.follow(&chat(json!([]), only), &mut paper);
-        let expected = format!("> prompt 1\n[- {title} has failed.]\n[  | a]\n[  | b]\n");
+        let expected = format!("> prompt 1\n[- {title}]\n[  It has failed.]\n[  | a]\n[  | b]\n");
         assert_eq!(paper.0, expected);
 
         // Seen for the first time when it's done after a while: the line after the first is short.
@@ -732,7 +916,7 @@ mod tests {
             json!([long_call("completed", &title, 65_000, true)]),
         );
         progress.follow(&chat(json!([]), only), &mut paper);
-        let expected = format!("> prompt 1\n[- {title}]\n[  {short} is done after 1 min 5 s.]\n");
+        let expected = format!("> prompt 1\n[- {title}]\n[  It is done after 1 min 5 s.]\n");
         assert_eq!(paper.0, expected);
     }
 

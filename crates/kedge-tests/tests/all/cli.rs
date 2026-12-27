@@ -312,7 +312,10 @@ fn questions_are_answered_from_anywhere() {
     assert_eq!(denied, "Refused: Write a.txt\n");
     fine(&rig, &["wait", &session]);
     let shown = fine(&rig, &["show", &session]);
-    assert!(shown.contains("- Write a.txt wasn't allowed."), "{shown}");
+    assert!(
+        shown.contains("- Write a.txt\n  It wasn't allowed."),
+        "{shown}"
+    );
     assert!(!file.exists());
     let nothing = kedge(&rig, &["approve", &session, "--call", call]);
     assert_eq!(nothing.code, 1, "nothing to approve");
@@ -445,7 +448,7 @@ fn exit_codes_say_how_it_ended() {
     let first = end(first);
     assert_eq!(first.code, 5, "{first:?}");
     assert!(
-        first.err.ends_with("- Run long was ended.\nStopped.\n"),
+        first.err.ends_with("  It was ended.\nStopped.\n"),
         "{first:?}"
     );
     assert_eq!(end(next).code, 6);
