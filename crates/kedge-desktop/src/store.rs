@@ -17,6 +17,7 @@ use ahp_types::{common::Uri, state::ModelSelection};
 use bytes::Bytes;
 use kedge_core::{blob::BlobId, id::PromptId};
 use kedge_editor::{Draft, Image};
+use kedge_panels::area::Tabs;
 use kedge_transcript::document::Position;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tokio::sync::{oneshot, watch};
@@ -43,6 +44,7 @@ const MOST_PLACES: usize = 300;
 pub struct State {
     pub window: Option<Place>,
     pub list: List,
+    pub panels: Panels,
     /// The session that was on the screen, and its chat.
     pub shown: Option<(SessionKey, Uri)>,
     /// The skills that agents had in a folder, for a session that doesn't exist yet. The latest
@@ -81,6 +83,25 @@ impl Default for List {
             width: 280.0,
             by: By::default(),
             closed: Vec::new(),
+        }
+    }
+}
+
+/// The place for panels of extensions, next to the session.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Panels {
+    pub is_open: bool,
+    pub width: f32,
+    pub tabs: Tabs,
+}
+
+impl Default for Panels {
+    fn default() -> Self {
+        Self {
+            is_open: false,
+            width: 380.0,
+            tabs: Tabs::default(),
         }
     }
 }

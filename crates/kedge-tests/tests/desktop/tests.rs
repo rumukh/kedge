@@ -22,6 +22,7 @@ use crate::{
     copilot::Copilot,
     desktop,
     driver::{Driver, Part as Process, Test, play as play_with},
+    extensions,
     rig::{Rig, calls},
     screen, speed, windows,
 };
@@ -65,6 +66,10 @@ pub const ALL: &[Test] = &[
         before.kill();
         Process::start(&rig, "crash/after").finish();
     }),
+    (
+        "a_panel_of_an_extension_comes_and_works",
+        extensions::a_panel_comes_and_works,
+    ),
     ("the_host_can_be_restarted", || {
         let rig = Rig::with_host();
         let part = Process::start(&rig, "host");
@@ -151,7 +156,7 @@ pub fn play(part: &str) {
         "look" => play_with(look_at_copilot),
         "live/before" => play_with(live_before),
         "live/after" => play_with(live_after),
-        _ => panic!("nobody knows the part {part}"),
+        part => extensions::play(part),
     }
 }
 
@@ -179,7 +184,7 @@ fn release(id: &str) {
 }
 
 /// The first session, in a trusted folder.
-async fn start(app: &mut Driver) {
+pub async fn start(app: &mut Driver) {
     app.until_pane("page for the first session", |pane, _| pane.is_new())
         .await;
     app.write(&project());

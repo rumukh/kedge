@@ -29,6 +29,7 @@ use kedge_link::{
     },
 };
 use kedge_transcript::{
+    document::Row,
     link::Target,
     parts::{Entry, Sheet},
     safe,
@@ -150,6 +151,13 @@ impl Panel {
         &self.channel
     }
 
+    /// What the user sees of it.
+    pub fn rows(&self) -> Vec<Row> {
+        self.sheet
+            .as_ref()
+            .map_or_else(Vec::new, |sheet| sheet.rows())
+    }
+
     pub fn shown(&self) -> &Shown {
         &self.shown
     }
@@ -216,7 +224,11 @@ impl Panel {
             if sheet.is_complete() || self.fields.len() > MOST_FIELDS {
                 self.fields.retain(|id, _| sheet.control(id).is_some());
             }
-            if self.menu.as_ref().is_some_and(|menu| sheet.control(&menu.id).is_none()) {
+            if self
+                .menu
+                .as_ref()
+                .is_some_and(|menu| sheet.control(&menu.id).is_none())
+            {
                 self.menu = None;
             }
             self.sheet = Some(sheet);
@@ -409,13 +421,7 @@ impl Panel {
     }
 
     /// The user has chosen another value, and sees it at once.
-    fn choose(
-        &mut self,
-        id: &str,
-        value: Changed,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn choose(&mut self, id: &str, value: Changed, window: &mut Window, cx: &mut Context<Self>) {
         self.chosen.insert(id.to_owned(), value.clone());
         let id = id.to_owned();
         self.draw_again(&id, cx);
@@ -645,13 +651,7 @@ impl Render for Panel {
             .flex()
             .flex_col()
             .children(self.notes(cx))
-            .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .children(instead)
-                    .children(rows),
-            )
+            .child(div().flex_1().min_h_0().children(instead).children(rows))
     }
 }
 

@@ -11,6 +11,7 @@ use ahp_types::{
     state::{ChatState, Turn},
 };
 use jiff::Timestamp;
+use kedge_link::extensions::{Manifest, Question};
 use serde_json::{Value, json};
 
 pub struct Chat {
@@ -432,37 +433,40 @@ impl Chat {
 
 /// What an extension wants, as the host says it to clients that know this.
 pub fn question() -> Value {
-    json!({
-        "extension": "checks",
-        "description": "Shows the state of the GitHub checks for the current commit.",
-        "version": 1,
-        "wants": [
-            {
-                "kind": "network",
-                "title": "reach `api.github.com`",
-                "why": "Reads the state of the checks",
-            },
-            {
-                "kind": "secret",
-                "title": "use the secret `GITHUB_TOKEN`, which you enter, for `api.github.com`",
-                "why": "GitHub only shows the checks with it",
-            },
-            {
-                "kind": "program",
-                "title": "run `git`",
-                "why": "Finds out which repository and commit you work on",
-            },
-        ],
-        "means": [
-            "So it could send every file in the folders of your sessions to `api.github.com`.",
-            "What `git` can do with your files and the internet, the extension can do, too: it \
-             runs with all your rights.",
-            "Because it uses a secret, you're asked again for each new version.",
-        ],
-        "fingerprint": "3f9c2a41",
+    question_after(None, 1, "3f9c2a41")
+}
+
+fn question_after(before: Option<&Manifest>, version: u32, fingerprint: &str) -> Value {
+    let manifest = checks();
+    let needs = before.map(|before| &before.needs);
+    let question = Question::new(needs, &manifest.needs, "");
+    json!(Question {
+        extension: manifest.name,
+        description: manifest.description,
+        version,
+        fingerprint: fingerprint.into(),
+        ..question.unwrap()
     })
 }
 
+fn checks() -> Manifest {
+    let manifest = json!({
+        "name": "checks",
+        "description": "Shows the state of the GitHub checks for the current commit.",
+        "needs": {
+            "network": [{ "name": "api.github.com", "why": "Reads the state of the checks" }],
+            "secrets": [{
+                "name": "GITHUB_TOKEN",
+                "server": "api.github.com",
+                "why": "GitHub only shows the checks with it",
+            }],
+            "programs": [
+                { "name": "git", "why": "Finds out which repository and commit you work on" },
+            ],
+        },
+    });
+    serde_json::from_value(manifest).unwrap()
+}
 /// The next version of that extension. It wants nothing new, but it uses a secret.
 pub fn next_question() -> Value {
     let diff = r#"@@ -45,7 +45,7 @@
@@ -493,41 +497,17 @@ pub fn next_question() -> Value {
      main: {
        title: "Checks",
 "#;
-    let mut question = question();
-    question["version"] = 2.into();
-    question["wants"] = json!([{
-        "kind": "secret",
-        "title": "go on using the secret `GITHUB_TOKEN` for `api.github.com`",
-        "why": "GitHub only shows the checks with it",
-    }]);
+    let mut question = question_after(Some(&checks()), 2, "b81e07d5");
     question["changes"] = json!([
         "Adds the command `rerun`",
         "Adds 12 lines to its code and removes 1",
     ]);
     question["diff"] = diff.into();
-    question["fingerprint"] = "b81e07d5".into();
     question
 }
 
 /// The same for all others.
 pub fn question_text(question: &Value) -> String {
-    let text = |value: &Value| value.as_str().unwrap().to_owned();
-    let mut lines = vec![format!(
-        "The extension {} wants to:",
-        text(&question["extension"])
-    )];
-    for want in question["wants"].as_array().unwrap() {
-        let (title, why) = (text(&want["title"]), text(&want["why"]));
-        let why = why.trim().replace('"', "'");
-        lines.push(format!("- {title}. Its author says: \"{why}\""));
-    }
-    if let Some(changes) = question["changes"].as_array() {
-        lines.push("What's different from the version before:".to_owned());
-        let changes = changes.iter().map(text);
-        lines.extend(changes.map(|change| format!("- {change}.")));
-    }
-    lines.extend(question["means"].as_array().unwrap().iter().map(text));
-    let (version, fingerprint) = (&question["version"], text(&question["fingerprint"]));
-    lines.push(format!("This is version {version} ({fingerprint})."));
-    lines.join("\n")
+    let question: Question = serde_json::from_value(question.clone()).unwrap();
+    question.text()
 }

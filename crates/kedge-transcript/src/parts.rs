@@ -15,8 +15,8 @@ use std::{
 };
 
 use kedge_highlight::Language;
-pub use kedge_link::extensions::parts::{Align, Part, Style, Tone};
 use kedge_link::extensions::parts::{self, Column as Head};
+pub use kedge_link::extensions::parts::{Align, Part, Style, Tone};
 
 use crate::{
     call::{Detail, Role, open_file},
@@ -487,7 +487,11 @@ impl Divider<'_> {
         let is_live = self.is_live;
         let shown = (total as usize).min(MOST_ROWS);
         let mut made = made.into_iter().peekable();
-        let between = if heads.is_empty() { Gap::Tiny } else { Gap::None };
+        let between = if heads.is_empty() {
+            Gap::Tiny
+        } else {
+            Gap::None
+        };
         let mut next = 0;
         while next < shown {
             let gap = if next == 0 { gap } else { between };
@@ -699,7 +703,11 @@ impl Builder<'_> {
                 }
             }
             children.push(Node::Block {
-                gap: if index == 0 { Gap::None } else { block_gap(block) },
+                gap: if index == 0 {
+                    Gap::None
+                } else {
+                    block_gap(block)
+                },
                 block: block.clone(),
                 start,
             });
@@ -857,7 +865,8 @@ impl Builder<'_> {
             Node::Row { children, .. } => {
                 let gaps = children.len().saturating_sub(1) as f32 * 0.5;
                 let children = children.iter().map(|child| self.widths(child));
-                let sum = children.fold((0.0, 0.0), |all, child| (all.0 + child.0, all.1 + child.1));
+                let sum =
+                    children.fold((0.0, 0.0), |all, child| (all.0 + child.0, all.1 + child.1));
                 around(sum, gaps)
             }
             Node::Cells { cells, .. } => {

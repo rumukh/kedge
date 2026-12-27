@@ -529,11 +529,14 @@ fn an_extension_says_what_it_wants() {
     follower.check(&chat);
     let asked = show(&follower.document);
     let title = format!("#? The agent wants to add the extension checks: {others}");
-    let values = ",detail tool: kedge.publish\nfile: checks.ts\nchange: a panel for the checks";
     let expected = [
         "=> Go",
         &title,
-        ",detail Its author says: “Shows the state of the GitHub checks for the current commit.”",
+        ",detail It could send every file in the folders of your sessions to api.github.com.",
+        ",detail It could use git for anything that you can do, such as sending your files to other \
+         computers.",
+        ",detail You're asked again for each new version.",
+        ":detail Its author says: “Shows the state of the GitHub checks for the current commit.”",
         ",detail It wants to",
         ",detail reach api.github.com",
         ".detail “Reads the state of the checks”",
@@ -541,18 +544,12 @@ fn an_extension_says_what_it_wants() {
         ".detail “GitHub only shows the checks with it”",
         ",detail run git",
         ".detail “Finds out which repository and commit you work on”",
-        ":detail So it could send every file in the folders of your sessions to api.github.com.",
-        ",detail What git can do with your files and the internet, the extension can do, too: it \
-         runs with all your rights.",
-        ",detail Because it uses a secret, you're asked again for each new version.",
-        ",detail This is version 1 (3f9c2a41).",
-        values,
         ":choice",
         ":working asks",
     ];
     assert_eq!(asked, expected);
     assert!(
-        follower.document.rows()[1..16]
+        follower.document.rows()[1..14]
             .iter()
             .all(|row| row.is_asked)
     );
@@ -567,9 +564,9 @@ fn an_extension_says_what_it_wants() {
     let decided = show(&follower.document);
     let title = "#v Done: Add the extension checks: a panel for the checks 200 ms";
     assert_eq!(decided[1], title);
-    assert_eq!(decided[3], ",  detail You've allowed it to");
-    for (index, row) in expected.iter().enumerate().take(15).skip(4) {
-        assert_eq!(decided[index].replace("  detail", "detail"), *row);
+    for (index, row) in expected.iter().enumerate().take(13).skip(2) {
+        let row = row.replace("It wants to", "You've allowed it to");
+        assert_eq!(decided[index].replace("  detail", "detail"), row);
     }
 }
 

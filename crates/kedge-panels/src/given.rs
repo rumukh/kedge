@@ -45,7 +45,8 @@ mod tests {
     #[test]
     fn a_field_follows_the_extension_once_that_knows_everything() {
         let mut given = Given::default();
-        let mut arrive = |text, shown, is_settled| given.arrive(Some(text), shown, true, is_settled);
+        let mut arrive =
+            |text, shown, is_settled| given.arrive(Some(text), shown, true, is_settled);
         assert_eq!(arrive("", "", true), None);
         // The user has written more in the meantime.
         assert_eq!(arrive("m", "mil", false), None);
@@ -63,7 +64,10 @@ mod tests {
         let mut arrive = |text, shown| given.arrive(text, shown, false, true);
         assert_eq!(arrive(Some("start"), ""), Some("start".into()));
         assert_eq!(arrive(Some("start"), "start and more"), None);
-        assert_eq!(arrive(Some("other"), "start and more"), Some("other".into()));
+        assert_eq!(
+            arrive(Some("other"), "start and more"),
+            Some("other".into())
+        );
         assert_eq!(arrive(None, "anything"), None);
     }
 

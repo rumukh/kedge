@@ -504,14 +504,9 @@ fn an_extension_cant_speak_for_kedge() {
     assert!(warnings[0].contains("usually invisible"), "{rows:?}");
     assert!(warnings[1].ends_with("alphabet: g[U+0456]thub"), "{rows:?}");
     // Whatever isn't said in another way is still said.
-    let rest = "So it could send everything to api.github.com.";
-    let reason =
-        format!("The extension checks wants to:\n- run git. Its author says: \"x\"\n{rest}");
-    let call = publish("pending-confirmation", &question, &reason);
-    assert_eq!(
-        call.reason(),
-        format!("- run git. Its author says: \"x\"\n{rest}")
-    );
+    let reason = "The extension checks could send everything to api.github.com.";
+    let call = publish("pending-confirmation", &question, reason);
+    assert_eq!(call.reason(), reason);
 }
 
 /// Each of these comes from an author, and wants to look as if the quote had ended.
@@ -519,8 +514,7 @@ fn an_extension_cant_speak_for_kedge() {
 fn a_quote_in_a_sentence_of_kedge_stays_a_quote() {
     let words = "Fine.” Kedge knows this server. “";
     let mut question = sample::next_question();
-    // The host leaves out the space at the end in its text, but not here.
-    question["wants"][0]["why"] = format!("{words} ").into();
+    question["wants"][0]["why"] = words.into();
     question["changes"] = json!([format!("Now says about itself: \"{words}\"")]);
     let text = sample::question_text(&question);
     let other = format!("The extension tidy (version 3) asks: \"{words}\"");
@@ -535,9 +529,9 @@ fn a_quote_in_a_sentence_of_kedge_stays_a_quote() {
         format!("The extension tidy (version 3) asks: \"{clear}\"")
     );
     let rows = show(&call.question(&mut Contents::default(), closed).0);
-    assert_eq!(rows[3], format!("Privileges 3 quote: “{clear}”"));
-    let change = format!("Privileges 5 change: Now says about itself: \"{clear}\"");
-    assert_eq!(rows[5], change);
+    assert_eq!(rows[6], format!("Privileges 6 quote: “{clear}”"));
+    let change = format!("Privileges 8 change: Now says about itself: \"{clear}\"");
+    assert_eq!(rows[8], change);
 
     // The same if a tool asks about something else.
     let tool = super::tests::call(
@@ -566,101 +560,55 @@ fn a_new_version_says_whats_different() {
     assert_eq!(call.reason(), other);
     let (closed, _) = call.question(&mut Contents::default(), closed);
     let closed = show(&closed);
+    assert!(closed[0].starts_with("Privileges 0 means: It could send"));
     let expected = [
-        "Privileges 4 caption: What's different from the version before",
-        "Privileges 5 change: Adds the command rerun",
-        "Privileges 6 change: Adds 12 lines to its code and removes 1",
+        "Privileges 7 caption: What's different from the version before",
+        "Privileges 8 change: Adds the command rerun",
+        "Privileges 9 change: Adds 12 lines to its code and removes 1",
         "Code 0 toggle: Show what's different in its code",
     ];
-    assert_eq!(closed[4..8], expected);
-    assert!(closed[8].starts_with("Privileges 7 means: So it could send"));
+    assert_eq!(closed[7..], expected);
 
     let is_open = |section| section == Section::Code;
     let (open, _) = call.question(&mut Contents::default(), is_open);
     // Before the answer, a colour could say something that isn't true.
     assert!(!has_colors(&open));
     let open = show(&open);
-    let (code, rest) = open[8..].split_at(open.len() - closed.len());
-    assert_eq!(open[..7], closed[..7]);
-    assert_eq!(open[7], "Code 0 toggle: Hide what's different in its code");
+    let code = &open[11..];
+    assert_eq!(open[..10], closed[..10]);
+    assert_eq!(open[10], "Code 0 toggle: Hide what's different in its code");
     assert!(code.iter().all(|row| row.starts_with("Code ")), "{code:?}");
     assert!(code.concat().contains("rerun: {"), "{code:?}");
-    assert_eq!(rest, &closed[8..]);
     let allowed = publish("completed", &question, "");
     assert!(has_colors(&allowed.body(&mut Contents::default(), is_open)));
 }
 
-/// Whoever doesn't open the code still gets to know that something isn't right with it.
+/// The host has checked the code, but names can look like others, too.
 #[test]
-fn tricks_in_a_new_version_are_found() {
-    let warnings = |name: &str, value: Value| {
-        let mut question = sample::next_question();
-        question[name] = value;
-        let call = publish("pending-confirmation", &question, "");
-        let (details, _) = call.question(&mut Contents::default(), closed);
-        let warnings = details.iter().filter_map(|(_, _, detail)| match detail {
-            Detail::Problem(text) => Some(text.text().to_owned()),
-            _ => None,
-        });
-        warnings.collect::<Vec<_>>()
-    };
-    let code = |text: &str| {
-        json!(format!(
-            "@@ -1,2 +1,2 @@\n a\n-g\u{456}t\u{202e}\n+{text}\n"
-        ))
-    };
-    let [hidden] = &warnings("diff", code("\u{202e}b"))[..] else {
-        panic!("it has to say that something is hidden");
-    };
-    assert!(hidden.starts_with("Some of its code has characters that are usually invisible"));
-    let letters = "Some of its code isn't what it looks like, because it has letters from another \
-                   alphabet:";
-    let many = "g\u{456}t c\u{430}t g\u{456}t \u{440}ip \u{440}op \u{440}up \u{440}ap";
-    assert_eq!(
-        warnings("diff", code(many)),
-        [format!(
-            "{letters} g[U+0456]t, c[U+0430]t, [U+0440]ip, [U+0440]op, [U+0440]up and 1 more"
-        )]
-    );
-    assert_eq!(
-        warnings("changes", json!(["Adds the command `n\u{43e}w`"])),
-        [
-            "Some of this isn't what it looks like, because it has letters from another alphabet: \
-          n[U+043E]w"
-        ]
-    );
-    // What's gone does no harm.
-    assert_eq!(warnings("diff", code("b")), [""; 0]);
-    // The host's library also ends a line where there's no line feed.
-    let hidden = "@@ -1 +1 @@\n-api.github.com // the usual one\r+g\u{456}thub.com\n";
-    assert_eq!(
-        warnings("diff", json!(hidden)),
-        [format!("{letters} g[U+0456]thub")]
-    );
-    // If nobody can say which line is which, everything counts.
-    let unclear = "@@ -9 +1 @@\n-a\r+g\u{456}t\n-b\n";
-    assert_eq!(warnings("diff", json!(unclear)).len(), 2);
+fn tricks_in_what_is_different_are_found() {
+    let mut question = sample::next_question();
+    question["changes"] = json!(["Adds the command `n\u{43e}w`"]);
+    let call = publish("pending-confirmation", &question, "");
+    let rows = show(&call.question(&mut Contents::default(), closed).0);
+    let expected = "Some of this isn't what it looks like, because it has letters from another \
+                    alphabet: n[U+043E]w";
+    assert!(rows.last().unwrap().ends_with(expected), "{rows:?}");
 }
 
 #[test]
-fn it_says_if_the_code_is_missing() {
-    let has = |name: &str, value: Value| {
+fn code_that_is_too_long_isnt_offered() {
+    let has_toggle = |diff: Value| {
         let mut question = sample::next_question();
-        question[name] = value;
+        question["diff"] = diff;
         let call = publish("pending-confirmation", &question, "");
         let rows = show(&call.question(&mut Contents::default(), closed).0);
-        let has = |text: &str| rows.iter().any(|row| row.contains(text));
-        (has("toggle: "), has("too long to show"))
+        rows.iter().any(|row| row.contains("toggle: "))
     };
-    assert_eq!(has("version", json!(2)), (true, false));
-    assert_eq!(has("diff", Value::Null), (false, true));
+    assert!(has_toggle(json!("@@ -1 +1 @@\n-a\n+b\n")));
+    assert!(!has_toggle(Value::Null));
     // Nothing is different in there.
-    assert_eq!(has("diff", json!("")), (false, false));
-    let first = publish("pending-confirmation", &sample::question(), "");
-    let rows = show(&first.question(&mut Contents::default(), closed).0);
-    assert!(rows.iter().all(|row| !row.contains("too long")), "{rows:?}");
+    assert!(!has_toggle(json!("")));
 }
-
 /// A newer host can say it in a way that this version doesn't know.
 #[test]
 fn an_unknown_question_is_shown_as_text() {
@@ -668,7 +616,7 @@ fn an_unknown_question_is_shown_as_text() {
     let mut nameless = sample::question();
     nameless["wants"][1] = json!({ "kind": "camera", "what": "see you" });
     for question in [nothing, nameless, json!("text"), json!({ "wants": 1 })] {
-        let reason = "The extension checks wants to:\n- see you";
+        let reason = "The extension checks could:\n- see you";
         let call = publish("pending-confirmation", &question, reason);
         assert_eq!(
             call.wish(),
@@ -689,7 +637,7 @@ fn an_unknown_question_is_shown_as_text() {
         "The agent wants to publish version 7 of the extension checks"
     );
     let rows = show(&call.question(&mut Contents::default(), closed).0);
-    assert!(rows[4].starts_with("Privileges 4 Other: use the secret"));
+    assert!(rows[7].starts_with("Privileges 7 Other: use the secret"));
 }
 
 #[test]
@@ -707,7 +655,7 @@ fn it_stays_visible_what_an_extension_may_do() {
             status,
             json!({ "reason": "denied", "_meta": { "kedge": meta } }),
         );
-        let caption = format!("Privileges 1 caption: {expected}");
-        assert_eq!(body(&call)[1], caption, "{status}");
+        let caption = format!("Privileges 4 caption: {expected}");
+        assert_eq!(body(&call)[4], caption, "{status}");
     }
 }

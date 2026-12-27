@@ -31,6 +31,7 @@ kedge-link = { path = "crates/kedge-link" }
 kedge-models = { path = "crates/kedge-models" }
 kedge-panels = { path = "crates/kedge-panels" }
 kedge-store = { path = "crates/kedge-store" }
+kedge-text = { path = "crates/kedge-text" }
 kedge-tools = { path = "crates/kedge-tools" }
 kedge-transcript = { path = "crates/kedge-transcript" }
 

@@ -262,13 +262,12 @@ export default extension({
         "-  tools: { a: { description: \"A.\", run: () => \"one\" } },",
         "+  tools: { a: { description: \"A.\", run: () => \"two\" } },",
         " });",
-        "The extension key wants to:",
-        "- go on using the secret `KEY` for `api.example`.",
+        "The extension key could send every file",
+        "You're asked again for each new version.",
+        "- go on using the secret `KEY` for `api.example`:",
         "What's different from the version before:",
-        "- Adds 1 line to its code and removes 1.",
-        "So it could send every file",
-        "Because it uses a secret, you're asked again",
-        "This is version 2 (",
+        "- Adds 1 line to its code and removes 1",
+        "Version 2 (",
         "Go on? y or n:",
     ]);
     thread::sleep(Duration::from_secs(1));

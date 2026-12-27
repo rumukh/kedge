@@ -35,6 +35,7 @@ use crate::{
 
 pub mod alerts;
 mod chats;
+mod extensions;
 mod look;
 mod palette;
 mod picker;
@@ -64,8 +65,9 @@ pub struct Frame {
     /// What survives the end of the app.
     state: State,
     saving: Option<Task<()>>,
-    /// The user is changing the width of the list.
-    is_dragging: bool,
+    /// The user is changing the width of this.
+    dragging: Option<Drag>,
+    extending: extensions::Extending,
     /// The user wants to see this one as new again, so it stays like that until another one is on
     /// the screen.
     stays_new: Option<SessionKey>,
@@ -87,9 +89,16 @@ pub struct Frame {
     _subscriptions: Vec<Subscription>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Drag {
+    List,
+    Panels,
+}
+
 impl Frame {
     pub fn new(hosts: Entity<Hosts>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let list = cx.new(|cx| List::new(hosts.clone(), window, cx));
+        let extending = extensions::Extending::new(&hosts, window, cx);
         let subscriptions = vec![
             cx.subscribe_in(&hosts, window, |this, _, changed, window, cx| {
                 this.host_changed(changed, window, cx);
@@ -126,7 +135,8 @@ impl Frame {
             drafts: Vec::new(),
             state: State::default(),
             saving: None,
-            is_dragging: false,
+            dragging: None,
+            extending,
             stays_new: None,
             marking: None,
             looked: Instant::now(),
@@ -451,6 +461,7 @@ impl Frame {
                 pane::Event::Changed | pane::Event::Started => {
                     this.tell_unsent(cx);
                     this.tell_known_skills(&pane, cx);
+                    this.tell_session(cx);
                 }
             }
             this.save_soon(cx);
@@ -491,6 +502,7 @@ impl Frame {
         self.list
             .update(cx, |list, cx| list.set_current(Some(key), cx));
         self.tell_unsent(cx);
+        self.tell_session(cx);
         self.focus_pane(window, cx);
         self.close_old(cx);
         self.mark_seen(window, cx);
@@ -546,6 +558,8 @@ impl Frame {
     /// Shows everything as it was before.
     pub fn restore(&mut self, loaded: Loaded, window: &mut Window, cx: &mut Context<Self>) {
         self.state = loaded.state;
+        let tabs = self.state.panels.tabs.clone();
+        self.area().update(cx, |area, cx| area.restore(tabs, cx));
         let list = self.state.list.clone();
         self.list.update(cx, |it, _| {
             it.wish.by = list.by;
@@ -590,6 +604,7 @@ impl Frame {
         closed.sort();
         self.state.list.by = wish.by;
         self.state.list.closed = closed;
+        self.state.panels.tabs = self.area().read(cx).tabs().clone();
         self.state.shown = self.pane().and_then(|pane| {
             let pane = pane.read(cx);
             let is_kept = !pane.is_new() || !pane.is_blank(cx);
@@ -634,6 +649,9 @@ impl Frame {
                 this.start(None, window, cx);
             }))
             .on_action(cx.listener(|this, _: &commands::ToggleList, _, cx| this.toggle_list(cx)))
+            .on_action(cx.listener(|this, _: &commands::TogglePanels, window, cx| {
+                this.toggle_panels(window, cx);
+            }))
             .on_action(cx.listener(|this, _: &commands::FindSession, window, cx| {
                 this.find_session(window, cx);
             }))
@@ -785,16 +803,20 @@ impl Frame {
         }
     }
 
-    fn drag_to(&mut self, width: f32, cx: &mut Context<Self>) {
-        if self.is_dragging {
-            self.state.list.width = width.clamp(NARROWEST_LIST, WIDEST_LIST);
-            self.save_soon(cx);
-            cx.notify();
+    fn drag_to(&mut self, x: f32, window: &Window, cx: &mut Context<Self>) {
+        match self.dragging {
+            Some(Drag::List) => {
+                self.state.list.width = x.clamp(NARROWEST_LIST, WIDEST_LIST);
+                self.save_soon(cx);
+                cx.notify();
+            }
+            Some(Drag::Panels) => self.drag_panels(x, window, cx),
+            None => {}
         }
     }
 
     fn end_drag(&mut self, cx: &mut Context<Self>) {
-        if std::mem::take(&mut self.is_dragging) {
+        if self.dragging.take().is_some() {
             cx.notify();
         }
     }

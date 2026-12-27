@@ -30,14 +30,14 @@ pub mod link;
 pub mod markdown;
 pub mod parts;
 pub mod rich;
-pub mod safe;
 pub mod scroll;
 pub mod select;
-pub mod sentence;
 pub mod spot;
 pub mod view;
 pub mod want;
 pub mod words;
+
+pub use kedge_text::{safe, sentence};
 
 #[cfg(test)]
 mod random;

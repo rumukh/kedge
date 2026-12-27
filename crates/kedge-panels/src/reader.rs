@@ -29,6 +29,11 @@ pub enum Update {
         /// rows somebody wants to see.
         is_start: bool,
     },
+    /// The host can't show this panel, for this reason.
+    Trouble {
+        channel: Uri,
+        problem: String,
+    },
 }
 
 /// A panel as its extension wants it.

@@ -17,7 +17,7 @@ use gpui_kit::{
 };
 use kedge_link::extension::SignIn;
 
-use super::Frame;
+use super::{Drag, Frame};
 use crate::{
     sessions::{By, State},
     view::{
@@ -247,6 +247,7 @@ impl Frame {
                 }))
         });
         let chats = self.chats_button(cx);
+        let panels = self.panels_button(window, cx);
         let menu = self.pane().filter(|pane| !pane.read(cx).is_new()).map(|_| {
             let menu = Button::new("session-menu")
                 .ghost()
@@ -276,7 +277,9 @@ impl Frame {
                     .children(title)
                     .children(input)
                     .children(menu)
-                    .children(chats),
+                    .children(chats)
+                    .child(div().flex_1())
+                    .children(panels),
             )
             .child(caption_buttons(window, cx))
     }
@@ -327,15 +330,17 @@ impl Frame {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
-                    this.is_dragging = true;
+                    this.dragging = Some(Drag::List);
                     cx.notify();
                 }),
             )
     }
 
-    fn body(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn body(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         if let Some(pane) = self.pane() {
-            return pane.clone().into_any_element();
+            return self
+                .with_panels(pane.clone(), window, cx)
+                .into_any_element();
         }
         let is_known = self.hosts.read(cx).here().sessions.is_complete;
         if !is_known {
@@ -441,7 +446,7 @@ impl Render for Frame {
         let side = self.state.list.is_open.then(|| self.side(cx));
         let handle = self.state.list.is_open.then(|| self.handle(cx));
         let strip = self.strip(window, cx);
-        let body = self.body(cx);
+        let body = self.body(window, cx);
         let theme = cx.theme();
         div()
             .id("kedge")
@@ -454,9 +459,9 @@ impl Render for Frame {
             .text_color(theme.foreground)
             .text_size(theme.font_size)
             .map(|window| Self::listen(window, cx))
-            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
+            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, cx| {
                 if event.pressed_button == Some(MouseButton::Left) {
-                    this.drag_to(event.position.x.into(), cx);
+                    this.drag_to(event.position.x.into(), window, cx);
                 }
             }))
             .on_mouse_up(

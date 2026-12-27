@@ -112,9 +112,12 @@ impl Extensions {
     }
 }
 
+/// The user agrees to the code with this fingerprint. If it was shorter, somebody could find two codes
+/// that have the same one.
 fn fingerprint(source: &str) -> String {
     let hash = Sha256::digest(source.as_bytes());
-    hash[..4].iter().map(|byte| format!("{byte:02x}")).collect()
+    let bytes = hash[..16].iter();
+    bytes.map(|byte| format!("{byte:02x}")).collect()
 }
 
 impl Inner {
@@ -323,14 +326,16 @@ impl Inner {
         let name = &manifest.name;
         let current = self.current(name).ok();
         let before = current.as_ref().map(|version| &*version.manifest);
-        let mut question = Question::new(before.map(|it| &it.needs), &manifest.needs)?;
+        let before_needs = before.map(|it| &it.needs);
+        let source = &prepared.code.source;
+        let mut question = Question::new(before_needs, &manifest.needs, source)?;
         if let Some(current) = &current {
-            let source = self.source(name, current.number).await.unwrap_or_default();
-            if source == prepared.code.source {
+            let old = self.source(name, current.number).await.unwrap_or_default();
+            if old == *source {
                 // The user has already agreed to exactly this.
                 return None;
             }
-            let (words, diff) = compare_code(&source, &prepared.code.source);
+            let (words, diff) = compare_code(&old, source);
             question.changes = other_changes(before, manifest);
             question.changes.push(words);
             question.diff = diff;

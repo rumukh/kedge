@@ -16,6 +16,8 @@ actions!(
         LastSession,
         NextUrgent,
         ToggleList,
+        /// Opens the panels, goes there, and closes them again.
+        TogglePanels,
         Rename,
         Archive,
         Delete,
@@ -106,6 +108,7 @@ pub const COMMANDS: &[Command] = commands! {
         "Go to the next one in the list" NextSession ["ctrl-pagedown"],
         "Go to the previous one in the list" PreviousSession ["ctrl-pageup"],
         "Show or hide the list" ToggleList ["ctrl-shift-l"],
+        "Show or hide the panels" TogglePanels ["f9"],
     ],
     "This session": [
         "Send after this turn" SendLater ["alt-enter"],

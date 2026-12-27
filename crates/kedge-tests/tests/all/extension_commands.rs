@@ -181,13 +181,12 @@ export default extension({
     assert_eq!(asked.code, 3, "{asked:?}");
     let question = fine(&rig, &["question", &session]);
     let expected = "  Needs your approval.
-    The extension weather wants to:
-    - reach `weather.example`. Its author says: \"Asks for the weather\"
-    - use the secret `WEATHER_KEY`, which you enter, for `weather.example`. Its author says: \"The \
-server wants one\"
-    So it could send every file in the folders of your sessions to `weather.example`.
-    Because it uses a secret, you're asked again for each new version.
-    This is version 1 (";
+    The extension weather could send every file in the folders of your sessions to `weather.example`.
+    You're asked again for each new version.
+    What it wants, and why its author says so:
+    - reach `weather.example`: \"Asks for the weather\"
+    - use the secret `WEATHER_KEY`, which you enter, for `weather.example`: \"The server wants one\"
+    Version 1 (";
     assert!(question.contains(expected), "{question}");
     let call = json(&rig, &["question", &session])["call"].clone();
     let call = call.as_str().unwrap();
@@ -203,9 +202,9 @@ server wants one\"
     for expected in [
         "  What's different in the code:\n",
         "    -    today: {\n    +    now: {\n",
-        "    - go on using the secret `WEATHER_KEY` for `weather.example`.",
-        "    - Adds the command `now`.\n    - Removes the command `today`.\n",
-        "    This is version 2 (",
+        "    - go on using the secret `WEATHER_KEY` for `weather.example`: ",
+        "    - Adds the command `now`\n    - Removes the command `today`\n",
+        "    Version 2 (",
     ] {
         assert!(question.contains(expected), "{expected}\n---\n{question}");
     }

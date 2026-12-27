@@ -24,19 +24,21 @@ use ahp_types::{
         SnapshotState,
     },
 };
+use futures_util::future::BoxFuture;
 use kedge_link::{
     client::{Client, Event, Failure, Options},
     extension::{self, Dispatched, HostState},
 };
+use kedge_panels::{door, reader};
 use kedge_transcript::document::Document;
 use serde::{Serialize, de::DeserializeOwned};
-use serde_json::json;
+use serde_json::{Value, json};
 use tokio::{
     runtime::{self, Runtime},
     sync::{
         Notify,
         mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel},
-        watch,
+        oneshot, watch,
     },
     time::sleep,
 };
@@ -94,6 +96,11 @@ pub enum Update {
         channel: Uri,
         problem: String,
     },
+    /// About extensions.
+    Extensions(reader::Update),
+    /// Everything that the host had said before it answered a request is here now, see
+    /// [`Link::arrived`].
+    Arrived(oneshot::Sender<()>),
 }
 
 /// The threads for all connections.
@@ -125,14 +132,21 @@ impl Engine {
         let (updates, received) = unbounded_channel();
         let (sender, client) = watch::channel(None);
         let again = Arc::new(Notify::new());
+        let (answered, answers) = unbounded_channel();
         let follower = Follower {
             updates,
             root: None,
             models: Vec::new(),
+            extensions: reader::Reader::default(),
         };
-        let connect = follower.follow(options, sender, again.clone());
+        let connect = follower.follow(options, sender, again.clone(), answers);
         self.runtime.spawn(connect);
-        (Link { client, again }, received)
+        let link = Link {
+            client,
+            again,
+            answered,
+        };
+        (link, received)
     }
 }
 
@@ -145,6 +159,7 @@ impl Engine {
 pub struct Link {
     client: watch::Receiver<Option<Client>>,
     again: Arc<Notify>,
+    answered: UnboundedSender<oneshot::Sender<()>>,
 }
 
 impl Link {
@@ -156,6 +171,7 @@ impl Link {
         Self {
             client,
             again: Arc::default(),
+            answered: unbounded_channel().0,
         }
     }
 
@@ -196,9 +212,43 @@ impl Link {
         }
     }
 
+    /// Waits until the window has everything that the host has said so far. An answer takes another
+    /// way than what's different because of it, so it can overtake that.
+    async fn arrived(&self) {
+        let (sender, arrived) = oneshot::channel();
+        if self.answered.send(sender).is_ok() {
+            // Without a window, there's nothing to wait for.
+            let _ = arrived.await;
+        }
+    }
+
     /// Doesn't wait any longer before trying again to reach a host.
     pub fn try_again(&self) {
         self.again.notify_waiters();
+    }
+}
+
+impl door::Host for Link {
+    fn request(
+        &self,
+        method: &'static str,
+        params: Value,
+    ) -> BoxFuture<'static, Result<Value, Failure>> {
+        let link = self.clone();
+        Box::pin(async move {
+            let answer = Self::request(&link, method, params).await;
+            link.arrived().await;
+            answer
+        })
+    }
+
+    fn subscribe(&self, channel: Uri) -> BoxFuture<'static, Result<(), Failure>> {
+        let link = self.clone();
+        Box::pin(async move { Self::subscribe(&link, &channel, None).await })
+    }
+
+    fn unsubscribe(&self, channel: &str) {
+        Self::unsubscribe(self, channel);
     }
 }
 
@@ -246,6 +296,7 @@ struct Follower {
     updates: UnboundedSender<Update>,
     root: Option<RootState>,
     models: Vec<SessionModelInfo>,
+    extensions: reader::Reader,
 }
 
 impl Follower {
@@ -254,6 +305,7 @@ impl Follower {
         options: Options,
         there: watch::Sender<Option<Client>>,
         again: Arc<Notify>,
+        mut answers: UnboundedReceiver<oneshot::Sender<()>>,
     ) {
         let (client, mut events) = loop {
             match Client::connect(options.clone()).await {
@@ -278,18 +330,30 @@ impl Follower {
                     continue;
                 }
                 event = events.recv() => event,
+                Some(arrived) = answers.recv() => {
+                    // What came before the answer is here already, but maybe only since a moment.
+                    while let Ok(event) = events.try_recv() {
+                        self.hear(event, &mut listing, &client);
+                    }
+                    self.tell(Update::Arrived(arrived));
+                    continue;
+                }
             };
             let Some(event) = event else { return };
-            // If both are there now, the event is newer: the host has said it after the list.
-            if let Some(list) = listing.take() {
-                self.take_list(list, &mut listing, &client);
-            }
-            if let Event::Connected { .. } = event {
-                // While there was no connection, nobody has told us about other sessions.
-                listing.ask(&client, Duration::ZERO);
-            }
-            self.take(event);
+            self.hear(event, &mut listing, &client);
         }
+    }
+
+    fn hear(&mut self, event: Event, listing: &mut Listing, client: &Client) {
+        // If both are there now, the event is newer: the host has said it after the list.
+        if let Some(list) = listing.take() {
+            self.take_list(list, listing, client);
+        }
+        if let Event::Connected { .. } = event {
+            // While there was no connection, nobody has told us about other sessions.
+            listing.ask(client, Duration::ZERO);
+        }
+        self.take(event);
     }
 
     fn tell(&self, update: Update) {
@@ -327,8 +391,21 @@ impl Follower {
                 };
                 Update::About(about.into())
             }
+            Event::Changed(change) if reader::is_ours(&change.channel) => {
+                match self.extensions.action(&change.channel, &change.action) {
+                    Some(update) => Update::Extensions(update),
+                    None => return,
+                }
+            }
             Event::Changed(change) => Update::Changed(change),
+            Event::Gone(channel) if reader::is_ours(&channel) => {
+                let problem = "This panel isn't there any more.".to_owned();
+                Update::Extensions(reader::Update::Trouble { channel, problem })
+            }
             Event::Gone(channel) => Update::Gone(channel),
+            Event::Unavailable { channel, problem } if reader::is_ours(&channel) => {
+                Update::Extensions(reader::Update::Trouble { channel, problem })
+            }
             Event::Unavailable { channel, problem } => Update::Unavailable { channel, problem },
             Event::SessionAdded(summary) => Update::SessionAdded(summary.into()),
             Event::SessionRemoved(session) => Update::SessionRemoved(session),
@@ -358,6 +435,11 @@ impl Follower {
                     state,
                     document,
                 });
+            }
+            SnapshotState::Unknown(state) if reader::is_ours(&channel) => {
+                if let Some(update) = self.extensions.state(&channel, state) {
+                    self.tell(Update::Extensions(update));
+                }
             }
             SnapshotState::Unknown(state) if channel == extension::HOST => {
                 match serde_json::from_value::<HostState>(state) {

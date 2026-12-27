@@ -124,9 +124,18 @@ impl Document {
         // Where each of the old rows is, unless they all are where they were.
         let mut places = HashMap::new();
         let is_same_order = self.rows.len() == rows.len()
-            && self.rows.iter().zip(&rows).all(|(old, new)| old.key == new.key);
+            && self
+                .rows
+                .iter()
+                .zip(&rows)
+                .all(|(old, new)| old.key == new.key);
         if !is_same_order {
-            places.extend(self.rows.iter().enumerate().map(|(index, row)| (row.key, index)));
+            places.extend(
+                self.rows
+                    .iter()
+                    .enumerate()
+                    .map(|(index, row)| (row.key, index)),
+            );
         }
         let mut next = 0;
         for (index, row) in rows.into_iter().enumerate() {

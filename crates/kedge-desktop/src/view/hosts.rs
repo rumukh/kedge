@@ -28,6 +28,14 @@ pub struct Changed {
 
 impl EventEmitter<Changed> for Hosts {}
 
+/// A host has said something about its extensions.
+pub struct Extended {
+    pub host: HostId,
+    pub update: kedge_panels::reader::Update,
+}
+
+impl EventEmitter<Extended> for Hosts {}
+
 impl Hosts {
     pub fn new(here: Host) -> Self {
         Self { all: vec![here] }
@@ -60,9 +68,19 @@ impl Hosts {
     }
 
     pub fn take(&mut self, id: &HostId, update: Update, cx: &mut Context<Self>) {
-        for news in self.get_mut(id).take(update) {
-            let host = id.clone();
-            cx.emit(Changed { host, news });
+        let host = || id.clone();
+        match update {
+            Update::Extensions(update) => cx.emit(Extended {
+                host: host(),
+                update,
+            }),
+            // Whoever waits for this goes on after everybody has heard of what came before.
+            Update::Arrived(arrived) => drop(arrived.send(())),
+            update => {
+                for news in self.get_mut(id).take(update) {
+                    cx.emit(Changed { host: host(), news });
+                }
+            }
         }
     }
 

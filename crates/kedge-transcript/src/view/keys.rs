@@ -105,17 +105,15 @@ impl Transcript {
         let (key, Spot::Control(control)) = spot else {
             return;
         };
-        let control = self.view_at(key).and_then(|view| view.controls.get(control));
+        let control = self
+            .view_at(key)
+            .and_then(|view| view.controls.get(control));
         if let (Some(control), Some(controls)) = (control.cloned(), self.shared.controls.clone()) {
             window.defer(cx, move |window, cx| controls.reach(&control, window, cx));
         }
     }
 
-    fn neighbour(
-        &self,
-        is_next: bool,
-        is_wanted: impl Fn(&Spot) -> bool,
-    ) -> Option<(Key, Spot)> {
+    fn neighbour(&self, is_next: bool, is_wanted: impl Fn(&Spot) -> bool) -> Option<(Key, Spot)> {
         let rows = self.document.rows();
         let spots_of = |index: usize| {
             let row = &rows[index];

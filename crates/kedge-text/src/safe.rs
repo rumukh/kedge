@@ -7,7 +7,7 @@
 
 use std::{borrow::Cow, collections::HashSet};
 
-use crate::words;
+use crate::size;
 
 /// More combining characters than this on a letter would run into other lines.
 const MOST_COMBINING: usize = 4;
@@ -134,6 +134,7 @@ fn looks_like_another(char: char) -> bool {
         | '\u{1D400}'..='\u{1D7FF}')
         && !UNLIKE_OURS.contains(char)
 }
+
 /// How much is shown of what a host says, in characters. Sometimes, a whole web page comes instead
 /// of the message of an error.
 const LONGEST_MESSAGE: usize = 2_000;
@@ -143,7 +144,7 @@ pub fn message(raw: &str) -> Cow<'_, str> {
     let raw = raw.trim();
     match raw.char_indices().nth(LONGEST_MESSAGE) {
         Some((end, _)) => {
-            let rest = words::size((raw.len() - end) as u64);
+            let rest = size((raw.len() - end) as u64);
             Cow::Owned(format!("{}… ({rest} more)", text(&raw[..end])))
         }
         None => text(raw),
@@ -177,7 +178,7 @@ pub fn ends(text: &str, most: usize) -> Cow<'_, str> {
         Some(start) => (start, ""),
         None => (end, "…"),
     };
-    let missing = words::size((end - start) as u64);
+    let missing = size((end - start) as u64);
     Cow::Owned(format!(
         "{}\n[{missing} aren't shown here]\n{dots}{}",
         &text[..start],

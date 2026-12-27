@@ -204,7 +204,8 @@ mod tests {
 
     #[test]
     fn numbers_without_a_sense_do_no_harm() {
-        let huge = json!({ "kind": "rectangle", "x": -1e300, "y": 5, "width": 1e300, "height": -4 });
+        let huge =
+            json!({ "kind": "rectangle", "x": -1e300, "y": 5, "width": 1e300, "height": -4 });
         let Form::Rectangle {
             x, width, height, ..
         } = shape(huge).unwrap().form

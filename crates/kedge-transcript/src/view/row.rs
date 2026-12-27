@@ -24,8 +24,8 @@ use crate::{
     call::{Detail, Known, Privilege, Role, Status, Tool},
     diff::{self, Change},
     document::{
-        Choice, Content, End, Failure, Footer, Key, Line, Note, Older, Prompt, Question, Row,
-        Time, Tone, Way, What, Working,
+        Choice, Content, End, Failure, Footer, Key, Line, Note, Older, Prompt, Question, Row, Time,
+        Tone, Way, What, Working,
     },
     guard::Ready,
     markdown::{Alignment, Block, Column, Kind, Marker, Nest, Table},

@@ -47,16 +47,31 @@ fn columns_are_divided_and_rows_stay_together() {
         { "kind": "markdown", "value": "# Title\n\nSome **words**." },
         { "kind": "code", "value": "let a = 1;", "language": "rs" },
     ] }));
-    let expected = ["left right", "one", "two", "Title", "Some words.", "let a = 1;"];
+    let expected = [
+        "left right",
+        "one",
+        "two",
+        "Title",
+        "Some words.",
+        "let a = 1;",
+    ];
     assert_eq!(read(&sheet), expected);
-    let expected = [Gap::None, Gap::Large, Gap::None, Gap::Large, Gap::Medium, Gap::Large];
+    let expected = [
+        Gap::None,
+        Gap::Large,
+        Gap::None,
+        Gap::Large,
+        Gap::Medium,
+        Gap::Large,
+    ];
     assert_eq!(gaps(&sheet), expected);
     assert!(sheet.lists.is_empty());
 }
 
 #[test]
 fn only_what_somebody_has_asked_for_is_there() {
-    let sheet = live(json!({ "kind": "column", "children": [text("head"), list(300, 0..3, false)] }));
+    let sheet =
+        live(json!({ "kind": "column", "children": [text("head"), list(300, 0..3, false)] }));
     assert_eq!(sheet.rows().len(), 301);
     assert_eq!(read(&sheet)[..4], ["head", "Row 0", "Row 1", "Row 2"]);
     let missing = |rows: Range<usize>| {
@@ -111,12 +126,7 @@ fn what_the_user_can_touch_is_found_with_its_row() {
     ] });
     let sheet = live(tree.clone());
     let rows = sheet.rows();
-    for (row, id) in [
-        (0, "draft"),
-        (0, "add"),
-        (1, "l/0/done"),
-        (2, "l/1/done"),
-    ] {
+    for (row, id) in [(0, "draft"), (0, "add"), (1, "l/0/done"), (2, "l/1/done")] {
         let (key, part) = sheet.control(id).unwrap();
         assert_eq!((key, part.id()), (rows[row].key, Some(id)));
     }
@@ -148,7 +158,10 @@ fn a_table_has_common_columns_and_copies_as_cells() {
         ],
     });
     let sheet = live(table.clone());
-    assert_eq!(read(&sheet), ["Name\tCost", "A long name of something\t1", "B"]);
+    assert_eq!(
+        read(&sheet),
+        ["Name\tCost", "A long name of something\t1", "B"]
+    );
     let rows = sheet.rows();
     let columns = |row: usize| match &*rows[row].content {
         Content::View(View {
@@ -166,7 +179,10 @@ fn a_table_has_common_columns_and_copies_as_cells() {
 
     // Beside something else, it's drawn as a whole.
     let beside = live(json!({ "kind": "row", "children": [text("Costs"), table] }));
-    assert_eq!(read(&beside), ["Costs Name\tCost\nA long name of something\t1\nB"]);
+    assert_eq!(
+        read(&beside),
+        ["Costs Name\tCost\nA long name of something\t1\nB"]
+    );
 }
 
 #[test]

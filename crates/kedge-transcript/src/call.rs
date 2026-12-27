@@ -6,6 +6,7 @@ use ahp_types::state::{ToolCallCancellationReason, ToolCallState, ToolInput, Too
 use jiff::Timestamp;
 use kedge_highlight::{Kind, Language, Span};
 use kedge_link::extension::{self, CallEnding, CallExtra};
+use kedge_text::tricks;
 use serde_json::{Map, Value};
 
 use crate::{
@@ -19,7 +20,6 @@ use crate::{
 
 mod input;
 mod privileges;
-mod tricks;
 
 use input::Arguments;
 pub use privileges::Privilege;
@@ -420,25 +420,22 @@ impl Call {
         is_open: impl Fn(Section) -> bool,
     ) -> (Details, Known) {
         let mut body = Body::default();
-        if let Some(privileges) = &self.privileges {
-            privileges.show(self.status, is_open(Section::Code), &mut body);
-        }
         let arguments = self.arguments(contents);
-        if let Some(path) = arguments.text("path").filter(|_| self.tool.has_file()) {
-            body.add(Section::Place, Detail::Caption(open_file(path, None)));
+        if let Some(privileges) = &self.privileges {
+            // They say what follows from the arguments. The names of those would mean nothing.
+            privileges.show(self.status, is_open(Section::Code), &mut body);
+        } else {
+            if let Some(path) = arguments.text("path").filter(|_| self.tool.has_file()) {
+                body.add(Section::Place, Detail::Caption(open_file(path, None)));
+            }
+            self.show_input(&arguments, None, None, &mut body);
         }
-        self.show_input(&arguments, None, None, &mut body);
 
         let mut texts = arguments.texts();
         texts.extend(self.privileges.iter().flat_map(Privileges::texts));
         let command = arguments.text("command");
         let command = command.filter(|_| self.tool == Tool::Command);
-        let mut warnings = tricks::find(&texts, command, "this");
-        if let Some(privileges) = &self.privileges {
-            // Nobody sees that as long as it's closed.
-            warnings.extend(tricks::find(&[&privileges.code()], None, "its code"));
-        }
-        for warning in warnings {
+        for warning in tricks::find(&texts, command, "this") {
             body.add(Section::Rest, Detail::Problem(Rich::sentence(&warning)));
         }
         let known = match arguments {

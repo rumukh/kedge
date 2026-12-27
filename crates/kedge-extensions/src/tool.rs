@@ -665,7 +665,7 @@ impl Ext {
             Some(question) => reasons.push(question.text()),
             None if reasons.is_empty() => return None,
             None => reasons.push(format!(
-                "If you allow it, that counts for this version only ({}).",
+                "If you allow it, that only counts for this code ({}).",
                 prepared.fingerprint
             )),
         }

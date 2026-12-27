@@ -152,7 +152,7 @@ pub fn describe_one(listed: &Listed) -> Vec<String> {
         format!("{} ({kind})", it.title)
     });
     section("Themes:", themes.collect());
-    let may = match Question::new(None, &manifest.needs) {
+    let may = match Question::new(None, &manifest.needs, "") {
         None => vec!["read the files in the folders of your sessions, and nothing else".into()],
         Some(question) => {
             let wants = question.wants.iter();

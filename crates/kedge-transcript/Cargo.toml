@@ -17,6 +17,7 @@ image = { version = "0.25.10", default-features = false, features = ["png", "jpe
 jiff.workspace = true
 kedge-highlight.workspace = true
 kedge-link.workspace = true
+kedge-text.workspace = true
 pulldown-cmark.workspace = true
 serde.workspace = true
 serde_json.workspace = true

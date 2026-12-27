@@ -6,7 +6,7 @@
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Map, Value};
 
-use crate::words::is_tricky;
+use crate::words::is_hidden;
 
 /// In characters. The user reads these.
 const LONGEST_TITLE: usize = 80;
@@ -262,10 +262,11 @@ fn is_folder(path: &str) -> bool {
         !name.is_empty()
             && !name.ends_with(['.', ' '])
             && !name.contains(['`', '"', ':', '?', '*', '<', '>', '|'])
-            && !name.contains(is_tricky)
     };
     let inside = inside.strip_suffix(['/', '\\']).unwrap_or(inside);
-    inside.split(['/', '\\']).all(is_name) && path.chars().count() <= LONGEST_FOLDER
+    inside.split(['/', '\\']).all(is_name)
+        && !is_hidden(path)
+        && path.chars().count() <= LONGEST_FOLDER
 }
 
 /// `ctrl-shift-t`. With neither `ctrl` nor `alt`, it would be in the way when somebody types. With

@@ -20,6 +20,9 @@ mod desktop;
 #[path = "desktop/driver.rs"]
 mod driver;
 #[cfg(windows)]
+#[path = "desktop/extensions.rs"]
+mod extensions;
+#[cfg(windows)]
 #[allow(dead_code, clippy::precedence)]
 #[path = "../../../spikes/typing-streaming/crates/measure/src/marker.rs"]
 mod marker;

@@ -69,13 +69,7 @@ impl RowView {
         div().w_full().flex().flex_col().child(root)
     }
 
-    fn node(
-        &self,
-        node: &Node,
-        place: Place,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> AnyElement {
+    fn node(&self, node: &Node, place: Place, window: &mut Window, cx: &mut App) -> AnyElement {
         let palette = self.palette();
         match node {
             Node::Column { gap, children } => {
@@ -196,9 +190,10 @@ impl RowView {
         for child in children {
             let around = match child {
                 Node::Spacer => div().flex_1(),
-                Node::Column { .. } | Node::Block { .. } | Node::Code { .. } | Node::Diff { .. } => {
-                    div().flex_1().min_w_0()
-                }
+                Node::Column { .. }
+                | Node::Block { .. }
+                | Node::Code { .. }
+                | Node::Diff { .. } => div().flex_1().min_w_0(),
                 Node::Control(control) => match &place.view.controls[*control] {
                     Part::Input { .. } => div().flex_1().min_w(palette.space(6.0)),
                     Part::Checkbox { .. } => div().min_w_0(),
@@ -422,7 +417,9 @@ fn paint_shape(
             align,
         } => {
             let look = Look {
-                color: filled.or(stroke.map(|(color, _)| color)).unwrap_or(palette.text),
+                color: filled
+                    .or(stroke.map(|(color, _)| color))
+                    .unwrap_or(palette.text),
                 size: px((size * factor).max(1.0)),
                 ..palette.look(Class::Line)
             };

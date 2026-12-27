@@ -419,10 +419,13 @@ export default extension({
     let (asked, title, turn) = ask("Show me the news", false).await;
     assert_eq!(asked.wants[0].title, "reach `news.example`");
     assert_eq!(asked.wants[0].why, "Reads the news");
-    let means = "So it could send every file in the folders of your sessions to `news.example`.";
-    let later = "Its later versions can do the same without asking again.";
-    assert_eq!(asked.means, [means, later]);
-    assert!(title.contains(means), "{title}");
+    let means = "could send every file in the folders of your sessions to `news.example`.";
+    let later = "Later versions can do the same without asking again.";
+    assert_eq!(asked.means, [&format!("It {means}"), later]);
+    assert!(
+        title.starts_with(&format!("The extension news {means}\n")),
+        "{title}"
+    );
     assert_eq!(other_reasons(&title, &asked), Vec::<&str>::new());
     assert!(results(&turn)[0].is_empty());
 

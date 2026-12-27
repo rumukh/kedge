@@ -692,7 +692,7 @@ export default extension({
     assert_eq!(checked.title, "Add the extension net: first");
     let reason = checked.needs_approval.unwrap();
     for expected in [
-        "reach `api.example.com`. Its author says: \"Gets the weather\"",
+        "reach `api.example.com`: \"Gets the weather\"",
         "could send every file in the folders of your sessions to `api.example.com`",
     ] {
         assert!(reason.contains(expected), "{expected}\n---\n{reason}");
@@ -793,7 +793,7 @@ export default extension({
 
     let (first, question) = publish(&secret, "one").await;
     let first = first.unwrap();
-    let again = "Because it uses a secret, you're asked again for each new version.";
+    let again = "You're asked again for each new version.";
     assert!(first.contains(again), "{first}");
     assert!(!first.contains("What's different"), "{first}");
     assert_eq!(question["diff"], json!(null));
@@ -801,10 +801,10 @@ export default extension({
     let (second, question) = publish(&secret, "two").await;
     let second = second.unwrap();
     for expected in [
-        "- go on using the secret `KEY` for `api.example.com`. Its author says: \"Asks\"",
-        "What's different from the version before:\n- Adds 1 line to its code and removes 1.",
+        "- go on using the secret `KEY` for `api.example.com`: \"Asks\"",
+        "What's different from the version before:\n- Adds 1 line to its code and removes 1\n",
         again,
-        "This is version 2 (",
+        "Version 2 (",
     ] {
         assert!(second.contains(expected), "{expected}\n---\n{second}");
     }
@@ -820,7 +820,7 @@ export default extension({
     // What sees everything the user writes is no different.
     let sees = publish(&conversation, "three").await.0.unwrap();
     assert!(
-        sees.contains("- see what you write and what your agents do."),
+        sees.contains("- see what you write and what your agents do: "),
         "{sees}"
     );
     assert!(
@@ -843,10 +843,7 @@ export default extension({
         "{back}"
     );
     let newest = extensions.list()[0].newest;
-    assert!(
-        back.contains(&format!("This is version {newest} (")),
-        "{back}"
-    );
+    assert!(back.contains(&format!("\nVersion {newest} (")), "{back}");
     assert!(newest > 7, "{newest}");
     extensions.remove("guarded").await.unwrap();
     let back = publish(network, "eight").await.0.unwrap();

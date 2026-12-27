@@ -603,7 +603,7 @@ pub(crate) fn block_gap(block: &markdown::Block) -> Gap {
 
 fn detail_rows(details: Details, row: impl Fn(Place, Gap, Detail) -> Row) -> Vec<Row> {
     let mut rows = Vec::with_capacity(details.len());
-    let mut was_want = false;
+    let (mut was_want, mut was_means) = (false, false);
     for (section, number, detail) in details {
         let gap = match &detail {
             Detail::Code { is_first, .. } | Detail::Diff { is_first, .. } if *is_first => {
@@ -612,7 +612,8 @@ fn detail_rows(details: Details, row: impl Fn(Place, Gap, Detail) -> Row) -> Vec
             Detail::Code { .. } | Detail::Diff { .. } | Detail::Fold(_) => Gap::None,
             // It's about what's above it.
             Detail::Quote(_) if was_want => Gap::Tiny,
-            Detail::Means(_) if was_want => Gap::Medium,
+            // What it could do is the point. The rest only says why.
+            Detail::Quote(_) | Detail::Caption(_) if was_means => Gap::Medium,
             Detail::Caption(_)
             | Detail::Note(_)
             | Detail::Problem(_)
@@ -622,6 +623,7 @@ fn detail_rows(details: Details, row: impl Fn(Place, Gap, Detail) -> Row) -> Vec
             | Detail::Quote(_)
             | Detail::Means(_) => Gap::Small,
         };
+        was_means = matches!(&detail, Detail::Means(_));
         was_want = match &detail {
             Detail::Want(..) | Detail::Change(_) | Detail::Toggle { .. } => true,
             Detail::Quote(_) => was_want,

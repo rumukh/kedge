@@ -1,0 +1,145 @@
+//! What the window knows about the extensions of a host.
+
+use gpui_kit::*;
+use kedge_link::extensions::{EXTENSIONS, ExtensionsState, Listed, ListedStatus, Suggested, Theme};
+use serde::{Deserialize, Serialize};
+
+use crate::{door::Door, reader::Update};
+
+pub struct Extensions {
+    pub door: Door,
+    state: ExtensionsState,
+    /// The user wants a window without anything of extensions.
+    is_safe: bool,
+    _following: Task<()>,
+}
+
+pub enum News {
+    /// Something about at least one of them.
+    Changed,
+    /// An agent has something for the user to look at.
+    Suggested(Suggested),
+    /// These panels weren't there before.
+    Panels(Vec<PanelName>),
+}
+
+/// A panel, by the name of its extension and its own.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct PanelName {
+    pub extension: String,
+    pub panel: String,
+}
+
+impl EventEmitter<News> for Extensions {}
+
+impl Extensions {
+    pub fn new(door: Door, is_safe: bool, cx: &mut Context<Self>) -> Self {
+        let following = door.subscribe(EXTENSIONS.into());
+        let following = cx.background_spawn(async move {
+            if let Err(problem) = following.await {
+                tracing::warn!("can't follow the extensions: {problem}");
+            }
+        });
+        Self {
+            door,
+            state: ExtensionsState::default(),
+            is_safe,
+            _following: following,
+        }
+    }
+
+    pub fn take(&mut self, update: &Update, cx: &mut Context<Self>) {
+        match update {
+            Update::Extensions(state) => {
+                let old = self.panels();
+                self.state.clone_from(state);
+                cx.emit(News::Changed);
+                let mut new = self.panels();
+                new.retain(|panel| !old.contains(panel));
+                if !new.is_empty() {
+                    cx.emit(News::Panels(new));
+                }
+                cx.notify();
+            }
+            Update::Suggested(suggested) if !self.is_safe => {
+                cx.emit(News::Suggested(suggested.clone()));
+            }
+            Update::Suggested(_) | Update::Panel { .. } | Update::Trouble { .. } => {}
+        }
+    }
+
+    pub fn is_safe(&self) -> bool {
+        self.is_safe
+    }
+
+    pub fn set_safe(&mut self, is_safe: bool, cx: &mut Context<Self>) {
+        if self.is_safe != is_safe {
+            self.is_safe = is_safe;
+            cx.emit(News::Changed);
+            cx.notify();
+        }
+    }
+
+    /// All of them, by name, whether they work or not.
+    pub fn all(&self) -> &[Listed] {
+        &self.state.extensions
+    }
+
+    pub fn get(&self, name: &str) -> Option<&Listed> {
+        self.state.get(name)
+    }
+
+    /// Why there are none, although there were some.
+    pub fn problem(&self) -> Option<&str> {
+        self.state.problem.as_deref()
+    }
+
+    /// The ones whose panels, commands and themes count.
+    fn live(&self) -> impl Iterator<Item = &Listed> {
+        let all = self.state.extensions.iter();
+        all.filter(|it| !self.is_safe && it.status == ListedStatus::On)
+    }
+
+    pub fn is_live(&self, extension: &str) -> bool {
+        self.live().any(|it| it.manifest.name == extension)
+    }
+
+    pub fn panels(&self) -> Vec<PanelName> {
+        let panels = self.live().flat_map(|it| {
+            it.manifest.panels.iter().map(|panel| PanelName {
+                extension: it.manifest.name.clone(),
+                panel: panel.name.clone(),
+            })
+        });
+        panels.collect()
+    }
+
+    /// What this panel is called, if there is one.
+    pub fn title(&self, name: &PanelName) -> Option<SharedString> {
+        let mut live = self.live();
+        let extension = live.find(|it| it.manifest.name == name.extension)?;
+        let mut panels = extension.manifest.panels.iter();
+        let panel = panels.find(|it| it.name == name.panel)?;
+        Some(kedge_transcript::safe::line(&panel.title).into())
+    }
+
+    pub fn themes(&self) -> impl Iterator<Item = (&str, &Theme)> {
+        self.live().flat_map(|it| {
+            let name = it.manifest.name.as_str();
+            it.manifest.themes.iter().map(move |theme| (name, theme))
+        })
+    }
+
+    pub fn theme(&self, extension: &str, name: &str) -> Option<&Theme> {
+        let mut themes = self.themes();
+        let is_it = |(from, theme): &(&str, &Theme)| *from == extension && theme.name == name;
+        Some(themes.find(is_it)?.1)
+    }
+
+    /// Which extension draws blocks of code in this language.
+    pub fn renderer(&self, language: &str) -> Option<&str> {
+        let mut live = self.live();
+        let draws = |it: &&Listed| it.manifest.renderers.iter().any(|it| it == language);
+        Some(&live.find(draws)?.manifest.name)
+    }
+}

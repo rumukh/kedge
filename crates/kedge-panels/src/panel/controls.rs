@@ -139,6 +139,7 @@ impl Panel {
                 };
                 let field = field.show(label, hint, is_disabled, window, cx);
                 div()
+                    .id(name(id))
                     .w_full()
                     .flex()
                     .flex_col()

@@ -1,0 +1,227 @@
+//! What extensions add to the window. Everything about them is in `kedge-panels`, and this is only
+//! where it meets the rest of the window.
+
+use std::path::Path;
+
+use gpui_kit::{
+    App, AppContext as _, Context, CursorStyle, Div, Entity, InteractiveElement as _, IntoElement,
+    MouseButton, ParentElement as _, Styled as _, Window,
+    component::{
+        ActiveTheme as _, Sizable as _, WindowExt as _,
+        button::{Button, ButtonVariants as _},
+        notification::Notification,
+    },
+    div, px,
+};
+use kedge_panels::{
+    Area, Extensions,
+    area::{self, Event},
+    door::Door,
+};
+use kedge_transcript::{link::Target, view::icon::Icon};
+
+use super::{Drag, Frame, WIDEST_LIST};
+use crate::view::{
+    commands::{self, tip},
+    files,
+    hosts::{Extended, Hosts},
+};
+
+const NARROWEST: f32 = 240.0;
+
+/// The session needs at least so much. In a window that doesn't have it, there are no panels.
+const LEAST_FOR_SESSION: f32 = 380.0;
+
+/// Between the session and the panels.
+const HANDLE: f32 = 6.0;
+
+/// Everything that the frame has for extensions.
+pub struct Extending {
+    known: Entity<Extensions>,
+    area: Entity<Area>,
+}
+
+impl Extending {
+    pub fn new(hosts: &Entity<Hosts>, window: &mut Window, cx: &mut Context<Frame>) -> Self {
+        area::init(cx);
+        let door = Door::new(hosts.read(cx).here().link.clone());
+        let known = cx.new(|cx| Extensions::new(door, false, cx));
+        let area = cx.new(|cx| Area::new(known.clone(), window, cx));
+        cx.subscribe_in(hosts, window, |this, _, extended, window, cx| {
+            this.take_extended(extended, window, cx);
+        })
+        .detach();
+        cx.observe(&known, |_, _, cx| cx.notify()).detach();
+        cx.subscribe_in(&area, window, |this, _, event, window, cx| {
+            this.area_wants(event, window, cx);
+        })
+        .detach();
+        cx.observe(&area, |this, _, _| this.paint_soon()).detach();
+        Self { known, area }
+    }
+}
+
+impl Frame {
+    /// Where the panels are.
+    pub fn area(&self) -> &Entity<Area> {
+        &self.extending.area
+    }
+
+    fn take_extended(&mut self, extended: &Extended, window: &mut Window, cx: &mut Context<Self>) {
+        if extended.host != self.hosts.read(cx).here().id {
+            return;
+        }
+        self.paint_soon();
+        let Extending { known, area } = &self.extending;
+        known.update(cx, |known, cx| known.take(&extended.update, cx));
+        area.update(cx, |area, cx| area.take(&extended.update, window, cx));
+    }
+
+    fn area_wants(&mut self, event: &Event, window: &mut Window, cx: &mut Context<Self>) {
+        match event {
+            Event::Open(target) => self.follow_link(target.clone(), window, cx),
+            Event::Changed => self.save_soon(cx),
+            Event::Show => {
+                self.state.panels.is_open = true;
+                self.save_soon(cx);
+                cx.notify();
+            }
+            Event::Leave => self.focus_pane(window, cx),
+            Event::About(_) => {}
+        }
+    }
+
+    fn follow_link(&self, target: Target, window: &mut Window, cx: &mut Context<Self>) {
+        let folder = self.pane().and_then(|pane| pane.read(cx).folder(cx));
+        let window = window.window_handle();
+        let missing = move |path: &Path, cx: &mut App| {
+            let problem = format!("{} isn't there.", path.display());
+            let _ = window.update(cx, |_, window, cx| {
+                window.push_notification(Notification::error(problem), cx);
+            });
+        };
+        files::open(target, folder, missing, cx);
+    }
+
+    /// The session on the screen, if the host knows it already.
+    pub(super) fn tell_session(&self, cx: &mut Context<Self>) {
+        let pane = self.pane().map(|pane| pane.read(cx));
+        let session = pane.filter(|pane| !pane.is_new());
+        let session = session.map(|pane| pane.key.id().to_owned());
+        let area = &self.extending.area;
+        area.update(cx, |area, cx| area.set_session(session.as_deref(), cx));
+    }
+
+    /// One key for all: it opens the panels, goes there, and closes them.
+    pub(super) fn toggle_panels(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let area = self.extending.area.clone();
+        let has_focus = area.read(cx).has_focus(window, cx);
+        self.state.panels.is_open = !has_focus;
+        self.save_soon(cx);
+        cx.notify();
+        match has_focus {
+            true => self.focus_pane(window, cx),
+            false => cx.defer_in(window, move |_, window, cx| {
+                area.update(cx, |area, cx| area.focus(window, cx));
+            }),
+        }
+    }
+
+    /// The same for the mouse, which needs no way to go there.
+    fn click_panels(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.state.panels.is_open = !self.state.panels.is_open;
+        if !self.state.panels.is_open && self.extending.area.read(cx).has_focus(window, cx) {
+            self.focus_pane(window, cx);
+        }
+        self.save_soon(cx);
+        cx.notify();
+    }
+
+    /// How wide the panels are, if there's enough space for them.
+    fn width_of_panels(&self, window: &Window) -> Option<f32> {
+        let list = match self.state.list.is_open {
+            true => self.state.list.width,
+            false => 0.0,
+        };
+        let most = f32::from(window.viewport_size().width) - list - LEAST_FOR_SESSION;
+        let is_there = self.state.panels.is_open && self.pane().is_some() && most >= NARROWEST;
+        is_there.then(|| self.state.panels.width.clamp(NARROWEST, most))
+    }
+
+    /// The session, and the panels beside it. They're never above it: an approval only counts if
+    /// nothing has covered the question.
+    pub(super) fn with_panels(
+        &self,
+        session: impl IntoElement,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let width = self.width_of_panels(window);
+        let (area, is_visible) = (self.extending.area.clone(), width.is_some());
+        cx.defer(move |cx| area.update(cx, |area, cx| area.set_visible(is_visible, cx)));
+        let panels = width.map(|width| {
+            div()
+                .relative()
+                .flex_none()
+                .w(px(width))
+                .h_full()
+                .border_l_1()
+                .border_t_1()
+                .border_color(cx.theme().border)
+                .child(self.extending.area.clone())
+                .child(self.handle_of_panels(cx))
+        });
+        div()
+            .size_full()
+            .flex()
+            .child(div().flex_1().min_w_0().h_full().child(session))
+            .children(panels)
+    }
+
+    fn handle_of_panels(&self, cx: &mut Context<Self>) -> Div {
+        div()
+            .absolute()
+            .top_0()
+            .bottom_0()
+            .left(px(-HANDLE / 2.0))
+            .w(px(HANDLE))
+            .cursor(CursorStyle::ResizeLeftRight)
+            .occlude()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.dragging = Some(Drag::Panels);
+                    cx.notify();
+                }),
+            )
+    }
+
+    pub(super) fn drag_panels(&mut self, x: f32, window: &Window, cx: &mut Context<Self>) {
+        let width = f32::from(window.viewport_size().width) - x;
+        self.state.panels.width = width.clamp(NARROWEST, WIDEST_LIST * 2.0);
+        self.save_soon(cx);
+        cx.notify();
+    }
+
+    /// Without any panel, there's no button either.
+    pub(super) fn panels_button(&self, window: &Window, cx: &mut Context<Self>) -> Option<Div> {
+        let is_open = self.width_of_panels(window).is_some();
+        let has_panels = !self.extending.known.read(cx).panels().is_empty();
+        if !is_open && !has_panels {
+            return None;
+        }
+        let text = match (is_open, self.state.panels.is_open) {
+            (true, _) => "Hide the panels",
+            (false, true) => "The window is too narrow for the panels",
+            (false, false) => "Show the panels",
+        };
+        let button = Button::new("toggle-panels")
+            .ghost()
+            .small()
+            .tab_stop(false)
+            .icon(Icon::Panels.in_button())
+            .tooltip(tip(text, &commands::TogglePanels))
+            .on_click(cx.listener(|this, _, window, cx| this.click_panels(window, cx)));
+        Some(div().occlude().child(button))
+    }
+}

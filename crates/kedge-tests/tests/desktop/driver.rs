@@ -12,7 +12,7 @@ use std::{
 use ahp_types::state::{ChatState, TurnState};
 use gpui_kit::{
     AnyWindowHandle, App, AsyncApp, ElementId, Entity, Focusable as _, Window,
-    test::TestWindowExt as _,
+    test::{TestQueryExt as _, TestWindowExt as _},
 };
 use kedge_desktop::{
     program,
@@ -328,6 +328,15 @@ impl Driver {
         self.window(|window, cx| {
             window.render_frame(cx);
             window.click(id, cx);
+        });
+    }
+
+    /// The same by what it's called for people who can't see it.
+    pub fn click_label(&mut self, label: &str) {
+        self.window(|window, cx| {
+            window.render_frame(cx);
+            let place = window.find_by_label(label).bounds().center();
+            window.drag(place, place, cx);
         });
     }
 

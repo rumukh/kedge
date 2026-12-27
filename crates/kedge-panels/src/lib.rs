@@ -3,6 +3,8 @@
 //! The code of an extension runs in the host. All that comes from there is data, and all that goes
 //! back is what the user has done. So nothing in here ever waits for an extension.
 
+pub mod area;
+mod extensions;
 mod field;
 mod given;
 mod look;
@@ -13,4 +15,5 @@ mod panel;
 pub mod door;
 pub mod reader;
 
-pub use panel::{Event, Panel};
+pub use area::Area;
+pub use extensions::{Extensions, News, PanelName};

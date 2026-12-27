@@ -894,10 +894,10 @@ fn only_what_was_opened_has_to_be_seen(cx: &mut TestAppContext) {
     user.wait(1000);
     assert!(user.can_approve());
     // Its start isn't visible any more.
-    user.cx.simulate_resize(size(px(800.0), px(420.0)));
+    user.cx.simulate_resize(size(px(800.0), px(340.0)));
     user.keys("end");
     user.wait(1000);
-    assert_eq!(user.find("It wants to"), None);
+    assert_eq!(user.find("It could send"), None);
     assert!(user.can_approve());
 
     let toggle = user.middle("Toggle");

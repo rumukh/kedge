@@ -38,13 +38,15 @@ impl Menu {
             let menu = menu
                 .scrollable(true)
                 .max_h(window.viewport_size().height * 0.6);
-            choices.into_iter().fold(menu, |menu, (choice, is_current)| {
-                let chosen = chosen.clone();
-                let item = PopupMenuItem::new(safe::line(&choice.label))
-                    .checked(is_current)
-                    .on_click(move |_, window, cx| chosen(&choice.value, window, cx));
-                menu.item(item)
-            })
+            choices
+                .into_iter()
+                .fold(menu, |menu, (choice, is_current)| {
+                    let chosen = chosen.clone();
+                    let item = PopupMenuItem::new(safe::line(&choice.label))
+                        .checked(is_current)
+                        .on_click(move |_, window, cx| chosen(&choice.value, window, cx));
+                    menu.item(item)
+                })
         });
         view.focus_handle(cx).focus(window, cx);
         let closed = cx.subscribe(&view, move |_, _: &DismissEvent, cx| closed(cx));
