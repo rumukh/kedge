@@ -199,7 +199,7 @@ impl Access {
         let does = if is_change { "write to" } else { "read" };
         // This has to come before anything that looks at the path.
         let known: Vec<_> = real.iter().map(PathBuf::as_path).chain(folders).collect();
-        if paths::leads_elsewhere(&absolute, &known) {
+        if paths::other_computer(&absolute, &known).is_some() {
             return Err(format!(
                 "{path}: the extension may not {does} this, because it's on another computer. Its \
                  `needs.folders` say where it can."

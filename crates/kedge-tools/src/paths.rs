@@ -68,37 +68,44 @@ pub fn target(path: &Path) -> io::Result<PathBuf> {
     Ok(target)
 }
 
-/// Whether a path leads to another computer or to a device, by itself or through a link. The
-/// computers that `known` paths are on don't count.
+/// The other computer that a path leads to, by itself or through a link. Those that `known` paths are
+/// on don't count. A device and a circle of links count as one without a name.
 ///
 /// Windows contacts another computer as soon as anyone looks at such a path, and signs in there. So
 /// this finds out without following anything.
 #[cfg(windows)]
-pub fn leads_elsewhere(path: &Path, known: &[&Path]) -> bool {
+pub fn other_computer(path: &Path, known: &[&Path]) -> Option<String> {
     let known = known.iter().filter_map(|path| computer(path));
     let known: Vec<_> = known.filter(|name| !name.is_empty()).collect();
-    leads_past(path, &known, &|path| fs::read_link(path).ok(), 40)
+    leads_to(path, &known, &|path| fs::read_link(path).ok(), 40)
 }
 
 /// Elsewhere, no path does that by itself.
 #[cfg(unix)]
-pub fn leads_elsewhere(_: &Path, _: &[&Path]) -> bool {
-    false
+pub fn other_computer(_: &Path, _: &[&Path]) -> Option<String> {
+    None
+}
+
+/// The same for an agent that works in this folder. Whatever is on the same computer as the project
+/// is as normal as the project.
+pub fn away_from(folder: &Path, path: &Path) -> Option<String> {
+    let real = real(folder).unwrap_or_else(|_| folder.into());
+    other_computer(path, &[folder, &real])
 }
 
 #[cfg(windows)]
-fn leads_past(
+fn leads_to(
     path: &Path,
     known: &[String],
     link: &dyn Fn(&Path) -> Option<PathBuf>,
     links: usize,
-) -> bool {
+) -> Option<String> {
     // As Windows does it, `..` disappears before anything looks for links.
     let Ok(path) = std::path::absolute(path) else {
-        return true;
+        return Some(String::new());
     };
-    if computer(&path).is_some_and(|name| !known.contains(&name)) {
-        return true;
+    if let Some(name) = computer(&path).filter(|name| !known.contains(name)) {
+        return Some(name);
     }
     let mut here = PathBuf::new();
     let mut parts = path.components();
@@ -108,11 +115,14 @@ fn leads_past(
             && let Some(target) = link(&next)
         {
             let target = here.join(target).join(parts.as_path());
-            return links == 0 || leads_past(&target, known, link, links - 1);
+            return match links {
+                0 => Some(String::new()),
+                _ => leads_to(&target, known, link, links - 1),
+            };
         }
         here = next;
     }
-    false
+    None
 }
 
 /// The computer that a path starts at, if it isn't this one. A device has an empty name.
@@ -126,7 +136,10 @@ fn computer(path: &Path) -> Option<String> {
     let lower = |name: &std::ffi::OsStr| name.to_string_lossy().to_lowercase();
     match prefix.kind() {
         Prefix::Disk(_) | Prefix::VerbatimDisk(_) => None,
-        Prefix::UNC(name, _) | Prefix::VerbatimUNC(name, _) => Some(lower(name)),
+        // The Linux on this computer only looks like another one.
+        Prefix::UNC(name, _) | Prefix::VerbatimUNC(name, _) => {
+            Some(lower(name)).filter(|name| !["wsl.localhost", "wsl$"].contains(&name.as_str()))
+        }
         // A drive without a letter.
         Prefix::Verbatim(name) if lower(name).starts_with("volume{") => None,
         Prefix::Verbatim(_) | Prefix::DeviceNS(_) => Some(String::new()),
@@ -237,18 +250,19 @@ mod tests {
             Some(PathBuf::from(to))
         };
         let known = ["nas".to_owned()];
-        let leads = |path: &str| leads_past(Path::new(path), &known, &link, 40);
-        for path in [
-            r"C:\p\away",
-            r"C:\p\AWAY\a.txt",
-            r"C:\p\verbatim\a.txt",
-            r"C:\p\further\a.txt",
-            r"C:\p\near\back\a.txt",
-            r"C:\p\circle",
-            r"\\nas\work\out\a.txt",
-            r"\\server\share\a.txt",
+        let leads = |path: &str| leads_to(Path::new(path), &known, &link, 40);
+        for (path, expected) in [
+            (r"C:\p\away", "server"),
+            (r"C:\p\AWAY\a.txt", "server"),
+            (r"C:\p\verbatim\a.txt", "server"),
+            (r"C:\p\further\a.txt", "server"),
+            (r"C:\p\near\back\a.txt", "server"),
+            (r"C:\p\circle", ""),
+            (r"\\nas\work\out\a.txt", "server"),
+            (r"\\Server\share\a.txt", "server"),
+            (r"\\.\pipe\kedge", ""),
         ] {
-            assert!(leads(path), "{path}");
+            assert_eq!(leads(path).as_deref(), Some(expected), "{path}");
         }
         for path in [
             r"C:\p\a.txt",
@@ -259,8 +273,9 @@ mod tests {
             r"\\nas\work\a.txt",
             r"\\NAS\other\a.txt",
             r"\\?\C:\p\a.txt",
+            r"\\wsl.localhost\Ubuntu\home\a.txt",
         ] {
-            assert!(!leads(path), "{path}");
+            assert_eq!(leads(path), None, "{path}");
         }
     }
 

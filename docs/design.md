@@ -156,6 +156,8 @@ Each stretch begins with a system prompt: how to work, where the agent is, the i
 
 In other folders, everything except reading needs approval.
 
+**Paths on other computers.** Windows signs in on another computer as soon as anyone looks at a path that leads there, such as `\\server\share`. So a repository from the internet could make an agent give the user's sign-in to a stranger. In a folder that isn't trusted, `read` asks before it opens such a path. `edit` and `write` always do, and the check doesn't look there either, but says which computer it is. Links on the way count, too. If the project itself is on a network drive, everything on the same computer is normal.
+
 ## Context
 
 The budget is 200k tokens, or 95% of what the model accepts if that's less. Within a stretch, requests only grow. When one would exceed the budget, Kedge starts a fresh stretch in one go:
@@ -240,7 +242,7 @@ Extensions can add agent tools, loop hooks, commands, panels, transcript rendere
 
 **Nobody's work gets lost.** Every version stays, with its author and what has changed. Agents work on any extension, whoever has written it. If somebody else has published one in the meantime, the agent gets the difference first and puts both together. If the user removes an extension, only its last number stays. An agent has to ask before it brings that extension back, and its versions go on from there, so nobody mistakes them for the old ones.
 
-**Hooks** hear about each prompt, call and end of a turn. They can add notes for the agent, or refuse a call or have the user asked about it, but they can't change or approve anything. All of them run side by side with a limit of ten seconds, and what they say comes in the order of their names. Without an answer, the agent goes on. After three reminders in a turn, it can stop without asking them again. The user can stop it at any time. If Kedge ends before it has their answer, it asks them again about the same call, because going on without it could be dangerous.
+**Hooks** hear about each prompt, call and end of a turn, in all sessions. So each extension with one needs the privilege for conversations. They can add notes for the agent, or refuse a call or have the user asked about it, but they can't change or approve anything. All of them run side by side with a limit of ten seconds, and what they say comes in the order of their names. Without an answer, the agent goes on. After three reminders in a turn, it can stop without asking them again. The user can stop it at any time. If Kedge ends before it has their answer, it asks them again about the same call, because going on without it could be dangerous.
 
 **Limits.** The engine stops code that runs for more than 250 ms, or needs more than 64 MB. If it can't, the host ends the process after 750 ms, and the system when it needs more than 160 MB. Only CPU time counts, so a busy computer doesn't stop good extensions. Tools have 10 minutes, clicks and commands one.
 

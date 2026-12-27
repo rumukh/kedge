@@ -61,5 +61,26 @@ impl OwnSettings {
     }
 }
 
+/// Why the user has to agree before anyone looks at a path on another computer. `name` is what it's
+/// called, if it has a name.
+pub fn away(name: &str, is_trusted: bool) -> String {
+    let untrusted = match is_trusted {
+        true => String::new(),
+        false => format!("{UNTRUSTED} "),
+    };
+    let name = match name {
+        "" => String::new(),
+        name => format!(" ({name})"),
+    };
+    format!(
+        "{untrusted}This is on another computer{name}, and Windows may sign in there with your \
+         account. So Kedge hasn't looked at it yet."
+    )
+}
+
+/// It leads there now, but didn't when it was checked.
+pub const MOVED_AWAY: &str = "this leads to another computer now, and the user has to agree to that \
+                              first. Call it again.";
+
 pub const UNTRUSTED: &str = "This folder isn't trusted.";
 pub const OWN: &str = "This changes Kedge's own settings or instructions.";
