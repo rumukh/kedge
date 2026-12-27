@@ -130,15 +130,18 @@ async fn speed_during_an_import() {
     let mut random: u64 = 1;
     for number in 1..=20 {
         let mut log = new_log(&copilot, &rig, number);
-        for turn in 0..10 {
+        // Real ones are just as different.
+        let turns = if number == 10 { 150 } else { 10 };
+        for turn in 0..turns {
             log.prompt(&format!("Old prompt {turn}"));
             // Images are more than half of what's in real sessions.
             for call in 0..8 {
+                let is_large = (turn % 4, call) == (0, 0);
                 let content: Vec<u8> = std::iter::repeat_with(|| {
                     random = random.wrapping_mul(6_364_136_223_846_793_005) + 1;
                     (random >> 56) as u8
                 })
-                .take(60_000)
+                .take(if is_large { 1_000_000 } else { 60_000 })
                 .collect();
                 log.image(&content);
                 let id = format!("{turn}-{call}");
@@ -152,8 +155,7 @@ async fn speed_during_an_import() {
     assert_eq!(client.list().await.len(), 20);
     let talk = client.new_session(&rig).await;
     print_head();
-    let times = prompts(&rig, &mut client, &talk, "quiet").await;
-    sum_up("from a prompt to the request, without an import", times);
+    let mut quiet = prompts(&rig, &mut client, &talk, "before").await;
     let importing = tokio::spawn({
         let other = rig.client().await;
         async move { other.import(true).await }
@@ -169,8 +171,11 @@ async fn speed_during_an_import() {
         }
         times.extend(new);
     }
-    sum_up("the same during an import", times);
     assert_eq!(importing.await.unwrap().new, 20);
+    // Other programs may be busy, more or less so over time.
+    quiet.extend(prompts(&rig, &mut client, &talk, "after").await);
+    sum_up("from a prompt to the request, without an import", quiet);
+    sum_up("the same during an import", times);
 }
 
 #[test]
