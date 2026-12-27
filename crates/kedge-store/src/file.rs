@@ -6,21 +6,24 @@
 //! change what's there. A file from a newer version is opened like any other, so there's no check
 //! for one.
 
-use std::{collections::BTreeMap, path::Path, time::Duration};
+use std::{collections::BTreeMap, ops::ControlFlow, path::Path, time::Duration};
 
 use kedge_core::{
-    agent::{CallEnded, Ended, Entry, KnownPrompt, Record, Saved, Status, Turn, TurnEnd, TurnHead},
+    agent::{
+        CallEnded, Ended, Entry, KnownPrompt, Record, Saved, Status, Stretch, Turn, TurnEnd,
+        TurnHead,
+    },
     id::{ExecutionId, PromptId, SessionId},
     message::{Part, Usage},
     time::Timestamp,
 };
-use rusqlite::{Connection, OptionalExtension, Row, Transaction, named_params, params};
+use rusqlite::{Connection, OptionalExtension, Row, named_params, params};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::{
-    SessionInfo, StoreError,
-    disk::{Safety, begin, open_database},
+    Branch, SessionInfo, StoreError,
+    disk::{Safety, begin, close_unfinished, create_unfinished, open_database},
     row::{from_row, to_row},
 };
 
@@ -65,8 +68,20 @@ const SCHEMA: &str = "
     CREATE TABLE info (key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;
 ";
 
+/// The first version didn't have this, so it may be missing.
+const BRANCHES: &str = "
+    CREATE TABLE IF NOT EXISTS branches (
+        id TEXT PRIMARY KEY,
+        -- A [`Branch`] as JSON.
+        branch TEXT NOT NULL
+    ) WITHOUT ROWID;
+";
+
 /// Prefix of the [host's own values](SessionInfo::extra) in `info`.
 const EXTRA: &str = "extra:";
+
+/// What an import has left in `info` for the next one.
+const IMPORT: &str = "import";
 
 pub(crate) struct SessionFile {
     db: Connection,
@@ -105,15 +120,9 @@ impl SessionFile {
         // All or nothing. A file without tables is one that was never finished.
         let tx = begin(&mut db)?;
         tx.execute_batch(SCHEMA)?;
-        set(&tx, "id", &info.id)?;
-        set(&tx, "created", &info.created)?;
-        set(&tx, "folder", &info.folder)?;
-        set(&tx, "title", &info.title)?;
-        for (key, value) in &info.extra {
-            set(&tx, &format!("{EXTRA}{key}"), value)?;
-        }
+        set_info(&tx, info, false)?;
         let mut turn = None;
-        append(&tx, &mut turn, entries, info, false)?;
+        append(&tx, &mut turn, entries)?;
         tx.commit()?;
         Ok(Self { db, turn })
     }
@@ -124,20 +133,7 @@ impl SessionFile {
         if !is_finished(&db)? {
             return Ok(None);
         }
-        let turn = db
-            .prepare_cached(
-                "SELECT turns.number, log.at, turns.usage FROM turns
-                 JOIN log ON log.seq = turns.first
-                 ORDER BY turns.number DESC LIMIT 1",
-            )?
-            .query_row([], |row| {
-                Ok(NewestTurn {
-                    number: row.get(0)?,
-                    started: timestamp(row, 1)?,
-                    usage: from_json(row, 2)?,
-                })
-            })
-            .optional()?;
+        let turn = newest_turn(&db)?;
         Ok(Some(Self { db, turn }))
     }
 
@@ -154,7 +150,8 @@ impl SessionFile {
     ) -> Result<(), StoreError> {
         let mut turn = self.turn.as_ref().map(|turn| NewestTurn { ..*turn });
         let tx = begin(&mut self.db)?;
-        append(&tx, &mut turn, entries, info, unfinished)?;
+        append(&tx, &mut turn, entries)?;
+        set_now(&tx, info, unfinished)?;
         tx.commit()?;
         self.turn = turn;
         Ok(())
@@ -199,14 +196,7 @@ impl SessionFile {
         let mut rows = statement.query([first])?;
         let mut entries = Vec::new();
         while let Some(row) = rows.next()? {
-            let (kind, body) = (text(row, 2)?, text(row, 3)?);
-            let bulk = row.get_ref(4)?.as_str_or_null()?;
-            let record = from_row(kind, body, bulk).map_err(|error| {
-                let seq: i64 = row.get(0).unwrap_or_default();
-                StoreError::Damaged(format!("record {seq} can't be read: {error}"))
-            })?;
-            let at = timestamp(row, 1)?;
-            entries.extend(record.map(|record| Entry { at, record }));
+            entries.extend(whole_entry(row)?);
         }
         Ok(entries)
     }
@@ -227,6 +217,130 @@ impl SessionFile {
     }
 }
 
+/// For [imports](crate::Import). Each is a single transaction, however long it takes.
+impl SessionFile {
+    /// Starts a new file. It's worth nothing before [`SessionFile::complete`].
+    pub fn start_new(path: &Path) -> Result<Self, StoreError> {
+        let db = create_unfinished(path)?;
+        db.execute_batch("BEGIN")?;
+        db.execute_batch(SCHEMA)?;
+        db.execute_batch(BRANCHES)?;
+        Ok(Self { db, turn: None })
+    }
+
+    /// Everyone else sees the file as it was until [`SessionFile::commit`].
+    pub fn start_change(&self) -> Result<(), StoreError> {
+        self.db.execute_batch("BEGIN IMMEDIATE")?;
+        Ok(self.db.execute_batch(BRANCHES)?)
+    }
+
+    pub fn commit(&self) -> Result<(), StoreError> {
+        Ok(self.db.execute_batch("COMMIT")?)
+    }
+
+    /// Commits a new file and closes it.
+    pub fn complete(self) -> Result<(), StoreError> {
+        self.commit()?;
+        close_unfinished(self.db)
+    }
+
+    pub fn add(&mut self, entries: &[Entry]) -> Result<(), StoreError> {
+        append(&self.db, &mut self.turn, entries)
+    }
+
+    /// The number of the last record. Zero if there's none.
+    pub fn last(&self) -> Result<i64, StoreError> {
+        let last = "SELECT ifnull(max(seq), 0) FROM log";
+        Ok(self.db.query_row(last, [], |row| row.get(0))?)
+    }
+
+    /// Removes this record and all after it.
+    pub fn take_back(&mut self, first: i64) -> Result<(), StoreError> {
+        for change in [
+            "DELETE FROM calls WHERE seq >= ?1",
+            "DELETE FROM log WHERE seq >= ?1",
+            "DELETE FROM turns WHERE first >= ?1",
+            // Whatever is left of the newest turn, its end was among them.
+            "UPDATE turns SET ended = NULL, last = (
+                 SELECT seq FROM log WHERE turn = turns.number ORDER BY seq DESC LIMIT 1
+             ) WHERE last >= ?1",
+        ] {
+            self.db.execute(change, [first])?;
+        }
+        self.turn = newest_turn(&self.db)?;
+        Ok(())
+    }
+
+    /// Goes through the complete records, the newest first, for as long as `visit` wants to.
+    pub fn go_back(
+        &self,
+        mut visit: impl FnMut(Entry) -> ControlFlow<()>,
+    ) -> Result<(), StoreError> {
+        let mut statement = self
+            .db
+            .prepare("SELECT seq, at, kind, body, bulk FROM log ORDER BY seq DESC")?;
+        let mut rows = statement.query([])?;
+        while let Some(row) = rows.next()? {
+            if let Some(entry) = whole_entry(row)?
+                && visit(entry).is_break()
+            {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// The newest [`Record::StretchStarted`].
+    pub fn newest_stretch(&self) -> Result<Option<Stretch>, StoreError> {
+        let mut statement = self.db.prepare(
+            "SELECT seq, at, kind, body, bulk FROM log
+             WHERE kind = 'stretch_started' ORDER BY seq DESC LIMIT 1",
+        )?;
+        let mut rows = statement.query([])?;
+        let Some(row) = rows.next()? else {
+            return Ok(None);
+        };
+        Ok(match whole_entry(row)?.map(|entry| entry.record) {
+            Some(Record::StretchStarted(stretch)) => Some(*stretch),
+            _ => None,
+        })
+    }
+
+    /// The IDs of all turns, oldest first.
+    pub fn turns(&self) -> Result<Vec<PromptId>, StoreError> {
+        let mut statement = self.db.prepare("SELECT id FROM turns ORDER BY number")?;
+        let turns = statement.query_map([], |row| Ok(PromptId(id(row, 0)?)))?;
+        Ok(turns.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// See [`IMPORT`].
+    pub fn import_state(&self) -> Result<Option<Value>, StoreError> {
+        let mut statement = self
+            .db
+            .prepare_cached("SELECT value FROM info WHERE key = ?1")?;
+        let state = statement.query_row([IMPORT], |row| from_json(row, 0));
+        Ok(state.optional()?)
+    }
+
+    pub fn set_import_state(&self, state: &Value) -> Result<(), StoreError> {
+        set(&self.db, IMPORT, state)
+    }
+
+    pub fn set_info(&self, info: &SessionInfo) -> Result<(), StoreError> {
+        set_info(&self.db, info, false)
+    }
+
+    pub fn add_branch(&self, branch: &Branch) -> Result<(), StoreError> {
+        self.db
+            .prepare_cached(
+                "INSERT INTO branches (id, branch) VALUES (?1, ?2)
+                 ON CONFLICT (id) DO UPDATE SET branch = excluded.branch",
+            )?
+            .execute(params![branch.id.to_string(), json(branch)?])?;
+        Ok(())
+    }
+}
+
 /// A file is created in one transaction. So if there's anything in it, everything is.
 fn is_finished(db: &Connection) -> rusqlite::Result<bool> {
     db.query_row("SELECT count(*) > 0 FROM sqlite_schema", [], |row| {
@@ -235,13 +349,11 @@ fn is_finished(db: &Connection) -> rusqlite::Result<bool> {
 }
 
 fn append(
-    tx: &Transaction<'_>,
+    db: &Connection,
     turn: &mut Option<NewestTurn>,
     entries: &[Entry],
-    info: &SessionInfo,
-    unfinished: bool,
 ) -> Result<(), StoreError> {
-    let mut insert = tx.prepare_cached(
+    let mut insert = db.prepare_cached(
         "INSERT INTO log (at, turn, kind, body, bulk) VALUES (?1, ?2, ?3, ?4, ?5) RETURNING seq",
     )?;
     for Entry { at, record } in entries {
@@ -260,18 +372,33 @@ fn append(
             params![at_millis, number, row.kind, row.body, row.bulk],
             |row| row.get(0),
         )?;
-        note_prompt(tx, record)?;
-        note_blobs(tx, record)?;
+        note_prompt(db, record)?;
+        note_blobs(db, record)?;
         if let (Some(turn), Some(_)) = (turn.as_mut(), number) {
-            note_turn(tx, turn, *at, seq, record)?;
+            note_turn(db, turn, *at, seq, record)?;
         }
     }
+    Ok(())
+}
+
+fn set_info(db: &Connection, info: &SessionInfo, unfinished: bool) -> Result<(), StoreError> {
+    set(db, "id", &info.id)?;
+    set(db, "created", &info.created)?;
+    set(db, "folder", &info.folder)?;
+    set(db, "title", &info.title)?;
+    for (key, value) in &info.extra {
+        set(db, &format!("{EXTRA}{key}"), value)?;
+    }
+    set_now(db, info, unfinished)
+}
+
+fn set_now(db: &Connection, info: &SessionInfo, unfinished: bool) -> Result<(), StoreError> {
     let now = Now {
         changed: info.changed,
         status: info.status,
         unfinished,
     };
-    set(tx, "now", &now)
+    set(db, "now", &now)
 }
 
 fn belongs_to_turn(record: &Record) -> bool {
@@ -284,18 +411,18 @@ fn belongs_to_turn(record: &Record) -> bool {
     )
 }
 
-fn note_prompt(tx: &Transaction<'_>, record: &Record) -> rusqlite::Result<()> {
+fn note_prompt(db: &Connection, record: &Record) -> rusqlite::Result<()> {
     match record {
         Record::PromptAccepted(prompt) => {
             let hash = KnownPrompt::hash_of(&prompt.message) as i64;
-            tx.prepare_cached(
+            db.prepare_cached(
                 "INSERT INTO prompts (id, hash, removed) VALUES (?1, ?2, 0)
                  ON CONFLICT (id) DO UPDATE SET hash = excluded.hash",
             )?
             .execute(params![prompt.id.to_string(), hash])?;
         }
         Record::PromptRemoved { id } => {
-            tx.prepare_cached("UPDATE prompts SET removed = 1 WHERE id = ?1")?
+            db.prepare_cached("UPDATE prompts SET removed = 1 WHERE id = ?1")?
                 .execute([id.to_string()])?;
         }
         _ => {}
@@ -303,7 +430,7 @@ fn note_prompt(tx: &Transaction<'_>, record: &Record) -> rusqlite::Result<()> {
     Ok(())
 }
 
-fn note_blobs(tx: &Transaction<'_>, record: &Record) -> rusqlite::Result<()> {
+fn note_blobs(db: &Connection, record: &Record) -> rusqlite::Result<()> {
     let parts = match record {
         Record::PromptAccepted(prompt) => &prompt.message.parts,
         Record::Noted { message, .. } => &message.parts,
@@ -312,7 +439,7 @@ fn note_blobs(tx: &Transaction<'_>, record: &Record) -> rusqlite::Result<()> {
     };
     for part in parts {
         if let Part::Image { blob, .. } = part {
-            tx.prepare_cached("INSERT OR IGNORE INTO blobs (id) VALUES (?1)")?
+            db.prepare_cached("INSERT OR IGNORE INTO blobs (id) VALUES (?1)")?
                 .execute([&blob.0])?;
         }
     }
@@ -320,7 +447,7 @@ fn note_blobs(tx: &Transaction<'_>, record: &Record) -> rusqlite::Result<()> {
 }
 
 fn note_turn(
-    tx: &Transaction<'_>,
+    db: &Connection,
     turn: &mut NewestTurn,
     at: Timestamp,
     seq: i64,
@@ -330,7 +457,7 @@ fn note_turn(
         Record::TurnStarted { turn: id, .. } => {
             // Fails if this prompt was already started. That must never happen, and if it does,
             // nothing gets saved.
-            tx.prepare_cached(
+            db.prepare_cached(
                 "INSERT INTO turns (number, id, first, last, usage) VALUES (?1, ?2, ?3, ?3, ?4)",
             )?
             .execute(params![
@@ -356,7 +483,7 @@ fn note_turn(
         })?),
         _ => None,
     };
-    tx.prepare_cached(
+    db.prepare_cached(
         "UPDATE turns SET last = :last, usage = :usage, ended = :ended WHERE number = :number",
     )?
     .execute(named_params! {
@@ -366,10 +493,40 @@ fn note_turn(
         ":number": turn.number,
     })?;
     if let Record::CallEnded(ended) = record {
-        tx.prepare_cached("INSERT INTO calls (id, seq) VALUES (?1, ?2)")?
+        db.prepare_cached("INSERT INTO calls (id, seq) VALUES (?1, ?2)")?
             .execute(params![ended.call.to_string(), seq])?;
     }
     Ok(())
+}
+
+fn newest_turn(db: &Connection) -> Result<Option<NewestTurn>, StoreError> {
+    let turn = db
+        .prepare_cached(
+            "SELECT turns.number, log.at, turns.usage FROM turns
+             JOIN log ON log.seq = turns.first
+             ORDER BY turns.number DESC LIMIT 1",
+        )?
+        .query_row([], |row| {
+            Ok(NewestTurn {
+                number: row.get(0)?,
+                started: timestamp(row, 1)?,
+                usage: from_json(row, 2)?,
+            })
+        })
+        .optional()?;
+    Ok(turn)
+}
+
+/// From `seq, at, kind, body, bulk`. `None` if only a newer version knows this kind.
+fn whole_entry(row: &Row<'_>) -> Result<Option<Entry>, StoreError> {
+    let (kind, body) = (text(row, 2)?, text(row, 3)?);
+    let bulk = row.get_ref(4)?.as_str_or_null()?;
+    let record = from_row(kind, body, bulk).map_err(|error| {
+        let seq: i64 = row.get(0).unwrap_or_default();
+        StoreError::Damaged(format!("record {seq} can't be read: {error}"))
+    })?;
+    let at = timestamp(row, 1)?;
+    Ok(record.map(|record| Entry { at, record }))
 }
 
 // Reading. Also used by readers, which have a connection of their own.
@@ -517,10 +674,26 @@ pub(crate) fn read_call(db: &Connection, id: ExecutionId) -> Result<Option<CallE
     }
 }
 
+/// The oldest first. Leaves out those that only a newer version understands.
+pub(crate) fn read_branches(db: &Connection) -> Result<Vec<Branch>, StoreError> {
+    let is_there = "SELECT count(*) > 0 FROM sqlite_schema WHERE name = 'branches'";
+    if !db.query_row(is_there, [], |row| row.get(0))? {
+        return Ok(Vec::new());
+    }
+    let mut statement = db.prepare_cached("SELECT branch FROM branches")?;
+    let mut rows = statement.query([])?;
+    let mut branches: Vec<Branch> = Vec::new();
+    while let Some(row) = rows.next()? {
+        branches.extend(serde_json::from_str(text(row, 0)?).ok());
+    }
+    branches.sort_by_key(|branch: &Branch| (branch.created, branch.id));
+    Ok(branches)
+}
+
 // Small conversions.
 
-fn set(tx: &Transaction<'_>, key: &str, value: &impl Serialize) -> Result<(), StoreError> {
-    tx.prepare_cached(
+fn set(db: &Connection, key: &str, value: &impl Serialize) -> Result<(), StoreError> {
+    db.prepare_cached(
         "INSERT INTO info (key, value) VALUES (?1, ?2)
          ON CONFLICT (key) DO UPDATE SET value = excluded.value",
     )?

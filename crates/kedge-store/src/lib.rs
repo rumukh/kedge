@@ -11,13 +11,16 @@
 //!   lock               held by the host that uses the folder
 //!   index.db           the list of sessions, can be rebuilt from the session files
 //!   sessions/<id>.db   one SQLite file per session
+//!   branches/<id>/     more files like that, for the branches of an imported session
 //!   blobs/ab/abcd…     images and other large content, named after its hash
 //!   scratch/<id>/      files that tools leave for the session
+//!   unfinished/        files that don't count yet
 //! ```
 
 mod blobs;
 mod disk;
 mod file;
+mod import;
 mod index;
 mod reader;
 mod row;
@@ -34,7 +37,12 @@ use kedge_core::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-pub use self::{reader::Reader, session::Session, store::Store};
+pub use self::{
+    import::{Branch, Import, Origin, Recording, Since},
+    reader::Reader,
+    session::Session,
+    store::Store,
+};
 
 #[derive(Clone, Debug)]
 pub struct NewSession {
