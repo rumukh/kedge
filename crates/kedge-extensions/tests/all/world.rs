@@ -32,6 +32,8 @@ pub struct Noted {
     pub panels: Mutex<HashMap<PanelKey, PanelState>>,
     pub prompts: Mutex<Vec<String>>,
     pub suggestions: Mutex<Vec<Suggestion>>,
+    /// Those of some sessions. For all others, it's the folder in which they work.
+    pub projects: Mutex<HashMap<SessionId, PathBuf>>,
 }
 
 impl Host for Noted {
@@ -62,6 +64,10 @@ impl Host for Noted {
 
     fn title(&self, _: SessionId) -> Option<String> {
         Some("A session".into())
+    }
+
+    fn project(&self, session: SessionId) -> Option<PathBuf> {
+        self.projects.lock().unwrap().get(&session).cloned()
     }
 }
 
@@ -151,6 +157,13 @@ impl World {
         db.execute(change, params).unwrap();
         drop(db);
         Self::open(folder)
+    }
+
+    /// Another folder than the one in which sessions usually work.
+    pub fn folder(&self, name: &str) -> PathBuf {
+        let folder = self.folder.path().join(name);
+        fs::create_dir_all(&folder).unwrap();
+        folder
     }
 
     pub fn session(&self) -> Session<'_> {

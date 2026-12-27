@@ -103,10 +103,10 @@ async fn an_agent_adds_a_tool_and_a_panel_with_one_call() {
     let problem = session.err("todo.done", json!({ "id": 7 })).await;
     assert_eq!(problem, "There's no todo with the number 7.");
 
-    // Another session has its own list.
+    // It's still there in another session of the project.
     let other = world.session();
     other.show("todo.todos");
-    other.sees("todo.todos", "0 open").await;
+    other.sees("todo.todos", "[ ] Buy milk").await;
 
     let tick = Event::Change {
         id: "todos/1/done".into(),
@@ -1521,6 +1521,100 @@ export default extension({
     world.publish(&source("two")).await;
     session.show("shared.main");
     session.sees("shared.main", "two: 1").await;
+}
+
+/// Whatever a user would miss in the next session.
+#[tokio::test(flavor = "multi_thread")]
+async fn all_sessions_of_a_project_have_its_state_together() {
+    let world = World::new();
+    let source = r#"
+import { extension, text } from "kedge";
+export default extension({
+  name: "notes",
+  description: "Notes for a project.",
+  sessionState: { seen: 0 },
+  projectState: { notes: [] as string[] },
+  tools: {
+    add: {
+      description: "Adds one.",
+      parameters: { note: { type: "string" } },
+      run({ note }, { projectState, sessionState }) {
+        projectState.notes.push(note);
+        return `${++sessionState.seen}`;
+      },
+    },
+  },
+  panels: {
+    main: {
+      title: "Notes",
+      view: ({ projectState, sessionState }) =>
+        text(`VERSION ${sessionState.seen}: ${projectState.notes.join()}`),
+    },
+  },
+});
+"#;
+    let version = |version: &str| source.replace("VERSION", version);
+    world.publish(&version("one")).await;
+    let add = |note: &str| json!({ "note": note });
+
+    let [first, second, tree, mut other] = [(); 4].map(|()| world.session());
+    // This one works in another worktree of the same repository.
+    let mut tree = tree;
+    let project = first.place.folder.clone();
+    tree.place.folder = world.folder("tree");
+    other.place.folder = world.folder("other");
+    let projects = || world.host.projects.lock().unwrap();
+    projects().insert(tree.place.session, project.clone());
+
+    for session in [&first, &second, &tree, &other] {
+        session.show("notes.main");
+        session.sees("notes.main", "one 0: ").await;
+    }
+    assert_eq!(first.ok("notes.add", add("a")).await, "1");
+    assert_eq!(tree.ok("notes.add", add("b")).await, "1");
+    for (session, expected) in [
+        (&first, "one 1: a,b"),
+        (&second, "one 0: a,b"),
+        (&tree, "one 1: a,b"),
+    ] {
+        session.sees("notes.main", expected).await;
+    }
+    assert_eq!(other.look("notes.main"), "one 0: \n");
+
+    // A version that can't draw what's there doesn't go live, although nobody has a panel open.
+    let world = world.restart().await;
+    let bad = version("bad").replace(
+        "projectState.notes.join()",
+        "projectState.notes.map((it) => (it as any).text.length)",
+    );
+    let unfit = world
+        .extensions
+        .prepare(&bad, "notes.ts")
+        .await
+        .unwrap_err();
+    let problems = unfit.problems.join("\n");
+    assert!(
+        problems.contains("with the state that's there now failed"),
+        "{problems}"
+    );
+
+    // What a broken version has changed is undone, and the sessions can go.
+    let hangs = version("two").replace(
+        "return `${",
+        "if (note === \"hang\") while (true) {} return `${",
+    );
+    world.publish(&hangs).await;
+    let session = world.session();
+    session.ok("notes.add", add("c")).await;
+    let problem = session.err("notes.add", add("hang")).await;
+    assert!(
+        problem.contains("Kedge went back to version 1"),
+        "{problem}"
+    );
+    world.extensions.forget_session(session.place.session);
+    let next = world.session();
+    next.show("notes.main");
+    next.sees("notes.main", "one 0: a,b").await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

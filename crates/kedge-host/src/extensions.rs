@@ -3,7 +3,7 @@
 
 use std::{
     collections::{HashMap, HashSet, VecDeque},
-    path::Path,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak},
     time::Duration,
 };
@@ -25,11 +25,14 @@ use kedge_core::{
 use kedge_extensions::{
     Extensions as All, News, PanelKey, Place, Programs, Published, Suggestion, Trouble, called_tool,
 };
-use kedge_link::extensions::{
-    self as link, AboutExtension, Author, ChangeExtension, ChangedTo, CommandDone, ExtensionChange,
-    ExtensionLog, ExtensionSource, ExtensionVersions, ExtensionsState, HookName, Panel, PanelEvent,
-    PanelState, PublishExtension, PublishResult, Render, Rendered, RunCommand, SetSecret, ShowRows,
-    Suggested, panel_changed,
+use kedge_link::{
+    extensions::{
+        self as link, AboutExtension, Author, ChangeExtension, ChangedTo, CommandDone,
+        ExtensionChange, ExtensionLog, ExtensionSource, ExtensionVersions, ExtensionsState,
+        HookName, Panel, PanelEvent, PanelState, PublishExtension, PublishResult, Render, Rendered,
+        RunCommand, SetSecret, ShowRows, Suggested, panel_changed,
+    },
+    files,
 };
 use kedge_store::{Store, StoreError};
 use kedge_tools::Access;
@@ -45,7 +48,7 @@ use crate::{
     names::{self, Channel},
     prompts,
     rpc::{self, Fault},
-    session::{Answer, Job, Subscriber},
+    session::{Answer, Job, Subscriber, summary},
     shared::Shown,
 };
 
@@ -223,6 +226,13 @@ impl kedge_extensions::Host for Outlet {
     fn title(&self, session: SessionId) -> Option<String> {
         let summary = self.host()?.sessions.summary(session)?;
         Some(summary.title).filter(|title| !title.is_empty())
+    }
+
+    fn project(&self, session: SessionId) -> Option<PathBuf> {
+        let host = self.host()?;
+        let open = host.sessions.summary(session);
+        let summary = open.or_else(|| summary::of_closed(&host.store, session));
+        files::path(&summary?.project?.uri)
     }
 }
 

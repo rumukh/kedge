@@ -303,9 +303,9 @@ async fn an_agent_adds_a_tool_a_panel_and_a_theme_while_everything_keeps_running
     let themes: Vec<_> = suggestions.filter_map(|it| it.theme).collect();
     assert_eq!(themes, ["night"]);
 
-    // Each session has its own list, and nothing else has noticed any of this.
-    client.catch_up().await;
-    assert!(!look(&client, &todos).contains("Sleep"));
+    // Both work on the same project, so they have the list together. Nothing else has noticed any
+    // of this.
+    client.sees(&todos, "[ ] Sleep").await;
     assert_eq!(client.mirror.host.clone().unwrap().identity, host);
     rig.release("long");
     assert!(is_complete(&client.end_of(&busy, &busy_turn).await));

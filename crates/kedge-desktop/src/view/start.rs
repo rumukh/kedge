@@ -8,7 +8,7 @@ use gpui_kit::{
     InteractiveElement as _, IntoElement, ParentElement as _, PathPromptOptions, Render,
     SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window,
     component::{
-        ActiveTheme as _, Sizable as _,
+        ActiveTheme as _, Disableable as _, Sizable as _,
         button::{Button, ButtonVariants as _},
         input::{Input, InputEvent, InputState},
     },
@@ -23,7 +23,11 @@ use super::{
     icon::Icon,
     look::Look as _,
 };
-use crate::{host::News, key::HostId, words};
+use crate::{
+    host::{Host, News},
+    key::HostId,
+    store, words,
+};
 
 /// So many folders fit without scrolling.
 const SHOWN: usize = 7;
@@ -41,8 +45,10 @@ pub struct Start {
     folder: Option<PathBuf>,
     /// The user doesn't want to trust the folder, at least not now.
     has_declined: bool,
-    /// The user trusts it since a moment ago. The host may not know it yet.
+    /// The user trusts it, but the host doesn't know that yet.
     has_trusted: bool,
+    /// The first prompt is already on its way to this folder.
+    is_locked: bool,
     /// Folders of other sessions, the latest first.
     recent: Vec<PathBuf>,
     /// The row that Enter takes.
@@ -73,6 +79,7 @@ impl Start {
             cx.subscribe(&hosts, |this, _, changed: &Changed, cx| {
                 if matches!(changed.news, News::List | News::About) {
                     this.look_at_sessions(cx);
+                    this.leave_it_to_the_host(cx);
                     cx.notify();
                 }
             }),
@@ -92,6 +99,7 @@ impl Start {
             folder,
             has_declined: false,
             has_trusted: false,
+            is_locked: false,
             recent: Vec::new(),
             selected: 0,
             search,
@@ -113,28 +121,58 @@ impl Start {
     }
 
     /// As it was before the app was closed.
-    pub fn restore(&mut self, has_declined: bool, cx: &mut Context<Self>) {
-        self.has_declined = has_declined;
+    pub fn restore(&mut self, saved: &store::Start, cx: &mut Context<Self>) {
+        self.has_declined = saved.has_declined;
+        self.has_trusted = saved.has_trusted;
+        self.leave_it_to_the_host(cx);
         cx.notify();
     }
 
-    fn look_at_sessions(&mut self, cx: &Context<Self>) {
-        self.recent = self.hosts.read(cx).get(&self.host).sessions.folders();
+    /// The folder can't change while the first prompt is on its way to it.
+    pub fn set_locked(&mut self, is_locked: bool, cx: &mut Context<Self>) {
+        if self.is_locked != is_locked {
+            self.is_locked = is_locked;
+            cx.notify();
+        }
     }
 
-    fn is_trusted(&self, folder: &Path, cx: &App) -> bool {
-        self.has_trusted || self.hosts.read(cx).get(&self.host).trusts(folder)
+    fn host<'a>(&self, cx: &'a App) -> &'a Host {
+        self.hosts.read(cx).get(&self.host)
+    }
+
+    fn look_at_sessions(&mut self, cx: &Context<Self>) {
+        self.recent = self.host(cx).sessions.folders();
+    }
+
+    /// Once the host knows that the folder is trusted, only the host counts. Otherwise, this would
+    /// give trust again that the user has taken back somewhere else.
+    fn leave_it_to_the_host(&mut self, cx: &mut Context<Self>) {
+        let folder = self.folder.as_ref().filter(|_| self.has_trusted);
+        if folder.is_some_and(|folder| self.host(cx).trusts(folder)) {
+            self.has_trusted = false;
+            cx.emit(Event::Changed);
+        }
+    }
+
+    /// Whether nobody has said yet if the folder is trusted.
+    fn is_open(&self, cx: &App) -> bool {
+        let folder = self.folder.as_ref();
+        let has_answer = self.has_trusted || self.has_declined;
+        folder.is_some_and(|folder| !has_answer && !self.host(cx).trusts(folder))
     }
 
     /// Why nothing can be sent yet.
     pub fn obstacle(&self, cx: &App) -> Option<String> {
-        match &self.folder {
-            None => Some("Choose the folder first in which the agent should work.".into()),
-            Some(folder) => self.is_asking(cx).then(|| {
+        let Some(folder) = &self.folder else {
+            return Some("Choose the folder first in which the agent should work.".into());
+        };
+        self.is_open(cx).then(|| match self.is_asking(cx) {
+            true => {
                 let name = words::folder(folder);
                 format!("Say first whether you trust the folder \"{name}\".")
-            }),
-        }
+            }
+            false => "Wait until the host is there. It knows whether you trust this folder.".into(),
+        })
     }
 
     pub fn focus(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -268,15 +306,15 @@ impl Start {
         cx.notify();
     }
 
-    /// Whether the user has just said so on this page.
+    /// Whether the user has just said so on this page, and the host doesn't know it yet.
     pub fn has_trusted(&self) -> bool {
         self.has_trusted
     }
 
-    /// Whether the user has to say if the folder is trusted.
+    /// Whether the user has to say if the folder is trusted. Before the host is there, nobody knows
+    /// whether they have already done that.
     pub fn is_asking(&self, cx: &App) -> bool {
-        let folder = self.folder.as_ref();
-        folder.is_some_and(|folder| !self.is_trusted(folder, cx) && !self.has_declined)
+        self.host(cx).about.is_some() && self.is_open(cx)
     }
 
     pub fn answer(&mut self, is_trusted: bool, cx: &mut Context<Self>) {
@@ -401,6 +439,7 @@ impl Start {
                     .ghost()
                     .small()
                     .label("Change")
+                    .disabled(self.is_locked)
                     .on_click(cx.listener(|this, _, window, cx| this.change_folder(window, cx))),
             );
         let trust = match self.is_asking(cx) {

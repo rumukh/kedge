@@ -34,20 +34,11 @@ fn users_manage_extensions_from_the_command_line() {
         assert!(about.contains(expected), "{expected}\n---\n{about}");
     }
 
-    // What somebody else has written isn't replaced by accident.
+    // It's the user's own, so there's nothing to ask.
     let changed = change(TOOLBOX, "Hello, ", "Welcome, ");
     rig.file("toolbox.ts", &changed);
-    let refused = kedge(&rig, &["extension", "add", "toolbox.ts"]);
-    assert_eq!(refused.code, 3, "{refused:?}");
-    assert!(
-        refused.err.contains("Version 1 is from you."),
-        "{refused:?}"
-    );
     let more = "Friendlier";
-    let added = fine(
-        &rig,
-        &["extension", "add", "toolbox.ts", "--change", more, "--yes"],
-    );
+    let added = fine(&rig, &["extension", "add", "toolbox.ts", "--change", more]);
     assert_eq!(added, "Version 2 of toolbox is live.\n");
     let versions = fine(&rig, &["extension", "versions", "toolbox"]);
     let first = versions.lines().next().unwrap();
@@ -151,6 +142,51 @@ fn users_manage_extensions_from_the_command_line() {
         refused.err.contains("An agent can't do this."),
         "{refused:?}"
     );
+}
+
+/// The list belongs to the project, and an agent has made it.
+#[test]
+fn a_panel_can_be_used_without_a_window() {
+    let rig = Rig::with_extensions();
+    let todo = include_str!("../../../kedge-extensions/api/examples/todo.ts");
+    rig.file("todo.ts", todo);
+    let script = [publish("todo.ts"), say("There it is.")];
+    fine(
+        &rig,
+        &["new", "--yes", &prompt("Make a todo list", &script)],
+    );
+
+    let panel = |arguments: &[&str]| {
+        let panel = ["extension", "panel", "todo.todos", "last"];
+        kedge(&rig, &[&panel, arguments].concat())
+    };
+    // The extension first hears of this text when it's complete.
+    let added = panel(&["--submit", "draft=Buy tea"]);
+    assert!(
+        added.out.contains("[ ] Buy tea (#todos/1/done)"),
+        "{added:?}"
+    );
+    let nothing = panel(&["--click", "nonsense"]);
+    assert_eq!(nothing.code, 1);
+    assert_eq!(
+        nothing.err,
+        "kedge: There's no \"nonsense\" in this panel. There is: draft, add, todos, todos/1/done.\n"
+    );
+    let ticked = panel(&["--check", "todos/1/done"]);
+    assert!(ticked.out.contains("0 open"), "{ticked:?}");
+
+    // In the next session, it's still there.
+    new_session(&rig);
+    let next = panel(&[]);
+    assert!(next.out.contains("[x] Buy tea"), "{next:?}");
+
+    // What somebody else has written isn't replaced by accident.
+    let refused = kedge(&rig, &["extension", "add", "todo.ts"]);
+    assert_eq!(refused.code, 3, "{refused:?}");
+    let theirs = "Version 1 is from the agent of \"";
+    assert!(refused.err.contains(theirs), "{refused:?}");
+    let added = fine(&rig, &["extension", "add", "todo.ts", "--yes"]);
+    assert_eq!(added, "Version 2 of todo is live.\n");
 }
 
 #[test]

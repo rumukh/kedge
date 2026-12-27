@@ -7,11 +7,12 @@
 declare module "kedge" {
   export function extension<
     SessionState extends object = {},
+    ProjectState extends object = {},
     SharedState extends object = {},
     const Tools extends Record<string, unknown> = {},
-  >(definition: Definition<SessionState, SharedState, Tools>): Extension;
+  >(definition: Definition<SessionState, ProjectState, SharedState, Tools>): Extension;
 
-  export interface Definition<SessionState, SharedState, Tools> {
+  export interface Definition<SessionState, ProjectState, SharedState, Tools> {
     /** Lower-case letters, digits and dashes. With another name, it's another extension. */
     name: string;
     /** For the user, in one sentence. */
@@ -26,25 +27,34 @@ declare module "kedge" {
      * JSON can.
      */
     sessionState?: SessionState & Plain<SessionState>;
-    /** The same, but one for all sessions together. */
+    /**
+     * The same for each project: all sessions in the same Git repository or folder have it together,
+     * also later ones. Whatever the user would miss in the next session belongs here, such as todos,
+     * notes and results.
+     */
+    projectState?: ProjectState & Plain<ProjectState>;
+    /** The same, but one for all sessions everywhere, such as settings. */
     sharedState?: SharedState & Plain<SharedState>;
     /**
      * Makes what an older version has saved fit this one, for example by giving old items a new
-     * field. Runs whenever there's such a state, before the new fields get their values.
+     * field. Runs whenever there's such a state, before the new fields get their values. Each state
+     * comes alone, so nothing can go from one to another.
      */
-    migrate?: (saved: { sessionState?: any; sharedState?: any }) => void;
+    migrate?: (saved: { sessionState?: any; projectState?: any; sharedState?: any }) => void;
 
     /** What it needs beyond that. */
     needs?: Needs;
 
     /** For agents. They call them `extension.tool`, for example `todo.add`. */
-    tools?: { [Name in keyof Tools]: Tool<Tools[Name], Context<SessionState, SharedState>> };
+    tools?: {
+      [Name in keyof Tools]: Tool<Tools[Name], Context<SessionState, ProjectState, SharedState>>;
+    };
     /** For the user, who runs them as `/extension.command` or with a key. */
-    commands?: Record<string, Command<Context<SessionState, SharedState>>>;
+    commands?: Record<string, Command<Context<SessionState, ProjectState, SharedState>>>;
     /** Shown next to a session. */
-    panels?: Record<string, Panel<Context<SessionState, SharedState>>>;
+    panels?: Record<string, Panel<Context<SessionState, ProjectState, SharedState>>>;
     /** Follow what agents do. */
-    hooks?: Hooks<Context<SessionState, SharedState>>;
+    hooks?: Hooks<Context<SessionState, ProjectState, SharedState>>;
     /**
      * Draw code blocks in replies. The name is the language, such as `csv`. If one returns nothing,
      * the block stays as it is.
@@ -56,12 +66,16 @@ declare module "kedge" {
      * Kedge runs them before a version goes live. Each gets its own copy of the extension, with
      * fresh state and without the rest of the world: `fake` says what's there.
      */
-    tests?: Record<string, (test: Test<SessionState, SharedState, Tools>) => void | Promise<void>>;
+    tests?: Record<
+      string,
+      (test: Test<SessionState, ProjectState, SharedState, Tools>) => void | Promise<void>
+    >;
   }
 
-  export interface Context<SessionState, SharedState> {
-    /** Of this session. */
+  export interface Context<SessionState, ProjectState, SharedState> {
+    /** Of this session, and of its project. */
     sessionState: SessionState;
+    projectState: ProjectState;
     sharedState: SharedState;
     session: Session;
   }
@@ -309,7 +323,7 @@ declare module "kedge" {
     multiline?: boolean;
     disabled?: boolean;
     onChange?: (value: string) => void | Promise<void>;
-    /** The user has pressed Enter. */
+    /** The user has pressed Enter. If `onChange` doesn't know the text yet, that runs first. */
     onSubmit?: (value: string) => void | Promise<void>;
   }): Node;
 
@@ -402,8 +416,9 @@ declare module "kedge" {
 
   // --- Tests
 
-  export interface Test<SessionState, SharedState, Tools> {
+  export interface Test<SessionState, ProjectState, SharedState, Tools> {
     sessionState: SessionState;
+    projectState: ProjectState;
     sharedState: SharedState;
     /** Calls a tool the way an agent does. Returns what the agent gets, or fails like the tool. */
     call<Name extends keyof Tools>(tool: Name, args: Arguments<Tools[Name]>): Promise<string>;

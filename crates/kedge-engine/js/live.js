@@ -19,11 +19,15 @@ const MOST_WISHES = 1_000;
 /** Without anyone asking for others, a list has these. */
 const FIRST_ROWS = 100;
 
-/** The name of the state for all sessions. A session can't be called like that. */
-const SHARED = null;
+/**
+ * Whose state it is: a session by its ID, or a project, which starts like this. All sessions share the
+ * one without a name.
+ */
+const PROJECT = "project:";
+const SHARED = "";
 
 let definition;
-/** By the ID of their session. */
+/** By their owner. */
 const states = new Map();
 /** The panels that the user sees. */
 const panels = new Map();
@@ -115,9 +119,14 @@ function fit(first, saved) {
   return state;
 }
 
+function nameOf(owner) {
+  if (owner === SHARED) return "sharedState";
+  return owner.startsWith(PROJECT) ? "projectState" : "sessionState";
+}
+
 /** A state as this version needs it. */
-function read(session, saved, isForeign) {
-  const name = session === SHARED ? "sharedState" : "sessionState";
+function read(owner, saved, isForeign) {
+  const name = nameOf(owner);
   // Handlers change it, so it has to be a copy.
   const first = parse(stringify(definition[name] ?? {}));
   if (saved === null || saved === undefined) return first;
@@ -126,28 +135,28 @@ function read(session, saved, isForeign) {
   return fit(first, box[name]);
 }
 
-function open({ session, state: saved, isForeign }) {
+function open({ owner, state: saved, isForeign }) {
   const json = saved === null || saved === undefined ? undefined : stringify(saved);
-  const value = read(session, saved, isForeign);
-  states.set(session, { value, json: json ?? stringify(value) });
+  const value = read(owner, saved, isForeign);
+  states.set(owner, { value, json: json ?? stringify(value) });
 }
 
 /** Another version was still busy with something, and that has changed states in the meantime. */
 function merge({ late, isForeign }) {
-  for (const { session, before, after } of late) {
-    const state = states.get(session)?.value;
+  for (const { owner, before, after } of late) {
+    const state = states.get(owner)?.value;
     if (!state) continue;
-    const old = read(session, before, isForeign);
-    for (const [key, value] of Object.entries(read(session, after, isForeign))) {
+    const old = read(owner, before, isForeign);
+    for (const [key, value] of Object.entries(read(owner, after, isForeign))) {
       if (stringify(value) !== stringify(old[key])) state[key] = value;
     }
   }
 }
 
-/** The states that have changed, as pairs of a session and JSON. */
+/** The states that have changed, as pairs of an owner and JSON. */
 function changedStates(problems) {
   const changed = [];
-  for (const [session, state] of states) {
+  for (const [owner, state] of states) {
     try {
       const json = stringify(state.value);
       if (json === state.json) continue;
@@ -158,7 +167,7 @@ function changedStates(problems) {
         );
       }
       state.json = json;
-      changed.push([session, json]);
+      changed.push([owner, json]);
     } catch (error) {
       // It goes on as if the last handler hadn't changed anything.
       for (const key of Object.keys(state.value)) delete state.value[key];
@@ -303,6 +312,7 @@ const progress = (text) => tell({ want: "progress", text: clean(text) });
 export function contextOf(session, more) {
   return {
     sessionState: states.get(session.id).value,
+    projectState: states.get(session.project).value,
     sharedState: states.get(SHARED).value,
     session: sessionFor(session),
     ...more,
@@ -316,7 +326,8 @@ const keyOf = (session, panel) => `${session}\n${panel}`;
 function show({ session, panel, rows }) {
   const key = keyOf(session.id, panel);
   const known = panels.get(key);
-  panels.set(key, { handlers: new Map(), ...known, session, panel, rows, isOld: true });
+  const fresh = { handlers: new Map(), typed: new Map() };
+  panels.set(key, { ...fresh, ...known, session, panel, rows, isOld: true });
 }
 
 /** Describes a panel anew. Its handlers belong to what the user sees then. */
@@ -343,8 +354,8 @@ export function drawOnce(part) {
 
 /** The panels that look different now, as pairs of a panel and JSON. */
 function changedPanels(changed) {
-  const isAffected = ({ session, isOld }) =>
-    isOld || changed.some(([id]) => id === SHARED || id === session.id);
+  const isAffected = ({ session: { id, project }, isOld }) =>
+    isOld || changed.some(([owner]) => owner === SHARED || owner === id || owner === project);
   const drawn = [];
   for (const panel of panels.values()) {
     if (!isAffected(panel)) continue;
@@ -391,6 +402,15 @@ function verdictOf(value) {
   throw new TypeError(`A hook has to return { deny } or { ask } with a text, not ${asText(value)}`);
 }
 
+/**
+ * Whether the user has submitted something that `onChange` hasn't heard of. That happens, because a
+ * window can be late with telling, and others only tell at the end.
+ */
+function isNews({ handlers, typed }, id, value) {
+  const part = handlers.get(id);
+  return Boolean(part?.change) && value !== clean(part.value ?? typed.get(id) ?? "");
+}
+
 /** What each kind of work runs, and what it makes of the result. */
 const tasks = {
   tool: {
@@ -413,10 +433,26 @@ const tasks = {
   },
   event: {
     run({ panel, event }, session) {
-      const handlers = panels.get(keyOf(session.id, panel))?.handlers;
-      const [[name, details]] = Object.entries(event);
-      const part = handlers?.get(details.id);
-      if (part && !part.disabled) return part[name]?.(details.value ?? details.key);
+      const shown = panels.get(keyOf(session.id, panel));
+      const [[name, { id, value, key }]] = Object.entries(event);
+      const act = (name) => {
+        const part = shown?.handlers.get(id);
+        // Whoever sends this may have an older panel, or no window at all.
+        const isFine = part && !part.disabled && (!part.fits || part.fits(value));
+        if (isFine) return part[name]?.(value ?? key);
+      };
+      if (!shown || name !== "submit" || !isNews(shown, id, value)) {
+        if (name === "change") shown?.typed.set(id, value);
+        return act(name);
+      }
+      shown.typed.set(id, value);
+      const submit = () => {
+        // What it does may depend on what it has just heard, so the next `view` counts.
+        shown.handlers = draw(shown).handlers;
+        return act("submit");
+      };
+      const heard = act("change");
+      return typeof heard?.then === "function" ? heard.then(submit) : submit();
     },
     read: () => null,
   },
@@ -458,7 +494,7 @@ const orders = {
   forget,
   open,
   merge,
-  close: ({ session }) => states.delete(session),
+  close: ({ owner }) => states.delete(owner),
   start,
   answer,
   show,
@@ -493,7 +529,7 @@ export function finish() {
   const drawn = changedPanels(changed);
   if (fatal) throw fatal.error;
   const fields = [
-    `"states":[${changed.map(([session, json]) => `{"session":${stringify(session)},"state":${json}}`)}]`,
+    `"states":[${changed.map(([owner, json]) => `{"owner":${stringify(owner)},"state":${json}}`)}]`,
     `"panels":[${drawn.map(([{ session, panel }, json]) => `{"session":${stringify(session.id)},"panel":${stringify(panel)},"tree":${json}}`)}]`,
     `"ended":${stringify(ended)}`,
     `"wishes":${stringify(wishes)}`,

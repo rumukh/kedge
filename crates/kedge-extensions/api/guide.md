@@ -10,7 +10,8 @@ What isn't declared below doesn't exist: no DOM, no Node, no packages, no timers
 
 ## What to know beyond the types
 
-- **State** is a plain object that you change directly, for example `sessionState.items.push(item)`. Kedge saves it and draws the panels again. There's nothing to call for that.
+- **State** is a plain object that you change directly, for example `projectState.items.push(item)`. Kedge saves it and draws the panels again. There's nothing to call for that.
+- **Whose state it is:** a new session starts with an empty `sessionState`. So what the user would miss there belongs into `projectState`, which all sessions of a project share: todos, notes, results. `sharedState` is the same everywhere, such as settings.
 - **`view` only describes** what the user sees. It runs after every change, so it never changes the state and never waits. Load data in `refresh` or in a handler, keep it in the state, and show the state. Also show when it's still loading, or what went wrong.
 - **Tools** return a short text that tells you what has happened. Throw an `Error` whose message says what to do instead. For work with several steps, a panel that shows the same state keeps the user up to date.
 - **What can get long** belongs into `list` or `table`. Only their visible rows are drawn.

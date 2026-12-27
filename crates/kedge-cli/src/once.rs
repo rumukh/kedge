@@ -464,7 +464,13 @@ async fn add_extension(
                 format!("{diff}{}", question.text())
             }
             PublishResult::Conflict { extension, newest } => {
-                extensions::describe_conflict(link, extension, *newest).await?
+                match extensions::describe_conflict(link, extension, *newest).await? {
+                    Some(question) => question,
+                    None => {
+                        publishing.accept(&result);
+                        continue;
+                    }
+                }
             }
             PublishResult::Published { extension, version } => {
                 match json {

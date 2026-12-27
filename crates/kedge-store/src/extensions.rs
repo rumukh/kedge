@@ -17,7 +17,6 @@ use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
 use crate::{
     StoreError,
     disk::{Safety, begin, open_database, set_aside},
-    file::parse_session_id,
 };
 
 // Later versions may only add columns with a default value and tables.
@@ -55,6 +54,7 @@ const SCHEMA: &str = "
     );
     CREATE TABLE states (
         name TEXT NOT NULL,
+        -- Whose it is: a session by its ID, or something else by the name that the caller has for it.
         -- Empty for the one that all sessions share.
         session TEXT NOT NULL,
         -- Which version has saved it.
@@ -149,8 +149,8 @@ pub struct NewVersion<'a> {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SavedState {
-    /// `None` for the one that all sessions share.
-    pub session: Option<SessionId>,
+    /// See [`Extensions::state`].
+    pub owner: String,
     /// Which version has saved it.
     pub version: u32,
     pub json: String,
@@ -477,20 +477,18 @@ impl Extensions {
         })
     }
 
-    pub fn state(
-        &self,
-        name: &str,
-        session: Option<SessionId>,
-    ) -> Result<Option<SavedState>, StoreError> {
+    /// The owner is a session by its ID, or anything else that the caller has a name for. Without a
+    /// name, it's the state that all sessions share.
+    pub fn state(&self, name: &str, owner: &str) -> Result<Option<SavedState>, StoreError> {
         let db = self.db();
         let mut statement = db.prepare_cached(
             "SELECT session, version, json FROM states WHERE name = ?1 AND session = ?2",
         )?;
-        let state = statement.query_row(params![name, key(session)], saved_state);
+        let state = statement.query_row([name, owner], saved_state);
         Ok(state.optional()?)
     }
 
-    /// The shared state, and those of the sessions that have changed theirs last.
+    /// The state that all sessions share, and then those that have changed last.
     pub fn recent_states(&self, name: &str, most: u32) -> Result<Vec<SavedState>, StoreError> {
         let db = self.db();
         let mut statement = db.prepare_cached(
@@ -511,13 +509,13 @@ impl Extensions {
         &self,
         name: &str,
         version: u32,
-        states: &[(Option<SessionId>, &str)],
+        states: &[(&str, &str)],
         undoable: bool,
         care: Care,
         now: Timestamp,
     ) -> Result<bool, StoreError> {
-        let sessions: Vec<_> = states.iter().map(|(session, _)| key(*session)).collect();
-        let sessions = serde_json::to_string(&sessions).unwrap_or_default();
+        let owners: Vec<_> = states.iter().map(|(owner, _)| owner).collect();
+        let owners = serde_json::to_string(&owners).unwrap_or_default();
         self.change_with(care, |tx| {
             let may_save = tx
                 .prepare_cached(
@@ -525,12 +523,11 @@ impl Extensions {
                      AND NOT EXISTS (SELECT 1 FROM states WHERE name = ?1 AND version > ?2
                                      AND session IN (SELECT value FROM json_each(?3))))",
                 )?
-                .exists(params![name, version, sessions])?;
+                .exists(params![name, version, owners])?;
             if !may_save {
                 return Ok(false);
             }
-            for (session, json) in states {
-                let session = key(*session);
+            for (owner, json) in states {
                 if undoable {
                     // Only the first change of a version counts.
                     tx.prepare_cached(
@@ -538,7 +535,7 @@ impl Extensions {
                          SELECT ?1, ?2, s.version, s.changed, s.json FROM (SELECT 1)
                          LEFT JOIN states s ON s.name = ?1 AND s.session = ?2",
                     )?
-                    .execute(params![name, session])?;
+                    .execute([name, owner])?;
                 }
                 tx.prepare_cached(
                     "INSERT INTO states (name, session, version, changed, json)
@@ -547,7 +544,7 @@ impl Extensions {
                      SET version = excluded.version, changed = excluded.changed,
                          json = excluded.json",
                 )?
-                .execute(params![name, session, version, millis(now), json])?;
+                .execute(params![name, owner, version, millis(now), json])?;
             }
             Ok(true)
         })
@@ -619,7 +616,7 @@ fn find(db: &Connection, name: &str) -> rusqlite::Result<Option<Installed>> {
 
 fn saved_state(row: &Row) -> rusqlite::Result<SavedState> {
     Ok(SavedState {
-        session: parse_session_id(&row.get::<_, String>(0)?),
+        owner: row.get(0)?,
         version: row.get(1)?,
         json: row.get(2)?,
     })
@@ -632,10 +629,6 @@ fn time(row: &Row, column: usize) -> rusqlite::Result<Timestamp> {
 
 fn millis(time: Timestamp) -> i64 {
     time.0.cast_signed()
-}
-
-fn key(session: Option<SessionId>) -> String {
-    session.map(|id| id.to_string()).unwrap_or_default()
 }
 
 /// From now on, nobody can go back to what the states were before.

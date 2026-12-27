@@ -323,15 +323,18 @@ impl Publishing {
     }
 }
 
-/// What the user has to know before they replace the newest version.
-pub async fn describe_conflict(link: &mut Link, name: &str, newest: u32) -> Result<String> {
+/// What the user has to know before they replace the newest version. `None` if it's their own.
+pub async fn describe_conflict(link: &mut Link, name: &str, newest: u32) -> Result<Option<String>> {
     let versions = versions(link, name).await?;
     let theirs = versions.iter().find(|it| it.number == newest);
+    if theirs.is_some_and(|it| it.author.session.is_none()) {
+        return Ok(None);
+    }
     let theirs = theirs.map(|it| author(&it.author)).unwrap_or_default();
-    Ok(format!(
+    Ok(Some(format!(
         "There's already an extension {name}. Version {newest} is from {theirs}. `kedge extension \
          back {name}` would bring it back."
-    ))
+    )))
 }
 
 /// Without a value, the host forgets it.
@@ -440,6 +443,10 @@ pub async fn use_panel(
 ) -> Result<OrAsk<PanelState>> {
     only_for_users()?;
     let uri = panel_uri(talk, name)?;
+    let shown = link.mirror().panels.get(&uri).and_then(read_part);
+    if let Some(shown) = shown {
+        shown.check(&event)?;
+    }
     let params = PanelEvent {
         id: Uuid::now_v7(),
         channel: uri.clone(),

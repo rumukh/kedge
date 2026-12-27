@@ -25,6 +25,7 @@ use crate::{
         icon::Icon,
         look::Look as _,
         notice::Notice,
+        rest,
     },
 };
 
@@ -236,7 +237,7 @@ impl Frame {
                         .min_w_0()
                         .truncate()
                         .font_weight(FontWeight::MEDIUM)
-                        .child(pane.title(cx)),
+                        .children(pane.title(cx)),
                 )
                 .children(project.map(|project| {
                     div()
@@ -436,6 +437,8 @@ const CLOSE: &str = "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 10 10'
 
 impl Render for Frame {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // This is asked for every picture, also if only a small part of it is new.
+        rest::wake();
         self.tell_title(window, cx);
         let host = self.hosts.read(cx).here();
         let notices = [

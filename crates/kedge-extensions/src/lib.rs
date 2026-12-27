@@ -10,6 +10,7 @@ mod guide;
 mod input;
 mod manager;
 mod news;
+mod owner;
 mod positions;
 mod process;
 mod publish;

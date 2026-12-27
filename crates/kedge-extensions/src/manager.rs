@@ -123,6 +123,9 @@ pub trait Host: Send + Sync {
     fn suggest(&self, session: SessionId, suggestion: Suggestion);
     /// The title of a session, if it has one.
     fn title(&self, session: SessionId) -> Option<String>;
+    /// The folder of the project that a session belongs to. All sessions of a project have the same
+    /// one here, wherever they work. This may ask the disk.
+    fn project(&self, session: SessionId) -> Option<PathBuf>;
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1261,10 +1264,11 @@ impl Inner {
     /// Writes down what somebody has changed with a version that didn't work.
     fn keep_lost(&self, name: &str, version: u32, lost: &[SavedState]) -> io::Result<PathBuf> {
         let states = lost.iter().map(|state| {
-            let session = state
-                .session
-                .map_or("all sessions".into(), |id| id.to_string());
-            (session, read::<Value>(&state.json))
+            let owner = match state.owner.as_str() {
+                "" => "all sessions",
+                owner => owner,
+            };
+            (owner.to_owned(), read::<Value>(&state.json))
         });
         let states: serde_json::Map<String, Value> = states.collect();
         let folder = self.folder.join("extension-states");

@@ -148,7 +148,8 @@ export class Drawing {
   }
 
   _checkbox(part, scope) {
-    const id = this.#register(part, scope, { change: part.onChange });
+    const fits = (value) => typeof value === "boolean";
+    const id = this.#register(part, scope, { change: part.onChange, fits });
     const { checked, disabled } = part;
     return {
       kind: "checkbox",
@@ -160,17 +161,19 @@ export class Drawing {
   }
 
   _select(part, scope) {
-    const id = this.#register(part, scope, { change: part.onChange });
     const choices = Array.isArray(part.choices)
       ? part.choices.map((value) => ({ value: clean(value), label: clean(value) }))
       : Object.entries(part.choices).map(([value, label]) => ({ value, label: clean(label) }));
+    const fits = (value) => choices.some((choice) => choice.value === value);
+    const id = this.#register(part, scope, { change: part.onChange, fits });
     const { disabled } = part;
     return { kind: "select", id, label: clean(part.label), value: clean(part.value), choices, disabled };
   }
 
   _input(part, scope) {
-    const handlers = { change: part.onChange, submit: part.onSubmit, value: part.value };
-    const id = this.#register(part, scope, handlers);
+    const { onChange: change, onSubmit: submit, value } = part;
+    const fits = (value) => typeof value === "string";
+    const id = this.#register(part, scope, { change, submit, value, fits });
     return {
       kind: "input",
       id,

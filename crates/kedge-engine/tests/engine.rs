@@ -31,8 +31,9 @@ impl Host {
         let mut reply: Value = serde_json::from_str(&reply).unwrap();
         let manifest = reply["manifest"].take();
         let mut host = Self { engine, manifest };
-        host.open(None, None, false);
-        host.open(Some("s"), None, false);
+        for owner in ["", "project:p", "s"] {
+            host.open(owner, None, false);
+        }
         Ok(host)
     }
 
@@ -45,14 +46,14 @@ impl Host {
         self.try_order(order).unwrap()
     }
 
-    fn open(&mut self, session: Option<&str>, state: Option<Value>, is_foreign: bool) -> Value {
+    fn open(&mut self, owner: &str, state: Option<Value>, is_foreign: bool) -> Value {
         self.order(json!({
-            "order": "open", "session": session, "state": state, "isForeign": is_foreign,
+            "order": "open", "owner": owner, "state": state, "isForeign": is_foreign,
         }))
     }
 
     fn try_start(&mut self, work: u64, task: Value) -> Result<Value, Failure> {
-        let session = json!({ "id": "s", "folder": "/project" });
+        let session = session("s");
         self.try_order(json!({ "order": "start", "work": work, "session": session, "task": task }))
     }
 
@@ -65,7 +66,7 @@ impl Host {
     }
 
     fn show(&mut self, panel: &str, rows: Value) -> Value {
-        let session = json!({ "id": "s", "folder": "/project" });
+        let session = session("s");
         self.order(json!({ "order": "show", "session": session, "panel": panel, "rows": rows }))
     }
 
@@ -75,6 +76,10 @@ impl Host {
             json!({ "task": "event", "panel": panel, "event": event }),
         )
     }
+}
+
+fn session(id: &str) -> Value {
+    json!({ "id": id, "folder": "/project", "project": "project:p" })
 }
 
 const TODO: &str = r#"
@@ -138,7 +143,7 @@ fn a_tool_changes_the_state_and_what_the_user_sees() {
         json!([{ "work": 1, "result": { "done": { "text": "There are 1." } } }])
     );
     let state = json!({ "items": [{ "title": "Milk", "done": false }], "draft": "" });
-    assert_eq!(reply["states"], json!([{ "session": "s", "state": state }]));
+    assert_eq!(reply["states"], json!([{ "owner": "s", "state": state }]));
     let rows = &reply["panels"][0]["tree"]["done"]["children"][1];
     assert_eq!(rows["total"], 1);
     let id = rows["rows"][0]["content"]["id"].as_str().unwrap();
@@ -165,11 +170,7 @@ fn only_the_rows_that_somebody_sees_are_described() {
     let items: Vec<_> = (0..5000)
         .map(|index| json!({ "title": format!("{index}"), "done": false }))
         .collect();
-    host.open(
-        Some("s"),
-        Some(json!({ "items": items, "draft": "" })),
-        false,
-    );
+    host.open("s", Some(json!({ "items": items, "draft": "" })), false);
     let rows = |reply: &Value| -> Vec<u64> {
         let list = &reply["panels"][0]["tree"]["done"]["children"][2];
         assert_eq!(list["total"], 5000);
@@ -265,10 +266,10 @@ fn a_state_grows_with_the_extension() {
         tools: { get: { description: "A.", run: (_, { sessionState }) => JSON.stringify(sessionState) } },"#,
     );
     let saved = json!({ "items": [{ "id": 1 }], "count": "3", "old": true });
-    let reply = host.open(Some("s"), Some(saved), true);
+    let reply = host.open("s", Some(saved), true);
     let state =
         json!({ "items": [{ "id": 1, "done": false }], "count": 0, "old": true, "name": "new" });
-    assert_eq!(reply["states"], json!([{ "session": "s", "state": state }]));
+    assert_eq!(reply["states"], json!([{ "owner": "s", "state": state }]));
     let reply = host.call("get", json!({}));
     let text = reply["ended"][0]["result"]["done"]["text"]
         .as_str()
@@ -285,15 +286,113 @@ fn what_an_older_version_has_changed_late_is_not_lost() {
         tools: { count: { description: "A.", run: (_, { sessionState }) => `${++sessionState.count}` } },"#,
     );
     let before = json!({ "items": ["a"], "count": 1 });
-    host.open(Some("s"), Some(before.clone()), true);
+    host.open("s", Some(before.clone()), true);
     host.call("count", json!({}));
     let after = json!({ "items": ["a", "b"], "count": 1 });
-    let late = json!([{ "session": "s", "before": before, "after": after }]);
+    let late = json!([{ "owner": "s", "before": before, "after": after }]);
     let reply = host.order(json!({ "order": "merge", "late": late, "isForeign": true }));
     let items = json!([{ "title": "a" }, { "title": "b" }]);
     // The count is the one of this version, because the other one hasn't touched it.
     let state = json!({ "items": items, "count": 2, "name": "" });
-    assert_eq!(reply["states"], json!([{ "session": "s", "state": state }]));
+    assert_eq!(reply["states"], json!([{ "owner": "s", "state": state }]));
+}
+
+#[test]
+fn each_state_belongs_to_a_session_a_project_or_all() {
+    let mut host = Host::load(
+        r#"
+        sessionState: { count: 0 }, projectState: { count: 0 }, sharedState: { count: 0 },
+        migrate(saved) { for (const state of Object.values(saved)) state.count += 100; },
+        tools: { count: { description: "A.", run: (_, all) => {
+          all.sessionState.count += 1;
+          all.projectState.count += 10;
+          return `${all.sessionState.count} ${all.projectState.count} ${all.sharedState.count}`;
+        } } },
+        panels: { main: { title: "A", view: ({ sessionState, projectState }) =>
+          text(`${sessionState.count} ${projectState.count}`) } },"#,
+    );
+    host.open("project:p", Some(json!({ "count": 5 })), true);
+    host.show("main", json!({}));
+    let reply = host.call("count", json!({}));
+    assert_eq!(reply["ended"][0]["result"]["done"]["text"], "1 115 0");
+    let states = json!([
+        { "owner": "project:p", "state": { "count": 115 } },
+        { "owner": "s", "state": { "count": 1 } },
+    ]);
+    assert_eq!(reply["states"], states);
+    assert_eq!(reply["panels"][0]["tree"]["done"]["value"], "1 115");
+
+    // Another session of the project changes it, and the panel of this one shows that.
+    host.open("t", None, false);
+    let task = json!({ "task": "tool", "name": "count", "input": {} });
+    let other = json!({ "order": "start", "work": 2, "session": session("t"), "task": task });
+    let reply = host.order(other);
+    assert_eq!(reply["ended"][0]["result"]["done"]["text"], "1 125 0");
+    assert_eq!(reply["panels"][0]["session"], "s");
+    assert_eq!(reply["panels"][0]["tree"]["done"]["value"], "1 125");
+}
+
+/// A window can be late with telling what the user types, and a terminal only knows the end.
+#[test]
+fn what_is_submitted_was_heard_before() {
+    let mut host = Host::load(
+        r#"
+        needs: { network: { "a.example": "Why" } },
+        sessionState: { draft: "", heard: [], sent: [] },
+        panels: { main: { title: "A", view({ sessionState: state }) {
+          const { draft } = state;
+          return column([
+            input({
+              id: "draft", label: "Draft", value: draft,
+              onChange: (value) => { state.draft = value; state.heard.push(value); },
+              onSubmit: () => { state.sent.push(draft); state.draft = ""; },
+            }),
+            input({
+              id: "own", label: "Own",
+              onChange: async (value) => {
+                await fetch("https://a.example/");
+                state.heard.push(value);
+              },
+              onSubmit: (value) => { state.sent.push(value); },
+            }),
+            input({ id: "plain", label: "Plain", onSubmit: (value) => { state.sent.push(value); } }),
+          ]);
+        } } },"#,
+    );
+    host.show("main", json!({}));
+    let change = |id: &str, text: &str| json!({ "change": { "id": id, "value": text } });
+    let submit = |id: &str, text: &str| json!({ "submit": { "id": id, "value": text } });
+    let state = |reply: &Value| {
+        let state = &reply["states"][0]["state"];
+        (state["heard"].clone(), state["sent"].clone())
+    };
+    // Its handler only has what the last drawing knew, so it has to be a new one.
+    let reply = host.event("main", submit("draft", "milk"));
+    assert_eq!(state(&reply), (json!(["milk"]), json!(["milk"])));
+    host.event("main", change("draft", "tea"));
+    let reply = host.event("main", submit("draft", "tea"));
+    assert_eq!(
+        state(&reply),
+        (json!(["milk", "tea"]), json!(["milk", "tea"]))
+    );
+    // It's empty again, so the same text is news.
+    let reply = host.event("main", submit("draft", "tea"));
+    assert_eq!(state(&reply).0, json!(["milk", "tea", "tea"]));
+
+    // It waits until the first one is done, and then there's nothing new to say.
+    let reply = host.event("main", submit("own", "a"));
+    assert_eq!(reply["states"], json!([]));
+    let answer = json!({ "status": 200, "headers": {}, "text": "" });
+    let reply = host.order(json!({ "order": "answer", "wish": 1, "answer": { "done": answer } }));
+    assert_eq!(state(&reply).1, json!(["milk", "tea", "tea", "a"]));
+    let reply = host.event("main", submit("own", "a"));
+    assert_eq!(reply["wishes"], json!([]));
+
+    let reply = host.event("main", submit("plain", "b"));
+    assert_eq!(
+        state(&reply).1,
+        json!(["milk", "tea", "tea", "a", "a", "b"])
+    );
 }
 
 #[test]
@@ -444,7 +543,9 @@ fn hooks_have_a_say() {
 
 /// The names and messages of what has failed, and how many were fine.
 fn test(fields: &str, saved: Value) -> (u64, Vec<(String, String)>) {
-    let order = json!({ "order": "test", "javascript": source(fields), "saved": saved });
+    let order = json!({
+        "order": "test", "javascript": source(fields), "saved": saved, "sessions": [session("s")],
+    });
     let reply = answer(&mut None, &order.to_string()).unwrap();
     let mut reply: Value = serde_json::from_str(&reply).unwrap();
     let failed: Vec<Value> = serde_json::from_value(reply["tested"]["failed"].take()).unwrap();
@@ -573,8 +674,9 @@ fn panels_are_drawn_before_the_user_sees_them() {
             "sessionState: {{ items: [] }}, panels: {{ main: {{ title: \"A\", view: ({{ sessionState, session }}) => {view} }} }},"
         );
         let saved = json!([
-            { "session": null, "state": null, "isForeign": false },
-            { "session": "s", "state": { "items": [{ "title": "a" }] }, "isForeign": true },
+            { "owner": "", "state": null, "isForeign": false },
+            { "owner": "project:p", "state": null, "isForeign": false },
+            { "owner": "s", "state": { "items": [{ "title": "a" }] }, "isForeign": true },
         ]);
         test(&fields, saved).1
     };

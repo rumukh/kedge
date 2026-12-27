@@ -9,9 +9,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-use ahp_types::state::{ChatState, TurnState};
+use ahp_types::state::{ChatState, ToolCallState, TurnState};
 use gpui_kit::{
-    AnyWindowHandle, App, AsyncApp, ElementId, Entity, Focusable as _, Window,
+    AnyWindowHandle, App, AsyncApp, ElementId, Entity, ExternalPaths, FileDropEvent,
+    Focusable as _, Pixels, PlatformInput, Point, Window,
     component::WindowExt as _,
     test::{TestQueryExt as _, TestWindowExt as _},
 };
@@ -30,7 +31,7 @@ use kedge_link::{client::HostProgram, place::Place};
 
 use crate::{
     desktop,
-    rig::{Rig, message},
+    rig::{Rig, calls, message},
 };
 
 /// In the environment of a process that plays a part.
@@ -169,6 +170,15 @@ fn trace(what: &str) {
     }
 }
 
+/// The first call for which the agent waits.
+fn question(pane: &Pane, cx: &App) -> Option<String> {
+    let turn = pane.state(cx)?.active_turn.as_ref()?;
+    calls(&turn.response_parts).find_map(|call| match call {
+        ToolCallState::PendingConfirmation(call) => Some(call.tool_call_id.clone()),
+        _ => None,
+    })
+}
+
 pub struct Driver {
     pub frame: Entity<Frame>,
     running: Running,
@@ -254,6 +264,22 @@ impl Driver {
         .await;
     }
 
+    /// Waits until the window shows something with this name.
+    pub async fn until_there(&mut self, id: impl Into<ElementId>) {
+        let (id, start) = (id.into(), Instant::now());
+        while !self.is_there(id.clone()) {
+            assert!(start.elapsed() < self.patience, "there was no {id}");
+            self.wait(Duration::from_millis(5)).await;
+        }
+    }
+
+    pub fn is_there(&mut self, id: impl Into<ElementId>) -> bool {
+        self.window(|window, cx| {
+            window.render_frame(cx);
+            window.try_find(id).is_some()
+        })
+    }
+
     /// Waits until the keys go to the prompt.
     pub async fn until_editor(&mut self) {
         let start = Instant::now();
@@ -314,15 +340,27 @@ impl Driver {
         let link = self.window(|_, cx| hosts.read(cx).here().link.clone());
         let chat = self.look(|pane, _| pane.chat.clone());
         let id = uuid::Uuid::now_v7().to_string();
-        let sent = link.prompt(&chat, &id, message(prompt), When::Now, |_| {});
+        let message = message(prompt);
+        let sent = link.prompt(&chat, &id, &message, When::Now);
         sent.await.unwrap();
     }
 
-    /// Answers the question of the agent with the keyboard.
+    /// Answers the question of the agent with the keyboard. Returns when the agent has the answer.
     pub async fn answer(&mut self, is_allowed: bool) {
-        // The buttons don't count at once, so that nobody presses them by mistake.
-        self.wait(Duration::from_millis(1_200)).await;
-        self.press(if is_allowed { "alt-y" } else { "alt-n" });
+        let question = self.look(question);
+        assert!(question.is_some(), "the agent doesn't ask anything");
+        loop {
+            // The keys don't count at once, so that nobody presses them by mistake. And if one of
+            // them comes again too soon, it could have been held down.
+            self.wait(Duration::from_millis(1_300)).await;
+            self.press(if is_allowed { "alt-y" } else { "alt-n" });
+            for _ in 0..100 {
+                if self.look(self::question) != question {
+                    return;
+                }
+                self.wait(Duration::from_millis(10)).await;
+            }
+        }
     }
 
     pub fn click(&mut self, id: impl Into<ElementId>) {
@@ -370,6 +408,24 @@ impl Driver {
             );
             self.wait(Duration::from_millis(5)).await;
         }
+    }
+
+    /// Comes with files from somewhere else, and lets go of them at this place.
+    pub fn drop_files(&mut self, files: &[PathBuf], place: impl FnOnce(&Window) -> Point<Pixels>) {
+        trace("drops files");
+        self.window(|window, cx| {
+            window.render_frame(cx);
+            let position = place(window);
+            let paths = ExternalPaths(files.iter().cloned().collect());
+            for event in [
+                FileDropEvent::Entered { position, paths },
+                FileDropEvent::Pending { position },
+                FileDropEvent::Submit { position },
+            ] {
+                window.dispatch_event(PlatformInput::FileDrop(event), cx);
+                window.render_frame(cx);
+            }
+        });
     }
 
     /// Opens the menu of something, and takes the entry at this place.
