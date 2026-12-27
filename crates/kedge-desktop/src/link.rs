@@ -47,6 +47,8 @@ const RETRY: Duration = Duration::from_secs(1);
 /// The same for a list that the host couldn't give.
 const RETRY_LIST: Duration = Duration::from_secs(3);
 
+const LONGEST_STOP: Duration = Duration::from_millis(200);
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Connection {
     /// Nobody has answered since the app was started.
@@ -115,9 +117,10 @@ impl Engine {
         self.runtime.spawn(work);
     }
 
-    /// Ends all connections without waiting for anything.
+    /// Ends all connections. Only waits for a moment, so that nobody talks to an app that's gone:
+    /// Windows may take long to clean up after a program.
     pub fn stop(self) {
-        self.runtime.shutdown_background();
+        self.runtime.shutdown_timeout(LONGEST_STOP);
     }
 
     /// Goes on trying for as long as somebody takes the updates.
