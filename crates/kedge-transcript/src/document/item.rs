@@ -10,7 +10,7 @@ use ahp_types::{
     state::{ReasoningResponsePart, ResponsePart},
 };
 use jiff::Timestamp;
-use kedge_link::extension::{self, NoteExtra};
+use kedge_link::extension::{self, NoteExtra, StretchReason};
 
 use super::{
     Sent, Wish,
@@ -469,9 +469,14 @@ impl Kind {
             ResponsePart::ToolCall(part) => Self::Call(Box::new(Call::new(&part.tool_call))),
             ResponsePart::SystemNotification(part) => {
                 let extra = extension::from_meta(part.meta.as_ref()).unwrap_or(NoteExtra::Other);
-                // If older parts are cleared or summarised, that's nothing to worry about.
                 let tone = match extra {
-                    NoteExtra::Refused => Tone::Warning,
+                    // The model lacks something that the user may count on.
+                    NoteExtra::FreshStretch {
+                        why: StretchReason::Repair,
+                        ..
+                    }
+                    | NoteExtra::Refused => Tone::Warning,
+                    // It's normal that older parts of a long conversation are cleared or summarised.
                     _ => Tone::Quiet,
                 };
                 let about = match extra {

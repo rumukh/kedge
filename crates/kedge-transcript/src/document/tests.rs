@@ -678,8 +678,11 @@ fn a_failure_can_be_resumed_while_it_is_the_last_thing() {
 fn notes_say_what_happened() {
     let mut chat = Chat::default();
     chat.prompt("Go");
-    let full = json!({ "kind": "freshStretch", "why": "full", "cleared": 0, "summarised": true });
-    chat.note("The older part was summarised.", full);
+    let fresh =
+        |why| json!({ "kind": "freshStretch", "why": why, "cleared": 1, "summarised": true });
+    chat.note("The older part was summarised.", fresh("full"));
+    chat.note("The agent has other tools.", fresh("newTools"));
+    chat.note("It wasn't accepted any more.", fresh("repair"));
     chat.note("Go on.", json!({ "kind": "cutOff" }));
     chat.note("The model declined.", json!({ "kind": "refused" }));
     chat.note("Tools of extensions: …", json!({ "kind": "news" }));
@@ -687,6 +690,8 @@ fn notes_say_what_happened() {
     let mut expected = vec![
         "=> Go",
         "#Quiet The older part was summarised.",
+        ":Quiet The agent has other tools.",
+        ":Warning It wasn't accepted any more.",
         ":Quiet Go on.",
         ":Warning The model declined.",
         ":working Trying again in 5 s.",
@@ -696,7 +701,7 @@ fn notes_say_what_happened() {
     // The turn isn't really over, so it doesn't look as if it was.
     chat.note("The agent goes on.", json!({ "kind": "steered" }));
     chat.end(1_000);
-    expected[4] = ":Steered claude-opus-5.6, 1 s";
+    expected[6] = ":Steered claude-opus-5.6, 1 s";
     assert_eq!(show(&Document::new(&chat.state)), expected);
 
     // For AHP it was cancelled, but nobody has stopped it.
