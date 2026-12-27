@@ -177,6 +177,11 @@ Extension hooks can add to a request but never rewrite what was already sent.
 - **Host and clients compute the same state,** because both apply the same actions with AHP's own reducers. Turns from the disk are built by the same rules, and a test compares both with random conversations.
 - **Only the newest turn stays in memory.** Clients get as many turns as they ask for, and older ones in pages. Outputs of more than 2 KB are only sent when somebody wants to see them.
 - **After a lost connection** a client gets what it has missed. If that's too much, or if the host was restarted, it gets fresh states instead. Requests without an answer are sent again, and the host does each of them once.
+- **One queue for each client** keeps everything in the order in which it happened. A state that's still being written has its place in there, and what's newer waits behind it.
+- **If the disk refuses to save,** the agent keeps what it couldn't save and does nothing that follows from it. Whoever has asked for it waits, and hears after ten seconds that it still counts. Only stopping works at once.
+- **Instructions and skills** are read when a session opens, before its first prompt, after each start of a turn and when the user trusts a folder. Clients see which ones count.
+- **Agents can use `kedge`,** but they can't approve, trust or sign in with it. Their commands have the variable `KEDGE_AGENT`, and `kedge` looks at it. That stops accidents and misled agents, but not a program that removes it.
+- **The host doesn't run as administrator** on Windows, unless `settings.json` says so. Otherwise the agents of all sessions could change the whole system from then on, only because somebody has started `kedge` in the wrong terminal once.
 - **When the host ends,** running commands have 28 seconds to stop. The agents go on when it starts again.
 - **Who can connect** and what Kedge adds to AHP is in [ahp.md](ahp.md).
 

@@ -197,6 +197,7 @@ async fn obey(link: &mut Link, command: Command, json: bool) -> Result<u8> {
                 Some(session) => Some(open(link, &session).await?),
                 None => None,
             };
+            work::wait_for_models(link, &mut Script).await?;
             if let Some(model) = model {
                 work::use_model(link, talk.as_ref(), &model).await?;
             }

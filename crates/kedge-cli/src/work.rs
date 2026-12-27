@@ -23,6 +23,7 @@ use kedge_link::{
         select_model,
     },
     files,
+    mirror::Mirror,
 };
 use serde_json::{Value, json};
 use tokio::time::timeout;
@@ -30,6 +31,7 @@ use uuid::Uuid;
 
 use crate::{
     link::{Link, Result, Talk},
+    screen::Silent,
     transcript::{self, Input, Progress, Question, Screen, call_id, question, title},
 };
 
@@ -160,6 +162,7 @@ pub async fn send(link: &mut Link, talk: &Talk, prompt: &Prompt) -> Result<Optio
         "origin": { "kind": MessageKind::User },
     });
     if let Some(model) = &prompt.model {
+        wait_for_models(link, &mut Silent).await?;
         message["model"] = json!(read_model(link, model)?);
     }
     let action = match prompt.steers {
@@ -422,13 +425,24 @@ pub async fn wait(
 
 // Models.
 
+/// Right after the first start, it takes a while until the host knows any models.
+pub async fn wait_for_models(link: &mut Link, screen: &mut dyn Screen) -> Result<()> {
+    let why = link.host().preparing.clone();
+    if let Some(why) = why.filter(|_| link.models().is_empty()) {
+        screen.note(&why);
+        let is_over = |mirror: &Mirror| mirror.host.as_ref()?.preparing.is_none().then_some(());
+        link.until(is_over).await?;
+    }
+    match link.models().is_empty() {
+        true => Err("Kedge doesn't know any models yet. `kedge status` may say why.".into()),
+        false => Ok(()),
+    }
+}
+
 /// Finds a model by its name or a unique part of it. The part after the last colon is how hard it
 /// thinks.
 fn read_model(link: &Link, text: &str) -> Result<ModelSelection> {
     let models = link.models();
-    if models.is_empty() {
-        return Err("Kedge doesn't know any models yet. Sign in first.".into());
-    }
     let find = |name: &str| {
         let lower = name.to_lowercase();
         let exact = models.iter().find(|it| it.id == name);

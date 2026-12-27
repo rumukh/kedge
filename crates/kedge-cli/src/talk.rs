@@ -322,6 +322,7 @@ impl Chatting {
             "start" => drop(work::start_waiting(link, talk, rest).await?),
             "remove" => work::remove_waiting(link, talk, rest).await?,
             "model" | "models" => {
+                work::wait_for_models(link, &mut self.console).await?;
                 if !rest.is_empty() {
                     work::use_model(link, Some(talk), rest).await?;
                 }

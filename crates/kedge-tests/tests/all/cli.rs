@@ -156,6 +156,22 @@ fn a_host_that_cant_start_says_why() {
 }
 
 #[test]
+fn the_first_list_of_models_waits_until_there_are_some() {
+    let rig = Rig::new();
+    let mut first = rig.kedge(&["model"]);
+    let done = end(start(first.env(script::DELAY, "1500")));
+    assert_eq!(done.code, 0, "{done:?}");
+    assert!(done.out.contains("* scripted-large"), "{done:?}");
+    assert_eq!(done.err, "Making up some models.\n");
+
+    // Without a sign-in, there are none.
+    let rig = Rig::new();
+    let mut first = rig.kedge(&["model"]);
+    let done = end(start(first.env(kedge_tests::SIGN_IN_FIRST, "1")));
+    assert_eq!(done.code, 1, "{done:?}");
+}
+
+#[test]
 fn the_first_session_waits_for_the_models() {
     let rig = Rig::new();
     let mut first = rig.kedge(&["new", "Hello"]);

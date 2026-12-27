@@ -179,7 +179,6 @@ fn run(
             open_websocket(&host, &place.folder, port).await;
         }
         work.spawn(host.clone().follow_models());
-        work.spawn(host.clone().find_account());
         work.spawn_blocking({
             let host = host.clone();
             move || go_on(&host)

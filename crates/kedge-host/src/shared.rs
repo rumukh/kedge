@@ -6,10 +6,10 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use ahp_types::{
     actions::{RootActiveSessionsChangedAction, RootAgentsChangedAction, StateAction},
     common::ROOT_RESOURCE_URI,
-    state::{ModelSelection, RootState, Snapshot, SnapshotState},
+    state::{RootState, Snapshot, SnapshotState},
 };
 use kedge_core::model::ModelInfo;
-use kedge_link::extension::{self, HostState, Identity, SignIn};
+use kedge_link::extension::{self, HostState, SignIn};
 
 use crate::{
     hub::{ConnectionId, Hub, Place},
@@ -113,18 +113,7 @@ impl Root {
 pub struct About(Shared<HostState>);
 
 impl About {
-    pub fn new(
-        identity: Identity,
-        trusted_folders: Vec<String>,
-        model: Option<ModelSelection>,
-    ) -> Self {
-        let state = HostState {
-            identity,
-            sign_in: SignIn::Unknown,
-            trusted_folders,
-            model,
-            preparing: None,
-        };
+    pub fn new(state: HostState) -> Self {
         Self(Shared::new(extension::HOST, state))
     }
 

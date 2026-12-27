@@ -11,6 +11,8 @@ The host speaks [AHP](https://microsoft.github.io/agent-host-protocol/) 1.1, and
 
 **To turn on the WebSocket,** put `{ "websocket_port": 4242 }` into `settings.json` in Kedge's folder and restart the host. The key is in `websocket-key` next to it. Clients send it as `Authorization: Bearer <key>`. The host only listens on 127.0.0.1 and refuses every request that comes from a web page.
 
+The key stays the same until you delete its file. On a computer that several people use, keep the WebSocket off: while your host isn't running, someone else could listen on its port, and a client that connects then would tell them the key.
+
 Kedge's folder is `%LOCALAPPDATA%\Kedge` on Windows, `~/.local/share/kedge` on Linux and `~/Library/Application Support/Kedge` on macOS. `KEDGE_FOLDER` and `KEDGE_PIPE` move it, for example for tests.
 
 ## What Kedge adds
@@ -31,6 +33,11 @@ Everything has a name that starts with `x-kedge`, or is under `kedge` in a `_met
 ## What works differently
 
 - **A turn has the ID of its prompt.** Sending the same prompt again with the same ID changes nothing.
+- **Everything arrives in the order in which it happened,** over all channels. So the number of the last action that a client has got is enough to continue after a lost connection.
+- **A prompt that can't be saved,** for example because the disk is full, isn't refused, because it runs as soon as it's saved. The answer comes then. If that takes more than ten seconds, the client gets an error that says so. Until it's saved, the session takes nothing new, except a wish to stop, and the activity of the chat says why.
+- **If something crashes** while a client waits for its answer, the host closes the connection instead of guessing. The client comes back and asks again.
+- **`fetchTurns` wants the newest cursor** that the client has got. With an older one, there would be a hole, so it's a conflict.
+- **`customizations`** has the folders with instructions and skills. If one is disabled, the user doesn't trust it. If one is degraded, something in it can't be used, and the message says why.
 - **A steering message starts a turn at once if the agent isn't working.** AHP says to keep it until there's another turn. But then a message that arrives a moment after the end of a turn would wait until the user writes something else.
 - **A session has one chat.** Its title is always "Chat", because AHP has no action that changes the title of a chat. The session has the real title.
 - **Large contents are left out** of the state: outputs of more than 2 KB, images and long arguments. Clients read them with `resourceRead` when somebody wants to see them.
