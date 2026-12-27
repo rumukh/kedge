@@ -325,6 +325,12 @@ fn lines_of(text: &[u8]) -> impl Iterator<Item = &[u8]> {
     lines.filter(|line| !line.trim_ascii().is_empty())
 }
 
+/// A line somewhere in a journal.
+pub(crate) struct Place {
+    offset: u64,
+    pub line: Vec<u8>,
+}
+
 /// The newest part of a journal, to look at the end first.
 pub(crate) struct Tail {
     file: PathBuf,
@@ -374,29 +380,43 @@ impl Tail {
     }
 
     /// Looks through what comes before all of this, without keeping it: for the newest line that
-    /// has this start and fits. `None` if there's none, or if it takes until after this time.
+    /// has one of these starts and fits. `None` if there's none, or if it takes until after this
+    /// time.
+    ///
+    /// If `below` is an earlier find, this only looks further up.
     pub fn find_before(
         &self,
-        start: &[u8],
+        below: Option<&Place>,
+        starts: &[&str],
         fits: impl Fn(&[u8]) -> bool,
         until: Instant,
-    ) -> Result<Option<Vec<u8>>, JournalError> {
-        let start = [b"\n", start].concat();
-        let finder = memmem::FinderRev::new(&start);
-        let mut text = vec![0; PIECE + start.len()];
-        let mut end = self.offset;
+    ) -> Result<Option<Place>, JournalError> {
+        let after_break: Vec<String> = starts.iter().map(|it| format!("\n{it}")).collect();
+        let finders: Vec<_> = after_break.iter().map(memmem::FinderRev::new).collect();
+        let longest = after_break.iter().map(String::len).max().unwrap_or(1);
+        let mut text = vec![0; PIECE + longest];
+        let mut end = below.map_or(self.offset, |below| below.offset);
+        let find = |offset: u64, end: u64| -> io::Result<Option<Place>> {
+            let line = read_line(&self.file, offset)?;
+            let line = line.filter(|line| offset < end && fits(line));
+            Ok(line.map(|line| Place { offset, line }))
+        };
         while end > 0 && Instant::now() < until {
             let offset = end.saturating_sub(PIECE as u64);
             // A little more, because half of it could be in what was read before.
-            let size = (end - offset) as usize + start.len() - 1;
+            let size = (end - offset) as usize + longest - 1;
             let (read, _) = read_at(&self.file, offset, &mut text[..size])?;
             let mut rest = &text[..read];
-            while let Some(found) = finder.rfind(rest) {
-                let line = read_line(&self.file, offset + found as u64 + 1)?;
-                if let Some(line) = line.filter(|line| fits(line)) {
-                    return Ok(Some(line));
+            while let Some(found) = finders.iter().filter_map(|it| it.rfind(rest)).max() {
+                if let Some(place) = find(offset + found as u64 + 1, end)? {
+                    return Ok(Some(place));
                 }
                 rest = &rest[..found];
+            }
+            // There's no line break before the first line.
+            let is_it = |start: &&str| text[..read].starts_with(start.as_bytes());
+            if offset == 0 && starts.iter().any(is_it) {
+                return Ok(find(0, end)?);
             }
             end = offset;
         }

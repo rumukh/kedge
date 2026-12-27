@@ -20,7 +20,8 @@ use kedge_tests::{
 use serde_json::json;
 
 use crate::{
-    imports::ONLY_WHEN_OPENED,
+    copilot::Copilot,
+    imports::{ONLY_WHEN_OPENED, new_log},
     rig::{Follower, Rig, Talk},
 };
 
@@ -117,6 +118,59 @@ async fn speed_from_a_prompt_to_the_request() {
         waits.push(start.elapsed());
     }
     sum_up("from a question to the answer, at the same time", waits);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "it only measures"]
+async fn speed_during_an_import() {
+    let copilot = Copilot::new();
+    let rig = Rig::with_copilot(copilot.home());
+    rig.set(&json!({ ONLY_WHEN_OPENED: false }));
+    let output = "All of this was printed by a command.\n".repeat(250);
+    let mut random: u64 = 1;
+    for number in 1..=20 {
+        let mut log = new_log(&copilot, &rig, number);
+        for turn in 0..10 {
+            log.prompt(&format!("Old prompt {turn}"));
+            // Images are more than half of what's in real sessions.
+            for call in 0..8 {
+                let content: Vec<u8> = std::iter::repeat_with(|| {
+                    random = random.wrapping_mul(6_364_136_223_846_793_005) + 1;
+                    (random >> 56) as u8
+                })
+                .take(60_000)
+                .collect();
+                log.image(&content);
+                let id = format!("{turn}-{call}");
+                log.call(&id, "view", json!({ "path": "a.txt" }));
+                log.result(&id, &output.repeat(4));
+            }
+        }
+    }
+    rig.start_host();
+    let mut client = rig.client().await;
+    assert_eq!(client.list().await.len(), 20);
+    let talk = client.new_session(&rig).await;
+    print_head();
+    let times = prompts(&rig, &mut client, &talk, "quiet").await;
+    sum_up("from a prompt to the request, without an import", times);
+    let importing = tokio::spawn({
+        let other = rig.client().await;
+        async move { other.import(true).await }
+    });
+    let left = |it: &Follower| it.mirror.host.as_ref()?.importing;
+    client.until("the import", left).await;
+    let mut times = Vec::new();
+    for round in 0.. {
+        let name = format!("import {round}");
+        let new = prompts(&rig, &mut client, &talk, &name).await;
+        if left(&client).is_none() {
+            break;
+        }
+        times.extend(new);
+    }
+    sum_up("the same during an import", times);
+    assert_eq!(importing.await.unwrap().new, 20);
 }
 
 #[test]

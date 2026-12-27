@@ -26,7 +26,7 @@ use crate::{
     convert::{self, About, Converter, Output, State, starts_turn},
     event::{AssistantMessage, BinaryAsset, Event, mend},
     import::Task,
-    journal::{Journal, JournalError, Tail},
+    journal::{Journal, JournalError, Place, Tail},
     names::blob_id,
     priority::Hurry,
     words,
@@ -45,6 +45,7 @@ const LIMITS: Limits = Limits {
     most: 64 * 1024 * 1024,
     reading: Duration::from_millis(300),
     looking: Duration::from_millis(600),
+    choosing: Duration::from_millis(100),
 };
 
 #[derive(Clone, Copy)]
@@ -55,6 +56,9 @@ struct Limits {
     reading: Duration,
     /// The same for finding out where a very long turn starts, from the start of it all.
     looking: Duration,
+    /// How long it may take to find out how hard the model was told to think. Hardly anybody looks
+    /// at that.
+    choosing: Duration,
 }
 
 /// How many images are saved at once. Mostly that's waiting for the disk.
@@ -104,21 +108,41 @@ struct End {
     /// only the next one is there, too.
     starts: Vec<usize>,
     /// If the newest turn starts before all of that, this is the line.
-    beginning: Option<Vec<u8>>,
+    beginning: Option<Place>,
+    /// The same for the line that has chosen the model.
+    choice: Option<Place>,
 }
 
 impl End {
     fn read(journal: &Journal, start: Instant, limits: Limits) -> Result<Self, JournalError> {
         let (tail, starts) = read_tail(journal, start, limits)?;
-        let is_missing = starts.is_empty() && !tail.is_all();
-        let until = start + limits.looking;
-        let find = || tail.find_before(b"{\"type\":\"user.", is_start, until);
-        let beginning = is_missing.then(find).transpose()?.flatten();
-        Ok(Self {
+        let mut end = Self {
             tail,
             starts,
-            beginning,
-        })
+            beginning: None,
+            choice: None,
+        };
+        let tail = &end.tail;
+        if tail.is_all() {
+            return Ok(end);
+        }
+        let until = start + limits.looking;
+        if end.starts.is_empty() {
+            end.beginning = tail.find_before(None, &["{\"type\":\"user."], is_start, until)?;
+        }
+        let is_chosen = tail.lines_before(end.first_shown()).any(chooses_model);
+        if !is_chosen {
+            let until = until.min(Instant::now() + limits.choosing);
+            let below = end.beginning.as_ref();
+            end.choice = tail.find_before(below, &CHOICES, chooses_model, until)?;
+        }
+        Ok(end)
+    }
+
+    /// Where the oldest turn starts that's shown. If that's missing, it's the start of it all.
+    fn first_shown(&self) -> usize {
+        let shown = &self.starts[..self.starts.len().min(TURNS)];
+        shown.last().copied().unwrap_or(0)
     }
 }
 
@@ -164,8 +188,7 @@ type Inline = HashMap<BlobId, Vec<u8>>;
 /// Also returns the images that are needed, the newest first.
 fn show(task: &Task<'_>, end: &End) -> (Recent, Vec<BlobId>, Inline) {
     let (tail, starts) = (&end.tail, &end.starts);
-    let shown = &starts[..starts.len().min(TURNS)];
-    let place = shown.last().copied().unwrap_or(0);
+    let place = end.first_shown();
     let lines = || tail.lines_from(place).filter(|line| !is_asset(line));
     let folder = task.listed.folder.to_string_lossy();
     let mut converter = Converter::new(State::default(), &task.listed.name, &folder, task.models);
@@ -176,13 +199,15 @@ fn show(task: &Task<'_>, end: &End) -> (Recent, Vec<BlobId>, Inline) {
     let mut entries = Entries::default();
     let middle = lines().find_map(|line| Event::read(line).ok());
     let middle = middle.filter(|_| starts.is_empty() && !tail.is_all());
-    for line in tail.lines_before(place).filter(|line| chooses_model(line)) {
+    let choice = end.choice.iter().map(|choice| choice.line.as_slice());
+    let choices = tail.lines_before(place).filter(|line| chooses_model(line));
+    for line in choice.chain(choices) {
         let _ = converter.read(line, true, &mut entries);
     }
     match (middle, &end.beginning) {
         (Some(first), Some(beginning)) => {
             converter.start_in_the_middle(model, None);
-            let _ = converter.read(beginning, true, &mut entries);
+            let _ = converter.read(&beginning.line, true, &mut entries);
             entries.entries.push(middle_missing(first.at));
         }
         (Some(first), None) => {
@@ -253,10 +278,16 @@ fn note(text: &str) -> UserMessage {
     }
 }
 
+/// What the lines start with that can choose the model.
+const CHOICES: [&str; 3] = [
+    "{\"type\":\"session.model_change\"",
+    "{\"type\":\"session.resume\"",
+    "{\"type\":\"session.start\"",
+];
+
 fn chooses_model(line: &[u8]) -> bool {
-    let kinds = ["session.start", "session.resume", "session.model_change"];
-    let line = line.strip_prefix(b"{\"type\":\"");
-    line.is_some_and(|line| kinds.iter().any(|kind| line.starts_with(kind.as_bytes())))
+    let is_it = |start: &&str| line.starts_with(start.as_bytes());
+    CHOICES.iter().any(is_it) && Event::read(line).is_ok_and(|event| convert::chooses_model(&event))
 }
 
 fn is_asset(line: &[u8]) -> bool {
@@ -390,7 +421,12 @@ mod tests {
         let reply = |text: &str| format!("{{\"content\":\"{text}\",\"model\":\"m\"}}");
         let filler = "x".repeat(FIRST / 2);
         let log: String = [
-            event(1, "session.start", "{\"selectedModel\":\"m\"}"),
+            event(
+                1,
+                "session.start",
+                "{\"selectedModel\":\"m\",\"reasoningEffort\":\"high\"}",
+            ),
+            event(1, "session.resume", "{}"),
             event(2, "user.message", "{\"content\":\"One\"}"),
             event(3, "user.message", "{\"content\":\"Two\"}"),
             // Neither of these starts a turn.
@@ -434,6 +470,7 @@ mod tests {
                 most: FIRST,
                 reading: Duration::from_secs(60),
                 looking: Duration::from_secs(looking),
+                choosing: Duration::from_secs(60),
             };
             recent_within(&task, limits).unwrap()
         };
@@ -451,6 +488,7 @@ mod tests {
             panic!("{} turns", turns.len());
         };
         assert_eq!(turn.head, imported.head);
+        assert_eq!(turn.head.effort.as_deref(), Some("high"));
         assert_eq!(turn.items.last(), imported.items.last());
         let is_note = |item: &Item| {
             let text = words::MIDDLE_MISSING;
