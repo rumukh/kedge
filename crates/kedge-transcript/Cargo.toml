@@ -13,6 +13,7 @@ ahp-types.workspace = true
 base64.workspace = true
 gpui.workspace = true
 gpui-kit.workspace = true
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 jiff.workspace = true
 kedge-highlight.workspace = true
 kedge-link.workspace = true

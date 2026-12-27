@@ -7,6 +7,7 @@ use jiff::Timestamp;
 use crate::{
     call::{Detail, Known, Section, Status, Tool},
     markdown::Block,
+    parts::View,
     rich::Rich,
 };
 
@@ -28,11 +29,24 @@ pub(super) enum Place {
     Block(u32),
     Line,
     Detail(Section, u32),
+    /// Something that an extension has drawn, see `parts`.
+    Part(u64),
     Question,
     Choice,
     Group,
     Footer,
     Working,
+}
+
+impl Key {
+    /// For something that an extension has drawn. `place` tells it apart from the rest of that.
+    pub(crate) fn of_part(turn: u32, part: u32, place: u64) -> Self {
+        Self {
+            turn,
+            part,
+            place: Place::Part(place),
+        }
+    }
 }
 
 /// One row of the list. It's cheap to copy.
@@ -89,6 +103,8 @@ pub enum Content {
     Line(Line),
     /// A part of an open call, or of what the user is asked about.
     Detail(Detail),
+    /// Something that an extension has drawn. It can have several texts.
+    View(View),
     Question(Question),
     Choice(Choice),
     Note(Note),
@@ -261,7 +277,7 @@ pub struct Working {
 }
 
 impl Content {
-    /// The text that can be selected. Tables have none here, because they have one for each cell.
+    /// The text that can be selected. Tables and views have none here, because they have several.
     pub fn text(&self) -> Option<&Rich> {
         match self {
             Self::Prompt(prompt) => Some(&prompt.text),
@@ -282,7 +298,11 @@ impl Content {
             Self::Question(question) => Some(&question.reason),
             Self::Note(note) => Some(&note.text),
             Self::Failure(failure) => Some(&failure.text),
-            Self::Older(_) | Self::Choice(_) | Self::Footer(_) | Self::Working(_) => None,
+            Self::View(_)
+            | Self::Older(_)
+            | Self::Choice(_)
+            | Self::Footer(_)
+            | Self::Working(_) => None,
         }
     }
 }

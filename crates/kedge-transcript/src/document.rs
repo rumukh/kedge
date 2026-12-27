@@ -26,6 +26,7 @@ mod position;
 mod row;
 mod turn;
 
+pub(crate) use item::block_gap;
 pub use position::Position;
 pub use row::{
     Choice, Content, End, Failure, Footer, Gap, Key, Line, Note, Older, Prompt, Question, Row,
@@ -116,6 +117,40 @@ impl Document {
         &self.rows
     }
 
+    /// Shows rows that aren't from a chat. Only for a document that has no chat.
+    pub fn show(&mut self, mut rows: Vec<Row>) -> Vec<Change> {
+        item::keep_same(&self.rows, &mut rows);
+        let mut edit = Edit::default();
+        // Where each of the old rows is, unless they all are where they were.
+        let mut places = HashMap::new();
+        let is_same_order = self.rows.len() == rows.len()
+            && self.rows.iter().zip(&rows).all(|(old, new)| old.key == new.key);
+        if !is_same_order {
+            places.extend(self.rows.iter().enumerate().map(|(index, row)| (row.key, index)));
+        }
+        let mut next = 0;
+        for (index, row) in rows.into_iter().enumerate() {
+            let place = match is_same_order {
+                true => Some(index),
+                false => places.get(&row.key).copied(),
+            };
+            let Some(place) = place.filter(|place| *place >= next) else {
+                edit.replace(0, vec![row]);
+                continue;
+            };
+            if place > next {
+                edit.replace(place - next, Vec::new());
+            }
+            match self.rows[place].is_same(&row) {
+                true => edit.keep(1),
+                false => edit.replace(1, vec![row]),
+            }
+            next = place + 1;
+        }
+        edit.replace(self.rows.len() - next, Vec::new());
+        edit.finish(&mut self.rows)
+    }
+
     /// Where a row is now.
     pub fn find(&self, key: Key) -> Option<usize> {
         if key.place == Place::Older {
@@ -194,6 +229,9 @@ impl Document {
 
     /// The row that's closest to one that's gone, for example because a question was answered.
     pub fn nearest(&self, key: Key) -> Option<usize> {
+        if self.turns.is_empty() {
+            return None;
+        }
         let (_, rows) = self.turn_of(key)?;
         let last = rows.end.checked_sub(1).filter(|_| !rows.is_empty())?;
         if let Place::Working | Place::Footer = key.place {
@@ -373,8 +411,11 @@ impl Document {
         self.renew(|turn| turn.is_live())
     }
 
-    /// The turn that a row belongs to, and all rows of it.
+    /// The turn that a row belongs to, and all rows of it. Without a chat, that's everything.
     fn turn_of(&self, key: Key) -> Option<(usize, Range<usize>)> {
+        if self.turns.is_empty() {
+            return Some((0, 0..self.rows.len()));
+        }
         let mut start = self.older_count();
         for (index, turn) in self.turns.iter().enumerate() {
             if turn.number == key.turn {

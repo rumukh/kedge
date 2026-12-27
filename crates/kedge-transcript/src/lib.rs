@@ -14,6 +14,9 @@
 //! All of that needs no window. The view draws, and turns what the user does into a
 //! [`Want`](want::Want) for the app.
 //!
+//! What extensions draw comes as a tree of [`parts`], and becomes rows, too: the views of their tools
+//! and code that they draw, but also whole panels, which have nothing to do with a chat.
+//!
 //! Whatever comes from a model, a file or a command goes through [`safe`] first, so that it can't
 //! look different from what it is.
 
@@ -25,6 +28,7 @@ pub mod document;
 pub mod guard;
 pub mod link;
 pub mod markdown;
+pub mod parts;
 pub mod rich;
 pub mod safe;
 pub mod scroll;

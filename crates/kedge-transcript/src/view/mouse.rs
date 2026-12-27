@@ -228,6 +228,10 @@ impl Transcript {
 
 /// The link at a place in the text of a row.
 pub fn link_at(content: &Content, at: usize) -> Option<&Link> {
+    if let Content::View(view) = content {
+        let text = &view.texts()[view.text_at(at)?];
+        return text.rich.link_at(at.checked_sub(text.start)?);
+    }
     if let Content::Block { block, .. } = content
         && let Kind::Table(table) = &block.kind
     {

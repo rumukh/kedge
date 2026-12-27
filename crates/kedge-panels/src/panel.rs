@@ -1,0 +1,690 @@
+//! A panel of an extension in a session: what it shows, and what the user does in it.
+//!
+//! What it shows arrives ready to be drawn. What the user does goes out, and the answer comes
+//! whenever it comes. So nothing in here waits for an extension.
+
+use std::{
+    collections::{BTreeMap, HashMap},
+    ops::Range,
+    rc::Rc,
+    sync::Arc,
+    time::Duration,
+};
+
+use ahp_types::common::Uri;
+use futures_util::future::{Either, select};
+use gpui_kit::{
+    component::{
+        ActiveTheme as _, Sizable as _, WindowExt as _,
+        button::{Button, ButtonVariants as _},
+    },
+    prelude::*,
+    *,
+};
+use kedge_link::{
+    client::Failure,
+    extensions::{
+        Changed, Confirmation, Event as Did, PANEL_EVENT, PanelEvent, SHOW_ROWS, ShowRows,
+        confirmation, parts::Part, quoted,
+    },
+};
+use kedge_transcript::{
+    link::Target,
+    parts::{Entry, Sheet},
+    safe,
+    view::{
+        Scrolled, Transcript,
+        icon::Icon,
+        parts::{Control, Controls},
+    },
+    want::Want,
+};
+use serde::de::IgnoredAny;
+use uuid::Uuid;
+
+use crate::{
+    door::Door,
+    field::{Field, Heard},
+    look::Look as _,
+    menu::Menu,
+    outgoing::{Outgoing, Sending},
+    reader::Shown,
+};
+
+mod controls;
+
+/// What the user does looks as if it takes a while after this time, and what they do then doesn't
+/// wait for it any longer.
+const PATIENCE: Duration = Duration::from_millis(300);
+
+/// The same for a panel that has nothing to show yet.
+const LATE: Duration = Duration::from_secs(1);
+
+/// If one of so many rows around the visible ones is missing, the host gets asked for more.
+const NEAR: usize = 25;
+const AHEAD: usize = 100;
+
+/// Fields keep what the user has written while their row isn't here. Nobody writes in this many.
+const MOST_FIELDS: usize = 200;
+
+pub enum Event {
+    /// The user wants to go there.
+    Open(Target),
+    /// The title or the problems are different now.
+    Changed,
+}
+
+pub struct Panel {
+    /// See [`kedge_link::extensions::Panel`].
+    channel: Uri,
+    /// The name of its extension.
+    extension: String,
+    door: Door,
+    /// As long as somebody looks at it, the extension keeps it up to date.
+    following: Option<Task<()>>,
+    shown: Arc<Shown>,
+    sheet: Option<Arc<Sheet>>,
+    rows: Entity<Transcript>,
+    fields: HashMap<String, Field>,
+    /// What the user has chosen, until the extension knows it.
+    chosen: HashMap<String, Changed>,
+    menu: Option<Menu>,
+    outgoing: Outgoing,
+    /// What takes long, by the numbers from [`Outgoing`].
+    slow: HashMap<u64, Did>,
+    /// The rows of lists that the host knows somebody wants to see.
+    wanted: BTreeMap<String, Vec<u32>>,
+    asking: Option<Task<()>>,
+    /// Why the host doesn't say anything about it.
+    trouble: Option<SharedString>,
+    /// Why the last thing that the user wanted didn't work.
+    failed: Option<SharedString>,
+    is_late: bool,
+    _heard: [Subscription; 2],
+}
+
+impl EventEmitter<Event> for Panel {}
+
+impl Focusable for Panel {
+    fn focus_handle(&self, cx: &App) -> FocusHandle {
+        self.rows.focus_handle(cx)
+    }
+}
+
+impl Panel {
+    pub fn new(channel: Uri, extension: &str, door: Door, cx: &mut Context<Self>) -> Self {
+        let controls = Rc::new(Hands(cx.weak_entity()));
+        let rows = cx.new(|cx| Transcript::of_rows(controls, cx));
+        let heard = [
+            cx.subscribe(&rows, |_, _, want: &Want, cx| {
+                if let Want::Open(target) = want {
+                    cx.emit(Event::Open(target.clone()));
+                }
+            }),
+            cx.subscribe(&rows, |this, _, _: &Scrolled, cx| this.look_for_rows(cx)),
+        ];
+        cx.on_release(|this, _| this.leave()).detach();
+        Self {
+            channel,
+            extension: extension.to_owned(),
+            door,
+            following: None,
+            shown: Arc::default(),
+            sheet: None,
+            rows,
+            fields: HashMap::new(),
+            chosen: HashMap::new(),
+            menu: None,
+            outgoing: Outgoing::default(),
+            slow: HashMap::new(),
+            wanted: BTreeMap::new(),
+            asking: None,
+            trouble: None,
+            failed: None,
+            is_late: false,
+            _heard: heard,
+        }
+    }
+
+    pub fn channel(&self) -> &str {
+        &self.channel
+    }
+
+    pub fn shown(&self) -> &Shown {
+        &self.shown
+    }
+
+    /// Whether the user has asked for new data and it isn't here yet.
+    pub fn is_refreshing(&self) -> bool {
+        self.slow.values().any(|event| *event == Did::Refresh)
+    }
+
+    /// Somebody looks at it from now on.
+    pub fn follow(&mut self, cx: &mut Context<Self>) {
+        if self.following.is_some() {
+            return;
+        }
+        let answer = self.door.subscribe(self.channel.clone());
+        self.following = Some(cx.spawn(async move |this, cx| {
+            let answer = answer.await;
+            let told = this.update(cx, |this, cx| {
+                this.set_trouble(answer.err().map(|problem| problem.to_string()), cx);
+            });
+            if told.is_err() {
+                return;
+            }
+            cx.background_executor().timer(LATE).await;
+            let _ = this.update(cx, |this, cx| {
+                this.is_late = true;
+                cx.notify();
+            });
+        }));
+    }
+
+    /// Nobody looks at it any more. It stays as it is until somebody comes back.
+    pub fn leave(&mut self) {
+        if self.following.take().is_some() {
+            self.door.unsubscribe(&self.channel);
+        }
+    }
+
+    pub fn set_trouble(&mut self, trouble: Option<String>, cx: &mut Context<Self>) {
+        self.trouble = trouble.map(SharedString::from);
+        cx.emit(Event::Changed);
+        cx.notify();
+    }
+
+    /// The extension wants the panel to look like this. For `is_start`, see
+    /// [`Update::Panel`](crate::reader::Update::Panel).
+    pub fn show(
+        &mut self,
+        shown: Arc<Shown>,
+        is_start: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if is_start {
+            self.wanted.clear();
+        }
+        self.trouble = None;
+        if let Some(sheet) = shown.sheet.clone() {
+            let is_same = |old: &Arc<Sheet>| Arc::ptr_eq(old, &sheet);
+            if !self.sheet.as_ref().is_some_and(is_same) {
+                let rows = sheet.rows();
+                self.rows.update(cx, |it, cx| it.show(rows, cx));
+            }
+            if sheet.is_complete() || self.fields.len() > MOST_FIELDS {
+                self.fields.retain(|id, _| sheet.control(id).is_some());
+            }
+            if self.menu.as_ref().is_some_and(|menu| sheet.control(&menu.id).is_none()) {
+                self.menu = None;
+            }
+            self.sheet = Some(sheet);
+        }
+        self.shown = shown;
+        self.sync(window, cx);
+        self.look_for_rows(cx);
+        cx.emit(Event::Changed);
+        cx.notify();
+    }
+
+    fn control(&self, id: &str) -> Option<&Part> {
+        Some(self.sheet.as_ref()?.control(id)?.1)
+    }
+
+    /// Something that belongs to the panel itself has changed in this control.
+    fn draw_again(&self, id: &str, cx: &mut Context<Self>) {
+        let row = self.sheet.as_ref().and_then(|sheet| sheet.control(id));
+        if let Some((row, _)) = row {
+            self.rows.update(cx, |rows, cx| rows.draw_again(row, cx));
+        }
+    }
+
+    // --- Rows of long lists
+
+    fn look_for_rows(&mut self, cx: &mut Context<Self>) {
+        let Some(sheet) = self.sheet.clone().filter(|sheet| !sheet.is_complete()) else {
+            return;
+        };
+        let visible = self.rows.read(cx).visible();
+        let around = |more: usize| -> Range<usize> {
+            visible.start.saturating_sub(more)..visible.end + more
+        };
+        if self.asking.is_some() || sheet.missing(&around(NEAR)).is_empty() {
+            return;
+        }
+        let rows = sheet.listed(&around(AHEAD));
+        // They're on their way.
+        if self.wanted == rows {
+            return;
+        }
+        self.wanted.clone_from(&rows);
+        let request = ShowRows {
+            channel: self.channel.clone(),
+            rows,
+        };
+        let answer = self.door.ask::<IgnoredAny>(SHOW_ROWS, &request);
+        self.asking = Some(cx.spawn(async move |this, cx| {
+            let answer = answer.await;
+            let _ = this.update(cx, |this, cx| {
+                this.asking = None;
+                if let Err(problem) = answer {
+                    tracing::warn!("no rows for a panel: {problem}");
+                    this.wanted.clear();
+                    return;
+                }
+                // The user may have gone on.
+                this.look_for_rows(cx);
+            });
+        }));
+    }
+
+    // --- What the user does
+
+    pub fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.outgoing.has(&Did::Refresh) {
+            self.act(Did::Refresh.into(), window, cx);
+        }
+    }
+
+    fn act(&mut self, sending: Sending, window: &mut Window, cx: &mut Context<Self>) {
+        if self.failed.take().is_some() {
+            cx.notify();
+        }
+        self.outgoing.add(sending);
+        self.send(window, cx);
+    }
+
+    fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        while let Some((number, sending)) = self.outgoing.next() {
+            let request = PanelEvent {
+                id: Uuid::new_v4(),
+                channel: self.channel.clone(),
+                event: sending.event,
+                confirmed: sending.confirmed,
+            };
+            let answer = self.door.ask::<IgnoredAny>(PANEL_EVENT, &request);
+            let event = request.event;
+            cx.spawn_in(window, async move |this, cx| {
+                let pause = cx.background_executor().timer(PATIENCE);
+                let answer = match select(answer, pause).await {
+                    Either::Left((answer, _)) => answer,
+                    Either::Right(((), answer)) => {
+                        let _ = this.update_in(cx, |this, window, cx| {
+                            this.is_slow(number, event, window, cx);
+                        });
+                        answer.await
+                    }
+                };
+                let _ = this.update_in(cx, |this, window, cx| {
+                    this.answered(number, answer.map(|_| ()), window, cx);
+                });
+            })
+            .detach();
+        }
+    }
+
+    fn is_slow(&mut self, number: u64, event: Did, window: &mut Window, cx: &mut Context<Self>) {
+        self.outgoing.is_slow(number);
+        self.slow_changed(&event, cx);
+        self.slow.insert(number, event);
+        self.send(window, cx);
+    }
+
+    fn slow_changed(&self, event: &Did, cx: &mut Context<Self>) {
+        match event {
+            Did::Click { id } => self.draw_again(id, cx),
+            Did::Refresh => cx.emit(Event::Changed),
+            _ => {}
+        }
+    }
+
+    /// Whatever has changed because of it is here already.
+    fn answered(
+        &mut self,
+        number: u64,
+        answer: Result<(), Failure>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(event) = self.outgoing.arrived(number) else {
+            return;
+        };
+        if self.slow.remove(&number).is_some() {
+            self.slow_changed(&event, cx);
+        }
+        match answer {
+            Ok(()) => {
+                if let Did::Submit { id, value } = &event {
+                    self.submitted(id, value, window, cx);
+                }
+            }
+            Err(problem) => match confirmation(&problem) {
+                Some(confirmation) => self.ask(event, confirmation, window, cx),
+                None => self.failed = Some(problem.to_string().into()),
+            },
+        }
+        self.sync(window, cx);
+        self.send(window, cx);
+        cx.notify();
+    }
+
+    /// Something needs a yes first. These are the words of the extension, so it says so.
+    fn ask(
+        &self,
+        event: Did,
+        confirmation: Confirmation,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let this = cx.weak_entity();
+        let title: SharedString = format!("The extension {} asks", self.extension).into();
+        let question: SharedString = quoted(&safe::text(&confirmation.question)).into();
+        window.open_alert_dialog(cx, move |dialog, _, _| {
+            let this = this.clone();
+            let sending = Sending {
+                event: event.clone(),
+                confirmed: Some(confirmation.clone()),
+            };
+            dialog
+                .title(title.clone())
+                .description(question.clone())
+                .show_cancel(true)
+                .ok_text("Yes, do it")
+                .cancel_text("No")
+                .on_ok(move |_, window, cx| {
+                    let sending = sending.clone();
+                    let _ = this.update(cx, |this, cx| this.act(sending, window, cx));
+                    true
+                })
+        });
+    }
+
+    fn click(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let event = Did::Click { id: id.to_owned() };
+        // Whoever clicks twice wants it once.
+        if !self.outgoing.has(&event) {
+            self.act(event.into(), window, cx);
+        }
+    }
+
+    /// The user has chosen another value, and sees it at once.
+    fn choose(
+        &mut self,
+        id: &str,
+        value: Changed,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.chosen.insert(id.to_owned(), value.clone());
+        let id = id.to_owned();
+        self.draw_again(&id, cx);
+        self.act(Did::Change { id, value }.into(), window, cx);
+    }
+
+    fn choose_entry(&mut self, entry: &Entry, window: &mut Window, cx: &mut Context<Self>) {
+        let event = Did::Select {
+            id: entry.list.to_string(),
+            key: entry.key.clone(),
+        };
+        if !self.outgoing.has(&event) {
+            self.act(event.into(), window, cx);
+        }
+    }
+
+    fn open_menu(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(Part::Select { value, choices, .. }) = self.control(id) else {
+            return;
+        };
+        let current = match self.chosen.get(id) {
+            Some(Changed::Text(chosen)) => chosen,
+            _ => value,
+        };
+        let choices = choices.iter().map(|choice| {
+            let is_current = choice.value == *current;
+            (choice.clone(), is_current)
+        });
+        let choices = choices.collect();
+        let this = cx.weak_entity();
+        let id: Rc<str> = id.into();
+        let chosen = {
+            let (this, id) = (this.clone(), id.clone());
+            move |value: &str, window: &mut Window, cx: &mut App| {
+                let value = Changed::Text(value.to_owned());
+                let _ = this.update(cx, |this, cx| this.choose(&id, value, window, cx));
+            }
+        };
+        let closed = {
+            let id = id.clone();
+            move |cx: &mut App| {
+                let _ = this.update(cx, |this, cx| {
+                    this.menu = None;
+                    this.draw_again(&id, cx);
+                });
+            }
+        };
+        self.menu = Some(Menu::open(&id, choices, chosen, closed, window, cx));
+        self.draw_again(&id, cx);
+    }
+
+    // --- Fields
+
+    /// The field with this ID. It's made when it's needed for the first time.
+    fn field(
+        &mut self,
+        id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<&mut Field> {
+        let Some(Part::Input {
+            value, multiline, ..
+        }) = self.control(id)
+        else {
+            return None;
+        };
+        let (value, multiline) = (value.clone(), *multiline);
+        let is_fitting = |field: &Field| field.has_lines() == multiline;
+        if !self.fields.get(id).is_some_and(is_fitting) {
+            let this = cx.weak_entity();
+            let heard = {
+                let (this, id) = (this.clone(), id.to_owned());
+                move |heard: Heard, window: &mut Window, cx: &mut App| {
+                    let _ = this.update(cx, |this, cx| this.heard(&id, heard, window, cx));
+                }
+            };
+            let field = Field::new(value, multiline, heard, window, cx);
+            self.fields.insert(id.to_owned(), field);
+        }
+        self.fields.get_mut(id)
+    }
+
+    fn heard(&mut self, id: &str, heard: Heard, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(Part::Input { listens, .. }) = self.control(id) else {
+            return;
+        };
+        let listens = *listens;
+        let id = id.to_owned();
+        match heard {
+            Heard::Looks => self.draw_again(&id, cx),
+            Heard::Written(text) if listens => {
+                let value = Changed::Text(text);
+                self.act(Did::Change { id, value }.into(), window, cx);
+            }
+            Heard::Written(_) => {}
+            Heard::Sent(value) => self.act(Did::Submit { id, value }.into(), window, cx),
+            Heard::Focus => {
+                let row = self.sheet.as_ref().and_then(|sheet| sheet.control(&id));
+                if let Some((row, _)) = row {
+                    self.rows.update(cx, |rows, cx| rows.reached(row, &id, cx));
+                }
+            }
+        }
+    }
+
+    /// The extension has got the text of a field that it doesn't listen to.
+    fn submitted(&mut self, id: &str, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(Part::Input { value, listens, .. }) = self.control(id) else {
+            return;
+        };
+        let (has_value, listens) = (value.is_some(), *listens);
+        let Some(field) = self.fields.get_mut(id) else {
+            return;
+        };
+        // Otherwise, the user has written something else in the meantime.
+        if !listens && field.text(cx) == text {
+            field.given.sent();
+            if !has_value {
+                field.select_all(window, cx);
+            }
+        }
+    }
+
+    /// Shows what the extension wants, wherever it knows what the user has done.
+    fn sync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(sheet) = self.sheet.clone() else {
+            return;
+        };
+        for (id, field) in &mut self.fields {
+            let Some((_, Part::Input { value, listens, .. })) = sheet.control(id) else {
+                continue;
+            };
+            let is_settled = self.outgoing.is_settled(id) && !field.is_composing(cx);
+            let text = field.text(cx);
+            let given = &mut field.given;
+            if let Some(text) = given.arrive(value.as_deref(), &text, *listens, is_settled) {
+                field.set(&text, window, cx);
+            }
+        }
+        let outgoing = &self.outgoing;
+        let known = self.chosen.extract_if(|id, _| outgoing.is_settled(id));
+        let known: Vec<String> = known.map(|(id, _)| id).collect();
+        for id in known {
+            self.draw_again(&id, cx);
+        }
+    }
+
+    // --- How it looks
+
+    /// What's wrong with it, in the words of Kedge or in those of the extension.
+    fn notes(&self, cx: &mut Context<Self>) -> Vec<Div> {
+        let shown = self.shown.problem.clone().map(SharedString::from);
+        let is_old = self.sheet.is_some() && (self.trouble.is_some() || shown.is_some());
+        let old = is_old.then_some("What you see here is from before that.");
+        let first = self.trouble.clone().or(shown);
+        let first = first.map(|text| self.note("problem", text, old, None, cx));
+        let close = cx.listener(|this, _, _, cx| {
+            this.failed = None;
+            cx.notify();
+        });
+        let close = Button::new("close-problem")
+            .ghost()
+            .xsmall()
+            .tab_stop(false)
+            .icon(Icon::Cross.in_button())
+            .on_click(close);
+        let failed = self.failed.clone();
+        let failed = failed.map(|text| self.note("failed", text, None, Some(close), cx));
+        first.into_iter().chain(failed).collect()
+    }
+
+    fn note(
+        &self,
+        id: &'static str,
+        text: SharedString,
+        more: Option<&'static str>,
+        close: Option<Button>,
+        cx: &App,
+    ) -> Div {
+        let theme = cx.theme();
+        let text: SharedString = safe::text(&text).into_owned().into();
+        div().flex_none().child(
+            div()
+                .id(id)
+                .max_h(cx.space(10.0))
+                .overflow_y_scroll()
+                .px(cx.space(0.9))
+                .py(cx.space(0.5))
+                .bg(theme.warning.opacity(0.09))
+                .border_b_1()
+                .border_color(theme.border)
+                .text_size(cx.small())
+                .flex()
+                .items_start()
+                .gap(cx.space(0.5))
+                .child(Icon::Warning.show(cx.space(1.1), theme.warning))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(text)
+                        .children(more.map(|more| div().text_color(cx.quiet()).child(more))),
+                )
+                .children(close),
+        )
+    }
+}
+
+impl Render for Panel {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let has_problem = self.trouble.is_some() || self.shown.problem.is_some();
+        let instead = match &self.sheet {
+            Some(sheet) if sheet.is_empty() => Some("There's nothing in here at the moment."),
+            None if self.is_late && !has_problem => Some("Waiting for the extension …"),
+            _ => None,
+        };
+        let instead = instead.map(|text| {
+            div()
+                .p(cx.space(0.9))
+                .text_size(cx.small())
+                .text_color(cx.quiet())
+                .child(text)
+        });
+        let rows = instead.is_none().then(|| self.rows.clone());
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .children(self.notes(cx))
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .children(instead)
+                    .children(rows),
+            )
+    }
+}
+
+/// What the rows of a panel use to reach it.
+struct Hands(WeakEntity<Panel>);
+
+impl Controls for Hands {
+    fn show(&self, control: Control, window: &mut Window, cx: &mut App) -> AnyElement {
+        let shown = self
+            .0
+            .update(cx, |panel, cx| panel.show_control(&control, window, cx));
+        shown.unwrap_or_else(|_| div().into_any_element())
+    }
+
+    fn reach(&self, control: &Part, window: &mut Window, cx: &mut App) {
+        if let Part::Input { id, .. } = control {
+            let _ = self.0.update(cx, |panel, cx| {
+                if let Some(field) = panel.field(id, window, cx) {
+                    field.focus(window, cx);
+                }
+            });
+        }
+    }
+
+    fn press(&self, control: &Part, window: &mut Window, cx: &mut App) {
+        let _ = self
+            .0
+            .update(cx, |panel, cx| panel.press(control, window, cx));
+    }
+
+    fn choose(&self, entry: &Entry, window: &mut Window, cx: &mut App) {
+        let _ = self
+            .0
+            .update(cx, |panel, cx| panel.choose_entry(entry, window, cx));
+    }
+}

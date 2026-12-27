@@ -4383,6 +4383,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "kedge-panels"
+version = "0.0.0"
+dependencies = [
+ "ahp-types",
+ "futures-util",
+ "gpui-kit",
+ "jiff 0.2.46",
+ "kedge-link",
+ "kedge-transcript",
+ "serde",
+ "serde_json",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "kedge-store"
 version = "0.0.0"
 dependencies = [
@@ -4460,6 +4476,7 @@ dependencies = [
  "base64",
  "gpui",
  "gpui-kit",
+ "image",
  "jiff 0.2.46",
  "kedge-highlight",
  "kedge-link",

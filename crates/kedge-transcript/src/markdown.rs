@@ -27,6 +27,7 @@ pub mod prompt;
 mod unfinished;
 
 pub use build::breadth;
+pub(crate) use build::widths;
 use lines::Start;
 
 #[derive(Clone, Debug, PartialEq)]

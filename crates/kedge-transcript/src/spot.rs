@@ -21,10 +21,17 @@ pub enum Spot {
     SignIn,
     Stop,
     LoadOlder,
+    /// A row of a list that an extension has drawn, by its number in the view.
+    Entry(usize),
+    /// The same for a button or a field.
+    Control(usize),
 }
 
 /// In the order in which the keyboard reaches them.
 pub fn spots(content: &Content) -> Vec<Spot> {
+    if let Content::View(view) = content {
+        return view.spots();
+    }
     let mut spots = links(content);
     match content {
         Content::Older(Older::Failed(_)) => spots.push(Spot::LoadOlder),

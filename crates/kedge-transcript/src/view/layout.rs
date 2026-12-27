@@ -33,6 +33,9 @@ use crate::{
 /// Older turns are loaded when this many rows are left above the view.
 const ROWS_LEFT: usize = 12;
 
+/// The space beside the rows of a panel, as a multiple of the font's size.
+const PANEL_MARGIN: f32 = 0.9;
+
 /// Lines of text get hard to read if they're longer than this, as a multiple of the font's size.
 const WIDEST: f32 = 54.0;
 
@@ -50,7 +53,15 @@ impl Transcript {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Layout {
-        let (left, width) = column(bounds, &self.shared.palette);
+        let palette = &self.shared.palette;
+        let (left, width) = match self.is_panel() {
+            true => {
+                let margin = palette.space(PANEL_MARGIN);
+                let width = (bounds.size.width - margin * 2.0).max(px(80.0));
+                (bounds.left() + margin, width)
+            }
+            false => column(bounds, palette),
+        };
         (self.bounds, self.width) = (bounds, width);
         self.scroll.resize(width.into(), bounds.size.height.into());
         if self.scale != window.scale_factor() {
@@ -296,7 +307,10 @@ impl Transcript {
 
         let place = self.scroll.place();
         let place = place.map(|(row, share)| (self.document.rows()[row].key, share));
-        let place = (place, self.is_going());
+        // Whoever shows a panel has to get the rows that are missing.
+        let last = self.scroll.placed().last().filter(|_| self.is_panel());
+        let last = last.map_or(0, |row| row.index);
+        let place = (place, self.is_going(), last);
         if place != self.last_place {
             self.last_place = place;
             cx.emit(Scrolled);
@@ -328,7 +342,7 @@ impl Transcript {
 
     /// The way back to the end, and what's waiting there.
     fn way_back(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        if self.scroll.is_following() || self.scroll.is_end_visible() {
+        if self.is_panel() || self.scroll.is_following() || self.scroll.is_end_visible() {
             return None;
         }
         let palette = &self.shared.palette;
@@ -413,6 +427,7 @@ pub fn estimate(row: &Row, width: Pixels, palette: &Palette) -> f32 {
     let line = f32::from(look.line);
     let columns = (f32::from(width) / (f32::from(look.size) * 0.5)).max(10.0);
     let lines = match &*row.content {
+        Content::View(view) => view.lines(),
         Content::Block { block, .. } if let Kind::Table(table) = &block.kind => {
             table.rows.len() as f32 * 1.4
         }

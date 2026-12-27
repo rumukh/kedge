@@ -117,6 +117,9 @@ pub enum Part {
         multiline: bool,
         #[serde(default)]
         disabled: bool,
+        /// The extension wants to know every change, and not only what's there in the end.
+        #[serde(default)]
+        listens: bool,
     },
     List {
         id: String,
@@ -323,7 +326,8 @@ impl Part {
         }
     }
 
-    fn id(&self) -> Option<&str> {
+    /// The one that the author has given it.
+    pub fn id(&self) -> Option<&str> {
         match self {
             Self::Button { id, .. }
             | Self::Checkbox { id, .. }

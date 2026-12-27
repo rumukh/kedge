@@ -77,6 +77,8 @@ pub struct Scroll<K> {
     goal: Goal<K>,
     placed: Vec<Placed>,
     is_end_visible: bool,
+    /// Whether the view goes on with what's new when it's at the end.
+    follows: bool,
     moves: usize,
 }
 
@@ -95,7 +97,17 @@ impl<K: Copy + Eq + Hash> Scroll<K> {
             goal: Goal::End,
             placed: Vec::new(),
             is_end_visible: true,
+            follows: true,
             moves: 0,
+        }
+    }
+
+    /// The same for a list that people read from its start. It never follows what's new.
+    pub fn from_start(margins: (f32, f32), width: f32) -> Self {
+        Self {
+            goal: Goal::Stay,
+            follows: false,
+            ..Self::new(margins, width)
         }
     }
 
@@ -304,6 +316,7 @@ impl<K: Copy + Eq + Hash> Scroll<K> {
             is_last && row.bottom() <= end + TINY
         });
         self.goal = match self.goal {
+            _ if !self.follows => Goal::Stay,
             Goal::End => Goal::End,
             Goal::StayOrEnd | Goal::Reveal(_) if self.is_end_visible => Goal::End,
             _ => Goal::Stay,

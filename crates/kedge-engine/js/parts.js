@@ -179,6 +179,7 @@ export class Drawing {
       placeholder: maybe(part.placeholder),
       multiline: part.multiline,
       disabled: part.disabled,
+      listens: Boolean(part.onChange) || undefined,
     };
   }
 

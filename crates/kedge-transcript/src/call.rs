@@ -775,7 +775,7 @@ fn problem(text: &str) -> Detail {
     Detail::Problem(Rich::literal(&safe::message(text)))
 }
 
-fn open_file(path: &str, line: Option<u32>) -> Rich {
+pub(crate) fn open_file(path: &str, line: Option<u32>) -> Rich {
     match Target::file(path, line) {
         Some(target) => Rich::linked(&target.describe(), target),
         None => Rich::title(&safe::code_line(path)),

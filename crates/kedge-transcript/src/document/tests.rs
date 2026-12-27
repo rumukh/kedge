@@ -33,6 +33,7 @@ fn show_content(content: &Content) -> String {
     let text = content.text().map_or("", |text| text.text());
     match content {
         Content::Older(older) => format!("older {older:?}"),
+        Content::View(view) => format!("view {}", view.copy(&(0..view.length()))),
         Content::Prompt(prompt) => {
             let mut shown = format!("> {text}");
             for more in prompt

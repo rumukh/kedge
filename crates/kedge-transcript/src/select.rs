@@ -164,6 +164,7 @@ fn has_meaning(content: &Content) -> bool {
 /// How long the text of a row is.
 pub fn length(content: &Content) -> usize {
     match content {
+        Content::View(view) => view.length(),
         Content::Block { block, .. } => match &block.kind {
             Kind::Table(table) => table.length(),
             _ => block.text().map_or(0, |text| text.text().len()),
@@ -172,8 +173,12 @@ pub fn length(content: &Content) -> usize {
     }
 }
 
-/// One of the texts of a row, and where it starts. Only tables have several.
+/// One of the texts of a row, and where it starts. Only tables and views have several.
 fn text(content: &Content, number: usize) -> Option<(&Rich, usize)> {
+    if let Content::View(view) = content {
+        let text = view.texts().get(number)?;
+        return Some((&text.rich, text.start));
+    }
     if let Content::Block { block, .. } = content
         && let Kind::Table(table) = &block.kind
     {
@@ -186,6 +191,11 @@ fn text(content: &Content, number: usize) -> Option<(&Rich, usize)> {
 
 /// The text at a place, with its number and its start.
 fn text_at(content: &Content, at: usize) -> Option<(usize, &Rich, usize)> {
+    if let Content::View(view) = content {
+        let number = view.text_at(at)?;
+        let text = &view.texts()[number];
+        return Some((number, &text.rich, text.start));
+    }
     if let Content::Block { block, .. } = content
         && let Kind::Table(table) = &block.kind
     {
@@ -198,15 +208,19 @@ fn text_at(content: &Content, at: usize) -> Option<(usize, &Rich, usize)> {
 
 /// What belongs together around a place.
 fn around(content: &Content, at: usize, unit: Unit) -> Range<usize> {
-    let Some((_, text, start)) = text_at(content, at) else {
+    let Some((number, text, start)) = text_at(content, at) else {
         return at..at;
+    };
+    let is_code = match content {
+        Content::View(view) => view.texts()[number].is_code,
+        content => is_code(content),
     };
     let text = text.text();
     let at = text.floor_char_boundary(at.saturating_sub(start));
     let range = match unit {
         Unit::Character => at..at,
-        Unit::Word => word(text, at, is_code(content)),
-        Unit::Line if is_code(content) => {
+        Unit::Word => word(text, at, is_code),
+        Unit::Line if is_code => {
             let line = text[..at].rfind('\n').map_or(0, |end| end + 1);
             line..text[at..].find('\n').map_or(text.len(), |end| at + end)
         }
@@ -307,6 +321,8 @@ fn is_close(before: &Content, content: &Content) -> bool {
     match content {
         Content::Block { block, .. } => block.is_tight,
         Content::Line(_) => matches!(before, Content::Line(_)),
+        // They're rows of a list, or of a table.
+        Content::View(_) => matches!(before, Content::View(_)),
         _ => false,
     }
 }
@@ -335,6 +351,7 @@ fn copy_alone(parts: &[Part]) -> String {
             Kind::Text(text) | Kind::Heading(_, text) => text.copy(part.clone()),
             Kind::Rule => "---".to_owned(),
         },
+        Content::View(view) => view.copy(part),
         content if is_code(content) => join_code(parts),
         content => content
             .text()
@@ -403,6 +420,7 @@ fn copy_box(parts: &[Part]) -> String {
             }
             in_fence(&lines, "diff")
         }
+        Content::View(view) => view.copy(part),
         Content::Detail(Detail::Code { .. }) => in_fence(&join_code(parts), ""),
         Content::Detail(Detail::Want(_, text) | Detail::Change(text)) => {
             format!("- {}", text.markdown(part.clone()))
@@ -539,7 +557,7 @@ impl Table {
         })
     }
 
-    fn length(&self) -> usize {
+    pub fn length(&self) -> usize {
         self.cells().last().map_or(0, |cell| cell.end())
     }
 

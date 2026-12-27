@@ -590,7 +590,7 @@ fn is_news(meta: Option<&Map<String, Value>>) -> bool {
     kind == Some("news")
 }
 
-fn block_gap(block: &markdown::Block) -> Gap {
+pub(crate) fn block_gap(block: &markdown::Block) -> Gap {
     match &block.kind {
         _ if block.continues => Gap::None,
         markdown::Kind::Code(code) if !code.is_first => Gap::None,
@@ -633,7 +633,7 @@ fn detail_rows(details: Details, row: impl Fn(Place, Gap, Detail) -> Row) -> Vec
 }
 
 /// Uses the old content for each row that still says the same.
-fn keep_same(old: &[Row], new: &mut [Row]) {
+pub fn keep_same(old: &[Row], new: &mut [Row]) {
     // Most rows are still at the same place.
     let mut others = HashMap::new();
     for (index, row) in new.iter_mut().enumerate() {
