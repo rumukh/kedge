@@ -7,6 +7,7 @@ use super::*;
 use crate::{
     call::{Detail, Known},
     markdown::Kind,
+    random::{Random, Talk},
     sample::Chat,
 };
 
@@ -751,115 +752,6 @@ fn a_position_is_right_after_a_restart() {
     assert_eq!(before.position(1_000, 0.0), None);
 }
 
-/// Repeatable random numbers.
-struct Random(u64);
-
-impl Random {
-    fn below(&mut self, limit: usize) -> usize {
-        self.0 ^= self.0 << 13;
-        self.0 ^= self.0 >> 7;
-        self.0 ^= self.0 << 17;
-        (self.0 >> 16) as usize % limit
-    }
-}
-
-/// Does something that could happen next in a real chat. `open` has what isn't over yet: 0 is a
-/// text, 1 a thought, 2 a planned call, 3 a running one, and 4 one that asks.
-fn go_on(chat: &mut Chat, open: &mut Vec<(String, u8)>, random: &mut Random) {
-    if !chat.is_live() {
-        open.clear();
-        let last = chat
-            .state
-            .turns
-            .last()
-            .and_then(|turn| turn.response_parts.last());
-        let has_failed = matches!(last, Some(ahp_types::state::ResponsePart::Error(_)));
-        match random.below(6) {
-            0 => chat.forget_older(1 + random.below(3)),
-            1 => chat.load_older(1 + random.below(4)),
-            2 if has_failed => chat.resume(),
-            _ => chat.prompt(["Go", "More\nlines", ""][random.below(3)]),
-        }
-        return;
-    }
-    let texts = [
-        "Some **text**. ",
-        "\n\n",
-        "- item\n",
-        "`code`",
-        "```\n",
-        "| a |\n",
-        "\n# Title\n",
-    ];
-    let text = texts[random.below(texts.len())];
-    let index = random.below(open.len().max(1));
-    if let Some((id, stage)) = open.get(index).cloned()
-        && random.below(3) > 0
-    {
-        match (stage, random.below(4)) {
-            (0, 0) => drop(open.remove(index)),
-            (0, _) => chat.more(&id, text),
-            (1, 0) => {
-                chat.thought(&id, "", Some(random.below(20_000) as i64));
-                open.remove(index);
-            }
-            (1, _) => chat.thought(&id, text, None),
-            (2, 0) => chat.write_arguments(&id, "{\"command\": \"ls"),
-            (2, 1) => {
-                chat.ask(&id, "Run ls", json!({ "command": "ls" }), "Why");
-                open[index].1 = 4;
-            }
-            (2, _) => {
-                chat.run(&id, "Run ls", json!({ "command": "ls" }));
-                open[index].1 = 3;
-            }
-            (3, 0) => chat.print(&id, text),
-            (3, 1) => {
-                chat.lose(&id, ["cancelled", "unknown", "notRun"][random.below(3)]);
-                open.remove(index);
-            }
-            (3, _) => {
-                let code = random.below(2);
-                chat.finish(&id, text, json!({ "exit_code": code }), 500);
-                open.remove(index);
-            }
-            (_, 0) => {
-                chat.answer(&id, false);
-                open.remove(index);
-            }
-            _ => {
-                chat.answer(&id, true);
-                open[index].1 = 3;
-            }
-        }
-        return;
-    }
-    match random.below(20) {
-        0..5 => open.push((chat.say(text), 0)),
-        5..7 => open.push((chat.think(""), 1)),
-        7..13 => open.push((
-            chat.plan(["shell", "edit", "read", "x"][random.below(4)]),
-            2,
-        )),
-        13 => {
-            let kind = ["repeating", "refused"][random.below(2)];
-            chat.note(
-                ["Something", "Else"][random.below(2)],
-                json!({ "kind": kind }),
-            );
-        }
-        14 => chat.usage(random.below(3) as u64 * 1_000_000_000),
-        15 => chat.activity([None, Some("Busy")][random.below(2)]),
-        16 => {
-            open.clear();
-            chat.start_again(random.below(3));
-        }
-        17 => chat.end(random.below(100_000) as i64),
-        18 => chat.stop(1_000),
-        _ => chat.fail("connection", "Lost"),
-    }
-}
-
 /// Whatever happens in a chat, and however much of it comes at once.
 #[test]
 fn following_a_chat_is_the_same_as_reading_it() {
@@ -867,10 +759,10 @@ fn following_a_chat_is_the_same_as_reading_it() {
     for _ in 0..60 {
         let mut chat = Chat::default();
         let mut follower = Follower::new();
-        let mut open = Vec::new();
+        let mut talk = Talk::default();
         for _ in 0..80 {
             for _ in 0..1 + random.below(4) {
-                go_on(&mut chat, &mut open, &mut random);
+                talk.go_on(&mut chat, &mut random);
             }
             follower.check(&chat);
         }
@@ -885,9 +777,9 @@ fn things_can_be_opened_at_any_time() {
     for _ in 0..40 {
         let mut chat = Chat::default();
         let mut follower = Follower::new();
-        let mut going = Vec::new();
+        let mut talk = Talk::default();
         for _ in 0..80 {
-            go_on(&mut chat, &mut going, &mut random);
+            talk.go_on(&mut chat, &mut random);
             follower.update(&chat);
             let rows = follower.document.rows().iter();
             let lines = rows.filter(

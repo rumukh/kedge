@@ -60,8 +60,13 @@ impl Transcript {
         }
         if let Some(share) = self.bar.take_wanted() {
             let range = self.scroll.total() - f64::from(self.scroll.height());
-            self.scroll.set_position(share * range.max(0.0));
+            // What's at the end may be higher than anybody knows, and the bar can't go further.
+            match share < 0.999 {
+                true => self.scroll.set_position(share * range.max(0.0)),
+                false => self.scroll.go_to_end(),
+            }
         }
+        self.look_back(window);
         let mut measured = self.measure(window, cx);
         let (above, free) = self.cover(window, cx);
         let ready = self.guard(point(left, bounds.top()), &free, window, cx);
@@ -186,6 +191,19 @@ impl Transcript {
         (above, inside(free.start)..inside(free.end))
     }
 
+    /// Looks at the last picture again. Only now, it's known what was above the questions there.
+    fn look_back(&mut self, window: &Window) {
+        for (question, guard) in &mut self.guards {
+            if self.shared.were_buttons_covered(*question, window) {
+                guard.look_away();
+            }
+            guard.look_back(|visible| {
+                let part = visible.part.clone();
+                self.shared.was_covered(visible.row, part, window)
+            });
+        }
+    }
+
     /// Tells the guards what's visible of the questions, and finds out whether their buttons count.
     /// Nothing covers the `free` part of the view, which starts at `origin` in the window.
     fn guard(
@@ -199,35 +217,30 @@ impl Transcript {
         self.guards
             .retain(|key, _| questions.iter().any(|(question, _)| question == key));
         let now = cx.background_executor().now();
-        // What's below the buttons may be covered.
-        let below = f32::from(self.shared.palette.space(0.6));
+        let below = self.shared.below_buttons();
+        // If it's in the background, the first click may only be there to change that.
+        let is_active = window.is_window_active();
         let mut all = HashMap::new();
         let mut next: Option<Duration> = None;
         for (question, range) in questions {
             let guard = self.guards.entry(question).or_default();
-            if self.shared.was_covered(question, window) {
-                guard.look_away();
-            }
             let rows = &self.document.rows()[range.clone()];
-            let mut place = None;
-            // If it's in the background, the first click may only be there to change that.
-            if window.is_window_active() {
-                let visible = range.clone().zip(rows).filter_map(|(index, row)| {
-                    let placed = self.scroll.find(index)?;
-                    let start = (free.start - placed.top).max(0.0);
-                    let end = (free.end - placed.top).min(placed.height);
-                    (start < end).then_some(Visible {
-                        row: row.key,
-                        height: placed.height,
-                        part: start..end,
-                    })
-                });
-                let is_free =
-                    |row: &&Placed| free.start <= row.top && row.bottom() - below <= free.end;
-                let buttons = self.scroll.find(range.end - 1).filter(is_free);
-                place = buttons.map(|row| (origin.x.into(), f32::from(origin.y) + row.top));
-                guard.look(place, visible, now);
-            }
+            let visible = range.clone().zip(rows).filter_map(|(index, row)| {
+                let placed = self.scroll.find(index).filter(|_| is_active)?;
+                let start = (free.start - placed.top).max(0.0);
+                let end = (free.end - placed.top).min(placed.height);
+                (start < end).then_some(Visible {
+                    row: row.key,
+                    height: placed.height,
+                    part: start..end,
+                })
+            });
+            let is_free = |row: &&Placed| {
+                is_active && free.start <= row.top && row.bottom() - below <= free.end
+            };
+            let buttons = self.scroll.find(range.end - 1).filter(is_free);
+            let place = buttons.map(|row| (origin.x.into(), f32::from(origin.y) + row.top));
+            guard.look(place, visible, now);
             let ready = guard.ready(rows.iter().map(|row| row.key), now);
             if let (Ready::Soon(rest), Some(_)) = (ready, place) {
                 next = Some(next.map_or(rest, |next| next.min(rest)));
@@ -284,6 +297,7 @@ impl Transcript {
 
         let place = self.scroll.place();
         let place = place.map(|(row, share)| (self.document.rows()[row].key, share));
+        let place = (place, self.is_going());
         if place != self.last_place {
             self.last_place = place;
             cx.emit(Scrolled);

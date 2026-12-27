@@ -5,6 +5,7 @@ use gpui_kit::*;
 use super::{Copy, Leave, SelectAll, Transcript};
 use crate::{
     document::Key,
+    guard::Presses,
     select::Selection,
     spot::{Spot, spots},
 };
@@ -58,6 +59,7 @@ impl Transcript {
             return;
         }
         self.current = current;
+        self.enter = Presses::default();
         if let Some((key, _)) = current {
             self.scroll.reveal(key);
         }

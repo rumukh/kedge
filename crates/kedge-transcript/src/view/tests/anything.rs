@@ -1,0 +1,352 @@
+//! A chat goes on at random, and somebody uses the transcript in every way at once.
+
+use std::{collections::HashMap, ops::Range, sync::Arc, time::Instant};
+
+use super::*;
+use crate::{
+    document::Content,
+    random::{Random, Talk},
+};
+
+/// Knows what the user has seen of each question, but finds it out in another way than the
+/// transcript does. It only looks from time to time, so it isn't as strict.
+#[derive(Default)]
+struct Witness {
+    /// What a row of a question has said, its height, and the part of it that was visible.
+    seen: HashMap<Key, (Arc<Content>, f32, Range<f32>)>,
+    /// Where the buttons are, and since when.
+    buttons: HashMap<Key, ((f32, f32), Instant)>,
+}
+
+impl Witness {
+    fn look(&mut self, user: &mut User) {
+        let (frame, transcript) = (user.frame.clone(), user.transcript.clone());
+        user.cx.update(|window, cx| {
+            let frame = frame.read(cx);
+            let is_visible = window.is_window_active() && !frame.is_hidden && !frame.is_covered;
+            let transcript = transcript.read(cx);
+            let now = cx.background_executor().now();
+            let bounds = transcript.bounds;
+            let height = f32::from(bounds.size.height);
+            let left = f32::from(bounds.left() + (bounds.size.width - transcript.width) * 0.5);
+            let mut buttons = HashMap::new();
+            for (question, rows) in transcript.document.questions() {
+                let last = rows.end - 1;
+                for index in rows.filter(|_| is_visible) {
+                    let row = &transcript.document.rows()[index];
+                    let Some(placed) = transcript.scroll.find(index) else {
+                        continue;
+                    };
+                    let part = (-placed.top).max(0.0)..(height - placed.top).min(placed.height);
+                    let new = (row.content.clone(), placed.height, part.clone());
+                    let (content, before, all) = self.seen.entry(row.key).or_insert(new.clone());
+                    if Arc::ptr_eq(content, &row.content) && (*before - placed.height).abs() < 2.0 {
+                        *all = all.start.min(part.start)..all.end.max(part.end);
+                    } else {
+                        self.seen.insert(row.key, new);
+                    }
+                    if index == last && placed.top >= 0.0 && placed.bottom() <= height {
+                        let place = (left, f32::from(bounds.top()) + placed.top);
+                        let same = self.buttons.get(&question).filter(|(before, _)| {
+                            (before.0 - place.0).abs() < 2.0 && (before.1 - place.1).abs() < 2.0
+                        });
+                        buttons.insert(question, same.copied().unwrap_or((place, now)));
+                    }
+                }
+            }
+            self.buttons = buttons;
+        });
+    }
+
+    /// Whether the user can have wanted to answer this question.
+    fn agrees(&self, user: &mut User, call: &str) -> bool {
+        let transcript = user.transcript.clone();
+        user.cx.update(|_, cx| {
+            let document = &transcript.read(cx).document;
+            let is_about = |content: &Content| {
+                matches!(content, Content::Choice(choice) if choice.call == call)
+            };
+            let mut questions = document.questions().into_iter();
+            let question = questions
+                .find(|(_, rows)| is_about(&document.rows()[rows.end - 1].content));
+            let Some((question, rows)) = question else {
+                return false;
+            };
+            let is_seen = document.rows()[rows].iter().all(|row| {
+                let seen = self.seen.get(&row.key);
+                seen.is_some_and(|(_, height, all)| all.start < 2.0 && all.end > height - 2.0)
+            });
+            let now = cx.background_executor().now();
+            // It should be 900. Between two looks, it has missed some of that.
+            let pause = Duration::from_millis(800);
+            let since = self.buttons.get(&question).map(|(_, since)| *since);
+            is_seen && since.is_some_and(|since| now - since >= pause)
+        })
+    }
+}
+
+/// The first visible row, and where it starts.
+fn top(user: &mut User) -> Option<(Key, f32)> {
+    let transcript = user.transcript.clone();
+    user.cx.update(|_, cx| {
+        let transcript = transcript.read(cx);
+        let first = transcript.scroll.placed().first()?;
+        Some((transcript.document.rows()[first.index].key, first.top))
+    })
+}
+
+/// Does something. Returns how long to wait after that.
+fn act(user: &mut User, talk: &mut Talk, random: &mut Random) -> u64 {
+    let size_now = user.cx.update(|window, _| window.viewport_size());
+    let place = |random: &mut Random| {
+        point(
+            size_now.width * (random.below(100) as f32 / 100.0),
+            size_now.height * (random.below(100) as f32 / 100.0),
+        )
+    };
+    match random.below(40) {
+        0..12 => {
+            let before = user.current();
+            user.change(|chat| talk.go_on(chat, random));
+            // The keyboard never gets to an answer by itself.
+            let is_answer = |(_, spot): &(Key, Spot)| matches!(spot, Spot::Approve | Spot::Deny);
+            let after = user.current().filter(is_answer);
+            assert!(after.is_none() || after == before, "{before:?} {after:?}");
+        }
+        12..14 if user.chat.borrow().is_live() => {
+            let lines = [1, 3, 60][random.below(3)];
+            let command: Vec<String> = (0..lines).map(|line| format!("echo {line}")).collect();
+            user.change(|chat| talk.ask(chat, &command.join("\n")));
+        }
+        14 if user.chat.borrow().is_live() => user.change(|chat| talk.finish_large(chat)),
+        15..18 => user.scroll(random.below(1_200) as f32 - 600.0),
+        18..20 => {
+            let place = place(random);
+            user.click(place);
+        }
+        20 => {
+            let (from, to) = (place(random), place(random));
+            user.drag(from, to);
+        }
+        21..25 => {
+            let name = [
+                "Approve",
+                "Approve",
+                "Deny",
+                "Resume",
+                "Load",
+                "LoadOlder",
+                "end",
+            ];
+            let name = name[random.below(name.len())];
+            if user.button(name).is_some() {
+                user.press(name);
+            }
+        }
+        25..29 => {
+            const KEYS: [&str; 16] = [
+                "tab",
+                "tab",
+                "shift-tab",
+                "enter",
+                "enter",
+                "space",
+                "up",
+                "down",
+                "pageup",
+                "pagedown",
+                "home",
+                "end",
+                "alt-up",
+                "alt-down",
+                "escape",
+                "ctrl-a",
+            ];
+            user.keys(KEYS[random.below(KEYS.len())]);
+        }
+        29..31 => user.press_key(random.below(2) == 0),
+        31..35 => return [10, 100, 500, 1_000][random.below(4)],
+        35 => {
+            let sizes = [
+                (800.0, 600.0),
+                (300.0, 200.0),
+                (1_400.0, 900.0),
+                (40.0, 30.0),
+            ];
+            let (width, height) = sizes[random.below(sizes.len())];
+            user.cx.simulate_resize(size(px(width), px(height)));
+        }
+        36 => {
+            let change = random.below(3);
+            user.around(|frame| match change {
+                0 => frame.is_hidden = !frame.is_hidden,
+                1 => frame.is_covered = !frame.is_covered,
+                _ => frame.left = px(if frame.left == px(0.0) { 30.0 } else { 0.0 }),
+            });
+        }
+        37 => {
+            let is_active = random.below(2) == 0;
+            match is_active {
+                true => user.cx.update(|window, _| window.activate_window()),
+                false => user.cx.deactivate_window(),
+            }
+        }
+        38 => {
+            let (dark, scale) = (random.below(2) == 0, [1.0, 1.25, 1.6, 2.0][random.below(4)]);
+            let mode = if dark {
+                ThemeMode::Dark
+            } else {
+                ThemeMode::Light
+            };
+            user.cx
+                .update(|window, cx| Theme::change(mode, Some(window), cx));
+            user.cx.simulate_scale_factor_change(scale);
+        }
+        _ => {
+            let focus = user.cx.update(|_, cx| user.transcript.focus_handle(cx));
+            user.cx.update(|window, cx| window.focus(&focus, cx));
+        }
+    }
+    user.cx.run_until_parked();
+    0
+}
+
+/// The steps of somebody who really wants to answer a question. Something else can happen between
+/// them. Returns how long to wait after that.
+fn answer(user: &mut User, random: &mut Random, step: usize) -> u64 {
+    match step {
+        0 => {
+            user.cx.simulate_resize(size(px(800.0), px(600.0)));
+            user.around(|frame| (frame.is_hidden, frame.is_covered) = (false, false));
+            let focus = user.cx.update(|_, cx| user.transcript.focus_handle(cx));
+            user.cx.update(|window, cx| {
+                window.activate_window();
+                window.focus(&focus, cx);
+            });
+            user.keys("end");
+        }
+        1 => return 1_300,
+        _ => {
+            let name = ["Approve", "Deny"][random.below(2)];
+            match random.below(3) {
+                0 => user.press_key(name == "Approve"),
+                1 => user.keys(["tab enter", "tab tab enter"][random.below(2)]),
+                _ if user.button(name).is_some() => user.press(name),
+                _ => {}
+            }
+        }
+    }
+    user.cx.run_until_parked();
+    0
+}
+
+/// What the app and the host do with what the user wants. Returns how many answers there were.
+fn follow(user: &mut User, talk: &mut Talk, random: &mut Random, witness: &Witness) -> usize {
+    let mut answers = 0;
+    for want in user.wants() {
+        if let Want::Approve { call, .. } | Want::Deny { call, .. } = &want {
+            assert!(witness.agrees(user, call), "{want:?}");
+            answers += 1;
+        }
+        let fails = random.below(4) == 0;
+        if fails && !matches!(want, Want::Open(_) | Want::SignIn) {
+            user.update(|transcript, cx| transcript.failed(&want, "Lost".into(), cx));
+            continue;
+        }
+        match want {
+            Want::Approve { call, .. } => user.change(|chat| talk.answer(chat, &call, true)),
+            Want::Deny { call, .. } => user.change(|chat| talk.answer(chat, &call, false)),
+            Want::Stop { .. } => user.change(|chat| chat.stop(10)),
+            Want::Resume { .. } => user.change(|chat| {
+                assert!(Talk::has_failed(chat));
+                chat.resume();
+            }),
+            Want::LoadOlder { .. } => user.change(|chat| chat.load_older(3)),
+            Want::Read(read) => {
+                let result = ResourceReadResult {
+                    data: "line\n".repeat(1 + random.below(300)),
+                    encoding: ContentEncoding::Utf8,
+                    content_type: None,
+                    size: None,
+                };
+                user.update(|transcript, cx| transcript.loaded(&read, Ok(result), cx));
+            }
+            Want::Open(_) | Want::SignIn => {}
+        }
+    }
+    answers
+}
+
+fn check(user: &mut User) {
+    // Without a picture, nothing has a place.
+    if user.cx.update(|_, cx| user.frame.read(cx).is_hidden) {
+        return;
+    }
+    let transcript = user.transcript.clone();
+    let position = user.cx.update(|_, cx| {
+        let transcript = transcript.read(cx);
+        let rows = transcript.document.rows();
+        let placed = transcript.scroll.placed();
+        for pair in placed.windows(2) {
+            assert_eq!(pair[0].index + 1, pair[1].index);
+            assert!((pair[0].bottom() - pair[1].top).abs() < 0.01, "{pair:?}");
+        }
+        assert_eq!(placed.is_empty(), rows.is_empty());
+        let is_older = |row: usize| matches!(&*rows[row].content, Content::Older(_));
+        let position = transcript.position();
+        let has_place = rows.len() > 1 || !rows.is_empty() && !is_older(0);
+        assert!(position.is_some() || transcript.scroll.is_following() || !has_place);
+        // The row that stands for older turns isn't a place.
+        let is_place = placed.first().is_some_and(|row| !is_older(row.index));
+        position.filter(|_| is_place && !transcript.is_going())
+    });
+    // Going to where it is changes nothing.
+    if let Some(position) = position {
+        let before = top(user).unwrap();
+        user.update(|transcript, cx| transcript.go_to(position, cx));
+        let after = top(user).unwrap();
+        assert_eq!(before.0, after.0);
+        assert!((before.1 - after.1).abs() < 1.0, "{before:?} {after:?}");
+    }
+}
+
+/// `SEEDS` can be the number of different runs.
+#[gpui::test]
+fn anything_can_happen_at_any_time(cx: &mut TestAppContext) {
+    let seeds = std::env::var("SEEDS").map_or(2, |seeds| seeds.parse().unwrap());
+    let mut answers = 0;
+    for seed in 1..=seeds {
+        println!("seed {seed}");
+        let mut random = Random(seed * 1_000_003);
+        let mut user = User::new(cx, |chat| chat.prompt("Go"));
+        let mut talk = Talk::default();
+        let mut witness = Witness::default();
+        let mut next = None;
+        for step in 0..200 {
+            println!("step {step}");
+            witness.look(&mut user);
+            let is_asked = user.cx.update(|_, cx| {
+                let document = &user.transcript.read(cx).document;
+                document.question().is_some()
+            });
+            if next.is_none() && is_asked && random.below(4) == 0 {
+                next = Some(0);
+            }
+            let pause = match next {
+                Some(step) if random.below(4) > 0 => {
+                    next = (step < 2).then_some(step + 1);
+                    answer(&mut user, &mut random, step)
+                }
+                _ => act(&mut user, &mut talk, &mut random),
+            };
+            answers += follow(&mut user, &mut talk, &mut random, &witness);
+            for _ in 0..pause / 20 {
+                user.wait(20);
+                witness.look(&mut user);
+            }
+            check(&mut user);
+        }
+    }
+    println!("answers {answers}");
+    assert!(answers > 0);
+}

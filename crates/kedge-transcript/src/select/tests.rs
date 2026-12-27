@@ -1,7 +1,7 @@
 use serde_json::json;
 
 use super::*;
-use crate::{markdown::Markdown, sample::Chat};
+use crate::{markdown::Markdown, random::Random, sample::Chat};
 
 /// Selects from one text to another, and copies that. `from` and `to` are in the texts of rows,
 /// and the first row that has them counts.
@@ -397,18 +397,6 @@ fn everything_can_be_copied() {
         .unwrap();
     assert_eq!(selected.copy(&document), "> Go\n\nSomething\n\nIt failed.");
     assert_eq!(Selection::all(&Document::default()), None);
-}
-
-/// Repeatable random numbers.
-struct Random(u64);
-
-impl Random {
-    fn below(&mut self, limit: usize) -> usize {
-        self.0 ^= self.0 << 13;
-        self.0 ^= self.0 >> 7;
-        self.0 ^= self.0 << 17;
-        (self.0 >> 16) as usize % limit
-    }
 }
 
 /// What was copied means the same again.

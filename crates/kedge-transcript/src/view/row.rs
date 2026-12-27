@@ -38,8 +38,8 @@ use crate::{
 pub struct Shared {
     pub palette: Palette,
     pub texts: Texts,
-    /// Where the buttons of questions are.
-    buttons: RefCell<HashMap<Key, Vec<Hitbox>>>,
+    /// Where the rows of questions are.
+    places: RefCell<HashMap<Key, Hitbox>>,
     pub transcript: WeakEntity<Transcript>,
     zone: TimeZone,
 }
@@ -49,7 +49,7 @@ impl Shared {
         Rc::new(Self {
             palette: Palette::new(cx),
             texts: Texts::default(),
-            buttons: RefCell::default(),
+            places: RefCell::default(),
             transcript: cx.weak_entity(),
             zone: TimeZone::system(),
         })
@@ -58,28 +58,50 @@ impl Shared {
     /// Only these rows are still on the screen.
     pub fn keep(&self, is_there: impl Fn(Key) -> bool) {
         self.texts.keep(&is_there);
-        self.buttons.borrow_mut().retain(|key, _| is_there(*key));
+        self.places.borrow_mut().retain(|key, _| is_there(*key));
     }
 
-    /// Whether something else was above the buttons of a question in the last picture, such as a
+    /// Whether something else was above a part of a question's row in the last picture, such as a
     /// menu, or the transcript wasn't in there.
-    pub fn was_covered(&self, question: Key, window: &Window) -> bool {
-        let buttons = self.buttons.borrow();
-        let mut buttons = buttons.get(&question).into_iter().flatten();
-        buttons.any(|button| {
-            let inside = button.bounds.extend(Edges::all(px(-2.0)));
-            let corners = [
-                inside.origin,
-                inside.top_right(),
-                inside.bottom_left(),
-                inside.bottom_right(),
-                inside.center(),
-            ];
-            let is_free = |corner: &Point<Pixels>| button.is_hovered_at(*corner, window);
-            !corners.iter().all(is_free)
-        })
+    pub fn was_covered(&self, row: Key, part: Range<f32>, window: &Window) -> bool {
+        let places = self.places.borrow();
+        let Some(place) = places.get(&row) else {
+            return true;
+        };
+        // At the very edge, it could already be the next one.
+        let start = place.bounds.origin + point(px(1.0), px(part.start + 1.0));
+        let width = (f32::from(place.bounds.size.width) - 2.0).max(0.0);
+        let height = (part.end - part.start - 2.0).max(0.0);
+        let steps = |length: f32| (length / NARROW).ceil().max(1.0) as usize;
+        let (columns, lines) = (steps(width), steps(height));
+        let mut points = (0..=lines).flat_map(|line| {
+            let top = height * line as f32 / lines as f32;
+            (0..=columns).map(move |column| {
+                let left = width * column as f32 / columns as f32;
+                start + point(px(left), px(top))
+            })
+        });
+        !points.all(|point| place.is_hovered_at(point, window))
+    }
+
+    /// The same for the buttons of a question.
+    pub fn were_buttons_covered(&self, question: Key, window: &Window) -> bool {
+        let height = {
+            let places = self.places.borrow();
+            let place = places.get(&question);
+            place.map_or(0.0, |place| f32::from(place.bounds.size.height))
+        };
+        self.was_covered(question, 0.0..height - self.below_buttons(), window)
+    }
+
+    /// The space below the buttons of a question. It doesn't matter whether that's visible.
+    pub fn below_buttons(&self) -> f32 {
+        self.palette.space(0.6).into()
     }
 }
+
+/// Nothing that covers something else is narrower than this.
+const NARROW: f32 = 24.0;
 
 /// What a row looks like besides its content.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -288,15 +310,14 @@ impl RowView {
             .child(button)
     }
 
-    /// Remembers where a button of a question is.
+    /// Remembers where the row is. It has to be above everything else in there.
     fn place(&self) -> impl IntoElement {
         let (shared, key) = (self.shared.clone(), self.row.key);
         let insert = |bounds: Bounds<Pixels>, window: &mut Window, _: &mut App| {
             window.insert_hitbox(bounds, HitboxBehavior::Normal)
         };
         let remember = move |_: Bounds<Pixels>, hitbox: Hitbox, _: &mut Window, _: &mut App| {
-            let mut buttons = shared.buttons.borrow_mut();
-            buttons.entry(key).or_default().push(hitbox);
+            shared.places.borrow_mut().insert(key, hitbox);
         };
         canvas(insert, remember).absolute().inset_0()
     }
@@ -804,11 +825,8 @@ impl RowView {
             .flex_wrap()
             .items_center()
             .gap(palette.space(0.3))
-            .child(
-                self.button(allow, Spot::Approve, is_ready)
-                    .child(self.place()),
-            )
-            .child(self.button(deny, Spot::Deny, is_ready).child(self.place()))
+            .child(self.button(allow, Spot::Approve, is_ready))
+            .child(self.button(deny, Spot::Deny, is_ready))
             .children(load)
             // It may come and go, but the height has to stay the same.
             .child(
@@ -972,7 +990,6 @@ impl RowView {
 impl Render for RowView {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         self.shared.texts.forget(self.row.key);
-        self.shared.buttons.borrow_mut().remove(&self.row.key);
         let palette = self.palette();
         let (space, content) = (self.space(), self.content());
         let row = div()
@@ -991,25 +1008,25 @@ impl Render for RowView {
         let is_first = matches!(&*self.row.content, Content::Question(_));
         let is_last = matches!(&*self.row.content, Content::Choice(_));
         let inside = palette.space(0.8);
-        row.when(is_first, |row| row.pt(space)).child(
-            div()
-                .w_full()
-                .flex_grow_1()
-                .flex()
-                .flex_col()
-                .px(inside)
-                .pt(if is_first { inside } else { space })
-                .bg(palette.warning.opacity(0.07))
-                .border_color(palette.warning.opacity(0.6))
-                .border_x_1()
-                .when(is_first, |row| row.border_t_1().rounded_t(palette.radius))
-                .when(is_last, |row| {
-                    row.border_b_1()
-                        .rounded_b(palette.radius)
-                        .pb(palette.space(0.6))
-                })
-                .child(content),
-        )
+        let row = row.relative().when(is_first, |row| row.pt(space));
+        let frame = div()
+            .w_full()
+            .flex_grow_1()
+            .flex()
+            .flex_col()
+            .px(inside)
+            .pt(if is_first { inside } else { space })
+            .bg(palette.warning.opacity(0.07))
+            .border_color(palette.warning.opacity(0.6))
+            .border_x_1()
+            .when(is_first, |row| row.border_t_1().rounded_t(palette.radius))
+            .when(is_last, |row| {
+                row.border_b_1()
+                    .rounded_b(palette.radius)
+                    .pb(px(self.shared.below_buttons()))
+            })
+            .child(content);
+        row.child(frame).child(self.place())
     }
 }
 

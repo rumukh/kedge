@@ -1,7 +1,10 @@
 use std::sync::Arc;
 
 use super::*;
-use crate::link::{Link, Target};
+use crate::{
+    link::{Link, Target},
+    random::Random,
+};
 
 /// All blocks, in a form that's easy to compare: what they're in, what they are, and their text
 /// with its styles.
@@ -455,18 +458,6 @@ const REPLIES: &[&str] = &[
     "1. Do this:\n\n   ```powershell\n   Get-Item x\n\n   Get-Item y\n   ```\n\n2. Then that.\n",
     "Unicode: 👨‍👩‍👧 – „Привет“ — *日本語*\n\n- [ ] open\n- [x] done\n",
 ];
-
-/// Repeatable random numbers.
-struct Random(u64);
-
-impl Random {
-    fn below(&mut self, limit: usize) -> usize {
-        self.0 ^= self.0 << 13;
-        self.0 ^= self.0 >> 7;
-        self.0 ^= self.0 << 17;
-        (self.0 >> 16) as usize % limit
-    }
-}
 
 /// Lets a text grow in random steps. After each one, everything has to be as if it was new.
 fn grow(text: &str, random: &mut Random) {
