@@ -265,6 +265,8 @@ mod speed {
 
     fn long_chats(stage: &mut Stage) -> Times {
         let mut times = Times::new();
+        // What the run before has left there shouldn't be freed while something is measured.
+        stage.change(|shown| shown.transcript = None);
         let page = chat(20, 10);
         measure(
             &mut times,
@@ -308,6 +310,25 @@ mod speed {
             200,
             |_| time(|| stage.change(|_| {})),
         );
+        // The chat itself belongs to the app.
+        let mut chats = Vec::new();
+        measure(&mut times, "Close both of them", 2, |_| {
+            let open = opened.pop().unwrap();
+            stage.show(&open);
+            let Open { chat, transcript } = open;
+            chats.push(chat);
+            time(|| {
+                drop(transcript);
+                stage.change(|shown| shown.transcript = None);
+                // GPUI may keep something of the last picture.
+                stage.change(|_| {});
+                stage.change(|_| {});
+            })
+        });
+        measure(&mut times, "Free their states (the app)", 2, |_| {
+            let chat = chats.pop();
+            time(|| drop(chat))
+        });
         times
     }
 
