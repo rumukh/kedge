@@ -45,7 +45,7 @@ use kedge_core::{
 use kedge_extensions::{self as extensions, News};
 use kedge_import::Source;
 use kedge_link::{
-    extension::{self, SessionExtra},
+    extension::{self, Context, Cost, SessionExtra},
     files,
 };
 use kedge_store::{Session, StoreError};
@@ -124,6 +124,8 @@ pub struct Open {
     pub has_old_instructions: bool,
     /// The model with which the newest turn has started.
     model: String,
+    /// How full the context is, and what the session has cost.
+    gauges: Gauges,
     /// The questions to the model and to extensions.
     asks: HashMap<RequestId, Asking>,
     consulting: Option<Consulting>,
@@ -139,6 +141,14 @@ pub struct Open {
 
 /// An action, and the client that has sent it.
 pub type Asked = (StateAction, ActionOrigin);
+
+/// It takes a moment to find out, so it's only done when it could be different.
+#[derive(Default)]
+struct Gauges {
+    context: Option<Context>,
+    cost: Option<Cost>,
+    is_old: bool,
+}
 
 /// The agent waits for the disk, and everyone else waits for the agent.
 struct Unsaved {
@@ -176,8 +186,13 @@ impl Open {
     pub fn new(host: Arc<Host>, agent: Session, reports: Inbox) -> Result<Self, StoreError> {
         let info = agent.info();
         let id = info.id;
-        let marks = Marks::of(info);
+        let mut marks = Marks::of(info);
         let source = Source::of(info);
+        // It's from an older version, or the host has died right after creating it.
+        let has_no_project = marks.project.is_none() && source.is_none();
+        if has_no_project {
+            marks.project = Some(summary::project_of(&info.folder));
+        }
         let name = summary::name(info, &marks);
         let running = agent.running_turn()?;
         let reader = host.store.read(id)?;
@@ -234,7 +249,7 @@ impl Open {
             state,
             summary,
             marks,
-            marks_due: None,
+            marks_due: has_no_project.then(Instant::now),
             source,
             import_problem: None,
             echo: None,
@@ -246,6 +261,10 @@ impl Open {
             is_folder_missing: false,
             has_old_instructions: false,
             model,
+            gauges: Gauges {
+                is_old: true,
+                ..Gauges::default()
+            },
             asks: HashMap::new(),
             consulting: None,
             sign_in: 0,
@@ -258,6 +277,7 @@ impl Open {
             agent,
         };
         open.state.customizations = Some(open.read_instructions());
+        open.look_at_gauges();
         open.state.meta = open.meta();
         open.state.input_needed = Some(open.questions()).filter(|it| !it.is_empty());
         Ok(open)
@@ -793,6 +813,14 @@ impl Open {
                 Event::ModelChosen(model) => self.prefer(model.clone()),
                 _ => {}
             }
+            // While the model writes, nothing is known yet.
+            let is_writing = matches!(
+                event,
+                Event::TextAdded { .. }
+                    | Event::ArgumentsAdded { .. }
+                    | Event::ThinkingEnded { .. }
+            );
+            self.gauges.is_old |= !is_writing;
             let is_news = matches!(event, Event::TurnStarted { .. } | Event::TurnResumed { .. });
             if is_news && self.marks.read {
                 self.set_read(false);
@@ -978,6 +1006,7 @@ impl Open {
         self.sync_folder(&summary);
         self.sync_chat();
         self.sync_questions();
+        self.look_at_gauges();
         let meta = self.meta();
         // The agent already works with a model that may not be saved yet.
         if self.unsaved.is_none() && self.state.meta != meta {
@@ -1100,6 +1129,28 @@ impl Open {
             .collect()
     }
 
+    fn look_at_gauges(&mut self) {
+        if !std::mem::take(&mut self.gauges.is_old) {
+            return;
+        }
+        let context = self.agent.agent().context();
+        self.gauges.context = Some(Context {
+            used: context.used,
+            limit: context.limit,
+        });
+        match self
+            .host
+            .store
+            .read(self.id)
+            .and_then(|reader| reader.cost())
+        {
+            Ok(cost) => self.gauges.cost = cost.map(show::cost),
+            Err(error) => {
+                tracing::warn!(session = %self.id, %error, "couldn't find out what a session costs");
+            }
+        }
+    }
+
     fn meta(&self) -> Option<ahp_types::common::JsonObject> {
         let model = self.agent.agent().model();
         let import = self.source.as_ref().map(|source| {
@@ -1119,6 +1170,8 @@ impl Open {
             model_missing: self.is_model_missing(),
             folder_missing: self.is_folder_missing,
             import,
+            context: self.gauges.context,
+            cost: self.gauges.cost.clone(),
         })
     }
 

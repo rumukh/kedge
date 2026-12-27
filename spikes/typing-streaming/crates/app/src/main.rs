@@ -13,6 +13,7 @@ const HELP: &str = "\
 typing-streaming run [options]       measure and report
 typing-streaming startup [options]   measure only the time to the first frame
 typing-streaming window [options]    just show the window; close it to quit
+typing-streaming watch [options]     measure a window of another program that paints the strip
 
 Window:
   --rows N               transcript rows (20000)
@@ -37,6 +38,7 @@ Run:
   --label TEXT           name for the report
   --out FILE             also write the report as JSON
   --samples FILE         also write every key and frame time as CSV
+  --target HANDLE,PID    the window for `watch` and its process
   --verify               prove that the strip matches the editor's pixels (short runs only)
   --costs                show what the UI thread did in each pause; needs --features profiler
   --stacks               the same with call trees, which slows it down
@@ -49,6 +51,7 @@ fn main() -> Result<()> {
     match command.as_str() {
         "run" => run::run(&options),
         "startup" => run::startup(&options),
+        "watch" => run::watch(&options),
         "window" => {
             window::show(options.window);
             Ok(())

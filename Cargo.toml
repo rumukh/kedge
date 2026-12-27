@@ -20,6 +20,8 @@ unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kedge_look)"] }
 kedge-cli = { path = "crates/kedge-cli" }
 kedge-contain = { path = "crates/kedge-contain" }
 kedge-core = { path = "crates/kedge-core" }
+kedge-desktop = { path = "crates/kedge-desktop" }
+kedge-editor = { path = "crates/kedge-editor" }
 kedge-extension-messages = { path = "crates/kedge-extension-messages" }
 kedge-extensions = { path = "crates/kedge-extensions" }
 kedge-highlight = { path = "crates/kedge-highlight" }
@@ -30,6 +32,7 @@ kedge-link = { path = "crates/kedge-link" }
 kedge-models = { path = "crates/kedge-models" }
 kedge-store = { path = "crates/kedge-store" }
 kedge-tools = { path = "crates/kedge-tools" }
+kedge-transcript = { path = "crates/kedge-transcript" }
 
 ahp = "1.1"
 ahp-types = "1.1"

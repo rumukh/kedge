@@ -12,7 +12,7 @@
 //! | [`MOVE_SESSION`] | AHP has an action for this, but only for agents that can work in several folders at once |
 //! | [`HOST`], a channel | Signing in through the host, and the folders the user trusts |
 //! | [`IMPORT`] | Sessions of other programs are looked for now and then. This looks now |
-//! | [`SessionExtra`] in sessions | Whether the folder is trusted, which model is next, where an imported session comes from, and what's wrong with one |
+//! | [`SessionExtra`] in sessions | Whether the folder is trusted, which model is next, how full its context is, what everything has cost, where an imported session comes from, and what's wrong with one |
 //! | [`MessageExtra`] in messages | Which other agent has written one |
 //! | [`CallExtra`] in tool calls | How long a command has been running, whether it was cancelled or lost, and which privileges an extension wants |
 //! | [`UsageExtra`] in the usage of turns | What a turn costs |
@@ -286,6 +286,12 @@ pub struct SessionExtra {
     /// Missing if it's from Kedge.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub import: Option<ImportExtra>,
+    /// How full the model's memory is. Missing in lists, and before the first question.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<Context>,
+    /// What all turns together have cost. Missing in lists.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost: Option<Cost>,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -330,6 +336,14 @@ pub enum ImportClient {
 pub struct MessageExtra {
     /// The name of the agent, the automation or the extension.
     pub sender: String,
+}
+
+/// What a model sees of a session, in tokens.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Context {
+    pub used: u64,
+    pub limit: u64,
 }
 
 /// Under [`META`] in a tool call.

@@ -640,13 +640,12 @@ impl Actor {
             self.name_again(&name)?;
         }
         let mut agent = created?;
-        if names::is_special(&name) {
-            let marks = Marks {
-                name: Some(name),
-                ..Marks::default()
-            };
-            agent.set_extra(Marks::KEY, Some(marks.to_json()))?;
-        }
+        let marks = Marks {
+            name: Some(name).filter(|name| names::is_special(name)),
+            project: Some(summary::project_of(&folder)),
+            ..Marks::default()
+        };
+        agent.set_extra(Marks::KEY, Some(marks.to_json()))?;
         let mut open = Open::new(host.clone(), agent, self.reports.clone())?;
         open.report(Input::Release);
         if let Some((client, connection)) = client {
