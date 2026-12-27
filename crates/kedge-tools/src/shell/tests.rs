@@ -15,7 +15,7 @@ use tempfile::TempDir;
 use tokio::sync::{Semaphore, SemaphorePermit};
 
 use super::*;
-use crate::testing::{Session, link_folder, text};
+use crate::testing::{Session, link_folder, text, write_program};
 
 /// Shells take a lot of time to start if all tests do it at once. Hold the permit while a test
 /// runs.
@@ -25,17 +25,19 @@ async fn turn() -> SemaphorePermit<'static> {
 }
 
 fn shells() -> Vec<Shell> {
+    shells_with(&OwnPrograms::default())
+}
+
+fn shells_with(own_programs: &OwnPrograms) -> Vec<Shell> {
+    let variables = variables(own_programs);
     #[cfg(windows)]
-    let all = [
-        Interpreter::new(&variables()),
-        Interpreter::old(variables()),
-    ];
+    let all = [Interpreter::new(&variables), Interpreter::old(variables)];
     #[cfg(unix)]
-    let all = [Interpreter::find(variables()).ok()];
+    let all = [Interpreter::find(variables).ok()];
     let shells: Vec<Shell> = all
         .into_iter()
         .flatten()
-        .map(|interpreter| Shell::with(interpreter, Arc::default()))
+        .map(|interpreter| Shell::with(interpreter, own_programs.clone(), Arc::default()))
         .collect();
     assert!(!shells.is_empty());
     shells
@@ -93,6 +95,8 @@ fn irreversible_commands_need_approval() {
     let outside = tempfile::tempdir_in(near.parent().unwrap()).unwrap();
     let outside = paths::real(outside.path()).unwrap();
     fs::write(outside.join("notes"), "a").unwrap();
+    fs::create_dir(outside.join("theirs")).unwrap();
+    fs::write(outside.join("theirs").join("a"), "").unwrap();
     for shell in shells() {
         let session = Session::new();
         link_folder(&outside, &session.folder().join("link"));
@@ -109,9 +113,29 @@ fn irreversible_commands_need_approval() {
             "`git push --force` can remove commits from the server."
         );
         let reason = ask(&delete(&outside.join("notes")), &place).unwrap();
-        assert!(reason.ends_with("notes, which is outside the project."));
+        assert!(reason.ends_with("notes`, which is outside the project."));
         assert_eq!(ask(&delete(&outside.join("new")), &place), None);
         assert_eq!(ask("git push; rm -r target", &place), None);
+        // The session has this folder only for itself, and it isn't there before the first call.
+        let scratch = outside.join("scratch");
+        let in_scratch = delete(&scratch.join("a"));
+        fs::create_dir_all(&scratch).unwrap();
+        fs::write(scratch.join("a"), "").unwrap();
+        assert!(ask(&in_scratch, &place).is_some());
+        let mut other = place.clone();
+        other.scratch = scratch.clone();
+        assert_eq!(ask(&in_scratch, &other), None);
+        assert!(ask(&delete(&outside.join("notes")), &other).is_some());
+        fs::remove_dir_all(&scratch).unwrap();
+        assert_eq!(ask(&in_scratch, &other), None);
+        // What's behind a link in its place is something else.
+        link_folder(&outside.join("theirs"), &scratch);
+        assert!(ask(&in_scratch, &other).is_some());
+        assert_eq!(ask(&delete(&scratch), &other), None);
+        #[cfg(windows)]
+        fs::remove_dir(&scratch).unwrap();
+        #[cfg(unix)]
+        fs::remove_file(&scratch).unwrap();
         // The link itself is in the project, but not what it leads to.
         assert_eq!(ask("rm link", &place), None);
         assert!(ask("rm -r link/*", &place).is_some());
@@ -196,6 +220,128 @@ async fn powershell_always_knows_how_it_ended() {
         let text = text(&outcome);
         assert!(text.starts_with("Folder: "), "{text}");
         assert!(text.ends_with("Exit code: 5"), "{text}");
+    }
+}
+
+/// Some programs end with 1 although nothing is wrong. But so does PowerShell if there's no such
+/// program.
+#[tokio::test]
+async fn nothing_found_isnt_a_failure() {
+    const NOTHING: Option<&str> = Some("nothing found");
+    const DIFFERENCES: Option<&str> = Some("differences found");
+
+    let _turn = turn().await;
+    for shell in shells() {
+        let mut session = Session::new();
+        fs::write(session.folder().join("a"), "one\n").unwrap();
+        fs::write(session.folder().join("b"), "two\n").unwrap();
+        write_program(&session.folder().join("programs"), "rg", "exit 1");
+        run(&mut session, &shell, "git init -q; git add a b; echo x > a").await;
+        for (command, meaning) in [
+            (on("findstr zzz b", "grep zzz b"), NOTHING),
+            ("git grep zzz", NOTHING),
+            (on("& programs/rg.cmd zzz", "programs/rg zzz"), NOTHING),
+            ("git diff --quiet", DIFFERENCES),
+            ("git diff --exit-code", DIFFERENCES),
+            (on("findstr zzz c", "grep zzz c"), None),
+            (
+                on("findstr zzz b; cmd /c exit 1", "grep zzz b; false"),
+                None,
+            ),
+            (on("cmd /c exit 1", "false"), None),
+        ] {
+            let outcome = run(&mut session, &shell, command).await;
+            let text = text(&outcome);
+            assert_eq!(
+                outcome.details["exit_code_means"],
+                json!(meaning),
+                "{command}: {text}"
+            );
+            assert_eq!(outcome.is_error, meaning.is_none(), "{command}: {text}");
+            if let Some(meaning) = meaning {
+                assert_eq!(outcome.details["exit_code"], 1, "{command}: {text}");
+                assert!(
+                    text.ends_with(&format!("Exit code: 1 ({meaning})")),
+                    "{command}: {text}"
+                );
+            }
+        }
+        #[cfg(unix)]
+        {
+            let outcome = run(&mut session, &shell, "diff a b").await;
+            assert_eq!(
+                text(&outcome),
+                "1c1\n< x\n---\n> two\nExit code: 1 (differences found)"
+            );
+        }
+        #[cfg(windows)]
+        {
+            let command = "$env:PATH = \"$env:SystemRoot\\System32\"";
+            run(&mut session, &shell, command).await;
+            for pipe in ["Select-Object -First 3", "Out-String"] {
+                let outcome = run(&mut session, &shell, &format!("findstr zzz b | {pipe}")).await;
+                assert_eq!(outcome.details["exit_code_means"], json!(NOTHING), "{pipe}");
+                assert!(!outcome.is_error, "{pipe}");
+            }
+            let outcome = run(&mut session, &shell, "diff.exe a b").await;
+            let text = text(&outcome);
+            assert_eq!(outcome.details["exit_code"], 1, "{text}");
+            assert!(outcome.is_error && text.contains("diff.exe"), "{text}");
+        }
+    }
+}
+
+/// Whatever the user has comes first. And whatever commands do to `PATH`, the next one finds what Kedge
+/// brings along. But a session must never remember where that is, because it lives longer than this
+/// version of Kedge.
+#[tokio::test]
+async fn own_programs_come_last() {
+    let _turn = turn().await;
+    let folder = tempfile::tempdir().unwrap();
+    let folder = paths::real(folder.path()).unwrap();
+    let [own, users] = ["kedge-own", "users"].map(|name| folder.join(name));
+    write_program(&own, "kedge-program", "echo own");
+    write_program(&users, "kedge-program", "echo users");
+    let add = |place: &Path| match cfg!(windows) {
+        true => format!("$env:PATH = '{};' + $env:PATH", place.display()),
+        false => format!("export PATH=\"{}:$PATH\"", place.display()),
+    };
+    for shell in shells_with(&OwnPrograms::new(Some(&own))) {
+        let mut session = Session::new();
+        let outcome = run(&mut session, &shell, "kedge-program").await;
+        assert_eq!(text(&outcome), "own\nExit code: 0");
+        assert_eq!(outcome.state, None);
+        for (command, expected) in [
+            (
+                on("$env:PATH += ';C:\\more'", "export PATH=\"$PATH:/more\"").into(),
+                "own",
+            ),
+            (
+                on(
+                    "$env:PATH = \"$env:SystemRoot\\System32\"",
+                    "export PATH=/usr/bin:/bin",
+                )
+                .into(),
+                "own",
+            ),
+            (add(&folder), "own"),
+            (add(&users), "users"),
+        ] {
+            let outcome = run(&mut session, &shell, &command).await;
+            assert_eq!(text(&outcome), "Exit code: 0", "{command}");
+            let state = outcome.state.unwrap().to_string();
+            assert!(!state.contains("kedge-own"), "{command}: {state}");
+            let outcome = run(&mut session, &shell, "kedge-program").await;
+            assert_eq!(
+                text(&outcome),
+                format!("{expected}\nExit code: 0"),
+                "{command}"
+            );
+            let outcome = run(&mut session, &shell, on("$env:PATH", "echo \"$PATH\"")).await;
+            let path = text(&outcome);
+            assert_eq!(path.matches("kedge-own").count(), 1, "{command}: {path}");
+            assert!(path.contains("kedge-own\n"), "{command}: {path}");
+        }
     }
 }
 
@@ -665,7 +811,7 @@ impl Hearts {
         }
         // If PowerShell is from the Store, the system puts these outside of our job.
         #[cfg(windows)]
-        if Interpreter::new(&variables()).is_some() {
+        if Interpreter::new(&variables(&OwnPrograms::default())).is_some() {
             names.extend(["child of another shell", "left behind by another shell"]);
         }
         Self {
