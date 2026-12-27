@@ -18,12 +18,16 @@
 //!   that gets the draft sends the prompt again with the same ID, and the host accepts it once.
 //! - **At the start,** look at the drafts of all sessions. One that has [something on its
 //!   way](Draft::sent) needs its editor right away, not only when the user opens the session.
+//! - **A waiting prompt** can be changed with `Editor::change`. What the user sends then says
+//!   [what it replaces](Outgoing::replaces). The draft stays as it is meanwhile. Tell the editor
+//!   with `Editor::set_waiting` which prompts are waiting, because the agent can get one that the
+//!   user is still changing.
 //!
 //! Keys that mean nothing to the editor go on to the app, for example Escape without an open list.
 //!
 //! GPUI ignores dropped files if the last thing the user did was press a key. The editor has its own
-//! way around that. For files that are dropped next to it, the app has to do the same, and can then
-//! give them to the editor.
+//! way around that, see `drop_files`. For files that are dropped next to it, the app has to do the
+//! same, and can then give them to `Editor::add_files`.
 
 // Only the view uses most of this, and for now there's no view on Linux and macOS.
 #![cfg_attr(not(windows), allow(dead_code))]

@@ -133,6 +133,7 @@ pub fn word_at(text: &str, position: usize) -> Range<usize> {
     }
     start.at..end.at
 }
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Kind {
     LineEnd,
@@ -220,6 +221,7 @@ impl Cursor<'_> {
         self.at = previous_character(self.text, self.at);
     }
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;

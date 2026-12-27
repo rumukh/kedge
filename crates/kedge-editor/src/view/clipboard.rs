@@ -277,11 +277,40 @@ fn convert(content: Content) -> (Content, Option<String>) {
         Content::Text(mut text) => {
             let html = text.html.take();
             let markdown = html.as_deref().and_then(html::to_markdown);
-            if text.plain.is_empty() {
-                text.plain = html.as_deref().map(html::to_plain_text).unwrap_or_default();
+            // Some programs only give formatted text. But maybe it's just an indentation.
+            if text.plain.trim().is_empty() {
+                let read = html.as_deref().map(html::to_plain_text);
+                let read = read.filter(|read| !read.trim().is_empty());
+                text.plain = read.unwrap_or(text.plain);
             }
             (Content::Text(text), markdown)
         }
         content => (content, None),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn spaces_stay_as_they_are_and_formatted_text_is_enough() {
+        let read = |plain: &str, html: &str| {
+            let text = Text {
+                plain: plain.into(),
+                html: Some(html.into()),
+                ticket: None,
+            };
+            match convert(Content::Text(text)) {
+                (Content::Text(text), markdown) => (text.plain, markdown),
+                _ => panic!("it was a text"),
+            }
+        };
+        let plain = |text: &str| (text.to_owned(), None);
+        assert_eq!(read("    ", "<span>    </span>"), plain("    "));
+        assert_eq!(read("\n\n", "<p>&nbsp;</p><br><br>"), plain("\n\n"));
+        assert_eq!(read("", "<p>a</p>"), plain("a"));
+        let bold = ("a b".to_owned(), Some("a **b**".to_owned()));
+        assert_eq!(read(" ", "a <b>b</b>"), bold);
     }
 }

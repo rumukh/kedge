@@ -24,7 +24,13 @@ fn parse(html: &str) -> RcDom {
 fn read(page: &RcDom) -> Vec<(Gap, Block)> {
     let mut reader = Reader::default();
     reader.read(&page.document, &Look::default(), 0);
-    reader.finish()
+    let is_one_cell = reader.is_one_cell;
+    let mut blocks = reader.finish();
+    if is_one_cell && let [(_, Block::Paragraph(runs))] = &mut blocks[..] {
+        // One cell of a spreadsheet is just a text.
+        *runs = without_style(std::mem::take(runs), |style| *style = Style::default());
+    }
+    blocks
 }
 
 /// For the rare programs that only give formatted text.
@@ -57,15 +63,16 @@ fn is_single_line(blocks: &[(Gap, Block)]) -> bool {
     matches!(blocks, [(_, Block::Code { text, .. })] if !text.trim_end().contains('\n'))
 }
 
+/// Digits count as well, because a wrong number is worse than a missing word.
 fn letters(text: &str) -> usize {
-    text.chars().filter(|c| c.is_alphabetic()).count()
+    text.chars().filter(|c| c.is_alphanumeric()).count()
 }
 
 fn letters_of(blocks: &[(Gap, Block)]) -> usize {
     let runs = |runs: &[Run]| -> usize { runs.iter().map(|run| letters(&run.text)).sum() };
     let blocks = blocks.iter().map(|(_, block)| match block {
         Block::Paragraph(text) | Block::Heading(_, text) => runs(text),
-        Block::Code { text, .. } => letters(text),
+        Block::Code { text, numbers, .. } => letters(text) + numbers,
         Block::List(list) => list.items.iter().map(|item| letters_of(item)).sum(),
         Block::Quote(blocks) => letters_of(blocks),
         Block::Table(rows) => rows.iter().flatten().map(|cell| runs(cell)).sum(),
@@ -127,7 +134,12 @@ enum Gap {
 enum Block {
     Paragraph(Vec<Run>),
     Heading(usize, Vec<Run>),
-    Code { language: String, text: String },
+    Code {
+        language: String,
+        text: String,
+        /// How many digits the numbers of its lines have. They were left out.
+        numbers: usize,
+    },
     List(List),
     Quote(Vec<(Gap, Block)>),
     Table(Vec<Vec<Vec<Run>>>),
@@ -172,6 +184,8 @@ struct Reader {
     /// The text that no block has yet.
     runs: Vec<Run>,
     gap: Gap,
+    /// Whether one cell of a spreadsheet is in it.
+    is_one_cell: bool,
 }
 
 impl Block {
@@ -360,7 +374,10 @@ impl Reader {
                     self.block(Gap::Paragraph, Block::Heading(level, runs));
                 }
             }
-            "pre" => self.code(node),
+            "pre" => match only_table(node) {
+                Some(table) => self.table(&table, &look, depth, language(node, 0)),
+                None => self.code(node),
+            },
             "ul" | "ol" => self.list(node, &look, depth),
             // Without a list around it.
             "li" => self.boxed(node, &look, depth, Gap::Line),
@@ -370,7 +387,7 @@ impl Reader {
                     self.block(Gap::Paragraph, Block::Quote(blocks));
                 }
             }
-            "table" => self.table(node, &look, depth),
+            "table" => self.table(node, &look, depth, language(node, 0)),
             "p" | "dl" | "figure" => {
                 let css = attribute(node, "style").unwrap_or_default();
                 if let Some(level) = word_list_level(&css) {
@@ -509,6 +526,7 @@ impl Reader {
         let block = Block::Code {
             language: language(node, 0).unwrap_or_default(),
             text: text.into(),
+            numbers: 0,
         };
         // Some editors make one block for each line, and some web pages as well.
         if let (
@@ -517,6 +535,7 @@ impl Reader {
                 Block::Code {
                     text: above,
                     language,
+                    ..
                 },
             )),
             true,
@@ -592,14 +611,43 @@ impl Reader {
         self.gap = Gap::Paragraph;
     }
 
-    fn table(&mut self, node: &Handle, look: &Look, depth: usize) {
+    fn table(&mut self, node: &Handle, look: &Look, depth: usize, language: Option<String>) {
         let mut table = Table::default();
         table.collect(node, look, depth);
         for caption in &table.captions {
             self.element(caption, look, depth + 1);
         }
-        let numbers = table.number_columns();
-        let columns = table.columns();
+        // GitHub says it with this one, because what's code there isn't always marked as such. But
+        // it also puts comments into such tables.
+        let is_from_github = attribute(node, "data-paste-markdown-skip").is_some();
+        if is_from_github {
+            let paragraphs = [
+                "p",
+                "ul",
+                "ol",
+                "blockquote",
+                "table",
+                "h1",
+                "h2",
+                "h3",
+                "h4",
+                "h5",
+                "h6",
+            ];
+            for cell in table.rows.iter_mut().flatten() {
+                let classes = attribute(&cell.node, "class").unwrap_or_default();
+                let is_comment = classes.contains("comment-body");
+                cell.is_code = !is_comment && !has_any(&cell.node, &paragraphs, 0);
+            }
+        }
+        let cells = || table.rows.iter().flatten();
+        let is_in_code = look.keeps_spaces && look.is_monospaced;
+        // Without any other sign, numbers could mean something, for example the codes of errors.
+        let numbers = if is_in_code || is_from_github || cells().any(Cell::is_surely_code) {
+            table.number_columns()
+        } else {
+            Vec::new()
+        };
         let rows = || {
             table
                 .rows
@@ -608,89 +656,103 @@ impl Reader {
         };
         let code_rows = rows().filter(|row| is_code_row(row, &numbers)).count();
         if code_rows * 2 > rows().count() {
-            self.code_table(node, &table, &numbers, depth);
-        } else if columns < 2 {
+            self.code_table(&table, &numbers, depth, &language.unwrap_or_default());
+        } else if table.columns() < 2 {
+            self.is_one_cell |= is_spreadsheet(node) && rows().count() == 1;
             // Mail programs use tables to put things into their places.
-            for cell in table.rows.iter().flatten() {
+            for cell in cells() {
                 self.add(cell.read(depth), Gap::Line);
             }
-            if is_spreadsheet(node)
-                && table.rows.len() == 1
-                && let Some((_, Block::Paragraph(runs))) = self.blocks.last_mut()
-            {
-                // One cell is just a text.
-                *runs = without_style(std::mem::take(runs), |style| *style = Style::default());
-            }
         } else {
-            let rows = rows().map(|row| {
-                let cells = row.iter().map(|cell| (cell.span, cell.read(depth)));
-                cells.collect::<Vec<_>>()
-            });
-            let rows: Vec<_> = rows.collect();
-            let has_lines = |(_, block): &(Gap, Block)| matches!(block, Block::Code { text, .. } if text.contains('\n'));
-            let is_for_reading = table.has_head || has_border(node);
-            let has_layout = rows.iter().flatten().any(|(_, cell)| {
-                cell.blocks.iter().any(has_lines) || !is_for_reading && cell.blocks.len() > 1
-            });
-            if has_layout {
-                // It wouldn't fit into the lines of a table.
-                for (_, cell) in rows.into_iter().flatten() {
-                    self.add(cell, Gap::Line);
-                }
-                return;
-            }
-            let rows = rows.into_iter().map(|cells| {
-                let mut row = Vec::new();
-                for (span, cell) in cells {
-                    row.push(in_one_line(cell.blocks));
-                    row.resize(row.len() + span - 1, Vec::new());
-                }
-                row
-            });
-            let rows: Vec<Vec<Vec<Run>>> = rows.collect();
-            if !rows.is_empty() {
-                self.block(Gap::Paragraph, Block::Table(rows));
-            }
+            let has_borders = attribute(node, "border").is_some_and(|border| border != "0");
+            // One line can also be there to set something apart.
+            let has_borders = has_borders || cells().all(|cell| cell.has_border);
+            self.data_table(&table, table.has_head || has_borders, depth);
         }
     }
+
+    fn data_table(&mut self, table: &Table, is_for_reading: bool, depth: usize) {
+        let rows = table.rows.iter();
+        let rows = rows.filter(|row| row.iter().any(Cell::has_text));
+        let rows = rows.map(|row| {
+            let cells = row.iter().map(|cell| (cell.column, cell.read(depth)));
+            cells.collect::<Vec<_>>()
+        });
+        let rows: Vec<_> = rows.collect();
+        let is_too_much = |cell: &Self| {
+            let mut blocks = cell.blocks.iter().map(|(_, block)| block);
+            let is_large = |block: &Block| match block {
+                Block::Table(_) => true,
+                Block::Code { text, .. } => text.contains('\n'),
+                Block::List(_) | Block::Quote(_) => !is_for_reading,
+                _ => false,
+            };
+            !is_for_reading && cell.blocks.len() > 1 || blocks.any(is_large)
+        };
+        if rows.iter().flatten().any(|(_, cell)| is_too_much(cell)) {
+            // It wouldn't fit into the lines of a table.
+            for (_, cell) in rows.into_iter().flatten() {
+                self.add(cell, Gap::Line);
+            }
+            return;
+        }
+        let rows = rows.into_iter().map(|cells| {
+            let mut row = Vec::new();
+            for (column, cell) in cells {
+                // Before it, there can be one that takes several columns, or one from above.
+                row.resize(column, Vec::new());
+                row.push(in_one_line(cell.blocks));
+            }
+            row.resize(table.columns(), Vec::new());
+            row
+        });
+        let rows: Vec<Vec<Vec<Run>>> = rows.collect();
+        if !rows.is_empty() {
+            self.block(Gap::Paragraph, Block::Table(rows));
+        }
+    }
+
     /// Diffs and code with line numbers are tables on many web pages.
-    fn code_table(&mut self, node: &Handle, table: &Table, numbers: &[usize], depth: usize) {
-        let mut code = String::new();
-        let write = |reader: &mut Self, code: &mut String| {
+    fn code_table(&mut self, table: &Table, numbers: &[usize], depth: usize, language: &str) {
+        let (mut code, mut left_out) = (String::new(), 0);
+        let write = |reader: &mut Self, code: &mut String, left_out: &mut usize| {
             let text = std::mem::take(code);
             let text = text.trim_end().trim_start_matches('\n');
             if !text.is_empty() {
                 let block = Block::Code {
-                    language: language(node, 0).unwrap_or_default(),
+                    language: language.into(),
                     text: text.into(),
+                    numbers: std::mem::take(left_out),
                 };
                 reader.block(Gap::Paragraph, block);
             }
         };
         for row in &table.rows {
+            let own = row.iter().filter(|cell| cell.is_in(numbers));
+            left_out += own.map(|cell| letters(&cell.text)).sum::<usize>();
             let cells = || row.iter().filter(|cell| !cell.is_in(numbers));
             if cells().all(|cell| !cell.has_text() || cell.is_code) {
                 let texts = cells().filter(|cell| cell.has_text());
-                let texts: Vec<String> = texts.map(|cell| code_in(&cell.node)).collect();
+                let texts: Vec<&str> = texts.map(|cell| cell.text.as_str()).collect();
                 code += &texts.join("\t");
                 code.push('\n');
                 continue;
             }
             // For example a comment between two lines.
-            write(self, &mut code);
+            write(self, &mut code, &mut left_out);
             for cell in cells() {
                 self.add(cell.read(depth), Gap::Paragraph);
             }
         }
-        write(self, &mut code);
+        write(self, &mut code, &mut left_out);
     }
 }
-
 /// The items of a list. What's between them belongs to the one before it.
 fn add_items(items: &mut Vec<Vec<(Gap, Block)>>, node: &Handle, look: &Look, depth: usize) {
     if depth > DEEPEST {
         return;
     }
+
     fn add_loose(items: &mut Vec<Vec<(Gap, Block)>>, loose: &mut Reader) {
         let blocks = std::mem::take(loose).finish();
         match items.last_mut() {
@@ -730,10 +792,40 @@ fn has_items(node: &Handle, depth: usize) -> bool {
         .any(|child| tag(child) == "li" || has_items(child, depth + 1))
 }
 
+/// The table that an element consists of, if there's nothing else in it.
+fn only_table(node: &Handle) -> Option<Handle> {
+    let mut node = node.clone();
+    for _ in 0..10 {
+        let mut children = node.children.borrow().clone();
+        children.retain(|child| {
+            !matches!(&child.data, NodeData::Text { contents } if contents.borrow().trim().is_empty())
+        });
+        let [child] = &children[..] else {
+            return None;
+        };
+        if tag(child) == "table" {
+            return Some(child.clone());
+        }
+        node = child.clone();
+    }
+    None
+}
+
+/// Whether any of these elements is somewhere inside of another one.
+fn has_any(node: &Handle, tags: &[&str], depth: usize) -> bool {
+    let children = node.children.borrow();
+    depth <= DEEPEST
+        && children
+            .iter()
+            .any(|child| tags.contains(&tag(child)) || has_any(child, tags, depth + 1))
+}
+
 #[derive(Default)]
 struct Table {
     captions: Vec<Handle>,
     rows: Vec<Vec<Cell>>,
+    /// For how many more rows each column belongs to a cell from above.
+    covered: Vec<usize>,
     has_head: bool,
 }
 
@@ -747,11 +839,18 @@ struct Cell {
     text: String,
     /// Whether all of its text is code.
     is_code: bool,
+    has_border: bool,
 }
 
 impl Cell {
     fn has_text(&self) -> bool {
         !self.text.trim().is_empty()
+    }
+
+    /// Whether it has lines of code, and not only a name.
+    fn is_surely_code(&self) -> bool {
+        let has_lines = self.text.starts_with([' ', '\t']) || self.text.contains('\n');
+        self.is_code && (has_lines || has_any(&self.node, &["pre"], 0))
     }
 
     fn is_in(&self, columns: &[usize]) -> bool {
@@ -778,37 +877,55 @@ impl Table {
                 "caption" => self.captions.push(child.clone()),
                 "thead" | "tbody" | "tfoot" => {
                     self.has_head |= tag == "thead";
+                    self.covered.clear();
                     self.collect(child, &look.inside(child, tag), depth + 1);
                 }
-                "tr" => self.collect_cells(child, &look.inside(child, tag)),
+                "tr" => self.collect_cells(child, &look.inside(child, tag), depth + 1),
                 _ => {}
             }
         }
     }
 
-    fn collect_cells(&mut self, node: &Handle, look: &Look) {
+    fn collect_cells(&mut self, node: &Handle, look: &Look, depth: usize) {
         let mut row: Vec<Cell> = Vec::new();
+        let covered = std::mem::take(&mut self.covered);
+        self.covered = covered.iter().map(|rows| rows.saturating_sub(1)).collect();
+        let mut column = 0;
         for child in node.children.borrow().iter() {
             let tag = tag(child);
             if !matches!(tag, "td" | "th") || is_left_out(child, tag, false) {
                 continue;
             }
             self.has_head |= tag == "th";
+            while covered.get(column).is_some_and(|rows| *rows > 0) {
+                column += 1;
+            }
+            let number = |name: &str| {
+                let number = attribute(child, name)?.parse::<usize>();
+                number.ok().filter(|number| *number > 0)
+            };
+            let span = number("colspan").unwrap_or(1).min(50);
+            let end = column + span;
+            if let Some(rows) = number("rowspan").filter(|rows| *rows > 1) {
+                let len = self.covered.len().max(end);
+                self.covered.resize(len, 0);
+                self.covered[column..end].fill(rows - 1);
+            }
+            let css = attribute(child, "style").unwrap_or_default();
             let look = look.inside(child, tag);
-            let span = attribute(child, "colspan").and_then(|span| span.parse().ok());
-            let last = row.last();
             row.push(Cell {
-                column: last.map_or(0, |last| last.column + last.span),
-                span: span.unwrap_or(1).clamp(1, 50),
-                text: code_in(child),
+                column,
+                span,
+                text: cell_text(child, depth),
                 is_code: is_all_code(child, &look, 0),
+                has_border: css.split(';').any(is_border),
                 node: child.clone(),
                 look,
             });
+            column = end;
         }
         self.rows.push(row);
     }
-
     fn columns(&self) -> usize {
         let ends = self.rows.iter().filter_map(|row| row.last());
         ends.map(|last| last.column + last.span).max().unwrap_or(0)
@@ -816,12 +933,20 @@ impl Table {
 
     /// The columns with the numbers of lines. The last one always has something else.
     fn number_columns(&self) -> Vec<usize> {
-        let is_number = |c: char| c.is_ascii_digit() || c.is_whitespace();
         let last = self.columns().saturating_sub(1);
         let numbers = (0..last).filter(|column| {
             let cells = self.rows.iter().flatten();
-            let mut cells = cells.filter(|cell| cell.is_in(&[*column]));
-            cells.all(|cell| cell.text.chars().all(is_number))
+            let cells = cells.filter(|cell| cell.is_in(&[*column]));
+            let words = cells.flat_map(|cell| cell.text.split_whitespace());
+            let Ok(numbers) = words.map(str::parse).collect::<Result<Vec<u64>, _>>() else {
+                return false;
+            };
+            // Others could mean something, for example the codes of errors.
+            let steps = numbers.windows(2);
+            let count = steps
+                .filter(|step| step[1] == step[0].wrapping_add(1))
+                .count();
+            numbers.len() != 1 && count * 2 >= numbers.len().saturating_sub(1)
         });
         numbers.collect()
     }
@@ -842,7 +967,8 @@ fn is_code_row(row: &[Cell], numbers: &[usize]) -> bool {
 
 fn is_all_code(node: &Handle, look: &Look, depth: usize) -> bool {
     if let NodeData::Text { contents } = &node.data {
-        let is_code = look.style.is_code || look.keeps_spaces && look.is_monospaced;
+        // A name in a sentence is also code, but not a line of it.
+        let is_code = look.keeps_spaces && (look.is_monospaced || look.style.is_code);
         return is_code || contents.borrow().trim().is_empty();
     }
     let children = node.children.borrow();
@@ -854,13 +980,34 @@ fn is_all_code(node: &Handle, look: &Look, depth: usize) -> bool {
         })
 }
 
+/// Whether a property of a style draws a line around something.
+fn is_border(property: &str) -> bool {
+    let Some((name, value)) = property.split_once(':') else {
+        return false;
+    };
+    let has = |words: &[&str]| value.split_whitespace().any(|word| words.contains(&word));
+    name.trim().starts_with("border")
+        && has(&["solid", "dashed", "dotted", "double"])
+        && !has(&["0", "0px", "0pt"])
+}
+
+/// The text of a cell with all its spaces. What only makes the source of the page readable isn't
+/// part of it.
+fn cell_text(cell: &Handle, depth: usize) -> String {
+    let is_source = |node: &Handle| {
+        matches!(&node.data, NodeData::Text { contents }
+            if contents.borrow().trim().is_empty() && contents.borrow().contains('\n'))
+    };
+    let mut text = String::new();
+    let children = cell.children.borrow();
+    for child in children.iter().filter(|child| !is_source(child)) {
+        code_text(child, &mut text, depth + 1);
+    }
+    without_end(&text)
+}
 fn is_spreadsheet(table: &Handle) -> bool {
     let is_there = |name: &str| attribute(table, name).is_some();
     is_there("cellspacing") || is_there("data-sheets-root")
-}
-
-fn has_border(table: &Handle) -> bool {
-    attribute(table, "border").is_some_and(|border| border != "0")
 }
 
 /// Everything as one line of text.
@@ -878,10 +1025,15 @@ fn in_one_line(blocks: Vec<(Gap, Block)>) -> Vec<Run> {
 fn code_in(node: &Handle) -> String {
     let mut text = String::new();
     code_text(node, &mut text, 0);
-    let mut text = text.replace('\u{a0}', " ").replace("\r\n", "\n");
-    text.truncate(text.trim_end().len());
-    text
+    without_end(&text)
 }
+
+fn without_end(code: &str) -> String {
+    let mut code = code.replace('\u{a0}', " ").replace("\r\n", "\n");
+    code.truncate(code.trim_end().len());
+    code
+}
+
 /// The text of code with all its spaces and lines.
 fn code_text(node: &Handle, text: &mut String, depth: usize) {
     if depth > DEEPEST {
@@ -894,6 +1046,10 @@ fn code_text(node: &Handle, text: &mut String, depth: usize) {
             match tag {
                 "br" => text.push('\n'),
                 _ if is_left_out(node, tag, false) => return,
+                "td" | "th" => {
+                    *text += cell_text(node, depth).trim_matches('\n');
+                    return;
+                }
                 _ => {}
             }
             let is_line = depth > 0 && matches!(tag, "div" | "p" | "li" | "tr");
@@ -1028,7 +1184,7 @@ fn write_block(out: &mut String, block: &Block, indent: &str) {
         Block::Heading(level, runs) => {
             let _ = write!(out, "{} {}", "#".repeat(*level), inline(runs));
         }
-        Block::Code { language, text } => {
+        Block::Code { language, text, .. } => {
             let longest = text.lines().map(|line| {
                 let line = line.trim_start();
                 line.len() - line.trim_start_matches('`').len()

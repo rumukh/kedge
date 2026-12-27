@@ -1,8 +1,10 @@
 //! Undo, in steps that make sense: a word, a paste, a run of deleted characters.
 
-use std::collections::VecDeque;
+use std::{collections::VecDeque, ops::Range};
 
-use crate::{content::Selection, fragment::Fragment};
+use kedge_core::id::PromptId;
+
+use crate::{content::Selection, document::Mark, fragment::Fragment};
 
 /// More than anyone goes back. Older steps are forgotten, so that a day of work with large texts
 /// doesn't fill the memory.
@@ -32,13 +34,23 @@ pub enum Kind {
     Other,
 }
 
+/// What has a place in the text without being part of it.
+#[derive(Clone, Debug, Default)]
+pub struct Places {
+    pub selection: Selection,
+    /// Where something is still being pasted.
+    pub marks: Vec<(Mark, Range<usize>)>,
+}
+
 #[derive(Debug)]
 pub struct Step {
     kind: Kind,
     /// In the order in which they were made.
     pub changes: Vec<Change>,
-    pub before: Selection,
-    pub after: Selection,
+    pub before: Places,
+    pub after: Places,
+    /// The prompt that has left with it.
+    sent: Option<PromptId>,
 }
 
 #[derive(Debug, Default)]
@@ -57,13 +69,7 @@ impl History {
         self.is_sealed = true;
     }
 
-    pub fn record(
-        &mut self,
-        kind: Kind,
-        changes: Vec<Change>,
-        before: Selection,
-        after: Selection,
-    ) {
+    pub fn record(&mut self, kind: Kind, changes: Vec<Change>, before: Places, after: Places) {
         if changes.is_empty() {
             return;
         }
@@ -88,6 +94,7 @@ impl History {
                 changes,
                 before,
                 after,
+                sent: None,
             });
         }
 
@@ -97,6 +104,76 @@ impl History {
             self.bytes -= oldest.map(Change::size).sum::<usize>();
         }
         self.done = self.steps.len();
+    }
+
+    /// Call this when something was put above everything else. That's not a step, because undo is for
+    /// what the user has done.
+    pub fn move_down(&mut self, by: usize) {
+        for step in &mut self.steps {
+            for change in &mut step.changes {
+                change.at += by;
+            }
+            for Places { selection, marks } in [&mut step.before, &mut step.after] {
+                selection.anchor += by;
+                selection.head += by;
+                for (_, place) in marks {
+                    *place = place.start + by..place.end + by;
+                }
+            }
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.steps.is_empty()
+    }
+
+    #[cfg(test)]
+    pub fn is_counted(&self) -> bool {
+        let changes = self.steps.iter().flat_map(|step| &step.changes);
+        self.bytes == changes.map(Change::size).sum::<usize>()
+    }
+
+    /// Says which prompt has left with the last step.
+    pub fn mark_sent(&mut self, id: PromptId) {
+        if let Some(last) = self.steps.back_mut() {
+            last.sent = Some(id);
+        }
+    }
+
+    /// The step with which a prompt has left.
+    pub fn find_sent(&self, id: PromptId) -> Option<usize> {
+        self.steps.iter().rposition(|step| step.sent == Some(id))
+    }
+
+    /// Whether nothing has come after a step, not even something that was undone.
+    pub fn is_last(&self, step: usize) -> bool {
+        step + 1 == self.done && self.done == self.steps.len()
+    }
+
+    /// The prompt that has left with this step didn't get anywhere, so the step is wrong. If it's
+    /// done, neither this one nor the ones before it can be undone any more.
+    ///
+    /// Returns whether it's undone, so that the user already has the prompt.
+    pub fn forget_sent(&mut self, step: usize) -> bool {
+        let is_undone = step >= self.done;
+        let forgotten = if !is_undone {
+            let kept = self.steps.split_off(step + 1);
+            self.done -= step + 1;
+            std::mem::replace(&mut self.steps, kept)
+        } else if step + 1 == self.steps.len() {
+            self.steps.split_off(step)
+        } else {
+            // The user may still want to do again what comes after it.
+            VecDeque::new()
+        };
+        let forgotten = forgotten.iter().flat_map(|step| &step.changes);
+        self.bytes -= forgotten.map(Change::size).sum::<usize>();
+        // If another prompt was undone with it, that's the one that the user sees.
+        is_undone
+            && self
+                .steps
+                .range(self.done..step)
+                .all(|step| step.sent.is_none())
     }
 
     /// The step to take back.

@@ -9,9 +9,9 @@ use std::{
 
 use futures_channel::oneshot;
 use gpui_kit::{
-    AppContext as _, Entity, EntityInputHandler as _, FileDropEvent, Modifiers, PlatformTextSystem,
-    ScrollDelta, TestAppContext, TestDispatcher, UTF16Selection, VisualTestContext, point, px,
-    size,
+    AppContext as _, Entity, EntityInputHandler as _, FileDropEvent, Keystroke, Modifiers,
+    PlatformTextSystem, ScrollDelta, TestAppContext, TestDispatcher, UTF16Selection,
+    VisualTestContext, point, px, size,
 };
 
 use super::{
@@ -89,7 +89,16 @@ fn open(prompt: &str) -> Test {
 
 impl Test {
     fn keys(&mut self, keys: &'static str) {
-        self.cx.simulate_keystrokes(keys);
+        for key in keys.split(' ') {
+            self.hold(key);
+            let keystroke = Keystroke::parse(key).unwrap();
+            self.cx.simulate_event(KeyUpEvent { keystroke });
+        }
+    }
+
+    /// Presses a key without releasing it.
+    fn hold(&mut self, key: &str) {
+        self.cx.simulate_keystrokes(key);
     }
 
     fn update<R>(
@@ -218,7 +227,29 @@ fn the_app_decides_when_and_how_to_send() {
     test.keys("shift-enter");
     let id = test.sent()[0].id;
     test.update(|editor, _, cx| editor.failed(id, "No connection.", cx));
-    assert_eq!(test.text(), "a|");
+    assert_eq!(test.text(), "a\n|");
+}
+
+#[test]
+fn a_key_that_stays_down_sends_once() {
+    let mut test = open("draft");
+    test.update(|editor, _, cx| editor.change("7", "waiting".into(), cx));
+    for _ in 0..3 {
+        test.hold("enter");
+    }
+    assert_eq!(test.sent().len(), 1);
+    assert_eq!(test.text(), "draft|");
+    let notice = |test: &mut Test| test.update(|it, _, _| it.field.notice().map(str::to_owned));
+    assert_eq!(
+        notice(&mut test),
+        None,
+        "the user hasn't asked for anything else"
+    );
+    let keystroke = Keystroke::parse("enter").unwrap();
+    test.cx.simulate_event(KeyUpEvent { keystroke });
+    test.hold("enter");
+    assert_eq!(test.sent().len(), 0);
+    assert!(notice(&mut test).is_some());
 }
 
 #[test]

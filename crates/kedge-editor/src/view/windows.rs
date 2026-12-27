@@ -1,5 +1,5 @@
 //! What GPUI doesn't offer on Windows: formatted text on the clipboard, reading it without holding
-//! up the window, and an end for the preview of an input method.
+//! up the window, an end for the preview of an input method, and which key is held.
 
 // These are plain calls into Windows. Memory from the clipboard is only read while the clipboard is
 // open and the memory is locked, and never beyond the size that Windows gives for it. All pointers
@@ -28,7 +28,7 @@ use windows_sys::Win32::{
     UI::{
         Input::{
             Ime::{CPS_CANCEL, ImmGetContext, ImmNotifyIME, ImmReleaseContext, NI_COMPOSITIONSTR},
-            KeyboardAndMouse::GetFocus,
+            KeyboardAndMouse::{GetFocus, GetKeyState, VK_ESCAPE, VK_RETURN},
         },
         Shell::DragQueryFileW,
         WindowsAndMessaging::IsWindow,
@@ -59,6 +59,19 @@ impl Handle {
         }
         window
     }
+}
+
+/// Enter or Escape, if the user holds it at the moment.
+pub fn held_key() -> Option<&'static str> {
+    if cfg!(test) {
+        // That would be the keyboard of whoever works here.
+        return None;
+    }
+    let keys = [("enter", VK_RETURN), ("escape", VK_ESCAPE)];
+    // The highest bit says it.
+    let is_held = |code: u16| unsafe { GetKeyState(code.into()) } < 0;
+    let key = keys.into_iter().find(|(_, code)| is_held(*code));
+    key.map(|(key, _)| key)
 }
 
 /// Keeps the clipboard open, so nobody else can use it for as long.
@@ -205,20 +218,16 @@ pub fn read_clipboard(window: Handle) -> Option<Content> {
             return Some(Content::Image(Source::Bitmap(bitmap.into())));
         }
     }
-    Some(match html() {
-        // Some programs only give an empty text together with it.
-        Some(html) if ticket.is_none() => Content::Text(Text {
-            html: Some(html),
-            ..Text::default()
-        }),
-        _ if plain.is_empty() => Content::Nothing,
-        // An indentation or an empty line.
-        _ => Content::Text(Text {
-            plain,
-            html: None,
-            ticket,
-        }),
-    })
+    // Only an indentation or an empty line, or a program that only gives formatted text.
+    let html = html();
+    if plain.is_empty() && html.is_none() {
+        return Some(Content::Nothing);
+    }
+    Some(Content::Text(Text {
+        plain,
+        html,
+        ticket,
+    }))
 }
 
 /// Returns false if some other program doesn't let go of the clipboard.

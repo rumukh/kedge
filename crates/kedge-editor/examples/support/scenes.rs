@@ -170,6 +170,12 @@ fn scenes() -> Vec<Scene> {
             is_waiting: true,
             ..scene("waiting", "Then run the tests **again**.")
         },
+        Scene {
+            is_waiting: true,
+            typed: " But only the fast ones",
+            height: 200.,
+            ..scene("taken", "Then run the tests **again**.")
+        },
         scene("empty", ""),
         Scene {
             typed: "Done.",
@@ -342,6 +348,9 @@ async fn prepare(
             window.draw(cx).clear(cx);
             press(key, window, cx);
         });
+    }
+    if name == "taken" {
+        editor.update(cx, |editor, cx| editor.set_waiting(vec![], cx));
     }
     // Images are read on another thread.
     wait(cx).await;

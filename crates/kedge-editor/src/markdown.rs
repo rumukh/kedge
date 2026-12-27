@@ -391,6 +391,7 @@ impl Walk<'_> {
             }
         }
     }
+
     fn start(&mut self, tag: &Tag, range: Range<usize>) {
         match tag {
             Tag::Heading { level, .. } => {
@@ -440,6 +441,7 @@ impl Walk<'_> {
         let after = after.trim_start_matches([' ', '\t']);
         self.lines[line].prefix = position + rest.len() - after.len() - self.starts[line];
     }
+
     /// Goes through a code block. Returns whether it has an end.
     fn fenced_code<'e>(
         &mut self,
@@ -476,6 +478,7 @@ impl Walk<'_> {
         }
         has_end
     }
+
     fn inline_code(&mut self, range: Range<usize>) {
         let code = &self.text[range.clone()];
         let signs = code.len() - code.trim_start_matches('`').len();
