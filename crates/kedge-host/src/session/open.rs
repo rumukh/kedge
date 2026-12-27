@@ -745,6 +745,7 @@ impl Open {
         // Everyone else has all of them, but here one is enough.
         let old = self.chat.turns.len().saturating_sub(1);
         self.chat.turns.drain(..old);
+        self.update_list();
         let hub = &self.host.hub;
         hub.publish(&self.chat_uri, &action, origin.as_ref());
     }
@@ -753,8 +754,17 @@ impl Open {
         let origin = self.origin_of(&action);
         let outcome = apply_action_to_session(&mut self.state, &action);
         self.complain(&outcome, &action);
+        self.update_list();
         let hub = &self.host.hub;
         hub.publish(&self.session_uri, &action, origin.as_ref());
+    }
+
+    /// Whoever hears of a change may ask for the list at once, and has to find it there.
+    fn update_list(&self) -> SessionSummary {
+        let activity = self.chat.activity.clone();
+        let summary = summary::summary(self.agent.info(), &self.marks, activity);
+        self.host.sessions.remember(self.id, summary.clone());
+        summary
     }
 
     /// An action that changes nothing is a mistake of ours.
@@ -811,9 +821,6 @@ impl Open {
     /// Everything that follows from the chat and the agent: the session, and the list of all
     /// sessions.
     pub fn sync(&mut self) {
-        let info = self.agent.info();
-        let activity = self.chat.activity.clone();
-        let summary = summary::summary(info, &self.marks, activity.clone());
         // The end of a turn or a new one can change these, too.
         let status = SessionStatus(self.chat.status);
         let is_read = status.contains(SessionStatus::IsRead);
@@ -821,6 +828,8 @@ impl Open {
             self.marks.chat_read = is_read;
             self.marks_have_changed();
         }
+        let summary = self.update_list();
+        let activity = self.chat.activity.clone();
 
         if self.state.title != summary.title {
             let title = summary.title.clone();
@@ -846,7 +855,6 @@ impl Open {
         self.state.status = summary.status;
 
         if let Some(changes) = summary::changes(&self.summary, &summary) {
-            self.host.sessions.remember(self.id, summary.clone());
             let params = SessionSummaryChangedParams {
                 channel: ROOT_RESOURCE_URI.into(),
                 session: self.session_uri.clone(),

@@ -53,6 +53,18 @@ async fn a_reply_arrives_piece_by_piece() {
     assert_eq!((list[0].title.as_str(), list[0].status), ("Say hello", 1));
 }
 
+/// A script that waits for the end of a turn may ask for the list right after it.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_list_is_never_behind_what_a_client_has_heard() {
+    let rig = Rig::with_host();
+    let mut client = rig.client().await;
+    let talk = client.new_session(&rig).await;
+    for turn in 1..=100 {
+        client.ask(&talk, &prompt("Again", &[say("Done")])).await;
+        assert_eq!(client.list().await[0].status, 1, "after {turn} turns");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn sessions_are_listed_opened_and_deleted() {
     let rig = Rig::with_host();
