@@ -3,7 +3,9 @@
 use std::{cell::RefCell, rc::Rc};
 
 use kedge_core::{
-    agent::{Agent, Entry, Input, KnownPrompt, Output, Record, Saved, Setup, Step, Turn},
+    agent::{
+        Agent, Entry, Input, KnownPrompt, ModelChoice, Output, Record, Saved, Setup, Step, Turn,
+    },
     id::{PromptId, SessionId},
     message::{Part, UserMessage},
     time::Timestamp,
@@ -12,15 +14,19 @@ use kedge_store::{NewSession, Reader, Session, Store};
 use tempfile::TempDir;
 use uuid::Uuid;
 
-use crate::fakes::model_choice;
-
 pub const SESSION: SessionId = SessionId(Uuid::from_u128(0x5e55));
 
 pub trait Disk {
     type Session: SavedSession;
 
-    /// A host starts. The first one creates the session.
-    fn open(&mut self, setup: Setup, seed: u64, now: Timestamp) -> (Self::Session, Output);
+    /// A host starts. The first one creates the session, with this model.
+    fn open(
+        &mut self,
+        model: &ModelChoice,
+        setup: Setup,
+        seed: u64,
+        now: Timestamp,
+    ) -> (Self::Session, Output);
 
     /// All records from this one on, counted from zero.
     fn log(&self, first: usize) -> Vec<Entry>;
@@ -152,9 +158,15 @@ impl Memory {
 impl Disk for Memory {
     type Session = MemorySession;
 
-    fn open(&mut self, setup: Setup, seed: u64, now: Timestamp) -> (MemorySession, Output) {
+    fn open(
+        &mut self,
+        model: &ModelChoice,
+        setup: Setup,
+        seed: u64,
+        now: Timestamp,
+    ) -> (MemorySession, Output) {
         let (agent, step) = if self.log.borrow().is_empty() {
-            Agent::new(SESSION, model_choice(0), setup, seed, now)
+            Agent::new(SESSION, model.clone(), setup, seed, now)
         } else {
             Agent::restore(SESSION, self.saved(), setup, seed, now).unwrap()
         };
@@ -244,7 +256,13 @@ impl Files {
 impl Disk for Files {
     type Session = FileSession;
 
-    fn open(&mut self, setup: Setup, seed: u64, now: Timestamp) -> (FileSession, Output) {
+    fn open(
+        &mut self,
+        model: &ModelChoice,
+        setup: Setup,
+        seed: u64,
+        now: Timestamp,
+    ) -> (FileSession, Output) {
         self.store = None;
         let store = Store::open_for_simulation(self.folder.path(), seed).unwrap();
         let (session, output) = if store.list().unwrap().is_empty() {
@@ -252,7 +270,7 @@ impl Disk for Files {
                 id: SESSION,
                 title: "Simulation".into(),
                 folder: "somewhere".into(),
-                model: model_choice(0),
+                model: model.clone(),
             };
             let mut session = store.create(new, setup, now).unwrap();
             let nothing = session.save_again().unwrap();

@@ -2,11 +2,17 @@
 //!
 //! Within a stretch, requests only grow, so the server finds nearly all of each one in its cache.
 //! When one would get [too large](ModelChoice::context_limit), a fresh stretch starts in one go: old
-//! bulky tool output is cleared, and if that isn't enough, the model writes a summary of the older
-//! part. The shares follow <https://arxiv.org/abs/2609.20804>.
+//! bulky tool output is cleared, and old thinking, too. If that isn't enough, the model writes a
+//! summary of the older part. The shares follow <https://arxiv.org/abs/2609.20804>.
 //!
 //! A fresh stretch is the expensive moment, because nothing of it is in the cache. So it comes as
 //! late as the model allows, and then it's [small](LARGEST_WHOLE).
+//!
+//! # How much is a token?
+//!
+//! For the same code, Claude Opus 5.6 counts a token for every 2.3 bytes, and GPT-6 for every 3.6.
+//! So our own estimate is what Claude would count. It's only for what no server has counted yet, and
+//! it's corrected by [what one has counted](ratio).
 
 use std::sync::Arc;
 
@@ -29,8 +35,6 @@ const UNKNOWN: u64 = 200_000;
 /// Everything in there costs the full price once more, or even twice that for the cache, and every
 /// step after it reads it again.
 pub(super) const LARGEST_WHOLE: u64 = 400_000;
-/// Another model may count this many tokens for each one that the last model has counted.
-const OTHER_COUNT: f64 = 1.25;
 /// Roughly what an image costs, in tokens.
 const IMAGE: u64 = 1_600;
 /// Old tool output of more bytes than this is cleared.
@@ -68,23 +72,25 @@ impl ModelChoice {
         }
     }
 
-    /// The most tokens of a single request.
+    /// The most tokens of a single request. With more, the model doesn't take it, or it costs more
+    /// than the user wants.
     fn most(&self) -> u64 {
-        match self.max_input_tokens {
+        let max = match self.max_input_tokens {
             0 => u64::MAX,
-            max => max - max / 20,
-        }
+            max => max,
+        };
+        let most = match self.price_step {
+            Some(step) if self.long_context != Some(true) => max.min(step),
+            _ => max,
+        };
+        most - most / 20
     }
 
     /// Whether the last request can be sent once more, with a little at its end. Then most of it
     /// comes from the server's cache.
     fn can_repeat(&self, last: &Measured) -> bool {
         const LITTLE: u64 = 1_000;
-        let most = match self.price_step {
-            Some(step) if self.long_context != Some(true) => self.most().min(step),
-            _ => self.most(),
-        };
-        last.model == self.model && last.input + LITTLE <= most
+        last.model == self.model && last.input + LITTLE <= self.most()
     }
 }
 
@@ -113,9 +119,10 @@ pub(super) fn plan(state: &State, setup: &Setup) -> Plan {
         }
         return start(StretchReason::Repair, material);
     }
-    // A stretch that has just started is as small as it gets, unless the server disagrees.
-    let has_grown = state.history.len() > head.messages;
-    let is_full = has_grown && used(state, setup) > limit(state, setup);
+    // It can't get any smaller, unless the server disagrees.
+    let is_smallest = state.history.len() == head.messages
+        && head.smallest_for.as_ref() == Some(&state.carried.model);
+    let is_full = !is_smallest && used(state, setup) > limit(state, setup);
     if is_full || trouble.too_long > head.too_long {
         return shrink(state, setup);
     }
@@ -185,8 +192,8 @@ fn accepted(state: &State) -> Material {
     }
 }
 
-/// The same for a stretch that has to be small. No other model has any use for the original form
-/// of a reply, which mostly consists of encrypted thinking.
+/// The same for a stretch that has to be small. No other model has much use for the original form of
+/// a reply, which mostly consists of encrypted thinking.
 fn compact(state: &State) -> Material {
     let mut material = accepted(state);
     let model = &state.carried.model.model;
@@ -302,8 +309,10 @@ fn stretch(
 
 /// All of them in our own estimate, so that they can be compared with [`tokens`].
 struct Sizes {
-    /// The most that the model takes.
+    /// See [`ModelChoice::most`].
     most: u64,
+    /// What a request for a summary may have if it only [tells](retell) what has happened.
+    told: u64,
     /// What the shares are of, see [`whole`].
     whole: u64,
     /// The system prompt and the tools.
@@ -315,11 +324,15 @@ struct Sizes {
 impl Sizes {
     fn new(state: &State, setup: &Setup) -> Self {
         let model = &state.carried.model;
-        let error = error_of_estimate(state);
-        let estimate = |tokens: u64| (tokens as f64 / error) as u64;
+        let whole = limit(state, setup).min(whole(model, &setup.limits));
+        let ratio = ratio(state);
+        // These have to fit in any case. The ratio may be low because of something that isn't in
+        // there.
+        let careful = |tokens: u64| (tokens as f64 / ratio.max(1.0)) as u64;
         Self {
-            most: estimate(model.most()),
-            whole: estimate(limit(state, setup).min(whole(model, &setup.limits))),
+            most: careful(model.most()),
+            told: careful(whole / 10 * 9),
+            whole: (whole as f64 / ratio) as u64,
             fixed: fixed(&setup.system, &setup.tools),
             // At the end not even one, so that no single step can block a session for good.
             steps: match state.carried.trouble.too_long {
@@ -373,17 +386,27 @@ impl Sizes {
 ///
 /// Without this, a fresh stretch could still be too large by the server's count. Then every step
 /// would start another one.
-fn error_of_estimate(state: &State) -> f64 {
+fn ratio(state: &State) -> f64 {
     let (Some(measured), Some(head)) = (&state.measured, &state.stretch) else {
         return 1.0;
     };
     let sent = &state.history[..measured.sent];
     let estimate = fixed(&head.system, &head.tools) + tokens(sent);
-    let error = (measured.input as f64 / estimate.max(1) as f64).clamp(0.3, 8.0);
-    match measured.model == state.carried.model.model {
-        true => error,
-        false => error.max(OTHER_COUNT),
+    // The lowest one is what GPT counts. With less than that, there was much that didn't count, but
+    // what stays may.
+    let ratio = (measured.input as f64 / estimate.max(1) as f64).clamp(0.6, 8.0);
+    match counts(state, measured) {
+        true => ratio,
+        // Maybe this is the model that counts the most.
+        false => ratio.max(1.0),
     }
+}
+
+/// Whether what the server has counted also holds for the current model. Models of one family count
+/// alike, such as `gpt-6-sol` and `gpt-6-luna`.
+fn counts(state: &State, measured: &Measured) -> bool {
+    let family = |name: &str| name.split('-').next().map(str::to_owned);
+    family(&measured.model) == family(&state.carried.model.model)
 }
 
 /// The most tokens the next request may have. If the server has rejected one, it's half of that,
@@ -417,12 +440,13 @@ fn used(state: &State, setup: &Setup) -> u64 {
 
 /// The same once there's a stretch. The part that the server has already counted is exact.
 pub(super) fn size(state: &State) -> u64 {
-    if let Some(measured) = &state.measured {
-        return measured.tokens + tokens(&state.history[measured.messages..]);
+    if let Some(measured) = state.measured.as_ref().filter(|it| counts(state, it)) {
+        let new = tokens(&state.history[measured.messages..]);
+        return measured.tokens + (new as f64 * ratio(state)) as u64;
     }
     let head = state.stretch.as_ref();
     let fixed = head.map_or(0, |head| fixed(&head.system, &head.tools));
-    fixed + tokens(&state.history)
+    ((fixed + tokens(&state.history)) as f64 * ratio(state)) as u64
 }
 
 pub(super) fn context_use(state: &State, setup: &Setup) -> ContextUse {
@@ -456,13 +480,14 @@ pub(super) fn message_tokens(message: &Message) -> u64 {
             });
             // The original form also has the thinking, encrypted and so longer than it counts.
             let native = reply.native.as_ref().map_or(0, |it| it.body.get().len());
-            text_tokens(written.sum()).max(native as u64 / 5)
+            text_tokens(written.sum()).max(native as u64 / 4)
         }
     };
     size + 8
 }
 
-/// How many tokens are left of a message that was [cut] as much as possible.
+/// How many tokens are left of a message that was [cut] as much as possible. Images don't count: if
+/// there are too many, the server says so, and then they go out.
 fn least_tokens(message: &Message) -> u64 {
     let parts = match message {
         Message::User(message) => &message.parts,
@@ -472,7 +497,7 @@ fn least_tokens(message: &Message) -> u64 {
     let least = parts.iter().map(|part| match part {
         // The cut gets shorter by half each time, so it can end just before that.
         Part::Text(text) => text_tokens(text.len().min(2 * SHORTEST_CUT)),
-        Part::Image { .. } => IMAGE,
+        Part::Image { .. } => 0,
     });
     least.sum::<u64>() + 8
 }
@@ -487,9 +512,9 @@ fn parts_tokens(parts: &[Part]) -> u64 {
         .sum()
 }
 
-/// A token is about 3.5 bytes of code or English.
+/// See [the module](self).
 pub(super) fn text_tokens(bytes: usize) -> u64 {
-    bytes as u64 * 2 / 7
+    bytes as u64 * 3 / 7
 }
 
 fn text_size(parts: &[Part]) -> (usize, usize) {
@@ -501,14 +526,15 @@ fn text_size(parts: &[Part]) -> (usize, usize) {
         })
 }
 
-/// Clears bulky tool output. Also returns how many outputs that were, and how many images they had.
+/// Clears bulky tool output and the thinking. Also returns how many outputs that were, and how many
+/// images they had.
 fn clear(history: &[Arc<Message>]) -> (Vec<Arc<Message>>, u32, u32) {
     let (mut count, mut all_images) = (0, 0);
     let history = history
         .iter()
         .map(|message| {
             let Message::ToolResult(result) = &**message else {
-                return message.clone();
+                return without_original(message);
             };
             let (bytes, images) = text_size(&result.parts);
             if bytes <= BULKY && images == 0 {
@@ -535,7 +561,7 @@ fn to_summarise(state: &State, sizes: &Sizes, material: &Material) -> Vec<Arc<Me
         return history;
     }
     // Anything else costs the full price, and it has to fit. So it's only told what has happened.
-    let room = (sizes.whole / 10 * 9).saturating_sub(sizes.fixed);
+    let room = sizes.told.saturating_sub(sizes.fixed);
     let told = retell(&material.history, material.summary, room);
     let text = words::summarise_told(&told);
     vec![Arc::new(Message::User(words::note(text)))]

@@ -40,10 +40,95 @@ impl Rng {
     }
 }
 
-pub fn model_choice(number: u64) -> ModelChoice {
-    ModelChoice {
-        effort: (number % 2 == 1).then(|| "high".into()),
-        ..ModelChoice::unknown(format!("model-{number}"))
+/// A model as its server knows it.
+#[derive(Clone)]
+pub struct Kind {
+    name: String,
+    /// More tokens than this are too many.
+    limit: u64,
+    /// Every server counts in its own way.
+    bytes_for_ten_tokens: u64,
+    /// With more tokens than this, they cost more.
+    price_step: Option<u64>,
+}
+
+/// The models that the user can choose.
+#[derive(Clone)]
+pub struct Kinds {
+    kinds: Vec<Kind>,
+    /// The host knows all of the above, except for how they count. Then no request may ever be too
+    /// large or cost more than the user wants.
+    pub are_known: bool,
+}
+
+impl Kinds {
+    /// The host's own limit is `context`.
+    pub fn unknown(rng: &mut Rng, context: u64) -> Self {
+        let kind = Kind {
+            name: String::new(),
+            // Often a bit less than the host thinks it is.
+            limit: context * rng.pick(&[70, 100, 150, 1_000]) / 100,
+            bytes_for_ten_tokens: rng.pick(&[12, 30, 30, 50]),
+            price_step: None,
+        };
+        let kind = |number| Kind {
+            name: format!("model-{number}"),
+            ..kind.clone()
+        };
+        Self {
+            kinds: (0..3).map(kind).collect(),
+            are_known: false,
+        }
+    }
+
+    /// As different as real ones, only smaller.
+    pub fn known(rng: &mut Rng) -> Self {
+        let kind = |name: &str, limit, bytes_for_ten_tokens, price_step| Kind {
+            name: name.into(),
+            limit,
+            bytes_for_ten_tokens,
+            price_step,
+        };
+        let bytes = rng.pick(&[24, 30, 36]);
+        Self {
+            kinds: vec![
+                kind("first-large", 30_000, 36, Some(12_000)),
+                kind("second-large", 25_000, 24, None),
+                kind("third-small", 12_000, bytes, None),
+            ],
+            are_known: true,
+        }
+    }
+
+    pub fn choose(&self, rng: &mut Rng) -> ModelChoice {
+        let number = rng.below(self.kinds.len() as u64) as usize;
+        let kind = &self.kinds[number];
+        ModelChoice {
+            effort: (number % 2 == 1).then(|| "high".into()),
+            max_input_tokens: if self.are_known { kind.limit } else { 0 },
+            price_step: kind.price_step,
+            long_context: kind
+                .price_step
+                .and_then(|_| rng.pick(&[None, Some(false), Some(true), Some(true)])),
+            ..ModelChoice::unknown(&kind.name)
+        }
+    }
+
+    /// How large the outputs of tools are. Known models have long conversations, so that they get
+    /// too long for some of them. But each single step has to fit in the smallest one.
+    fn outputs(&self) -> &'static [u64] {
+        match self.are_known {
+            true => &[100, 900, 1_500, 1_500],
+            false => &[0, 10, 100, 900, 3_000, 9_000],
+        }
+    }
+
+    /// How often a model is done, in percent.
+    fn done(&self) -> u64 {
+        match self.are_known {
+            true => 4,
+            false => 25,
+        }
     }
 }
 
@@ -63,10 +148,9 @@ pub fn setup(version: u64, tools: u64, limits: Limits) -> Setup {
 
 pub struct Model {
     pub rng: Rng,
-    /// More tokens than this are too many for the server.
-    pub limit: u64,
-    /// The server counts differently than we do.
-    pub bytes_for_ten_tokens: u64,
+    pub kinds: Kinds,
+    /// The one that was asked last.
+    kind: Kind,
     /// How many of its replies hit the output limit, in percent.
     pub cut_off: u64,
     /// Like Claude, it refuses everything as long as it gets something that it has refused.
@@ -74,7 +158,6 @@ pub struct Model {
     grudges: Vec<Grudge>,
     /// It has refused only because it still gets something that the host knew about.
     pub refuses_again: bool,
-    asked: String,
     /// Fewer calls and no trouble, so that everything comes to an end.
     pub calm: bool,
     calls: u64,
@@ -98,15 +181,14 @@ pub struct Stream {
 }
 
 impl Model {
-    pub fn new(mut rng: Rng, limit: u64) -> Self {
+    pub fn new(mut rng: Rng, kinds: Kinds) -> Self {
         Self {
-            limit,
-            bytes_for_ten_tokens: rng.pick(&[12, 30, 30, 50]),
+            kind: kinds.kinds[0].clone(),
+            kinds,
             cut_off: rng.pick(&[4, 4, 4, 4, 60]),
             bears_grudges: rng.percent(60),
             grudges: Vec::new(),
             refuses_again: false,
-            asked: String::new(),
             rng,
             calm: false,
             calls: 0,
@@ -114,12 +196,20 @@ impl Model {
         }
     }
 
-    pub fn answer(&mut self, request: &ModelRequest) -> Stream {
-        self.asked.clone_from(&request.model);
+    /// `choice` is the one that the request is for.
+    pub fn answer(&mut self, request: &ModelRequest, choice: &ModelChoice) -> Stream {
+        let mut kinds = self.kinds.kinds.iter();
+        let kind = kinds.find(|kind| kind.name == request.model);
+        self.kind = kind.expect("a model that doesn't exist").clone();
         self.refuses_again = false;
-        let size = size(request) * 10 / self.bytes_for_ten_tokens;
-        if size > self.limit {
+        let size = size(request) * 10 / self.kind.bytes_for_ten_tokens;
+        if size > self.kind.limit {
+            let about = format!("{size} of {} tokens", self.kind.limit);
+            assert!(!self.kinds.are_known, "the host sends too much: {about}");
             return self.fail(ModelErrorKind::InputTooLong, 0, None);
+        }
+        if let (Some(step), false) = (self.kind.price_step, choice.long_context == Some(true)) {
+            assert!(size <= step, "{size} tokens cost more than the user wants");
         }
         if !self.calm && self.rng.percent(18) {
             let kind = self.rng.pick(&[
@@ -140,7 +230,7 @@ impl Model {
         let last_answer = request.history.iter().rposition(|it| is_answer(it));
         let mut grudges = self.grudges.iter_mut().filter_map(|grudge| {
             let place = messages.iter().position(|it| *it == grudge.message)?;
-            (grudge.model == self.asked).then_some((grudge, place))
+            (grudge.model == self.kind.name).then_some((grudge, place))
         });
         if let Some((grudge, place)) = grudges.next() {
             grudge.is_new = last_answer.is_none_or(|last| place > last);
@@ -156,7 +246,7 @@ impl Model {
             let message = new.map(|it| as_json(it)).find(|it| is_unique(it));
             if let (true, Some(message)) = (self.bears_grudges, message) {
                 self.grudges.push(Grudge {
-                    model: self.asked.clone(),
+                    model: self.kind.name.clone(),
                     message,
                     is_new: true,
                     is_known: false,
@@ -222,14 +312,15 @@ impl Model {
     fn reply(&mut self, size: u64, request: &ModelRequest) -> Stream {
         let calls = match self.rng.below(100) {
             _ if self.calm && self.rng.percent(80) => 0,
-            0..25 => 0,
-            25..75 => 1,
+            number if number < self.kinds.done() => 0,
+            ..75 => 1,
             75..85 => 2,
             _ => 3 + self.rng.below(6),
         };
         let mut parts = Vec::new();
         for _ in 0..self.rng.below(3) {
-            let length = self.rng.pick(&[3, 40, 40, 40, 1_500]);
+            let longest = if self.kinds.are_known { 250 } else { 1_500 };
+            let length = self.rng.pick(&[3, 40, 40, 40, longest]);
             let text: String = (0..length)
                 .map(|_| self.rng.pick(&['a', 'é', ' ']))
                 .collect();
@@ -274,12 +365,13 @@ impl Model {
         let arguments = json!({
             "n": self.calls,
             "ms": self.rng.pick(&[0, 5, 50, 500, 3_000]),
-            "size": self.rng.pick(&[0, 10, 100, 900, 3_000, 9_000]),
+            "size": self.rng.pick(self.kinds.outputs()),
             "read": name == "read" || self.rng.percent(10),
             "fail": trouble && self.rng.percent(25),
             "bad": trouble && self.rng.percent(4),
             "ask": self.rng.percent(12),
-            "image": self.rng.percent(5),
+            // For models as small as the known ones, a few of them would be too much.
+            "image": !self.kinds.are_known && self.rng.percent(5),
             "stubborn": trouble && self.rng.percent(10),
         });
         let mut arguments = arguments.to_string();
@@ -338,11 +430,11 @@ impl Model {
         let usage = self.rng.percent(85).then(|| Usage {
             input: size,
             cache_read: size / 2,
-            output: parts.iter().map(part_size).sum::<u64>() * 10 / self.bytes_for_ten_tokens,
+            output: parts.iter().map(part_size).sum::<u64>() * 10 / self.kind.bytes_for_ten_tokens,
             ..Usage::default()
         });
         let reply = AssistantMessage {
-            model: self.asked.clone(),
+            model: self.kind.name.clone(),
             parts,
             native,
             stop,
