@@ -2,25 +2,25 @@
 
 use std::{
     env,
-    path::Path,
+    path::{Path, PathBuf},
     time::{Duration, Instant},
 };
 
 use ahp_types::{
     common::ROOT_RESOURCE_URI,
     state::{
-        ChatState, Customization, CustomizationLoadState, DirectoryCustomization, MessageKind,
-        ModelSelection, PendingMessage, PendingMessageKind, ResponsePart, SessionModelInfo,
-        SessionState, SessionStatus, SessionSummary, ToolCallState, ToolResultContent, Turn,
-        TurnState,
+        ChatState, ChatSummary, Customization, CustomizationLoadState, DirectoryCustomization,
+        MessageKind, ModelSelection, PendingMessage, PendingMessageKind, ResponsePart,
+        SessionModelInfo, SessionState, SessionStatus, SessionSummary, ToolCallState,
+        ToolResultContent, Turn, TurnState,
     },
 };
 use kedge_link::{
     AGENT_MARK,
     client::Event,
     extension::{
-        self, HOST, SessionExtra, SignIn, StartSignIn, THINKING_LEVEL, TrustFolder, UseModel,
-        select_model,
+        self, HOST, ImportClient, ImportExtra, ImportReport, ImportSessions, MoveSession,
+        SessionExtra, SignIn, StartSignIn, THINKING_LEVEL, TrustFolder, UseModel, select_model,
     },
     files,
     mirror::Mirror,
@@ -30,6 +30,7 @@ use tokio::time::{timeout, timeout_at};
 use uuid::Uuid;
 
 use crate::{
+    args::Origin,
     link::{Link, Result, Talk},
     screen::Silent,
     transcript::{self, Input, Progress, Question, Screen, call_id, question, title, was_steered},
@@ -55,9 +56,7 @@ pub async fn find_session(link: &mut Link, name: &str) -> Result<Talk> {
         return Err("Which session? `kedge list` shows all.".into());
     }
     if name == "last" {
-        let last = list
-            .first()
-            .ok_or("There are no sessions yet. `kedge new` creates one.")?;
+        let last = latest(&list).ok_or("There are no sessions yet. `kedge new` creates one.")?;
         return Ok(Talk::new(&last.resource));
     }
     let found = fitting(&list, name);
@@ -72,6 +71,33 @@ pub async fn find_session(link: &mut Link, name: &str) -> Result<Talk> {
             Err(format!("\"{name}\" fits several sessions:\n{names}"))
         }
     }
+}
+
+fn extra(summary: &SessionSummary) -> SessionExtra {
+    extension::from_meta(summary.meta.as_ref()).unwrap_or_default()
+}
+
+pub fn is_archived(summary: &SessionSummary) -> bool {
+    SessionStatus(summary.status).contains(SessionStatus::IsArchived)
+}
+
+pub fn is_from(summary: &SessionSummary, origin: Origin) -> bool {
+    let is_imported = extra(summary).import.is_some();
+    is_imported == (origin == Origin::Copilot)
+}
+
+/// Whether the user has worked with it in Kedge.
+pub fn was_used_here(summary: &SessionSummary) -> bool {
+    let import = extra(summary).import;
+    import.is_none_or(|import| import.continued)
+}
+
+/// The session that the user has used last in Kedge. Other programs may go on writing to theirs, so
+/// those only count if there's nothing else.
+fn latest(list: &[SessionSummary]) -> Option<&SessionSummary> {
+    let current = || list.iter().filter(|it| !is_archived(it));
+    let used = current().find(|it| was_used_here(it));
+    used.or_else(|| current().next())
 }
 
 /// All sessions that the user could mean.
@@ -110,7 +136,7 @@ pub fn describe_session(summary: &SessionSummary) -> String {
     let id = Talk::new(&summary.resource).id().to_owned();
     let short = short_id(&id);
     let status = SessionStatus(summary.status);
-    let extra: SessionExtra = extension::from_meta(summary.meta.as_ref()).unwrap_or_default();
+    let extra = extra(summary);
     let doing = if extra.damaged.is_some() {
         "damaged"
     } else if status.contains(SessionStatus::InputNeeded) {
@@ -124,14 +150,24 @@ pub fn describe_session(summary: &SessionSummary) -> String {
     };
     let folder = summary.working_directories.iter().flatten().next();
     let folder = folder.and_then(|uri| files::path(uri));
-    let folder = folder
-        .map(|it| it.display().to_string())
-        .unwrap_or_default();
+    let folder = folder.map(|it| it.display().to_string());
+    let origin = extra.import.as_ref().map(|it| describe_origin(it).into());
+    let archived = is_archived(summary).then(|| "archived".into());
+    let about: Vec<String> = [folder, origin, archived].into_iter().flatten().collect();
     format!(
-        "{short}  {:<11}  {doing:<8}  {}  ({folder})",
+        "{short}  {:<11}  {doing:<8}  {}  ({})",
         ago(&summary.modified_at),
-        summary.title
+        summary.title,
+        about.join(", ")
     )
+}
+
+fn describe_origin(import: &ImportExtra) -> &'static str {
+    match import.client {
+        ImportClient::Desktop => "from the Copilot app",
+        ImportClient::Cli => "from the Copilot CLI",
+        ImportClient::Other => "from Copilot",
+    }
 }
 
 /// With an ID, this can be repeated and still creates only one session.
@@ -163,6 +199,123 @@ pub async fn create(link: &mut Link, folder: &Path, id: Option<&str>) -> Result<
 pub async fn rename(link: &mut Link, talk: &Talk, title: &str) -> Result<()> {
     let action = json!({ "type": "session/titleChanged", "title": title });
     link.act(&talk.session, action).await.map(drop)
+}
+
+pub async fn archive(link: &mut Link, talk: &Talk, is_archived: bool) -> Result<()> {
+    let action = json!({ "type": "session/isArchivedChanged", "isArchived": is_archived });
+    link.act(&talk.session, action).await.map(drop)
+}
+
+/// Returns the folder without links.
+pub async fn move_to(link: &mut Link, talk: &Talk, folder: &Path) -> Result<PathBuf> {
+    // The user may trust the new folder more than the old one.
+    only_for_users()?;
+    let missing = |_| format!("There's no folder {}.", folder.display());
+    let folder = files::real_path(folder).map_err(missing)?;
+    let params = MoveSession {
+        channel: talk.session.clone(),
+        folder: files::uri(&folder),
+    };
+    link.request::<Value>(extension::MOVE_SESSION, params)
+        .await?;
+    Ok(folder)
+}
+
+/// The other chats of an open session. They can only be read.
+pub fn agents<'a>(link: &'a Link, talk: &Talk) -> Result<&'a [ChatSummary]> {
+    let chats = &link.session(talk)?.chats;
+    Ok(chats.get(1..).unwrap_or_default())
+}
+
+pub fn describe_agents(agents: &[ChatSummary]) -> Vec<String> {
+    let agents = agents.iter().enumerate();
+    agents
+        .map(|(index, agent)| {
+            let changed = ago(&agent.modified_at);
+            format!("{:>3}. {changed:<11}  {}", index + 1, agent.title)
+        })
+        .collect()
+}
+
+/// Finds one by its number in the list or a unique part of its title.
+pub fn find_agent(link: &Link, talk: &Talk, name: &str) -> Result<Talk> {
+    let agents = agents(link, talk)?;
+    let number = name.parse::<usize>().ok();
+    let by_number = number.and_then(|number| agents.get(number.checked_sub(1)?));
+    let lower = name.to_lowercase();
+    let found = agents
+        .iter()
+        .filter(|it| it.title.to_lowercase().contains(&lower));
+    let found: Vec<_> = match by_number {
+        Some(agent) => vec![agent],
+        None => found.collect(),
+    };
+    match found[..] {
+        [agent] => Ok(Talk {
+            session: talk.session.clone(),
+            chat: agent.resource.clone(),
+        }),
+        [] => Err(format!("This session has no sub-agent \"{name}\".")),
+        _ => Err(format!(
+            "\"{name}\" fits several sub-agents. Give the number of one."
+        )),
+    }
+}
+
+// Other programs.
+
+/// Imports everything, and says how it goes. Returns when it's done.
+pub async fn import(link: &mut Link, screen: &mut dyn Screen) -> Result<ImportReport> {
+    /// How often it says how many are left.
+    const PAUSE: Duration = Duration::from_secs(5);
+    let params = ImportSessions {
+        channel: HOST.into(),
+        all: true,
+    };
+    let client = link.client();
+    let mut report = tokio::spawn(async move { client.request(extension::IMPORT, params).await });
+    let mut said: Option<(Instant, u32)> = None;
+    loop {
+        if let Some(left) = link.host().importing
+            && said.is_none_or(|(at, before)| at.elapsed() > PAUSE && before != left)
+        {
+            screen.note(&format!("Importing. {left} sessions are left."));
+            said = Some((Instant::now(), left));
+        }
+        tokio::select! {
+            biased;
+            report = &mut report => {
+                let report = report.map_err(|error| error.to_string())?;
+                return report.map_err(|failure| failure.to_string());
+            }
+            event = link.next() => drop(event?),
+        }
+    }
+}
+
+pub fn describe_report(report: &ImportReport, list: &[SessionSummary]) -> Vec<String> {
+    let count = |count: u32, one: &str, more: &str| match count {
+        1 => format!("1 {one}"),
+        count => format!("{count} {more}"),
+    };
+    let mut lines = Vec::new();
+    if report.sessions > 0 {
+        lines.push(format!(
+            "{} of Copilot. {} now, {} something new.",
+            count(report.sessions, "session", "sessions"),
+            count(report.new, "was imported", "were imported"),
+            count(report.updated, "had", "had"),
+        ));
+    }
+    lines.extend(report.problems.iter().map(|it| {
+        let session = it.session.as_ref();
+        let summary = session.and_then(|uri| list.iter().find(|it| it.resource == *uri));
+        match summary {
+            Some(summary) => format!("! {}: {}", summary.title, it.problem),
+            None => format!("! {}", it.problem),
+        }
+    }));
+    lines
 }
 
 // Prompts.
@@ -655,7 +808,7 @@ pub async fn trust(link: &mut Link, folder: &Path, trusted: bool) -> Result<Stri
 pub fn describe_trust(link: &Link, talk: &Talk) -> Option<String> {
     let session = link.session(talk).ok()?;
     let extra = extension::from_meta::<SessionExtra>(session.meta.as_ref())?;
-    if extra.trusted != Some(false) {
+    if extra.trusted != Some(false) || extra.folder_missing {
         return None;
     }
     let ignored = instruction_folders(session).any(|folder| !folder.enabled);
@@ -667,6 +820,33 @@ pub fn describe_trust(link: &Link, talk: &Talk) -> Option<String> {
         "You don't trust this folder yet, so the agent asks before it changes anything or runs a \
          command.{ignored}"
     ))
+}
+
+/// Where an open session comes from, if that's another program.
+pub fn import_of(link: &Link, talk: &Talk) -> Option<ImportExtra> {
+    let meta = link.session(talk).ok()?.meta.as_ref();
+    extension::from_meta::<SessionExtra>(meta)?.import
+}
+
+/// The same in words, and what's missing in it.
+pub fn describe_import(link: &Link, talk: &Talk) -> Option<String> {
+    let import = import_of(link, talk)?;
+    let origin = describe_origin(&import);
+    let problem = import.problem.map(|problem| format!(" {problem}"));
+    Some(format!("It's {origin}.{}", problem.unwrap_or_default()))
+}
+
+/// What the agent of an open session can't go on without, because it's gone. `model` and `folder`
+/// are the commands that choose another one.
+pub fn describe_missing(link: &Link, talk: &Talk, model: &str, folder: &str) -> Vec<String> {
+    let meta = link.session(talk).ok().and_then(|it| it.meta.as_ref());
+    let extra: SessionExtra = extension::from_meta(meta).unwrap_or_default();
+    let name = extra.model.map(|model| model.id).unwrap_or_default();
+    let model = format!("! Its model {name} doesn't exist any more. {model} chooses another one.");
+    let folder = format!("! Its folder doesn't exist any more. {folder} chooses another one.");
+    let lines = [(extra.model_missing, model), (extra.folder_missing, folder)];
+    let lines = lines.into_iter().filter(|(is_missing, _)| *is_missing);
+    lines.map(|(_, line)| line).collect()
 }
 
 /// What's wrong with the instructions and skills that the agent should have.
@@ -825,6 +1005,41 @@ mod tests {
         assert_eq!(fitting(&list, "alpha")[0].title, "2");
         assert_eq!(fitting(&list, "Alpha")[0].title, "1");
         assert_eq!([find("alpha"), find("ALPHA")], [1, 2]);
+    }
+
+    #[test]
+    fn the_last_session_is_one_that_was_used_in_kedge() {
+        let imported = |id: &str, continued| {
+            let import = ImportExtra {
+                from: "copilot".into(),
+                client: ImportClient::Cli,
+                continued,
+                is_coming: false,
+                problem: None,
+            };
+            let extra = SessionExtra {
+                import: Some(import),
+                ..SessionExtra::default()
+            };
+            SessionSummary {
+                meta: extension::to_meta(&extra),
+                ..session(id, "")
+            }
+        };
+        let archived = SessionSummary {
+            status: (SessionStatus::Idle | SessionStatus::IsArchived).bits(),
+            ..session("archived", "")
+        };
+        let list = [
+            archived,
+            imported("new", false),
+            imported("continued", true),
+            session("own", ""),
+        ];
+        let last = |list: &[SessionSummary]| latest(list).map(|it| it.resource.clone());
+        assert_eq!(last(&list).unwrap(), "ahp-session:/continued");
+        assert_eq!(last(&list[..2]).unwrap(), "ahp-session:/new");
+        assert_eq!(last(&list[..1]), None);
     }
 
     #[test]

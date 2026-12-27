@@ -305,11 +305,11 @@ pub struct ImportExtra {
     /// The user has gone on with it in Kedge.
     #[serde(default, skip_serializing_if = "is_false")]
     pub continued: bool,
-    /// Kedge only knows that it's there. The rest comes when somebody opens it, or in the
-    /// background.
+    /// Kedge doesn't have all of it yet. The rest comes when somebody opens it, or in the
+    /// background. In the state of a session, the chat only shows its end until then.
     #[serde(default, skip_serializing_if = "is_false")]
     pub is_coming: bool,
-    /// What's missing in it, or why it couldn't be imported, in words for the user.
+    /// What's missing in it, or why it can't be imported, in words for the user.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub problem: Option<String>,
 }

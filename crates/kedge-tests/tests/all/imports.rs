@@ -26,11 +26,12 @@ use crate::{
     rig::{Follower, Rig, Talk, calls, eventually, text},
 };
 
-const ONLY_WHEN_OPENED: &str = "import_in_background";
+/// The setting. If it's off, a session is only imported when somebody opens it.
+pub const ONLY_WHEN_OPENED: &str = "import_in_background";
 
 /// A session of the CLI that worked in the folder of the project. The scripted model could go on
 /// with it.
-fn new_log(copilot: &Copilot, rig: &Rig, number: u128) -> Log {
+pub fn new_log(copilot: &Copilot, rig: &Rig, number: u128) -> Log {
     let mut log = copilot.session(number);
     log.model = "scripted-large";
     let folder = rig.project();
@@ -48,7 +49,7 @@ fn new_log(copilot: &Copilot, rig: &Rig, number: u128) -> Log {
 }
 
 /// Such a log takes a while, at least in tests.
-fn write_a_lot(log: &mut Log) {
+pub fn write_a_lot(log: &mut Log) {
     let output = "All of this was printed by a command.\n".repeat(250);
     for turn in 0..20 {
         log.prompt(&format!("Old prompt {turn}"));
@@ -393,6 +394,7 @@ async fn a_session_can_grow_while_its_imported() {
         late.client.unsubscribe(&talk.session);
     }
 }
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_deleted_session_never_comes_back() {
     let copilot = Copilot::new();
@@ -521,12 +523,8 @@ async fn a_session_without_its_model_and_its_folder_can_go_on() {
     client.assert_up_to_date(&rig, &talk).await;
 }
 
-/// Everyone can read what they did, but nobody can talk to them.
-#[tokio::test(flavor = "multi_thread")]
-async fn sub_agents_have_chats_of_their_own() {
-    let copilot = Copilot::new();
-    let rig = Rig::with_copilot(copilot.home());
-    let mut log = new_log(&copilot, &rig, 1);
+/// A prompt for which the agent has asked another one, "The one who looks".
+pub fn ask_an_agent(log: &mut Log) {
     log.prompt("Ask somebody");
     log.call("1", "task", json!({ "prompt": "Look." }));
     let started = json!({ "toolCallId": "1", "agentDescription": "The one who looks" });
@@ -549,6 +547,15 @@ async fn sub_agents_have_chats_of_their_own() {
     log.add_for("a", "subagent.completed", json!({ "toolCallId": "1" }));
     log.result("1", "I see.");
     log.reply("They see.");
+}
+
+/// Everyone can read what they did, but nobody can talk to them.
+#[tokio::test(flavor = "multi_thread")]
+async fn sub_agents_have_chats_of_their_own() {
+    let copilot = Copilot::new();
+    let rig = Rig::with_copilot(copilot.home());
+    let mut log = new_log(&copilot, &rig, 1);
+    ask_an_agent(&mut log);
     rig.start_host();
     let mut client = rig.client().await;
     let talk = talk_of(&log);

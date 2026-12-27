@@ -75,6 +75,17 @@ struct View<'a> {
     end: Option<TurnState>,
 }
 
+impl<'a> View<'a> {
+    fn of(turn: &'a Turn) -> Self {
+        Self {
+            id: &turn.id,
+            prompt: &turn.message.text,
+            parts: &turn.response_parts,
+            end: Some(turn.state),
+        }
+    }
+}
+
 impl Progress {
     /// Only this turn matters, and what the agent asks, because it waits for an answer.
     pub fn of(turn: &str) -> Self {
@@ -98,6 +109,14 @@ impl Progress {
         self.asked = None;
     }
 
+    /// The turn that was shown last wasn't complete, but now it is. What was missing isn't shown
+    /// any more, because everything else would have to come again after it.
+    pub fn complete(&mut self, chat: &ChatState) {
+        if let Some(turn) = chat.turns.iter().find(|turn| turn.id == self.turn) {
+            self.show(&View::of(turn), &mut Nowhere);
+        }
+    }
+
     /// Shows the open question once more, because something else has come after it.
     pub fn ask_again(&mut self) {
         self.asked = None;
@@ -110,12 +129,7 @@ impl Progress {
 
     /// Shows what's new.
     pub fn follow(&mut self, chat: &ChatState, screen: &mut dyn Screen) {
-        let ended = chat.turns.iter().map(|turn| View {
-            id: &turn.id,
-            prompt: &turn.message.text,
-            parts: &turn.response_parts,
-            end: Some(turn.state),
-        });
+        let ended = chat.turns.iter().map(View::of);
         let active = chat.active_turn.iter().map(|turn| View {
             id: &turn.id,
             prompt: &turn.message.text,
@@ -902,6 +916,26 @@ mod tests {
         let cut = short_title(&"🙂".repeat(100));
         assert_eq!(cut.chars().count(), 60);
         assert_eq!(cut, format!("{}…", "🙂".repeat(59)));
+    }
+
+    /// A session that's just being imported only has the ends of its longest turns.
+    #[test]
+    fn what_was_missing_in_a_turn_isnt_news() {
+        let part = json!([
+            text("a", "Start."),
+            text("b", "Much is missing."),
+            text("c", "End.")
+        ]);
+        let all = json!([text("a", "Start."), call("completed"), text("c", "End.")]);
+        let recent = chat(json!([turn("1", "complete", part)]), Value::Null);
+        let mut paper = Paper::default();
+        let mut progress = Progress::default();
+        progress.skip(&recent);
+        let whole = json!([turn("0", "complete", json!([])), turn("1", "complete", all)]);
+        let whole = chat(whole, turn("2", "", json!([text("d", "New.")])));
+        progress.complete(&whole);
+        progress.follow(&whole, &mut paper);
+        assert_eq!(paper.0, "> prompt 2\nNew.");
     }
 
     #[test]
