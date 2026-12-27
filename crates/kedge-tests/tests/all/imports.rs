@@ -81,6 +81,13 @@ fn import_of(summary: &SessionSummary) -> ImportExtra {
         .expect("it was imported")
 }
 
+/// Whether the first list after the next start won't wait for sessions that aren't in the store.
+fn trusts_the_store(rig: &Rig) -> bool {
+    let memory = fs::read(rig.place.folder.join("host.json"));
+    let memory = memory.map(|memory| serde_json::from_slice::<Value>(&memory).unwrap());
+    memory.is_ok_and(|memory| memory["has_imported"] == true)
+}
+
 fn prompts(chat: &ChatState) -> Vec<&str> {
     let turns = chat.turns.iter();
     turns.map(|turn| turn.message.text.as_str()).collect()
@@ -232,6 +239,7 @@ async fn all_sessions_are_in_the_list_before_they_are_imported() {
     assert!(!import_of(find(&logs[0])).is_coming);
     assert!(import_of(find(&logs[1])).is_coming);
     assert_eq!((list.len(), client.import(false).await.new), (5, 0));
+    assert!(!trusts_the_store(&rig));
     let report = client.import(true).await;
     assert_eq!((report.sessions, report.new, report.updated), (4, 3, 0));
     assert_eq!(report.problems, []);
@@ -838,11 +846,13 @@ async fn everything_is_imported_in_the_background() {
     client.open(&last, Some(1)).await;
     client.until_imported(&last).await;
     assert!(left(&client).is_some(), "the others aren't done yet");
+    assert!(!trusts_the_store(&rig));
     client
         .until("the end of the import", |it| {
             left(it).is_none().then_some(())
         })
         .await;
+    assert!(trusts_the_store(&rig));
     let list = client.list().await;
     let is_here = |log: &Log| {
         let session = talk_of(log).session;
