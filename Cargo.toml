@@ -74,6 +74,11 @@ uuid = { version = "1", features = ["serde", "v7"] }
 vt100 = "0.18"
 windows-sys = "0.101"
 
+# With all debug information, build folders are about twice as large. This is enough for a backtrace
+# with functions and lines.
+[profile.dev]
+debug = "line-tables-only"
+
 # It runs on every line of code that's shown, so debug builds would feel slow without this.
 [profile.dev.package.kedge-highlight]
 opt-level = 2
