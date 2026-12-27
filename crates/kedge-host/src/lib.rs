@@ -1,0 +1,69 @@
+//! The background process that runs all agents of a user on one machine.
+//!
+//! Clients talk to it through the Agent Host Protocol (AHP) 1.1, see [`connection`] for what they
+//! can ask and `kedge_link::extension` for what Kedge adds. Every message ends up with whoever
+//! owns what it's about:
+//!
+//! - [`session`]: one thread for each open session, with its agent. [`sessions`] knows them all.
+//! - [`shared`]: the channels that belong to no session.
+//! - [`hub`]: who gets which message, in which order, and what a client has missed.
+//!
+//! [`show`] and [`prompts`] translate between Kedge's agent and AHP.
+//!
+//! A crash at any moment loses nothing that a client was told about, because agents save every
+//! step before anyone hears of it. When the host starts again, unfinished sessions go on.
+
+mod catalogue;
+mod connection;
+mod content;
+mod customizations;
+mod history;
+mod host;
+mod hub;
+mod log;
+mod models;
+mod names;
+mod program;
+mod prompts;
+mod rpc;
+mod session;
+mod sessions;
+mod settings;
+mod shared;
+#[doc(hidden)]
+pub mod show;
+mod sign_in;
+mod start;
+mod websocket;
+
+use std::{path::PathBuf, sync::Arc};
+
+use kedge_core::{model::ModelProvider, tool::Tool};
+use kedge_instructions::UserFolders;
+
+pub use self::{
+    program::main,
+    sign_in::{Account, SignedIn, User},
+    start::main_with,
+};
+
+/// What a host works with. Tests use others.
+pub struct Parts {
+    pub models: Arc<dyn ModelProvider>,
+    pub account: Arc<dyn Account>,
+    /// What users should know while they wait for the first list of models.
+    pub first_use: &'static str,
+    pub tools: Vec<Arc<dyn Tool>>,
+    /// What runs commands, in words for a model.
+    pub shell: &'static str,
+    /// Where the user's own instructions and skills are.
+    pub user_folders: UserFolders,
+    /// Called with [`UserFolders::files`] after each start of a turn, because the user may have
+    /// linked other files by then. It may block for some milliseconds.
+    pub protect: Protect,
+    /// Called whenever it's likely that a tool is needed soon. It has to return at once.
+    pub warm_up: WarmUp,
+}
+
+pub type Protect = Box<dyn Fn(Vec<PathBuf>) + Send>;
+pub type WarmUp = Box<dyn Fn() + Send + Sync>;

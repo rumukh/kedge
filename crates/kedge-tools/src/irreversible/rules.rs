@@ -22,6 +22,12 @@ struct Group {
 
 const DATABASE: &str = "deletes everything in the database";
 
+// What only the user should do with Kedge itself. `kedge` refuses it when an agent calls, but it only
+// knows that from a variable.
+const RIGHTS: &str = "lets agents do more without asking";
+const ACCOUNT: &str = "changes the account that all agents use";
+const SESSIONS: &str = "deletes sessions with everything in them";
+
 const GROUPS: &[Group] = &[
     Group {
         does: "publishes something, and that can't be taken back",
@@ -328,6 +334,36 @@ const GROUPS: &[Group] = &[
         ],
     },
     Group {
+        does: RIGHTS,
+        is_remote: false,
+        is_guess: false,
+        rules: &[
+            ("kedge", "trust | approve | allow"),
+            (
+                "kedge",
+                "new --yes | new -y | prompt --yes | prompt -y | wait --yes | wait -y",
+            ),
+        ],
+    },
+    Group {
+        does: ACCOUNT,
+        is_remote: false,
+        is_guess: false,
+        rules: &[("kedge", "sign-in | sign-out")],
+    },
+    Group {
+        does: SESSIONS,
+        is_remote: false,
+        is_guess: false,
+        rules: &[("kedge", "delete | rm")],
+    },
+    Group {
+        does: "stops what all agents are doing",
+        is_remote: false,
+        is_guess: false,
+        rules: &[("kedge", "stop-host")],
+    },
+    Group {
         does: "sends mail",
         is_remote: false,
         is_guess: false,
@@ -470,6 +506,7 @@ pub fn look_up(
             let option = option.filter(|_| is_server && !is_harmless)?;
             Some((option.clone(), "deletes what's only on the server"))
         }
+        "kedge" if words.first().is_none_or(|word| *word == "open") => decision(around.input),
         "format" => {
             let is_drive = |word: &&&str| word.len() == 2 && word.ends_with(':');
             let drive = words.iter().find(is_drive)?;
@@ -480,6 +517,27 @@ pub fn look_up(
             Some((culprit, "deletes data from a database"))
         }
     }
+}
+
+/// Finds what only the user should decide in the lines that a conversation with an agent gets.
+fn decision(said: &[String]) -> Option<(String, &'static str)> {
+    const DECISIONS: [(&str, &str); 6] = [
+        ("y", RIGHTS),
+        ("yes", RIGHTS),
+        ("/trust", RIGHTS),
+        ("/sign-in", ACCOUNT),
+        ("/sign-out", ACCOUNT),
+        ("/delete", SESSIONS),
+    ];
+    // `printf 'y\n/wait\n'` as well.
+    let mut lines = said.iter().flat_map(|text| text.split(['\n', '\r']));
+    let lines = lines.by_ref().flat_map(|line| line.split(r"\n"));
+    let mut starts = lines.filter_map(|line| line.split_whitespace().next());
+    starts.find_map(|start| {
+        let mut decisions = DECISIONS.iter();
+        let (word, does) = decisions.find(|(word, _)| start.eq_ignore_ascii_case(word))?;
+        Some(((*word).into(), *does))
+    })
 }
 
 /// Whether it only says what it would do.

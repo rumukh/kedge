@@ -1,0 +1,297 @@
+//! What the user can write on the command line.
+
+use std::path::PathBuf;
+
+use clap::{CommandFactory, Parser, Subcommand};
+
+/// The help for a session argument, with optional text in front of it.
+macro_rules! session_help {
+    ($($before:literal)*) => {
+        concat!(
+            $($before,)*
+            "A session: its ID, a part of its ID or of its title that no other session has, or `last`."
+        )
+    };
+}
+
+/// What a command gets to name a session.
+const SESSION_HELP: &str = session_help!();
+
+/// What a command gets to name a waiting prompt.
+const WAITING_HELP: &str = "A waiting prompt: its number in the list, or a part of its ID that no other waiting prompt has.";
+
+/// Works with Kedge's agents from a terminal. Without a command, it opens the latest session of
+/// this folder and lets you talk to its agent.
+///
+/// The agents run in the background, so they go on when this program ends. A session is named by
+/// its ID, a part of its ID or its title that no other session has, or `last`.
+#[derive(Debug, Parser)]
+#[command(name = "kedge", version, about, long_about, after_long_help = EXIT_CODES)]
+#[command(propagate_version = true, max_term_width = 100)]
+pub struct Arguments {
+    #[command(subcommand)]
+    pub command: Option<Command>,
+    /// Print JSON for scripts instead of text.
+    #[arg(long, global = true)]
+    pub json: bool,
+}
+
+impl Arguments {
+    /// Ends the program if they don't fit together.
+    pub fn read() -> Self {
+        let arguments = Self::parse();
+        let needs_person = matches!(
+            arguments.command,
+            None | Some(Command::Open { .. } | Command::SignIn { .. })
+        );
+        if arguments.json && needs_person {
+            let problem = "`--json` is for scripts, and this command needs a person.";
+            let kind = clap::error::ErrorKind::ArgumentConflict;
+            Self::command().error(kind, problem).exit();
+        }
+        arguments
+    }
+}
+
+const EXIT_CODES: &str = "\
+Exit codes:
+  0  done
+  1  it didn't work, or the host has refused
+  2  wrong arguments
+  3  the agent needs your approval
+  4  the turn has failed
+  5  the turn was stopped
+  6  the prompt is waiting, but the agent isn't working
+130  you pressed Ctrl+C while waiting. The agent goes on";
+
+#[derive(Debug, Subcommand)]
+pub enum Command {
+    /// List all sessions, the latest first.
+    #[command(visible_alias = "ls")]
+    List {
+        /// How many to show.
+        #[arg(short = 'n', long)]
+        limit: Option<usize>,
+    },
+    /// Create a session. Prints its ID, or the answer if you add a prompt.
+    New {
+        /// Where the agent works. The current folder if you leave it out.
+        #[arg(short, long)]
+        folder: Option<PathBuf>,
+        #[command(flatten)]
+        how: How,
+        /// The first prompt. `-` reads it from the standard input.
+        prompt: Vec<String>,
+    },
+    /// Open a session and talk to its agent.
+    Open {
+        #[arg(help = SESSION_HELP)]
+        session: String,
+    },
+    /// Send a prompt and print the answer.
+    Prompt {
+        #[arg(help = SESSION_HELP)]
+        session: String,
+        /// Steer the running agent: it gets the prompt at its next step. Otherwise the prompt
+        /// waits until the agent is done.
+        #[arg(short, long)]
+        steer: bool,
+        #[command(flatten)]
+        how: How,
+        /// The prompt. `-` reads it from the standard input.
+        #[arg(required = true)]
+        prompt: Vec<String>,
+    },
+    /// Wait until the agent is done, and print what it says from now on.
+    Wait {
+        #[arg(help = SESSION_HELP)]
+        session: String,
+        /// Only wait for this prompt.
+        prompt: Option<String>,
+        /// Approve everything the agent asks. With a prompt, only what it asks because of that.
+        #[arg(short, long)]
+        yes: bool,
+    },
+    /// Show the latest turns of a session.
+    Show {
+        #[arg(help = SESSION_HELP)]
+        session: String,
+        /// How many turns to show.
+        #[arg(short = 'n', long, default_value_t = 3)]
+        turns: usize,
+        /// Show every turn.
+        #[arg(short, long, conflicts_with = "turns")]
+        all: bool,
+    },
+    /// Print everything a call has returned.
+    Output {
+        #[arg(help = SESSION_HELP)]
+        session: String,
+        /// The ID of the call, or its end. See `kedge show --json`. Without it, the last call.
+        call: Option<String>,
+    },
+    /// Show everything about the call that the agent asks for.
+    Question {
+        #[arg(help = SESSION_HELP)]
+        session: String,
+    },
+    /// Approve this call.
+    #[command(visible_alias = "allow")]
+    Approve {
+        #[arg(help = SESSION_HELP)]
+        session: String,
+        /// The ID of the call, or its last 8 characters. `kedge question` shows it. In a terminal,
+        /// you can leave it out: then you see the question and can answer it.
+        #[arg(short, long)]
+        call: Option<String>,
+    },
+    /// Don't approve it. The agent goes on without it.
+    Deny {
+        #[arg(help = SESSION_HELP)]
+        session: String,
+        /// Only refuse this call, and not another one that the agent asks for by now.
+        #[arg(short, long)]
+        call: Option<String>,
+        /// Why, or what the agent should do instead.
+        reason: Vec<String>,
+    },
+    /// Stop the agent. Waiting prompts stay.
+    Stop {
+        #[arg(help = SESSION_HELP)]
+        session: String,
+    },
+    /// Go on with a turn that has failed.
+    Resume {
+        #[arg(help = SESSION_HELP)]
+        session: String,
+    },
+    /// Show the waiting prompts, or change them.
+    Queue {
+        #[arg(help = SESSION_HELP)]
+        session: String,
+        #[command(subcommand)]
+        change: Option<QueueChange>,
+    },
+    /// Show the models, or choose one.
+    #[command(visible_alias = "models")]
+    Model {
+        /// The model, and maybe how hard it thinks: `name` or `name:level`.
+        model: Option<String>,
+        #[arg(short, long, help = session_help!("For this session. Otherwise it's for new ones. "))]
+        session: Option<String>,
+    },
+    /// Give a session another title.
+    Rename {
+        #[arg(help = SESSION_HELP)]
+        session: String,
+        /// The new title. Its words can be given one by one, without quotes.
+        #[arg(required = true)]
+        title: Vec<String>,
+    },
+    /// Delete sessions with everything in them.
+    #[command(visible_alias = "rm")]
+    Delete {
+        #[arg(required = true)]
+        #[arg(help = SESSION_HELP)]
+        sessions: Vec<String>,
+    },
+    /// Sign in to GitHub Copilot, to use its models. If another program such as the GitHub CLI
+    /// has already done so, that isn't necessary.
+    SignIn {
+        /// If this computer has no keyring, save the token as plain text, in a file that only you
+        /// can read.
+        #[arg(long)]
+        plain_text: bool,
+    },
+    /// Forget the sign-in that was made with `kedge sign-in`.
+    SignOut,
+    /// Let agents work in a folder and below it without asking, except for commands that can't be
+    /// undone.
+    Trust {
+        /// The current folder if you leave it out.
+        folder: Option<PathBuf>,
+    },
+    /// Take that back.
+    Untrust {
+        /// The current folder if you leave it out.
+        folder: Option<PathBuf>,
+    },
+    /// Show how the host is doing.
+    Status,
+    /// End the host. Commands that are running are stopped, and the agents go on when it starts
+    /// again.
+    StopHost,
+}
+
+#[derive(Clone, Debug, Subcommand)]
+pub enum QueueChange {
+    /// Start a waiting prompt now. Needed after the agent was stopped or has failed.
+    Start {
+        #[arg(help = WAITING_HELP)]
+        prompt: String,
+    },
+    /// Take a prompt back.
+    Remove {
+        #[arg(help = WAITING_HELP)]
+        prompt: String,
+    },
+    /// Put these first, in this order.
+    Order {
+        #[arg(required = true, help = WAITING_HELP)]
+        prompts: Vec<String>,
+    },
+}
+
+/// How to send a prompt.
+#[derive(Clone, Debug, Default, clap::Args)]
+pub struct How {
+    /// Use this model from now on: `name` or `name:level`.
+    #[arg(short, long)]
+    pub model: Option<String>,
+    /// Return at once. Prints the ID of the prompt.
+    #[arg(long)]
+    pub no_wait: bool,
+    /// Approve everything that the agent asks because of this prompt.
+    #[arg(short, long, conflicts_with = "no_wait")]
+    pub yes: bool,
+    /// The ID of the prompt, and of the session if it's a new one. If you run the same command
+    /// again with the same ID, the prompt still runs only once.
+    #[arg(long)]
+    pub id: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_arguments_make_sense() {
+        Arguments::command().debug_assert();
+    }
+
+    #[test]
+    fn the_program_and_every_command_and_argument_have_a_description() {
+        let root = Arguments::command();
+        assert!(
+            root.get_long_about().is_some(),
+            "the program has no introduction"
+        );
+        let mut missing = Vec::new();
+        check_described(&root, "kedge", &mut missing);
+        assert!(missing.is_empty(), "no description for: {missing:?}");
+    }
+
+    fn check_described(command: &clap::Command, path: &str, missing: &mut Vec<String>) {
+        if command.get_about().is_none() && command.get_long_about().is_none() {
+            missing.push(path.to_owned());
+        }
+        for argument in command.get_arguments().filter(|it| !it.is_hide_set()) {
+            if argument.get_help().is_none() && argument.get_long_help().is_none() {
+                missing.push(format!("{path} {}", argument.get_id()));
+            }
+        }
+        for sub in command.get_subcommands().filter(|it| !it.is_hide_set()) {
+            check_described(sub, &format!("{path} {}", sub.get_name()), missing);
+        }
+    }
+}

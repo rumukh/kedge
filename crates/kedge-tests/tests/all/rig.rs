@@ -1,0 +1,620 @@
+//! A host of its own for each test, in a temporary folder, and clients that follow it.
+
+use std::{
+    collections::BTreeMap,
+    env,
+    ffi::OsStr,
+    fs,
+    future::Future,
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
+    sync::{Arc, Mutex, PoisonError},
+    thread,
+    time::{Duration, Instant},
+};
+
+use ahp_types::{
+    actions::{
+        ChatPendingMessageSetAction, ChatToolCallConfirmedAction, ChatTurnCancelledAction,
+        ChatTurnStartedAction, StateAction,
+    },
+    commands::ListSessionsResult,
+    state::{
+        ChatState, Message, PendingMessageKind, ResponsePart, SessionState, SessionSummary,
+        ToolCallState, Turn, TurnState,
+    },
+};
+use kedge_link::{
+    AGENT_MARK,
+    client::{Client, Event, Failure, LONGEST_SILENCE, Options},
+    extension::Dispatched,
+    mirror::Mirror,
+    pipe,
+    place::Place,
+};
+use kedge_tests::{hosts::Hosts, ledger, script::Request};
+use serde_json::{Value, json};
+use tempfile::TempDir;
+use tokio::{
+    io::{AsyncWriteExt, ReadHalf, WriteHalf, split},
+    sync::{Notify, mpsc::UnboundedReceiver, watch},
+    time::timeout,
+};
+use uuid::Uuid;
+
+pub const CLI: &str = env!("CARGO_BIN_EXE_kedge-test-cli");
+pub const HOST: &str = env!("CARGO_BIN_EXE_kedge-test-host");
+pub const PROBE: &str = env!("CARGO_BIN_EXE_kedge-test-probe");
+
+/// Nothing in these tests takes this long, unless something is broken or the computer is busy.
+const PATIENCE: Duration = Duration::from_secs(180);
+
+pub struct Rig {
+    pub place: Place,
+    host: Mutex<Option<Child>>,
+    /// Those that clients have started.
+    started: Mutex<Hosts>,
+    /// Goes last.
+    folder: TempDir,
+}
+
+impl Rig {
+    /// Without a host yet.
+    pub fn new() -> Self {
+        // A host waits for the disk at each step, so this shouldn't be a slow one.
+        let folder = env::var_os("KEDGE_TEST_FOLDER");
+        let folder = folder.unwrap_or_else(|| env!("CARGO_TARGET_TMPDIR").into());
+        let folder = tempfile::tempdir_in(folder).unwrap();
+        // A repository of its own, or the one of Kedge would count.
+        fs::create_dir_all(folder.path().join("project/.git")).unwrap();
+        Self {
+            place: Place::new(&folder.path().join("data")).unwrap(),
+            host: Mutex::new(None),
+            started: Mutex::default(),
+            folder,
+        }
+    }
+
+    pub fn with_host() -> Self {
+        let rig = Self::new();
+        rig.start_host();
+        rig
+    }
+
+    fn host(&self) -> std::sync::MutexGuard<'_, Option<Child>> {
+        self.host.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub fn environment(&self) -> [(&str, &OsStr); 5] {
+        [
+            ("KEDGE_FOLDER", self.place.folder.as_os_str()),
+            ("KEDGE_PIPE", self.place.pipe.as_os_str()),
+            ("KEDGE_HOST", HOST.as_ref()),
+            ("KEDGE_TEST_PROBE", PROBE.as_ref()),
+            ("KEDGE_LOG", "debug".as_ref()),
+        ]
+    }
+
+    fn command_for(&self, program: &str) -> Command {
+        let mut command = Command::new(program);
+        command.envs(self.environment()).stdin(Stdio::null());
+        // An agent of Kedge may run these tests.
+        command.env_remove(AGENT_MARK);
+        hide_window(&mut command);
+        command
+    }
+
+    /// `kedge` with these arguments, in the folder of the project. If it needs a host, it starts
+    /// one by itself.
+    pub fn kedge(&self, arguments: &[&str]) -> Command {
+        let mut command = self.command_for(CLI);
+        command.args(arguments).current_dir(self.project());
+        command
+    }
+
+    /// Kills all hosts that clients have started. Returns how many there were.
+    pub fn kill_started_hosts(&self) -> usize {
+        let mut hosts = self.started.lock().unwrap_or_else(PoisonError::into_inner);
+        hosts.kill_all(&self.place.folder, Path::new(HOST))
+    }
+
+    pub fn start_host(&self) {
+        self.start_host_with(&[]);
+    }
+
+    pub fn start_host_with(&self, variables: &[(&str, &str)]) {
+        let mut command = self.command_for(HOST);
+        command.envs(variables.iter().copied());
+        command.stdout(Stdio::null()).stderr(Stdio::inherit());
+        let before = self.host().replace(command.spawn().unwrap());
+        assert!(before.is_none(), "there's already a host");
+    }
+
+    /// Ends it without a warning, like a crash or a power failure.
+    pub fn kill_host(&self) {
+        let mut host = self.host().take().expect("a host");
+        host.kill().unwrap();
+        host.wait().unwrap();
+    }
+
+    /// Waits until the host has ended by itself. Returns its exit code.
+    pub fn wait_for_end(&self) -> Option<i32> {
+        let mut host = self.host().take().expect("a host");
+        host.wait().unwrap().code()
+    }
+
+    /// The folder in which the agents work.
+    pub fn project(&self) -> PathBuf {
+        self.folder.path().join("project")
+    }
+
+    pub fn options(&self) -> Options {
+        Options {
+            place: self.place.clone(),
+            name: "a test".into(),
+            version: "1".into(),
+            host: None,
+            longest_silence: LONGEST_SILENCE,
+        }
+    }
+
+    pub async fn client(&self) -> Follower {
+        Follower::connect(self.options()).await
+    }
+
+    /// What commands have really done.
+    pub fn ledger(&self) -> BTreeMap<String, (u32, u32)> {
+        ledger::read(&self.place.folder.join("ledger.txt"))
+    }
+
+    /// Waits until this command runs.
+    pub async fn command(&self, id: &str) {
+        eventually(id, || async {
+            self.ledger().contains_key(id).then_some(())
+        })
+        .await;
+    }
+
+    /// This command won't end before [`Rig::release`].
+    pub fn hold(&self, id: &str) {
+        fs::write(self.place.folder.join(format!("{id}.hold")), "").unwrap();
+    }
+
+    pub fn release(&self, id: &str) {
+        fs::remove_file(self.place.folder.join(format!("{id}.hold"))).unwrap();
+    }
+
+    /// What the model was asked.
+    pub fn requests(&self) -> Vec<Request> {
+        let log = fs::read_to_string(self.place.folder.join("requests.jsonl"));
+        let log = log.unwrap_or_default();
+        let lines = log.lines().map(|line| serde_json::from_str(line).unwrap());
+        lines.collect()
+    }
+
+    /// The file in which this session is saved.
+    pub fn file_of(&self, talk: &Talk) -> PathBuf {
+        let name = talk.session.strip_prefix("ahp-session:/").unwrap();
+        self.place.folder.join(format!("sessions/{name}.db"))
+    }
+
+    /// Nobody can save this session until the result is dropped.
+    pub fn lock_file_of(&self, talk: &Talk) -> rusqlite::Connection {
+        let file = self.file_of(talk);
+        assert!(file.exists());
+        let file = rusqlite::Connection::open(file).unwrap();
+        file.busy_timeout(PATIENCE).unwrap();
+        file.execute_batch("BEGIN EXCLUSIVE").unwrap();
+        file
+    }
+
+    pub fn log(&self) -> String {
+        fs::read_to_string(self.place.logs().join("host.log")).unwrap_or_default()
+    }
+}
+
+impl Drop for Rig {
+    fn drop(&mut self) {
+        if let Some(mut host) = self.host().take() {
+            let _ = host.kill();
+            let _ = host.wait();
+        }
+        self.kill_started_hosts();
+        // For whoever wants to know what a test has done.
+        if let Some(folder) = env::var_os("KEDGE_KEEP_LOGS") {
+            let test = thread::current()
+                .name()
+                .unwrap_or("test")
+                .replace("::", "-");
+            fs::write(Path::new(&folder).join(format!("{test}.log")), self.log()).unwrap();
+        }
+        if thread::panicking() {
+            let log = self.log();
+            let lines: Vec<&str> = log.lines().collect();
+            let last = &lines[lines.len().saturating_sub(40)..];
+            println!("----- the end of the host's log -----\n{}", last.join("\n"));
+        }
+    }
+}
+
+pub fn hide_window(command: &mut Command) {
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::creation_flags(command, 0x0800_0000);
+    #[cfg(not(windows))]
+    let _ = command;
+}
+
+/// A session and its chat.
+#[derive(Clone, Debug)]
+pub struct Talk {
+    pub session: String,
+    pub chat: String,
+}
+
+impl Talk {
+    pub fn named(name: &str) -> Self {
+        Self {
+            session: format!("ahp-session:/{name}"),
+            chat: format!("ahp-chat:/{name}"),
+        }
+    }
+}
+
+/// A client with a copy of everything it has subscribed to.
+pub struct Follower {
+    pub client: Client,
+    pub mirror: Mirror,
+    /// Everything that has happened, in order.
+    pub events: Vec<Event>,
+    incoming: UnboundedReceiver<Event>,
+}
+
+impl Follower {
+    pub async fn connect(options: Options) -> Self {
+        // The host may still be starting.
+        let connected = eventually("a connection", || async {
+            Client::connect(options.clone()).await.ok()
+        });
+        let (client, incoming) = connected.await;
+        Self {
+            client,
+            mirror: Mirror::default(),
+            events: Vec::new(),
+            incoming,
+        }
+    }
+
+    fn take(&mut self, event: Event) {
+        self.mirror.apply(&event);
+        self.events.push(event);
+    }
+
+    /// Waits for the next thing that happens.
+    pub async fn next(&mut self) {
+        let event = self.incoming.recv().await;
+        self.take(event.expect("the client goes on forever"));
+    }
+
+    /// Waits until this finds something.
+    pub async fn until<T>(&mut self, what: &str, look: impl Fn(&Self) -> Option<T>) -> T {
+        let waiting = async {
+            loop {
+                while let Ok(event) = self.incoming.try_recv() {
+                    self.take(event);
+                }
+                if let Some(found) = look(self) {
+                    return found;
+                }
+                match self.incoming.recv().await {
+                    Some(event) => self.take(event),
+                    None => panic!("the client has ended while waiting for {what}"),
+                }
+            }
+        };
+        match timeout(PATIENCE, waiting).await {
+            Ok(found) => found,
+            Err(_) => panic!("waited too long for {what}"),
+        }
+    }
+
+    pub async fn new_session(&mut self, rig: &Rig) -> Talk {
+        let talk = Talk::named(&Uuid::now_v7().to_string());
+        self.create(&talk, &rig.project()).await.unwrap();
+        self.open(&talk, Some(20)).await;
+        talk
+    }
+
+    pub async fn create(&self, talk: &Talk, folder: &Path) -> Result<Value, Failure> {
+        let folder = folder.to_string_lossy().replace('\\', "/");
+        let folder = format!("file:///{}", folder.trim_start_matches('/'));
+        let params = json!({ "channel": talk.session, "workingDirectories": [folder] });
+        self.client.request("createSession", params).await
+    }
+
+    pub async fn open(&mut self, talk: &Talk, turns: Option<u32>) {
+        self.client.subscribe(&talk.session, None).await.unwrap();
+        self.client.subscribe(&talk.chat, turns).await.unwrap();
+        let is_there = |it: &Self| it.mirror.chats.contains_key(&talk.chat).then_some(());
+        self.until("the chat", is_there).await;
+    }
+
+    pub async fn list(&self) -> Vec<SessionSummary> {
+        let params = json!({ "channel": "ahp-root://" });
+        let list = self
+            .client
+            .request::<ListSessionsResult>("listSessions", params);
+        list.await.unwrap().items
+    }
+
+    pub fn session(&self, talk: &Talk) -> &SessionState {
+        &self.mirror.sessions[&talk.session]
+    }
+
+    pub fn chat(&self, talk: &Talk) -> &ChatState {
+        &self.mirror.chats[&talk.chat]
+    }
+
+    // Prompts.
+
+    /// Starts a turn, or queues the prompt if the agent is busy.
+    pub async fn prompt(&self, talk: &Talk, id: &str, text: &str) -> Result<Dispatched, Failure> {
+        self.client
+            .dispatch(&talk.chat, &turn_started(id, text))
+            .await
+    }
+
+    pub async fn pending(
+        &self,
+        talk: &Talk,
+        kind: PendingMessageKind,
+        id: &str,
+        text: &str,
+    ) -> Result<Dispatched, Failure> {
+        let action = StateAction::ChatPendingMessageSet(ChatPendingMessageSetAction {
+            kind,
+            id: id.into(),
+            message: message(text),
+        });
+        self.client.dispatch(&talk.chat, &action).await
+    }
+
+    /// Sends a prompt and waits until the agent is done with it.
+    pub async fn ask(&mut self, talk: &Talk, text: &str) -> Turn {
+        let id = Uuid::now_v7().to_string();
+        self.prompt(talk, &id, text).await.unwrap();
+        self.end_of(talk, &id).await
+    }
+
+    pub async fn end_of(&mut self, talk: &Talk, turn: &str) -> Turn {
+        let what = format!("the end of turn {turn}");
+        self.until(&what, |it| {
+            let turns = it.mirror.chats.get(&talk.chat)?.turns.iter();
+            turns.rev().find(|it| it.id == turn).cloned()
+        })
+        .await
+    }
+
+    pub async fn stop(&self, talk: &Talk, turn: &str) -> Result<Dispatched, Failure> {
+        let action = StateAction::ChatTurnCancelled(ChatTurnCancelledAction {
+            turn_id: turn.into(),
+            duration: 0,
+            meta: None,
+        });
+        self.client.dispatch(&talk.chat, &action).await
+    }
+
+    // Questions.
+
+    /// Waits until a call needs approval. Returns its turn and its ID.
+    pub async fn question(&mut self, talk: &Talk) -> (String, String) {
+        self.until("a question", |it| {
+            let turn = it.mirror.chats.get(&talk.chat)?.active_turn.as_ref()?;
+            let id = calls(&turn.response_parts).find_map(|call| match call {
+                ToolCallState::PendingConfirmation(call) => Some(call.tool_call_id.clone()),
+                _ => None,
+            });
+            Some((turn.id.clone(), id?))
+        })
+        .await
+    }
+
+    pub async fn answer(
+        &self,
+        talk: &Talk,
+        (turn, call): &(String, String),
+        approved: bool,
+        reason: Option<&str>,
+    ) -> Result<Dispatched, Failure> {
+        let action = StateAction::ChatToolCallConfirmed(ChatToolCallConfirmedAction {
+            turn_id: turn.clone(),
+            tool_call_id: call.clone(),
+            meta: None,
+            approved,
+            confirmed: None,
+            reason: None,
+            edited_tool_input: None,
+            user_suggestion: None,
+            reason_message: reason.map(Into::into),
+            selected_option_id: None,
+        });
+        self.client.dispatch(&talk.chat, &action).await
+    }
+}
+
+pub fn message(text: &str) -> Message {
+    serde_json::from_value(json!({ "text": text, "origin": { "kind": "user" } })).unwrap()
+}
+
+pub fn turn_started(id: &str, text: &str) -> StateAction {
+    StateAction::ChatTurnStarted(ChatTurnStartedAction {
+        turn_id: id.into(),
+        started_at: "2026-01-01T00:00:00.000Z".into(),
+        message: message(text),
+        queued_message_id: None,
+        meta: None,
+    })
+}
+
+pub fn calls(parts: &[ResponsePart]) -> impl Iterator<Item = &ToolCallState> {
+    parts.iter().filter_map(|part| match part {
+        ResponsePart::ToolCall(part) => Some(&part.tool_call),
+        _ => None,
+    })
+}
+
+/// Everything the model has said in a turn.
+pub fn text(turn: &Turn) -> String {
+    let texts = turn.response_parts.iter().filter_map(|part| match part {
+        ResponsePart::Markdown(part) => Some(part.content.as_str()),
+        _ => None,
+    });
+    texts.collect::<Vec<_>>().join("|")
+}
+
+pub fn is_complete(turn: &Turn) -> bool {
+    turn.state == TurnState::Complete
+}
+
+/// Tries again until it works.
+pub async fn eventually<T, F: Future<Output = Option<T>>>(
+    what: &str,
+    mut look: impl FnMut() -> F,
+) -> T {
+    let looking = async {
+        loop {
+            if let Some(found) = look().await {
+                return found;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    match timeout(PATIENCE, looking).await {
+        Ok(found) => found,
+        Err(_) => panic!("waited too long for {what}"),
+    }
+}
+
+/// The same for tests that only use processes.
+pub fn wait_until(what: &str, mut look: impl FnMut() -> bool) {
+    let start = Instant::now();
+    while !look() {
+        assert!(start.elapsed() < PATIENCE, "waited too long for {what}");
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Sits between clients and the host. It can cut their connections, or let nothing through any
+/// more, and hold a message back.
+pub struct Proxy {
+    pub place: Place,
+    cuts: watch::Sender<u32>,
+    freezes: watch::Sender<u32>,
+    held: Arc<Held>,
+}
+
+/// A message that has to wait.
+#[derive(Default)]
+struct Held {
+    caught: Notify,
+    released: Notify,
+}
+
+impl Proxy {
+    pub async fn new(rig: &Rig) -> Self {
+        Self::start(rig, None).await
+    }
+
+    /// Each connection gets the first message with this text only after [`Proxy::release`].
+    pub async fn holding(rig: &Rig, text: &'static str) -> Self {
+        Self::start(rig, Some(text)).await
+    }
+
+    async fn start(rig: &Rig, holds: Option<&'static str>) -> Self {
+        let mut place = Place::new(&rig.folder.path().join("proxy")).unwrap();
+        let mut listener = pipe::Listener::bind(&place.pipe).await.unwrap();
+        let (cuts, _) = watch::channel(0);
+        let (freezes, _) = watch::channel(0);
+        let held = Arc::<Held>::default();
+        let (target, cut, hold) = (rig.place.pipe.clone(), cuts.clone(), held.clone());
+        let freeze = freezes.clone();
+        tokio::spawn(async move {
+            loop {
+                let client = listener.accept().await.unwrap();
+                let (target, mut cut) = (target.clone(), cut.subscribe());
+                let frozen = (freeze.subscribe(), freeze.subscribe());
+                let holds = holds.map(|text| (text, hold.clone()));
+                tokio::spawn(async move {
+                    let Ok(host) = pipe::connect(&target).await else {
+                        return;
+                    };
+                    let (from_client, to_client) = split(client);
+                    let (from_host, to_host) = split(host);
+                    tokio::select! {
+                        () = pass_on(from_client, to_host, frozen.0, None) => {}
+                        () = pass_on(from_host, to_client, frozen.1, holds) => {}
+                        _ = cut.changed() => {}
+                    }
+                });
+            }
+        });
+        // Only the pipe is different.
+        place.folder.clone_from(&rig.place.folder);
+        Self {
+            place,
+            cuts,
+            freezes,
+            held,
+        }
+    }
+
+    pub fn cut(&self) {
+        self.cuts.send_modify(|cuts| *cuts += 1);
+    }
+
+    /// Looks like a host that hangs. New connections still work.
+    pub fn freeze(&self) {
+        self.freezes.send_modify(|freezes| *freezes += 1);
+    }
+
+    /// Waits until a message is held back.
+    pub async fn caught(&self) {
+        self.held.caught.notified().await;
+    }
+
+    pub fn release(&self) {
+        self.held.released.notify_one();
+    }
+
+    pub fn options(&self, rig: &Rig) -> Options {
+        Options {
+            place: self.place.clone(),
+            ..rig.options()
+        }
+    }
+}
+
+async fn pass_on(
+    from: ReadHalf<pipe::Stream>,
+    mut to: WriteHalf<pipe::Stream>,
+    mut frozen: watch::Receiver<u32>,
+    mut holds: Option<(&str, Arc<Held>)>,
+) {
+    let mut lines = pipe::Lines::new(from, pipe::LONGEST_REQUEST);
+    loop {
+        let line = tokio::select! {
+            biased;
+            _ = frozen.changed() => return std::future::pending().await,
+            line = lines.next() => line,
+        };
+        let Ok(Some(line)) = line else { return };
+        let has = |text: &str| line.windows(text.len()).any(|it| it == text.as_bytes());
+        if let Some((_, held)) = holds.take_if(|(text, _)| has(text)) {
+            held.caught.notify_one();
+            held.released.notified().await;
+        }
+        let line = [line, b"\n"].concat();
+        if to.write_all(&line).await.is_err() || to.flush().await.is_err() {
+            return;
+        }
+    }
+}
