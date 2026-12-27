@@ -82,12 +82,14 @@ impl Note {
         match self {
             Self::Old(problem) => format!("This session isn't up to date. {problem}"),
             Self::Coming(progress) => {
-                let text = "Kedge is still getting this session, so you only see its end. What you \
-                            send goes out when all of it is here.";
-                match progress {
-                    Some(progress) => format!("{text} {progress}"),
-                    None => text.into(),
-                }
+                let progress = progress
+                    .as_deref()
+                    .unwrap_or("Kedge is getting this session.");
+                let progress = progress.trim_end_matches('.');
+                format!(
+                    "{progress}. So far, you only see its end. What you send goes out when all of \
+                     it is here."
+                )
             }
             Self::NotImported(problem) => {
                 format!("Kedge can't get all of this session. {problem}")

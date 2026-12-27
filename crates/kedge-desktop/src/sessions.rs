@@ -299,12 +299,16 @@ impl Sessions {
         counts
     }
 
-    /// Folders that sessions have worked in, the latest first.
+    /// Folders for a new session, the latest first. Copilot gives each of its sessions a copy of
+    /// the project or an empty folder. So for those, it's the project itself.
     pub fn folders(&self) -> Vec<PathBuf> {
         let mut entries: Vec<&Entry> = self.all.values().collect();
         entries.sort_by_key(|entry| Reverse(entry.started));
         let mut seen = HashSet::new();
-        let folders = entries.into_iter().filter_map(|entry| entry.folder.clone());
+        let folders = entries.into_iter().filter_map(|entry| match &entry.import {
+            Some(_) => files::path(&entry.project.key),
+            None => entry.folder.clone(),
+        });
         folders
             .filter(|folder| seen.insert(folder.clone()))
             .collect()
@@ -453,7 +457,7 @@ struct Group<'a> {
 
 #[cfg(test)]
 mod tests {
-    use serde_json::json;
+    use serde_json::{Value, json};
 
     use super::*;
 
@@ -488,6 +492,32 @@ mod tests {
 
     fn now() -> Zoned {
         "2026-06-10T15:00:00+00:00[UTC]".parse().unwrap()
+    }
+
+    #[test]
+    fn a_new_session_starts_in_a_project_and_not_in_a_copy_of_it() {
+        let folder = |name: &str| std::env::temp_dir().join(name);
+        let session = |id: &str, day: u32, project: Option<&str>, place: &str, meta: &Value| {
+            let mut summary = summary(id, IDLE, day, "");
+            summary.project = project.map(|project| ProjectInfo {
+                uri: files::uri(&folder(project)),
+                display_name: project.into(),
+            });
+            summary.working_directories = Some(vec![files::uri(&folder(place))]);
+            summary.meta = meta.as_object().cloned();
+            summary
+        };
+        let own = json!({});
+        let copilot = json!({ "kedge": { "import": { "from": "copilot", "client": "desktop" } } });
+        let mut sessions = Sessions::new(HostId::here());
+        sessions.replace(vec![
+            session("a", 1, Some("site"), "site", &own),
+            session("b", 2, Some("app"), "copy-of-app", &copilot),
+            session("c", 3, None, "a-chat", &copilot),
+            session("d", 4, Some("app"), "app", &own),
+            session("e", 5, Some("app"), "another-copy", &copilot),
+        ]);
+        assert_eq!(sessions.folders(), [folder("app"), folder("site")]);
     }
 
     /// `# name` for a head, the ID of a session, and `+3` for three more.
