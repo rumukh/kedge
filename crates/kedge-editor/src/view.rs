@@ -393,7 +393,7 @@ impl Editor {
         let held = self.held.take();
         // If nobody has told us that the key was released, it isn't stuck for long.
         let is_held = held.is_some_and(|(held, last)| {
-            key == Some(held) && last.elapsed() < Duration::from_millis(1_200)
+            key == Some(held) && last.elapsed() < system::FIRST_REPETITION
         });
         let is_done = if is_held {
             self.field.repeat(*command)

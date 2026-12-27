@@ -249,6 +249,10 @@ impl Palette {
         if style.added {
             run.color = self.muted;
         }
+        if style.quoted {
+            run.color = self.muted;
+            run.font.style = FontStyle::Italic;
+        }
         if style.quiet {
             run.color = self.muted.opacity(0.7);
         }
