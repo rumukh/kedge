@@ -14,7 +14,7 @@ use std::{collections::HashMap, ops::Range, rc::Rc};
 
 use crate::{
     boundaries::{next_character, previous_character},
-    document::{Document, DocumentId},
+    document::{Damage, Document, DocumentId},
     fragment::Chip,
     markdown::{self, Kind, Style},
     text::LineChange,
@@ -139,9 +139,12 @@ pub struct Layout<G> {
     top: Top,
 }
 
+/// It's small, because the scroll bar needs to know about all lines in each frame.
 #[derive(Debug)]
 struct Entry<G> {
-    line: Option<Line<G>>,
+    line: Option<Box<Line<G>>>,
+    /// Only counts if there's a line.
+    rows: u32,
     /// Its style may be different now.
     is_stale: bool,
 }
@@ -150,6 +153,7 @@ impl<G> Default for Entry<G> {
     fn default() -> Self {
         Self {
             line: None,
+            rows: 0,
             is_stale: false,
         }
     }
@@ -233,17 +237,18 @@ impl<G> Layout<G> {
     }
 
     /// Takes over what has changed in the document, which can also be another one now. Call this
-    /// before anything else.
-    pub fn update(&mut self, document: &mut Document, width: f32) {
+    /// before anything else. Returns the changes, for others who follow the document.
+    pub fn update(&mut self, document: &mut Document, width: f32) -> Vec<Damage> {
         self.width = width;
+        let all_damage = document.take_damage();
         if self.document != Some(document.id()) {
             self.document = Some(document.id());
-            document.take_damage();
             let lines = document.text().line_count();
             self.lines = (0..lines).map(|_| Entry::default()).collect();
             self.top = Top::default();
+            return all_damage;
         }
-        for damage in document.take_damage() {
+        for damage in &all_damage {
             let LineChange { first, old, new } = damage.lines;
             let added = (0..new).map(|_| Entry::default());
             for removed in self.lines.splice(first..first + old, added) {
@@ -251,7 +256,7 @@ impl<G> Layout<G> {
                     line.recycle(&mut self.pool);
                 }
             }
-            for line in &mut self.lines[damage.restyled] {
+            for line in &mut self.lines[damage.restyled.clone()] {
                 line.is_stale = true;
             }
             let top = &mut self.top.line;
@@ -262,15 +267,20 @@ impl<G> Layout<G> {
             }
         }
         debug_assert_eq!(self.lines.len(), document.text().line_count());
+        all_damage
     }
 
-    fn line<S: Shaper<Glyphs = G>>(&mut self, index: usize, from: Source<S>) -> &mut Line<G> {
+    fn line<S: Shaper<Glyphs = G>>(&mut self, index: usize, from: Source<S>) -> &Line<G> {
         // Without letters, a line has the direction of the one above it.
         let above = index.checked_sub(1).map(|above| &self.lines[above]);
         let above = above.and_then(|entry| entry.line.as_ref());
         let is_rtl = above.is_some_and(|line| line.is_rtl);
 
-        let Entry { line, is_stale } = &mut self.lines[index];
+        let Entry {
+            line,
+            rows,
+            is_stale,
+        } = &mut self.lines[index];
         let document = from.document;
         let is_current = line.as_ref().is_some_and(|line| {
             line.fits_below(is_rtl) && !(*is_stale && !line.looks_like(document.style(index)))
@@ -281,17 +291,37 @@ impl<G> Layout<G> {
                 old.recycle(&mut self.pool);
             }
             let start = document.text().line_start(index);
-            *line = Some(Line::new(
+            *line = Some(Box::new(Line::new(
                 document.text().line(index),
                 document.style(index),
                 &|at| document.chip_at(start + at),
                 is_rtl,
                 from.shaper,
                 &self.pool,
-            ));
+            )));
         }
         let line = line.as_mut().expect("it was just made");
         line.wrap_to(self.width, from.shaper.space());
+        *rows = line.row_count() as u32;
+        line
+    }
+
+    /// A line that has the glyphs of some rows, or everything that [`Line::improve`] can do for it.
+    fn better_line<S: Shaper<Glyphs = G>>(
+        &mut self,
+        index: usize,
+        shown: Option<Range<usize>>,
+        from: Source<S>,
+    ) -> &Line<G> {
+        self.line(index, from);
+        let entry = &mut self.lines[index];
+        let line = entry.line.as_mut().expect("it was just made");
+        let text = from.document.text().line(index);
+        match shown {
+            Some(rows) => line.shape_rows(rows, text, from.shaper),
+            None => line.improve(text, from.shaper),
+        }
+        entry.rows = line.row_count() as u32;
         line
     }
 
@@ -323,8 +353,8 @@ impl<G> Layout<G> {
         let mut y = -hidden;
         while y < height && index < self.lines.len() {
             let text = from.document.text().line(index);
-            let line = self.line(index, from);
-            line.shape_rows(row..row + (height - y).ceil() as usize, text, from.shaper);
+            let shown = row..row + (height - y).ceil() as usize;
+            let line = self.better_line(index, Some(shown), from);
             row = row.min(line.row_count() - 1);
             while y < height && row < line.row_count() {
                 visible.push(Visible {
@@ -467,14 +497,9 @@ impl<G> Layout<G> {
             position: caret.position - text.line_start(index),
             ..caret
         };
-        let line = self.line(index, from);
         // The borders of the rows are only final once the text around them has its glyphs.
-        let row = line.row_at(caret);
-        line.shape_rows(
-            row.saturating_sub(1)..row + 2,
-            text.line(index),
-            from.shaper,
-        );
+        let row = self.line(index, from).row_at(caret);
+        let line = self.better_line(index, Some(row.saturating_sub(1)..row + 2), from);
         Place {
             line: index,
             row: line.row_at(caret),
@@ -523,8 +548,7 @@ impl<G> Layout<G> {
         };
         let text = from.document.text();
         let (start, content) = (text.line_start(place.line), text.line(place.line));
-        let line = self.line(place.line, from);
-        line.shape_rows(place.row..place.row + 1, content, from.shaper);
+        let line = self.better_line(place.line, Some(place.row..place.row + 1), from);
         let row = line.row(place.row.min(line.row_count() - 1), content);
         let (byte, is_before) = row.hit(x);
         let is_below = place.hidden >= 1.;
@@ -568,8 +592,7 @@ impl<G> Layout<G> {
             return None;
         }
         let text = from.document.text();
-        let line = self.line(end.line, from);
-        line.shape_rows(end.row..end.row + 1, text.line(end.line), from.shaper);
+        let line = self.better_line(end.line, Some(end.row..end.row + 1), from);
         let row = line.row(end.row.min(line.row_count() - 1), text.line(end.line));
         let (byte, is_before) = row.hit(x);
         Some(Caret {
@@ -642,9 +665,13 @@ impl<G> Layout<G> {
     }
 
     fn known_or_guessed_rows<S: Shaper<Glyphs = G>>(&self, from: Source<S>, index: usize) -> usize {
-        match &self.lines[index].line {
-            Some(line) => line.row_count(),
-            None => {
+        match &self.lines[index] {
+            Entry {
+                line: Some(_),
+                rows,
+                ..
+            } => *rows as usize,
+            _ => {
                 let bytes = from.document.text().line_range(index).len() as f32;
                 (bytes * from.shaper.space() / self.width.max(1.)) as usize + 1
             }
@@ -689,18 +716,17 @@ impl<G> Layout<G> {
     ) -> bool {
         for index in 0..self.lines.len() {
             let entry = &self.lines[index];
-            if !entry.is_stale && entry.line.as_ref().is_some_and(Line::is_final) {
+            if !entry.is_stale && entry.line.as_ref().is_some_and(|line| line.is_final()) {
                 continue;
             }
             loop {
                 if !has_time() {
                     return true;
                 }
-                let line = self.line(index, from);
-                if line.is_final() {
+                if self.line(index, from).is_final() {
                     break;
                 }
-                line.improve(from.document.text().line(index), from.shaper);
+                self.better_line(index, None, from);
             }
         }
         false

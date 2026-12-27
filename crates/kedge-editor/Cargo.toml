@@ -18,6 +18,7 @@ bytes.workspace = true
 html5ever = "0.27.0"
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "tiff"] }
 kedge-core.workspace = true
+kedge-highlight.workspace = true
 markup5ever_rcdom = "0.3.0"
 pulldown-cmark = { version = "0.13.6", default-features = false }
 serde.workspace = true

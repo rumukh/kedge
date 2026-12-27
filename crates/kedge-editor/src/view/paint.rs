@@ -1,13 +1,13 @@
 //! Draws the text with everything in it.
 
-use std::ops::Range;
+use std::{ops::Range, sync::Arc};
 
 use gpui_kit::{
     AnyElement, App, AvailableSpace, Bounds, Context, CursorStyle, DispatchPhase, Element,
     ElementId, ElementInputHandler, Entity, GlobalElementId, Hitbox, HitboxBehavior, Hsla,
     InspectorElementId, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
     Pixels, Point, ScrollEvent, Style as BoxStyle, UnderlineStyle, Window,
-    component::{ActiveTheme as _, Theme},
+    component::{ActiveTheme as _, Theme, highlighter::HighlightTheme},
     fill, point, px, relative, size,
 };
 
@@ -53,6 +53,7 @@ pub struct Palette {
     quote: Hsla,
     selection: Hsla,
     cursor: Hsla,
+    code: Arc<HighlightTheme>,
 }
 
 impl Palette {
@@ -68,7 +69,12 @@ impl Palette {
             quote: theme.muted_foreground.opacity(0.4),
             selection: theme.selection,
             cursor: theme.caret,
+            code: theme.highlight_theme.clone(),
         }
+    }
+
+    fn code(&self, kind: kedge_highlight::Kind) -> Option<Hsla> {
+        self.code.style(kind.name())?.color
     }
 
     fn color(&self, style: Style) -> Hsla {
@@ -461,6 +467,7 @@ impl Painter<'_> {
         let document = field.document();
         let style = document.style(shown.line);
         let start = document.text().line_start(shown.line);
+        let colours = field.colours(shown.line);
         let command = self.command_in(shown.line);
         let baseline = self.top(shown.y, window) + field.shaper().baseline();
         for item in &shown.row.items {
@@ -471,6 +478,11 @@ impl Painter<'_> {
                     let color = |at: usize| {
                         if at < command {
                             return self.palette.command;
+                        }
+                        let after = colours.partition_point(|span| span.range.end <= at);
+                        let code = colours.get(after).filter(|span| span.range.start <= at);
+                        if let Some(color) = code.and_then(|span| self.palette.code(span.kind)) {
+                            return color;
                         }
                         let after = style.spans.partition_point(|span| span.range.end <= at);
                         let span = style.spans.get(after);

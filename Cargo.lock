@@ -4018,6 +4018,7 @@ dependencies = [
  "html5ever",
  "image",
  "kedge-core",
+ "kedge-highlight",
  "markup5ever_rcdom",
  "pulldown-cmark",
  "raw-window-handle",

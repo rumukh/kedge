@@ -4,8 +4,11 @@
 
 use std::{ops::Range, sync::Arc};
 
+use kedge_highlight::Span;
+
 use crate::{
     boundaries::{next_word, previous_word},
+    code::Colours,
     content::{Draft, Prompt},
     desk::{Desk, Outgoing},
     document::{Document, DocumentId, Mark},
@@ -89,6 +92,7 @@ pub struct Field<S: Shaper> {
     desk: Desk,
     suggestions: Suggestions,
     layout: Layout<S::Glyphs>,
+    colours: Colours,
     shaper: S,
     width: f32,
     /// In rows.
@@ -144,6 +148,7 @@ impl<S: Shaper> Field<S> {
             desk: Desk::default(),
             suggestions: Suggestions::default(),
             layout: Layout::default(),
+            colours: Colours::default(),
             shaper,
             width: 0.,
             height: 1.,
@@ -586,7 +591,14 @@ impl<S: Shaper> Field<S> {
 /// Where everything is.
 impl<S: Shaper> Field<S> {
     fn sync(&mut self) {
-        self.layout.update(self.desk.document_mut(), self.width);
+        let document = self.desk.document_mut();
+        let damage = self.layout.update(document, self.width);
+        self.colours.update(document, &damage);
+    }
+
+    /// The colours of a line of code that's in the view.
+    pub fn colours(&self, line: usize) -> &[Span] {
+        self.colours.spans(line)
     }
 
     /// The number of rows in a view of the given width, up to a limit.
@@ -618,6 +630,10 @@ impl<S: Shaper> Field<S> {
             self.layout.reveal(from, caret, height);
         }
         let visible = self.layout.visible(from, height);
+        if let (Some(first), Some(last)) = (visible.first(), visible.last()) {
+            let lines = first.line..last.line + 1;
+            self.colours.prepare(self.desk.document(), lines);
+        }
         let location = self.layout.locate(from, caret);
         let y = self.layout.distance(from, location);
         self.has_shown_caret = y > -1. && y < height;

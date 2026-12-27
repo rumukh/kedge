@@ -12,7 +12,7 @@
 //! - Very long lines have no formatting after their first few thousand characters. They are never
 //!   written by hand, and parsing them takes too long for a key press.
 
-use std::{borrow::Cow, cmp::Ordering, ops::Range};
+use std::{borrow::Cow, cell::Cell, cmp::Ordering, ops::Range};
 
 use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag};
 
@@ -87,6 +87,9 @@ impl Style {
 #[derive(Clone, Debug)]
 pub struct Markdown {
     sections: Vec<Section>,
+    /// A section that was needed last, and its first line. The next line that somebody asks for is
+    /// mostly close to it.
+    last: Cell<(usize, usize)>,
 }
 
 #[derive(Clone, Debug)]
@@ -104,6 +107,7 @@ impl Default for Markdown {
     fn default() -> Self {
         Self {
             sections: parse("", true),
+            last: Cell::default(),
         }
     }
 }
@@ -113,17 +117,22 @@ impl Markdown {
     fn new(text: &str) -> Self {
         Self {
             sections: parse(text, true),
+            last: Cell::default(),
         }
     }
 
-    pub fn line(&self, mut line: usize) -> &Line {
-        for section in &self.sections {
-            match section.lines.get(line) {
-                Some(line) => return line,
-                None => line -= section.lines.len(),
-            }
+    pub fn line(&self, line: usize) -> &Line {
+        let (mut index, mut first) = self.last.get();
+        while line < first {
+            index -= 1;
+            first -= self.sections[index].lines.len();
         }
-        unreachable!("every line is in a section");
+        while line >= first + self.sections[index].lines.len() {
+            first += self.sections[index].lines.len();
+            index += 1;
+        }
+        self.last.set((index, first));
+        &self.sections[index].lines[line - first]
     }
 
     #[cfg(test)]
@@ -143,6 +152,7 @@ impl Markdown {
         new: usize,
         change: LineChange,
     ) -> Range<usize> {
+        self.last.set((0, 0));
         // An edit at the edge of two sections can join them.
         let (mut first, mut start, mut first_line) = (0, 0, 0);
         while start + self.sections[first].len < range.start {

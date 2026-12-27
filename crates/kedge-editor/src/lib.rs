@@ -5,6 +5,7 @@
 
 mod boundaries;
 mod clean;
+mod code;
 mod content;
 mod desk;
 mod document;
