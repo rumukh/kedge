@@ -6,7 +6,7 @@ Do all of this as the user whose projects the agents should work on, not as root
 
 ## Install it
 
-There are no packages yet, so the server builds Kedge itself. That needs about 4 GB of disk space and 2 GB of memory. On Debian and Ubuntu:
+There are no packages yet, so the server builds Kedge itself. That needs about 5 GB of disk space and 3 GB of memory, and takes a quarter of an hour with four cores. On Debian and Ubuntu:
 
 ```sh
 sudo apt update && sudo apt install -y build-essential curl git

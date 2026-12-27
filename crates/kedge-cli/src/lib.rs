@@ -15,12 +15,18 @@ mod talk;
 mod transcript;
 mod work;
 
-use std::process::ExitCode;
+use std::{process::ExitCode, time::Duration};
+
+use kedge_link::remote::known;
+use tokio::time::timeout;
 
 use self::{
     args::{Arguments, Command},
     link::{Link, Result, Talk},
 };
+
+/// Saving takes some milliseconds, unless something is wrong with the disk.
+const LONGEST_SAVE: Duration = Duration::from_secs(2);
 
 pub fn main() -> ExitCode {
     let arguments = Arguments::read();
@@ -36,15 +42,18 @@ pub fn main() -> ExitCode {
         }
     };
     let result = runtime.block_on(run(arguments));
-    // A thread may still wait for the next line of the user.
-    runtime.shutdown_background();
-    match result {
+    let code = match result {
         Ok(code) => ExitCode::from(code),
         Err(problem) => {
             screen::note(&format!("kedge: {problem}"));
             ExitCode::FAILURE
         }
-    }
+    };
+    // Another device may have a new address, and the next command needs that.
+    let _ = runtime.block_on(async { timeout(LONGEST_SAVE, known::saved()).await });
+    // A thread may still wait for the next line of the user.
+    runtime.shutdown_background();
+    code
 }
 
 async fn run(arguments: Arguments) -> Result<u8> {

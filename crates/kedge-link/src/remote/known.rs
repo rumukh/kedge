@@ -6,10 +6,12 @@
 use std::{
     fs, io,
     path::{Path, PathBuf},
+    sync::LazyLock,
     time::{Duration, SystemTime},
 };
 
 use serde::{Deserialize, Serialize};
+use tokio_util::task::TaskTracker;
 
 use super::{
     address::Address,
@@ -25,6 +27,16 @@ const MOST_ADDRESSES: usize = 12;
 
 /// Newer times than this aren't worth writing the file again.
 const MOMENT: Duration = Duration::from_secs(60);
+
+/// The changes that this program is just saving in the background.
+static SAVING: LazyLock<TaskTracker> = LazyLock::new(TaskTracker::new);
+
+/// Waits until everything is saved that this program has learned about other devices. One that ends
+/// without this may forget it.
+pub async fn saved() {
+    SAVING.close();
+    SAVING.wait().await;
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Device {
@@ -88,6 +100,15 @@ impl Known {
     pub fn get(&self, id: &DeviceId) -> io::Result<Option<Device>> {
         let mut list = self.list()?.into_iter();
         Ok(list.find(|device| device.id() == *id))
+    }
+
+    /// Does this in the background. Only [`saved`] waits for it.
+    pub fn later(self, work: impl FnOnce(&Self) -> io::Result<()> + Send + 'static) {
+        SAVING.spawn_blocking(move || {
+            if let Err(error) = work(&self) {
+                tracing::warn!(%error, "couldn't change the list of devices");
+            }
+        });
     }
 
     /// Changes the list, also if other programs do the same at this moment.

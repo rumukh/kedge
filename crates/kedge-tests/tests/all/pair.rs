@@ -131,6 +131,11 @@ pub fn direct_way_to(server: &Rig) -> Address {
     address
 }
 
+pub fn settings_of(server: &Rig) -> Value {
+    let settings = std::fs::read(server.place.folder.join("settings.json"));
+    serde_json::from_slice(&settings.unwrap()).unwrap()
+}
+
 fn listen(server: &Rig, port: u16, address: &Address, mut settings: Value) {
     settings["network_address"] = json!("127.0.0.1");
     settings["network_port"] = json!(port);
