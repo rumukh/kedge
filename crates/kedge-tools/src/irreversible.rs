@@ -114,6 +114,12 @@ pub fn why_ask(command: &str, situation: &Situation) -> Option<String> {
     walk::Walker::new(situation).look_at(command)
 }
 
+/// Whether a file may be changed without asking. The same goes for a command that replaces it, so
+/// that it makes no difference which way an agent takes.
+pub fn may_change(file: &Path, situation: &Situation) -> bool {
+    places::Places::new(situation).may_change(file)
+}
+
 /// A script consists of these.
 #[derive(Clone, Debug, PartialEq)]
 enum Step {
