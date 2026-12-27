@@ -826,7 +826,7 @@ fn one_of_two_copies_can_be_deleted() {
         kedge.importer.leave_out(copy, false).unwrap();
         assert!(!found().is_left_out);
         assert_ne!(found().state, FoundState::Imported);
-        let back = kedge.import(id).unwrap().session;
+        let back = kedge.import(copy).unwrap().session;
         assert_eq!(back, if wants_the_copy { id } else { copy });
         assert_eq!(kedge.prompts(back), everything);
     }

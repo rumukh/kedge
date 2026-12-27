@@ -23,6 +23,8 @@ pub enum News {
     Imported {
         /// The one that was [found](crate::Found).
         session: SessionId,
+        /// After [`What::Copied`](crate::What::Copied), this has the ID that the session is found
+        /// with from then on.
         imported: Imported,
     },
     /// It didn't work, and `problem` says why, in words for the user. The others go on. Unless it's

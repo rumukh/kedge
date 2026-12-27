@@ -134,8 +134,13 @@ impl Importer {
             let listed = Arc::new(listed);
             let newest = imported.get(&listed.name);
             let copy = newest.map(|newest| newest.copy);
+            // Those that were deleted keep their IDs, because the user may want them back.
             let left_out = lock(&self.0.memory).left_out(&listed.name);
-            for number in 0..=copy.max(left_out).unwrap_or(0).min(MOST_COPIES) {
+            let results = lock(&self.0.results);
+            let earlier = results.get(&listed.name).and_then(|it| it.newest);
+            drop(results);
+            let most = copy.max(left_out).max(earlier).unwrap_or(0);
+            for number in 0..=most.min(MOST_COPIES) {
                 let id = SessionId(session_id(&listed.name, number));
                 known.insert(id, (listed.clone(), number));
             }
