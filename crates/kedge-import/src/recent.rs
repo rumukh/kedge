@@ -137,8 +137,7 @@ impl End {
             end.choice = tail.find_before(below, &CHOICES, chooses_model, until)?;
             if end.choice.is_none() {
                 // If there wasn't enough time, it's probably still as it was at the start.
-                let first = tail.first_line()?;
-                end.choice = first.filter(|first| chooses_model(&first.line));
+                end.choice = tail.find_at_start(&CHOICES, chooses_model)?;
             }
         }
         Ok(end)
@@ -427,11 +426,16 @@ mod tests {
         let filler = "x".repeat(FIRST / 2);
         let log: String = [
             event(
-                1,
+                0,
                 "session.start",
                 "{\"selectedModel\":\"m\",\"reasoningEffort\":\"high\"}",
             ),
-            event(1, "session.resume", "{}"),
+            event(
+                1,
+                "session.model_change",
+                "{\"newModel\":\"m\",\"reasoningEffort\":\"low\"}",
+            ),
+            event(10, "session.resume", "{}"),
             event(2, "user.message", "{\"content\":\"One\"}"),
             event(3, "user.message", "{\"content\":\"Two\"}"),
             // Neither of these starts a turn.
@@ -496,7 +500,7 @@ mod tests {
             panic!("{} turns", turns.len());
         };
         assert_eq!(turn.head, imported.head);
-        assert_eq!(turn.head.effort.as_deref(), Some("high"));
+        assert_eq!(turn.head.effort.as_deref(), Some("low"));
         assert_eq!(turn.items.last(), imported.items.last());
         let is_note = |item: &Item| {
             let text = words::MIDDLE_MISSING;

@@ -12,7 +12,7 @@
 use std::{
     io,
     path::{Path, PathBuf},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use memchr::{memchr, memmem, memrchr};
@@ -423,10 +423,19 @@ impl Tail {
         Ok(None)
     }
 
-    /// `None` if it's very long.
-    pub fn first_line(&self) -> io::Result<Option<Place>> {
-        let line = read_line(&self.file, 0)?;
-        Ok(line.map(|line| Place { offset: 0, line }))
+    /// The same, but only right at the start of the file. That takes no time.
+    pub fn find_at_start(
+        &self,
+        starts: &[&str],
+        fits: impl Fn(&[u8]) -> bool,
+    ) -> Result<Option<Place>, JournalError> {
+        const START: u64 = 64 * 1024;
+        let below = Place {
+            offset: self.offset.min(START),
+            line: Vec::new(),
+        };
+        let until = Instant::now() + Duration::from_secs(1);
+        self.find_before(Some(&below), starts, fits, until)
     }
 
     /// All complete lines, the newest first, with the place where each starts.

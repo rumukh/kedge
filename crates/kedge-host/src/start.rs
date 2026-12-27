@@ -164,6 +164,8 @@ fn run(
         let pipe = place.pipe.display();
         Problem::Other(format!("Can't open {pipe} for clients: {error}."))
     })?;
+    // Before any client can ask for something that's in there.
+    host.imports.start(&host);
     front.block_on(async {
         tokio::spawn(listen(host.clone(), listener));
         tracing::info!(
@@ -179,11 +181,7 @@ fn run(
         work.spawn(host.clone().follow_models());
         work.spawn_blocking({
             let host = host.clone();
-            move || {
-                // Clients want to see these at once. Agents have their own threads.
-                host.imports.start(&host);
-                go_on(&host);
-            }
+            move || go_on(&host)
         });
         let watch = tokio::spawn(watch(host.clone()));
 
