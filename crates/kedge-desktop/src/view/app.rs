@@ -53,6 +53,8 @@ pub struct Running {
 
 /// Runs until the user closes the window. `then` is called once it's there.
 pub fn run(start: Start, then: impl FnOnce(Running, &mut AsyncApp) + 'static) -> io::Result<()> {
+    system::mark_start("app");
+    system::warm_up();
     system::raise_priority();
     let folder = folder(&start.place);
     let reading = {
@@ -73,15 +75,18 @@ pub fn run(start: Start, then: impl FnOnce(Running, &mut AsyncApp) + 'static) ->
     let application = gpui_kit::application()
         .with_assets(Pictures)
         .with_quit_mode(QuitMode::LastWindowClosed);
+    system::mark_start("GPUI's platform");
     let store = Store::new(folder)?;
     let writer = store.clone();
     let is_test = start.is_test;
     application.run(move |cx| {
+        system::mark_start("GPUI");
         let (loaded, fonts) = reading.join().unwrap_or_else(|_| {
             // It has already written into the log why.
             (Loaded::default(), Fonts::find())
         });
         super::init(loaded.settings.clone(), fonts, is_test, cx);
+        system::mark_start("gpui-kit");
         cx.set_global(store);
         let hosts = cx.new(|_| Hosts::new(Host::new(HostId::here(), link)));
         hosts.update(cx, |hosts, cx| hosts.follow(HostId::here(), updates, cx));
@@ -140,8 +145,15 @@ fn open(
     };
     let known = hosts.clone();
     let opening = gpui_kit::open_window(options, cx, move |window, cx| {
+        system::mark_start("window");
         let frame = cx.new(|cx| Frame::new(hosts, window, cx));
         frame.update(cx, |frame, cx| frame.restore(loaded, window, cx));
+        system::mark_start("everything in it");
+        window.on_next_frame(|_, cx| {
+            // This comes right before the frame is drawn, and tasks come right after it.
+            cx.spawn(async |_| system::mark_start("first frame"))
+                .detach();
+        });
         let closing = frame.downgrade();
         window.on_window_should_close(cx, move |_, cx| {
             let _ = closing.update(cx, |frame, cx| frame.save_all(cx));

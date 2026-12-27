@@ -4,13 +4,18 @@
 // calls `look` until `EnumWindows` returns.
 #![allow(unsafe_code)]
 
-use std::ptr;
+use std::{mem, ptr, time::Duration};
 
 use windows_sys::{
     Win32::{
-        Foundation::{HWND, LPARAM},
+        Foundation::{CloseHandle, FILETIME, HWND, LPARAM, WPARAM},
+        System::{
+            ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX2},
+            Threading::{GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION},
+        },
         UI::WindowsAndMessaging::{
             EnumWindows, GetWindowThreadProcessId, IsWindowVisible, PostMessageW, WM_CLOSE,
+            WM_KEYDOWN, WM_KEYUP,
         },
     },
     core::BOOL,
@@ -40,6 +45,50 @@ unsafe extern "system" fn look(window: HWND, search: LPARAM) -> BOOL {
         search.found = window;
     }
     BOOL::from(!is_it)
+}
+
+/// As if the user had pressed this key and let it go. Only for letters and digits.
+pub fn press(window: isize, key: u8) {
+    let window = window as HWND;
+    unsafe {
+        PostMessageW(window, WM_KEYDOWN, WPARAM::from(key), 1);
+        PostMessageW(
+            window,
+            WM_KEYUP,
+            WPARAM::from(key),
+            0xc000_0001_u32 as LPARAM,
+        );
+    }
+}
+
+/// What a process has needed so far.
+pub struct Used {
+    pub time: Duration,
+    /// What only this process has in memory, in bytes.
+    pub memory: usize,
+}
+
+pub fn used(process: u32) -> Used {
+    let mut times = [FILETIME::default(); 4];
+    let mut memory = PROCESS_MEMORY_COUNTERS_EX2 {
+        cb: mem::size_of::<PROCESS_MEMORY_COUNTERS_EX2>() as u32,
+        ..Default::default()
+    };
+    unsafe {
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, process);
+        assert!(!process.is_null(), "there's no such process");
+        let [created, ended, kernel, user] = &mut times;
+        assert!(GetProcessTimes(process, created, ended, kernel, user) != 0);
+        let size = memory.cb;
+        assert!(K32GetProcessMemoryInfo(process, (&raw mut memory).cast(), size) != 0);
+        CloseHandle(process);
+    }
+    let ticks =
+        |time: FILETIME| (u64::from(time.dwHighDateTime) << 32) | u64::from(time.dwLowDateTime);
+    Used {
+        time: Duration::from_nanos((ticks(times[2]) + ticks(times[3])) * 100),
+        memory: memory.PrivateWorkingSetSize,
+    }
 }
 
 /// As if the user had clicked on the cross.

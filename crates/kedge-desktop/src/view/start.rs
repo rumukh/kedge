@@ -177,7 +177,7 @@ impl Start {
         cx.notify();
     }
 
-    fn take(&mut self, folder: PathBuf, cx: &mut Context<Self>) {
+    pub fn take(&mut self, folder: PathBuf, cx: &mut Context<Self>) {
         self.look_for(&folder.to_string_lossy(), cx);
     }
 

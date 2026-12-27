@@ -1,5 +1,7 @@
 //! The box with the editor, its buttons, and the line below.
 
+use std::path::PathBuf;
+
 use ahp_types::state::ModelSelection;
 use gpui_kit::{
     App, Context, Div, Focusable as _, IntoElement, ParentElement as _, PathPromptOptions,
@@ -164,17 +166,40 @@ impl Pane {
             let Ok(Ok(Some(paths))) = paths.await else {
                 return;
             };
-            let files = paths.iter().map(|path| File {
-                path: path.to_string_lossy().into_owned(),
-                label: words::folder(path),
-            });
-            let files = files.collect();
-            let _ = this.update(cx, |this, cx| {
-                this.editor
-                    .update(cx, |editor, cx| editor.add_files(files, cx));
-            });
+            let _ = this.update(cx, |this, cx| this.add_files(&paths, cx));
         })
         .detach();
+    }
+
+    fn add_files(&mut self, paths: &[PathBuf], cx: &mut Context<Self>) {
+        let files = paths.iter().map(|path| File {
+            path: path.to_string_lossy().into_owned(),
+            label: words::folder(path),
+        });
+        let files = files.collect();
+        self.editor
+            .update(cx, |editor, cx| editor.add_files(files, cx));
+    }
+
+    /// The user has dropped them somewhere in the session. A new one takes a folder as its place.
+    pub(super) fn take_files(
+        &mut self,
+        paths: &[PathBuf],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(start) = &self.start
+            && start.read(cx).folder().is_none()
+        {
+            if let Some(path) = paths.first() {
+                start.update(cx, |start, cx| start.take(path.clone(), cx));
+            }
+            return;
+        }
+        if self.can_write(cx) {
+            self.add_files(paths, cx);
+            self.focus_editor(window, cx);
+        }
     }
 
     /// Where the agent works, whether it's trusted there, and how much it has used.

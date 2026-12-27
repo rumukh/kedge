@@ -24,6 +24,9 @@ mod driver;
 #[path = "all/rig.rs"]
 mod rig;
 #[cfg(windows)]
+#[path = "desktop/speed.rs"]
+mod speed;
+#[cfg(windows)]
 #[path = "desktop/tests.rs"]
 mod tests;
 #[cfg(windows)]

@@ -32,10 +32,21 @@ uuid.workspace = true
 [target.'cfg(windows)'.dependencies]
 gpui-kit.workspace = true
 raw-window-handle = "0.6.2"
+# Has COM and Direct3D, unlike windows-sys. The same version as in GPUI.
+windows = { version = "0.62.2", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_DirectManipulation",
+    "Win32_Graphics_Dxgi",
+    "Win32_System_Com",
+    "Win32_UI_Accessibility",
+] }
 windows-sys = { version = "0.101.0", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
     "Win32_System_Registry",
+    "Win32_System_SystemInformation",
     "Win32_System_Threading",
     "Win32_UI_WindowsAndMessaging",
 ] }

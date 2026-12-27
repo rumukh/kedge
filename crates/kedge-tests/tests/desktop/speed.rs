@@ -1,0 +1,323 @@
+//! How long people wait. These are measurements, not tests:
+//!
+//! ```text
+//! cargo test --release -p kedge-tests --test desktop -- measure
+//! ```
+//!
+//! They end when the window has painted. On the hidden desktop, nobody can see when Windows'
+//! compositor shows that. On a screen, it's one or two refreshes later, see
+//! `docs/gates/typing-streaming.md`.
+
+use std::{
+    cell::{Cell, RefCell},
+    collections::VecDeque,
+    fs,
+    path::Path,
+    rc::Rc,
+    thread,
+    time::{Duration, Instant},
+};
+
+use gpui_kit::{Keystroke, Window};
+use kedge_desktop::{host::News, view::hosts::Changed};
+use kedge_tests::script::{Step, prompt};
+use serde_json::json;
+use tokio::sync::mpsc::unbounded_channel;
+
+use crate::{
+    copilot::{Copilot, Log},
+    desktop,
+    driver::{Driver, Part, play},
+    rig::Rig,
+    windows,
+};
+
+/// The size of the largest session, in MB.
+const LARGE: usize = 800;
+/// How many sessions there are, and how many of them have more than a few words.
+const COUNT: u128 = 300;
+const ORDINARY: u128 = 40;
+
+pub fn measure() {
+    let copilot = Copilot::new();
+    let rig = Rig::with_copilot(copilot.home());
+    let start = Instant::now();
+    for number in 1..=COUNT {
+        write_session(&copilot, &rig, number);
+    }
+    println!("{COUNT} sessions are written after {:.1?}", start.elapsed());
+    rig.start_host();
+    Part::start(&rig, "measure").finish();
+}
+
+fn write_session(copilot: &Copilot, rig: &Rig, number: u128) {
+    let mut log = copilot.session(number);
+    log.model = "scripted-large";
+    let about = format!(
+        "id: {}\ncwd: {}\nclient_name: github/cli\nname: Session {number}\n",
+        log.id,
+        rig.project().display()
+    );
+    fs::write(log.folder.join("workspace.yaml"), about).unwrap();
+    log.add(
+        "session.model_change",
+        json!({ "newModel": "scripted-large" }),
+    );
+    let line = "crates/kedge-desktop/src/view/pane.rs:42: let position = self.position(cx);\n";
+    match number {
+        // It's the newest, so it's at the top of the list.
+        COUNT => write_turns(
+            &mut log,
+            400,
+            50,
+            &line.repeat(LARGE * 1_000_000 / 20_000 / line.len()),
+        ),
+        _ if number > COUNT - ORDINARY => write_turns(&mut log, 30, 12, &line.repeat(60)),
+        _ => write_turns(&mut log, 2, 1, line),
+    }
+}
+
+fn write_turns(log: &mut Log, turns: usize, calls: usize, output: &str) {
+    let answer = "The position is saved **twice**, once in the frame and once in the pane.\n\n\
+                  - `Frame::save` writes it at the end.\n- `Pane::place` knows it all the time.\n\n\
+                  ```rust\nfn place(&self) -> Option<Position> {\n    self.transcript.position()\n\
+                  }\n```\n\nSo the second one is enough.";
+    for turn in 0..turns {
+        log.prompt(&format!("Where is the position saved, and why? ({turn})"));
+        for call in 0..calls {
+            let id = format!("{turn}-{call}");
+            log.call(
+                &id,
+                "powershell",
+                json!({ "command": "rg position crates" }),
+            );
+            log.result(&id, output);
+        }
+        log.reply(answer);
+    }
+}
+
+fn sum_up(what: &str, mut times: Vec<Duration>) {
+    times.sort();
+    if times.is_empty() {
+        return println!("{what:<52} never");
+    }
+    let at = |percent: usize| times[(times.len() * percent / 100).min(times.len() - 1)];
+    let ms = |time: Duration| time.as_secs_f64() * 1e3;
+    println!(
+        "{what:<52} {:>7.1} {:>7.1} {:>7.1} {:>7.1}   ({} times)",
+        ms(at(50)),
+        ms(at(95)),
+        ms(at(99)),
+        ms(at(100)),
+        times.len()
+    );
+}
+
+pub fn play_measure() {
+    play(async |app: &mut Driver| {
+        app.patience = Duration::from_secs(900);
+        app.until_it("all sessions", |frame, cx| {
+            frame.hosts().read(cx).here().sessions.iter().count() as u128 == COUNT
+        })
+        .await;
+        let start = Instant::now();
+        let hosts = app.hosts();
+        let link = app.window(|_, cx| hosts.read(cx).here().link.clone());
+        link.look_for_sessions().await.unwrap();
+        println!("they are imported after {:.1?}", start.elapsed());
+        println!(
+            "{:<52} {:>7} {:>7} {:>7} {:>7}",
+            "in milliseconds", "median", "95%", "99%", "longest"
+        );
+        opening(app).await;
+        switching(app).await;
+        typing(app).await;
+        idle(app).await;
+    });
+}
+
+/// Calls this when what has just changed is on the window.
+fn after_paint(window: &Window, then: impl FnOnce(Instant) + 'static) {
+    window.on_next_frame(move |_, cx| {
+        // This comes right before the frame is drawn, and tasks come right after it.
+        cx.spawn(async move |_| then(Instant::now())).detach();
+    });
+}
+
+type Times = Rc<RefCell<Vec<Duration>>>;
+
+fn press_and_wait(app: &mut Driver, keys: &'static str, times: &Times) {
+    let times = times.clone();
+    app.window(|window, cx| {
+        let start = Instant::now();
+        window.dispatch_keystroke(Keystroke::parse(keys).unwrap(), cx);
+        after_paint(window, move |now| times.borrow_mut().push(now - start));
+    });
+}
+
+/// Opens one session after the other. Each comes from the host's disk.
+async fn opening(app: &mut Driver) {
+    let (frames, chats) = (Times::default(), Times::default());
+    let start = Rc::new(Cell::new(Instant::now()));
+    let heard = {
+        let (start, chats) = (start.clone(), chats.clone());
+        let hosts = app.hosts();
+        app.window(|window, cx| {
+            window.subscribe(&hosts, cx, move |_, changed: &Changed, window, _| {
+                if let News::Opened(_) = changed.news {
+                    let (start, chats) = (start.get(), chats.clone());
+                    after_paint(window, move |now| chats.borrow_mut().push(now - start));
+                }
+            })
+        })
+    };
+    let open = async |app: &mut Driver, keys: &'static str| {
+        let count = chats.borrow().len();
+        start.set(Instant::now());
+        press_and_wait(app, keys, &frames);
+        while chats.borrow().len() == count {
+            app.wait(Duration::from_millis(2)).await;
+        }
+        app.wait(Duration::from_millis(60)).await;
+    };
+    // The first one is large, and it's opened again when it isn't in the window any more.
+    let mut large = Vec::new();
+    for _ in 0..8 {
+        app.press("ctrl-k");
+        app.write(&format!("Session {COUNT}"));
+        open(app, "enter").await;
+        large.push(chats.borrow_mut().pop().unwrap());
+        for _ in 0..14 {
+            open(app, "ctrl-pagedown").await;
+        }
+    }
+    drop(heard);
+    sum_up("opening the session with 800 MB", large);
+    sum_up("opening any other session", chats.take());
+    sum_up(
+        "until the window shows that something happens",
+        frames.take(),
+    );
+}
+
+/// Goes back and forth between sessions that are open already.
+async fn switching(app: &mut Driver) {
+    let times = Times::default();
+    for round in 0..12 {
+        for _ in 0..10 {
+            let keys = if round % 2 == 0 {
+                "ctrl-pageup"
+            } else {
+                "ctrl-pagedown"
+            };
+            press_and_wait(app, keys, &times);
+            app.wait(Duration::from_millis(80)).await;
+        }
+    }
+    sum_up("switching between open sessions", times.take());
+    let times = Times::default();
+    app.press("ctrl-k");
+    app.write(&format!("Session {COUNT}"));
+    app.press("enter");
+    app.wait(Duration::from_secs(1)).await;
+    for _ in 0..60 {
+        press_and_wait(app, "ctrl-tab", &times);
+        app.wait(Duration::from_millis(80)).await;
+    }
+    sum_up("switching between 800 MB and another one", times.take());
+}
+
+/// Types while a reply comes in. The keys come from another thread, as from a keyboard.
+async fn typing(app: &mut Driver) {
+    app.until_pane("the large session", |pane, cx| {
+        pane.title(cx) == format!("Session {COUNT}")
+    })
+    .await;
+    app.until_editor().await;
+    let words = "Some words of a reply that goes on for quite a while, with `code` in it. ";
+    let reply = Step {
+        say: format!("{}\n\n", words.repeat(8)).repeat(60),
+        pieces: 4_000,
+        pause: 8,
+        ..Step::default()
+    };
+    app.write(&prompt("Write a lot", &[reply]));
+    app.press("ctrl-enter");
+    app.until_chat("the reply", |chat| {
+        let turn = chat.active_turn.as_ref();
+        turn.is_some_and(|turn| !turn.response_parts.is_empty())
+    })
+    .await;
+    let sent: Rc<RefCell<VecDeque<Instant>>> = Rc::default();
+    let times = Times::default();
+    let editor = app.look(|pane, _| pane.editor.clone());
+    let heard = {
+        let (sent, times) = (sent.clone(), times.clone());
+        app.window(|window, cx| {
+            window.subscribe(&editor, cx, move |_, event, window, _| {
+                if let kedge_editor::Event::Changed = event
+                    && let Some(start) = sent.borrow_mut().pop_front()
+                {
+                    let times = times.clone();
+                    after_paint(window, move |now| times.borrow_mut().push(now - start));
+                }
+            })
+        })
+    };
+    let (window, stop) = (
+        app.window(|window, _| desktop::handle(window) as isize),
+        Instant::now() + Duration::from_secs(25),
+    );
+    let (pressed, mut presses) = unbounded_channel();
+    let keyboard = thread::spawn(move || {
+        let mut random = 7_u64;
+        while Instant::now() < stop {
+            random = random.wrapping_mul(6_364_136_223_846_793_005) + 1;
+            thread::sleep(Duration::from_millis(45 + (random >> 58)));
+            let _ = pressed.send(Instant::now());
+            windows::press(window, b'X');
+        }
+    });
+    // Whoever holds up the UI thread also holds up this.
+    let mut waits = Vec::new();
+    while !keyboard.is_finished() {
+        let start = Instant::now();
+        app.wait(Duration::from_millis(4)).await;
+        waits.push(start.elapsed().saturating_sub(Duration::from_millis(4)));
+        while let Ok(start) = presses.try_recv() {
+            sent.borrow_mut().push_back(start);
+        }
+    }
+    drop(heard);
+    app.picture("typing");
+    sum_up(
+        "from a key to the window, while a reply comes in",
+        times.take(),
+    );
+    sum_up("the UI thread does something else for", waits);
+    app.press("ctrl-shift-backspace");
+    app.until_chat("the end", |chat| chat.active_turn.is_none())
+        .await;
+}
+
+async fn idle(app: &mut Driver) {
+    const TIME: Duration = Duration::from_secs(20);
+    app.wait(TIME).await;
+    let folder = std::env::var_os("KEDGE_FOLDER").unwrap();
+    // Each host of a test writes its number into this file.
+    let hosts = fs::read_to_string(Path::new(&folder).join("hosts.txt")).unwrap();
+    let host = hosts.lines().last().unwrap().parse().unwrap();
+    let processes = [("app", std::process::id()), ("host", host)];
+    let before = processes.map(|(_, process)| windows::used(process));
+    app.wait(TIME).await;
+    for ((name, process), before) in processes.into_iter().zip(before) {
+        let after = windows::used(process);
+        let share = (after.time - before.time).as_secs_f64() / TIME.as_secs_f64();
+        println!(
+            "idle, the {name} needs {} MB and {:.1} % of a core",
+            after.memory / 1_000_000,
+            share * 100.0
+        );
+    }
+}

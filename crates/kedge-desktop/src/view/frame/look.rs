@@ -19,7 +19,7 @@ use kedge_link::extension::SignIn;
 
 use super::Frame;
 use crate::{
-    sessions::By,
+    sessions::{By, State},
     view::{
         commands::{self, tip},
         icon::Icon,
@@ -143,6 +143,35 @@ impl Frame {
             })
     }
 
+    /// Without the list, something else has to say that another session needs the user.
+    fn urgent_button(&self, cx: &mut Context<Self>) -> Option<Button> {
+        let current = self.pane().map(|pane| &pane.read(cx).key);
+        let entries = self.hosts.read(cx).entries();
+        let others = entries.filter(|entry| Some(&entry.key) != current && !entry.is_archived);
+        let (mut asking, mut news) = (0, 0);
+        for entry in others {
+            match entry.state {
+                State::Asks => asking += 1,
+                State::Failed if !entry.is_read => news += 1,
+                State::New => news += 1,
+                _ => {}
+            }
+        }
+        let label = match (asking, news) {
+            (0, 0) => return None,
+            (0, news) => format!("{news} new"),
+            (1, _) => "1 needs you".to_owned(),
+            (asking, _) => format!("{asking} need you"),
+        };
+        let button = Button::new("urgent").small().tab_stop(false).label(label);
+        let button = match asking {
+            0 => button.ghost(),
+            _ => button.warning(),
+        };
+        let button = button.tooltip(tip("Go there", &commands::NextUrgent));
+        Some(button.on_click(commands::run(commands::NextUrgent)))
+    }
+
     /// Who's signed in, and the way to the settings.
     fn foot(&self, cx: &mut Context<Self>) -> Div {
         let host = self.hosts.read(cx).here();
@@ -188,7 +217,9 @@ impl Frame {
     fn strip(&self, window: &Window, cx: &mut Context<Self>) -> Div {
         let toggle = (!self.state.list.is_open).then(|| {
             let toggle = self.list_button(cx).into_any_element();
-            div().occlude().child(toggle)
+            let urgent = self.urgent_button(cx);
+            let buttons = div().occlude().flex().items_center().gap(cx.space(0.3));
+            buttons.child(toggle).children(urgent)
         });
         let input = self.title_input(cx);
         let title = self.pane().filter(|_| input.is_none()).map(|pane| {

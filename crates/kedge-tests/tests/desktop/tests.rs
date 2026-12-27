@@ -18,7 +18,7 @@ use crate::{
     desktop,
     driver::{Driver, Part as Process, Test, play as play_with},
     rig::{Rig, calls},
-    windows,
+    speed, windows,
 };
 
 pub const ALL: &[Test] = &[
@@ -68,6 +68,7 @@ pub const ALL: &[Test] = &[
         rig.start_host();
         part.finish();
     }),
+    ("measure", speed::measure),
     ("live_task", || {
         let rig = Rig::new();
         let host = env::current_exe().unwrap();
@@ -125,6 +126,7 @@ pub fn play(part: &str) {
         "crash/before" => play_with(before_a_crash),
         "crash/after" => play_with(after_a_crash),
         "host" => play_with(while_the_host_restarts),
+        "measure" => speed::play_measure(),
         "live/before" => play_with(live_before),
         "live/after" => play_with(live_after),
         _ => panic!("nobody knows the part {part}"),
@@ -220,7 +222,9 @@ fn program() {
     let state = std::fs::read_to_string(data().join("desktop/window.json")).unwrap();
     assert!(state.contains("width"), "{state}");
     let log = std::fs::read_to_string(data().join("logs/desktop.log")).unwrap();
-    assert!(!log.contains("ERROR") && !log.contains("WARN"), "{log}");
+    // GPUI has some of its own, because it can't find the mouse on this desktop.
+    let is_ours = |line: &str| line.contains("ERROR kedge") || line.contains("WARN kedge");
+    assert!(!log.lines().any(is_ours), "{log}");
     assert!(log.contains("the app was started again"), "{log}");
 }
 
@@ -337,6 +341,9 @@ async fn waiting(app: &mut Driver) {
     app.press("delete");
     app.until_pane("one prompt less", is(&["One", "Two and a half"]))
         .await;
+    // Without the list, there's still a sign if another session needs the user.
+    app.press("ctrl-shift-l");
+    app.picture("no-list");
     release("first");
     app.until_turns(3).await;
 }
@@ -479,6 +486,18 @@ async fn sessions(app: &mut Driver) {
     app.press("ctrl-k");
     app.write("two");
     app.press("enter");
+    app.until_pane("the second session", |pane, cx| pane.title(cx) == "Two")
+        .await;
+
+    // The other one doesn't have to be open for this. Below the name of the project, it's the
+    // second one.
+    app.press("ctrl-k");
+    app.press("escape");
+    app.choose_in_menu(("session", 2_usize), 3).await;
+    app.until_it("an archived session", |frame, cx| {
+        state_of(frame, "Another name", cx).is_none()
+    })
+    .await;
     app.until_pane("the second session", |pane, cx| pane.title(cx) == "Two")
         .await;
 

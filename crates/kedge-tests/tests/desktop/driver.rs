@@ -17,6 +17,7 @@ use gpui_kit::{
 use kedge_desktop::view::{
     app::{self, Running, Start},
     frame::Frame,
+    hosts::Hosts,
     pane::Pane,
 };
 use kedge_link::{client::HostProgram, place::Place};
@@ -163,6 +164,11 @@ impl Driver {
         })
     }
 
+    pub fn hosts(&self) -> Entity<Hosts> {
+        self.frame
+            .read_with(&self.cx, |frame, _| frame.hosts().clone())
+    }
+
     pub async fn wait(&self, time: Duration) {
         self.cx.background_executor().timer(time).await;
     }
@@ -265,6 +271,20 @@ impl Driver {
             window.render_frame(cx);
             window.click(id, cx);
         });
+    }
+
+    /// Opens the menu of something, and takes the entry at this place.
+    pub async fn choose_in_menu(&mut self, id: impl Into<ElementId>, place: usize) {
+        self.window(|window, cx| {
+            window.render_frame(cx);
+            window.right_click(id, cx);
+        });
+        self.wait(Duration::from_millis(300)).await;
+        self.picture("menu");
+        for _ in 0..=place {
+            self.press("down");
+        }
+        self.press("enter");
     }
 
     /// For people who want to see what a test sees.

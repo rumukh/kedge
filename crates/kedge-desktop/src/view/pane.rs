@@ -15,9 +15,9 @@ use ahp_types::{
 };
 use futures_util::future::select;
 use gpui_kit::{
-    AnyElement, App, AppContext as _, Context, Div, Entity, EventEmitter, FocusHandle, Focusable,
-    InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString, Styled as _,
-    Subscription, Task, Window, div, prelude::FluentBuilder as _,
+    AnyElement, App, AppContext as _, Context, Div, Entity, EventEmitter, ExternalPaths,
+    FocusHandle, Focusable, InteractiveElement as _, IntoElement, ParentElement as _, Render,
+    SharedString, Styled as _, Subscription, Task, Window, div, prelude::FluentBuilder as _,
 };
 use kedge_core::id::PromptId;
 use kedge_editor::{Editor, Outgoing};
@@ -984,6 +984,9 @@ impl Render for Pane {
             .flex_col()
             .track_focus(&self.focus)
             .when(!can_write, |pane| pane.key_context(commands::READ_ONLY))
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
+                this.take_files(paths.paths(), window, cx);
+            }))
             .child(div().flex_1().min_h_0().child(body))
             .children(below)
     }

@@ -3,17 +3,20 @@
 use std::{ops::Range, path::PathBuf, time::Duration};
 
 use gpui_kit::{
-    AnyElement, App, AppContext as _, Context, Div, Entity, EventEmitter, FocusHandle, Focusable,
-    FontWeight, Hsla, InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Render,
-    ScrollStrategy, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task,
-    UniformListScrollHandle, Window,
+    AnyElement, App, AppContext as _, Context, DismissEvent, Div, Entity, EventEmitter,
+    FocusHandle, Focusable, FontWeight, Hsla, InteractiveElement as _, IntoElement, MouseButton,
+    MouseDownEvent, ParentElement as _, Pixels, Point, Render, ScrollStrategy, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Task, UniformListScrollHandle,
+    Window, anchored,
+    base::TestSupportExt as _,
     component::{
         ActiveTheme as _, Sizable as _,
         button::{Button, ButtonVariants as _},
         input::{Input, InputEvent, InputState},
+        menu::{PopupMenu, PopupMenuItem},
         scroll::Scrollbar,
     },
-    div,
+    deferred, div,
     prelude::FluentBuilder as _,
     px, uniform_list,
 };
@@ -35,12 +38,18 @@ use crate::{
 /// A row, as a multiple of the font's size.
 const ROW: f32 = 2.15;
 
+#[derive(Clone)]
 pub enum Wanted {
     Open(SessionKey),
     /// A new session, maybe in this folder.
     Start(Option<PathBuf>),
     /// The user is done with the search.
     Leave,
+    Rename(SessionKey),
+    Archive(SessionKey, bool),
+    MarkRead(SessionKey, bool),
+    /// After a question, because it's gone for good.
+    Delete(SessionKey),
     /// The user wants to see the list in another way, which should survive the end of the app.
     Look,
 }
@@ -51,6 +60,13 @@ pub struct Unsent {
     pub key: SessionKey,
     pub title: SharedString,
     pub project: SharedString,
+}
+
+struct Menu {
+    key: SessionKey,
+    view: Entity<PopupMenu>,
+    at: Point<Pixels>,
+    _closed: Subscription,
 }
 
 pub struct List {
@@ -67,6 +83,7 @@ pub struct List {
     must_reveal: bool,
     /// The row that Enter opens while the user searches.
     chosen: usize,
+    menu: Option<Menu>,
     search: Entity<InputState>,
     scroll: UniformListScrollHandle,
     /// Ages get older.
@@ -122,6 +139,7 @@ impl List {
             current: None,
             must_reveal: false,
             chosen: 0,
+            menu: None,
             search,
             scroll: UniformListScrollHandle::new(),
             _clock: clock,
@@ -299,6 +317,104 @@ impl List {
     }
 }
 
+fn opens_menu(
+    key: SessionKey,
+    cx: &Context<List>,
+) -> impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static {
+    cx.listener(move |_, event: &MouseDownEvent, window, cx| {
+        cx.stop_propagation();
+        let (key, at) = (key.clone(), event.position);
+        // Then the click is over, and nothing else takes the focus.
+        cx.defer_in(window, move |this, window, cx| {
+            this.open_menu(key, at, window, cx);
+        });
+    })
+}
+
+/// The menu of a row.
+impl List {
+    /// What can be done with a session without opening it.
+    fn menu_items(&self, key: &SessionKey, cx: &App) -> Vec<(&'static str, Wanted)> {
+        let delete = ("Delete…", Wanted::Delete(key.clone()));
+        let Some(entry) = self.hosts.read(cx).entry(key) else {
+            return vec![delete];
+        };
+        let archive = match entry.is_archived {
+            true => "Take back from the archive",
+            false => "Archive",
+        };
+        let mark = match entry.is_read {
+            true => "Mark as new",
+            false => "Mark as read",
+        };
+        vec![
+            ("Open", Wanted::Open(key.clone())),
+            ("Rename", Wanted::Rename(key.clone())),
+            (mark, Wanted::MarkRead(key.clone(), !entry.is_read)),
+            (archive, Wanted::Archive(key.clone(), !entry.is_archived)),
+            delete,
+        ]
+    }
+
+    /// Rows move whenever an agent starts or is done, and the kit's own menu would go away then.
+    /// This one belongs to the list and stays.
+    fn open_menu(
+        &mut self,
+        key: SessionKey,
+        at: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let items = self.menu_items(&key, cx);
+        let (this, focus) = (cx.weak_entity(), window.focused(cx));
+        let view = PopupMenu::build(window, cx, move |menu, _, _| {
+            // When the menu closes, this has the focus again.
+            let menu = match focus {
+                Some(focus) => menu.action_context(focus),
+                None => menu,
+            };
+            items.into_iter().fold(menu, |menu, (label, wanted)| {
+                let this = this.clone();
+                let menu = match wanted {
+                    Wanted::Delete(_) if !menu.is_empty() => menu.separator(),
+                    _ => menu,
+                };
+                menu.item(PopupMenuItem::new(label).on_click(move |_, _, cx| {
+                    let _ = this.update(cx, |_, cx| cx.emit(wanted.clone()));
+                }))
+            })
+        });
+        view.focus_handle(cx).focus(window, cx);
+        let closed = cx.subscribe(&view, |this, _, _: &DismissEvent, cx| {
+            this.menu = None;
+            cx.notify();
+        });
+        self.menu = Some(Menu {
+            key,
+            view,
+            at,
+            _closed: closed,
+        });
+        cx.notify();
+    }
+
+    fn menu(&self, window: &Window) -> Option<impl IntoElement> {
+        let menu = self.menu.as_ref()?;
+        let size = window.viewport_size();
+        // What's behind the menu doesn't scroll.
+        let cover = div().w(size.width).h(size.height);
+        let cover = cover.on_scroll(|_, _, cx| cx.stop_propagation());
+        let view = anchored()
+            .position(menu.at)
+            .snap_to_window_with_margin(px(8.0))
+            .child(menu.view.clone());
+        let cover = anchored()
+            .position(Point::default())
+            .child(cover.child(view));
+        Some(deferred(cover).with_priority(1))
+    }
+}
+
 /// How it looks.
 impl List {
     fn row(&self, index: usize, now: &Zoned, cx: &mut Context<Self>) -> AnyElement {
@@ -418,6 +534,7 @@ impl List {
         let is_current = self.current.as_ref() == Some(&entry.key);
         let position = self.sessions().position(|key| *key == entry.key);
         let is_chosen = self.is_searching() && position == Some(self.chosen);
+        let has_menu = self.menu.as_ref().is_some_and(|menu| menu.key == entry.key);
         let is_news = entry.state == State::New || entry.state == State::Failed && !entry.is_read;
         let is_quiet = entry.is_archived || entry.state == State::Damaged;
         let note: Option<(SharedString, _)> = match entry.state {
@@ -436,7 +553,7 @@ impl List {
         let key = entry.key.clone();
         self.line(cx)
             .id(("session", index))
-            .debug_selector(|| format!("session {}", entry.key.id()))
+            .test_support()
             .text_color(theme.sidebar_foreground)
             .when(is_quiet, |row| row.text_color(cx.quiet()))
             .when(is_news, |row| {
@@ -445,6 +562,7 @@ impl List {
             })
             .map(|row| match is_current || is_chosen {
                 true => row.bg(theme.sidebar_accent),
+                false if has_menu => row.bg(theme.list_hover),
                 false => row.hover(|row| row.bg(theme.list_hover)),
             })
             .child(mark(entry, cx))
@@ -474,6 +592,7 @@ impl List {
                     .child(note.0),
             )
             .on_click(cx.listener(move |_, _, _, cx| cx.emit(Wanted::Open(key.clone()))))
+            .on_mouse_down(MouseButton::Right, opens_menu(entry.key.clone(), cx))
     }
 
     fn unsent_row(
@@ -510,6 +629,7 @@ impl List {
                     .child(unsent.project.clone()),
             )
             .on_click(cx.listener(move |_, _, _, cx| cx.emit(Wanted::Open(key.clone()))))
+            .on_mouse_down(MouseButton::Right, opens_menu(unsent.key.clone(), cx))
     }
 
     /// Says how many sessions need the user or do something. A click shows only those.
@@ -632,7 +752,7 @@ fn mark(entry: &Entry, cx: &App) -> Div {
 }
 
 impl Render for List {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.arrange(cx);
         if self.must_reveal {
             self.reveal_current();
@@ -701,5 +821,6 @@ impl Render for List {
                             .child(Scrollbar::vertical(&self.scroll)),
                     ),
             )
+            .children(self.menu(window))
     }
 }

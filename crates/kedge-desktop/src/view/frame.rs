@@ -8,8 +8,10 @@ use std::{
 use ahp_types::common::Uri;
 use gpui_kit::{
     AppContext as _, Bounds, ClipboardItem, Context, Entity, FocusHandle, InteractiveElement,
-    Subscription, Task, Window, WindowBounds, component::WindowExt as _,
+    Subscription, Task, Window, WindowBounds,
+    component::{WindowExt as _, notification::Notification},
 };
+use kedge_link::client::Failure;
 
 use super::{
     change_settings, commands,
@@ -24,6 +26,7 @@ use super::{
 use crate::{
     host::{self, News},
     key::{HostId, SessionKey},
+    link::Link,
     settings::{Settings, TextSize},
     store::{self, Loaded, Saved, State, Store},
     words,
@@ -260,7 +263,46 @@ impl Frame {
             Wanted::Start(folder) => self.start(folder.clone(), window, cx),
             Wanted::Leave => self.focus_pane(window, cx),
             Wanted::Look => self.save_soon(cx),
+            Wanted::Rename(key) => {
+                self.open(key.clone(), window, cx);
+                self.rename(window, cx);
+            }
+            Wanted::Archive(key, is_archived) => {
+                let (link, session) = self.link_to(key, cx);
+                let is_archived = *is_archived;
+                let done = async move { link.archive(&session, is_archived).await };
+                Self::try_to(done, window, cx);
+            }
+            Wanted::MarkRead(key, is_read) => {
+                self.stays_new = (!is_read).then_some(key.clone());
+                let (link, session) = self.link_to(key, cx);
+                let is_read = *is_read;
+                let done = async move { link.mark_read(&session, is_read).await };
+                Self::try_to(done, window, cx);
+            }
+            Wanted::Delete(key) => self.ask_to_delete(key.clone(), window, cx),
         }
+    }
+
+    fn link_to(&self, key: &SessionKey, cx: &Context<Self>) -> (Link, Uri) {
+        let host = self.hosts.read(cx).get(&key.host);
+        (host.link.clone(), key.session.clone())
+    }
+
+    /// Does something with a host, and shows the reason if it doesn't work.
+    fn try_to<F>(work: F, window: &mut Window, cx: &mut Context<Self>)
+    where
+        F: Future<Output = Result<(), Failure>> + Send + 'static,
+    {
+        let done = cx.background_spawn(work);
+        cx.spawn_in(window, async move |_, cx| {
+            if let Err(problem) = done.await {
+                let _ = cx.update(|window, cx| {
+                    window.push_notification(Notification::error(problem.to_string()), cx);
+                });
+            }
+        })
+        .detach();
     }
 
     fn focus_pane(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -598,7 +640,10 @@ impl Frame {
                 this.rename(window, cx);
             }))
             .on_action(cx.listener(|this, _: &commands::Delete, window, cx| {
-                this.delete(window, cx);
+                if let Some(pane) = this.pane() {
+                    let key = pane.read(cx).key.clone();
+                    this.ask_to_delete(key, window, cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &commands::Archive, _, cx| this.archive(cx)))
             .on_action(cx.listener(|this, _: &commands::MarkUnread, _, cx| this.mark_unread(cx)))

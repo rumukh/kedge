@@ -14,6 +14,7 @@ use gpui_kit::{
 use super::Frame;
 use crate::{
     key::SessionKey,
+    store::Store,
     view::{commands, look::Look as _, pane::Pane},
 };
 
@@ -89,11 +90,24 @@ impl Frame {
     }
 
     /// Asks first, because nobody can bring it back.
-    pub(super) fn delete(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(pane) = self.pane() else { return };
-        let (key, title, is_new) = {
-            let pane = pane.read(cx);
-            (pane.key.clone(), pane.title(cx), pane.is_new())
+    pub(super) fn ask_to_delete(
+        &mut self,
+        key: SessionKey,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let entry = self.hosts.read(cx).entry(&key);
+        let is_new = entry.is_none();
+        let title: SharedString = match entry {
+            Some(entry) => entry.title.clone().into(),
+            // It only exists here so far.
+            None => {
+                let mut panes = self.panes.iter().map(|pane| pane.read(cx));
+                let Some(pane) = panes.find(|pane| pane.key == key) else {
+                    return;
+                };
+                pane.title(cx)
+            }
         };
         let this = cx.weak_entity();
         window.open_alert_dialog(cx, move |dialog, _, _| {
@@ -123,14 +137,24 @@ impl Frame {
         let is_shown = self.pane().is_some_and(|pane| pane.read(cx).key == *key);
         let is_it = |pane: &mut Entity<Pane>| pane.read(cx).key == *key;
         let gone: Vec<_> = self.panes.extract_if(.., is_it).collect();
+        if gone.is_empty() {
+            self.drafts.retain(|saved| saved.session != *key);
+            if let Some(store) = cx.try_global::<Store>() {
+                store.remove_draft(key, &key.chat());
+            }
+            let (link, session) = self.link_to(key, cx);
+            Self::try_to(async move { link.delete(&session).await }, window, cx);
+        }
         for (index, pane) in gone.into_iter().enumerate() {
             pane.update(cx, |pane, cx| pane.delete(index == 0, cx));
         }
-        self.is_empty |= is_shown;
-        self.list.update(cx, |list, cx| list.set_current(None, cx));
         self.tell_unsent(cx);
         self.save_soon(cx);
-        window.focus(&self.focus, cx);
+        if is_shown {
+            self.is_empty = true;
+            self.list.update(cx, |list, cx| list.set_current(None, cx));
+            window.focus(&self.focus, cx);
+        }
         cx.notify();
     }
 }
