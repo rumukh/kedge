@@ -1,4 +1,4 @@
-//! The view without a window on the screen. GPUI's test platform stands in for Windows, but the
+//! The view without a window on the screen. GPUI's test platform stands in for the system, but the
 //! fonts are the real ones.
 
 use std::{
@@ -29,14 +29,46 @@ use crate::{
 };
 
 fn text_system() -> Arc<dyn PlatformTextSystem> {
-    static SYSTEM: LazyLock<Arc<dyn PlatformTextSystem>> = LazyLock::new(|| {
-        let platform = gpui_kit::platform::current_platform(false);
-        let system = platform.text_system();
-        // What it has made belongs to this thread, which may end before the others.
-        std::mem::forget(platform);
-        system
-    });
+    static SYSTEM: LazyLock<Arc<dyn PlatformTextSystem>> = LazyLock::new(find_text_system);
     SYSTEM.clone()
+}
+
+#[cfg(target_os = "macos")]
+fn find_text_system() -> Arc<dyn PlatformTextSystem> {
+    Arc::new(gpui_platform_apple::AppleTextSystem::new())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn find_text_system() -> Arc<dyn PlatformTextSystem> {
+    // On Windows, there's no text without a display.
+    let is_headless = !cfg!(windows);
+    let platform = gpui_kit::platform::current_platform(is_headless);
+    let system = platform.text_system();
+    // What it has made belongs to this thread, which may end before the others.
+    std::mem::forget(platform);
+    system
+}
+
+/// The key that does the same on this system.
+fn native(key: &str) -> String {
+    let Some(key_with_ctrl) = key
+        .strip_prefix("ctrl-")
+        .filter(|_| cfg!(target_os = "macos"))
+    else {
+        return key.to_owned();
+    };
+    let (shift, name) = match key_with_ctrl.strip_prefix("shift-") {
+        Some(name) => ("shift-", name),
+        None => ("", key_with_ctrl),
+    };
+    match name {
+        "home" => format!("cmd-{shift}up"),
+        "end" => format!("cmd-{shift}down"),
+        "left" | "right" | "up" | "down" | "backspace" | "delete" => format!("alt-{shift}{name}"),
+        "y" => "cmd-shift-z".to_owned(),
+        "insert" => key.to_owned(),
+        _ => format!("cmd-{shift}{name}"),
+    }
 }
 
 struct Test {
@@ -88,17 +120,19 @@ fn open(prompt: &str) -> Test {
 }
 
 impl Test {
+    /// With the names that the keys have on Windows.
     fn keys(&mut self, keys: &'static str) {
         for key in keys.split(' ') {
             self.hold(key);
-            let keystroke = Keystroke::parse(key).unwrap();
+            let system = self.cx.update(|_, cx| cx.platform_info().os);
+            let keystroke = Keystroke::parse_with_os(&native(key), system).unwrap();
             self.cx.simulate_event(KeyUpEvent { keystroke });
         }
     }
 
     /// Presses a key without releasing it.
     fn hold(&mut self, key: &str) {
-        self.cx.simulate_keystrokes(key);
+        self.cx.simulate_keystrokes(&native(key));
     }
 
     fn update<R>(
@@ -478,13 +512,13 @@ fn copy_and_paste_keeps_chips() {
 struct Slow(Rc<RefCell<Vec<oneshot::Sender<Option<Content>>>>>);
 
 impl System for Slow {
-    fn read(&self, _: &Window) -> oneshot::Receiver<Option<Content>> {
+    fn read(&self, _: &Window, _: &App) -> oneshot::Receiver<Option<Content>> {
         let (sender, receiver) = oneshot::channel();
         self.0.borrow_mut().push(sender);
         receiver
     }
 
-    fn write(&self, _: String, _: String, _: &Window) -> oneshot::Receiver<bool> {
+    fn write(&self, _: String, _: String, _: &Window, _: &App) -> oneshot::Receiver<bool> {
         answered(false)
     }
 }

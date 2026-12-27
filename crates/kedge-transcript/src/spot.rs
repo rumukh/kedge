@@ -30,7 +30,7 @@ pub fn spots(content: &Content) -> Vec<Spot> {
         Content::Older(Older::Failed(_)) => spots.push(Spot::LoadOlder),
         Content::Prompt(prompt) if prompt.fold.is_some() => spots.push(Spot::Toggle),
         Content::Line(line) if line.is_open.is_some() => spots = vec![Spot::Toggle],
-        Content::Detail(Detail::Fold(_)) => spots.push(Spot::Toggle),
+        Content::Detail(Detail::Fold(_) | Detail::Toggle { .. }) => spots.push(Spot::Toggle),
         // Whoever only presses Enter hasn't allowed anything.
         Content::Choice(choice) if choice.is_open() => {
             spots.extend((choice.known == Known::Failed).then_some(Spot::Load));

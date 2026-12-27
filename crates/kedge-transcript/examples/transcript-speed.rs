@@ -1,25 +1,17 @@
 //! Measures how long the transcript keeps the UI thread busy, with the fonts and the text shaping
-//! of Windows but without a visible window. What the graphics card and the screen need comes on
+//! of the system but without a visible window. What the graphics card and the screen need comes on
 //! top of that.
 //!
 //! ```sh
 //! cargo run --release -p kedge-transcript --example transcript-speed
 //! ```
 
-#[cfg(windows)]
 mod sample;
 
-#[cfg(not(windows))]
-fn main() {
-    eprintln!("This needs the text shaping of Windows.");
-}
-
-#[cfg(windows)]
 fn main() {
     speed::run();
 }
 
-#[cfg(windows)]
 mod speed {
     use std::{
         cell::RefCell,
@@ -124,7 +116,9 @@ mod speed {
 
     impl Stage {
         fn new() -> Self {
-            let text = platform::current_platform(false).text_system();
+            // On Windows, there's no text without a display.
+            let is_headless = !cfg!(windows);
+            let text = platform::current_platform(is_headless).text_system();
             let mut cx = HeadlessAppContext::with_platform(text, Arc::new(()), || Ok(None));
             cx.update(|cx| {
                 component::init(cx);

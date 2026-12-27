@@ -511,7 +511,7 @@ fn gap(before: &Row, row: &Row) -> Gap {
     match (&*before.content, &*row.content) {
         (Content::Line(_), Content::Line(_)) => Gap::Tiny,
         (Content::Prompt(_), _) => Gap::Large,
-        (_, Content::Note(note)) if note.tone == super::row::Tone::Border => Gap::Large,
+
         (_, Content::Block { .. }) if row.gap == Gap::Large => Gap::Large,
         _ => Gap::Medium,
     }

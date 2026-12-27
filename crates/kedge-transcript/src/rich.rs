@@ -7,7 +7,10 @@ use std::ops::Range;
 
 use kedge_highlight::{Kind, Span};
 
-use crate::link::{self, Link, Target};
+use crate::{
+    link::{self, Link, Target},
+    sentence::{self, Part},
+};
 
 /// Columns between the stops for tabs in code.
 const TAB: usize = 4;
@@ -22,6 +25,8 @@ pub struct Style {
     pub link: bool,
     /// Nobody has written this. Kedge says it, for example where a link really leads.
     pub added: bool,
+    /// The other way round: Kedge says the rest, and somebody else this.
+    pub quoted: bool,
     /// It's only there to give something else a style, such as `**`.
     pub quiet: bool,
     /// What it is in its programming language.
@@ -86,20 +91,26 @@ impl Rich {
         rich
     }
 
-    /// A sentence that Kedge has written, with code between backticks. Everything else is shown
-    /// as it is.
+    /// A sentence that Kedge has written, with code between backticks, and with the words of others
+    /// between quotation marks. Everything else is shown as it is.
     pub fn sentence(text: &str) -> Self {
         let mut writer = Writer::default();
-        let mut marks = text.match_indices('`').map(|(at, _)| at);
-        let mut at = 0;
-        while let (Some(start), Some(end)) = (marks.next(), marks.next()) {
-            writer.show(&text[at..start], at..start);
-            writer.open(start..start + 1, |style| style.code = true);
-            writer.show(&text[start + 1..end], start + 1..end);
-            writer.close(end..end + 1);
-            at = end + 1;
+        for (part, Range { start, end }) in sentence::parts(text) {
+            match part {
+                Part::Plain => writer.show(&text[start..end], start..end),
+                Part::Code => {
+                    writer.open(start..start + 1, |style| style.code = true);
+                    writer.show(&text[start + 1..end - 1], start + 1..end - 1);
+                    writer.close(end - 1..end);
+                }
+                // Its marks are a part of it.
+                Part::Quote => {
+                    writer.open(start..start, |style| style.quoted = true);
+                    writer.show(&text[start..end], start..end);
+                    writer.close(end..end);
+                }
+            }
         }
-        writer.show(&text[at..], at..text.len());
         writer.finish(text, 0..text.len())
     }
 
@@ -790,6 +801,19 @@ mod tests {
         assert!(rich.style_at(0).code && !rich.style_at(9).code);
         assert_eq!(rich.markdown(4..11), "`push` is");
         assert_eq!(Rich::sentence("a``b").text(), "ab");
+    }
+
+    /// The words of an author, up to the end of the quote, whatever is in there.
+    #[test]
+    fn quotes_in_sentences_look_different() {
+        let text = "It asks: \"Yes?'' Kedge says `so`. ''\", and `x`.";
+        let rich = Rich::sentence(text);
+        assert_eq!(rich.text(), text.replace("`x`", "x"));
+        let quoted = |at: &usize| rich.style_at(*at).quoted;
+        let quoted: Vec<usize> = (0..rich.text().len()).filter(quoted).collect();
+        let end = text.rfind('"').unwrap();
+        assert_eq!(quoted, (9..=end).collect::<Vec<_>>());
+        assert_eq!(rich.markdown(0..rich.text().len()), text);
     }
 
     #[test]
