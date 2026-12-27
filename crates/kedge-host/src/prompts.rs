@@ -14,7 +14,10 @@ use kedge_core::{
     id::PromptId,
     message::{Author, Part, UserMessage},
 };
-use kedge_link::files;
+use kedge_link::{
+    extension::{self, MessageExtra},
+    files,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
@@ -37,6 +40,17 @@ struct Extra {
     /// The fields of the AHP message that aren't anywhere else.
     #[serde(skip_serializing_if = "Map::is_empty")]
     message: Map<String, Value>,
+    /// Only the [import](kedge_import) writes this.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    from: Option<Sender>,
+}
+
+/// Who has written a prompt, if it wasn't the user.
+#[derive(Serialize, Deserialize)]
+struct Sender {
+    /// For example `agent` or `automation`.
+    kind: String,
+    name: Option<String>,
 }
 
 impl Extra {
@@ -84,6 +98,7 @@ pub fn read(
     let extra = Extra {
         id: names::is_special(name).then(|| name.to_owned()),
         message: fields,
+        from: None,
     };
     let extra = match extra.id.is_none() && extra.message.is_empty() {
         true => Value::Null,
@@ -204,7 +219,11 @@ pub fn name(id: PromptId, extra: &Value) -> String {
 
 /// The message as clients see it.
 pub fn show(message: &UserMessage, extra: &Value, model: Option<ModelSelection>) -> Message {
-    let mut fields = Extra::read(extra).message;
+    let Extra {
+        message: mut fields,
+        from,
+        ..
+    } = Extra::read(extra);
     let mut parts = message.parts.iter();
     let mut texts = Vec::new();
     if fields.contains_key("attachments") {
@@ -230,11 +249,18 @@ pub fn show(message: &UserMessage, extra: &Value, model: Option<ModelSelection>)
     }
     let text = texts.join("\n");
     fields.insert("text".into(), text.clone().into());
-    let origin = match message.author {
-        Author::User => json!({ "kind": "user" }),
-        Author::Kedge => json!({ "kind": "systemNotification" }),
+    let origin = match (message.author, &from) {
+        (Author::Kedge, _) => "systemNotification",
+        (Author::User, None) => "user",
+        (Author::User, Some(from)) if from.kind == "automation" => "automation",
+        (Author::User, Some(_)) => "agent",
     };
+    let origin = json!({ "kind": origin });
     fields.entry("origin").or_insert(origin);
+    if let Some(sender) = from.and_then(|from| from.name) {
+        let meta = extension::to_meta(&MessageExtra { sender });
+        fields.insert("_meta".into(), json!(meta));
+    }
     let shown = serde_json::from_value(fields.into());
     let mut shown: Message = shown.unwrap_or_else(|error| {
         tracing::warn!(%error, "couldn't read the details of a saved prompt");
@@ -425,5 +451,12 @@ mod tests {
 
         assert_eq!(shown.text, "a\nb");
         assert_eq!(shown.attachments.unwrap().len(), 1);
+
+        // An imported one can be from someone else.
+        let extra = json!({ "from": { "kind": "agent", "name": "Boss" } });
+        let shown = show(&message, &extra, None);
+        assert_eq!(shown.origin.kind, MessageKind::Agent);
+        let sender: Option<MessageExtra> = extension::from_meta(shown.meta.as_ref());
+        assert_eq!(sender.unwrap().sender, "Boss");
     }
 }

@@ -327,6 +327,19 @@ impl Hub {
         }
     }
 
+    /// The owner has just given everyone the same turns, from this one on, whatever they had before.
+    pub fn set_oldest_turn_for_all(&self, channel: &str, turn: &OldestTurn) {
+        // So that a state that's still being written doesn't change this.
+        let state = self.new_id();
+        let inner = &mut *self.lock();
+        if let Some(channel) = inner.channels.get_mut(channel) {
+            for oldest in channel.oldest.values_mut() {
+                let turn = Some(turn.clone());
+                *oldest = Oldest { state, turn };
+            }
+        }
+    }
+
     /// `None` if nobody knows it.
     pub fn oldest_turn(&self, id: ConnectionId, channel: &str) -> Option<Oldest> {
         self.lock().oldest_turn(id, channel).cloned()
@@ -378,6 +391,15 @@ impl Hub {
             inner.closed.clear();
         }
         inner.closed.insert(uri.to_owned());
+    }
+
+    /// The channels that somebody has subscribed to, or may come back to, and whose names start like
+    /// this.
+    pub fn channels_below(&self, start: &str) -> Vec<Uri> {
+        let inner = self.lock();
+        let channels = inner.channels.keys();
+        let below = channels.filter(|channel| channel.starts_with(start));
+        below.cloned().collect()
     }
 
     pub fn is_watched(&self, channel: &str) -> bool {

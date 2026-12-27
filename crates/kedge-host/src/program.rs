@@ -28,8 +28,10 @@ fn parts(place: &Place, store: &Store) -> Result<Parts, String> {
     // Everything in the folder except `scratch`, where agents may write.
     let own = [
         "blobs",
+        "branches",
         "copilot",
         "host.json",
+        "import",
         "index.db",
         "sessions",
         "settings.json",
@@ -45,6 +47,7 @@ fn parts(place: &Place, store: &Store) -> Result<Parts, String> {
         first_use: FIRST_USE,
         tools: tools.all().to_vec(),
         shell: tools.shell(),
+        copilot: kedge_import::home(),
         user_folders,
         protect: Box::new({
             let tools = tools.clone();

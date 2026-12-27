@@ -6,10 +6,10 @@
 use std::io;
 
 use ahp_types::state::Turn;
-use kedge_core::id::{PromptId, SessionId};
+use kedge_core::id::PromptId;
 use kedge_store::{Reader, StoreError};
 
-use crate::{names, show};
+use crate::{content::Talk, names, show};
 
 /// How much a page may have.
 #[derive(Clone, Copy, Debug)]
@@ -44,11 +44,47 @@ pub struct Page {
     pub has_older: bool,
 }
 
-/// The newest turns before this one. Blocks.
+impl Page {
+    /// Leads to the turns before these, if there are any.
+    pub fn cursor(&self) -> Option<String> {
+        let oldest = self.turns.first().filter(|_| self.has_older);
+        oldest.map(|turn| cursor(&turn.id))
+    }
+
+    /// Adds older turns until it has as many as other pages. Blocks.
+    pub fn fill(&mut self, reader: &Reader, talk: Talk) -> Result<(), StoreError> {
+        let limit = Limit {
+            turns: Limit::PAGE.turns.saturating_sub(self.turns.len()),
+            ..Limit::PAGE
+        };
+        let oldest = self.turns.first().filter(|_| self.has_older);
+        if let Some(oldest) = oldest
+            && limit.turns > 0
+        {
+            let mut older = page(reader, talk, Some(names::prompt_id(&oldest.id)), limit)?;
+            older.turns.append(&mut self.turns);
+            *self = older;
+        }
+        Ok(())
+    }
+}
+
+/// The newest turns, from this one on. If it isn't one of them, just the newest ones. Blocks.
+pub fn back_to(reader: &Reader, talk: Talk, oldest: Option<PromptId>) -> Result<Page, StoreError> {
+    let heads = reader.heads(None, LARGEST_BATCH)?;
+    let place = heads.iter().position(|head| Some(head.id) == oldest);
+    let limit = place.map_or(Limit::PAGE, |place| Limit {
+        turns: heads.len() - place,
+        bytes: usize::MAX,
+    });
+    page(reader, talk, None, limit)
+}
+
+/// The newest turns before this one, or the newest of all. Blocks.
 pub fn page(
     reader: &Reader,
-    session: SessionId,
-    before: PromptId,
+    talk: Talk,
+    before: Option<PromptId>,
     limit: Limit,
 ) -> Result<Page, StoreError> {
     let mut turns = Vec::new();
@@ -58,20 +94,20 @@ pub fn page(
     'page: loop {
         // Each has a whole prompt, so not all at once.
         let count = (limit.turns + 1 - turns.len()).min(LARGEST_BATCH);
-        let heads = reader.heads(Some(before), count)?;
+        let heads = reader.heads(before, count)?;
         for head in heads.iter().rev() {
             if turns.len() == limit.turns || size > limit.bytes {
                 has_older = true;
                 break 'page;
             }
             if let Some(turn) = reader.turn(head.id)? {
-                let turn = show::turn(session, &turn);
+                let turn = show::turn(talk, &turn);
                 size += weigh(&turn);
                 turns.push(turn);
             }
         }
         match heads.first() {
-            Some(oldest) => before = oldest.id,
+            Some(oldest) => before = Some(oldest.id),
             None => break,
         }
     }

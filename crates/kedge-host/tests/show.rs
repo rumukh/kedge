@@ -152,7 +152,7 @@ impl Conversation {
                 self.model.clone_from(&model.model);
             }
             let show = Show {
-                session: self.agent.session(),
+                talk: self.agent.session().into(),
                 chat: &self.chat,
                 model: &self.model,
                 now: self.now,
@@ -193,9 +193,9 @@ impl Conversation {
             }
             if self.agent.turn() == Some(id) {
                 read.items.extend(self.agent.unsaved_items());
-                active = Some(active_turn(session, &read));
+                active = Some(active_turn(session.into(), &read));
             } else {
-                turns.push(json!(turn(session, &read)));
+                turns.push(json!(turn(session.into(), &read)));
             }
         }
         (turns, active)

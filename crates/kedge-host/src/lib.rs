@@ -5,6 +5,8 @@
 //! owns what it's about:
 //!
 //! - [`session`]: one thread for each open session, with its agent. [`sessions`] knows them all.
+//! - [`imports`]: the sessions that other programs have recorded.
+//! - [`branches`]: the chats of sub-agents, which can only be read.
 //! - [`shared`]: the channels that belong to no session.
 //! - [`hub`]: who gets which message, in which order, and what a client has missed.
 //!
@@ -13,6 +15,7 @@
 //! A crash at any moment loses nothing that a client was told about, because agents save every
 //! step before anyone hears of it. When the host starts again, unfinished sessions go on.
 
+mod branches;
 mod catalogue;
 mod connection;
 mod content;
@@ -20,6 +23,7 @@ mod customizations;
 mod history;
 mod host;
 mod hub;
+mod imports;
 mod log;
 mod models;
 mod names;
@@ -58,6 +62,9 @@ pub struct Parts {
     pub shell: &'static str,
     /// Where the user's own instructions and skills are.
     pub user_folders: UserFolders,
+    /// The folder of GitHub Copilot's own programs. Their sessions are in the list, too. `None` if
+    /// there's none on this computer.
+    pub copilot: Option<PathBuf>,
     /// Called with [`UserFolders::files`] after each start of a turn, because the user may have
     /// linked other files by then. It may block for some milliseconds.
     pub protect: Protect,

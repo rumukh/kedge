@@ -1,12 +1,19 @@
 //! A session in a list, and what the host saves with it.
 
+use std::{collections::BTreeMap, path::Path};
+
 use ahp_types::{
+    common::Uri,
     notifications::PartialSessionSummary,
-    state::{Message, ProjectInfo, SessionChatSummary, SessionStatus, SessionSummary},
+    state::{
+        ChatState, ChatSummary, Message, ProjectInfo, SessionChatSummary, SessionLifecycle,
+        SessionState, SessionStatus, SessionSummary,
+    },
 };
 use kedge_core::agent::Status;
+use kedge_import::{COPILOT, Client, Found, Project, Source};
 use kedge_link::{
-    extension::{self, SessionExtra},
+    extension::{self, ImportClient, ImportExtra, SessionExtra},
     files,
 };
 use kedge_store::{Listed, SessionInfo};
@@ -15,7 +22,7 @@ use serde_json::json;
 
 use crate::{models::PROVIDER, names};
 
-/// The title of the only chat in a session. It never changes, because AHP can't tell the
+/// The title of the chat with the agent of a session. It never changes, because AHP can't tell the
 /// subscribers of a chat about a new title. Clients should show the one of the session.
 pub const CHAT_TITLE: &str = "Chat";
 
@@ -28,12 +35,17 @@ pub struct Marks {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     pub read: bool,
-    pub archived: bool,
+    /// `None` if the user hasn't said anything about that in Kedge.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub archived: Option<bool>,
     pub chat_read: bool,
     pub chat_archived: bool,
     /// A prompt that the user hasn't sent yet.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub draft: Option<Message>,
+    /// See [`project_of`]. `None` if that's the same as what the import says.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project: Option<Project>,
 }
 
 impl Marks {
@@ -41,12 +53,32 @@ impl Marks {
 
     pub fn of(info: &SessionInfo) -> Self {
         let marks = info.extra.get(Self::KEY).map(Self::deserialize);
-        marks.and_then(Result::ok).unwrap_or_default()
+        marks.and_then(Result::ok).unwrap_or_else(|| {
+            // What another program has recorded isn't news for the user.
+            let is_known = info.extra.contains_key(Source::KEY);
+            Self {
+                read: is_known,
+                chat_read: is_known,
+                ..Self::default()
+            }
+        })
     }
 
     pub fn to_json(&self) -> serde_json::Value {
         json!(self)
     }
+
+    /// If it's from another program, that one says it until the user goes on with it in Kedge.
+    pub fn is_archived(&self, info: &SessionInfo, source: Option<&Source>) -> bool {
+        self.archived.unwrap_or_else(|| {
+            source.is_some_and(|source| source.is_archived && !has_gone_on(info, source))
+        })
+    }
+}
+
+/// Whether the user has done something with an imported session since then.
+pub fn has_gone_on(info: &SessionInfo, source: &Source) -> bool {
+    info.changed > source.changed
 }
 
 pub fn name(info: &SessionInfo, marks: &Marks) -> String {
@@ -77,32 +109,39 @@ pub fn status(status: Status, read: bool, archived: bool) -> u32 {
     bits.bits()
 }
 
-pub fn project(info: &SessionInfo) -> ProjectInfo {
-    let name = info.folder.file_name().unwrap_or(info.folder.as_os_str());
-    ProjectInfo {
-        uri: files::uri(&info.folder),
-        display_name: name.to_string_lossy().into_owned(),
+/// What a session in this folder belongs to.
+pub fn project_of(folder: &Path) -> Project {
+    let name = folder.file_name().unwrap_or(folder.as_os_str());
+    Project {
+        folder: folder.to_owned(),
+        name: name.to_string_lossy().into_owned(),
     }
 }
 
-pub fn summary(info: &SessionInfo, marks: &Marks, activity: Option<String>) -> SessionSummary {
+fn project(info: &SessionInfo, marks: &Marks, source: Option<&Source>) -> Option<ProjectInfo> {
+    let imported = || source.and_then(|source| source.project.clone());
+    let project = marks.project.clone().or_else(imported);
+    let project = project.unwrap_or_else(|| project_of(&info.folder));
+    // Nobody may know where another program has worked.
+    let is_known = !project.folder.as_os_str().is_empty();
+    is_known.then(|| ProjectInfo {
+        uri: files::uri(&project.folder),
+        display_name: project.name,
+    })
+}
+
+/// `source` has to be what [`Source::of`] says about it.
+pub fn summary(
+    info: &SessionInfo,
+    marks: &Marks,
+    source: Option<&Source>,
+    activity: Option<String>,
+) -> SessionSummary {
     let name = name(info, marks);
     let chat = names::chat_uri(&name);
-    SessionSummary {
-        provider: PROVIDER.into(),
-        title: title(info),
-        status: status(info.status, marks.read, marks.archived),
-        activity,
-        origin: None,
-        project: Some(project(info)),
-        working_directories: Some(vec![files::uri(&info.folder)]),
-        annotations: None,
-        resource: names::session_uri(&name),
-        created_at: names::time(info.created),
-        modified_at: names::time(info.changed),
-        changes: None,
-        meta: None,
-        chats: Some(vec![SessionChatSummary {
+    let has_folder = !info.folder.as_os_str().is_empty();
+    let chats = || {
+        vec![SessionChatSummary {
             resource: chat.clone(),
             title: CHAT_TITLE.into(),
             origin: None,
@@ -110,22 +149,104 @@ pub fn summary(info: &SessionInfo, marks: &Marks, activity: Option<String>) -> S
             provider: None,
             status: Some(status(info.status, marks.chat_read, marks.chat_archived)),
             changes: None,
-        }]),
+        }]
+    };
+    let is_archived = marks.is_archived(info, source);
+    SessionSummary {
+        provider: PROVIDER.into(),
+        title: title(info),
+        status: status(info.status, marks.read, is_archived),
+        activity,
+        origin: None,
+        project: project(info, marks, source),
+        working_directories: has_folder.then(|| vec![files::uri(&info.folder)]),
+        annotations: None,
+        resource: names::session_uri(&name),
+        created_at: names::time(info.created),
+        modified_at: names::time(info.changed),
+        changes: None,
+        meta: source.and_then(|source| {
+            extension::to_meta(&SessionExtra {
+                import: Some(import(info, source)),
+                ..SessionExtra::default()
+            })
+        }),
+        // An imported session can have hundreds of them, one for each sub-agent. They're only in
+        // its state.
+        chats: source.is_none().then(chats),
         default_chat: Some(chat),
+    }
+}
+
+pub fn import(info: &SessionInfo, source: &Source) -> ImportExtra {
+    ImportExtra {
+        from: source.from.clone(),
+        client: client(source.client),
+        continued: has_gone_on(info, source),
+        is_coming: false,
+        problem: source.totals.missing(),
+    }
+}
+
+fn client(client: Client) -> ImportClient {
+    match client {
+        Client::Desktop => ImportClient::Desktop,
+        Client::Cli => ImportClient::Cli,
+        Client::Other => ImportClient::Other,
     }
 }
 
 pub fn listed(listed: &Listed) -> SessionSummary {
     let info = &listed.info;
-    let mut summary = summary(info, &Marks::of(info), None);
+    let source = Source::of(info);
+    let mut summary = summary(info, &Marks::of(info), source.as_ref(), None);
     if let Some(problem) = &listed.damaged {
         summary.status = SessionStatus::Error.bits();
         summary.meta = extension::to_meta(&SessionExtra {
             damaged: Some(problem.clone()),
+            import: source.map(|source| import(info, &source)),
             ..SessionExtra::default()
         });
     }
     summary
+}
+
+/// A session of another program that isn't in the store yet. `problem` says why the import didn't
+/// work.
+pub fn found(found: &Found, problem: Option<String>) -> SessionSummary {
+    let info = SessionInfo {
+        id: found.id,
+        title: match found.title.trim() {
+            "" => "Session from Copilot".into(),
+            title => title.into(),
+        },
+        folder: found.folder.clone(),
+        created: found.created,
+        changed: found.changed,
+        status: Status::Idle,
+        extra: BTreeMap::new(),
+    };
+    let marks = Marks {
+        read: true,
+        chat_read: true,
+        archived: Some(found.is_archived),
+        project: found.project.clone(),
+        ..Marks::default()
+    };
+    SessionSummary {
+        meta: extension::to_meta(&SessionExtra {
+            import: Some(ImportExtra {
+                from: COPILOT.into(),
+                client: client(found.client),
+                continued: false,
+                is_coming: true,
+                problem,
+            }),
+            ..SessionExtra::default()
+        }),
+        chats: None,
+        ..summary(&info, &marks, None, None)
+    }
 }
 
 /// What has changed in a list. The time alone isn't worth a message, because it changes with
@@ -139,6 +260,9 @@ pub fn changes(old: &SessionSummary, new: &SessionSummary) -> Option<PartialSess
         status: news(&old.status, &new.status),
         // Nothing stands for no change, so it takes an empty text to clear it.
         activity: news(&old.activity, &new.activity).map(Option::unwrap_or_default),
+        project: news(&old.project, &new.project).flatten(),
+        working_directories: news(&old.working_directories, &new.working_directories).flatten(),
+        meta: news(&old.meta, &new.meta).flatten(),
         chats: news(&old.chats, &new.chats).flatten(),
         ..PartialSessionSummary::default()
     };
@@ -147,4 +271,74 @@ pub fn changes(old: &SessionSummary, new: &SessionSummary) -> Option<PartialSess
     }
     changes.modified_at = Some(new.modified_at.clone());
     Some(changes)
+}
+
+/// The state of a session, as far as its place in the list says it.
+pub fn state(summary: &SessionSummary, chats: Vec<ChatSummary>) -> SessionState {
+    SessionState {
+        provider: PROVIDER.into(),
+        title: summary.title.clone(),
+        status: summary.status,
+        activity: None,
+        origin: None,
+        project: summary.project.clone(),
+        working_directories: summary.working_directories.clone(),
+        annotations: None,
+        lifecycle: SessionLifecycle::Ready,
+        creation_error: None,
+        server_tools: None,
+        active_clients: Vec::new(),
+        chats,
+        default_chat: summary.default_chat.clone(),
+        config: None,
+        customizations: None,
+        changesets: None,
+        input_needed: None,
+        meta: summary.meta.clone(),
+    }
+}
+
+/// A chat without any turns.
+pub fn chat(resource: Uri, title: &str, status: u32, modified_at: String) -> ChatState {
+    ChatState {
+        resource,
+        title: title.into(),
+        status,
+        activity: None,
+        modified_at,
+        changes: None,
+        origin: None,
+        movable: None,
+        interactivity: None,
+        provider: None,
+        working_directories: None,
+        changesets: None,
+        background_work: None,
+        canvases: None,
+        config: None,
+        turns: Vec::new(),
+        turns_next_cursor: None,
+        active_turn: None,
+        steering_message: None,
+        queued_messages: None,
+        draft: None,
+        meta: None,
+    }
+}
+
+/// A chat as it is in the state of its session.
+pub fn chat_summary(chat: &ChatState) -> ChatSummary {
+    ChatSummary {
+        resource: chat.resource.clone(),
+        title: chat.title.clone(),
+        status: chat.status,
+        activity: chat.activity.clone(),
+        modified_at: chat.modified_at.clone(),
+        changes: None,
+        origin: chat.origin.clone(),
+        movable: None,
+        interactivity: chat.interactivity,
+        provider: None,
+        working_directories: None,
+    }
 }
