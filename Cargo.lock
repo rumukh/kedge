@@ -4171,6 +4171,7 @@ dependencies = [
  "kedge-extension-messages",
  "kedge-store",
  "kedge-tools",
+ "memchr",
  "reqwest",
  "rusqlite",
  "serde",

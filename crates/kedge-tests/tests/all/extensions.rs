@@ -148,7 +148,7 @@ pub fn event_in(uri: &str, event: Done) -> PanelEvent {
         id: Uuid::now_v7(),
         channel: uri.into(),
         event,
-        confirmed: false,
+        confirmed: None,
     }
 }
 
@@ -636,7 +636,7 @@ fn command(talk: &Talk, command: &str, text: &str) -> RunCommand {
         extension: "toolbox".into(),
         command: command.into(),
         text: text.into(),
-        confirmed: false,
+        confirmed: None,
     }
 }
 
@@ -660,9 +660,10 @@ async fn users_run_commands_and_see_code_drawn() {
         "{problem}"
     );
     let sure = RunCommand {
-        confirmed: true,
+        confirmed: link::confirmation(&problem),
         ..command(&talk, "wipe", "")
     };
+    assert_eq!(sure.confirmed.as_ref().unwrap().version, 1);
     assert_eq!(
         run(&client, sure).await.unwrap().text.as_deref(),
         Some("Gone.")
@@ -755,7 +756,7 @@ async fn panels_follow_every_client_that_shows_them() {
     let problem = client.does(&main, click("reset")).await.unwrap_err();
     assert!(problem.to_string().contains("Really?"), "{problem}");
     let mut sure = event_in(&main, click("reset"));
-    sure.confirmed = true;
+    sure.confirmed = link::confirmation(&problem);
     client
         .ask_host::<Value>(link::PANEL_EVENT, sure)
         .await

@@ -1,6 +1,10 @@
 //! What the code of an extension can only do through the host: files, programs, the network.
 
-use std::{path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    path::{Component, Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
 
 use kedge_extension_messages::{Answer, FolderAccess, Needs, Want};
 use kedge_tools::{Access, Program, Reach};
@@ -29,6 +33,8 @@ pub struct Asking {
     pub needs: Arc<Needs>,
     /// The one of the session.
     pub folder: PathBuf,
+    /// This only finds out what the user is asked. Before they have answered, nothing may happen.
+    pub only_asks: bool,
     /// Whether it may change files and run programs: the folder is trusted, or the user has approved
     /// this call.
     pub may_change: bool,
@@ -36,6 +42,8 @@ pub struct Asking {
     pub is_confirmed: bool,
 }
 
+const ONLY_ASKS: &str = "`confirm` only says what the user is asked, and they haven't agreed yet. So \
+                         it can't use servers and programs or change files. `run` can do that.";
 const UNTRUSTED: &str = "This folder isn't trusted. So only a tool can do this here, after the \
                          user has approved the call.";
 
@@ -50,8 +58,13 @@ impl Asking {
                 "." => self.folder.clone(),
                 path => match path.strip_prefix('~') {
                     Some(rest) => {
-                        let home = std::env::home_dir().unwrap_or_default();
-                        home.join(rest.trim_start_matches('/'))
+                        let inside = Path::new(rest.trim_start_matches('/'));
+                        // Anything else could lead out of it.
+                        let is_name = |part| matches!(part, Component::Normal(_));
+                        match (std::env::home_dir(), inside.components().all(is_name)) {
+                            (Some(home), true) => home.join(inside),
+                            _ => continue,
+                        }
                     }
                     None => path.into(),
                 },
@@ -82,6 +95,9 @@ impl Outside {
     ) -> Result<serde_json::Value, String> {
         const STOPPED: &str = "This was stopped.";
         match want {
+            Want::Fetch { .. } | Want::WriteFile { .. } | Want::Run { .. } if asking.only_asks => {
+                Err(ONLY_ASKS.into())
+            }
             Want::Sleep { ms } => tokio::select! {
                 () = tokio::time::sleep(Duration::from_millis(ms)) => Ok(json!(null)),
                 () = cancel.cancelled() => Err(STOPPED.into()),

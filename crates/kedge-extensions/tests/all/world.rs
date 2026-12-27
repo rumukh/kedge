@@ -272,7 +272,8 @@ impl Session<'_> {
     pub async fn click(&self, panel: &str, id: &str) -> Result<(), String> {
         let event = Event::Click { id: id.into() };
         let extensions = &self.world.extensions;
-        extensions.event(&self.key(panel), event, false).await
+        let done = extensions.event(&self.key(panel), event, None).await;
+        done.map_err(|trouble| trouble.to_string())
     }
 
     /// What the user sees in a panel, and the problem with it if there's one.

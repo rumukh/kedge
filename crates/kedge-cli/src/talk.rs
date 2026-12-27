@@ -14,7 +14,7 @@ use std::{
 use ahp_types::state::{SessionStatus, Turn};
 use kedge_link::{
     client::Event,
-    extensions::{Changed, Event as InPanel, ExtensionChange, ExtensionsState},
+    extensions::{Changed, Confirmation, Event as InPanel, ExtensionChange, ExtensionsState},
     place::Place,
 };
 use rustyline::{ColorMode, Config, Editor, error::ReadlineError, history::DefaultHistory};
@@ -110,14 +110,14 @@ struct Chatting {
     /// The extensions that the user has heard of.
     extensions: ExtensionsState,
     /// What the user has to say yes to first.
-    unsure: Option<Unsure>,
+    unsure: Option<(Unsure, Confirmation)>,
     /// Something didn't work. For scripts.
     has_failed: bool,
     /// Somebody has deleted the session.
     is_gone: bool,
 }
 
-/// Something in an extension that can't be undone.
+/// Something in an extension that the user has to say yes to first.
 enum Unsure {
     Panel { panel: String, event: InPanel },
     Command { name: String, text: String },
@@ -595,17 +595,21 @@ impl Chatting {
                 let panel = panel.to_owned();
                 match read_action(action)? {
                     None => self.show_panel(&panel).await?,
-                    Some(event) => self.use_panel(panel, event, false).await?,
+                    Some(event) => self.use_panel(panel, event, None).await?,
                 }
             }
             "yes" => match unsure {
-                Some(Unsure::Panel { panel, event }) => self.use_panel(panel, event, true).await?,
-                Some(Unsure::Command { name, text }) => self.run_command(name, text, true).await?,
+                Some((Unsure::Panel { panel, event }, asked)) => {
+                    self.use_panel(panel, event, Some(asked)).await?;
+                }
+                Some((Unsure::Command { name, text }, asked)) => {
+                    self.run_command(name, text, Some(asked)).await?;
+                }
                 None => return Err("There's nothing to say yes to.".into()),
             },
             name if name.contains('.') => {
                 let (name, text) = (name.to_owned(), rest.to_owned());
-                self.run_command(name, text, false).await?;
+                self.run_command(name, text, None).await?;
             }
             "wait" => {
                 link.wait_for_import(talk).await?;
@@ -634,34 +638,50 @@ impl Chatting {
         Ok(())
     }
 
-    async fn use_panel(&mut self, panel: String, event: InPanel, is_sure: bool) -> Result<()> {
+    async fn use_panel(
+        &mut self,
+        panel: String,
+        event: InPanel,
+        confirmed: Option<Confirmation>,
+    ) -> Result<()> {
         let (link, talk) = (&mut self.link, &self.talk);
         extensions::open_panel(link, talk, &panel).await?;
-        let used = extensions::use_panel(link, talk, &panel, event.clone(), is_sure).await;
+        let used = extensions::use_panel(link, talk, &panel, event.clone(), confirmed).await;
         extensions::close_panel(link, talk, &panel);
         match used? {
             Ok(state) => {
                 let lines = extensions::describe_panel(&state);
                 self.note_all(lines.iter().map(String::as_str));
             }
-            Err(question) => self.ask_first(&question, Unsure::Panel { panel, event }),
+            Err(asked) => {
+                let question = extensions::asked_by(&panel, &asked);
+                self.ask_first(&question, (Unsure::Panel { panel, event }, asked));
+            }
         }
         Ok(())
     }
 
-    async fn run_command(&mut self, name: String, text: String, is_sure: bool) -> Result<()> {
+    async fn run_command(
+        &mut self,
+        name: String,
+        text: String,
+        confirmed: Option<Confirmation>,
+    ) -> Result<()> {
         let (link, talk) = (&mut self.link, &self.talk);
-        match extensions::run_command(link, talk, &name, &text, is_sure).await? {
+        match extensions::run_command(link, talk, &name, &text, confirmed).await? {
             Ok(done) => {
                 let done = done.unwrap_or_default();
                 self.note_all(done.lines());
             }
-            Err(question) => self.ask_first(&question, Unsure::Command { name, text }),
+            Err(asked) => {
+                let question = extensions::asked_by(&name, &asked);
+                self.ask_first(&question, (Unsure::Command { name, text }, asked));
+            }
         }
         Ok(())
     }
 
-    fn ask_first(&mut self, question: &str, unsure: Unsure) {
+    fn ask_first(&mut self, question: &str, unsure: (Unsure, Confirmation)) {
         self.console.note(&format!("{question} /yes goes on."));
         self.unsure = Some(unsure);
     }

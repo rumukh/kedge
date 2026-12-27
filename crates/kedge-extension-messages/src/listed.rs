@@ -89,6 +89,15 @@ pub struct ListedVersion {
     pub broken: Option<String>,
 }
 
+/// What the user has to say yes to before something happens. It's only about this version: another one
+/// can mean something else with the same words.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Confirmation {
+    pub version: u32,
+    pub question: String,
+}
+
 /// What the user sees of a panel.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]

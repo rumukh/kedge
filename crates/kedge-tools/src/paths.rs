@@ -68,6 +68,71 @@ pub fn target(path: &Path) -> io::Result<PathBuf> {
     Ok(target)
 }
 
+/// Whether a path leads to another computer or to a device, by itself or through a link. The
+/// computers that `known` paths are on don't count.
+///
+/// Windows contacts another computer as soon as anyone looks at such a path, and signs in there. So
+/// this finds out without following anything.
+#[cfg(windows)]
+pub fn leads_elsewhere(path: &Path, known: &[&Path]) -> bool {
+    let known = known.iter().filter_map(|path| computer(path));
+    let known: Vec<_> = known.filter(|name| !name.is_empty()).collect();
+    leads_past(path, &known, &|path| fs::read_link(path).ok(), 40)
+}
+
+/// Elsewhere, no path does that by itself.
+#[cfg(unix)]
+pub fn leads_elsewhere(_: &Path, _: &[&Path]) -> bool {
+    false
+}
+
+#[cfg(windows)]
+fn leads_past(
+    path: &Path,
+    known: &[String],
+    link: &dyn Fn(&Path) -> Option<PathBuf>,
+    links: usize,
+) -> bool {
+    // As Windows does it, `..` disappears before anything looks for links.
+    let Ok(path) = std::path::absolute(path) else {
+        return true;
+    };
+    if computer(&path).is_some_and(|name| !known.contains(&name)) {
+        return true;
+    }
+    let mut here = PathBuf::new();
+    let mut parts = path.components();
+    while let Some(part) = parts.next() {
+        let next = here.join(part);
+        if let Component::Normal(_) = part
+            && let Some(target) = link(&next)
+        {
+            let target = here.join(target).join(parts.as_path());
+            return links == 0 || leads_past(&target, known, link, links - 1);
+        }
+        here = next;
+    }
+    false
+}
+
+/// The computer that a path starts at, if it isn't this one. A device has an empty name.
+#[cfg(windows)]
+fn computer(path: &Path) -> Option<String> {
+    use std::path::Prefix;
+
+    let Some(Component::Prefix(prefix)) = path.components().next() else {
+        return None;
+    };
+    let lower = |name: &std::ffi::OsStr| name.to_string_lossy().to_lowercase();
+    match prefix.kind() {
+        Prefix::Disk(_) | Prefix::VerbatimDisk(_) => None,
+        Prefix::UNC(name, _) | Prefix::VerbatimUNC(name, _) => Some(lower(name)),
+        // A drive without a letter.
+        Prefix::Verbatim(name) if lower(name).starts_with("volume{") => None,
+        Prefix::Verbatim(_) | Prefix::DeviceNS(_) => Some(String::new()),
+    }
+}
+
 /// Whether a path is a folder or in it. Both have to be real, but parts that don't exist yet can be
 /// written in upper or lower case, and most systems don't care.
 pub fn is_in(path: &Path, folder: &Path) -> bool {
@@ -152,6 +217,52 @@ fn without_prefix(path: PathBuf) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn a_link_to_another_computer_is_never_followed() {
+        let link = |path: &Path| {
+            let to = match path.to_str()?.to_lowercase().as_str() {
+                r"c:\p\away" => r"\\server\share",
+                r"c:\p\verbatim" => r"\\?\UNC\server\share",
+                r"c:\p\further" => r"sub\..\away",
+                r"c:\p\near" => r"D:\data",
+                r"d:\data\back" => r"\p\away",
+                r"d:\p" => r"C:\p",
+                r"c:\p\circle" => r"C:\p\circle\x",
+                r"\\nas\work\out" => r"\\server\share",
+                r"c:\p\drive" => r"\\?\Volume{0198c2de-0000-7000-8000-000000000001}\",
+                _ => return None,
+            };
+            Some(PathBuf::from(to))
+        };
+        let known = ["nas".to_owned()];
+        let leads = |path: &str| leads_past(Path::new(path), &known, &link, 40);
+        for path in [
+            r"C:\p\away",
+            r"C:\p\AWAY\a.txt",
+            r"C:\p\verbatim\a.txt",
+            r"C:\p\further\a.txt",
+            r"C:\p\near\back\a.txt",
+            r"C:\p\circle",
+            r"\\nas\work\out\a.txt",
+            r"\\server\share\a.txt",
+        ] {
+            assert!(leads(path), "{path}");
+        }
+        for path in [
+            r"C:\p\a.txt",
+            r"C:\p\new\folder\a.txt",
+            r"C:\p\near\a.txt",
+            r"C:\p\away\..\a.txt",
+            r"C:\p\drive\a.txt",
+            r"\\nas\work\a.txt",
+            r"\\NAS\other\a.txt",
+            r"\\?\C:\p\a.txt",
+        ] {
+            assert!(!leads(path), "{path}");
+        }
+    }
 
     #[test]
     fn a_target_can_be_new() {

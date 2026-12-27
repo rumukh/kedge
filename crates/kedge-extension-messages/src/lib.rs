@@ -21,7 +21,7 @@ pub mod parts;
 mod question;
 mod words;
 
-pub use listed::{Author, Listed, ListedStatus, ListedVersion, PanelState, Setback};
+pub use listed::{Author, Confirmation, Listed, ListedStatus, ListedVersion, PanelState, Setback};
 pub use manifest::{
     CommandSpec, FolderAccess, FolderNeed, HookName, Manifest, Need, Needs, PanelSpec, Parameter,
     ParameterType, SecretNeed, Theme, ToolSpec, is_name,

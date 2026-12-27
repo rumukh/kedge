@@ -244,6 +244,27 @@ fn is_server(name: &str) -> bool {
     port.parse::<u16>().is_ok_and(|port| port > 0) && host.split('.').all(is_fine)
 }
 
+/// `~/notes` or `C:/notes`. The user reads this, so it can't be another folder than it looks like.
+fn is_folder(path: &str) -> bool {
+    let inside = match path.as_bytes() {
+        b"." | b"~" => return true,
+        [b'~', b'/', ..] | [b'/', b'/', ..] => &path[2..],
+        [letter, b':', b'/' | b'\\', ..] if letter.is_ascii_alphabetic() => &path[3..],
+        [b'/', ..] => &path[1..],
+        _ => return false,
+    };
+    // A drive in the middle would count instead of everything before it. Windows leaves out dots and
+    // spaces at the end of a name, so `...` would be the folder above it.
+    let is_name = |name: &str| {
+        !name.is_empty()
+            && !name.ends_with(['.', ' '])
+            && !name.contains(['`', '"', ':', '?', '*', '<', '>', '|'])
+            && !name.contains(is_tricky)
+    };
+    let inside = inside.strip_suffix(['/', '\\']).unwrap_or(inside);
+    inside.split(['/', '\\']).all(is_name) && path.chars().count() <= LONGEST_FOLDER
+}
+
 /// `ctrl-shift-t`. With neither `ctrl` nor `alt`, it would be in the way when somebody types. With
 /// both, too: on many keyboards, that's the key for further characters.
 fn is_key(key: &str) -> bool {
@@ -400,17 +421,7 @@ impl Check {
             });
         }
         for FolderNeed { path, .. } in &needs.folders {
-            let is_absolute = path.starts_with('/')
-                || matches!(path.as_bytes(), [letter, b':', b'/' | b'\\', ..] if letter.is_ascii_alphabetic());
-            let is_whole = path == "."
-                || path == "~"
-                || path.starts_with("~/")
-                || (is_absolute && path.len() > 3);
-            let is_fine = !path.contains(['`', '"'])
-                && !path.contains(is_tricky)
-                && path.chars().count() <= LONGEST_FOLDER
-                && !path.split(['/', '\\']).any(|part| part == "..");
-            self.that(is_whole && is_fine, || {
+            self.that(is_folder(path), || {
                 format!(
                     "`{path}` in `needs.folders` has to be `.` for the folder of the session, or a \
                      whole path such as `~/notes`."
@@ -681,6 +692,45 @@ mod tests {
             "ctrl-alt-t",
         ] {
             assert!(!is_key(key), "{key}");
+        }
+    }
+
+    #[test]
+    fn a_folder_is_what_it_looks_like() {
+        for path in [
+            ".",
+            "~",
+            "~/my notes/",
+            "~/.config",
+            "/srv/data",
+            "C:/notes",
+            r"D:\notes\2026",
+            "//nas/photos",
+        ] {
+            assert!(is_folder(path), "{path}");
+        }
+        for path in [
+            "",
+            "notes",
+            "~notes",
+            "~/",
+            "~/C:/",
+            "~/C:/notes",
+            "~//nas/photos",
+            r"~/\\nas\photos",
+            "~/...",
+            "~/notes/. /",
+            "~/a/../..",
+            "/",
+            "//",
+            "/./.",
+            "C:/",
+            "C:/.",
+            "C:notes",
+            "//?/C:/",
+            "//./C:/",
+        ] {
+            assert!(!is_folder(path), "{path}");
         }
     }
 

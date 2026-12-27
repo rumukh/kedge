@@ -23,7 +23,7 @@ use kedge_core::{
     tool::{CallCheck, Workplace},
 };
 use kedge_extensions::{
-    Extensions as All, News, PanelKey, Place, Programs, Published, Suggestion, called_tool,
+    Extensions as All, News, PanelKey, Place, Programs, Published, Suggestion, Trouble, called_tool,
 };
 use kedge_link::extensions::{
     self as link, AboutExtension, Author, ChangeExtension, ChangedTo, CommandDone, ExtensionChange,
@@ -189,7 +189,7 @@ impl kedge_extensions::Host for Outlet {
     ) -> BoxFuture<'static, Result<(), String>> {
         let (answer, sent) = oneshot::channel();
         if let Some(host) = self.host() {
-            let prompt = prompts::from_extension(extension, text);
+            let prompt = prompts::from_extension(extension, &text);
             let answer = Answer::Extension(answer);
             let job = Job::Prompt { prompt, answer };
             host.sessions.send(&host, session, job);
@@ -393,6 +393,18 @@ fn with_place(
     host.sessions.send(host, session, job);
 }
 
+/// If the user has to be asked first, the client gets what it has to send back.
+fn fault(trouble: Trouble) -> Fault {
+    let fault = Fault::internal(trouble.to_string());
+    match trouble {
+        Trouble::AskFirst(confirmation) => Fault {
+            data: Some(json!(confirmation)),
+            ..fault
+        },
+        _ => fault,
+    }
+}
+
 /// Does what a request wants, if it's about extensions. Returns false if it isn't.
 pub fn pass_on(
     host: &Arc<Host>,
@@ -433,7 +445,7 @@ pub fn pass_on(
             let begin = move || {
                 answer_once(&here, &mut reply, id, || {
                     let done = all.event(&key, event, confirmed);
-                    done.map(|done| done.map_err(Fault::internal)).boxed()
+                    done.map(|done| done.map_err(fault)).boxed()
                 });
             };
             match is_returning {
@@ -464,7 +476,7 @@ pub fn pass_on(
                         let done = all.run_command(&extension, &command, &text, &place, confirmed);
                         let done = done.map(|done| {
                             Ok(CommandDone {
-                                text: done.map_err(Fault::internal)?,
+                                text: done.map_err(fault)?,
                             })
                         });
                         done.boxed()
@@ -667,8 +679,10 @@ pub async fn consult(
                 Some(memory) => all.news(place.session, &memory.0.to_string()).await,
                 None => None,
             };
-            let text = news.as_ref().map(|news| news.text.clone());
-            notes.extend(text.map(|text| (NoteReason::News, note(text))));
+            let told = news
+                .as_ref()
+                .map(|news| (NoteReason::News, note(&news.text)));
+            notes.extend(told);
             (notes, news)
         }
         Matter::End { notes } => {
@@ -758,13 +772,14 @@ fn texts(parts: &[Part]) -> String {
 fn advice(extension: &str, text: &str) -> (NoteReason, UserMessage) {
     let text = shorten(text);
     let text = format!("The extension {extension} says:\n{text}");
-    (NoteReason::Advice, note(text))
+    (NoteReason::Advice, note(&text))
 }
 
-fn note(text: String) -> UserMessage {
+/// Kedge says this, but much of it are words of extensions.
+fn note(text: &str) -> UserMessage {
     UserMessage {
         author: By::Kedge,
-        parts: vec![Part::Text(text)],
+        parts: vec![Part::Text(prompts::without_notes(text))],
     }
 }
 

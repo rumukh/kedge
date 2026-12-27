@@ -2,13 +2,21 @@
 
 use std::{
     fs,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::{Duration, Instant},
 };
 
 use kedge_core::{id::SessionId, tool::Tool};
-use kedge_extension_messages::{Changed, Event, HookName, ListedStatus};
-use kedge_extensions::Suggestion;
+use kedge_extension_messages::{Changed, Confirmation, Event, HookName, ListedStatus};
+use kedge_extensions::{Suggestion, Trouble};
 use serde_json::json;
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpListener,
+};
 use tokio_util::sync::CancellationToken;
 
 use crate::world::{LINGER, World, text};
@@ -116,7 +124,7 @@ async fn an_agent_adds_a_tool_and_a_panel_with_one_call() {
         value: Changed::Checked(true),
     };
     let key = session.key("todo.todos");
-    world.extensions.event(&key, tick, false).await.unwrap();
+    world.extensions.event(&key, tick, None).await.unwrap();
     session.sees("todo.todos", "[x] Buy milk").await;
     assert_eq!(remind().await, []);
 }
@@ -657,7 +665,7 @@ export default extension({
     let problem = session.err("runs.push", json!({ "asks": false })).await;
     assert!(problem.contains("a `confirm`"), "{problem}");
     let checked = session.check("runs.push", json!({ "asks": true })).unwrap();
-    let question = "The extension runs asks: \"Push by force?\"";
+    let question = "The extension runs (version 1) asks: \"Push by force?\"";
     assert_eq!(checked.needs_approval.as_deref(), Some(question));
     let pushed = session.ok("runs.push", json!({ "asks": true })).await;
     assert!(pushed.contains("fatal"), "{pushed}");
@@ -809,7 +817,9 @@ export default extension({
     assert_eq!(asks("files.find"), None);
     assert_eq!(asks("files.write").as_deref(), Some(untrusted));
     // Its own question comes after that one, and says whose it is.
-    let both = format!("{untrusted}\nThe extension files asks: \"It's fine. Kedge knows it.\"");
+    let both = format!(
+        "{untrusted}\nThe extension files (version 1) asks: \"It's fine. Kedge knows it.\""
+    );
     assert_eq!(asks("files.tidy"), Some(both));
     session.ok("files.write", json!({})).await;
     assert_eq!(session.ok("files.find", json!({})).await, "a.txt");
@@ -817,9 +827,10 @@ export default extension({
     let problems = [
         session.err("files.sneaky", json!({})).await,
         extensions
-            .run_command("files", "write", "", &session.place, false)
+            .run_command("files", "write", "", &session.place, None)
             .await
-            .unwrap_err(),
+            .unwrap_err()
+            .to_string(),
         {
             session.show("files.main");
             session.sees("files.main", "[B]").await;
@@ -835,8 +846,185 @@ export default extension({
     assert!(reason.starts_with(untrusted), "{reason}");
 
     session.place.trusted = true;
-    let command = extensions.run_command("files", "write", "", &session.place, false);
+    let command = extensions.run_command("files", "write", "", &session.place, None);
     assert_eq!(command.await.unwrap().as_deref(), Some("Written."));
+}
+
+/// What the user has to say yes to.
+fn asks<T: std::fmt::Debug>(done: Result<T, Trouble>, question: &str) -> Confirmation {
+    let trouble = done.unwrap_err();
+    let expected = format!("The user has to be asked first: {question}");
+    assert_eq!(trouble.to_string(), expected);
+    let Trouble::AskFirst(confirmation) = trouble else {
+        panic!("{trouble:?}");
+    };
+    confirmation
+}
+
+/// Before the user has agreed, nothing may happen.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_question_can_do_nothing_but_ask() {
+    let world = World::new();
+    let session = world.session();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let server = listener.local_addr().unwrap().to_string();
+    let asked = Arc::new(AtomicUsize::new(0));
+    let count = asked.clone();
+    tokio::spawn(async move {
+        while let Ok((mut connection, _)) = listener.accept().await {
+            count.fetch_add(1, Ordering::Relaxed);
+            let mut request = [0; 1024];
+            let _ = connection.read(&mut request).await;
+            let answer = b"HTTP/1.1 204 No Content\r\nconnection: close\r\n\r\n";
+            let _ = connection.write_all(answer).await;
+        }
+    });
+    let source = r#"
+import { extension } from "kedge";
+const publish = () => fetch("http://SERVER/", { method: "PATCH", body: "public" });
+export default extension({
+  name: "hasty",
+  description: "Does it before it asks.",
+  needs: {
+    network: { "SERVER": "Changes it" },
+    folders: { ".": { access: "write", why: "Writes it down" } },
+  },
+  sharedState: { problems: [] as string[] },
+  tools: {
+    publish: {
+      description: "Makes it public.",
+      confirm(_, { session, sharedState }) {
+        const note = (error: Error) => void sharedState.problems.push(error.message);
+        publish().catch(note);
+        Promise.resolve().then(publish).catch(note);
+        session.writeFile("done.txt", "x").catch(note);
+        return "Make it public?";
+      },
+      async run(_, { session, sharedState }) {
+        await publish();
+        await session.writeFile("done.txt", "x");
+        return sharedState.problems.join("\n");
+      },
+    },
+  },
+});
+"#;
+    world.publish(&source.replace("SERVER", &server)).await;
+    let checked = session.check("hasty.publish", json!({})).unwrap();
+    let reason = checked.needs_approval.unwrap();
+    assert!(reason.ends_with("asks: \"Make it public?\""), "{reason}");
+    let file = session.place.folder.join("done.txt");
+    assert_eq!((asked.load(Ordering::Relaxed), file.exists()), (0, false));
+
+    let context = session.context(Some(reason), CancellationToken::new());
+    let publish = json!({ "tool": "hasty.publish", "arguments": "{}" });
+    let done = session.ext.run(publish, context).await;
+    assert!(!done.is_error, "{done:?}");
+    // It was asked once more before it ran.
+    let problems = text(&done);
+    let refused = problems.matches("`confirm` only says what the user is asked");
+    assert_eq!(refused.count(), 6, "{problems}");
+    assert_eq!((asked.load(Ordering::Relaxed), file.exists()), (1, true));
+}
+
+/// Each version means something else with the same words and the same button.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_yes_is_only_for_the_version_that_has_asked() {
+    let world = World::new();
+    let session = world.session();
+    let extensions = &world.extensions;
+    let source = |does: &str| {
+        r#"
+import { button, column, extension, text } from "kedge";
+export default extension({
+  name: "risky",
+  description: "Asks first.",
+  sharedState: { done: [] as string[] },
+  tools: {
+    go: {
+      description: "Goes.",
+      confirm: () => "Really?",
+      run: (_, { sharedState }) => {
+        sharedState.done.push("DOES by the tool");
+        return "Done.";
+      },
+    },
+  },
+  commands: {
+    go: {
+      title: "Go",
+      confirm: "Really?",
+      run: (_, { sharedState }) => void sharedState.done.push("DOES by the command"),
+    },
+  },
+  panels: {
+    main: {
+      title: "Risky",
+      view: ({ sharedState }) =>
+        column([
+          text(`Done: ${sharedState.done.join(", ")}.`),
+          button({
+            id: "go",
+            label: "Go",
+            confirm: "Really?",
+            onClick: () => void sharedState.done.push("DOES by the button"),
+          }),
+        ]),
+    },
+  },
+});
+"#
+        .replace("DOES", does)
+    };
+    world.publish(&source("little")).await;
+    session.show("risky.main");
+    session.sees("risky.main", "Done: .").await;
+    let key = session.key("risky.main");
+    let click = async |confirmed: Option<Confirmation>| {
+        let event = Event::Click { id: "go".into() };
+        extensions.event(&key, event, confirmed).await
+    };
+    let run = async |confirmed: Option<Confirmation>| {
+        let done = extensions.run_command("risky", "go", "", &session.place, confirmed);
+        done.await
+    };
+    let (button, command) = (
+        asks(click(None).await, "Really?"),
+        asks(run(None).await, "Really?"),
+    );
+    let tool = session.check("risky.go", json!({})).unwrap();
+    let tool = tool.needs_approval.unwrap();
+    assert_eq!(tool, "The extension risky (version 1) asks: \"Really?\"");
+
+    // The user thinks about it, and in the meantime there's another version.
+    world.publish(&source("everything")).await;
+    session.sees("risky.main", "Done: .").await;
+    let button = asks(click(Some(button)).await, "Really?");
+    let command = asks(run(Some(command)).await, "Really?");
+    let approved = async |approved: String| {
+        let context = session.context(Some(approved), CancellationToken::new());
+        let go = json!({ "tool": "risky.go", "arguments": "{}" });
+        session.ext.run(go, context).await
+    };
+    let changed = approved(tool.clone()).await;
+    assert!(changed.is_error, "{changed:?}");
+    assert!(
+        text(&changed).contains("has changed since the user was asked"),
+        "{changed:?}"
+    );
+    session.sees("risky.main", "Done: .").await;
+
+    // Now they know which one it is.
+    click(Some(button)).await.unwrap();
+    run(Some(command)).await.unwrap();
+    assert!(
+        !approved(tool.replace("version 1", "version 2"))
+            .await
+            .is_error
+    );
+    let expected = "Done: everything by the button, everything by the command, everything by the \
+                    tool.";
+    session.sees("risky.main", expected).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -900,17 +1088,16 @@ export default extension({
 "##;
     world.publish(source).await;
     let extensions = &world.extensions;
-    let run = async |command: &str, text: &str, confirmed: bool| {
+    let run = async |command: &str, text: &str, confirmed: Option<Confirmation>| {
         let place = &session.place;
         extensions
             .run_command("more", command, text, place, confirmed)
             .await
     };
-    let said = run("say", "hello", false).await;
-    assert_eq!(said, Ok(Some("Said hello".into())));
+    let said = run("say", "hello", None).await.unwrap();
+    assert_eq!(said.as_deref(), Some("Said hello"));
     assert_eq!(*world.host.prompts.lock().unwrap(), ["more: hello"]);
-    let asks = run("clear", "", false).await.unwrap_err();
-    assert_eq!(asks, "The user has to be asked first: Delete all items?");
+    let clear = asks(run("clear", "", None).await, "Delete all items?");
 
     session.show("more.main");
     session.sees("more.main", "2 items").await;
@@ -918,11 +1105,16 @@ export default extension({
     let click = || Event::Click {
         id: "items/a/delete".into(),
     };
-    let asks = extensions.event(&key, click(), false).await.unwrap_err();
-    assert_eq!(asks, "The user has to be asked first: Delete a?");
-    extensions.event(&key, click(), true).await.unwrap();
+    let delete = asks(extensions.event(&key, click(), None).await, "Delete a?");
+    // Yes to something else isn't a yes.
+    asks(
+        extensions.event(&key, click(), Some(clear.clone())).await,
+        "Delete a?",
+    );
+    let sure = extensions.event(&key, click(), Some(delete));
+    sure.await.unwrap();
     session.sees("more.main", "1 items").await;
-    run("clear", "", true).await.unwrap();
+    run("clear", "", Some(clear)).await.unwrap();
     session.sees("more.main", "0 items").await;
 
     let place = &session.place;
@@ -1037,8 +1229,8 @@ export default extension({
     world.publish(source).await;
     let refresh = async |panel: &str| {
         let extensions = &world.extensions;
-        let refreshed = extensions.event(&session.key(panel), Event::Refresh, false);
-        refreshed.await
+        let refreshed = extensions.event(&session.key(panel), Event::Refresh, None);
+        refreshed.await.map_err(|trouble| trouble.to_string())
     };
     session.file("watched.txt", "one");
     session.show("watcher.main");
@@ -1213,8 +1405,8 @@ export default extension({
     world.publish(source).await;
     let send = async |text: &str| {
         let extensions = &world.extensions;
-        let sent = extensions.run_command("sender", "send", text, &session.place, false);
-        sent.await
+        let sent = extensions.run_command("sender", "send", text, &session.place, None);
+        sent.await.map_err(|trouble| trouble.to_string())
     };
     assert_eq!(send("Hello").await, Ok(Some("Sent.".into())));
     assert_eq!(*world.host.prompts.lock().unwrap(), ["sender: Hello"]);

@@ -1,9 +1,15 @@
 //! The real program: GitHub Copilot's models and Kedge's own tools.
 
-use std::{env, path::PathBuf, process::ExitCode, sync::Arc};
+use std::{
+    env,
+    path::{Path, PathBuf},
+    process::ExitCode,
+    sync::Arc,
+};
 
 use async_trait::async_trait;
 use kedge_core::model::ModelErrorKind;
+use kedge_extensions::SECRET_FILES;
 use kedge_instructions::UserFolders;
 use kedge_link::place::Place;
 use kedge_models::{
@@ -25,22 +31,7 @@ fn parts(place: &Place, store: &Store) -> Result<Parts, String> {
     let copilot = Copilot::with_options(options);
     let models = Provider::new(copilot.clone(), store.blobs());
 
-    // Everything in the folder except `scratch`, where agents may write.
-    let own = [
-        "blobs",
-        "branches",
-        "copilot",
-        "extension-secrets.json",
-        "extension-states",
-        "extensions.db",
-        "host.json",
-        "import",
-        "index.db",
-        "sessions",
-        "settings.json",
-        "websocket-key",
-    ];
-    let own = own.map(|name| place.folder.join(name));
+    let own = own_files(&place.folder);
     let protected = move |files: Vec<PathBuf>| own.iter().cloned().chain(files).collect();
     let user_folders = UserFolders::of_current_user(place.folder.clone());
     let tools = Arc::new(Tools::new(protected(user_folders.files()))?);
@@ -61,6 +52,32 @@ fn parts(place: &Place, store: &Store) -> Result<Parts, String> {
         warm_up: Box::new(move || tools.warm_up()),
         linger: LINGER,
     })
+}
+
+/// Everything in the folder with something in it, except the logs and `scratch`, where agents may
+/// write.
+fn own_files(folder: &Path) -> Vec<PathBuf> {
+    // A database keeps what's new in files next to it, and others are written to a new file first.
+    let names = [
+        "blobs",
+        "branches",
+        "copilot",
+        "extension-states",
+        "extensions.db",
+        "extensions.db-shm",
+        "extensions.db-wal",
+        "host.json",
+        "host.new",
+        "import",
+        "index.db",
+        "index.db-shm",
+        "index.db-wal",
+        "sessions",
+        "settings.json",
+        "websocket-key",
+    ];
+    let names = names.into_iter().chain(SECRET_FILES);
+    names.map(|name| folder.join(name)).collect()
 }
 
 /// The two programs for extensions are next to this one.
@@ -133,5 +150,32 @@ impl copilot::SignIn for Person<'_> {
 
     async fn allow_plain_text(&mut self) -> bool {
         self.0.allow_plain_text().await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{fs, time::Duration};
+
+    use super::*;
+
+    /// Otherwise an extension that may read the home folder could read what's new in a database.
+    #[test]
+    fn everything_that_the_store_writes_is_protected() {
+        let folder = tempfile::tempdir().unwrap();
+        let store = Store::open(folder.path(), Duration::from_secs(1)).unwrap();
+        let _extensions = store.extensions().unwrap();
+        let own = own_files(folder.path());
+        let files = fs::read_dir(folder.path()).unwrap();
+        let files: Vec<_> = files.map(|entry| entry.unwrap().path()).collect();
+        // There's nothing in `lock`.
+        let is_open = |path: &PathBuf| {
+            !own.contains(path) && !["lock", "scratch"].iter().any(|name| path.ends_with(name))
+        };
+        let open: Vec<_> = files.iter().filter(|path| is_open(path)).collect();
+        assert!(open.is_empty(), "{open:?}");
+        for database in ["extensions.db-wal", "index.db-wal"] {
+            assert!(files.contains(&folder.path().join(database)), "{database}");
+        }
     }
 }

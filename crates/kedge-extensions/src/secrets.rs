@@ -7,7 +7,7 @@ use std::{
     collections::BTreeMap,
     fs::{self, OpenOptions},
     io::{self, Write},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Mutex, MutexGuard, PoisonError},
 };
 
@@ -18,8 +18,13 @@ use serde::{Deserialize, Serialize};
 #[cfg_attr(unix, path = "secrets/unix.rs")]
 mod platform;
 
+/// The file with them, and the one that it's written to first. Nobody else may read these.
+pub const FILES: [&str; 2] = ["extension-secrets.json", "extension-secrets.new"];
+
 pub struct Secrets {
     file: PathBuf,
+    /// It takes the place of `file` once it's complete.
+    unfinished: PathBuf,
     lock: Mutex<()>,
 }
 
@@ -33,9 +38,13 @@ struct Secret {
 }
 
 impl Secrets {
-    pub fn new(file: PathBuf) -> Self {
+    pub fn new(folder: &Path) -> Self {
+        let [file, unfinished] = FILES.map(|name| folder.join(name));
+        // From a crash.
+        let _ = fs::remove_file(&unfinished);
         Self {
             file,
+            unfinished,
             lock: Mutex::default(),
         }
     }
@@ -53,17 +62,22 @@ impl Secrets {
     }
 
     fn write(&self, saved: &Saved) -> io::Result<()> {
-        let new = self.file.with_extension("new");
-        // It could be from a crash, with other permissions.
-        let _ = fs::remove_file(&new);
+        let new = &self.unfinished;
+        // It could still be there, with other permissions.
+        let _ = fs::remove_file(new);
         let mut options = OpenOptions::new();
         options.write(true).create_new(true);
         platform::only_for_the_user(&mut options);
-        let mut file = options.open(&new)?;
-        file.write_all(&serde_json::to_vec(saved)?)?;
-        file.sync_all()?;
-        drop(file);
-        fs::rename(&new, &self.file)
+        let write = || {
+            let mut file = options.open(new)?;
+            file.write_all(&serde_json::to_vec(saved)?)?;
+            file.sync_all()?;
+            drop(file);
+            fs::rename(new, &self.file)
+        };
+        write().inspect_err(|_| {
+            let _ = fs::remove_file(new);
+        })
     }
 
     /// The names of those that there are for this extension and their servers.
@@ -131,14 +145,14 @@ mod tests {
     #[test]
     fn a_secret_is_for_one_extension_and_one_server() {
         let folder = tempfile::tempdir().unwrap();
-        let file = folder.path().join("secrets.json");
-        let secrets = Secrets::new(file.clone());
+        let [file, unfinished] = FILES.map(|name| folder.path().join(name));
+        let secrets = Secrets::new(folder.path());
         assert_eq!(secrets.get("a", "KEY", "a.example").unwrap(), None);
         let set = |name, value| secrets.set("a", name, "a.example", value).unwrap();
         set("KEY", Some("a synthetic value"));
         set("OTHER", Some("another one"));
 
-        let secrets = Secrets::new(file.clone());
+        let secrets = Secrets::new(folder.path());
         let get = |extension, name, server| secrets.get(extension, name, server).unwrap();
         assert_eq!(get("a", "KEY", "a.example").unwrap(), "a synthetic value");
         assert_eq!(get("a", "KEY", "b.example"), None);
@@ -159,5 +173,14 @@ mod tests {
         assert_eq!(get("a", "KEY", "a.example"), None);
         secrets.remove("a").unwrap();
         assert_eq!(secrets.names("a"), []);
+
+        // Nothing stays behind if it can't be saved, or after a crash.
+        fs::remove_file(&file).unwrap();
+        fs::create_dir(&file).unwrap();
+        assert!(secrets.write(&Saved::default()).is_err());
+        assert!(!unfinished.exists());
+        fs::write(&unfinished, "half of it").unwrap();
+        Secrets::new(folder.path());
+        assert!(!unfinished.exists());
     }
 }

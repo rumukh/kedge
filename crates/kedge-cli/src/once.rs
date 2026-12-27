@@ -19,7 +19,7 @@ use uuid::Uuid;
 
 use crate::{
     args::{Command, ExtensionCommand, How, Origin, QueueChange},
-    extensions,
+    extensions::{self, asked_by},
     link::{Link, Result, Talk},
     screen::{self, Page, Script, Silent, has_user, print},
     transcript::{Input, Progress, Question, Screen, question, show_turn},
@@ -382,15 +382,16 @@ async fn extension_command(
             let talk = work::find_session(link, &session).await?;
             let mut state = extensions::open_panel(link, &talk, &panel).await?;
             if let Some(event) = extensions::event_of(&action)? {
-                let used = extensions::use_panel(link, &talk, &panel, event.clone(), yes);
-                state = match used.await? {
-                    Ok(state) => state,
-                    Err(question) => {
-                        if !may_go_on(&question, json).await? {
-                            return Ok(NEEDS_APPROVAL);
+                let mut confirmed = None;
+                state = loop {
+                    let event = event.clone();
+                    let used = extensions::use_panel(link, &talk, &panel, event, confirmed);
+                    match used.await? {
+                        Ok(state) => break state,
+                        Err(asked) if yes || may_go_on(&asked_by(&panel, &asked), json).await? => {
+                            confirmed = Some(asked);
                         }
-                        let used = extensions::use_panel(link, &talk, &panel, event, true);
-                        used.await?.unwrap_or(state)
+                        Err(_) => return Ok(NEEDS_APPROVAL),
                     }
                 };
             }
@@ -407,14 +408,15 @@ async fn extension_command(
         } => {
             let talk = work::find_session(link, &session).await?;
             let text = text.join(" ");
-            let done = match extensions::run_command(link, &talk, &command, &text, yes).await? {
-                Ok(done) => done,
-                Err(question) => {
-                    if !may_go_on(&question, json).await? {
-                        return Ok(NEEDS_APPROVAL);
+            let mut confirmed = None;
+            let done = loop {
+                let done = extensions::run_command(link, &talk, &command, &text, confirmed);
+                match done.await? {
+                    Ok(done) => break done,
+                    Err(asked) if yes || may_go_on(&asked_by(&command, &asked), json).await? => {
+                        confirmed = Some(asked);
                     }
-                    let done = extensions::run_command(link, &talk, &command, &text, true);
-                    done.await?.unwrap_or_default()
+                    Err(_) => return Ok(NEEDS_APPROVAL),
                 }
             };
             match json {

@@ -20,13 +20,15 @@ use std::collections::BTreeMap;
 
 use ahp_types::{actions::StateAction, common::Uri};
 pub use kedge_extension_messages::{
-    Author, Changed, CommandSpec, Event, HookName, Listed, ListedStatus, ListedVersion, Manifest,
-    PanelSpec, PanelState, Privilege, PrivilegeKind, Question, Setback, Theme, ToolSpec, is_name,
-    other_reasons, parts, quoted,
+    Author, Changed, CommandSpec, Confirmation, Event, HookName, Listed, ListedStatus,
+    ListedVersion, Manifest, PanelSpec, PanelState, Privilege, PrivilegeKind, Question, Setback,
+    Theme, ToolSpec, is_name, other_reasons, parts, quoted,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json, value::RawValue};
 use uuid::Uuid;
+
+use crate::client::Failure;
 
 /// The channel with all extensions. Its state is [`ExtensionsState`], and its actions are
 /// [`EXTENSIONS_CHANGED`] and [`EXTENSION_SUGGESTED`].
@@ -194,9 +196,19 @@ pub struct PanelEvent {
     pub id: Uuid,
     pub channel: Uri,
     pub event: Event,
-    /// The user has said yes to what the button asks in `confirm`.
-    #[serde(default)]
-    pub confirmed: bool,
+    /// What the user has said yes to. If something has to be asked first, the answer is an error that
+    /// says [what](confirmation). Then the client sends the same again with this and another ID. If
+    /// the panel or the extension has changed in the meantime, the user is asked once more.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirmed: Option<Confirmation>,
+}
+
+/// What the user has to be asked before they get what they want.
+pub fn confirmation(failure: &Failure) -> Option<Confirmation> {
+    match failure {
+        Failure::Refused(error) => serde_json::from_value(error.data.clone()?).ok(),
+        _ => None,
+    }
 }
 
 /// A request with [`RunCommand`] to the channel of a session. The result is a [`CommandDone`].
@@ -213,9 +225,9 @@ pub struct RunCommand {
     /// What the user has written after the name.
     #[serde(default)]
     pub text: String,
-    /// The user has said yes to what the command asks in `confirm`.
-    #[serde(default)]
-    pub confirmed: bool,
+    /// See [`PanelEvent::confirmed`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirmed: Option<Confirmation>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

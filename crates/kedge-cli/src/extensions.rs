@@ -5,10 +5,10 @@ use std::{fs, path::Path};
 use kedge_link::{
     client::Event as Happened,
     extensions::{
-        self, AboutExtension, ChangeExtension, Changed, ChangedTo, CommandDone, EXTENSIONS, Event,
-        ExtensionChange, ExtensionLog, ExtensionSource, ExtensionVersions, ExtensionsState, Listed,
-        ListedStatus, ListedVersion, Panel, PanelEvent, PanelState, PublishExtension,
-        PublishResult, Question, RunCommand, SetSecret, Suggested, ToolSpec,
+        self, AboutExtension, ChangeExtension, Changed, ChangedTo, CommandDone, Confirmation,
+        EXTENSIONS, Event, ExtensionChange, ExtensionLog, ExtensionSource, ExtensionVersions,
+        ExtensionsState, Listed, ListedStatus, ListedVersion, Panel, PanelEvent, PanelState,
+        PublishExtension, PublishResult, Question, RunCommand, SetSecret, Suggested, ToolSpec,
         parts::{self, Part},
     },
 };
@@ -18,7 +18,7 @@ use uuid::Uuid;
 
 use crate::{
     args::PanelAction,
-    link::{Link, Result, Talk},
+    link::{Link, OrAsk, Result, Talk},
     work::{ago_since, only_for_users},
 };
 
@@ -392,7 +392,7 @@ pub async fn open_panel(link: &mut Link, talk: &Talk, name: &str) -> Result<Pane
         id: Uuid::now_v7(),
         channel: uri.clone(),
         event: Event::Refresh,
-        confirmed: false,
+        confirmed: None,
     };
     let loaded = link.request::<Value>(extensions::PANEL_EVENT, params).await;
     let mut state = link.mirror().panels.get(&uri).cloned().unwrap_or(state);
@@ -421,42 +421,36 @@ pub fn describe_panel(state: &PanelState) -> Vec<String> {
     lines
 }
 
-/// The user has to see whose words these are.
-fn asked_by(extension: &str, question: &str) -> String {
-    format!("{extension} asks: {}", extensions::quoted(question))
+/// The question of a panel or a command such as `todo.clear`. The user has to see whose words these
+/// are.
+pub fn asked_by(name: &str, asked: &Confirmation) -> String {
+    let extension = name.split('.').next().unwrap_or(name);
+    format!("{extension} asks: {}", extensions::quoted(&asked.question))
 }
 
 /// Does what the user would do with a mouse and a keyboard. Returns the panel after that.
 ///
-/// `is_confirmed` says that they have said yes to what the button asks. If it's missing, `Err` has
-/// the question.
+/// `confirmed` is what they have said yes to.
 pub async fn use_panel(
     link: &mut Link,
     talk: &Talk,
     name: &str,
     event: Event,
-    is_confirmed: bool,
-) -> Result<std::result::Result<PanelState, String>> {
+    confirmed: Option<Confirmation>,
+) -> Result<OrAsk<PanelState>> {
     only_for_users()?;
     let uri = panel_uri(talk, name)?;
-    let shown = link.mirror().panels.get(&uri).and_then(read_part);
-    if let (Event::Click { id }, Some(part)) = (&event, &shown)
-        && let Some(question) = part.question_of(id).filter(|_| !is_confirmed)
-    {
-        let (extension, _) = split(name)?;
-        return Ok(Err(asked_by(extension, question)));
-    }
     let params = PanelEvent {
         id: Uuid::now_v7(),
         channel: uri.clone(),
         event,
-        confirmed: is_confirmed,
+        confirmed,
     };
-    link.request::<Value>(extensions::PANEL_EVENT, params)
-        .await?;
+    let done = link.request_or_ask::<Value>(extensions::PANEL_EVENT, params);
+    let done = done.await?;
     // Everything that follows from it has arrived before the answer.
     let state = link.mirror().panels.get(&uri).cloned();
-    Ok(Ok(state.unwrap_or_default()))
+    Ok(done.map(|_| state.unwrap_or_default()))
 }
 
 /// Runs a command such as `todo.clear`. The same goes for the question as in [`use_panel`].
@@ -465,25 +459,21 @@ pub async fn run_command(
     talk: &Talk,
     name: &str,
     text: &str,
-    is_confirmed: bool,
-) -> Result<std::result::Result<Option<String>, String>> {
+    confirmed: Option<Confirmation>,
+) -> Result<OrAsk<Option<String>>> {
     only_for_users()?;
     let (extension, command) = split(name)?;
     let listed = find(link, extension).await?;
     let mut commands = listed.manifest.commands.iter();
-    let spec = commands.find(|spec| spec.name == command);
-    let spec = spec.ok_or_else(|| {
+    if !commands.any(|spec| spec.name == command) {
         let commands = listed.manifest.commands.iter();
         let names: Vec<String> = commands
             .map(|it| format!("{extension}.{}", it.name))
             .collect();
-        match names.is_empty() {
+        return Err(match names.is_empty() {
             true => format!("{extension} has no commands."),
             false => format!("There's no command {name}. There is: {}.", names.join(", ")),
-        }
-    })?;
-    if let Some(question) = spec.confirm.as_ref().filter(|_| !is_confirmed) {
-        return Ok(Err(asked_by(extension, question)));
+        });
     }
     let params = RunCommand {
         id: Uuid::now_v7(),
@@ -491,10 +481,10 @@ pub async fn run_command(
         extension: extension.to_owned(),
         command: command.to_owned(),
         text: text.to_owned(),
-        confirmed: is_confirmed,
+        confirmed,
     };
-    let CommandDone { text } = link.request(extensions::RUN_COMMAND, params).await?;
-    Ok(Ok(text))
+    let done = link.request_or_ask(extensions::RUN_COMMAND, params).await?;
+    Ok(done.map(|CommandDone { text }| text))
 }
 
 /// What the user wants to do in a panel. `None` if they only want to look at it.

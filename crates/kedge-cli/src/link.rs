@@ -18,6 +18,7 @@ use ahp_types::{
 use kedge_link::{
     client::{Client, Event, Failure, HostProgram, LONGEST_SILENCE, Options},
     extension::{Dispatched, HOST, HostState},
+    extensions::{Confirmation, confirmation},
     mirror::Mirror,
     place::Place,
 };
@@ -37,6 +38,9 @@ const LONGEST_TROUBLE: Duration = Duration::from_secs(30);
 
 /// Why something didn't work, for the user.
 pub type Result<T> = std::result::Result<T, String>;
+
+/// What came of something, or what the user has to say yes to first.
+pub type OrAsk<T> = std::result::Result<T, Confirmation>;
 
 pub struct Link {
     client: Client,
@@ -282,6 +286,22 @@ impl Link {
         let client = self.client.clone();
         let answer = self.hear(client.request(method, params)).await?;
         answer.map_err(|failure| failure.to_string())
+    }
+
+    /// The same for something in an extension that the user may have to say yes to first.
+    pub async fn request_or_ask<R: DeserializeOwned>(
+        &mut self,
+        method: &str,
+        params: impl Serialize,
+    ) -> Result<OrAsk<R>> {
+        let client = self.client.clone();
+        match self.hear(client.request(method, params)).await? {
+            Ok(done) => Ok(Ok(done)),
+            Err(failure) => match confirmation(&failure) {
+                Some(asked) => Ok(Err(asked)),
+                None => Err(failure.to_string()),
+            },
+        }
     }
 
     /// Asks something about the host itself.

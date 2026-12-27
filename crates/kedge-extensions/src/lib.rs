@@ -22,6 +22,7 @@ pub use manager::{Extensions, Host, Manner, PanelKey, Parts, Place, Programs, Su
 pub use news::News;
 pub use publish::{Prepared, Published, Unfit};
 pub use runner::{Rows, Trouble};
+pub use secrets::FILES as SECRET_FILES;
 pub use tool::{Ext, called_tool, plain_title};
 
 /// What an extension can import from `kedge`, for authors and for the type checker.

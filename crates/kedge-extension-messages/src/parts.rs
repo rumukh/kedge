@@ -4,7 +4,10 @@
 //! The kinds and their fields are those of the functions in `kedge.d.ts`. A part that a reader
 //! doesn't know becomes [`Part::Unknown`], so later versions can add some.
 
-use std::{collections::HashSet, fmt::Write};
+use std::{
+    collections::{BTreeMap, HashSet},
+    fmt::Write,
+};
 
 use serde::{Deserialize, Serialize};
 
@@ -424,19 +427,34 @@ fn check_length(code: &str) -> Result<(), String> {
 }
 
 impl Part {
-    /// What the user has to be asked before a click on the button with this ID.
-    pub fn question_of(&self, wanted: &str) -> Option<&str> {
+    /// What the user has to be asked before a click, by the ID of the button.
+    pub fn questions(&self) -> BTreeMap<String, String> {
+        let mut questions = BTreeMap::new();
+        self.collect_questions(&mut questions);
+        questions
+    }
+
+    fn collect_questions(&self, questions: &mut BTreeMap<String, String>) {
         let inside: Vec<&Self> = match self {
-            Self::Button { id, confirm, .. } if id == wanted => return confirm.as_deref(),
+            Self::Button {
+                id,
+                confirm: Some(question),
+                ..
+            } => {
+                questions.insert(id.clone(), question.clone());
+                return;
+            }
             Self::Column { children, .. } | Self::Row { children, .. } => children.iter().collect(),
             Self::List { rows, .. } => rows.iter().filter_map(|row| row.content.as_ref()).collect(),
             Self::Table { rows, .. } => {
                 let cells = rows.iter().flat_map(|row| row.cells.iter().flatten());
                 cells.collect()
             }
-            _ => return None,
+            _ => return,
         };
-        inside.into_iter().find_map(|part| part.question_of(wanted))
+        for part in inside {
+            part.collect_questions(questions);
+        }
     }
 }
 

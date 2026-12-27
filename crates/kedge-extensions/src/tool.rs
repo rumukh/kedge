@@ -371,12 +371,10 @@ impl Tool for Ext {
                     false => format!("Use {name} {input}"),
                 };
                 let question = match tool.confirms {
-                    true => inner.runtime.block_on(inner.question(
-                        &version.name,
-                        &tool.name,
-                        input,
-                        &place,
-                    )),
+                    true => {
+                        let question = inner.question(&version, &tool.name, input, &place);
+                        inner.runtime.block_on(question)
+                    }
                     false => Ok(None),
                 };
                 let mut reasons = Vec::new();
@@ -384,7 +382,7 @@ impl Tool for Ext {
                     reasons.push(UNTRUSTED.to_owned());
                 }
                 match question {
-                    Ok(Some(question)) => reasons.push(asked_by(&version.name, &question)),
+                    Ok(Some(question)) => reasons.push(asked_by(&version, &question)),
                     Ok(None) => {}
                     // Better ask than run something that nobody knows about.
                     Err(Trouble::Threw(thrown)) => reasons.push(format!(
@@ -470,8 +468,13 @@ impl Tool for Ext {
 }
 
 /// What a tool wants the user to know before it runs. They have to see that this isn't from Kedge.
-fn asked_by(extension: &str, question: &str) -> String {
-    format!("The extension {extension} asks: {}", quoted(question))
+/// Another version can mean something else with the same question.
+fn asked_by(version: &Version, question: &str) -> String {
+    let Version { name, number, .. } = version;
+    format!(
+        "The extension {name} (version {number}) asks: {}",
+        quoted(question)
+    )
 }
 
 fn title(text: &str) -> String {
@@ -499,10 +502,10 @@ impl Ext {
         let approved = context.approved.as_deref();
         let mut is_confirmed = false;
         if tool.confirms {
-            let question = inner.question(name, tool_name, input.clone(), &place);
+            let question = inner.question(version, tool_name, input.clone(), &place);
             match question.await {
                 Ok(Some(question))
-                    if approved.is_some_and(|it| it.contains(&asked_by(name, &question))) =>
+                    if approved.is_some_and(|it| it.contains(&asked_by(version, &question))) =>
                 {
                     is_confirmed = true;
                 }
@@ -522,6 +525,8 @@ impl Ext {
         let manner = Manner {
             is_approved: approved.is_some(),
             is_confirmed,
+            confirmed: None,
+            version: Some(version.number),
             cancel: context.cancel.clone(),
             progress: Some(Arc::new(move |text: &str| {
                 live_output(&format!("{text}\n"))

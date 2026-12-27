@@ -16,8 +16,8 @@ use std::{
 
 use kedge_core::id::SessionId;
 use kedge_extension_messages::{
-    Answer, Ended, Failure, FailureKind, Finish, Late, Manifest, NewPanel, NewState, Order, Reply,
-    Saved, Session, Task, Thrown, Want, Wish, WishId, WorkId, parts::Part,
+    Answer, Confirmation, Ended, Event, Failure, FailureKind, Finish, Late, Manifest, NewPanel,
+    NewState, Order, Reply, Saved, Session, Task, Thrown, Want, Wish, WishId, WorkId, parts::Part,
 };
 use kedge_store::extensions::Care;
 use serde_json::value::RawValue;
@@ -65,6 +65,8 @@ pub enum Trouble {
     Threw(Thrown),
     Stopped,
     TooLong(Duration),
+    /// Nothing has happened yet, because the user has to say yes to this first.
+    AskFirst(Confirmation),
     /// The version had to be ended. The text says why, and what has happened since.
     Failed(String),
     /// Kedge couldn't do its part.
@@ -82,6 +84,9 @@ impl fmt::Display for Trouble {
                 "It was stopped, because it took longer than {} s.",
                 limit.as_secs()
             ),
+            Self::AskFirst(Confirmation { question, .. }) => {
+                write!(f, "The user has to be asked first: {question}")
+            }
             Self::Failed(text) | Self::Kedge(text) => f.write_str(text),
         }
     }
@@ -108,6 +113,8 @@ pub struct Start {
     pub session: SessionId,
     pub task: Task,
     pub asking: Asking,
+    /// What the user has said yes to.
+    pub confirmed: Option<Confirmation>,
     pub limit: Duration,
     pub cancel: CancellationToken,
     pub progress: Option<Progress>,
@@ -272,6 +279,9 @@ struct Actor {
     stopped: Vec<WorkId>,
     states: HashMap<Option<SessionId>, Opened>,
     shown: BTreeMap<PanelOf, Shown>,
+    /// What the buttons of its panels ask first, by their IDs. After it was retired, there can still
+    /// be a click on one of them.
+    questions: BTreeMap<PanelOf, BTreeMap<String, String>>,
     wishes: Arc<Semaphore>,
     is_retired: bool,
     last_used: Instant,
@@ -306,6 +316,7 @@ impl Actor {
             stopped: Vec::new(),
             states: HashMap::new(),
             shown: BTreeMap::new(),
+            questions: BTreeMap::new(),
             wishes: Arc::new(Semaphore::new(MOST_WISHES)),
             is_retired: false,
             last_used: Instant::now(),
@@ -430,6 +441,7 @@ impl Actor {
                 };
                 let key = (session, panel);
                 self.shown.remove(&key);
+                self.questions.remove(&key);
                 self.stop_refreshes(|panel| *panel == key);
                 self.order(&order).await
             }
@@ -479,6 +491,7 @@ impl Actor {
             session,
             task,
             asking,
+            confirmed,
             limit,
             cancel,
             progress,
@@ -498,11 +511,7 @@ impl Actor {
         });
         // There, the user has asked for something.
         let may_prompt = matches!(task, Task::Command { .. } | Task::Event { .. });
-        let order = Order::Start {
-            work: id,
-            session: describe(session, &asking),
-            task: Box::new(task),
-        };
+        let about = describe(session, &asking);
         let work = Work {
             session,
             asking,
@@ -521,8 +530,47 @@ impl Actor {
         self.works.insert(id, work);
         self.open(None).await?;
         self.open(Some(session)).await?;
+        // Only now, because from here on nothing can change any more before its code runs.
+        if let Some(question) = self.question_before(session, &task) {
+            if confirmed.as_ref() != Some(&question) {
+                self.stop(id, Trouble::AskFirst(question));
+                return Ok(());
+            }
+            if let Some(work) = self.works.get_mut(&id) {
+                work.asking.is_confirmed = true;
+            }
+        }
+        let order = Order::Start {
+            work: id,
+            session: about,
+            task: Box::new(task),
+        };
         self.order(&order).await?;
         self.close_old_states().await
+    }
+
+    /// What the user has to say yes to before this. For a click, that's in the panel that this version
+    /// has drawn last, because its code goes by that one, too.
+    fn question_before(&self, session: SessionId, task: &Task) -> Option<Confirmation> {
+        let question = match task {
+            Task::Command { name, .. } => {
+                let mut commands = self.version.manifest.commands.iter();
+                let spec = commands.find(|spec| spec.name == *name);
+                spec.and_then(|spec| spec.confirm.clone())
+            }
+            Task::Event {
+                panel,
+                event: Event::Click { id },
+            } => {
+                let questions = self.questions.get(&(session, panel.clone()));
+                questions.and_then(|questions| questions.get(id).cloned())
+            }
+            _ => None,
+        };
+        question.map(|question| Confirmation {
+            version: self.version.number,
+            question,
+        })
     }
 
     async fn take_report(&mut self, report: Report) -> Result<(), End> {
@@ -654,6 +702,7 @@ impl Actor {
                 panel: panel.1.clone(),
             },
             asking: shown.asking.clone(),
+            confirmed: None,
             limit: REFRESH,
             cancel: CancellationToken::new(),
             progress: None,
@@ -673,7 +722,9 @@ impl Actor {
         };
         let problem = match new.tree {
             Finish::Done(tree) => match Part::read(tree.get()) {
-                Ok(_) => {
+                Ok(part) => {
+                    let panel = (session, key.panel.clone());
+                    self.questions.insert(panel, part.questions());
                     self.owner.panel_changed(&self.version, &key, Ok(tree));
                     return Ok(());
                 }

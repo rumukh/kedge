@@ -311,7 +311,7 @@ async fn extensions_never_do_anything_twice_and_keep_what_they_have_told() {
             extension: "keeper".into(),
             command: "all".into(),
             text: String::new(),
-            confirmed: false,
+            confirmed: None,
         };
         let kept = client.ask_host::<CommandDone>(link::RUN_COMMAND, wanted);
         let kept: Kept = serde_json::from_str(&kept.await.unwrap().text.unwrap()).unwrap();

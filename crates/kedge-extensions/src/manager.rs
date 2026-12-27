@@ -20,8 +20,8 @@ use std::{
 use futures_util::future::{BoxFuture, join_all};
 use kedge_core::{id::SessionId, time::Timestamp};
 use kedge_extension_messages::{
-    Author, Event, Failure, FailureKind, HookName, Listed, ListedStatus, ListedVersion, Manifest,
-    Needs, PanelSpec, PanelState, Setback, Task, parts::Part,
+    Author, Confirmation, Event, Failure, FailureKind, HookName, Listed, ListedStatus,
+    ListedVersion, Manifest, Needs, PanelSpec, PanelState, Setback, Task, parts::Part,
 };
 use kedge_store::extensions::{Care, Extensions as Store, Installed, SavedState, VersionInfo};
 use kedge_tools::Access;
@@ -209,6 +209,11 @@ pub struct Manner {
     pub is_approved: bool,
     /// The user was asked in the words of the extension. So it may also do what can't be undone.
     pub is_confirmed: bool,
+    /// The same for a click or a command, where the version that does it compares it with its own
+    /// question.
+    pub confirmed: Option<Confirmation>,
+    /// The version that this is about. No other one may do it.
+    pub version: Option<u32>,
     pub cancel: CancellationToken,
     pub progress: Option<Progress>,
 }
@@ -242,7 +247,7 @@ impl Extensions {
                 (entry.version.name.to_string(), entry)
             })
             .collect();
-        let secrets = Arc::new(Secrets::new(folder.join("extension-secrets.json")));
+        let secrets = Arc::new(Secrets::new(&folder));
         Self(Arc::new(Inner {
             store,
             programs,
@@ -461,27 +466,24 @@ impl Extensions {
         }
     }
 
-    /// Something that the user has done in a panel. If they have to be asked first, `Err` says so,
-    /// unless `is_confirmed`. The extension gets all of these in the order of the calls, no matter
-    /// who waits for the results.
+    /// Something that the user has done in a panel. If they have to be asked first, the result is
+    /// [`Trouble::AskFirst`], unless they have said yes to exactly that. The extension gets all of
+    /// these in the order of the calls, no matter who waits for the results.
     pub fn event(
         &self,
         key: &PanelKey,
         event: Event,
-        is_confirmed: bool,
-    ) -> impl Future<Output = Result<(), String>> + Send + use<> {
-        let begun = self.begin_event(key, event, is_confirmed);
-        async move {
-            let done = result(begun).await;
-            done.map(drop).map_err(|trouble| trouble.to_string())
-        }
+        confirmed: Option<Confirmation>,
+    ) -> impl Future<Output = Result<(), Trouble>> + Send + use<> {
+        let begun = self.begin_event(key, event, confirmed);
+        async move { result(begun).await.map(drop) }
     }
 
     fn begin_event(
         &self,
         key: &PanelKey,
         event: Event,
-        is_confirmed: bool,
+        confirmed: Option<Confirmation>,
     ) -> Result<Begun, Trouble> {
         if event == Event::Refresh {
             let (answer, result) = oneshot::channel();
@@ -494,28 +496,14 @@ impl Extensions {
             let version = sent.map_err(Trouble::Kedge)?;
             return Ok(Begun { version, result });
         }
-        let (place, confirm) = {
-            let state = self.0.state();
-            let watched = state.panels.get(key);
-            let watched = watched.ok_or_else(|| Trouble::Kedge("This panel isn't open.".into()))?;
-            let confirm = match &event {
-                Event::Click { id } => watched.state.tree.as_deref().and_then(|tree| {
-                    let part = Part::read(tree.get()).ok()?;
-                    part.question_of(id).map(str::to_owned)
-                }),
-                _ => None,
-            };
-            (watched.place.clone(), confirm)
-        };
-        if let Some(question) = confirm.as_ref().filter(|_| !is_confirmed) {
-            return Err(ask_first(question));
-        }
+        let place = self.0.state().panels.get(key).map(|it| it.place.clone());
+        let place = place.ok_or_else(|| Trouble::Kedge("This panel isn't open.".into()))?;
         let task = Task::Event {
             panel: key.panel.clone(),
             event,
         };
         let manner = Manner {
-            is_confirmed: confirm.is_some(),
+            confirmed,
             ..Manner::default()
         };
         // What the user does in a folder that isn't trusted can still not change anything there.
@@ -540,13 +528,10 @@ impl Extensions {
         command: &str,
         text: &str,
         place: &Place,
-        is_confirmed: bool,
-    ) -> impl Future<Output = Result<Option<String>, String>> + Send + use<> {
-        let begun = self.begin_command(extension, command, text, place, is_confirmed);
-        async move {
-            let done = result(begun).await.map_err(|trouble| trouble.to_string())?;
-            Ok(serde_json::from_str(done.get()).unwrap_or_default())
-        }
+        confirmed: Option<Confirmation>,
+    ) -> impl Future<Output = Result<Option<String>, Trouble>> + Send + use<> {
+        let begun = self.begin_command(extension, command, text, place, confirmed);
+        async move { Ok(serde_json::from_str(result(begun).await?.get()).unwrap_or_default()) }
     }
 
     fn begin_command(
@@ -555,18 +540,16 @@ impl Extensions {
         command: &str,
         text: &str,
         place: &Place,
-        is_confirmed: bool,
+        confirmed: Option<Confirmation>,
     ) -> Result<Begun, Trouble> {
         let version = self.0.current(extension).map_err(Trouble::Kedge)?;
         let mut commands = version.manifest.commands.iter();
-        let spec = commands.find(|spec| spec.name == command);
-        let spec =
-            spec.ok_or_else(|| Trouble::Kedge(format!("{extension} has no command {command}.")))?;
-        if let Some(question) = spec.confirm.as_ref().filter(|_| !is_confirmed) {
-            return Err(ask_first(question));
+        if !commands.any(|spec| spec.name == command) {
+            let problem = format!("{extension} has no command {command}.");
+            return Err(Trouble::Kedge(problem));
         }
         let manner = Manner {
-            is_confirmed: spec.confirm.is_some(),
+            confirmed,
             ..Manner::default()
         };
         let task = Task::Command {
@@ -679,10 +662,6 @@ struct Begun {
 async fn result(begun: Result<Begun, Trouble>) -> Outcome {
     let ended = || Err(Trouble::Kedge("Kedge ended while this was running.".into()));
     begun?.result.await.unwrap_or_else(|_| ended())
-}
-
-fn ask_first(question: &str) -> Trouble {
-    Trouble::Kedge(format!("The user has to be asked first: {question}"))
 }
 
 /// Something that we've saved as JSON. If a newer version of Kedge has written it in another way,
@@ -919,9 +898,16 @@ impl Inner {
         is_there: impl Fn(&Manifest) -> bool,
     ) -> Result<Begun, Trouble> {
         let (answer, result) = oneshot::channel();
+        // It changes nothing. The user is only asked because of what it finds out.
+        let only_asks = matches!(task, Task::Confirm { .. });
         let sent = self.send(name, |version| {
+            let number = version.number;
+            if manner.version.is_some_and(|wanted| wanted != number) {
+                return Err(format!(
+                    "{name} has just changed to version {number}, so this didn't run. Try it again."
+                ));
+            }
             if !is_there(&version.manifest) {
-                let number = version.number;
                 return Err(format!(
                     "{name} doesn't have that any more (version {number})."
                 ));
@@ -929,7 +915,12 @@ impl Inner {
             Ok(Command::Start(Box::new(Start {
                 session: place.session,
                 task,
-                asking: asking(version, place, may_change, manner.is_confirmed),
+                asking: Asking {
+                    only_asks,
+                    is_confirmed: manner.is_confirmed,
+                    ..asking(version, place, may_change)
+                },
+                confirmed: manner.confirmed.clone(),
                 limit,
                 cancel: manner.cancel.clone(),
                 progress: manner.progress.clone(),
@@ -959,10 +950,10 @@ impl Inner {
             .await
     }
 
-    /// What the user should be asked before a call.
+    /// What the user should be asked before a call of this version.
     pub async fn question(
         self: &Arc<Self>,
-        name: &str,
+        version: &Version,
         tool: &str,
         input: Value,
         place: &Place,
@@ -972,7 +963,11 @@ impl Inner {
             input,
         };
         let is_there = |manifest: &Manifest| manifest.tools.iter().any(|it| it.name == tool);
-        let manner = Manner::default();
+        let manner = Manner {
+            version: Some(version.number),
+            ..Manner::default()
+        };
+        let name = &version.name;
         let asked = self.work(name, place, task, QUESTION, false, &manner, is_there);
         Ok(read(asked.await?.get()))
     }
@@ -1569,19 +1564,20 @@ fn show_command(key: &PanelKey, watched: &Watched, version: &Version) -> Command
     let place = &watched.place;
     Command::Show {
         panel: key.panel.clone(),
-        asking: asking(version, place, place.trusted, false),
+        asking: asking(version, place, place.trusted),
         session: key.session,
         rows: watched.rows(),
     }
 }
 
-fn asking(version: &Version, place: &Place, may_change: bool, is_confirmed: bool) -> Asking {
+fn asking(version: &Version, place: &Place, may_change: bool) -> Asking {
     Asking {
         extension: version.name.clone(),
         needs: Arc::new(Needs::clone(&version.manifest.needs)),
         folder: place.folder.clone(),
+        only_asks: false,
         may_change,
-        is_confirmed,
+        is_confirmed: false,
     }
 }
 

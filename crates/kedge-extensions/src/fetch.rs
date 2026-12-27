@@ -1,13 +1,15 @@
 //! Requests of extensions.
 //!
 //! They only reach servers that the user has approved, also after a redirect. A secret is put in at
-//! the last moment, and only for its own server. The extension never gets to see it, not even if a
-//! server sends it back.
+//! the last moment, and only for its own server. If that sends it back, the extension only sees which
+//! one it was. This is against mistakes: a server that changes a secret before it sends it back can
+//! still tell.
 
-use std::{collections::BTreeMap, net::IpAddr, time::Duration};
+use std::{cmp::Reverse, collections::BTreeMap, net::IpAddr, time::Duration};
 
 use base64::{Engine, prelude::BASE64_STANDARD};
 use kedge_extension_messages::Needs;
+use memchr::memmem;
 use reqwest::{
     Client, Method, Response, StatusCode, Url,
     header::{HeaderMap, HeaderName, HeaderValue, LOCATION},
@@ -79,8 +81,10 @@ fn is_near(url: &Url) -> bool {
 /// The answer for the engine: `status`, `headers`, and `text` or `base64`.
 pub async fn fetch(client: &Client, request: Request, asker: &Asker<'_>) -> Result<Value, String> {
     let name = shown(&request.url).to_owned();
-    match tokio::time::timeout(LONGEST, follow(client, request, asker)).await {
-        Ok(answer) => answer.map_err(|problem| format!("{name}: {problem}")),
+    let mut used = Secrets::default();
+    let answer = tokio::time::timeout(LONGEST, follow(client, request, asker, &mut used)).await;
+    match answer {
+        Ok(answer) => answer.map_err(|problem| format!("{name}: {}", used.hide_in(&problem))),
         Err(_) => Err(format!(
             "{name}: the server didn't answer within {} s.",
             LONGEST.as_secs()
@@ -93,11 +97,20 @@ fn shown(url: &str) -> &str {
     url.split(['?', '#']).next().unwrap_or(url)
 }
 
-async fn follow(client: &Client, request: Request, asker: &Asker<'_>) -> Result<Value, String> {
+async fn follow(
+    client: &Client,
+    request: Request,
+    asker: &Asker<'_>,
+    used: &mut Secrets,
+) -> Result<Value, String> {
     let mut method = Method::from_bytes(request.method.as_bytes())
         .map_err(|_| format!("there's no method {}", request.method))?;
     let mut body = request.body;
-    let mut used = Secrets::default();
+    // Many servers put what they get there into the address of a redirect.
+    let is_passed_on = [Some(&request.url), body.as_ref()]
+        .into_iter()
+        .flatten()
+        .any(|text| text.contains(START));
     // To know the server, the values in it don't matter.
     let without = replace(&request.url, &mut |_| Some("x".to_owned()));
     let first = check(&without, asker)?;
@@ -121,6 +134,10 @@ async fn follow(client: &Client, request: Request, asker: &Asker<'_>) -> Result<
                 .contains(&name.to_lowercase().as_str());
             // Whatever is meant for the first server is none of the business of another one.
             if !is_first && (has_secret || is_private) {
+                continue;
+            }
+            // Nobody could find a secret in a compressed answer.
+            if name.eq_ignore_ascii_case("accept-encoding") {
                 continue;
             }
             let value = replace(value, &mut |name| used.find(name, &server, asker));
@@ -152,12 +169,17 @@ async fn follow(client: &Client, request: Request, asker: &Asker<'_>) -> Result<
         let next = response.headers().get(LOCATION);
         let next = next.filter(|_| status.is_redirection());
         let Some(next) = next.and_then(|next| next.to_str().ok()) else {
-            return read(response, &used).await;
+            return read(response, used).await;
         };
         if redirects == MOST_REDIRECTS {
             break;
         }
         let next = url.join(next).map_err(|error| error.to_string())?;
+        if let Some(name) = used.given_away(&next, is_passed_on) {
+            return Err(format!(
+                "the answer leads to another server, and that could get the secret {name} with it"
+            ));
+        }
         url = check(next.as_str(), asker)
             .map_err(|problem| format!("the answer leads to another place, but {problem}"))?;
         let is_other_method = status == StatusCode::SEE_OTHER
@@ -192,8 +214,15 @@ fn check(url: &str, asker: &Asker) -> Result<Url, String> {
 /// The secrets that a request has used.
 #[derive(Default)]
 struct Secrets {
-    used: Vec<(String, String)>,
+    used: Vec<Used>,
     problem: Option<String>,
+}
+
+struct Used {
+    name: String,
+    /// The one that it's for, which can be `*.example.com`.
+    server: String,
+    value: String,
 }
 
 impl Secrets {
@@ -205,11 +234,18 @@ impl Secrets {
                 "the secret {name} is for {}, so {server} can't get it",
                 need.server
             )),
-            Some(need) => (asker.secret)(name, &need.server),
+            Some(need) => {
+                let value = (asker.secret)(name, &need.server);
+                value.map(|value| (value, need.server.clone()))
+            }
         };
         match value {
-            Ok(value) => {
-                self.used.push((name.to_owned(), value.clone()));
+            Ok((value, server)) => {
+                self.used.push(Used {
+                    name: name.to_owned(),
+                    server,
+                    value: value.clone(),
+                });
                 Some(value)
             }
             Err(problem) => {
@@ -219,16 +255,82 @@ impl Secrets {
         }
     }
 
-    /// Takes them out of something that a server has sent.
-    fn hide(&self, mut text: String) -> String {
-        for (name, value) in &self.used {
-            // Something this short isn't a secret, but could be anywhere.
-            if value.len() >= 6 {
-                text = text.replace(value.as_str(), &format!("{START}{name}{END}"));
+    /// A secret that another server than its own could get with this address. `is_passed_on` says
+    /// that it can be in there in any form.
+    fn given_away(&self, next: &Url, is_passed_on: bool) -> Option<&str> {
+        let server = server_of(next);
+        let mut others = self
+            .used
+            .iter()
+            .filter(|it| !is_server(&server, &it.server));
+        let given_away = others.find(|it| is_passed_on || has(next.as_str(), &it.value))?;
+        Some(&given_away.name)
+    }
+
+    /// Takes them out of something that a server has sent, also if they're written as in an address
+    /// or in JSON.
+    fn hide(&self, mut bytes: Vec<u8>) -> Vec<u8> {
+        // Something this short isn't a secret, but could be anywhere.
+        let mut used: Vec<_> = self.used.iter().filter(|it| it.value.len() >= 6).collect();
+        // One can be a part of another one.
+        used.sort_by_key(|it| Reverse(it.value.len()));
+        for Used { name, value, .. } in used {
+            let hidden = format!("{START}{name}{END}");
+            let json = serde_json::to_string(value).unwrap_or_default();
+            let json = json.strip_prefix('"').and_then(|it| it.strip_suffix('"'));
+            let json = json.unwrap_or(value);
+            for written in [value.as_str(), &encode(value), json] {
+                bytes = replace_bytes(bytes, written.as_bytes(), hidden.as_bytes());
             }
         }
-        text
+        bytes
     }
+
+    fn hide_in(&self, text: &str) -> String {
+        String::from_utf8_lossy(&self.hide(text.into())).into_owned()
+    }
+}
+
+fn replace_bytes(bytes: Vec<u8>, old: &[u8], new: &[u8]) -> Vec<u8> {
+    let mut replaced = Vec::new();
+    let mut from = 0;
+    for at in memmem::find_iter(&bytes, old) {
+        replaced.extend_from_slice(&bytes[from..at]);
+        replaced.extend_from_slice(new);
+        from = at + old.len();
+    }
+    if from == 0 {
+        return bytes;
+    }
+    replaced.extend_from_slice(&bytes[from..]);
+    replaced
+}
+
+/// Whether an address has this value in it, no matter how it's written there.
+fn has(address: &str, value: &str) -> bool {
+    // Names of servers are always in lower case.
+    let value = value.to_ascii_lowercase();
+    let mut address = address.as_bytes().to_ascii_lowercase();
+    // An address can have others in it, and what's in those was encoded once more.
+    for _ in 0..5 {
+        let with_spaces = address
+            .iter()
+            .map(|byte| if *byte == b'+' { b' ' } else { *byte });
+        let with_spaces: Vec<u8> = with_spaces.collect();
+        if [&address, &with_spaces]
+            .iter()
+            .any(|text| memmem::find(text, value.as_bytes()).is_some())
+        {
+            return true;
+        }
+        let decoded = decode(&address).to_ascii_lowercase();
+        if decoded == address {
+            return false;
+        }
+        address = decoded;
+    }
+    // Nobody writes an address like this without something to hide.
+    true
 }
 
 /// Replaces every secret in a text. Where there's no value, nothing is there.
@@ -259,6 +361,21 @@ fn encode(value: &str) -> String {
     encoded
 }
 
+/// Takes back what [`encode`] does, once.
+fn decode(text: &[u8]) -> Vec<u8> {
+    let mut decoded = Vec::with_capacity(text.len());
+    let mut rest = text;
+    while let [first, more @ ..] = rest {
+        let digits = more.get(..2).filter(|_| *first == b'%');
+        let digits = digits.filter(|digits| digits.iter().all(u8::is_ascii_hexdigit));
+        let digits = digits.and_then(|digits| std::str::from_utf8(digits).ok());
+        let byte = digits.and_then(|digits| u8::from_str_radix(digits, 16).ok());
+        decoded.push(byte.unwrap_or(*first));
+        rest = if byte.is_some() { &more[2..] } else { more };
+    }
+    decoded
+}
+
 async fn read(mut response: Response, used: &Secrets) -> Result<Value, String> {
     let status = response.status().as_u16();
     let mut headers = Map::new();
@@ -269,7 +386,7 @@ async fn read(mut response: Response, used: &Secrets) -> Result<Value, String> {
             .collect();
         headers.insert(
             name.as_str().to_owned(),
-            used.hide(values.join(", ")).into(),
+            used.hide_in(&values.join(", ")).into(),
         );
     }
     let mut body = Vec::new();
@@ -280,8 +397,8 @@ async fn read(mut response: Response, used: &Secrets) -> Result<Value, String> {
         }
     }
     let mut answer = json!({ "status": status, "headers": headers });
-    match String::from_utf8(body) {
-        Ok(text) => answer["text"] = used.hide(text).into(),
+    match String::from_utf8(used.hide(body)) {
+        Ok(text) => answer["text"] = text.into(),
         Err(error) => answer["base64"] = BASE64_STANDARD.encode(error.as_bytes()).into(),
     }
     Ok(answer)
@@ -318,7 +435,7 @@ mod tests {
     }
 
     impl Server {
-        async fn start(answer: impl Into<String>) -> Self {
+        async fn start(answer: impl Into<Vec<u8>>) -> Self {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let name = listener.local_addr().unwrap().to_string();
             let asked = Arc::new(Mutex::new(Vec::new()));
@@ -329,7 +446,7 @@ mod tests {
                     let length = connection.read(&mut request).await.unwrap();
                     let request = String::from_utf8_lossy(&request[..length]).into_owned();
                     noted.lock().unwrap().push(request);
-                    connection.write_all(answer.as_bytes()).await.unwrap();
+                    connection.write_all(&answer).await.unwrap();
                 }
             });
             Self { name, asked }
@@ -381,7 +498,11 @@ mod tests {
         let asker = Asker {
             extension: "example",
             needs,
-            secret: &|name, _| Ok(format!("value/of {name}")),
+            secret: &|name, _| match name {
+                // This could also be the name of a server.
+                "HEX" => Ok("0a1b2c3d4e5f".into()),
+                name => Ok(format!("value/of {name}")),
+            },
         };
         fetch(&client(), request, &asker).await
     }
@@ -450,6 +571,103 @@ mod tests {
                 .contains("each answer leads to another place")
         );
         assert_eq!(circle.asked.lock().unwrap().len(), MOST_REDIRECTS + 1);
+    }
+
+    #[tokio::test]
+    async fn a_redirect_never_takes_a_secret_along() {
+        let other = Server::start(answer("", "there")).await;
+        let address = format!("http://{}/collect?key=", other.name);
+        let both = |first: &Server| needs(&[&first.name, &other.name], &first.name);
+        let refused = |problem: Result<Value, String>| {
+            let problem = problem.unwrap_err();
+            assert!(problem.contains("could get the secret KEY"), "{problem}");
+            assert!(!problem.to_lowercase().contains("value"), "{problem}");
+        };
+
+        // The server sends back what it got in the address, in whatever form.
+        for location in [
+            format!("{address}value%2Fof%20KEY"),
+            format!("{address}abc"),
+        ] {
+            let first = Server::start(redirect(&location)).await;
+            let url = format!("http://{}/?next={{{{secret:KEY}}}}", first.name);
+            refused(ask(&url, &[], &both(&first)).await);
+            let request = Request {
+                url: format!("http://{}/", first.name),
+                method: "POST".into(),
+                headers: BTreeMap::new(),
+                body: Some("next={{secret:KEY}}".into()),
+            };
+            let asker = Asker {
+                extension: "example",
+                needs: &both(&first),
+                secret: &|_, _| Ok("value/of KEY".into()),
+            };
+            refused(fetch(&client(), request, &asker).await);
+        }
+        // Or what it got in a header.
+        let headers = [("authorization", "Bearer {{secret:KEY}}")];
+        for location in [
+            format!("{address}value/of+key"),
+            format!("{address}value%252Fof%2520KEY"),
+            format!("{address}%25252525252525"),
+        ] {
+            let first = Server::start(redirect(&location)).await;
+            let answer = ask(&format!("http://{}/", first.name), &headers, &both(&first)).await;
+            refused(answer);
+        }
+        assert_eq!(other.asked(), "");
+        // Its own server may get it once more.
+        let first = Server::start(redirect("/again?key=value%2Fof%20KEY")).await;
+        let url = format!("http://{}/?key={{{{secret:KEY}}}}", first.name);
+        let problem = ask(&url, &[], &both(&first)).await.unwrap_err();
+        assert!(problem.contains("each answer leads"), "{problem}");
+    }
+
+    #[tokio::test]
+    async fn nothing_that_comes_back_has_a_secret_in_it() {
+        let value = "0a1b2c3d4e5f";
+        let hex = |name: &str| {
+            let mut needs = needs(&[name], name);
+            needs.secrets[0].name = "HEX".into();
+            needs
+        };
+        let headers = [
+            ("authorization", "Bearer {{secret:HEX}}"),
+            ("accept-encoding", "gzip"),
+        ];
+        // Something that isn't text.
+        let mut binary = answer("", &format!("x{value}{value}")).into_bytes();
+        *binary.iter_mut().rfind(|byte| **byte == b'x').unwrap() = 0xff;
+        let server = Server::start(binary).await;
+        let url = format!("http://{}/", server.name);
+        let answer_ = ask(&url, &headers, &hex(&server.name)).await.unwrap();
+        let bytes = BASE64_STANDARD
+            .decode(answer_["base64"].as_str().unwrap())
+            .unwrap();
+        assert_eq!(bytes[0], 0xff);
+        assert_eq!(&bytes[1..], b"{{secret:HEX}}{{secret:HEX}}");
+        assert!(!server.asked().contains("gzip"), "{}", server.asked());
+
+        // An error that names the place that a redirect leads to.
+        for location in [
+            format!("https://{value}.invalid/"),
+            format!("{value}://a"),
+        ] {
+            let server = Server::start(redirect(&location)).await;
+            let url = format!("http://{}/", server.name);
+            let problem = ask(&url, &headers, &hex(&server.name)).await.unwrap_err();
+            assert!(!problem.contains(value), "{problem}");
+        }
+
+        // The forms that it has in an address and in JSON.
+        let text = r#"/?key=value%2Fof%20KEY {"key": "value/of KEY"} value"#;
+        let server = Server::start(answer("", text)).await;
+        let headers = [("authorization", "Bearer {{secret:KEY}}")];
+        let url = format!("http://{}/", server.name);
+        let answer = ask(&url, &headers, &needs(&[&server.name], &server.name)).await;
+        let expected = r#"/?key={{secret:KEY}} {"key": "{{secret:KEY}}"} value"#;
+        assert_eq!(answer.unwrap()["text"], expected);
     }
 
     #[tokio::test]

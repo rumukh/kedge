@@ -90,7 +90,7 @@ declare module "kedge" {
 
   /** In handlers of commands and panels, because there the user has asked for something. */
   export interface Prompting {
-    /** Sends a prompt to the agent of this session. The user sees where it comes from. */
+    /** Sends a prompt to the agent of this session. It and the user see where that comes from. */
     prompt(text: string): void;
   }
 
@@ -131,7 +131,10 @@ declare module "kedge" {
     parameters?: P & Checked<P>;
     /** It changes nothing, so it can run side by side with others. */
     readOnly?: boolean;
-    /** What the user is asked before a call. Return it for everything that can't be undone. */
+    /**
+     * What the user is asked before a call. Return it for everything that can't be undone. This only
+     * finds out what to ask, so it can't use servers and programs or change files.
+     */
     confirm?: (args: Arguments<P>, context: Context) => string | undefined;
     /** The agent gets the text, or the message if this throws an error. */
     run(args: Arguments<P>, context: Context & Progress): Result | Promise<Result>;

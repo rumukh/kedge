@@ -191,15 +191,23 @@ impl Access {
     /// Where a path leads, if the extension may use it.
     fn target(&self, path: &str, reach: &Reach, is_change: bool) -> Result<PathBuf, String> {
         let absolute = paths::absolute(&reach.folder, path);
-        let target = paths::target(&absolute);
-        let target = target.map_err(|problem| format!("{path}: {}", explain(problem)))?;
         let to_read = reach.read.iter().chain([&reach.folder]);
         let folders = to_read.filter(|_| !is_change).chain(&reach.write);
-        let is_in = |folder: &PathBuf| {
-            paths::target(folder).is_ok_and(|folder| paths::is_in(&target, &folder))
-        };
-        if !{ folders }.any(is_in) {
-            let does = if is_change { "write to" } else { "read" };
+        let folders: Vec<_> = folders.map(PathBuf::as_path).collect();
+        let real = folders.iter().filter_map(|it| paths::target(it).ok());
+        let real: Vec<_> = real.collect();
+        let does = if is_change { "write to" } else { "read" };
+        // This has to come before anything that looks at the path.
+        let known: Vec<_> = real.iter().map(PathBuf::as_path).chain(folders).collect();
+        if paths::leads_elsewhere(&absolute, &known) {
+            return Err(format!(
+                "{path}: the extension may not {does} this, because it's on another computer. Its \
+                 `needs.folders` say where it can."
+            ));
+        }
+        let target = paths::target(&absolute);
+        let target = target.map_err(|problem| format!("{path}: {}", explain(problem)))?;
+        if !real.iter().any(|folder| paths::is_in(&target, folder)) {
             return Err(format!(
                 "{path}: the extension may not {does} {}. Its `needs.folders` say where it can.",
                 target.display()
@@ -507,6 +515,60 @@ mod tests {
         assert!(read.await.is_err());
         let write = it.access.write_file(path, "x".into(), reach, &it.cancel);
         assert!(write.await.is_err());
+    }
+
+    /// Windows would sign in there before Kedge can refuse anything.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn nobody_contacts_another_computer() {
+        let it = Folder::new(&[]);
+        it.write("project/a.txt", "a");
+        let reach = it.reach(&["notes"], &["project"]);
+        let read = async |path: &str| {
+            let read = it.access.read_file(path.into(), reach.clone(), &it.cancel);
+            read.await
+        };
+        let is_refused = |problem: Result<String, String>| {
+            let problem = problem.unwrap_err();
+            assert!(problem.contains("on another computer"), "{problem}");
+        };
+        for path in [
+            r"\\kedge.invalid\share\a.txt",
+            "//kedge.invalid/share/a.txt",
+            r"\\?\UNC\kedge.invalid\share\a.txt",
+            r"\\kedge.invalid@SSL\share\a.txt",
+            r"\\?\GLOBALROOT\Device\Mup\kedge.invalid\share\a.txt",
+            r"\\.\pipe\kedge",
+        ] {
+            is_refused(read(path).await);
+            let write = it
+                .access
+                .write_file(path.into(), "x".into(), reach.clone(), &it.cancel);
+            is_refused(write.await.map(|()| String::new()));
+            let find = format!("{}/*", path.replace('?', "."));
+            let find = it.access.find_files(find, reach.clone(), &it.cancel);
+            assert!(find.await.is_err());
+        }
+
+        // Without the right to make links, there's nothing more to see.
+        let project = it.folder.path().join("project");
+        let link = |name: &str, to: &str| std::os::windows::fs::symlink_dir(to, project.join(name));
+        if link("away", r"\\kedge.invalid\share").is_err() {
+            return;
+        }
+        link("further", "away").unwrap();
+        link("circle", "circle").unwrap();
+        link("here", ".").unwrap();
+        for path in [
+            "away/a.txt",
+            "further/a.txt",
+            "here/further/a.txt",
+            "circle/a.txt",
+        ] {
+            is_refused(read(path).await);
+        }
+        assert_eq!(read("here/a.txt").await.unwrap(), "a");
+        assert_eq!(read("away/../a.txt").await.unwrap(), "a");
     }
 
     #[tokio::test]
