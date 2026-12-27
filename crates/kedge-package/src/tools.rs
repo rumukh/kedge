@@ -197,6 +197,7 @@ impl Archive<'_> {
         let (new, old) = (scrap.path().join("new"), scrap.path().join("old"));
         fs::create_dir(&new)?;
         write(&new.join(self.program()), program)?;
+        make_executable(&new.join(self.program()))?;
         write(&new.join(LICENCES_NAME), LICENCES.as_bytes())?;
         if folder.exists() {
             rename(folder, &old)?;
@@ -229,11 +230,6 @@ fn foreign_file(folder: &Path) -> io::Result<Option<String>> {
 fn write(path: &Path, content: &[u8]) -> io::Result<()> {
     let mut file = File::create_new(path)?;
     file.write_all(content)?;
-    #[cfg(unix)]
-    if path.file_name().is_some_and(|name| name == "rg") {
-        use std::os::unix::fs::PermissionsExt;
-        file.set_permissions(fs::Permissions::from_mode(0o755))?;
-    }
     // Otherwise it could be empty after a power failure, although the folder is there.
     file.sync_all()
 }
@@ -244,9 +240,20 @@ fn is_executable(path: &Path) -> bool {
     fs::metadata(path).is_ok_and(|metadata| metadata.permissions().mode() & 0o111 == 0o111)
 }
 
+#[cfg(unix)]
+fn make_executable(path: &Path) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755))
+}
+
 #[cfg(windows)]
 fn is_executable(_: &Path) -> bool {
     true
+}
+
+#[cfg(windows)]
+fn make_executable(_: &Path) -> io::Result<()> {
+    Ok(())
 }
 
 /// On Windows, a folder can't be moved while somebody looks into it, such as a virus scanner at a new
