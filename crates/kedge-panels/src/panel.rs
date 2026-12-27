@@ -15,7 +15,7 @@ use ahp_types::common::Uri;
 use futures_util::future::{Either, select};
 use gpui_kit::{
     component::{
-        ActiveTheme as _, Sizable as _, WindowExt as _,
+        ActiveTheme as _, Sizable as _,
         button::{Button, ButtonVariants as _},
     },
     prelude::*,
@@ -25,7 +25,7 @@ use kedge_link::{
     client::Failure,
     extensions::{
         Changed, Confirmation, Event as Did, PANEL_EVENT, PanelEvent, SHOW_ROWS, ShowRows,
-        confirmation, parts::Part, quoted,
+        confirmation, parts::Part,
     },
 };
 use kedge_transcript::{
@@ -44,6 +44,7 @@ use serde::de::IgnoredAny;
 use uuid::Uuid;
 
 use crate::{
+    ask::ask,
     door::Door,
     field::{Field, Heard},
     look::Look as _,
@@ -433,7 +434,7 @@ impl Panel {
         cx.notify();
     }
 
-    /// Something needs a yes first. These are the words of the extension, so it says so.
+    /// Something needs a yes first.
     fn ask(
         &self,
         event: Did,
@@ -442,28 +443,17 @@ impl Panel {
         cx: &mut Context<Self>,
     ) {
         let this = cx.weak_entity();
-        let title: SharedString = format!("The extension {} asks", self.extension).into();
-        let question: SharedString = quoted(&safe::text(&confirmation.question)).into();
-        window.open_alert_dialog(cx, move |dialog, _, _| {
-            let this = this.clone();
-            let sending = Sending {
-                event: event.clone(),
-                confirmed: Some(confirmation.clone()),
-            };
-            dialog
-                .title(title.clone())
-                .description(question.clone())
-                .show_cancel(true)
-                .ok_text("Yes, do it")
-                .cancel_text("No")
-                .on_ok(move |_, window, cx| {
-                    let sending = sending.clone();
-                    let _ = this.update(cx, |this, cx| this.act(sending, window, cx));
-                    true
-                })
-        });
+        let question = confirmation.question.clone();
+        let sending = Sending {
+            event,
+            confirmed: Some(confirmation),
+        };
+        let again = move |window: &mut Window, cx: &mut App| {
+            let sending = sending.clone();
+            let _ = this.update(cx, |this, cx| this.act(sending, window, cx));
+        };
+        ask(&self.extension, &question, again, window, cx);
     }
-
     fn click(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         let event = Did::Click { id: id.to_owned() };
         // Whoever clicks twice wants it once.

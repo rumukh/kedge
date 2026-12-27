@@ -69,9 +69,9 @@ impl Field {
     ) -> Self {
         let editor = match has_lines {
             false => Editor::Line(cx.new(|cx| InputState::new(window, cx))),
-            true => Editor::Lines(cx.new(|cx| {
-                TextareaState::new(window, cx).auto_grow(LEAST_LINES, MOST_LINES)
-            })),
+            true => Editor::Lines(
+                cx.new(|cx| TextareaState::new(window, cx).auto_grow(LEAST_LINES, MOST_LINES)),
+            ),
         };
         let mut given = Given::default();
         let start = given.arrive(text.as_deref(), "", true, true);
@@ -128,7 +128,9 @@ impl Field {
     }
 
     pub fn has_focus(&self, window: &Window, cx: &App) -> bool {
-        with!(&self.editor, |state| state.focus_handle(cx).is_focused(window))
+        with!(&self.editor, |state| state
+            .focus_handle(cx)
+            .is_focused(window))
     }
 
     pub fn select_all(&self, window: &mut Window, cx: &mut App) {

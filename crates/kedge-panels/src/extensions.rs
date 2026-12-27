@@ -1,7 +1,9 @@
 //! What the window knows about the extensions of a host.
 
 use gpui_kit::*;
-use kedge_link::extensions::{EXTENSIONS, ExtensionsState, Listed, ListedStatus, Suggested, Theme};
+use kedge_link::extensions::{
+    CommandSpec, EXTENSIONS, ExtensionsState, Listed, ListedStatus, Suggested, Theme,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::{door::Door, reader::Update};
@@ -121,6 +123,14 @@ impl Extensions {
         let mut panels = extension.manifest.panels.iter();
         let panel = panels.find(|it| it.name == name.panel)?;
         Some(kedge_transcript::safe::line(&panel.title).into())
+    }
+
+    pub fn commands(&self) -> impl Iterator<Item = (&str, &CommandSpec)> {
+        self.live().flat_map(|it| {
+            let name = it.manifest.name.as_str();
+            let commands = it.manifest.commands.iter();
+            commands.map(move |command| (name, command))
+        })
     }
 
     pub fn themes(&self) -> impl Iterator<Item = (&str, &Theme)> {

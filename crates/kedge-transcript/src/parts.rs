@@ -993,9 +993,7 @@ impl View {
             Node::Diff { piece, .. } => piece.text.text().to_owned(),
             Node::Picture { label, .. } => label.clone(),
             Node::Drawing(drawing) => drawing.label.clone(),
-            Node::Column { children, .. } | Node::Row { children, .. } => {
-                all(&mut children.iter())
-            }
+            Node::Column { children, .. } | Node::Row { children, .. } => all(&mut children.iter()),
             Node::Cells { cells, .. } => all(&mut cells.iter().flatten()),
             Node::Entry { inside, .. } => self.name(inside),
             Node::Spacer | Node::Control(_) | Node::Missing => String::new(),

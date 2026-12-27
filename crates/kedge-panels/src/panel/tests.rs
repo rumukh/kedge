@@ -368,8 +368,7 @@ fn the_arrows_go_from_row_to_row(cx: &mut TestAppContext) {
         json!({ "index": index, "key": index.to_string(), "content": content })
     });
     let rows: Vec<Value> = rows.collect();
-    let list =
-        json!({ "kind": "list", "id": "l", "total": 200, "rows": rows, "selectable": true });
+    let list = json!({ "kind": "list", "id": "l", "total": 200, "rows": rows, "selectable": true });
     let mut user = User::new(cx, list);
     let chosen = |user: &mut User| match user.answer(Ok(Value::Null)) {
         Did::Select { key, .. } => key.parse::<usize>().unwrap(),
@@ -396,7 +395,8 @@ fn a_key_that_is_held_down_counts_once(cx: &mut TestAppContext) {
     });
     user.cx.run_until_parked();
     assert_eq!(user.answer(Ok(Value::Null)), click("add"));
-    user.cx.update(|window, cx| window.key_down("enter", true, cx));
+    user.cx
+        .update(|window, cx| window.key_down("enter", true, cx));
     user.cx.run_until_parked();
     assert_eq!(user.asked(), []);
     user.cx.update(|window, cx| window.key_up("enter", cx));

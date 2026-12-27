@@ -146,8 +146,7 @@ impl<K: Copy + Eq + Hash> Scroll<K> {
     /// Takes over changes of the list. `item` says what's in a row after all changes.
     pub fn change(&mut self, changes: &[Change], mut item: impl FnMut(usize) -> Item<K>) {
         // Whoever reads from the start wants to see what comes before it, unless they went on.
-        let is_at_start =
-            !self.follows && self.anchor == 0 && self.offset >= self.margins.0 - TINY;
+        let is_at_start = !self.follows && self.anchor == 0 && self.offset >= self.margins.0 - TINY;
         let mut changed = changes.iter();
         let is_exchange = changed.all(|change| self.is_exchange(change.old.len(), change.new));
         for Change { old, new } in changes {
@@ -610,7 +609,10 @@ mod tests {
         list.replace(0..60, &new);
         assert_eq!(list.scroll.placed()[0].index, first);
         list.lay_out();
-        assert_eq!((list.scroll.placed()[0].index, list.scroll.placed()[0].top), (first, top));
+        assert_eq!(
+            (list.scroll.placed()[0].index, list.scroll.placed()[0].top),
+            (first, top)
+        );
 
         // Whoever has gone to the end is still there, also if the new ones are higher.
         list.scroll.go_to_end();

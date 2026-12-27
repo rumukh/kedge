@@ -4,6 +4,8 @@
 //! back is what the user has done. So nothing in here ever waits for an extension.
 
 pub mod area;
+mod ask;
+pub mod commands;
 mod extensions;
 mod field;
 mod given;

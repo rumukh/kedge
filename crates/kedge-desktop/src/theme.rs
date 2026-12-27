@@ -96,7 +96,10 @@ impl Color {
             false => BLACK,
         };
         let steps = (1..=20).map(|step| self.mix(end, step as f32 / 20.0));
-        steps.into_iter().find(|it| worst(*it) >= least).unwrap_or(end)
+        steps
+            .into_iter()
+            .find(|it| worst(*it) >= least)
+            .unwrap_or(end)
     }
 
     fn solid(self) -> Value {
@@ -137,7 +140,8 @@ pub fn apply(theme: &Theme, colors: &mut Colors, code: &mut Colors) {
         true => page.mix(WHITE, 0.04),
         false => page.mix(WHITE, 0.6),
     });
-    let side = theirs("sidebar").unwrap_or_else(|| page.mix(BLACK, if theme.dark { 0.22 } else { 0.04 }));
+    let side =
+        theirs("sidebar").unwrap_or_else(|| page.mix(BLACK, if theme.dark { 0.22 } else { 0.04 }));
     let behind = [page, soft, firm, surface, side];
     let ink = ink.readable_on(&behind, TEXT);
     let quiet = theirs("muted").unwrap_or_else(|| ink.mix(page, 0.35));
@@ -154,7 +158,8 @@ pub fn apply(theme: &Theme, colors: &mut Colors, code: &mut Colors) {
         wanted.unwrap_or(usual).readable_on(&[color], TEXT)
     };
     // Whatever can be pressed gets stronger below the mouse.
-    let stronger = |color: Color, share: f32| color.mix(if theme.dark { WHITE } else { BLACK }, share);
+    let stronger =
+        |color: Color, share: f32| color.mix(if theme.dark { WHITE } else { BLACK }, share);
 
     let mut set = |name: &str, color: Value| drop(colors.insert(name.to_owned(), color));
     set("background", page.solid());
@@ -215,7 +220,10 @@ pub fn apply(theme: &Theme, colors: &mut Colors, code: &mut Colors) {
                 true => ["#74ba8c", "#dda54a", "#e07b6d"],
                 false => ["#2c7a4b", "#a86400", "#b43a2e"],
             };
-            let own = own[["good", "warning", "bad"].iter().position(|it| *it == theirs_name).unwrap_or(0)];
+            let own = own[["good", "warning", "bad"]
+                .iter()
+                .position(|it| *it == theirs_name)
+                .unwrap_or(0)];
             Color::read(own, page).unwrap_or(ink)
         });
         let color = color.readable_on(&behind, SIGN);
@@ -224,8 +232,14 @@ pub fn apply(theme: &Theme, colors: &mut Colors, code: &mut Colors) {
     });
     for (name, color, text) in words.into_iter().chain(signs) {
         set(&format!("{name}.background"), color.solid());
-        set(&format!("{name}.hover.background"), stronger(color, 0.12).solid());
-        set(&format!("{name}.active.background"), stronger(color, 0.22).solid());
+        set(
+            &format!("{name}.hover.background"),
+            stronger(color, 0.12).solid(),
+        );
+        set(
+            &format!("{name}.active.background"),
+            stronger(color, 0.22).solid(),
+        );
         set(&format!("{name}.foreground"), on(color, text).solid());
     }
 
@@ -365,7 +379,10 @@ mod tests {
                 let page = color(&colors, "background");
                 let reads = |name: &str, behind: Color, least: f32| {
                     let contrast = color(&colors, name).contrast(behind);
-                    assert!(contrast >= least - 0.05, "{given}, {dark}: {name} has {contrast}");
+                    assert!(
+                        contrast >= least - 0.05,
+                        "{given}, {dark}: {name} has {contrast}"
+                    );
                 };
                 reads("foreground", page, TEXT);
                 reads("link", page, TEXT);

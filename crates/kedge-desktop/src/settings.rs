@@ -3,6 +3,7 @@
 //! There are few settings on purpose. Whatever the app can find out by itself, or do right for
 //! everybody, isn't one.
 
+use kedge_link::extensions::Theme;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -12,6 +13,40 @@ pub struct Settings {
     pub text: TextSize,
     /// Whether Enter starts a new line. Then Shift+Enter and Ctrl+Enter send.
     pub enter_is_new_line: bool,
+    /// Themes of extensions. Each of them only takes the place of Kedge's own one of its kind.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub light_theme: Option<ChosenTheme>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dark_theme: Option<ChosenTheme>,
+}
+
+/// Its colours are here, too. Otherwise, the window would have others until the host is there.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ChosenTheme {
+    pub extension: String,
+    pub theme: Theme,
+    /// The extension is switched off at the moment.
+    #[serde(skip)]
+    pub is_off: bool,
+}
+
+impl Settings {
+    pub fn theme(&self, is_dark: bool) -> Option<&ChosenTheme> {
+        let theme = if is_dark {
+            &self.dark_theme
+        } else {
+            &self.light_theme
+        };
+        theme.as_ref()
+    }
+
+    pub fn theme_mut(&mut self, is_dark: bool) -> &mut Option<ChosenTheme> {
+        match is_dark {
+            true => &mut self.dark_theme,
+            false => &mut self.light_theme,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
