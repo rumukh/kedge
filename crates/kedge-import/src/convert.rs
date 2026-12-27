@@ -1106,12 +1106,12 @@ fn note(text: &str) -> UserMessage {
 fn usage(used: &event::Usage) -> message::Usage {
     let cost = used.copilot_usage.total_nano_aiu;
     message::Usage {
-        input: used.input_tokens.unwrap_or_default(),
-        cache_read: used.cache_read_tokens.unwrap_or_default(),
-        cache_write: used.cache_write_tokens.unwrap_or_default(),
-        output: used.output_tokens.unwrap_or_default(),
+        input: used.input_tokens.0,
+        cache_read: used.cache_read_tokens.0,
+        cache_write: used.cache_write_tokens.0,
+        output: used.output_tokens.0,
         cost: cost.map(|nanos| Cost {
-            nanos,
+            nanos: nanos.0,
             unit: CostUnit::CopilotAiCredit,
         }),
     }

@@ -402,17 +402,33 @@ data! {
 
 data! {
     Usage {
-        input_tokens: Option<u64>,
-        output_tokens: Option<u64>,
-        cache_read_tokens: Option<u64>,
-        cache_write_tokens: Option<u64>,
+        input_tokens: Count,
+        output_tokens: Count,
+        cache_read_tokens: Count,
+        cache_write_tokens: Count,
         copilot_usage: CopilotUsage,
         api_call_id: Option<String>,
     }
 }
 
 data! {
-    CopilotUsage { total_nano_aiu: Option<u64>, }
+    CopilotUsage { total_nano_aiu: Option<Count>, }
+}
+
+/// JavaScript has no whole numbers, so this may have a fraction, for example after a multiplication.
+#[derive(Clone, Copy, Debug, Default, Deserialize)]
+#[serde(try_from = "f64")]
+pub(crate) struct Count(pub u64);
+
+impl TryFrom<f64> for Count {
+    type Error = &'static str;
+
+    fn try_from(number: f64) -> Result<Self, Self::Error> {
+        match number >= 0.0 {
+            true => Ok(Self(number.round() as u64)),
+            false => Err("it's negative"),
+        }
+    }
 }
 
 data! {
@@ -519,6 +535,20 @@ mod tests {
         for broken in ["", "{", "[]", "{}", r#"{"type":5}"#, "null"] {
             assert!(Event::read(broken.as_bytes()).is_err(), "{broken}");
         }
+    }
+
+    #[test]
+    fn numbers_can_have_a_fraction() {
+        let usage: Usage = serde_json::from_str(
+            r#"{"inputTokens":7,"outputTokens":-1,"copilotUsage":{"totalNanoAiu":23456789012.75}}"#,
+        )
+        .unwrap();
+        assert_eq!((usage.input_tokens.0, usage.output_tokens.0), (7, 0));
+        assert_eq!(
+            usage.copilot_usage.total_nano_aiu.unwrap().0,
+            23_456_789_013
+        );
+        assert_eq!(surprises(), 1);
     }
 
     #[test]

@@ -6,7 +6,8 @@
 //!
 //! It only prints numbers, never anything of what's in the sessions. The copies stay where they
 //! are, and if there are some already, they get what's new. With a number as a third argument, only
-//! every session with that number is imported, and with a zero, none is.
+//! every session with that number is imported. With a zero, none is, but those that are there
+//! already are opened.
 
 use std::{
     collections::BTreeMap,
@@ -17,7 +18,7 @@ use std::{
 };
 
 use kedge_core::id::SessionId;
-use kedge_import::{Found, FoundState, Importer, News, Totals, What};
+use kedge_import::{Found, FoundState, Importer, News, Source, Totals, What};
 use kedge_store::{Origin, Store};
 
 /// How many turns a client shows at first.
@@ -89,16 +90,15 @@ fn open(store: &Store, session: SessionId) -> usize {
     turn.items.len()
 }
 
-/// Imports everything in the background, as a host does it. Returns what's there now, with the
-/// sizes of the logs.
-fn import_all(importer: &Importer, times: &mut Times) -> Vec<(SessionId, u64)> {
+/// Imports everything in the background, as a host does it.
+fn import_all(importer: &Importer, times: &mut Times) {
     let (sender, news) = mpsc::channel();
     let start = Instant::now();
     let background = importer.start(move |news| sender.send((Instant::now(), news)).unwrap());
     let mut sizes = BTreeMap::new();
     let mut totals = Totals::default();
     let mut results: BTreeMap<String, usize> = BTreeMap::new();
-    let mut imported = Vec::new();
+    let mut bytes = 0;
     let mut last = start;
     for (at, news) in &news {
         let (session, result) = match news {
@@ -113,7 +113,7 @@ fn import_all(importer: &Importer, times: &mut Times) -> Vec<(SessionId, u64)> {
                 imported: it,
             } => {
                 sum(&mut totals, &it.totals);
-                imported.push((it.session, sizes[&session]));
+                bytes += sizes[&session];
                 (session, format!("{:?}", it.what))
             }
             News::Failed { session, problem } => (session.expect("the list was there"), problem),
@@ -125,12 +125,10 @@ fn import_all(importer: &Importer, times: &mut Times) -> Vec<(SessionId, u64)> {
         last = at;
         *results.entry(result).or_default() += 1;
     }
-    let bytes: u64 = imported.iter().map(|(_, size)| size).sum();
     let time = start.elapsed();
     let speed = bytes as f64 / 1e6 / time.as_secs_f64();
     println!("Imported in {time:.1?}, {speed:.0} MB per second: {results:#?}\n{totals:#?}");
     drop(background);
-    imported
 }
 fn size_of(folder: &Path) -> u64 {
     let entries = std::fs::read_dir(folder).into_iter().flatten().flatten();
@@ -183,7 +181,7 @@ fn main() {
         }
     }
     println!("Recent parts with 0, 1, 2 and 3 turns: {turns:?}, and {problems} didn't work.");
-    let imported = import_all(&importer, &mut times);
+    import_all(&importer, &mut times);
 
     for (number, found) in list.sessions.iter().enumerate() {
         if is_chosen(number) {
@@ -201,10 +199,22 @@ fn main() {
     let store = times.measure("open the store", 0, || {
         Store::open(&folder, Duration::from_secs(1)).unwrap()
     });
-    times.measure("list what's in the store", 0, || store.list().unwrap());
-    for _ in 0..3 {
+    let listed = times.measure("list what's in the store", 0, || store.list().unwrap());
+    let sizes: BTreeMap<SessionId, u64> = list.sessions.iter().map(|it| (it.id, it.size)).collect();
+    let imported: Vec<(SessionId, u64)> = listed
+        .iter()
+        .filter(|listed| Source::of(&listed.info).is_some())
+        .map(|listed| {
+            (
+                listed.info.id,
+                sizes.get(&listed.info.id).copied().unwrap_or(0),
+            )
+        })
+        .collect();
+    // The first time, the files may not be in the cache of the system.
+    for name in ["open an imported session", "open it again"] {
         for (session, size) in &imported {
-            times.measure("open an imported session", *size, || open(&store, *session));
+            times.measure(name, *size, || open(&store, *session));
         }
     }
     let (mut branches, mut items) = ([0; 2], 0);
