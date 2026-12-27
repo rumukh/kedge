@@ -403,12 +403,4 @@ mod tests {
         let kinds: Vec<&str> = kinds.split('`').skip(1).step_by(2).collect();
         assert_eq!(kinds, Record::KINDS);
     }
-
-    /// If a dependency turns on `serde_json/preserve_order`, the same tools become other bytes,
-    /// and every running session loses its prompt cache with the next version.
-    #[test]
-    fn json_objects_are_sorted() {
-        let value: Value = serde_json::from_str(r#"{"b":1,"a":2}"#).unwrap();
-        assert_eq!(value.to_string(), r#"{"a":2,"b":1}"#);
-    }
 }

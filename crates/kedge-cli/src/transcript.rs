@@ -1,0 +1,1043 @@
+//! Shows turns as text, all at once or while they happen.
+
+use ahp_types::state::{
+    ChatState, ResponsePart, ToolCallCancellationReason, ToolCallState, ToolInput,
+    ToolResultContent, Turn, TurnState,
+};
+use kedge_link::extension::{self, CallEnding, CallExtra, NoteExtra};
+use serde_json::Value;
+
+/// How long a call may take before it's worth saying that it has ended.
+const QUICK: i64 = 2_000;
+
+/// How many characters of a call's title are shown on a line after the call was shown.
+const SHORT_TITLE: usize = 60;
+
+/// How many more lines of a command are shown after the first one.
+const COMMAND_LINES: usize = 6;
+
+/// How many lines of a failed call's output are shown.
+const OUTPUT_LINES: usize = 5;
+
+/// How much of a call is shown when the agent asks for approval. The user can ask for the rest.
+const QUESTION_LINES: usize = 30;
+const QUESTION_WIDTH: usize = 400;
+
+/// Where the text goes.
+pub trait Screen {
+    /// What the model says. It may come in pieces, and a piece can end anywhere.
+    fn say(&mut self, piece: &str);
+    /// A line about what's going on.
+    fn note(&mut self, line: &str);
+    /// The user's own words, which have started this turn.
+    fn prompt(&mut self, turn: &str, text: &str);
+    /// The command that shows everything about the open question.
+    fn whole_question(&self) -> &'static str {
+        "`kedge question`"
+    }
+}
+
+/// Shows a chat as it goes on. It only looks at the state, so it doesn't matter whether that came
+/// in small steps, or all at once after a lost connection.
+#[derive(Default)]
+pub struct Progress {
+    /// Nothing else is shown than this turn.
+    only: Option<String>,
+    /// The turn that was shown last.
+    turn: String,
+    /// There was no turn yet when this began, so all of them are new.
+    saw_start: bool,
+    /// How much of it was shown already.
+    parts: Vec<Shown>,
+    /// How it had ended then. A failed turn can go on.
+    end: Option<TurnState>,
+    /// The text that may still go on.
+    in_text: Option<String>,
+    activity: Option<String>,
+    /// The call whose lines were shown last, if nothing has come after them.
+    last_call: Option<String>,
+    /// The call that the last question was about.
+    asked: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct Shown {
+    id: String,
+    /// The bytes of a text, or how far a call was.
+    amount: usize,
+}
+
+/// A turn that has ended or not.
+struct View<'a> {
+    id: &'a str,
+    prompt: &'a str,
+    parts: &'a [ResponsePart],
+    end: Option<TurnState>,
+}
+
+impl Progress {
+    /// Only this turn matters, and what the agent asks, because it waits for an answer.
+    pub fn of(turn: &str) -> Self {
+        Self {
+            only: Some(turn.to_owned()),
+            ..Self::default()
+        }
+    }
+
+    /// From now on, this turn matters instead.
+    pub fn go_on_with(&mut self, turn: &str) {
+        if let Some(only) = &mut self.only {
+            turn.clone_into(only);
+        }
+    }
+
+    /// Everything up to here is known, so only what follows is shown.
+    pub fn skip(&mut self, chat: &ChatState) {
+        self.saw_start = chat.turns.is_empty() && chat.active_turn.is_none();
+        self.follow(chat, &mut Nowhere);
+        self.asked = None;
+    }
+
+    /// Shows the open question once more, because something else has come after it.
+    pub fn ask_again(&mut self) {
+        self.asked = None;
+    }
+
+    /// Something else was shown, so what comes next has to say which call it's about.
+    pub fn other_output_was_shown(&mut self) {
+        self.last_call = None;
+    }
+
+    /// Shows what's new.
+    pub fn follow(&mut self, chat: &ChatState, screen: &mut dyn Screen) {
+        let ended = chat.turns.iter().map(|turn| View {
+            id: &turn.id,
+            prompt: &turn.message.text,
+            parts: &turn.response_parts,
+            end: Some(turn.state),
+        });
+        let active = chat.active_turn.iter().map(|turn| View {
+            id: &turn.id,
+            prompt: &turn.message.text,
+            parts: &turn.response_parts,
+            end: None,
+        });
+        let turns: Vec<View> = ended.chain(active).collect();
+        let find = |id: &str| turns.iter().rposition(|turn| turn.id == id);
+        let new = match &self.only {
+            Some(only) => find(only).map_or(&[][..], |at| &turns[at..=at]),
+            None => match find(&self.turn) {
+                // It may have gone on before it ended.
+                Some(known) => &turns[known..],
+                // The first one that's shown is the latest.
+                None if self.turn.is_empty() && !self.saw_start => {
+                    &turns[turns.len().saturating_sub(1)..]
+                }
+                None => &turns[..],
+            },
+        };
+        for turn in new {
+            self.show(turn, screen);
+        }
+        let is_shown = new.last().is_some_and(|turn| turn.end.is_none());
+        if is_shown && chat.activity != self.activity {
+            self.activity.clone_from(&chat.activity);
+            if let Some(activity) = &chat.activity {
+                self.end_text(screen);
+                self.last_call = None;
+                screen.note(activity);
+            }
+        }
+        if let Some(question) = question(chat)
+            && question.input != Input::Coming
+            && self.asked.as_ref() != Some(&question.call)
+        {
+            self.end_text(screen);
+            self.last_call = None;
+            let (lines, is_all) = question.describe();
+            lines.iter().for_each(|line| screen.note(line));
+            if !is_all {
+                let whole = screen.whole_question();
+                screen.note(&format!("  This isn't all of it. {whole} shows the rest."));
+            }
+            screen.note(&format!("  Needs your approval. {}", question.reason));
+            self.asked = Some(question.call);
+        }
+    }
+
+    fn show(&mut self, turn: &View, screen: &mut dyn Screen) {
+        if self.turn != turn.id {
+            self.end_text(screen);
+            self.last_call = None;
+            self.turn = turn.id.to_owned();
+            self.parts.clear();
+            self.end = None;
+            screen.prompt(turn.id, turn.prompt);
+        }
+        let parts = turn.parts;
+        let ids: Vec<String> = parts.iter().enumerate().map(part_id).collect();
+        let same = self.parts.iter().zip(&ids);
+        let same = same.take_while(|(shown, id)| shown.id == **id).count();
+        if same < self.parts.len() {
+            self.end_text(screen);
+            self.last_call = None;
+            screen.note("The reply broke off. The model starts again.");
+            self.parts.truncate(same);
+        }
+        for (index, (part, id)) in parts.iter().zip(ids).enumerate() {
+            if index == self.parts.len() {
+                self.parts.push(Shown { id, amount: 0 });
+            }
+            let is_last = index + 1 == parts.len() && turn.end.is_none();
+            let before = self.parts[index].amount;
+            self.parts[index].amount = self.show_part(part, before, is_last, screen);
+        }
+        if turn.end.is_some() {
+            self.end_text(screen);
+        }
+        if turn.end == Some(TurnState::Cancelled) && self.end != turn.end {
+            self.last_call = None;
+            screen.note("Stopped.");
+        }
+        self.end = turn.end;
+    }
+
+    /// Returns how much was shown now.
+    fn show_part(
+        &mut self,
+        part: &ResponsePart,
+        before: usize,
+        is_last: bool,
+        screen: &mut dyn Screen,
+    ) -> usize {
+        match part {
+            ResponsePart::Markdown(text) => {
+                let new = text.content.get(before..).unwrap_or_default();
+                if !new.is_empty() {
+                    self.last_call = None;
+                    screen.say(new);
+                    self.in_text = Some(text.id.clone());
+                }
+                if !is_last && self.in_text.as_ref() == Some(&text.id) {
+                    self.end_text(screen);
+                }
+                text.content.len()
+            }
+            ResponsePart::ToolCall(call) => {
+                let stage = Stage::of(&call.tool_call);
+                if before < stage as usize {
+                    self.end_text(screen);
+                    let is_new = before < Stage::Known as usize;
+                    describe(&call.tool_call, stage, is_new, &mut self.last_call, screen);
+                }
+                stage as usize
+            }
+            ResponsePart::SystemNotification(note) if before == 0 => {
+                self.end_text(screen);
+                self.last_call = None;
+                screen.note(note.content.as_text());
+                1
+            }
+            ResponsePart::Error(error) if before == 0 => {
+                self.end_text(screen);
+                self.last_call = None;
+                screen.note(&format!("The turn has failed: {}", error.error.message));
+                1
+            }
+            // How long it has thought is only known at the end.
+            ResponsePart::Reasoning(thinking) if before == 0 => match thinking.duration {
+                Some(time) if time >= QUICK => {
+                    self.end_text(screen);
+                    self.last_call = None;
+                    screen.note(&format!("Thought for {}.", duration(time)));
+                    1
+                }
+                _ => 0,
+            },
+            _ => before,
+        }
+    }
+
+    fn end_text(&mut self, screen: &mut dyn Screen) {
+        if self.in_text.take().is_some() {
+            screen.say("\n\n");
+        }
+    }
+}
+
+struct Nowhere;
+
+impl Screen for Nowhere {
+    fn say(&mut self, _: &str) {}
+    fn note(&mut self, _: &str) {}
+    fn prompt(&mut self, _: &str, _: &str) {}
+}
+
+/// Shows a turn from start to end.
+pub fn show_turn(turn: &Turn, screen: &mut dyn Screen) {
+    let chat = |turns: Vec<Turn>| {
+        let mut chat = serde_json::from_value::<ChatState>(serde_json::json!({
+            "resource": "",
+            "title": "",
+            "status": 1,
+            "modifiedAt": "",
+            "turns": [],
+        }))
+        .expect("it's a chat");
+        chat.turns = turns;
+        chat
+    };
+    Progress::default().follow(&chat(vec![turn.clone()]), screen);
+}
+
+fn part_id((index, part): (usize, &ResponsePart)) -> String {
+    match part {
+        ResponsePart::Markdown(part) => part.id.clone(),
+        ResponsePart::Reasoning(part) => part.id.clone(),
+        ResponsePart::ToolCall(part) => call_id(&part.tool_call).to_owned(),
+        _ => index.to_string(),
+    }
+}
+
+pub fn call_id(call: &ToolCallState) -> &str {
+    match call {
+        ToolCallState::Streaming(call) => &call.tool_call_id,
+        ToolCallState::PendingConfirmation(call) => &call.tool_call_id,
+        ToolCallState::Running(call) => &call.tool_call_id,
+        ToolCallState::AuthRequired(call) => &call.tool_call_id,
+        ToolCallState::PendingResultConfirmation(call) => &call.tool_call_id,
+        ToolCallState::Completed(call) => &call.tool_call_id,
+        ToolCallState::Cancelled(call) => &call.tool_call_id,
+        ToolCallState::Unknown(_) => "",
+    }
+}
+
+/// Whether the user has steered the agent in this turn, so that its work goes on in the next one.
+pub fn was_steered(turn: &Turn) -> bool {
+    let Some(ResponsePart::SystemNotification(note)) = turn.response_parts.last() else {
+        return false;
+    };
+    extension::from_meta(note.meta.as_ref()) == Some(NoteExtra::Steered)
+}
+
+/// A call that waits for the user.
+pub struct Question {
+    pub turn: String,
+    pub call: String,
+    pub title: String,
+    pub input: Input,
+    pub reason: String,
+}
+
+/// The arguments of a call.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Input {
+    /// As JSON.
+    Known(String),
+    /// They're so long that they have to be loaded first.
+    Coming,
+    /// The host can't show them.
+    Hidden,
+}
+
+impl Question {
+    /// All lines that say what the call would do.
+    pub fn describe_all(&self) -> Vec<String> {
+        let mut lines = vec![format!("? {}", self.title)];
+        match &self.input {
+            Input::Known(input) => describe_input(input, &mut lines),
+            Input::Coming => lines.push("  What exactly it would do is still loading.".into()),
+            Input::Hidden => lines.push("  The host can't show what exactly it would do.".into()),
+        }
+        lines
+    }
+
+    /// The same, but not too much of it. Also returns whether that's all.
+    fn describe(&self) -> (Vec<String>, bool) {
+        let mut lines = self.describe_all();
+        let mut is_all = lines.len() <= QUESTION_LINES;
+        lines.truncate(QUESTION_LINES);
+        for line in &mut lines {
+            if let Some((end, _)) = line.char_indices().nth(QUESTION_WIDTH) {
+                line.truncate(end);
+                line.push('…');
+                is_all = false;
+            }
+        }
+        (lines, is_all)
+    }
+}
+
+fn describe_input(input: &str, lines: &mut Vec<String>) {
+    let Ok(Value::Object(arguments)) = serde_json::from_str(input) else {
+        return lines.extend(input.lines().map(|line| format!("  {line}")));
+    };
+    for (name, value) in &arguments {
+        // Every kind of line break counts, so that nothing looks like a part of something else.
+        let text = value.as_str();
+        let text = text.map(|text| text.replace("\r\n", "\n").replace('\r', "\n"));
+        match text.as_deref() {
+            Some(text) if text.trim_end().contains('\n') => {
+                lines.push(format!("  {name}:"));
+                lines.extend(text.lines().map(|line| format!("    {line}")));
+            }
+            Some(text) => lines.push(format!("  {name}: {}", text.trim_end())),
+            None => lines.push(format!("  {name}: {value}")),
+        }
+    }
+}
+
+/// What the agent asks at the moment. If there are several questions, it's the first.
+pub fn question(chat: &ChatState) -> Option<Question> {
+    let turn = chat.active_turn.as_ref()?;
+    let call = turn.response_parts.iter().find_map(|part| match part {
+        ResponsePart::ToolCall(part) => match &part.tool_call {
+            ToolCallState::PendingConfirmation(call) => Some(call),
+            _ => None,
+        },
+        _ => None,
+    })?;
+    let reason = call.confirmation_title.as_ref();
+    let reason = reason.map(|reason| reason.as_text()).unwrap_or_default();
+    Some(Question {
+        turn: turn.id.clone(),
+        call: call.tool_call_id.clone(),
+        title: call.invocation_message.as_text().to_owned(),
+        input: match &call.tool_input {
+            Some(ToolInput::Inline(input)) => Input::Known(input.clone()),
+            Some(ToolInput::ContentRef(_)) => Input::Coming,
+            _ => Input::Hidden,
+        },
+        reason: reason.to_owned(),
+    })
+}
+
+/// The input of the same call.
+pub fn question_input(chat: &mut ChatState) -> Option<&mut Option<ToolInput>> {
+    let turn = chat.active_turn.as_mut()?;
+    turn.response_parts.iter_mut().find_map(|part| match part {
+        ResponsePart::ToolCall(part) => match &mut part.tool_call {
+            ToolCallState::PendingConfirmation(call) => Some(&mut call.tool_input),
+            _ => None,
+        },
+        _ => None,
+    })
+}
+
+#[derive(Clone, Copy, PartialEq, PartialOrd)]
+enum Stage {
+    Writing,
+    /// It's known what the call will do.
+    Known,
+    /// The user was asked, which says everything about the call.
+    Asked,
+    Running,
+    Ended,
+}
+
+impl Stage {
+    fn of(call: &ToolCallState) -> Self {
+        match call {
+            ToolCallState::Streaming(_) | ToolCallState::Unknown(_) => Self::Writing,
+            ToolCallState::PendingConfirmation(_) => Self::Asked,
+            ToolCallState::Running(_) | ToolCallState::AuthRequired(_) => Self::Running,
+            _ => Self::Ended,
+        }
+    }
+}
+
+fn describe(
+    call: &ToolCallState,
+    stage: Stage,
+    is_new: bool,
+    last_call: &mut Option<String>,
+    screen: &mut dyn Screen,
+) {
+    if stage < Stage::Running {
+        return;
+    }
+    if is_new {
+        screen.note(&format!("- {}", title(call)));
+        for line in command_lines(call) {
+            screen.note(&format!("    {line}"));
+        }
+        *last_call = Some(call_id(call).to_owned());
+    }
+    // Right below its own lines, it's clear which call is meant.
+    let is_below = last_call.as_deref() == Some(call_id(call));
+    let short = short_title(title(call));
+    let ends = |how: &str| match is_below {
+        true => format!("  It {how}."),
+        false => format!("- {short} {how}."),
+    };
+    match call {
+        ToolCallState::Completed(done) => {
+            let extra: CallExtra = extension::from_meta(done.meta.as_ref()).unwrap_or_default();
+            let time = extra.duration.unwrap_or_default();
+            if done.success {
+                if time >= QUICK {
+                    let name = if is_below { "It" } else { &short };
+                    screen.note(&format!("  {name} is done after {}.", duration(time)));
+                    *last_call = None;
+                }
+                return;
+            }
+            screen.note(&ends(match extra.end {
+                Some(CallEnding::Cancelled) => "was ended",
+                Some(CallEnding::Unknown) => "was lost, so its outcome is unknown",
+                Some(CallEnding::NotRun) => "couldn't run",
+                None => "has failed",
+            }));
+            *last_call = None;
+            // In the other cases, what the model gets to read only says the same again.
+            if matches!(extra.end, None | Some(CallEnding::NotRun)) {
+                for line in last_lines(done.content.as_deref().unwrap_or_default()) {
+                    screen.note(&format!("  | {line}"));
+                }
+            }
+        }
+        ToolCallState::Cancelled(gone) => {
+            screen.note(&ends(match gone.reason {
+                ToolCallCancellationReason::Skipped => "was skipped",
+                _ => "wasn't allowed",
+            }));
+            *last_call = None;
+        }
+        _ => {}
+    }
+}
+
+/// The lines of a command after the first one, which is the title. There are none if the host has
+/// left out the input because it's too long.
+fn command_lines(call: &ToolCallState) -> Vec<String> {
+    let input = match call {
+        ToolCallState::Running(call) => &call.tool_input,
+        ToolCallState::AuthRequired(call) => &call.tool_input,
+        ToolCallState::PendingResultConfirmation(call) => &call.tool_input,
+        ToolCallState::Completed(call) => &call.tool_input,
+        ToolCallState::Cancelled(call) => &call.tool_input,
+        _ => &None,
+    };
+    let Some(ToolInput::Inline(input)) = input else {
+        return Vec::new();
+    };
+    let input: Value = serde_json::from_str(input).unwrap_or_default();
+    let command = input["command"].as_str().unwrap_or_default();
+    let lines = command.split(['\r', '\n']);
+    let mut lines = lines.filter(|line| !line.trim().is_empty()).skip(1);
+    let shown = lines.by_ref().take(COMMAND_LINES);
+    let mut shown: Vec<String> = shown.map(str::to_owned).collect();
+    if lines.next().is_some() {
+        shown.push("…".into());
+    }
+    shown
+}
+
+/// A title for a line that comes after the call was shown: at most 60 characters, the last one
+/// a "…" if something is missing.
+fn short_title(title: &str) -> String {
+    if title.chars().count() <= SHORT_TITLE {
+        return title.to_owned();
+    }
+    let kept: String = title.chars().take(SHORT_TITLE - 1).collect();
+    format!("{kept}…")
+}
+
+pub fn title(call: &ToolCallState) -> &str {
+    match call {
+        ToolCallState::PendingConfirmation(call) => call.invocation_message.as_text(),
+        ToolCallState::Running(call) => call.invocation_message.as_text(),
+        ToolCallState::Completed(call) => call.invocation_message.as_text(),
+        ToolCallState::Cancelled(call) => call.invocation_message.as_text(),
+        ToolCallState::Streaming(call) => &call.display_name,
+        _ => "A call",
+    }
+}
+
+fn last_lines(content: &[ToolResultContent]) -> Vec<&str> {
+    let texts = content.iter().filter_map(|part| match part {
+        ToolResultContent::Text(text) => Some(text.text.as_str()),
+        ToolResultContent::Resource(_) => Some("(See `kedge output` for what it printed.)"),
+        _ => None,
+    });
+    let lines = texts
+        .flat_map(str::lines)
+        .filter(|line| !line.trim().is_empty());
+    let mut lines: Vec<&str> = lines.collect();
+    lines.drain(..lines.len().saturating_sub(OUTPUT_LINES));
+    lines
+}
+
+pub fn duration(millis: i64) -> String {
+    let seconds = millis / 1_000;
+    match seconds {
+        0..60 => format!("{seconds} s"),
+        60..3_600 => format!("{} min {} s", seconds / 60, seconds % 60),
+        _ => format!("{} h {} min", seconds / 3_600, seconds / 60 % 60),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{Value, json};
+
+    use super::*;
+
+    #[derive(Default)]
+    struct Paper(String);
+
+    impl Screen for Paper {
+        fn say(&mut self, piece: &str) {
+            self.0.push_str(piece);
+        }
+
+        fn note(&mut self, line: &str) {
+            self.0.push_str(&format!("[{line}]\n"));
+        }
+
+        fn prompt(&mut self, _: &str, text: &str) {
+            self.0.push_str(&format!("> {text}\n"));
+        }
+    }
+
+    fn chat(turns: Value, active: Value) -> ChatState {
+        let mut chat = json!({
+            "resource": "c",
+            "title": "",
+            "status": 1,
+            "modifiedAt": "",
+            "turns": turns,
+        });
+        if !active.is_null() {
+            chat["activeTurn"] = active;
+        }
+        serde_json::from_value(chat).unwrap()
+    }
+
+    fn turn(id: &str, state: &str, parts: Value) -> Value {
+        let mut turn = json!({
+            "id": id,
+            "startedAt": "2026-01-01T00:00:00.000Z",
+            "message": { "text": format!("prompt {id}"), "origin": { "kind": "user" } },
+            "responseParts": parts,
+        });
+        if !state.is_empty() {
+            turn["state"] = state.into();
+        }
+        turn
+    }
+
+    fn text(id: &str, content: &str) -> Value {
+        json!({ "kind": "markdown", "id": id, "content": content })
+    }
+
+    fn call(status: &str) -> Value {
+        json!({ "kind": "toolCall", "toolCall": {
+            "status": status,
+            "toolCallId": "x",
+            "toolName": "shell",
+            "displayName": "shell",
+            "invocationMessage": "Run it",
+            "pastTenseMessage": "Run it",
+            "confirmed": "not-needed",
+            "success": false,
+            "content": [{ "type": "text", "text": "a\nb\n" }],
+            "_meta": { "kedge": { "duration": 65_000 } },
+        } })
+    }
+
+    #[test]
+    fn a_turn_is_shown_once_however_it_arrives() {
+        let steps = [
+            chat(json!([]), turn("1", "", json!([]))),
+            chat(json!([]), turn("1", "", json!([text("a", "Let me")]))),
+            chat(
+                json!([]),
+                turn("1", "", json!([text("a", "Let me see."), call("running")])),
+            ),
+            chat(
+                json!([]),
+                turn(
+                    "1",
+                    "",
+                    json!([text("a", "Let me see."), call("completed")]),
+                ),
+            ),
+            chat(
+                json!([]),
+                turn(
+                    "1",
+                    "",
+                    json!([text("a", "Let me see."), call("completed"), text("b", "Do")]),
+                ),
+            ),
+            chat(
+                json!([]),
+                turn(
+                    "1",
+                    "",
+                    json!([
+                        text("a", "Let me see."),
+                        call("completed"),
+                        text("b", "Don")
+                    ]),
+                ),
+            ),
+            chat(
+                json!([turn(
+                    "1",
+                    "complete",
+                    json!([
+                        text("a", "Let me see."),
+                        call("completed"),
+                        text("b", "Done.")
+                    ])
+                )]),
+                turn("2", "", json!([])),
+            ),
+        ];
+        // An older text doesn't disturb the one that's being written.
+        let expected = "> prompt 1\nLet me see.\n\n[- Run it]\n[  It has failed.]\n[  | a]\n\
+                        [  | b]\nDone.\n\n> prompt 2\n";
+        let mut paper = Paper::default();
+        let mut progress = Progress::default();
+        for step in &steps {
+            progress.follow(step, &mut paper);
+            progress.follow(step, &mut paper);
+        }
+        assert_eq!(paper.0, expected);
+
+        // Someone who was away for a while sees the same, except for what was only a moment.
+        let mut paper = Paper::default();
+        let mut progress = Progress::default();
+        progress.follow(&steps[1], &mut paper);
+        progress.follow(steps.last().unwrap(), &mut paper);
+        assert_eq!(paper.0, expected);
+    }
+
+    fn long_call(status: &str, title: &str, millis: i64, success: bool) -> Value {
+        json!({ "kind": "toolCall", "toolCall": {
+            "status": status,
+            "toolCallId": "x",
+            "toolName": "shell",
+            "displayName": "shell",
+            "invocationMessage": title,
+            "pastTenseMessage": title,
+            "confirmed": "not-needed",
+            "success": success,
+            "content": [{ "type": "text", "text": "a\nb\n" }],
+            "_meta": { "kedge": { "duration": millis } },
+        } })
+    }
+
+    fn running_with_input(input: Value) -> Value {
+        let mut call = call("running");
+        call["toolCall"]["toolInput"] = input;
+        call
+    }
+
+    #[test]
+    fn a_running_command_shows_six_nonempty_continuation_lines() {
+        let call = running_with_input(json!({
+            "command": "cd C:\\some\\folder ...\r\ncargo fmt --all\r\n\r\ncargo test -p kedge-cli\rthird\rfourth\r\nfifth\nsixth\nseventh"
+        }).to_string().into());
+        let active = turn("1", "", json!([call]));
+        let mut paper = Paper::default();
+        Progress::default().follow(&chat(json!([]), active), &mut paper);
+        assert_eq!(
+            paper.0,
+            "> prompt 1\n[- Run it]\n[    cargo fmt --all]\n[    cargo test -p kedge-cli]\n[    third]\n[    fourth]\n[    fifth]\n[    sixth]\n[    …]\n"
+        );
+    }
+
+    #[test]
+    fn a_running_command_doesnt_load_long_or_noncommand_input() {
+        for input in [
+            json!({ "uri": "file:///large-input", "sizeHint": 100_000 }),
+            json!({ "command": "just one line" }).to_string().into(),
+            json!({ "other": "first\\nsecond" }).to_string().into(),
+        ] {
+            let call = running_with_input(input);
+            let active = turn("1", "", json!([call]));
+            let mut paper = Paper::default();
+            Progress::default().follow(&chat(json!([]), active), &mut paper);
+            assert_eq!(paper.0, "> prompt 1\n[- Run it]\n");
+        }
+    }
+
+    #[test]
+    fn a_leading_blank_doesnt_repeat_the_first_command_line() {
+        let mut call = running_with_input(
+            json!({ "command": "\ncd C:\\some\\folder ...\ncargo fmt --all" })
+                .to_string()
+                .into(),
+        );
+        call["toolCall"]["invocationMessage"] = "Run cd C:\\some\\folder ...".into();
+        let active = turn("1", "", json!([call]));
+        let mut paper = Paper::default();
+        Progress::default().follow(&chat(json!([]), active), &mut paper);
+        assert_eq!(
+            paper.0,
+            "> prompt 1\n[- Run cd C:\\some\\folder ...]\n[    cargo fmt --all]\n"
+        );
+    }
+
+    #[test]
+    fn show_includes_the_command_when_a_call_is_already_completed() {
+        let mut call = call("completed");
+        call["toolCall"]["toolInput"] = json!({
+            "command": "cd C:\\some\\folder ...\ncargo fmt --all\n\ncargo test -p kedge-cli"
+        })
+        .to_string()
+        .into();
+        let turn: Turn = serde_json::from_value(turn("1", "complete", json!([call]))).unwrap();
+        let mut paper = Paper::default();
+        show_turn(&turn, &mut paper);
+        assert_eq!(
+            paper.0,
+            "> prompt 1\n[- Run it]\n[    cargo fmt --all]\n[    cargo test -p kedge-cli]\n[  It has failed.]\n[  | a]\n[  | b]\n"
+        );
+    }
+
+    #[test]
+    fn a_new_quick_completion_has_no_ending_line() {
+        let quick = turn(
+            "1",
+            "complete",
+            json!([long_call("completed", "Run quick", 1_000, true)]),
+        );
+        let turn: Turn = serde_json::from_value(quick).unwrap();
+        let mut paper = Paper::default();
+        show_turn(&turn, &mut paper);
+        assert_eq!(paper.0, "> prompt 1\n[- Run quick]\n");
+    }
+
+    #[test]
+    fn a_call_uses_it_only_if_it_was_the_last_transcript_output() {
+        let first = call("running");
+        let mut second = call("running");
+        second["toolCall"]["toolCallId"] = "y".into();
+        second["toolCall"]["invocationMessage"] = "Run next".into();
+        let mut paper = Paper::default();
+        let mut progress = Progress::default();
+        progress.follow(
+            &chat(
+                json!([]),
+                turn("1", "", json!([first.clone(), second.clone()])),
+            ),
+            &mut paper,
+        );
+        progress.follow(
+            &chat(json!([]), turn("1", "", json!([call("completed"), second]))),
+            &mut paper,
+        );
+        assert_eq!(
+            paper.0,
+            "> prompt 1\n[- Run it]\n[- Run next]\n[- Run it has failed.]\n[  | a]\n[  | b]\n"
+        );
+    }
+
+    #[test]
+    fn a_title_is_cut_only_on_a_line_after_it_was_shown() {
+        let title = format!("{} tail", "x".repeat(70));
+        // Shown when it started, then it's slow and done: the ending refers to it as "It".
+        let mut paper = Paper::default();
+        let mut progress = Progress::default();
+        let start = turn("1", "", json!([long_call("running", &title, 0, false)]));
+        progress.follow(&chat(json!([]), start), &mut paper);
+        let end = turn(
+            "1",
+            "",
+            json!([long_call("completed", &title, 65_000, true)]),
+        );
+        progress.follow(&chat(json!([]), end), &mut paper);
+        let expected = format!("> prompt 1\n[- {title}]\n[  It is done after 1 min 5 s.]\n");
+        assert_eq!(paper.0, expected);
+
+        // Shown when it started, then it fails: the same.
+        let mut paper = Paper::default();
+        let mut progress = Progress::default();
+        let start = turn("1", "", json!([long_call("running", &title, 0, false)]));
+        progress.follow(&chat(json!([]), start), &mut paper);
+        let end = turn(
+            "1",
+            "",
+            json!([long_call("completed", &title, 1_000, false)]),
+        );
+        progress.follow(&chat(json!([]), end), &mut paper);
+        let expected = format!("> prompt 1\n[- {title}]\n[  It has failed.]\n[  | a]\n[  | b]\n");
+        assert_eq!(paper.0, expected);
+
+        // Seen for the first time when it has already failed: title, then its ending.
+        let mut paper = Paper::default();
+        let mut progress = Progress::default();
+        let only = turn(
+            "1",
+            "",
+            json!([long_call("completed", &title, 1_000, false)]),
+        );
+        progress.follow(&chat(json!([]), only), &mut paper);
+        let expected = format!("> prompt 1\n[- {title}]\n[  It has failed.]\n[  | a]\n[  | b]\n");
+        assert_eq!(paper.0, expected);
+
+        // Seen for the first time when it's done after a while: the line after the first is short.
+        let mut paper = Paper::default();
+        let mut progress = Progress::default();
+        let only = turn(
+            "1",
+            "",
+            json!([long_call("completed", &title, 65_000, true)]),
+        );
+        progress.follow(&chat(json!([]), only), &mut paper);
+        let expected = format!("> prompt 1\n[- {title}]\n[  It is done after 1 min 5 s.]\n");
+        assert_eq!(paper.0, expected);
+    }
+
+    #[test]
+    fn a_short_title_is_kept_whole() {
+        assert_eq!(short_title("Run it"), "Run it");
+        assert_eq!(short_title(&"ü".repeat(60)), "ü".repeat(60));
+        assert_eq!(short_title(&"ü".repeat(61)), format!("{}…", "ü".repeat(59)));
+        // Characters, not bytes: an emoji is one of them.
+        let cut = short_title(&"🙂".repeat(100));
+        assert_eq!(cut.chars().count(), 60);
+        assert_eq!(cut, format!("{}…", "🙂".repeat(59)));
+    }
+
+    #[test]
+    fn a_reply_that_broke_off_is_said_so() {
+        let mut paper = Paper::default();
+        let mut progress = Progress::default();
+        let first = turn("1", "", json!([text("a", "Hel")]));
+        progress.follow(&chat(json!([]), first), &mut paper);
+        let second = turn("1", "", json!([text("b", "Hello.")]));
+        progress.follow(&chat(json!([]), second), &mut paper);
+        let end = turn("1", "cancelled", json!([text("b", "Hello.")]));
+        progress.follow(&chat(json!([end]), Value::Null), &mut paper);
+
+        let expected = "> prompt 1\nHel\n\n[The reply broke off. The model starts again.]\nHello.\n\n\
+                        [Stopped.]\n";
+        assert_eq!(paper.0, expected);
+    }
+
+    #[test]
+    fn what_was_skipped_isnt_shown() {
+        let mut paper = Paper::default();
+        let mut progress = Progress::default();
+        let old = turn("1", "complete", json!([text("a", "Old.")]));
+        progress.skip(&chat(json!([old.clone()]), Value::Null));
+        progress.follow(&chat(json!([old.clone()]), Value::Null), &mut paper);
+        assert_eq!(paper.0, "");
+
+        let new = turn("2", "complete", json!([text("b", "New.")]));
+        progress.follow(&chat(json!([old, new]), Value::Null), &mut paper);
+        assert_eq!(paper.0, "> prompt 2\nNew.\n\n");
+    }
+
+    #[test]
+    fn whoever_was_there_from_the_start_sees_everything() {
+        let first = turn("1", "complete", json!([text("a", "One.")]));
+        let second = turn("2", "", json!([text("b", "Two.")]));
+        let now = chat(json!([first]), second);
+        let mut paper = Paper::default();
+        let mut progress = Progress::default();
+        progress.skip(&chat(json!([]), Value::Null));
+        progress.follow(&now, &mut paper);
+        assert_eq!(paper.0, "> prompt 1\nOne.\n\n> prompt 2\nTwo.");
+
+        // Someone who comes later only wants to know what's going on.
+        let mut paper = Paper::default();
+        Progress::default().follow(&now, &mut paper);
+        assert_eq!(paper.0, "> prompt 2\nTwo.");
+    }
+
+    #[test]
+    fn a_failed_turn_can_go_on() {
+        let mut paper = Paper::default();
+        let mut progress = Progress::default();
+        let failed = turn("1", "error", json!([text("a", "Hel")]));
+        progress.skip(&chat(json!([failed]), Value::Null));
+        // It may be over before anyone looks.
+        let stopped = turn(
+            "1",
+            "cancelled",
+            json!([text("a", "Hel"), text("b", "Hello.")]),
+        );
+        for _ in 0..2 {
+            progress.follow(&chat(json!([stopped.clone()]), Value::Null), &mut paper);
+        }
+        assert_eq!(paper.0, "Hello.\n\n[Stopped.]\n");
+    }
+
+    fn asking(input: Value) -> ChatState {
+        let mut call = call("pending-confirmation");
+        call["toolCall"]["toolInput"] = input;
+        let parts = json!([text("a", "Hello."), call]);
+        chat(json!([]), turn("1", "", parts))
+    }
+
+    #[test]
+    fn a_question_is_never_skipped() {
+        let mut paper = Paper::default();
+        let mut progress = Progress::default();
+        // It's too long, so it isn't there yet.
+        let coming = asking(json!({ "uri": "somewhere" }));
+        progress.skip(&coming);
+        progress.follow(&coming, &mut paper);
+        assert_eq!(paper.0, "");
+
+        let input = json!({ "command": "a\nb\n", "folder": "x", "limit": 5 });
+        let known = asking(input.to_string().into());
+        progress.follow(&known, &mut paper);
+        progress.follow(&known, &mut paper);
+        let expected = "[? Run it]\n[  command:]\n[    a]\n[    b]\n[  folder: x]\n[  limit: 5]\n\
+                        [  Needs your approval. ]\n";
+        assert_eq!(paper.0, expected);
+
+        // PowerShell would run two commands.
+        let input = json!({ "command": "echo hi\rrm x" }).to_string();
+        let lines = question(&asking(input.into())).unwrap().describe_all();
+        assert_eq!(lines, ["? Run it", "  command:", "    echo hi", "    rm x"]);
+    }
+
+    #[test]
+    fn a_long_question_says_that_there_is_more() {
+        let long = json!({ "text": "x\n".repeat(100) }).to_string();
+        let question = question(&asking(long.into())).unwrap();
+        assert_eq!(question.describe_all().len(), 102);
+        let (lines, is_all) = question.describe();
+        assert_eq!((lines.len(), is_all), (QUESTION_LINES, false));
+
+        let wide = json!({ "text": "ü".repeat(1000) }).to_string();
+        let question = super::question(&asking(wide.into())).unwrap();
+        let (lines, is_all) = question.describe();
+        assert_eq!(
+            (lines[1].chars().count(), is_all),
+            (QUESTION_WIDTH + 1, false)
+        );
+    }
+
+    #[test]
+    fn one_turn_can_be_enough() {
+        let mut paper = Paper::default();
+        let mut progress = Progress::of("2");
+        let first = turn("1", "complete", json!([text("a", "Old.")]));
+        let second = turn("2", "", json!([text("b", "Ne")]));
+        let third = turn("3", "", json!([text("c", "Newer.")]));
+        progress.follow(&chat(json!([]), first.clone()), &mut paper);
+        progress.follow(&chat(json!([first.clone()]), second), &mut paper);
+        let second = turn("2", "complete", json!([text("b", "New.")]));
+        for _ in 0..2 {
+            let turns = json!([first.clone(), second.clone()]);
+            progress.follow(&chat(turns, third.clone()), &mut paper);
+        }
+        assert_eq!(paper.0, "> prompt 2\nNew.\n\n");
+    }
+
+    #[test]
+    fn times_are_easy_to_read() {
+        assert_eq!(duration(2_400), "2 s");
+        assert_eq!(duration(65_000), "1 min 5 s");
+        assert_eq!(duration(7_260_000), "2 h 1 min");
+    }
+}

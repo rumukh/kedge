@@ -1,0 +1,870 @@
+//! What the user can do. Single commands and the talk both use these.
+
+use std::{
+    env,
+    path::Path,
+    time::{Duration, Instant},
+};
+
+use ahp_types::{
+    common::ROOT_RESOURCE_URI,
+    state::{
+        ChatState, Customization, CustomizationLoadState, DirectoryCustomization, MessageKind,
+        ModelSelection, PendingMessage, PendingMessageKind, ResponsePart, SessionModelInfo,
+        SessionState, SessionStatus, SessionSummary, ToolCallState, ToolResultContent, Turn,
+        TurnState,
+    },
+};
+use kedge_link::{
+    AGENT_MARK,
+    client::Event,
+    extension::{
+        self, HOST, SessionExtra, SignIn, StartSignIn, THINKING_LEVEL, TrustFolder, UseModel,
+        select_model,
+    },
+    files,
+    mirror::Mirror,
+};
+use serde_json::{Value, json};
+use tokio::time::{timeout, timeout_at};
+use uuid::Uuid;
+
+use crate::{
+    link::{Link, Result, Talk},
+    screen::Silent,
+    transcript::{self, Input, Progress, Question, Screen, call_id, question, title, was_steered},
+};
+
+/// The shortest part of an ID that counts.
+const SHORTEST_PART: usize = 4;
+
+/// Agents can use this program, too. But they can't decide what they're allowed to do.
+fn only_for_users() -> Result<()> {
+    match env::var_os(AGENT_MARK) {
+        Some(_) => Err("An agent can't do this. The user has to.".into()),
+        None => Ok(()),
+    }
+}
+
+// Sessions.
+
+/// Finds a session by its ID, a unique part of the ID or the title, or `last`.
+pub async fn find_session(link: &mut Link, name: &str) -> Result<Talk> {
+    let list = link.list().await?;
+    if name.trim().is_empty() {
+        return Err("Which session? `kedge list` shows all.".into());
+    }
+    if name == "last" {
+        let last = list
+            .first()
+            .ok_or("There are no sessions yet. `kedge new` creates one.")?;
+        return Ok(Talk::new(&last.resource));
+    }
+    let found = fitting(&list, name);
+    match found[..] {
+        [summary] => Ok(Talk::new(&summary.resource)),
+        [] => Err(format!(
+            "There's no session \"{name}\". `kedge list` shows all."
+        )),
+        _ => {
+            let names = found.iter().take(5).map(|it| describe_session(it));
+            let names = names.collect::<Vec<_>>().join("\n");
+            Err(format!("\"{name}\" fits several sessions:\n{names}"))
+        }
+    }
+}
+
+/// All sessions that the user could mean.
+fn fitting<'a>(list: &'a [SessionSummary], name: &str) -> Vec<&'a SessionSummary> {
+    let name = name.trim();
+    let is_id = |it: &&SessionSummary| Talk::new(&it.resource).id() == name || it.resource == name;
+    if let Some(exact) = list.iter().find(is_id) {
+        return vec![exact];
+    }
+    let name = name.to_lowercase();
+    let id = |it: &SessionSummary| Talk::new(&it.resource).id().to_lowercase();
+    let title = |it: &SessionSummary| it.title.trim().to_lowercase();
+    let by_id: Vec<_> = list.iter().filter(|it| id(it) == name).collect();
+    if !by_id.is_empty() {
+        return by_id;
+    }
+    let by_title: Vec<_> = list.iter().filter(|it| title(it) == name).collect();
+    if !by_title.is_empty() {
+        return by_title;
+    }
+    // A word such as "add" could be a part of any ID.
+    let is_part = |it: &SessionSummary| name.len() >= SHORTEST_PART && id(it).contains(&name);
+    let part = list
+        .iter()
+        .filter(|it| is_part(it) || title(it).contains(&name));
+    part.collect()
+}
+
+/// The start of an ID is the time, so the end tells sessions apart.
+pub fn short_id(id: &str) -> &str {
+    let start = id.char_indices().rev().nth(7);
+    &id[start.map_or(0, |(start, _)| start)..]
+}
+
+pub fn describe_session(summary: &SessionSummary) -> String {
+    let id = Talk::new(&summary.resource).id().to_owned();
+    let short = short_id(&id);
+    let status = SessionStatus(summary.status);
+    let extra: SessionExtra = extension::from_meta(summary.meta.as_ref()).unwrap_or_default();
+    let doing = if extra.damaged.is_some() {
+        "damaged"
+    } else if status.contains(SessionStatus::InputNeeded) {
+        "asks you"
+    } else if status.contains(SessionStatus::InProgress) {
+        "works"
+    } else if status.contains(SessionStatus::Error) {
+        "failed"
+    } else {
+        ""
+    };
+    let folder = summary.working_directories.iter().flatten().next();
+    let folder = folder.and_then(|uri| files::path(uri));
+    let folder = folder
+        .map(|it| it.display().to_string())
+        .unwrap_or_default();
+    format!(
+        "{short}  {:<11}  {doing:<8}  {}  ({folder})",
+        ago(&summary.modified_at),
+        summary.title
+    )
+}
+
+/// With an ID, this can be repeated and still creates only one session.
+pub async fn create(link: &mut Link, folder: &Path, id: Option<&str>) -> Result<Talk> {
+    let missing = |_| format!("There's no folder {}.", folder.display());
+    let folder = files::real_path(folder).map_err(missing)?;
+    let id = id.map_or_else(|| Uuid::now_v7().to_string(), str::to_owned);
+    let talk = Talk::new(&id);
+    let folder = files::uri(&folder);
+    if link.create(&talk, &folder).await? {
+        return Ok(talk);
+    }
+    // The same command again is fine, but the agent mustn't work somewhere else than it says.
+    let list = link.list().await?;
+    let known = list.iter().find(|it| it.resource == talk.session);
+    let known = known.and_then(|it| it.working_directories.as_ref()?.first());
+    match known.filter(|known| **known != folder) {
+        None => Ok(talk),
+        Some(other) => {
+            let other = files::path(other).unwrap_or_default();
+            let other = other.display();
+            Err(format!(
+                "The session {id} exists already, and it works in {other}."
+            ))
+        }
+    }
+}
+
+pub async fn rename(link: &mut Link, talk: &Talk, title: &str) -> Result<()> {
+    let action = json!({ "type": "session/titleChanged", "title": title });
+    link.act(&talk.session, action).await.map(drop)
+}
+
+// Prompts.
+
+pub struct Prompt {
+    pub id: String,
+    pub text: String,
+    /// `name` or `name:level`.
+    pub model: Option<String>,
+    /// Before the queued ones, at the next step of the running turn.
+    pub steers: bool,
+}
+
+/// Returns what the user should know about it.
+pub async fn send(link: &mut Link, talk: &Talk, prompt: &Prompt) -> Result<Option<&'static str>> {
+    let mut message = json!({
+        "text": prompt.text,
+        "origin": { "kind": MessageKind::User },
+    });
+    if let Some(model) = &prompt.model {
+        wait_for_models(link, &mut Silent).await?;
+        message["model"] = json!(read_model(link, model)?);
+    }
+    let action = match prompt.steers {
+        true => json!({
+            "type": "chat/pendingMessageSet",
+            "kind": PendingMessageKind::Steering,
+            "id": prompt.id,
+            "message": message,
+        }),
+        // If the agent is busy, the host queues it.
+        false => json!({
+            "type": "chat/turnStarted",
+            "turnId": prompt.id,
+            "startedAt": jiff::Timestamp::now().to_string(),
+            "message": message,
+        }),
+    };
+    link.act(&talk.chat, action).await?;
+    let chat = link.chat(talk)?;
+    let is_waiting = waiting(chat).iter().any(|it| it.id == prompt.id);
+    Ok(match prompt.steers {
+        _ if !is_waiting || chat.active_turn.is_none() => None,
+        true => Some("The agent gets this at its next step."),
+        false => Some("The agent gets this when it's done."),
+    })
+}
+
+/// The prompts that wait, in the order in which the agent gets them.
+pub fn waiting(chat: &ChatState) -> Vec<&PendingMessage> {
+    let mut waiting: Vec<_> = chat.queued_messages.iter().flatten().collect();
+    waiting.sort_by_key(|it| it.kind != Some(PendingMessageKind::Steering));
+    waiting
+}
+
+/// Finds a waiting prompt by its number in the list, its ID or a unique part of that.
+pub fn find_waiting<'a>(chat: &'a ChatState, name: &str) -> Result<&'a PendingMessage> {
+    let waiting = waiting(chat);
+    let number = name
+        .parse::<usize>()
+        .ok()
+        .and_then(|number| number.checked_sub(1));
+    if let Some(found) = number.and_then(|number| waiting.get(number)) {
+        return Ok(found);
+    }
+    if name.is_empty() {
+        return Err("Which one? Give its number in the list.".into());
+    }
+    let found = waiting.into_iter().filter(|it| it.id.contains(name));
+    let found: Vec<_> = found.collect();
+    match found[..] {
+        [found] => Ok(found),
+        [] => Err(format!("No waiting prompt is called \"{name}\".")),
+        _ => Err(format!("\"{name}\" fits several waiting prompts.")),
+    }
+}
+
+pub fn describe_waiting(chat: &ChatState) -> Vec<String> {
+    let waiting = waiting(chat).into_iter().enumerate();
+    waiting
+        .map(|(index, prompt)| {
+            let line = prompt.message.text.lines().next().unwrap_or_default();
+            let steers = match prompt.kind {
+                Some(PendingMessageKind::Steering) => " (steers)",
+                _ => "",
+            };
+            format!("{}. {line}{steers}", index + 1)
+        })
+        .collect()
+}
+
+pub async fn start_waiting(link: &mut Link, talk: &Talk, name: &str) -> Result<String> {
+    let waiting = find_waiting(link.chat(talk)?, name)?;
+    let action = json!({
+        "type": "chat/turnStarted",
+        "turnId": waiting.id,
+        "queuedMessageId": waiting.id,
+        "startedAt": jiff::Timestamp::now().to_string(),
+        "message": waiting.message,
+    });
+    let id = waiting.id.clone();
+    link.act(&talk.chat, action).await?;
+    Ok(id)
+}
+
+pub async fn remove_waiting(link: &mut Link, talk: &Talk, name: &str) -> Result<()> {
+    let waiting = find_waiting(link.chat(talk)?, name)?;
+    let action = json!({
+        "type": "chat/pendingMessageRemoved",
+        "kind": waiting.kind.unwrap_or(PendingMessageKind::Queued),
+        "id": waiting.id,
+    });
+    link.act(&talk.chat, action).await.map(drop)
+}
+
+pub async fn order_waiting(link: &mut Link, talk: &Talk, names: &[String]) -> Result<()> {
+    let chat = link.chat(talk)?;
+    let order = names
+        .iter()
+        .map(|name| Ok(find_waiting(chat, name)?.id.clone()));
+    let order = order.collect::<Result<Vec<String>>>()?;
+    let action = json!({ "type": "chat/queuedMessagesReordered", "order": order });
+    link.act(&talk.chat, action).await.map(drop)
+}
+
+pub async fn stop(link: &mut Link, talk: &Talk) -> Result<()> {
+    let turn = link.chat(talk)?.active_turn.as_ref();
+    let turn = turn.ok_or("The agent isn't working.")?.id.clone();
+    let action = json!({ "type": "chat/turnCancelled", "turnId": turn, "duration": 0 });
+    link.act(&talk.chat, action).await.map(drop)
+}
+
+pub async fn resume(link: &mut Link, talk: &Talk) -> Result<String> {
+    let chat = link.chat(talk)?;
+    if chat.active_turn.is_some() {
+        return Err("The agent is still working.".into());
+    }
+    let failed = chat
+        .turns
+        .last()
+        .filter(|turn| turn.state == TurnState::Error);
+    let turn = failed.ok_or("The last turn didn't fail.")?.id.clone();
+    let action = json!({ "type": "chat/turnResume", "turnId": turn });
+    link.act(&talk.chat, action).await?;
+    Ok(turn)
+}
+
+// Questions.
+
+/// A yes, or a no and maybe a reason.
+pub type Answer = std::result::Result<(), Option<String>>;
+
+/// Returns false if somebody else was faster.
+pub async fn answer(
+    link: &mut Link,
+    talk: &Talk,
+    question: &Question,
+    answer: &Answer,
+) -> Result<bool> {
+    if answer.is_ok() {
+        only_for_users()?;
+        let problem = match question.input {
+            Input::Known(_) => None,
+            Input::Coming => Some("What it would do is still loading. Try again in a moment."),
+            Input::Hidden => {
+                Some("Nobody can approve this, because the host can't show what it would do.")
+            }
+        };
+        if let Some(problem) = problem {
+            return Err(problem.into());
+        }
+    }
+    let mut action = json!({
+        "type": "chat/toolCallConfirmed",
+        "turnId": question.turn,
+        "toolCallId": question.call,
+        "approved": answer.is_ok(),
+    });
+    match answer {
+        Ok(()) => action["confirmed"] = "user-action".into(),
+        Err(reason) => {
+            action["reason"] = "denied".into();
+            if let Some(reason) = reason {
+                action["reasonMessage"] = reason.as_str().into();
+            }
+        }
+    }
+    let done = link.act(&talk.chat, action).await;
+    match done {
+        Ok(_) => Ok(true),
+        Err(_) if !is_open(link, talk, question) => Ok(false),
+        Err(problem) => Err(problem),
+    }
+}
+
+/// Whether the agent still waits for this answer.
+pub fn is_open(link: &Link, talk: &Talk, question: &Question) -> bool {
+    let now = link.chat(talk).ok().and_then(transcript::question);
+    now.is_some_and(|now| now.call == question.call)
+}
+
+// Waiting for the agent.
+
+pub enum End {
+    /// The turn has come to its end.
+    Turn(Box<Turn>),
+    /// The agent wants to do something that the user has to approve.
+    Question(Question),
+    /// The prompt still waits, but the agent isn't working.
+    Waiting,
+    /// There was nothing to wait for.
+    Idle,
+}
+
+/// When one turn has ended, the next one starts at once. In between, nothing seems to go on.
+const MOMENT: Duration = Duration::from_millis(500);
+
+/// The turn that takes over from a steered one follows at once, unless the computer is very busy.
+const LONGEST_HANDOVER: Duration = Duration::from_secs(10);
+
+/// The turn after this one. `None` if there's none.
+async fn next_turn(link: &mut Link, talk: &Talk, turn: &str) -> Result<Option<String>> {
+    let until = tokio::time::Instant::now() + LONGEST_HANDOVER;
+    loop {
+        // After a lost connection, the client may only have the latest turns.
+        if link.find_turn(talk, turn).await?.is_none() {
+            return Ok(None);
+        }
+        let chat = link.chat(talk)?;
+        let ended = chat.turns.iter().map(|turn| &turn.id);
+        let active = chat.active_turn.iter().map(|turn| &turn.id);
+        let mut later = ended.chain(active).skip_while(|id| *id != turn).skip(1);
+        if let Some(next) = later.next() {
+            return Ok(Some(next.clone()));
+        }
+        match timeout_at(until, link.next()).await {
+            Ok(event) => drop(event?),
+            Err(_) => return Ok(None),
+        }
+    }
+}
+
+/// Shows what the agent does until this turn has ended, or until there's nothing more to do. If
+/// the user steers the agent, the work of the turn goes on in the next one.
+pub async fn wait(
+    link: &mut Link,
+    talk: &Talk,
+    turn: Option<&str>,
+    approve_all: bool,
+    progress: &mut Progress,
+    screen: &mut dyn Screen,
+) -> Result<End> {
+    let prompted = turn;
+    let mut followed = turn.map(str::to_owned);
+    let mut calm_since: Option<Instant> = None;
+    loop {
+        link.load_question(talk);
+        let turn = followed.as_deref();
+        let chat = link.chat(talk)?;
+        progress.follow(chat, screen);
+        let ended = turn.and_then(|id| chat.turns.iter().rev().find(|it| it.id == id));
+        if let Some(ended) = ended {
+            let ended = Box::new(ended.clone());
+            if was_steered(&ended)
+                && let Some(next) = next_turn(link, talk, &ended.id).await?
+            {
+                progress.go_on_with(&next);
+                followed = Some(next);
+                continue;
+            }
+            return Ok(End::Turn(ended));
+        }
+        if let Some(question) = question(chat).filter(|it| it.input != Input::Coming) {
+            // The user has only allowed what this prompt leads to.
+            let is_allowed = approve_all && prompted.is_none_or(|turn| *turn == question.turn);
+            if !is_allowed {
+                return Ok(End::Question(question));
+            }
+            answer(link, talk, &question, &Ok(())).await?;
+            continue;
+        }
+
+        let active = chat.active_turn.as_ref().map(|turn| turn.id.as_str());
+        let is_waiting = turn.is_some_and(|id| waiting(chat).iter().any(|it| it.id == id));
+        let goes_on = active.is_some() && (turn.is_none() || active == turn || is_waiting);
+        let news = if goes_on {
+            calm_since = None;
+            Some(link.next().await?)
+        } else {
+            let calm = calm_since.get_or_insert_with(Instant::now).elapsed();
+            let rest = MOMENT.checked_sub(calm);
+            match rest.map(|rest| timeout(rest, link.next())) {
+                Some(next) => next.await.ok().transpose()?,
+                None => None,
+            }
+        };
+        if let Some(event) = news {
+            match event {
+                Some(Event::Connected {
+                    restarted: true, ..
+                }) => {
+                    progress.other_output_was_shown();
+                    screen.note("The host was restarted.");
+                }
+                Some(Event::Unavailable { channel, problem }) if channel == talk.chat => {
+                    progress.other_output_was_shown();
+                    screen.note(&format!("! {problem}"));
+                }
+                _ => {}
+            }
+            continue;
+        }
+        match turn {
+            None => {
+                let last = link.chat(talk)?.turns.last().cloned();
+                return Ok(last.map_or(End::Idle, |last| End::Turn(Box::new(last))));
+            }
+            Some(_) if is_waiting => return Ok(End::Waiting),
+            // It's from long ago. If it's there, the next round shows it.
+            Some(id) => {
+                if link.find_turn(talk, id).await?.is_none() {
+                    return Err(format!("There's no prompt {id}."));
+                }
+            }
+        }
+    }
+}
+
+// Models.
+
+/// Right after the first start, it takes a while until the host knows any models.
+pub async fn wait_for_models(link: &mut Link, screen: &mut dyn Screen) -> Result<()> {
+    let why = link.host().preparing.clone();
+    if let Some(why) = why.filter(|_| link.models().is_empty()) {
+        screen.note(&why);
+        let is_over = |mirror: &Mirror| mirror.host.as_ref()?.preparing.is_none().then_some(());
+        link.until(is_over).await?;
+    }
+    match link.models().is_empty() {
+        true => Err("Kedge doesn't know any models yet. `kedge status` may say why.".into()),
+        false => Ok(()),
+    }
+}
+
+/// Finds a model by its name or a unique part of it. The part after the last colon is how hard it
+/// thinks.
+fn read_model(link: &Link, text: &str) -> Result<ModelSelection> {
+    let models = link.models();
+    let find = |name: &str| {
+        let lower = name.to_lowercase();
+        let exact = models.iter().find(|it| it.id == name);
+        let similar = |it: &&SessionModelInfo| {
+            it.id.to_lowercase().contains(&lower) || it.name.to_lowercase().contains(&lower)
+        };
+        let mut found = models.iter().filter(similar);
+        let only = found.next().filter(|_| found.next().is_none());
+        exact.or(only)
+    };
+    if let Some(model) = find(text) {
+        return Ok(select_model(&model.id, None));
+    }
+    let split = text.rsplit_once(':');
+    if let Some((model, level)) = split.and_then(|(name, level)| Some((find(name)?, level))) {
+        return Ok(select_model(&model.id, Some(level)));
+    }
+    Err(format!(
+        "\"{text}\" fits no model, or several. `kedge model` shows all."
+    ))
+}
+
+/// From the next question to the model on. Without a session, it's for all new ones.
+pub async fn use_model(link: &mut Link, talk: Option<&Talk>, text: &str) -> Result<()> {
+    let params = UseModel {
+        channel: talk.map_or(HOST, |talk| &talk.chat).into(),
+        model: read_model(link, text)?,
+    };
+    let used = link.request::<Value>(extension::USE_MODEL, params).await;
+    used.map(drop)
+}
+
+pub fn describe_models(link: &Link, current: Option<&str>) -> Vec<String> {
+    let models = link.models().iter();
+    models
+        .map(|model| {
+            let mark = if current == Some(&model.id) { '*' } else { ' ' };
+            let levels = model.config_schema.as_ref();
+            let levels = levels.and_then(|schema| schema.properties.get(THINKING_LEVEL));
+            let levels = levels.and_then(|level| level.r#enum.as_ref());
+            let levels = levels.map(|levels| {
+                let levels = levels.iter().filter_map(Value::as_str).collect::<Vec<_>>();
+                format!("  ({})", levels.join(", "))
+            });
+            format!(
+                "{mark} {:<28} {}{}",
+                model.id,
+                model.name,
+                levels.unwrap_or_default()
+            )
+        })
+        .collect()
+}
+
+/// Without a session, it's the one for new sessions.
+pub fn current_model(link: &Link, talk: Option<&Talk>) -> Option<String> {
+    let Some(talk) = talk else {
+        return Some(link.host().model.as_ref()?.id.clone());
+    };
+    let meta = link.session(talk).ok()?.meta.as_ref();
+    let extra = extension::from_meta::<SessionExtra>(meta)?;
+    extra.model.map(|model| model.id)
+}
+
+// Content.
+
+/// Everything a call has returned. Without a name, it's the last call.
+pub async fn output(link: &mut Link, talk: &Talk, name: Option<&str>) -> Result<String> {
+    let name = name.unwrap_or_default();
+    let call = loop {
+        let chat = link.chat(talk)?;
+        let active = chat.active_turn.iter().map(|turn| &turn.response_parts);
+        let ended = chat.turns.iter().rev().map(|turn| &turn.response_parts);
+        let parts = active.chain(ended).flat_map(|parts| parts.iter().rev());
+        let mut calls = parts.filter_map(|part| match part {
+            ResponsePart::ToolCall(part) => Some(&part.tool_call),
+            _ => None,
+        });
+        let has_output = |call: &&ToolCallState| {
+            matches!(
+                call,
+                ToolCallState::Completed(_) | ToolCallState::Running(_)
+            )
+        };
+        if let Some(call) = calls.find(|it| call_id(it).ends_with(name) && has_output(it)) {
+            break call.clone();
+        }
+        if !link.load_more(talk).await? {
+            return Err("There's no such call.".into());
+        }
+    };
+    let content = match &call {
+        ToolCallState::Completed(call) => call.content.as_deref(),
+        ToolCallState::Running(call) => call.content.as_deref(),
+        _ => None,
+    };
+    let mut text = format!("{}\n\n", title(&call));
+    for part in content.unwrap_or_default() {
+        match part {
+            ToolResultContent::Text(part) => text.push_str(&part.text),
+            ToolResultContent::Resource(part) => {
+                let is_image = part
+                    .content_type
+                    .as_ref()
+                    .is_some_and(|it| it.starts_with("image"));
+                if is_image {
+                    text.push_str("[an image]");
+                    continue;
+                }
+                let params = json!({ "channel": ROOT_RESOURCE_URI, "uri": part.uri });
+                let read: Value = link.request("resourceRead", params).await?;
+                text.push_str(read["data"].as_str().unwrap_or_default());
+            }
+            _ => {}
+        }
+        if !text.ends_with('\n') {
+            text.push('\n');
+        }
+    }
+    Ok(text)
+}
+
+// The host.
+
+pub async fn trust(link: &mut Link, folder: &Path, trusted: bool) -> Result<String> {
+    if trusted {
+        only_for_users()?;
+    }
+    let folder = std::path::absolute(folder).map_err(|error| error.to_string())?;
+    let folder = folder.to_string_lossy().into_owned();
+    let params = TrustFolder {
+        channel: HOST.into(),
+        folder: folder.clone(),
+        trusted,
+    };
+    link.request::<Value>(extension::TRUST_FOLDER, params)
+        .await?;
+    Ok(folder)
+}
+
+/// What the user should know before the agent works in this folder. `None` if it's trusted.
+pub fn describe_trust(link: &Link, talk: &Talk) -> Option<String> {
+    let session = link.session(talk).ok()?;
+    let extra = extension::from_meta::<SessionExtra>(session.meta.as_ref())?;
+    if extra.trusted != Some(false) {
+        return None;
+    }
+    let ignored = instruction_folders(session).any(|folder| !folder.enabled);
+    let ignored = match ignored {
+        true => " It also ignores the instructions and skills in there.",
+        false => "",
+    };
+    Some(format!(
+        "You don't trust this folder yet, so the agent asks before it changes anything or runs a \
+         command.{ignored}"
+    ))
+}
+
+/// What's wrong with the instructions and skills that the agent should have.
+pub fn describe_problems(link: &Link, talk: &Talk) -> Vec<String> {
+    let session = link.session(talk).into_iter();
+    let folders = session.flat_map(instruction_folders);
+    let problems = folders.filter_map(|folder| match &folder.load {
+        Some(CustomizationLoadState::Degraded(state)) => Some(&state.message),
+        Some(CustomizationLoadState::Error(state)) => Some(&state.message),
+        _ => None,
+    });
+    let lines = problems.flat_map(|message| message.lines());
+    lines.map(|line| format!("! {line}")).collect()
+}
+
+fn instruction_folders(session: &SessionState) -> impl Iterator<Item = &DirectoryCustomization> {
+    let all = session.customizations.iter().flatten();
+    all.filter_map(|it| match it {
+        Customization::Directory(folder) => Some(folder),
+        _ => None,
+    })
+}
+
+/// Shows the code, and waits until the user has entered it. Returns false if the host needs to
+/// know whether the token may be saved as plain text. Then call this again with the answer.
+pub async fn sign_in(
+    link: &mut Link,
+    screen: &mut dyn Screen,
+    plain_text: Option<bool>,
+) -> Result<bool> {
+    only_for_users()?;
+    let params = StartSignIn {
+        channel: HOST.into(),
+        plain_text,
+    };
+    let mut has_begun = link.host().sign_in == SignIn::NoKeyring;
+    link.request::<Value>(extension::SIGN_IN, params).await?;
+    if let Some(why) = &link.host().preparing {
+        screen.note(why);
+    }
+    let mut shown = None;
+    loop {
+        let state = link.host().sign_in.clone();
+        match &state {
+            SignIn::SignedIn { .. } => {
+                screen.note(&describe_sign_in(&state));
+                return Ok(true);
+            }
+            SignIn::SignedOut {
+                problem: Some(problem),
+            } => return Err(problem.clone()),
+            SignIn::SignedOut { problem: None } if has_begun => {
+                return Err("Somebody has cancelled it.".into());
+            }
+            SignIn::NoKeyring if plain_text.is_none() => return Ok(false),
+            SignIn::Waiting { address, code } if shown.as_ref() != Some(&state) => {
+                screen.note(&format!("Open {address} and enter the code {code}."));
+                has_begun = true;
+                shown = Some(state);
+            }
+            _ => {}
+        }
+        link.next().await?;
+    }
+}
+
+/// Returns who's signed in now. It may be somebody whom another program has signed in.
+pub async fn sign_out(link: &mut Link) -> Result<String> {
+    only_for_users()?;
+    link.ask_host(extension::SIGN_OUT).await?;
+    Ok(describe_sign_in(&link.host().sign_in))
+}
+
+pub fn describe_sign_in(state: &SignIn) -> String {
+    match state {
+        SignIn::Unknown => "The host is still finding out whether you're signed in.".into(),
+        SignIn::SignedOut { problem: None } => {
+            "You aren't signed in. `kedge sign-in` does it.".into()
+        }
+        SignIn::SignedOut {
+            problem: Some(problem),
+        } => format!("You aren't signed in. {problem}"),
+        SignIn::Waiting { address, code } => {
+            format!("Waiting for you to enter the code {code} at {address}.")
+        }
+        SignIn::NoKeyring => "Waiting for you to say where the token may be saved.".into(),
+        SignIn::SignedIn { account, through } => {
+            let account = account.as_ref().map(|account| format!(" as {account}"));
+            let through = through.as_ref().map(|other| format!(" through {other}"));
+            let (account, through) = (account.unwrap_or_default(), through.unwrap_or_default());
+            format!("You're signed in{account}{through}.")
+        }
+    }
+}
+
+fn ago(time: &str) -> String {
+    ago_from(time, jiff::Timestamp::now())
+}
+
+/// How long before `now` the time was, as words. Only `now` depends on the clock.
+fn ago_from(time: &str, now: jiff::Timestamp) -> String {
+    let Ok(time) = time.parse::<jiff::Timestamp>() else {
+        return String::new();
+    };
+    let seconds = now.as_second() - time.as_second();
+    match seconds {
+        ..60 => "now".into(),
+        60..3_600 => format!("{} min ago", seconds / 60),
+        3_600..86_400 => format!("{} h ago", seconds / 3_600),
+        86_400..2_592_000 => match seconds / 86_400 {
+            1 => "1 day ago".into(),
+            days => format!("{days} days ago"),
+        },
+        _ => time.strftime("%Y-%m-%d").to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn session(id: &str, title: &str) -> SessionSummary {
+        serde_json::from_value(json!({
+            "resource": format!("ahp-session:/{id}"),
+            "title": title,
+            "status": 1,
+            "provider": "kedge",
+            "createdAt": "2026-01-01T00:00:00.000Z",
+            "modifiedAt": "2026-01-01T00:00:00.000Z",
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn a_name_leads_to_what_the_user_means() {
+        let list = [
+            session("0198c2de-0000-7000-8000-00000000add1", "Fix the build"),
+            session("0198c2de-0000-7000-8000-00000000beef", "Add a test"),
+            session("0198c2de-0000-7000-8000-00000000cafe", "Fix"),
+        ];
+        let find = |name: &str| {
+            let found = fitting(&list, name).into_iter();
+            found.map(|it| it.title.as_str()).collect::<Vec<_>>()
+        };
+        assert_eq!(find("beef"), ["Add a test"]);
+        assert_eq!(find("0198C2DE-0000-7000-8000-00000000BEEF"), ["Add a test"]);
+        // Not the one with "add" in its ID.
+        assert_eq!(find("add"), ["Add a test"]);
+        // All of the title is better than a part of another one.
+        assert_eq!(find("fix"), ["Fix"]);
+        assert_eq!(find("0198c2de").len(), 3);
+        assert_eq!(find("nothing"), [""; 0]);
+
+        let list = [session("Alpha", "1"), session("alpha", "2")];
+        let find = |name: &str| fitting(&list, name).len();
+        assert_eq!(fitting(&list, "alpha")[0].title, "2");
+        assert_eq!(fitting(&list, "Alpha")[0].title, "1");
+        assert_eq!([find("alpha"), find("ALPHA")], [1, 2]);
+    }
+
+    #[test]
+    fn ago_gives_every_form() {
+        let now: jiff::Timestamp = "2026-06-10T12:00:00Z".parse().unwrap();
+        let before = |secs: i64| {
+            jiff::Timestamp::from_second(now.as_second() - secs)
+                .unwrap()
+                .to_string()
+        };
+        let ago = |secs: i64| ago_from(&before(secs), now);
+
+        // Just now, and a time in the future, too.
+        assert_eq!(ago(0), "now");
+        assert_eq!(ago(59), "now");
+        assert_eq!(ago(-3_600), "now");
+        // Minutes, from one minute on.
+        assert_eq!(ago(60), "1 min ago");
+        assert_eq!(ago(119), "1 min ago");
+        assert_eq!(ago(3_599), "59 min ago");
+        // Hours.
+        assert_eq!(ago(3_600), "1 h ago");
+        assert_eq!(ago(86_399), "23 h ago");
+        // Days, singular and plural.
+        assert_eq!(ago(86_400), "1 day ago");
+        assert_eq!(ago(2 * 86_400 - 1), "1 day ago");
+        assert_eq!(ago(2 * 86_400), "2 days ago");
+        assert_eq!(ago(29 * 86_400), "29 days ago");
+        // Up to 30 days, counted in days. From then on, the date.
+        assert_eq!(ago(30 * 86_400 - 1), "29 days ago");
+        assert_eq!(ago(30 * 86_400), "2026-05-11");
+        assert_eq!(ago(31 * 86_400), "2026-05-10");
+        // Anything that isn't a time gives nothing.
+        assert_eq!(ago_from("yesterday", now), "");
+    }
+
+    #[test]
+    fn any_id_can_be_shortened() {
+        assert_eq!(short_id("0198c2de-0000-7000-8000-00000000beef"), "0000beef");
+        assert_eq!(short_id("größer-als-ä"), "er-als-ä");
+        assert_eq!(short_id("ä"), "ä");
+    }
+}
