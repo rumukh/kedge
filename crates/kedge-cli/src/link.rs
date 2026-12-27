@@ -124,6 +124,22 @@ impl Link {
         Ok(link)
     }
 
+    /// Follows a channel that isn't about a session or a chat.
+    pub async fn follow(&mut self, channel: &str) -> Result<()> {
+        let client = self.client.clone();
+        let followed = self.hear(client.subscribe(channel, None)).await?;
+        followed.map_err(|failure| failure.to_string())
+    }
+
+    pub fn leave(&mut self, channel: &str) {
+        self.client.unsubscribe(channel);
+        self.mirror.panels.remove(channel);
+    }
+
+    pub fn mirror(&self) -> &Mirror {
+        &self.mirror
+    }
+
     /// For requests that take long, so that something else can happen in the meantime.
     pub fn client(&self) -> Client {
         self.client.clone()

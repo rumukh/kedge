@@ -447,7 +447,7 @@ impl Extensions {
             let confirm = match &event {
                 Event::Click { id } => watched.state.tree.as_deref().and_then(|tree| {
                     let part = Part::read(tree.get()).ok()?;
-                    question_of(&part, id)
+                    part.question_of(id).map(str::to_owned)
                 }),
                 _ => None,
             };
@@ -627,22 +627,6 @@ fn ask_first(question: &str) -> Trouble {
     Trouble::Kedge(format!("The user has to be asked first: {question}"))
 }
 
-/// What the user has to be asked before a click on this button.
-fn question_of(part: &Part, wanted: &str) -> Option<String> {
-    let inside: Vec<&Part> = match part {
-        Part::Button { id, confirm, .. } if id == wanted => return confirm.clone(),
-        Part::Column { children, .. } | Part::Row { children, .. } => children.iter().collect(),
-        Part::List { rows, .. } => rows.iter().filter_map(|row| row.content.as_ref()).collect(),
-        Part::Table { rows, .. } => rows
-            .iter()
-            .flat_map(|row| row.cells.iter().flatten())
-            .collect(),
-        _ => return None,
-    };
-    inside
-        .into_iter()
-        .find_map(|part| question_of(part, wanted))
-}
 /// Something that we've saved as JSON. If a newer version of Kedge has written it in another way,
 /// it's as good as empty.
 pub fn read<T: DeserializeOwned + Default>(json: &str) -> T {

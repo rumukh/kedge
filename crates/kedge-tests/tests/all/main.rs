@@ -6,6 +6,7 @@ mod connections;
 #[allow(dead_code)]
 #[path = "../../../kedge-import/tests/import/copilot.rs"]
 mod copilot;
+mod extension_commands;
 mod extensions;
 mod imports;
 mod kills;

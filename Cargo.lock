@@ -1136,6 +1136,7 @@ dependencies = [
  "rustyline",
  "serde",
  "serde_json",
+ "similar",
  "tokio",
  "uuid",
 ]

@@ -174,7 +174,8 @@ impl Progress {
                 let whole = screen.whole_question();
                 screen.note(&format!("  This isn't all of it. {whole} shows the rest."));
             }
-            screen.note(&format!("  Needs your approval. {}", question.reason));
+            let reason = question.describe_reason();
+            reason.iter().for_each(|line| screen.note(line));
             self.asked = Some(question.call);
         }
     }
@@ -249,7 +250,12 @@ impl Progress {
             ResponsePart::SystemNotification(note) if before == 0 => {
                 self.end_text(screen);
                 self.last_call = None;
-                screen.note(note.content.as_text());
+                // It's long, and only the model needs it.
+                let is_news = extension::from_meta(note.meta.as_ref()) == Some(NoteExtra::News);
+                screen.note(match is_news {
+                    true => "The agent got to know what's new about extensions.",
+                    false => note.content.as_text(),
+                });
                 1
             }
             ResponsePart::Error(error) if before == 0 => {
@@ -364,6 +370,20 @@ impl Question {
             Input::Hidden => lines.push("  The host can't show what exactly it would do.".into()),
         }
         lines
+    }
+
+    /// Why the user has to approve it.
+    pub fn describe_reason(&self) -> Vec<String> {
+        let mut reasons = self.reason.lines();
+        let first = reasons.next().unwrap_or_default();
+        let first = match self.reason.contains('\n') {
+            true => format!("  Needs your approval.\n    {first}"),
+            false => format!("  Needs your approval. {first}"),
+        };
+        let first = first.lines().map(str::to_owned);
+        first
+            .chain(reasons.map(|reason| format!("    {reason}")))
+            .collect()
     }
 
     /// The same, but not too much of it. Also returns whether that's all.

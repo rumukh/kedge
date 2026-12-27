@@ -24,14 +24,14 @@ const TODO: &str = include_str!("../../../kedge-extensions/api/examples/todo.ts"
 const NIGHT: &str = include_str!("../../../kedge-extensions/api/examples/night.ts");
 
 /// A call of `ext` as a model writes it.
-fn ext(tool: &str, arguments: Value) -> Step {
+pub fn ext(tool: &str, arguments: Value) -> Step {
     call(
         "ext",
         json!({ "tool": tool, "arguments": arguments.to_string() }),
     )
 }
 
-fn publish(file: &str) -> Step {
+pub fn publish(file: &str) -> Step {
     ext("kedge.publish", json!({ "file": file }))
 }
 
@@ -214,7 +214,7 @@ export default extension({
     .replace("VERSION", version)
 }
 
-fn change(source: &str, old: &str, new: &str) -> String {
+pub fn change(source: &str, old: &str, new: &str) -> String {
     assert!(source.contains(old), "{old}");
     source.replace(old, new)
 }
@@ -571,7 +571,8 @@ async fn hooks_have_their_say_in_the_loop() {
     assert_eq!(broken.status, ListedStatus::Broken);
 }
 
-const TOOLBOX: &str = r##"
+/// One of everything, for the tests of the command line, too.
+pub const TOOLBOX: &str = r##"
 import { button, column, extension, list, markdown, text } from "kedge";
 
 const rows = Array.from({ length: 1000 }, (_, index) => `Row ${index}`);

@@ -423,6 +423,23 @@ fn check_length(code: &str) -> Result<(), String> {
     Ok(())
 }
 
+impl Part {
+    /// What the user has to be asked before a click on the button with this ID.
+    pub fn question_of(&self, wanted: &str) -> Option<&str> {
+        let inside: Vec<&Self> = match self {
+            Self::Button { id, confirm, .. } if id == wanted => return confirm.as_deref(),
+            Self::Column { children, .. } | Self::Row { children, .. } => children.iter().collect(),
+            Self::List { rows, .. } => rows.iter().filter_map(|row| row.content.as_ref()).collect(),
+            Self::Table { rows, .. } => {
+                let cells = rows.iter().flat_map(|row| row.cells.iter().flatten());
+                cells.collect()
+            }
+            _ => return None,
+        };
+        inside.into_iter().find_map(|part| part.question_of(wanted))
+    }
+}
+
 // --- As text
 
 /// How many rows of a list the text has.

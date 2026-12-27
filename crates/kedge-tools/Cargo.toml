@@ -16,7 +16,7 @@ kedge-core.workspace = true
 memchr = "2.8.4"
 serde.workspace = true
 serde_json.workspace = true
-similar = "3.3.0"
+similar.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
 tokio-util.workspace = true
 
