@@ -37,11 +37,13 @@ pub fn target(path: &Path) -> io::Result<PathBuf> {
         let parent = parts.as_path();
         let is_link =
             matches!(last, Some(Component::Normal(_))) && fs::symlink_metadata(start).is_ok();
+        // Nothing is above a drive, and there may be no such drive.
+        let is_top = matches!(last, Some(Component::RootDir | Component::Prefix(_)) | None);
         // macOS refuses long names without having looked.
         let is_missing =
             [io::ErrorKind::NotFound, io::ErrorKind::InvalidFilename].contains(&problem.kind());
         // A link to something that doesn't exist leads nowhere.
-        if !is_missing || parent.as_os_str().is_empty() || is_link {
+        if !is_missing || is_top || parent.as_os_str().is_empty() || is_link {
             return Err(problem);
         }
         missing.extend(last);
@@ -163,6 +165,7 @@ mod tests {
             assert_eq!(target_, expected, "{path}");
             target_.push("still a path");
         }
+        assert!(target(Path::new("not/absolute")).is_err());
         // However many parts there are.
         let deep = root.join("a/".repeat(5_000));
         assert!(target(&deep).is_ok_and(|target| target.starts_with(root.join("a"))));
@@ -175,6 +178,23 @@ mod tests {
         assert!(!is_in("/a", "/a/b") && !is_in("/a/bc", "/a/b"));
         let is_same = cfg!(any(windows, target_os = "macos"));
         assert_eq!(is_in("/a/B/c", "/A/b"), is_same);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_missing_drive_is_an_error() {
+        let is_missing = |drive: &String| fs::metadata(drive).is_err();
+        let mut drives = ('A'..='Z').rev().map(|letter| format!("{letter}:\\"));
+        let drive = drives.find(is_missing).unwrap();
+        for path in ["", "a", "new\\folder\\a.txt", "..\\a"] {
+            assert!(target(&Path::new(&drive).join(path)).is_err(), "{path}");
+        }
+        assert!(
+            target(Path::new(
+                r"\\?\Volume{00000000-0000-0000-0000-000000000000}\a"
+            ))
+            .is_err()
+        );
     }
 
     #[cfg(windows)]
