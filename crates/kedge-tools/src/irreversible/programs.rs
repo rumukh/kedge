@@ -139,6 +139,7 @@ pub fn only_reads(name: &str, arguments: &[String]) -> bool {
     const READING_GIT: &str =
         "status log diff show ls-files rev-parse branch remote fetch blame grep";
     READING.split_whitespace().any(|reading| reading == name)
+        && !(name == "yq" && find_option(arguments, "-i").is_some())
         || name.starts_with("[io.path]::")
         || name.starts_with("[io.file]::read")
         || name.starts_with("[io.file]::exists")
@@ -171,6 +172,7 @@ const WRAPPERS: &[(&str, &str, &str, usize)] = &[
         0,
     ),
     ("timeout gtimeout", "", "-s -k --signal --kill-after", 1),
+    ("sshpass", "", "-p -f -d -P", 0),
     (
         "stdbuf strace ltrace watch",
         "",
@@ -200,7 +202,8 @@ const WRAPPERS: &[(&str, &str, &str, usize)] = &[
     (
         "uv poetry pdm hatch pipenv rye pixi pipx",
         "run",
-        "--with --python -p --package --from",
+        "--with --python -p --package --from --group --only-group --extra --directory --project \
+         --env-file -e",
         0,
     ),
     ("deno", "run", "", 0),
@@ -336,8 +339,9 @@ fn script<'a>(name: &str, arguments: &'a [String]) -> Option<&'a [String]> {
     while let [first, others @ ..] = rest {
         match first.as_str() {
             "-m" if name == "python" => return Some(others),
-            // The code is among the arguments, or it comes through the pipe.
-            "-" | "-c" | "-e" | "-p" | "--eval" | "--print" => return None,
+            // The code is among the arguments, or it comes through the pipe. The last two only look
+            // for mistakes in it.
+            "-" | "-c" | "-e" | "-p" | "--eval" | "--print" | "--check" | "-l" => return None,
             "-r" if name == "php" => return None,
             option if values.split(' ').any(|it| it == option) => {
                 rest = others.get(1..).unwrap_or_default();
@@ -516,6 +520,19 @@ pub fn started(arguments: &[String]) -> (Vec<String>, Option<&str>) {
     let mut folder = None;
     let mut arguments = arguments.iter();
     while let Some(argument) = arguments.next() {
+        // `-FilePath:git`, as from a table.
+        let named = argument.split_once(':').filter(|(name, _)| {
+            let name = name.to_lowercase();
+            ["-filepath", "-argumentlist", "-workingdirectory"].contains(&&*name)
+        });
+        if let Some((name, value)) = named {
+            match name.to_lowercase().as_str() {
+                "-filepath" => program = Some(value.to_owned()),
+                "-argumentlist" => given.push(value),
+                _ => folder = Some(value),
+            }
+            continue;
+        }
         match &*argument.to_lowercase() {
             "-filepath" | "-path" => program = arguments.next().cloned(),
             "-workingdirectory" | "-wo" => folder = arguments.next().map(String::as_str),
@@ -603,6 +620,8 @@ mod tests {
             ("python -u x.py -m a", Some("x.py -m a")),
             ("python -c x", None),
             ("python - x", None),
+            ("node --check x.js", None),
+            ("sshpass -p x ssh a", Some("ssh a")),
             ("node --import tsx a/x.mts b", Some("a/x.mts b")),
             ("node -e x", None),
             ("php artisan x", Some("artisan x")),
