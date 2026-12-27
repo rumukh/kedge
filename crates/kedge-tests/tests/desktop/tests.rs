@@ -6,7 +6,7 @@ use std::{
     fs::File,
     os::windows::fs::OpenOptionsExt as _,
     path::{Path, PathBuf},
-    process::Command,
+    process::{Child, Command},
     time::{Duration, Instant},
 };
 
@@ -311,22 +311,37 @@ fn state_of(frame: &Frame, title: &str, cx: &App) -> Option<State> {
 /// What a double click does. The other tests start the app in their own process.
 fn program() {
     desktop::assert_hidden();
-    let mut app = Command::new(env!("CARGO_BIN_EXE_kedge-test-desktop"))
-        .spawn()
-        .unwrap();
-    let mut window = None;
-    crate::rig::wait_until("a window", || {
-        assert_eq!(app.try_wait().unwrap(), None, "it has ended");
-        window = windows::of(app.id());
-        window.is_some()
-    });
+    let start = || {
+        let mut app = Command::new(env!("CARGO_BIN_EXE_kedge-test-desktop"));
+        app.spawn().unwrap()
+    };
+    let window_of = |app: &mut Child| {
+        let mut window = None;
+        crate::rig::wait_until("a window", || {
+            assert_eq!(app.try_wait().unwrap(), None, "it has ended");
+            window = windows::of(app.id());
+            window.is_some()
+        });
+        window.unwrap()
+    };
+    let mut app = start();
+    let mut window = window_of(&mut app);
     // A second one only shows the window of the first.
-    let second = Command::new(env!("CARGO_BIN_EXE_kedge-test-desktop"))
-        .status()
-        .unwrap();
+    let second = start().wait().unwrap();
     assert!(second.success(), "{second}");
     assert_eq!(app.try_wait().unwrap(), None, "the first one has ended");
-    windows::close(window.unwrap());
+    // But not if that one is just closing.
+    for _ in 0..3 {
+        windows::close(window);
+        while windows::of(app.id()).is_some() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let mut next = start();
+        window = window_of(&mut next);
+        let end = std::mem::replace(&mut app, next).wait().unwrap();
+        assert!(end.success(), "{end}");
+    }
+    windows::close(window);
     let end = app.wait().unwrap();
     assert!(end.success(), "{end}");
     let state = std::fs::read_to_string(data().join("desktop/window.json")).unwrap();
