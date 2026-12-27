@@ -25,6 +25,7 @@ Window:
   --rate N               streamed tokens per second (200)
   --update-ms N          time between transcript updates (16)
   --message-tokens A-B   length of streamed messages (120-900)
+  --editor WHICH         gpui-kit | kedge (gpui-kit)
   --prefill N            characters already in the editor (0)
   --clear-after N        empty the editor after N typed characters, 0 is never (0)
 

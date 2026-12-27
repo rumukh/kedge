@@ -86,7 +86,7 @@ fn obey(view: Entity<SpikeWindow>, cx: &mut App) {
                     println!(
                         "status {} {} {} {} {} {}",
                         window.frames(),
-                        window.editor().read(cx).typed(cx),
+                        window.editor().read(cx).typed(),
                         transcript.tokens(),
                         transcript.row_count(),
                         transcript.row_renders(),

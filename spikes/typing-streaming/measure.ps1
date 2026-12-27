@@ -10,6 +10,8 @@ param(
     [string]$GpuiMain,
     # Very short runs, to check that everything works.
     [switch]$Quick,
+    # gpui-kit's text area, or the editor that Kedge got after this test.
+    [ValidateSet('gpui-kit', 'kedge')][string]$Editor = 'gpui-kit',
     [string]$Out = "$PSScriptRoot\results"
 )
 $ErrorActionPreference = 'Stop'
@@ -26,7 +28,7 @@ function Measure-Window([string]$Name, [string]$Arguments = '', [string]$Binary 
     $words = @($Arguments.Split(' ', [StringSplitOptions]::RemoveEmptyEntries))
     Write-Host "$(Get-Date -Format HH:mm:ss) $Name"
     & $Binary run --label $Name --seconds $Seconds --settle-seconds $quiet --idle-seconds $quiet `
-        --stream-seconds $quiet @words --out "$Out\$Name.json" | Out-File "$Out\$Name.txt" -Encoding utf8
+        --stream-seconds $quiet --editor $Editor @words --out "$Out\$Name.json" | Out-File "$Out\$Name.txt" -Encoding utf8
     if ($LASTEXITCODE) { Write-Warning "$Name failed" }
 }
 

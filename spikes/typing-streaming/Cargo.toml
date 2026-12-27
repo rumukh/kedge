@@ -19,6 +19,7 @@ serde_json = "1"
 raw-window-handle = "0.6"
 windows = "0.62"
 gpui-kit = "=1.1.0"
+kedge-editor = { path = "../../crates/kedge-editor" }
 spike-measure = { path = "crates/measure" }
 spike-window = { path = "crates/window" }
 

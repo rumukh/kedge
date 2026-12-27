@@ -32,7 +32,7 @@ use spike_measure::{
     marker::{self, Marker},
 };
 
-pub use editor::{PromptEditor, Typed};
+pub use editor::{EditorKind, PromptEditor, Typed};
 pub use present::{Change, PaintPump, Priority, PumpMode, current_thread_id, native_handle};
 pub use start::{Prepared, prepare};
 pub use transcript::{ContentChanged, Reuse, Transcript};
@@ -55,6 +55,7 @@ pub struct Options {
     pub update_every: Duration,
     /// Shortest and longest streamed message in tokens.
     pub message_tokens: (usize, usize),
+    pub editor: EditorKind,
     /// Characters already in the editor.
     pub prefill: usize,
     /// Empty the editor after this many typed characters. 0 keeps everything.
@@ -74,6 +75,7 @@ impl Default for Options {
             tokens_per_second: 200,
             update_every: Duration::from_millis(16),
             message_tokens: (120, 900),
+            editor: EditorKind::default(),
             prefill: 0,
             clear_after: 0,
         }
@@ -153,8 +155,10 @@ impl SpikeWindow {
     ) -> Self {
         let transcript =
             cx.new(|cx| Transcript::new(rows, options.reuse, options.split_after, window, cx));
-        let editor =
-            cx.new(|cx| PromptEditor::new(options.prefill, options.clear_after, window, cx));
+        let editor = cx.new(|cx| {
+            let (prefill, clear_after) = (options.prefill, options.clear_after);
+            PromptEditor::new(options.editor, prefill, clear_after, window, cx)
+        });
         cx.observe_window_bounds(window, |this: &mut Self, _, cx| {
             this.editor.read(cx).height.forget();
         })
@@ -255,7 +259,7 @@ impl SpikeWindow {
                 let this = view.read(cx);
                 let content = Marker {
                     frame: painted.borrow().len() as u32,
-                    keys: this.editor.read(cx).typed(cx) as u32,
+                    keys: this.editor.read(cx).typed() as u32,
                     tokens: this.transcript.read(cx).tokens() as u32,
                 };
                 let cell = px(marker::CELL as f32 / window.scale_factor());

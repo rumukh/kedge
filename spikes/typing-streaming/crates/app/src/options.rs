@@ -62,6 +62,7 @@ pub fn parse(mut arguments: impl Iterator<Item = String>) -> Result<Options> {
             "--rate" => window.tokens_per_second = number(&value)?,
             "--update-ms" => window.update_every = Duration::from_millis(number(&value)?),
             "--message-tokens" => window.message_tokens = pair(&value, '-')?.into(),
+            "--editor" => window.editor = value.parse()?,
             "--prefill" => window.prefill = number(&value)?,
             "--clear-after" => window.clear_after = number(&value)?,
             _ => describes_window = false,
