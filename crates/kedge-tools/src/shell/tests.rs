@@ -476,6 +476,25 @@ async fn nothing_outlives_a_call() {
     }
 }
 
+/// Windows says that a process has ended before it has closed its files. So the next command waits for
+/// that, or it could fail to delete a folder or to build a program again.
+#[cfg(windows)]
+#[tokio::test]
+async fn nothing_is_in_use_after_a_call() {
+    let _turn = turn().await;
+    for shell in shells() {
+        let mut session = Session::new();
+        let command = "Copy-Item $env:SystemRoot\\System32\\PING.EXE; $null = Start-Process \
+                       .\\PING.EXE -ArgumentList '-n 100 127.0.0.1' -NoNewWindow -PassThru \
+                       -RedirectStandardOutput a";
+        let outcome = run(&mut session, &shell, command).await;
+        assert_eq!(text(&outcome), "Exit code: 0");
+        // This is what every command does first.
+        process::settle();
+        fs::remove_dir_all(session.folder()).unwrap();
+    }
+}
+
 #[tokio::test]
 async fn nothing_outlives_the_time_limit() {
     let _turn = turn().await;
@@ -540,6 +559,9 @@ async fn nothing_outlives_a_killed_host() {
         let mut host = Command::new(env::current_exe().unwrap())
             .args(ROLE)
             .env("KEDGE_ROLE", format!("host {number}"))
+            // It won't be able to clean up.
+            .env("TMP", hearts.folder.path())
+            .env("TMPDIR", hearts.folder.path())
             .env(
                 "KEDGE_COMMAND",
                 hearts.start_all() + on("; Start-Sleep 600", "\nsleep 600"),
