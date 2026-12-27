@@ -3,11 +3,14 @@
 use std::{
     env,
     ffi::OsStr,
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
+};
+#[cfg(windows)]
+use std::{
     fs::File,
     os::windows::fs::OpenOptionsExt as _,
-    path::{Path, PathBuf},
     process::{Child, Command},
-    time::{Duration, Instant},
 };
 
 use ahp_types::state::{ChatState, PendingMessageKind, ToolCallState, TurnState};
@@ -23,13 +26,14 @@ use serde_json::json;
 
 use crate::{
     copilot::Copilot,
-    desktop,
     driver::{Driver, Part as Process, Test, play as play_with},
     rig::{Rig, calls},
-    screen, speed, windows,
 };
+#[cfg(windows)]
+use crate::{desktop, screen, speed, windows};
 
 pub const ALL: &[Test] = &[
+    #[cfg(windows)]
     ("the_program_starts_and_ends", || one_part("program")),
     ("a_whole_task", || one_part("a_whole_task")),
     ("prompts_go_out_now_or_later", || one_part("now_or_later")),
@@ -39,6 +43,8 @@ pub const ALL: &[Test] = &[
     ("a_session_gets_another_model", || one_part("models")),
     ("files_are_dropped", || one_part("drops")),
     ("trust_can_be_taken_back", || one_part("trust")),
+    // Only Windows keeps others away from a file.
+    #[cfg(windows)]
     ("a_session_can_be_tried_again", || {
         let rig = Rig::with_host();
         Process::start(&rig, "locked/before").finish();
@@ -84,6 +90,8 @@ pub const ALL: &[Test] = &[
         one_part("sessions");
     }),
     ("files_and_skills_are_suggested", || one_part("suggestions")),
+    // Elsewhere, nobody can go to another window without a person.
+    #[cfg(windows)]
     ("whoever_looks_away_is_told", || one_part("alerts")),
     ("settings_count_at_once_and_stay", || {
         let rig = Rig::with_host();
@@ -128,7 +136,9 @@ fn start_alone(rig: &Rig, name: &str) -> Process {
 
 /// These take long or cost money.
 pub const ON_REQUEST: &[Test] = &[
+    #[cfg(windows)]
     ("measure", speed::measure),
+    #[cfg(windows)]
     ("on_screen", screen::on_screen),
     // For whoever wants to see their own sessions of Copilot in Kedge. `KEDGE_TEST_COPILOT` is
     // Copilot's folder. The pictures in `KEDGE_PICTURES` are as private as the sessions.
@@ -179,6 +189,7 @@ impl Rig {
 /// Plays the part with this name.
 pub fn play(part: &str) {
     match part {
+        #[cfg(windows)]
         "program" => program(),
         "a_whole_task" => play_with(a_whole_task),
         "now_or_later" => play_with(now_or_later),
@@ -188,7 +199,9 @@ pub fn play(part: &str) {
         "models" => play_with(models),
         "drops" => play_with(drops),
         "trust" => play_with(trust),
+        #[cfg(windows)]
         "locked/before" => play_with(before_it_is_locked),
+        #[cfg(windows)]
         "locked/after" => play_with(while_it_is_locked),
         "late/before" => play_with(one_session),
         "late/after" => play_with(without_a_host),
@@ -196,6 +209,7 @@ pub fn play(part: &str) {
         "change" => play_with(change_without_a_host),
         "sessions" => play_with(sessions),
         "suggestions" => play_with(suggestions),
+        #[cfg(windows)]
         "alerts" => play_with(alerts),
         "settings/before" => play_with(change_settings),
         "settings/after" => play_with(see_settings),
@@ -205,7 +219,9 @@ pub fn play(part: &str) {
         "crash/before" => play_with(before_a_crash),
         "crash/after" => play_with(after_a_crash),
         "host" => play_with(while_the_host_restarts),
+        #[cfg(windows)]
         "measure" => speed::play_measure(),
+        #[cfg(windows)]
         "on_screen" => screen::play(),
         "look" => play_with(look_at_copilot),
         "live/before" => play_with(live_before),
@@ -309,6 +325,7 @@ fn state_of(frame: &Frame, title: &str, cx: &App) -> Option<State> {
 }
 
 /// What a double click does. The other tests start the app in their own process.
+#[cfg(windows)]
 fn program() {
     desktop::assert_hidden();
     let start = || {
@@ -824,11 +841,13 @@ async fn one_session(app: &mut Driver) {
     app.until_turns(1).await;
 }
 
+#[cfg(windows)]
 async fn before_it_is_locked(app: &mut Driver) {
     one_session(app).await;
     app.write("Half a sen");
 }
 
+#[cfg(windows)]
 async fn while_it_is_locked(app: &mut Driver) {
     app.until_there("again").await;
     app.picture("locked");
@@ -1023,6 +1042,7 @@ async fn suggestions(app: &mut Driver) {
     app.press("enter");
 }
 
+#[cfg(windows)]
 async fn alerts(app: &mut Driver) {
     start(app).await;
     hold("long");

@@ -38,6 +38,7 @@ async-trait.workspace = true
 futures-util.workspace = true
 kedge-cli.workspace = true
 kedge-core.workspace = true
+kedge-desktop.workspace = true
 kedge-extensions.workspace = true
 kedge-host.workspace = true
 kedge-instructions.workspace = true
@@ -51,12 +52,9 @@ tokio = { workspace = true, features = ["fs", "io-util", "macros", "process", "t
 rustix = { workspace = true, features = ["process"] }
 
 [target.'cfg(windows)'.dependencies]
-kedge-desktop.workspace = true
 windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_Threading"] }
 
 [target.'cfg(windows)'.dev-dependencies]
-gpui-kit = { workspace = true, features = ["test-support"] }
-kedge-editor.workspace = true
 raw-window-handle = "0.6.2"
 windows-sys = { workspace = true, features = [
     "Win32_Foundation",
@@ -74,6 +72,8 @@ windows-sys = { workspace = true, features = [
 [dev-dependencies]
 ahp-types.workspace = true
 base64.workspace = true
+gpui-kit = { workspace = true, features = ["test-support"] }
+kedge-editor.workspace = true
 portable-pty.workspace = true
 rusqlite.workspace = true
 sha2.workspace = true

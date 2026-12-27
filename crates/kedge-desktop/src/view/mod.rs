@@ -19,9 +19,17 @@ pub mod look;
 pub mod notice;
 pub mod pane;
 pub mod preferences;
+#[cfg(windows)]
 mod rest;
 pub mod start;
+#[cfg(not(windows))]
+#[path = "others.rs"]
 pub mod system;
+#[cfg(windows)]
+pub mod system;
+
+#[cfg(not(windows))]
+use system::rest;
 
 impl gpui_kit::Global for Settings {}
 impl gpui_kit::Global for Store {}

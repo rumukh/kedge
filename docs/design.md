@@ -71,7 +71,7 @@ A native agent harness that can extend itself while it runs, including its own U
 | `kedge-link` | How host and clients find each other and talk, and what every client needs |
 | `kedge-host` | The host program: runs the loop and serves clients over AHP |
 | `kedge-cli` | `kedge`, a small command-line client |
-| `kedge-desktop` | The desktop app: the window with sessions, conversation and prompt. Its view only exists on Windows so far |
+| `kedge-desktop` | The desktop app: the window with sessions, conversation and prompt |
 | `kedge-editor` | The prompt editor of the desktop app |
 | `kedge-highlight` | Colours code, line by line. For the transcript and the prompt editor |
 | `kedge-transcript` | Everything that shows a conversation in the desktop app |
@@ -296,14 +296,14 @@ This protects against mistakes and bad code. It doesn't contain a malicious agen
 
 - **The view only draws.** What decides is plain Rust that needs no window, such as which rows the list has or what happens to a prompt. It's tested on every system.
 - **The UI thread never waits.** Each host has a connection on other threads. They read what it says and turn a chat into rows, so the UI thread only gets the result. Even letting go of a long chat happens elsewhere, because that alone could take 50 ms.
-- **A prompt is on the disk before it goes out,** with the ID that it keeps. If the app or the host ends in between, it's sent again, and the host takes it once. If the disk is full, the app says so and sends it all the same.
+- **A prompt is on the disk before it goes out,** with the ID that it keeps. If the app or the host ends in between, it's sent again, and the host takes it once. If the disk is full, the app says so and sends it all the same. Those of one session go out one after the other, so they arrive in the order in which they were written.
 - **Each open chat has a pane.** The twelve latest ones stay, so going back takes no time. All others come from the host again, their last ten turns first.
 - **A session belongs to a host,** and the code never assumes that there's only one. So sessions on other devices only need a connection to them.
 - **Room for extensions.** Panels go next to the conversation, not around it, and commands into the list of all commands.
 - **One look.** Colours, fonts and sizes are only in gpui-kit's theme, which the editor and the transcript use, too.
 - **One app for each folder of Kedge.** Another start only shows the window that's already there.
 - **Starting** takes about 440 ms until the first picture, and 550 ms at p95 with the PC half busy. About 290 ms of that is the graphics driver. NVIDIA's checks the signature of its own 100 MB in every new process, and nothing can be drawn before. After that come GPUI's own device (30 ms), the window (70 ms) and the first picture (20 ms). So the driver starts before everything else. Meanwhile, other threads connect to the host, read the drafts and start the parts of Windows that the window will need. What's left could only be saved by an app that stays in memory after its window was closed.
-- **Little to do costs little.** The cursor stops blinking after a while, as everywhere in Windows, because each blink draws the window anew. An idle app needs 59 MB and 1 % of a core. That's GPUI, which wakes each window at every refresh of the screen.
+- **Little to do costs little.** The cursor stops blinking after a while, as everywhere in Windows, because each blink draws the window anew. GPUI 0.3 also wakes the window at every refresh of the screen, whether or not anything has changed. On a real screen, that took 2.6 % of a core all day. So its thread for that sleeps after six quiet seconds, and whatever happens to the window wakes it at once (`view/rest.rs`). The next version of GPUI does that by itself ([gpui#740](https://github.com/zed-industries/gpui/issues/740)), so this can go then. An idle app needs about 50 MB and 0.2 % of a core.
 - **Speed,** with 300 sessions, one of them with 800 MB, on a PC that was busy for 50 to 99 %. Opening a session takes 22 to 34 ms, 35 to 66 ms at p95. The large one takes 46 to 78 ms, 66 to 166 ms at p95. Switching takes 6 to 8 ms, up to 14 ms at p95. While a reply comes in, a key is in the window after 6 ms, 26 ms at p99. After the host was killed, everything works again within 1.7 s. All of this ends when the window has painted. Windows shows it one or two refreshes later.
 - **Tests use the app like a person,** with keys, a mouse, a real host and a scripted model. The window is on a desktop that Windows never shows, so they don't disturb anybody. `cargo test --release -p kedge-tests --test desktop -- measure` measures how long people wait.
 
@@ -348,8 +348,9 @@ Highlighting is our own, too. It goes line by line and needs only a few bytes fr
 
 ### Previews on Linux and macOS
 
-The transcript and the prompt editor are the same there as on Windows, with the usual keys of macOS. CI builds them and runs their tests. The window around them is still missing there, so nobody works with them yet.
+The desktop app is the same there as on Windows, with the usual keys of macOS. CI builds it, opens its window and uses it like a person, on Linux on a virtual screen. But nobody has worked with it there yet.
 
+- **What's missing in the window.** If the app can't start, it only says so in its log and in the terminal. A link to a file always shows it in its folder, because Kedge doesn't look for Visual Studio Code there.
 - **What's missing in the editor.** GPUI's clipboard has no formatted text there. If another program is slow to say what was copied from it, the window waits. GPUI doesn't say which keys are held either. So if Enter has just opened a session, the editor may ignore the next one, because it could be the same.
 - **Licences.** GPUI brings two crates under MPL-2.0, and the owner has agreed to both. `option-ext` becomes a part of the program, and `cbindgen` only runs while GPUI is built for macOS. MPL-2.0 is about their own files only.
 - **A known vulnerability** on Linux, [RUSTSEC-2026-0724](https://rustsec.org/advisories/RUSTSEC-2026-0724.html): another program of the same user can cut Kedge off from D-Bus. Then file dialogs, opening links and screen readers stop working until Kedge starts again. GPUI needs `zbus` 5, and only version 6.9 has the fix. The exception in `deny.toml` has to go with the first GPUI that uses that.

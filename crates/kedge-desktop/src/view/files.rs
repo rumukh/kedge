@@ -42,14 +42,7 @@ pub fn open(
 
 /// Whether links to Visual Studio Code work here.
 fn has_editor() -> bool {
-    #[cfg(windows)]
-    {
-        super::system::is_registered("vscode")
-    }
-    #[cfg(not(windows))]
-    {
-        false
-    }
+    super::system::is_registered("vscode")
 }
 
 fn editor_link(path: &Path, line: Option<u32>) -> String {
@@ -63,6 +56,7 @@ fn editor_link(path: &Path, line: Option<u32>) -> String {
 mod tests {
     use super::*;
 
+    #[cfg(windows)]
     #[test]
     fn the_editor_gets_the_line_too() {
         let link = editor_link(Path::new(r"C:\my work\a.rs"), Some(7));

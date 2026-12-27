@@ -2,10 +2,11 @@
 //! look at it without a window on the screen:
 //!
 //! ```text
-//! cargo run -p kedge-desktop --example pictures -- target/pictures
+//! cargo run -p kedge-desktop --example desktop-pictures -- target/pictures
 //! ```
 //!
-//! With a second word, it only draws the pictures with that in their names.
+//! With a second word, it only draws the pictures with that in their names. It needs a desktop that
+//! nobody sees, so it only works on Windows.
 
 #[cfg(windows)]
 #[path = "../../kedge-editor/examples/support/desktop.rs"]
@@ -32,5 +33,5 @@ fn main() {
 
 #[cfg(not(windows))]
 fn main() {
-    eprintln!("There is only a view on Windows so far.");
+    eprintln!("This only works on Windows.");
 }

@@ -6,7 +6,7 @@ use gpui_kit::{Context, Window};
 use super::Frame;
 use crate::view::{
     choices::Choice,
-    commands::{COMMANDS, HINTS, describe},
+    commands::{COMMANDS, HINTS, describe, describe_hint},
 };
 
 impl Frame {
@@ -19,7 +19,7 @@ impl Frame {
         });
         let hints = HINTS.iter().map(|hint| Choice {
             label: hint.name.into(),
-            note: hint.keys.into(),
+            note: describe_hint(hint).into(),
             group: hint.group.into(),
             ..Choice::default()
         });
