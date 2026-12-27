@@ -506,7 +506,7 @@ pub fn next_question() -> Value {
     question
 }
 
-/// The same for all others.
+/// The same for all others, as Kedge's host says it.
 pub fn question_text(question: &Value) -> String {
     let question: Question = serde_json::from_value(question.clone()).unwrap();
     question.text()

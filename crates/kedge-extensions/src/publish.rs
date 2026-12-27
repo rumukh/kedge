@@ -132,7 +132,9 @@ impl Inner {
         source: &str,
         file: &str,
     ) -> Result<Arc<Prepared>, Unfit> {
-        let source = source.replace("\r\n", "\n");
+        // JavaScript ends a line at a lone carriage return, too. So does the diff that the user sees,
+        // but others don't, and then a new line could look like a part of an old one.
+        let source = source.replace("\r\n", "\n").replace('\r', "\n");
         if let Some(prepared) = self.recently_prepared(&source) {
             return Ok(prepared);
         }

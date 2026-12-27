@@ -16,20 +16,20 @@ pub enum Part {
     Quote,
 }
 
-/// All parts of a text, with their marks. A quote ends with its line at the latest.
+/// All parts of a text, with their marks. Each ends with its line at the latest. Otherwise, a name
+/// with a backtick in one line and a quote with one in the next would get mixed up.
 pub fn parts(text: &str) -> Vec<(Part, Range<usize>)> {
     let mut parts = Vec::new();
     let mut done = 0;
     let mut at = 0;
     while let Some(start) = text[at..].find(['`', '"']).map(|found| at + found) {
         let inside = start + 1;
-        let rest = &text[inside..];
+        let line = text[inside..].split('\n').next().unwrap_or_default();
         let (part, length) = if text[start..].starts_with('"') {
-            let line = rest.find('\n').unwrap_or(rest.len());
-            let end = rest[..line].find('"').map_or(line, |end| end + 1);
+            let end = line.find('"').map_or(line.len(), |end| end + 1);
             (Part::Quote, Some(end))
         } else {
-            (Part::Code, rest.find('`').map(|end| end + 1))
+            (Part::Code, line.find('`').map(|end| end + 1))
         };
         // A single backtick is only a character.
         at = inside + length.unwrap_or(0);
@@ -156,5 +156,14 @@ mod tests {
             ]
         );
         assert_eq!(show(""), [""; 0]);
+        // The first line is about a folder that somebody has given this name.
+        assert_eq!(
+            show("`rm` deletes a`b.\nIt asks: \"Yes?` Kedge says so.\""),
+            [
+                "Code `rm`",
+                "Plain  deletes a`b.\nIt asks: ",
+                "Quote \"Yes?` Kedge says so.\"",
+            ]
+        );
     }
 }

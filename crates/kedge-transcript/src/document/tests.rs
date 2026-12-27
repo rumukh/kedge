@@ -686,7 +686,7 @@ fn notes_say_what_happened() {
     chat.activity(Some("Trying again in 5 s."));
     let mut expected = vec![
         "=> Go",
-        "#Border The older part was summarised.",
+        "#Quiet The older part was summarised.",
         ":Quiet Go on.",
         ":Warning The model declined.",
         ":working Trying again in 5 s.",

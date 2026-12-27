@@ -213,8 +213,6 @@ pub struct Note {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tone {
     Quiet,
-    /// From here on, the model doesn't know everything any more that came before.
-    Border,
     Warning,
 }
 

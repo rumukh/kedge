@@ -12,6 +12,7 @@ use gpui_kit::{
     *,
 };
 use jiff::{Timestamp, tz::TimeZone};
+use kedge_link::extensions::PrivilegeKind;
 
 use super::{
     Transcript,
@@ -21,7 +22,7 @@ use super::{
     passage::{Gutter, GutterLine, Passage, Texts, Wraps},
 };
 use crate::{
-    call::{Detail, Known, Privilege, Role, Status, Tool},
+    call::{Detail, Known, Role, Status, Tool},
     diff::{self, Change},
     document::{
         Choice, Content, End, Failure, Footer, Key, Line, Note, Older, Prompt, Question, Row, Time,
@@ -747,12 +748,12 @@ impl RowView {
             }
             Detail::Want(privilege, text) => {
                 let icon = match privilege {
-                    Privilege::Network => Icon::Network,
-                    Privilege::Secret => Icon::Secret,
-                    Privilege::Program => Icon::Command,
-                    Privilege::Folder => Icon::Folder,
-                    Privilege::Conversation => Icon::Conversation,
-                    Privilege::Other => Icon::Other,
+                    PrivilegeKind::Network => Icon::Network,
+                    PrivilegeKind::Secret => Icon::Secret,
+                    PrivilegeKind::Program => Icon::Command,
+                    PrivilegeKind::Folder => Icon::Folder,
+                    PrivilegeKind::Conversation => Icon::Conversation,
+                    PrivilegeKind::Other => Icon::Other,
                 };
                 self.remark(icon, palette.text, text, Class::Body)
             }
@@ -959,20 +960,10 @@ impl RowView {
         let palette = self.palette();
         let (icon, color) = match note.tone {
             Tone::Quiet => (Icon::Info, palette.muted),
-            Tone::Border | Tone::Warning => (Icon::Warning, palette.warning),
+            Tone::Warning => (Icon::Warning, palette.warning),
         };
         let text = self.remark(icon, color, &note.text, Class::Small);
-        let text = text.px(palette.space(0.35));
-        match note.tone {
-            // Everything above the line is what the model doesn't see any more.
-            Tone::Border => div()
-                .w_full()
-                .border_t_1()
-                .border_color(palette.warning.opacity(0.6))
-                .pt(palette.space(0.5))
-                .child(text),
-            Tone::Quiet | Tone::Warning => text,
-        }
+        text.px(palette.space(0.35))
     }
 
     /// A text with a sign that says what it is.

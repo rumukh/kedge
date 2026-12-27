@@ -43,8 +43,8 @@ jobs:
           workspaces: |
             .
             crates/kedge-builder
-          # GitHub has 10 GB for all branches together, and with GPUI, those of `main` need 4 of
-          # them. The other branches use these, too.
+          # GitHub has 10 GB for all branches together, and with GPUI, those of `main` need more than
+          # 4 of them. The other branches use these, too.
           save-if: ${{ github.ref == 'refs/heads/main' }}
       # It has a workspace of its own, see its Cargo.toml. The tests of extensions need it.
       - name: The builder of extensions, compared with Microsoft's compiler

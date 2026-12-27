@@ -5,14 +5,17 @@ use std::ops::Range;
 use ahp_types::state::{ToolCallCancellationReason, ToolCallState, ToolInput, ToolResultContent};
 use jiff::Timestamp;
 use kedge_highlight::{Kind, Language, Span};
-use kedge_link::extension::{self, CallEnding, CallExtra};
+use kedge_link::{
+    extension::{self, CallEnding, CallExtra},
+    extensions::PrivilegeKind,
+};
 use kedge_text::tricks;
 use serde_json::{Map, Value};
 
 use crate::{
     code,
     contents::{Content, Contents},
-    diff,
+    diff::{self, Maker},
     link::Target,
     rich::Rich,
     safe, sentence, words,
@@ -22,7 +25,6 @@ mod input;
 mod privileges;
 
 use input::Arguments;
-pub use privileges::Privilege;
 use privileges::Privileges;
 
 /// An output with more lines than this is folded.
@@ -124,7 +126,7 @@ pub enum Detail {
     Note(Rich),
     Problem(Rich),
     /// Something that an extension wants to do.
-    Want(Privilege, Rich),
+    Want(PrivilegeKind, Rich),
     /// Something that's different from its version before.
     Change(Rich),
     /// Shows or hides the rows after it.
@@ -192,7 +194,7 @@ impl Call {
             code: None,
             note: String::new(),
             took: extra.duration,
-            privileges: Privileges::read(meta),
+            privileges: extra.question.and_then(Privileges::new),
             state: state.clone(),
         };
         call.title = call.find_title();
@@ -394,7 +396,7 @@ impl Call {
         }
         let diff = details.get("diff").and_then(Value::as_str);
         match diff {
-            Some(diff) => body.add_diff(Section::Diff, diff::read(diff, language)),
+            Some(diff) => body.add_diff(Section::Diff, diff::read(diff, Maker::Unknown, language)),
             None => self.show_input(&arguments, language, Some(&details), &mut body),
         }
         // Otherwise, it would only say again that the file has changed.

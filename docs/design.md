@@ -348,7 +348,7 @@ Highlighting is our own, too. It goes line by line and needs only a few bytes fr
 
 ### Previews on Linux and macOS
 
-The transcript and the prompt editor are the same there as on Windows, with the usual keys of macOS. CI builds them and runs their tests. Nobody works with them yet.
+The transcript and the prompt editor are the same there as on Windows, with the usual keys of macOS. CI builds them and runs their tests. The window around them is still missing there, so nobody works with them yet.
 
 - **What's missing in the editor.** GPUI's clipboard has no formatted text there. If another program is slow to say what was copied from it, the window waits. GPUI doesn't say which keys are held either. So if Enter has just opened a session, the editor may ignore the next one, because it could be the same.
 - **Licences.** GPUI brings two crates under MPL-2.0, and the owner has agreed to both. `option-ext` becomes a part of the program, and `cbindgen` only runs while GPUI is built for macOS. MPL-2.0 is about their own files only.
