@@ -432,7 +432,11 @@ const CLOSE: &str = "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 10 10'
 impl Render for Frame {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let host = self.hosts.read(cx).here();
-        let notice = Notice::of(host, Instant::now()).map(|notice| notice.show(host, cx));
+        let notices = [
+            self.not_saved.clone().map(Notice::NotSaved),
+            Notice::of(host, Instant::now()),
+        ];
+        let notices = notices.map(|notice| notice.map(|notice| notice.show(host, cx)));
         let side = self.state.list.is_open.then(|| self.side(cx));
         let handle = self.state.list.is_open.then(|| self.handle(cx));
         let strip = self.strip(window, cx);
@@ -471,7 +475,7 @@ impl Render for Frame {
                     .flex()
                     .flex_col()
                     .child(strip)
-                    .children(notice)
+                    .children(notices.into_iter().flatten())
                     .child(div().flex_1().min_h_0().child(body)),
             )
             .children(handle)

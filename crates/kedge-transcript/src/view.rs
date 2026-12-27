@@ -469,6 +469,8 @@ impl Transcript {
 
     /// Stops the agent, if it's working.
     pub fn stop(&mut self, cx: &mut Context<Self>) {
+        // It may have started since the last look.
+        self.look(cx);
         let last = self.document.rows().last().map(|row| row.content.clone());
         if let Some(Content::Working(working)) = last.as_deref()
             && !working.is_stopping

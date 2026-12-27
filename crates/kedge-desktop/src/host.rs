@@ -6,6 +6,7 @@
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
+    thread,
     time::Instant,
 };
 
@@ -122,7 +123,7 @@ impl Host {
             }
             Update::Session { session, state } => {
                 self.trouble.remove(&session);
-                self.open.insert(session.clone(), *state);
+                drop_elsewhere(self.open.insert(session.clone(), *state));
                 vec![News::Session(session)]
             }
             Update::Chat {
@@ -131,8 +132,8 @@ impl Host {
                 document,
             } => {
                 self.trouble.remove(&chat);
-                self.chats.insert(chat.clone(), *state);
-                self.documents.insert(chat.clone(), *document);
+                drop_elsewhere(self.chats.insert(chat.clone(), *state));
+                drop_elsewhere(self.documents.insert(chat.clone(), *document));
                 vec![News::Opened(chat)]
             }
             Update::Changed(change) => self.change(&change.channel, &change.action),
@@ -167,29 +168,29 @@ impl Host {
     /// Something doesn't exist any more.
     fn forget(&mut self, channel: Uri) -> Vec<News> {
         self.trouble.remove(&channel);
-        self.documents.remove(&channel);
-        if self.chats.remove(&channel).is_some() {
+        drop_elsewhere(self.documents.remove(&channel));
+        if let Some(chat) = self.chats.remove(&channel) {
+            drop_elsewhere(Some(chat));
             return vec![News::Gone(channel)];
         }
         let Some(session) = self.open.remove(&channel) else {
             return Vec::new();
         };
-        let chats = session.chats.into_iter().map(|chat| chat.resource);
-        let gone = chats.filter(|chat| self.chats.remove(chat).is_some());
-        let gone: Vec<Uri> = gone.collect();
+        let chats = session.chats.iter().map(|chat| &chat.resource);
+        let gone = chats.filter_map(|chat| self.chats.remove_entry(chat));
+        let (gone, states): (Vec<Uri>, Vec<ChatState>) = gone.unzip();
+        drop_elsewhere(Some((session, states)));
         let all = [channel].into_iter().chain(gone);
         all.map(News::Gone).collect()
     }
 
-    /// Nobody looks at this session or this chat any more. Returns its state, because taking a
-    /// long chat apart takes a while, and the window shouldn't wait for that.
-    pub fn close(&mut self, channel: &str) -> Option<Box<dyn Send>> {
+    /// Nobody looks at this session or this chat any more.
+    pub fn close(&mut self, channel: &str) {
         self.link.unsubscribe(channel);
         self.trouble.remove(channel);
-        self.documents.remove(channel);
-        let chat = self.chats.remove(channel);
-        let chat = chat.map(|chat| Box::new(chat) as Box<dyn Send>);
-        chat.or_else(|| Some(Box::new(self.open.remove(channel)?)))
+        drop_elsewhere(self.documents.remove(channel));
+        drop_elsewhere(self.chats.remove(channel));
+        drop_elsewhere(self.open.remove(channel));
     }
 
     pub fn session(&self, session: &str) -> Option<&SessionState> {
@@ -239,6 +240,14 @@ impl Host {
             Some(session) => extra(self.session(session)?).model,
             None => self.about.as_ref()?.model.clone(),
         }
+    }
+}
+
+/// Taking a long chat apart takes a while, and the window shouldn't wait for that.
+fn drop_elsewhere<T: Send + 'static>(old: Option<T>) {
+    if let Some(old) = old {
+        // Without another thread, it happens right here.
+        let _ = thread::Builder::new().spawn(move || drop(old));
     }
 }
 
@@ -449,8 +458,9 @@ mod tests {
 
         host.take(session());
         host.take(chat());
-        assert!(host.close(CHAT).is_some() && host.close(SESSION).is_some());
-        assert!(host.session(SESSION).is_none() && host.close(SESSION).is_none());
+        host.close(CHAT);
+        host.close(SESSION);
+        assert!(host.chat(CHAT).is_none() && host.session(SESSION).is_none());
     }
 
     #[test]

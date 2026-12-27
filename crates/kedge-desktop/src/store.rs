@@ -21,7 +21,7 @@ use kedge_transcript::document::Position;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tokio::sync::{oneshot, watch};
 
-use crate::{host::Skill, key::SessionKey, sessions::By, settings::Settings};
+use crate::{host::Skill, key::SessionKey, sessions::By, settings::Settings, words};
 
 const SETTINGS: &str = "settings.json";
 const STATE: &str = "window.json";
@@ -399,7 +399,7 @@ impl Shared {
             let problem = self.write_all(&mut work, &mut images).err();
             if let Some(problem) = &problem {
                 tracing::error!("can't write to {}: {problem}", self.folder.display());
-                self.problem.send_replace(Some(problem.to_string()));
+                self.problem.send_replace(Some(words::problem(problem)));
             } else {
                 self.problem
                     .send_if_modified(|shown| shown.take().is_some());

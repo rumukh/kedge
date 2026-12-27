@@ -6,20 +6,26 @@
 //!
 //! They end when the window has painted. On the hidden desktop, nobody can see when Windows'
 //! compositor shows that. On a screen, it's one or two refreshes later, see
-//! `docs/gates/typing-streaming.md`.
+//! `docs/gates/typing-streaming.md`. How long something takes depends on what else the computer
+//! does, so the load is printed, too.
 
 use std::{
     cell::{Cell, RefCell},
     collections::VecDeque,
-    fs,
+    env, fs,
     path::Path,
+    process::Command,
     rc::Rc,
     thread,
     time::{Duration, Instant},
 };
 
-use gpui_kit::{Keystroke, Window};
-use kedge_desktop::{host::News, view::hosts::Changed};
+use gpui_kit::Keystroke;
+use kedge_desktop::{
+    host::News,
+    sessions::By,
+    view::{app::after_paint, hosts::Changed},
+};
 use kedge_tests::script::{Step, prompt};
 use serde_json::json;
 use tokio::sync::mpsc::unbounded_channel;
@@ -47,7 +53,62 @@ pub fn measure() {
     }
     println!("{COUNT} sessions are written after {:.1?}", start.elapsed());
     rig.start_host();
+    let load = Load::new();
     Part::start(&rig, "measure").finish();
+    starting(&rig);
+    println!("{}", load.said());
+}
+
+/// How much of all cores was in use.
+struct Load(windows::Cores);
+
+impl Load {
+    fn new() -> Self {
+        Self(windows::cores())
+    }
+
+    fn said(&self) -> String {
+        let now = windows::cores();
+        let (idle, all) = (now.idle - self.0.idle, now.all - self.0.all);
+        let used = 100.0 - 100.0 * idle.as_secs_f64() / all.as_secs_f64();
+        format!("meanwhile, the computer was busy for {used:.0} %")
+    }
+}
+
+/// From the start of the program until the user can type. The large session is on the screen,
+/// because it was the last time.
+fn starting(rig: &Rig) {
+    const STEP: &str = "start: ";
+    let log = rig.place.logs().join("desktop.log");
+    let mut steps: Vec<(String, Vec<Duration>)> = Vec::new();
+    for _ in 0..30 {
+        let _ = fs::remove_file(&log);
+        let mut app = Command::new(env!("CARGO_BIN_EXE_kedge-test-desktop"))
+            .envs(rig.environment())
+            .env("KEDGE_LOG", "kedge_desktop=debug")
+            .spawn()
+            .unwrap();
+        let read = || fs::read_to_string(&log).unwrap_or_default();
+        crate::rig::wait_until("a frame with the chat", || {
+            read().contains("the first chat")
+        });
+        windows::close(windows::of(app.id()).unwrap());
+        app.wait().unwrap();
+        for line in read().lines() {
+            let Some((_, step)) = line.split_once(STEP) else {
+                continue;
+            };
+            let (name, time) = step.trim_end_matches(" ms").rsplit_once(" after ").unwrap();
+            let time = Duration::from_millis(time.parse().unwrap());
+            match steps.iter_mut().find(|(step, _)| step == name) {
+                Some((_, times)) => times.push(time),
+                None => steps.push((name.to_owned(), vec![time])),
+            }
+        }
+    }
+    for (step, times) in steps {
+        sum_up(&format!("start: {step}"), times);
+    }
 }
 
 fn write_session(copilot: &Copilot, rig: &Rig, number: u128) {
@@ -130,18 +191,18 @@ pub fn play_measure() {
             "{:<52} {:>7} {:>7} {:>7} {:>7}",
             "in milliseconds", "median", "95%", "99%", "longest"
         );
+        // Otherwise, a project only shows a few of its sessions.
+        let list = app.list();
+        app.window(|_, cx| list.update(cx, |list, cx| list.group_by(By::Time, cx)));
         opening(app).await;
         switching(app).await;
         typing(app).await;
+        restarting(app).await;
         idle(app).await;
-    });
-}
-
-/// Calls this when what has just changed is on the window.
-fn after_paint(window: &Window, then: impl FnOnce(Instant) + 'static) {
-    window.on_next_frame(move |_, cx| {
-        // This comes right before the frame is drawn, and tasks come right after it.
-        cx.spawn(async move |_| then(Instant::now())).detach();
+        app.press("ctrl-k");
+        app.write(&format!("Session {COUNT}"));
+        app.press("enter");
+        app.wait(Duration::from_secs(1)).await;
     });
 }
 
@@ -152,7 +213,7 @@ fn press_and_wait(app: &mut Driver, keys: &'static str, times: &Times) {
     app.window(|window, cx| {
         let start = Instant::now();
         window.dispatch_keystroke(Keystroke::parse(keys).unwrap(), cx);
-        after_paint(window, move |now| times.borrow_mut().push(now - start));
+        after_paint(window, move || times.borrow_mut().push(start.elapsed()));
     });
 }
 
@@ -167,7 +228,7 @@ async fn opening(app: &mut Driver) {
             window.subscribe(&hosts, cx, move |_, changed: &Changed, window, _| {
                 if let News::Opened(_) = changed.news {
                     let (start, chats) = (start.get(), chats.clone());
-                    after_paint(window, move |now| chats.borrow_mut().push(now - start));
+                    after_paint(window, move || chats.borrow_mut().push(start.elapsed()));
                 }
             })
         })
@@ -177,6 +238,7 @@ async fn opening(app: &mut Driver) {
         start.set(Instant::now());
         press_and_wait(app, keys, &frames);
         while chats.borrow().len() == count {
+            assert!(start.get().elapsed() < Duration::from_secs(60), "no chat");
             app.wait(Duration::from_millis(2)).await;
         }
         app.wait(Duration::from_millis(60)).await;
@@ -260,7 +322,7 @@ async fn typing(app: &mut Driver) {
                     && let Some(start) = sent.borrow_mut().pop_front()
                 {
                     let times = times.clone();
-                    after_paint(window, move |now| times.borrow_mut().push(now - start));
+                    after_paint(window, move || times.borrow_mut().push(start.elapsed()));
                 }
             })
         })
@@ -301,14 +363,42 @@ async fn typing(app: &mut Driver) {
         .await;
 }
 
+/// Each host of a test writes its number into a file.
+fn host() -> u32 {
+    let folder = env::var_os("KEDGE_FOLDER").unwrap();
+    let hosts = fs::read_to_string(Path::new(&folder).join("hosts.txt")).unwrap();
+    hosts.lines().last().unwrap().parse().unwrap()
+}
+
+/// Ends the host as if it had crashed. The app starts another one.
+async fn restarting(app: &mut Driver) {
+    let (mut connected, mut answered) = (Vec::new(), Vec::new());
+    let is_connected =
+        |app: &Driver| app.frame_now(|frame, cx| frame.hosts().read(cx).here().is_connected());
+    for _ in 0..10 {
+        let start = Instant::now();
+        windows::kill(host());
+        while is_connected(app) {
+            app.wait(Duration::from_millis(1)).await;
+        }
+        while !is_connected(app) {
+            app.wait(Duration::from_millis(1)).await;
+        }
+        connected.push(start.elapsed());
+        let hosts = app.hosts();
+        let link = app.window(|_, cx| hosts.read(cx).here().link.clone());
+        link.look_for_sessions().await.unwrap();
+        answered.push(start.elapsed());
+        app.wait(Duration::from_secs(2)).await;
+    }
+    sum_up("from the end of the host to a connection", connected);
+    sum_up("from the end of the host to an answer", answered);
+}
+
 async fn idle(app: &mut Driver) {
     const TIME: Duration = Duration::from_secs(20);
     app.wait(TIME).await;
-    let folder = std::env::var_os("KEDGE_FOLDER").unwrap();
-    // Each host of a test writes its number into this file.
-    let hosts = fs::read_to_string(Path::new(&folder).join("hosts.txt")).unwrap();
-    let host = hosts.lines().last().unwrap().parse().unwrap();
-    let processes = [("app", std::process::id()), ("host", host)];
+    let processes = [("app", std::process::id()), ("host", host())];
     let before = processes.map(|(_, process)| windows::used(process));
     app.wait(TIME).await;
     for ((name, process), before) in processes.into_iter().zip(before) {

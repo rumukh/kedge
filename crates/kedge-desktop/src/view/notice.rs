@@ -37,6 +37,8 @@ pub enum Notice {
     /// Whether the sign-in may be saved as plain text.
     NoKeyring,
     Preparing(String),
+    /// It's about this computer and not about a host. What the user writes could get lost.
+    NotSaved(String),
 }
 
 impl Notice {
@@ -92,12 +94,17 @@ impl Notice {
                 "Kedge can save it in a file that only you can read, but as plain text.".into(),
             ),
             Self::Preparing(what) => ("Almost ready", what.clone().into()),
+            Self::NotSaved(problem) => (
+                "Kedge can't save what you write",
+                format!("{problem} Your drafts are safe only as long as Kedge is open. It goes on trying.")
+                    .into(),
+            ),
         }
     }
 
     fn color(&self, cx: &App) -> Hsla {
         match self {
-            Self::NoHost(_) => cx.theme().danger,
+            Self::NoHost(_) | Self::NotSaved(_) => cx.theme().danger,
             Self::SignedOut(_) | Self::EnterCode { .. } | Self::NoKeyring => cx.theme().warning,
             Self::Connecting { .. } | Self::Preparing(_) => cx.theme().muted_foreground,
         }
@@ -109,7 +116,7 @@ impl Notice {
         let theme = cx.theme();
         let icon = match self {
             Self::Connecting { .. } | Self::Preparing(_) => Icon::Clock,
-            Self::NoHost(_) => Icon::Warning,
+            Self::NoHost(_) | Self::NotSaved(_) => Icon::Warning,
             _ => Icon::Person,
         };
         let code = match self {
@@ -219,7 +226,7 @@ impl Notice {
                     .outline()
                     .on_click(sign_in(Some(true))),
             ],
-            Self::Connecting { .. } | Self::Preparing(_) => Vec::new(),
+            Self::Connecting { .. } | Self::Preparing(_) | Self::NotSaved(_) => Vec::new(),
         }
     }
 }

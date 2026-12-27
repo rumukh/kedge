@@ -26,6 +26,8 @@ actions!(
         AddFiles,
         SendLater,
         Stop,
+        /// Stops the agent, too, but only if it comes twice.
+        Interrupt,
         Allow,
         Deny,
         /// To the conversation, or to what the agent asks, or back.
@@ -57,6 +59,8 @@ actions!(
 pub const WINDOW: &str = "Kedge";
 /// The list of sessions with its search.
 pub const LIST: &str = "SessionList";
+/// A chat with its prompt.
+pub const CHAT: &str = "Chat";
 /// Prompts that wait.
 pub const WAITING: &str = "WaitingPrompts";
 /// The page for a new session.
@@ -146,6 +150,7 @@ const fn hint(name: &'static str, group: &'static str, keys: &'static str) -> Hi
 pub const HINTS: &[Hint] = &[
     hint("Send", "In the prompt", "Enter or Ctrl+Enter"),
     hint("New line", "In the prompt", "Shift+Enter"),
+    hint("Stop the agent", "In the prompt", "Escape, twice"),
     hint("Earlier prompts", "In the prompt", "Up, if it's empty"),
     hint("Name a file or another session", "In the prompt", "@"),
     hint("Use a skill", "In the prompt", "/ at the start"),
@@ -203,6 +208,7 @@ pub fn bind(cx: &mut App) {
         KeyBinding::new("shift-tab", PreviousLevel, Some(MODELS)),
         KeyBinding::new("escape", Leave, Some(TITLE)),
         KeyBinding::new("escape", Leave, Some(READ_ONLY)),
+        KeyBinding::new("escape", Interrupt, Some(CHAT)),
         KeyBinding::new("enter", Choose, Some(CHOICES)),
         KeyBinding::new("enter", Choose, Some(WAITING)),
         KeyBinding::new("alt-up", MoveUp, Some(WAITING)),

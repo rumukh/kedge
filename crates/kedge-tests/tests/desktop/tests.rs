@@ -2,7 +2,7 @@
 
 use std::{env, path::PathBuf, process::Command, time::Duration};
 
-use ahp_types::state::{PendingMessageKind, ToolCallState, TurnState};
+use ahp_types::state::{ChatState, PendingMessageKind, ToolCallState, TurnState};
 use gpui_kit::App;
 use kedge_desktop::{
     sessions::State,
@@ -409,12 +409,17 @@ async fn stop(app: &mut Driver) {
         waiting_prompts(pane, cx).len() == 1
     })
     .await;
-    app.click("stop");
-    app.until_chat("the end of the turn", |chat| {
+    let is_stopped = |chat: &ChatState| {
         let last = chat.turns.last();
         last.is_some_and(|turn| turn.state == TurnState::Cancelled)
-    })
-    .await;
+    };
+    // The first Escape only says what the second one does.
+    app.press("escape");
+    app.wait(Duration::from_millis(300)).await;
+    app.picture("escape");
+    assert!(app.look(|pane, cx| pane.state(cx).unwrap().active_turn.is_some()));
+    app.press("escape");
+    app.until_chat("the end of the turn", is_stopped).await;
     // It waits until the user says so.
     app.until_pane("waiting prompt", |pane, cx| {
         waiting_prompts(pane, cx).len() == 1
@@ -426,6 +431,12 @@ async fn stop(app: &mut Driver) {
         chat.active_turn.is_none() && chat.turns.len() == 2
     })
     .await;
+
+    send(app, "Again", &[call("run", json!({ "id": "long" }))]).await;
+    app.until_chat("work", |chat| chat.active_turn.is_some())
+        .await;
+    app.click("stop");
+    app.until_chat("the end of the turn", is_stopped).await;
 }
 
 async fn models(app: &mut Driver) {
@@ -847,7 +858,24 @@ async fn before_a_crash(app: &mut Driver) {
     start(app).await;
     send(app, "Remember me", &[say("Yes")]).await;
     app.until_turns(1).await;
-    app.type_in("Half a sen");
+    // Nobody can write into a file as if it were a folder.
+    let drafts = data().join("desktop").join("drafts");
+    let aside = drafts.with_extension("aside");
+    while std::fs::rename(&drafts, &aside).is_err() {
+        app.wait(Duration::from_millis(5)).await;
+    }
+    std::fs::write(&drafts, "").unwrap();
+    app.type_in("Half ");
+    app.until_it("word about the disk", |frame, _| {
+        frame.not_saved().is_some()
+    })
+    .await;
+    app.picture("not-saved");
+    std::fs::remove_file(&drafts).unwrap();
+    std::fs::rename(&aside, &drafts).unwrap();
+    app.until_it("disk that works", |frame, _| frame.not_saved().is_none())
+        .await;
+    app.type_in("a sen");
     tell_the_rig("typed");
     app.wait(Duration::from_secs(60)).await;
 }

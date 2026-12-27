@@ -77,6 +77,8 @@ pub struct Frame {
     alerts: Vec<alerts::Alert>,
     picker: Option<picker::Picker>,
     renaming: Option<session::Renaming>,
+    /// Why nothing gets to the disk.
+    not_saved: Option<String>,
     focus: FocusHandle,
     _subscriptions: Vec<Subscription>,
 }
@@ -128,11 +130,13 @@ impl Frame {
             alerts: Vec::new(),
             picker: None,
             renaming: None,
+            not_saved: None,
             focus: cx.focus_handle(),
             _subscriptions: subscriptions,
         };
         frame.look_again_later(cx);
         Self::listen_to_alerts(window, cx);
+        Self::watch_the_disk(cx);
         frame
     }
 
@@ -147,6 +151,28 @@ impl Frame {
     /// The session on the screen.
     pub fn pane(&self) -> Option<&Entity<Pane>> {
         self.panes.first().filter(|_| !self.is_empty)
+    }
+
+    /// Why nothing gets to the disk at the moment.
+    pub fn not_saved(&self) -> Option<&str> {
+        self.not_saved.as_deref()
+    }
+
+    fn watch_the_disk(cx: &mut Context<Self>) {
+        let mut problem = cx.global::<Store>().problem();
+        cx.spawn(async move |this, cx| {
+            while problem.changed().await.is_ok() {
+                let now = problem.borrow_and_update().clone();
+                let shown = this.update(cx, |this, cx| {
+                    this.not_saved = now;
+                    cx.notify();
+                });
+                if shown.is_err() {
+                    return;
+                }
+            }
+        })
+        .detach();
     }
 
     fn paint_soon(&self) {
@@ -463,13 +489,13 @@ impl Frame {
                 (pane.key.clone(), pane.chat.clone())
             };
             let is_last = self.panes.iter().all(|pane| pane.read(cx).key != key);
-            let states = self.hosts.update(cx, |hosts, _| {
+            self.hosts.update(cx, |hosts, _| {
                 let host = hosts.get_mut(&key.host);
-                let session = is_last.then(|| host.close(&key.session));
-                [host.close(&chat), session.flatten()]
+                host.close(&chat);
+                if is_last {
+                    host.close(&key.session);
+                }
             });
-            // Taking a long chat apart takes a while.
-            cx.background_spawn(async move { drop(states) }).detach();
         }
     }
 

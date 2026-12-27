@@ -1,6 +1,6 @@
 //! Words for the window. What the transcript needs, too, is in [`kedge_transcript::words`].
 
-use std::path::Path;
+use std::{io, path::Path};
 
 use jiff::{Timestamp, Zoned};
 
@@ -122,9 +122,24 @@ pub fn first_line(text: &str, most: usize) -> String {
     }
 }
 
+/// What the system says about a problem, as a sentence and without its number.
+pub fn problem(error: &io::Error) -> String {
+    let text = error.to_string();
+    let text = text.split(" (os error ").next().unwrap_or_default();
+    format!("{}.", text.trim_end_matches('.'))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_problem_is_a_sentence() {
+        let full = io::Error::from_raw_os_error(112);
+        let text = problem(&full);
+        assert!(text.ends_with('.') && !text.contains("112"), "{text}");
+        assert_eq!(problem(&io::Error::other("no")), "no.");
+    }
 
     fn now() -> Zoned {
         "2026-06-10T15:00:00+02:00[Europe/Berlin]".parse().unwrap()

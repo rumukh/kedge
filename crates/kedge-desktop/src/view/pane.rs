@@ -17,7 +17,7 @@ use futures_util::future::select;
 use gpui_kit::{
     AnyElement, App, AppContext as _, Context, Div, Entity, EventEmitter, ExternalPaths,
     FocusHandle, Focusable, InteractiveElement as _, IntoElement, ParentElement as _, Render,
-    SharedString, Styled as _, Subscription, Task, Window, div, prelude::FluentBuilder as _,
+    SharedString, Styled as _, Subscription, Task, Window, div,
 };
 use kedge_core::id::PromptId;
 use kedge_editor::{Editor, Outgoing};
@@ -56,6 +56,9 @@ const TURNS: u32 = 10;
 
 /// Whatever takes longer than this needs a word. If it's faster, a word would only flicker.
 const PATIENCE: Duration = Duration::from_millis(400);
+
+/// How long the second Escape can take.
+const INTERRUPT: Duration = Duration::from_secs(2);
 
 /// How old the saved draft can be. With the time that the disk needs, it's less than a second.
 const SAVE_AFTER: Duration = Duration::from_millis(300);
@@ -100,6 +103,8 @@ pub struct Pane {
     model: Option<ModelSelection>,
     /// The turn that the user has just stopped.
     stopping: Option<String>,
+    /// The user has pressed Escape once. As long as this waits, the second time stops the agent.
+    interrupting: Option<Task<()>>,
     /// Why there's nothing to see.
     trouble: Option<SharedString>,
     opened: Instant,
@@ -218,6 +223,7 @@ impl Pane {
             models: models::Models::default(),
             model: None,
             stopping: None,
+            interrupting: None,
             trouble: None,
             opened: Instant::now(),
             problem: None,
@@ -712,10 +718,16 @@ impl Pane {
                         (None, None) => link.sign_in(None).await,
                     }
                 });
-                cx.spawn(async move |_, cx| {
-                    if let Err(problem) = done.await {
-                        let _ = transcript.update(cx, |transcript, cx| {
-                            transcript.failed(&want, problem.to_string(), cx);
+                cx.spawn(async move |this, cx| {
+                    let Err(problem) = done.await else { return };
+                    let _ = transcript.update(cx, |transcript, cx| {
+                        transcript.failed(&want, problem.to_string(), cx);
+                    });
+                    if let Want::Stop { .. } = want {
+                        // The user can try it once more.
+                        let _ = this.update(cx, |this, cx| {
+                            this.stopping = None;
+                            cx.notify();
                         });
                     }
                 })
@@ -724,8 +736,27 @@ impl Pane {
         }
     }
 
+    /// People press Escape for many reasons. So the first time only says what the second one does.
+    fn interrupt(&mut self, cx: &mut Context<Self>) {
+        if self.turn(cx).is_none() || self.stopping.is_some() {
+            return cx.propagate();
+        }
+        if self.interrupting.take().is_some() {
+            return self.stop(cx);
+        }
+        self.interrupting = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(INTERRUPT).await;
+            let _ = this.update(cx, |this, cx| {
+                this.interrupting = None;
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
     /// Stops the agent.
     pub fn stop(&mut self, cx: &mut Context<Self>) {
+        self.interrupting = None;
         self.stopping = self.turn(cx).map(str::to_owned);
         if let Some(transcript) = &self.transcript {
             transcript.update(cx, |transcript, cx| transcript.stop(cx));
@@ -983,7 +1014,11 @@ impl Render for Pane {
             .flex()
             .flex_col()
             .track_focus(&self.focus)
-            .when(!can_write, |pane| pane.key_context(commands::READ_ONLY))
+            .key_context(match can_write {
+                true => commands::CHAT,
+                false => commands::READ_ONLY,
+            })
+            .on_action(cx.listener(|this, _: &commands::Interrupt, _, cx| this.interrupt(cx)))
             .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
                 this.take_files(paths.paths(), window, cx);
             }))

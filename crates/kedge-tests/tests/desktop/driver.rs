@@ -18,6 +18,7 @@ use kedge_desktop::view::{
     app::{self, Running, Start},
     frame::Frame,
     hosts::Hosts,
+    list::List,
     pane::Pane,
 };
 use kedge_link::{client::HostProgram, place::Place};
@@ -162,9 +163,16 @@ impl Driver {
         })
     }
 
+    pub fn frame_now<R>(&self, look: impl FnOnce(&Frame, &App) -> R) -> R {
+        self.frame.read_with(&self.cx, |frame, cx| look(frame, cx))
+    }
+
+    pub fn list(&self) -> Entity<List> {
+        self.frame_now(|frame, _| frame.list().clone())
+    }
+
     pub fn hosts(&self) -> Entity<Hosts> {
-        self.frame
-            .read_with(&self.cx, |frame, _| frame.hosts().clone())
+        self.frame_now(|frame, _| frame.hosts().clone())
     }
 
     pub async fn wait(&self, time: Duration) {

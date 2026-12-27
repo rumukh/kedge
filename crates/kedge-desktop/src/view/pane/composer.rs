@@ -130,12 +130,13 @@ impl Pane {
             .outline()
             .small()
             .icon(Icon::Stop.in_button())
-            .label(match self.stopping {
-                Some(_) => "Stopping…",
-                None => "Stop",
+            .label(match (&self.stopping, &self.interrupting) {
+                (Some(_), _) => "Stopping…",
+                (None, Some(_)) => "Escape again to stop",
+                (None, None) => "Stop",
             })
             .disabled(self.stopping.is_some())
-            .tooltip(tip("Stop the agent", &commands::Stop))
+            .tooltip("Stop the agent  Escape, twice")
             .on_click(cx.listener(|this, _, _, cx| this.stop(cx)));
         if !has_prompt {
             return vec![stop];

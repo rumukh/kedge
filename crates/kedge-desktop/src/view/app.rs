@@ -4,7 +4,7 @@
 //! the graphics driver. In the meantime, other threads connect to the host and read everything
 //! that the window needs.
 
-use std::{io, path::PathBuf, thread, time::Duration};
+use std::{cell::Cell, io, path::PathBuf, thread, time::Duration};
 
 use gpui_kit::{
     App, AppContext as _, AsyncApp, Bounds, Entity, QuitMode, Size, TitlebarOptions, Window,
@@ -16,9 +16,15 @@ use kedge_link::{
 };
 use tokio::sync::mpsc::unbounded_channel;
 
-use super::{frame::Frame, hosts::Hosts, icon::Pictures, look::Fonts, system};
+use super::{
+    frame::Frame,
+    hosts::{Changed, Hosts},
+    icon::Pictures,
+    look::Fonts,
+    system,
+};
 use crate::{
-    host::Host,
+    host::{Host, News},
     key::HostId,
     link::Engine,
     single,
@@ -126,6 +132,14 @@ pub fn folder(place: &Place) -> PathBuf {
     place.folder.join("desktop")
 }
 
+/// Calls this when what has just changed is on the window.
+pub fn after_paint(window: &Window, then: impl FnOnce() + 'static) {
+    window.on_next_frame(move |_, cx| {
+        // This comes right before the frame is drawn, and tasks come right after it.
+        cx.spawn(async move |_| then()).detach();
+    });
+}
+
 fn open(
     hosts: Entity<Hosts>,
     loaded: Loaded,
@@ -146,14 +160,18 @@ fn open(
     let known = hosts.clone();
     let opening = gpui_kit::open_window(options, cx, move |window, cx| {
         system::mark_start("window");
-        let frame = cx.new(|cx| Frame::new(hosts, window, cx));
+        let frame = cx.new(|cx| Frame::new(hosts.clone(), window, cx));
         frame.update(cx, |frame, cx| frame.restore(loaded, window, cx));
         system::mark_start("everything in it");
-        window.on_next_frame(|_, cx| {
-            // This comes right before the frame is drawn, and tasks come right after it.
-            cx.spawn(async |_| system::mark_start("first frame"))
-                .detach();
-        });
+        after_paint(window, || system::mark_start("first frame"));
+        // The one that was on the screen when the user left.
+        let is_first = Cell::new(true);
+        let mark_chat = move |_, changed: &Changed, window: &mut Window, _: &mut App| {
+            if matches!(changed.news, News::Opened(_)) && is_first.take() {
+                after_paint(window, || system::mark_start("the first chat"));
+            }
+        };
+        window.subscribe(&hosts, cx, mark_chat).detach();
         let closing = frame.downgrade();
         window.on_window_should_close(cx, move |_, cx| {
             let _ = closing.update(cx, |frame, cx| frame.save_all(cx));

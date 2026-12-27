@@ -11,7 +11,10 @@ use windows_sys::{
         Foundation::{CloseHandle, FILETIME, HWND, LPARAM, WPARAM},
         System::{
             ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX2},
-            Threading::{GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION},
+            Threading::{
+                GetProcessTimes, GetSystemTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+                PROCESS_TERMINATE, TerminateProcess,
+            },
         },
         UI::WindowsAndMessaging::{
             EnumWindows, GetWindowThreadProcessId, IsWindowVisible, PostMessageW, WM_CLOSE,
@@ -83,11 +86,41 @@ pub fn used(process: u32) -> Used {
         assert!(K32GetProcessMemoryInfo(process, (&raw mut memory).cast(), size) != 0);
         CloseHandle(process);
     }
-    let ticks =
-        |time: FILETIME| (u64::from(time.dwHighDateTime) << 32) | u64::from(time.dwLowDateTime);
     Used {
-        time: Duration::from_nanos((ticks(times[2]) + ticks(times[3])) * 100),
+        time: duration(times[2]) + duration(times[3]),
         memory: memory.PrivateWorkingSetSize,
+    }
+}
+
+fn duration(time: FILETIME) -> Duration {
+    let ticks = (u64::from(time.dwHighDateTime) << 32) | u64::from(time.dwLowDateTime);
+    Duration::from_nanos(ticks * 100)
+}
+
+/// What all cores together have done since the computer was started.
+pub struct Cores {
+    pub idle: Duration,
+    pub all: Duration,
+}
+
+pub fn cores() -> Cores {
+    let mut times = [FILETIME::default(); 3];
+    let [idle, kernel, user] = &mut times;
+    let is_known = unsafe { GetSystemTimes(idle, kernel, user) };
+    assert!(is_known != 0);
+    let [idle, kernel, user] = times.map(duration);
+    // Being idle is a part of what the kernel does.
+    let all = kernel + user;
+    Cores { idle, all }
+}
+
+/// Ends a process without a warning, like a crash.
+pub fn kill(process: u32) {
+    unsafe {
+        let process = OpenProcess(PROCESS_TERMINATE, 0, process);
+        assert!(!process.is_null(), "there's no such process");
+        assert!(TerminateProcess(process, 1) != 0);
+        CloseHandle(process);
     }
 }
 

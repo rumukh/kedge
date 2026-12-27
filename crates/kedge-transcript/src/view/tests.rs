@@ -1460,6 +1460,13 @@ fn it_says_what_the_user_wants(cx: &mut TestAppContext) {
     for _ in 0..2 {
         user.update(|transcript, cx| transcript.stop(cx));
     }
+    assert_eq!(user.wants(), [Want::Stop { turn }]);
+
+    // The transcript doesn't know this turn yet.
+    user.chat.borrow_mut().stop(10);
+    user.chat.borrow_mut().prompt("Go on again");
+    let turn = user.chat.borrow().turn().to_owned();
+    user.update(|transcript, cx| transcript.stop(cx));
     assert_eq!(user.wants(), [Want::Stop { turn: turn.clone() }]);
 
     user.change(|chat| chat.fail("connection", "The connection was lost."));
