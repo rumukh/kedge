@@ -5,7 +5,7 @@ use std::{fs, path::Path, sync::Arc, time::Duration};
 use kedge_core::{
     agent::{
         Action, CallEnd, CallState, Delivery, Event, Input, Item, Limits, ModelChoice, Output,
-        Prompt, Setup, Status, Taken, TurnEnd, Work,
+        Prompt, Refusal, Setup, Status, Taken, TurnEnd, Work,
     },
     id::{PromptId, RequestId, SessionId},
     message::{
@@ -353,6 +353,35 @@ fn everything_has_one_owner() {
     drop(store);
     let too_early = Store::open(folder.path(), Duration::from_millis(50));
     assert!(matches!(too_early, Err(StoreError::InUse)));
+}
+
+#[test]
+fn a_session_can_move_to_another_folder() {
+    let folder = temporary_folder();
+    let store = open(folder.path());
+    let mut session = create(&store, 1);
+    let move_to = |session: &mut Session, folder: &str| {
+        let moved = session.move_to(NOW, folder.into(), setup()).unwrap();
+        moved.answer
+    };
+    // Also before the first prompt, when there's nothing to save but the folder.
+    assert_eq!(move_to(&mut session, "/new"), Ok(Taken::Done));
+    assert_eq!(store.list().unwrap()[0].info.folder, Path::new("/new"));
+
+    let output = session.handle(NOW, prompt(1, "go")).unwrap();
+    assert_eq!(move_to(&mut session, "/other"), Err(Refusal::Busy));
+    assert_eq!(session.info().folder, Path::new("/new"));
+    let (request, _) = the_request(&output);
+    answer(&mut session, request, say("Done."));
+    assert_eq!(move_to(&mut session, "/other"), Ok(Taken::Done));
+    assert_eq!(store.list().unwrap()[0].info.folder, Path::new("/other"));
+    assert!(store.unfinished().unwrap().is_empty());
+    drop(session);
+    let (mut session, _) = reopen(&store, 1);
+    assert_eq!(session.info().folder, Path::new("/other"));
+    session.handle(NOW, Input::Release).unwrap();
+    let output = session.handle(NOW, prompt(2, "again")).unwrap();
+    assert_eq!(the_request(&output).1.history.len(), 4, "the model knows");
 }
 
 #[test]

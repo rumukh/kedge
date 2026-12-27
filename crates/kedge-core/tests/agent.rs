@@ -428,6 +428,59 @@ fn a_note_waits_for_a_reason_to_ask() {
 }
 
 #[test]
+fn a_session_can_move_to_another_folder() {
+    let mut rig = Rig::new();
+    let moved = |to: &str| Input::Moved {
+        from: "old".into(),
+        to: to.into(),
+    };
+    // Nobody has mentioned the old folder yet.
+    rig.send(moved("new")).unwrap();
+    rig.send(say(1, "build", Delivery::Queue)).unwrap();
+    assert_eq!(rig.reply(vec![call("shell", "{}")]), ["User: build"]);
+    let running = rig.check(false, None);
+    assert_eq!(rig.send(moved("other")), Err(Refusal::Busy));
+    let state = Some(json!({ "folder": "new/src" }));
+    rig.ran(
+        running,
+        ToolOutcome {
+            state,
+            ..outcome("built", false)
+        },
+    );
+    rig.reply(vec![text("Done.")]);
+
+    rig.setup.system = "You are Kedge, elsewhere.".into();
+    rig.agent.set_setup(rig.setup.clone());
+    rig.send(moved("other")).unwrap();
+    assert!(rig.asks_nothing() && !rig.agent.is_unfinished());
+    rig.crash();
+    rig.send(say(2, "again", Delivery::Queue)).unwrap();
+    let (request, sent) = rig.ask();
+    assert_eq!(&*sent.system, "You are Kedge, elsewhere.");
+    let sent = readable(&sent);
+    assert_eq!(
+        sent[..5],
+        [
+            "User: build",
+            "Model: shell{}",
+            "Result: built",
+            "Model: Done.",
+            "User: again"
+        ]
+    );
+    assert!(sent[5].starts_with("Kedge: The user has moved this session from old to other."));
+    assert_eq!(sent.len(), 6);
+    rig.answer(request, vec![call("shell", "{}")], StopReason::ToolCalls);
+    rig.check(false, None);
+    assert_eq!(
+        rig.runs()[0].state,
+        None,
+        "the shell starts in the new folder"
+    );
+}
+
+#[test]
 fn stopping_keeps_what_was_said_and_waits_for_what_runs() {
     let mut rig = Rig::new();
     rig.send(say(1, "tell me", Delivery::Queue)).unwrap();

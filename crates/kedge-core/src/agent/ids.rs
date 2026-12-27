@@ -3,7 +3,7 @@
 use uuid::Uuid;
 
 use crate::{
-    id::{ExecutionId, RequestId},
+    id::{ExecutionId, PromptId, RequestId},
     time::Timestamp,
 };
 
@@ -31,6 +31,11 @@ impl Ids {
 
     pub fn request(&mut self, now: Timestamp) -> RequestId {
         RequestId(self.next(now))
+    }
+
+    /// For what Kedge itself says.
+    pub fn prompt(&mut self, now: Timestamp) -> PromptId {
+        PromptId(self.next(now))
     }
 
     fn next(&mut self, now: Timestamp) -> Uuid {

@@ -2,6 +2,8 @@
 //!
 //! Changing a text is safe. What was already sent is saved word for word and stays as it was.
 
+use std::path::Path;
+
 use crate::message::{Author, Part, UserMessage};
 
 pub(super) fn note(text: impl Into<String>) -> UserMessage {
@@ -86,6 +88,15 @@ pub(super) const REFUSED: &str = "You declined to go on here. What you had got l
      from this conversation, so that you can go on with what follows.";
 
 pub(super) const OUTPUT_REFUSED: &str = "[Removed, because you declined to go on after this.]";
+
+pub(super) fn moved(from: &Path, to: &Path) -> String {
+    format!(
+        "The user has moved this session from {} to {}. Your commands and relative paths start \
+         there now. What you know about files in the old folder may be different in the new one.",
+        from.display(),
+        to.display()
+    )
+}
 
 pub(super) const NO_IMAGES: &str = "[An image. You can't see images.]";
 
