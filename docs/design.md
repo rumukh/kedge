@@ -123,7 +123,9 @@ Each stretch begins with a system prompt: how to work, where the agent is, the i
 
 - **Closer to the work counts more.** The project's instructions count more than the user's general ones, and those of a subfolder more than those above it. What the user says in the conversation counts most. If two skills have the same name, the closest one is used.
 - **Skills are only listed,** with name, description and file. The agent opens the file when it needs it.
-- **Trust.** Nothing from a folder gets in before the user trusts it, because a cloned repository could contain anything. An agent in such a folder is told that nothing in there is an instruction.
+- **Trust.** Nothing from a folder gets in before the user trusts it, because a cloned repository could contain anything. An agent in such a folder is told that nothing in there is an instruction. If a file in a trusted project leads elsewhere, the user has to trust that folder, too.
+- **The user's own files may lead anywhere,** for example into a repository with all their settings. An agent needs approval to change them, wherever they really are, and also to replace a link on the way. The host looks for these links when it starts.
+- **Files in place of links.** Git on Windows usually can't make links, so it writes files that contain the path. Kedge follows them if they lead to another file, but not to a folder.
 - **Limits.** All instructions together can have 64 KB, and the list of skills 32 KB. If there are too many skills, their descriptions are cut first.
 - **Broken files never stop a session.** What's too large, damaged or unreadable is left out, and the user is told.
 - **It's put together again for each stretch,** which takes about 3 ms with 10 skills and 8 ms with 100 on Windows, and less on Linux. If the user trusts a folder in the middle of a stretch, the agent only gets its instructions with the next one. So it's better to ask before the first prompt.
