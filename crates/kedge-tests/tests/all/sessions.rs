@@ -4,12 +4,15 @@ use ahp_types::{
     actions::{ChatPendingMessageRemovedAction, ChatQueuedMessagesReorderedAction, StateAction},
     state::{PendingMessageKind, ToolCallState, Turn, TurnState},
 };
-use kedge_link::client::Event;
+use kedge_link::{
+    client::Event,
+    extension::{self, SessionExtra, UsageExtra},
+};
 use kedge_tests::script::{Step, call, prompt, say};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use crate::rig::{Rig, calls, is_complete, text, turn_started};
+use crate::rig::{Follower, Rig, calls, is_complete, text, turn_started};
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_reply_arrives_piece_by_piece() {
@@ -51,6 +54,50 @@ async fn a_reply_arrives_piece_by_piece() {
     let list = client.list().await;
     assert_eq!(list.len(), 1);
     assert_eq!((list[0].title.as_str(), list[0].status), ("Say hello", 1));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_says_how_full_it_is_and_what_it_has_cost() {
+    let rig = Rig::with_host();
+    let mut client = rig.client().await;
+    let talk = client.new_session(&rig).await;
+    let extra = |it: &Follower| {
+        let meta = it.session(&talk).meta.as_ref();
+        extension::from_meta::<SessionExtra>(meta).unwrap()
+    };
+    let cost = |it: &Follower| extra(it).cost.map(|cost| cost.nanos);
+    let before = extra(&client).context.unwrap();
+    assert!(before.used > 0 && before.used < before.limit);
+    assert_eq!(cost(&client), None);
+
+    let turn = client.ask(&talk, &prompt("One", &[say("1")])).await;
+    let usage: UsageExtra = extension::from_meta(turn.usage.unwrap().meta.as_ref()).unwrap();
+    let nanos = usage.cost.nanos;
+    client
+        .until("the cost", |it| (cost(it) == Some(nanos)).then_some(()))
+        .await;
+    // The server has counted now, and says so with every reply.
+    let used = |it: &Follower| extra(it).context.unwrap().used;
+    let after = used(&client);
+    client
+        .ask(
+            &talk,
+            &prompt("Two", &[call("run", json!({ "id": "a" })), say("2")]),
+        )
+        .await;
+    client
+        .until("the cost of all replies", |it| {
+            (cost(it) == Some(3 * nanos)).then_some(())
+        })
+        .await;
+    assert!(used(&client) >= after);
+
+    rig.kill_host();
+    rig.start_host();
+    let mut late = rig.client().await;
+    late.open(&talk, None).await;
+    assert_eq!(cost(&late), Some(3 * nanos));
+    assert_eq!(used(&late), used(&client));
 }
 
 /// A script that waits for the end of a turn may ask for the list right after it.

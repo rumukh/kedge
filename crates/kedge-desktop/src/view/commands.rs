@@ -1,0 +1,246 @@
+//! Everything that has a key.
+//!
+//! GPUI takes letters from where they are on an American keyboard if the layout has other ones. So
+//! Ctrl+N also works where that key types т or ν.
+
+use gpui_kit::{Action, App, KeyBinding, SharedString, Window, actions, component::kbd::Kbd};
+
+actions!(
+    kedge,
+    [
+        NewSession,
+        FindSession,
+        ShowCommands,
+        NextSession,
+        PreviousSession,
+        LastSession,
+        NextUrgent,
+        ToggleList,
+        Rename,
+        Archive,
+        Delete,
+        MarkUnread,
+        CopyId,
+        OpenFolder,
+        ChooseModel,
+        AddFiles,
+        SendLater,
+        Stop,
+        /// Stops the agent, too, but only if it comes twice.
+        Interrupt,
+        Allow,
+        Deny,
+        /// To the conversation, or to what the agent asks, or back.
+        SwitchPane,
+        ShowWaiting,
+        /// What sub-agents did.
+        ShowChats,
+        OpenSettings,
+        LargerText,
+        SmallerText,
+        NormalText,
+        FullScreen,
+        Quit,
+        // In lists.
+        Previous,
+        Next,
+        Choose,
+        MoveUp,
+        MoveDown,
+        Remove,
+        Leave,
+        // For models.
+        NextLevel,
+        PreviousLevel,
+    ]
+);
+
+/// The whole window.
+pub const WINDOW: &str = "Kedge";
+/// The list of sessions with its search.
+pub const LIST: &str = "SessionList";
+/// A chat with its prompt.
+pub const CHAT: &str = "Chat";
+/// Prompts that wait.
+pub const WAITING: &str = "WaitingPrompts";
+/// The page for a new session.
+pub const START: &str = "NewSession";
+/// A list to choose from, such as the one with all commands.
+pub const CHOICES: &str = "Choices";
+/// The one with the models.
+pub const MODELS: &str = "Models";
+/// The title of a session while the user changes it.
+pub const TITLE: &str = "Title";
+/// A chat in which nobody can write.
+pub const READ_ONLY: &str = "ReadOnly";
+
+/// A command that the user can find in the list of all commands.
+pub struct Command {
+    pub name: &'static str,
+    pub group: &'static str,
+    /// The first one is shown.
+    pub keys: &'static [&'static str],
+    pub action: fn() -> Box<dyn Action>,
+    bind: fn(&'static str) -> KeyBinding,
+}
+
+macro_rules! commands {
+    ($($group:literal: [$($name:literal $action:ident $keys:expr),* $(,)?]),* $(,)?) => {
+        &[$($(Command {
+            name: $name,
+            group: $group,
+            keys: &$keys,
+            action: || Box::new($action),
+            bind: |keys| KeyBinding::new(keys, $action, Some(WINDOW)),
+        }),*),*]
+    };
+}
+
+/// In the order in which they're shown.
+pub const COMMANDS: &[Command] = commands! {
+    "Sessions": [
+        "New session" NewSession ["ctrl-n"],
+        "Find a session" FindSession ["ctrl-k"],
+        "Go to the next one that needs you" NextUrgent ["f8"],
+        "Go to the one from before" LastSession ["ctrl-tab"],
+        "Go to the next one in the list" NextSession ["ctrl-pagedown"],
+        "Go to the previous one in the list" PreviousSession ["ctrl-pageup"],
+        "Show or hide the list" ToggleList ["ctrl-shift-l"],
+    ],
+    "This session": [
+        "Send after this turn" SendLater ["alt-enter"],
+        "Allow it, or trust the folder" Allow ["alt-y"],
+        "Deny it, or don't trust the folder" Deny ["alt-n"],
+        "Stop the agent" Stop ["ctrl-shift-backspace"],
+        "Choose the model" ChooseModel ["ctrl-m"],
+        "Add files and images" AddFiles ["ctrl-o"],
+        "Switch between prompt and conversation" SwitchPane ["f6"],
+        "Go to the waiting prompts" ShowWaiting ["alt-up"],
+        "See what sub-agents did" ShowChats ["f7"],
+        "Rename" Rename ["f2"],
+        "Archive, or take back from there" Archive ["ctrl-shift-a"],
+        "Mark as new" MarkUnread ["ctrl-shift-u"],
+        "Open the folder" OpenFolder [],
+        "Copy the ID" CopyId [],
+        "Delete" Delete [],
+    ],
+    "Kedge": [
+        "All commands and keys" ShowCommands ["f1", "ctrl-shift-p"],
+        "Settings" OpenSettings ["ctrl-,"],
+        "Larger text" LargerText ["ctrl-=", "ctrl-+"],
+        "Smaller text" SmallerText ["ctrl--"],
+        "Normal text" NormalText ["ctrl-0"],
+        "Full screen" FullScreen ["f11"],
+        "Quit" Quit ["ctrl-q"],
+    ],
+};
+
+/// Something that works in one place, so it's not a command.
+pub struct Hint {
+    pub name: &'static str,
+    pub group: &'static str,
+    pub keys: &'static str,
+}
+
+const fn hint(name: &'static str, group: &'static str, keys: &'static str) -> Hint {
+    Hint { name, group, keys }
+}
+
+/// What the editor and the transcript do with keys. They have them, this only tells about them.
+pub const HINTS: &[Hint] = &[
+    hint("Send", "In the prompt", "Enter or Ctrl+Enter"),
+    hint("New line", "In the prompt", "Shift+Enter"),
+    hint("Stop the agent", "In the prompt", "Escape, twice"),
+    hint("Earlier prompts", "In the prompt", "Up, if it's empty"),
+    hint("Name a file or another session", "In the prompt", "@"),
+    hint("Use a skill", "In the prompt", "/ at the start"),
+    hint("Bold", "In the prompt", "Ctrl+B or **text**"),
+    hint("Italic", "In the prompt", "Ctrl+I or *text*"),
+    hint("Code", "In the prompt", "Ctrl+E or `text`"),
+    hint(
+        "Struck through",
+        "In the prompt",
+        "Ctrl+Shift+X or ~~text~~",
+    ),
+    hint("Paste without formatting", "In the prompt", "Ctrl+Shift+V"),
+    hint(
+        "Scroll",
+        "In the conversation",
+        "Arrows, Page Up, Page Down",
+    ),
+    hint(
+        "Go to the start or the end",
+        "In the conversation",
+        "Home, End",
+    ),
+    hint(
+        "Go to another prompt",
+        "In the conversation",
+        "Alt+Up, Alt+Down",
+    ),
+    hint(
+        "Go to the next button or link",
+        "In the conversation",
+        "Tab",
+    ),
+    hint("Press it", "In the conversation", "Enter"),
+    hint("Copy what's selected", "In the conversation", "Ctrl+C"),
+];
+
+pub fn bind(cx: &mut App) {
+    for command in COMMANDS {
+        cx.bind_keys(
+            command
+                .keys
+                .iter()
+                .map(|keys: &&'static str| (command.bind)(keys)),
+        );
+    }
+    for list in [LIST, CHOICES, WAITING, START] {
+        cx.bind_keys([
+            KeyBinding::new("up", Previous, Some(list)),
+            KeyBinding::new("down", Next, Some(list)),
+            KeyBinding::new("escape", Leave, Some(list)),
+        ]);
+    }
+    cx.bind_keys([
+        KeyBinding::new("tab", NextLevel, Some(MODELS)),
+        KeyBinding::new("shift-tab", PreviousLevel, Some(MODELS)),
+        KeyBinding::new("escape", Leave, Some(TITLE)),
+        KeyBinding::new("escape", Leave, Some(READ_ONLY)),
+        KeyBinding::new("escape", Interrupt, Some(CHAT)),
+        KeyBinding::new("enter", Choose, Some(CHOICES)),
+        KeyBinding::new("enter", Choose, Some(WAITING)),
+        KeyBinding::new("alt-up", MoveUp, Some(WAITING)),
+        KeyBinding::new("alt-down", MoveDown, Some(WAITING)),
+        KeyBinding::new("delete", Remove, Some(WAITING)),
+    ]);
+}
+
+/// The keys of an action, in words, such as `Ctrl+N`. Empty if it has none.
+pub fn keys(action: &dyn Action) -> String {
+    let command = COMMANDS.iter().find(|it| (it.action)().partial_eq(action));
+    let keys = command.and_then(|command| command.keys.first());
+    keys.map_or(String::new(), |keys| describe(keys))
+}
+
+/// `Ctrl+Shift+P` instead of `ctrl-shift-p`.
+pub fn describe(keys: &'static str) -> String {
+    match gpui_kit::Keystroke::parse(keys) {
+        Ok(stroke) => Kbd::format(&stroke),
+        Err(_) => String::new(),
+    }
+}
+
+/// What a button does, and its keys.
+pub fn tip(text: &str, action: &dyn Action) -> SharedString {
+    match keys(action) {
+        keys if keys.is_empty() => text.to_owned().into(),
+        keys => format!("{text}  {keys}").into(),
+    }
+}
+
+/// Does the same as the keys of an action, for a button.
+pub fn run(action: impl Action) -> impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut App) + 'static {
+    move |_, window, cx| window.dispatch_action(action.boxed_clone(), cx)
+}

@@ -1,0 +1,196 @@
+//! What the user should know about a session before going on with it.
+
+use std::path::PathBuf;
+
+use crate::{
+    host::{self, Host},
+    words,
+};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Note {
+    /// The host couldn't say what's new in it, for this reason.
+    Old(String),
+    /// Another program has recorded it, and Kedge doesn't have all of it yet. Maybe the host says
+    /// how far it is.
+    Coming(Option<String>),
+    /// It couldn't be imported, or not all of it.
+    NotImported(String),
+    Incomplete(String),
+    /// This model doesn't exist any more.
+    NoModel(String),
+    /// This folder doesn't exist any more.
+    NoFolder(PathBuf),
+    /// It's from another program, and the user has never said whether the folder is trusted.
+    Untrusted(PathBuf),
+    /// The agent can't follow some of its instructions, or doesn't know some skills.
+    Instructions(String),
+    /// The user wanted something that didn't work.
+    Failed(String),
+}
+
+impl Note {
+    /// The most important ones come first.
+    pub fn all(host: &Host, session: &str, chat: &str) -> Vec<Self> {
+        let trouble = host.trouble(chat).or_else(|| host.trouble(session));
+        let mut notes: Vec<Self> = trouble
+            .map(|it| Self::Old(it.to_owned()))
+            .into_iter()
+            .collect();
+        let Some(state) = host.session(session) else {
+            return notes;
+        };
+        let extra = host::extra(state);
+        let folder = host.sessions.get(session);
+        let folder = folder.and_then(|entry| entry.folder.clone());
+        if let Some(import) = extra.import {
+            match (import.is_coming, import.problem) {
+                (true, None) => notes.push(Self::Coming(state.activity.clone())),
+                (true, Some(problem)) => notes.push(Self::NotImported(problem)),
+                (false, Some(problem)) => notes.push(Self::Incomplete(problem)),
+                (false, None) => {}
+            }
+            let is_asked = extra.trusted == Some(false) && !import.continued;
+            if let (true, false, Some(folder)) = (is_asked, extra.folder_missing, &folder) {
+                notes.push(Self::Untrusted(folder.clone()));
+            }
+        }
+        if extra.folder_missing {
+            notes.push(Self::NoFolder(folder.unwrap_or_default()));
+        }
+        if extra.model_missing {
+            let model = extra.model.map(|model| model.id);
+            notes.push(Self::NoModel(model.unwrap_or_default()));
+        }
+        let problems = host::instruction_problems(state);
+        if !problems.is_empty() {
+            notes.push(Self::Instructions(problems.join(" ")));
+        }
+        notes
+    }
+
+    /// Why nothing can be sent before something is done about it.
+    pub fn obstacle(&self) -> Option<String> {
+        match self {
+            Self::NoModel(_) => Some("Choose another model first.".into()),
+            Self::NoFolder(_) => Some("Choose another folder for this session first.".into()),
+            _ => None,
+        }
+    }
+
+    pub fn text(&self) -> String {
+        match self {
+            Self::Old(problem) => format!("This session isn't up to date. {problem}"),
+            Self::Coming(progress) => {
+                let progress = progress
+                    .as_deref()
+                    .unwrap_or("Kedge is getting this session.");
+                let progress = progress.trim_end_matches('.');
+                format!(
+                    "{progress}. So far, you only see its end. What you send goes out when all of \
+                     it is here."
+                )
+            }
+            Self::NotImported(problem) => {
+                format!("Kedge can't get all of this session. {problem}")
+            }
+            Self::Incomplete(problem) => format!("Something of this session is missing. {problem}"),
+            Self::NoModel(model) if model.is_empty() => {
+                "The model of this session doesn't exist any more. Choose another one to go on."
+                    .into()
+            }
+            Self::NoModel(model) => format!(
+                "This session used {model}, which doesn't exist any more. Choose another model to \
+                 go on."
+            ),
+            Self::NoFolder(folder) => format!(
+                "The folder {} doesn't exist any more. Choose where the agent should work now.",
+                folder.display()
+            ),
+            Self::Untrusted(folder) => format!(
+                "Do you trust what's in \"{}\"? If you do, the agent works in it without asking, and \
+                 follows its instructions. If you don't, it asks before every change.",
+                words::folder(folder)
+            ),
+            Self::Instructions(problem) | Self::Failed(problem) => problem.clone(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{Value, json};
+
+    use super::*;
+    use crate::{
+        key::HostId,
+        link::{Link, Update},
+    };
+
+    const SESSION: &str = "ahp-session:/a";
+    const CHAT: &str = "ahp-chat:/a";
+
+    fn notes(extra: &Value) -> Vec<Note> {
+        let mut host = Host::new(HostId::here(), Link::to_nowhere());
+        let folder = kedge_link::files::uri(&std::env::temp_dir());
+        let summary = json!({
+            "resource": SESSION, "title": "A", "status": 1, "provider": "kedge",
+            "createdAt": "2026-06-01T12:00:00Z", "modifiedAt": "2026-06-01T12:00:00Z",
+            "workingDirectories": [folder],
+        });
+        let state = json!({
+            "resource": SESSION, "title": "A", "status": 1, "provider": "kedge",
+            "createdAt": "2026-06-01T12:00:00Z", "modifiedAt": "2026-06-01T12:00:00Z",
+            "lifecycle": "ready", "chats": [], "activeClients": [], "activity": "Half of it is here.",
+            "_meta": { "kedge": extra },
+        });
+        host.take(Update::Sessions(vec![
+            serde_json::from_value(summary).unwrap(),
+        ]));
+        host.take(Update::Session {
+            session: SESSION.into(),
+            state: serde_json::from_value(state).unwrap(),
+        });
+        Note::all(&host, SESSION, CHAT)
+    }
+
+    fn import(more: &Value) -> Value {
+        let mut import = json!({ "from": "copilot", "client": "desktop" });
+        let more = more.as_object().unwrap().clone();
+        import.as_object_mut().unwrap().extend(more);
+        import
+    }
+
+    #[test]
+    fn an_ordinary_session_needs_no_words() {
+        assert_eq!(notes(&json!({ "trusted": false })), []);
+        let continued = import(&json!({ "continued": true }));
+        assert_eq!(notes(&json!({ "trusted": false, "import": continued })), []);
+    }
+
+    #[test]
+    fn an_imported_session_says_what_is_missing() {
+        let coming = json!({ "import": import(&json!({ "isComing": true })) });
+        let progress = Some("Half of it is here.".into());
+        assert_eq!(notes(&coming), [Note::Coming(progress)]);
+        let failed = import(&json!({ "isComing": true, "problem": "The disk is full." }));
+        let failed = notes(&json!({ "import": failed }));
+        assert_eq!(failed, [Note::NotImported("The disk is full.".into())]);
+        let old = json!({
+            "import": import(&json!({ "problem": "An image is gone." })),
+            "trusted": false, "folderMissing": true,
+            "modelMissing": true, "model": { "id": "old" },
+        });
+        let folder = std::env::temp_dir();
+        assert_eq!(
+            notes(&old),
+            [
+                Note::Incomplete("An image is gone.".into()),
+                Note::NoFolder(folder.clone()),
+                Note::NoModel("old".into()),
+            ]
+        );
+        let untrusted = json!({ "import": import(&json!({})), "trusted": false });
+        assert_eq!(notes(&untrusted), [Note::Untrusted(folder)]);
+    }
+}
