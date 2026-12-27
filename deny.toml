@@ -24,6 +24,13 @@ allow = [
     "Unicode-3.0",
     "Zlib",
 ]
+# GPUI brings these two outside of Windows. MPL-2.0 only covers their own files, so Kedge's licence
+# stays as it is. The owner has agreed to `option-ext`, which becomes a part of the program.
+# `cbindgen` only runs while GPUI is built for macOS.
+exceptions = [
+    { crate = "cbindgen", allow = ["MPL-2.0"] },
+    { crate = "option-ext", allow = ["MPL-2.0"] },
+]
 
 [bans]
 multiple-versions = "allow"
