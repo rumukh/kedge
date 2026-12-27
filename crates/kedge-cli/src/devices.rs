@@ -340,10 +340,11 @@ fn describe(device: &PairedDevice) -> String {
     };
     let from = device.address.as_ref().map(|it| format!(" ({it})"));
     let by = device.paired_by.as_ref();
-    let by = by.map(|name| format!(", let in by {name}"));
+    let by = by.map(|name| format!(" by {name}"));
     let state = format!(
-        "{state}{}{}",
+        "{state}{}, let in {}{}",
         from.unwrap_or_default(),
+        ago(&device.paired_at),
         by.unwrap_or_default()
     );
     row(&device.name, device.rights, &state)
@@ -391,10 +392,11 @@ pub async fn change(link: &mut Link, change: DevicesChange, json: bool) -> Resul
         }
         DevicesChange::Rename { device, name } => return rename(link, &device, &name, json).await,
         DevicesChange::Forget { device } => {
-            if let Some(name) = link.there() {
-                let hint = format!("`kedge --on {name} devices revoke` locks a device out there.");
+            if link.there().is_some() {
                 return Err(format!(
-                    "Only this device can be made to forget others. {hint}"
+                    "Only this device can be made to forget others. `{} devices revoke` locks a \
+                     device out there.",
+                    link.program()
                 ));
             }
             let known = known()?;
@@ -447,26 +449,22 @@ async fn revoke(link: &mut Link, device: &PairedDevice) -> Result<()> {
 }
 
 /// If somebody else has had the device, there may be more to do.
+///
+/// They may have let in another device, and that one can have paired itself again since, so that it
+/// doesn't say any more who has let it in. So this shows all of them, and not only its guests.
 async fn explain_loss(link: &mut Link, lost: &PairedDevice) {
-    let name = &lost.name;
     // Whoever has locked themselves out doesn't get to see this any more.
     let Ok(state) = link.devices().await else {
         return;
     };
-    let is_guest = |it: &&PairedDevice| it.paired_by_id.as_ref() == Some(&lost.id);
-    let guests = state.devices.iter().filter(is_guest);
-    let guests: Vec<&str> = guests.map(|it| it.name.as_str()).collect();
-    if !guests.is_empty() {
-        let guests = guests.join(", ");
-        note(&format!(
-            "! {name} has let in {guests}. If that wasn't you, lock them out as well."
-        ));
+    if !state.devices.is_empty() {
+        note("These still get in. Lock out those that aren't yours:");
+        state.devices.iter().for_each(|it| note(&describe(it)));
     }
-    if lost.rights == Rights::Full {
-        note(&format!(
-            "If somebody else has used {name}, there's more to do: {LOST_DEVICE}"
-        ));
-    }
+    note(&format!(
+        "If somebody else has used {}, there's more to do: {LOST_DEVICE}",
+        lost.name
+    ));
 }
 
 async fn change_device(

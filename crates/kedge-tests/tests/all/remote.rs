@@ -5,28 +5,33 @@ use std::{
     io::{BufRead, BufReader, Read, Write},
     net::TcpStream,
     process::{Command, Stdio},
+    sync::{
+        Arc,
+        atomic::{AtomicU32, Ordering},
+    },
     time::{Duration, Instant},
 };
 
-use ahp_types::errors::ahp_error_codes::PERMISSION_DENIED;
+use ahp_types::errors::ahp_error_codes::{CONFLICT, PERMISSION_DENIED};
 use kedge_link::{
-    client::{Event, Failure},
+    client::{Event, Failure, Target},
     devices::{
         CHANGE_DEVICE, DEVICES, PAIR, PairingCode, REMOVE_DEVICE, Rights, STOP_PAIRING,
         StartPairing,
     },
-    extension::{self, HOST, SignIn},
+    extension::{self, ASKED_HOST, HOST, SignIn},
     files,
     remote::{
         key::DeviceKey,
         known::Known,
         pairing::{self, own_name},
-        reach::knock,
+        reach::{Way, knock},
     },
 };
 use kedge_tests::script::{Step, call, prompt, say};
 use serde_json::{Value, json};
-use tokio::time::sleep;
+use tokio::{task::JoinSet, time::sleep};
+use uuid::Uuid;
 
 use crate::{
     cli::{Done, end, start},
@@ -34,7 +39,7 @@ use crate::{
     imports::{ONLY_WHEN_OPENED, ask_an_agent, new_log},
     pair::{self, Pair, Weather},
     raw::Raw,
-    rig::{Follower, Rig, eventually, is_complete, text, turn_started},
+    rig::{Follower, Rig, eventually, is_complete, options, text, turn_started},
 };
 
 fn run(command: &mut Command) -> Done {
@@ -542,6 +547,50 @@ async fn a_device_cant_keep_the_host_too_busy_to_lock_it_out() {
     flood.abort();
 }
 
+/// One message can name thousands of channels that don't exist.
+#[tokio::test(flavor = "multi_thread")]
+async fn made_up_channels_dont_keep_the_host_busy_either() {
+    let pair = Arc::new(Pair::with_rights(Rights::ViewOnly).await);
+    let new = |number: usize| match number % 3 {
+        0 => format!("ahp-session:/ROUND-{number}"),
+        _ => format!("ahp-chat:/a/x-kedge-branch/ROUND-0000-7000-8000-{number:012}"),
+    };
+    let channels: Vec<String> = (0..14_000).map(new).collect();
+    let params = json!({
+        "channel": "ahp-root://",
+        "protocolVersions": ["1.1.0"],
+        "clientId": "flood",
+        "initialSubscriptions": channels,
+    });
+    let hello = json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": params });
+    let hello = Arc::new(hello.to_string());
+    let rounds = Arc::<AtomicU32>::default();
+    let mut floods = JoinSet::new();
+    for _ in 0..6 {
+        let (pair, hello, rounds) = (pair.clone(), hello.clone(), rounds.clone());
+        floods.spawn(async move {
+            loop {
+                let round = rounds.fetch_add(1, Ordering::Relaxed);
+                let mut raw = Raw::over(pair.knock().await);
+                let hello = hello.replace("ROUND", &format!("{round:08x}"));
+                raw.send(&hello).await;
+                let Some(answer) = raw.next().await else {
+                    return;
+                };
+                assert_eq!(answer["result"]["snapshots"], json!([]), "{answer}");
+            }
+        });
+    }
+    sleep(Duration::from_secs(3)).await;
+    let start = Instant::now();
+    let laptop = pair.laptop_id();
+    fine(&mut pair.server.kedge(&["devices", "revoke", laptop.as_str()]));
+    let took = start.elapsed();
+    let rounds = rounds.load(Ordering::Relaxed);
+    println!("locked out after {took:?} and {rounds} messages");
+    assert!(took < Duration::from_secs(10), "{took:?}");
+}
+
 /// The answer has got lost, so the request comes again. By then, somebody has changed it back.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_repeated_request_undoes_nothing() {
@@ -566,6 +615,15 @@ async fn a_repeated_request_undoes_nothing() {
     let answer = again.request(CHANGE_DEVICE, widen.clone()).await;
     assert!(answer["error"].is_null(), "{answer}");
     assert_eq!(rights(), "viewOnly");
+    // The host was restarted, so it doesn't know what the last one has done.
+    let mut late = widen.clone();
+    late[ASKED_HOST] = json!(Uuid::now_v7());
+    let answer = again.request(CHANGE_DEVICE, late.clone()).await;
+    assert_eq!(answer["error"]["code"], CONFLICT, "{answer}");
+    assert_eq!(rights(), "viewOnly");
+    late["rights"] = json!("viewOnly");
+    let answer = again.request(CHANGE_DEVICE, late).await;
+    assert!(answer["error"].is_null(), "it's no danger: {answer}");
     // If the user really wants it once more, that's another request.
     again.request(CHANGE_DEVICE, widen).await;
     assert_eq!(rights(), "full");
@@ -605,15 +663,24 @@ async fn the_guests_of_a_lost_device_are_named() {
     let addresses = [pair.line.address.clone()];
     let code = code["code"].as_str().unwrap().parse().unwrap();
     let paired = pairing::pair(&guest.place.folder, &addresses, &code, "guest").await;
-    paired.unwrap();
+    let device = paired.unwrap().id();
     let listed = fine(&mut pair.server.kedge(&["devices"]));
-    assert!(listed.contains(", let in by laptop"), "{listed}");
+    assert!(listed.contains(", let in now by laptop"), "{listed}");
+
+    // The guest lets itself in once more, so that nobody sees who that was.
+    let way = Way {
+        folder: guest.place.folder.clone(),
+        device,
+    };
+    let there = Follower::connect(options(Target::There(way))).await;
+    let params = json!({ "channel": DEVICES, "rights": "full" });
+    let code: Value = there.client.request(PAIR, params).await.unwrap();
+    let code = code["code"].as_str().unwrap().parse().unwrap();
+    let paired = pairing::pair(&guest.place.folder, &addresses, &code, "printer").await;
+    paired.unwrap();
     let revoked = run(&mut pair.server.kedge(&["devices", "revoke", "laptop"]));
     assert_eq!(revoked.code, 0, "{revoked:?}");
-    assert!(
-        revoked.err.contains("laptop has let in guest."),
-        "{revoked:?}"
-    );
+    assert!(revoked.err.contains("  printer "), "{revoked:?}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -703,6 +770,13 @@ async fn a_prompt_on_a_terrible_line_arrives_once() {
     let expected: Vec<_> = (0..40).map(|number| format!("p{number}")).collect();
     assert_eq!(turns, expected);
     assert_eq!(pair.server.requests().len(), 40);
+
+    // Another device gets a page at a time, even if it doesn't say how much it wants.
+    let mut other = pair.client().await;
+    other.open(&talk, None).await;
+    let chat = other.chat(&talk);
+    assert!((1..=20).contains(&chat.turns.len()));
+    assert!(chat.turns_next_cursor.is_some());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -720,11 +794,12 @@ async fn a_dead_connection_is_replaced_at_once() {
     for number in 0..3 {
         pair.line.forget();
         let start = Instant::now();
-        let turn = client.ask(&talk, &format!("number {number}")).await;
-        assert!(is_complete(&turn));
+        client.list().await;
         // Without help, TCP would go on trying for a quarter of an hour.
         let time = start.elapsed();
         assert!(time < Duration::from_secs(4), "{time:?}");
+        let turn = client.ask(&talk, &format!("number {number}")).await;
+        assert!(is_complete(&turn));
     }
     assert_eq!(pair.server.requests().len(), 3);
 }

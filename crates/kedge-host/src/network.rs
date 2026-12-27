@@ -170,7 +170,7 @@ fn describe(error: &io::Error, settings: &Settings) -> String {
 async fn receive(host: &Arc<Host>, listener: &TcpListener, strangers: &Strangers, port: u16) {
     let me = host.devices.key();
     let devices = host.devices.clone();
-    let door = Door::new(me, Purpose::Talk, move |key| devices.is_known(key));
+    let door = Door::new(me, Purpose::Talk, move |key| devices.standing(key));
     let door = match door {
         Ok(door) => door,
         Err(error) => {

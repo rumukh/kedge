@@ -51,6 +51,24 @@ impl Purpose {
     }
 }
 
+/// What a host thinks of somebody with a certain key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Standing {
+    Welcome,
+    /// They're locked out, but that isn't saved yet. If the host dies now, they're back in.
+    Leaving,
+    Unknown,
+}
+
+impl From<bool> for Standing {
+    fn from(is_known: bool) -> Self {
+        match is_known {
+            true => Self::Welcome,
+            false => Self::Unknown,
+        }
+    }
+}
+
 /// Why two devices don't get together, as far as it makes a difference to their user.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Trouble {
@@ -58,6 +76,8 @@ pub enum Trouble {
     OtherKey,
     /// The other side doesn't accept our key.
     Refused,
+    /// The other side is about to do that, see [`Standing::Leaving`].
+    Leaving,
     /// The other side doesn't do what we want, or it does that in another way.
     OtherProtocol,
     /// The other side doesn't even speak TLS.
@@ -69,6 +89,7 @@ pub fn trouble(error: &io::Error) -> Option<Trouble> {
     match error.get_ref()?.downcast_ref::<Error>()? {
         Error::InvalidCertificate(_) => Some(Trouble::OtherKey),
         Error::AlertReceived(AlertDescription::AccessDenied) => Some(Trouble::Refused),
+        Error::AlertReceived(AlertDescription::UnknownCA) => Some(Trouble::Leaving),
         Error::AlertReceived(
             AlertDescription::NoApplicationProtocol | AlertDescription::ProtocolVersion,
         )
@@ -115,13 +136,13 @@ impl Binding {
 pub struct Door(Arc<ServerConfig>);
 
 impl Door {
-    /// `is_known` is asked for each connection.
-    pub fn new(
+    /// `standing` is asked for each connection.
+    pub fn new<A: Into<Standing> + 'static>(
         me: &DeviceKey,
         purpose: Purpose,
-        is_known: impl Fn(&PublicKey) -> bool + Send + Sync + 'static,
+        standing: impl Fn(&PublicKey) -> A + Send + Sync + 'static,
     ) -> io::Result<Self> {
-        let config = server(me, purpose, is_known).map_err(io::Error::other)?;
+        let config = server(me, purpose, standing).map_err(io::Error::other)?;
         Ok(Self(config))
     }
 }
@@ -215,15 +236,15 @@ fn client(me: &DeviceKey, them: PublicKey, purpose: Purpose) -> Result<Arc<Clien
     Ok(config.into())
 }
 
-fn server(
+fn server<A: Into<Standing> + 'static>(
     me: &DeviceKey,
     purpose: Purpose,
-    is_known: impl Fn(&PublicKey) -> bool + Send + Sync + 'static,
+    standing: impl Fn(&PublicKey) -> A + Send + Sync + 'static,
 ) -> Result<Arc<ServerConfig>, Error> {
     let builder = ServerConfig::builder_with_provider(provider());
     let mut config = builder
         .with_protocol_versions(&[&TLS13])?
-        .with_client_cert_verifier(Arc::new(Known(is_known)))
+        .with_client_cert_verifier(Arc::new(Known(standing)))
         .with_cert_resolver(Arc::new(AlwaysResolvesServerRawPublicKeys::new(
             me.certified.clone(),
         )));
@@ -234,17 +255,20 @@ fn server(
     Ok(config.into())
 }
 
-/// Accepts the keys that this function knows.
+/// Accepts the keys that are welcome according to this function.
 struct Known<F>(F);
 
-impl<F: Fn(&PublicKey) -> bool> Known<F> {
+impl<A: Into<Standing>, F: Fn(&PublicKey) -> A> Known<F> {
     fn check(&self, key: &CertificateDer<'_>) -> Result<(), Error> {
         let key = PublicKey::from_der(key);
-        match key.is_some_and(|key| (self.0)(&key)) {
-            true => Ok(()),
-            // Then the other side gets to know that it's about the key, and not about the line.
-            false => Err(CertificateError::ApplicationVerificationFailure.into()),
-        }
+        let standing = key.map_or(Standing::Unknown, |key| (self.0)(&key).into());
+        // Each of these has its own alert, so the other side gets to know that it's about the key,
+        // and not about the line.
+        Err(match standing {
+            Standing::Welcome => return Ok(()),
+            Standing::Leaving => CertificateError::UnknownRevocationStatus.into(),
+            Standing::Unknown => CertificateError::ApplicationVerificationFailure.into(),
+        })
     }
 }
 
@@ -269,7 +293,7 @@ fn only_tls_13() -> Error {
     Error::General("only TLS 1.3 is possible".into())
 }
 
-impl<F: Fn(&PublicKey) -> bool + Send + Sync> ServerCertVerifier for Known<F> {
+impl<A: Into<Standing>, F: Fn(&PublicKey) -> A + Send + Sync> ServerCertVerifier for Known<F> {
     fn verify_server_cert(
         &self,
         key: &CertificateDer<'_>,
@@ -308,7 +332,7 @@ impl<F: Fn(&PublicKey) -> bool + Send + Sync> ServerCertVerifier for Known<F> {
     }
 }
 
-impl<F: Fn(&PublicKey) -> bool + Send + Sync> ClientCertVerifier for Known<F> {
+impl<A: Into<Standing>, F: Fn(&PublicKey) -> A + Send + Sync> ClientCertVerifier for Known<F> {
     fn root_hint_subjects(&self) -> &[DistinguishedName] {
         &[]
     }
@@ -423,14 +447,18 @@ mod tests {
         let talk = Purpose::Talk;
 
         // Several times, because it's a question of time whether the reason arrives.
-        for _ in 0..20 {
-            let door = |purpose| only(&server, purpose, other.public());
+        for round in 0..20 {
+            let (standing, expected) = match round % 2 {
+                0 => (Standing::Unknown, Trouble::Refused),
+                _ => (Standing::Leaving, Trouble::Leaving),
+            };
+            let door = |purpose| Door::new(&server, purpose, move |_| standing).unwrap();
             let (seen, answer) = tokio::join!(
                 host(&listener, door),
                 device(&listener, &laptop, server_key, talk)
             );
             assert_eq!(trouble(&seen.unwrap_err()), Some(Trouble::OtherKey));
-            assert_eq!(trouble(&answer.unwrap_err()), Some(Trouble::Refused));
+            assert_eq!(trouble(&answer.unwrap_err()), Some(expected));
         }
 
         // Another computer has got the address of the server.

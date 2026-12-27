@@ -12,7 +12,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -28,7 +28,7 @@ use kedge_link::{
         key::{DeviceId, DeviceKey, PublicKey},
         known::free_among,
         pairing::{Introduction, Reply, own_name},
-        tls::{Door, Purpose},
+        tls::{Door, Purpose, Standing},
     },
     save,
     text::clean_name,
@@ -53,6 +53,10 @@ const CODE_LIFETIME: Duration = Duration::from_secs(600);
 /// wait on their way here. Otherwise, one device could keep all threads busy, and nobody could lock
 /// it out.
 const MOST_REQUESTS: usize = 100;
+
+/// So many of them can read a file at the same time. Each needs a few times as much memory as the
+/// file has.
+const MOST_READS: usize = 4;
 
 /// Each program on a device needs one. The rest are leftovers of outages.
 const MOST_CONNECTIONS: usize = 64;
@@ -82,8 +86,28 @@ struct Known {
     /// Ends all of its connections.
     end: CancellationToken,
     connections: Vec<Connection>,
-    /// How many more requests it can have under way.
-    requests: Arc<Semaphore>,
+    share: Share,
+}
+
+/// What all connections of a device have together, so that it can't use up the host.
+#[derive(Clone)]
+pub struct Share {
+    /// One for each request that's under way.
+    pub requests: Arc<Semaphore>,
+    /// One for each of them that reads a file at the moment.
+    pub reads: Arc<Semaphore>,
+    /// How many bytes it hasn't taken yet.
+    pub waiting: Arc<AtomicUsize>,
+}
+
+impl Default for Share {
+    fn default() -> Self {
+        Self {
+            requests: Arc::new(Semaphore::new(MOST_REQUESTS)),
+            reads: Arc::new(Semaphore::new(MOST_READS)),
+            waiting: Arc::default(),
+        }
+    }
 }
 
 struct Connection {
@@ -110,6 +134,8 @@ struct Waiting {
 #[derive(Default)]
 struct Inner {
     known: Vec<Known>,
+    /// These are locked out, but the list on the disk still has them.
+    leaving: Vec<PublicKey>,
     waiting: Option<Waiting>,
     /// Until when the host listens, even if there's no device left. Somebody who was just locked out
     /// comes back, and should hear why it doesn't work any more.
@@ -144,8 +170,7 @@ pub struct Visit {
     pub rights: Rights,
     /// Fires when the device may not go on like this.
     pub end: CancellationToken,
-    /// One for each request that's under way.
-    pub requests: Arc<Semaphore>,
+    pub share: Share,
 }
 
 impl Visit {
@@ -209,7 +234,7 @@ impl Devices {
         let key = key.map_err(|error| format!("Can't read the key of this device: {error}."))?;
         let mut inner = Inner::default();
         for saved in saved {
-            inner.add(saved, &stop);
+            inner.add(saved, Share::default(), &stop);
         }
         let (wanted, _) = watch::channel(inner.wants_visitors());
         Ok(Self {
@@ -234,8 +259,20 @@ impl Devices {
     }
 
     /// Whether this one may connect.
-    pub fn is_known(&self, key: &PublicKey) -> bool {
-        self.lock().known.iter().any(|it| it.saved.key == *key)
+    pub fn standing(&self, key: &PublicKey) -> Standing {
+        let inner = self.lock();
+        if inner.known.iter().any(|it| it.saved.key == *key) {
+            Standing::Welcome
+        } else if inner.leaving.contains(key) {
+            Standing::Leaving
+        } else {
+            Standing::Unknown
+        }
+    }
+
+    #[cfg(test)]
+    fn is_known(&self, key: &PublicKey) -> bool {
+        self.standing(key) == Standing::Welcome
     }
 
     /// Tells clients and the network what has changed. Several things may change at once, so
@@ -261,7 +298,12 @@ impl Devices {
     fn write(&self, list: &[Saved], _guard: &MutexGuard<'_, ()>) -> Result<(), Fault> {
         let text = serde_json::to_vec_pretty(list).map_err(io::Error::from);
         let saved = text.and_then(|text| save::replace(&self.path, &text));
-        saved.map_err(|error| Fault::internal(format!("The change couldn't be saved: {error}.")))
+        saved
+            .map_err(|error| Fault::internal(format!("The change couldn't be saved: {error}.")))?;
+        // Whoever was locked out in the meantime can still be in this list.
+        let is_there = |key: &PublicKey| list.iter().any(|it| it.key == *key);
+        self.lock().leaving.retain(is_there);
+        Ok(())
     }
 
     fn saving(&self) -> MutexGuard<'_, ()> {
@@ -318,7 +360,7 @@ impl Devices {
                 name: known.saved.name.clone(),
                 rights: known.saved.rights,
                 end,
-                requests: known.requests.clone(),
+                share: known.share.clone(),
             }
         };
         self.tell(hub);
@@ -468,8 +510,9 @@ impl Devices {
                 Some(waiting) => {
                     waiting.shown.used_by = Some(key.id());
                     // If it was here with other rights, it has to come back.
-                    inner.remove(&key.id());
-                    inner.add(new, &self.stop);
+                    let before = inner.remove(&key.id());
+                    let share = before.map(|before| before.share).unwrap_or_default();
+                    inner.add(new, share, &self.stop);
                     None
                 }
                 None => Some(inner.list()),
@@ -517,10 +560,10 @@ impl Devices {
         rights: Option<Rights>,
         asker: &Asker,
     ) -> Result<(), Fault> {
-        // Whoever only takes rights away may do that to themselves, too, and then they've lost them
-        // by now.
-        let is_limit = rights == Some(Rights::ViewOnly) && name.is_none();
-        let check = || if is_limit { Ok(()) } else { asker.check() };
+        // Whoever takes rights away from themselves has lost them by now, see `limit`.
+        let is_own = asker.device.as_ref().is_some_and(|(it, _)| it == id);
+        let is_own_limit = is_own && rights == Some(Rights::ViewOnly);
+        let check = || if is_own_limit { Ok(()) } else { asker.check() };
         let guard = self.saving();
         let mut list = {
             let inner = self.lock();
@@ -563,8 +606,10 @@ impl Devices {
     pub fn lock_out(&self, hub: &Hub, id: &DeviceId) {
         {
             let inner = &mut *self.lock();
-            if inner.remove(id) {
+            if let Some(removed) = inner.remove(id) {
                 tracing::info!(device = %id, "a device was removed");
+                inner.leaving.push(removed.saved.key);
+                inner.farewell = Some(Instant::now() + LONGEST_FAREWELL);
             }
             inner.waiting = None;
         }
@@ -579,6 +624,7 @@ impl Devices {
         })
     }
 }
+
 impl Waiting {
     fn is_good(&self) -> bool {
         self.until.0 > Instant::now() && self.until.1 > now()
@@ -607,24 +653,21 @@ impl Inner {
         self.known.iter_mut().find(|it| it.saved.key.id() == *id)
     }
 
-    fn add(&mut self, saved: Saved, stop: &CancellationToken) {
+    fn add(&mut self, saved: Saved, share: Share, stop: &CancellationToken) {
+        self.leaving.retain(|key| *key != saved.key);
         self.known.push(Known {
             saved,
             end: stop.child_token(),
             connections: Vec::new(),
-            requests: Arc::new(Semaphore::new(MOST_REQUESTS)),
+            share,
         });
     }
 
-    /// Returns false if there's no such device.
-    fn remove(&mut self, id: &DeviceId) -> bool {
-        let is_it = |known: &mut Known| known.saved.key.id() == *id;
-        let removed = self.known.extract_if(.., is_it);
-        let is_gone = removed.map(|known| known.end.cancel()).count() > 0;
-        if is_gone {
-            self.farewell = Some(Instant::now() + LONGEST_FAREWELL);
-        }
-        is_gone
+    fn remove(&mut self, id: &DeviceId) -> Option<Known> {
+        let at = self.known.iter().position(|it| it.saved.key.id() == *id)?;
+        let removed = self.known.remove(at);
+        removed.end.cancel();
+        Some(removed)
     }
 
     /// If they're others than before, the device has to come back with them.
@@ -791,8 +834,14 @@ mod tests {
         assert!(devices.pairing_door().is_some());
         let first = place.pair(&devices, "laptop", laptop);
         assert!(matches!(first, Reply::Welcome { .. }));
-        // It hasn't got the answer, so it asks again.
+        // It hasn't got the answer, so it asks again. That gives it no more room than before.
+        let visit = place.visit(&devices, laptop).unwrap();
+        let _all = visit.share.requests.try_acquire_many(100).unwrap();
         assert_eq!(place.pair(&devices, "laptop", laptop), first);
+        assert!(visit.end.is_cancelled());
+        let visit = place.visit(&devices, laptop).unwrap();
+        assert_eq!(visit.share.requests.available_permits(), 0);
+        drop(visit);
         assert!(matches!(
             place.pair(&devices, "phone", phone),
             Reply::Refused(_)
@@ -923,6 +972,46 @@ mod tests {
         }
     }
 
+    /// If the host dies before it's saved, the device is back in. So nobody should say that it's out.
+    #[test]
+    fn a_lockout_is_only_certain_once_its_saved() {
+        let place = Place::new();
+        let devices = place.open();
+        let laptop = place.pair_new(&devices, "laptop", Rights::Full);
+        let old_list = devices.lock().list();
+        let writing = devices.saving();
+        devices.lock_out(&place.hub, &laptop.id());
+        assert_eq!(devices.standing(&laptop), Standing::Leaving);
+        assert!(place.visit(&devices, laptop).is_none());
+        // Somebody else was just saving something from before.
+        devices.write(&old_list, &writing).unwrap();
+        assert_eq!(devices.standing(&laptop), Standing::Leaving);
+        drop(writing);
+        devices.save_lockout().unwrap();
+        assert_eq!(devices.standing(&laptop), Standing::Unknown);
+        // The user has it back.
+        place.show_code(&devices, Rights::Full);
+        devices.lock().leaving.push(laptop);
+        place.pair(&devices, "laptop", laptop);
+        assert_eq!(devices.standing(&laptop), Standing::Welcome);
+        assert!(devices.lock().leaving.is_empty());
+    }
+
+    /// What somebody has asked for before they were locked out doesn't count for others either.
+    #[test]
+    fn only_the_device_itself_can_give_up_rights_that_it_hasnt_any_more() {
+        let place = Place::new();
+        let devices = place.open();
+        let [lost, phone] =
+            ["laptop", "phone"].map(|it| place.pair_new(&devices, it, Rights::Full));
+        let asker = place.visit(&devices, lost).unwrap().asker();
+        devices.lock_out(&place.hub, &lost.id());
+        let limit = Some(Rights::ViewOnly);
+        let of_phone = devices.change(&place.hub, &phone.id(), None, limit, &asker);
+        assert_eq!(of_phone.unwrap_err().code, PERMISSION_DENIED);
+        assert_eq!(place.open().shown.get().devices[1].rights, Rights::Full);
+    }
+
     /// The device hasn't got the answer, so it introduces itself again. At that moment, somebody
     /// locks it out.
     #[test]
@@ -1021,7 +1110,9 @@ mod tests {
             removed.message
         );
         assert!(visit.end.is_cancelled() && !devices.is_known(&laptop));
+        assert_eq!(devices.standing(&laptop), Standing::Leaving);
     }
+
     #[test]
     fn a_damaged_list_lets_nobody_in() {
         let place = Place::new();

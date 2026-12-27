@@ -126,11 +126,12 @@ async fn supervise(program: &Path, mut place: Place) -> Result<(), String> {
         found.map(|(_, value)| value.clone())
     };
     let real = Place::from_variables(get).map_err(|error| error.to_string())?;
-    if real != place {
+    // With another pipe in the same folder, it's still the same service.
+    if real.folder != place.folder {
         real.check()?;
         service = become_service(&real)?;
-        place = real;
     }
+    place = real;
     let mut pause = Duration::ZERO;
     loop {
         let start = Instant::now();

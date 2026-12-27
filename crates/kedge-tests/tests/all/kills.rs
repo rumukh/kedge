@@ -242,9 +242,7 @@ impl World {
                     }
                 }
                 Some(6) => &["queue", session, "start", &task.prompt],
-                // The network was down for longer than anybody wants to wait for the first
-                // connection.
-                Some(1) if is_remote && outcome.text.contains("Can't reach") => continue,
+                Some(1) if is_remote && is_unreachable(&outcome.text) => continue,
                 code => panic!("{arguments:?} ended with {code:?}: {}", outcome.text),
             };
             // Somebody else may be faster, so it doesn't matter whether this works.
@@ -278,6 +276,18 @@ impl World {
             thread::sleep(Duration::from_micros(dice.below(30_000)));
         }
     }
+}
+
+/// The network was bad for longer than anybody wants to wait for the first connection.
+fn is_unreachable(text: &str) -> bool {
+    let reasons = [
+        "Can't reach server.",
+        "The other device hasn't answered yet.",
+        "The host doesn't answer.",
+        "The host closed the connection.",
+        "The connection to the host broke:",
+    ];
+    reasons.iter().any(|reason| text.contains(reason))
 }
 
 fn ends_within(child: &mut Child, time: Duration) -> bool {

@@ -9,7 +9,7 @@ use std::{
     fs, io,
     io::{Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
-    time::SystemTime,
+    time::{Duration, SystemTime},
 };
 
 use ahp_types::{
@@ -46,13 +46,13 @@ pub fn list(kedge: &Path, params: &ResourceListParams) -> Result<ResourceListRes
     }
     let path = path_of(&params.uri)?;
     let fault = |error| fault_of(&path, &error);
-    keep_out(kedge, &files::real_path(&path).map_err(fault)?)?;
     if !fs::metadata(&path).map_err(fault)?.is_dir() {
         return Err(Fault::invalid(format!(
             "{} isn't a folder.",
             path.display()
         )));
     }
+    keep_out(kedge, &files::real_path(&path).map_err(fault)?)?;
     let found = fs::read_dir(&path).map_err(fault)?.flatten();
     let entries = found.filter_map(|found| {
         // Other names can't be written as text, so nobody could ask for them.
@@ -130,12 +130,12 @@ pub fn resolve(params: &ResourceResolveParams) -> Result<ResourceResolveResult, 
 pub fn read(kedge: &Path, params: &ResourceReadParams) -> Result<ResourceReadResult, Fault> {
     let path = path_of(&params.uri)?;
     let fault = |error| fault_of(&path, &error);
-    keep_out(kedge, &files::real_path(&path).map_err(fault)?)?;
-    // Reading from a pipe or a device could take forever.
+    // Opening a pipe or a device could take forever, so this comes before everything else.
     let info = fs::metadata(&path).map_err(fault)?;
     if !info.is_file() {
         return Err(Fault::invalid(format!("{} isn't a file.", path.display())));
     }
+    keep_out(kedge, &files::real_path(&path).map_err(fault)?)?;
     let range = content::Range::of(params)?;
     let (start, length) = range.within(info.len());
     if length > LONGEST_FILE {
@@ -155,16 +155,23 @@ pub fn read(kedge: &Path, params: &ResourceReadParams) -> Result<ResourceReadRes
 
 /// Answers [`ADD_FILE`](kedge_link::extension::ADD_FILE). `scratch` is the folder for the files of
 /// the session. Blocks.
+///
+/// Whatever it has said yes to survives a power cut: the client doesn't send it again, and soon there
+/// may be a prompt that names the file.
 pub fn add(scratch: &Path, piece: &AddFile) -> Result<AddedFile, Fault> {
-    let folder = scratch.join("added").join(piece.id.to_string());
+    let added = scratch.join("added");
+    let folder = added.join(piece.id.to_string());
     let path = folder.join(harmless(&piece.name));
     let fault = |error| Fault::internal(format!("Can't save {}: {error}.", path.display()));
-    let complete = AddedFile {
-        file: Some(files::uri(&path)),
+    let complete = || {
+        let kedge = scratch.ancestors().nth(2).unwrap_or(scratch);
+        save::sync_way(kedge, &path);
+        let file = Some(files::uri(&path));
+        Ok(AddedFile { file })
     };
     // The answer to the last piece may have got lost.
     if path.exists() {
-        return Ok(complete);
+        return complete();
     }
     let data = BASE64_STANDARD.decode(&piece.data);
     let data = data.map_err(|_| Fault::invalid("`data` isn't Base64."))?;
@@ -172,8 +179,11 @@ pub fn add(scratch: &Path, piece: &AddFile) -> Result<AddedFile, Fault> {
     let end = end.filter(|end| *end <= piece.size);
     let end = end.ok_or_else(|| Fault::invalid("There's more of it than `size` says."))?;
 
-    fs::create_dir_all(&folder).map_err(fault)?;
+    fs::create_dir_all(&added).map_err(fault)?;
     let unfinished = folder.with_extension("part");
+    if !unfinished.exists() {
+        clean_up(&added);
+    }
     let mut options = fs::OpenOptions::new();
     let options = options.create(true).truncate(false).write(true);
     let mut file = options.open(&unfinished).map_err(fault)?;
@@ -182,23 +192,39 @@ pub fn add(scratch: &Path, piece: &AddFile) -> Result<AddedFile, Fault> {
         return Err(Fault::new(ahp::CONFLICT, message));
     }
     let written = file.seek(SeekFrom::Start(piece.position));
-    written.and_then(|_| file.write_all(&data)).map_err(fault)?;
+    let written = written.and_then(|_| file.write_all(&data));
+    written.and_then(|()| file.sync_all()).map_err(fault)?;
+    drop(file);
     if end < piece.size {
         return Ok(AddedFile { file: None });
     }
-    // The prompt that names it will be on the disk, too.
-    file.sync_all().map_err(fault)?;
-    drop(file);
+    fs::create_dir_all(&folder).map_err(fault)?;
     save::rename(&unfinished, &path).map_err(fault)?;
-    Ok(complete)
+    complete()
+}
+
+/// Deletes what somebody has begun to send long ago. Nobody goes on with that.
+fn clean_up(added: &Path) {
+    const LONG_AGO: Duration = Duration::from_secs(24 * 3600);
+    for found in fs::read_dir(added).into_iter().flatten().flatten() {
+        let is_old = |changed: SystemTime| changed.elapsed().is_ok_and(|age| age > LONG_AGO);
+        let changed = found.metadata().and_then(|info| info.modified());
+        let path = found.path();
+        if path.extension().is_some_and(|it| it == "part") && changed.is_ok_and(is_old) {
+            let _ = fs::remove_file(path);
+        }
+    }
 }
 
 /// The name of a file on another device, as the name of one here. It can't lead anywhere else, and
-/// every system can open it.
+/// every system can open it. An agent will use it in a command, so there's nothing in it either that
+/// means something to a shell between quotes, or that ends them.
 fn harmless(name: &str) -> String {
     /// In characters. With four bytes each, no file system takes many more.
     const LONGEST: usize = 60;
-    let is_fine = |c: char| !is_tricky(c) && !r#"/\:*?"<>|"#.contains(c) && !"\n\t".contains(c);
+    const TRICKY: &str =
+        "/\\:*?\"<>|\n\t$`'%!;&\u{2018}\u{2019}\u{201a}\u{201b}\u{201c}\u{201d}\u{201e}\u{201f}";
+    let is_fine = |c: char| !is_tricky(c) && !TRICKY.contains(c);
     let name: String = name
         .chars()
         .map(|c| if is_fine(c) { c } else { '_' })
@@ -312,6 +338,46 @@ mod tests {
     }
 
     #[test]
+    fn what_was_never_finished_doesnt_stay_for_ever() {
+        let scratch = tempfile::tempdir().unwrap();
+        let start = |name: &str| {
+            let piece = AddFile {
+                channel: "ahp-session:/a".into(),
+                id: uuid::Uuid::now_v7(),
+                name: name.into(),
+                size: 6,
+                position: 0,
+                data: BASE64_STANDARD.encode("abc"),
+            };
+            add(scratch.path(), &piece).unwrap();
+            let part = format!("added/{}.part", piece.id);
+            scratch.path().join(part)
+        };
+        let (old, new) = (start("old"), start("new"));
+        let long_ago = SystemTime::now() - Duration::from_secs(25 * 3600);
+        let file = fs::OpenOptions::new().write(true).open(&old).unwrap();
+        file.set_modified(long_ago).unwrap();
+        drop(file);
+        let last = start("last");
+        assert!(!old.exists() && new.exists() && last.exists());
+    }
+
+    /// Opening one waits until somebody writes into it.
+    #[cfg(unix)]
+    #[test]
+    fn a_pipe_holds_nobody_up() {
+        let folder = tempfile::tempdir().unwrap();
+        let pipe = files::real_path(folder.path()).unwrap().join("pipe");
+        let made = std::process::Command::new("mkfifo").arg(&pipe).status();
+        assert!(made.unwrap().success());
+        let kedge = folder.path().join("kedge");
+        fs::create_dir(&kedge).unwrap();
+        let uri = files::uri(&pipe);
+        assert!(read(&kedge, &params(&uri, json!({}))).is_err());
+        assert!(list(&kedge, &params(&uri, json!({}))).is_err());
+    }
+
+    #[test]
     fn no_name_from_elsewhere_does_any_harm() {
         for (name, here) in [
             ("Größe 1.tar.gz", "Größe 1.tar.gz"),
@@ -326,6 +392,8 @@ mod tests {
             ("nul", "file nul"),
             ("Com7.txt", "file Com7.txt"),
             ("LPT² .log", "file LPT² .log"),
+            ("$(id) `id`.md", "_(id) _id_.md"),
+            ("Bob’s 'a'; %PATH%", "Bob_s _a__ _PATH_"),
         ] {
             assert_eq!(harmless(name), here, "{name:?}");
         }

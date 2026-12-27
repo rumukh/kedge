@@ -30,7 +30,7 @@ use ahp_types::{
 };
 use futures_util::{
     SinkExt, StreamExt,
-    stream::{SplitSink, SplitStream},
+    stream::{self, SplitSink, SplitStream},
 };
 use kedge_core::id::SessionId;
 use kedge_link::{
@@ -58,12 +58,14 @@ use tokio_tungstenite::{
     tungstenite::{self, Message},
 };
 use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
 
 use crate::{
     branches, catalogue,
     content::{self, Content},
-    devices::{Asker, Visit},
+    devices::{Asker, Share, Visit},
     files,
+    history::Limit,
     host::Host,
     hub::{ConnectionId, Outbox, Outgoing, Place, Reply, outbox},
     models::{self, PROVIDER},
@@ -122,6 +124,19 @@ const LARGE_MESSAGE: usize = 1024 * 1024;
 /// up the memory.
 const LONGEST_OF_VIEWER: usize = 1024 * 1024;
 
+// One message can name any number of channels, and each of them makes work. So another device can't
+// have everything at once.
+
+/// So many channels can a connection of another device follow.
+const MOST_CHANNELS: usize = 500;
+
+/// So many of them are opened at the same time. In between, others get their turn.
+const MOST_OPENING: usize = 32;
+
+/// So many chats can be in one answer. Each can have more than a megabyte. Kedge's clients ask for
+/// the others one by one.
+const MOST_CHATS_AT_ONCE: usize = 64;
+
 /// Who's on the other side.
 pub enum Who {
     /// A program of the user on this computer.
@@ -160,7 +175,16 @@ impl Who {
         tokio::select! {
             biased;
             () = visit.end.cancelled() => Err(()),
-            permit = visit.requests.clone().acquire_owned() => permit.map(Some).map_err(drop),
+            permit = visit.share.requests.clone().acquire_owned() => {
+                permit.map(Some).map_err(drop)
+            }
+        }
+    }
+
+    fn share(&self) -> Option<&Share> {
+        match self {
+            Self::Here => None,
+            Self::Device(visit) => Some(&visit.share),
         }
     }
 }
@@ -307,7 +331,8 @@ pub async fn serve(host: Arc<Host>, (mut source, target): (Source, Target), who:
         Who::Here => None,
         Who::Device(visit) => Some(visit.end.clone()),
     };
-    let (outbox, outgoing) = outbox(end.clone());
+    let waiting = who.share().map(|share| share.waiting.clone());
+    let (outbox, outgoing) = outbox(end.clone(), waiting);
     let writer = write(outgoing, target, end.clone());
     let writer = tokio::spawn({
         let stop = host.stop.clone();
@@ -386,34 +411,39 @@ pub async fn serve(host: Arc<Host>, (mut source, target): (Source, Target), who:
 }
 
 async fn write(mut outgoing: Outgoing, mut target: Target, end: CancellationToken) {
-    loop {
-        let frame = tokio::select! {
-            biased;
-            frame = outgoing.next() => frame,
-            () = end.cancelled() => break,
-        };
-        let Some(frame) = frame else { break };
-        let more = !outgoing.is_empty();
-        if let Err(error) = target.send(frame, more).await {
-            match error.kind() {
-                io::ErrorKind::TimedOut => {
-                    tracing::warn!("dropped a client that doesn't take what it gets");
+    let work = async {
+        loop {
+            let frame = tokio::select! {
+                // What's already there still counts.
+                biased;
+                frame = outgoing.next() => frame,
+                () = end.cancelled() => break,
+            };
+            let Some(frame) = frame else { break };
+            let more = !outgoing.is_empty();
+            if let Err(error) = target.send(frame, more).await {
+                match error.kind() {
+                    io::ErrorKind::TimedOut => {
+                        tracing::warn!("dropped a client that doesn't take what it gets");
+                    }
+                    _ => tracing::debug!(%error, "couldn't write to a client"),
                 }
-                _ => tracing::debug!(%error, "couldn't write to a client"),
-            }
-            end.cancel();
-            return;
-        }
-    }
-    let last = async {
-        while let Some(frame) = outgoing.try_next() {
-            if target.send(frame, !outgoing.is_empty()).await.is_err() {
+                end.cancel();
                 return;
             }
         }
         target.close().await;
     };
-    let _ = timeout_at(Instant::now() + LONGEST_GOODBYE, last).await;
+    // Also in the middle of a long message.
+    let too_late = async {
+        end.cancelled().await;
+        sleep(LONGEST_GOODBYE).await;
+    };
+    tokio::select! {
+        biased;
+        () = work => {}
+        () = too_late => {}
+    }
 }
 
 // What the host needs of the parameters with which clients connect and subscribe. The rest is
@@ -501,26 +531,22 @@ impl Client {
             };
             return reply.send(Err::<(), _>(Fault::new(code::INVALID_REQUEST, message)));
         }
+        let is_allowed = !self.only_watches() || FOR_VIEWERS.contains(&method);
         // If it has taken rights from itself, it comes back without them, and wants to know whether
         // that has worked.
-        let reply = match &once {
-            Some(key) => self.host.once.look_up(key, reply),
+        let reply = match once {
+            Some(key) => self.host.once.enter(key, reply, is_allowed),
             None => Some(reply),
         };
         let Some(reply) = reply else { return };
-        if self.only_watches() && !FOR_VIEWERS.contains(&method) {
+        if !is_allowed {
             return reply.send(Err::<(), _>(only_for_watching()));
         }
         let Ok(permit) = self.who.permit().await else {
             return;
         };
-        let mut reply = reply.with_permit(permit);
-        if let Some(key) = once {
-            self.host.once.begin(key.clone());
-            reply = reply.once(self.host.once.clone(), key);
-        }
         // Whoever has the answer takes the reply. An error in here is about the request itself.
-        let mut reply = Some(reply);
+        let mut reply = Some(reply.with_permit(permit));
         let result = match method {
             "initialize" => self.initialize(params, &mut reply).await,
             "reconnect" => self.reconnect(params, &mut reply).await,
@@ -596,8 +622,21 @@ impl Client {
                 let params: ResourceReadParams = rpc::params(params)?;
                 let rights = self.who.rights();
                 let session = Content::parse(&params.uri).and_then(|content| content.session());
-                answer_when_here(&self.host, session, reply, move || {
-                    content::read(&host, &params, rights)
+                let reads = self.who.share().map(|share| share.reads.clone());
+                let Some(reply) = reply.take() else {
+                    return Ok(());
+                };
+                when_here(&self.host, session, move || {
+                    let work = host.work.clone();
+                    host.work.clone().spawn(async move {
+                        // Others can still ask for something else in the meantime.
+                        let _turn = match reads {
+                            Some(reads) => reads.acquire_owned().await.ok(),
+                            None => None,
+                        };
+                        let read = move || reply.send(content::read(&host, &params, rights));
+                        let _ = work.spawn_blocking(read).await;
+                    });
                 });
             }
             "resourceList" => {
@@ -677,6 +716,9 @@ impl Client {
                 }
             }
             extension::TRUST_FOLDER => {
+                if rpc::params::<TrustFolder>(params)?.trusted {
+                    self.check_asked_host(params)?;
+                }
                 let params: TrustFolder = rpc::params(params)?;
                 answer_later(&self.host, reply, move || {
                     host.trust(&params.folder, params.trusted)
@@ -698,12 +740,18 @@ impl Client {
                 done(reply);
             }
             devices::CHANGE_DEVICE => {
-                let params: ChangeDevice = rpc::params(params)?;
-                let asker = self.who.asker();
-                // Right here, because other threads may have a lot to do.
-                if params.rights == Some(Rights::ViewOnly) {
-                    host.devices.limit(&host.hub, &params.device)?;
+                let change: ChangeDevice = rpc::params(params)?;
+                if change.name.is_some() && change.rights.is_some() {
+                    let message = "Change either the name or the rights, not both at once.";
+                    return Err(Fault::invalid(message));
                 }
+                match change.rights {
+                    Some(Rights::Full) => self.check_asked_host(params)?,
+                    // Right here, because other threads may have a lot to do.
+                    Some(Rights::ViewOnly) => host.devices.limit(&host.hub, &change.device)?,
+                    None => {}
+                }
+                let (params, asker) = (change, self.who.asker());
                 answer_later(&self.host, reply, move || {
                     let (id, name) = (&params.device, params.name.as_deref());
                     let devices = &host.devices;
@@ -730,6 +778,24 @@ impl Client {
             }
         }
         Ok(())
+    }
+
+    /// For requests that give somebody more rights. If another host was asked first, it may have done
+    /// that before it ended, and by now somebody may have taken it back.
+    fn check_asked_host(&self, params: &RawValue) -> Result<(), Fault> {
+        #[derive(Deserialize)]
+        struct Asked {
+            #[serde(rename = "x-kedge/askedHost")]
+            host: Option<Uuid>,
+        }
+        let Asked { host } = rpc::params(params)?;
+        match host.is_none_or(|host| host == self.host.identity.instance) {
+            true => Ok(()),
+            false => Err(Fault::too_late(
+                "The host was restarted before it could answer. So it's not clear whether this was \
+                 done. Look at it, and ask again if you still want it.",
+            )),
+        }
     }
 
     fn find_files(&mut self, folder: PathBuf, params: FindFiles, reply: &mut Option<Reply>) {
@@ -891,7 +957,12 @@ impl Client {
         let (channels, hidden): (Vec<_>, Vec<_>) = channels.partition(|it| self.may_follow(it));
         let meta = extension::to_meta(&self.host.welcome(&self.who).await);
 
-        if !is_new_here && let Some(missed) = self.host.hub.resume(self.id, &channels, seen) {
+        // The host would have to refuse some of them.
+        let is_too_much = self.who.share().is_some() && channels.len() > MOST_CHANNELS;
+        if !is_new_here
+            && !is_too_much
+            && let Some(missed) = self.host.hub.resume(self.id, &channels, seen)
+        {
             let (missed, mut gone, place) = (missed.actions, missed.gone, missed.place);
             gone.extend(hidden);
             let answer = move |reply: Reply| {
@@ -969,19 +1040,31 @@ impl Client {
         // Whatever happens from now on comes after the answer, also in channels that are missing
         // in it.
         let first = self.host.hub.keep_place(self.id);
-        let mut coming = Vec::new();
-        for channel in unique(channels) {
+        let mut channels = unique(channels);
+        let mut at_once = usize::MAX;
+        if self.who.share().is_some() {
+            let mut chats = 0;
+            channels.retain(|channel| match Channel::parse(channel) {
+                Some(Channel::Chat(_) | Channel::Branch(..)) => {
+                    chats += 1;
+                    chats <= MOST_CHATS_AT_ONCE
+                }
+                _ => true,
+            });
+            channels.truncate(MOST_CHANNELS);
+            at_once = MOST_OPENING;
+        }
+        let until = Instant::now() + patience;
+        let turns = &turns;
+        let open = async |channel: Uri| {
             let (collector, snapshot) = oneshot::channel();
             let turns = turns(&channel);
             self.subscribe(&channel, turns, Subscriber::Several(collector));
-            coming.push(snapshot);
-        }
-        let until = Instant::now() + patience;
-        let mut arrived = Vec::new();
-        for snapshot in coming {
-            arrived.extend(timeout_at(until, snapshot).await.ok().and_then(Result::ok));
-        }
-        let (snapshots, mut places): (_, Vec<_>) = arrived.into_iter().unzip();
+            timeout_at(until, snapshot).await.ok()?.ok()
+        };
+        let arrived = stream::iter(channels.into_iter().map(open));
+        let arrived: Vec<_> = arrived.buffer_unordered(at_once).collect().await;
+        let (snapshots, mut places): (_, Vec<_>) = arrived.into_iter().flatten().unzip();
         places.extend(first);
         (snapshots, places)
     }
@@ -1009,6 +1092,16 @@ impl Client {
         let host = &self.host;
         if !self.may_follow(channel) {
             return to.refuse(only_for_watching());
+        }
+        let mut turns = turns;
+        if self.who.share().is_some() {
+            if host.hub.count_channels(self.id) >= MOST_CHANNELS {
+                let message =
+                    format!("One connection can follow {MOST_CHANNELS} channels at most.");
+                return to.refuse(Fault::invalid(message));
+            }
+            // Otherwise, it would be everything.
+            turns = turns.or(Some(Limit::PAGE.turns));
         }
         let Some((part, name)) = part(channel) else {
             let rights = self.who.rights();
@@ -1180,4 +1273,34 @@ fn unique(channels: Vec<Uri>) -> Vec<Uri> {
         .into_iter()
         .filter(|channel| seen.insert(channel.clone(), ()).is_none())
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::io::{AsyncReadExt, duplex};
+
+    use super::*;
+
+    /// A client that takes a little every now and then could go on like this for hours.
+    #[tokio::test]
+    async fn the_end_of_a_connection_doesnt_wait_for_a_long_message() {
+        let (here, mut there) = duplex(1024);
+        let (_, target) = over_pipe(Stream::new(here));
+        let end = CancellationToken::new();
+        let (outbox, outgoing) = outbox(end.clone(), None);
+        let writing = tokio::spawn(write(outgoing, target, end.clone()));
+        outbox.send("x".repeat(50_000_000).into());
+        let taking = tokio::spawn(async move {
+            let mut some = [0; 1024];
+            while let Ok(1..) = there.read(&mut some).await {
+                sleep(Duration::from_millis(5)).await;
+            }
+        });
+        sleep(Duration::from_millis(200)).await;
+        assert!(!writing.is_finished());
+        end.cancel();
+        let ended = timeout(LONGEST_GOODBYE * 3, writing).await;
+        assert!(ended.is_ok());
+        taking.await.unwrap();
+    }
 }

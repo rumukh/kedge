@@ -303,10 +303,12 @@ Kedge brings over the sessions of the Copilot desktop app and CLI. It makes a co
 
 The user works with the sessions on another device as if they were here: in the desktop app, or with `kedge --on NAME` and any command. [server.md](server.md) says how to set up a server.
 
-**Pairing.** `kedge pair` shows a command with an address and a code. Run on the other device, it makes the two know each other. From then on, each proves who it is with a key of its own, and no secret goes over the line any more.
+**Pairing.** `kedge pair` shows a command with an address, and a code. Run on the other device, the command asks for the code and makes the two know each other. From then on, each proves who it is with a key of its own, and no secret goes over the line any more.
 
 - **The code** has 16 letters and digits: 75 random bits, and one letter to notice typos. It's good for ten minutes and one device. Both sides make the same two temporary keys from it, and only talk to somebody who has the other one. So whoever listens learns nothing, and whoever wants to get in between has to guess the whole code.
-- **Why it isn't shorter:** a short code needs a special key exchange. The one for Rust that was audited, `opaque-ke`, depends on a library whose calculations can [give secrets away through the time that they take](https://rustsec.org/advisories/RUSTSEC-2026-0387), and nobody has audited `spake2`. With enough random bits, ordinary TLS is enough, and most people copy the command anyway.
+- **Then each side shows its own key,** and signs this one connection with it ([RFC 9266](https://www.rfc-editor.org/rfc/rfc9266)). So nobody can pass off somebody else's key as theirs, not even with the code.
+- **The code isn't a part of the command,** because shells remember their commands, and other users of the computer can see them.
+- **Why it isn't shorter:** a short code needs a special key exchange. The one for Rust that was audited, `opaque-ke`, depends on a library whose calculations can [give secrets away through the time that they take](https://rustsec.org/advisories/RUSTSEC-2026-0387), and nobody has audited `spake2`. With enough random bits, ordinary TLS is enough, and most people copy the code anyway.
 - **A server has several addresses,** and they change. It tells its devices all of them, while pairing and whenever there are new ones, and they try them side by side.
 
 **The connection** is TLS 1.3 with raw public keys instead of certificates (RFC 7250). The keys are Ed25519, and the exchange combines X25519 with ML-KEM-768, so that recordings stay secret even if somebody has a quantum computer one day. Each side accepts exactly the one key that it knows. Nobody can come back without a whole handshake, so a removed device can't use an old ticket. The library is `rustls`, which was [audited](https://github.com/rustls/rustls/blob/main/audit/TLS-01-report.pdf), with AWS-LC, which Kedge already uses to talk to the models.
@@ -315,21 +317,24 @@ The user works with the sessions on another device as if they were here: in the 
 
 - **Full control** is everything that the user can do at the host itself. **View only** sees everything and changes nothing.
 - **The host only knows what a viewer may do,** in one list for all requests, actions and channels. Whatever somebody adds later needs full control, unless they put it into that list.
-- **A lost device** is locked out with `kedge devices revoke NAME`, also from another device: `kedge --on server devices revoke NAME`. That counts at once and ends its connections, even if the disk can't save it. More rights only count once they're saved.
+- **A lost device** is locked out with `kedge devices revoke NAME`, also from another device: `kedge --on server devices revoke NAME`. That counts at once, even if the disk can't save it, or if the device keeps the host busy. It ends the device's connections, what the host hasn't started yet for it, and every code that's still good. `kedge` then shows who still gets in. More rights only count once they're saved.
+- **"Locked out" means that it's saved.** A device that locks itself out only hears it then. Otherwise, somebody could rely on it, the host dies, and the device is back in.
+- **Limits:** a device can have 64 connections, 100 requests at a time, 500 channels for each connection, and 256 MB that it hasn't taken yet. So one that only watches can't use up the host, and it's locked out within seconds, whatever it does.
 - **Agents can't pair devices or change rights.** It's like approving and trusting: `kedge` refuses it, and the check of commands asks the user.
-- **Files** on the other device can be listed and read, to choose a folder or to look at what an agent has made. Kedge's own folder is out of reach: whoever has its keys could pass for this device, also after they were locked out.
+- **Files** on the other device can be listed and read, to choose a folder or to look at what an agent has made. Kedge's own folder can't, whatever name somebody uses for it, so nobody gets its keys by accident. That's no wall against somebody with full control: their agents can do everything that the user can do, and so read the keys as well. [server.md](server.md#a-lost-device) says what to do then.
+- **A file for an agent** that's only on the user's device goes into the scratch folder of the session.
 
 **Strangers:**
 
-- **The host only listens while somebody is wanted:** a paired device, or one that's being paired. It uses port 7373, on all networks of the computer, but it only answers private addresses such as those of a LAN or Tailscale. `settings.json` can change this with `network_port`, `network_address`, `network_public` and `network_announce`.
+- **The host only listens while somebody is wanted:** a paired device, one that's being paired, or for a minute one that was just locked out, so that it hears why. It uses port 7373, on all networks of the computer, but it only answers private addresses such as those of a LAN or Tailscale. `settings.json` can change this with `network_port`, `network_address`, `network_public` and `network_announce`.
 - **Web pages can't get in,** because the port speaks nothing but TLS with these keys. Not even an error comes back that a browser could read.
 - **Before they've proved who they are,** visitors get one handshake, and ten seconds for it. Only so many can try at once, in total and from one address, and after too many failures they have to wait. Where one of the user's devices has come from before, it still gets in when there's a crowd.
 
 **When the network fails:**
 
-- **Whatever the user has asked for waits** on their device until the host has answered, and the host does it once. That goes for prompts, answers to questions and everything else.
+- **Whatever the user has asked for waits** on their device until the host has answered, and the host does it once. That goes for prompts, answers to questions and everything else. If a request comes again, it gets the answer that it would have got the first time. A host that was restarted only knows that for prompts, approvals and files, because they have IDs of their own. The rest says how something should be, so doing it again rarely matters. If it's about more rights, the new host refuses and says why, because somebody may have taken them back by now.
 - **Silence is noticed.** With each request, and after two seconds without a word, the client asks for a sign of life. If there's none after a second, or if the computer has slept, it looks for another connection, but it keeps the old one until the new one works.
-- **Slow isn't dead.** A line that always answers late gets more time, and an outage doesn't count for that. A long message holds up everything behind it, so the host says every half second that it's still getting some of it. Each byte is a sign of life.
+- **Slow isn't dead.** A line that always answers late gets more time, and an outage doesn't count for that. A long message holds up everything behind it, so whoever gets one says now and then that it's still coming. Each byte is a sign of life.
 - **A slow device holds nobody up.** It has a queue of its own, like every client.
 
 What an attacker in the same network can still do: see that two devices talk to each other, when and how much. Cut the connection. Keep strangers' places at the door busy, so that a new device has to wait. Whoever holds an unlocked device with full control can do everything on the other one, until somebody revokes it. The keys are files that only the user can read.

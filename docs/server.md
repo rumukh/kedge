@@ -30,7 +30,7 @@ Log in again if `kedge --version` isn't found: many systems only look into `~/.l
    kedge service install
    ```
 
-   This makes a service of your user, so you don't have to be root. It also makes sure that it runs while you aren't logged in. If your system doesn't allow that, `kedge` says which command does it with `sudo`.
+   This makes a service of your user, so you don't have to be root. It should also run while you aren't logged in. Many systems only allow that with `sudo`, and then `kedge` says which command does it.
 
 2. **Sign in to GitHub Copilot.** The first time, the host downloads GitHub's Copilot runtime, about 160 MB.
 
@@ -46,7 +46,7 @@ Log in again if `kedge --version` isn't found: many systems only look into `~/.l
    kedge pair
    ```
 
-   This shows a command. Run that one on your PC within ten minutes. From then on, the two know each other. With `kedge pair --view-only`, the other device can only watch.
+   This shows a command and a code. Within ten minutes, run the command on your PC, and enter the code there. From then on, the two know each other. With `kedge pair --view-only`, the other device can only watch.
 
 If the server has a firewall, it has to let your devices reach TCP port 7373. For example with `ufw`, for a home network:
 
@@ -70,7 +70,18 @@ kedge devices                                            # who's paired, and who
 
 Paths start in your home folder on the server. The agents go on when you close the lid, and whatever you've sent before the connection broke runs once.
 
-**A lost laptop** is locked out at once with `kedge devices revoke NAME` on the server, or from another paired device with `kedge --on server devices revoke NAME`.
+## A lost device
+
+1. **Lock it out** with `kedge devices revoke NAME` on the server, or with `kedge --on server devices revoke NAME` on another paired device. That counts at once, and codes from `kedge pair` that nobody has used yet aren't good any more.
+2. **See who else is in.** `kedge` then lists all devices that still get in, and since when. Lock out those that aren't yours.
+
+That's all if the device could only watch, or if nobody else can have used it, for example because it was locked and its disk is encrypted.
+
+**Otherwise, somebody has had full control.** They could do everything on the server that your user can do, and a lockout doesn't undo that. They may have read files, left programs behind, or copied the key with which the server proves who it is. So treat it like any computer that somebody has broken into, and change the passwords and keys that were on it. For a new key of Kedge:
+
+1. On the server: `rm ~/.local/share/kedge/device-key && kedge stop-host`. Then the host starts again and makes one.
+2. On each device that works with the server: `kedge devices forget server`, and then pair it again.
+3. On each device that the server itself can work with: `kedge devices revoke server`, and then pair it again. The old key would still open them.
 
 ## When something is wrong
 

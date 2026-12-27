@@ -67,7 +67,10 @@ impl Client {
             let start = Instant::now();
             match self.request::<AddedFile>(ADD_FILE, &piece).await {
                 Ok(AddedFile { file: Some(there) }) => return Ok(there),
-                Ok(AddedFile { file: None }) => piece.position += most,
+                Ok(AddedFile { file: None }) if position + most < size => piece.position += most,
+                Ok(AddedFile { file: None }) => {
+                    return Err("The host has the file, but doesn't say where.".into());
+                }
                 Err(failure) if failure.code() == Some(CONFLICT) && starts < MOST_STARTS => {
                     (piece.position, starts) = (0, starts + 1);
                 }

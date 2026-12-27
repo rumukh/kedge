@@ -70,6 +70,9 @@ impl Mirror {
             Event::Gone(channel) => {
                 self.sessions.remove(channel);
                 self.chats.remove(channel);
+                if channel == DEVICES {
+                    self.devices = None;
+                }
             }
             Event::SessionRemoved(session) => {
                 let session = self.sessions.remove(session);

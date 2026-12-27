@@ -8,6 +8,7 @@
 //! | [`Identity`] in the results of `initialize` and `reconnect` | Nothing says that a host was restarted, and that the reply it was writing is gone |
 //! | [`Welcome`], in the same place | What a client on another device may do, and where the device can be reached |
 //! | [`ADDRESSES_CHANGED`] and [`LISTENING`], for other devices | Where the host can be reached from now on, and that it's still receiving a long message |
+//! | [`ASKED_HOST`] in requests that give somebody more rights | If the answer gets lost and the host is restarted, nobody knows whether it was done |
 //! | [`Resume`] in the parameters of `reconnect` | A restarted host doesn't know how much of a chat its client wanted. It would send thousands of turns |
 //! | [`DISPATCH`] | `dispatchAction` has no answer. After a lost connection, nobody knows whether a prompt arrived |
 //! | [`FIND_FILES`] | The files for `@` in a prompt. AHP's `completions` can't say that there's more to come |
@@ -122,6 +123,12 @@ pub struct AddressesChanged {
 /// gets it says this every now and then, on both sides. Otherwise, the other one would hear nothing
 /// for so long that it would take the connection for dead.
 pub const LISTENING: &str = "x-kedge/listening";
+
+/// In the parameters of requests that can give somebody more rights: the
+/// [instance](Identity::instance) of the host that was asked first. If its answer gets lost and
+/// another one has started since, nobody knows whether it was done, and somebody may have taken it
+/// back by now. So the other one refuses. [`Client`](crate::client::Client) puts this in by itself.
+pub const ASKED_HOST: &str = "x-kedge/askedHost";
 
 /// What the host should know about a client that comes back.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]

@@ -441,6 +441,30 @@ fn a_slow_line_is_slow_but_not_dead() {
     });
 }
 
+/// While a client receives something this long, it has nothing to say for longer than the host waits
+/// for a sign of life.
+#[test]
+#[ignore = "needs root, and takes two minutes"]
+fn a_long_talk_opens_over_a_slow_line() {
+    with_network(async |network| {
+        let world = World::new(network).await;
+        let mut local = world.server.client().await;
+        let talk = local.new_session(&world.server).await;
+        let long = "All work and no play. ".repeat(20_000);
+        let answer = local.ask(&talk, &long).await;
+        let mut client = world.client().await;
+        world.network.treat("netem delay 100ms rate 64kbit");
+        let start = Instant::now();
+        client.open(&talk, None).await;
+        let took = start.elapsed();
+        println!("900 KB with 64 kbit/s: {took:?}");
+        assert!(took > Duration::from_secs(95), "that was too easy");
+        assert_eq!(text(&client.chat(&talk).turns[0]), text(&answer));
+        let is_lost = |event: &Event| matches!(event, Event::Lost { .. });
+        assert!(!client.events.iter().any(is_lost));
+    });
+}
+
 /// A process that's stopped is as good as a computer that sleeps. Meanwhile, the server gives up on
 /// it, and the network has forgotten the connection.
 #[test]

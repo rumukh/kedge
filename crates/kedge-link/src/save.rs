@@ -39,17 +39,27 @@ pub fn replace(path: &Path, content: &[u8]) -> io::Result<()> {
     rename(&new, path).inspect_err(|_| {
         let _ = fs::remove_file(&new);
     })?;
-    sync_folder_of(path)
+    path.parent().into_iter().for_each(sync_folder);
+    Ok(())
 }
 
-/// Without this, the old file can be back after a power cut. Windows takes care of it by itself.
-fn sync_folder_of(path: &Path) -> io::Result<()> {
+/// Without this, a file can be gone after a power cut, or the old one is back. Windows takes care of
+/// it by itself. Some disks can't do it. That's no reason to say that nothing has changed, because
+/// everybody already sees the new file.
+fn sync_folder(folder: &Path) {
     #[cfg(unix)]
-    if let Some(folder) = path.parent() {
-        return File::open(folder)?.sync_all();
+    if let Err(error) = File::open(folder).and_then(|folder| folder.sync_all()) {
+        tracing::warn!(%error, folder = %folder.display(), "a change may not survive a power cut");
     }
-    let _ = path;
-    Ok(())
+    #[cfg(not(unix))]
+    let _ = folder;
+}
+
+/// Makes sure that the disk knows the whole way from a folder to a file in it. Blocks.
+pub fn sync_way(from: &Path, to: &Path) {
+    let folders = to.ancestors().skip(1);
+    let folders = folders.take_while(|folder| folder.starts_with(from));
+    folders.for_each(sync_folder);
 }
 
 /// Waits a moment if a virus scanner or a backup is just looking at one of the two. Blocks.
@@ -84,7 +94,7 @@ pub fn create(path: &Path, content: &[u8]) -> io::Result<bool> {
     };
     let _ = fs::remove_file(&new);
     let created = created?;
-    sync_folder_of(path)?;
+    path.parent().into_iter().for_each(sync_folder);
     Ok(created)
 }
 

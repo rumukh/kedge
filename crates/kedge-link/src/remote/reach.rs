@@ -43,9 +43,12 @@ const FIRST_PAUSE: Duration = Duration::from_millis(50);
 const MOST_TRIES: usize = 3;
 const LONG_TRY: Duration = Duration::from_millis(500);
 
+/// An address that hasn't answered for this long is as good as silent. The tries go on.
+const LONG_SILENCE: Duration = Duration::from_secs(1);
+
 /// The first address worked last time, so it has a head start of one round before the next one, and
-/// so on. Names only get their turn every other round, because looking them up can take a while.
-const NAMES_EVERY: u32 = 2;
+/// so on. From this round on, all of them are tried, because the last one may be the only good one.
+const LAST_START: usize = 3;
 
 const LONGEST_CONNECT: Duration = Duration::from_secs(3);
 const LONGEST_HANDSHAKE: Duration = Duration::from_secs(5);
@@ -92,10 +95,17 @@ impl Search {
     }
 }
 
+/// The tries for one address that are on their way.
+struct UnderWay {
+    count: usize,
+    /// When this has begun, and when the last one has started.
+    since: Instant,
+    last: Instant,
+}
+
 async fn search(way: Way, mut tell: impl FnMut(String)) -> Stream {
     let mut tries = JoinSet::new();
-    // How many there are for each address, and when the last one has started.
-    let mut under_way: HashMap<Address, (usize, Instant)> = HashMap::new();
+    let mut under_way: HashMap<Address, UnderWay> = HashMap::new();
     let mut misses: HashMap<Address, Miss> = HashMap::new();
     let mut pause = FIRST_PAUSE;
     for round in 0_u32.. {
@@ -103,21 +113,31 @@ async fn search(way: Way, mut tell: impl FnMut(String)) -> Stream {
         // address.
         match load(&way).await {
             Ok((me, device)) => {
+                for (address, it) in &under_way {
+                    if it.count > 0 && it.since.elapsed() > LONG_SILENCE {
+                        misses.entry(address.clone()).or_insert(Miss::Silence);
+                    }
+                }
                 misses.retain(|address, _| device.addresses.contains(address));
                 if !misses.is_empty() {
                     tell(describe(&device.name, misses.values()));
                 }
-                let has_numbers = device.addresses.iter().any(|it| it.ip().is_some());
                 for (index, address) in device.addresses.iter().enumerate() {
-                    let is_due = match address.ip().is_some() || !has_numbers {
-                        true => round as usize >= index,
-                        false => round % NAMES_EVERY == NAMES_EVERY - 1,
-                    };
+                    let is_due = round as usize >= index.min(LAST_START);
                     let now = Instant::now();
-                    let (count, last) = under_way.entry(address.clone()).or_insert((0, now));
-                    let is_stuck = *count < MOST_TRIES && now - *last > LONG_TRY;
-                    if is_due && (*count == 0 || is_stuck) {
-                        (*count, *last) = (*count + 1, now);
+                    let new = UnderWay {
+                        count: 0,
+                        since: now,
+                        last: now,
+                    };
+                    let it = under_way.entry(address.clone()).or_insert(new);
+                    let is_stuck = it.count < MOST_TRIES && now - it.last > LONG_TRY;
+                    if is_due && (it.count == 0 || is_stuck) {
+                        if it.count == 0 {
+                            it.since = now;
+                        }
+                        it.count += 1;
+                        it.last = now;
                         let (address, me, them) = (address.clone(), me.clone(), device.key);
                         tries.spawn(async move {
                             let result = knock(&address, &me, them).await;
@@ -140,8 +160,8 @@ async fn search(way: Way, mut tell: impl FnMut(String)) -> Stream {
             let Ok((address, result)) = done else {
                 continue;
             };
-            if let Some((count, _)) = under_way.get_mut(&address) {
-                *count -= 1;
+            if let Some(it) = under_way.get_mut(&address) {
+                it.count -= 1;
             }
             match result {
                 Ok(stream) => {
@@ -306,7 +326,7 @@ pub(super) fn describe_all(misses: &[(Address, Miss)]) -> String {
                              one there."
                 .into(),
             Miss::Wrong(Trouble::OtherKey) => "shows another code, or this one is too old.".into(),
-            Miss::Wrong(Trouble::OtherProtocol | Trouble::Refused) => {
+            Miss::Wrong(Trouble::OtherProtocol | Trouble::Refused | Trouble::Leaving) => {
                 "doesn't wait for a code any more. `kedge pair` shows a new one there.".into()
             }
             Miss::Wrong(Trouble::NotKedge) => "answers, but that isn't Kedge.".into(),
@@ -427,6 +447,41 @@ mod tests {
         // A second, and some more on a busy computer.
         let took = start.elapsed();
         assert!(took < Duration::from_secs(4), "{took:?}");
+    }
+
+    /// The server has many addresses, and only the last one leads there from this network.
+    #[tokio::test]
+    async fn the_last_address_doesnt_have_to_wait_long() {
+        let (right, last) = listener().await;
+        let mut silent = Vec::new();
+        for _ in 0..9 {
+            silent.push(listener().await);
+        }
+        let addresses = silent.iter().map(|(_, address)| address.clone());
+        let (pair, way) = Pair::new(addresses.chain([last]).collect());
+        pair.listen(right);
+        let start = Instant::now();
+        Search::new(way).found().await;
+        let took = start.elapsed();
+        assert!(took < Duration::from_millis(1_500), "{took:?}");
+    }
+
+    /// The first try is still going on, but somebody wants to know why there's no connection.
+    #[tokio::test]
+    async fn an_address_that_says_nothing_is_soon_silent() {
+        let (_silent, address) = listener().await;
+        let (_pair, way) = Pair::new(vec![address]);
+        let mut search = Search::new(way);
+        let start = Instant::now();
+        let problem = loop {
+            let found = timeout(Duration::from_millis(50), search.found()).await;
+            assert!(found.is_err());
+            if let Some(problem) = search.problem() {
+                break problem;
+            }
+        };
+        assert!(start.elapsed() < LONGEST_HANDSHAKE, "that's a real miss");
+        assert!(problem.contains("server. It doesn't answer."), "{problem}");
     }
 
     #[tokio::test]

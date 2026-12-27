@@ -50,7 +50,7 @@ use tokio::{
     io::{AsyncWriteExt, ReadHalf, WriteHalf},
     sync::{
         mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel},
-        oneshot,
+        oneshot, watch,
     },
     task::{JoinHandle, spawn_blocking},
     time::{sleep, sleep_until, timeout},
@@ -60,6 +60,7 @@ use uuid::Uuid;
 pub use self::here::HostProgram;
 use self::rescue::Rescue;
 use crate::{
+    devices::CHANGE_DEVICE,
     extension::{self, AddressesChanged, Dispatched, Identity, LISTENING, Resume, Welcome},
     pipe::{self, LONGEST_REQUEST, Lines, Stream, Traffic},
     place::Place,
@@ -137,8 +138,12 @@ const SHORTEST_PAUSE: Duration = Duration::from_millis(50);
 const LONGEST_MESSAGE: usize = 2 * 1024 * 1024 * 1024 - 2;
 
 /// The same for another device, which may have been taken over by somebody. It shouldn't be able to
-/// fill up the memory here.
-const LONGEST_FROM_THERE: usize = 512 * 1024 * 1024;
+/// fill up the memory here, where a message can need many times as much. Hosts take care that what
+/// they send to other devices is shorter.
+const LONGEST_FROM_THERE: usize = 128 * 1024 * 1024;
+
+/// Requests that can give somebody more rights. They say [who was asked](extension::ASKED_HOST).
+const WIDENING: [&str; 2] = [CHANGE_DEVICE, extension::TRUST_FOLDER];
 
 #[derive(Clone, Debug)]
 pub struct Options {
@@ -247,6 +252,8 @@ impl Failure {
 #[derive(Clone)]
 pub struct Client {
     orders: UnboundedSender<Order>,
+    /// Tells the driver that somebody still needs it.
+    _interest: watch::Receiver<()>,
 }
 
 enum Order {
@@ -290,9 +297,11 @@ impl Client {
     fn new(options: Options) -> (Self, UnboundedReceiver<Event>, Driver) {
         let (orders, queue) = unbounded_channel();
         let (events, received) = unbounded_channel();
+        let (interest, _interest) = watch::channel(());
         let driver = Driver {
             options,
             id: Uuid::now_v7().to_string(),
+            interest: Arc::new(interest),
             queue,
             events,
             host: None,
@@ -315,7 +324,7 @@ impl Client {
             told: None,
             rescue: None,
         };
-        (Self { orders }, received, driver)
+        (Self { orders, _interest }, received, driver)
     }
 
     /// Sends a request until it has an answer, also across lost connections and restarts of the
@@ -385,6 +394,8 @@ async fn understand<R: DeserializeOwned>(
 struct Driver {
     options: Options,
     id: String,
+    /// Closed when nobody needs the client any more.
+    interest: Arc<watch::Sender<()>>,
     queue: UnboundedReceiver<Order>,
     events: UnboundedSender<Event>,
     host: Option<Welcome>,
@@ -601,17 +612,23 @@ impl Driver {
 
     /// Tries until it works. `None` if nobody needs the client any more.
     async fn get_connected(&mut self) -> Option<Connection> {
+        let interest = self.interest.clone();
+        tokio::select! {
+            biased;
+            () = interest.closed() => None,
+            connection = self.keep_trying() => Some(connection),
+        }
+    }
+
+    async fn keep_trying(&mut self) -> Connection {
         let mut pause = FIRST_PAUSE;
         let mut short_pause = SHORTEST_PAUSE;
         loop {
             let problem = match self.connect().await {
-                Ok(connection) => return Some(connection),
+                Ok(connection) => return connection,
                 Err(problem) => problem,
             };
             self.tell_no_host(problem.text);
-            if self.queue.is_closed() {
-                return None;
-            }
             match (&self.options.to, problem.kind) {
                 // Somebody else starts it, and that can be at any moment.
                 (Target::Here { host: None, .. }, _) => {
@@ -686,6 +703,7 @@ impl Driver {
         self.rescue = None;
         let mut doubts_since = Instant::now();
         let mut listening = Instant::now();
+        let mut look_at_reason = Instant::now();
         loop {
             let last_word = connection.traffic.arrivals.last();
             if last_word != self.last_word.0 {
@@ -803,7 +821,8 @@ impl Driver {
                         self.tell_lost();
                     }
                 }
-                () = sleep(LOOK_AT_REASON), if is_searching && is_lost => {
+                () = sleep_until(look_at_reason.into()), if is_searching && is_lost => {
+                    look_at_reason = Instant::now() + LOOK_AT_REASON;
                     if let Some(problem) = self.rescue.as_ref().and_then(Rescue::problem) {
                         self.tell_no_host(problem);
                     }
@@ -833,6 +852,12 @@ impl Driver {
                 if method == extension::DISPATCH {
                     self.last_dispatch += 1;
                     params["clientSeq"] = self.last_dispatch.into();
+                }
+                if let (Some(host), Some(params)) = (&self.host, params.as_object_mut())
+                    && WIDENING.contains(&&*method)
+                {
+                    let instance = json!(host.identity.instance);
+                    params.insert(extension::ASKED_HOST.into(), instance);
                 }
                 Open {
                     method,
@@ -1081,7 +1106,8 @@ impl Driver {
             let rest = LONGEST_SEARCH.saturating_sub(start.elapsed());
             if timeout(rest, rescue.reach()).await.is_err() {
                 let problem = rescue.problem();
-                let problem = problem.unwrap_or_else(|| "Looking for the other device.".into());
+                let not_yet = || "The other device hasn't answered yet.".into();
+                let problem = problem.unwrap_or_else(not_yet);
                 return Err(Problem::unclear(problem));
             }
             // From here on, it's only slow.
@@ -1430,6 +1456,9 @@ impl From<io::Error> for Problem {
     fn from(error: io::Error) -> Self {
         match tls::trouble(&error) {
             Some(Trouble::Refused) => Self::clear(NOT_WELCOME),
+            Some(Trouble::Leaving) => Self::dropped(
+                "The other device is locking this one out, but hasn't saved that yet.",
+            ),
             _ => Self::dropped(format!("The connection to the host broke: {error}.")),
         }
     }
@@ -1515,16 +1544,36 @@ mod tests {
     struct Line(Lines<ReadHalf<Stream>>, WriteHalf<Stream>);
 
     impl Line {
+        async fn hear(&mut self) -> Value {
+            let line = self.0.next().await.unwrap();
+            serde_json::from_slice(line.expect("it's still open")).unwrap()
+        }
+
+        async fn say(&mut self, text: &str) {
+            self.1.write_all(text.as_bytes()).await.unwrap();
+            self.1.flush().await.unwrap();
+        }
+
         /// Hears the next message, and says that everything is fine.
         async fn answer(&mut self) {
-            let line = self.0.next().await.unwrap();
-            let message: Value = serde_json::from_slice(line.expect("it's still open")).unwrap();
+            let message = self.hear().await;
             if let Some(id) = message.get("id") {
                 let answer = json!({ "jsonrpc": "2.0", "id": id, "result": {} });
-                let answer = format!("{answer}\n");
-                self.1.write_all(answer.as_bytes()).await.unwrap();
-                self.1.flush().await.unwrap();
+                self.say(&format!("{answer}\n")).await;
             }
+        }
+
+        /// Answers the first message as this host.
+        async fn say_hello(&mut self, instance: Uuid) {
+            let id = &self.hear().await["id"];
+            let identity = Identity {
+                instance,
+                version: "1".into(),
+                process: 1,
+            };
+            let meta = extension::to_meta(&identity);
+            let answer = json!({ "jsonrpc": "2.0", "id": id, "result": { "_meta": meta } });
+            self.say(&format!("{answer}\n")).await;
         }
 
         async fn answer_until<T>(&mut self, done: impl Future<Output = T>) -> T {
@@ -1577,18 +1626,82 @@ mod tests {
         let mut line = far.accept().await;
         line.answer().await;
         assert!(matches!(events.recv().await, Some(Event::Connected { .. })));
+        // Others only work for a moment, again and again.
+        let breaking = async {
+            loop {
+                drop(far.accept().await);
+            }
+        };
+        let reasons = async {
+            assert!(matches!(events.recv().await, Some(Event::Lost { .. })));
+            assert!(matches!(events.recv().await, Some(Event::NoHost(_))));
+        };
+        let heard = async {
+            tokio::select! { () = reasons => {}, () = breaking => {} }
+        };
+        timeout(Duration::from_secs(20), heard).await.unwrap();
         let Far { listener, .. } = far;
         drop(listener);
-        assert!(matches!(events.recv().await, Some(Event::Lost { .. })));
-        let Some(Event::NoHost(problem)) = events.recv().await else {
-            panic!("no reason");
-        };
-        assert!(problem.starts_with("Can't reach server."), "{problem}");
+        loop {
+            let Some(Event::NoHost(problem)) = events.recv().await else {
+                panic!("no reason");
+            };
+            if problem.starts_with("Can't reach server.") {
+                break;
+            }
+        }
 
         // It has only slept.
         let is_back = async { matches!(events.recv().await, Some(Event::Connected { .. })) };
         assert!(line.answer_until(is_back).await);
     }
+
+    /// The answer got lost, and another host has started. By now, somebody else may have taken back
+    /// what the user has allowed.
+    #[tokio::test]
+    async fn a_host_learns_who_was_asked_for_more_rights() {
+        let far = Far::new().await;
+        let (client, _events) = far.client();
+        let (first, second) = (Uuid::now_v7(), Uuid::now_v7());
+        let mut line = far.accept().await;
+        line.say_hello(first).await;
+        let params = json!({ "folder": "/work", "trusted": true });
+        let mut asked = Box::pin(client.request::<Value>(extension::TRUST_FOLDER, &params));
+        let is_it = |message: &Value| message["method"] == extension::TRUST_FOLDER;
+        let mut heard = Vec::new();
+        for instance in [Some(second), None] {
+            let message = tokio::select! {
+                message = line.hear() => message,
+                _ = &mut asked => unreachable!("nobody has answered"),
+            };
+            if is_it(&message) {
+                heard.push(message["params"][extension::ASKED_HOST].clone());
+            }
+            if let Some(instance) = instance {
+                drop(line);
+                line = tokio::select! {
+                    line = far.accept() => line,
+                    _ = &mut asked => unreachable!("nobody has answered"),
+                };
+                line.say_hello(instance).await;
+            }
+        }
+        assert_eq!(heard, [json!(first), json!(first)]);
+    }
+
+    /// The host keeps the connection busy, but never says anything.
+    #[tokio::test]
+    async fn nobody_waits_for_a_host_without_a_reason() {
+        let far = Far::new().await;
+        let (client, _events) = far.client();
+        let mut line = far.accept().await;
+        line.hear().await;
+        line.say("{ ").await;
+        drop(client);
+        let rest = timeout(Duration::from_secs(5), line.0.next()).await;
+        assert!(!matches!(rest.unwrap(), Ok(Some(_))), "it's over");
+    }
+
     #[test]
     fn an_outage_doesnt_look_like_a_slow_line() {
         let usual = Duration::from_secs(1);

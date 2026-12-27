@@ -17,8 +17,6 @@ use kedge_link::{
 };
 use rustix::process::{Pid, Signal, kill_process};
 
-#[cfg(target_os = "linux")]
-use crate::rig::wait_until;
 use crate::rig::{Follower, Rig, eventually, is_complete};
 
 /// Goes first, or it would start another host.
@@ -116,24 +114,43 @@ async fn a_service_is_where_the_shell_says() {
     let home = rig.project().join("home");
     fs::create_dir(&home).unwrap();
     let elsewhere = home.join("elsewhere");
-    let shell = write_shell(
-        &rig,
-        &format!("export XDG_DATA_HOME='{}'", elsewhere.display()),
-    );
-    let mut command = rig.service();
-    command.env("SHELL", shell).env("HOME", &home);
-    command.env_remove("KEDGE_FOLDER").env_remove("KEDGE_PIPE");
-    let _service = Service(command.spawn().unwrap());
-    let place = Place::new(&elsewhere.join("kedge")).unwrap();
-    wait_until("the service", || place.has_service());
-    let wanted = Options {
-        to: Target::Here { place, host: None },
-        ..rig.options()
-    };
-    let client = Follower::connect(wanted).await;
-    assert!(client.mirror.host.is_some() || !client.events.is_empty());
-    let first = Place::new(&home.join(".local/share/kedge")).unwrap();
-    assert!(!first.has_service());
+    let pipe = home.join("another.sock");
+    let usual = Place::new(&home.join(".local/share/kedge")).unwrap();
+    for (variable, value, place) in [
+        (
+            "XDG_DATA_HOME",
+            &elsewhere,
+            Place::new(&elsewhere.join("kedge")).unwrap(),
+        ),
+        (
+            "KEDGE_PIPE",
+            &pipe,
+            Place {
+                pipe: pipe.clone(),
+                ..usual.clone()
+            },
+        ),
+    ] {
+        let shell = write_shell(&rig, &format!("export {variable}='{}'", value.display()));
+        let mut command = rig.service();
+        command.env("SHELL", shell).env("HOME", &home);
+        command.env_remove("KEDGE_FOLDER").env_remove("KEDGE_PIPE");
+        let mut service = Service(command.spawn().unwrap());
+        let wanted = Options {
+            to: Target::Here {
+                place: place.clone(),
+                host: None,
+            },
+            ..rig.options()
+        };
+        let mut client = Follower::connect(wanted).await;
+        client.until("the host", |it| it.mirror.host.clone()).await;
+        assert!(place.has_service());
+        assert_eq!(usual.has_service(), usual.folder == place.folder);
+        // So that its host ends, too.
+        kill_process(service.pid(), Signal::TERM).unwrap();
+        assert!(service.0.wait().unwrap().success());
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
