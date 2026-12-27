@@ -7,6 +7,7 @@ mod connections;
 #[path = "../../../kedge-import/tests/import/copilot.rs"]
 mod copilot;
 mod extension_commands;
+mod extension_kills;
 mod extensions;
 mod imports;
 mod kills;

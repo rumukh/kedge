@@ -24,7 +24,7 @@ use After::{Back, Error, Fine};
 const TOO_SLOW: After = Back("without a break");
 const TOO_LARGE: After = Back("more memory");
 /// Debug builds are slow, and with too many at once the good one has to wait for a processor.
-const AT_ONCE: usize = 2;
+const AT_ONCE: usize = 4;
 
 struct Bad {
     name: &'static str,

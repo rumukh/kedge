@@ -19,7 +19,6 @@ unsafe_code = "deny"
 kedge-cli = { path = "crates/kedge-cli" }
 kedge-contain = { path = "crates/kedge-contain" }
 kedge-core = { path = "crates/kedge-core" }
-kedge-engine = { path = "crates/kedge-engine" }
 kedge-extension-messages = { path = "crates/kedge-extension-messages" }
 kedge-extensions = { path = "crates/kedge-extensions" }
 kedge-highlight = { path = "crates/kedge-highlight" }

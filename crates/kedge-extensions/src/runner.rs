@@ -13,8 +13,8 @@ use std::{
 
 use kedge_core::id::SessionId;
 use kedge_extension_messages::{
-    Answer, Ended, Failure, FailureKind, Finish, Manifest, NewPanel, NewState, Order, Reply, Saved,
-    Session, Task, Thrown, Want, Wish, WishId, WorkId, parts::Part,
+    Answer, Ended, Failure, FailureKind, Finish, Late, Manifest, NewPanel, NewState, Order, Reply,
+    Saved, Session, Task, Thrown, Want, Wish, WishId, WorkId, parts::Part,
 };
 use kedge_store::extensions::Care;
 use serde_json::value::RawValue;
@@ -122,13 +122,21 @@ pub enum Command {
     },
     /// What a version from before has changed since this one has taken over.
     Merge {
-        session: Option<SessionId>,
-        before: Option<String>,
-        after: String,
+        late: Vec<LateState>,
         is_foreign: bool,
+        care: Care,
+        /// Once that's saved.
+        done: oneshot::Sender<()>,
     },
     /// Another one has taken over. This one still ends what it has begun.
     Retire,
+}
+
+#[derive(Clone)]
+pub struct LateState {
+    pub session: Option<SessionId>,
+    pub before: Option<String>,
+    pub after: String,
 }
 
 /// A handle to the task. If nobody has it any more, the task ends.
@@ -378,20 +386,31 @@ impl Actor {
                 self.order(&order).await
             }
             Command::Merge {
-                session,
-                before,
-                after,
+                late,
                 is_foreign,
+                care,
+                done,
             } => {
-                self.open(None).await?;
-                self.open(session).await?;
-                let order = Order::Merge {
-                    session: session.map(|id| id.to_string()),
-                    before: before.and_then(|json| RawValue::from_string(json).ok()),
-                    after: RawValue::from_string(after).map_err(|_| broken_state())?,
-                    is_foreign,
-                };
-                self.order(&order).await
+                let mut all = Vec::new();
+                for LateState {
+                    session,
+                    before,
+                    after,
+                } in late
+                {
+                    self.open(session).await?;
+                    all.push(Late {
+                        session: session.map(|id| id.to_string()),
+                        before: before.and_then(|json| RawValue::from_string(json).ok()),
+                        after: RawValue::from_string(after).map_err(|_| broken_state())?,
+                    });
+                }
+                let late = all;
+                let order = Order::Merge { late, is_foreign };
+                self.order_with(&order, care).await?;
+                // Whoever waits for this may be gone.
+                let _ = done.send(());
+                Ok(())
             }
             Command::Retire => {
                 self.is_retired = true;
@@ -658,9 +677,28 @@ impl Actor {
             new.push((session, String::from(Box::<str>::from(state))));
         }
         let new = Arc::new(new);
-        // Whoever has taken over knows the states better than the disk does.
-        let mut is_replaced = self.is_retired && self.owner.is_replaced(&self.version);
-        if !is_replaced {
+        let mut late = Vec::new();
+        for (session, json) in new.iter() {
+            let opened = Opened {
+                json: Some(json.clone()),
+                used: Instant::now(),
+            };
+            let before = self.states.insert(*session, opened);
+            late.push(LateState {
+                session: *session,
+                before: before.and_then(|before| before.json),
+                after: json.clone(),
+            });
+        }
+        // Whoever has taken over knows the states better than the disk does. But that one can fail
+        // in the meantime, and then somebody else has taken over.
+        for _ in 0..3 {
+            if self.is_retired && self.owner.is_replaced(&self.version) {
+                if self.owner.merge(&self.version, late.clone(), care).await {
+                    return Ok(());
+                }
+                continue;
+            }
             let (owner, version, new) = (self.owner.clone(), self.version.clone(), new.clone());
             let is_saved = self.owner.block(move || {
                 let new: Vec<_> = new.iter().map(|(id, json)| (*id, json.as_str())).collect();
@@ -673,22 +711,14 @@ impl Actor {
             let is_saved = is_saved
                 .await
                 .map_err(|error| End::Kedge(format!("Its state couldn't be saved: {error}")))?;
-            // Otherwise another version has taken over just now.
-            is_replaced = !is_saved;
-            self.is_retired |= is_replaced;
-        }
-        for (session, json) in new.iter() {
-            let opened = Opened {
-                json: Some(json.clone()),
-                used: Instant::now(),
-            };
-            let before = self.states.insert(*session, opened);
-            if is_replaced {
-                let before = before.and_then(|before| before.json);
-                self.owner
-                    .merge(&self.version, *session, before, json.clone());
+            if is_saved {
+                return Ok(());
             }
+            // Another version is taking over just now.
+            self.owner.is_settled().await;
+            self.is_retired = true;
         }
+        tracing::warn!(name = &*self.version.name, "a late change got lost");
         Ok(())
     }
 
@@ -696,14 +726,19 @@ impl Actor {
 
     /// Sends an order and deals with everything that follows from it.
     async fn order(&mut self, order: &Order) -> Result<(), End> {
-        if !self.stopped.is_empty() {
-            let works = std::mem::take(&mut self.stopped);
-            self.order_one(&Order::Forget { works }).await?;
-        }
-        self.order_one(order).await
+        self.order_with(order, Care::Quick).await
     }
 
-    async fn order_one(&mut self, order: &Order) -> Result<(), End> {
+    /// With at least this much care for the states.
+    async fn order_with(&mut self, order: &Order, care: Care) -> Result<(), End> {
+        if !self.stopped.is_empty() {
+            let works = std::mem::take(&mut self.stopped);
+            self.order_one(&Order::Forget { works }, care).await?;
+        }
+        self.order_one(order, care).await
+    }
+
+    async fn order_one(&mut self, order: &Order, care: Care) -> Result<(), End> {
         let asked = self.process.ask(order, TO_ANSWER).await;
         let reply: Reply = asked.map_err(End::Failed)?;
         self.log(reply.log);
@@ -718,7 +753,7 @@ impl Actor {
             };
             let care = match reply.ended.iter().any(is_for_agent) {
                 true => Care::Sync,
-                false => Care::Quick,
+                false => care,
             };
             self.save(reply.states, care).await?;
         }

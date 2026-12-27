@@ -20,7 +20,7 @@ use kedge_extension_messages::{
     Author, Event, Failure, FailureKind, HookName, Listed, ListedStatus, ListedVersion, Manifest,
     Needs, PanelState, Setback, Task, parts::Part,
 };
-use kedge_store::extensions::{Extensions as Store, Installed, SavedState, VersionInfo};
+use kedge_store::extensions::{Care, Extensions as Store, Installed, SavedState, VersionInfo};
 use kedge_tools::Access;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, value::RawValue};
@@ -33,7 +33,8 @@ use crate::{
     process::Process,
     publish::Prepared,
     runner::{
-        Command, End, MEMORY, Outcome, Progress, Rest, Rows, Runner, Start, Trouble, Version,
+        Command, End, LateState, MEMORY, Outcome, Progress, Rest, Rows, Runner, Start, Trouble,
+        Version,
     },
     secrets::Secrets,
     wishes::{Asking, Outside},
@@ -947,28 +948,22 @@ impl Inner {
         entry.is_some_and(|entry| entry.is_on() && !Arc::ptr_eq(&entry.version, version))
     }
 
-    /// What a version that doesn't count any more has changed at the end of its last work.
-    pub fn merge(
-        self: &Arc<Self>,
-        from: &Version,
-        session: Option<SessionId>,
-        before: Option<String>,
-        after: String,
-    ) {
-        let merged = self.send(&from.name, |version| {
+    /// Gives the version that counts what an earlier one has changed at the end of its last work.
+    /// Returns whether that's saved. An agent may hear about it right after this, so it has to be.
+    pub async fn merge(self: &Arc<Self>, from: &Version, late: Vec<LateState>, care: Care) -> bool {
+        let (done, is_done) = oneshot::channel();
+        let sent = self.send(&from.name, |version| {
             if std::ptr::eq(&raw const **version, from) {
                 return Err("It's the same one.".into());
             }
             Ok(Command::Merge {
-                session,
-                before,
-                after,
+                late,
                 is_foreign: from.number < version.number,
+                care,
+                done,
             })
         });
-        if let Err(problem) = merged {
-            tracing::info!(name = &*from.name, problem, "a late change got lost");
-        }
+        sent.is_ok() && is_done.await.is_ok()
     }
 
     // --- Failures
@@ -1241,6 +1236,12 @@ impl Inner {
         removed.await.map_err(|error| error.to_string())?;
         self.reload(name).await;
         Ok(())
+    }
+
+    /// Waits for the end of what's changing at the moment. Before that, the disk already knows which
+    /// version counts, but nobody else does.
+    pub async fn is_settled(&self) {
+        drop(self.changing.lock().await);
     }
 
     /// Runs a change of what counts, and then makes it so.

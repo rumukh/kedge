@@ -90,12 +90,10 @@ pub enum Order {
     },
     /// Gives it a state. It needs those that a [`Task`] is about before the task.
     Open(Saved),
-    /// Another version was still busy when this one took over, and has changed a state since. This
-    /// one takes over whatever is different between the two.
+    /// Another version was still busy when this one took over, and has changed states since. This
+    /// one takes over whatever is different.
     Merge {
-        session: Option<String>,
-        before: Option<Box<RawValue>>,
-        after: Box<RawValue>,
+        late: Vec<Late>,
         is_foreign: bool,
     },
     /// It can forget the state of this session.
@@ -147,6 +145,15 @@ pub struct Saved {
     pub state: Option<Box<RawValue>>,
     /// An older version has saved it, so it may have to be changed.
     pub is_foreign: bool,
+}
+
+/// What a version has changed after another one had taken over.
+#[derive(Debug, Serialize)]
+pub struct Late {
+    /// As in [`Saved`].
+    pub session: Option<String>,
+    pub before: Option<Box<RawValue>>,
+    pub after: Box<RawValue>,
 }
 
 /// Something to do.

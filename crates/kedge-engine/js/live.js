@@ -132,13 +132,15 @@ function open({ session, state: saved, isForeign }) {
   states.set(session, { value, json: json ?? stringify(value) });
 }
 
-/** Another version was still busy with something, and that has changed a state in the meantime. */
-function merge({ session, before, after, isForeign }) {
-  const state = states.get(session)?.value;
-  if (!state) return;
-  const old = read(session, before, isForeign);
-  for (const [key, value] of Object.entries(read(session, after, isForeign))) {
-    if (stringify(value) !== stringify(old[key])) state[key] = value;
+/** Another version was still busy with something, and that has changed states in the meantime. */
+function merge({ late, isForeign }) {
+  for (const { session, before, after } of late) {
+    const state = states.get(session)?.value;
+    if (!state) continue;
+    const old = read(session, before, isForeign);
+    for (const [key, value] of Object.entries(read(session, after, isForeign))) {
+      if (stringify(value) !== stringify(old[key])) state[key] = value;
+    }
   }
 }
 

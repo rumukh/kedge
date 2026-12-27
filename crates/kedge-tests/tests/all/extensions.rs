@@ -61,7 +61,7 @@ fn notes(turn: &Turn, kind: &NoteExtra) -> Vec<String> {
     notes.collect()
 }
 
-fn panel(talk: &Talk, name: &str) -> String {
+pub fn panel(talk: &Talk, name: &str) -> String {
     let (extension, panel) = name.split_once('.').unwrap();
     let session = talk.session.strip_prefix("ahp-session:/").unwrap();
     let panel = Panel {
@@ -74,7 +74,7 @@ fn panel(talk: &Talk, name: &str) -> String {
 
 /// A host that can build and run extensions, a client, and a session in a folder that the user
 /// trusts.
-async fn start() -> (Rig, Follower, Talk) {
+pub async fn start() -> (Rig, Follower, Talk) {
     let rig = Rig::with_extensions();
     rig.start_host();
     let mut client = rig.client().await;
@@ -88,7 +88,7 @@ async fn start() -> (Rig, Follower, Talk) {
 }
 
 impl Follower {
-    async fn ask_host<R: DeserializeOwned>(
+    pub async fn ask_host<R: DeserializeOwned>(
         &self,
         method: &str,
         params: impl Serialize,
@@ -96,12 +96,12 @@ impl Follower {
         self.client.request(method, params).await
     }
 
-    async fn follow_extensions(&self) {
+    pub async fn follow_extensions(&self) {
         self.client.subscribe(link::EXTENSIONS, None).await.unwrap();
     }
 
     /// Waits until an extension is like this.
-    async fn extension(&mut self, name: &str, is_it: impl Fn(&Listed) -> bool) -> Listed {
+    pub async fn extension(&mut self, name: &str, is_it: impl Fn(&Listed) -> bool) -> Listed {
         let found = |it: &Self| {
             let listed = it.mirror.extensions.as_ref()?.get(name)?;
             is_it(listed).then(|| listed.clone())
@@ -109,19 +109,19 @@ impl Follower {
         self.until(&format!("the extension {name}"), found).await
     }
 
-    async fn open_panel(&self, uri: &str) {
+    pub async fn open_panel(&self, uri: &str) {
         self.client.subscribe(uri, None).await.unwrap();
     }
 
     /// Waits until the user sees this in a panel.
-    async fn sees(&mut self, uri: &str, expected: &str) {
+    pub async fn sees(&mut self, uri: &str, expected: &str) {
         let what = format!("{expected:?} in {uri}");
         let looks = |it: &Self| look(it, uri).contains(expected).then_some(());
         self.until(&what, looks).await;
     }
 
     /// Does something in a panel. When this returns, everything that follows from it is there.
-    async fn does(&mut self, uri: &str, event: Done) -> Result<(), Failure> {
+    pub async fn does(&mut self, uri: &str, event: Done) -> Result<(), Failure> {
         let done = self.ask_host::<Value>(link::PANEL_EVENT, event_in(uri, event));
         let done = done.await.map(drop);
         self.catch_up().await;
@@ -152,7 +152,7 @@ fn event_in(uri: &str, event: Done) -> PanelEvent {
     }
 }
 
-fn click(id: &str) -> Done {
+pub fn click(id: &str) -> Done {
     Done::Click { id: id.into() }
 }
 
@@ -777,4 +777,64 @@ async fn panels_follow_every_client_that_shows_them() {
         .unwrap();
     let gone = client.client.subscribe(&main, None).await;
     assert_eq!(gone.unwrap_err().code(), Some(-32001));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn whatever_is_wrong_with_extensions_kedge_starts_and_works() {
+    let (rig, mut client, talk) = start().await;
+    rig.file("counter.ts", &counter("v1"));
+    client
+        .ask(&talk, &prompt("Count", &[publish("counter.ts")]))
+        .await;
+    let count = panel(&talk, "counter.main");
+    client.open_panel(&count).await;
+    client.sees(&count, "v1: 0").await;
+    let status = |wanted: ListedStatus| move |it: &Listed| it.status == wanted;
+
+    // The user can switch off all of them at once.
+    rig.kill_host();
+    rig.set(&json!({ "extensions": false }));
+    rig.start_host();
+    client.extension("counter", status(ListedStatus::Off)).await;
+    client.sees(&count, "The extension counter is off.").await;
+    assert!(is_complete(&client.ask(&talk, "Are you there?").await));
+    let on = ChangeExtension {
+        id: Uuid::now_v7(),
+        channel: link::EXTENSIONS.into(),
+        extension: "counter".into(),
+        change: ExtensionChange::TurnOn,
+    };
+    let on = client.ask_host::<ChangedTo>(link::CHANGE_EXTENSION, on);
+    on.await.unwrap();
+    client.sees(&count, "v1: 0").await;
+
+    // Its code has worked until now, but it doesn't any more.
+    rig.kill_host();
+    rig.set(&json!({}));
+    let file = rig.place.folder.join("extensions.db");
+    let db = rusqlite::Connection::open(&file).unwrap();
+    db.execute("UPDATE versions SET javascript = 'while (true) {}'", [])
+        .unwrap();
+    db.close().unwrap();
+    rig.start_host();
+    let broken = client.extension("counter", status(ListedStatus::Broken));
+    let setback = broken.await.setback.unwrap();
+    assert!(setback.why.contains("without a break"), "{setback:?}");
+    client.sees(&count, "without a break").await;
+    assert!(is_complete(&client.ask(&talk, "And now?").await));
+
+    // Not even the file with all of them is left.
+    rig.kill_host();
+    fs::write(&file, "This is no database at all. ".repeat(1_000)).unwrap();
+    rig.start_host();
+    let problem = client.until("the problem", |it| {
+        it.mirror.extensions.as_ref()?.problem.clone()
+    });
+    println!("{}", problem.await);
+    assert!(is_complete(&client.ask(&talk, "Still there?").await));
+    rig.file("counter.ts", &counter("v2"));
+    client
+        .ask(&talk, &prompt("Count again", &[publish("counter.ts")]))
+        .await;
+    client.sees(&count, "v2: 0").await;
 }

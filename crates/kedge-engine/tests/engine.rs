@@ -287,10 +287,9 @@ fn what_an_older_version_has_changed_late_is_not_lost() {
     let before = json!({ "items": ["a"], "count": 1 });
     host.open(Some("s"), Some(before.clone()), true);
     host.call("count", json!({}));
-    let reply = host.order(json!({
-        "order": "merge", "session": "s", "isForeign": true,
-        "before": before, "after": { "items": ["a", "b"], "count": 1 },
-    }));
+    let after = json!({ "items": ["a", "b"], "count": 1 });
+    let late = json!([{ "session": "s", "before": before, "after": after }]);
+    let reply = host.order(json!({ "order": "merge", "late": late, "isForeign": true }));
     let items = json!([{ "title": "a" }, { "title": "b" }]);
     // The count is the one of this version, because the other one hasn't touched it.
     let state = json!({ "items": items, "count": 2, "name": "" });
