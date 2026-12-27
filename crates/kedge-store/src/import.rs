@@ -99,11 +99,6 @@ impl Import {
         session.commit()
     }
 
-    /// Deletes the file of a branch. Nobody may know it any more.
-    pub fn remove_branch(&self, id: SessionId) -> Result<(), StoreError> {
-        Ok(remove_database(&self.store.branch_path(self.session, id))?)
-    }
-
     /// Saves the session, or one of its branches, as it is now under another ID, because it's about
     /// to be replaced. The new session has to [know](Recording::add_branch) it.
     ///
@@ -329,7 +324,7 @@ impl Recording<'_> {
         self.file()?.add_branch(branch)
     }
 
-    /// Lets the session forget a branch. Its file has to be [removed](Import::remove_branch), too.
+    /// Lets the session forget a branch. Its file stays until there's a new one with this ID.
     pub fn forget_branch(&self, id: SessionId) -> Result<(), StoreError> {
         self.file()?.remove_branch(id)
     }

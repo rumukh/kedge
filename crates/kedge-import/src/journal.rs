@@ -47,7 +47,7 @@ pub(crate) enum JournalError {
 pub(crate) struct Journal {
     /// The oldest first. Never empty.
     files: Vec<PathBuf>,
-    /// An older file is missing. Then the repeated events are all there is of it.
+    /// See [`Journal::is_cut`]. Then the repeated events are all there is of it.
     is_cut: bool,
 }
 
@@ -92,6 +92,11 @@ impl Journal {
             }
             files.insert(0, file);
         }
+    }
+
+    /// Whether an older file is missing.
+    pub fn is_cut(&self) -> bool {
+        self.is_cut
     }
 
     fn holds(&self, file: usize, bookmark: &Bookmark) -> io::Result<Option<Vec<u8>>> {

@@ -82,7 +82,15 @@ impl Saved {
 /// The same for the conversation with a sub-agent.
 #[derive(Serialize, Deserialize)]
 struct SavedBranch {
+    version: u32,
     tail: i64,
+}
+
+impl SavedBranch {
+    fn of(recording: &Recording<'_>) -> Result<Option<Self>, StoreError> {
+        let saved = recording.state()?.map(Self::deserialize);
+        Ok(saved.and_then(Result::ok))
+    }
 }
 
 /// What a session was before this import.
@@ -101,6 +109,7 @@ struct Old {
     /// The number of the last record, and the record itself.
     last: i64,
     record: Option<String>,
+    check: Check,
 }
 
 /// How to find out whether everything of an old recording is in a new one, too.
@@ -114,8 +123,19 @@ enum Check {
     Doubt,
 }
 
+impl Check {
+    /// `is_cut` says that a part of the log isn't there any more.
+    fn new(version: u32, is_cut: bool) -> Self {
+        match (version == VERSION, is_cut) {
+            (true, _) => Self::Records,
+            (false, false) => Self::Turns,
+            (false, true) => Self::Doubt,
+        }
+    }
+}
+
 impl Old {
-    fn of(recording: &Recording<'_>, tail: i64) -> Result<Self, ImportError> {
+    fn of(recording: &Recording<'_>, tail: i64, check: Check) -> Result<Self, StoreError> {
         // These also say how large a model is, and that can change.
         let depends_on_models = |kind: &str| matches!(kind, "stretch_started" | "model_chosen");
         let mut last = tail;
@@ -130,11 +150,12 @@ impl Old {
             turns: recording.turns()?,
             last,
             record,
+            check,
         })
     }
 
-    fn is_in(&self, new: &Recording<'_>, check: Check) -> Result<bool, ImportError> {
-        Ok(match check {
+    fn is_in(&self, new: &Recording<'_>) -> Result<bool, StoreError> {
+        Ok(match self.check {
             Check::Records => {
                 let record = new.raw_record(self.last)?;
                 record.map(|(_, record)| record) == self.record
@@ -147,6 +168,7 @@ impl Old {
         })
     }
 }
+
 /// What an import needs to know.
 pub(crate) struct Task<'a> {
     pub store: &'a Store,
@@ -222,7 +244,7 @@ impl Task<'_> {
                 limits: self.limits.clone(),
             };
             let lines = Lines::from(journal.clone(), &saved.bookmark)?;
-            let is_cut = lines.is_none();
+            let is_cut = lines.is_none() || journal.is_cut();
             let mut session = session;
             if let Some((lines, state)) = lines.zip(state).filter(|_| !import.is_torn()) {
                 let before = before.clone();
@@ -319,7 +341,8 @@ impl Task<'_> {
         before: Before,
         pace: &mut Pace<'_>,
     ) -> Result<Imported, ImportError> {
-        let old_session = Old::of(&old, saved.tail)?;
+        let check = Check::new(saved.version, is_cut);
+        let old_session = Old::of(&old, saved.tail, check)?;
         let old_branches = old.branches()?;
         // As long as it's open, nobody can write to it.
         drop(old);
@@ -328,16 +351,12 @@ impl Task<'_> {
         let mut converter = self.converter(State::default());
         let mut writer = Writer::new(self.store, import, import.new_session()?);
         read_all(&mut lines, &mut converter, &mut writer, pace)?;
+        converter.state.check_content()?;
         writer.main.flush()?;
         // If a sub-agent is still in the log, this gets replaced in the end.
         for branch in &old_branches {
             writer.main.recording.add_branch(branch)?;
         }
-        let check = match (saved.version == VERSION, is_cut) {
-            (true, _) => Check::Records,
-            (false, false) => Check::Turns,
-            (false, true) => Check::Doubt,
-        };
         let old = (old_session, old_branches);
         self.keep_what_is_gone(
             import,
@@ -345,7 +364,7 @@ impl Task<'_> {
             &converter.state,
             old,
             &before.info,
-            check,
+            is_cut,
         )?;
         let what = What::Updated;
         self.finish(target, writer, converter, &lines, Some(before), what)
@@ -359,7 +378,7 @@ impl Task<'_> {
         state: &State,
         (session, branches): (Old, Vec<Branch>),
         info: &SessionInfo,
-        check: Check,
+        is_cut: bool,
     ) -> Result<(), ImportError> {
         // The same history always gets the same ID, also after a crash.
         let id = |old: &Old, name: &str| {
@@ -369,9 +388,8 @@ impl Task<'_> {
         };
         let agents = state.agents.values().filter_map(|talk| talk.about.as_ref());
         let agents: HashSet<SessionId> = agents.map(|about| about.id).collect();
-        // The originals with what takes their place, and those that must not stay.
+        // The originals with what takes their place.
         let mut instead = Vec::new();
-        let mut silent = Vec::new();
         for branch in &branches {
             let new = writer.branches.get_mut(&branch.id);
             if new.is_none() && !agents.contains(&branch.id) {
@@ -384,11 +402,11 @@ impl Task<'_> {
                 };
                 new.flush()?;
                 new.recording.resume()?;
-                let is_there = old.is_in(&new.recording, check);
+                let is_there = old.is_in(&new.recording);
                 new.recording.pause()?;
                 is_there
             };
-            let kept = match read_branch(import, branch.id)? {
+            let kept = match if_readable(read_branch(import, branch.id, is_cut))?.flatten() {
                 Some(old) if !is_there(&old)? => Some(Branch {
                     id: id(&old, &branch.id.to_string()),
                     title: words::before_going_back(&branch.title),
@@ -397,19 +415,19 @@ impl Task<'_> {
                 _ => None,
             };
             if !writer.branches.contains_key(&branch.id) {
-                // It has just started. Whatever comes next must not be added to the old file.
+                // It has only just started. As soon as it says something, it gets a new file.
                 writer.main.recording.forget_branch(branch.id)?;
-                silent.push(branch.id);
             }
-            if let Some(kept) = kept {
-                import.keep(Some(branch.id), &kept, &[])?;
+            if let Some(kept) = kept
+                && if_readable(import.keep(Some(branch.id), &kept, &[]))?.is_some()
+            {
                 instead.push((branch.id, kept));
             }
         }
 
         let mut kept: Vec<Branch> = instead.iter().map(|(_, kept)| kept.clone()).collect();
         let new = &writer.main.recording;
-        if !session.is_in(new, check)? {
+        if !session.is_in(new)? {
             let turns: HashSet<_> = new.turns()?.into_iter().collect();
             let common = session.turns.iter().take_while(|turn| turns.contains(turn));
             let left = Branch {
@@ -432,12 +450,9 @@ impl Task<'_> {
         }
         // From here on, files are replaced. If Kedge dies then, the next attempt can't find out any
         // more what's missing. So the old session has to know it already.
-        import.add_branches(&kept)?;
-        for id in silent {
-            import.remove_branch(id)?;
-        }
-        Ok(())
+        Ok(import.add_branches(&kept)?)
     }
+
     /// Whether Copilot has anything new that the user would see.
     fn has_news(
         &self,
@@ -491,9 +506,7 @@ impl Task<'_> {
         what: What,
     ) -> Result<Imported, ImportError> {
         let state = &converter.state;
-        if state.main.turn.is_none() && state.totals.turns == 0 {
-            return Err(ImportError::Empty);
-        }
+        state.check_content()?;
 
         for agent in &converter.changed {
             let ending = converter.ending(Some(agent));
@@ -525,7 +538,10 @@ impl Task<'_> {
                 status: status(&ending),
                 extra: BTreeMap::new(),
             };
-            let saved = SavedBranch { tail };
+            let saved = SavedBranch {
+                version: VERSION,
+                tail,
+            };
             if let Some(branch) = writer.branches.remove(&about.id) {
                 branch.recording.finish(&info, &json!(saved))?;
             }
@@ -681,18 +697,26 @@ fn status(ending: &Ending) -> Status {
 }
 
 /// `None` if there's nothing in it that could be kept.
-fn read_branch(import: &Import, id: SessionId) -> Result<Option<Old>, ImportError> {
-    let branch = match import.branch(id) {
-        Err(StoreError::Damaged(_)) => return Ok(None),
-        branch => branch?,
-    };
-    let Some(branch) = branch else {
+fn read_branch(import: &Import, id: SessionId, is_cut: bool) -> Result<Option<Old>, StoreError> {
+    let Some(branch) = import.branch(id)? else {
         return Ok(None);
     };
-    let saved = branch.state()?.map(SavedBranch::deserialize);
-    match saved {
-        Some(Ok(saved)) => Old::of(&branch, saved.tail).map(Some),
-        _ => Ok(None),
+    let Some(saved) = SavedBranch::of(&branch)? else {
+        return Ok(None);
+    };
+    // An attempt that broke off may have written this one already.
+    let check = Check::new(saved.version, is_cut);
+    Old::of(&branch, saved.tail, check).map(Some)
+}
+
+/// `None` if the file of a sub-agent is damaged. That must not keep the whole session away.
+fn if_readable<T>(result: Result<T, StoreError>) -> Result<Option<T>, StoreError> {
+    match result {
+        Err(StoreError::Damaged(problem)) => {
+            tracing::warn!(problem, "couldn't keep what a sub-agent has done");
+            Ok(None)
+        }
+        result => result.map(Some),
     }
 }
 
@@ -809,7 +833,7 @@ impl<'a> Conversation<'a> {
         Ok(())
     }
 
-    fn flush(&mut self) -> Result<(), ImportError> {
+    fn flush(&mut self) -> Result<(), StoreError> {
         self.recording.resume()?;
         self.recording.add(&self.entries)?;
         self.entries.clear();
@@ -836,21 +860,21 @@ impl<'a> Writer<'a> {
             Slot::Occupied(slot) => return Ok(slot.into_mut()),
             Slot::Vacant(slot) => slot,
         };
-        // If the session is new, whatever is there is left over from something else.
-        let is_new = self.main.recording.info()?.is_none();
-        let known = match is_new {
-            true => None,
-            false => self.import.branch(about.id)?,
-        };
-        if let Some(mut recording) = known
-            && let Some(saved) = recording.state()?
-            && let Ok(saved) = SavedBranch::deserialize(saved)
-        {
+        let session = &self.main.recording;
+        let is_known =
+            session.info()?.is_some() && session.branches()?.iter().any(|it| it.id == about.id);
+        // If the session doesn't know it, whatever is there is left over from something else.
+        let recording = if is_known {
+            let missing = || StoreError::Damaged("what a sub-agent has done isn't there".into());
+            let mut recording = self.import.branch(about.id)?.ok_or_else(missing)?;
+            let saved = SavedBranch::of(&recording)?.ok_or_else(missing)?;
             recording.take_back(saved.tail)?;
-            return Ok(slot.insert(Conversation::new(recording, true)));
-        }
-        let mut recording = self.import.new_branch(about.id)?;
-        recording.pause()?;
+            recording
+        } else {
+            let mut recording = self.import.new_branch(about.id)?;
+            recording.pause()?;
+            recording
+        };
         Ok(slot.insert(Conversation::new(recording, true)))
     }
 }

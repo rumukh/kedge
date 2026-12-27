@@ -9,6 +9,7 @@ use std::{
     path::Path,
     slice,
     sync::{Arc, mpsc},
+    thread,
     time::{Duration, UNIX_EPOCH},
 };
 
@@ -73,10 +74,7 @@ impl Kedge {
     /// As if another version of Kedge had imported this session.
     fn with_version(self, version: u32, copilot: &Copilot, id: SessionId) -> Self {
         self.restart(copilot, |folder| {
-            let db = Connection::open(folder.join(format!("sessions/{id}.db"))).unwrap();
-            let sql = "UPDATE info SET value = json_set(value, '$.version', ?1, '$.state', 'other')
-                WHERE key IN ('import', 'extra:import')";
-            assert_eq!(db.execute(sql, [version]).unwrap(), 2);
+            set_version(&folder.join(format!("sessions/{id}.db")), version);
         })
     }
 
@@ -87,6 +85,13 @@ impl Kedge {
     fn show(&self, id: SessionId) -> Vec<String> {
         show(&self.store.read(id).unwrap())
     }
+}
+
+fn set_version(session: &Path, version: u32) {
+    let db = Connection::open(session).unwrap();
+    let sql = "UPDATE info SET value = json_replace(value, '$.version', ?1, '$.state', 'other')
+        WHERE key IN ('import', 'extra:import')";
+    assert_eq!(db.execute(sql, [version]).unwrap(), 2);
 }
 
 /// Everything that a user can see.
@@ -293,6 +298,7 @@ fn everything_that_can_be_shown() {
     };
     assert_eq!(totals, expected);
 }
+
 /// All rows of all sessions and branches, except for what an import leaves for the next one in a
 /// branch. That one counts the events until the branch last changed.
 fn dump(folder: &Path) -> Vec<String> {
@@ -334,7 +340,11 @@ fn dump(folder: &Path) -> Vec<String> {
 
 fn assert_same(found: &Kedge, expected: &Kedge, when: &str) {
     let [found, expected] = [found, expected].map(|kedge| dump(kedge.folder.path()));
-    for (found, expected) in found.iter().zip(&expected) {
+    assert_same_rows(&found, &expected, when);
+}
+
+fn assert_same_rows(found: &[String], expected: &[String], when: &str) {
+    for (found, expected) in found.iter().zip(expected) {
         assert_eq!(found, expected, "{when}");
     }
     assert_eq!(found.len(), expected.len(), "{when}");
@@ -433,6 +443,7 @@ fn a_crash_between_the_files_does_no_harm() {
     assert_eq!(kedge.import(log.id).unwrap().what, What::Updated);
     assert_same(&kedge, &at_once, "");
 }
+
 /// `versions/*.jsonl` are logs, and `versions/*.json` is what earlier versions of Kedge had left
 /// for the next import when only a part of the log was there. **Never change these files.** If
 /// this fails, count up `VERSION` in `import.rs`, so that everything is imported again.
@@ -534,6 +545,7 @@ fn an_import_of_another_version_is_replaced_or_left_alone() {
     assert!(matches!(kedge.import(log.id), Err(ImportError::Newer)));
     assert_eq!(kedge.show(log.id), shown);
 }
+
 /// Everything before the first sub-agent has said what it found.
 fn first_part(text: &[u8]) -> &[u8] {
     let is_it = |line: &&[u8]| line.windows(9).any(|part| part == b"No bugs.\"");
@@ -930,32 +942,47 @@ fn a_crash_after_going_back_loses_nothing() {
     find(&mut log, "Third");
     kedge.import(id).unwrap();
     let expected = dump(kedge.folder.path());
-    let kept = "INSERT INTO branches SELECT * FROM new.branches WHERE true
-        ON CONFLICT (id) DO NOTHING";
+    let mut kedge = Some(kedge);
+    let mut import_after = |change: &dyn Fn(&Path)| {
+        let old = kedge.take().unwrap().restart(&copilot, change);
+        let new = kedge.insert(old);
+        new.import(id).unwrap();
+        // What was left says which version has imported it.
+        let found = dump(new.folder.path()).into_iter();
+        let found = found.map(|line| line.replace("\"version\":0", "\"version\":1"));
+        assert_same_rows(&found.collect::<Vec<_>>(), &expected, "");
+    };
 
-    // The copies are there, but nothing was replaced.
-    let kedge = kedge.restart(&copilot, |folder| {
-        for (name, content) in names.iter().zip(&old) {
-            fs::write(folder.join(name), content).unwrap();
-        }
-    });
-    kedge.import(id).unwrap();
-    assert_eq!(dump(kedge.folder.path()), expected);
+    for is_of_another_version in [false, true] {
+        let set_version = |session: &Path| {
+            if is_of_another_version {
+                set_version(session, 0);
+            }
+        };
+        // The copies are there, but nothing was replaced.
+        import_after(&|folder| {
+            for (name, content) in names.iter().zip(&old) {
+                fs::write(folder.join(name), content).unwrap();
+            }
+            set_version(&folder.join(&names[0]));
+        });
 
-    // The old session knows them, and the file of the sub-agent is already the new one.
-    let kedge = kedge.restart(&copilot, |folder| {
-        let session = folder.join(&names[0]);
-        let new = folder.join("new.db");
-        fs::rename(&session, &new).unwrap();
-        fs::write(&session, &old[0]).unwrap();
-        let db = Connection::open(&session).unwrap();
-        db.execute("ATTACH ?1 AS new", [new.to_str().unwrap()])
-            .unwrap();
-        assert_eq!(db.execute(kept, []).unwrap(), 2);
-        fs::write(folder.join(format!("branches/{id}/torn")), "").unwrap();
-    });
-    kedge.import(id).unwrap();
-    assert_eq!(dump(kedge.folder.path()), expected);
+        // The old session knows them, and the file of the sub-agent is already the new one.
+        import_after(&|folder| {
+            let session = folder.join(&names[0]);
+            let new = folder.join("new.db");
+            fs::rename(&session, &new).unwrap();
+            fs::write(&session, &old[0]).unwrap();
+            set_version(&session);
+            let db = Connection::open(&session).unwrap();
+            let new = new.to_str().unwrap();
+            db.execute("ATTACH ?1 AS new", [new]).unwrap();
+            let sql = "INSERT INTO branches SELECT * FROM new.branches WHERE true
+                ON CONFLICT (id) DO NOTHING";
+            assert_eq!(db.execute(sql, []).unwrap(), 2);
+            fs::write(folder.join(format!("branches/{id}/torn")), "").unwrap();
+        });
+    }
 }
 
 /// The sub-agent has started before the place that the user goes back to, but it has only said
@@ -970,6 +997,9 @@ fn a_sub_agent_can_start_once_more() {
     find(&mut log, "First");
     let kedge = Kedge::new(&copilot);
     kedge.import(log.id).unwrap();
+    // On Windows, nobody can delete a file that somebody else has open.
+    let agent = kedge.store.read(log.id).unwrap().branches().unwrap()[0].id;
+    let _reader = kedge.store.branch(log.id, agent).unwrap();
     log.go_back_to(&one);
     kedge.import(log.id).unwrap();
     find(&mut log, "Second");
@@ -988,40 +1018,63 @@ fn a_sub_agent_can_start_once_more() {
     assert_eq!(shown, expected);
 }
 
-/// Nobody can read the file of the sub-agent any more, and that must not keep the rest away.
+/// The file of the sub-agent can't be read any more, and that must not keep the rest away.
 #[test]
 fn a_damaged_branch_is_replaced() {
+    fn spoil_all(file: &Path) {
+        fs::write(file, "nonsense").unwrap();
+    }
+    /// It can still be opened.
+    fn spoil_the_middle(file: &Path) {
+        let mut content = fs::read(file).unwrap();
+        // The pages with records start like this. The others may have remains of old ones.
+        let has_records = |page: &&mut [u8]| page[0] == 13;
+        let pages = content.chunks_mut(4096).filter(has_records);
+        let is_it = |page: &&mut [u8]| page.windows(7).any(|it| it == b"50 more");
+        pages.filter(is_it).for_each(|page| page.fill(7));
+        fs::write(file, content).unwrap();
+    }
+
     let copilot = Copilot::new();
     let (mut log, one) = with_a_sub_agent(&copilot);
     let id = log.id;
     let mut kedge = Kedge::new(&copilot);
-    kedge.import(id).unwrap();
-    let agent = kedge.store.read(id).unwrap().branches().unwrap()[0].id;
-    for (text, goes_back) in [("Third", false), ("Fourth", true)] {
+    for (goes_back, can_open) in [(false, false), (true, false), (true, true)] {
+        let spoil = if can_open {
+            spoil_the_middle
+        } else {
+            spoil_all
+        };
+        for number in 0..100 {
+            find(&mut log, &format!("{number} {}", "more ".repeat(50)));
+        }
+        kedge.import(id).unwrap();
+        let agent = kedge.store.read(id).unwrap().branches().unwrap()[0].id;
         kedge = kedge.restart(&copilot, |folder| {
-            let file = folder.join(format!("branches/{id}/{agent}.db"));
-            fs::write(file, "nonsense").unwrap();
+            spoil(&folder.join(format!("branches/{id}/{agent}.db")));
         });
+        assert_eq!(kedge.store.branch(id, agent).is_ok(), can_open);
+
         if goes_back {
             log.go_back_to(&one);
         }
-        find(&mut log, text);
+        find(&mut log, "Last");
         kedge.import(id).unwrap();
         let shown = show(&kedge.store.branch(id, agent).unwrap());
         assert_eq!(shown[1], "  First");
-        assert_eq!(shown[shown.len() - 2], format!("  {text}"));
+        assert_eq!(shown[shown.len() - 2], "  Last");
     }
 }
 
-/// The older files of a log can be deleted at any time. What was imported from them stays.
+/// The older files of a log can be deleted at any time. What was imported from them stays, even if
+/// the new one repeats the prompts and everything seems to be there.
 #[test]
 fn starting_again_loses_nothing_that_copilot_has_deleted() {
     let copilot = Copilot::new();
     let mut log = copilot.session(1);
     log.prompt("One");
-    fs::rename(log.file(), log.folder.join("events.1.jsonl")).unwrap();
-    let link = json!({ "previousFile": "events.1.jsonl" });
-    log.add("session.journal_link", link);
+    log.reply("1");
+    log.rotate();
     log.prompt("Two");
     let kedge = Kedge::new(&copilot);
     kedge.import(log.id).unwrap();
@@ -1029,18 +1082,41 @@ fn starting_again_loses_nothing_that_copilot_has_deleted() {
     // That's no reason to do anything.
     log.prompt("Three");
     kedge.import(log.id).unwrap();
-    assert_eq!(kedge.prompts(log.id), ["One", "Two", "Three"]);
+    let branches = |kedge: &Kedge| kedge.store.read(log.id).unwrap().branches().unwrap();
+    assert_eq!(branches(&kedge), []);
+    let before = kedge.show(log.id);
+    assert_eq!(before[1], "  1");
 
     let kedge = kedge.with_version(0, &copilot, log.id);
     kedge.import(log.id).unwrap();
-    assert_eq!(kedge.prompts(log.id), ["Two", "Three"]);
+    assert_eq!(kedge.prompts(log.id), ["One", "Two", "Three"]);
+    assert_eq!(kedge.show(log.id).len(), before.len() - 1);
+    let [left] = &branches(&kedge)[..] else {
+        panic!("{:?}", branches(&kedge));
+    };
+    assert_eq!(show(&kedge.store.branch(log.id, left.id).unwrap()), before);
+}
+
+/// The user has gone back to the very start and hasn't written anything new yet.
+#[test]
+fn an_empty_log_changes_nothing() {
+    let copilot = Copilot::new();
+    let mut log = copilot.session(1);
+    let empty = log.text();
+    log.prompt("One");
+    let kedge = Kedge::new(&copilot);
+    kedge.import(log.id).unwrap();
+    log.go_back_to(&empty);
+    let before = dump(kedge.folder.path());
+    assert!(matches!(kedge.import(log.id), Err(ImportError::Empty)));
+    assert_eq!(dump(kedge.folder.path()), before);
+    log.prompt("Two");
+    kedge.import(log.id).unwrap();
+    assert_eq!(kedge.prompts(log.id), ["Two"]);
     let branches = kedge.store.read(log.id).unwrap().branches().unwrap();
     assert_eq!(branches.len(), 1);
-    let left = kedge.store.branch(log.id, branches[0].id).unwrap();
-    let prompts = left.heads(None, 9).unwrap().into_iter();
-    let prompts = prompts.map(|head| show_message(&head.message));
-    assert_eq!(prompts.collect::<Vec<_>>(), ["One", "Two", "Three"]);
 }
+
 /// Copilot can be told to start a new file now and then.
 #[test]
 fn a_log_in_several_files_is_one_session() {
@@ -1051,18 +1127,7 @@ fn a_log_in_several_files_is_one_session() {
     let kedge = Kedge::new(&copilot);
     kedge.import(log.id).unwrap();
     log.result("1", "A");
-    let old = log.text();
-    fs::rename(log.file(), log.folder.join("events.1.jsonl")).unwrap();
-    log.add(
-        "session.journal_link",
-        json!({ "previousFile": "events.1.jsonl" }),
-    );
-    // What Copilot itself still needs of it.
-    for line in String::from_utf8(old.clone()).unwrap().lines() {
-        if line.contains("user.message") || line.contains("session.start") {
-            log.raw(line.strip_suffix('}').unwrap().to_owned() + ",\"checkpoint\":true}\n");
-        }
-    }
+    log.rotate();
     log.reply("It's A.");
     log.prompt("Two");
     log.reply("2");
@@ -1241,9 +1306,10 @@ fn a_look_that_fails_halfway_changes_no_titles() {
     assert_eq!(info().folder, before.folder);
 }
 
+/// The user deletes one of two while both are waiting for their turn, or in the middle of it. Then
+/// somebody else may be waiting for the same session.
 #[test]
 fn a_session_that_the_user_deletes_stays_away() {
-    // The user deletes one of two while both are waiting for their turn, or in the middle of it.
     for is_running in [false, true] {
         let copilot = Copilot::new();
         let ids = [1, 2].map(|number| {
@@ -1253,15 +1319,33 @@ fn a_session_that_the_user_deletes_stays_away() {
         });
         let kedge = Kedge::new(&copilot);
         let (sender, news) = mpsc::channel();
+        let (waits, is_waiting) = mpsc::channel();
         let importer = kedge.importer.clone();
+        let mut other = None;
         let _background = kedge.importer.start(move |news| {
-            let is_now = match &news {
-                News::Found(_) => !is_running,
-                News::Progress { session, .. } => is_running && *session == ids[0],
-                _ => false,
-            };
-            if is_now {
-                importer.leave_out(ids[0], true).unwrap();
+            match &news {
+                News::Found(_) if !is_running => importer.leave_out(ids[0], true).unwrap(),
+                News::Progress { session, .. } if is_running && *session == ids[0] => {
+                    let waits = waits.clone();
+                    let wait = move |_| {
+                        waits.send(()).unwrap();
+                        ControlFlow::Continue(())
+                    };
+                    let import = {
+                        let importer = importer.clone();
+                        move || importer.import(ids[0], wait)
+                    };
+                    other = Some(thread::spawn(import));
+                    is_waiting.recv().unwrap();
+                    importer.leave_out(ids[0], true).unwrap();
+                }
+                News::Finished => {
+                    if let Some(other) = other.take() {
+                        let result = other.join().unwrap();
+                        assert!(matches!(result, Err(ImportError::Stopped)));
+                    }
+                }
+                _ => {}
             }
             sender.send(news).unwrap();
         });
@@ -1272,6 +1356,7 @@ fn a_session_that_the_user_deletes_stays_away() {
         assert_eq!(listed, [ids[1]]);
     }
 }
+
 #[test]
 fn a_bad_session_never_affects_the_others() {
     let copilot = Copilot::new();

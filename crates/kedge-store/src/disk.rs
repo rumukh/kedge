@@ -135,10 +135,11 @@ pub(crate) fn open_unfinished(path: &Path) -> Result<Connection, StoreError> {
 /// Gives a complete database its name. If there's one already, that one gets the new content.
 pub(crate) fn publish(unfinished: &Path, path: &Path, safety: Safety) -> Result<(), StoreError> {
     if path.exists() {
-        match replace(unfinished, path, safety) {
+        match open_database(path, false, safety) {
+            Ok(old) => return replace(unfinished, old),
             // Nobody can read it anyway.
             Err(StoreError::Damaged(_)) => remove_database(path)?,
-            result => return result,
+            Err(error) => return Err(error),
         }
     }
     if safety == Safety::PowerCut {
@@ -154,8 +155,7 @@ pub(crate) fn publish(unfinished: &Path, path: &Path, safety: Safety) -> Result<
 
 /// Writes everything into the database that's there, in one transaction. Others may be reading it,
 /// and a file that's open can't be replaced by another one.
-fn replace(unfinished: &Path, path: &Path, safety: Safety) -> Result<(), StoreError> {
-    let mut old = open_database(path, false, safety)?;
+fn replace(unfinished: &Path, mut old: Connection) -> Result<(), StoreError> {
     let new = open_database(unfinished, false, Safety::None)?;
     // This writes all pages at once.
     let result = Backup::new(&new, &mut old)?.step(-1)?;

@@ -88,6 +88,14 @@ pub(crate) struct State {
 }
 
 impl State {
+    /// Fails if there's nothing in it yet that anyone would want to see.
+    pub fn check_content(&self) -> Result<(), ImportError> {
+        match self.main.turn.is_none() && self.totals.turns == 0 {
+            true => Err(ImportError::Empty),
+            false => Ok(()),
+        }
+    }
+
     /// The totals, if there are no more events.
     pub fn sum_up(&self) -> Totals {
         let talks = [&self.main].into_iter().chain(self.agents.values());

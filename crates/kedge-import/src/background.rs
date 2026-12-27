@@ -143,7 +143,7 @@ fn import_all(importer: &Importer, wishes: &Wishes, news: &mut impl FnMut(News))
                 false => ControlFlow::Continue(()),
             }
         };
-        let import = || importer.import_at_leisure(session, &mut watch);
+        let import = || importer.import_if_wanted(session, false, &mut watch);
         // A mistake of ours shouldn't keep all other sessions away.
         let result = catch_unwind(AssertUnwindSafe(import));
         match result {

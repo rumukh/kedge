@@ -205,27 +205,29 @@ impl Importer {
     /// that, this waits for them.
     ///
     /// `watch` is told about ten times per second how far it is, and can stop the import with
-    /// [`ControlFlow::Break`]. Then nothing has changed.
+    /// [`ControlFlow::Break`]. Then nothing has changed. If the user [doesn't
+    /// want](Importer::leave_out) this session, it stops, too.
     pub fn import(
         &self,
         id: SessionId,
         mut watch: impl FnMut(Progress) -> ControlFlow<()>,
     ) -> Result<Imported, ImportError> {
-        let listed = self.known(id)?;
-        let id = SessionId(session_id(&listed.name, 0));
-        let run = self.start_run(id, true, &mut watch)?;
-        self.import_now(id, &listed, &run.run, &mut watch)
+        let imported = self.import_if_wanted(id, true, &mut watch)?;
+        imported.ok_or(ImportError::Stopped)
     }
 
-    /// The same, but only half as fast until somebody waits for it. `None` if the user doesn't want
-    /// this session (any more).
-    pub(crate) fn import_at_leisure(
+    /// If it isn't urgent, it's only half as fast until somebody waits for it. `None` if the user
+    /// doesn't want this session (any more).
+    pub(crate) fn import_if_wanted(
         &self,
         id: SessionId,
+        is_urgent: bool,
         watch: Watch<'_>,
     ) -> Result<Option<Imported>, ImportError> {
         let listed = self.known(id)?;
-        let run = self.start_run(id, false, watch)?;
+        let id = SessionId(session_id(&listed.name, 0));
+        let run = self.start_run(id, is_urgent, watch)?;
+        // The user may have deleted it while this had to wait.
         if lock(&self.0.memory).is_left_out(&listed.name) {
             return Ok(None);
         }
@@ -319,8 +321,9 @@ impl Importer {
 
     /// The user doesn't want this session in Kedge, or wants it back.
     ///
-    /// Has to be called before an imported session is deleted from the store. Otherwise the next
-    /// import would bring it back. If it's being imported right now, that stops.
+    /// Has to be called before a session is deleted from the store. Otherwise the next import would
+    /// bring it back. If it's being imported right now, that stops, but it can be too late for
+    /// that. So delete it in any case.
     pub fn leave_out(&self, id: SessionId, is_left_out: bool) -> Result<(), ImportError> {
         /// An import stops within a fraction of a second, unless it's just being saved.
         const PATIENCE: Duration = Duration::from_secs(10);

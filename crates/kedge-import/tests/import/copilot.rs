@@ -91,6 +91,20 @@ impl Log {
         assert_eq!(self.text(), text);
     }
 
+    /// Starts a new file, which repeats what Copilot still needs of the old one.
+    pub fn rotate(&mut self) {
+        let old = String::from_utf8(self.text()).unwrap();
+        fs::rename(self.file(), self.folder.join("events.1.jsonl")).unwrap();
+        let link = json!({ "previousFile": "events.1.jsonl" });
+        self.add("session.journal_link", link);
+        let needed = ["user.message", "session.start"];
+        let is_needed = |line: &&str| needed.iter().any(|kind| line.contains(kind));
+        for line in old.lines().filter(is_needed) {
+            let line = line.strip_suffix('}').unwrap();
+            self.raw(format!("{line},\"checkpoint\":true}}\n"));
+        }
+    }
+
     pub fn raw(&self, text: impl AsRef<[u8]>) {
         let mut options = OpenOptions::new();
         let mut file: File = options.create(true).append(true).open(self.file()).unwrap();
