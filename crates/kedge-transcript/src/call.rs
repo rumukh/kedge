@@ -11,7 +11,7 @@ use serde_json::{Map, Value};
 use crate::{
     code,
     contents::{Content, Contents},
-    diff,
+    diff::{self, Maker},
     link::Target,
     rich::Rich,
     safe, sentence, words,
@@ -394,7 +394,7 @@ impl Call {
         }
         let diff = details.get("diff").and_then(Value::as_str);
         match diff {
-            Some(diff) => body.add_diff(Section::Diff, diff::read(diff, language)),
+            Some(diff) => body.add_diff(Section::Diff, diff::read(diff, Maker::Unknown, language)),
             None => self.show_input(&arguments, language, Some(&details), &mut body),
         }
         // Otherwise, it would only say again that the file has changed.

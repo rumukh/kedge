@@ -8,7 +8,11 @@ use serde::Deserialize;
 use serde_json::{Map, Value};
 
 use super::{Body, Detail, LONGEST_REASON, Section, Status};
-use crate::{diff, rich::Rich, safe, sentence};
+use crate::{
+    diff::{self, Maker},
+    rich::Rich,
+    safe, sentence,
+};
 
 /// The host adds this to the call as `question`, and it stays there after the answer.
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -110,7 +114,8 @@ impl Privileges {
 
     /// The code of this version, as far as it's known: what's new in it, and the lines around that.
     pub fn code(&self) -> String {
-        let lines = self.diff.iter().flat_map(|diff| diff::lines(diff));
+        let lines = self.diff.iter();
+        let lines = lines.flat_map(|diff| diff::lines(diff, Maker::Host));
         // If one goes on after a lone carriage return, nobody knows what the rest is.
         let is_gone = |line: &&str| line.starts_with('-') && !line.trim_end().contains('\r');
         let lines = lines.filter(|line| !is_gone(line));
@@ -201,6 +206,6 @@ fn show_code(diff: &str, status: Status, is_open: bool, body: &mut Body) {
     body.add(Section::Code, Detail::Toggle { text, is_open });
     if is_open {
         let language = (status != Status::Asks).then_some(Language::TypeScript);
-        body.add_diff(Section::Code, diff::read(diff, language));
+        body.add_diff(Section::Code, diff::read(diff, Maker::Host, language));
     }
 }
