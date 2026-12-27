@@ -5,9 +5,22 @@
 //! servers were taken over because they trusted whoever connected (CVE-2026-22812,
 //! CVE-2026-25253).
 
-use std::{io, path::Path, pin::Pin, task};
+use std::{
+    io,
+    path::Path,
+    pin::Pin,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    task,
+    time::{Duration, Instant},
+};
 
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, BufReader, ReadBuf};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf},
+    time::timeout,
+};
 
 /// The longest message that a host takes, in bytes. Prompts can have several images. A client
 /// has to look before it sends one, because the host doesn't go on listening after a longer one.
@@ -36,13 +49,70 @@ pub async fn connect(pipe: &Path) -> io::Result<Stream> {
 trait Both: AsyncRead + AsyncWrite + Send + Unpin {}
 impl<T: AsyncRead + AsyncWrite + Send + Unpin> Both for T {}
 
-pub struct Stream(Box<dyn Both>);
+pub struct Stream {
+    both: Box<dyn Both>,
+    arrivals: Traffic,
+}
 
 impl Stream {
     /// Anything that carries bytes both ways.
     pub fn new(stream: impl AsyncRead + AsyncWrite + Send + Unpin + 'static) -> Stream {
-        Stream(Box::new(stream))
+        Stream {
+            both: Box::new(stream),
+            arrivals: Traffic::default(),
+        }
     }
+
+    /// When the other side has said something.
+    pub fn arrivals(&self) -> Traffic {
+        self.arrivals.clone()
+    }
+}
+
+/// When bytes have last moved. A long message over a slow line takes a while, and that doesn't mean
+/// that nobody is there.
+#[derive(Clone, Debug)]
+pub struct Traffic(Arc<(Instant, AtomicU64)>);
+
+impl Default for Traffic {
+    fn default() -> Self {
+        Self(Arc::new((Instant::now(), AtomicU64::new(0))))
+    }
+}
+
+impl Traffic {
+    pub fn note(&self) {
+        let (start, last) = &*self.0;
+        let millis = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+        last.store(millis, Ordering::Relaxed);
+    }
+
+    /// If nothing has moved yet, it's the start of the connection.
+    pub fn last(&self) -> Instant {
+        let (start, last) = &*self.0;
+        *start + Duration::from_millis(last.load(Ordering::Relaxed))
+    }
+}
+
+/// How much goes out in one piece, in bytes. Even a very slow line takes that within seconds.
+const PIECE: usize = 16 * 1024;
+
+/// Writes a message, however long it takes. It only fails if nothing moves for `patience`. `moved`
+/// gets to know about each piece.
+pub async fn write_all(
+    to: &mut (impl AsyncWrite + Unpin),
+    message: &[u8],
+    patience: Duration,
+    mut moved: impl FnMut(usize),
+) -> io::Result<()> {
+    let stuck = |_| io::Error::new(io::ErrorKind::TimedOut, "the other side takes nothing");
+    for piece in message.chunks(PIECE) {
+        timeout(patience, to.write_all(piece))
+            .await
+            .map_err(stuck)??;
+        moved(piece.len());
+    }
+    Ok(())
 }
 
 impl AsyncRead for Stream {
@@ -51,7 +121,12 @@ impl AsyncRead for Stream {
         cx: &mut task::Context<'_>,
         buffer: &mut ReadBuf<'_>,
     ) -> task::Poll<io::Result<()>> {
-        Pin::new(&mut self.0).poll_read(cx, buffer)
+        let before = buffer.filled().len();
+        let read = Pin::new(&mut self.both).poll_read(cx, buffer);
+        if buffer.filled().len() > before {
+            self.arrivals.note();
+        }
+        read
     }
 }
 
@@ -61,21 +136,21 @@ impl AsyncWrite for Stream {
         cx: &mut task::Context<'_>,
         bytes: &[u8],
     ) -> task::Poll<io::Result<usize>> {
-        Pin::new(&mut self.0).poll_write(cx, bytes)
+        Pin::new(&mut self.both).poll_write(cx, bytes)
     }
 
     fn poll_flush(
         mut self: Pin<&mut Self>,
         cx: &mut task::Context<'_>,
     ) -> task::Poll<io::Result<()>> {
-        Pin::new(&mut self.0).poll_flush(cx)
+        Pin::new(&mut self.both).poll_flush(cx)
     }
 
     fn poll_shutdown(
         mut self: Pin<&mut Self>,
         cx: &mut task::Context<'_>,
     ) -> task::Poll<io::Result<()>> {
-        Pin::new(&mut self.0).poll_shutdown(cx)
+        Pin::new(&mut self.both).poll_shutdown(cx)
     }
 }
 

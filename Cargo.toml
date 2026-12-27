@@ -30,6 +30,8 @@ ahp = "1.1"
 ahp-types = "1.1"
 anstream = "1"
 async-trait = "0.1"
+# The cryptography below rustls. The same as in reqwest, so that there's only one.
+aws-lc-rs = { version = "1.20", default-features = false, features = ["aws-lc-sys"] }
 base64 = "0.23"
 bytes = "1"
 clap = { version = "4.6", features = ["derive"] }
@@ -42,6 +44,7 @@ portable-pty = "0.9"
 reqwest = { version = "0.13", default-features = false }
 rusqlite = { version = "0.44", features = ["backup", "bundled"] }
 rustix = { version = "1", default-features = false, features = ["std"] }
+rustls = { version = "0.23.49", default-features = false, features = ["aws-lc-rs", "prefer-post-quantum", "std"] }
 # Without `buffer-redux`, what is typed before the next line starts gets lost on Unix.
 rustyline = { version = "19", default-features = false, features = ["buffer-redux", "with-file-history"] }
 serde = { version = "1", features = ["derive", "rc"] }
@@ -53,6 +56,7 @@ tar = { version = "0.4", default-features = false }
 tempfile = "3"
 thiserror = "2"
 tokio = "1"
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws-lc-rs"] }
 tokio-tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
 tokio-util = "0.7"
 tracing = "0.1"
