@@ -7,7 +7,7 @@ use ahp_types::{
     },
     state::{
         Message, ModelSelection, PendingMessageKind, ResponsePart, SessionActiveClient,
-        ToolCallCancellationReason, ToolCallConfirmationReason, ToolCallState, TurnState,
+        ToolCallCancellationReason, ToolCallConfirmationReason, ToolCallState, Turn, TurnState,
     },
 };
 use kedge_core::{
@@ -174,9 +174,7 @@ impl Open {
             StateAction::ChatToolCallConfirmed(answer) => return self.decide(answer),
             StateAction::ChatTurnCancelled(stop) => return self.stop(&stop.turn_id),
             StateAction::ChatTurnResume(resume) => {
-                // A client that has lost its connection asks again.
-                let is_running = self.chat.active_turn.as_ref();
-                if is_running.is_some_and(|turn| turn.id == resume.turn_id) {
+                if self.was_resumed(&resume.turn_id) {
                     return Ok(Accepted::Already);
                 }
                 let turn = names::prompt_id(&resume.turn_id);
@@ -216,6 +214,18 @@ impl Open {
             self.stopping = None;
         }
         taken
+    }
+
+    /// Whether a failed turn goes on, or has come to a better end by now. A client that has lost
+    /// its connection asks again.
+    fn was_resumed(&self, turn_id: &str) -> bool {
+        let running = self.chat.active_turn.as_ref();
+        let last = self.chat.turns.last().filter(|turn| turn.id == turn_id);
+        let had_failed = |turn: &Turn| {
+            let mut parts = turn.response_parts.iter();
+            turn.state != TurnState::Error && parts.any(|it| matches!(it, ResponsePart::Error(_)))
+        };
+        running.is_some_and(|turn| turn.id == turn_id) || last.is_some_and(had_failed)
     }
 
     // Prompts.

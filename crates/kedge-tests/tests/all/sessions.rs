@@ -2,7 +2,7 @@
 
 use ahp_types::{
     actions::{ChatPendingMessageRemovedAction, ChatQueuedMessagesReorderedAction, StateAction},
-    state::{PendingMessageKind, ToolCallState, TurnState},
+    state::{PendingMessageKind, ToolCallState, Turn, TurnState},
 };
 use kedge_link::client::Event;
 use kedge_tests::script::{Step, call, prompt, say};
@@ -384,17 +384,21 @@ async fn a_failed_turn_can_be_resumed() {
 
     let resume = json!({ "type": "chat/turnResume", "turnId": "t" });
     let resume: StateAction = serde_json::from_value(resume).unwrap();
-    client.client.dispatch(&talk.chat, &resume).await.unwrap();
+    let first = client.client.dispatch(&talk.chat, &resume).await.unwrap();
+    // A client asks again if it has missed the answer, and by then it may be over.
+    let again = client.client.dispatch(&talk.chat, &resume).await.unwrap();
+    let is_fine = |turn: &Turn| turn.state == TurnState::Complete && text(turn) == "Fine.";
     client
-        .until("the turn to go on", |it| it.chat(&talk).active_turn.clone())
+        .until("a better end", |it| {
+            it.chat(&talk)
+                .turns
+                .last()
+                .filter(|it| is_fine(it))
+                .cloned()
+        })
         .await;
-    let again = client.client.dispatch(&talk.chat, &resume).await;
-    // It may have come to its end by now.
-    assert!(again.is_ok_and(|again| again.already) || client.chat(&talk).active_turn.is_none());
-    let turn = client.end_of(&talk, "t").await;
-    assert_eq!(
-        (turn.state, text(&turn)),
-        (TurnState::Complete, "Fine.".into())
-    );
+    let at_last = client.client.dispatch(&talk.chat, &resume).await.unwrap();
+    let already = [first, again, at_last].map(|it| it.already);
+    assert_eq!(already, [false, true, true]);
     assert_eq!(rig.ledger()["once"], (1, 1), "nothing ran again");
 }

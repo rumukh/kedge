@@ -136,11 +136,11 @@ Each stretch begins with a system prompt: how to work, where the agent is, the i
 
 - `edit` replaces text that must match exactly once. `edit` and `write` replace the file in one step.
 - `shell` runs each command in a new process: PowerShell on Windows, bash everywhere else. The folder and the environment variables carry over to the next command. The model gets a limited part of the output, and a file gets all of it.
-- When a command ends or is stopped, so is everything it started, even if Kedge itself is killed. Windows uses Job Objects for this, and Linux a small guardian process. Out of reach is what other services start on request, such as scheduled tasks, containers and WSL.
-- PowerShell takes about half a second to start, so two of them are kept ready while an agent works. Each still runs only one command.
+- When a command ends or is stopped, so is everything it started, even if Kedge itself is killed. Windows uses Job Objects for this, and Linux a small guardian process. Out of reach is what other services start on request, such as scheduled tasks, containers and WSL. On macOS, a process that leaves the group of its command gets away, too.
+- PowerShell takes about half a second to start, and several seconds on a busy PC. So two of them are kept ready while an agent works, and one that a command waits for goes ahead of other programs. Each still runs only one command.
 - Kedge also loads `AGENTS.md`, user instructions and skills. Skill contents are read only when needed.
 
-**Irreversible commands.** In a trusted folder everything runs without asking, except for what can't be undone: force-pushes, deletes outside the project, publishing and deploying, deleting things on servers, and changes to Kedge's own permissions. The check takes a command apart like its shell would, and follows it with its folder and variables through pipes, loops and nested shells. What only running the command would tell doesn't lead to a question. Neither do temporary folders, nor replacing a file outside the project that's less than a day old, because that's mostly the agent's own work. Of 25,647 commands that agents had really run, 1.3% would have led to a question.
+**Irreversible commands.** In a trusted folder everything runs without asking, except for what can't be undone: force-pushes, deletes outside the project, publishing and deploying, deleting things on servers, and changes to Kedge's own permissions or to the user's instructions and skills. The check takes a command apart like its shell would, and follows it with its folder and variables through pipes, loops, functions and nested shells. What only running the command would tell doesn't lead to a question. Neither do temporary folders, nor replacing a file outside the project that's less than a day old, because that's mostly the agent's own work. Of 25,647 commands that agents had really run, 1.3% would have led to a question.
 
 In other folders, everything except reading needs approval.
 
@@ -177,6 +177,11 @@ Extension hooks can add to a request but never rewrite what was already sent.
 - **Host and clients compute the same state,** because both apply the same actions with AHP's own reducers. Turns from the disk are built by the same rules, and a test compares both with random conversations.
 - **Only the newest turn stays in memory.** Clients get as many turns as they ask for, and older ones in pages. Outputs of more than 2 KB are only sent when somebody wants to see them.
 - **After a lost connection** a client gets what it has missed. If that's too much, or if the host was restarted, it gets fresh states instead. Requests without an answer are sent again, and the host does each of them once.
+- **One queue for each client** keeps everything in the order in which it happened. A state that's still being written has its place in there, and what's newer waits behind it.
+- **If the disk refuses to save,** the agent keeps what it couldn't save and does nothing that follows from it. Whoever has asked for it waits, and hears after ten seconds that it still counts. Only stopping works at once.
+- **Instructions and skills** are read when a session opens, before its first prompt, after each start of a turn and when the user trusts a folder. Clients see which ones count.
+- **Agents can use `kedge`,** but they can't approve, trust or sign in with it. Their commands have the variable `KEDGE_AGENT`, and `kedge` looks at it. That stops accidents and misled agents, but not a program that removes it.
+- **The host doesn't run as administrator** on Windows, unless `settings.json` says so. Otherwise the agents of all sessions could change the whole system from then on, only because somebody has started `kedge` in the wrong terminal once.
 - **When the host ends,** running commands have 28 seconds to stop. The agents go on when it starts again.
 - **Who can connect** and what Kedge adds to AHP is in [ahp.md](ahp.md).
 

@@ -15,7 +15,7 @@ use kedge_core::{
 };
 use kedge_instructions::{Situation, SystemPrompt, UserFolders};
 use kedge_link::{
-    extension::{Identity, SignIn},
+    extension::{HostState, Identity, SignIn},
     files,
 };
 use kedge_store::Store;
@@ -106,11 +106,13 @@ impl Host {
         let first = crate::session::now().0 * 1000;
         Ok(Self {
             root: Root::new(&memory.models, sessions),
-            about: About::new(
-                identity.clone(),
-                show_folders(&memory.trusted_folders),
-                next_model(&memory).as_ref().map(models::selection),
-            ),
+            about: About::new(HostState {
+                identity: identity.clone(),
+                sign_in: SignIn::Unknown,
+                trusted_folders: show_folders(&memory.trusted_folders),
+                model: next_model(&memory).as_ref().map(models::selection),
+                preparing: preparing(&memory, parts.first_use),
+            }),
             identity,
             hub: Arc::new(Hub::new(first, stop.clone())),
             store,
@@ -222,12 +224,9 @@ impl Host {
         let mut retry = FIRST_RETRY;
         loop {
             let asked = self.models_wanted().asked;
-            if self.remembered.get().models.is_empty() {
-                let first_use = Some(self.first_use.to_owned());
-                self.about.set_preparing(&self.hub, first_use);
-            }
+            let preparing = preparing(&self.remembered.get(), self.first_use);
+            self.about.set_preparing(&self.hub, preparing);
             let answer = self.models.models().await;
-            self.about.set_preparing(&self.hub, None);
             let (problem, pause) = match answer {
                 Ok(models) => {
                     retry = FIRST_RETRY;
@@ -249,7 +248,9 @@ impl Host {
                 Err(error) => {
                     tracing::warn!(%error, "couldn't get the list of models");
                     if error.kind == ModelErrorKind::SignInNeeded {
-                        self.sign_in_has_ended(&error.message);
+                        if self.about.get().sign_in != SignIn::Unknown {
+                            self.sign_in_has_ended(&error.message);
+                        }
                         ("Sign in to get them.".into(), MODELS_EVERY)
                     } else {
                         let pause = retry;
@@ -258,11 +259,14 @@ impl Host {
                     }
                 }
             };
+            self.about.set_preparing(&self.hub, None);
             {
                 let mut wanted = self.models_wanted();
                 wanted.answered = asked;
                 wanted.problem = problem;
             }
+            // Only now, because both need GitHub's runtime, and the models are more urgent.
+            self.find_account().await;
             tokio::select! {
                 () = tokio::time::sleep(pause) => {}
                 () = self.ask_for_models.notified() => {}
@@ -313,11 +317,15 @@ impl Host {
 
     // Signing in.
 
-    pub async fn find_account(self: Arc<Self>) {
-        let sign_in = self.ask_who_is_signed_in().await;
-        // The user may have been faster.
-        if self.about.get().sign_in == SignIn::Unknown {
-            self.about.set_sign_in(&self.hub, sign_in);
+    /// Finds out who's signed in, unless that's known.
+    async fn find_account(&self) {
+        let is_unknown = || self.about.get().sign_in == SignIn::Unknown;
+        if is_unknown() {
+            let sign_in = self.ask_who_is_signed_in().await;
+            // The user may have been faster.
+            if is_unknown() {
+                self.about.set_sign_in(&self.hub, sign_in);
+            }
         }
     }
 
@@ -408,8 +416,8 @@ impl Host {
 
     /// The server has just accepted our credentials, wherever they come from.
     async fn is_signed_in_after_all(&self) {
-        let is_known = matches!(self.about.get().sign_in, SignIn::SignedIn { .. });
-        if !is_known && !self.is_signing_in() {
+        let is_wrong = matches!(self.about.get().sign_in, SignIn::SignedOut { .. });
+        if is_wrong && !self.is_signing_in() {
             self.show_who_is_signed_in().await;
         }
     }
@@ -421,6 +429,11 @@ impl Host {
             self.about.set_sign_in(&self.hub, sign_in);
         }
     }
+}
+
+/// What the user should know while the host doesn't know any models.
+fn preparing(memory: &Memory, first_use: &str) -> Option<String> {
+    memory.models.is_empty().then(|| first_use.to_owned())
 }
 
 fn not_saved(error: std::io::Error) -> Fault {

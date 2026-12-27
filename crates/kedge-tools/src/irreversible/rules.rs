@@ -2,8 +2,8 @@
 //!
 //! A pattern lists what has to follow the program: words in this order, and options anywhere.
 //! `x*` stands for any word that starts like this, `*x` for one that ends like this, `...` for any
-//! number of words, and `!-x` for an option that must not be there. Alternatives have `|` in
-//! between.
+//! number of words, and `!x` for an option or a word that must not be there. Alternatives have `|`
+//! in between. `@x` in front of the pattern stands for a script with that name.
 
 use super::programs::{find_option, is_option};
 
@@ -17,6 +17,8 @@ struct Group {
     rules: &'static [(&'static str, &'static str)],
 }
 
+const DATABASE: &str = "deletes everything in the database";
+
 const GROUPS: &[Group] = &[
     Group {
         does: "publishes something, and that can't be taken back",
@@ -26,15 +28,19 @@ const GROUPS: &[Group] = &[
             ("npm pnpm bun", "publish"),
             ("yarn", "publish | ... npm publish"),
             ("lerna changeset changesets jsr deno", "publish"),
-            ("nx", "release publish | release !--skip-publish"),
+            (
+                "nx",
+                "release publish | release !--skip-publish !version !changelog !plan !plan:check",
+            ),
             ("semantic-release release-it np", ""),
-            ("goreleaser", "release !--snapshot !--skip"),
+            ("goreleaser", "release !--snapshot !--skip=publish"),
             ("release-plz", "release"),
             ("cargo", "publish | release --execute | release -x"),
             ("poetry uv flit hatch pdm maturin", "publish | upload"),
             ("twine", "upload"),
             ("setup.py", "... upload"),
             ("gem", "push"),
+            ("rake", "release"),
             ("dotnet", "nuget push"),
             ("nuget choco", "push"),
             (
@@ -45,6 +51,7 @@ const GROUPS: &[Group] = &[
                 "docker podman nerdctl",
                 "build --push | buildx build --push | buildx bake --push",
             ),
+            ("docker-compose podman-compose", "push"),
             ("crane regctl oras helm", "push"),
             (
                 "mvn mvnw",
@@ -56,7 +63,7 @@ const GROUPS: &[Group] = &[
             ),
             (
                 "gradle gradlew",
-                "... publishPlugin* | ... publishToSonatype",
+                "... publishPlugin* | ... publishToSonatype | ... publish*MavenCentral*",
             ),
             ("vsce ovsx", "publish"),
             ("pod", "trunk push"),
@@ -86,16 +93,11 @@ const GROUPS: &[Group] = &[
                 "run publish* | run release | run release:*",
             ),
             ("pnpm yarn bun", "publish:* | release | release:*"),
-            ("make just task rake", "publish* | ... publish"),
+            ("make just task rake", "... publish*"),
+            ("mise", "run publish* | run release"),
             ("gh", "workflow run publish* | workflow run release*"),
-            (
-                "publish.sh publish.ps1 publish.py publish.js publish.mjs",
-                "",
-            ),
-            (
-                "release.sh release.ps1 release.py release.js release.mjs",
-                "",
-            ),
+            // Not `publish-assets.mjs`: such scripts often only copy something to another folder.
+            ("@publish @release", ""),
         ],
     },
     Group {
@@ -103,7 +105,7 @@ const GROUPS: &[Group] = &[
         is_remote: true,
         is_guess: false,
         rules: &[
-            ("vercel now", "... --prod"),
+            ("vercel now", "... --prod !build"),
             ("netlify", "deploy --prod | deploy -p"),
             (
                 "firebase wrangler fly flyctl eb serverless sls sam cdk azd",
@@ -129,9 +131,10 @@ const GROUPS: &[Group] = &[
         rules: &[
             ("npm pnpm yarn bun", "run deploy*"),
             ("pnpm yarn bun", "deploy:*"),
-            ("make just task rake", "deploy*"),
+            ("make just task rake", "... deploy*"),
+            ("mise", "run deploy*"),
             ("gh", "workflow run deploy*"),
-            ("deploy.sh deploy.ps1 deploy.py deploy.js deploy.mjs", ""),
+            ("@deploy*", ""),
         ],
     },
     Group {
@@ -143,6 +146,8 @@ const GROUPS: &[Group] = &[
                 "terraform tofu terragrunt",
                 "... apply -auto-approve | ... apply --auto-approve",
             ),
+            // With a plan it doesn't ask either.
+            ("terraform tofu terragrunt", "... apply *"),
             ("pulumi", "up --yes | up -y"),
         ],
     },
@@ -211,7 +216,7 @@ const GROUPS: &[Group] = &[
             ("heroku", "*:destroy | *:reset | *:remove | *:delete"),
             ("vercel", "remove | rm | ... rm"),
             ("netlify", "*:delete"),
-            ("firebase", "*:delete | *:destroy"),
+            ("firebase", "*:delete | *:destroy | *:remove"),
             ("wrangler", "... delete"),
             ("railway", "down | ... delete"),
             ("supabase", "... delete | db reset --linked"),
@@ -232,7 +237,7 @@ const GROUPS: &[Group] = &[
         ],
     },
     Group {
-        does: "deletes everything in the database",
+        does: DATABASE,
         is_remote: false,
         is_guess: false,
         rules: &[
@@ -245,10 +250,10 @@ const GROUPS: &[Group] = &[
                 "db:drop | db:reset | db:purge | db:migrate:reset",
             ),
             (
-                "php",
-                "artisan migrate:fresh | artisan migrate:reset | artisan db:wipe",
+                "artisan",
+                "migrate:fresh | migrate:reset | migrate:refresh | db:wipe",
             ),
-            ("python", "manage.py flush | manage.py reset_db"),
+            ("manage.py django-admin", "flush | reset_db"),
             ("sequelize sequelize-cli", "db:drop"),
             ("typeorm", "schema:drop"),
             ("dotnet", "ef database drop"),
@@ -265,8 +270,13 @@ const GROUPS: &[Group] = &[
                 "docker podman nerdctl",
                 "volume rm | volume prune | system prune --volumes",
             ),
+            (
+                "docker podman nerdctl",
+                "compose down -v | compose down --volumes",
+            ),
+            ("docker-compose podman-compose", "down -v | down --volumes"),
             ("mkfs* wipefs diskpart", ""),
-            ("fdisk sfdisk sgdisk parted", "!-l !-p !--list"),
+            ("fdisk sfdisk sgdisk parted", "!-l !-p !--list !print"),
             (
                 "format-volume clear-disk initialize-disk remove-partition clear-recyclebin",
                 "",
@@ -276,7 +286,8 @@ const GROUPS: &[Group] = &[
             ("remove-itemproperty remove-vm", ""),
             ("crontab", "-r"),
             ("userdel deluser groupdel remove-localuser", ""),
-            ("schtasks net", "/delete"),
+            ("schtasks", "/delete"),
+            ("net", "user /delete | localgroup /delete | share /delete"),
             ("sc", "delete"),
             ("unregister-scheduledtask remove-service", ""),
         ],
@@ -317,14 +328,25 @@ const VALUES: &[(&str, &str)] = &[
     ),
     ("gh glab", "-R --repo --hostname"),
     (
-        "npm pnpm yarn bun",
-        "--prefix -C --dir --cwd -w --workspace --filter -F --registry --tag",
+        "npm",
+        "--prefix -C -w --workspace --registry --tag --userconfig --otp",
+    ),
+    (
+        "pnpm yarn bun",
+        "--prefix -C --dir --cwd --filter -F --registry --tag --otp",
     ),
     ("cargo", "-C -Z --config --color --manifest-path"),
     (
-        "docker podman nerdctl",
-        "-c --context -H --host --config -l --log-level",
+        "docker podman nerdctl docker-compose podman-compose",
+        "-c --context -H --host --config -l --log-level -f --file -p --project-name --profile \
+         --env-file --project-directory",
     ),
+    (
+        "terraform tofu terragrunt",
+        "-chdir -var -var-file -target -replace -state -state-out -backup -lock-timeout \
+         -parallelism",
+    ),
+    ("rsync", RSYNC_VALUES),
     (
         "kubectl oc",
         "-n --namespace --context --kubeconfig --cluster --user --token -s --server",
@@ -336,8 +358,9 @@ const VALUES: &[(&str, &str)] = &[
     ),
     ("gcloud", "--project --account --configuration --format"),
     ("az", "--subscription --output -o"),
-    ("make", "-C -f -j --directory --file"),
-    ("just task", "-d -f --justfile --working-directory --dir"),
+    ("make", "-C -f -I -o -W --directory --file --makefile"),
+    ("just", "-d -f --justfile --working-directory"),
+    ("task", "-d -t --dir --taskfile"),
     ("mvn mvnw", "-f -pl -P -s"),
     ("gradle gradlew", "-p -b --project-dir"),
     ("redis-cli", "-h -p -a -n -u --user --pass"),
@@ -349,21 +372,34 @@ const VALUES: &[(&str, &str)] = &[
     ),
 ];
 
+pub const RSYNC_VALUES: &str = "-e -f -M --rsh --exclude --include --filter --exclude-from \
+     --include-from --files-from --log-file --partial-dir --backup-dir --max-delete --bwlimit";
+
 /// Returns what a program does that can't be undone, and the part of its arguments that says so.
-pub fn look_up(program: &str, arguments: &[String]) -> Option<(String, &'static str)> {
+/// `variable` knows the environment variables.
+pub fn look_up(
+    program: &str,
+    arguments: &[String],
+    variable: &dyn Fn(&str) -> Option<String>,
+) -> Option<(String, &'static str)> {
     let words = words(program, arguments);
-    let is_harmless = concerns_only_this_computer(arguments);
+    let is_harmless = concerns_only_this_computer(program, arguments);
     for group in GROUPS {
         if group.is_remote && is_harmless {
             continue;
         }
         for (programs, patterns) in group.rules {
-            if !programs.split(' ').any(|name| fits(program, name)) {
+            let is_it = |name: &str| match name.strip_prefix('@') {
+                Some(name) => is_script(program, name),
+                None => fits(program, name),
+            };
+            if !programs.split(' ').any(is_it) {
                 continue;
             }
             for pattern in patterns.split('|') {
                 if let Some(culprit) = matches(pattern, &words, arguments)
-                    && !(group.is_guess && is_for_practice(&culprit))
+                    && !(group.is_guess && (is_for_practice(&culprit) || is_for_practice(program)))
+                    && !(group.does == DATABASE && is_for_tests(arguments, variable))
                 {
                     return Some((culprit, group.does));
                 }
@@ -372,14 +408,14 @@ pub fn look_up(program: &str, arguments: &[String]) -> Option<(String, &'static 
     }
     match program {
         "git" => force_push(&words, arguments),
-        "gh" => {
+        "gh" | "glab" => {
             let is_mutation = |argument: &String| {
                 let argument = argument.to_lowercase();
                 argument.contains("mutation") && argument.contains("delete")
             };
             let deletes = words.first() == Some(&"api")
                 && (sends_delete(arguments) || arguments.iter().any(is_mutation));
-            deletes.then(|| ("api".into(), "deletes something on GitHub"))
+            deletes.then(|| ("api".into(), "deletes something on a server"))
         }
         "curl" | "wget" | "http" | "https" | "xh" | "invoke-restmethod" | "invoke-webrequest" => {
             // Without an address, nobody knows where it goes.
@@ -405,53 +441,111 @@ pub fn look_up(program: &str, arguments: &[String]) -> Option<(String, &'static 
             Some(((*drive).into(), "deletes everything on that drive"))
         }
         _ => {
-            let culprit = drops_data(program, &words, arguments)?;
+            let culprit = drops_data(program, &words, arguments, variable)?;
             Some((culprit, "deletes data from a database"))
         }
     }
 }
 
 /// Whether it only says what it would do.
-pub fn is_only_a_test(arguments: &[String]) -> bool {
-    arguments.iter().any(|argument| {
-        let argument = argument.to_lowercase();
-        match argument.split_once(['=', ':']) {
-            Some(("--dry-run", value)) => !["false", "none", "0"].contains(&value),
-            Some(("-whatif", value)) => value == "true",
-            _ => [
-                "--dry-run",
-                "--dryrun",
-                "--dry",
-                "--what-if",
-                "-whatif",
-                "--help",
-                "--simulate",
-            ]
-            .contains(&&*argument),
-        }
-    })
+pub fn is_only_a_test(program: &str, arguments: &[String]) -> bool {
+    let has = |short: &str| {
+        arguments.iter().any(|argument| {
+            let letters = argument.strip_prefix('-').unwrap_or_default();
+            !letters.starts_with('-') && letters.contains(short)
+        })
+    };
+    let is_shorthand = match program {
+        "rsync" | "make" => has("n"),
+        "robocopy" => arguments.iter().any(|it| it.eq_ignore_ascii_case("/l")),
+        _ => false,
+    };
+    is_shorthand
+        || arguments.iter().any(|argument| {
+            let argument = argument.to_lowercase();
+            match argument.split_once(['=', ':']) {
+                Some(("--dry-run", value)) => !["false", "none", "0"].contains(&value),
+                Some(("-whatif", value)) => value == "true",
+                _ => [
+                    "--dry-run",
+                    "--dryrun",
+                    "--dry",
+                    "--what-if",
+                    "-whatif",
+                    "--help",
+                    "--simulate",
+                    "--just-print",
+                ]
+                .contains(&&*argument),
+            }
+        })
 }
 
 /// Whether a server on this computer is meant.
-fn concerns_only_this_computer(arguments: &[String]) -> bool {
-    arguments.iter().any(|argument| {
-        [
-            "localhost",
-            "127.0.0.1",
-            "[::1]",
-            "0.0.0.0",
-            "docker-desktop",
-            "minikube",
-            "kind-",
-        ]
-        .iter()
-        .any(|local| argument.contains(local))
+fn concerns_only_this_computer(program: &str, arguments: &[String]) -> bool {
+    let is_kubernetes = ["kubectl", "oc", "helm"].contains(&program);
+    // Those with a space in them are texts.
+    let mut arguments = arguments.iter().filter(|argument| !argument.contains(' '));
+    arguments.any(|argument| {
+        let mut parts = argument.split(['/', ':', '@', '=', ',', '\\']);
+        argument.contains("[::1]")
+            || parts.any(|part| {
+                ["localhost", "127.0.0.1", "0.0.0.0", "(localdb)"].contains(&&*part.to_lowercase())
+                    || is_kubernetes
+                        && (["docker-desktop", "minikube", "rancher-desktop", "orbstack"]
+                            .contains(&part)
+                            || part.starts_with("kind-")
+                            || part.starts_with("k3d-"))
+            })
     })
 }
 
 fn is_for_practice(name: &str) -> bool {
     let mut parts = name.split([' ', ':', '-', '_', '.']);
-    parts.any(|part| ["local", "dry", "test", "check"].contains(&part))
+    parts.any(|part| ["local", "dry", "test", "check", "preview"].contains(&part))
+}
+
+/// Whether the database is only there for tests: `RAILS_ENV=test`, `--env=testing`, `-d app_test`.
+fn is_for_tests(arguments: &[String], variable: &dyn Fn(&str) -> Option<String>) -> bool {
+    const NAMES: [&str; 8] = [
+        "RAILS_ENV",
+        "RACK_ENV",
+        "MIX_ENV",
+        "NODE_ENV",
+        "APP_ENV",
+        "DJANGO_SETTINGS_MODULE",
+        "DATABASE_URL",
+        "PGDATABASE",
+    ];
+    let mut arguments = arguments.iter().filter(|argument| !argument.contains(' '));
+    arguments.any(|argument| says_test(argument))
+        || NAMES
+            .iter()
+            .any(|name| variable(name).is_some_and(|value| says_test(&value)))
+}
+
+/// `app_test`, `testing` or `test1`, but not `latest`.
+fn says_test(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    let mut parts = lower.split(|char: char| !char.is_alphanumeric());
+    parts.any(|part| part.starts_with("test") || ["tmp", "temp"].contains(&part))
+}
+
+/// Whether a program is a script with that name, such as `deploy.sh` for `deploy`. With a star,
+/// `deploy-all.sh` fits as well.
+fn is_script(program: &str, name: &str) -> bool {
+    const ENDS: [&str; 14] = [
+        "", "sh", "bash", "ps1", "py", "js", "mjs", "cjs", "ts", "mts", "rb", "pl", "bat", "cmd",
+    ];
+    let (given, end) = program.rsplit_once('.').unwrap_or((program, ""));
+    let (name, may_go_on) = match name.strip_suffix('*') {
+        Some(name) => (name, !end.is_empty()),
+        None => (name, false),
+    };
+    ENDS.contains(&end)
+        && given
+            .strip_prefix(name)
+            .is_some_and(|rest| rest.is_empty() || may_go_on && rest.starts_with(['-', '_']))
 }
 
 /// The arguments without options and their values.
@@ -461,10 +555,13 @@ pub fn words<'a>(program: &str, arguments: &'a [String]) -> Vec<&'a str> {
         .find(|(programs, _)| programs.split(' ').any(|name| name == program))
         .map_or("", |(_, options)| options);
     let mut words = Vec::new();
-    let mut arguments = arguments.iter();
+    let mut arguments = arguments.iter().peekable();
     while let Some(argument) = arguments.next() {
-        if values.split(' ').any(|option| option == argument) {
+        if values.split_whitespace().any(|option| option == argument) {
             arguments.next();
+        } else if program == "make" && argument == "-j" {
+            // The number may be missing.
+            arguments.next_if(|next| next.parse::<u32>().is_ok());
         } else if !is_option(argument) && !(program == "cargo" && argument.starts_with('+')) {
             words.push(argument.as_str());
         }
@@ -474,15 +571,21 @@ pub fn words<'a>(program: &str, arguments: &'a [String]) -> Vec<&'a str> {
 
 /// Whether a word is what a pattern asks for. Upper and lower case don't matter.
 fn fits(word: &str, wanted: &str) -> bool {
-    let (part, wanted) = if let Some(end) = wanted.strip_prefix('*') {
-        let start = word.len().checked_sub(end.len());
-        (start.and_then(|start| word.get(start..)), end)
-    } else if let Some(start) = wanted.strip_suffix('*') {
-        (word.get(..start.len()), start)
-    } else {
-        (Some(word), wanted)
+    let mut parts = wanted.split('*');
+    let start = parts.next().unwrap_or_default();
+    let Some(end) = parts.next_back() else {
+        return word.eq_ignore_ascii_case(wanted);
     };
-    part.is_some_and(|part| part.eq_ignore_ascii_case(wanted))
+    let rest = |word: &str| -> Option<()> {
+        let is_start = word.get(..start.len())?.eq_ignore_ascii_case(start);
+        let mut rest = word.get(start.len()..)?.to_lowercase();
+        for part in parts {
+            let at = rest.find(&part.to_lowercase())?;
+            rest.drain(..at + part.len());
+        }
+        (is_start && rest.ends_with(&end.to_lowercase())).then_some(())
+    };
+    rest(word).is_some()
 }
 
 /// Returns the part of the arguments that the pattern is about.
@@ -492,7 +595,9 @@ fn matches(pattern: &str, words: &[&str], arguments: &[String]) -> Option<String
     let mut skips = false;
     for token in pattern.split_whitespace() {
         if let Some(option) = token.strip_prefix('!') {
-            if find_option(arguments, option).is_some() {
+            // `--draft=false` is as good as nothing.
+            let found = find_option(arguments, option);
+            if found.is_some_and(|found| !found.ends_with("=false")) {
                 return None;
             }
         } else if token == "..." {
@@ -577,21 +682,22 @@ fn sends_delete(arguments: &[String]) -> bool {
 
 /// Whether a program deletes a whole database, or anything in one that's on another computer.
 /// Those for tests don't count.
-fn drops_data(program: &str, words: &[&str], arguments: &[String]) -> Option<String> {
-    let is_elsewhere = !concerns_only_this_computer(arguments)
+fn drops_data(
+    program: &str,
+    words: &[&str],
+    arguments: &[String],
+    variable: &dyn Fn(&str) -> Option<String>,
+) -> Option<String> {
+    let is_for_tests = is_for_tests(arguments, variable);
+    let is_elsewhere = !concerns_only_this_computer(program, arguments)
         && (arguments.iter().any(|argument| argument.contains("://"))
             || ["-h", "--host", "-S", "-ServerInstance"]
                 .iter()
                 .any(|option| find_option(arguments, option).is_some()));
-    let is_test = |text: &str| {
-        ["test", "tmp", "temp"]
-            .iter()
-            .any(|part| text.contains(part))
-    };
     match program {
         "dropdb" => words
             .first()
-            .filter(|name| !is_test(name))
+            .filter(|name| !says_test(name))
             .map(ToString::to_string),
         "mysqladmin" if words.contains(&"drop") => Some("drop".into()),
         "redis-cli" if is_elsewhere => {
@@ -608,7 +714,9 @@ fn drops_data(program: &str, words: &[&str], arguments: &[String]) -> Option<Str
                 .enumerate()
                 .find(|(at, pair)| match **pair {
                     ["drop", "database" | "schema"] => {
-                        is_elsewhere || !words[at + 2..].iter().take(3).any(|name| is_test(name))
+                        is_elsewhere
+                            || !is_for_tests
+                                && !words[at + 2..].iter().take(3).any(|name| says_test(name))
                     }
                     ["drop", "table" | "owned"] | ["truncate", _] | ["delete", "from"] => {
                         is_elsewhere

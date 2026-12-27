@@ -3,6 +3,7 @@
 use std::{
     io::{Read, Write},
     num::NonZero,
+    path::Path,
     sync::{Arc, Mutex},
     thread,
     time::{Duration, Instant},
@@ -13,7 +14,7 @@ use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system}
 use serde_json::json;
 use vt100::Parser;
 
-use crate::rig::{CLI, Rig, wait_until};
+use crate::rig::{CLI, Proxy, Rig, wait_until};
 
 const UP: &str = "\x1b[A";
 const CTRL_C: &str = "\x03";
@@ -34,6 +35,10 @@ struct Terminal {
 
 impl Terminal {
     fn start(rig: &Rig, arguments: &[&str]) -> Self {
+        Self::start_with(rig, arguments, &rig.place.pipe)
+    }
+
+    fn start_with(rig: &Rig, arguments: &[&str], pipe: &Path) -> Self {
         let size = PtySize {
             rows: ROWS.get(),
             cols: COLUMNS.get(),
@@ -48,6 +53,7 @@ impl Terminal {
         for (name, value) in rig.environment() {
             command.env(name, value);
         }
+        command.env("KEDGE_PIPE", pipe);
         let child = pair.slave.spawn_command(command).unwrap();
         drop(pair.slave);
 
@@ -303,4 +309,39 @@ fn nobody_can_hide_what_they_want_to_do() {
         "  Needs",
         "  Allow it?",
     ]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn nobody_can_approve_what_isnt_on_the_screen_yet() {
+    let rig = Rig::with_host();
+    // Only the answer to `resourceRead` has this.
+    let proxy = Proxy::holding(&rig, "\"encoding\":");
+    let mut terminal = Terminal::start_with(&rig, &[], &proxy.place.pipe);
+    terminal.ends_with(&["/help shows what you can do.", ">"]);
+    let write = json!({ "path": "long.txt", "content": "x".repeat(5_000) });
+    let prompt = prompt("Write", &[call("write", write)]).replace('\n', "\\\r");
+    terminal.press(&format!("{prompt}\r"));
+    let asks = || {
+        let list = rig.kedge(&["list"]).output().unwrap();
+        String::from_utf8_lossy(&list.stdout).contains("asks you")
+    };
+    wait_until("the question", asks);
+    terminal.press("y\r");
+    terminal.ends_with(&["! The agent has only just asked this", ">"]);
+
+    proxy.release();
+    terminal.ends_with(&[
+        "  path: long.txt",
+        "  This isn't all of it.",
+        "  Needs",
+        ">",
+    ]);
+    let is_written = || rig.project().join("long.txt").exists();
+    assert!(!is_written());
+    // Nobody can read as fast as this test, so it has to wait a moment.
+    thread::sleep(Duration::from_secs(1));
+    terminal.press("y\r");
+    wait_until("the file", is_written);
+    terminal.press("/quit\r");
+    assert_eq!(terminal.wait_for_end(), 0);
 }
