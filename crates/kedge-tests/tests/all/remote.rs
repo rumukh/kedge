@@ -270,7 +270,7 @@ async fn every_command_works_for_another_device() {
 async fn imported_sessions_work_from_another_device() {
     let copilot = Copilot::new();
     let server = Rig::with_copilot(copilot.home());
-    let line = pair::only_way_to(&server).await;
+    let line = pair::only_way_to(&server, json!({})).await;
     let mut log = new_log(&copilot, &server, 1);
     ask_an_agent(&mut log);
     log.prompt("Thanks");
@@ -541,8 +541,7 @@ async fn a_lost_device_is_out_at_once() {
 async fn a_device_cant_keep_the_host_too_busy_to_lock_it_out() {
     let copilot = Copilot::new();
     let server = Rig::with_copilot(copilot.home());
-    server.set(&json!({ ONLY_WHEN_OPENED: false }));
-    let line = pair::only_way_to(&server).await;
+    let line = pair::only_way_to(&server, json!({ ONLY_WHEN_OPENED: false })).await;
     new_log(&copilot, &server, 1).prompt("Hi");
     server.start_host();
     let pair = Pair::between(server, line, Rights::ViewOnly).await;

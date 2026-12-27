@@ -25,7 +25,7 @@ use kedge_link::{
         reach::{Way, knock},
     },
 };
-use serde_json::json;
+use serde_json::{Value, json};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{
@@ -111,19 +111,18 @@ impl Pair {
 /// A device that others can only reach through the line. It has no host yet.
 pub async fn server() -> (Rig, Line) {
     let server = Rig::new();
-    let line = only_way_to(&server).await;
+    let line = only_way_to(&server, json!({})).await;
     (server, line)
 }
 
-/// Counts for hosts that start after this.
-pub async fn only_way_to(server: &Rig) -> Line {
+/// Counts for hosts that start after this, together with these other settings.
+pub async fn only_way_to(server: &Rig, mut settings: Value) -> Line {
     let port = free_port();
     let line = Line::to(port).await;
-    server.set(&json!({
-        "network_address": "127.0.0.1",
-        "network_port": port,
-        "network_announce": [line.address],
-    }));
+    settings["network_address"] = json!("127.0.0.1");
+    settings["network_port"] = json!(port);
+    settings["network_announce"] = json!([line.address]);
+    server.set(&settings);
     line
 }
 
