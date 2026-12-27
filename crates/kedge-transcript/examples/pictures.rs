@@ -107,6 +107,7 @@ mod look {
             open: &["Thought"],
             ..scene("notes", notes)
         },
+        scene("prompt", prompt),
         // The others show whether what's difficult looks right.
         scene("markdown", markdown),
         Scene {
@@ -142,6 +143,10 @@ mod look {
             scale: 1.6,
             below: 0.5625,
             ..scene("seams-160", seams)
+        },
+        Scene {
+            scale: 1.6,
+            ..scene("prompt-160", prompt)
         },
     ];
 
@@ -410,6 +415,32 @@ mod look {
         let arguments = json!({ "command": "git push origin main --tags", "timeout": 60 });
         let reason = "Other people may have them after that.";
         chat.ask(&id, "Run git push", arguments, reason);
+    }
+
+    /// What's pasted into a prompt stays as it is.
+    fn prompt(chat: &mut Chat) {
+        chat.prompt(
+            "The nightly job fails since **yesterday**, and I don't see why. Please:\n\n\
+             1. Look at `jobs/nightly.sh` first:\n\n\
+             ```sh\n\
+             # Without this, the old results count.\n\
+             rm -rf \"$OUT\"/*\n\
+             python -m jobs.nightly --out \"$OUT\"\n\
+             ```\n\n\
+             2. Tell me *before* you change something\n\n\
+             This is what it says:\n\n\
+             Traceback (most recent call last):\n  \
+               File \"/srv/jobs/__main__.py\", line 12, in <module>\n    \
+                 main()\n  \
+               File \"/srv/jobs/nightly.py\", line 40, in main\n    \
+                 raise MissingResult(path)\n\
+             jobs.errors.MissingResult: /srv/out/2026-12-27.json",
+        );
+        chat.say("I'll look at the script first.");
+        chat.end(9_000);
+        chat.prompt("- one more thing\n- and *another* one, see https://example.com/runs/__all__");
+        chat.say("All right.");
+        chat.end(2_000);
     }
 
     fn offline(chat: &mut Chat) {

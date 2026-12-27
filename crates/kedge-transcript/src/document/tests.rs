@@ -464,13 +464,24 @@ fn a_question_says_if_a_file_would_be_replaced() {
         arguments,
         "It's in another folder.",
     );
-    let title = ":? The agent wants to do this: Replace notes.md: It's in another folder.";
-    assert_eq!(
-        show(&Document::new(&chat.state))[1],
-        title.replacen(':', "#", 1)
-    );
+    let title = "#? The agent wants to do this: Replace notes.md: It's in another folder.";
+    assert_eq!(show(&Document::new(&chat.state))[1], title);
 }
 
+/// It can be a whole list, for example of what an extension could do from then on.
+#[test]
+fn a_question_says_all_reasons() {
+    let mut chat = Chat::default();
+    chat.prompt("Go");
+    let id = chat.plan("publish");
+    let reason = format!("It wants to:\n- run `git`\n- {}", "x".repeat(5_000));
+    chat.ask(&id, "Publish it", json!({}), &reason);
+    let rows = show(&Document::new(&chat.state));
+    // The backticks are marks.
+    let shown = reason.replace('`', "");
+    let title = "#? The agent wants to do this: Publish it";
+    assert_eq!(rows[1], format!("{title}: {shown}"));
+}
 #[test]
 fn every_question_gets_its_contents() {
     let mut chat = Chat::default();

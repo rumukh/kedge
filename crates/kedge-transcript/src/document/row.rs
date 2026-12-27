@@ -116,6 +116,8 @@ pub struct Prompt {
     pub is_last: bool,
     /// Its first line started in the piece before.
     pub continues: bool,
+    /// If it's in a block of code: whether it's the first and the last piece of that.
+    pub code: Option<(bool, bool)>,
     pub attachments: Vec<String>,
     /// If it's long: what a click on its last line does.
     pub fold: Option<String>,

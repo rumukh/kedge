@@ -16,7 +16,7 @@ use super::{
 };
 use crate::{
     call::{Status, Tool},
-    code,
+    markdown::prompt,
     rich::Rich,
     safe, words,
 };
@@ -373,7 +373,7 @@ impl Turn {
         };
         let attachments = self.message.attachments.iter().flatten();
         let mut attachments: Vec<String> = attachments.map(label).collect();
-        let pieces = code::pieces(shown, None);
+        let pieces = prompt::pieces(shown);
         let last = pieces.len() - 1;
         let pieces = pieces.into_iter().enumerate().map(|(index, piece)| {
             let is_last = index == last;
@@ -384,6 +384,7 @@ impl Turn {
                 is_first: index == 0,
                 is_last,
                 continues: piece.continues,
+                code: piece.code,
                 attachments: match is_last {
                     true => std::mem::take(&mut attachments),
                     false => Vec::new(),

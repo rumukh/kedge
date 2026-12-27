@@ -22,6 +22,8 @@ pub struct Style {
     pub link: bool,
     /// Nobody has written this. Kedge says it, for example where a link really leads.
     pub added: bool,
+    /// It's only there to give something else a style, such as `**`.
+    pub quiet: bool,
     /// What it is in its programming language.
     pub kind: Option<Kind>,
 }
@@ -99,6 +101,61 @@ impl Rich {
         }
         writer.show(&text[at..], at..text.len());
         writer.finish(text, 0..text.len())
+    }
+
+    /// If the styles say what everything is in Markdown, this gives it the looks that it stands
+    /// for. The marks stay, but become quiet.
+    pub fn format(&mut self) {
+        for (range, style) in std::mem::take(&mut self.styles) {
+            let text = &self.text[range.clone()];
+            let mut inside = Style {
+                kind: None,
+                ..style
+            };
+            let marks: &[char] = match style.kind {
+                Some(Kind::Strong) => &['*', '_'],
+                Some(Kind::Emphasis) => &['*', '_'],
+                Some(Kind::Heading) => &['#'],
+                Some(Kind::Code) => &['`'],
+                _ => &[],
+            };
+            match style.kind {
+                Some(Kind::Strong | Kind::Heading) => inside.bold = true,
+                Some(Kind::Emphasis) => inside.italic = true,
+                Some(Kind::Code) => inside.code = true,
+                // Of a list or a quote.
+                Some(Kind::Attribute) => inside.quiet = true,
+                _ => {}
+            }
+            // Code has a colour behind it, together with its marks.
+            let quiet = Style {
+                quiet: true,
+                code: style.kind == Some(Kind::Code),
+                ..Style::default()
+            };
+            let start = range.end - text.trim_start_matches(marks).len();
+            let end = range.start + text.trim_end_matches(marks).len();
+            let end = end.max(start);
+            for (part, style) in [
+                (range.start..start, quiet),
+                (start..end, inside),
+                (end..range.end, quiet),
+            ] {
+                if !part.is_empty() && style != Style::default() {
+                    self.styles.push((part, style));
+                }
+            }
+        }
+    }
+
+    /// Gives a part of the text no other style than this.
+    pub fn make_quiet(&mut self, range: Range<usize>) {
+        self.restyle(std::slice::from_ref(&range), |style| {
+            *style = Style {
+                quiet: true,
+                ..Style::default()
+            }
+        });
     }
 
     /// A text that's a link as a whole.

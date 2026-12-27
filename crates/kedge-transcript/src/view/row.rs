@@ -173,7 +173,13 @@ impl RowView {
         let runs = self.palette().runs(text, 0..text.text().len(), look);
         let shown = SharedString::from(text.text().to_owned());
         let codes = text.styles().iter().filter(|(_, style)| style.code);
-        let chips = codes.map(|(range, _)| range.clone()).collect();
+        let mut chips: Vec<Range<usize>> = Vec::new();
+        for (range, _) in codes {
+            match chips.last_mut().filter(|last| last.end == range.start) {
+                Some(last) => last.end = range.end,
+                None => chips.push(range.clone()),
+            }
+        }
         let is_other_font = runs.iter().all(|run| run.font.family != look.font.family);
         let place = Place::new(&self.row, start);
         let passage = Passage::new(shown, runs, place, &self.shared.texts)
@@ -330,26 +336,39 @@ impl RowView {
         let head = [prompt.author.map(str::to_owned), time];
         let head: Vec<String> = head.into_iter().flatten().collect();
         let has_head = prompt.is_first && !head.is_empty();
-        let text = self.text(&prompt.text, Class::Body);
-        div()
+        let text = match prompt.code {
+            None => self.text(&prompt.text, Class::Body),
+            Some((is_first, is_last)) => {
+                let code = self.code(&prompt.text, prompt.continues);
+                let inside = palette.space(0.45);
+                let around = |row: Div, space: Pixels| {
+                    row.when(is_first, |row| row.pt(space))
+                        .when(is_last, |row| row.pb(space))
+                };
+                let code = around(div().w_full(), inside)
+                    .px(palette.space(0.8))
+                    .bg(palette.background.opacity(0.7))
+                    .when(is_first, |row| row.rounded_t(palette.radius))
+                    .when(is_last, |row| row.rounded_b(palette.radius))
+                    .child(code);
+                filled(around(div().w_full(), palette.space(0.3)), code)
+            }
+        };
+        let text = filled(div().flex_1().min_w_0(), text);
+        let line = div().w_full().flex().gap(palette.space(1.0)).child(text);
+        let line = line.when(has_head, |row| {
+            let head = self.label(head.join(" · "), Class::Small);
+            let line = self.look(Class::Body).line;
+            row.child(head.h(line).flex_none().flex().items_center())
+        });
+        let row = div()
             .w_full()
             .relative()
             .bg(palette.prompt)
             .px(palette.space(0.9))
             .when(prompt.is_first, |row| row.pt(small).rounded_t(radius))
-            .when(prompt.is_last, |row| row.pb(small).rounded_b(radius))
-            .child(
-                div()
-                    .w_full()
-                    .flex()
-                    .gap(palette.space(1.0))
-                    .child(div().flex_1().min_w_0().child(text))
-                    .when(has_head, |row| {
-                        let head = self.label(head.join(" · "), Class::Small);
-                        let line = self.look(Class::Body).line;
-                        row.child(head.h(line).flex_none().flex().items_center())
-                    }),
-            )
+            .when(prompt.is_last, |row| row.pb(small).rounded_b(radius));
+        filled(row, line)
             .when(!prompt.attachments.is_empty(), |row| {
                 let names = format!("Attached: {}", prompt.attachments.join(", "));
                 row.child(self.label(names, Class::Small).pt(palette.space(0.3)))

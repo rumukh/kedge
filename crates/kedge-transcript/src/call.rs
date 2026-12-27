@@ -31,6 +31,9 @@ const END: usize = 36;
 /// How much the line of a call says about a problem, in characters.
 const LONGEST_PROBLEM: usize = 300;
 
+/// How much a question says about why it's asked.
+const LONGEST_REASON: usize = 10_000;
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Status {
     /// The model is still writing what it should do.
@@ -208,8 +211,10 @@ impl Call {
             ToolCallState::PendingConfirmation(call) => call.confirmation_title.as_ref(),
             _ => None,
         };
+        // Unlike other messages, the user has to read all of it.
         reason.map_or(String::new(), |reason| {
-            safe::line(&safe::message(reason.as_text()))
+            let reason = safe::short(reason.as_text().trim(), LONGEST_REASON);
+            safe::text(&reason).into_owned()
         })
     }
 
