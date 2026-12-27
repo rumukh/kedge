@@ -615,7 +615,7 @@ async fn publish(all: &All, params: PublishExtension) -> Result<PublishResult, F
     if let Some(newest) = newest.filter(|newest| params.replaces != Some(*newest)) {
         return Ok(PublishResult::Conflict { extension, newest });
     }
-    if let Some(question) = all.ask(&prepared)
+    if let Some(question) = all.ask(&prepared).await
         && params.approved.as_ref() != Some(&question.fingerprint)
     {
         return Ok(PublishResult::Question(question));

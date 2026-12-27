@@ -458,7 +458,11 @@ async fn add_extension(
     loop {
         let result = publishing.go_on(link).await?;
         let question = match &result {
-            PublishResult::Question(question) => question.text(),
+            PublishResult::Question(question) => {
+                // The question comes last, so that nobody has to look for it.
+                let diff = question.diff.as_deref().unwrap_or_default();
+                format!("{diff}{}", question.text())
+            }
             PublishResult::Conflict { extension, newest } => {
                 extensions::describe_conflict(link, extension, *newest).await?
             }

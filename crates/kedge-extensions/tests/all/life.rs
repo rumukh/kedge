@@ -765,6 +765,110 @@ export default extension({
     assert_eq!(session.ok("net.a", json!({})).await, "two");
 }
 
+/// An agent that somebody has misled must not get at the user's secrets by changing an extension that
+/// may use them.
+#[tokio::test(flavor = "multi_thread")]
+async fn each_version_that_can_do_more_than_an_agent_is_asked_about() {
+    let world = World::new();
+    let session = world.session();
+    let extensions = &world.extensions;
+    let source = |needs: &str, text: &str| {
+        r#"
+import { extension } from "kedge";
+export default extension({
+  name: "guarded",
+  description: "Has a secret.",
+  needs: { NEEDS },
+  tools: { a: { description: "A.", run: () => "TEXT" } },
+});
+"#
+        .replace("NEEDS", needs)
+        .replace("TEXT", text)
+    };
+    let network = r#"network: { "api.example.com": "Asks" }"#;
+    let secret =
+        format!(r#"{network}, secrets: {{ KEY: {{ server: "api.example.com", why: "Asks" }} }}"#);
+    let conversation = format!(r#"{network}, conversation: "Reads along""#);
+    let file = json!({ "path": "guarded.ts" });
+    let publish = async |needs: &str, text_: &str| {
+        session.file("guarded.ts", &source(needs, text_));
+        let checked = session.check("kedge.publish", file.clone()).unwrap();
+        let arguments = json!({ "tool": "kedge.publish", "arguments": file });
+        // Without an answer, nothing happens.
+        if checked.needs_approval.is_some() {
+            let context = session.context(None, CancellationToken::new());
+            let refused = session.ext.run(arguments.clone(), context).await;
+            assert!(refused.is_error, "{refused:?}");
+        }
+        let context = session.context(checked.needs_approval.clone(), CancellationToken::new());
+        let done = session.ext.run(arguments, context).await;
+        assert!(!done.is_error, "{done:?}");
+        (checked.needs_approval, checked.details["question"].clone())
+    };
+
+    let (first, question) = publish(&secret, "one").await;
+    let first = first.unwrap();
+    let again = "Because it uses a secret, you're asked again for each new version.";
+    assert!(first.contains(again), "{first}");
+    assert!(!first.contains("What's different"), "{first}");
+    assert_eq!(question["diff"], json!(null));
+
+    let (second, question) = publish(&secret, "two").await;
+    let second = second.unwrap();
+    for expected in [
+        "- go on using the secret `KEY` for `api.example.com`. Its author says: \"Asks\"",
+        "What's different from the version before:\n- Adds 1 line to its code and removes 1.",
+        again,
+        "This is version 2 (",
+    ] {
+        assert!(second.contains(expected), "{expected}\n---\n{second}");
+    }
+    assert!(!second.contains("reach"), "{second}");
+    let diff = question["diff"].as_str().unwrap();
+    assert!(diff.contains("run: () => \"two\""), "{diff}");
+
+    // The user has already seen both of these.
+    assert_eq!(publish(&secret, "two").await.0, None);
+    assert_eq!(extensions.go_to("guarded", Some(1)).await, Ok(1));
+    assert_eq!(session.ok("guarded.a", json!({})).await, "one");
+
+    // What sees everything the user writes is no different.
+    let sees = publish(&conversation, "three").await.0.unwrap();
+    assert!(
+        sees.contains("- see what you write and what your agents do."),
+        "{sees}"
+    );
+    assert!(
+        sees.contains("- Doesn't need to use the secret `KEY`"),
+        "{sees}"
+    );
+    let sees = publish(&conversation, "four").await.0.unwrap();
+    assert!(sees.contains("- go on seeing what you write"), "{sees}");
+    // An agent could do all of this without an extension, too.
+    assert_eq!(publish(network, "five").await.0, None);
+    assert_eq!(publish(network, "six").await.0, None);
+
+    // It only comes back if the user wants that, and goes on with the numbers.
+    extensions.remove("guarded").await.unwrap();
+    let back = publish(&secret, "seven").await.0.unwrap();
+    let removed = "You've removed the extension guarded. This brings it back.\n";
+    assert!(back.starts_with(removed), "{back}");
+    assert!(
+        back.contains("- use the secret `KEY`, which you enter,"),
+        "{back}"
+    );
+    let newest = extensions.list()[0].newest;
+    assert!(
+        back.contains(&format!("This is version {newest} (")),
+        "{back}"
+    );
+    assert!(newest > 7, "{newest}");
+    extensions.remove("guarded").await.unwrap();
+    let back = publish(network, "eight").await.0.unwrap();
+    assert!(back.starts_with(removed), "{back}");
+    assert_eq!(publish(network, "nine").await.0, None);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn in_a_folder_that_is_not_trusted_the_user_is_asked() {
     let world = World::new();

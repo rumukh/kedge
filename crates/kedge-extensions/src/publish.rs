@@ -20,6 +20,7 @@ use serde_json::value::RawValue;
 use sha2::{Digest, Sha256};
 
 use crate::{
+    changes::{compare_code, other_changes},
     manager::{Extensions, Inner, describe, now, start},
     positions::Positions,
     process::Patience,
@@ -92,9 +93,10 @@ impl Extensions {
         self.0.prepare(source, file).await
     }
 
-    /// What the user has to be asked before this may be published. `None` if it needs nothing new.
-    pub fn ask(&self, prepared: &Prepared) -> Option<Question> {
-        self.0.ask(prepared)
+    /// What the user has to be asked before this may be published. `None` if it may do all of what it
+    /// wants already.
+    pub async fn ask(&self, prepared: &Prepared) -> Option<Question> {
+        self.0.ask(prepared).await
     }
 
     /// Makes it a version, and lets that one count. `known` is the newest version that the author
@@ -316,19 +318,42 @@ impl Inner {
         warnings
     }
 
-    pub fn ask(&self, prepared: &Prepared) -> Option<Question> {
+    pub async fn ask(self: &Arc<Self>, prepared: &Prepared) -> Option<Question> {
         let manifest = &prepared.manifest;
-        let current = self.current(&manifest.name).ok();
-        let before = current.as_ref().map(|version| &version.manifest.needs);
-        let newest = self.newest(&manifest.name);
-        let question = Question::new(before, &manifest.needs)?;
+        let name = &manifest.name;
+        let current = self.current(name).ok();
+        let before = current.as_ref().map(|version| &*version.manifest);
+        let mut question = Question::new(before.map(|it| &it.needs), &manifest.needs)?;
+        if let Some(current) = &current {
+            let source = self.source(name, current.number).await.unwrap_or_default();
+            if source == prepared.code.source {
+                // The user has already agreed to exactly this.
+                return None;
+            }
+            let (words, diff) = compare_code(&source, &prepared.code.source);
+            question.changes = other_changes(before, manifest);
+            question.changes.push(words);
+            question.diff = diff;
+        }
         Some(Question {
-            extension: manifest.name.clone(),
+            extension: name.clone(),
             description: manifest.description.clone(),
-            version: newest.map_or(0, |(newest, _)| newest) + 1,
+            version: self.next_number(name).await,
             fingerprint: prepared.fingerprint.clone(),
             ..question
         })
+    }
+
+    /// The number that the next version gets.
+    async fn next_number(self: &Arc<Self>, name: &str) -> u32 {
+        let (inner, name) = (self.clone(), name.to_owned());
+        let number = self.block(move || inner.store.next_number(&name)).await;
+        number.unwrap_or(1)
+    }
+
+    /// Whether the user has had an extension with this name and doesn't want it any more.
+    pub async fn was_removed(self: &Arc<Self>, name: &str) -> bool {
+        self.newest(name).is_none() && self.next_number(name).await > 1
     }
 
     pub async fn publish(

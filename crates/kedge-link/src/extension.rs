@@ -348,8 +348,7 @@ pub struct CallExtra {
     /// Where the `structuredContent` of the result is, if it's too large to be in there.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub details: Option<ContentRef>,
-    /// The call publishes an extension that wants new privileges, so the user is asked about them, or
-    /// was. `confirmationTitle` says the same in one text, for clients that don't know this. It can
+    /// The call publishes an extension, and the user is asked about its privileges, or was. `confirmationTitle` says the same in one text, for clients that don't know this. It can
     /// have [other reasons](crate::extensions::other_reasons), too, and those have to be shown.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub question: Option<Box<Question>>,

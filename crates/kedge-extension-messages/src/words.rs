@@ -29,6 +29,6 @@ pub fn quoted(text: &str) -> String {
 }
 
 /// A name, such as the one of a folder, between backticks. Names with backticks aren't allowed.
-pub(crate) fn marked(name: &str) -> String {
+pub fn marked(name: &str) -> String {
     format!("`{}`", in_one_line(name).replace('`', "'"))
 }

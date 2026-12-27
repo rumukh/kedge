@@ -97,8 +97,9 @@ declare module "kedge" {
   // --- What it needs
 
   /**
-   * The user is asked before the extension goes live, and again when a new version needs more. So
-   * each one has a reason, in words for someone who doesn't know the code.
+   * The user is asked before the extension goes live, and again when a new version needs more. With
+   * `secrets` or `conversation`, they're asked for every version. So each one has a reason, in words
+   * for someone who doesn't know the code.
    *
    * Works without: state, tools, commands, panels, themes, and reading files in the session's
    * folder.

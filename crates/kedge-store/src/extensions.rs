@@ -248,6 +248,16 @@ impl Extensions {
         Ok(find(&self.db(), name)?)
     }
 
+    /// The number that the next version gets.
+    pub fn next_number(&self, name: &str) -> Result<u32, StoreError> {
+        let newest = "SELECT max(newest) FROM (
+                          SELECT max(number) AS newest FROM versions WHERE name = ?1
+                          UNION ALL SELECT newest FROM removed WHERE name = ?1
+                      )";
+        let newest: Option<u32> = self.db().query_row(newest, [name], |row| row.get(0))?;
+        Ok(newest.unwrap_or(0) + 1)
+    }
+
     /// The newest one first.
     pub fn versions(&self, name: &str) -> Result<Vec<VersionInfo>, StoreError> {
         let db = self.db();

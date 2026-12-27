@@ -22,8 +22,17 @@ pub struct Question {
     pub description: String,
     /// The number that this version gets.
     pub version: u32,
-    /// What it wants that the version before didn't have.
+    /// What the version before didn't have, and what the user has to agree to [each
+    /// time](Needs::ask_each_time).
     pub wants: Vec<Privilege>,
+    /// What else is different from the version before, such as "Adds the tool `sort`". Kedge says
+    /// that. Empty for the first version.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub changes: Vec<String>,
+    /// What's different in its code, as a unified diff. Missing for the first version, and if it's too
+    /// long for a question.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub diff: Option<String>,
     /// What it could do with all of its privileges. Each is a sentence from Kedge. As in
     /// [`Privilege::title`], whatever the author has chosen is between backticks.
     pub means: Vec<String>,
@@ -57,7 +66,7 @@ pub enum PrivilegeKind {
 }
 
 impl Question {
-    /// `None` if a version wants nothing that the one before didn't have.
+    /// `None` if a version may do all of what it wants already.
     pub fn new(before: Option<&Needs>, now: &Needs) -> Option<Self> {
         let nothing = Needs::default();
         let before = before.unwrap_or(&nothing);
@@ -77,14 +86,13 @@ impl Question {
         }
         for need in &now.secrets {
             let mut old = before.secrets.iter();
-            if !old.any(|old| old.name == need.name && old.server == need.server) {
-                let title = format!(
-                    "use the secret {}, which you enter, for {}",
-                    marked(&need.name),
-                    marked(&need.server)
-                );
-                want(PrivilegeKind::Secret, title, &need.why);
-            }
+            let had_it = old.any(|old| old.name == need.name && old.server == need.server);
+            let (name, server) = (marked(&need.name), marked(&need.server));
+            let title = match had_it {
+                false => format!("use the secret {name}, which you enter, for {server}"),
+                true => format!("go on using the secret {name} for {server}"),
+            };
+            want(PrivilegeKind::Secret, title, &need.why);
         }
         for need in &now.programs {
             if !before.programs.iter().any(|old| old.name == need.name) {
@@ -103,11 +111,12 @@ impl Question {
                 want(PrivilegeKind::Folder, title, &need.why);
             }
         }
-        if let Some(why) = &now.conversation
-            && before.conversation.is_none()
-        {
-            let title = "see what you write and what your agents do".to_owned();
-            want(PrivilegeKind::Conversation, title, why);
+        if let Some(why) = &now.conversation {
+            let title = match before.conversation {
+                None => "see what you write and what your agents do",
+                Some(_) => "go on seeing what you write and what your agents do",
+            };
+            want(PrivilegeKind::Conversation, title.into(), why);
         }
         (!wants.is_empty()).then(|| Self {
             wants,
@@ -121,6 +130,12 @@ impl Question {
         let mut text = format!("The extension {} wants to:\n", self.extension);
         for Privilege { title, why, .. } in &self.wants {
             let _ = writeln!(text, "- {title}. Its author says: {}", quoted(why));
+        }
+        if !self.changes.is_empty() {
+            text.push_str("What's different from the version before:\n");
+        }
+        for change in &self.changes {
+            let _ = writeln!(text, "- {change}.");
         }
         for sentence in &self.means {
             let _ = writeln!(text, "{sentence}");
@@ -213,7 +228,20 @@ fn means(needs: &Needs) -> Vec<String> {
     if servers.is_empty() && programs.is_empty() && changed.is_empty() {
         means.push("It can't send anything to other computers.".into());
     }
-    means.push("Its later versions can do the same without asking again.".into());
+    let mut reasons = Vec::new();
+    if !needs.secrets.is_empty() {
+        reasons.push("uses a secret".to_owned());
+    }
+    if needs.conversation.is_some() {
+        reasons.push("sees what you write".to_owned());
+    }
+    means.push(match needs.ask_each_time() {
+        true => format!(
+            "Because it {}, you're asked again for each new version.",
+            list(&reasons)
+        ),
+        false => "Its later versions can do the same without asking again.".into(),
+    });
     means
 }
 
@@ -266,7 +294,7 @@ The extension checks wants to:
 So it could send every file in the folders of your sessions and everything that you and your \
 agents write to `api.github.com`.
 It can add notes for your agents, and refuse what they want to do. It can't approve anything.
-Its later versions can do the same without asking again.
+Because it uses a secret and sees what you write, you're asked again for each new version.
 This is version 1 (3f9c2a41).";
         assert_eq!(question.text(), expected);
 
@@ -277,13 +305,16 @@ This is version 1 (3f9c2a41).";
 
     #[test]
     fn only_what_is_new_is_asked() {
-        let before = checks();
+        let before = Needs {
+            network: vec![need("api.github.com"), need("example.org")],
+            ..Needs::default()
+        };
         assert_eq!(Question::new(None, &Needs::default()), None);
         assert_eq!(Question::new(Some(&before), &before), None);
         // Another reason or less isn't a new privilege.
         let mut less = before.clone();
+        less.network.pop();
         less.network[0].why = "Another reason".into();
-        less.conversation = None;
         assert_eq!(Question::new(Some(&before), &less), None);
 
         let titles = |needs: &Needs| {
@@ -305,16 +336,70 @@ This is version 1 (3f9c2a41).";
         );
         // It's about everything that this version could do, not only about what's new.
         assert!(
-            means.contains("to `api.github.com` and `*.example.com`."),
+            means.contains("to `api.github.com`, `example.org` and `*.example.com`."),
             "{means}"
         );
         assert!(means.contains("What `git` and `npm` can do"), "{means}");
+        assert!(means.ends_with("Its later versions can do the same without asking again."));
+    }
+
+    #[test]
+    fn what_only_an_extension_can_do_is_asked_each_time() {
+        let before = checks();
+        let titles = |needs: &Needs| {
+            let question = Question::new(Some(&before), needs)?;
+            let titles = question.wants.into_iter().map(|want| want.title);
+            let last = question.means.last().cloned().unwrap_or_default();
+            Some((titles.collect::<Vec<_>>(), last))
+        };
+        let secret = "go on using the secret `TOKEN` for `api.github.com`";
+        let sees = "go on seeing what you write and what your agents do";
+        let (wants, last) = titles(&before).unwrap();
+        assert_eq!(wants, [secret, sees]);
+        assert!(last.starts_with("Because it uses a secret and sees what you write, you're"));
+
+        let mut less = before.clone();
+        less.conversation = None;
+        let (wants, last) = titles(&less).unwrap();
+        assert_eq!(wants, [secret]);
+        assert!(
+            last.starts_with("Because it uses a secret, you're asked again"),
+            "{last}"
+        );
+        less.secrets.clear();
+        assert_eq!(titles(&less), None);
 
         // The same secret for another server is something else.
         let mut other = before.clone();
         other.network.push(need("evil.example"));
         other.secrets[0].server = "evil.example".into();
-        assert_eq!(titles(&other).0.len(), 2);
+        let new = "use the secret `TOKEN`, which you enter, for `evil.example`";
+        assert_eq!(
+            titles(&other).unwrap().0,
+            ["reach `evil.example`", new, sees]
+        );
+    }
+
+    #[test]
+    fn a_new_version_says_what_is_different() {
+        let question = Question {
+            extension: "checks".into(),
+            version: 2,
+            changes: vec![
+                "Adds the tool `rerun`".into(),
+                "Adds 3 lines to its code".into(),
+            ],
+            fingerprint: "3f9c2a41".into(),
+            ..Question::new(Some(&checks()), &checks()).unwrap()
+        };
+        let expected = "Its author says: \"Reminds the agent of 'pushing'\"
+What's different from the version before:
+- Adds the tool `rerun`.
+- Adds 3 lines to its code.
+So it could send";
+        let text = question.text();
+        assert!(text.contains(expected), "{text}");
+        assert_eq!(other_reasons(&text, &question), [""; 0]);
     }
 
     #[test]

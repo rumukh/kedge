@@ -96,6 +96,14 @@ impl Needs {
     pub fn is_empty(&self) -> bool {
         *self == Self::default()
     }
+
+    /// Whether the user has to agree to each version, and not only to what's new. An agent could
+    /// reach servers or change files without an extension, too. But only an extension can use a
+    /// secret, or see and answer what happens in all sessions. So an agent that somebody has misled
+    /// must not get there without the user noticing.
+    pub fn ask_each_time(&self) -> bool {
+        !self.secrets.is_empty() || self.conversation.is_some()
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]

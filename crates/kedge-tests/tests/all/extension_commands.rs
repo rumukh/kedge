@@ -186,13 +186,32 @@ export default extension({
     - use the secret `WEATHER_KEY`, which you enter, for `weather.example`. Its author says: \"The \
 server wants one\"
     So it could send every file in the folders of your sessions to `weather.example`.
-    Its later versions can do the same without asking again.
+    Because it uses a secret, you're asked again for each new version.
     This is version 1 (";
     assert!(question.contains(expected), "{question}");
     let call = json(&rig, &["question", &session])["call"].clone();
     let call = call.as_str().unwrap();
     fine(&rig, &["approve", &session, "--call", call]);
     fine(&rig, &["wait", &session]);
+
+    // The next version wants nothing new, but could do something else with the secret.
+    rig.file("weather.ts", &source.replace("today: {", "now: {"));
+    let text = prompt("Better", &[publish("weather.ts"), say("Here it is.")]);
+    let asked = kedge(&rig, &["prompt", &session, &text]);
+    assert_eq!(asked.code, 3, "{asked:?}");
+    let question = fine(&rig, &["question", &session]);
+    for expected in [
+        "  What's different in the code:\n",
+        "    -    today: {\n    +    now: {\n",
+        "    - go on using the secret `WEATHER_KEY` for `weather.example`.",
+        "    - Adds the command `now`.\n    - Removes the command `today`.\n",
+        "    This is version 2 (",
+    ] {
+        assert!(question.contains(expected), "{expected}\n---\n{question}");
+    }
+    fine(&rig, &["deny", &session]);
+    fine(&rig, &["wait", &session]);
+    assert!(fine(&rig, &["extension"]).contains("weather                1  on"));
 
     let list = fine(&rig, &["extension"]);
     let hint = "It needs WEATHER_KEY. Enter it with `kedge extension secret weather WEATHER_KEY`.";

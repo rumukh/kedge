@@ -27,7 +27,7 @@ pub use manifest::{
     ParameterType, SecretNeed, Theme, ToolSpec, is_name,
 };
 pub use question::{Privilege, PrivilegeKind, Question, other_reasons};
-pub use words::{in_one_line, quoted};
+pub use words::{in_one_line, marked, quoted};
 
 /// No message is longer than this. That's checked before it's read, so an extension can't make the
 /// host allocate more.

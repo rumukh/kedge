@@ -23,7 +23,7 @@ A native agent harness that can extend itself while it runs, including its own U
 | Protocol | Agent Host Protocol (AHP) 1.1, local and remote | Open standard with other clients |
 | Storage | One SQLite file per session, large content stored separately by hash | Proven crash safety. Damage stays inside one session |
 | Permissions | Runs without asking in trusted folders, asks for irreversible commands | Fits unattended work |
-| Self-extension | Goes live after automatic checks, asks only for new privileges | Extending the app should feel instant |
+| Self-extension | Goes live after automatic checks, asks only for new privileges, and for each version that uses a secret or the conversations | Extending the app should feel instant |
 | Platforms for v1 | Windows desktop and headless Linux host. macOS and Linux desktops are untested previews | What can be tested today |
 | Licence | MIT OR Apache-2.0, no contributor agreement, no telemetry | Simple and open |
 
@@ -204,7 +204,7 @@ Extensions can add agent tools, loop hooks, commands, panels, transcript rendere
 
 1. The agent saves the file and publishes it with one call. A user can do the same with `kedge extension add`.
 2. Kedge type-checks and compiles it in a contained process, then loads it in a throwaway process, runs its tests and draws its panels, also with the states that are already there. It has no file, network or process access except what was granted, both here and once live. The answer has everything that's wrong, with its place and what to do about it.
-3. If it wants new privileges, the user is asked once. The approval applies only to exactly this source.
+3. If it wants new privileges, or uses a secret or the conversations, the user is asked. The approval applies only to exactly this source.
 4. It becomes an immutable version and goes live: UI changes at once, tools and hooks at the next step of the loop. Calls already running finish on the old version.
 5. If it crashes, hangs or exceeds its limits, Kedge returns to the last good version and tells the agent why.
 
@@ -216,7 +216,7 @@ Extensions can add agent tools, loop hooks, commands, panels, transcript rendere
 
 - **Without a question,** an extension can compute, keep a state and read the files in the folder of a session. Everything else needs the user: servers, secrets, programs, other folders, changing files, and seeing what the user and the agents write.
 - **The question says what it adds up to.** Next to each privilege is the author's reason. Then Kedge says in its own words what all of them together make possible, such as "So it could send every file in the folders of your sessions to `api.github.com`." Whatever comes from the author is marked as such, so an extension can't speak for Kedge.
-- **Only new privileges lead to a question.** A later version that wants the same goes live without one, and the first question says so.
+- **Later versions** only lead to a question if they want something new, because an agent could do the same with its shell. Secrets and conversations are different: nobody but an extension can use a secret, or see and comment on what happens in all sessions. Otherwise, an agent that somebody has misled could change an extension that the user has already approved, and do all of that without anybody noticing. So with one of those, the user is asked about every new version, and sees what has changed. The question says which of the two applies. Going back to a version that was approved before needs none.
 - **Secrets** are entered by the user and stay in the host. An extension only has a placeholder for one, which the host replaces on the way to the server that the secret is for. Redirects only lead to servers that were approved, and never take a secret along to another one. If a server sends it back, the host takes it out again. That's against mistakes: a server could still change it first.
 - **Other computers in the network** are only reached if an approved folder is there. Kedge finds that out before it looks at a path, because Windows would already sign in there.
 - **A yes counts once,** for exactly this question of exactly this version. While an extension only finds out what to ask, it can't send or change anything.
@@ -236,7 +236,7 @@ Extensions can add agent tools, loop hooks, commands, panels, transcript rendere
 - **After an update of Kedge,** all of them are checked again in the background. One that doesn't work any more goes back or is switched off. It never keeps the host or the app from starting, and neither does a damaged file with all of them.
 - **Safe mode.** With `{ "extensions": false }` in `settings.json`, all of them start switched off.
 
-**Nobody's work gets lost.** Every version stays, with its author and what has changed. Agents work on any extension, whoever has written it. If somebody else has published one in the meantime, the agent gets the difference first and puts both together. If the user removes an extension, only its last number stays. Another one with the same name goes on from there, so nobody mistakes its versions for the old ones.
+**Nobody's work gets lost.** Every version stays, with its author and what has changed. Agents work on any extension, whoever has written it. If somebody else has published one in the meantime, the agent gets the difference first and puts both together. If the user removes an extension, only its last number stays. An agent has to ask before it brings that extension back, and its versions go on from there, so nobody mistakes them for the old ones.
 
 **Hooks** hear about each prompt, call and end of a turn. They can add notes for the agent, or refuse a call or have the user asked about it, but they can't change or approve anything. All of them run side by side with a limit of ten seconds, and what they say comes in the order of their names. Without an answer, the agent goes on. After three reminders in a turn, it can stop without asking them again. The user can stop it at any time. If Kedge ends before it has their answer, it asks them again about the same call, because going on without it could be dangerous.
 

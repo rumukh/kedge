@@ -353,6 +353,8 @@ pub struct Question {
     pub call: String,
     pub title: String,
     pub input: Input,
+    /// What's different in the code of an extension that the agent wants to publish.
+    pub diff: Option<String>,
     pub reason: String,
 }
 
@@ -375,6 +377,10 @@ impl Question {
             Input::Known(input) => describe_input(input, &mut lines),
             Input::Coming => lines.push("  What exactly it would do is still loading.".into()),
             Input::Hidden => lines.push("  The host can't show what exactly it would do.".into()),
+        }
+        if let Some(diff) = &self.diff {
+            lines.push("  What's different in the code:".into());
+            lines.extend(diff.lines().map(|line| format!("    {line}")));
         }
         lines
     }
@@ -440,6 +446,8 @@ pub fn question(chat: &ChatState) -> Option<Question> {
     })?;
     let reason = call.confirmation_title.as_ref();
     let reason = reason.map(|reason| reason.as_text()).unwrap_or_default();
+    let extra: Option<CallExtra> = extension::from_meta(call.meta.as_ref());
+    let about_extension = extra.and_then(|extra| extra.question);
     Some(Question {
         turn: turn.id.clone(),
         call: call.tool_call_id.clone(),
@@ -449,6 +457,7 @@ pub fn question(chat: &ChatState) -> Option<Question> {
             Some(ToolInput::ContentRef(_)) => Input::Coming,
             _ => Input::Hidden,
         },
+        diff: about_extension.and_then(|question| question.diff),
         reason: reason.to_owned(),
     })
 }

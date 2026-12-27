@@ -20,7 +20,8 @@ use kedge_core::{
     tool::{CallCheck, Tool, ToolContext, ToolOutcome, ToolSpec, Workplace},
 };
 use kedge_extension_messages::{
-    Author, HookName, Manifest, Outcome, Parameter, ToolSpec as ExtensionTool, in_one_line, quoted,
+    Author, HookName, Manifest, Outcome, Parameter, Question, ToolSpec as ExtensionTool,
+    in_one_line, quoted,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -432,10 +433,11 @@ impl Tool for Ext {
                             "" => title,
                             change => format!("{title}: {change}"),
                         };
-                        match self.reasons(&prepared, workplace.trusted) {
+                        let reasons = self.reasons(&prepared, workplace.trusted);
+                        match inner.runtime.block_on(reasons) {
                             None => allowed(&title, false),
-                            Some(reasons) => CallCheck {
-                                details: json!({ "question": inner.ask(&prepared) }),
+                            Some((reasons, question)) => CallCheck {
+                                details: json!({ "question": question }),
                                 ..asks(&title, reasons)
                             },
                         }
@@ -596,8 +598,13 @@ impl Ext {
         })
     }
 
-    /// Why the user has to be asked before this version goes live.
-    fn reasons(&self, prepared: &Prepared, is_trusted: bool) -> Option<String> {
+    /// Why the user has to be asked before this version goes live, and what it wants if it's about
+    /// privileges, too.
+    async fn reasons(
+        &self,
+        prepared: &Prepared,
+        is_trusted: bool,
+    ) -> Option<(String, Option<Question>)> {
         let inner = self.inner();
         let name = &prepared.manifest.name;
         let mut reasons = Vec::new();
@@ -611,6 +618,11 @@ impl Ext {
                 "You've switched off the extension {name}. This version switches it on again."
             ));
         }
+        if inner.was_removed(name).await {
+            reasons.push(format!(
+                "You've removed the extension {name}. This brings it back."
+            ));
+        }
         let has_guard = |manifest: &Manifest| manifest.hooks.contains(&HookName::BeforeCall);
         if let Ok(current) = inner.current(name)
             && has_guard(&current.manifest)
@@ -620,7 +632,8 @@ impl Ext {
                 "The extension {name} could refuse what agents want to do. This version can't."
             ));
         }
-        match inner.ask(prepared) {
+        let question = inner.ask(prepared).await;
+        match &question {
             Some(question) => reasons.push(question.text()),
             None if reasons.is_empty() => return None,
             None => reasons.push(format!(
@@ -628,14 +641,15 @@ impl Ext {
                 prepared.fingerprint
             )),
         }
-        Some(reasons.join("\n"))
+        Some((reasons.join("\n"), question))
     }
 
     async fn publish(&self, input: &Value, context: &ToolContext) -> Result<String, String> {
         let inner = self.inner();
         let prepared = self.prepare(input, &context.place.folder).await?;
         // The file can have changed since the user was asked.
-        if let Some(reasons) = self.reasons(&prepared, context.place.trusted)
+        let reasons = self.reasons(&prepared, context.place.trusted).await;
+        if let Some((reasons, _)) = reasons
             && !context
                 .approved
                 .as_deref()
@@ -653,7 +667,9 @@ impl Ext {
             .await
             .sources
             .get(&name)
-            .copied();
+            .copied()
+            // It may know one that the user has removed.
+            .filter(|_| inner.newest(&name).is_some());
         let author = Author {
             session: Some(context.place.session.to_string()),
             title: inner.host.title(context.place.session),

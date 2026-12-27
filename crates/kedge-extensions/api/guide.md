@@ -15,7 +15,7 @@ What isn't declared below doesn't exist: no DOM, no Node, no packages, no timers
 - **Tools** return a short text that tells you what has happened. Throw an `Error` whose message says what to do instead. For work with several steps, a panel that shows the same state keeps the user up to date.
 - **What can get long** belongs into `list` or `table`. Only their visible rows are drawn.
 - **What can't be undone** needs a `confirm`, or Kedge refuses to do it.
-- **Needs** are shown to the user before the extension goes live. Ask only for what it really uses, and give reasons that somebody understands who can't read the code.
+- **Needs** are shown to the user before the extension goes live. Ask only for what it really uses, and give reasons that somebody understands who can't read the code. With `secrets` or `conversation`, the user has to agree to every version, so test those well before you publish them.
 - **Tests** are worth it, because they find out what the types can't. Two or three that do what you or the user will do are enough. There's no network and there are no files in them, so say with `fake` what's there. Handlers have the same limits as live, and a whole test has 5 s of computing.
 - **New versions** keep the state. Keep the names of tools and the IDs of buttons and fields, too. If the shape of the state changes, `migrate` makes the old one fit.
 
