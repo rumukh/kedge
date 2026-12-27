@@ -1,0 +1,722 @@
+//! Does what the [`Machine`] decides.
+//!
+//! There's one supervisor for each of Kedge's folders. Clients start it when there's no host, and
+//! hosts start the next one if it dies. On a server, systemd does both.
+
+use std::{
+    collections::{HashMap, HashSet},
+    env, fs, io,
+    path::PathBuf,
+    process::ExitCode,
+    time::{Duration, Instant},
+};
+
+use kedge_link::{
+    client::{IN_USE, START_PROBLEM},
+    pipe::Listener,
+    place::Place,
+};
+use tokio::{
+    runtime::Builder,
+    sync::{
+        mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel},
+        oneshot, watch,
+    },
+    task::spawn_blocking,
+    time::sleep,
+};
+use uuid::Uuid;
+
+use self::hosts::Hosts;
+use crate::{
+    machine::{Action, Found, Input, Limits, Machine},
+    message::{self, ToClient, ToHost, ToSupervisor},
+    platform,
+    state::{Known, Process, StateFile, Version, now},
+    version::{Versions, program},
+};
+
+mod check;
+mod hosts;
+mod log;
+mod server;
+mod succession;
+
+pub use check::CHECK;
+
+/// How long to wait until something happens. During a change, that's not long.
+const SHORT: Duration = Duration::from_millis(50);
+const LONG: Duration = Duration::from_secs(1);
+
+/// How often to look whether another host has ended.
+const LOOK_EVERY: Duration = Duration::from_millis(250);
+
+const HELP: &str = "\
+Starts Kedge's host, keeps it running, and changes it to other versions. Clients such as `kedge`
+start it when they need it.
+
+Usage: kedge-supervisor [OPTION]
+
+Options:
+  --check     only finds out whether this program can start
+  --service   for systemd: takes over if there's a supervisor already
+
+Environment:
+  KEDGE_FOLDER  where everything is kept, instead of the usual folder
+  KEDGE_PIPE    the name of the pipe or socket for clients
+  KEDGE_LOG     how much goes into the log, for example `debug`";
+
+/// Only tests need other ones.
+#[derive(Clone, Debug)]
+pub struct Options {
+    pub limits: Limits,
+    /// How long a supervisor watches the one that has taken over from it.
+    pub guard: Duration,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            limits: Limits::default(),
+            guard: Duration::from_secs(10),
+        }
+    }
+}
+
+/// Why a supervisor runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Reason {
+    /// systemd has started it, or the one before it.
+    is_service: bool,
+    /// Another one wants it to take over.
+    is_successor: bool,
+}
+
+#[derive(Debug, thiserror::Error)]
+enum Problem {
+    #[error("There's a supervisor for this folder already.")]
+    InUse,
+    #[error("{0}")]
+    Other(String),
+}
+
+/// What the loop hears about.
+pub(crate) enum Event {
+    Input(Input),
+    /// From a host. `number` is the one of the connection.
+    Linked {
+        number: u64,
+        hello: ToSupervisor,
+        to: UnboundedSender<ToHost>,
+    },
+    Said {
+        number: u64,
+        instance: Uuid,
+        message: ToSupervisor,
+    },
+    Unlinked {
+        number: u64,
+        instance: Uuid,
+    },
+    Asked {
+        question: ToSupervisor,
+        answer: oneshot::Sender<ToClient>,
+    },
+    /// The supervisor of this version couldn't take over.
+    Unfit(Version),
+}
+
+pub fn main() -> ExitCode {
+    main_with(Options::default())
+}
+
+pub fn main_with(options: Options) -> ExitCode {
+    let mut reason = Reason {
+        is_service: false,
+        is_successor: false,
+    };
+    for argument in env::args().skip(1) {
+        match argument.as_str() {
+            "--version" | "-V" => {
+                println!("kedge-supervisor {}", env!("CARGO_PKG_VERSION"));
+                return ExitCode::SUCCESS;
+            }
+            "--help" | "-h" => {
+                println!("{HELP}");
+                return ExitCode::SUCCESS;
+            }
+            CHECK => return check::own(),
+            succession::SERVICE => reason.is_service = true,
+            succession::SUCCESSOR => reason.is_successor = true,
+            other => {
+                eprintln!("kedge-supervisor doesn't know \"{other}\".\n\n{HELP}");
+                return ExitCode::from(2);
+            }
+        }
+    }
+    platform::no_error_dialogs();
+    // So that it stays when the terminal of whoever has started it goes. It fails if that has
+    // already happened.
+    #[cfg(unix)]
+    let _ = rustix::process::setsid();
+
+    let place = Place::from_env().map_err(|error| error.to_string());
+    let place = match place.and_then(|place| place.check().map(|()| place)) {
+        Ok(place) => place,
+        Err(problem) => {
+            eprintln!("{problem}");
+            return ExitCode::FAILURE;
+        }
+    };
+    if let Err(error) = log::start(&place.logs(), reason.is_service) {
+        eprintln!("Can't write a log: {error}");
+    }
+    let run = || {
+        let mut runtime = Builder::new_multi_thread();
+        let runtime = runtime.worker_threads(2).enable_all().build();
+        let runtime = runtime.map_err(|error| Problem::Other(error.to_string()))?;
+        let result = runtime.block_on(run(&place, &options, reason));
+        // Whatever is still running doesn't matter any more.
+        runtime.shutdown_timeout(Duration::from_millis(500));
+        result
+    };
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(Problem::InUse) => {
+            tracing::info!("there's another supervisor already");
+            u8::try_from(IN_USE).map_or(ExitCode::FAILURE, ExitCode::from)
+        }
+        Err(Problem::Other(problem)) => {
+            tracing::error!("the supervisor can't start: {problem}");
+            eprintln!("{problem}");
+            let _ = fs::write(place.logs().join(START_PROBLEM), problem);
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn run(place: &Place, options: &Options, reason: Reason) -> Result<(), Problem> {
+    let own = own_folder().map_err(|error| Problem::Other(error.to_string()))?;
+    let own = Versions::of(&place.folder).at(&own);
+    let process = std::process::id();
+    tracing::info!(version = own.name, process, ?reason, "a supervisor starts");
+    let mut unfit = HashSet::new();
+    let mut must_ask = reason.is_service || reason.is_successor;
+    loop {
+        let lock = succession::enter(place, &own, must_ask).await?;
+        let mut supervisor = Supervisor::new(place, options, &own, &unfit, reason).await?;
+        let next = supervisor.run().await;
+        unfit.extend(supervisor.unfit.drain());
+        // Closes the pipe and the file.
+        drop(supervisor);
+        drop(lock);
+        match next {
+            Next::End => {
+                tracing::info!("the supervisor has ended");
+                return Ok(());
+            }
+            Next::Successor { process, answer } => {
+                let _ = answer.send(ToClient::Accepted);
+                if succession::watch(place, &process, options.guard).await {
+                    tracing::info!("this supervisor isn't needed any more");
+                    return Ok(());
+                }
+                tracing::error!("the other supervisor doesn't work, so this one goes on");
+                must_ask = true;
+            }
+        }
+    }
+}
+
+/// Where this program is.
+pub fn own_folder() -> io::Result<PathBuf> {
+    let program = fs::canonicalize(env::current_exe()?)?;
+    let folder = program.parent().unwrap_or(&program).to_owned();
+    Ok(kedge_link::place::without_prefix(folder))
+}
+
+/// How the loop ends.
+enum Next {
+    End,
+    Successor {
+        process: Process,
+        answer: oneshot::Sender<ToClient>,
+    },
+}
+
+struct Link {
+    /// Of the connection. A host can have a new one before the end of the old one is known.
+    number: u64,
+    to: UnboundedSender<ToHost>,
+}
+
+/// Only counts the time in which this process could run. If it was asleep or had to wait for the
+/// others, that's nobody's fault.
+struct Clock {
+    last: Instant,
+    time: Duration,
+}
+
+impl Clock {
+    fn tick(&mut self) -> Duration {
+        let now = Instant::now();
+        self.time += (now - self.last).min(LONG);
+        self.last = now;
+        self.time
+    }
+}
+
+struct Supervisor {
+    reason: Reason,
+    versions: Versions,
+    own: Version,
+    process: Process,
+    machine: Machine,
+    file: StateFile,
+    hosts: Hosts,
+    links: HashMap<Uuid, Link>,
+    clock: Clock,
+    inbox: UnboundedReceiver<Event>,
+    post: UnboundedSender<Event>,
+    /// Sent when the state is saved.
+    answers: Vec<(oneshot::Sender<ToClient>, ToClient)>,
+    status: watch::Sender<ToClient>,
+    server: tokio::task::AbortHandle,
+    /// Another supervisor that wants to take over.
+    successor: Option<(Process, Version, oneshot::Sender<ToClient>)>,
+    /// This one has started another one that should take over.
+    is_succeeding: bool,
+    /// Versions whose supervisors didn't work.
+    unfit: HashSet<Version>,
+    has_to_tidy_up: bool,
+    has_ended: bool,
+}
+
+impl Drop for Supervisor {
+    fn drop(&mut self) {
+        self.server.abort();
+    }
+}
+
+impl Supervisor {
+    async fn new(
+        place: &Place,
+        options: &Options,
+        own: &Version,
+        unfit: &HashSet<Version>,
+        reason: Reason,
+    ) -> Result<Self, Problem> {
+        let versions = Versions::of(&place.folder);
+        let path = versions.state();
+        let no_state = |error: io::Error| {
+            let path = path.display();
+            Problem::Other(format!("Can't use {path}: {error}."))
+        };
+        fs::create_dir_all(path.parent().unwrap_or(&place.folder)).map_err(no_state)?;
+        let (file, state) = StateFile::open(&path).map_err(no_state)?;
+        let found = match state {
+            Some(mut state) if state.current.is_some() => {
+                // Somebody has started another build where it was built, just like the last time.
+                let is_build = |version: &Version| version.folder.is_some();
+                let is_replaced = state.current.as_ref().is_some_and(is_build)
+                    && is_build(own)
+                    && state.change.is_none();
+                if is_replaced {
+                    state.current = Some(own.clone());
+                }
+                Found::OnDisk(state)
+            }
+            _ => Found::Guessed(versions.guess(own)),
+        };
+        let pipe = message::pipe(&place.pipe);
+        let listener = Listener::bind(&pipe).await.map_err(|error| {
+            let pipe = pipe.display();
+            Problem::Other(format!("Can't open {pipe}: {error}."))
+        })?;
+        let seed = Uuid::new_v4().as_u128();
+        let limits = options.limits.clone();
+        let mut machine = Machine::new(limits, found, seed, platform::lives);
+        let process = platform::this().map_err(|error| Problem::Other(error.to_string()))?;
+        machine.state_mut().process = Some(process);
+        machine.state_mut().supervisor = Some(own.clone());
+
+        let (post, inbox) = unbounded_channel();
+        let variables = env::vars_os().collect();
+        let mut hosts = Hosts::new(place.clone(), versions.clone(), variables, post.clone());
+        let known = machine
+            .state()
+            .active
+            .iter()
+            .chain(&machine.state().candidate);
+        for known in known {
+            if let Some(process) = known.process {
+                hosts.watch(known.instance, process);
+            }
+        }
+        let (status, seen) = watch::channel(status(&machine, process));
+        let server = tokio::spawn(server::serve(listener, post.clone(), seen));
+        Ok(Self {
+            reason,
+            versions,
+            own: own.clone(),
+            process,
+            machine,
+            file,
+            hosts,
+            links: HashMap::new(),
+            clock: Clock {
+                last: Instant::now(),
+                time: Duration::ZERO,
+            },
+            inbox,
+            post,
+            answers: Vec::new(),
+            status,
+            server: server.abort_handle(),
+            successor: None,
+            is_succeeding: false,
+            unfit: unfit.clone(),
+            has_to_tidy_up: true,
+            has_ended: false,
+        })
+    }
+
+    async fn run(&mut self) -> Next {
+        let mut end = std::pin::pin!(wanted_by_system());
+        let mut is_wanted = false;
+        loop {
+            self.advance();
+            if self.has_ended {
+                // So nobody thinks that this one has crashed.
+                self.machine.state_mut().process = None;
+                self.advance();
+                return Next::End;
+            }
+            let is_time = self.machine.knows_all();
+            if let Some((process, version, answer)) = self.successor.take_if(|_| is_time) {
+                // From here on, the other one decides.
+                self.machine.state_mut().supervisor = Some(version);
+                self.machine.state_mut().process = Some(process);
+                self.advance();
+                return Next::Successor { process, answer };
+            }
+            let pause = match self.machine.is_quiet() && self.is_saved() {
+                true => LONG,
+                false => SHORT,
+            };
+            tokio::select! {
+                event = self.inbox.recv() => {
+                    if let Some(event) = event {
+                        self.handle(event);
+                    }
+                    while let Ok(event) = self.inbox.try_recv() {
+                        self.handle(event);
+                    }
+                }
+                () = &mut end, if !is_wanted => {
+                    is_wanted = true;
+                    tracing::info!("the system wants everything to end");
+                    self.machine.handle(Input::End);
+                }
+                () = sleep(pause) => {}
+            }
+        }
+    }
+
+    fn is_saved(&self) -> bool {
+        self.machine.saved() == Some(self.machine.state())
+    }
+
+    fn advance(&mut self) {
+        let time = self.clock.tick();
+        let file = &mut self.file;
+        let actions = self.machine.advance(time, now(), |state| {
+            file.save(state).map_err(|error| {
+                tracing::error!(%error, "can't save the state");
+                format!("{error}.")
+            })
+        });
+        for action in actions {
+            self.act(action);
+        }
+        for (answer, words) in self.answers.drain(..) {
+            let _ = answer.send(words);
+        }
+        let status = status(&self.machine, self.process);
+        self.status.send_if_modified(|before| {
+            let is_new = *before != status;
+            *before = status;
+            is_new
+        });
+        if self.machine.is_quiet() && self.is_saved() {
+            self.tidy_up();
+            self.succeed();
+        }
+    }
+
+    fn tidy_up(&mut self) {
+        if !self.has_to_tidy_up {
+            return;
+        }
+        let surplus = self.versions.surplus(self.machine.state());
+        if !surplus.is_empty() {
+            // Nothing is deleted before that's on the disk.
+            return self.machine.forget(&surplus);
+        }
+        self.has_to_tidy_up = false;
+        let (versions, state) = (self.versions.clone(), self.machine.state().clone());
+        spawn_blocking(move || versions.tidy_up(&state));
+    }
+
+    /// The supervisor should be from the version that counts.
+    fn succeed(&mut self) {
+        let Some(version) = self.machine.state().current.clone() else {
+            return;
+        };
+        if version == self.own || self.is_succeeding || self.unfit.contains(&version) {
+            return;
+        }
+        tracing::info!(version = version.name, "starting the next supervisor");
+        self.is_succeeding = true;
+        let program = self.versions.program(&version, program::SUPERVISOR);
+        let place = self.hosts.place.clone();
+        let (post, is_service) = (self.post.clone(), self.reason.is_service);
+        tokio::spawn(async move {
+            if let Err(problem) = succession::start(place, program, is_service).await {
+                tracing::error!("the next supervisor doesn't start: {problem}");
+                let _ = post.send(Event::Unfit(version));
+            }
+        });
+    }
+
+    fn handle(&mut self, event: Event) {
+        match event {
+            Event::Input(input) => {
+                match &input {
+                    Input::Exited(instance, end) => {
+                        tracing::info!(%instance, ?end, "a host has ended");
+                        self.hosts.forget(*instance);
+                    }
+                    Input::NotStarted(instance, problem) => {
+                        tracing::error!(%instance, "a host doesn't start: {problem}");
+                        self.hosts.forget(*instance);
+                    }
+                    Input::Checked(version, Err(problem)) => {
+                        tracing::warn!(version = version.name, "it isn't fit: {problem}");
+                    }
+                    _ => {}
+                }
+                self.machine.handle(input);
+            }
+            Event::Linked { number, hello, to } => self.link(number, hello, to),
+            Event::Unlinked { number, instance } => {
+                if self.is_current(number, instance) {
+                    self.links.remove(&instance);
+                    self.machine.handle(Input::Unlinked(instance));
+                }
+            }
+            Event::Said {
+                number,
+                instance,
+                message,
+            } => {
+                if self.is_current(number, instance) {
+                    self.hear(instance, message);
+                }
+            }
+            Event::Asked { question, answer } => self.answer(question, answer),
+            Event::Unfit(version) => {
+                self.unfit.insert(version);
+                self.is_succeeding = false;
+            }
+        }
+    }
+
+    fn is_current(&self, number: u64, instance: Uuid) -> bool {
+        let link = self.links.get(&instance);
+        link.is_some_and(|link| link.number == number)
+    }
+
+    fn link(&mut self, number: u64, hello: ToSupervisor, to: UnboundedSender<ToHost>) {
+        let ToSupervisor::Hello {
+            instance,
+            folder,
+            process,
+            phase,
+            is_proven,
+        } = hello
+        else {
+            return;
+        };
+        tracing::info!(%instance, ?phase, folder = %folder.display(), "a host has connected");
+        let is_service = self.reason.is_service;
+        let _ = to.send(ToHost::Welcome { is_service });
+        self.links.insert(instance, Link { number, to });
+        self.hosts.watch(instance, process);
+        let known = Known {
+            instance,
+            version: self.versions.at(&folder),
+            process: Some(process),
+        };
+        self.machine.handle(Input::Linked {
+            known,
+            phase,
+            is_proven,
+        });
+    }
+
+    fn hear(&mut self, instance: Uuid, message: ToSupervisor) {
+        let input = match message {
+            ToSupervisor::Now { phase } => {
+                tracing::info!(%instance, ?phase, "a host goes on");
+                Input::Now(instance, phase)
+            }
+            ToSupervisor::Pong {
+                number,
+                free,
+                doing,
+            } => Input::Pong {
+                instance,
+                number,
+                free: Duration::from_millis(free),
+                doing,
+            },
+            ToSupervisor::Proven => {
+                tracing::info!(%instance, "the new version has proven itself");
+                Input::Proven(instance)
+            }
+            ToSupervisor::Leaving => {
+                tracing::info!(%instance, "the user wants the host to end");
+                Input::Leaving(instance)
+            }
+            ToSupervisor::Change { request } => Input::Wanted(request),
+            other => {
+                tracing::debug!(
+                    ?other,
+                    "a host has said something that isn't for a supervisor"
+                );
+                return;
+            }
+        };
+        self.machine.handle(input);
+    }
+
+    fn answer(&mut self, question: ToSupervisor, answer: oneshot::Sender<ToClient>) {
+        tracing::info!(?question, "somebody asks");
+        let words = match question {
+            ToSupervisor::Change { request } => {
+                self.machine.handle(Input::Wanted(request));
+                ToClient::Accepted
+            }
+            ToSupervisor::Back { id, to, at_once } => {
+                match self.machine.go_back(id, to.as_deref(), at_once) {
+                    Ok(()) => ToClient::Accepted,
+                    Err(problem) => ToClient::Refused { problem },
+                }
+            }
+            ToSupervisor::WindowFailed {
+                id,
+                version,
+                problem,
+            } => {
+                self.machine.handle(Input::WindowFailed {
+                    id,
+                    version,
+                    problem,
+                });
+                ToClient::Accepted
+            }
+            ToSupervisor::Kept { version, copy } => {
+                self.machine.keep(&version, &copy);
+                ToClient::Accepted
+            }
+            ToSupervisor::Stop => {
+                self.machine.handle(Input::End);
+                ToClient::Accepted
+            }
+            ToSupervisor::Successor { process, version } => {
+                self.successor = Some((process, version, answer));
+                return;
+            }
+            _ => ToClient::Refused {
+                problem: "Only a host can say that.".into(),
+            },
+        };
+        self.answers.push((answer, words));
+    }
+
+    fn tell(&self, instance: Uuid, message: ToHost) {
+        // If the connection is gone, it hears it over the next one.
+        if let Some(link) = self.links.get(&instance) {
+            let _ = link.to.send(message);
+        }
+    }
+
+    fn act(&mut self, action: Action) {
+        if !matches!(action, Action::Ping(..)) {
+            tracing::info!("{action:?}");
+        }
+        match action {
+            Action::Start {
+                instance,
+                version,
+                is_new,
+            } => self.hosts.start(instance, &version, is_new),
+            Action::Kill(instance) => self.hosts.kill(instance),
+            Action::Tell(instance, order) => self.tell(instance, ToHost::Do { order }),
+            Action::Ping(instance, number) => self.tell(instance, ToHost::Ping { number }),
+            Action::Report(instance, outcome) => self.tell(instance, ToHost::Ended { outcome }),
+            Action::Trust(instance) => self.tell(instance, ToHost::Trusted),
+            Action::Check(version) => {
+                let (versions, post) = (self.versions.clone(), self.post.clone());
+                tokio::spawn(async move {
+                    let result = check::version(&versions, &version).await;
+                    let _ = post.send(Event::Input(Input::Checked(version, result)));
+                });
+            }
+            Action::WaitForFolder => {
+                let (place, post) = (self.hosts.place.clone(), self.post.clone());
+                tokio::spawn(async move {
+                    while !succession::is_unused(&place).await {
+                        sleep(LOOK_EVERY).await;
+                    }
+                    let _ = post.send(Event::Input(Input::FolderIsFree));
+                });
+            }
+            Action::TidyUp => self.has_to_tidy_up = true,
+            Action::Exit => {
+                self.hosts.groups.end_all();
+                self.has_ended = true;
+            }
+        }
+    }
+}
+
+fn status(machine: &Machine, supervisor: Process) -> ToClient {
+    ToClient::Status {
+        state: Box::new(machine.saved().unwrap_or(machine.state()).clone()),
+        supervisor,
+        host: machine.host().cloned(),
+        problem: machine.problem().map(Into::into),
+    }
+}
+
+#[cfg(unix)]
+async fn wanted_by_system() {
+    use tokio::signal::unix::{SignalKind, signal};
+    let kinds = [SignalKind::terminate(), SignalKind::interrupt()];
+    let mut signals = kinds.into_iter().filter_map(|kind| signal(kind).ok());
+    match (signals.next(), signals.next()) {
+        (Some(mut a), Some(mut b)) => {
+            tokio::select! { _ = a.recv() => {}, _ = b.recv() => {} }
+        }
+        _ => std::future::pending().await,
+    }
+}
+
+#[cfg(windows)]
+async fn wanted_by_system() {
+    if tokio::signal::ctrl_c().await.is_err() {
+        std::future::pending::<()>().await;
+    }
+}

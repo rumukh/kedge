@@ -42,8 +42,8 @@ pub struct State {
     pub since: u64,
     /// Those that counted before, the latest first. Kedge can go back to all of them.
     pub before: Vec<Version>,
-    /// The version whose supervisor should run. Not always the current one, see
-    /// [`Action::Succeed`](crate::machine::Action::Succeed).
+    /// The version of the supervisor that runs. It's the current one, or will be soon, unless that
+    /// one's supervisor doesn't work.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub supervisor: Option<Version>,
     /// Changes that somebody wants after the one that's going on.
@@ -58,7 +58,7 @@ pub struct State {
     /// The host of the new version during a change.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub candidate: Option<Known>,
-    /// The supervisor that has written this.
+    /// The supervisor that has written this. `None` if everything has ended in an orderly way.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub process: Option<Process>,
     /// What only a newer version knows.

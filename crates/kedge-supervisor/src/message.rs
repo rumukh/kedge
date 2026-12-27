@@ -9,14 +9,18 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::state::{Outcome, Process, Request, State};
+use crate::state::{Outcome, Process, Request, State, Version};
 
-/// In the environment of a host that a supervisor has started: the name for this run of it. A host
-/// without it was started by somebody else, and works without a supervisor.
+/// In the environment of a host that a supervisor has started: the name for this run of it. Such a
+/// host never touches a session before the supervisor wants it to. So if nobody remembers it any
+/// more, it can't get in the way of another one.
+///
+/// A host without this was started by somebody else, and works without a supervisor.
 pub const INSTANCE: &str = "KEDGE_INSTANCE";
 
-/// Tells a host to wait until the supervisor wants it to take over.
-pub const STANDBY: &str = "--standby";
+/// Tells a host that its version is new here. So it finds out whether everything works before it
+/// says that it's ready.
+pub const NEW: &str = "--new";
 
 /// The exit code of a host that can't run here, whatever version it is. For example because the
 /// disk is full or the folder belongs to another user.
@@ -33,7 +37,7 @@ pub fn pipe(pipe: &Path) -> PathBuf {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Phase {
-    /// On standby. It has checked what it can, but hasn't touched a session.
+    /// Waits for [`Order::TakeOver`].
     Ready,
     TakingOver,
     /// Clients can connect, and agents work.
@@ -105,16 +109,25 @@ pub enum ToSupervisor {
         #[serde(default)]
         at_once: bool,
     },
-    /// The window of this version doesn't work, for this reason.
+    /// The window of this version doesn't work, for this reason. Said again until the version is
+    /// out.
     WindowFailed {
-        version: String,
+        id: Uuid,
+        version: Version,
         problem: String,
+    },
+    /// The programs of the first version are now also those of the second one, which stays as it is.
+    Kept {
+        version: Version,
+        copy: Version,
     },
     /// Ends the host and the supervisor.
     Stop,
-    /// From a supervisor that takes over from this one: it's ready.
+    /// From a supervisor that takes over from this one: it's ready. When the answer comes, this one
+    /// has let go of everything.
     Successor {
         process: Process,
+        version: Version,
     },
     #[serde(other)]
     Unknown,
@@ -124,7 +137,8 @@ pub enum ToSupervisor {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Order {
-    /// Opens the sessions and lets clients in. The version is on probation.
+    /// Opens the sessions and lets clients in. The version is on probation, unless the host is
+    /// [trusted](ToHost::Trusted).
     TakeOver,
     /// Starts nothing new, and says when nothing runs any more.
     Pause,
@@ -144,9 +158,7 @@ pub enum Order {
 pub enum ToHost {
     /// Always the first message.
     Welcome {
-        /// The program of this supervisor, for starting it again.
-        program: PathBuf,
-        /// Whether the system starts it again when it's gone.
+        /// Whether the system starts the supervisor again when it's gone. Otherwise, the host does.
         is_service: bool,
     },
     /// All of these can come twice, because a supervisor that was started again says them again.
@@ -160,7 +172,8 @@ pub enum ToHost {
     Ended {
         outcome: Outcome,
     },
-    /// The probation is over. From now on, this version may save things that older ones don't know.
+    /// There's no probation, or it's over. From now on, this version may save things that older ones
+    /// don't know.
     Trusted,
     #[serde(other)]
     Unknown,

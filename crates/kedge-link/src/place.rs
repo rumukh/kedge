@@ -14,6 +14,9 @@ use serde_json::Value;
 /// What the user can set, in the folder of the host.
 pub const SETTINGS: &str = "settings.json";
 
+/// Locked by whoever starts the hosts here.
+const SERVICE: &str = "service.lock";
+
 /// The folder decides the name of the pipe. So hosts with different folders, such as the ones that
 /// tests start, never meet.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -101,6 +104,23 @@ impl Place {
         let settings = settings.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&settings);
         let settings: Value = serde_json::from_slice(settings).unwrap_or_default();
         settings["administrator"] == true
+    }
+
+    /// For the program that starts hosts whenever there's none. It holds on to the result for as
+    /// long as it does that. `None` if there's one already.
+    pub fn become_service(&self) -> io::Result<Option<fs::File>> {
+        let file = fs::File::create(self.folder.join(SERVICE))?;
+        match file.try_lock() {
+            Ok(()) => Ok(Some(file)),
+            Err(TryLockError::WouldBlock) => Ok(None),
+            Err(TryLockError::Error(error)) => Err(error),
+        }
+    }
+
+    /// Whether somebody starts hosts whenever there's none.
+    pub fn has_service(&self) -> bool {
+        let file = fs::File::open(self.folder.join(SERVICE));
+        file.is_ok_and(|file| matches!(file.try_lock_shared(), Err(TryLockError::WouldBlock)))
     }
 
     /// Waits until no host uses the folder. Returns false if that takes too long. Blocks.
@@ -264,6 +284,18 @@ mod tests {
             fs::set_permissions(&place.folder, fs::Permissions::from_mode(mode)).unwrap();
             assert!(place.check().is_err());
         }
+    }
+
+    #[test]
+    fn everybody_sees_whether_there_is_a_service() {
+        let base = tempfile::tempdir().unwrap();
+        let place = Place::new(base.path()).unwrap();
+        assert!(!place.has_service());
+        let service = place.become_service().unwrap();
+        assert!(service.is_some() && place.has_service());
+        assert!(place.become_service().unwrap().is_none(), "one is enough");
+        drop(service);
+        assert!(!place.has_service());
     }
 
     #[test]

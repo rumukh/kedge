@@ -8,14 +8,27 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+[[bin]]
+name = "kedge-supervisor"
+path = "src/main.rs"
+test = false
+
+# Plays the other programs in the tests.
+[[bin]]
+name = "kedge-supervisor-actor"
+test = false
+
 [dependencies]
 jiff.workspace = true
+kedge-link.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "process", "rt-multi-thread", "signal", "sync", "time"] }
 tracing.workspace = true
-uuid.workspace = true
-
+tracing-subscriber = { workspace = true, features = ["env-filter", "fmt", "std"] }
+uuid = { workspace = true, features = ["v4"] }
 [target.'cfg(unix)'.dependencies]
 rustix = { workspace = true, features = ["fs", "process"] }
 

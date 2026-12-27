@@ -4339,12 +4339,16 @@ name = "kedge-supervisor"
 version = "0.0.0"
 dependencies = [
  "jiff 0.2.46",
+ "kedge-link",
  "rustix",
  "serde",
  "serde_json",
  "sha2",
  "tempfile",
+ "thiserror 2.0.24",
+ "tokio",
  "tracing",
+ "tracing-subscriber",
  "uuid",
  "windows-sys 0.101.0",
 ]

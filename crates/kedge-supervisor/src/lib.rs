@@ -6,11 +6,18 @@
 //! - [`version`]: the versions on the disk, side by side.
 //! - [`state`]: which one counts, and how far a change is.
 //! - [`machine`]: decides what to do, without doing anything.
+//! - [`run`]: does it.
 //! - [`message`]: what supervisor, hosts and clients tell each other.
+//! - [`link`]: the host's side of that, and [`client`] the one of everybody else.
+//! - [`start`]: starts a supervisor if there's none.
 
+pub mod client;
 pub mod files;
+pub mod link;
 pub mod machine;
 pub mod message;
 pub mod platform;
+pub mod run;
+pub mod start;
 pub mod state;
 pub mod version;

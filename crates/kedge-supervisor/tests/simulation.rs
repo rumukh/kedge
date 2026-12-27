@@ -26,7 +26,7 @@ enum Flavour {
     DiesLater,
     Damaged,
     CantStart,
-    DiesOnStandby,
+    DiesAtOnce,
     NeverReady,
     NeverConnects,
     DiesTakingOver,
@@ -45,7 +45,7 @@ use Flavour::*;
 const BAD: [Flavour; 13] = [
     Damaged,
     CantStart,
-    DiesOnStandby,
+    DiesAtOnce,
     NeverReady,
     NeverConnects,
     DiesTakingOver,
@@ -96,6 +96,8 @@ struct Chaos {
     supervisor: u64,
     /// All of these once in so many ticks.
     host: u64,
+    /// The host of the version that counts, but not a new one.
+    old_host: u64,
     power: u64,
     full_disk: u64,
     connection: u64,
@@ -108,7 +110,7 @@ struct Host {
     instance: Uuid,
     version: Version,
     flavour: Flavour,
-    is_standby: bool,
+    is_new: bool,
     parent: u64,
     phase: Phase,
     /// When it gets on with starting or taking over.
@@ -132,7 +134,11 @@ struct Supervisor {
     since: Duration,
     /// What it hears, and when.
     inbox: Vec<(Duration, Input)>,
+    /// What comes of the last check, and when.
+    check: Option<(Duration, Version, Result<(), String>)>,
     waits_for_folder: bool,
+    /// When the next one is ready to take over.
+    successor: Option<Duration>,
 }
 
 struct World {
@@ -146,6 +152,8 @@ struct World {
     next_supervisor: Duration,
     supervisors: u64,
     hosts: Vec<Host>,
+    /// The system is just creating these.
+    coming: Vec<Host>,
     processes: u32,
     folder: Option<u32>,
     flavours: HashMap<String, Flavour>,
@@ -188,6 +196,7 @@ impl World {
             next_supervisor: Duration::ZERO,
             supervisors: 0,
             hosts: Vec::new(),
+            coming: Vec::new(),
             processes: 0,
             folder: None,
             flavours: HashMap::from([("first".to_owned(), Good)]),
@@ -235,10 +244,23 @@ impl World {
             self.start_supervisor();
         }
         self.ask();
+        let now = self.now;
+        let created = self.coming.extract_if(.., |host| now >= host.since);
+        for host in created.collect::<Vec<_>>() {
+            let number = host.number;
+            let process = Process { number, started: 0 };
+            let started = Input::Started(host.instance, process);
+            self.hosts.push(host);
+            self.tell(Duration::ZERO, started);
+        }
         for index in (0..self.hosts.len()).rev() {
             self.live(index);
         }
         self.supervise();
+        // Whoever drives it can ask again at any time, also if nothing has happened.
+        while self.random.once_in(4) {
+            self.supervise();
+        }
         let serving = self.hosts.iter().filter(|host| works(&host.phase)).count();
         assert!(serving <= 1, "two hosts work at the same time");
     }
@@ -257,6 +279,17 @@ impl World {
             ));
             self.exit(index, End::Crashed("It was killed.".into()));
         }
+        if self.random.once_in(chaos.old_host) {
+            let old = self.disk.current.clone();
+            let mut hosts = self.hosts.iter();
+            if let Some(index) = hosts.position(|host| Some(&host.version) == old.as_ref()) {
+                self.say(format!(
+                    "something kills {}",
+                    self.hosts[index].version.name
+                ));
+                self.exit(index, End::Crashed("It was killed.".into()));
+            }
+        }
         if self.random.once_in(chaos.connection) {
             for index in 0..self.hosts.len() {
                 self.unlink(index);
@@ -266,6 +299,7 @@ impl World {
             self.say("the power fails".into());
             self.supervisor = None;
             self.hosts.clear();
+            self.coming.clear();
             self.folder = None;
             self.next_supervisor = self.now + self.random.time(100..5000);
         }
@@ -293,11 +327,32 @@ impl World {
 
     fn kill_supervisor(&mut self) {
         self.say("the supervisor is killed".into());
-        self.supervisor = None;
+        if self.random.once_in(2) {
+            // Too early for the system to notice that somebody wants this.
+            self.coming.clear();
+        }
+        self.lose_supervisor();
         self.next_supervisor = self.now + self.random.time(50..3000);
+    }
+
+    fn lose_supervisor(&mut self) {
+        self.supervisor = None;
         for host in &mut self.hosts {
             host.is_linked = false;
             host.link_at = self.now + self.random.time(50..1000);
+        }
+    }
+
+    /// The next one takes over in an orderly way.
+    fn succeed(&mut self) {
+        let is_time = self.supervisor.as_ref().is_some_and(|supervisor| {
+            let is_ready = supervisor.successor.is_some_and(|at| self.now >= at);
+            is_ready && supervisor.machine.knows_all() && !supervisor.machine.is_ending()
+        });
+        if is_time {
+            self.say("another supervisor takes over".into());
+            self.lose_supervisor();
+            self.start_supervisor();
         }
     }
 
@@ -313,7 +368,9 @@ impl World {
             number: self.supervisors,
             since: self.now,
             inbox: Vec::new(),
+            check: None,
             waits_for_folder: false,
+            successor: None,
         });
         let stage = self.disk.change.as_ref().map(|change| change.stage);
         self.say(format!("a supervisor starts, at {stage:?}"));
@@ -324,7 +381,8 @@ impl World {
         let Some(supervisor) = &mut self.supervisor else {
             return;
         };
-        let state = supervisor.machine.state();
+        // Whatever isn't on the disk can be forgotten.
+        let state = supervisor.machine.saved().unwrap();
         let has_heard = |id: Uuid| self.heard.iter().any(|outcome| outcome.id == id);
         self.asks.retain(|request| !has_heard(request.id));
         let is_there = |version: &Version| {
@@ -360,6 +418,9 @@ impl World {
                 true => supervisor.machine.handle(input),
                 false => supervisor.inbox.push((at, input)),
             }
+        }
+        if let Some((_, version, result)) = supervisor.check.take_if(|(at, ..)| *at <= now) {
+            supervisor.machine.handle(Input::Checked(version, result));
         }
         if supervisor.waits_for_folder && self.folder.is_none() {
             supervisor.waits_for_folder = false;
@@ -398,11 +459,15 @@ impl World {
             }
             self.act(action);
         }
+        self.succeed();
     }
 
+    /// Everything takes a moment to arrive, but nothing overtakes anything else.
     fn tell(&mut self, delay: Duration, input: Input) {
+        let delay = delay + self.random.time(0..100);
         if let Some(supervisor) = &mut self.supervisor {
-            supervisor.inbox.push((self.now + delay, input));
+            let last = supervisor.inbox.last().map_or(self.now, |(at, _)| *at);
+            supervisor.inbox.push((last.max(self.now + delay), input));
         }
     }
 
@@ -418,12 +483,18 @@ impl World {
             Action::Start {
                 instance,
                 version,
-                is_standby,
-            } => self.start(instance, version, is_standby),
+                is_new,
+            } => self.start(instance, version, is_new),
             Action::Kill(instance) => {
                 if let Some(index) = index(self, instance) {
                     self.should_end(index, true);
                     self.exit(index, End::Crashed("It was killed.".into()));
+                }
+                let mut coming = self.coming.extract_if(.., |host| host.instance == instance);
+                if coming.next().is_some() {
+                    drop(coming);
+                    let end = End::Crashed("It was killed.".into());
+                    self.tell(Duration::ZERO, Input::Exited(instance, end));
                 }
             }
             Action::Tell(instance, order) => {
@@ -454,14 +525,23 @@ impl World {
                     self.heard.push(outcome);
                 }
             }
-            Action::Trust(_) | Action::TidyUp | Action::Succeed(_) => {}
+            Action::Trust(_) => {}
+            Action::TidyUp => {
+                // After a change, the supervisor of another version takes over.
+                let at = self.now + self.random.time(0..5000);
+                if let Some(supervisor) = &mut self.supervisor {
+                    supervisor.successor = Some(at);
+                }
+            }
             Action::Check(version) => {
                 let result = match self.flavours[&version.name] {
                     Damaged => Err("It's damaged.".into()),
                     _ => Ok(()),
                 };
-                let delay = self.random.time(100..4000);
-                self.tell(delay, Input::Checked(version, result));
+                let at = self.now + self.random.time(100..4000);
+                if let Some(supervisor) = &mut self.supervisor {
+                    supervisor.check = Some((at, version, result));
+                }
             }
             Action::WaitForFolder => {
                 if let Some(supervisor) = &mut self.supervisor {
@@ -469,8 +549,9 @@ impl World {
                 }
             }
             Action::Exit => {
-                let is_linked = self.hosts.iter().any(|host| host.is_linked);
-                assert!(!is_linked, "a host is still there at the end");
+                // One that never got its turn ends by itself.
+                let works = self.hosts.iter().any(|host| works(&host.phase));
+                assert!(!works, "a host still works at the end");
                 self.supervisor = None;
                 // One day, the user starts it again.
                 self.next_supervisor = self.now + self.random.time(100..9000);
@@ -478,7 +559,7 @@ impl World {
         }
     }
 
-    fn start(&mut self, instance: Uuid, version: Version, is_standby: bool) {
+    fn start(&mut self, instance: Uuid, version: Version, is_new: bool) {
         let flavour = self.flavours[&version.name];
         if flavour == CantStart {
             let not = Input::NotStarted(instance, "There's no such program.".into());
@@ -487,20 +568,26 @@ impl World {
         self.processes += 1;
         let number = self.processes;
         let parent = self.supervisors;
-        let now = self.now;
-        self.hosts.push(Host {
+        // A virus scanner can take its time.
+        let now = self.now
+            + match self.random.once_in(5) {
+                true => self.random.time(0..9000),
+                false => Duration::ZERO,
+            };
+        self.coming.push(Host {
             number,
             instance,
             version,
             flavour,
-            is_standby,
+            is_new,
             parent,
             phase: Phase::Starting,
             next: now + self.random.time(100..2000),
             is_linked: false,
             link_at: now + self.random.time(50..800),
             is_proven: false,
-            since: Duration::ZERO,
+            // Until it works, that's when the system creates it.
+            since: now,
             free: now,
             is_paused: false,
             commands: Duration::ZERO,
@@ -508,8 +595,6 @@ impl World {
             dies: None,
             is_told_to_end: false,
         });
-        let process = Process { number, started: 0 };
-        self.tell(Duration::ZERO, Input::Started(instance, process));
     }
 
     fn unlink(&mut self, index: usize) {
@@ -608,17 +693,15 @@ impl World {
             return self.exit(index, End::Crashed("Oh no!".into()));
         }
         let is_serving = works(&host.phase);
-        if host.is_standby && !is_serving && !host.is_linked {
+        if !is_serving && !host.is_linked {
             // Its supervisor is gone, and the next one doesn't know it.
             if now > host.link_at + Duration::from_secs(60) {
                 return self.exit(index, End::Fine);
             }
         }
-        if host.is_linked && host.flavour == NeverConnects {
-            host.is_linked = false;
-        }
+
         if !host.is_linked
-            && host.flavour != NeverConnects
+            && (host.flavour != NeverConnects || !host.is_new)
             && now >= host.link_at
             && self.supervisor.is_some()
         {
@@ -645,21 +728,17 @@ impl World {
         let before = host.phase.clone();
         match host.phase {
             Phase::Starting if now >= host.next => match host.flavour {
-                DiesOnStandby if host.is_standby => host.dies = Some(now),
-                NeverReady | NeverConnects if host.is_standby => {}
-                _ if host.is_standby => host.phase = Phase::Ready,
-                _ => match self.folder {
-                    Some(_) => return self.exit(index, End::InUse),
-                    None if self.is_full => {
-                        let end = End::CantRunHere("The disk is full.".into());
-                        return self.exit(index, end);
-                    }
-                    None => host.serve(&mut self.folder, now),
-                },
+                DiesAtOnce if host.is_new => host.dies = Some(now),
+                NeverReady | NeverConnects if host.is_new => {}
+                _ => host.phase = Phase::Ready,
             },
             Phase::TakingOver if now >= host.next => match (host.flavour, self.folder) {
                 (_, Some(number)) if number != host.number => {
                     return self.exit(index, End::InUse);
+                }
+                _ if self.is_full && !host.is_new => {
+                    let end = End::CantRunHere("The disk is full.".into());
+                    return self.exit(index, end);
                 }
                 (DiesTakingOver, _) => host.dies = Some(now),
                 (StuckTakingOver | DeafTakingOver, _) => self.folder = Some(host.number),
@@ -668,7 +747,7 @@ impl World {
             },
             Phase::Serving | Phase::Pausing | Phase::Paused => {
                 if !host.is_paused && starts_command {
-                    host.commands = now + command;
+                    host.commands = host.commands.max(now + command);
                 }
                 if host.is_paused {
                     host.phase = match now < host.commands {
@@ -838,7 +917,7 @@ fn every_version_ends_as_it_deserves() {
                 let name = if is_second { "second" } else { "first" };
                 assert_eq!(world.state().current, Some(version(name)));
                 // The old version has never stopped while the new one was only checked.
-                if matches!(flavour, Damaged | CantStart | DiesOnStandby | NeverReady) {
+                if matches!(flavour, Damaged | CantStart | DiesAtOnce | NeverReady) {
                     assert_eq!(world.hosts[0].number, 1);
                 }
             });
@@ -847,32 +926,39 @@ fn every_version_ends_as_it_deserves() {
 }
 
 #[test]
-fn the_supervisor_can_be_killed_at_any_time() {
+fn a_good_version_wins_whatever_happens_to_the_others() {
     for seed in worlds(400) {
         let chaos = Chaos {
             supervisor: 5 + seed % 40,
+            old_host: [0, 300][seed as usize % 2],
             ..Chaos::default()
         };
         play(seed, chaos, |world| {
-            let flavour = match seed % 3 {
-                0 => Good,
-                _ => world.random.pick(&BAD),
-            };
             wait(world, 3);
-            let id = world.want("second", flavour, false);
+            let mut good = Vec::new();
+            for number in 0..3 {
+                let flavour = match world.random.once_in(3) {
+                    true => world.random.pick(&BAD),
+                    false => Good,
+                };
+                let id = world.want(&format!("number {number}"), flavour, false);
+                if flavour == Good {
+                    good.push(id);
+                }
+                let pause = world.random.below(30);
+                wait(world, pause);
+            }
             wait(world, 60);
             world.settle();
             world.check();
-            let mut heard = world.heard.iter();
-            let ended = heard.find(|it| it.id == id).unwrap();
-            // Nothing was wrong with the version, and nobody has touched it.
-            if flavour == Good {
+            for id in good {
+                let mut heard = world.heard.iter();
+                let ended = heard.find(|it| it.id == id).unwrap();
                 assert_eq!(ended.problem, None);
             }
         });
     }
 }
-
 #[test]
 fn kedge_always_comes_back() {
     for seed in worlds(600) {
@@ -884,6 +970,7 @@ fn kedge_always_comes_back() {
         let chaos = Chaos {
             supervisor: rare(10, 300),
             host: rare(200, 2000),
+            old_host: 0,
             power: rare(500, 4000),
             full_disk: rare(100, 1000),
             connection: rare(100, 1000),
