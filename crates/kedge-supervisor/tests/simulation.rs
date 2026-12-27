@@ -347,7 +347,9 @@ impl World {
     fn succeed(&mut self) {
         let is_time = self.supervisor.as_ref().is_some_and(|supervisor| {
             let is_ready = supervisor.successor.is_some_and(|at| self.now >= at);
-            is_ready && supervisor.machine.knows_all() && !supervisor.machine.is_ending()
+            let machine = &supervisor.machine;
+            let is_saved = machine.saved() == Some(machine.state());
+            is_ready && is_saved && machine.knows_all() && !machine.is_ending()
         });
         if is_time {
             self.say("another supervisor takes over".into());

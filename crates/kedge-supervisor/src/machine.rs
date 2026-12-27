@@ -39,6 +39,9 @@ const MOST_BEFORE: usize = 10;
 const PING_EVERY: Duration = Duration::from_millis(500);
 const PING_RARELY: Duration = Duration::from_secs(5);
 
+/// How long to wait for a host that may be there although nobody has heard from it.
+const RUMOUR: Duration = Duration::from_secs(3);
+
 /// How long everything may take.
 ///
 /// All of it is measured in time in which the supervisor could run itself. So nobody gets the blame
@@ -176,7 +179,7 @@ pub enum Action {
     Trust(Uuid),
     /// Finds out whether a version is whole, and whether its other programs can start.
     Check(Version),
-    /// Another host has the folder. Says when it's free.
+    /// Another host has the folder, or may have it. Says when it's free.
     WaitForFolder,
     /// Deletes versions that nobody needs any more, and brings the launchers up to date.
     TidyUp,
@@ -305,6 +308,8 @@ pub struct Machine {
     is_folder_taken: bool,
     last_ping: Option<Duration>,
     is_ending: bool,
+    /// Since when no host is left at the end.
+    alone: Option<Duration>,
     has_ended: bool,
     actions: Vec<Action>,
 }
@@ -337,6 +342,7 @@ impl Machine {
             is_folder_taken: false,
             last_ping: None,
             is_ending: false,
+            alone: None,
             has_ended: false,
             actions: Vec::new(),
         };
@@ -349,7 +355,7 @@ impl Machine {
             }
             // If it was started after all, it connects soon. If it takes longer, there are two for a
             // moment, but only one of them can have the folder.
-            let patience = if is_rumour { PING_EVERY * 6 } else { silence };
+            let patience = if is_rumour { RUMOUR } else { silence };
             let mut host = Host::new(known, Duration::ZERO, patience);
             host.is_rumour = is_rumour;
             Some(host)
@@ -967,7 +973,17 @@ impl Machine {
             self.send_away(stranger);
         }
         let hosts = self.active.iter().chain(&self.candidate);
-        if hosts.chain(&self.strangers).next().is_none() && !self.has_ended {
+        if hosts.chain(&self.strangers).next().is_some() || self.has_ended {
+            return false;
+        }
+        let Some(since) = self.alone else {
+            // Maybe one works that hasn't connected yet. It would start the next supervisor.
+            self.alone = Some(self.now);
+            self.is_folder_taken = true;
+            self.actions.push(Action::WaitForFolder);
+            return false;
+        };
+        if !self.is_folder_taken || self.now > since + RUMOUR {
             self.has_ended = true;
             self.actions.push(Action::Exit);
         }
