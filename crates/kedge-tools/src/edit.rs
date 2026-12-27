@@ -188,15 +188,14 @@ impl Tool for Write {
                         is_new: false,
                     });
                 }
-                let before = old
-                    .as_ref()
-                    .map(|old| format!(" instead of {}", count(old)));
+                let after = count(&new);
+                let size = match old.as_deref().map(count) {
+                    Some(before) if before == after => format!("It still has {after}."),
+                    Some(before) => format!("It had {before} and has {after} now."),
+                    None => format!("It has {after} now."),
+                };
                 Ok(Changed {
-                    message: format!(
-                        "Replaced {name}. It has {}{} now.",
-                        count(&new),
-                        before.unwrap_or_default()
-                    ),
+                    message: format!("Replaced {name}. {size}"),
                     diff: old.map(|old| Diff::new(&old, &new)),
                     content: Some(encoding.encode(new)),
                     is_new: false,
@@ -232,6 +231,16 @@ fn name(path: &Path, place: &Workplace) -> String {
     paths::short(path, &folder).to_string()
 }
 
+/// Whether it's a file of Linux, seen from Windows. There's no way to find out its permissions from
+/// there, so a new file in its place can't get them.
+fn is_in_wsl(path: &Path) -> bool {
+    let path = path.to_string_lossy().to_lowercase();
+    cfg!(windows)
+        && [r"\\wsl.localhost\", r"\\wsl$\"]
+            .iter()
+            .any(|start| path.starts_with(start))
+}
+
 struct Changed {
     /// For the model.
     message: String,
@@ -256,7 +265,14 @@ async fn change<A: DeserializeOwned + HasPath>(
         let name = name(&path, &context.place);
         let changed = files::change(&path, &name, permit, |old| {
             let mut changed = make(&arguments, old, &name)?;
-            Ok((changed.content.take(), changed))
+            let content = changed.content.take();
+            if content.is_some() && !changed.is_new && is_in_wsl(&path) {
+                changed.message.push_str(
+                    " It has the default permissions of Linux now, so a script has to be made \
+                     executable again.",
+                );
+            }
+            Ok((content, changed))
         })?;
         let diff = changed.diff.as_ref();
         Ok(ToolOutcome {
@@ -582,6 +598,19 @@ mod tests {
         assert_eq!(text(&outcome), "nope: it doesn't exist");
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn files_of_linux_are_recognised() {
+        for (path, expected) in [
+            (r"\\wsl.localhost\Ubuntu\home\a", true),
+            (r"\\WSL$\Ubuntu\a", true),
+            (r"\\server\share\a", false),
+            (r"C:\wsl$\a", false),
+        ] {
+            assert_eq!(is_in_wsl(Path::new(path)), expected, "{path}");
+        }
+    }
+
     #[tokio::test]
     async fn write_creates_and_replaces() {
         let mut session = Session::new();
@@ -602,7 +631,7 @@ mod tests {
         // From now on it's a file with a mark and the line ends of Windows.
         fs::write(&file, b"\xef\xbb\xbfa\r\nb\r\n").unwrap();
         let outcome = session.call(&tool, write("a\nc\nd\n")).await;
-        let expected = format!("Replaced {name}. It has 3 lines instead of 2 lines now.");
+        let expected = format!("Replaced {name}. It had 2 lines and has 3 lines now.");
         assert_eq!(text(&outcome), expected);
         assert_eq!(fs::read(&file).unwrap(), b"\xef\xbb\xbfa\r\nc\r\nd\r\n");
         assert_eq!(outcome.details["diff"], "@@ -1,2 +1,3 @@\n a\n-b\n+c\n+d\n");
@@ -620,6 +649,11 @@ mod tests {
             format!("Replaced {name}. It has 1 line now.")
         );
         assert_eq!(outcome.details["diff"], json!(null));
+        let outcome = session.call(&tool, write("y")).await;
+        assert_eq!(
+            text(&outcome),
+            format!("Replaced {name}. It still has 1 line.")
+        );
     }
 
     #[tokio::test]

@@ -187,7 +187,12 @@ impl Running {
         loop {
             let now = Instant::now();
             let is_due = |time: Option<Instant>| time.is_some_and(|time| time <= now);
-            if until <= now {
+            // Whoever shows the output may have kept us from noticing that the program has ended.
+            let has_news = || {
+                let mut status = [wait_for(&self.status, libc::POLLIN, true)];
+                poll(&mut status, Duration::ZERO).is_ok_and(|ready| ready > 0)
+            };
+            if until <= now && !has_news() {
                 if control.take().is_none() {
                     survivors = true;
                     break;

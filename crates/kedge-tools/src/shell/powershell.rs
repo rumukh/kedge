@@ -24,6 +24,9 @@ const START: &str = include_str!("powershell.ps1");
 /// How many PowerShells wait for a command. They're for commands that come in quick succession.
 const SPARES: usize = 2;
 
+/// How long PowerShell may take to start. Usually it's a second.
+const LONGEST_START: Duration = Duration::from_secs(120);
+
 /// How long they wait, counted from the last command. Each one takes 50 to 70 MB.
 const KEEP: Duration = Duration::from_secs(5 * 60);
 
@@ -151,7 +154,6 @@ impl Interpreter {
         }
         push_string(&mut message, command.text);
 
-        let begun = Instant::now();
         let mut spare = self.launcher.take();
         // Once the command runs, there's time to start the next PowerShell. Earlier they would
         // get into each other's way.
@@ -173,7 +175,6 @@ impl Interpreter {
                 Some(running) => running,
                 None => self.launcher.start()?,
             };
-            let left = limit.saturating_sub(begun.elapsed());
             // Its own complaints, such as those about the folder, aren't the command's output.
             let mut early = Vec::new();
             let show = |bytes: Option<&[u8]>| {
@@ -186,7 +187,9 @@ impl Interpreter {
                     early.extend_from_slice(bytes.unwrap_or_default());
                 }
             };
-            let finished = running.finish(&message, left, stop, look_at_notes, show)?;
+            // The limit is for the command, and not for PowerShell.
+            let limits = (LONGEST_START, limit);
+            let finished = running.finish(&message, limits, stop, look_at_notes, show)?;
             let reports = Reports::new(&finished.notes);
             if reports.started && !early.is_empty() {
                 output(Some(&early));
@@ -194,6 +197,12 @@ impl Interpreter {
             }
             if reports.no_folder {
                 return Err(Trouble::Folder);
+            }
+            if !reports.started && finished.end == End::TimedOut {
+                return Err(Trouble::Shell(io::Error::other(format!(
+                    "it didn't start within {} s",
+                    LONGEST_START.as_secs()
+                ))));
             }
             if !reports.started
                 && let End::Exited(code) = finished.end

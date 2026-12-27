@@ -78,7 +78,10 @@ pub fn prepare(bytes: Vec<u8>, format: ImageFormat) -> Result<Picture, String> {
     let (width, height) = decoder.dimensions();
     // The limit from above only covers what the decoder needs for itself. A tiny file can claim to
     // have any number of pixels, and running out of memory would end the whole process.
-    if decoder.total_bytes() > MEMORY {
+    // Shrinking it takes some more: first only the height, with 16 bytes per pixel.
+    let longest = width.max(height).max(LARGEST_SIDE);
+    let new_height = (u64::from(height) * u64::from(LARGEST_SIDE) / u64::from(longest)).max(1);
+    if decoder.total_bytes() > MEMORY || u64::from(width) * new_height * 16 > MEMORY {
         return Err(format!("it's too large: {width} x {height} pixels"));
     }
     let note = format!("Image, {width} x {height} pixels");
@@ -222,26 +225,32 @@ mod tests {
 
     #[test]
     fn a_tiny_file_cant_take_all_memory() {
-        // A million pixels on each side, and nothing else. The checksums are right.
-        let mut bytes = b"\x89PNG\r\n\x1a\n".to_vec();
-        for (kind, content) in [
-            (b"IHDR", &b"\0\x0f\x42\x40\0\x0f\x42\x40\x08\x06\0\0\0"[..]),
-            (b"IDAT", &b"\x78\x9c\x03\0\0\0\0\x01"[..]),
-            (b"IEND", b""),
-        ] {
-            let mut checksum = !0u32;
-            for byte in kind.iter().chain(content) {
-                checksum ^= u32::from(*byte);
-                for _ in 0..8 {
-                    checksum = (checksum >> 1) ^ (0xedb8_8320 * (checksum & 1));
+        // Lots of pixels, and nothing else. The checksums are right. The second one would only take
+        // too much to make it smaller.
+        for [width, height] in [[1_000_000u32, 1_000_000], [100_000_000, 1]] {
+            let mut header = [width.to_be_bytes(), height.to_be_bytes()].concat();
+            header.extend(b"\x08\0\0\0\0");
+            let mut bytes = b"\x89PNG\r\n\x1a\n".to_vec();
+            for (kind, content) in [
+                (b"IHDR", &header[..]),
+                (b"IDAT", &b"\x78\x9c\x03\0\0\0\0\x01"[..]),
+                (b"IEND", b""),
+            ] {
+                let mut checksum = !0u32;
+                for byte in kind.iter().chain(content) {
+                    checksum ^= u32::from(*byte);
+                    for _ in 0..8 {
+                        checksum = (checksum >> 1) ^ (0xedb8_8320 * (checksum & 1));
+                    }
                 }
+                bytes.extend((content.len() as u32).to_be_bytes());
+                bytes.extend(kind);
+                bytes.extend(content);
+                bytes.extend((!checksum).to_be_bytes());
             }
-            bytes.extend((content.len() as u32).to_be_bytes());
-            bytes.extend(kind);
-            bytes.extend(content);
-            bytes.extend((!checksum).to_be_bytes());
+            let problem = prepare(bytes, ImageFormat::Png).err().unwrap();
+            let expected = format!("too large: {width} x {height}");
+            assert!(problem.contains(&expected), "{problem}");
         }
-        let problem = prepare(bytes, ImageFormat::Png).err().unwrap();
-        assert!(problem.contains("1000000 x 1000000"), "{problem}");
     }
 }

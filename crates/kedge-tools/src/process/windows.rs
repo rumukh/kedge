@@ -37,11 +37,12 @@ use windows_sys::Win32::{
             ABOVE_NORMAL_PRIORITY_CLASS, BELOW_NORMAL_PRIORITY_CLASS, CREATE_NO_WINDOW,
             CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateEventW, CreateProcessW,
             DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess,
-            GetExitCodeProcess, GetPriorityClass, IDLE_PRIORITY_CLASS, INFINITE,
-            InitializeProcThreadAttributeList, NORMAL_PRIORITY_CLASS,
-            PROC_THREAD_ATTRIBUTE_DESKTOP_APP_POLICY, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
-            PROCESS_INFORMATION, ResumeThread, STARTF_USECOUNTCHARS, STARTF_USESTDHANDLES,
-            STARTUPINFOEXW, SetEvent, SetPriorityClass, TerminateProcess,
+            GetCurrentThread, GetExitCodeProcess, GetPriorityClass, GetThreadPriority,
+            IDLE_PRIORITY_CLASS, INFINITE, InitializeProcThreadAttributeList,
+            NORMAL_PRIORITY_CLASS, PROC_THREAD_ATTRIBUTE_DESKTOP_APP_POLICY,
+            PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROCESS_INFORMATION, ResumeThread,
+            STARTF_USECOUNTCHARS, STARTF_USESTDHANDLES, STARTUPINFOEXW, SetEvent, SetPriorityClass,
+            SetThreadPriority, THREAD_PRIORITY_HIGHEST, TerminateProcess,
             UpdateProcThreadAttribute, WaitForMultipleObjects, WaitForSingleObject,
         },
     },
@@ -79,7 +80,6 @@ pub struct Running {
     // Goes first, so that nothing uses the pipes any more when they close.
     family: Family,
     process: OwnedHandle,
-    goes_ahead: bool,
     message: OwnedHandle,
     notes: Incoming,
     output: Incoming,
@@ -88,7 +88,7 @@ pub struct Running {
 impl Running {
     pub fn start(launch: &Launch) -> io::Result<Running> {
         let mut variables = launch.variables.clone();
-        let family = Family::new(&mut variables)?;
+        let mut family = Family::new(&mut variables)?;
         let input = open(&wide(OsStr::new("NUL")), GENERIC_READ)?;
         let (message, their_message) = pipe(PIPE_ACCESS_OUTBOUND, GENERIC_READ)?;
         // Some programs, such as those from Git for Windows, ask what kind of pipe they got.
@@ -129,14 +129,6 @@ impl Running {
         let folder = wide(launch.folder.as_os_str());
         let variables = block(&variables);
 
-        // SAFETY: Only asks about this process.
-        let priority = match unsafe { GetPriorityClass(GetCurrentProcess()) } {
-            // Someone wants us to stay in the background, and that goes for our programs, too.
-            IDLE_PRIORITY_CLASS | BELOW_NORMAL_PRIORITY_CLASS => 0,
-            // What the program itself starts doesn't inherit this.
-            _ => ABOVE_NORMAL_PRIORITY_CLASS,
-        };
-
         // SAFETY: All strings end in a zero and outlive the call, and the command line is
         // writable, as required. So do the attributes.
         check(unsafe {
@@ -149,8 +141,7 @@ impl Running {
                 EXTENDED_STARTUPINFO_PRESENT
                     | CREATE_UNICODE_ENVIRONMENT
                     | CREATE_NO_WINDOW
-                    | CREATE_SUSPENDED
-                    | priority,
+                    | CREATE_SUSPENDED,
                 variables.as_ptr().cast(),
                 folder.as_ptr(),
                 (&raw const startup).cast(),
@@ -176,7 +167,6 @@ impl Running {
         Ok(Running {
             family,
             process,
-            goes_ahead: priority != 0,
             message,
             notes: Incoming::new(notes)?,
             output: Incoming::new(output)?,
@@ -196,18 +186,22 @@ impl Running {
 
     /// Sends the program its message and waits until it has ended. Then ends what it left behind.
     ///
-    /// `output` gets the output as it comes, and `None` when there's nothing new for a moment.
+    /// The first limit is for [`Progress::Starting`], and the second one begins after it. `output`
+    /// gets the output as it comes, and `None` when there's nothing new for a moment.
     /// `progress` sees all notes so far.
     pub fn finish(
         mut self,
         message: &[u8],
-        limit: Duration,
+        limits: (Duration, Duration),
         stop: &Stop,
         progress: impl Fn(&[u8]) -> Progress,
         mut output: impl FnMut(Option<&[u8]>),
     ) -> io::Result<Finished> {
-        let deadline = Instant::now() + limit;
+        let _ahead = Ahead::new();
+        let mut deadline = Instant::now() + limits.0;
+        let mut is_starting = true;
         let mut next_look = Instant::now() + LOOK_INTERVAL;
+        go_ahead(&self.process, true);
         self.family.begin();
         let mut notes = Vec::new();
         let message = Outgoing::start(&self.message, message)?;
@@ -220,9 +214,7 @@ impl Running {
         let mut end = loop {
             let now = Instant::now();
             let is_due = |time: Option<Instant>| time.is_some_and(|time| time <= now);
-            if deadline <= now {
-                break End::TimedOut;
-            }
+            let is_over = deadline <= now;
             if next_look <= now {
                 // They'll be ended with the others anyway. But if this process is killed before
                 // that, only those that were found end with it.
@@ -239,12 +231,19 @@ impl Running {
             }
             let next = [next_output, next_silence].into_iter().flatten();
             let next = next.fold(deadline.min(next_look), Instant::min);
+            // Whoever shows the output may have kept us from noticing that the program has ended.
+            let wait = if is_over {
+                Duration::ZERO
+            } else {
+                next.saturating_duration_since(Instant::now())
+            };
             // If several are ready, the first one wins. A program that floods us with output
             // can't keep us from noticing the others.
             let mut handles = vec![self.process.as_raw_handle(), stop.0.as_raw_handle()];
             handles.extend(self.notes.event());
             handles.extend(self.output.event());
-            match wait_for_any(&handles, next.saturating_duration_since(Instant::now()))? {
+            match wait_for_any(&handles, wait)? {
+                None if is_over => break End::TimedOut,
                 None => {}
                 Some(0) => {
                     let mut code = 0;
@@ -258,16 +257,16 @@ impl Running {
                     match progress(&notes) {
                         Progress::Starting => {}
                         Progress::Running => {
-                            if mem::take(&mut self.goes_ahead) {
-                                // SAFETY: The handle is valid for as long as `self` lives.
-                                let process = self.process.as_raw_handle();
-                                unsafe { SetPriorityClass(process, NORMAL_PRIORITY_CLASS) };
+                            if mem::take(&mut is_starting) {
+                                deadline = Instant::now() + limits.1;
+                                go_ahead(&self.process, false);
                             }
                         }
                         Progress::Done(code) => break End::Exited(code),
                     }
                     self.notes.start();
                 }
+                Some(_) if is_over => break End::TimedOut,
                 Some(_) => {
                     let length = self.output.take(|bytes| output(Some(bytes)));
                     if length < A_LOT {
@@ -298,6 +297,55 @@ impl Running {
             survivors,
         })
     }
+}
+
+/// While this exists, its thread goes ahead of the programs that it looks after, even while they
+/// start. If many start at once, it could otherwise be kept from running for seconds, and it's the
+/// one that finds strays and keeps to the time limit.
+struct Ahead {
+    before: i32,
+    /// It has to end on the thread that it began on.
+    thread: PhantomData<*const ()>,
+}
+
+impl Ahead {
+    fn new() -> Ahead {
+        // SAFETY: Both calls are only about this thread.
+        let before = unsafe {
+            let before = GetThreadPriority(GetCurrentThread());
+            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+            before
+        };
+        Ahead {
+            before,
+            thread: PhantomData,
+        }
+    }
+}
+
+impl Drop for Ahead {
+    fn drop(&mut self) {
+        // SAFETY: As above.
+        unsafe { SetThreadPriority(GetCurrentThread(), self.before) };
+    }
+}
+
+/// Whether a program goes ahead of others or is one like any other. What it starts itself doesn't
+/// inherit this.
+fn go_ahead(process: &OwnedHandle, goes_ahead: bool) {
+    // SAFETY: Only asks about this process.
+    let own = unsafe { GetPriorityClass(GetCurrentProcess()) };
+    // If someone wants us to stay in the background, that goes for our programs, too.
+    if [IDLE_PRIORITY_CLASS, BELOW_NORMAL_PRIORITY_CLASS].contains(&own) {
+        return;
+    }
+    let class = if goes_ahead {
+        ABOVE_NORMAL_PRIORITY_CLASS
+    } else {
+        NORMAL_PRIORITY_CLASS
+    };
+    // SAFETY: The handle is open.
+    unsafe { SetPriorityClass(process.as_raw_handle(), class) };
 }
 
 /// Interrupts [`Running::finish`] from another thread.

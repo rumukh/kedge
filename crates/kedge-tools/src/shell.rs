@@ -379,19 +379,22 @@ impl Call {
                 write!(notes, "Exit code: {code} (0x{:08X})", code.cast_unsigned())
             }
             End::Exited(code) => write!(notes, "Exit code: {code}"),
-            End::TimedOut => write!(
-                notes,
-                "The command was stopped after its limit of {} s, with everything it had started.",
-                self.limit.as_secs_f64()
-            ),
-            End::Stopped => write!(
-                notes,
-                "The command was interrupted, and everything it had started was stopped."
-            ),
+            End::TimedOut => {
+                let limit = self.limit.as_secs_f64();
+                write!(
+                    notes,
+                    "The command was stopped after its limit of {limit} s."
+                )
+            }
+            End::Stopped => write!(notes, "The command was interrupted."),
         };
-        if ran.survivors {
-            notes.push_str("\nSomething that the command had started couldn't be stopped.");
-        }
+        notes.push_str(match ran.end {
+            _ if ran.survivors => {
+                "\nSomething that the command had started didn't stop when it was told to."
+            }
+            End::Exited(_) => "",
+            End::TimedOut | End::Stopped => " Everything it had started was stopped, too.",
+        });
         ToolOutcome {
             parts: vec![Part::Text(with_line_end(collected.text) + &notes)],
             is_error: ran.end != End::Exited(0),

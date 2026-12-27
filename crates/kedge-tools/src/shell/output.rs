@@ -14,6 +14,10 @@ use std::{
 /// These are bytes and not characters, because that's closer to the number of tokens.
 const HALF: usize = 12_000;
 
+/// A message for a terminal, such as a title or a link, is hardly ever longer than this. If more is
+/// taken for one, it may just as well be a file with odd bytes in it.
+const LONGEST_MESSAGE: usize = 2_000;
+
 /// Nobody reads more than this, and a command that never stops writing would fill the disk.
 const LARGEST_FILE: u64 = 100 << 20;
 
@@ -79,7 +83,21 @@ impl<'a> Output<'a> {
 
     pub fn finish(mut self) -> Collected {
         self.show();
-        let (head, left_out, tail) = self.excerpt.finish();
+        let (mut head, left_out, tail) = self.excerpt.finish();
+        let hidden = self.cleaner.hidden;
+        if left_out.is_none() && hidden > LONGEST_MESSAGE {
+            if !head.is_empty() && !head.ends_with('\n') {
+                head.push('\n');
+            }
+            let place = self.file.describe();
+            head.push_str(&format!(
+                "[... {hidden} characters for a terminal left out. {place} ...]\n"
+            ));
+            return Collected {
+                text: head,
+                file: self.file.path(),
+            };
+        }
         let Some(LeftOut { lines, bytes }) = left_out else {
             self.file.remove();
             return Collected {
@@ -180,6 +198,8 @@ struct Cleaner {
     /// The first bytes of a character whose rest hasn't arrived.
     partial: Vec<u8>,
     state: Place,
+    /// How long all messages were together.
+    hidden: usize,
 }
 
 #[derive(Clone, Copy, Default, PartialEq)]
@@ -260,6 +280,12 @@ impl Cleaner {
                 }
                 continue;
             }
+            if first == '\n' {
+                // No sequence goes on in the next line, so this one was never finished.
+                self.state = Place::Text;
+                continue;
+            }
+            self.hidden += usize::from(self.state == Place::Message);
             self.state = match (self.state, first) {
                 (Place::Escape, '[') => Place::Sequence,
                 (Place::Escape, ']' | 'P' | 'X' | '^' | '_') => Place::Message,
@@ -402,6 +428,10 @@ mod tests {
             "abc\td\ne\nf"
         );
         assert_eq!(clean(&[b"a\x1b", b"[3", b"1mb\r", b"\nc"]), "ab\nc");
+        assert_eq!(
+            clean(&[b"a\x1b]0;b", b"c\nd\x1b[3\ne\x1b\nf"]),
+            "a\nd\ne\nf"
+        );
     }
 
     #[test]
@@ -474,6 +504,18 @@ mod tests {
         assert_eq!((short.text.as_str(), short.file), ("short\n", None));
         assert!(!path.exists());
         assert_eq!(shown.take(), "short\n");
+
+        // It could be anything.
+        let mut output = Output::new(path.clone(), &show);
+        output.push(b"a\x1b]");
+        output.push(&b"b".repeat(5_000));
+        let odd = output.finish();
+        assert!(
+            odd.text.starts_with("a\n[... 5000 characters"),
+            "{}",
+            odd.text
+        );
+        assert!(odd.file.is_some() && path.exists());
 
         let mut output = Output::new(path.clone(), &show);
         let long = b"\x1b[31mcolour\x1b[0m\r\n".repeat(10_000);

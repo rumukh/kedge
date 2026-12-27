@@ -8,6 +8,35 @@ use super::{
     walk::MOST,
 };
 
+/// Whether a pattern stands for everything in a folder.
+pub fn is_everything(name: &str) -> bool {
+    name.contains(['*', '?', '[']) && name.chars().all(|char| "*?.[]!^{},".contains(char))
+}
+
+/// Of everything in a folder, it's one thing. What happens to it often depends on what it is.
+pub fn one_of(path: &str) -> String {
+    let short = path.trim_end_matches(['/', '\\']);
+    let start = short.rfind(['/', '\\']).map_or(0, |slash| slash + 1);
+    let (folder, name) = short.split_at(start);
+    if !is_everything(name) {
+        return path.into();
+    }
+    let folder = if folder.is_empty() { "./" } else { folder };
+    format!("{folder}{UNKNOWN}")
+}
+
+/// What `New-Item` creates.
+pub fn new_items(parameters: &Parameters) -> Vec<String> {
+    let mut paths = parameters.paths();
+    if let Some(name) = parameters.get("name") {
+        if paths.is_empty() {
+            paths.push(".".into());
+        }
+        paths = paths.iter().map(|path| within(path, name)).collect();
+    }
+    paths
+}
+
 /// Returns the paths as they're given. `input` is what comes through the pipe.
 pub fn harms(name: &str, arguments: &[String], input: &[String]) -> Vec<(Harm, String)> {
     use Harm::{Deletes, Opens, Replaces};
@@ -82,6 +111,9 @@ pub fn harms(name: &str, arguments: &[String], input: &[String]) -> Vec<(Harm, S
             // `rd /s /q` works in `cmd`, and there these aren't paths.
             let is_switch = |part: &str| part.len() == 1 || part.chars().nth(1) == Some(':');
             paths.retain(|path| !path.starts_with('/') || !path.split('/').skip(1).all(is_switch));
+            if parameters.are_filtered() {
+                paths = paths.iter().map(|path| one_of(path)).collect();
+            }
             (Deletes, paths)
         }
         ".delete" | "[io.file]::delete" | "[io.directory]::delete" => (Deletes, arguments.into()),
@@ -102,12 +134,11 @@ pub fn harms(name: &str, arguments: &[String], input: &[String]) -> Vec<(Harm, S
             let is_folder = parameters
                 .get("itemtype")
                 .is_some_and(|kind| ["directory", "junction"].contains(&&*kind.to_lowercase()));
-            let mut paths = parameters.paths();
-            if is_folder {
-                paths.clear();
-            } else if let Some(name) = parameters.get("name") {
-                paths = paths.iter().map(|path| within(path, name)).collect();
-            }
+            let paths = if is_folder {
+                Vec::new()
+            } else {
+                new_items(&parameters)
+            };
             (Replaces, paths)
         }
         "copy-item" | "move-item" => {
@@ -366,6 +397,12 @@ impl<'a> Parameters<'a> {
     pub fn get(&self, name: &str) -> Option<&'a str> {
         let mut named = self.named.iter().filter(|(given, _)| *given == name);
         named.find_map(|(_, value)| *value)
+    }
+
+    /// Whether only some of the things at the paths are meant.
+    pub fn are_filtered(&self) -> bool {
+        let mut names = ["filter", "include"].iter();
+        names.any(|name| self.get(name).is_some())
     }
 
     /// Whether a switch is on.
