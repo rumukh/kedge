@@ -24,7 +24,7 @@ use crate::{
     contents::Contents,
     markdown::{self, Markdown},
     rich::Rich,
-    safe, words,
+    safe, sentence, words,
 };
 
 /// Thinking without a text is only worth a line if it took as long as this, in milliseconds.
@@ -451,7 +451,7 @@ impl Item {
 impl Kind {
     fn new(part: &ResponsePart, can_grow: bool) -> Self {
         let note = |text: &str, tone| Note {
-            text: Rich::sentence(&safe::message(text)),
+            text: Rich::sentence(&sentence::with_clear_quotes(&safe::message(text))),
             tone,
         };
         let other = |text: &str| Self::Note(note(text, Tone::Quiet), About::Other);
@@ -470,8 +470,8 @@ impl Kind {
             ResponsePart::ToolCall(part) => Self::Call(Box::new(Call::new(&part.tool_call))),
             ResponsePart::SystemNotification(part) => {
                 let extra = extension::from_meta(part.meta.as_ref()).unwrap_or(NoteExtra::Other);
+                // If older parts are cleared or summarised, that's nothing to worry about.
                 let tone = match extra {
-                    NoteExtra::FreshStretch { .. } => Tone::Border,
                     NoteExtra::Refused => Tone::Warning,
                     _ => Tone::Quiet,
                 };

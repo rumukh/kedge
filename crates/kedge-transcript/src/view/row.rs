@@ -914,20 +914,10 @@ impl RowView {
         let palette = self.palette();
         let (icon, color) = match note.tone {
             Tone::Quiet => (Icon::Info, palette.muted),
-            Tone::Border | Tone::Warning => (Icon::Warning, palette.warning),
+            Tone::Warning => (Icon::Warning, palette.warning),
         };
         let text = self.remark(icon, color, &note.text, Class::Small);
-        let text = text.px(palette.space(0.35));
-        match note.tone {
-            // Everything above the line is what the model doesn't see any more.
-            Tone::Border => div()
-                .w_full()
-                .border_t_1()
-                .border_color(palette.warning.opacity(0.6))
-                .pt(palette.space(0.5))
-                .child(text),
-            Tone::Quiet | Tone::Warning => text,
-        }
+        text.px(palette.space(0.35))
     }
 
     /// A text with a sign that says what it is.
