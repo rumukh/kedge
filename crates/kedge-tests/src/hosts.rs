@@ -37,6 +37,7 @@ impl Hosts {
         killed
     }
 }
+
 /// Kills a process and waits until it's gone, but only if it runs this program.
 #[cfg(windows)]
 #[allow(unsafe_code)]
@@ -69,7 +70,7 @@ fn kill(process: u32, program: &Path) -> bool {
     // SAFETY: The handle is open and has these rights.
     unsafe {
         let killed = TerminateProcess(handle.as_raw_handle(), 1) != 0;
-        WaitForSingleObject(handle.as_raw_handle(), 10_000);
+        WaitForSingleObject(handle.as_raw_handle(), 60_000);
         killed
     }
 }
@@ -103,6 +104,7 @@ fn kill(process: u32, program: &Path) -> bool {
     let Some(pid) = pid.filter(|_| is_it(&name())) else {
         return false;
     };
+    // It lives on until the disk has done what it was just asked for.
     let start = Instant::now();
     if let Err(error) = kill_process(pid, Signal::KILL) {
         // It has just ended by itself.
@@ -111,7 +113,7 @@ fn kill(process: u32, program: &Path) -> bool {
     }
     while is_it(&name()) {
         assert!(
-            start.elapsed().as_secs() < 10,
+            start.elapsed().as_secs() < 60,
             "process {process} doesn't die"
         );
         thread::sleep(Duration::from_millis(5));

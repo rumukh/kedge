@@ -138,8 +138,18 @@ impl Link {
             }
         };
         let event = self.take_in(event)?;
+        self.take_in_the_rest()?;
         self.check()?;
         Ok(Some(event))
+    }
+
+    /// What has arrived together is shown together.
+    fn take_in_the_rest(&mut self) -> Result<()> {
+        while let Ok(event) = self.events.try_recv() {
+            let event = self.take_in(Some(event))?;
+            self.missed.push_back(event);
+        }
+        Ok(())
     }
 
     /// Fails if it makes no sense to wait for the host.
@@ -221,10 +231,7 @@ impl Link {
                 }
             }
         };
-        while let Ok(event) = self.events.try_recv() {
-            let event = self.take_in(Some(event))?;
-            self.missed.push_back(event);
-        }
+        self.take_in_the_rest()?;
         Ok(answer)
     }
 

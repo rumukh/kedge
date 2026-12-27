@@ -148,10 +148,12 @@ impl ScriptedModel {
 #[async_trait]
 impl ModelProvider for ScriptedModel {
     async fn models(&self) -> Result<Vec<ModelInfo>, ModelError> {
+        let is_refused = std::env::var_os(SIGN_IN_FIRST).is_some() && !is_signed_in();
+        // By the time the answer arrives, it may be out of date.
         if let Ok(delay) = std::env::var(DELAY) {
             sleep(Duration::from_millis(delay.parse().expect("a number"))).await;
         }
-        if std::env::var_os(SIGN_IN_FIRST).is_some() && !is_signed_in() {
+        if is_refused {
             return Err(error(ModelErrorKind::SignInNeeded, "Sign in first."));
         }
         let once = fs::remove_file(self.log.with_file_name(CRASH));

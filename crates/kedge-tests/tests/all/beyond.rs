@@ -163,8 +163,8 @@ async fn the_user_signs_in_through_the_host() {
 async fn a_new_user_signs_in_first() {
     let rig = Rig::new();
     // The host finds out that nobody is signed in while the user is already doing something
-    // about it.
-    rig.start_host_with(&[(SIGN_IN_FIRST, "1"), (NO_KEYRING, "1"), (DELAY, "400")]);
+    // about it, or even after that.
+    rig.start_host_with(&[(SIGN_IN_FIRST, "1"), (NO_KEYRING, "1"), (DELAY, "800")]);
     let mut client = rig.client().await;
     let state = |it: &Follower| Some(it.mirror.host.as_ref()?.sign_in.clone());
     client

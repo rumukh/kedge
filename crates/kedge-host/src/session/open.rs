@@ -112,6 +112,8 @@ pub struct Open {
     /// The model with which the newest turn has started.
     model: String,
     asks: HashMap<RequestId, Asking>,
+    /// The number of the sign-in that was used last.
+    sign_in: u64,
     runs: HashMap<ExecutionId, Running>,
     /// Calls that may run without a question, but only because the user trusts the folder.
     trusted_calls: HashSet<ExecutionId>,
@@ -239,6 +241,7 @@ impl Open {
             has_old_instructions: false,
             model,
             asks: HashMap::new(),
+            sign_in: 0,
             runs: HashMap::new(),
             trusted_calls: HashSet::new(),
             scratch: None,
@@ -319,13 +322,7 @@ impl Open {
                 _ => return Err(self.refuse_for_now().into()),
             }
         }
-        // A stretch may be about to start, and the user may have changed something since the last
-        // turn.
-        let starts = matches!(
-            input,
-            Input::Prompt(_) | Input::StartPrompt(_) | Input::Resume { .. }
-        );
-        if starts && self.chat.active_turn.is_none() {
+        if self.may_start_stretch(&input) {
             self.update_instructions();
         }
         let is_stop = matches!(input, Input::Stop { .. });
@@ -366,6 +363,7 @@ impl Open {
         match action {
             Action::Ask { id, request } => {
                 (self.host.warm_up)();
+                self.sign_in = self.host.sign_in_number();
                 let asking = work::ask(&self.host, id, request, cancel, reports);
                 self.asks.insert(id, asking);
             }
@@ -453,6 +451,22 @@ impl Open {
     }
 
     // Instructions.
+
+    /// Whether this may start a turn with a fresh stretch, which has the instructions from before.
+    /// Reading them takes a while, so not for every prompt.
+    fn may_start_stretch(&self, input: &Input) -> bool {
+        if self.chat.active_turn.is_some() {
+            return false;
+        }
+        let context = self.agent.agent().context();
+        let is_nearly_full = context.used > context.limit / 4 * 3;
+        match input {
+            Input::Prompt(_) => self.chat.turns.is_empty() || is_nearly_full,
+            Input::StartPrompt(_) => is_nearly_full,
+            Input::Resume { .. } => true,
+            _ => false,
+        }
+    }
 
     /// Gives the agent the current instructions and skills. They count when its next stretch
     /// starts.
@@ -665,7 +679,7 @@ impl Open {
             } = &event
                 && failure.kind == FailureKind::SignInNeeded
             {
-                self.host.sign_in_has_ended(&failure.message);
+                self.host.sign_in_has_ended(self.sign_in, &failure.message);
             }
             let show = Show {
                 session: self.id,
