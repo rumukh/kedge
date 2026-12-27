@@ -700,13 +700,17 @@ impl Actor {
         let is_known = imports.leave_out(store, self.id);
         let is_known = is_known.map_err(|error| Fault::internal(error.to_string()))?;
         match store.delete(self.id) {
+            Ok(()) => Ok(()),
             // It was never imported.
             Err(StoreError::NotFound) if is_known => Ok(()),
+            // Somebody has asked twice.
+            Err(StoreError::NotFound) => Err(StoreError::NotFound.into()),
             Err(error) => {
-                imports.take_back(self.id);
+                if is_known {
+                    imports.take_back(self.id);
+                }
                 Err(error.into())
             }
-            Ok(()) => Ok(()),
         }
     }
 

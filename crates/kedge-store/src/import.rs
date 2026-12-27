@@ -274,18 +274,7 @@ impl Recording<'_> {
 
     /// What an agent has added after this record.
     pub fn since(&self, last: i64) -> Result<Since, StoreError> {
-        let file = self.file()?;
-        if file.last()? <= last {
-            return Ok(Since::Nothing);
-        }
-        if file.has_more_since(last)? {
-            return Ok(Since::More);
-        }
-        let newest = file.entries(last + 1)?.pop();
-        Ok(match newest.map(|entry| entry.record) {
-            Some(Record::ModelChosen(model)) => Since::Model(model),
-            _ => Since::More,
-        })
+        since(self.file()?, last)
     }
 
     /// The kind of a record, and all of it as it was saved. If two recordings of the same source
@@ -382,6 +371,21 @@ impl Drop for Recording<'_> {
             tracing::warn!(%error, "couldn't remove an unfinished file");
         }
     }
+}
+
+/// See [`Recording::since`].
+pub(crate) fn since(file: &SessionFile, last: i64) -> Result<Since, StoreError> {
+    if file.last()? <= last {
+        return Ok(Since::Nothing);
+    }
+    if file.has_more_since(last)? {
+        return Ok(Since::More);
+    }
+    let newest = file.entries(last + 1)?.pop();
+    Ok(match newest.map(|entry| entry.record) {
+        Some(Record::ModelChosen(model)) => Since::Model(model),
+        _ => Since::More,
+    })
 }
 
 /// What an agent has added to an imported session.

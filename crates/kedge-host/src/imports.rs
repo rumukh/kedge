@@ -494,18 +494,18 @@ impl Imports {
             return Ok(false);
         };
         let info = store.read(id).and_then(|reader| reader.info()).ok();
-        let removed = {
-            // If it's in the store, there's no need to wait.
-            let mut state = match info {
-                Some(_) => self.lock(),
-                None => self.after_first_look(),
-            };
-            state.deleted.insert(id);
-            state.known.remove(&id)
+        // If it's in the store, there's no need to wait.
+        let mut state = match info {
+            Some(_) => self.lock(),
+            None => self.after_first_look(),
         };
-        if removed.is_none() && info.and_then(|info| Source::of(&info)).is_none() {
+        let is_imported = info.and_then(|info| Source::of(&info)).is_some();
+        if !is_imported && !state.known.contains_key(&id) {
             return Ok(false);
         }
+        state.deleted.insert(id);
+        let removed = state.known.remove(&id);
+        drop(state);
         match importer.leave_out(id, true) {
             // By now, the other program may have deleted it, too.
             Ok(()) | Err(ImportError::NotFound) => Ok(true),

@@ -210,6 +210,13 @@ impl Task<'_> {
         let journal = Journal::find(&self.listed.place)?;
         for copy in newest.. {
             let id = SessionId(names::session_id(&self.listed.name, copy));
+            // This comes first, because nobody can import a session that's open in Kedge.
+            if let Some((info, has_news)) = self.gone_on(id, &journal, pace)? {
+                match has_news {
+                    true => continue,
+                    false => return Ok(unchanged(&info)),
+                }
+            }
             let import = self.store.import(id)?;
             let target = Target { id, copy };
             let Some(session) = import.session()? else {
@@ -228,8 +235,8 @@ impl Task<'_> {
             let model = match session.since(saved.last)? {
                 Since::Nothing => saved.model.clone(),
                 Since::Model(model) => Some(model),
-                Since::More if self.has_news(&saved, state, &journal, pace)? => continue,
-                Since::More => return target.unchanged(&session),
+                // The user has only just done that. The next attempt sees it at once.
+                Since::More => return Err(ImportError::Changing),
             };
             let before = Before {
                 info: session.info()?.ok_or(StoreError::NotFound)?,
@@ -463,6 +470,31 @@ impl Task<'_> {
         Ok(import.add_branches(&kept)?)
     }
 
+    /// If the user has gone on with this session in Kedge, whether Copilot has anything new.
+    fn gone_on(
+        &self,
+        id: SessionId,
+        journal: &Journal,
+        pace: &mut Pace<'_>,
+    ) -> Result<Option<(SessionInfo, bool)>, ImportError> {
+        // If it can't be read, whoever wants to write to it finds out why.
+        let Ok(reader) = self.store.read(id) else {
+            return Ok(None);
+        };
+        let saved = reader.import_state()?.map(Saved::deserialize);
+        let saved = saved.and_then(Result::ok);
+        let Some(saved) = saved.filter(|saved| saved.version <= VERSION) else {
+            return Ok(None);
+        };
+        if reader.since(saved.last)? != Since::More {
+            return Ok(None);
+        }
+        let info = reader.info()?;
+        drop(reader);
+        let has_news = self.has_news(&saved, saved.state(), journal, pace)?;
+        Ok(Some((info, has_news)))
+    }
+
     /// Whether Copilot has anything new that the user would see.
     fn has_news(
         &self,
@@ -694,14 +726,12 @@ struct Target {
     copy: u32,
 }
 
-impl Target {
-    fn unchanged(&self, session: &Recording<'_>) -> Result<Imported, ImportError> {
-        let source = session.info()?.and_then(|info| Source::of(&info));
-        Ok(Imported {
-            session: self.id,
-            what: What::Unchanged,
-            totals: source.map(|source| source.totals).unwrap_or_default(),
-        })
+fn unchanged(info: &SessionInfo) -> Imported {
+    let source = Source::of(info);
+    Imported {
+        session: info.id,
+        what: What::Unchanged,
+        totals: source.map(|source| source.totals).unwrap_or_default(),
     }
 }
 

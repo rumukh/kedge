@@ -32,7 +32,7 @@ use kedge_link::{
     pipe,
     place::Place,
 };
-use kedge_tests::{hosts::Hosts, ledger, script::Request};
+use kedge_tests::{COPILOT, hosts::Hosts, ledger, script::Request};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::{
@@ -51,6 +51,8 @@ const PATIENCE: Duration = Duration::from_secs(180);
 
 pub struct Rig {
     pub place: Place,
+    /// The folder of GitHub Copilot's own programs, if there are any.
+    copilot: Option<PathBuf>,
     host: Mutex<Option<Child>>,
     /// Those that clients have started.
     started: Mutex<Hosts>,
@@ -69,10 +71,28 @@ impl Rig {
         fs::create_dir_all(folder.path().join("project/.git")).unwrap();
         Self {
             place: Place::new(&folder.path().join("data")).unwrap(),
+            copilot: None,
             host: Mutex::new(None),
             started: Mutex::default(),
             folder,
         }
+    }
+
+    /// On a computer with GitHub Copilot, which has its folder here. Without a host yet.
+    pub fn with_copilot(home: &Path) -> Self {
+        let mut rig = Self::new();
+        rig.copilot = Some(home.to_owned());
+        rig
+    }
+
+    /// What the user has written into `settings.json`. Counts for hosts that start after this.
+    pub fn set(&self, settings: &Value) {
+        fs::create_dir_all(&self.place.folder).unwrap();
+        fs::write(
+            self.place.folder.join("settings.json"),
+            settings.to_string(),
+        )
+        .unwrap();
     }
 
     pub fn with_host() -> Self {
@@ -85,14 +105,17 @@ impl Rig {
         self.host.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    pub fn environment(&self) -> [(&str, &OsStr); 5] {
-        [
+    pub fn environment(&self) -> Vec<(&str, &OsStr)> {
+        let mut variables = vec![
             ("KEDGE_FOLDER", self.place.folder.as_os_str()),
             ("KEDGE_PIPE", self.place.pipe.as_os_str()),
             ("KEDGE_HOST", HOST.as_ref()),
             ("KEDGE_TEST_PROBE", PROBE.as_ref()),
             ("KEDGE_LOG", "debug".as_ref()),
-        ]
+        ];
+        let copilot = self.copilot.iter();
+        variables.extend(copilot.map(|home| (COPILOT, home.as_os_str())));
+        variables
     }
 
     fn command_for(&self, program: &str) -> Command {

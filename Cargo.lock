@@ -1214,6 +1214,7 @@ version = "0.0.0"
 dependencies = [
  "ahp-types",
  "async-trait",
+ "base64",
  "futures-util",
  "kedge-cli",
  "kedge-core",
@@ -1225,6 +1226,7 @@ dependencies = [
  "rustix",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "tokio",
  "uuid",

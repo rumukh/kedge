@@ -763,7 +763,10 @@ fn going_on_in_both_programs_makes_two_sessions() {
     assert_eq!((imported.session, imported.what), (id, What::Unchanged));
 
     say("Three");
+    // It doesn't matter that the user still has it open.
+    let open = kedge.open(id);
     let imported = kedge.import(id).unwrap();
+    drop(open);
     let copy = imported.session;
     assert_eq!(imported.what, What::Copied);
     assert_ne!(copy, id);
