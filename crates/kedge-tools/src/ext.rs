@@ -12,7 +12,7 @@ use kedge_core::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::{arguments, failure};
+use crate::{arguments, call_check, failure};
 
 pub struct Ext {
     spec: ToolSpec,
@@ -62,15 +62,12 @@ impl Tool for Ext {
 
     fn check(&self, arguments_: &Value, _: &Workplace) -> Result<CallCheck, String> {
         let Arguments { tool, .. } = arguments(arguments_)?;
-        Ok(CallCheck {
-            title: match tool {
-                Some(tool) => format!("Use {tool}"),
-                None => "List the tools of extensions".into(),
-            },
-            // Nothing can happen yet.
-            read_only: true,
-            needs_approval: None,
-        })
+        let title = match tool {
+            Some(tool) => format!("Use {tool}"),
+            None => "List the tools of extensions".into(),
+        };
+        // Nothing can happen yet.
+        Ok(call_check(&title, true, None))
     }
 
     async fn run(&self, arguments_: Value, _: ToolContext) -> ToolOutcome {

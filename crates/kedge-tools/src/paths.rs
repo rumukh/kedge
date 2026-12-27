@@ -51,7 +51,14 @@ pub fn target(path: &Path) -> io::Result<PathBuf> {
     };
     for part in missing.into_iter().rev() {
         match part {
-            Component::Normal(name) => target.push(name),
+            Component::Normal(name) => {
+                // Windows leaves these out at the end of a name, so nobody could open the file.
+                let name_ = name.to_string_lossy();
+                if cfg!(windows) && name_.ends_with(['.', ' ']) {
+                    return Err(io::Error::other("a name can't end with a dot or a space"));
+                }
+                target.push(name);
+            }
             Component::ParentDir => {
                 target.pop();
             }
@@ -166,6 +173,9 @@ mod tests {
             target_.push("still a path");
         }
         assert!(target(Path::new("not/absolute")).is_err());
+        for name in ["a.", "new /b"] {
+            assert_eq!(target(&root.join("c").join(name)).is_err(), cfg!(windows));
+        }
         // However many parts there are.
         let deep = root.join("a/".repeat(5_000));
         assert!(target(&deep).is_ok_and(|target| target.starts_with(root.join("a"))));

@@ -35,7 +35,7 @@ fn shells() -> Vec<Shell> {
     let shells: Vec<Shell> = all
         .into_iter()
         .flatten()
-        .map(|interpreter| Shell::with(interpreter, OwnSettings::default()))
+        .map(|interpreter| Shell::with(interpreter, Arc::default()))
         .collect();
     assert!(!shells.is_empty());
     shells
@@ -152,6 +152,64 @@ async fn an_unknown_command_doesnt_stop_the_rest() {
             text.contains(on("line:2", "line 2")) || text.contains("line 3"),
             "{text}"
         );
+    }
+}
+
+/// The exit code is the one that anybody would expect, however a command ends.
+#[cfg(windows)]
+#[tokio::test]
+async fn powershell_always_knows_how_it_ended() {
+    let _turn = turn().await;
+    for shell in shells() {
+        let mut session = Session::new();
+        for (command, code) in [
+            // For the old one, writing to a redirected `2>` is a failure.
+            ("cmd /c 'echo a>&2' 2>&1", 0),
+            ("cmd /c 'echo a>&2' 2>$null | Select-Object -Last 5", 0),
+            ("cmd /c 'echo a>&2& exit 3' 2>&1", 3),
+            ("cmd /c 'echo a>&2' 2>&1; Get-Item nowhere", 1),
+            // Nothing after a `return` runs.
+            ("if ($true) { Write-Error 'a'; return }; 'b'", 1),
+            ("if ($true) { cmd /c exit 4\nreturn }", 4),
+            (
+                "Get-Item nowhere; return 'a', 'b' | Select-Object -Last 1",
+                0,
+            ),
+            ("'a'; return Get-Item nowhere", 1),
+            ("function f { Get-Item nowhere; return 1 }; f", 0),
+            ("function f { return Get-Item nowhere }; f", 0),
+            ("'a return b'; return # return", 0),
+            ("return @'\na\n'@", 0),
+        ] {
+            let outcome = run(&mut session, &shell, command).await;
+            let text = text(&outcome);
+            assert_eq!(outcome.details["exit_code"], code, "{command}: {text}");
+            // The old one shows more of what has called a command.
+            let is_visible = text.contains("kedge.") && shell.name().contains('7');
+            assert!(!is_visible, "{command}: {text}");
+        }
+        let outcome = run(&mut session, &shell, "return 'a', 'b'").await;
+        assert_eq!(text(&outcome), "a\nb\nExit code: 0");
+        // Not even this gets rid of what's ours.
+        let command = "cd ..; Remove-Variable * -ErrorAction Ignore; cmd /c exit 5";
+        let outcome = run(&mut session, &shell, command).await;
+        let text = text(&outcome);
+        assert!(text.starts_with("Folder: "), "{text}");
+        assert!(text.ends_with("Exit code: 5"), "{text}");
+    }
+}
+
+/// The limit is for the command, and not for a shell that takes its time to start. And a command
+/// that ended in time isn't too late because someone was slow to notice.
+#[tokio::test]
+async fn slowness_of_others_isnt_a_timeout() {
+    let _turn = turn().await;
+    for shell in shells() {
+        let mut session = Session::new();
+        session.live_output = Arc::new(|_| thread::sleep(Duration::from_secs(4)));
+        let arguments = json!({ "command": "echo a", "timeout": 3 });
+        let outcome = session.call(&shell, arguments).await;
+        assert_eq!(text(&outcome), "a\nExit code: 0");
     }
 }
 
@@ -410,7 +468,30 @@ async fn nothing_outlives_a_call() {
         let outcome = run(&mut session, &shell, &hearts.start_all()).await;
         hearts.assert_none_beats("the command ended by itself");
         assert_eq!(outcome.details["ended"], "exited");
-        assert!(!text(&outcome).contains("couldn't be stopped"));
+        assert!(
+            !text(&outcome).contains("didn't stop"),
+            "{}",
+            text(&outcome)
+        );
+    }
+}
+
+/// Windows says that a process has ended before it has closed its files. So the next command waits for
+/// that, or it could fail to delete a folder or to build a program again.
+#[cfg(windows)]
+#[tokio::test]
+async fn nothing_is_in_use_after_a_call() {
+    let _turn = turn().await;
+    for shell in shells() {
+        let mut session = Session::new();
+        let command = "Copy-Item $env:SystemRoot\\System32\\PING.EXE; $null = Start-Process \
+                       .\\PING.EXE -ArgumentList '-n 100 127.0.0.1' -NoNewWindow -PassThru \
+                       -RedirectStandardOutput a";
+        let outcome = run(&mut session, &shell, command).await;
+        assert_eq!(text(&outcome), "Exit code: 0");
+        // This is what every command does first.
+        process::settle();
+        fs::remove_dir_all(session.folder()).unwrap();
     }
 }
 
@@ -457,16 +538,15 @@ async fn nothing_outlives_an_interruption() {
                 () = hearts.wait_until_all_beat() => {}
             }
             if is_dropped {
-                // Nobody is left who could wait for the end.
                 drop(call);
-                tokio::time::sleep(Duration::from_secs(2)).await;
+                hearts.assert_all_stop("the call was dropped");
             } else {
                 cancel.cancel();
                 let outcome = call.await;
+                hearts.assert_none_beats("the call was interrupted");
                 assert_eq!(outcome.details["ended"], "stopped");
                 assert!(text(&outcome).contains("was interrupted"));
             }
-            hearts.assert_none_beats(is_dropped);
         }
     }
 }
@@ -479,6 +559,9 @@ async fn nothing_outlives_a_killed_host() {
         let mut host = Command::new(env::current_exe().unwrap())
             .args(ROLE)
             .env("KEDGE_ROLE", format!("host {number}"))
+            // It won't be able to clean up.
+            .env("TMP", hearts.folder.path())
+            .env("TMPDIR", hearts.folder.path())
             .env(
                 "KEDGE_COMMAND",
                 hearts.start_all() + on("; Start-Sleep 600", "\nsleep 600"),
@@ -492,16 +575,10 @@ async fn nothing_outlives_a_killed_host() {
             panic!("{:?} didn't start:\n{log}", hearts.missing());
         }
         // Those outside of the job have to be found first.
-        thread::sleep(Duration::from_secs(2));
+        thread::sleep(Duration::from_secs(3));
         host.kill().unwrap();
         host.wait().unwrap();
-        // On Unix, processes get half a second to clean up.
-        thread::sleep(Duration::from_millis(if cfg!(windows) {
-            500
-        } else {
-            1500
-        }));
-        hearts.assert_none_beats(number);
+        hearts.assert_all_stop(number);
     }
 }
 
@@ -693,13 +770,28 @@ impl Hearts {
         true
     }
 
-    fn assert_none_beats(&self, when: impl std::fmt::Debug) {
-        let read = |name: &&str| fs::read_to_string(self.file(name)).unwrap();
-        let before: Vec<String> = self.names.iter().map(read).collect();
+    /// Those that still beat.
+    fn beating(&self) -> Vec<&'static str> {
+        let read = |name: &str| fs::read_to_string(self.file(name)).unwrap();
+        let before: Vec<String> = self.names.iter().map(|name| read(name)).collect();
         thread::sleep(Duration::from_millis(300));
-        for (name, before) in self.names.iter().zip(before) {
-            assert_eq!(read(name), before, "{name} is still alive: {when:?}");
-        }
+        let names = self.names.iter().copied().zip(before);
+        names
+            .filter(|(name, before)| read(name) != *before)
+            .map(|(name, _)| name)
+            .collect()
+    }
+
+    fn assert_none_beats(&self, when: impl std::fmt::Debug) {
+        let beating = self.beating();
+        assert!(beating.is_empty(), "{beating:?} still beat: {when:?}");
+    }
+
+    /// For when nobody is left who could tell us that it's over. On a busy PC that takes a while.
+    fn assert_all_stop(&self, when: impl std::fmt::Debug) {
+        let begun = Instant::now();
+        while !self.beating().is_empty() && begun.elapsed() < Duration::from_secs(20) {}
+        self.assert_none_beats(when);
     }
 }
 
@@ -838,6 +930,17 @@ async fn settings_of_bash_dont_get_in_the_way() {
     }
     let outcome = run(&mut session, shell, "trap 'echo x' DEBUG; true").await;
     assert_eq!(text(&outcome), "x\nExit code: 0");
+
+    // What a function has for itself ends with it, also if everything ends there.
+    let command = "KEDGE_TOKEN=x; f() { local KEDGE_TOKEN=y PATH=/nowhere; exit 3; }; f";
+    let outcome = run(&mut session, shell, command).await;
+    assert_eq!(text(&outcome), "Exit code: 3");
+    let outcome = run(&mut session, shell, "ls; echo $KEDGE_TOKEN").await;
+    assert_eq!(text(&outcome), "secret\nExit code: 0");
+    // Without a folder, the next command starts where this one did.
+    run(&mut session, shell, "cd /; unset PWD").await;
+    let outcome = run(&mut session, shell, "pwd").await;
+    assert!(text(&outcome).starts_with(&session.folder().display().to_string()));
 
     // Each of these used to confuse the report.
     for command in [
