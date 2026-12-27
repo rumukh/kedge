@@ -4396,6 +4396,7 @@ dependencies = [
  "kedge-transcript",
  "serde",
  "serde_json",
+ "tokio",
  "tracing",
  "uuid",
 ]

@@ -2,7 +2,7 @@
 
 use std::{ops::Range, time::Duration};
 
-use gpui_kit::App;
+use gpui_kit::{App, test::TestWindowExt as _};
 use kedge_desktop::view::frame::Frame;
 use kedge_panels::PanelName;
 use kedge_tests::script::{Step, call, prompt, say};
@@ -189,7 +189,11 @@ async fn gallery(app: &mut Driver) {
     app.until_it("start", |frame, cx| visible(frame, cx).start == 0)
         .await;
     app.picture("8-lists");
-    app.click_label("Tue");
+    let tuesday = app.frame_now(|frame, cx| {
+        let panel = frame.area().read(cx).panel(cx).unwrap();
+        panel.read(cx).place_of("Tue", cx).unwrap()
+    });
+    app.window(|window, cx| window.drag(tuesday, tuesday, cx));
     app.until_it("choice", |frame, cx| says(frame, cx, "Chosen: Tue"))
         .await;
     app.press("end");

@@ -127,6 +127,10 @@ impl Field {
             .update(cx, |state, cx| state.focus(window, cx)));
     }
 
+    pub fn has_focus(&self, window: &Window, cx: &App) -> bool {
+        with!(&self.editor, |state| state.focus_handle(cx).is_focused(window))
+    }
+
     pub fn select_all(&self, window: &mut Window, cx: &mut App) {
         with!(&self.editor, |state| state
             .update(cx, |state, cx| state.select_all(window, cx)));

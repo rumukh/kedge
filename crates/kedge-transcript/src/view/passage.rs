@@ -39,7 +39,6 @@ impl Texts {
     }
 
     /// The middle of the first letter of a text.
-    #[cfg(test)]
     pub fn find(&self, text: &str) -> Option<Point<Pixels>> {
         let texts = self.0.borrow();
         let places = texts.values().flatten().filter_map(|laid| {

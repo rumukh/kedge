@@ -53,6 +53,8 @@ use crate::{
 };
 
 mod controls;
+#[cfg(test)]
+mod tests;
 
 /// What the user does looks as if it takes a while after this time, and what they do then doesn't
 /// wait for it any longer.
@@ -96,12 +98,34 @@ pub struct Panel {
     /// The rows of lists that the host knows somebody wants to see.
     wanted: BTreeMap<String, Vec<u32>>,
     asking: Option<Task<()>>,
+    pace: Pace,
     /// Why the host doesn't say anything about it.
     trouble: Option<SharedString>,
     /// Why the last thing that the user wanted didn't work.
     failed: Option<SharedString>,
     is_late: bool,
     _heard: [Subscription; 2],
+}
+
+/// Somebody who scrolls gets the rows at once. If that isn't the reason, more and more time passes
+/// between two requests, so that nothing goes round in circles.
+#[derive(Default)]
+struct Pace {
+    moves: usize,
+    count: u32,
+}
+
+impl Pace {
+    fn pause(&mut self, moves: usize) -> Duration {
+        if self.moves != moves {
+            *self = Self { moves, count: 0 };
+        }
+        self.count += 1;
+        match self.count.saturating_sub(3) {
+            0 => Duration::ZERO,
+            more => Duration::from_millis(100) * 2_u32.pow(more.min(6)),
+        }
+    }
 }
 
 impl EventEmitter<Event> for Panel {}
@@ -140,6 +164,7 @@ impl Panel {
             slow: HashMap::new(),
             wanted: BTreeMap::new(),
             asking: None,
+            pace: Pace::default(),
             trouble: None,
             failed: None,
             is_late: false,
@@ -156,6 +181,11 @@ impl Panel {
         self.sheet
             .as_ref()
             .map_or_else(Vec::new, |sheet| sheet.rows())
+    }
+
+    /// Where a text is on the screen, for tests.
+    pub fn place_of(&self, text: &str, cx: &App) -> Option<Point<Pixels>> {
+        self.rows.read(cx).place_of(text)
     }
 
     /// The numbers of the ones on the screen.
@@ -245,7 +275,6 @@ impl Panel {
         }
         self.shown = shown;
         self.sync(window, cx);
-        self.look_for_rows(cx);
         cx.emit(Event::Changed);
         cx.notify();
     }
@@ -264,33 +293,47 @@ impl Panel {
 
     // --- Rows of long lists
 
-    fn look_for_rows(&mut self, cx: &mut Context<Self>) {
-        let Some(sheet) = self.sheet.clone().filter(|sheet| !sheet.is_complete()) else {
-            return;
-        };
+    /// The rows that the host should send, if some are missing where the user is.
+    fn missing_rows(&self, cx: &App) -> Option<BTreeMap<String, Vec<u32>>> {
+        let sheet = self.sheet.as_ref().filter(|sheet| !sheet.is_complete())?;
         let visible = self.rows.read(cx).visible();
-        let around = |more: usize| -> Range<usize> {
-            visible.start.saturating_sub(more)..visible.end + more
-        };
-        if self.asking.is_some() || sheet.missing(&around(NEAR)).is_empty() {
-            return;
+        // Before the next layout, nobody knows where the user is.
+        if visible.is_empty() {
+            return None;
+        }
+        let around = |more: usize| visible.start.saturating_sub(more)..visible.end + more;
+        if sheet.missing(&around(NEAR)).is_empty() {
+            return None;
         }
         let rows = sheet.listed(&around(AHEAD));
-        // They're on their way.
-        if self.wanted == rows {
+        // Otherwise, they're on their way.
+        (rows != self.wanted).then_some(rows)
+    }
+
+    fn look_for_rows(&mut self, cx: &mut Context<Self>) {
+        if self.asking.is_some() || self.missing_rows(cx).is_none() {
             return;
         }
-        self.wanted.clone_from(&rows);
-        let request = ShowRows {
-            channel: self.channel.clone(),
-            rows,
-        };
-        let answer = self.door.ask::<IgnoredAny>(SHOW_ROWS, &request);
+        let pause = self.pace.pause(self.rows.read(cx).moves());
         self.asking = Some(cx.spawn(async move |this, cx| {
-            let answer = answer.await;
+            cx.background_executor().timer(pause).await;
+            let asked = this.update(cx, |this, cx| {
+                let rows = this.missing_rows(cx)?;
+                this.wanted.clone_from(&rows);
+                let request = ShowRows {
+                    channel: this.channel.clone(),
+                    rows,
+                };
+                Some(this.door.ask::<IgnoredAny>(SHOW_ROWS, &request))
+            });
+            let answer = match asked {
+                Ok(Some(answer)) => Some(answer.await),
+                Ok(None) => None,
+                Err(_) => return,
+            };
             let _ = this.update(cx, |this, cx| {
                 this.asking = None;
-                if let Err(problem) = answer {
+                if let Some(Err(problem)) = answer {
                     tracing::warn!("no rows for a panel: {problem}");
                     this.wanted.clear();
                     return;
@@ -300,7 +343,6 @@ impl Panel {
             });
         }));
     }
-
     // --- What the user does
 
     pub fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -529,8 +571,11 @@ impl Panel {
             Heard::Written(_) => {}
             Heard::Sent(value) => self.act(Did::Submit { id, value }.into(), window, cx),
             Heard::Focus => {
+                // Whoever is fast may be somewhere else by now.
+                let field = self.fields.get(&id);
+                let is_there = field.is_some_and(|field| field.has_focus(window, cx));
                 let row = self.sheet.as_ref().and_then(|sheet| sheet.control(&id));
-                if let Some((row, _)) = row {
+                if let Some((row, _)) = row.filter(|_| is_there) {
                     self.rows.update(cx, |rows, cx| rows.reached(row, &id, cx));
                 }
             }

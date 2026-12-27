@@ -127,8 +127,12 @@ impl Transcript {
             // It starts with what's visible. A question is more important than everything else.
             let questions = self.document.questions();
             let question = questions.first().map(|(_, range)| range.end - 1);
-            let visible = self.scroll.placed().iter().map(|placed| placed.index);
-            let mut visible = question.into_iter().chain(visible);
+            let placed = self.scroll.placed().iter().map(|placed| placed.index);
+            if self.is_panel() && !is_next {
+                let mut placed = placed.rev();
+                return placed.find_map(|index| spots_of(index).next_back());
+            }
+            let mut visible = question.into_iter().chain(placed);
             return visible.find_map(|index| spots_of(index).next());
         };
         let all: Vec<(Key, Spot)> = spots_of(row).collect();

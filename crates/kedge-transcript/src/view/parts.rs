@@ -138,6 +138,7 @@ impl RowView {
                 div()
                     .id(("entry", *entry))
                     .role(accesskit::Role::ListItem)
+                    .aria_label(place.view.name(inside))
                     .w_full()
                     .px(margin)
                     .py(palette.space(0.15))

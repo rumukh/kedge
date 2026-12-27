@@ -134,7 +134,7 @@ fn what_the_user_can_touch_is_found_with_its_row() {
     let Content::View(view) = &*rows[2].content else {
         panic!()
     };
-    assert_eq!(view.entries[0].key, "k1");
+    assert_eq!((&*view.entries[0].key, &*view.name(&view.root)), ("k1", "Row 1"));
 
     // What a tool shows is only there to look at.
     let still = Sheet::still(part(tree));

@@ -976,6 +976,32 @@ impl View {
         &self.texts
     }
 
+    /// What's written in one of its parts, for people who can't see it.
+    pub fn name(&self, node: &Node) -> String {
+        let text = |text: &usize| self.texts[*text].rich.text().to_owned();
+        let all = |nodes: &mut dyn Iterator<Item = &Node>| {
+            let names = nodes.map(|node| self.name(node));
+            let names: Vec<_> = names.filter(|name| !name.is_empty()).collect();
+            names.join(" ")
+        };
+        match node {
+            Node::Text { text: it, .. } | Node::Code { text: it } => text(it),
+            Node::Block { block, .. } => {
+                let text = block.text().map(|text| text.text().to_owned());
+                text.unwrap_or_default()
+            }
+            Node::Diff { piece, .. } => piece.text.text().to_owned(),
+            Node::Picture { label, .. } => label.clone(),
+            Node::Drawing(drawing) => drawing.label.clone(),
+            Node::Column { children, .. } | Node::Row { children, .. } => {
+                all(&mut children.iter())
+            }
+            Node::Cells { cells, .. } => all(&mut cells.iter().flatten()),
+            Node::Entry { inside, .. } => self.name(inside),
+            Node::Spacer | Node::Control(_) | Node::Missing => String::new(),
+        }
+    }
+
     /// The number of the text at a place, or of the one after it.
     pub fn text_at(&self, at: usize) -> Option<usize> {
         let number = self.texts.partition_point(|text| text.end() < at);

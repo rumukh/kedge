@@ -184,11 +184,7 @@ impl<'a> User<'a> {
     /// The middle of the first letter of a text that's visible.
     fn find(&mut self, text: &str) -> Option<Point<Pixels>> {
         let transcript = self.transcript.clone();
-        self.cx.update(|_, cx| {
-            let transcript = transcript.read(cx);
-            let place = transcript.shared.texts.find(text)?;
-            transcript.bounds.contains(&place).then_some(place)
-        })
+        self.cx.update(|_, cx| transcript.read(cx).place_of(text))
     }
 
     #[track_caller]

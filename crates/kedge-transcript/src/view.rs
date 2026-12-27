@@ -178,6 +178,8 @@ pub struct Transcript {
     passed_over: Vec<Key>,
     /// The key that opens and presses things.
     enter: Presses,
+    /// The key that presses something is still down. Another view can have heard of its end.
+    is_down: bool,
     auto_scroll: Option<Task<()>>,
     _theme: Subscription,
     /// They're there as soon as there's a window.
@@ -262,6 +264,7 @@ impl Transcript {
             answers: Presses::default(),
             passed_over: Vec::new(),
             enter: Presses::default(),
+            is_down: false,
             auto_scroll: None,
             _theme: cx.observe_global::<Theme>(Self::theme_changed),
             window: None,
@@ -287,8 +290,10 @@ impl Transcript {
         self.shared.controls.is_some()
     }
 
-    /// Shows these rows from now on. What was visible stays where it is.
+    /// Shows these rows from now on. What was visible stays where it is. [`Scrolled`] comes after the
+    /// next layout, because only then, it's known what's visible.
     pub fn show(&mut self, rows: Vec<Row>, cx: &mut Context<Self>) {
+        self.last_place.2 = usize::MAX;
         let reached = self.current.and_then(|(key, spot)| {
             let reached = self.name_of(key, spot)?;
             Some((key, reached))
@@ -337,7 +342,18 @@ impl Transcript {
         }
     }
 
-    /// The numbers of the rows that are visible.
+    /// Where a text is on the screen, for tests. It's the middle of its first letter.
+    pub fn place_of(&self, text: &str) -> Option<Point<Pixels>> {
+        let place = self.shared.texts.find(text)?;
+        self.bounds.contains(&place).then_some(place)
+    }
+
+    /// How often somebody has moved the view.
+    pub fn moves(&self) -> usize {
+        self.scroll.moves()
+    }
+
+    /// The numbers of the rows that were visible the last time.
     pub fn visible(&self) -> Range<usize> {
         let placed = self.scroll.placed();
         let first = placed.first().map_or(0, |row| row.index);
@@ -640,7 +656,10 @@ impl Transcript {
             cx.propagate();
             return;
         };
-        let is_new = self.enter.is_new(cx.background_executor().now());
+        let is_late = self.enter.is_new(cx.background_executor().now());
+        // In a panel, somebody may press a key several times within a moment, for example to count.
+        let is_new = is_late || self.is_panel() && !self.is_down;
+        self.is_down = true;
         if let Spot::Entry(_) | Spot::Control(_) = spot {
             if is_new {
                 self.touch(key, spot, window, cx);
@@ -812,6 +831,7 @@ impl Render for Transcript {
                 this.go_to_spot(false, window, cx);
             }))
             .on_action(cx.listener(Self::press))
+            .on_key_up(cx.listener(|this, _, _, _| this.is_down = false))
             .child(List::new(cx.entity()))
             .child(
                 div()

@@ -22,6 +22,7 @@ uuid.workspace = true
 
 [dev-dependencies]
 gpui-kit = { workspace = true, features = ["test-support"] }
+tokio = { workspace = true, features = ["sync"] }
 
 [lints]
 workspace = true
