@@ -318,7 +318,8 @@ async fn nobody_can_approve_what_isnt_on_the_screen_yet() {
     let proxy = Proxy::holding(&rig, "\"encoding\":").await;
     let mut terminal = Terminal::start_with(&rig, &[], &proxy.place.pipe);
     terminal.ends_with(&["/help shows what you can do.", ">"]);
-    let write = json!({ "path": "long.txt", "content": "x".repeat(5_000) });
+    let content: Vec<String> = (1..=500).map(|number| format!("Line {number}")).collect();
+    let write = json!({ "path": "long.txt", "content": content.join("\n") });
     let prompt = prompt("Write", &[call("write", write)]).replace('\n', "\\\r");
     terminal.press(&format!("{prompt}\r"));
     let asks = || {
@@ -330,7 +331,7 @@ async fn nobody_can_approve_what_isnt_on_the_screen_yet() {
     terminal.ends_with(&["! The agent has only just asked this", ">"]);
 
     proxy.release();
-    terminal.ends_with(&["xxx", "  This isn't all of it.", "  Needs", ">"]);
+    terminal.ends_with(&["    Line 27", "  This isn't all of it.", "  Needs", ">"]);
     let is_written = || rig.project().join("long.txt").exists();
     assert!(!is_written());
     // Nobody can read as fast as this test, so it has to wait a moment.
