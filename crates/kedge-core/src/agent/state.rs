@@ -393,7 +393,10 @@ impl State {
             Some(turn) => turn.stop.is_some(),
             None => carried.paused,
         };
-        if stopping && prompt.delivery != Delivery::Note {
+        if prompt.delivery == Delivery::Note {
+            // It may have been a prompt until now. A note doesn't start anything.
+            carried.next.take_if(|next| *next == prompt.id);
+        } else if stopping {
             carried.next = Some(prompt.id);
             if carried.turn.is_none() {
                 carried.paused = false;
