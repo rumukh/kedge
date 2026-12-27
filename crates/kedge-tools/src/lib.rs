@@ -109,11 +109,13 @@ async fn blocking<T: Send + 'static>(
     work: impl FnOnce(&Permit) -> Result<T, String> + Send + 'static,
 ) -> Result<T, String> {
     let permit = Arc::new(Permit::default());
+    // Also if nobody waits for this function any more.
+    let _guard = WithdrawOnDrop(Arc::clone(&permit));
     let theirs = Arc::clone(&permit);
     let work = tokio::task::spawn_blocking(move || work(&theirs));
     let withdrawn = async {
         cancel.cancelled().await;
-        permit.withdraw().await
+        permit.is_unused().await
     };
     tokio::select! {
         result = work => {
@@ -124,6 +126,14 @@ async fn blocking<T: Send + 'static>(
         } else {
             "The call was interrupted. Whether it has changed the file isn't known.".into()
         }),
+    }
+}
+
+struct WithdrawOnDrop(Arc<Permit>);
+
+impl Drop for WithdrawOnDrop {
+    fn drop(&mut self) {
+        self.0.withdraw();
     }
 }
 
