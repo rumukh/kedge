@@ -239,6 +239,8 @@ pub enum End {
     Failed,
     /// The user has steered the agent, so its work goes on in the next turn.
     Steered,
+    /// Nobody has stopped it. The note above says what's behind that.
+    Unfinished,
 }
 
 /// The last row of a turn that isn't over.

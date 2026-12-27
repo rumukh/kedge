@@ -700,6 +700,18 @@ fn notes_say_what_happened() {
     chat.end(1_000);
     expected[4] = ":Steered claude-opus-5.6, 1 s";
     assert_eq!(show(&Document::new(&chat.state)), expected);
+
+    // For AHP it was cancelled, but nobody has stopped it.
+    let mut chat = Chat::default();
+    chat.prompt("Go");
+    chat.note("Still at work.", json!({ "kind": "unfinished" }));
+    chat.stop(1_000);
+    let expected = [
+        "=> Go",
+        "#Quiet Still at work.",
+        ":Unfinished claude-opus-5.6, 1 s",
+    ];
+    assert_eq!(show(&Document::new(&chat.state)), expected);
 }
 
 /// Parts without a name are counted. So the first one can be something else than before.

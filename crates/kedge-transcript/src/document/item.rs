@@ -84,6 +84,8 @@ pub enum About {
     Steering,
     /// The agent got to know what extensions can do for it. Users don't need to read that.
     News,
+    /// Why the turn has no end: another program was at it, or was closed.
+    Unfinished,
     Other,
 }
 
@@ -283,7 +285,7 @@ impl Item {
         match &self.kind {
             Kind::Text(text) => text.blocks().is_empty(),
             Kind::Thought(thought) => thought.is_invisible(),
-            Kind::Note(_, about) => *about != About::Other,
+            Kind::Note(_, about) => matches!(about, About::Steering | About::News),
             Kind::Call(_) | Kind::Failure { .. } => false,
         }
     }
@@ -469,6 +471,7 @@ impl Kind {
                 };
                 let about = match extra {
                     NoteExtra::Steered => About::Steering,
+                    NoteExtra::Unfinished => About::Unfinished,
                     _ if is_news(part.meta.as_ref()) => About::News,
                     _ => About::Other,
                 };

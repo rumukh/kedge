@@ -7,8 +7,7 @@ use ahp_types::state::{
     TurnState, UsageInfo,
 };
 use jiff::Timestamp;
-use kedge_link::extension::{self, UsageExtra};
-use serde::Deserialize;
+use kedge_link::extension::{self, MessageExtra, UsageExtra};
 
 use super::{
     Around, Models, Sent, Wish,
@@ -417,11 +416,13 @@ impl Turn {
     }
 
     fn footer(&self, seen: &Seen, models: &Models) -> Option<Content> {
-        let was_steered = self.items.last().is_some_and(
-            |item| matches!(&item.kind, Kind::Note(_, about) if *about == About::Steering),
-        );
+        let last_note = self.items.last().and_then(|item| match &item.kind {
+            Kind::Note(_, about) => Some(*about),
+            _ => None,
+        });
         let end = match seen.end {
-            TurnState::Complete if was_steered => End::Steered,
+            TurnState::Complete if last_note == Some(About::Steering) => End::Steered,
+            TurnState::Cancelled if last_note == Some(About::Unfinished) => End::Unfinished,
             TurnState::Complete => End::Done,
             TurnState::Cancelled => End::Stopped,
             TurnState::Error => End::Failed,
@@ -544,6 +545,7 @@ fn group(items: &[Item], is_last: bool) -> Option<Line> {
         (Status::NotRun, "not run"),
         (Status::Denied, "not allowed"),
         (Status::Cancelled, "cancelled"),
+        (Status::Unfinished, "unfinished"),
     ];
     let notes = states.iter().filter_map(|(status, name)| {
         let count = calls.clone().filter(|call| call.status == *status).count();
@@ -608,10 +610,6 @@ fn outstanding(items: &[Item], turn: u32, context: &Context, is_last: bool) -> V
 
 /// Who has written a prompt, if it wasn't the user.
 fn author(message: &Message) -> Option<String> {
-    #[derive(Deserialize)]
-    struct Extra {
-        sender: String,
-    }
     let (who, extension) = match &message.origin.kind {
         MessageKind::User => return None,
         MessageKind::Agent => ("Another agent", None),
@@ -620,7 +618,7 @@ fn author(message: &Message) -> Option<String> {
         MessageKind::SystemNotification => ("Kedge", None),
         MessageKind::Unknown(_) => ("Somebody else", None),
     };
-    let extra: Option<Extra> = extension::from_meta(message.meta.as_ref());
+    let extra: Option<MessageExtra> = extension::from_meta(message.meta.as_ref());
     let name = extra.map_or(String::new(), |extra| {
         safe::joined(&extra.sender, LONGEST_NAME)
     });

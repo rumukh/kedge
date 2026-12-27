@@ -4,7 +4,7 @@
 //! is possible now. That part only looks at the state, never at the input. So an agent that was
 //! restored in the middle of anything goes on by itself.
 
-use std::{collections::HashMap, time::Duration};
+use std::{collections::HashMap, path::Path, time::Duration};
 
 use serde_json::Value;
 
@@ -318,6 +318,7 @@ impl Agent {
                 _ => Err(Refusal::NotResumable),
             },
             Input::UseModel(model) => Ok(self.use_model(fx, model)),
+            Input::Moved { from, to } => self.move_to(fx, &from, &to),
 
             Input::Reply { request, event } => Ok(self.take_reply(fx, request, event)),
             Input::ReplyFailed { request, error } => Ok(self.take_failure(fx, request, error)),
@@ -350,6 +351,26 @@ impl Agent {
         self.save(fx, Record::ModelChosen(model.clone()));
         fx.events.push(Event::ModelChosen(model));
         Taken::Done
+    }
+
+    fn move_to(&mut self, fx: &mut Effects, from: &Path, to: &Path) -> Result<Taken, Refusal> {
+        if self.state.carried.turn.is_some() {
+            return Err(Refusal::Busy);
+        }
+        // Without one, the model hasn't heard of the old folder.
+        if self.state.stretch.is_some() {
+            let stretch = context::renewed(&self.state, &self.setup);
+            self.save(fx, Record::StretchStarted(Box::new(stretch)));
+            let note = Prompt {
+                id: self.ids.prompt(fx.now),
+                message: words::note(words::moved(from, to)),
+                delivery: Delivery::Note,
+                model: None,
+                extra: Value::Null,
+            };
+            self.save(fx, Record::PromptAccepted(note));
+        }
+        Ok(Taken::Done)
     }
 
     fn find_waiting(&self, id: PromptId) -> Option<&Prompt> {

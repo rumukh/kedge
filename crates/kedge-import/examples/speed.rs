@@ -94,7 +94,8 @@ fn open(store: &Store, session: SessionId) -> usize {
 fn import_all(importer: &Importer, times: &mut Times) {
     let (sender, news) = mpsc::channel();
     let start = Instant::now();
-    let background = importer.start(move |news| sender.send((Instant::now(), news)).unwrap());
+    let send = move |news| sender.send((Instant::now(), news)).unwrap();
+    let background = importer.start(true, send);
     let mut sizes = BTreeMap::new();
     let mut totals = Totals::default();
     let mut results: BTreeMap<String, usize> = BTreeMap::new();
@@ -102,7 +103,7 @@ fn import_all(importer: &Importer, times: &mut Times) {
     let mut last = start;
     for (at, news) in &news {
         let (session, result) = match news {
-            News::Found(list) => {
+            News::Found { list, .. } => {
                 sizes.extend(list.sessions.iter().map(|found| (found.id, found.size)));
                 last = at;
                 continue;
@@ -117,7 +118,8 @@ fn import_all(importer: &Importer, times: &mut Times) {
                 (session, format!("{:?}", it.what))
             }
             News::Failed { session, problem } => (session.expect("the list was there"), problem),
-            News::Finished => break,
+            News::Skipped(session) => (session, "skipped".into()),
+            News::Finished { .. } => break,
         };
         times
             .0
@@ -173,11 +175,15 @@ fn main() {
 
     let is_chosen = |number: usize| number.checked_rem(every) == Some(0);
     let (mut turns, mut problems) = ([0; 4], 0);
+    let mut recents = BTreeMap::new();
     for (number, found) in list.sessions.iter().enumerate() {
         importer.leave_out(found.id, !is_chosen(number)).unwrap();
         let recent = || importer.recent(found.id);
         match times.measure("show the recent part", found.size, recent) {
-            Ok(recent) => turns[recent.turns.len().min(3)] += 1,
+            Ok(recent) => {
+                turns[recent.turns.len().min(3)] += 1;
+                recents.insert(found.id, recent.turns);
+            }
             Err(_) => problems += 1,
         }
     }
@@ -219,8 +225,16 @@ fn main() {
         }
     }
     let (mut branches, mut items) = ([0; 2], 0);
+    let mut same = [0; 3];
     for (session, size) in &imported {
         let reader = store.read(*session).unwrap();
+        let recent = recents.remove(session).unwrap_or_default();
+        let ids: Vec<_> = recent.iter().map(|turn| turn.head.id).collect();
+        let heads = reader.heads(None, ids.len()).unwrap();
+        let has_same_ids = heads.iter().map(|head| head.id).eq(ids);
+        let now = heads.iter().filter_map(|it| reader.turn(it.id).unwrap());
+        let is_same = now.eq(recent);
+        same[usize::from(is_same) + usize::from(has_same_ids)] += 1;
         let known = times.measure("list its branches", *size, || reader.branches().unwrap());
         for branch in known {
             branches[usize::from(matches!(branch.origin, Origin::Left { .. }))] += 1;
@@ -237,6 +251,10 @@ fn main() {
     println!(
         "The turns have {items} items. There are {} sub-agents and {} parts that were left.",
         branches[0], branches[1]
+    );
+    println!(
+        "{} recent parts were just the same as what's imported, {} had the same IDs, and {} others.",
+        same[2], same[1], same[0]
     );
     println!("The copies have {} MB.", size_of(&folder) / 1_000_000);
     times.print();

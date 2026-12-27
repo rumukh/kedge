@@ -306,6 +306,11 @@ fn every_ending_says_what_happened() {
             "Lost, so nobody knows what it has done",
         ),
         (
+            call("completed", end("unfinished")),
+            Status::Unfinished,
+            "Was still running",
+        ),
+        (
             call(
                 "completed",
                 json!({ "error": { "message": "no such\nfile" } }),

@@ -4,6 +4,7 @@
 //! in here needs a lock, and a slow disk only holds up the one session that writes to it.
 
 mod carry_out;
+mod coming;
 mod open;
 pub mod summary;
 mod work;
@@ -37,6 +38,7 @@ use tokio::sync::oneshot;
 pub use self::{carry_out::Part, open::now};
 use self::{
     carry_out::{Accepted, Trouble},
+    coming::{Arrival, Coming},
     open::Open,
     summary::Marks,
 };
@@ -48,9 +50,6 @@ use crate::{
     rpc::Fault,
     sessions::{Inbox, Pulse},
 };
-
-/// A session that nobody watches is closed after this long without work.
-const LINGER: Duration = Duration::from_secs(60);
 
 /// How long a session may take to stop everything before it's closed all the same. Agents give up
 /// a little earlier.
@@ -92,6 +91,10 @@ pub enum Job {
         answer: Answer,
     },
     UseModel(ModelSelection, Reply),
+    /// From now on, the agent works in this folder.
+    MoveTo(PathBuf, Reply),
+    /// Something that needs all of the session on the disk. It mustn't block.
+    Then(Box<dyn FnOnce() + Send>),
     /// A client that took part in the session has gone.
     Left {
         client: String,
@@ -103,12 +106,34 @@ pub enum Job {
     Output(ExecutionId),
     /// The user trusts other folders now.
     TrustChanged,
+    /// There are other models now.
+    ModelsChanged,
+    /// The program that has recorded this session has more of it now.
+    Outdated,
+    /// This session was imported in the background.
+    Imported,
+    /// From the import of this session.
+    Arrived(Arrival),
     /// The agent may have something left to do. Counts how often that didn't work.
     GoOn {
         failures: u32,
     },
     /// The host ends. The agent goes on when it starts again.
     Stop,
+}
+
+impl Job {
+    /// Whether it needs all of the session.
+    fn needs_session(&self) -> bool {
+        matches!(
+            self,
+            Self::Subscribe { .. }
+                | Self::Act { .. }
+                | Self::UseModel(..)
+                | Self::MoveTo(..)
+                | Self::Then(_)
+        )
+    }
 }
 
 /// Who gets the state of a channel.
@@ -195,6 +220,8 @@ enum Ending {
 pub struct Actor {
     /// Goes first, so that the session is closed before anyone else tries to open it.
     open: Option<Open>,
+    /// If it isn't open because it has to be imported first.
+    coming: Option<Coming>,
     host: Arc<Host>,
     id: SessionId,
     inbox: Receiver<Job>,
@@ -208,6 +235,7 @@ impl Actor {
     pub fn new(host: Arc<Host>, id: SessionId, inbox: Receiver<Job>, reports: Inbox) -> Self {
         Self {
             open: None,
+            coming: None,
             host,
             id,
             inbox,
@@ -240,6 +268,9 @@ impl Actor {
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => return,
             }
+            if let Some(coming) = &mut self.coming {
+                coming.on_time();
+            }
             if let Some(open) = &mut self.open {
                 open.on_time();
                 open.sync();
@@ -248,7 +279,10 @@ impl Actor {
             self.go_on_ending();
             pulse.end();
             if self.may_leave() {
-                self.open = None;
+                if self.open.take().is_some() {
+                    tracing::debug!(session = %self.id, "closed a session");
+                }
+                self.coming = None;
                 if sessions.leave(self.id) {
                     return;
                 }
@@ -257,21 +291,26 @@ impl Actor {
     }
 
     fn next_time(&self) -> Option<Instant> {
-        let open = self.open.as_ref()?;
-        let end = self.ending.as_ref().map(|(_, until)| *until);
-        let leave = open.is_idle().then(|| self.last_job + LINGER);
         // A session that's watched looks again now and then, because nobody tells it when the
         // last client leaves.
-        let leave = leave.map(|at| at.max(Instant::now() + LINGER / 10));
+        let linger = self.host.linger;
+        let later = Instant::now() + linger / 10;
+        if let Some(coming) = &self.coming {
+            return Some(coming.next_time().unwrap_or(later));
+        }
+        let open = self.open.as_ref()?;
+        let end = self.ending.as_ref().map(|(_, until)| *until);
+        let leave = open.is_idle().then(|| (self.last_job + linger).max(later));
         end.into_iter().chain(leave).chain(open.next_time()).min()
     }
 
     fn may_leave(&self) -> bool {
-        match &self.open {
-            None => true,
-            Some(open) => {
+        match (&self.open, &self.coming) {
+            (_, Some(coming)) => coming.may_leave(),
+            (None, None) => true,
+            (Some(open), None) => {
                 open.is_idle()
-                    && self.last_job.elapsed() >= LINGER
+                    && self.last_job.elapsed() >= self.host.linger
                     && self.ending.is_none()
                     && !open.is_watched()
             }
@@ -279,6 +318,92 @@ impl Actor {
     }
 
     fn do_job(&mut self, job: Job) {
+        if let Some(job) = self.hold_back(job) {
+            self.do_now(job);
+        }
+    }
+
+    /// Keeps a job if the session has to be imported first. Returns all others.
+    fn hold_back(&mut self, job: Job) -> Option<Job> {
+        let is_deleting = matches!(self.ending, Some((Ending::Delete { .. }, _)));
+        if is_deleting || self.host.stop.is_cancelled() {
+            return Some(job);
+        }
+        if let Some(coming) = &mut self.coming {
+            match job {
+                Job::Unsubscribe { connection, part } => coming.unsubscribe(connection, part),
+                Job::Left { .. } => coming.keep(job),
+                job if job.needs_session() => coming.take(job),
+                job => return Some(job),
+            }
+            return None;
+        }
+        if !job.needs_session() {
+            return Some(job);
+        }
+        let host = &self.host;
+        let size = || host.imports.is_missing(&host.store, self.id);
+        let size = match &self.open {
+            None => size(),
+            // Somebody opens it again, and in the meantime it may have got something new.
+            Some(open) => {
+                let is_new_look = matches!(job, Job::Subscribe { .. }) && !open.is_watched();
+                (is_new_look && open.may_be_replaced()).then(size).flatten()
+            }
+        };
+        // In the background, an import may have begun just now.
+        let size = size.or_else(|| match self.open_it() {
+            Err(StoreError::AlreadyOpen) if self.host.imports.knows(self.id) => Some(0),
+            _ => None,
+        });
+        let Some(size) = size else {
+            return Some(job);
+        };
+        self.expect(size).take(job);
+        None
+    }
+
+    /// From now on, everyone has to wait until the session is imported. What clients have seen of
+    /// it until now stays on their screens.
+    fn expect(&mut self, size: u64) -> &mut Coming {
+        let view = self.open.take().and_then(Open::into_view);
+        let (host, reports) = (self.host.clone(), self.reports.clone());
+        self.coming
+            .insert(Coming::new(host, self.id, reports, size, view))
+    }
+
+    fn has_arrived(&mut self, imported: Result<(), String>) {
+        let Some(mut coming) = self.coming.take() else {
+            return;
+        };
+        match self.open_it() {
+            Ok(()) => {}
+            // In the background, another import has begun just now. This waits for it.
+            Err(StoreError::AlreadyOpen) => {
+                coming.start();
+                self.coming = Some(coming);
+                return;
+            }
+            Err(error) => {
+                let problem = imported.map_or_else(Fault::internal, |()| error.into());
+                coming.fail(&problem);
+                self.coming = Some(coming);
+                return;
+            }
+        }
+        let (view, waiting) = coming.into_parts();
+        if let Some(open) = &mut self.open {
+            open.import_problem = imported.err();
+            if let Some(view) = view {
+                open.take_over(view);
+            }
+        }
+        for job in waiting {
+            self.do_now(job);
+        }
+    }
+
+    fn do_now(&mut self, job: Job) {
         match job {
             Job::Create {
                 name,
@@ -324,6 +449,38 @@ impl Actor {
                 };
                 self.answer(Answer::Reply(reply), done);
             }
+            Job::MoveTo(folder, reply) => {
+                let done = match self.open() {
+                    Ok(open) => open.move_to(&folder),
+                    Err(fault) => Err(fault.into()),
+                };
+                self.answer(Answer::Reply(reply), done);
+            }
+            Job::Then(work) => work(),
+            Job::Outdated => {
+                if self.open.as_ref().is_some_and(Open::may_be_replaced) {
+                    self.expect(0);
+                }
+            }
+            // If this has tried it before in vain, clients still see that.
+            Job::Imported => {
+                if self.coming.as_ref().is_some_and(Coming::has_failed) {
+                    self.has_arrived(Ok(()));
+                }
+            }
+            Job::Arrived(Arrival::Progress(progress)) => {
+                if let Some(coming) = &mut self.coming {
+                    coming.show_progress(progress);
+                }
+            }
+            Job::Arrived(Arrival::Recent(recent)) => {
+                if let Some(coming) = &mut self.coming {
+                    coming.show_recent(recent);
+                }
+            }
+            Job::Arrived(Arrival::Done(imported)) => self.has_arrived(imported),
+            // It's only for what follows after every job.
+            Job::ModelsChanged => {}
             Job::Left { client, connection } => {
                 if let Some(open) = &mut self.open {
                     open.client_left(&client, connection);
@@ -344,6 +501,8 @@ impl Actor {
                     open.has_old_instructions = true;
                 }
             }
+            // It goes on by itself when the session is here.
+            Job::GoOn { .. } if self.coming.is_some() => {}
             Job::GoOn { failures } => {
                 if let Err(fault) = self.open()
                     && fault.code != ahp::SESSION_NOT_FOUND
@@ -354,6 +513,7 @@ impl Actor {
                 }
             }
             Job::Stop => {
+                self.coming = None;
                 if let Some(open) = &mut self.open {
                     open.report(Input::Hold);
                     open.interrupt(Input::Interrupt);
@@ -383,18 +543,27 @@ impl Actor {
             if self.host.stop.is_cancelled() {
                 return Err(Fault::internal("The host is about to end."));
             }
-            let host = &self.host;
-            let blank = host.setup("".into());
-            let (agent, output) = host.store.session(self.id, blank, now())?;
-            tracing::debug!(session = %self.id, lost = output.events.len(), "opened a session");
-            let mut open = Open::new(host.clone(), agent, self.reports.clone())?;
-            // What clients see comes from the disk, so it already has the events.
-            open.act(output.actions);
-            open.report(Input::Release);
-            self.host.sessions.remember(self.id, open.summary.clone());
-            self.open = Some(open);
+            self.open_it()?;
         }
         self.open.as_mut().ok_or_else(Fault::no_session)
+    }
+
+    /// Opens the session, unless it's open already.
+    fn open_it(&mut self) -> Result<(), StoreError> {
+        if self.open.is_some() {
+            return Ok(());
+        }
+        let host = &self.host;
+        let blank = host.setup("".into());
+        let (agent, output) = host.store.session(self.id, blank, now())?;
+        tracing::debug!(session = %self.id, lost = output.events.len(), "opened a session");
+        let mut open = Open::new(host.clone(), agent, self.reports.clone())?;
+        // What clients see comes from the disk, so it already has the events.
+        open.act(output.actions);
+        open.report(Input::Release);
+        self.host.sessions.remember(self.id, open.summary.clone());
+        self.open = Some(open);
+        Ok(())
     }
 
     fn create(
@@ -403,10 +572,10 @@ impl Actor {
         folder: Option<PathBuf>,
         client: Option<(SessionActiveClient, ConnectionId)>,
     ) -> Result<(), Fault> {
-        if self.open.is_some() {
+        let host = self.host.clone();
+        if self.open.is_some() || self.coming.is_some() || host.imports.knows(self.id) {
             return Err(StoreError::AlreadyExists.into());
         }
-        let host = self.host.clone();
         if host.stop.is_cancelled() {
             return Err(Fault::internal("The host is about to end."));
         }
@@ -518,12 +687,37 @@ impl Actor {
         let Ending::Delete { name, replies } = ending else {
             return;
         };
-        let deleted = self.host.store.delete(self.id).map_err(Fault::from);
+        let deleted = self.delete_now();
+        if let Some(coming) = self.coming.take() {
+            for job in coming.end(deleted.is_ok()) {
+                self.do_now(job);
+            }
+        }
         if deleted.is_ok() {
             self.tell_deleted(&name);
         }
         for reply in replies {
             reply.send(deleted.clone().map(|()| Value::Null));
+        }
+    }
+
+    fn delete_now(&self) -> Result<(), Fault> {
+        let (store, imports) = (&self.host.store, &self.host.imports);
+        // This comes first. Otherwise the next import could bring the session back.
+        let is_known = imports.leave_out(store, self.id);
+        let is_known = is_known.map_err(|error| Fault::internal(error.to_string()))?;
+        match store.delete(self.id) {
+            Ok(()) => Ok(()),
+            // It was never imported.
+            Err(StoreError::NotFound) if is_known => Ok(()),
+            // Somebody has asked twice.
+            Err(StoreError::NotFound) => Err(StoreError::NotFound.into()),
+            Err(error) => {
+                if is_known {
+                    imports.take_back(self.id);
+                }
+                Err(error.into())
+            }
         }
     }
 
@@ -535,6 +729,9 @@ impl Actor {
         host.hub.publish(&session, &gone, None);
         host.hub.close(&session);
         host.hub.close(&chat);
+        for branch in host.hub.channels_below(&names::branches_of(name)) {
+            host.hub.close(&branch);
+        }
         let params = SessionRemovedParams {
             channel: ROOT_RESOURCE_URI.into(),
             session,
@@ -594,17 +791,15 @@ fn add_older_turns(
     oldest: &str,
     limit: Limit,
 ) {
-    let before = names::prompt_id(oldest);
+    let before = Some(names::prompt_id(oldest));
     let page = host.store.read(id);
-    let page = page.and_then(|reader| history::page(&reader, id, before, limit));
+    let page = page.and_then(|reader| history::page(&reader, id.into(), before, limit));
     match page {
         Ok(mut page) => {
             page.turns.append(&mut chat.turns);
             chat.turns = page.turns;
-            if page.has_older {
-                let first = chat.turns.first().map_or(oldest, |turn| &turn.id);
-                chat.turns_next_cursor = Some(history::cursor(first));
-            }
+            let first = chat.turns.first().map_or(oldest, |turn| &turn.id);
+            chat.turns_next_cursor = page.has_older.then(|| history::cursor(first));
         }
         Err(error) => {
             // The newest turn is better than nothing, and the client can ask for the others.

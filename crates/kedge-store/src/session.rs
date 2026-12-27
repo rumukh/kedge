@@ -1,9 +1,9 @@
 //! An agent whose every step is saved.
 
-use std::time::Duration;
+use std::{path::PathBuf, time::Duration};
 
 use kedge_core::{
-    agent::{Action, Agent, Entry, Event, Input, Output, Setup, Step, Taken, Turn},
+    agent::{Action, Agent, Entry, Event, Input, Output, Refusal, Setup, Step, Taken, Turn},
     time::Timestamp,
 };
 use serde_json::Value;
@@ -38,6 +38,8 @@ struct HeldBack {
     records: Vec<Entry>,
     events: Vec<Event>,
     actions: Vec<Action>,
+    /// The session has another folder now.
+    has_moved: bool,
 }
 
 impl Session {
@@ -106,16 +108,22 @@ impl Session {
 
     fn save_records(&mut self) -> Result<(), StoreError> {
         let is_unfinished = self.agent.is_unfinished();
-        if let Some(last) = self.held_back.records.last() {
+        let has_moved = self.held_back.has_moved;
+        if has_moved || !self.held_back.records.is_empty() {
             let mut info = self.info.clone();
-            info.changed = last.at;
+            info.changed = self
+                .held_back
+                .records
+                .last()
+                .map_or(info.changed, |last| last.at);
             info.status = self.agent.status();
             // In this order: a crash in between may leave a mark without a reason, but no reason
             // without a mark.
             self.mark()?;
             let records = &self.held_back.records;
-            self.file.append(records, &info, is_unfinished)?;
+            self.file.append(records, &info, is_unfinished, has_moved)?;
             self.held_back.records.clear();
+            self.held_back.has_moved = false;
             let is_news =
                 info.status != self.info.status || info.changed.since(self.listed) >= LIST_REFRESH;
             self.info = info;
@@ -162,6 +170,29 @@ impl Session {
         self.info.title = title;
         self.show_info();
         Ok(())
+    }
+
+    /// Lets the agent work in another folder from now on, with this setup, see [`Input::Moved`].
+    /// While a turn is running, this is refused.
+    pub fn move_to(
+        &mut self,
+        now: Timestamp,
+        folder: PathBuf,
+        setup: Setup,
+    ) -> Result<Output, StoreError> {
+        if self.agent.turn().is_some() {
+            let answer = Err(Refusal::Busy);
+            return Ok(Output {
+                answer,
+                events: Vec::new(),
+                actions: Vec::new(),
+            });
+        }
+        let from = std::mem::replace(&mut self.info.folder, folder.clone());
+        self.agent.set_setup(setup);
+        self.held_back.has_moved = true;
+        let step = self.agent.handle(now, Input::Moved { from, to: folder });
+        self.save(step)
     }
 
     /// Changes one of the [host's own values](SessionInfo::extra). `None` removes it.

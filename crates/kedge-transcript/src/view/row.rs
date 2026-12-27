@@ -689,6 +689,7 @@ impl RowView {
             | Status::Cancelled
             | Status::Denied
             | Status::Skipped
+            | Status::Unfinished
             | Status::Unknown => palette.muted,
         }
     }
@@ -981,7 +982,7 @@ impl RowView {
 
     fn footer(&self, footer: &Footer) -> Div {
         let end = match footer.end {
-            End::Done => None,
+            End::Done | End::Unfinished => None,
             End::Stopped => Some("Stopped"),
             End::Failed => Some("Failed"),
             End::Steered => Some("Goes on with the next message"),

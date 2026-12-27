@@ -52,6 +52,8 @@ pub enum Status {
     Cancelled,
     /// Nobody knows what it has done.
     Lost,
+    /// Another program, from which the session comes, was still at it. That's no problem.
+    Unfinished,
     NotRun,
     Denied,
     Skipped,
@@ -280,6 +282,7 @@ impl Call {
             },
             Status::Cancelled => "Cancelled".into(),
             Status::Lost => "Lost, so nobody knows what it has done".into(),
+            Status::Unfinished => "Was still running".into(),
             Status::NotRun => match self.problem() {
                 Some(problem) => format!("Didn't run: {problem}"),
                 None => "Didn't run".into(),
@@ -788,6 +791,7 @@ fn status(state: &ToolCallState, extra: &CallExtra) -> Status {
         ToolCallState::Completed(call) => match extra.end {
             Some(CallEnding::Cancelled) => Status::Cancelled,
             Some(CallEnding::Unknown) => Status::Lost,
+            Some(CallEnding::Unfinished) => Status::Unfinished,
             Some(CallEnding::NotRun) => Status::NotRun,
             None if call.success => Status::Done,
             None => Status::Failed,

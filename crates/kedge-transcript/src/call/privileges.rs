@@ -122,7 +122,8 @@ impl Privileges {
             | Status::Done
             | Status::Failed
             | Status::Cancelled
-            | Status::Lost => "You've allowed it to",
+            | Status::Lost
+            | Status::Unfinished => "You've allowed it to",
             Status::Writing | Status::Asks | Status::NeedsSignIn | Status::Unknown => "It wants to",
         };
         add(Detail::Caption(Rich::title(caption)));

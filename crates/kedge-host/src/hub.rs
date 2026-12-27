@@ -327,6 +327,28 @@ impl Hub {
         }
     }
 
+    /// Gives everyone the same turns, whatever they had before. These actions do that, and `turn` is
+    /// the first one of the turns. Only for the owner of the channel.
+    pub fn replace_turns(&self, channel: &str, actions: &[StateAction], turn: &OldestTurn) {
+        if !self.lock().is_remembered(channel) {
+            return;
+        }
+        let actions: Vec<_> = actions.iter().map(rpc::json_of).collect();
+        // So that a state that's still being written doesn't change this.
+        let state = self.new_id();
+        // All at once. Otherwise, somebody could get older turns in between.
+        let inner = &mut *self.lock();
+        for action in &actions {
+            inner.publish(channel, action, None);
+        }
+        if let Some(channel) = inner.channels.get_mut(channel) {
+            for oldest in channel.oldest.values_mut() {
+                let turn = Some(turn.clone());
+                *oldest = Oldest { state, turn };
+            }
+        }
+    }
+
     /// `None` if nobody knows it.
     pub fn oldest_turn(&self, id: ConnectionId, channel: &str) -> Option<Oldest> {
         self.lock().oldest_turn(id, channel).cloned()
@@ -380,6 +402,15 @@ impl Hub {
         inner.closed.insert(uri.to_owned());
     }
 
+    /// The channels that somebody has subscribed to, or may come back to, and whose names start like
+    /// this.
+    pub fn channels_below(&self, start: &str) -> Vec<Uri> {
+        let inner = self.lock();
+        let channels = inner.channels.keys();
+        let below = channels.filter(|channel| channel.starts_with(start));
+        below.cloned().collect()
+    }
+
     pub fn is_watched(&self, channel: &str) -> bool {
         let inner = self.lock();
         let channel = inner.channels.get(channel);
@@ -392,11 +423,7 @@ impl Hub {
             return;
         }
         let action = rpc::json_of(action);
-        let mut inner = self.lock();
-        inner.last += 1;
-        let frame = rpc::action(channel, &action, inner.last, origin, None);
-        inner.send_to_all(channel, &frame);
-        inner.log(channel, frame, None);
+        self.lock().publish(channel, &action, origin);
     }
 
     /// Tells a client that its action hasn't changed anything, and why. It gets this again if it
@@ -545,6 +572,13 @@ impl Inner {
         {
             connection.outbox.pass_on(frame);
         }
+    }
+
+    fn publish(&mut self, channel: &str, action: &RawValue, origin: Option<&ActionOrigin>) {
+        self.last += 1;
+        let frame = rpc::action(channel, action, self.last, origin, None);
+        self.send_to_all(channel, &frame);
+        self.log(channel, frame, None);
     }
 
     fn tell(
@@ -894,6 +928,31 @@ mod tests {
         let (id, _outgoing) = connect(&hub, "a");
         hub.resume(id, &["x".to_owned()], 101).unwrap();
         assert_eq!(oldest(id), Some(None));
+    }
+
+    #[test]
+    fn older_turns_never_come_between_replaced_ones() {
+        let hub = new_hub(100);
+        let (id, mut outgoing) = connect(&hub, "a");
+        let (late, _late_outgoing) = connect(&hub, "b");
+        let place = hub.attach(id, "x").unwrap();
+        hub.set_oldest_turn(&place, "x", Some("t".into()));
+        place.fill(state(1));
+        let known = hub.oldest_turn(id, "x").unwrap();
+        let place = hub.attach(late, "x").unwrap();
+
+        hub.replace_turns("x", &[action(1), action(2)], &Some("new".into()));
+        // Somebody was just reading these.
+        assert!(!hub.add_older_turns(id, "x", Some(&known), "older".into(), &action(3)));
+        // And this state is from before.
+        hub.set_oldest_turn(&place, "x", Some("t".into()));
+
+        assert_eq!(arrived(&mut outgoing), [1, 101, 102]);
+        let oldest = [id, late].map(|id| hub.oldest_turn(id, "x").unwrap().turn);
+        assert_eq!(
+            oldest,
+            [Some(Some("new".to_owned())), Some(Some("new".to_owned()))]
+        );
     }
 
     #[test]
