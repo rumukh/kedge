@@ -4276,12 +4276,15 @@ dependencies = [
 name = "kedge-supervisor"
 version = "0.0.0"
 dependencies = [
+ "jiff 0.2.46",
+ "rustix",
  "serde",
  "serde_json",
  "sha2",
  "tempfile",
  "tracing",
  "uuid",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]

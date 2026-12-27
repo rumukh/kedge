@@ -1,0 +1,118 @@
+//! All unsafe code of this crate that Windows needs.
+
+#![allow(unsafe_code)]
+
+use std::{
+    ffi::OsStr,
+    io,
+    mem::zeroed,
+    os::windows::{
+        ffi::OsStrExt,
+        io::{AsRawHandle, FromRawHandle, OwnedHandle},
+    },
+    path::Path,
+    process::Command,
+    ptr::null_mut,
+};
+
+use uuid::Uuid;
+use windows_sys::Win32::{
+    Foundation::{FILETIME, WAIT_TIMEOUT},
+    Storage::FileSystem::GetDiskFreeSpaceExW,
+    System::{
+        Diagnostics::Debug::{
+            SEM_FAILCRITICALERRORS, SEM_NOGPFAULTERRORBOX, SEM_NOOPENFILEERRORBOX, SetErrorMode,
+        },
+        Threading::{
+            GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+            PROCESS_TERMINATE, TerminateProcess, WaitForSingleObject,
+        },
+    },
+};
+
+use crate::state::Process;
+
+pub fn identify(number: u32) -> io::Result<Process> {
+    let handle = open(number)?;
+    let started = started(&handle)?;
+    Ok(Process { number, started })
+}
+
+pub fn lives(process: &Process) -> bool {
+    find(process).is_some()
+}
+
+pub fn kill(process: &Process) {
+    if let Some(handle) = find(process) {
+        // SAFETY: The handle is valid. If this fails, the process is ending already.
+        unsafe { TerminateProcess(handle.as_raw_handle(), 1) };
+    }
+}
+
+fn find(process: &Process) -> Option<OwnedHandle> {
+    let handle = open(process.number).ok()?;
+    // SAFETY: The handle is valid. Without a time to wait, this returns at once.
+    let is_running = unsafe { WaitForSingleObject(handle.as_raw_handle(), 0) } == WAIT_TIMEOUT;
+    let is_it = is_running && started(&handle).ok()? == process.started;
+    is_it.then_some(handle)
+}
+
+fn open(number: u32) -> io::Result<OwnedHandle> {
+    let access = PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE | PROCESS_TERMINATE;
+    // SAFETY: No pointers are involved. A failure returns null.
+    let handle = unsafe { OpenProcess(access, 0, number) };
+    if handle.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: The call succeeded, so this is a valid handle that nobody else owns.
+    Ok(unsafe { OwnedHandle::from_raw_handle(handle) })
+}
+
+/// In steps of 100 ns since 1601.
+fn started(process: &OwnedHandle) -> io::Result<u64> {
+    // SAFETY: Plain C structs of numbers.
+    let mut times: [FILETIME; 4] = unsafe { zeroed() };
+    let [started, ended, kernel, user] = &mut times;
+    // SAFETY: A valid handle, and four different places to write to.
+    check(unsafe { GetProcessTimes(process.as_raw_handle(), started, ended, kernel, user) })?;
+    Ok(u64::from(started.dwHighDateTime) << 32 | u64::from(started.dwLowDateTime))
+}
+
+pub fn no_error_dialogs() {
+    let mode = SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX;
+    // SAFETY: Only sets a flag of this process.
+    unsafe { SetErrorMode(mode) };
+}
+
+pub fn free_space(folder: &Path) -> io::Result<u64> {
+    let folder: Vec<u16> = OsStr::new(folder).encode_wide().chain([0]).collect();
+    let mut free = 0;
+    // SAFETY: The path ends in a zero, the place to write to is valid, and the others may be null.
+    check(unsafe { GetDiskFreeSpaceExW(folder.as_ptr(), &mut free, null_mut(), null_mut()) })?;
+    Ok(free)
+}
+
+fn check(result: i32) -> io::Result<()> {
+    match result {
+        0 => Err(io::Error::last_os_error()),
+        _ => Ok(()),
+    }
+}
+
+/// Not needed here: the commands of a host end with it, because Windows closes their jobs.
+#[derive(Clone, Default)]
+pub struct Groups;
+
+impl Groups {
+    pub fn prepare() -> Self {
+        Self
+    }
+
+    pub fn command(&self, program: &Path, _instance: Uuid) -> io::Result<Command> {
+        Ok(Command::new(program))
+    }
+
+    pub fn tidy_up(&self, _instance: Uuid, _was_in_order: bool) {}
+
+    pub fn end_all(&self) {}
+}
