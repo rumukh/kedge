@@ -32,6 +32,12 @@ jobs:
           persist-credentials: false
       - name: Install the pinned Rust toolchain
         run: rustup toolchain install
+      - name: Install what GPUI needs
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update --quiet
+          sudo apt-get install --quiet --yes --no-install-recommends \
+            libfontconfig-dev libxkbcommon-x11-dev
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
@@ -65,8 +71,8 @@ jobs:
           rm gitleaks.tar.gz
           "${RUNNER_TEMP}/gitleaks" git --redact --no-banner .
 
-  # One system at a time. For all of them at once, cargo-deny would follow GPUI from Windows, where
-  # Kedge uses it, into the parts that only its other systems need.
+  # One system at a time. For all of them at once, cargo-deny would follow what only macOS needs into
+  # its parts for Windows, which nobody uses.
   licences:
     name: Licences, advisories and sources
     if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name != github.repository

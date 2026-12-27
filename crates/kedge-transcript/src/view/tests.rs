@@ -247,8 +247,13 @@ impl<'a> User<'a> {
         });
     }
 
+    /// `ctrl` stands for the key that does the same on macOS.
     fn keys(&mut self, keys: &str) {
-        self.cx.simulate_keystrokes(keys);
+        let keys = match cfg!(target_os = "macos") {
+            true => keys.replace("ctrl-", "cmd-"),
+            false => keys.to_owned(),
+        };
+        self.cx.simulate_keystrokes(&keys);
     }
 
     /// Turns the wheel. A positive distance shows what's further down.

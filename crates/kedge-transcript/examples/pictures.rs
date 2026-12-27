@@ -1,23 +1,23 @@
-//! Draws made-up chats into pictures, without a window, a display or a graphics card. It needs a
-//! renderer that GPUI only has on Linux, so this is for looking at the transcript while working
-//! on it:
+//! Draws made-up chats into pictures, without a window or a display. It needs a renderer that GPUI
+//! only has on Linux and macOS, so this is for looking at the transcript while working on it:
 //!
 //! ```sh
-//! RUSTFLAGS="--cfg kedge_look" cargo run -p kedge-transcript --example pictures -- \
-//!     <folder> [fonts] [names of scenes]
+//! cargo run -p kedge-transcript --example pictures -- <folder> [fonts] [names of scenes]
 //! ```
 //!
-//! `fonts` is a folder with the fonts of Windows. They make the pictures look like there.
+//! `fonts` is a folder with the fonts of Windows. They make the pictures look like there. Linux
+//! needs a driver for Vulkan, but no graphics card: the one of Mesa that only needs the processor is
+//! enough.
 
-#[cfg(all(kedge_look, target_os = "linux"))]
+#[cfg(not(windows))]
 mod sample;
 
-#[cfg(not(all(kedge_look, target_os = "linux")))]
+#[cfg(windows)]
 fn main() {
-    eprintln!("This only works on Linux, and with --cfg kedge_look.");
+    eprintln!("GPUI can't do this on Windows.");
 }
 
-#[cfg(all(kedge_look, target_os = "linux"))]
+#[cfg(not(windows))]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut arguments = std::env::args().skip(1);
     let folder = arguments.next().ok_or("Which folder?")?;
@@ -25,7 +25,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     look::draw_all(folder.as_ref(), fonts, &arguments.collect::<Vec<_>>())
 }
 
-#[cfg(all(kedge_look, target_os = "linux"))]
+#[cfg(not(windows))]
 mod look {
     use std::{
         borrow::Cow,
@@ -116,7 +116,7 @@ mod look {
         },
         Scene {
             open: &["src/cache.rs"],
-            keys: "ctrl-a",
+            keys: "secondary-a",
             ..scene("selected", diff)
         },
         Scene {
@@ -255,7 +255,8 @@ mod look {
             });
         }
         for key in scene.keys.split_whitespace() {
-            let key = Keystroke::parse(key)?;
+            let system = cx.update(|cx| cx.platform_info().os);
+            let key = Keystroke::parse_with_os(key, system)?;
             cx.update_window(window.into(), |_, window, cx| {
                 window.focus(&transcript.focus_handle(cx), cx);
                 window.draw(cx).clear(cx);

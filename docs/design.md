@@ -237,7 +237,7 @@ The typing test showed what GPUI needs on Windows to stay fast:
 
 ### Transcript
 
-It gets the state of a chat and says what the user wants, such as an approval. It never does anything itself. Everything that decides something is plain Rust that needs no window, so it's tested on every system. The view only draws. For now, only Windows has it, because GPUI needs a crate under MPL-2.0 on other systems.
+It gets the state of a chat and says what the user wants, such as an approval. It never does anything itself. Everything that decides something is plain Rust that needs no window, so it's tested on every system. The view only draws.
 
 - **Rows.** Each paragraph, call or piece of code is a row, and long ones are split. A row is measured when it becomes visible, and drawn again only when it changes or moves. The app must not put the transcript into a cached view, or GPUI would draw all rows again for each change.
 - **Nothing moves while somebody reads.** The first visible row stays where it is, whatever changes above or below it. Only at the end, the view follows what's new, and only the user can bring it back there. The place can be saved. It names the turn, the part and the row, so it's still right after a restart, also if older turns have to be loaded first.
@@ -267,6 +267,14 @@ Highlighting is our own, too. It goes line by line and needs only a few bytes fr
 - **None of this needs the screen.** Pictures, measurements and tests with real keys use a desktop that Windows never shows.
 
 Still missing: moving selected text with the mouse, going through the text with a screen reader, and spell checking.
+
+### Previews on Linux and macOS
+
+The transcript and the prompt editor are the same there as on Windows, with the usual keys of macOS. CI builds them and runs their tests. Nobody works with them yet.
+
+- **What's missing in the editor.** GPUI's clipboard has no formatted text there. If another program is slow to say what was copied from it, the window waits. GPUI doesn't say which keys are held either. So if Enter has just opened a session, the editor may ignore the next one, because it could be the same.
+- **Licences.** GPUI brings two crates under MPL-2.0, and the owner has agreed to both. `option-ext` becomes a part of the program, and `cbindgen` only runs while GPUI is built for macOS. MPL-2.0 is about their own files only.
+- **A known vulnerability** on Linux, [RUSTSEC-2026-0724](https://rustsec.org/advisories/RUSTSEC-2026-0724.html): another program of the same user can cut Kedge off from D-Bus. Then file dialogs, opening links and screen readers stop working until Kedge starts again. GPUI needs `zbus` 5, and only version 6.9 has the fix. The exception in `deny.toml` has to go with the first GPUI that uses that.
 
 ## Importing Copilot sessions
 

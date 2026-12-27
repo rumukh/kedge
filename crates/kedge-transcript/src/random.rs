@@ -135,11 +135,7 @@ impl Talk {
             !is_it || approves
         });
     }
-}
 
-/// Only the tests of the view need these.
-#[cfg(any(windows, kedge_look))]
-impl Talk {
     /// The agent asks whether it may run something.
     pub fn ask(&mut self, chat: &mut Chat, command: &str) {
         let id = chat.plan("shell");
