@@ -177,6 +177,23 @@ pub struct Transcript {
     window: Option<[Subscription; 2]>,
 }
 
+/// Freeing more rows than this takes milliseconds.
+const MANY_ROWS: usize = 1_000;
+
+impl Drop for Transcript {
+    /// Usually, this is the UI thread. For thousands of turns, it would be busy for more than a
+    /// tenth of a second.
+    fn drop(&mut self) {
+        let document = std::mem::take(&mut self.document);
+        if document.rows().len() > MANY_ROWS {
+            // If there's no thread for it, that's done here.
+            let _ = std::thread::Builder::new()
+                .name("free-transcript".into())
+                .spawn(move || drop(document));
+        }
+    }
+}
+
 /// The view shows another place now, so [`Transcript::position`] can be different.
 pub struct Scrolled;
 
