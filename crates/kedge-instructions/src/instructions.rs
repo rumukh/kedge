@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use crate::{
     LeftOut, Project, Reason, UserFolders,
-    files::{self, Files},
+    files::{self, Files, Owner},
 };
 
 /// How many bytes all of them may have together. That's about 18,000 tokens, or 9% of the context.
@@ -20,7 +20,7 @@ pub struct Instructions {
 }
 
 struct Search<'a> {
-    files: &'a Files,
+    files: &'a Files<'a>,
     room: usize,
     found: Vec<Instructions>,
     left_out: &'a mut Vec<LeftOut>,
@@ -42,7 +42,7 @@ pub fn find(
     // The most important ones come first, in case there isn't room for all of them.
     let of_user = user.instructions();
     for path in &of_user {
-        search.look_at(path.clone());
+        search.look_at(path.clone(), Owner::User);
     }
     let count = search.found.len();
     for folder in &project.folders {
@@ -53,7 +53,7 @@ pub fn find(
                 continue;
             }
             if folder.is_trusted {
-                search.look_at(path);
+                search.look_at(path, Owner::Project);
             } else if files::is_there(folder.path, name) {
                 search.leave_out(path, Reason::NotTrusted);
             }
@@ -64,8 +64,8 @@ pub fn find(
 }
 
 impl Search<'_> {
-    fn look_at(&mut self, path: PathBuf) {
-        let text = match self.files.read(&path, self.room + 1) {
+    fn look_at(&mut self, path: PathBuf, owner: Owner) {
+        let text = match self.files.read(&path, owner, self.room + 1) {
             Ok(None) => return,
             Ok(Some(content)) if content.len() > self.room => Err(format!(
                 "There's no room for it. All instructions together can have up to {} KB.",

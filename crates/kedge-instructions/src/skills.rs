@@ -7,10 +7,13 @@ use std::{
 
 use crate::{
     LeftOut, Project, Reason, Skill, UserFolders,
-    files::{self, Files},
+    files::{self, Files, Owner, Reader},
     front_matter::FrontMatter,
     words,
 };
+
+/// What makes a folder a skill.
+const FILE: &str = "SKILL.md";
 
 /// Where a project keeps them. If two have the same name, the one from the first place counts.
 const PLACES: [&str; 3] = [".agents/skills", ".github/skills", ".claude/skills"];
@@ -51,20 +54,20 @@ pub fn find(
                 continue;
             }
             if folder.is_trusted {
-                places.push(place);
+                places.push((place, Owner::Project));
             } else if files::is_there(folder.path, name) {
                 leave_out(place, Reason::NotTrusted);
             }
         }
     }
-    places.extend(of_user);
+    places.extend(of_user.into_iter().map(|place| (place, Owner::User)));
 
     let mut candidates = Vec::new();
-    for place in places {
-        match files::folders(&place) {
+    for (place, owner) in places {
+        match files.folders(&place, owner) {
             Ok(folders) => {
-                let paths = folders.iter().take(MOST).map(|it| it.join("SKILL.md"));
-                candidates.extend(paths);
+                let paths = folders.iter().take(MOST).map(|it| it.join(FILE));
+                candidates.extend(paths.map(|path| (path, owner)));
                 if folders.len() > MOST {
                     let problem = format!("Only the first {MOST} folders in it count.");
                     leave_out(place, Reason::Problem(problem));
@@ -109,6 +112,26 @@ pub fn find(
     }
     found.sort_by(|a, b| a.name.cmp(&b.name));
     found
+}
+
+/// All the paths that the skills in a place have on their way through links. `place` has to be real.
+pub fn trails(place: &Path, reader: Reader) -> Vec<PathBuf> {
+    let mut folders = files::folders(place).unwrap_or_default();
+    folders.truncate(MOST);
+    let place = place.to_owned();
+    let trails = files::each(folders, move |folder| {
+        let name = Path::new(folder.file_name().unwrap_or_default());
+        let mut trail = reader.trail(&place, name);
+        let file = trail.last().map(|real| reader.trail(real, Path::new(FILE)));
+        // In a skill, everything counts, for example its scripts. But without this file it isn't
+        // one, and a link can lead to any folder.
+        if !folder.join(FILE).exists() {
+            trail.iter_mut().for_each(|folder| folder.push(FILE));
+        }
+        trail.extend(file.unwrap_or_default());
+        trail
+    });
+    trails.concat()
 }
 
 fn skill(file: &Path, head: &[u8]) -> Result<Skill, String> {
