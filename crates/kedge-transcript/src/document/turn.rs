@@ -1,0 +1,491 @@
+//! A turn as rows: what started it, what the agent did, and what it took.
+
+use std::{slice, sync::Arc};
+
+use ahp_types::state::{
+    ActiveTurn, Message, MessageAttachment, MessageKind, ResponsePart, Turn as EndedTurn,
+    TurnState, UsageInfo,
+};
+use jiff::Timestamp;
+use kedge_link::extension::{self, NoteExtra, UsageExtra};
+
+use super::{
+    Models, Wish,
+    item::{self, Context, Item, Kind},
+    row::{Content, End, Footer, Gap, Key, Line, Place, Prompt, Row, Time, What, Working},
+};
+use crate::{
+    call::{Status, Tool},
+    code,
+    rich::Rich,
+    safe, words,
+};
+
+/// From this many lines on, what the agent did becomes a group.
+const LEAST_IN_GROUP: usize = 3;
+
+/// How many failures of a closed group are shown. The others are only counted.
+const MOST_PROBLEMS: usize = 3;
+
+/// A prompt with more lines than this is folded, and then so many are left.
+const LONG_PROMPT: usize = 24;
+const START_OF_PROMPT: usize = 16;
+
+/// A turn, whether it's over or not.
+pub struct View<'a> {
+    pub id: &'a str,
+    pub started_at: Option<&'a str>,
+    pub message: &'a Message,
+    pub parts: &'a [ResponsePart],
+    pub usage: Option<&'a UsageInfo>,
+    /// Missing while the agent works.
+    pub end: Option<TurnState>,
+    pub took: Option<i64>,
+}
+
+impl<'a> View<'a> {
+    pub fn ended(turn: &'a EndedTurn) -> Self {
+        Self {
+            id: &turn.id,
+            started_at: turn.started_at.as_deref(),
+            message: &turn.message,
+            parts: &turn.response_parts,
+            usage: turn.usage.as_ref(),
+            end: Some(turn.state),
+            took: turn.duration,
+        }
+    }
+
+    pub fn active(turn: &'a ActiveTurn) -> Self {
+        Self {
+            id: &turn.id,
+            started_at: Some(&turn.started_at),
+            message: &turn.message,
+            parts: &turn.response_parts,
+            usage: turn.usage.as_ref(),
+            end: None,
+            took: None,
+        }
+    }
+}
+
+/// How a turn was when it had ended. If that's the same, nothing in it can be different.
+#[derive(Clone, Debug, PartialEq)]
+struct Seen {
+    parts: usize,
+    end: TurnState,
+    took: Option<i64>,
+}
+
+pub struct Turn {
+    /// Its number in keys.
+    pub number: u32,
+    pub id: String,
+    /// How many rows it has in the list.
+    pub count: usize,
+    pub is_by_user: bool,
+    is_last: bool,
+    seen: Option<Seen>,
+    message: Message,
+    since: Option<Timestamp>,
+    usage: Option<UsageInfo>,
+    pub items: Vec<Item>,
+    next_part: u32,
+    prompt: Vec<Row>,
+    /// Rows that belong to no single part, such as the lines of groups.
+    others: Vec<Row>,
+}
+
+impl Turn {
+    pub fn new(number: u32, view: &View) -> Self {
+        Self {
+            number,
+            id: view.id.to_owned(),
+            count: 0,
+            is_by_user: view.message.origin.kind == MessageKind::User,
+            is_last: false,
+            seen: None,
+            message: view.message.clone(),
+            since: view.started_at.and_then(|at| at.parse().ok()),
+            usage: None,
+            items: Vec::new(),
+            next_part: 0,
+            prompt: Vec::new(),
+            others: Vec::new(),
+        }
+    }
+
+    pub fn is_live(&self) -> bool {
+        self.seen.is_none()
+    }
+
+    /// Returns whether anything is different.
+    pub fn update(&mut self, view: &View, is_last: bool) -> bool {
+        let seen = view.end.map(|end| Seen {
+            parts: view.parts.len(),
+            end,
+            took: view.took,
+        });
+        let was_last = std::mem::replace(&mut self.is_last, is_last);
+        let has_moved = was_last != is_last;
+        if seen.is_some() && seen == self.seen {
+            if has_moved {
+                self.forget_failures();
+            }
+            return has_moved;
+        }
+        let is_live = view.end.is_none();
+        let mut has_changed = has_moved || seen != self.seen;
+        if has_changed {
+            self.forget_failures();
+        }
+        self.seen = seen;
+        if view.usage != self.usage.as_ref() {
+            self.usage = view.usage.cloned();
+            has_changed = true;
+        }
+        has_changed | item::update(&mut self.items, &mut self.next_part, view.parts, is_live)
+    }
+
+    /// How it can go on after a failure depends on the turn.
+    fn forget_failures(&mut self) {
+        for item in &mut self.items {
+            item.is_stale |= matches!(item.kind, Kind::Failure { .. });
+        }
+    }
+
+    /// The first call that waits for an answer.
+    pub fn question(&self) -> Option<Key> {
+        let asks = |item: &&Item| matches!(&item.kind, Kind::Call(call) if call.asks());
+        let item = self.items.iter().find(asks)?;
+        Some(item.key(self.number, Place::Choice))
+    }
+
+    pub fn asks_about(&self, call: &str) -> bool {
+        let mut items = self.items.iter();
+        items.any(|item| matches!(&item.kind, Kind::Call(it) if it.asks() && it.id() == call))
+    }
+
+    /// It has failed, and nothing has come after it.
+    pub fn has_failed(&self) -> bool {
+        let seen = self.seen.as_ref();
+        self.is_last && seen.is_some_and(|seen| seen.end == TurnState::Error)
+    }
+
+    pub fn forget_prompt(&mut self) {
+        self.prompt.clear();
+    }
+
+    /// Makes all rows. Those that are the same as before keep their contents.
+    pub fn lay_out(
+        &mut self,
+        context: &mut Context,
+        activity: Option<&str>,
+        models: &Models,
+    ) -> Vec<Row> {
+        let is_live = self.is_live();
+        if self.prompt.is_empty() {
+            self.prompt = self.prompt_rows(context);
+        }
+        let mut rows = Rows::default();
+        rows.add(&self.prompt, 0);
+
+        let mut others = Vec::new();
+        let mut at = 0;
+        while at < self.items.len() {
+            let steps = self.items[at..].iter();
+            let count = steps
+                .take_while(|item| item.is_step() || item.is_invisible())
+                .count();
+            if count == 0 {
+                rows.add(self.items[at].rows(context), 0);
+                at += 1;
+                continue;
+            }
+            let end = at + count;
+            let is_last = is_live && end == self.items.len();
+            let head = group(&self.items[at..end], is_last);
+            let place = self.items[at].key(self.number, Place::Group);
+            let is_open = head.is_none() || context.open.contains(&place);
+            let level = head.is_some().into();
+            if let Some(mut line) = head {
+                line.is_open = Some(is_open);
+                let row = self.other(place, Content::Line(line));
+                rows.add(slice::from_ref(&row), 0);
+                others.push(row);
+            }
+            let visible = match is_open {
+                true => vec![true; count],
+                false => outstanding(&self.items[at..end], self.number, context, is_last),
+            };
+            for (item, is_visible) in self.items[at..end].iter_mut().zip(visible) {
+                if is_visible && !item.is_invisible() {
+                    rows.add(item.rows(context), level);
+                }
+            }
+            at = end;
+        }
+
+        let (place, content) = match &self.seen {
+            None => (Place::Working, self.working(context, activity)),
+            Some(seen) => (Place::Footer, self.footer(seen, models)),
+        };
+        if let Some(content) = content {
+            let key = Key {
+                turn: self.number,
+                part: 0,
+                place,
+            };
+            let row = self.other(key, content);
+            rows.add(slice::from_ref(&row), 0);
+            others.push(row);
+        }
+        self.others = others;
+        rows.rows
+    }
+
+    /// A row that belongs to no single part. If it says the same as before, so does its content.
+    fn other(&self, key: Key, content: Content) -> Row {
+        let mut others = self.others.iter();
+        let same = others.find(|row| row.key == key && *row.content == content);
+        Row {
+            key,
+            gap: Gap::Medium,
+            level: 0,
+            content: same.map_or_else(|| Arc::new(content), |row| row.content.clone()),
+        }
+    }
+
+    fn prompt_rows(&self, context: &Context) -> Vec<Row> {
+        let text = safe::text(self.message.text.trim_end());
+        let count = text.split('\n').count();
+        let key = |number| Key {
+            turn: self.number,
+            part: 0,
+            place: Place::Prompt(number),
+        };
+        let is_long = count > LONG_PROMPT;
+        let is_open = context.open.contains(&key(0));
+        let mut shown = &*text;
+        if is_long && !is_open {
+            let mut ends = text.match_indices('\n').map(|(end, _)| end);
+            shown = &text[..ends.nth(START_OF_PROMPT - 1).unwrap_or(text.len())];
+        }
+        let author = match &self.message.origin.kind {
+            MessageKind::User => None,
+            MessageKind::Agent => Some("Another agent"),
+            MessageKind::Tool => Some("A tool"),
+            MessageKind::Automation => Some("An automation"),
+            MessageKind::SystemNotification => Some("Kedge"),
+            MessageKind::Unknown(_) => Some("Somebody else"),
+        };
+        let attachments = self.message.attachments.iter().flatten();
+        let mut attachments: Vec<String> = attachments.map(label).collect();
+        let pieces = code::pieces(shown, None);
+        let last = pieces.len() - 1;
+        let pieces = pieces.into_iter().enumerate().map(|(index, piece)| {
+            let is_last = index == last;
+            let prompt = Prompt {
+                text: piece.text,
+                author,
+                at: self.since,
+                is_first: index == 0,
+                is_last,
+                continues: piece.continues,
+                attachments: match is_last {
+                    true => std::mem::take(&mut attachments),
+                    false => Vec::new(),
+                },
+                fold: (is_last && is_long).then(|| match is_open {
+                    true => "Show less".into(),
+                    false => format!("Show all {}", words::count(count, "line", "lines")),
+                }),
+            };
+            Row {
+                key: key(index as u32),
+                gap: if index == 0 { Gap::Turn } else { Gap::None },
+                level: 0,
+                content: Arc::new(Content::Prompt(prompt)),
+            }
+        });
+        pieces.collect()
+    }
+
+    fn working(&self, context: &Context, activity: Option<&str>) -> Option<Content> {
+        let (is_stopping, problem) = context.progress(&self.id, Wish::Stop);
+        Some(Content::Working(Working {
+            turn: self.id.clone(),
+            activity: activity.map(safe::line),
+            since: self.since,
+            asks: self.question().is_some(),
+            is_stopping,
+            problem,
+        }))
+    }
+
+    fn footer(&self, seen: &Seen, models: &Models) -> Option<Content> {
+        let was_steered = self.items.last().is_some_and(
+            |item| matches!(&item.kind, Kind::Note(_, about) if *about == NoteExtra::Steered),
+        );
+        let end = match seen.end {
+            TurnState::Complete if was_steered => End::Steered,
+            TurnState::Complete => End::Done,
+            TurnState::Cancelled => End::Stopped,
+            TurnState::Error => End::Failed,
+        };
+        let usage = self.usage.as_ref();
+        let model = usage.and_then(|usage| usage.model.as_ref());
+        let model = model.or(self.message.model.as_ref().map(|model| &model.id));
+        let mut parts: Vec<String> = Vec::new();
+        parts.extend(model.map(|id| models.get(id).map_or_else(|| safe::line(id), String::clone)));
+        parts.extend(seen.took.map(words::duration));
+        let extra: Option<UsageExtra> =
+            usage.and_then(|usage| extension::from_meta(usage.meta.as_ref()));
+        match (extra, usage) {
+            (Some(extra), _) => parts.push(words::cost(&extra.cost)),
+            (None, Some(usage)) => {
+                let tokens = [usage.input_tokens, usage.output_tokens];
+                let tokens: i64 = tokens.iter().flatten().sum();
+                let tokens = usize::try_from(tokens).ok().filter(|tokens| *tokens > 0);
+                parts.extend(tokens.map(|tokens| words::count(tokens, "token", "tokens")));
+            }
+            (None, None) => {}
+        }
+        let is_worth_it = end != End::Done || !parts.is_empty();
+        is_worth_it.then_some(Content::Footer(Footer { end, parts }))
+    }
+}
+
+/// Puts rows below each other, and finds the right space between them.
+#[derive(Default)]
+struct Rows {
+    rows: Vec<Row>,
+}
+
+impl Rows {
+    fn add(&mut self, rows: &[Row], level: u8) {
+        for (index, row) in rows.iter().enumerate() {
+            let mut row = row.clone();
+            row.level += level;
+            if index == 0
+                && let Some(before) = self.rows.last()
+            {
+                row.gap = gap(before, &row);
+            }
+            self.rows.push(row);
+        }
+    }
+}
+
+/// The space between two parts of a turn.
+fn gap(before: &Row, row: &Row) -> Gap {
+    match (&*before.content, &*row.content) {
+        // Lines and what belongs to them stay together.
+        (Content::Line(_), Content::Line(_)) => Gap::Small,
+        (Content::Prompt(_), _) => Gap::Large,
+        (_, Content::Note(note)) if note.tone == super::row::Tone::Border => Gap::Large,
+        (_, Content::Block { .. }) if row.gap == Gap::Large => Gap::Large,
+        _ => Gap::Medium,
+    }
+}
+
+/// The line that stands for several steps, if there are enough of them.
+fn group(items: &[Item], is_last: bool) -> Option<Line> {
+    let visible = items.iter().filter(|item| !item.is_invisible());
+    let calls = visible.clone().filter_map(|item| match &item.kind {
+        Kind::Call(call) => Some(call),
+        _ => None,
+    });
+    if visible.count() < LEAST_IN_GROUP || calls.clone().count() < 2 {
+        return None;
+    }
+    let count = |tool| calls.clone().filter(|call| call.tool == tool).count();
+    let kinds = [
+        (count(Tool::Command), "command", "commands"),
+        (count(Tool::Edit), "edit", "edits"),
+        (count(Tool::Read), "read", "reads"),
+        (count(Tool::Other), "other call", "other calls"),
+    ];
+    let kinds = kinds.iter().filter(|(count, ..)| *count > 0);
+    let kinds = kinds.map(|(count, one, many)| words::count(*count, one, many));
+    let title = kinds.collect::<Vec<_>>().join(", ");
+
+    let states = [
+        (Status::Failed, "failed"),
+        (Status::Lost, "lost"),
+        (Status::NeedsSignIn, "waiting for a sign-in"),
+        (Status::NotRun, "not run"),
+        (Status::Denied, "not allowed"),
+        (Status::Cancelled, "cancelled"),
+    ];
+    let notes = states.iter().filter_map(|(status, name)| {
+        let count = calls.clone().filter(|call| call.status == *status).count();
+        (count > 0).then(|| format!("{count} {name}"))
+    });
+    let note = notes.collect::<Vec<_>>().join(", ");
+    let is_over = calls.clone().all(|call| call.status.is_over());
+    let thoughts = items.iter().filter_map(|item| match &item.kind {
+        Kind::Thought(thought) => thought.took,
+        _ => None,
+    });
+    let took: i64 = calls
+        .clone()
+        .filter_map(|call| call.took)
+        .chain(thoughts)
+        .sum();
+    let is_live = is_last || !is_over;
+    Some(Line {
+        what: What::Group {
+            is_live,
+            has_problem: calls.clone().any(|call| call.status.is_problem()),
+        },
+        title: Rich::literal(&title),
+        code: None,
+        note,
+        time: (!is_live && took > 0).then_some(Time::Took(took)),
+        is_open: Some(false),
+    })
+}
+
+/// Which steps of a closed group are shown anyway.
+fn outstanding(items: &[Item], turn: u32, context: &Context, is_last: bool) -> Vec<bool> {
+    let mut problems = 0;
+    let mut has_running = false;
+    let mut visible = vec![false; items.len()];
+    for (index, item) in items.iter().enumerate().rev() {
+        // What the user is looking at doesn't disappear.
+        let is_open = context.open.contains(&item.key(turn, Place::Line));
+        visible[index] = is_open
+            || match &item.kind {
+                Kind::Call(call) if call.status.is_problem() => {
+                    problems += 1;
+                    problems <= MOST_PROBLEMS
+                }
+                Kind::Call(call) if matches!(call.status, Status::Running(_)) => {
+                    has_running = true;
+                    true
+                }
+                _ => false,
+            };
+    }
+    // Between two calls, the last one stays. Otherwise, a line would come and go all the time.
+    if is_last && !has_running {
+        let last = items.iter().rposition(|item| !item.is_invisible());
+        if let Some(last) = last {
+            visible[last] = true;
+        }
+    }
+    visible
+}
+
+fn label(attachment: &MessageAttachment) -> String {
+    let label = match attachment {
+        MessageAttachment::Simple(it) => &it.label,
+        MessageAttachment::EmbeddedResource(it) => &it.label,
+        MessageAttachment::Resource(it) => &it.label,
+        MessageAttachment::Annotations(it) => &it.label,
+        MessageAttachment::Chat(it) => &it.label,
+        MessageAttachment::Unknown(_) => "Something that this version of Kedge doesn't know",
+    };
+    safe::line(label)
+}

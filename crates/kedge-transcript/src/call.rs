@@ -184,6 +184,10 @@ impl Call {
         }
     }
 
+    pub fn id(&self) -> &str {
+        id(&self.state)
+    }
+
     pub fn asks(&self) -> bool {
         self.status == Status::Asks
     }

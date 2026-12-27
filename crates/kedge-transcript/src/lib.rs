@@ -4,8 +4,13 @@ pub mod call;
 pub mod code;
 pub mod contents;
 pub mod diff;
+pub mod document;
 pub mod link;
 pub mod markdown;
 pub mod rich;
 pub mod safe;
 pub mod words;
+
+#[cfg(test)]
+#[path = "../examples/sample/mod.rs"]
+mod sample;
