@@ -63,8 +63,10 @@ A native agent harness that can extend itself while it runs, including its own U
 | `kedge-models` | Copilot sign-in, the model catalogue and the three model APIs |
 | `kedge-import` | Brings sessions from the Copilot desktop app and CLI into Kedge |
 | `kedge-tools` | The agent tools and the check for irreversible commands |
+| `kedge-link` | How host and clients find each other and talk, and what every client needs |
 | `kedge-host` | The host program: runs the loop and serves clients over AHP |
-| `kedge-cli` | A small command-line client |
+| `kedge-cli` | `kedge`, a small command-line client |
+| `kedge-tests` | Tests of the whole with real processes, a scripted model and harmless tools |
 
 The desktop app, the extension processes and the supervisor get their own crates later.
 
@@ -125,7 +127,7 @@ Each stretch begins with a system prompt: how to work, where the agent is, the i
 - **Closer to the work counts more.** The project's instructions count more than the user's general ones, and those of a subfolder more than those above it. What the user says in the conversation counts most. If two skills have the same name, the closest one is used.
 - **Skills are only listed,** with name, description and file. The agent opens the file when it needs it.
 - **Trust.** Nothing from a folder gets in before the user trusts it, because a cloned repository could contain anything. An agent in such a folder is told that nothing in there is an instruction. If a file in a trusted project leads elsewhere, the user has to trust that folder, too.
-- **The user's own files may lead anywhere,** for example into a repository with all their settings. An agent needs approval to change them, wherever they really are, and also to replace a link on the way. The host looks for these links when it starts.
+- **The user's own files may lead anywhere,** for example into a repository with all their settings. An agent needs approval to change them, wherever they really are, and also to replace a link on the way. The host looks for these links when it starts, and again after each start of a turn.
 - **Files in place of links.** Git on Windows usually can't make links, so it writes files that contain the path. Kedge follows them if they lead to another file, but not to a folder.
 - **Limits.** All instructions together can have 64 KB, and the list of skills 32 KB. If there are too many skills, their descriptions are cut first.
 - **Broken files never stop a session.** What's too large, damaged or unreadable is left out, and the user is told.
@@ -170,6 +172,24 @@ Extension hooks can add to a request but never rewrite what was already sent.
 - **If saving fails,** for example because the disk is full, nothing is confirmed, shown or run until it works again.
 - **A session can have branches.** Each is a conversation of its own, in a file of the same kind, and can only be read. So far, only [imported sessions](#importing-copilot-sessions) have them.
 - **Images of deleted sessions stay** for now. Each session lists the ones it needs, so a clean-up can be added later.
+
+## Host
+
+- **Clients start it** when there's none, and it outlives them. A folder can have only one host. When several start at once, one wins and the others end.
+- **Each open session has a thread of its own** with its agent. A slow disk holds up only that session, and so does a crash: the session is opened again from the disk. After a minute without work and without anyone watching, it's closed.
+- **Clients never wait for work.** Threads that do nothing else serve them. Models, tools and files use others.
+- **Each step has the same order:** save, start what follows, tell all clients, answer the one that asked. So a client that has an answer has already seen everything that led to it.
+- **Host and clients compute the same state,** because both apply the same actions with AHP's own reducers. Turns from the disk are built by the same rules, and a test compares both with random conversations.
+- **Only the newest turn stays in memory.** Clients get as many turns as they ask for, and older ones in pages. Outputs of more than 2 KB are only sent when somebody wants to see them.
+- **After a lost connection** a client gets what it has missed. If that's too much, or if the host was restarted, it gets fresh states instead. Requests without an answer are sent again, and the host does each of them once.
+- **If a host hangs,** its clients notice. After 15 seconds without a word, they ask whether it's still there, and half a minute later they connect again. If that doesn't help either, the user gets to know.
+- **One queue for each client** keeps everything in the order in which it happened. A state that's still being written has its place in there, and what's newer waits behind it.
+- **If the disk refuses to save,** the agent keeps what it couldn't save and does nothing that follows from it. Whoever has asked for it waits, and hears after ten seconds that it still counts. Only stopping works at once, even while the session waits for a slow disk.
+- **Instructions and skills** are read when a session opens, before its first prompt, after each start of a turn and when the user trusts a folder. Every other prompt goes out without waiting for them, unless the context is nearly full, so that a new stretch may start with it. Clients see which ones count.
+- **Agents can use `kedge`,** but they can't approve, trust or sign in with it. Their commands have the variable `KEDGE_AGENT`, and `kedge` looks at it. If an agent removes that, the check of commands still asks the user. This stops accidents and misled agents, but not a program that talks to the host itself.
+- **The host doesn't run as administrator** on Windows, unless `settings.json` says so. Otherwise the agents of all sessions could change the whole system from then on, only because somebody has started `kedge` in the wrong terminal once.
+- **When the host ends,** running commands have 28 seconds to stop. The agents go on when it starts again.
+- **Who can connect** and what Kedge adds to AHP is in [ahp.md](ahp.md).
 
 ## Extensions
 
@@ -239,7 +259,7 @@ Kedge brings over the sessions of the Copilot desktop app and CLI. It makes a co
 ## Remote control
 
 - Pairing uses a one-time code. Each device then has its own key, set to full control or view only, which can be revoked.
-- AHP doesn't cover host restarts, duplicate requests, device permissions or efficient loading of huge histories. Kedge adds these as clearly named protocol extensions.
+- AHP doesn't cover host restarts, duplicate requests or device permissions. Kedge adds these as clearly named [protocol extensions](ahp.md#what-kedge-adds).
 - Network listening is off by default, always needs a key and rejects browser pages.
 - v1 connects over a private network such as Tailscale or a LAN. LAN traffic is encrypted with a key pinned during pairing.
 

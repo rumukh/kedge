@@ -1,0 +1,90 @@
+//! Kedge for the command line: `kedge`.
+//!
+//! It's a client like any other and only knows what the host tells it. [`work`] has everything
+//! the user can do. [`once`] does one of these things and ends, [`talk`] stays.
+
+mod args;
+mod link;
+mod once;
+mod screen;
+mod talk;
+mod transcript;
+mod work;
+
+use std::process::ExitCode;
+
+use self::{
+    args::{Arguments, Command},
+    link::{Link, Result, Talk},
+};
+
+pub fn main() -> ExitCode {
+    let arguments = Arguments::read();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build();
+    let runtime = match runtime {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            screen::note(&format!("kedge: Can't start: {error}"));
+            return ExitCode::FAILURE;
+        }
+    };
+    let result = runtime.block_on(run(arguments));
+    // A thread may still wait for the next line of the user.
+    runtime.shutdown_background();
+    match result {
+        Ok(code) => ExitCode::from(code),
+        Err(problem) => {
+            screen::note(&format!("kedge: {problem}"));
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn run(arguments: Arguments) -> Result<u8> {
+    match or_ctrl_c(start(arguments)).await? {
+        None => Ok(once::INTERRUPTED),
+        Some(Next::End(code)) => Ok(code),
+        // There, Ctrl+C is for the agent first.
+        Some(Next::Talk(link, talk)) if talk::has_terminal() => talk::run(*link, talk).await,
+        Some(Next::Talk(link, talk)) => {
+            let code = or_ctrl_c(talk::run(*link, talk)).await?;
+            Ok(code.unwrap_or(once::INTERRUPTED))
+        }
+    }
+}
+
+enum Next {
+    End(u8),
+    Talk(Box<Link>, Talk),
+}
+
+async fn start(arguments: Arguments) -> Result<Next> {
+    if let Some(Command::StopHost) = arguments.command {
+        return once::stop_host().await.map(Next::End);
+    }
+    let mut link = Link::connect().await?;
+    let talk = match arguments.command {
+        None => talk::latest_here(&mut link).await?,
+        Some(Command::Open { session }) => work::find_session(&mut link, &session).await?,
+        Some(command) => {
+            let code = once::run(&mut link, command, arguments.json).await?;
+            return Ok(Next::End(code));
+        }
+    };
+    Ok(Next::Talk(Box::new(link), talk))
+}
+
+/// Ctrl+C only ends this program. Then the result is `None`.
+async fn or_ctrl_c<T>(work: impl Future<Output = Result<T>>) -> Result<Option<T>> {
+    tokio::select! {
+        biased;
+        Ok(()) = tokio::signal::ctrl_c() => {
+            screen::note("If the agent is working, it goes on. `kedge stop` stops it.");
+            Ok(None)
+        }
+        done = work => done.map(Some),
+    }
+}

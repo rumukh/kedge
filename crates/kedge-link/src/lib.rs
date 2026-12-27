@@ -1,0 +1,26 @@
+//! How Kedge programs on one machine find each other and talk.
+//!
+//! - [`place`]: the folder of a host, and the name of its pipe.
+//! - [`pipe`]: the local connection, which only the current user can open.
+//! - [`extension`]: what Kedge adds to the Agent Host Protocol.
+//! - [`client`]: what every client needs. It starts a host, reconnects and never loses a prompt.
+//! - [`files`]: names of files.
+//! - [`mirror`]: the client's copy of what the host shows.
+//!
+//! Host and clients speak AHP 1.1. On the pipe, every message is one line of JSON.
+
+pub mod client;
+pub mod extension;
+pub mod files;
+pub mod mirror;
+pub mod pipe;
+pub mod place;
+#[cfg(windows)]
+mod windows;
+
+/// Set for all commands of agents. They can do what the user can, but they can't widen what
+/// they're allowed to do. So `kedge` doesn't let them approve anything, for example.
+///
+/// This is only against accidents and against agents that somebody has misled. A program that
+/// removes the variable gets around it.
+pub const AGENT_MARK: &str = "KEDGE_AGENT";
