@@ -6,7 +6,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use kedge_contain::{Contained, Limits, inside};
+use kedge_contain::{Contained, Limits};
 
 const HOG: &str = env!("CARGO_BIN_EXE_kedge-contain-hog");
 const MIB: u64 = 1 << 20;
@@ -36,7 +36,7 @@ fn memory_stops_at_the_limit() {
     let reached: u64 = answer(stdout).lines().last().unwrap().parse().unwrap();
     let status = hog.wait().unwrap();
     // The process may say so itself, or the system may have ended it without a word.
-    let said_so = status.code() == Some(inside::OUT_OF_MEMORY);
+    let said_so = status.code() == Some(kedge_contain::inside::OUT_OF_MEMORY);
     assert!(said_so || hog.ran_out_of_memory(), "{status:?}");
     assert!(reached > 32 * MIB && reached <= 64 * MIB, "{reached}");
 }

@@ -156,6 +156,7 @@ impl Engine {
     }
 
     pub fn take_log(&self) -> Vec<String> {
+        self.clock.allow(TURN_TIME);
         let taken = self.enter(|ctx| {
             let take: Function = import(ctx, "kedge:live")?.get("takeLog")?;
             take.call(())
@@ -235,7 +236,25 @@ fn enter<T>(
     clock: &Clock,
     act: impl for<'js> FnOnce(&Ctx<'js>) -> rquickjs::Result<T>,
 ) -> Result<T, Failure> {
-    context.with(|ctx| act(&ctx).map_err(|error| failure(&ctx, clock, error)))
+    context.with(|ctx| match act(&ctx) {
+        // If it was stopped in the middle of a promise, that only looks like a rejected one.
+        Ok(_) if clock.has_stopped.get() => Err(too_slow(clock, String::new())),
+        Ok(done) => Ok(done),
+        Err(error) => Err(failure(&ctx, clock, error)),
+    })
+}
+
+fn too_slow(clock: &Clock, stack: String) -> Failure {
+    let message = format!(
+        "It ran for more than {} ms without a break. If that's not an endless loop, do less at once, \
+         for example by keeping results in the state.",
+        clock.allowed.get().as_millis()
+    );
+    Failure {
+        kind: FailureKind::TooSlow,
+        message,
+        stack,
+    }
 }
 
 fn failure(ctx: &Ctx, clock: &Clock, error: Error) -> Failure {
@@ -262,16 +281,7 @@ fn failure(ctx: &Ctx, clock: &Clock, error: Error) -> Failure {
     let stack: Vec<&str> = stack.lines().filter(is_own).map(str::trim).collect();
     let stack = stack.join("\n");
     if clock.has_stopped.get() {
-        let message = format!(
-            "It ran for more than {} ms without a break. If that's not an endless loop, do less at \
-             once, for example by keeping results in the state.",
-            clock.allowed.get().as_millis()
-        );
-        return Failure {
-            kind: FailureKind::TooSlow,
-            message,
-            stack,
-        };
+        return too_slow(clock, stack);
     }
     if out_of_memory || message.starts_with("InternalError: out of memory") {
         return Failure {
