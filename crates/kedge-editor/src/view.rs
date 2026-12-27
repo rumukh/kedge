@@ -34,6 +34,8 @@ mod list;
 mod paint;
 mod previews;
 mod scroll;
+#[cfg(test)]
+mod tests;
 mod windows;
 
 use clipboard::{Clipboard, Private, Windows};
@@ -78,8 +80,8 @@ pub struct Editor {
     is_dragging: bool,
     /// Goes on scrolling while the mouse is outside of the view.
     dragging: Task<()>,
-    /// Where files would go if they were dropped now.
-    drop_at: Option<Point<Pixels>>,
+    /// Files that the user holds over the editor, and where.
+    dropping: Option<(ExternalPaths, Point<Pixels>)>,
     improving: Task<()>,
     /// Whether the app takes long to find something.
     waits_long: bool,
@@ -87,7 +89,7 @@ pub struct Editor {
     list: list::Scroll,
     scroll_bar: ScrollBar,
     previews: Previews,
-    _subscriptions: [Subscription; 3],
+    _subscriptions: [Subscription; 2],
 }
 
 impl EventEmitter<Event> for Editor {}
@@ -103,6 +105,7 @@ impl Editor {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus = cx.focus_handle().tab_stop(true);
         let fonts = Fonts::new(window.text_system().clone(), Typeface::of(cx.theme()));
+        // GPUI also calls these when the whole window gets the focus or loses it.
         let subscriptions = [
             cx.on_focus(&focus, window, |this, _, cx| {
                 this.is_focused = true;
@@ -115,11 +118,10 @@ impl Editor {
                 this.end_composition(cx);
                 this.follow_up(cx);
             }),
-            cx.observe_window_activation(window, |_, _, cx| cx.notify()),
         ];
         Self {
             field: Field::new(fonts),
-            is_focused: focus.is_focused(window),
+            is_focused: false,
             focus,
             placeholder: SharedString::default(),
             view: None,
@@ -127,7 +129,7 @@ impl Editor {
             blinking: Task::ready(()),
             is_dragging: false,
             dragging: Task::ready(()),
-            drop_at: None,
+            dropping: None,
             improving: Task::ready(()),
             waits_long: false,
             waiting: Task::ready(()),
@@ -442,24 +444,28 @@ fn file(path: &Path) -> File {
 
 /// Files that are dropped.
 impl Editor {
-    fn drop_files(&mut self, paths: &ExternalPaths, window: &Window, cx: &mut Context<Self>) {
-        self.drop_at = None;
-        let Some((x, y)) = self.point(window.mouse_position()) else {
+    fn files_moved(&mut self, event: &DragMoveEvent<ExternalPaths>, cx: &mut Context<Self>) {
+        let place = event.event.position;
+        self.dropping = event
+            .bounds
+            .contains(&place)
+            .then(|| (event.drag(cx).clone(), place));
+        cx.notify();
+    }
+
+    /// GPUI's own `on_drop` ignores files if the last thing that the user did was typing.
+    fn drop_files(&mut self, cx: &mut Context<Self>) {
+        let Some((paths, place)) = self.dropping.take() else {
             return;
         };
+        let Some((x, y)) = self.point(place) else {
+            return;
+        };
+        self.end_composition(cx);
         self.field.press(x, y, 1, false);
         self.field.release();
         let files = paths.paths().iter().map(|path| file(path));
         self.add_files(files.collect(), cx);
-    }
-
-    fn files_moved(&mut self, event: &DragMoveEvent<ExternalPaths>, cx: &mut Context<Self>) {
-        let is_inside = event.bounds.contains(&event.event.position);
-        let place = is_inside.then_some(event.event.position);
-        if self.drop_at != place {
-            self.drop_at = place;
-            cx.notify();
-        }
     }
 }
 
@@ -509,10 +515,11 @@ impl Render for Editor {
             .on_action(cx.listener(|this, _: &Copy, _, cx| this.copy(cx)))
             .on_action(cx.listener(|this, _: &Paste, _, cx| this.paste(false, cx)))
             .on_action(cx.listener(|this, _: &PastePlain, _, cx| this.paste(true, cx)))
-            .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
-                this.drop_files(paths, window, cx);
-            }))
             .on_drag_move(cx.listener(|this, event, _, cx| this.files_moved(event, cx)))
+            .on_file_drop_exit(cx.listener(|this, _, _, cx| {
+                this.dropping = None;
+                cx.notify();
+            }))
             .relative()
             .flex()
             .flex_col()

@@ -183,11 +183,18 @@ impl Surface {
             }
         });
         window.on_mouse_event({
-            let editor = self.0.clone();
-            move |event: &MouseUpEvent, phase, _, cx| {
-                let is_end = event.button == MouseButton::Left && phase == DispatchPhase::Bubble;
-                if is_end && editor.read(cx).is_dragging {
+            let (editor, hitbox) = (self.0.clone(), hitbox.clone());
+            move |event: &MouseUpEvent, phase, window, cx| {
+                if event.button != MouseButton::Left || phase != DispatchPhase::Bubble {
+                    return;
+                }
+                if editor.read(cx).is_dragging {
                     editor.update(cx, |editor, cx| editor.stop_dragging(cx));
+                }
+                // That's also what comes when files are dropped.
+                let is_drop = editor.read(cx).dropping.is_some();
+                if is_drop && hitbox.is_hovered_at(event.position, window) {
+                    editor.update(cx, |editor, cx| editor.drop_files(cx));
                 }
             }
         });
@@ -240,11 +247,11 @@ impl Editor {
             let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
             (hitbox, self.chip_details(&rows, text, window, cx))
         });
-        let is_active = self.focus.is_focused(window) && window.is_window_active();
-        let has_cursor = is_active && self.is_cursor_on;
+        let has_cursor = self.is_focused && self.is_cursor_on;
         let cursor = has_cursor.then(|| self.field.locate_cursor().0);
-        let drop = self.drop_at.and_then(|position| {
-            let (x, y) = self.point(position)?;
+        let drop = self.dropping.as_ref().map(|(_, place)| *place);
+        let drop = drop.and_then(|place| {
+            let (x, y) = self.point(place)?;
             let hit = self.field.hit(x, y);
             Some(self.field.locate(hit.caret).0)
         });

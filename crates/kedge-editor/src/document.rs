@@ -107,6 +107,7 @@ impl Document {
         self.text.is_empty()
     }
 
+    #[cfg(test)]
     pub fn chips(&self) -> &[Placed] {
         &self.chips
     }
@@ -178,6 +179,7 @@ impl Document {
         }
     }
 
+    #[cfg(test)]
     pub fn move_to(&mut self, position: usize) {
         self.select(position, position);
     }

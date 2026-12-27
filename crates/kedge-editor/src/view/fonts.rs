@@ -70,7 +70,6 @@ pub struct Glyph {
 
 /// What a chip says, cut off if it's too long.
 pub struct Label {
-    pub text: SharedString,
     pub glyphs: Vec<Glyph>,
     pub width: f32,
 }
@@ -221,7 +220,6 @@ impl Fonts {
             let width = f32::from(layout.width);
             if width <= LONGEST_LABEL || kept <= 3 {
                 break Rc::new(Label {
-                    text: shown.into(),
                     glyphs: layout.glyphs,
                     width,
                 });

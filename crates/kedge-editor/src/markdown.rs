@@ -832,6 +832,16 @@ mod tests {
     }
 
     #[test]
+    fn the_empty_line_at_the_end_of_an_open_code_block_belongs_to_it() {
+        for text in ["```\n", "```\na\n", "```\n\n"] {
+            let last = text.matches('\n').count();
+            assert_eq!(Markdown::new(text).line(last).kind, Kind::Code, "{text:?}");
+        }
+        assert_eq!(Markdown::new("```\n```\n").line(2).kind, Kind::Text);
+        assert_eq!(Markdown::new("- ```\n").line(1).kind, Kind::Text);
+    }
+
+    #[test]
     fn a_code_block_without_an_end_is_open() {
         for (text, line, is_open) in [
             ("```\na", 0, true),

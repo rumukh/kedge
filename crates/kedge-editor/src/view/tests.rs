@@ -1,0 +1,657 @@
+//! The view without a window on the screen. GPUI's test platform stands in for Windows, but the
+//! fonts are the real ones.
+
+use std::{
+    cell::RefCell,
+    rc::Rc,
+    sync::{Arc, LazyLock},
+};
+
+use futures_channel::oneshot;
+use gpui_kit::{
+    AppContext as _, Entity, EntityInputHandler as _, FileDropEvent, Modifiers, PlatformTextSystem,
+    ScrollDelta, TestAppContext, TestDispatcher, UTF16Selection, VisualTestContext, point, px,
+    size,
+};
+
+use super::{
+    clipboard::{Content, System, Text, answered},
+    *,
+};
+use crate::{
+    content::{Image, Part},
+    desk::{Destination, Outgoing},
+    layout::{Face, Shaper as _},
+    suggest::{Choice, Query},
+};
+
+fn text_system() -> Arc<dyn PlatformTextSystem> {
+    static SYSTEM: LazyLock<Arc<dyn PlatformTextSystem>> = LazyLock::new(|| {
+        let platform = gpui_kit::platform::current_platform(false);
+        let system = platform.text_system();
+        // What it has made belongs to this thread, which may end before the others.
+        std::mem::forget(platform);
+        system
+    });
+    SYSTEM.clone()
+}
+
+struct Test {
+    editor: Entity<Editor>,
+    cx: VisualTestContext,
+    events: Rc<RefCell<Vec<Event>>>,
+}
+
+/// Stands in for the app.
+struct Host(Entity<Editor>);
+
+impl Render for Host {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div().size_full().flex().flex_col().child(self.0.clone())
+    }
+}
+
+/// An editor with the focus, in a window of 400 by 600 pixels.
+fn open(prompt: &str) -> Test {
+    let mut cx =
+        TestAppContext::build_with_text_system(TestDispatcher::new(0), None, text_system());
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        init_for_tests(cx);
+    });
+    let window = cx.add_window(|window, cx| Host(cx.new(|cx| Editor::new(window, cx))));
+    let host = window.root(&mut cx).expect("the window is open");
+    let editor = host.read_with(&cx, |host, _| host.0.clone());
+    let events = Rc::new(RefCell::new(Vec::new()));
+    let mut cx = VisualTestContext::from_window(window.into(), &cx);
+    cx.simulate_resize(size(px(400.), px(600.)));
+    let log = events.clone();
+    cx.update(|window, cx| {
+        cx.subscribe(&editor, move |_, event: &Event, _| {
+            log.borrow_mut().push(event.clone());
+        })
+        .detach();
+        window.activate_window();
+        window.focus(&editor.focus_handle(cx), cx);
+        editor.update(cx, |editor, cx| editor.restore(Prompt::from(prompt).into(), cx));
+    });
+    let mut test = Test { editor, cx, events };
+    test.cx.run_until_parked();
+    test.keys("ctrl-end");
+    test.events.take();
+    test
+}
+
+impl Test {
+    fn keys(&mut self, keys: &'static str) {
+        self.cx.simulate_keystrokes(keys);
+    }
+
+    fn update<R>(
+        &mut self,
+        work: impl FnOnce(&mut Editor, &mut Window, &mut Context<Editor>) -> R,
+    ) -> R {
+        let result = self
+            .cx
+            .update(|window, cx| self.editor.update(cx, |editor, cx| work(editor, window, cx)));
+        self.cx.run_until_parked();
+        result
+    }
+
+    /// With `|` for the cursor, or around the selection.
+    fn text(&mut self) -> String {
+        self.update(|editor, _, _| {
+            let document = editor.field.document();
+            let mut text = document.text().as_str().to_owned();
+            let selected = document.selected();
+            if !selected.is_empty() {
+                text.insert(selected.end, '|');
+            }
+            text.insert(selected.start, '|');
+            text
+        })
+    }
+
+    /// The point in the middle of the character after a position.
+    fn point_at(&mut self, position: usize) -> Point<Pixels> {
+        self.update(|editor, window, cx| {
+            let text = editor.field.document().text();
+            let start = text.utf16_at(position);
+            let bounds = Bounds::default();
+            let at = editor
+                .bounds_for_range(start..start, bounds, window, cx)
+                .expect("the text is visible");
+            at.center() + point(px(3.), px(0.))
+        })
+    }
+
+    fn click(&mut self, position: Point<Pixels>, count: usize, modifiers: Modifiers) {
+        self.cx.simulate_event(MouseDownEvent {
+            position,
+            modifiers,
+            button: MouseButton::Left,
+            click_count: count,
+            first_mouse: false,
+        });
+        self.cx
+            .simulate_mouse_up(position, MouseButton::Left, modifiers);
+    }
+
+    fn sent(&mut self) -> Vec<Outgoing> {
+        let events = self.events.take().into_iter();
+        let sent = events.filter_map(|event| match event {
+            Event::Send(outgoing) => Some(outgoing),
+            _ => None,
+        });
+        sent.collect()
+    }
+
+    fn query(&mut self) -> Query {
+        let events = self.events.take().into_iter();
+        let queries = events.filter_map(|event| match event {
+            Event::Query(query) => Some(query),
+            _ => None,
+        });
+        queries.last().expect("the editor has asked for something")
+    }
+
+    fn height(&mut self) -> f32 {
+        self.update(|editor, _, _| editor.view.expect("it was drawn").size.height.into())
+    }
+
+    fn wait(&mut self, milliseconds: u64) {
+        let executor = self.cx.executor();
+        executor.advance_clock(Duration::from_millis(milliseconds));
+        self.cx.run_until_parked();
+    }
+}
+
+fn suggestion(name: &str) -> Suggestion {
+    Suggestion {
+        label: name.into(),
+        detail: "src".into(),
+        choice: Choice::File(File {
+            path: format!("src/{name}"),
+            label: name.into(),
+        }),
+    }
+}
+
+#[test]
+fn keys_arrive() {
+    let mut test = open("");
+    test.cx.simulate_input("one two");
+    assert_eq!(test.text(), "one two|");
+    test.keys("ctrl-shift-left");
+    assert_eq!(test.text(), "one |two|");
+    test.keys("ctrl-b");
+    assert_eq!(test.text(), "one **|two|**");
+    test.keys("ctrl-z ctrl-z");
+    assert_eq!(test.text(), "one |");
+    test.keys("ctrl-y ctrl-a backspace");
+    assert_eq!(test.text(), "|");
+    test.keys("a shift-enter b enter");
+    let sent = test.sent();
+    assert_eq!(sent[0].prompt, "a\nb".into());
+    assert_eq!(sent[0].to, Destination::Session);
+}
+
+#[test]
+fn the_app_decides_when_and_how_to_send() {
+    let mut test = open("a");
+    test.update(|editor, _, cx| editor.set_obstacle(Some("Not yet.".into()), cx));
+    test.keys("enter");
+    assert_eq!(test.sent(), []);
+    assert_eq!(test.text(), "a|");
+    test.update(|editor, _, cx| {
+        editor.set_obstacle(None, cx);
+        editor.set_enter_sends(false);
+    });
+    test.keys("enter");
+    assert_eq!(test.text(), "a\n|");
+    test.keys("shift-enter");
+    let id = test.sent()[0].id;
+    test.update(|editor, _, cx| editor.has_failed(id, "No connection.", cx));
+    assert_eq!(test.text(), "a|");
+}
+
+#[test]
+fn a_click_goes_to_where_the_letter_is() {
+    for text in [
+        "some words, **bold** and `code` and # signs",
+        "Привет, κόσμε, 日本語の文章です",
+        "שלום עולם abc 123 עברית",
+        "👨‍👩‍👧 é e\u{301} 👍🏽 office fi",
+        "```\nlet a = \"code\";\n```",
+    ] {
+        let mut test = open(text);
+        for (at, _) in text.char_indices() {
+            let position = crate::boundaries::floor_character(text, at);
+            let character = crate::boundaries::next_character(text, position);
+            if text[position..].starts_with('\n') {
+                continue;
+            }
+            let found = test.update(|editor, _, _| {
+                let caret = crate::layout::Caret {
+                    position,
+                    is_before: true,
+                };
+                let (location, y) = editor.field.locate(caret);
+                let hit = |x: f32, editor: &mut Editor| editor.field.hit(x, y + 0.5).character;
+                let is_there = |under: &crate::layout::Under| under.range == (position..character);
+                let after = hit(location.x + 0.5, editor).filter(is_there);
+                after.or_else(|| hit(location.x - 0.5, editor).filter(is_there))
+            });
+            assert!(found.is_some(), "{:?} of {text:?}", &text[position..]);
+        }
+    }
+}
+
+#[test]
+fn glyphs_are_where_the_layout_says() {
+    let mut test = open("");
+    test.update(|editor, _, _| {
+        let fonts = editor.field.shaper();
+        for (text, is_rtl) in [
+            ("The quick brown fox, AVAVA fi", false),
+            ("Привет κόσμε", false),
+            ("日本語の文章", false),
+            ("שלום עולם", true),
+            ("مرحبا بالعالم", true),
+        ] {
+            let shaped = fonts.shape(text, Face::default(), is_rtl);
+            let total: f32 = shaped.widths.iter().map(|(_, width)| width).sum();
+            assert!(total > 20., "{text}");
+            let mut starts: Vec<(usize, f32)> = Vec::new();
+            let mut x = 0.;
+            for (start, width) in &shaped.widths {
+                starts.push((*start, x));
+                x += width;
+            }
+            for glyph in &shaped.glyphs {
+                let (_, start) = starts.iter().rfind(|(at, _)| *at <= glyph.index).unwrap();
+                let index = starts.iter().position(|(_, x)| x == start).unwrap();
+                let end = starts.get(index + 1).map_or(total, |(_, x)| *x);
+                let (left, right) = if is_rtl {
+                    (total - end, total - start)
+                } else {
+                    (*start, end)
+                };
+                let x = f32::from(glyph.x);
+                assert!(left - 1.5 <= x && x <= right + 1.5, "{x} in {text}");
+            }
+            let guess = fonts.estimate(text, Face::default());
+            let guess: f32 = guess.iter().map(|(_, width)| width).sum();
+            assert!((0.6..1.7).contains(&(guess / total)), "{guess} for {total}");
+        }
+    });
+}
+
+#[test]
+fn the_mouse_selects() {
+    let mut test = open("one two three\nfour");
+    let (two, three) = (test.point_at(5), test.point_at(9));
+    test.click(two, 1, Modifiers::none());
+    assert_eq!(test.text(), "one t|wo three\nfour");
+    test.click(three, 1, Modifiers::shift());
+    assert_eq!(test.text(), "one t|wo t|hree\nfour");
+    test.click(two, 2, Modifiers::none());
+    assert_eq!(test.text(), "one |two| three\nfour");
+    test.click(two, 3, Modifiers::none());
+    assert_eq!(test.text(), "|one two three\n|four");
+
+    test.cx
+        .simulate_mouse_down(two, MouseButton::Left, Modifiers::none());
+    test.cx
+        .simulate_mouse_move(three, MouseButton::Left, Modifiers::none());
+    assert_eq!(test.text(), "one t|wo t|hree\nfour");
+    // Released outside of the window.
+    test.cx.simulate_mouse_move(two, None, Modifiers::none());
+    test.cx
+        .simulate_mouse_move(three, MouseButton::Left, Modifiers::none());
+    assert_eq!(test.text(), "one t|wo t|hree\nfour");
+}
+
+#[test]
+fn dragging_out_of_the_view_scrolls_until_the_button_is_released() {
+    let mut test = open(&"line\n".repeat(50));
+    let start = test.point_at(250 - 5 * 3);
+    test.cx
+        .simulate_mouse_down(start, MouseButton::Left, Modifiers::none());
+    let above = point(start.x, px(-100.));
+    test.cx
+        .simulate_mouse_move(above, MouseButton::Left, Modifiers::none());
+    for _ in 0..200 {
+        test.wait(16);
+    }
+    let selection = test.update(|editor, _, _| editor.field.document().selection());
+    assert!(selection.head < 5, "{selection:?}");
+    test.cx
+        .simulate_mouse_up(above, MouseButton::Left, Modifiers::none());
+}
+
+#[test]
+fn the_wheel_only_scrolls_if_there_is_more() {
+    let mut test = open("short");
+    let above = |test: &mut Test| test.update(|editor, _, _| editor.field.extent().0);
+    let wheel = |rows: f32| ScrollEvent {
+        position: point(px(50.), px(30.)),
+        delta: ScrollDelta::Lines(point(0., rows)),
+        ..ScrollEvent::default()
+    };
+    test.cx.simulate_event(wheel(-1.));
+    assert_eq!(above(&mut test), 0.);
+
+    let mut test = open(&"line\n".repeat(50));
+    let end = above(&mut test);
+    test.cx.simulate_event(wheel(3.));
+    assert!((above(&mut test) - end + 3.).abs() < 0.01);
+    test.cx.simulate_event(wheel(-99.));
+    assert!((above(&mut test) - end).abs() < 0.01);
+}
+
+#[test]
+fn it_grows_with_its_text_up_to_a_limit() {
+    let mut test = open("");
+    let empty = test.height();
+    test.keys("a shift-enter b shift-enter c");
+    assert_eq!(test.height(), empty);
+    test.keys("shift-enter");
+    assert_eq!(test.height(), empty / 3. * 4.);
+    for _ in 0..40 {
+        test.keys("shift-enter");
+    }
+    let most = test.height();
+    assert!(most <= 600. * LARGEST_SHARE && most > 200., "{most}");
+    test.keys("ctrl-a backspace");
+    assert_eq!(test.height(), empty);
+}
+
+#[test]
+fn input_methods_count_in_utf16() {
+    let mut test = open("👍 a");
+    test.update(|editor, window, cx| {
+        editor.replace_and_mark_text_in_range(None, "に👍ほ", Some(3..3), window, cx);
+        assert_eq!(editor.marked_text_range(window, cx), Some(4..8));
+        let Some(UTF16Selection { range, reversed }) =
+            editor.selected_text_range(false, window, cx)
+        else {
+            panic!("there's always a cursor");
+        };
+        assert_eq!((range, reversed), (7..7, false));
+        let mut adjusted = None;
+        let text = editor.text_for_range(1..5, &mut adjusted, window, cx);
+        assert_eq!((text.as_deref(), adjusted), (Some("👍 aに"), Some(0..5)));
+    });
+    assert_eq!(test.text(), "👍 aに👍|ほ");
+    test.update(|editor, window, cx| editor.replace_text_in_range(None, "日本", window, cx));
+    assert_eq!(test.text(), "👍 a日本|");
+    test.update(|editor, window, cx| {
+        assert_eq!(editor.marked_text_range(window, cx), None);
+        // The correction of an earlier word.
+        editor.replace_text_in_range(Some(3..4), "b", window, cx);
+    });
+    assert_eq!(test.text(), "👍 b|日本");
+}
+
+#[test]
+fn a_click_ends_the_preview_of_an_input_method() {
+    let mut test = open("ab ");
+    test.update(|editor, window, cx| {
+        editor.replace_and_mark_text_in_range(None, "한", None, window, cx);
+    });
+    let start = test.point_at(0) - point(px(3.), px(0.));
+    test.click(start, 1, Modifiers::none());
+    assert_eq!(test.text(), "|ab 한");
+    test.update(|editor, window, cx| {
+        // What Windows says when it has thrown its own preview away.
+        editor.replace_text_in_range(None, "", window, cx);
+        editor.replace_and_mark_text_in_range(None, "", None, window, cx);
+    });
+    assert_eq!(test.text(), "|ab 한");
+}
+
+#[test]
+fn copy_and_paste_keeps_chips() {
+    let mut test = open("see ");
+    test.update(|editor, _, cx| {
+        editor.add_files(
+            vec![File {
+                path: "src/a.rs".into(),
+                label: "a.rs".into(),
+            }],
+            cx,
+        );
+    });
+    test.keys("ctrl-a ctrl-c end ctrl-v");
+    assert_eq!(test.text(), "see \u{fffc} see \u{fffc} |");
+    test.keys("ctrl-a ctrl-x");
+    assert_eq!(test.text(), "|");
+    test.keys("ctrl-shift-v");
+    assert_eq!(test.text(), "see src/a.rs see src/a.rs |");
+    test.keys("shift-home shift-delete shift-insert ctrl-insert");
+    assert_eq!(test.text(), "see \u{fffc} see \u{fffc} |".replace("\u{fffc}", "src/a.rs"));
+}
+
+/// Answers when the test wants it to.
+#[derive(Clone, Default)]
+struct Slow(Rc<RefCell<Vec<oneshot::Sender<Option<Content>>>>>);
+
+impl System for Slow {
+    fn read(&self) -> oneshot::Receiver<Option<Content>> {
+        let (sender, receiver) = oneshot::channel();
+        self.0.borrow_mut().push(sender);
+        receiver
+    }
+
+    fn write(&self, _: String, _: String) -> oneshot::Receiver<bool> {
+        answered(false)
+    }
+}
+
+impl Slow {
+    fn answer(&self, test: &mut Test, content: Content) {
+        let sender = self.0.borrow_mut().remove(0);
+        assert!(sender.send(Some(content)).is_ok());
+        test.cx.run_until_parked();
+    }
+}
+
+fn open_with_slow_clipboard(prompt: &str) -> (Test, Slow) {
+    let mut test = open(prompt);
+    let slow = Slow::default();
+    let system = slow.clone();
+    test.cx.update(|_, cx| Clipboard::install(system, cx));
+    (test, slow)
+}
+
+#[test]
+fn a_slow_clipboard_holds_up_nobody() {
+    let (mut test, slow) = open_with_slow_clipboard("a ");
+    test.keys("ctrl-v b");
+    assert_eq!(test.text(), "a b|");
+    let notice = |test: &mut Test| test.update(|it, _, _| it.field.notice().map(str::to_owned));
+    assert_eq!(notice(&mut test), None);
+    test.wait(500);
+    assert!(notice(&mut test).unwrap().starts_with("Waiting"));
+    let html = Some("<b>x</b>".into());
+    let text = Text {
+        plain: "x".into(),
+        html,
+        ticket: None,
+    };
+    slow.answer(&mut test, Content::Text(text));
+    assert_eq!(test.text(), "a **x**b|");
+    assert_eq!(notice(&mut test), None);
+}
+
+#[test]
+fn a_clipboard_that_never_answers_is_given_up() {
+    let (mut test, _slow) = open_with_slow_clipboard("a");
+    test.keys("ctrl-v enter");
+    test.wait(9_000);
+    assert_eq!(test.sent(), []);
+    test.wait(2_000);
+    let notice = test.update(|editor, _, _| editor.field.notice().map(str::to_owned));
+    assert!(notice.unwrap().starts_with("Another program"));
+    test.keys("enter");
+    assert_eq!(test.sent().len(), 1);
+}
+
+#[test]
+fn a_failed_copy_is_noticed() {
+    let (mut test, _slow) = open_with_slow_clipboard("a");
+    test.keys("ctrl-a ctrl-x");
+    let notice = test.update(|editor, _, _| editor.field.notice().map(str::to_owned));
+    assert!(notice.unwrap().starts_with("Another program"));
+    test.keys("ctrl-z");
+    assert_eq!(test.text(), "|a|");
+}
+
+fn png() -> Vec<u8> {
+    let pixels = image::RgbaImage::from_pixel(8, 4, image::Rgba([1, 2, 3, 255]));
+    let mut content = std::io::Cursor::new(Vec::new());
+    pixels
+        .write_to(&mut content, image::ImageFormat::Png)
+        .unwrap();
+    content.into_inner()
+}
+
+#[test]
+fn a_pasted_image_becomes_a_chip() {
+    let (mut test, slow) = open_with_slow_clipboard("see");
+    test.keys("ctrl-v");
+    let source = crate::images::Source::File(png().into());
+    slow.answer(&mut test, Content::Image(source));
+    assert_eq!(test.text(), "see \u{fffc} |");
+    test.keys("enter");
+    let prompt = test.sent().remove(0).prompt;
+    let Part::Image(Image {
+        width,
+        height,
+        content,
+        ..
+    }) = &prompt.parts[1]
+    else {
+        panic!("{prompt:?}");
+    };
+    assert_eq!((*width, *height), (8, 4));
+    assert_eq!(content.as_deref(), Some(&png()[..]));
+
+    test.keys("ctrl-v");
+    let source = crate::images::Source::File("broken".into());
+    slow.answer(&mut test, Content::Image(source));
+    assert_eq!(test.text(), " |");
+}
+
+#[test]
+fn copied_files_become_chips_or_paths() {
+    let (mut test, slow) = open_with_slow_clipboard("");
+    let paths = vec!["C:\\a\\one.rs".into(), "C:\\a\\two.rs".into()];
+    test.keys("ctrl-v");
+    slow.answer(&mut test, Content::Files(paths.clone()));
+    assert_eq!(test.text(), "\u{fffc} \u{fffc} |");
+    test.keys("ctrl-a backspace ctrl-shift-v");
+    slow.answer(&mut test, Content::Files(paths));
+    assert_eq!(test.text(), "C:\\a\\one.rs\nC:\\a\\two.rs|");
+}
+
+#[test]
+fn dropped_images_are_read_and_other_files_stay_files() {
+    let folder = tempfile::tempdir().unwrap();
+    let (good, bad) = (folder.path().join("good.png"), folder.path().join("bad.png"));
+    std::fs::write(&good, png()).unwrap();
+    std::fs::write(&bad, "text").unwrap();
+    let other = folder.path().join("notes.txt");
+
+    let mut test = open("one two");
+    let position = test.point_at(4) - point(px(3.), px(0.));
+    let paths = ExternalPaths([good, bad, other].into_iter().collect());
+    test.cx.simulate_event(FileDropEvent::Entered {
+        position,
+        paths: paths.clone(),
+    });
+    test.cx.simulate_event(FileDropEvent::Pending { position });
+    let is_shown = test.update(|editor, _, _| editor.dropping.is_some());
+    assert!(is_shown);
+    test.cx.simulate_event(FileDropEvent::Exited);
+    test.cx.simulate_event(FileDropEvent::Submit { position });
+    assert_eq!(test.text(), "one two|");
+    test.cx.simulate_event(FileDropEvent::Entered {
+        position,
+        paths: paths.clone(),
+    });
+    test.cx.simulate_event(FileDropEvent::Submit { position });
+    assert_eq!(test.text(), "one \u{fffc} \u{fffc} \u{fffc} |two");
+    test.keys("enter");
+    let prompt = test.sent().remove(0).prompt;
+    let parts = prompt.parts.iter().filter_map(|part| match part {
+        Part::Image(image) => image.name.clone().map(|name| format!("image {name}")),
+        Part::File(file) => Some(format!("file {}", file.label)),
+        _ => None,
+    });
+    let parts: Vec<String> = parts.collect();
+    assert_eq!(parts, ["image good.png", "file bad.png", "file notes.txt"]);
+}
+
+#[test]
+fn a_list_can_be_used_with_the_mouse() {
+    let mut test = open("");
+    test.keys("@ m");
+    let id = test.query().id;
+    test.wait(300);
+    let names = ["main.rs", "mod.rs", "more.rs"];
+    test.update(|editor, _, cx| {
+        editor.answer(id, names.iter().map(|name| suggestion(name)).collect(), true, cx);
+    });
+    // The list is right below the sign, because there's no room above it.
+    let sign = test.point_at(0);
+    let second = sign + point(px(30.), px(12. + 4. + 4. + 28. * 1.5));
+    test.cx.simulate_mouse_move(second, None, Modifiers::none());
+    test.click(second, 1, Modifiers::none());
+    assert_eq!(test.text(), "\u{fffc} |");
+    test.keys("enter");
+    let prompt = test.sent().remove(0).prompt;
+    assert_eq!(prompt.plain_text(), "mod.rs");
+}
+
+#[test]
+fn the_cursor_blinks_but_not_while_typing() {
+    let mut test = open("");
+    let is_on = |test: &mut Test| test.update(|editor, _, _| editor.is_cursor_on);
+    let mut seen = Vec::new();
+    for _ in 0..4 {
+        test.wait(500);
+        seen.push(is_on(&mut test));
+    }
+    assert_eq!(seen, [false, true, false, true]);
+    test.wait(400);
+    test.keys("a");
+    test.wait(400);
+    assert!(is_on(&mut test));
+}
+
+#[test]
+fn other_fonts_change_the_layout() {
+    let mut test = open("some words that fill more than one row of this small window");
+    let height = |test: &mut Test| {
+        test.cx.update(|window, _| window.refresh());
+        test.cx.run_until_parked();
+        test.update(|editor, _, _| editor.field.shaper().row_height())
+    };
+    let before = height(&mut test);
+    test.cx.update(|_, cx| {
+        gpui_kit::component::Theme::update(cx, |theme| theme.font_size = px(24.));
+    });
+    assert_eq!(height(&mut test), before * 1.5);
+}
+
+#[test]
+fn a_draft_keeps_everything() {
+    let mut test = open("first");
+    test.keys("enter s e c o n d left");
+    let draft = test.update(|editor, _, _| editor.draft());
+    let mut again = open("");
+    again.update(|editor, _, cx| editor.restore(draft, cx));
+    assert_eq!(again.text(), "first\n\nsecon|d");
+}

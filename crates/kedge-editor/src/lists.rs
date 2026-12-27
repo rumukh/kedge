@@ -110,15 +110,6 @@ impl<'a> Item<'a> {
         let task = if self.is_task { 4 } else { 0 };
         self.text.len() - task
     }
-
-    /// Whether both could be in the same list.
-    pub fn is_like(&self, other: &Self) -> bool {
-        match (self.marker, other.marker) {
-            (Marker::Bullet(sign), Marker::Bullet(other)) => sign == other,
-            (Marker::Number(_, sign), Marker::Number(_, other)) => sign == other,
-            _ => false,
-        }
-    }
 }
 
 fn outer_len(line: &str) -> usize {
