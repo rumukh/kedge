@@ -641,7 +641,7 @@ async fn give_up(end: Option<(Instant, String)>) -> String {
 }
 
 /// The host is installed next to this program.
-fn host_program() -> Result<PathBuf> {
+pub fn host_program() -> Result<PathBuf> {
     if let Some(path) = env::var_os("KEDGE_HOST").filter(|path| !path.is_empty()) {
         return Ok(path.into());
     }

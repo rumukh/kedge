@@ -112,6 +112,14 @@ impl Rig {
         command
     }
 
+    /// The program that starts hosts for as long as it runs.
+    #[cfg(unix)]
+    pub fn service(&self) -> Command {
+        let mut command = self.command_for(HOST);
+        command.arg("--service");
+        command
+    }
+
     /// Kills all hosts that clients have started. Returns how many there were.
     pub fn kill_started_hosts(&self) -> usize {
         let mut hosts = self.started.lock().unwrap_or_else(PoisonError::into_inner);

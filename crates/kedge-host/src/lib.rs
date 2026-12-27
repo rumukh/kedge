@@ -31,6 +31,8 @@ mod network;
 mod program;
 mod prompts;
 mod rpc;
+#[cfg(unix)]
+mod service;
 mod session;
 mod sessions;
 mod settings;

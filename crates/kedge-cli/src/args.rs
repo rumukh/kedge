@@ -59,7 +59,10 @@ impl Arguments {
                 ..
             })
         );
-        let problem = if arguments.json && needs_person {
+        let is_only_here = matches!(arguments.command, Some(Command::Service { .. }));
+        let problem = if arguments.on.is_some() && is_only_here {
+            "Run this on the other device itself."
+        } else if arguments.json && needs_person {
             "`--json` is for scripts, and this command needs a person."
         } else if arguments.on.is_some() && uses_code {
             "Enter the code on the device that should work with the other one, without `--on`."
@@ -254,6 +257,12 @@ pub enum Command {
         #[command(subcommand)]
         change: Option<DevicesChange>,
     },
+    /// Start the host with the computer, and again whenever it ends. That's for Linux, and for
+    /// computers that nobody has to log in to.
+    Service {
+        #[command(subcommand)]
+        change: Option<ServiceChange>,
+    },
     /// Show how the host is doing.
     Status,
     /// End the host. Commands that are running are stopped, and the agents go on when it starts
@@ -307,6 +316,14 @@ pub enum DevicesChange {
         #[arg(help = DEVICE_HELP)]
         device: String,
     },
+}
+
+#[derive(Clone, Copy, Debug, Subcommand)]
+pub enum ServiceChange {
+    /// Make the host a service. Nobody has to be root for that.
+    Install,
+    /// Take that back. The sessions stay.
+    Remove,
 }
 
 #[derive(Clone, Copy, Debug, clap::ValueEnum)]

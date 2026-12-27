@@ -9,6 +9,8 @@ mod raw;
 mod real;
 mod remote;
 mod rig;
+#[cfg(unix)]
+mod service;
 mod sessions;
 mod speed;
 mod terminal;

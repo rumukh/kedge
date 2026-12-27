@@ -22,6 +22,8 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
+#[cfg(unix)]
+use crate::service;
 use crate::{
     Parts,
     connection::{self, Who},
@@ -61,7 +63,10 @@ impl From<StoreError> for Problem {
 const HELP: &str = "\
 The background part of Kedge. Clients such as `kedge` start it when they need it.
 
-Usage: kedge-host
+Usage: kedge-host [--service]
+
+  --service     for systems that start it with the computer, see `kedge service`: it gets the
+                environment of the user's shell, and starts again when it ends
 
 Environment:
   KEDGE_FOLDER  where everything is kept, instead of the usual folder
@@ -81,6 +86,14 @@ pub fn main_with(parts: impl FnOnce(&Place, &Store) -> Result<Parts, String>) ->
         Some("--help" | "-h") => {
             println!("{HELP}");
             return ExitCode::SUCCESS;
+        }
+        #[cfg(unix)]
+        Some("--service") => return service::run(),
+        #[cfg(unix)]
+        Some(service::PRINT_ENVIRONMENT) => {
+            let mark = std::env::args().nth(2).unwrap_or_default();
+            let printed = service::print_environment(&mark);
+            return printed.map_or(ExitCode::FAILURE, |()| ExitCode::SUCCESS);
         }
         Some(other) => {
             eprintln!("kedge-host doesn't know \"{other}\".\n\n{HELP}");

@@ -371,7 +371,7 @@ const GROUPS: &[Group] = &[
         does: "stops what all agents are doing",
         is_remote: false,
         is_guess: false,
-        rules: &[("kedge", "stop-host")],
+        rules: &[("kedge", "stop-host | service remove")],
     },
     Group {
         does: "sends mail",

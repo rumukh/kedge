@@ -1264,6 +1264,7 @@ fn deciding_for_the_user() {
         kedge delete old                                        ## `kedge delete` deletes sessions with everything in them.
         kedge rm old older                                      ## deletes sessions
         kedge stop-host                                         ## stops what all agents are doing
+        kedge service remove                                    ## stops what all agents are doing
         kedge pair                                              ## `kedge pair` changes which other devices can use the agents.
         kedge pair --view-only                                  ## changes which other devices
         kedge pair 192.168.1.20 K7QF-3M9T-XW2B-8HNC             ## changes which other devices
