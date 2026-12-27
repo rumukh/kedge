@@ -2,12 +2,13 @@
 
 use std::collections::HashSet;
 
+use kedge_highlight::Language;
 use kedge_link::extension;
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
 use super::{Body, Detail, LONGEST_REASON, Section, Status};
-use crate::{rich::Rich, safe};
+use crate::{diff, rich::Rich, safe};
 
 /// The host adds this to the call as `question`, and it stays there after the answer.
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -17,8 +18,12 @@ pub struct Privileges {
     /// What it's for, in the author's words.
     description: String,
     version: u32,
-    /// What the version before didn't have.
+    /// What the version before didn't have, and what the user has to agree to each time.
     wants: Vec<Want>,
+    /// What else is different from the version before. Kedge says that.
+    changes: Vec<String>,
+    /// The same for its code, as a diff. Missing if it's too long.
+    diff: Option<String>,
     /// What it could do with all of its privileges. Kedge says that.
     means: Vec<String>,
     /// The answer only counts for the code with this fingerprint.
@@ -79,28 +84,36 @@ impl Privileges {
     /// Why else the user is asked. The host says all reasons in one text, and for clients that don't
     /// know privileges, that has everything about them, too.
     pub fn other_reasons(&self, asked: &str) -> String {
+        // In that text, a quote has apostrophes instead of quotation marks.
+        let plain = |line: &str| line.trim_end().replace('"', "'");
         let mut known = HashSet::from([
             format!("The extension {} wants to:", self.extension),
+            "What's different from the version before:".to_owned(),
             format!("This is version {} ({}).", self.version, self.fingerprint),
         ]);
-        known.extend(
-            self.wants
-                .iter()
-                .map(|Want { title, why, .. }| format!("- {title}. Its author says: \"{why}\"")),
-        );
-        known.extend(self.means.iter().cloned());
+        let wants = self.wants.iter();
+        known.extend(wants.map(|want| {
+            let line = format!("- {}. Its author says: \"{}\"", want.title, want.why);
+            plain(&line)
+        }));
+        let changes = self.changes.iter();
+        known.extend(changes.map(|change| plain(&format!("- {change}."))));
+        known.extend(self.means.iter().map(|sentence| plain(sentence)));
         let lines = asked.lines().map(str::trim_end);
-        let others = lines.filter(|line| !line.is_empty() && !known.contains(*line));
+        let others = lines.filter(|line| !line.is_empty() && !known.contains(&plain(line)));
         others.collect::<Vec<_>>().join("\n")
     }
 
-    /// The names in there, which could look like others.
-    pub fn titles(&self) -> impl Iterator<Item = &str> {
-        self.wants.iter().map(|want| want.title.as_str())
+    /// What the author has chosen in there, such as names, which could look like others.
+    pub fn texts(&self) -> impl Iterator<Item = &str> {
+        let titles = self.wants.iter().map(|want| &want.title);
+        let texts = titles.chain(&self.changes).chain(&self.diff);
+        texts.map(String::as_str)
     }
 
-    pub(super) fn show(&self, status: Status, body: &mut Body) {
-        let mut add = |detail| body.add(Section::Privileges, detail);
+    /// `shows_code` says whether the user wants to see what's different in its code.
+    pub(super) fn show(&self, status: Status, shows_code: bool, body: &mut Body) {
+        let own = Section::Privileges;
         // The author has chosen the names in there, so they're between backticks.
         let text = |text: &str| Rich::sentence(&safe::code_line(&safe::ends(text, LONGEST_REASON)));
         // Who says it, for the first one.
@@ -114,7 +127,7 @@ impl Privileges {
             })
         };
         if let Some(quote) = quote(&self.description) {
-            add(quote);
+            body.add(own, quote);
         }
         let caption = match status {
             Status::Denied | Status::Skipped | Status::NotRun => "It wanted to",
@@ -126,26 +139,49 @@ impl Privileges {
             | Status::Unfinished => "You've allowed it to",
             Status::Writing | Status::Asks | Status::NeedsSignIn | Status::Unknown => "It wants to",
         };
-        add(Detail::Caption(Rich::title(caption)));
+        body.add(own, Detail::Caption(Rich::title(caption)));
         for want in &self.wants {
-            add(Detail::Want(want.kind, text(&want.title)));
+            body.add(own, Detail::Want(want.kind, text(&want.title)));
             if let Some(quote) = quote(&want.why) {
-                add(quote);
+                body.add(own, quote);
             }
+        }
+        if !self.changes.is_empty() {
+            let caption = "What's different from the version before";
+            body.add(own, Detail::Caption(Rich::title(caption)));
+        }
+        for change in &self.changes {
+            body.add(own, Detail::Change(text(change)));
+        }
+        if let Some(diff) = self.diff.as_ref().filter(|diff| !diff.is_empty()) {
+            show_code(diff, status, shows_code, body);
         }
         let means = self.means.iter().filter(|text| !text.trim().is_empty());
         for sentence in means {
-            add(Detail::Means(text(sentence)));
+            body.add(own, Detail::Means(text(sentence)));
         }
         let version = format!(
             "This is version {} ({}).",
             self.version,
             safe::title(&self.fingerprint)
         );
-        add(Detail::Note(Rich::title(&version)));
+        body.add(own, Detail::Note(Rich::title(&version)));
     }
 }
 
+/// Most people can't read code, so only those who want to see it do.
+fn show_code(diff: &str, status: Status, is_open: bool, body: &mut Body) {
+    let text = match is_open {
+        true => "Hide what's different in its code",
+        false => "Show what's different in its code",
+    };
+    let text = text.to_owned();
+    body.add(Section::Code, Detail::Toggle { text, is_open });
+    if is_open {
+        let language = (status != Status::Asks).then_some(Language::TypeScript);
+        body.add_diff(Section::Code, diff::read(diff, language));
+    }
+}
 /// With some of them in there, it would look as if the quote around it ended early. An apostrophe
 /// can stay, but two of them look like a quotation mark.
 fn without_quotation_marks(text: &str) -> String {

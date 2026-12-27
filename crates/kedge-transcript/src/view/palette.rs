@@ -6,7 +6,10 @@ use std::ops::Range;
 use gpui_kit::{component::ActiveTheme, *};
 use kedge_highlight::Kind;
 
-use crate::rich::{Rich, Style};
+use crate::{
+    markdown::breadth,
+    rich::{Rich, Style},
+};
 
 /// The text on this row has this look.
 #[derive(Clone, Debug, PartialEq)]
@@ -156,6 +159,29 @@ impl Palette {
             line: round(size * line),
             color,
         }
+    }
+
+    /// How much wider the fonts are than the columns of tables expect, see [`breadth`].
+    pub fn breadth(&self, cx: &App) -> f32 {
+        let text = cx.text_system();
+        let look = self.look(Class::Body);
+        let plain = Style::default();
+        let bold = Style {
+            bold: true,
+            ..plain
+        };
+        let code = Style {
+            code: true,
+            ..plain
+        };
+        let breadths = [plain, bold, code].map(|style| {
+            let font = text.resolve_font(&self.run(0, style, &look).font);
+            breadth(style, |char| {
+                let size = text.advance(font, px(1.0), char).ok()?;
+                Some(size.width.into())
+            })
+        });
+        breadths.into_iter().fold(1.0, f32::max)
     }
 
     /// A distance that grows with the text.

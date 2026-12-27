@@ -543,7 +543,7 @@ fn an_extension_says_what_it_wants() {
         ":detail So it could send every file in the folders of your sessions to api.github.com.",
         ",detail What git can do with your files and the internet, the extension can do, too: it \
          runs with all your rights.",
-        ",detail Its later versions can do the same without asking again.",
+        ",detail Because it uses a secret, you're asked again for each new version.",
         ",detail This is version 1 (3f9c2a41).",
         values,
         ":choice",

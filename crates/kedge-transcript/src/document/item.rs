@@ -20,7 +20,7 @@ use super::{
     },
 };
 use crate::{
-    call::{self, Call, Detail, Details, Section, Tool},
+    call::{self, Call, Detail, Details, Tool},
     contents::Contents,
     markdown::{self, Markdown},
     rich::Rich,
@@ -342,7 +342,11 @@ impl Item {
                 rows
             }
             Kind::Call(call) if call.asks() => {
-                let (details, known) = call.question(context.contents);
+                let is_open = |section| {
+                    let key = self.key(context.turn, Place::Detail(section, 0));
+                    context.open.contains(&key)
+                };
+                let (details, known) = call.question(context.contents, is_open);
                 let id = call.id().to_owned();
                 let approve = Sent::progress(&self.sent, Wish::Approve);
                 let deny = Sent::progress(&self.sent, Wish::Deny);
@@ -376,9 +380,11 @@ impl Item {
                 });
                 let mut rows = vec![row(Place::Line, Gap::Small, 0, line)];
                 if is_open {
-                    let fold = self.key(context.turn, Place::Detail(Section::Fold, 0));
-                    let is_unfolded = context.open.contains(&fold);
-                    let details = call.body(context.contents, is_unfolded);
+                    let is_open = |section| {
+                        let key = self.key(context.turn, Place::Detail(section, 0));
+                        context.open.contains(&key)
+                    };
+                    let details = call.body(context.contents, is_open);
                     rows.extend(detail_rows(details, |place, gap, detail| {
                         row(place, gap, 1, Content::Detail(detail))
                     }));
@@ -611,11 +617,13 @@ fn detail_rows(details: Details, row: impl Fn(Place, Gap, Detail) -> Row) -> Vec
             | Detail::Note(_)
             | Detail::Problem(_)
             | Detail::Want(..)
+            | Detail::Change(_)
+            | Detail::Toggle { .. }
             | Detail::Quote(_)
             | Detail::Means(_) => Gap::Small,
         };
         was_want = match &detail {
-            Detail::Want(..) => true,
+            Detail::Want(..) | Detail::Change(_) | Detail::Toggle { .. } => true,
             Detail::Quote(_) => was_want,
             _ => false,
         };

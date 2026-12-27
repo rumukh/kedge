@@ -1,7 +1,11 @@
 //! What the user does and sees, without a real window. GPUI's test platform has a clock and a
 //! clipboard of its own, and all its letters are equally wide.
 
-use std::{cell::RefCell, rc::Rc, time::Duration};
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+    time::Duration,
+};
 
 // Not everything, because GPUI's own `test` would replace the usual one.
 use ahp_types::commands::{ContentEncoding, ResourceReadResult};
@@ -17,9 +21,10 @@ use serde_json::json;
 
 use super::{Scrolled, Source, Transcript, init};
 use crate::{
-    document::{Document, Key, Position},
+    document::{Content, Document, Key, Position},
     link::Target,
-    sample::Chat,
+    markdown::Kind,
+    sample::{Chat, next_question},
     spot::Spot,
     want::Want,
 };
@@ -157,6 +162,18 @@ impl<'a> User<'a> {
         let time = Duration::from_millis(milliseconds);
         self.cx.executor().advance_clock(time);
         self.cx.run_until_parked();
+    }
+
+    /// How many pictures there are in so many seconds.
+    fn count_pictures(&mut self, seconds: usize) -> usize {
+        let count = Rc::new(Cell::new(0));
+        let counter = count.clone();
+        self.around(|frame| {
+            frame.watch = Some(Rc::new(move |_, _| counter.set(counter.get() + 1)))
+        });
+        count.set(0);
+        (0..seconds).for_each(|_| self.wait(1000));
+        count.get()
     }
 
     /// What the user has wanted since the last time.
@@ -358,9 +375,8 @@ impl<'a> User<'a> {
         let transcript = self.transcript.clone();
         self.cx.update(|_, cx| {
             let rows = transcript.read(cx).document.rows();
-            let has_text = |content: &crate::document::Content| {
-                content.text().is_some_and(|it| it.text().contains(text))
-            };
+            let has_text =
+                |content: &Content| content.text().is_some_and(|it| it.text().contains(text));
             let row = rows.iter().find(|row| has_text(&row.content));
             row.unwrap_or_else(|| panic!("there's no {text:?}")).key
         })
@@ -750,7 +766,11 @@ fn nothing_is_approved_in_the_background(cx: &mut TestAppContext) {
     });
     user.wait(1000);
     user.cx.deactivate_window();
-    user.wait(5000);
+    user.wait(1000);
+    // Everything is there, so there's nothing to scroll, and nothing to wait for.
+    assert_eq!(user.button("hint"), None);
+    let pictures = user.count_pictures(5);
+    assert_eq!(pictures, 0);
     user.press("Approve");
     user.cx.update(|window, _| window.activate_window());
     user.cx.run_until_parked();
@@ -860,6 +880,69 @@ fn the_middle_of_a_command_has_to_be_seen(cx: &mut TestAppContext) {
     user.wait(1000);
     assert_eq!(user.button("hint"), None);
     assert!(user.can_approve());
+}
+
+/// Opening something in a question changes it, but the rest of it is as the user has seen it.
+#[gpui::test]
+fn only_what_was_opened_has_to_be_seen(cx: &mut TestAppContext) {
+    let mut user = User::new(cx, |chat| {
+        chat.prompt("Go");
+        let id = chat.plan("ext");
+        chat.ask_extension(&id, &next_question(), "");
+    });
+    user.cx.simulate_resize(size(px(800.0), px(1000.0)));
+    user.wait(1000);
+    assert!(user.can_approve());
+    // Its start isn't visible any more.
+    user.cx.simulate_resize(size(px(800.0), px(420.0)));
+    user.keys("end");
+    user.wait(1000);
+    assert_eq!(user.find("It wants to"), None);
+    assert!(user.can_approve());
+
+    let toggle = user.middle("Toggle");
+    user.click(toggle);
+    assert_eq!(user.middle("Toggle"), toggle);
+    user.keys("end");
+    user.wait(1000);
+    assert!(!user.can_approve());
+    for _ in 0..10 {
+        user.scroll(-100.0);
+    }
+    user.keys("end");
+    user.wait(1000);
+    assert!(user.can_approve());
+    // Whoever closes it again has seen everything that's left.
+    user.keys("shift-tab shift-tab enter end");
+    assert!(matches!(user.current(), Some((_, Spot::Toggle))));
+    assert!(!user.can_approve());
+    user.wait(1000);
+    assert!(user.can_approve());
+}
+
+/// Nobody knows how wide a font is before it's there, so the widths of columns are estimates.
+#[gpui::test]
+fn no_word_in_a_table_is_split(cx: &mut TestAppContext) {
+    let user = User::new(cx, |chat| {
+        chat.prompt("Go");
+        chat.say("One:\n\n| Before | 1,000,000 |\n|---|---|\n| `cache.rs` | **more** |");
+        chat.say("Two:\n\n| B | 1 |\n|---|---|\n| c | m |");
+    });
+    let heights: Vec<f32> = user.cx.update(|_, cx| {
+        let transcript = user.transcript.read(cx);
+        let rows = transcript.document.rows();
+        let is_table = |index: usize| {
+            matches!(&*rows[index].content, Content::Block { block, .. }
+                if matches!(block.kind, Kind::Table(_)))
+        };
+        let placed = transcript.scroll.placed().iter();
+        let tables = placed.filter(|placed| is_table(placed.index));
+        tables.map(|placed| placed.height).collect()
+    });
+    let [long, short] = heights[..] else {
+        panic!("{heights:?}");
+    };
+    assert_eq!(long, short);
 }
 
 /// Nothing is wrong with a question that can be seen as a whole, so nobody has to scroll.
