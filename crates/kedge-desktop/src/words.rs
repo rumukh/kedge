@@ -135,9 +135,9 @@ mod tests {
 
     #[test]
     fn a_problem_is_a_sentence() {
-        let full = io::Error::from_raw_os_error(112);
+        let full = io::Error::from_raw_os_error(if cfg!(windows) { 112 } else { 28 });
         let text = problem(&full);
-        assert!(text.ends_with('.') && !text.contains("112"), "{text}");
+        assert!(text.ends_with('.') && !text.contains('('), "{text}");
         assert_eq!(problem(&io::Error::other("no")), "no.");
     }
 

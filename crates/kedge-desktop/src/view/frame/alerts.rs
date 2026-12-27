@@ -13,8 +13,8 @@ use crate::{
     view::IsTest,
 };
 
-/// Something else may already have happened after this time. For example, the next prompt was
-/// waiting, so the agent goes on.
+/// Only what's still so after this time is worth a notification. The next prompt may have been
+/// waiting, so the agent goes on, or the user may just have left or come back.
 const PATIENCE: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -65,9 +65,6 @@ impl Frame {
     ) {
         if moment == Moment::Over {
             return self.take_back(|alert| alert.key == key, cx);
-        }
-        if window.is_window_active() {
-            return;
         }
         cx.spawn_in(window, async move |this, cx| {
             cx.background_executor().timer(PATIENCE).await;
