@@ -233,6 +233,7 @@ impl Chat {
     /// The call has come to its end. It has failed if `details` say so.
     pub fn finish(&mut self, id: &str, output: &str, details: Value, took: i64) {
         let has_failed = details.get("exit_code").is_some_and(|code| code != 0)
+            && details["exit_code_means"].is_null()
             || details.get("problem").is_some();
         let mut result = json!({
             "success": !has_failed,
@@ -312,6 +313,23 @@ impl Chat {
         let details = json!({ "exit_code": exit_code, "folder": "/work/app" });
         let output = format!("{output}\nExit code: {exit_code}");
         self.finish(&id, &output, details, took);
+        id
+    }
+
+    /// A search that finds nothing. It says so with its exit code, and that's no failure.
+    pub fn search_in_vain(&mut self, command: &str) -> String {
+        let id = self.plan("shell");
+        self.run(
+            &id,
+            &format!("Run {command}"),
+            json!({ "command": command }),
+        );
+        let details = json!({
+            "exit_code": 1,
+            "exit_code_means": "nothing found",
+            "folder": "/work/app",
+        });
+        self.finish(&id, "Exit code: 1 (nothing found)", details, 40);
         id
     }
 
