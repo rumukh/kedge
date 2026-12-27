@@ -2,7 +2,7 @@
 #![allow(unsafe_code)]
 
 use std::{
-    ffi::{OsStr, c_void},
+    ffi::{OsStr, OsString, c_void},
     io,
     marker::PhantomData,
     mem::{self, size_of, size_of_val, zeroed},
@@ -10,6 +10,7 @@ use std::{
         ffi::OsStrExt,
         io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle},
     },
+    path::Path,
     ptr::{null, null_mut},
     sync::{
         Mutex, MutexGuard, PoisonError,
@@ -53,7 +54,7 @@ use windows_sys::Win32::{
 
 use super::{
     A_LOT, Channels, End, Finished, GATHER, LAST_OUTPUT, Launch, PATIENCE, PAUSE, PIPE_SIZE,
-    Variables,
+    Variables, keep,
 };
 
 mod job;
@@ -84,7 +85,9 @@ pub struct Running {
     process: OwnedHandle,
     /// Whether it goes ahead of other programs as long as its command doesn't run.
     goes_ahead: bool,
-    message: OwnedHandle,
+    /// Whether it's told that its message is complete, see [`Launch`].
+    is_plain: bool,
+    message: Option<OwnedHandle>,
     notes: Incoming,
     output: Incoming,
 }
@@ -111,25 +114,31 @@ impl Running {
             unsafe { (zeroed(), zeroed()) };
         startup.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
         startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES | STARTF_USECOUNTCHARS;
-        startup.StartupInfo.hStdInput = input.as_raw_handle();
+        let (their_input, their_errors) = match launch.is_plain {
+            true => (&their_message, &their_notes),
+            false => (&input, &their_output),
+        };
+        startup.StartupInfo.hStdInput = their_input.as_raw_handle();
         startup.StartupInfo.hStdOutput = their_output.as_raw_handle();
-        startup.StartupInfo.hStdError = their_output.as_raw_handle();
+        startup.StartupInfo.hStdError = their_errors.as_raw_handle();
         startup.StartupInfo.dwXCountChars = CONSOLE_SIZE.0;
         startup.StartupInfo.dwYCountChars = CONSOLE_SIZE.1;
         startup.lpAttributeList = attributes.list();
 
-        let mut line = Vec::new();
-        quote(&mut line, launch.program);
         let channels = Channels {
             message: their_message.as_raw_handle() as usize,
             notes: their_notes.as_raw_handle() as usize,
         };
-        for argument in (launch.arguments)(channels) {
-            line.push(u16::from(b' '));
-            quote(&mut line, &argument);
-        }
+        let arguments = (launch.arguments)(channels);
+        let (program, mut line) = match launch.is_plain && is_script_of_cmd(launch.program) {
+            true => script_line(launch.program, &arguments)?,
+            false => (
+                launch.program.to_owned(),
+                line(launch.program, &arguments, launch.is_plain),
+            ),
+        };
         line.push(0);
-        let program = wide(launch.program);
+        let program = wide(&program);
         let folder = wide(launch.folder.as_os_str());
         let variables = block(&variables);
 
@@ -139,6 +148,7 @@ impl Running {
         let priority = match unsafe { GetPriorityClass(GetCurrentProcess()) } {
             // Someone wants us to stay in the background, and that goes for our programs, too.
             IDLE_PRIORITY_CLASS | BELOW_NORMAL_PRIORITY_CLASS => 0,
+            _ if launch.is_plain => 0,
             _ => ABOVE_NORMAL_PRIORITY_CLASS,
         };
 
@@ -182,7 +192,8 @@ impl Running {
             family,
             process,
             goes_ahead: priority != 0,
-            message,
+            is_plain: launch.is_plain,
+            message: Some(message),
             notes: Incoming::new(notes)?,
             output: Incoming::new(output)?,
         })
@@ -231,7 +242,10 @@ impl Running {
         let mut next_look = Instant::now() + LOOK_INTERVAL;
         self.family.begin();
         let mut notes = Vec::new();
-        let message = Outgoing::start(&self.message, message)?;
+        let mut message = match self.message.take() {
+            Some(pipe) => Some(Outgoing::start(pipe, message)?),
+            None => None,
+        };
         self.notes.start();
         self.output.start();
         // When to take more output, and when to say that there's nothing new.
@@ -269,6 +283,9 @@ impl Running {
             let mut handles = vec![self.process.as_raw_handle(), stop.0.as_raw_handle()];
             handles.extend(self.notes.event());
             handles.extend(self.output.event());
+            let message_at = handles.len();
+            let outgoing = message.as_ref().filter(|_| self.is_plain);
+            handles.extend(outgoing.map(Outgoing::event));
             match wait_for_any(&handles, wait)? {
                 None if is_over => break End::TimedOut,
                 None => {}
@@ -279,8 +296,10 @@ impl Running {
                     break End::Exited(code.cast_signed());
                 }
                 Some(1) => break End::Stopped,
+                // Closing it says that there's no more.
+                Some(at) if at == message_at => message = None,
                 Some(2) if self.notes.event().is_some() => {
-                    self.notes.take(|bytes| notes.extend_from_slice(bytes));
+                    self.notes.take(|bytes| keep(&mut notes, bytes));
                     match progress(&notes) {
                         Progress::Starting => {}
                         Progress::Running => {
@@ -316,7 +335,7 @@ impl Running {
         // Everything that was written is in the pipes by now. This doesn't wait until they're
         // closed, because another thread may have started a program at the wrong moment, which
         // then got a copy of the other end.
-        self.notes.take_rest(|bytes| notes.extend_from_slice(bytes));
+        self.notes.take_rest(|bytes| keep(&mut notes, bytes));
         if let (End::Exited(_), Progress::Done(code)) = (end, progress(&notes)) {
             // It was gone before we had read this. Its own exit code says less.
             end = End::Exited(code);
@@ -502,13 +521,13 @@ impl Drop for Incoming {
 
 /// A message on its way to a program. It doesn't matter if it never arrives, because that means
 /// that the program has ended.
-struct Outgoing<'a> {
-    pipe: &'a OwnedHandle,
+struct Outgoing {
+    pipe: OwnedHandle,
     transfer: Transfer,
 }
 
-impl<'a> Outgoing<'a> {
-    fn start(pipe: &'a OwnedHandle, message: &[u8]) -> io::Result<Outgoing<'a>> {
+impl Outgoing {
+    fn start(pipe: OwnedHandle, message: &[u8]) -> io::Result<Outgoing> {
         let mut transfer = Transfer::new(message.to_vec())?;
         // SAFETY: As in `Incoming::start`.
         let started = unsafe {
@@ -521,13 +540,23 @@ impl<'a> Outgoing<'a> {
             )
         };
         transfer.is_pending = started != 0 || last_error() == ERROR_IO_PENDING;
+        if !transfer.is_pending {
+            // The program is gone. Whoever waits for this mustn't wait forever.
+            // SAFETY: The handle is open.
+            unsafe { SetEvent(transfer.event.as_raw_handle()) };
+        }
         Ok(Outgoing { pipe, transfer })
+    }
+
+    /// Signalled once everything is in the pipe.
+    fn event(&self) -> HANDLE {
+        self.transfer.event.as_raw_handle()
     }
 }
 
-impl Drop for Outgoing<'_> {
+impl Drop for Outgoing {
     fn drop(&mut self) {
-        self.transfer.cancel(self.pipe);
+        self.transfer.cancel(&self.pipe);
     }
 }
 
@@ -701,6 +730,60 @@ fn wait_for_any(handles: &[HANDLE], limit: Duration) -> io::Result<Option<usize>
         WAIT_FAILED => Err(io::Error::last_os_error()),
         position => Ok(Some((position - WAIT_OBJECT_0) as usize)),
     }
+}
+
+/// The command line for a program.
+fn line(program: &OsStr, arguments: &[OsString], is_plain: bool) -> Vec<u16> {
+    let mut line = Vec::new();
+    quote(&mut line, program);
+    for argument in arguments {
+        line.push(u16::from(b' '));
+        // `cmd` doesn't understand its own options if they're in quotes. Others look for files if
+        // there's a `*` that isn't.
+        let is_simple = |unit: u16| {
+            char::from_u32(unit.into())
+                .is_some_and(|char| char.is_ascii_alphanumeric() || r"-_./\:=,+@".contains(char))
+        };
+        if is_plain && !argument.is_empty() && argument.encode_wide().all(is_simple) {
+            line.extend(argument.encode_wide());
+        } else {
+            quote(&mut line, argument);
+        }
+    }
+    line
+}
+
+pub fn is_script_of_cmd(program: &OsStr) -> bool {
+    let ending = Path::new(program).extension().unwrap_or_default();
+    ending.eq_ignore_ascii_case("cmd") || ending.eq_ignore_ascii_case("bat")
+}
+
+/// The same for a script of `cmd`, together with the program that runs it. Windows would do that by
+/// itself, but gets it wrong if there's a space in the path.
+///
+/// `cmd` has no way to write quotes, `%` or line breaks into an argument, so there can't be any.
+fn script_line(script: &OsStr, arguments: &[OsString]) -> io::Result<(OsString, Vec<u16>)> {
+    let system = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
+    let program = Path::new(&system)
+        .join(r"System32\cmd.exe")
+        .into_os_string();
+    let mut line = OsString::from("cmd.exe /e:ON /v:OFF /d /s /c \"");
+    for (index, word) in [script.to_owned()].iter().chain(arguments).enumerate() {
+        let is_strange = |unit| {
+            ["\"", "%", "\r", "\n"]
+                .iter()
+                .any(|it| wide(OsStr::new(it))[0] == unit)
+        };
+        if word.encode_wide().any(is_strange) {
+            let problem = "a script of cmd can't have quotes, % or line breaks in its arguments";
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, problem));
+        }
+        line.push(if index > 0 { " \"" } else { "\"" });
+        line.push(word);
+        line.push("\"");
+    }
+    line.push("\"");
+    Ok((program, line.encode_wide().collect()))
 }
 
 /// Adds an argument the way that C programs and .NET take a command line apart again.

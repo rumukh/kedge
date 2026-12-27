@@ -250,6 +250,13 @@ pub enum Command {
         /// The current folder if you leave it out.
         folder: Option<PathBuf>,
     },
+    /// List the extensions, or do something with one. They add tools, panels, commands and themes
+    /// while Kedge runs. Agents write them, so just ask one for what you miss.
+    #[command(visible_alias = "extensions")]
+    Extension {
+        #[command(subcommand)]
+        what: Option<ExtensionCommand>,
+    },
     /// Get all sessions of the GitHub Copilot app and the Copilot CLI into Kedge now. Usually that
     /// happens by itself, and Copilot's own files always stay as they are.
     ///
@@ -288,6 +295,139 @@ pub enum QueueChange {
         #[arg(required = true, help = WAITING_HELP)]
         prompts: Vec<String>,
     },
+}
+
+/// What a command gets to name an extension.
+const EXTENSION_HELP: &str = "The name of the extension. `kedge extension` shows all.";
+
+#[derive(Clone, Debug, Subcommand)]
+pub enum ExtensionCommand {
+    /// Show what an extension adds, and what you've allowed it to do.
+    Show {
+        #[arg(help = EXTENSION_HELP)]
+        extension: String,
+    },
+    /// List its versions, and what each of them has changed.
+    Versions {
+        #[arg(help = EXTENSION_HELP)]
+        extension: String,
+    },
+    /// Show what a version has changed in the source.
+    Diff {
+        #[arg(help = EXTENSION_HELP)]
+        extension: String,
+        /// The number of the version. The newest one if you leave it out.
+        #[arg(value_name = "VERSION")]
+        number: Option<u32>,
+    },
+    /// Print the source.
+    Source {
+        #[arg(help = EXTENSION_HELP)]
+        extension: String,
+        /// The number of the version. The one that counts if you leave it out.
+        #[arg(value_name = "VERSION")]
+        number: Option<u32>,
+    },
+    /// Go back to an older version. What the extension has saved stays.
+    #[command(visible_alias = "undo")]
+    Back {
+        #[arg(help = EXTENSION_HELP)]
+        extension: String,
+        /// The number of the version. The one before if you leave it out.
+        #[arg(value_name = "VERSION")]
+        number: Option<u32>,
+    },
+    /// Switch an extension off. What it has saved stays.
+    Off {
+        #[arg(help = EXTENSION_HELP)]
+        extension: String,
+    },
+    /// Switch it on again.
+    On {
+        #[arg(help = EXTENSION_HELP)]
+        extension: String,
+    },
+    /// Delete an extension with all its versions and everything it has saved.
+    #[command(visible_alias = "rm")]
+    Remove {
+        #[arg(help = EXTENSION_HELP)]
+        extension: String,
+    },
+    /// Check an extension that you've written yourself, and put it live.
+    Add {
+        /// A TypeScript file.
+        file: PathBuf,
+        /// What's new in this version, in a few words.
+        #[arg(short, long, default_value = "")]
+        change: String,
+        /// Allow everything it wants, and replace the newest version whoever has written it.
+        #[arg(short, long)]
+        yes: bool,
+    },
+    /// Enter a password or a key that an extension needs. Only the server that it's for gets it, and
+    /// never the extension itself. Without a terminal, it's read from the standard input.
+    Secret {
+        #[arg(help = EXTENSION_HELP)]
+        extension: String,
+        /// The name of the secret.
+        secret: String,
+        /// Forget it instead.
+        #[arg(long)]
+        forget: bool,
+    },
+    /// Print the last lines that an extension has written into its log.
+    Log {
+        #[arg(help = EXTENSION_HELP)]
+        extension: String,
+    },
+    /// Show a panel as text, or do something in it.
+    Panel {
+        /// The panel, such as `todo.list`.
+        panel: String,
+        #[arg(default_value = "last", help = SESSION_HELP)]
+        session: String,
+        #[command(flatten)]
+        action: PanelAction,
+        /// Say yes to what the button asks.
+        #[arg(short, long)]
+        yes: bool,
+    },
+    /// Run a command of an extension.
+    Run {
+        /// The command, such as `todo.clear`.
+        command: String,
+        #[arg(help = SESSION_HELP)]
+        session: String,
+        /// What the command gets.
+        text: Vec<String>,
+        /// Say yes to what the command asks.
+        #[arg(short, long)]
+        yes: bool,
+    },
+}
+
+/// What to do in a panel. The IDs are in parentheses when it's shown.
+#[derive(Clone, Debug, Default, clap::Args)]
+#[group(multiple = false)]
+pub struct PanelAction {
+    /// Click on the button with this ID.
+    #[arg(long, value_name = "ID")]
+    pub click: Option<String>,
+    /// Tick the checkbox with this ID.
+    #[arg(long, value_name = "ID")]
+    pub check: Option<String>,
+    /// Untick it.
+    #[arg(long, value_name = "ID")]
+    pub uncheck: Option<String>,
+    /// Write something into a field, or choose something: `ID=TEXT`.
+    #[arg(long, value_name = "ID=TEXT")]
+    pub set: Option<String>,
+    /// Press Enter in a field: `ID=TEXT`.
+    #[arg(long, value_name = "ID=TEXT")]
+    pub submit: Option<String>,
+    /// Choose a row of a list: `ID=KEY`.
+    #[arg(long, value_name = "ID=KEY")]
+    pub select: Option<String>,
 }
 
 /// How to send a prompt.

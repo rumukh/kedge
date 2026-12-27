@@ -29,6 +29,8 @@ cargo build
 cargo test
 ```
 
+The program that checks and compiles extensions has a workspace of its own. `cargo test` builds it when it needs it. To build it yourself, run `cargo build` in `crates/kedge-builder`.
+
 ## The desktop app
 
 So far, it only runs on Windows.
@@ -38,7 +40,7 @@ cargo build --release
 target\release\kedge-desktop
 ```
 
-Keep `kedge-desktop` and `kedge-host` in the same folder. The app starts the host by itself, and the host goes on when you close the window, so your agents do, too.
+Keep `kedge-desktop`, `kedge-host` and `kedge-engine` in the same folder, and put `kedge-builder` from `crates/kedge-builder/target/release` there, too. The app starts the host by itself, and the host goes on when you close the window, so your agents do, too.
 
 - **Your Copilot sessions are already in the list,** and you can go on with them. Kedge makes a copy in the background and never changes Copilot's files.
 - **Ctrl+N** starts a session, **Ctrl+K** finds one, and **F1** shows all commands and their keys.
@@ -63,6 +65,7 @@ kedge --help
 - **Sessions of the Copilot app and CLI** are there, too, and you can go on with them. Kedge makes a copy in the background and never changes Copilot's files. If you don't want a copy of everything, `kedge import --help` says how to turn that off.
 - **Signing in** isn't necessary if you use the Copilot CLI or the GitHub CLI. Otherwise `kedge sign-in` shows a code to enter on any device.
 - **Trust:** an agent asks before it changes anything, until you say `kedge trust` in the folder. Then it only asks before things that can't be undone, and it follows the project's own instructions, such as `AGENTS.md`. Best do that before the first prompt.
+- **Extensions:** ask an agent for what you miss, such as "Add a panel with all TODO comments". It's there a moment later, and it stays. While you talk to an agent, `/panel` shows one, `/extensions` all of them, and `/back` returns to an earlier version. `kedge extension --help` has everything else.
 - **Questions:** in a terminal, `kedge` asks you. Everywhere else, it prints what the agent wants to do and the command that allows it. `kedge question SESSION` shows all of it, however long it is.
 
 ## Licence

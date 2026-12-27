@@ -194,6 +194,7 @@ fn stretch(
 ) -> Stretch {
     let mut carried = state.carried.clone();
     carried.trouble.repair = false;
+    carried.since = state.unseen_since();
     Stretch {
         why,
         system: setup.system.clone(),

@@ -27,7 +27,7 @@ use std::{
 
 use libc::{c_char, c_int, pid_t};
 
-use super::{A_LOT, Channels, End, Finished, GATHER, LAST_OUTPUT, Launch, PATIENCE, PAUSE};
+use super::{A_LOT, Channels, End, Finished, GATHER, LAST_OUTPUT, Launch, PATIENCE, PAUSE, keep};
 
 /// How long processes have to clean up after being asked to end. Then they're killed.
 const GRACE: Duration = Duration::from_millis(500);
@@ -37,7 +37,9 @@ pub struct Running {
     /// The guardian acts as soon as this is closed, whatever the reason.
     control: OwnedFd,
     status: OwnedFd,
-    message: OwnedFd,
+    /// Whether it's told that its message is complete, see [`Launch`].
+    is_plain: bool,
+    message: Option<OwnedFd>,
     notes: OwnedFd,
     output: OwnedFd,
     guardian: Guardian,
@@ -124,6 +126,7 @@ impl Running {
             arguments: &arguments,
             variables: &variables,
             folder: &folder,
+            is_plain: launch.is_plain,
             input: input.as_raw_fd(),
             output: their_output.as_raw_fd(),
             message: their_message.as_raw_fd(),
@@ -153,7 +156,8 @@ impl Running {
         Ok(Running {
             control,
             status,
-            message,
+            is_plain: launch.is_plain,
+            message: Some(message),
             notes,
             output,
             guardian: Guardian(guardian),
@@ -164,7 +168,7 @@ impl Running {
     ///
     /// `output` gets the output as it comes, and `None` when there's nothing new for a moment.
     pub fn finish(
-        self,
+        mut self,
         mut message: &[u8],
         limit: Duration,
         stop: &Stop,
@@ -208,12 +212,20 @@ impl Running {
                 next_silence = None;
                 output(None);
             }
+            if self.is_plain && message.is_empty() {
+                // Closing it says that there's no more.
+                self.message = None;
+            }
             let next = [next_output, next_silence].into_iter().flatten();
             let next = next.fold(until, Instant::min);
+            let to_program = self.message.as_ref().filter(|_| !message.is_empty());
             let mut waiting = [
                 wait_for(&self.status, libc::POLLIN, true),
                 wait_for(&stop.receiver, libc::POLLIN, control.is_some()),
-                wait_for(&self.message, libc::POLLOUT, !message.is_empty()),
+                match to_program {
+                    Some(pipe) => wait_for(pipe, libc::POLLOUT, true),
+                    None => wait_for(&self.status, 0, false),
+                },
                 wait_for(&self.notes, libc::POLLIN, notes_open),
                 wait_for(
                     &self.output,
@@ -260,13 +272,13 @@ impl Running {
                 end.get_or_insert(End::Stopped);
                 until = Instant::now() + PATIENCE;
             }
-            if message_ready {
-                message = &message[write(&self.message, message)..];
+            if message_ready && let Some(pipe) = &self.message {
+                message = &message[write(pipe, message)..];
             }
             if notes_ready {
                 match read(&self.notes, &mut buffer)? {
                     Some(0) => notes_open = false,
-                    length => notes.extend_from_slice(&buffer[..length.unwrap_or(0)]),
+                    length => keep(&mut notes, &buffer[..length.unwrap_or(0)]),
                 }
             }
             if output_ready {
@@ -289,7 +301,7 @@ impl Running {
             && let Some(length @ 1..) = read(&self.notes, &mut buffer)?
         {
             left = left.saturating_sub(length);
-            notes.extend_from_slice(&buffer[..length]);
+            keep(&mut notes, &buffer[..length]);
         }
         let mut left = LAST_OUTPUT;
         while left > 0
@@ -348,6 +360,7 @@ struct Plan<'a> {
     arguments: &'a [*const c_char],
     variables: &'a [*const c_char],
     folder: &'a CStr,
+    is_plain: bool,
     input: RawFd,
     output: RawFd,
     message: RawFd,
@@ -467,12 +480,17 @@ unsafe fn become_program(plan: &Plan) -> ! {
     // end in a null pointer.
     unsafe {
         libc::setpgid(0, 0);
-        libc::dup2(plan.input, 0);
         libc::dup2(plan.output, 1);
-        libc::dup2(plan.output, 2);
-        // These two keep their numbers. All others close by themselves.
-        libc::fcntl(plan.message, libc::F_SETFD, 0);
-        libc::fcntl(plan.notes, libc::F_SETFD, 0);
+        if plan.is_plain {
+            libc::dup2(plan.message, 0);
+            libc::dup2(plan.notes, 2);
+        } else {
+            libc::dup2(plan.input, 0);
+            libc::dup2(plan.output, 2);
+            // These two keep their numbers. All others close by themselves.
+            libc::fcntl(plan.message, libc::F_SETFD, 0);
+            libc::fcntl(plan.notes, libc::F_SETFD, 0);
+        }
         // Rust programs ignore this signal, and others would inherit that.
         libc::signal(libc::SIGPIPE, libc::SIG_DFL);
         let mut none = zeroed();

@@ -24,6 +24,9 @@ mod driver;
 #[path = "../../../spikes/typing-streaming/crates/measure/src/marker.rs"]
 mod marker;
 #[cfg(windows)]
+#[path = "../../kedge-extensions/tests/all/programs.rs"]
+mod programs;
+#[cfg(windows)]
 #[allow(dead_code)]
 #[path = "all/rig.rs"]
 mod rig;

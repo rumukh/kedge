@@ -68,6 +68,84 @@ pub fn target(path: &Path) -> io::Result<PathBuf> {
     Ok(target)
 }
 
+/// The other computer that a path leads to, by itself or through a link. Those that `known` paths are
+/// on don't count. A device and a circle of links count as one without a name.
+///
+/// Windows contacts another computer as soon as anyone looks at such a path, and signs in there. So
+/// this finds out without following anything.
+#[cfg(windows)]
+pub fn other_computer(path: &Path, known: &[&Path]) -> Option<String> {
+    let known = known.iter().filter_map(|path| computer(path));
+    let known: Vec<_> = known.filter(|name| !name.is_empty()).collect();
+    leads_to(path, &known, &|path| fs::read_link(path).ok(), 40)
+}
+
+/// Elsewhere, no path does that by itself.
+#[cfg(unix)]
+pub fn other_computer(_: &Path, _: &[&Path]) -> Option<String> {
+    None
+}
+
+/// The same for an agent that works in this folder. Whatever is on the same computer as the project
+/// is as normal as the project.
+pub fn away_from(folder: &Path, path: &Path) -> Option<String> {
+    let real = real(folder).unwrap_or_else(|_| folder.into());
+    other_computer(path, &[folder, &real])
+}
+
+#[cfg(windows)]
+fn leads_to(
+    path: &Path,
+    known: &[String],
+    link: &dyn Fn(&Path) -> Option<PathBuf>,
+    links: usize,
+) -> Option<String> {
+    // As Windows does it, `..` disappears before anything looks for links.
+    let Ok(path) = std::path::absolute(path) else {
+        return Some(String::new());
+    };
+    if let Some(name) = computer(&path).filter(|name| !known.contains(name)) {
+        return Some(name);
+    }
+    let mut here = PathBuf::new();
+    let mut parts = path.components();
+    while let Some(part) = parts.next() {
+        let next = here.join(part);
+        if let Component::Normal(_) = part
+            && let Some(target) = link(&next)
+        {
+            let target = here.join(target).join(parts.as_path());
+            return match links {
+                0 => Some(String::new()),
+                _ => leads_to(&target, known, link, links - 1),
+            };
+        }
+        here = next;
+    }
+    None
+}
+
+/// The computer that a path starts at, if it isn't this one. A device has an empty name.
+#[cfg(windows)]
+fn computer(path: &Path) -> Option<String> {
+    use std::path::Prefix;
+
+    let Some(Component::Prefix(prefix)) = path.components().next() else {
+        return None;
+    };
+    let lower = |name: &std::ffi::OsStr| name.to_string_lossy().to_lowercase();
+    match prefix.kind() {
+        Prefix::Disk(_) | Prefix::VerbatimDisk(_) => None,
+        // The Linux on this computer only looks like another one.
+        Prefix::UNC(name, _) | Prefix::VerbatimUNC(name, _) => {
+            Some(lower(name)).filter(|name| !["wsl.localhost", "wsl$"].contains(&name.as_str()))
+        }
+        // A drive without a letter.
+        Prefix::Verbatim(name) if lower(name).starts_with("volume{") => None,
+        Prefix::Verbatim(_) | Prefix::DeviceNS(_) => Some(String::new()),
+    }
+}
+
 /// Whether a path is a folder or in it. Both have to be real, but parts that don't exist yet can be
 /// written in upper or lower case, and most systems don't care.
 pub fn is_in(path: &Path, folder: &Path) -> bool {
@@ -152,6 +230,54 @@ fn without_prefix(path: PathBuf) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn a_link_to_another_computer_is_never_followed() {
+        let link = |path: &Path| {
+            let to = match path.to_str()?.to_lowercase().as_str() {
+                r"c:\p\away" => r"\\server\share",
+                r"c:\p\verbatim" => r"\\?\UNC\server\share",
+                r"c:\p\further" => r"sub\..\away",
+                r"c:\p\near" => r"D:\data",
+                r"d:\data\back" => r"\p\away",
+                r"d:\p" => r"C:\p",
+                r"c:\p\circle" => r"C:\p\circle\x",
+                r"\\nas\work\out" => r"\\server\share",
+                r"c:\p\drive" => r"\\?\Volume{0198c2de-0000-7000-8000-000000000001}\",
+                _ => return None,
+            };
+            Some(PathBuf::from(to))
+        };
+        let known = ["nas".to_owned()];
+        let leads = |path: &str| leads_to(Path::new(path), &known, &link, 40);
+        for (path, expected) in [
+            (r"C:\p\away", "server"),
+            (r"C:\p\AWAY\a.txt", "server"),
+            (r"C:\p\verbatim\a.txt", "server"),
+            (r"C:\p\further\a.txt", "server"),
+            (r"C:\p\near\back\a.txt", "server"),
+            (r"C:\p\circle", ""),
+            (r"\\nas\work\out\a.txt", "server"),
+            (r"\\Server\share\a.txt", "server"),
+            (r"\\.\pipe\kedge", ""),
+        ] {
+            assert_eq!(leads(path).as_deref(), Some(expected), "{path}");
+        }
+        for path in [
+            r"C:\p\a.txt",
+            r"C:\p\new\folder\a.txt",
+            r"C:\p\near\a.txt",
+            r"C:\p\away\..\a.txt",
+            r"C:\p\drive\a.txt",
+            r"\\nas\work\a.txt",
+            r"\\NAS\other\a.txt",
+            r"\\?\C:\p\a.txt",
+            r"\\wsl.localhost\Ubuntu\home\a.txt",
+        ] {
+            assert_eq!(leads(path), None, "{path}");
+        }
+    }
 
     #[test]
     fn a_target_can_be_new() {

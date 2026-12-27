@@ -258,6 +258,7 @@ impl Drop for Interpreter {
 impl Launcher {
     fn start(&self) -> io::Result<Running> {
         Running::start(&Launch {
+            is_plain: false,
             program: &self.program,
             arguments: &|channels| {
                 [

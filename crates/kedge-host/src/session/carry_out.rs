@@ -247,6 +247,12 @@ impl Open {
 
     // Prompts.
 
+    /// From an extension.
+    pub fn take_prompt(&mut self, prompt: Prompt) -> Result<Accepted, Trouble> {
+        self.need_model()?;
+        self.pass_on(Input::Prompt(prompt))
+    }
+
     fn read_prompt(
         &mut self,
         name: &str,

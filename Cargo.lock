@@ -3359,6 +3359,8 @@ version = "0.17.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "735eaa21a6a5ffb2e84362faaeb90c05ba8e19797ca30428478cb6ea3a4921bc"
 dependencies = [
+ "allocator-api2",
+ "equivalent",
  "foldhash",
 ]
 
@@ -4083,8 +4085,18 @@ dependencies = [
  "rustyline",
  "serde",
  "serde_json",
+ "similar 3.3.0",
  "tokio",
  "uuid",
+]
+
+[[package]]
+name = "kedge-contain"
+version = "0.0.0"
+dependencies = [
+ "libc",
+ "rustix",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -4157,6 +4169,53 @@ dependencies = [
 ]
 
 [[package]]
+name = "kedge-engine"
+version = "0.0.0"
+dependencies = [
+ "base64",
+ "kedge-contain",
+ "kedge-extension-messages",
+ "rquickjs",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "kedge-extension-messages"
+version = "0.0.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "kedge-extensions"
+version = "0.0.0"
+dependencies = [
+ "async-trait",
+ "base64",
+ "bytes",
+ "futures-util",
+ "kedge-contain",
+ "kedge-core",
+ "kedge-extension-messages",
+ "kedge-store",
+ "kedge-tools",
+ "memchr",
+ "reqwest",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2",
+ "similar 3.3.0",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "windows-sys 0.101.0",
+]
+
+[[package]]
 name = "kedge-highlight"
 version = "0.0.0"
 
@@ -4171,7 +4230,9 @@ dependencies = [
  "bytes",
  "futures-util",
  "jiff 0.2.46",
+ "kedge-contain",
  "kedge-core",
+ "kedge-extensions",
  "kedge-import",
  "kedge-instructions",
  "kedge-link",
@@ -4224,6 +4285,7 @@ version = "0.0.0"
 dependencies = [
  "ahp",
  "ahp-types",
+ "kedge-extension-messages",
  "rustix",
  "serde",
  "serde_json",
@@ -4300,9 +4362,11 @@ dependencies = [
  "kedge-core",
  "kedge-desktop",
  "kedge-editor",
+ "kedge-extensions",
  "kedge-host",
  "kedge-instructions",
  "kedge-link",
+ "kedge-tools",
  "portable-pty",
  "raw-window-handle",
  "rusqlite",
@@ -4323,6 +4387,7 @@ version = "0.0.0"
 dependencies = [
  "async-trait",
  "bytes",
+ "ignore",
  "image",
  "kedge-core",
  "libc",
@@ -6466,6 +6531,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 
 [[package]]
+name = "relative-path"
+version = "2.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "efd67dfe9799ae99114bb9b722150079d2b907a178d66492f4402df6b84f4d68"
+dependencies = [
+ "serde_core",
+]
+
+[[package]]
 name = "renderdoc-sys"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6564,6 +6638,35 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4a9cd7b33b8883867a277a43930e18c9ba8a6e0c4950fddc95e4bab50609787a"
 dependencies = [
  "memchr",
+]
+
+[[package]]
+name = "rquickjs"
+version = "0.15.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7a4dcc7db1e888829a16605ecec1c3a9a77aced8f768f2edd8206aabfeeef5eb"
+dependencies = [
+ "rquickjs-core",
+]
+
+[[package]]
+name = "rquickjs-core"
+version = "0.15.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4e1d41096cc0f517c0549e590c4aeca7ddde905b5e8db4a30b184210378f5bc5"
+dependencies = [
+ "hashbrown 0.17.2",
+ "relative-path",
+ "rquickjs-sys",
+]
+
+[[package]]
+name = "rquickjs-sys"
+version = "0.15.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a0204d8d85764c3e52c58764a91cfcd962d4f3eeb7cba6f37f570e86d4c3a940"
+dependencies = [
+ "cc",
 ]
 
 [[package]]

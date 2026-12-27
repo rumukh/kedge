@@ -20,7 +20,8 @@ use std::{
 use kedge_core::{
     agent::{
         Action, CallEnd, CallState, Decision, Delivery, Event, FailureKind, Input, Item, Limits,
-        ModelChoice, Output, Prompt, Record, Setup, Stretch, StretchReason, TurnEnd, Work,
+        ModelChoice, NoteReason, Output, Prompt, Record, Setup, Stretch, StretchReason, TurnEnd,
+        Work,
     },
     blob::BlobId,
     id::{ExecutionId, PromptId, RequestId, SessionId},
@@ -107,6 +108,24 @@ impl Player {
         ask
     }
 
+    /// Extensions have something to say before the model is asked.
+    fn advise(&mut self, notes: &[(NoteReason, &str)]) {
+        let mut consults = self.actions.iter().filter_map(|action| match action {
+            Action::Consult { id, .. } => Some(*id),
+            _ => None,
+        });
+        let request = consults.next_back().expect("nobody is asked for advice");
+        self.actions.clear();
+        let message = |words: &str| UserMessage {
+            author: Author::Kedge,
+            parts: vec![text(words)],
+        };
+        let notes = notes.iter();
+        let notes = notes.map(|(reason, words)| (*reason, message(words)));
+        let notes = notes.collect();
+        self.send(Input::Advised { request, notes });
+    }
+
     fn work(&mut self) -> Work {
         let mut works = self.actions.iter().filter_map(|action| match action {
             Action::Check(work) | Action::Run(work) => Some(work.clone()),
@@ -168,6 +187,7 @@ impl Player {
             title: "Do it".into(),
             read_only,
             needs_approval: needs_approval.map(str::to_owned),
+            details: needs_approval.map_or_else(Default::default, |_| json!({"wants": ["more"]})),
         });
         self.send(Input::Checked { call, check });
         call
@@ -279,7 +299,12 @@ fn write_everything(folder: &Path) -> Vec<String> {
     }));
 
     // In the middle of a command, the host dies.
+    player.session.consults(true);
     player.prompt(5, vec![text("Prompt 5")], Delivery::Steer);
+    player.advise(&[
+        (NoteReason::News, "There are new tools."),
+        (NoteReason::Advice, "An extension says: Hello."),
+    ]);
     let (request, sent) = player.ask();
     player.actions.push(Action::Ask {
         id: request,
