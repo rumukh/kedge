@@ -152,13 +152,14 @@ impl RowView {
         let shown = SharedString::from(text.text().to_owned());
         let codes = text.styles().iter().filter(|(_, style)| style.code);
         let chips = codes.map(|(range, _)| range.clone()).collect();
-        Passage::new(
-            shown,
-            runs,
-            Place::new(&self.row, start),
-            &self.shared.texts,
-        )
-        .with_chips(chips, self.palette().chip)
+        let is_other_font = runs.iter().all(|run| run.font.family != look.font.family);
+        let place = Place::new(&self.row, start);
+        let passage = Passage::new(shown, runs, place, &self.shared.texts)
+            .with_chips(chips, self.palette().chip);
+        match is_other_font {
+            true => passage.level_with(look.clone()),
+            false => passage,
+        }
     }
 
     /// A text of this row that shows what's selected in it.
