@@ -492,8 +492,7 @@ impl Extensions {
                 panel: key.panel.clone(),
                 answer,
             };
-            let sent = self.0.send(&key.extension, |_| Ok(command));
-            let version = sent.map_err(Trouble::Kedge)?;
+            let version = self.0.send::<Trouble>(&key.extension, |_| Ok(command))?;
             return Ok(Begun { version, result });
         }
         let place = self.0.state().panels.get(key).map(|it| it.place.clone());
@@ -903,14 +902,14 @@ impl Inner {
         let sent = self.send(name, |version| {
             let number = version.number;
             if manner.version.is_some_and(|wanted| wanted != number) {
-                return Err(format!(
+                return Err(Trouble::Replaced(format!(
                     "{name} has just changed to version {number}, so this didn't run. Try it again."
-                ));
+                )));
             }
             if !is_there(&version.manifest) {
-                return Err(format!(
+                return Err(Trouble::Kedge(format!(
                     "{name} doesn't have that any more (version {number})."
-                ));
+                )));
             }
             Ok(Command::Start(Box::new(Start {
                 session: place.session,
@@ -927,8 +926,10 @@ impl Inner {
                 answers: vec![answer],
             })))
         });
-        let version = sent.map_err(Trouble::Kedge)?;
-        Ok(Begun { version, result })
+        Ok(Begun {
+            version: sent?,
+            result,
+        })
     }
 
     /// Calls a tool. The result is an [`Outcome`](kedge_extension_messages::Outcome).
@@ -974,17 +975,17 @@ impl Inner {
 
     /// Sends something to the version that counts, and starts it if necessary. Returns which one that
     /// is.
-    fn send(
+    fn send<E: From<String>>(
         self: &Arc<Self>,
         name: &str,
-        make: impl FnOnce(&Arc<Version>) -> Result<Command, String>,
-    ) -> Result<Arc<Version>, String> {
+        make: impl FnOnce(&Arc<Version>) -> Result<Command, E>,
+    ) -> Result<Arc<Version>, E> {
         let mut state = self.state();
         let Some(entry) = state.entries.get_mut(name) else {
-            return Err(format!("There's no extension called {name}."));
+            return Err(format!("There's no extension called {name}.").into());
         };
         if let Some(why) = entry.why_off() {
-            return Err(why);
+            return Err(why.into());
         }
         let command = make(&entry.version)?;
         self.runner(entry).send(command);
@@ -1029,10 +1030,10 @@ impl Inner {
         let (done, is_done) = oneshot::channel();
         let sent = self.send(&from.name, |version| {
             if std::ptr::eq(&raw const **version, from) {
-                return Err("It's the same one.".into());
+                return Err("It's the same one.".to_owned());
             }
             if !Arc::ptr_eq(&version.is_removed, &from.is_removed) {
-                return Err("It's another extension with the same name.".into());
+                return Err("It's another extension with the same name.".to_owned());
             }
             Ok(Command::Merge {
                 late,

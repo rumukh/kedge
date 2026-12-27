@@ -67,6 +67,8 @@ pub enum Trouble {
     TooLong(Duration),
     /// Nothing has happened yet, because the user has to say yes to this first.
     AskFirst(Confirmation),
+    /// Nothing has happened yet, because this was about another version than the one that counts now.
+    Replaced(String),
     /// The version had to be ended. The text says why, and what has happened since.
     Failed(String),
     /// Kedge couldn't do its part.
@@ -87,8 +89,14 @@ impl fmt::Display for Trouble {
             Self::AskFirst(Confirmation { question, .. }) => {
                 write!(f, "The user has to be asked first: {question}")
             }
-            Self::Failed(text) | Self::Kedge(text) => f.write_str(text),
+            Self::Replaced(text) | Self::Failed(text) | Self::Kedge(text) => f.write_str(text),
         }
+    }
+}
+
+impl From<String> for Trouble {
+    fn from(text: String) -> Self {
+        Self::Kedge(text)
     }
 }
 

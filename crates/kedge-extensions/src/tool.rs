@@ -337,15 +337,61 @@ fn version(input: &Value) -> Option<u32> {
 
 const UNTRUSTED: &str = "This folder isn't trusted.";
 
+const CHANGED: &str = "What this call would do has changed since it was checked, and now the user has \
+                       to be asked first. So it didn't run. Call it again.";
+
 #[async_trait]
 impl Tool for Ext {
     fn spec(&self) -> &ToolSpec {
         &self.spec
     }
 
+    fn check(&self, arguments: &Value, workplace: &Workplace) -> Result<CallCheck, String> {
+        loop {
+            match self.look_at(arguments, workplace) {
+                // The next round is about the new one.
+                Err(Trouble::Replaced(_)) => {}
+                looked => return looked.map_err(|trouble| trouble.to_string()),
+            }
+        }
+    }
+
+    async fn run(&self, arguments: Value, context: ToolContext) -> ToolOutcome {
+        loop {
+            let wanted = match self.read(&arguments) {
+                Ok(wanted) => wanted,
+                Err(problem) => return failed(problem),
+            };
+            match wanted {
+                Wanted::List => {
+                    let live = self.inner().live();
+                    let learn = |known: &mut Known| {
+                        let versions = live.iter().map(|it| (it.name.to_string(), it.number));
+                        known.tools.extend(versions);
+                    };
+                    self.inner().learn(context.place.session, learn).await;
+                    return done(self.list());
+                }
+                Wanted::Own(own, input) => return self.run_own(own, &input, &context).await,
+                Wanted::Tool {
+                    version,
+                    tool,
+                    input,
+                } => {
+                    // Otherwise, there's another version by now, and the next round is about that.
+                    if let Some(outcome) = self.call(&version, &tool, input, &context).await {
+                        return outcome;
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl Ext {
     /// For an extension that gets published, this already does all the checks. They change nothing,
     /// and only they can tell what the user has to be asked.
-    fn check(&self, arguments: &Value, workplace: &Workplace) -> Result<CallCheck, String> {
+    fn look_at(&self, arguments: &Value, workplace: &Workplace) -> Result<CallCheck, Trouble> {
         let inner = self.inner();
         let place = place(workplace);
         let wanted = self.read(arguments)?;
@@ -390,7 +436,7 @@ impl Tool for Ext {
                         "{name} couldn't say what this would do: {}",
                         quoted(&thrown.message)
                     )),
-                    Err(trouble) => return Err(trouble.to_string()),
+                    Err(trouble) => return Err(trouble),
                 }
                 match reasons.is_empty() {
                     true => allowed(&title, tool.read_only),
@@ -446,27 +492,6 @@ impl Tool for Ext {
             }
         })
     }
-
-    async fn run(&self, arguments: Value, context: ToolContext) -> ToolOutcome {
-        match self.read(&arguments) {
-            Err(problem) => failed(problem),
-            Ok(Wanted::List) => {
-                let live = self.inner().live();
-                let learn = |known: &mut Known| {
-                    let versions = live.iter().map(|it| (it.name.to_string(), it.number));
-                    known.tools.extend(versions);
-                };
-                self.inner().learn(context.place.session, learn).await;
-                done(self.list())
-            }
-            Ok(Wanted::Own(own, input)) => self.run_own(own, &input, &context).await,
-            Ok(Wanted::Tool {
-                version,
-                tool,
-                input,
-            }) => self.call(&version, &tool, input, &context).await,
-        }
-    }
 }
 
 /// What a tool wants the user to know before it runs. They have to see that this isn't from Kedge.
@@ -491,17 +516,23 @@ fn title(text: &str) -> String {
 impl Ext {
     // --- Tools of extensions
 
+    /// Calls the tool of exactly this version. `None` if another one counts by now. Then nothing has
+    /// happened.
     async fn call(
         &self,
         version: &Version,
         tool: &ExtensionTool,
         input: Value,
         context: &ToolContext,
-    ) -> ToolOutcome {
+    ) -> Option<ToolOutcome> {
         let inner = self.inner();
         let place = place(&context.place);
         let (name, tool_name) = (&*version.name, tool.name.as_str());
         let approved = context.approved.as_deref();
+        // It may be another version than the one that was checked.
+        if !context.place.trusted && !tool.read_only && approved.is_none() {
+            return Some(failed(CHANGED));
+        }
         let mut is_confirmed = false;
         if tool.confirms {
             let question = inner.question(version, tool_name, input.clone(), &place);
@@ -513,14 +544,10 @@ impl Ext {
                 }
                 Ok(None) => {}
                 // The tool is another one by now, or something else has changed.
-                Ok(Some(_)) => {
-                    return failed(
-                        "What this call would do has changed since the user was asked, so it \
-                         didn't run. Call it again.",
-                    );
-                }
+                Ok(Some(_)) => return Some(failed(CHANGED)),
                 Err(Trouble::Threw(_)) if approved.is_some() => {}
-                Err(trouble) => return failed(trouble.to_string()),
+                Err(Trouble::Replaced(_)) => return None,
+                Err(trouble) => return Some(failed(trouble.to_string())),
             }
         }
         let live_output = context.live_output.clone();
@@ -537,7 +564,7 @@ impl Ext {
         let called = inner.call(name, tool_name, input, &place, &manner).await;
         let number = inner.current(name).map_or(version.number, |it| it.number);
         let details = |view: Value| json!({ "extension": name, "version": number, "tool": tool_name, "view": view });
-        match called {
+        Some(match called {
             Ok(outcome) => {
                 let outcome: Outcome = read(outcome.get());
                 let view = outcome.view.map(|view| read(view.get()));
@@ -546,11 +573,12 @@ impl Ext {
                     ..done(shorten(outcome.text, context))
                 }
             }
+            Err(Trouble::Replaced(_)) => return None,
             Err(trouble) => ToolOutcome {
                 details: details(Value::Null),
                 ..failed(shorten(trouble.to_string(), context))
             },
-        }
+        })
     }
 
     // --- Kedge's own entries

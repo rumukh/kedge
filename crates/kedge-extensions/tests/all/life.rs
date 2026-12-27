@@ -4,7 +4,7 @@ use std::{
     fs,
     sync::{
         Arc,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -664,10 +664,7 @@ export default extension({
         let context = session.context(approved, CancellationToken::new());
         let outcome = session.ext.run(arguments, context).await;
         let text = text(&outcome);
-        assert!(
-            text.contains("has changed since the user was asked"),
-            "{text}"
-        );
+        assert!(text.contains("has changed since it was checked"), "{text}");
     }
 }
 
@@ -937,6 +934,19 @@ export default extension({
     let reason = checked.unwrap().needs_approval.unwrap();
     assert!(reason.starts_with(untrusted), "{reason}");
 
+    // Nobody had to be asked about this one. Before it runs, there's a version that isn't so
+    // harmless any more.
+    assert_eq!(asks("files.find"), None);
+    let harmful = source.replace("readOnly: true", "readOnly: false");
+    world.publish(&harmful).await;
+    let find = json!({ "tool": "files.find", "arguments": "{}" });
+    let context = session.context(None, CancellationToken::new());
+    let outcome = session.ext.run(find, context).await;
+    assert!(
+        outcome.is_error && text(&outcome).contains("has to be asked first"),
+        "{outcome:?}"
+    );
+
     session.place.trusted = true;
     let command = extensions.run_command("files", "write", "", &session.place, None);
     assert_eq!(command.await.unwrap().as_deref(), Some("Written."));
@@ -1101,7 +1111,7 @@ export default extension({
     let changed = approved(tool.clone()).await;
     assert!(changed.is_error, "{changed:?}");
     assert!(
-        text(&changed).contains("has changed since the user was asked"),
+        text(&changed).contains("has changed since it was checked"),
         "{changed:?}"
     );
     session.sees("risky.main", "Done: .").await;
@@ -1117,6 +1127,52 @@ export default extension({
     let expected = "Done: everything by the button, everything by the command, everything by the \
                     tool.";
     session.sees("risky.main", expected).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn calls_go_on_while_new_versions_come() {
+    let world = World::new();
+    let session = world.session();
+    // It thinks for so long that a new version often comes between that and the call.
+    let source = |number: usize| {
+        r#"
+import { extension } from "kedge";
+export default extension({
+  name: "slow",
+  description: "Thinks before each call.",
+  tools: {
+    go: {
+      description: "Goes.",
+      confirm() {
+        for (let i = 0; i < 2_000_000; i++);
+        return undefined;
+      },
+      run: () => "Number NUMBER",
+    },
+  },
+});
+"#
+        .replace("NUMBER", &number.to_string())
+    };
+    world.publish(&source(1)).await;
+    let is_over = AtomicBool::new(false);
+    let publish = async {
+        for number in 2..=12 {
+            world.publish(&source(number)).await;
+        }
+        is_over.store(true, Ordering::Relaxed);
+    };
+    let call = async {
+        let mut answers = Vec::new();
+        while !is_over.load(Ordering::Relaxed) {
+            answers.push(session.ok("slow.go", json!({})).await);
+        }
+        answers.dedup();
+        answers
+    };
+    let ((), answers) = tokio::join!(publish, call);
+    assert!(answers.len() > 3, "{answers:?}");
+    assert_eq!(session.ok("slow.go", json!({})).await, "Number 12");
 }
 
 #[tokio::test(flavor = "multi_thread")]
