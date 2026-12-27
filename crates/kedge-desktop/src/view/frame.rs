@@ -21,6 +21,7 @@ use super::{
     notice,
     pane::{self, Pane},
     preferences::Preferences,
+    rest,
     system::Painter,
 };
 use crate::{
@@ -89,6 +90,7 @@ pub struct Frame {
 
 impl Frame {
     pub fn new(hosts: Entity<Hosts>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        rest::watch(window);
         let list = cx.new(|cx| List::new(hosts.clone(), window, cx));
         let subscriptions = vec![
             cx.subscribe_in(&hosts, window, |this, _, changed, window, cx| {
@@ -200,6 +202,7 @@ impl Frame {
     }
 
     fn paint_soon(&self) {
+        rest::wake();
         if let Some(painter) = &self.painter {
             painter.paint_soon();
         }

@@ -19,6 +19,7 @@ pub mod look;
 pub mod notice;
 pub mod pane;
 pub mod preferences;
+mod rest;
 pub mod start;
 pub mod system;
 

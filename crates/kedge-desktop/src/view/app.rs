@@ -21,7 +21,7 @@ use super::{
     hosts::{Changed, Hosts},
     icon::Pictures,
     look::Fonts,
-    system,
+    rest, system,
 };
 use crate::{
     host::{Host, News},
@@ -61,6 +61,7 @@ pub struct Running {
 pub fn run(start: Start, then: impl FnOnce(Running, &mut AsyncApp) + 'static) -> io::Result<()> {
     system::mark_start("app");
     system::raise_priority();
+    rest::install();
     let folder = folder(&start.place);
     let reading = {
         let folder = folder.clone();
