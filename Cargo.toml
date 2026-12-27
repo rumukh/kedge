@@ -37,6 +37,7 @@ bytes = "1"
 clap = { version = "4.6", features = ["derive"] }
 flate2 = "1"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
+if-addrs = "0.16"
 gpui-kit = { version = "=1.1.0", default-features = false, features = ["component", "gpui-pre"] }
 jiff = { version = "0.2", default-features = false, features = ["std", "tz-system", "tzdb-bundle-platform", "tzdb-zoneinfo"] }
 memchr = "2"
@@ -52,6 +53,7 @@ serde = { version = "1", features = ["derive", "rc"] }
 # Kedge has to do the same thing on every system, and with and without a window.
 serde_json = { version = "1", features = ["preserve_order", "raw_value"] }
 sha2 = "0.11"
+socket2 = "0.6"
 tar = { version = "0.4", default-features = false }
 tempfile = "3"
 thiserror = "2"

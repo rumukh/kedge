@@ -158,8 +158,17 @@ impl AsyncWrite for Stream {
 pub struct Lines<R> {
     reader: BufReader<R>,
     line: Vec<u8>,
-    is_complete: bool,
+    state: LineState,
     longest: usize,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LineState {
+    /// Only the start of it is there, or nothing.
+    Coming,
+    Complete,
+    /// Somebody has got it.
+    Taken,
 }
 
 impl<R: AsyncRead + Unpin> Lines<R> {
@@ -168,7 +177,7 @@ impl<R: AsyncRead + Unpin> Lines<R> {
         Self {
             reader: BufReader::with_capacity(64 * 1024, reader),
             line: Vec::new(),
-            is_complete: false,
+            state: LineState::Coming,
             longest,
         }
     }
@@ -177,29 +186,44 @@ impl<R: AsyncRead + Unpin> Lines<R> {
     ///
     /// Safe to use in `select!`: what was read before the call was dropped isn't lost.
     pub async fn next(&mut self) -> io::Result<Option<&[u8]>> {
-        if self.is_complete {
-            self.is_complete = false;
-            self.line.clear();
-            // One huge message shouldn't cost memory forever.
-            self.line.shrink_to(1024 * 1024);
+        if !self.is_there().await? {
+            return Ok(None);
+        }
+        self.state = LineState::Taken;
+        Ok(Some(&self.line))
+    }
+
+    /// Waits until [`Lines::next`] has something to return, and leaves it there. Returns false when
+    /// there won't be anything.
+    pub async fn is_there(&mut self) -> io::Result<bool> {
+        match self.state {
+            LineState::Complete => return Ok(true),
+            LineState::Taken => {
+                self.state = LineState::Coming;
+                self.line.clear();
+                // One huge message shouldn't cost memory forever.
+                self.line.shrink_to(1024 * 1024);
+            }
+            LineState::Coming => {}
         }
         let room = self.longest + 1 - self.line.len();
         let mut reader = (&mut self.reader).take(room as u64);
         reader.read_until(b'\n', &mut self.line).await?;
-        self.is_complete = true;
         if self.line.pop_if(|last| *last == b'\n').is_some() {
-            return Ok(Some(&self.line));
+            self.state = LineState::Complete;
+            return Ok(true);
         }
-        if self.line.len() > self.longest {
-            return Err(io::Error::new(
+        let is_too_long = self.line.len() > self.longest;
+        self.state = LineState::Taken;
+        match is_too_long {
+            true => Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "the message is too long",
-            ));
+            )),
+            false => Ok(false),
         }
-        Ok(None)
     }
 }
-
 #[cfg(windows)]
 mod system {
     use std::{

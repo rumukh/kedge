@@ -116,13 +116,20 @@ impl Door {
 /// How long a host waits until someone has understood that it's refused.
 const LONGEST_GOODBYE: Duration = Duration::from_secs(1);
 
-/// Lets somebody in who has the right key, and says which one that is. Give it a time limit.
+/// Somebody who has the right key.
+pub struct Visitor<S> {
+    pub stream: TlsStream<S>,
+    pub key: PublicKey,
+    pub purpose: Purpose,
+}
+
+/// Lets somebody in who has the right key. Give it a time limit.
 ///
 /// `door` chooses how to answer, once it's clear what the other one wants.
 pub async fn accept<S: AsyncRead + AsyncWrite + Unpin>(
     stream: S,
     door: impl FnOnce(Purpose) -> Door,
-) -> io::Result<(TlsStream<S>, PublicKey)> {
+) -> io::Result<Visitor<S>> {
     let start = LazyConfigAcceptor::new(Acceptor::default(), stream).await?;
     let wants = |purpose: Purpose| {
         let mut protocols = start.client_hello().alpn().into_iter().flatten();
@@ -139,7 +146,17 @@ pub async fn accept<S: AsyncRead + AsyncWrite + Unpin>(
             let key = connection.peer_certificates().and_then(<[_]>::first);
             let key = key.and_then(|key| PublicKey::from_der(key));
             let key = key.ok_or_else(|| io::Error::other("the device has sent no key"))?;
-            Ok((stream.into(), key))
+            // Whatever it wanted, this is what both have agreed on.
+            let purpose = match connection.alpn_protocol() {
+                Some(protocol) if protocol == Purpose::Pair.protocol() => Purpose::Pair,
+                _ => Purpose::Talk,
+            };
+            let stream = stream.into();
+            Ok(Visitor {
+                stream,
+                key,
+                purpose,
+            })
         }
         Err((error, stream)) => {
             let _ = timeout(LONGEST_GOODBYE, say_goodbye(stream)).await;
@@ -334,7 +351,9 @@ mod tests {
         door: impl FnOnce(Purpose) -> Door,
     ) -> io::Result<PublicKey> {
         let (stream, _) = listener.accept().await?;
-        let (mut stream, key) = accept(stream, door).await?;
+        let Visitor {
+            mut stream, key, ..
+        } = accept(stream, door).await?;
         let mut hello = [0; 5];
         stream.read_exact(&mut hello).await?;
         stream.write_all(&hello).await?;

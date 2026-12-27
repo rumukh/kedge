@@ -226,9 +226,9 @@ mod tests {
                 let device = keys.device.public();
                 let door = |purpose| Door::new(&keys.host, purpose, move |key| *key == device);
                 let stream = tls::accept(stream, |purpose| door(purpose).unwrap()).await;
-                let Ok((stream, _)) = stream else { continue };
+                let Ok(visitor) = stream else { continue };
                 let reply = reply.clone();
-                let conversation = Conversation::new(Stream::new(stream));
+                let conversation = Conversation::new(Stream::new(visitor.stream));
                 let _ = conversation.answer(async |_| reply).await;
             }
         });

@@ -5,7 +5,7 @@ use kedge_core::{
     id::{PromptId, SessionId},
     time::Timestamp,
 };
-use kedge_link::extension;
+use kedge_link::{devices, extension};
 use uuid::Uuid;
 
 const SESSION: &str = "ahp-session:/";
@@ -21,6 +21,7 @@ const LONGEST_NAME: usize = 256;
 pub enum Channel<'a> {
     Root,
     Host,
+    Devices,
     /// A session with this name.
     Session(&'a str),
     /// The chat of the session with this name. Every session has exactly one.
@@ -34,6 +35,8 @@ impl<'a> Channel<'a> {
             Some(Self::Root)
         } else if uri == extension::HOST {
             Some(Self::Host)
+        } else if uri == devices::DEVICES {
+            Some(Self::Devices)
         } else if let Some(name) = uri.strip_prefix(SESSION) {
             Some(name).filter(is_fine).map(Self::Session)
         } else {

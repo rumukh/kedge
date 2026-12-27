@@ -2,6 +2,9 @@
 //!
 //! Nothing in here waits for a session, a disk or a model. Whoever has the answer sends it. Only
 //! the first message is different, because nothing else can go on before it's answered.
+//!
+//! A device that may only watch gets what's in [`FOR_VIEWERS`] and in [`is_for_viewers`], and
+//! nothing else. So whatever somebody adds needs full control, unless it's put in there.
 
 use std::{
     borrow::Cow,
@@ -29,9 +32,10 @@ use futures_util::{
 };
 use kedge_core::id::SessionId;
 use kedge_link::{
+    devices::{self, ChangeDevice, RemoveDevice, Rights, StartPairing, StopPairing},
     extension::{self, Dispatched, Resume, StartSignIn, TrustFolder, UseModel},
     files,
-    pipe::{LONGEST_REQUEST, Lines, Stream},
+    pipe::{self, LONGEST_REQUEST, Lines, Stream, Traffic},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json, value::RawValue};
@@ -41,7 +45,7 @@ use tokio::{
     runtime::Handle,
     sync::oneshot,
     task::block_in_place,
-    time::{Instant, timeout, timeout_at},
+    time::{Instant, sleep_until, timeout, timeout_at},
 };
 use tokio_tungstenite::{
     WebSocketStream,
@@ -51,16 +55,41 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     catalogue, content,
+    devices::Visit,
     host::Host,
     hub::{ConnectionId, Outbox, Outgoing, Place, Reply, outbox},
     models::{self, PROVIDER},
     names::{self, Channel},
+    network,
     rpc::{self, Fault, Frame, Incoming, RequestId},
     session::{Answer, Job, Part, Subscriber},
 };
 
+/// What a device can ask that may only watch.
+const FOR_VIEWERS: [&str; 7] = [
+    "fetchTurns",
+    "initialize",
+    "listSessions",
+    "ping",
+    "reconnect",
+    "resourceRead",
+    "subscribe",
+];
+
+/// The same for the channels it can follow.
+fn is_for_viewers(channel: &Channel) -> bool {
+    matches!(
+        channel,
+        Channel::Root | Channel::Host | Channel::Session(_) | Channel::Chat(_)
+    )
+}
+
 /// A client that takes nothing for this long is stuck.
 const LONGEST_WRITE: Duration = Duration::from_secs(30);
+
+/// A device that says nothing for this long is gone. Kedge's clients ask much more often whether
+/// the host is still there.
+const LONGEST_SILENCE: Duration = Duration::from_secs(90);
 
 /// How long the last messages may take when the connection ends.
 pub const LONGEST_GOODBYE: Duration = Duration::from_secs(2);
@@ -73,8 +102,26 @@ const LONGEST_OPENING_FOR_KEDGE: Duration = Duration::from_secs(3);
 /// In bytes. Reading a larger message takes some time, and other clients shouldn't notice.
 const LARGE_MESSAGE: usize = 1024 * 1024;
 
+/// Who's on the other side.
+pub enum Who {
+    /// A program of the user on this computer.
+    Here,
+    Device(Visit),
+}
+
+impl Who {
+    pub fn rights(&self) -> Rights {
+        match self {
+            Self::Here => Rights::Full,
+            Self::Device(visit) => visit.rights,
+        }
+    }
+}
+
 pub enum Source {
     Pipe(Lines<ReadHalf<Stream>>),
+    /// Also when something has arrived. With another device, the connection can end without a word.
+    Network(Lines<ReadHalf<Stream>>, Traffic),
     Web(SplitStream<WebSocketStream<TcpStream>>),
 }
 
@@ -90,6 +137,15 @@ pub fn over_pipe(stream: Stream) -> (Source, Target) {
     (Source::Pipe(lines), Target::Pipe(write))
 }
 
+pub fn over_network(stream: Stream) -> (Source, Target) {
+    let arrivals = stream.arrivals();
+    let (source, target) = over_pipe(stream);
+    match source {
+        Source::Pipe(lines) => (Source::Network(lines, arrivals), target),
+        other => (other, target),
+    }
+}
+
 pub fn over_websocket(stream: WebSocketStream<TcpStream>) -> (Source, Target) {
     let (write, read) = stream.split();
     (Source::Web(read), Target::Web(write))
@@ -100,6 +156,10 @@ impl Source {
     async fn next(&mut self) -> io::Result<Option<Cow<'_, [u8]>>> {
         match self {
             Self::Pipe(lines) => Ok(lines.next().await?.map(Cow::Borrowed)),
+            Self::Network(lines, arrivals) => {
+                while !is_there_in_time(lines, arrivals).await? {}
+                Ok(lines.next().await?.map(Cow::Borrowed))
+            }
             Self::Web(messages) => loop {
                 match messages.next().await {
                     Some(Ok(Message::Text(text))) => {
@@ -118,25 +178,49 @@ impl Source {
     }
 }
 
+/// Waits for a message. Returns false if it's still on its way, and an error if nothing has arrived
+/// for too long.
+async fn is_there_in_time(
+    lines: &mut Lines<ReadHalf<Stream>>,
+    arrivals: &Traffic,
+) -> io::Result<bool> {
+    let end = arrivals.last() + LONGEST_SILENCE;
+    tokio::select! {
+        there = lines.is_there() => there.map(|_| true),
+        () = sleep_until(end.into()) => match arrivals.last().elapsed() < LONGEST_SILENCE {
+            true => Ok(false),
+            false => Err(io::ErrorKind::TimedOut.into()),
+        }
+    }
+}
+
 impl Target {
-    /// `more` says that the next message follows at once.
+    /// `more` says that the next message follows at once. This can take long, but it's an error if
+    /// nothing moves at all.
     async fn send(&mut self, frame: Frame, more: bool) -> io::Result<()> {
         match self {
             Self::Pipe(pipe) => {
-                pipe.write_all(frame.as_bytes()).await?;
-                pipe.write_all(b"\n").await?;
-                if !more {
-                    pipe.flush().await?;
-                }
-                Ok(())
+                pipe::write_all(pipe, frame.as_bytes(), LONGEST_WRITE, |_| {}).await?;
+                let end = async {
+                    pipe.write_all(b"\n").await?;
+                    match more {
+                        true => Ok(()),
+                        false => pipe.flush().await,
+                    }
+                };
+                timeout(LONGEST_WRITE, end).await?
             }
             Self::Web(messages) => {
                 let message = Message::text(&*frame);
-                let sent = match more {
-                    true => messages.feed(message).await,
-                    false => messages.send(message).await,
+                let send = async {
+                    match more {
+                        true => messages.feed(message).await,
+                        false => messages.send(message).await,
+                    }
                 };
-                sent.map_err(io::Error::other)
+                timeout(LONGEST_WRITE, send)
+                    .await?
+                    .map_err(io::Error::other)
             }
         }
     }
@@ -150,19 +234,30 @@ impl Target {
 }
 
 /// Serves a client until one of the two goes away.
-pub async fn serve(host: Arc<Host>, (mut source, target): (Source, Target)) {
+pub async fn serve(host: Arc<Host>, (mut source, target): (Source, Target), who: Who) {
     let _connected = host.connections.token();
-    let end = host.stop.child_token();
+    let end = match &who {
+        Who::Here => host.stop.child_token(),
+        Who::Device(visit) => visit.end.child_token(),
+    };
     let (outbox, outgoing) = outbox(end.clone());
     let writer = tokio::spawn(write(outgoing, target, end.clone()));
-    let id = host.hub.connect(outbox.clone());
+    let id = host.hub.connect(outbox.clone(), who.rights());
     let mut client = Client {
         host,
         id,
+        who,
         outbox,
         name: None,
         active_in: HashSet::new(),
     };
+    if let Who::Device(visit) = &client.who {
+        tracing::info!(
+            connection = id,
+            device = visit.name,
+            "a device has connected"
+        );
+    }
     tracing::debug!(connection = id, "a client has connected");
     loop {
         let message = tokio::select! {
@@ -202,18 +297,15 @@ async fn write(mut outgoing: Outgoing, mut target: Target, end: CancellationToke
         };
         let Some(frame) = frame else { break };
         let more = !outgoing.is_empty();
-        match timeout(LONGEST_WRITE, target.send(frame, more)).await {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => {
-                tracing::debug!(%error, "couldn't write to a client");
-                end.cancel();
-                return;
+        if let Err(error) = target.send(frame, more).await {
+            match error.kind() {
+                io::ErrorKind::TimedOut => {
+                    tracing::warn!("dropped a client that doesn't take what it gets");
+                }
+                _ => tracing::debug!(%error, "couldn't write to a client"),
             }
-            Err(_) => {
-                tracing::warn!("dropped a client that doesn't take what it gets");
-                end.cancel();
-                return;
-            }
+            end.cancel();
+            return;
         }
     }
     let last = async {
@@ -259,6 +351,7 @@ struct Subscribe {
 struct Client {
     host: Arc<Host>,
     id: ConnectionId,
+    who: Who,
     outbox: Outbox,
     /// What it calls itself. `None` until it has said hello.
     name: Option<String>,
@@ -306,6 +399,9 @@ impl Client {
                 false => "The first request has to be `initialize` or `reconnect`.",
             };
             return reply.send(Err::<(), _>(Fault::new(code::INVALID_REQUEST, message)));
+        }
+        if self.only_watches() && !FOR_VIEWERS.contains(&method) {
+            return reply.send(Err::<(), _>(only_for_watching()));
         }
         // Whoever has the answer takes the reply. An error in here is about the request itself.
         let mut reply = Some(reply);
@@ -422,6 +518,38 @@ impl Client {
                     host.trust(&params.folder, params.trusted)
                 });
             }
+            devices::PAIR => {
+                let params: StartPairing = rpc::params(params)?;
+                let paired_by = match &self.who {
+                    Who::Here => None,
+                    Who::Device(visit) => Some(visit.name.clone()),
+                };
+                if let Some(reply) = reply.take() {
+                    self.host.work.spawn(async move {
+                        let code = network::start_pairing(&host, params.rights, paired_by);
+                        reply.send(code.await);
+                    });
+                }
+            }
+            devices::STOP_PAIRING => {
+                let params: StopPairing = rpc::params(params)?;
+                host.devices.stop_pairing(&host.hub, &params.id);
+                done(reply);
+            }
+            devices::CHANGE_DEVICE => {
+                let params: ChangeDevice = rpc::params(params)?;
+                answer_later(&self.host, reply, move || {
+                    let name = params.name.as_deref();
+                    let devices = &host.devices;
+                    devices.change(&host.hub, &params.device, name, params.rights)
+                });
+            }
+            devices::REMOVE_DEVICE => {
+                let params: RemoveDevice = rpc::params(params)?;
+                answer_later(&self.host, reply, move || {
+                    host.devices.remove(&host.hub, &params.device)
+                });
+            }
             extension::STOP_HOST => {
                 tracing::info!("a client wants the host to end");
                 done(reply);
@@ -440,13 +568,23 @@ impl Client {
             return;
         }
         match method {
+            "unsubscribe" => {
+                if let Ok(params) = rpc::params::<UnsubscribeParams>(params) {
+                    self.unsubscribe(&params.channel);
+                }
+            }
             "dispatchAction" => {
                 let Ok(params) = rpc::action_params(params) else {
                     tracing::debug!("ignored an action that isn't one");
                     return;
                 };
                 let origin = self.origin(params.client_seq);
-                if let Some((part, name)) = part(&params.channel) {
+                if self.only_watches() {
+                    let (channel, action) = (&params.channel, &params.action);
+                    let reason = only_for_watching().message;
+                    let hub = &self.host.hub;
+                    hub.reject(self.id, channel, action, &origin, &reason);
+                } else if let Some((part, name)) = part(&params.channel) {
                     let answer = Answer::Rejection {
                         connection: self.id,
                         channel: params.channel.clone(),
@@ -461,13 +599,14 @@ impl Client {
                     hub.reject(self.id, channel, action, &origin, reason);
                 }
             }
-            "unsubscribe" => {
-                if let Ok(params) = rpc::params::<UnsubscribeParams>(params) {
-                    self.unsubscribe(&params.channel);
-                }
-            }
+            // A new one has to look at `only_watches` first.
             _ => {}
         }
+    }
+
+    /// Whether it's a device that may see everything and change nothing.
+    fn only_watches(&self) -> bool {
+        self.who.rights() == Rights::ViewOnly
     }
 
     fn unsubscribe(&mut self, channel: &str) {
@@ -526,7 +665,7 @@ impl Client {
                 version: Some(host.identity.version.clone()),
                 title: Some("Kedge".into()),
             }),
-            meta: extension::to_meta(&host.identity),
+            meta: extension::to_meta(&host.welcome(&self.who).await),
             snapshots,
             environment: Some(HostEnvironment {
                 path_style: Some(match cfg!(windows) {
@@ -559,7 +698,7 @@ impl Client {
         let is_new_here = before.is_some_and(|host| host != self.host.identity.instance);
         let seen = u64::try_from(params.last_seen_server_seq).unwrap_or(0);
         let channels = unique(params.subscriptions);
-        let meta = extension::to_meta(&self.host.identity);
+        let meta = extension::to_meta(&self.host.welcome(&self.who).await);
 
         if !is_new_here && let Some(missed) = self.host.hub.resume(self.id, &channels, seen) {
             let (missed, gone, place) = (missed.actions, missed.gone, missed.place);
@@ -674,10 +813,15 @@ impl Client {
 
     fn subscribe(&self, channel: &str, turns: Option<usize>, to: Subscriber) {
         let host = &self.host;
+        if self.only_watches() && Channel::parse(channel).is_some_and(|it| !is_for_viewers(&it)) {
+            return to.refuse(only_for_watching());
+        }
         let Some((part, name)) = part(channel) else {
+            let rights = self.who.rights();
             let state = match Channel::parse(channel) {
                 Some(Channel::Root) => host.root.attach(&host.hub, self.id),
-                Some(Channel::Host) => host.about.attach(&host.hub, self.id),
+                Some(Channel::Host) => host.about.attach(&host.hub, self.id, rights),
+                Some(Channel::Devices) => host.devices.shown.attach(&host.hub, self.id),
                 _ => return to.refuse(no_channel()),
             };
             if let Some((snapshot, place)) = state {
@@ -762,7 +906,7 @@ fn part(channel: &str) -> Option<(Part, &str)> {
     match Channel::parse(channel)? {
         Channel::Session(name) => Some((Part::Session, name)),
         Channel::Chat(name) => Some((Part::Chat, name)),
-        Channel::Root | Channel::Host => None,
+        Channel::Root | Channel::Host | Channel::Devices => None,
     }
 }
 
@@ -773,6 +917,11 @@ fn session_name(uri: &str) -> Result<&str, Fault> {
             "This isn't the URI of a session: {uri}"
         ))),
     }
+}
+
+fn only_for_watching() -> Fault {
+    let message = "This device may only watch. Another one with full control can change that.";
+    Fault::new(ahp::PERMISSION_DENIED, message)
 }
 
 fn no_channel() -> Fault {

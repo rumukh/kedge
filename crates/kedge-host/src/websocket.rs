@@ -30,7 +30,10 @@ use tokio_tungstenite::{
 };
 use uuid::Uuid;
 
-use crate::{connection, host::Host};
+use crate::{
+    connection::{self, Who},
+    host::Host,
+};
 
 const LONGEST_HANDSHAKE: Duration = Duration::from_secs(10);
 
@@ -96,7 +99,8 @@ pub async fn listen(host: Arc<Host>, listener: TcpListener, key: Key) {
             let stream = welcome(stream, &key).await;
             drop(stranger);
             if let Some(stream) = stream {
-                connection::serve(host, connection::over_websocket(stream)).await;
+                let ends = connection::over_websocket(stream);
+                connection::serve(host, ends, Who::Here).await;
             }
         });
     }

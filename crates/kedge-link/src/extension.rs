@@ -6,6 +6,7 @@
 //! | Addition | Why AHP isn't enough |
 //! |---|---|
 //! | [`Identity`] in the results of `initialize` and `reconnect` | Nothing says that a host was restarted, and that the reply it was writing is gone |
+//! | [`Welcome`], in the same place | What a client on another device may do, and where the device can be reached |
 //! | [`Resume`] in the parameters of `reconnect` | A restarted host doesn't know how much of a chat its client wanted. It would send thousands of turns |
 //! | [`DISPATCH`] | `dispatchAction` has no answer. After a lost connection, nobody knows whether a prompt arrived |
 //! | [`USE_MODEL`] | AHP only has a model for each message, so a running agent can't be given another one |
@@ -13,17 +14,21 @@
 //! | [`SessionExtra`] in sessions | Whether the folder is trusted, which model is next, and why a session can't be opened |
 //! | [`CallExtra`] in tool calls | How long a command has been running, and whether it was cancelled or lost |
 //! | [`UsageExtra`] in the usage of turns | What a turn costs |
+//! | Everything in [`devices`](crate::devices) | Pairing other devices, and what they may do |
 
 use std::collections::{BTreeMap, HashMap};
 
 use ahp_types::{
     actions::StateAction,
+    commands::PathStyle,
     common::Uri,
     state::{ContentRef, ModelSelection},
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Map, Value};
 use uuid::Uuid;
+
+use crate::{devices::Rights, remote::address::Address};
 
 /// The key in `_meta` objects.
 pub const META: &str = "kedge";
@@ -46,6 +51,65 @@ pub struct Identity {
     pub version: String,
     /// The number of its process.
     pub process: u32,
+}
+
+/// What a client should know before everything else. It's in the same place as [`Identity`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Welcome {
+    #[serde(flatten)]
+    pub identity: Identity,
+    /// What this client may do. The host refuses everything else.
+    #[serde(default = "all_rights")]
+    pub rights: Rights,
+    /// The home folder of the user there. It's a good place to start when somebody chooses a folder,
+    /// and `~` means this one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub home: Option<Uri>,
+    /// How paths look there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path_style: Option<PathStyle>,
+    /// Only for clients on other devices.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device: Option<AboutDevice>,
+}
+
+/// Hosts that don't say anything about rights don't know any devices either.
+fn all_rights() -> Rights {
+    Rights::Full
+}
+
+impl From<Identity> for Welcome {
+    fn from(identity: Identity) -> Self {
+        Self {
+            identity,
+            rights: all_rights(),
+            home: None,
+            path_style: None,
+            device: None,
+        }
+    }
+}
+
+/// The device that a host is on.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AboutDevice {
+    /// What it calls itself.
+    pub name: String,
+    /// Where it can be reached at the moment.
+    pub addresses: Vec<Address>,
+}
+
+/// A notification for everyone who follows [`HOST`], with [`AddressesChanged`]. The device can be
+/// reached at other addresses now. It's better to know them before the old ones stop working.
+pub const ADDRESSES_CHANGED: &str = "x-kedge/addressesChanged";
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AddressesChanged {
+    /// All of them.
+    pub addresses: Vec<Address>,
 }
 
 /// What the host should know about a client that comes back.
@@ -127,6 +191,16 @@ pub struct HostState {
 }
 
 impl HostState {
+    /// What a device gets that may only watch. With the code, it could sign the host in to an
+    /// account of its choice.
+    pub fn for_viewers(&self) -> Self {
+        let mut state = self.clone();
+        if let SignIn::Waiting { .. } = state.sign_in {
+            state.sign_in = SignIn::SignedOut { problem: None };
+        }
+        state
+    }
+
     pub fn changed(&self) -> StateAction {
         StateAction::Unknown(serde_json::json!({ "type": HOST_CHANGED, "host": self }))
     }

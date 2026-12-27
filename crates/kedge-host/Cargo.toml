@@ -14,6 +14,7 @@ ahp-types.workspace = true
 async-trait.workspace = true
 base64.workspace = true
 futures-util = { workspace = true, features = ["sink"] }
+if-addrs.workspace = true
 jiff.workspace = true
 kedge-core.workspace = true
 kedge-instructions.workspace = true
@@ -23,6 +24,7 @@ kedge-store.workspace = true
 kedge-tools.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+socket2.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-tungstenite.workspace = true

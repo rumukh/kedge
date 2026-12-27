@@ -29,8 +29,11 @@ fn parts(place: &Place, store: &Store) -> Result<Parts, String> {
     let own = [
         "blobs",
         "copilot",
+        "device-key",
+        "devices.json",
         "host.json",
         "index.db",
+        "remote-hosts.json",
         "sessions",
         "settings.json",
         "websocket-key",

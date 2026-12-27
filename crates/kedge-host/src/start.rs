@@ -23,9 +23,12 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    Parts, connection,
+    Parts,
+    connection::{self, Who},
+    devices::Devices,
     host::Host,
     log::Log,
+    network,
     session::Job,
     settings::{Remembered, Settings},
     websocket,
@@ -157,7 +160,18 @@ fn run(
     let remembered = Remembered::open(&place.folder).map_err(Problem::Other)?;
     let stop = CancellationToken::new();
     let work_here = work.handle().clone();
-    let host = Host::new(store, remembered, parts, work_here, stop.clone())?;
+    let devices = Devices::open(&place.folder, work_here.clone(), stop.clone());
+    let devices = devices.map_err(Problem::Other)?;
+    let websocket_port = settings.websocket_port;
+    let host = Host::new(
+        store,
+        settings,
+        remembered,
+        devices,
+        parts,
+        work_here,
+        stop.clone(),
+    )?;
     let host = Arc::new(host);
     let listener = front.block_on(Listener::bind(&place.pipe));
     let listener = listener.map_err(|error| {
@@ -173,7 +187,8 @@ fn run(
             time = ?start.elapsed(),
             "the host is ready"
         );
-        if let Some(port) = settings.websocket_port {
+        tokio::spawn(network::listen(host.clone()));
+        if let Some(port) = websocket_port {
             open_websocket(&host, &place.folder, port).await;
         }
         work.spawn(host.clone().follow_models());
@@ -237,7 +252,7 @@ async fn listen(host: Arc<Host>, mut listener: Listener) {
         match accepted {
             Ok(stream) => {
                 let ends = connection::over_pipe(stream);
-                tokio::spawn(connection::serve(host.clone(), ends));
+                tokio::spawn(connection::serve(host.clone(), ends, Who::Here));
             }
             Err(error) => {
                 tracing::warn!(%error, "couldn't accept a client");

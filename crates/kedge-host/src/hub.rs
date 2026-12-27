@@ -23,6 +23,7 @@ use ahp_types::{
     actions::{ActionOrigin, StateAction},
     common::Uri,
 };
+use kedge_link::devices::Rights;
 use serde::Serialize;
 use serde_json::value::RawValue;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
@@ -76,6 +77,8 @@ struct Logged {
     number: u64,
     channel: Uri,
     frame: Frame,
+    /// What those get who only watch, if that's something else.
+    for_viewers: Option<Frame>,
     /// The client that this was for, if not for everyone.
     only_for: Option<Arc<str>>,
 }
@@ -103,6 +106,7 @@ pub type OldestTurn = Option<String>;
 
 struct Connection {
     client: Arc<str>,
+    rights: Rights,
     outbox: Outbox,
     channels: HashSet<Uri>,
     /// Starts with a place, or is empty. Then everything goes out at once.
@@ -240,10 +244,11 @@ impl Hub {
         self.lock().last
     }
 
-    pub fn connect(&self, outbox: Outbox) -> ConnectionId {
+    pub fn connect(&self, outbox: Outbox, rights: Rights) -> ConnectionId {
         let id = self.new_id();
         let connection = Connection {
             client: "".into(),
+            rights,
             outbox,
             channels: HashSet::new(),
             queue: VecDeque::new(),
@@ -395,8 +400,22 @@ impl Hub {
         let mut inner = self.lock();
         inner.last += 1;
         let frame = rpc::action(channel, &action, inner.last, origin, None);
-        inner.send_to_all(channel, &frame);
-        inner.log(channel, frame, None);
+        inner.send_to_all(channel, &frame, None);
+        inner.log(channel, frame, None, None);
+    }
+
+    /// The same if those who only watch get to see something else.
+    pub fn publish_for(&self, channel: &str, action: &StateAction, for_viewers: &StateAction) {
+        if !self.lock().is_remembered(channel) {
+            return;
+        }
+        let [action, for_viewers] = [action, for_viewers].map(rpc::json_of);
+        let mut inner = self.lock();
+        inner.last += 1;
+        let frame = |action| rpc::action(channel, action, inner.last, None, None);
+        let (frame, for_viewers) = (frame(&action), frame(&for_viewers));
+        inner.send_to_all(channel, &frame, Some(&for_viewers));
+        inner.log(channel, frame, Some(for_viewers), None);
     }
 
     /// Tells a client that its action hasn't changed anything, and why. It gets this again if it
@@ -418,7 +437,7 @@ impl Hub {
     /// don't get it later.
     pub fn notify(&self, channel: &str, method: &str, params: &impl Serialize) {
         let frame = rpc::notification(method, params);
-        self.lock().send_to_all(channel, &frame);
+        self.lock().send_to_all(channel, &frame, None);
     }
 
     /// Subscribes a client that was away, if the log says everything it has missed in these
@@ -450,7 +469,12 @@ impl Hub {
                     .is_none_or(|client| *client == connection.client)
         };
         let actions = inner.log.iter().filter(is_missing);
-        let actions = actions.map(|logged| logged.frame.clone()).collect();
+        let actions = actions.map(|logged| {
+            let for_viewers = logged.for_viewers.as_ref();
+            let frame = for_viewers.filter(|_| connection.rights == Rights::ViewOnly);
+            frame.unwrap_or(&logged.frame).clone()
+        });
+        let actions = actions.collect();
         let place = self.place(&mut inner, id)?;
         for channel in live {
             inner.join(id, &channel);
@@ -562,7 +586,7 @@ impl Inner {
         let frame = rpc::action(channel, action, self.last, origin, reason);
         connection.send(frame.clone());
         let client = connection.client.clone();
-        self.log(channel, frame, Some(client));
+        self.log(channel, frame, None, Some(client));
     }
 
     fn oldest_turn(&mut self, id: ConnectionId, channel: &str) -> Option<&mut Oldest> {
@@ -636,11 +660,12 @@ impl Inner {
         }
     }
 
-    fn send_to_all(&mut self, channel: &str, frame: &Frame) {
+    fn send_to_all(&mut self, channel: &str, frame: &Frame, for_viewers: Option<&Frame>) {
         let subscribers = self.channels.get(channel).map(|it| &it.subscribers);
         for id in subscribers.into_iter().flatten() {
             if let Some(connection) = self.connections.get_mut(id) {
-                connection.send(frame.clone());
+                let for_viewers = for_viewers.filter(|_| connection.rights == Rights::ViewOnly);
+                connection.send(for_viewers.unwrap_or(frame).clone());
             }
         }
     }
@@ -658,12 +683,19 @@ impl Inner {
         true
     }
 
-    fn log(&mut self, channel: &str, frame: Frame, only_for: Option<Arc<str>>) {
+    fn log(
+        &mut self,
+        channel: &str,
+        frame: Frame,
+        for_viewers: Option<Frame>,
+        only_for: Option<Arc<str>>,
+    ) {
         self.log_size += frame.len();
         self.log.push_back(Logged {
             number: self.last,
             channel: channel.to_owned(),
             frame,
+            for_viewers,
             only_for,
         });
         while (self.log.len() > LONGEST_LOG || self.log_size > LARGEST_LOG)
@@ -751,7 +783,7 @@ mod tests {
 
     fn connect(hub: &Hub, client: &str) -> (ConnectionId, Outgoing) {
         let (outbox, outgoing) = outbox(CancellationToken::new());
-        let id = hub.connect(outbox);
+        let id = hub.connect(outbox, Rights::Full);
         hub.introduce(id, client);
         (id, outgoing)
     }
@@ -948,7 +980,7 @@ mod tests {
         let hub = new_hub(0);
         let (outbox, mut outgoing) = outbox(CancellationToken::new());
         let size = outbox.size.clone();
-        let id = hub.connect(outbox);
+        let id = hub.connect(outbox, Rights::Full);
         let frame = state(1);
         hub.send(id, frame.clone());
         let place = hub.attach(id, "x").unwrap();

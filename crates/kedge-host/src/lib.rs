@@ -7,6 +7,7 @@
 //! - [`session`]: one thread for each open session, with its agent. [`sessions`] knows them all.
 //! - [`shared`]: the channels that belong to no session.
 //! - [`hub`]: who gets which message, in which order, and what a client has missed.
+//! - [`devices`]: the other devices that may connect, and [`network`]: how they get in.
 //!
 //! [`show`] and [`prompts`] translate between Kedge's agent and AHP.
 //!
@@ -17,12 +18,14 @@ mod catalogue;
 mod connection;
 mod content;
 mod customizations;
+mod devices;
 mod history;
 mod host;
 mod hub;
 mod log;
 mod models;
 mod names;
+mod network;
 mod program;
 mod prompts;
 mod rpc;

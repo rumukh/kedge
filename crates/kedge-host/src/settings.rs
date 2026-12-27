@@ -3,6 +3,7 @@
 use std::{
     fs, io,
     io::Write,
+    net::IpAddr,
     path::{Path, PathBuf},
     sync::{Mutex, MutexGuard, PoisonError},
     thread,
@@ -24,6 +25,13 @@ const LONGEST_BUSY: Duration = Duration::from_secs(5);
 pub struct Settings {
     /// The port of the WebSocket for other AHP clients. Without it, there's none.
     pub websocket_port: Option<u16>,
+    /// The port for other devices, if it isn't the usual one.
+    pub network_port: Option<u16>,
+    /// The only address of this computer at which other devices can reach it. Without it, it's all
+    /// of them.
+    pub network_address: Option<IpAddr>,
+    /// Whether devices may also connect from outside of private networks.
+    pub network_public: bool,
     // `administrator` is there as well, but `Place::check` reads it before there's a log.
 }
 
