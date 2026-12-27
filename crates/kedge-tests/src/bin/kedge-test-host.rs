@@ -4,7 +4,7 @@ use std::{fs, process::ExitCode, sync::Arc};
 
 use kedge_host::Parts;
 use kedge_instructions::UserFolders;
-use kedge_tests::{FakeAccount, hosts, script::ScriptedModel, tools};
+use kedge_tests::{COPILOT, FakeAccount, hosts, script::ScriptedModel, tools};
 
 fn main() -> ExitCode {
     kedge_host::main_with(|place, _| {
@@ -27,6 +27,7 @@ fn main() -> ExitCode {
                 copilot: None,
                 shared: None,
             },
+            copilot: std::env::var_os(COPILOT).map(Into::into),
             protect: Box::new(|_| {}),
             // On the thread of a session, just before it asks the model.
             warm_up: Box::new(move || {

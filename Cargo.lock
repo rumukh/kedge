@@ -4167,6 +4167,7 @@ dependencies = [
  "futures-util",
  "jiff 0.2.46",
  "kedge-core",
+ "kedge-import",
  "kedge-instructions",
  "kedge-link",
  "kedge-models",
@@ -4272,6 +4273,7 @@ version = "0.0.0"
 dependencies = [
  "ahp-types",
  "async-trait",
+ "base64",
  "futures-util",
  "kedge-cli",
  "kedge-core",
@@ -4283,6 +4285,7 @@ dependencies = [
  "rustix",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "tokio",
  "uuid",

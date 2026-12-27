@@ -10,26 +10,32 @@ use crate::{
     history::{self, Limit},
     host::Host,
     hub::ConnectionId,
-    names::{self, Channel},
+    names,
     rpc::Fault,
     session::summary,
 };
 
 /// Answers AHP's `listSessions`. Blocks.
+///
+/// Most clients want to hear about everything that changes after the list. So they have to keep a
+/// place for the answer before they call this.
 pub fn list(host: &Host, params: &ListSessionsParams) -> Result<ListSessionsResult, Fault> {
     let after = params.cursor.as_deref().map(|cursor| {
         let place = cursor.split_once(' ');
         place.ok_or_else(|| Fault::invalid("This cursor isn't from here."))
     });
     let after = after.transpose()?;
-    // First these. A session that's closed in between is in the store's list then.
+    // In this order. A session that's imported or closed in between is in the store's list then.
+    let mut found = host.imports.summaries();
     let open = host.sessions.summaries();
     let listed = host.store.list()?;
     let items = listed.iter().map(|listed| {
+        found.remove(&listed.info.id);
         let open = open.get(&listed.info.id).cloned();
         open.unwrap_or_else(|| summary::listed(listed))
     });
     let mut items: Vec<SessionSummary> = items.collect();
+    items.extend(found.into_values());
     items.sort_by(|a, b| place(b).cmp(&place(a)));
     if let Some(after) = after {
         items.retain(|summary| place(summary) < after);
@@ -62,13 +68,10 @@ pub fn load_turns(
     params: &FetchTurnsParams,
 ) -> Result<FetchTurnsResult, Fault> {
     let channel = &params.channel;
-    let Some(Channel::Chat(name)) = Channel::parse(channel) else {
-        return Err(Fault::invalid(format!(
-            "This isn't the URI of a chat: {channel}"
-        )));
-    };
-    let id = names::session_id(name);
-    let reader = host.store.read(id)?;
+    let talk = names::talk(channel);
+    let talk =
+        talk.ok_or_else(|| Fault::invalid(format!("This isn't the URI of a chat: {channel}")))?;
+    let reader = talk.read(&host.store)?;
     let known = host.hub.oldest_turn(connection, channel);
     let oldest = known.as_ref().map(|known| known.turn.as_ref());
     let has_changed = || {
@@ -95,7 +98,7 @@ pub fn load_turns(
             return Err(Fault::invalid(message));
         }
     };
-    let page = history::page(&reader, id, before, Limit::PAGE)?;
+    let page = history::page(&reader, talk, Some(before), Limit::PAGE)?;
     let Some(oldest) = page.turns.first().map(|turn| turn.id.clone()) else {
         return match params.cursor {
             // There's always something behind the ones we give out.
@@ -103,7 +106,7 @@ pub fn load_turns(
             None => Ok(FetchTurnsResult {}),
         };
     };
-    let cursor = page.has_older.then(|| history::cursor(&oldest));
+    let cursor = page.cursor();
     let loaded = StateAction::ChatTurnsLoaded(ChatTurnsLoadedAction {
         turns: page.turns,
         turns_next_cursor: cursor,

@@ -119,6 +119,8 @@ enum WishKind {
     Stop,
     Resume,
     Model,
+    /// To another folder.
+    Move,
     /// The first waiting prompt, to get a stopped session going.
     Start,
     /// The same prompt again, as if the answer had got lost.
@@ -192,6 +194,7 @@ impl<D: Disk> World<D> {
                 WishKind::Stop,
                 WishKind::Resume,
                 WishKind::Model,
+                WishKind::Move,
                 WishKind::Start,
                 WishKind::SendAgain,
             ]);
@@ -662,6 +665,11 @@ impl<D: Disk> World<D> {
         let input = self.wishes[number].input.clone().unwrap();
         let prompt = match &input {
             Input::Prompt(prompt) => Some(prompt.id),
+            // The host sees that the session is there already.
+            Input::Moved { to, .. } if self.checks.has_moved(to) => {
+                self.wishes[number].is_answered = true;
+                return;
+            }
             _ => None,
         };
         let answer = self.deliver(input);
@@ -734,6 +742,10 @@ impl<D: Disk> World<D> {
                 Input::Resume { turn: turn.head.id }
             }
             WishKind::Model => Input::UseModel(model_choice(self.rng.below(3))),
+            WishKind::Move => Input::Moved {
+                from: "/old".into(),
+                to: format!("/new-{number}").into(),
+            },
             WishKind::Start => Input::StartPrompt(waiting.first()?.id),
             WishKind::SendAgain => Input::Prompt(waiting.first()?.clone()),
         })

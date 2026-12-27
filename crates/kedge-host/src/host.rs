@@ -32,11 +32,12 @@ use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use crate::{
     Parts, Protect, WarmUp,
     hub::Hub,
+    imports::Imports,
     models,
     rpc::Fault,
     session::Job,
     sessions::Sessions,
-    settings::{Memory, Remembered},
+    settings::{Memory, Remembered, Settings},
     shared::{About, Root},
     sign_in::{Account, SignedIn, User},
 };
@@ -53,6 +54,7 @@ pub struct Host {
     pub identity: Identity,
     pub hub: Arc<Hub>,
     pub store: Store,
+    pub imports: Imports,
     pub remembered: Remembered,
     pub root: Root,
     pub about: About,
@@ -93,15 +95,24 @@ struct ModelsWanted {
 }
 
 impl Host {
+    /// `folder` is where Kedge keeps everything.
     pub fn new(
+        folder: &Path,
+        settings: &Settings,
         store: Store,
         remembered: Remembered,
         parts: Parts,
-        work: Handle,
-        stop: CancellationToken,
+        (work, stop): (Handle, CancellationToken),
     ) -> Result<Self, kedge_store::StoreError> {
         let sessions = store.list()?.len();
         let memory = remembered.get();
+        let imports = Imports::new(
+            &store,
+            folder,
+            parts.copilot.as_deref(),
+            settings.import_in_background,
+            &memory.models,
+        );
         let identity = Identity {
             instance: uuid::Uuid::new_v4(),
             version: env!("CARGO_PKG_VERSION").into(),
@@ -118,10 +129,12 @@ impl Host {
                 trusted_folders: show_folders(&memory.trusted_folders),
                 model: next_model(&memory).as_ref().map(models::selection),
                 preparing: preparing(&memory, parts.first_use),
+                importing: None,
             }),
             identity,
             hub: Arc::new(Hub::new(first, stop.clone())),
             store,
+            imports,
             remembered,
             models: parts.models,
             tools: Tools::new(parts.tools),
@@ -266,8 +279,11 @@ impl Host {
                         let change = |memory: &mut Memory| memory.models.clone_from(&models);
                         let saved = host.remembered.change(change);
                         host.root.set_models(&host.hub, &models);
+                        host.imports.set_models(&models);
                         saved?;
                         host.show_memory();
+                        // One of them may have a model that doesn't exist any more.
+                        host.sessions.tell_all(|| Job::ModelsChanged);
                         Ok::<(), std::io::Error>(())
                     });
                     if let Ok(Err(error)) = saved.await {

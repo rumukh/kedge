@@ -1,5 +1,7 @@
 //! What clients do to a session.
 
+use std::path::Path;
+
 use ahp_types::{
     actions::{
         ActionOrigin, ChatPendingMessageRemovedAction, ChatToolCallConfirmedAction,
@@ -14,6 +16,7 @@ use kedge_core::{
     agent::{Decision, Delivery, Input, Prompt, Refusal, Taken},
     id::{ExecutionId, PromptId},
 };
+use kedge_link::files;
 use kedge_store::StoreError;
 use uuid::Uuid;
 
@@ -133,7 +136,7 @@ impl Open {
             }
             StateAction::SessionDefaultChatChanged(change) => {
                 if change.default_chat.as_ref() != Some(&self.chat_uri) {
-                    let message = "A session has only one chat in Kedge.";
+                    let message = "A session has only one chat that takes prompts.";
                     return Err(Fault::invalid(message).into());
                 }
                 self.tell_session(action.clone());
@@ -151,6 +154,11 @@ impl Open {
                     return Err(Fault::invalid(message).into());
                 }
                 let prompt = names::prompt_id(&new.turn_id);
+                let mut waiting = self.agent.agent().waiting().iter();
+                let waiting = waiting.find(|waiting| waiting.id == prompt);
+                if waiting.is_some_and(|waiting| waiting.model.is_none()) {
+                    self.need_model()?;
+                }
                 return self.pass_on(Input::StartPrompt(prompt));
             }
             StateAction::ChatTurnStarted(new) => {
@@ -185,6 +193,7 @@ impl Open {
                 if self.was_resumed(&resume.turn_id) {
                     return Ok(Accepted::Already);
                 }
+                self.need_model()?;
                 let turn = names::prompt_id(&resume.turn_id);
                 return self.pass_on(Input::Resume { turn });
             }
@@ -239,7 +248,7 @@ impl Open {
     // Prompts.
 
     fn read_prompt(
-        &self,
+        &mut self,
         name: &str,
         message: &Message,
         delivery: Delivery,
@@ -247,13 +256,34 @@ impl Open {
         let known = self.host.remembered.get().models;
         let model = message.model.as_ref();
         let model = model.map(|model| models::choose(model, &known)).transpose();
+        let is_known = |open: &Self| open.has_prompt(names::prompt_id(name));
         let model = match model {
             // It came before, when there still was this model. So that's no reason to refuse it.
-            Err(_) if self.has_prompt(names::prompt_id(name)) => None,
+            Err(_) if is_known(self) => None,
             model => model?,
         };
+        if model.is_none() && !(self.is_model_missing() && is_known(self)) {
+            self.need_model()?;
+        }
         let blobs = self.host.store.blobs();
         prompts::read(name, message, delivery, model, &*blobs)
+    }
+
+    /// Whatever comes next is for the model of this session. That one may not exist any more, or
+    /// the agent may not know what it can do.
+    fn need_model(&mut self) -> Result<(), Fault> {
+        if self.is_model_missing() {
+            let model = &self.agent.agent().model().model;
+            return Err(Fault::invalid(match model.as_str() {
+                "" => "This session has no model yet. Choose one first.".into(),
+                model => format!(
+                    "The model of this session, \"{model}\", doesn't exist any more. Choose \
+                     another one first."
+                ),
+            }));
+        }
+        self.refresh_model();
+        Ok(())
     }
 
     fn has_prompt(&self, id: PromptId) -> bool {
@@ -283,6 +313,19 @@ impl Open {
             self.prefer(choice);
         }
         Ok(accepted)
+    }
+
+    // The folder.
+
+    pub fn move_to(&mut self, folder: &Path) -> Result<Accepted, Trouble> {
+        let folder = files::real_path(folder)
+            .ok()
+            .filter(|folder| folder.is_dir())
+            .ok_or_else(|| Fault::invalid(format!("There's no folder {}.", folder.display())))?;
+        if self.agent.info().folder == folder {
+            return Ok(Accepted::Already);
+        }
+        self.enter(folder)
     }
 
     // Questions.

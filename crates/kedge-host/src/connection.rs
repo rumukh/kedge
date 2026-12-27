@@ -7,6 +7,7 @@ use std::{
     borrow::Cow,
     collections::{HashMap, HashSet},
     io,
+    path::PathBuf,
     sync::Arc,
     time::Duration,
 };
@@ -29,7 +30,9 @@ use futures_util::{
 };
 use kedge_core::id::SessionId;
 use kedge_link::{
-    extension::{self, Dispatched, Resume, StartSignIn, TrustFolder, UseModel},
+    extension::{
+        self, Dispatched, ImportSessions, MoveSession, Resume, StartSignIn, TrustFolder, UseModel,
+    },
     files,
     pipe::{LONGEST_REQUEST, Lines, Stream},
 };
@@ -50,7 +53,8 @@ use tokio_tungstenite::{
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    catalogue, content,
+    branches, catalogue,
+    content::{self, Content},
     host::Host,
     hub::{ConnectionId, Outbox, Outgoing, Place, Reply, outbox},
     models::{self, PROVIDER},
@@ -358,10 +362,14 @@ impl Client {
             }
             "listSessions" => {
                 let params: ListSessionsParams = rpc::params(params)?;
-                // What changes from now on arrives after the list.
-                let place = host.hub.keep_place(connection);
-                if let (Some(reply), Some(place)) = (reply.take(), place) {
+                if let Some(reply) = reply.take() {
                     self.host.work.spawn_blocking(move || {
+                        // Right after the start, it's worth a moment. Nothing else has to wait.
+                        host.imports.wait_for_first_look();
+                        // What changes from now on arrives after the list.
+                        let Some(place) = host.hub.keep_place(connection) else {
+                            return;
+                        };
                         let list = catalogue::list(&host, &params);
                         if let Some(answer) = reply.into_frame(list) {
                             place.fill(answer);
@@ -371,18 +379,23 @@ impl Client {
             }
             "fetchTurns" => {
                 let params: FetchTurnsParams = rpc::params(params)?;
-                answer_later(&self.host, reply, move || {
+                let session = names::talk(&params.channel).map(|talk| talk.session);
+                answer_when_here(&self.host, session, reply, move || {
                     catalogue::load_turns(&host, connection, &params)
                 });
             }
             "resourceRead" => {
                 let params: ResourceReadParams = rpc::params(params)?;
-                answer_later(&self.host, reply, move || {
-                    content::read(&host.store, &params)
+                let session = Content::parse(&params.uri).and_then(|content| content.session());
+                answer_when_here(&self.host, session, reply, move || {
+                    content::read(&host, &params)
                 });
             }
             extension::DISPATCH => {
                 let params = rpc::action_params(params)?;
+                if let Some(Channel::Branch(..)) = Channel::parse(&params.channel) {
+                    return Err(Fault::invalid("This chat can only be read."));
+                }
                 let (part, name) = part(&params.channel).ok_or_else(no_channel)?;
                 if let Some(reply) = reply.take() {
                     self.act(part, name, &params, Answer::Reply(reply));
@@ -404,6 +417,21 @@ impl Client {
                     }),
                     _ => return Err(no_channel()),
                 }
+            }
+            extension::MOVE_SESSION => {
+                let params: MoveSession = rpc::params(params)?;
+                let session = names::session_id(session_name(&params.channel)?);
+                let folder = folder(&params.folder)?;
+                if let Some(reply) = reply.take() {
+                    let job = Job::MoveTo(folder, reply);
+                    host.sessions.send(&host, session, job);
+                }
+            }
+            extension::IMPORT => {
+                let params: ImportSessions = rpc::params(params)?;
+                answer_later(&self.host, reply, move || {
+                    host.imports.import_now(&host, params.all)
+                });
             }
             extension::SIGN_IN => {
                 let params: StartSignIn = rpc::params(params)?;
@@ -622,6 +650,8 @@ impl Client {
         }
         self.host.hub.introduce(self.id, &client);
         self.name = Some(client);
+        // While nobody was here, other programs may have got new sessions.
+        self.host.imports.look_again();
         Ok(())
     }
 
@@ -678,6 +708,14 @@ impl Client {
             let state = match Channel::parse(channel) {
                 Some(Channel::Root) => host.root.attach(&host.hub, self.id),
                 Some(Channel::Host) => host.about.attach(&host.hub, self.id),
+                Some(Channel::Branch(name, branch)) => {
+                    let (here, connection) = (host.clone(), self.id);
+                    let session = names::session_id(name);
+                    let name = name.to_owned();
+                    return when_here(host, Some(session), move || {
+                        branches::subscribe(&here, connection, (&name, branch), turns, to);
+                    });
+                }
                 _ => return to.refuse(no_channel()),
             };
             if let Some((snapshot, place)) = state {
@@ -730,13 +768,8 @@ impl Client {
             let message = format!("The only provider here is \"{PROVIDER}\".");
             return Err(Fault::new(ahp::PROVIDER_NOT_FOUND, message));
         }
-        let folder = params.working_directories.iter().flatten().next();
-        let folder = folder.map(|uri| {
-            files::path(uri).ok_or_else(|| {
-                Fault::invalid(format!("This isn't a folder on this computer: {uri}"))
-            })
-        });
-        let folder = folder.transpose()?;
+        let uri = params.working_directories.iter().flatten().next();
+        let folder = uri.map(|uri| folder(uri)).transpose()?;
         let session = names::session_id(&name);
         if let Some(client) = &params.active_client {
             if self.name.as_ref() != Some(&client.client_id) {
@@ -762,8 +795,13 @@ fn part(channel: &str) -> Option<(Part, &str)> {
     match Channel::parse(channel)? {
         Channel::Session(name) => Some((Part::Session, name)),
         Channel::Chat(name) => Some((Part::Chat, name)),
-        Channel::Root | Channel::Host => None,
+        Channel::Root | Channel::Host | Channel::Branch(..) => None,
     }
+}
+
+fn folder(uri: &str) -> Result<PathBuf, Fault> {
+    let path = files::path(uri);
+    path.ok_or_else(|| Fault::invalid(format!("This isn't a folder on this computer: {uri}")))
 }
 
 fn session_name(uri: &str) -> Result<&str, Fault> {
@@ -793,6 +831,33 @@ fn answer_later<R: Serialize>(
 ) {
     if let Some(reply) = reply.take() {
         host.work.spawn_blocking(move || reply.send(answer()));
+    }
+}
+
+/// The same for something that needs all of this session. If it's just being imported, that comes
+/// first.
+fn answer_when_here<R: Serialize>(
+    host: &Arc<Host>,
+    session: Option<SessionId>,
+    reply: &mut Option<Reply>,
+    answer: impl FnOnce() -> Result<R, Fault> + Send + 'static,
+) {
+    if let Some(reply) = reply.take() {
+        let work = host.work.clone();
+        when_here(host, session, move || {
+            work.spawn_blocking(move || reply.send(answer()));
+        });
+    }
+}
+
+/// Does this as soon as the session is here. It mustn't block.
+fn when_here(host: &Arc<Host>, session: Option<SessionId>, work: impl FnOnce() + Send + 'static) {
+    match session.filter(|session| host.imports.is_coming(*session)) {
+        Some(session) => {
+            let sessions = &host.sessions;
+            sessions.send(host, session, Job::Then(Box::new(work)));
+        }
+        None => work(),
     }
 }
 

@@ -131,8 +131,10 @@ pub(crate) struct Talk {
 pub(crate) struct About {
     pub id: SessionId,
     pub title: String,
-    /// The call that started it.
+    /// The call that started it, and the sub-agent that has made it, if it wasn't the main one.
     pub call: Option<ExecutionId>,
+    #[serde(default)]
+    pub caller: Option<SessionId>,
     pub created: Timestamp,
     /// What it was told to do. Older versions of Copilot only have that in the call.
     #[serde(default)]
@@ -326,12 +328,15 @@ impl<'a> Converter<'a> {
             return;
         };
         let call = started.tool_call_id.and_then(|call| self.find_call(&call));
-        let (call, task) = call.map(|call| (call.id, call.task.clone())).unzip();
+        let call = call.map(|(call, caller)| (call.id, call.task.clone(), caller));
         self.know_agent(&agent, event.at);
         let talk = self.state.agents.entry(agent).or_default();
         if let Some(about) = &mut talk.about {
-            about.call = call.or(about.call);
-            about.task = task.flatten().or(about.task.take());
+            if let Some((call, task, caller)) = call {
+                about.call = Some(call);
+                about.caller = caller;
+                about.task = task.or(about.task.take());
+            }
             let names = [
                 started.agent_description,
                 started.agent_display_name,
@@ -355,19 +360,24 @@ impl<'a> Converter<'a> {
         let about = About {
             id: SessionId(self.names.id(at, "agent", agent)),
             title: words::AGENT.into(),
-            call: call.map(|call| call.id),
+            call: call.map(|(call, _)| call.id),
+            caller: call.and_then(|(_, caller)| caller),
             created: at,
-            task: call.and_then(|call| call.task.clone()),
+            task: call.and_then(|(call, _)| call.task.clone()),
         };
         let talk = self.state.agents.entry(agent.to_owned()).or_default();
         talk.about = Some(about);
         self.state.totals.agents += 1;
     }
 
-    fn find_call(&self, call: &str) -> Option<&Call> {
+    /// The call, and the sub-agent that has made it.
+    fn find_call(&self, call: &str) -> Option<(&Call, Option<SessionId>)> {
         let talks = [&self.state.main].into_iter();
         let mut talks = talks.chain(self.state.agents.values());
-        talks.find_map(|talk| talk.calls.get(call))
+        talks.find_map(|talk| {
+            let caller = talk.about.as_ref().map(|about| about.id);
+            Some((talk.calls.get(call)?, caller))
+        })
     }
 
     fn take_asset(

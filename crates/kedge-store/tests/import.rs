@@ -293,7 +293,7 @@ fn branches_belong_to_their_session() {
     let store = open(folder.path());
     first_import(&store);
     let call = Some(ExecutionId(Uuid::from_u128(1)));
-    let agent = branch(10, Origin::Agent { call });
+    let agent = branch(10, Origin::Agent { call, caller: None });
 
     let import = store.import(SESSION).unwrap();
     assert!(import.branch(agent.id).unwrap().is_none());
@@ -307,7 +307,13 @@ fn branches_belong_to_their_session() {
     let state = json!("x");
     recording.finish(&info(agent.id, "Agent"), &state).unwrap();
     let session = go_on(&import);
-    let unknown = branch(10, Origin::Agent { call: None });
+    let unknown = branch(
+        10,
+        Origin::Agent {
+            call: None,
+            caller: None,
+        },
+    );
     session.add_branch(&unknown).unwrap();
     session.add_branch(&agent).unwrap();
     session.finish(&info(SESSION, "A"), &json!(2)).unwrap();
@@ -333,7 +339,13 @@ fn a_session_is_replaced_while_someone_reads_it() {
     let folder = temporary_folder();
     let store = open(folder.path());
     first_import(&store);
-    let agent = branch(10, Origin::Agent { call: None });
+    let agent = branch(
+        10,
+        Origin::Agent {
+            call: None,
+            caller: None,
+        },
+    );
     let write_agent = |import: &Import, number| {
         let mut recording = import.new_branch(agent.id).unwrap();
         recording.add(&turn(number)).unwrap();

@@ -4,10 +4,12 @@ use kedge_core::{
     agent::{CallEnded, Entry, Turn, TurnHead},
     id::{ExecutionId, PromptId},
 };
+use serde_json::Value;
 
 use crate::{
-    Branch, SessionInfo, StoreError,
+    Branch, SessionInfo, Since, StoreError,
     file::{SessionFile, read_branches, read_call, read_heads, read_info, read_turn},
+    import::since,
 };
 
 /// Shows what a session contains, also while it's running. It has its own connection, so it
@@ -48,6 +50,19 @@ impl Reader {
     /// [`Store::branch`](crate::Store::branch) opens them.
     pub fn branches(&self) -> Result<Vec<Branch>, StoreError> {
         read_branches(self.0.db())
+    }
+
+    /// What the last import has left for the next one, see [`Recording::state`]. `None` if the
+    /// session wasn't imported.
+    ///
+    /// [`Recording::state`]: crate::Recording::state
+    pub fn import_state(&self) -> Result<Option<Value>, StoreError> {
+        self.0.import_state()
+    }
+
+    /// The same as [`Recording::since`](crate::Recording::since).
+    pub fn since(&self, last: i64) -> Result<Since, StoreError> {
+        since(&self.0, last)
     }
 
     /// All records from this one on, complete. The first one is number 1.

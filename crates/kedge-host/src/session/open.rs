@@ -13,20 +13,21 @@ use std::{
 use ahp::reducers::{ReduceOutcome, apply_action_to_chat, apply_action_to_session};
 use ahp_types::{
     actions::{
-        ActionOrigin, ChatActivityChangedAction, ChatToolCallContentChangedAction,
+        ActionOrigin, ChatActivityChangedAction, ChatIsReadChangedAction,
+        ChatToolCallContentChangedAction, ChatTruncatedAction, ChatTurnsLoadedAction,
         PartialChatSummary, SessionActivityChangedAction, SessionChatAddedAction,
-        SessionChatUpdatedAction, SessionCustomizationsChangedAction,
+        SessionChatRemovedAction, SessionChatUpdatedAction, SessionCustomizationsChangedAction,
         SessionInputNeededRemovedAction, SessionInputNeededSetAction,
         SessionIsArchivedChangedAction, SessionIsReadChangedAction, SessionMetaChangedAction,
-        SessionTitleChangedAction, StateAction,
+        SessionTitleChangedAction, SessionWorkingDirectoryReplacedAction, StateAction,
     },
     common::{ROOT_RESOURCE_URI, Uri},
     notifications::SessionSummaryChangedParams,
     state::{
-        ChatState, ChatSummary, Customization, PendingMessageKind, ResponsePart,
-        SessionInputRequest, SessionLifecycle, SessionState, SessionStatus, SessionSummary,
-        SessionToolConfirmationRequest, ToolCallConfirmationState, ToolCallState,
-        ToolResultContent, ToolResultTextContent,
+        ChatState, Customization, PendingMessageKind, ResponsePart, SessionInputRequest,
+        SessionState, SessionStatus, SessionSummary, SessionToolConfirmationRequest,
+        ToolCallConfirmationState, ToolCallState, ToolResultContent, ToolResultTextContent,
+        TurnState,
     },
 };
 use kedge_core::{
@@ -39,6 +40,7 @@ use kedge_core::{
     time::Timestamp,
     tool::Workplace,
 };
+use kedge_import::Source;
 use kedge_link::{
     extension::{self, SessionExtra},
     files,
@@ -48,15 +50,15 @@ use kedge_store::{Session, StoreError};
 use super::{
     Answer, Job,
     carry_out::{Accepted, Part, Trouble},
-    summary::{self, CHAT_TITLE, Marks},
+    coming::View,
+    summary::{self, CHAT_TITLE, Marks, chat_summary},
     work::{self, Asking, Running},
 };
 use crate::{
-    customizations,
+    branches, customizations, history,
     host::Host,
     hub::ConnectionId,
-    models::{self, PROVIDER},
-    names, prompts,
+    models, names, prompts,
     rpc::Fault,
     sessions::Inbox,
     show::{self, Show},
@@ -96,6 +98,10 @@ pub struct Open {
     pub marks: Marks,
     /// When to save the marks. `None` if they haven't changed.
     marks_due: Option<Instant>,
+    /// If another program has recorded it.
+    source: Option<Source>,
+    /// Why the last import didn't bring what's new.
+    pub import_problem: Option<String>,
     /// The action of a client that is being carried out. What follows from it says so.
     pub echo: Option<Asked>,
     /// The same for a wish to stop, which takes longer.
@@ -107,6 +113,7 @@ pub struct Open {
     pub clients: HashMap<String, ConnectionId>,
     /// The folder without links, for asking whether it's trusted.
     folder: PathBuf,
+    is_folder_missing: bool,
     /// Somebody should look at the instructions and skills again when there's time.
     pub has_old_instructions: bool,
     /// The model with which the newest turn has started.
@@ -155,16 +162,22 @@ impl Open {
         let info = agent.info();
         let id = info.id;
         let marks = Marks::of(info);
+        let source = Source::of(info);
         let name = summary::name(info, &marks);
         let running = agent.running_turn()?;
+        let reader = host.store.read(id)?;
         let newest = match running {
             Some(_) => None,
             None => {
-                let reader = host.store.read(id)?;
                 let head = reader.heads(None, 1)?.pop();
                 head.map(|head| reader.turn(head.id)).transpose()?.flatten()
             }
         };
+        let branches = match source {
+            Some(_) => reader.branches()?,
+            None => Vec::new(),
+        };
+        drop(reader);
         let head = running.as_ref().or(newest.as_ref()).map(|turn| &turn.head);
         let model = head.map(|head| head.model.clone()).unwrap_or_default();
         let changed = head.map_or(info.created, |head| {
@@ -176,53 +189,28 @@ impl Open {
         let steering = waiting.iter().rev();
         let mut steering = steering.filter(|it| it.kind == Some(PendingMessageKind::Steering));
 
+        let status = agent.agent().status();
+        let status = summary::status(status, marks.chat_read, marks.chat_archived);
+        let chat_uri = names::chat_uri(&name);
         let chat = ChatState {
-            resource: names::chat_uri(&name),
-            title: CHAT_TITLE.into(),
-            status: summary::status(agent.agent().status(), marks.chat_read, marks.chat_archived),
-            activity: None,
-            modified_at: names::time(changed),
-            changes: None,
-            origin: None,
-            movable: None,
-            interactivity: None,
-            provider: None,
-            working_directories: None,
-            changesets: None,
-            background_work: None,
-            canvases: None,
-            config: None,
-            turns: newest.iter().map(|turn| show::turn(id, turn)).collect(),
-            turns_next_cursor: None,
-            active_turn: running.as_ref().map(|turn| show::active_turn(id, turn)),
+            turns: newest
+                .iter()
+                .map(|turn| show::turn(id.into(), turn))
+                .collect(),
+            active_turn: running
+                .as_ref()
+                .map(|turn| show::active_turn(id.into(), turn)),
             steering_message: steering.next().cloned(),
             queued_messages: Some(waiting).filter(|waiting| !waiting.is_empty()),
             draft: marks.draft.clone(),
-            meta: None,
+            ..summary::chat(chat_uri, CHAT_TITLE, status, names::time(changed))
         };
         let folder = files::real_path(&info.folder).unwrap_or_else(|_| info.folder.clone());
-        let summary = summary::summary(info, &marks, None);
-        let state = SessionState {
-            provider: PROVIDER.into(),
-            title: summary.title.clone(),
-            status: summary.status,
-            activity: None,
-            origin: None,
-            project: summary.project.clone(),
-            working_directories: summary.working_directories.clone(),
-            annotations: None,
-            lifecycle: SessionLifecycle::Ready,
-            creation_error: None,
-            server_tools: None,
-            active_clients: Vec::new(),
-            chats: vec![chat_summary(&chat)],
-            default_chat: Some(chat.resource.clone()),
-            config: None,
-            customizations: None,
-            changesets: None,
-            input_needed: None,
-            meta: None,
-        };
+        let summary = summary::summary(info, &marks, source.as_ref(), None);
+        let branches = branches.iter().map(|branch| branches::show(&name, branch));
+        let chats = [chat_summary(&chat)].into_iter();
+        let chats = chats.chain(branches.map(|branch| chat_summary(&branch)));
+        let state = summary::state(&summary, chats.collect());
         let mut open = Self {
             id,
             session_uri: names::session_uri(&name),
@@ -232,12 +220,15 @@ impl Open {
             summary,
             marks,
             marks_due: None,
+            source,
+            import_problem: None,
             echo: None,
             stopping: None,
             late: Vec::new(),
             unsaved: None,
             clients: HashMap::new(),
             folder,
+            is_folder_missing: false,
             has_old_instructions: false,
             model,
             asks: HashMap::new(),
@@ -472,6 +463,7 @@ impl Open {
     /// starts.
     fn read_instructions(&mut self) -> Vec<Customization> {
         self.has_old_instructions = false;
+        self.is_folder_missing = !self.folder.is_dir();
         let prompt = self.host.system_prompt(&self.folder);
         let shown = customizations::show(&prompt);
         self.agent.set_setup(self.host.setup(prompt.text));
@@ -482,9 +474,52 @@ impl Open {
     fn update_instructions(&mut self) {
         self.host.protect_user_files();
         let customizations = self.read_instructions();
+        self.show_customizations(customizations);
+    }
+
+    fn show_customizations(&mut self, customizations: Vec<Customization>) {
         if self.state.customizations.as_ref() != Some(&customizations) {
             let action = SessionCustomizationsChangedAction { customizations };
             self.tell_session(StateAction::SessionCustomizationsChanged(action));
+        }
+    }
+
+    /// Moves the agent to this folder. It gets the instructions that are there.
+    pub fn enter(&mut self, folder: PathBuf) -> Result<Accepted, Trouble> {
+        if !self.save_again() {
+            return Err(self.refuse_for_now().into());
+        }
+        if self.agent.agent().turn().is_some() {
+            return Err(Refusal::Busy.into());
+        }
+        let prompt = self.host.system_prompt(&folder);
+        let customizations = customizations::show(&prompt);
+        let setup = self.host.setup(prompt.text);
+        let output = self.agent.move_to(now(), folder.clone(), setup);
+        // Even if it isn't saved yet, the agent is there from now on.
+        self.marks.project = Some(summary::project_of(&folder));
+        self.marks_have_changed();
+        self.folder = folder;
+        self.is_folder_missing = false;
+        self.has_old_instructions = false;
+        self.show_customizations(customizations);
+        let (answer, events) = self.start(output)?;
+        self.show(events);
+        Ok(answer?.into())
+    }
+
+    /// Tells the agent what its model can do now. If the session was imported before anyone knew
+    /// the models, it can't know that.
+    pub fn refresh_model(&mut self) {
+        let choice = self.agent.agent().model();
+        let current = self.host.remembered.choose_again(choice);
+        let Some(current) = current.filter(|current| current != choice) else {
+            return;
+        };
+        if let Ok((_, mut events)) = self.give(Input::UseModel(current)) {
+            // It's still the same model, so this doesn't say anything about new sessions.
+            events.retain(|event| !matches!(event, Event::ModelChosen(_)));
+            self.show(events);
         }
     }
 
@@ -669,6 +704,9 @@ impl Open {
             if is_news && self.marks.read {
                 self.set_read(false);
             }
+            if is_news {
+                self.want_back();
+            }
             let title = match &event {
                 Event::TurnStarted { message, .. } if self.agent.info().title.is_empty() => {
                     automatic_title(message)
@@ -684,7 +722,7 @@ impl Open {
                 self.host.sign_in_has_ended(self.sign_in, &failure.message);
             }
             let show = Show {
-                session: self.id,
+                talk: self.id.into(),
                 chat: &self.chat,
                 model: &self.model,
                 now: now(),
@@ -764,7 +802,8 @@ impl Open {
     /// Whoever hears of a change may ask for the list at once, and has to find it there.
     fn update_list(&self) -> SessionSummary {
         let activity = self.chat.activity.clone();
-        let mut summary = summary::summary(self.agent.info(), &self.marks, activity);
+        let source = self.source.as_ref();
+        let mut summary = summary::summary(self.agent.info(), &self.marks, source, activity);
         for chat in summary.chats.iter_mut().flatten() {
             // The marks only follow at the end of the step.
             chat.status = Some(self.chat.status);
@@ -843,6 +882,7 @@ impl Open {
                 SessionTitleChangedAction { title },
             ));
         }
+        self.sync_folder(&summary);
         self.sync_chat();
         self.sync_questions();
         let meta = self.meta();
@@ -870,6 +910,28 @@ impl Open {
             hub.notify(ROOT_RESOURCE_URI, "root/sessionSummaryChanged", &params);
             self.summary = summary;
         }
+    }
+
+    fn sync_folder(&mut self, summary: &SessionSummary) {
+        let folder = |folders: &Option<Vec<Uri>>| folders.iter().flatten().next().cloned();
+        let old = folder(&self.state.working_directories);
+        let new = folder(&summary.working_directories);
+        if old == new {
+            return;
+        }
+        if let (Some(directory), Some(replacement)) = (old, new) {
+            self.tell_session(StateAction::SessionWorkingDirectoryReplaced(
+                SessionWorkingDirectoryReplacedAction {
+                    directory,
+                    replacement,
+                },
+            ));
+        }
+        // AHP has no action for these.
+        self.state
+            .working_directories
+            .clone_from(&summary.working_directories);
+        self.state.project.clone_from(&summary.project);
     }
 
     fn sync_chat(&mut self) {
@@ -937,11 +999,32 @@ impl Open {
 
     fn meta(&self) -> Option<ahp_types::common::JsonObject> {
         let model = self.agent.agent().model();
+        let import = self.source.as_ref().map(|source| {
+            let mut import = summary::import(self.agent.info(), source);
+            let problem = self.import_problem.as_ref().map(|problem| {
+                format!(
+                    "There's more in this session by now, but it couldn't be imported. {problem}"
+                )
+            });
+            import.problem = problem.or(import.problem);
+            import
+        });
         extension::to_meta(&SessionExtra {
             trusted: Some(self.is_trusted()),
             model: Some(models::selection(model)),
             damaged: None,
+            model_missing: self.is_model_missing(),
+            folder_missing: self.is_folder_missing,
+            import,
+            context: None,
+            cost: None,
         })
+    }
+
+    /// Whether the user has to choose another one first.
+    pub fn is_model_missing(&self) -> bool {
+        let model = &self.agent.agent().model().model;
+        self.host.remembered.has_model(model) == Some(false)
     }
 
     pub fn set_read(&mut self, is_read: bool) {
@@ -952,31 +1035,128 @@ impl Open {
     }
 
     pub fn set_archived(&mut self, is_archived: bool) {
-        self.marks.archived = is_archived;
+        self.marks.archived = Some(is_archived);
         self.marks_have_changed();
         let action = SessionIsArchivedChangedAction { is_archived };
         self.tell_session(StateAction::SessionIsArchivedChanged(action));
+    }
+
+    /// Somebody goes on with a session that was archived in the program that it comes from. So it
+    /// isn't archived any more, and everyone gets to know that.
+    fn want_back(&mut self) {
+        let is_archived = SessionStatus(self.state.status).contains(SessionStatus::IsArchived);
+        if is_archived && self.marks.archived.is_none() {
+            self.set_archived(false);
+        }
+    }
+}
+
+/// While a session is imported, clients see something else.
+impl Open {
+    /// Whether an import may add something to this session. Not if the user has gone on with it in
+    /// Kedge.
+    pub fn may_be_replaced(&self) -> bool {
+        let info = self.agent.info();
+        let source = self.source.as_ref();
+        self.is_idle() && source.is_some_and(|source| !summary::has_gone_on(info, source))
+    }
+
+    /// Closes the session. Returns what clients go on seeing, if there are any.
+    pub fn into_view(self) -> Option<View> {
+        if !self.is_watched() {
+            // Whoever comes back later gets everything anew.
+            self.host.hub.reset(&self.chat_uri);
+            self.host.hub.reset(&self.session_uri);
+            return None;
+        }
+        Some(View {
+            session: self.session_uri,
+            chat: self.chat,
+            state: self.state,
+            clients: self.clients,
+            is_recent: false,
+        })
+    }
+
+    /// Clients have seen this until now. Tells them everything that's different.
+    pub fn take_over(&mut self, view: View) {
+        let chat = std::mem::replace(&mut self.chat, view.chat);
+        let state = std::mem::replace(&mut self.state, view.state);
+        self.clients = view.clients;
+        if let Err(error) = self.compare_turns() {
+            tracing::error!(session = %self.id, %error, "couldn't compare the turns of a session");
+            self.host.hub.reset(&self.chat_uri);
+        }
+        if self.chat.activity != chat.activity {
+            self.show_activity(chat.activity.clone());
+        }
+        self.show_customizations(state.customizations.clone().unwrap_or_default());
+        // The first one is the chat with the agent.
+        for new in state.chats.iter().skip(1) {
+            if !self.state.chats.contains(new) {
+                let summary = new.clone();
+                let action = SessionChatAddedAction { summary };
+                self.tell_session(StateAction::SessionChatAdded(action));
+            }
+        }
+        let is_gone = |chat: &Uri| !state.chats.iter().any(|new| new.resource == *chat);
+        let known = self.state.chats.iter().skip(1).map(|chat| &chat.resource);
+        let gone: Vec<Uri> = known.filter(|chat| is_gone(chat)).cloned().collect();
+        for chat in gone {
+            let action = SessionChatRemovedAction { chat };
+            self.tell_session(StateAction::SessionChatRemoved(action));
+        }
+        // It follows from the rest what else there is to say.
+        self.sync();
+        if self.chat.status != chat.status || self.chat.draft != chat.draft {
+            // AHP has no action for that. It's rare enough.
+            tracing::debug!(session = %self.id, "clients get a chat once more");
+            self.host.hub.reset(&self.chat_uri);
+            self.chat = chat;
+        }
+    }
+
+    /// Gives everyone the newest turns, unless they have them already.
+    fn compare_turns(&mut self) -> Result<(), StoreError> {
+        let reader = self.host.store.read(self.id)?;
+        let oldest = self
+            .chat
+            .turns
+            .first()
+            .map(|turn| names::prompt_id(&turn.id));
+        let mut page = history::back_to(&reader, self.id.into(), oldest)?;
+        if page.turns == self.chat.turns {
+            return Ok(());
+        }
+        // Whoever has got more than that shouldn't lose too much.
+        page.fill(&reader, self.id.into())?;
+        let was_read = SessionStatus(self.chat.status).contains(SessionStatus::IsRead);
+        let action = ChatTruncatedAction { turn_id: None };
+        self.tell_chat(StateAction::ChatTruncated(action));
+        let turns_next_cursor = page.cursor();
+        let mut turns = page.turns;
+        let oldest = turns.first().map(|turn| turn.id.clone());
+        // It takes the end of a turn to show that the session has failed.
+        let failed = turns.pop_if(|turn| turn.state == TurnState::Error);
+        self.tell_chat(StateAction::ChatTurnsLoaded(ChatTurnsLoadedAction {
+            turns,
+            turns_next_cursor,
+        }));
+        for action in failed.iter().flat_map(show::once_more) {
+            self.tell_chat(action);
+        }
+        if was_read && failed.is_some() {
+            let action = ChatIsReadChangedAction { is_read: true };
+            self.tell_chat(StateAction::ChatIsReadChanged(action));
+        }
+        let hub = &self.host.hub;
+        hub.set_oldest_turn_for_all(&self.chat_uri, &oldest);
+        Ok(())
     }
 }
 
 pub fn now() -> Timestamp {
     SystemTime::now().into()
-}
-
-fn chat_summary(chat: &ChatState) -> ChatSummary {
-    ChatSummary {
-        resource: chat.resource.clone(),
-        title: chat.title.clone(),
-        status: chat.status,
-        activity: chat.activity.clone(),
-        modified_at: chat.modified_at.clone(),
-        changes: None,
-        origin: None,
-        movable: None,
-        interactivity: None,
-        provider: None,
-        working_directories: None,
-    }
 }
 
 fn question_id(request: &SessionInputRequest) -> Option<&str> {

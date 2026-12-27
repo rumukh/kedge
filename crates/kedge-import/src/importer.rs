@@ -2,7 +2,7 @@
 
 use std::{
     collections::{HashMap, hash_map::Entry},
-    fs,
+    fs, io,
     ops::ControlFlow,
     path::{Path, PathBuf},
     sync::{
@@ -17,8 +17,8 @@ use kedge_core::{agent::Limits, id::SessionId, model::ModelInfo};
 use kedge_store::Store;
 
 use crate::{
-    Background, Found, FoundState, ImportError, Imported, List, Models, News, Progress, Recent,
-    Source, What, background,
+    Background, Found, FoundState, ImportError, Imported, List, Models, News, Progress, Project,
+    Recent, Source, What, background,
     copilot::{self, Listed, Stamp},
     import::{Task, Watch},
     memory::Memory,
@@ -58,6 +58,8 @@ struct Outcome {
     /// What there was to import.
     stamp: Stamp,
     title: String,
+    is_archived: bool,
+    project: Option<Project>,
     /// See [`Listed::is_uncertain`].
     is_uncertain: bool,
     /// The newest copy that the store had after that.
@@ -68,9 +70,11 @@ struct Outcome {
 impl Outcome {
     /// If the user has deleted a copy since then, it doesn't say anything any more.
     fn is_about(&self, listed: &Listed, newest: Option<&Source>) -> bool {
-        let has_same_title = self.title == listed.title && !self.is_uncertain;
+        let is_same = self.title == listed.title
+            && self.is_archived == listed.is_archived
+            && self.project == listed.project;
         self.stamp == listed.stamp
-            && (has_same_title || listed.is_uncertain)
+            && (listed.is_uncertain || (is_same && !self.is_uncertain))
             && self.newest == newest.map(|newest| newest.copy)
     }
 }
@@ -144,22 +148,64 @@ impl Importer {
                 let id = SessionId(session_id(&listed.name, number));
                 known.insert(id, (listed.clone(), number));
             }
-            sessions.push(Found {
-                id: SessionId(session_id(&listed.name, copy.unwrap_or(0))),
-                title: listed.title.clone(),
-                folder: listed.folder.clone(),
-                created: listed.created,
-                changed: listed.changed,
-                is_archived: listed.is_archived,
-                client: listed.client,
-                size: listed.stamp.size,
-                is_left_out: !self.is_wanted(&listed.name, newest),
-                state: self.state(&listed, newest),
-            });
+            let id = SessionId(session_id(&listed.name, copy.unwrap_or(0)));
+            sessions.push(self.found(id, &listed, newest));
         }
         sessions.sort_by_key(|found| std::cmp::Reverse((found.changed, found.id)));
         *lock(&self.0.known) = known;
         Ok(List { sessions, problems })
+    }
+
+    fn found(&self, id: SessionId, listed: &Listed, newest: Option<&Source>) -> Found {
+        Found {
+            id,
+            title: listed.title.clone(),
+            folder: listed.folder.clone(),
+            created: listed.created,
+            changed: listed.changed,
+            is_archived: listed.is_archived,
+            project: listed.project.clone(),
+            client: listed.client,
+            size: listed.stamp.size,
+            is_left_out: !self.is_wanted(&listed.name, newest),
+            is_running: lock(&self.0.running).contains_key(&listed.name),
+            state: self.state(listed, newest),
+        }
+    }
+
+    /// What [`Importer::list`] would say about one session now. That only takes some milliseconds,
+    /// because everything except for the log is known already. `None` if Copilot doesn't have it.
+    ///
+    /// If the user has gone on with it in Kedge, an import won't change it any more, so it counts
+    /// as [imported](FoundState::Imported).
+    pub fn look_at(&self, id: SessionId) -> Result<Option<Found>, ImportError> {
+        let mut own = self.0.store.list()?.into_iter();
+        let own = own.find(|listed| listed.info.id == id);
+        let mut has_gone_on = false;
+        let mut listed = match own.map(|own| (Source::of(&own.info), own.info)) {
+            Some((None, _)) => return Ok(None),
+            Some((Some(source), info)) => {
+                has_gone_on = info.changed > source.changed;
+                let place = copilot::place(&self.0.home, &source.name);
+                Listed::known(place, source, &info)
+            }
+            None => match self.known(id) {
+                Ok((listed, _)) => Listed::clone(&listed),
+                Err(ImportError::NotFound) => return Ok(None),
+                Err(error) => return Err(error),
+            },
+        };
+        listed.stamp = match Stamp::of(&listed.place) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            stamp => stamp?,
+        };
+        let newest = self.imported()?.remove(&listed.name);
+        let mut found = self.found(id, &listed, newest.as_ref());
+        let is_older = |newest: Source| SessionId(session_id(&newest.name, newest.copy)) != id;
+        if has_gone_on || newest.is_some_and(is_older) {
+            found.state = FoundState::Imported;
+        }
+        Ok(Some(found))
     }
 
     fn state(&self, listed: &Listed, newest: Option<&Source>) -> FoundState {
@@ -302,6 +348,8 @@ impl Importer {
             let outcome = Outcome {
                 stamp: listed.stamp,
                 title: listed.title.clone(),
+                is_archived: listed.is_archived,
+                project: listed.project.clone(),
                 is_uncertain: listed.is_uncertain,
                 newest,
                 problem: result.as_ref().err().map(ToString::to_string),
@@ -393,12 +441,13 @@ impl Importer {
         Ok(())
     }
 
-    /// Imports everything that's new in a thread of its own, one session after the other. It ends
-    /// when the result is dropped, which waits for the thread.
+    /// Looks for sessions in a thread of its own, now and each time that somebody
+    /// [asks](Background::look_again). If it `imports_all`, it also imports everything that's new,
+    /// one session after the other. It ends when the result is dropped, which waits for the thread.
     ///
     /// `news` is called on that thread, so it shouldn't take long, and it can't drop the result.
-    pub fn start(&self, news: impl FnMut(News) + Send + 'static) -> Background {
-        background::start(self.clone(), news)
+    pub fn start(&self, imports_all: bool, news: impl FnMut(News) + Send + 'static) -> Background {
+        background::start(self.clone(), imports_all, news)
     }
 
     fn task<'a>(&'a self, listed: &'a Listed, models: &'a Models) -> Task<'a> {

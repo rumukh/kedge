@@ -1,0 +1,406 @@
+//! A session that isn't here yet, or not all of it.
+//!
+//! If somebody opens a session of another program, it's imported before all others. Usually that
+//! takes a moment. If it takes longer, clients see the end of the session until then. Whatever they
+//! want in the meantime waits, and happens in the same order afterwards.
+
+use std::{
+    collections::{HashMap, VecDeque},
+    ops::ControlFlow,
+    panic::{AssertUnwindSafe, catch_unwind},
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+use ahp::reducers::{apply_action_to_chat, apply_action_to_session};
+use ahp_types::{
+    actions::{
+        ChatActivityChangedAction, PartialChatSummary, SessionActivityChangedAction,
+        SessionChatUpdatedAction, StateAction,
+    },
+    common::Uri,
+    state::{ChatState, SessionState, SessionSummary, Snapshot, SnapshotState},
+};
+use kedge_core::{
+    agent::{Status, TurnEnd},
+    id::SessionId,
+};
+use kedge_import::{ImportError, Progress, Recent, Source};
+use tokio_util::sync::CancellationToken;
+
+use super::{
+    Answer, Job, Subscriber,
+    carry_out::Part,
+    summary::{self, CHAT_TITLE, Marks},
+};
+use crate::{
+    history,
+    host::Host,
+    hub::{ConnectionId, Hub},
+    names,
+    rpc::Fault,
+    sessions::Inbox,
+    show,
+};
+
+/// In bytes. Up to this size, the import is about as fast as reading only the end.
+const SMALL: u64 = 8 * 1024 * 1024;
+
+/// If the import of a small session takes longer than this, clients still see its end first.
+const PATIENCE: Duration = Duration::from_millis(250);
+
+/// How often clients hear how far the import is.
+const TELL_EVERY: Duration = Duration::from_secs(1);
+
+pub struct Coming {
+    host: Arc<Host>,
+    id: SessionId,
+    reports: Inbox,
+    /// `None` as long as nobody has got anything.
+    view: Option<View>,
+    /// When to read the end of the session, if it isn't here by then.
+    look_at: Option<Instant>,
+    waiting: VecDeque<Job>,
+    import: Option<CancellationToken>,
+}
+
+/// What clients see of a session that isn't open.
+pub struct View {
+    pub session: Uri,
+    pub chat: ChatState,
+    pub state: SessionState,
+    /// The connections of `state.active_clients`.
+    pub clients: HashMap<String, ConnectionId>,
+    /// Whether `chat` has enough for somebody who sees it for the first time. If not, it's only for
+    /// those who already have more.
+    pub is_recent: bool,
+}
+
+/// News from the threads that work for this.
+pub enum Arrival {
+    Progress(Progress),
+    /// `None` if it can't be shown.
+    Recent(Option<Recent>),
+    /// The import is over. If it didn't work, this says why.
+    Done(Result<(), String>),
+}
+
+impl Coming {
+    /// Starts the import. `size` is how much there is to import, in bytes. If clients have seen
+    /// something of the session before, they go on seeing that.
+    pub fn new(
+        host: Arc<Host>,
+        id: SessionId,
+        reports: Inbox,
+        size: u64,
+        view: Option<View>,
+    ) -> Self {
+        host.imports.set_coming(id, true);
+        let patience = if size > SMALL {
+            Duration::ZERO
+        } else {
+            PATIENCE
+        };
+        let look_at = view.is_none().then(|| Instant::now() + patience);
+        let mut coming = Self {
+            host,
+            id,
+            reports,
+            view,
+            look_at,
+            waiting: VecDeque::new(),
+            import: None,
+        };
+        coming.start();
+        coming
+    }
+
+    /// Starts the import. If somebody else is at it, this waits for them.
+    pub fn start(&mut self) {
+        let stop = self.host.stop.child_token();
+        self.import = Some(stop.clone());
+        let (host, id, reports) = (self.host.clone(), self.id, self.reports.clone());
+        self.host.work.spawn_blocking(move || {
+            let mut told = Instant::now();
+            let watch = |progress| {
+                if told.elapsed() >= TELL_EVERY {
+                    told = Instant::now();
+                    reports.send(Job::Arrived(Arrival::Progress(progress)));
+                }
+                match stop.is_cancelled() {
+                    true => ControlFlow::Break(()),
+                    false => ControlFlow::Continue(()),
+                }
+            };
+            let import = || host.imports.import(&host, id, watch);
+            // Whoever waits for this must hear something in any case.
+            let done = match catch_unwind(AssertUnwindSafe(import)) {
+                Ok(Err(ImportError::Stopped)) if stop.is_cancelled() => return,
+                Ok(done) => done.map_err(|error| error.to_string()),
+                Err(_) => Err("Something in there is more than Kedge can handle.".into()),
+            };
+            reports.send(Job::Arrived(Arrival::Done(done)));
+        });
+    }
+
+    /// Does a job, or keeps it until the session is here.
+    pub fn take(&mut self, job: Job) {
+        if self.import.is_none() {
+            // The last attempt has failed. But now somebody wants it again.
+            self.show_activity(Some(importing(None)));
+            self.look_at = self.view.is_none().then(|| Instant::now() + PATIENCE);
+            self.start();
+        }
+        match (job, &self.view) {
+            (
+                Job::Subscribe {
+                    connection,
+                    part,
+                    turns,
+                    to,
+                },
+                Some(view),
+            ) if view.is_recent => view.subscribe(&self.host, connection, part, turns, to),
+            (job, _) => self.keep(job),
+        }
+    }
+
+    /// Keeps a job until the session is here.
+    pub fn keep(&mut self, job: Job) {
+        self.waiting.push_back(job);
+    }
+
+    /// The client of this connection doesn't want to see this channel any more.
+    pub fn unsubscribe(&mut self, connection: ConnectionId, part: Part) {
+        match &self.view {
+            Some(view) if self.waiting.is_empty() => {
+                self.host.hub.detach(connection, view.channel(part));
+            }
+            // It may not have got it yet.
+            _ => self.keep(Job::Unsubscribe { connection, part }),
+        }
+    }
+
+    pub fn next_time(&self) -> Option<Instant> {
+        self.look_at
+    }
+
+    pub fn on_time(&mut self) {
+        if self.look_at.take_if(|at| *at <= Instant::now()).is_none() {
+            return;
+        }
+        let (host, id, reports) = (self.host.clone(), self.id, self.reports.clone());
+        self.host.work.spawn_blocking(move || {
+            let recent = host.imports.recent(id);
+            reports.send(Job::Arrived(Arrival::Recent(recent)));
+        });
+    }
+
+    /// Whether nobody would miss it.
+    pub fn may_leave(&self) -> bool {
+        let hub = &self.host.hub;
+        let is_watched =
+            |view: &View| hub.is_watched(&view.chat.resource) || hub.is_watched(&view.session);
+        self.import.is_none() && !self.view.as_ref().is_some_and(is_watched)
+    }
+
+    pub fn show_progress(&mut self, progress: Progress) {
+        self.show_activity(Some(importing(Some(progress))));
+    }
+
+    fn show_activity(&mut self, activity: Option<String>) {
+        if let Some(view) = &mut self.view {
+            view.show_activity(&self.host.hub, activity);
+        }
+    }
+
+    /// Shows the end of the session to everyone who waits for that.
+    pub fn show_recent(&mut self, recent: Option<Recent>) {
+        if self.view.is_some() || self.import.is_none() {
+            return;
+        }
+        let view = recent.and_then(|recent| View::new(&self.host, self.id, &recent));
+        let Some((view, summary)) = view else {
+            return;
+        };
+        // If this thread crashes, that's how others know who has to come back.
+        self.host.sessions.remember(self.id, summary);
+        self.view = Some(view);
+        for job in std::mem::take(&mut self.waiting) {
+            match job {
+                Job::Subscribe { .. } => self.take(job),
+                job => self.waiting.push_back(job),
+            }
+        }
+    }
+
+    /// The import is over, and what it has brought can't be opened.
+    pub fn fail(&mut self, fault: &Fault) {
+        self.import = None;
+        self.look_at = None;
+        let problem = format!("This session couldn't be imported. {}", fault.message);
+        self.show_activity(Some(problem.clone()));
+        let fault = Fault {
+            message: problem,
+            ..fault.clone()
+        };
+        for job in std::mem::take(&mut self.waiting) {
+            job.refuse(&self.host.hub, &fault);
+        }
+    }
+
+    /// What clients have seen until now, and what they want.
+    pub fn into_parts(mut self) -> (Option<View>, VecDeque<Job>) {
+        (self.view.take(), std::mem::take(&mut self.waiting))
+    }
+}
+
+impl Drop for Coming {
+    fn drop(&mut self) {
+        if let Some(import) = &self.import {
+            import.cancel();
+        }
+        self.host.imports.set_coming(self.id, false);
+    }
+}
+
+fn importing(progress: Option<Progress>) -> String {
+    let words = "Importing this session from Copilot";
+    match progress {
+        Some(progress) if progress.total > 0 => {
+            let percent = progress.done.min(progress.total) * 100 / progress.total;
+            format!("{words}, {percent}% are done")
+        }
+        _ => words.into(),
+    }
+}
+
+impl View {
+    /// Also returns its place in the list. `None` if the session is gone by now.
+    fn new(host: &Host, id: SessionId, recent: &Recent) -> Option<(Self, SessionSummary)> {
+        let info = host.store.read(id).and_then(|reader| reader.info()).ok();
+        let (summary, marks) = match info {
+            Some(info) => {
+                let (marks, source) = (Marks::of(&info), Source::of(&info));
+                let summary = summary::summary(&info, &marks, source.as_ref(), None);
+                (summary, marks)
+            }
+            None => {
+                let marks = Marks {
+                    chat_read: true,
+                    ..Marks::default()
+                };
+                (host.imports.summaries().remove(&id)?, marks)
+            }
+        };
+        let last = &recent.turns.last()?.head;
+        let status = match &last.ended {
+            Some(ended) if matches!(ended.end, TurnEnd::Failed(_)) => Status::Failed,
+            _ => Status::Idle,
+        };
+        let took = last.ended.as_ref().map(|ended| ended.took);
+        let changed = names::time(last.started + took.unwrap_or_default());
+        let status = summary::status(status, marks.chat_read, marks.chat_archived);
+
+        let uri = summary.default_chat.clone()?;
+        let mut chat = summary::chat(uri, CHAT_TITLE, status, changed);
+        let turns = recent.turns.iter();
+        chat.turns = turns.map(|turn| show::turn(id.into(), turn)).collect();
+        let oldest = chat.turns.first().filter(|_| recent.has_older);
+        chat.turns_next_cursor = oldest.map(|turn| history::cursor(&turn.id));
+        chat.draft = marks.draft;
+        chat.activity = Some(importing(None));
+        let mut state = summary::state(&summary, vec![summary::chat_summary(&chat)]);
+        state.activity.clone_from(&chat.activity);
+        let view = Self {
+            session: summary.resource.clone(),
+            chat,
+            state,
+            clients: HashMap::new(),
+            is_recent: true,
+        };
+        Some((view, summary))
+    }
+
+    fn channel(&self, part: Part) -> &str {
+        match part {
+            Part::Session => &self.session,
+            Part::Chat => &self.chat.resource,
+        }
+    }
+
+    fn subscribe(
+        &self,
+        host: &Arc<Host>,
+        connection: ConnectionId,
+        part: Part,
+        turns: Option<usize>,
+        to: Subscriber,
+    ) {
+        let channel = self.channel(part);
+        let Some(place) = host.hub.attach(connection, channel) else {
+            return;
+        };
+        let state = match part {
+            Part::Session => SnapshotState::Session(Box::new(self.state.clone())),
+            Part::Chat => {
+                let mut chat = self.chat.clone();
+                let most = turns.unwrap_or(usize::MAX).max(1);
+                let rest = chat.turns.len().saturating_sub(most);
+                if rest > 0 {
+                    chat.turns.drain(..rest);
+                    chat.turns_next_cursor = Some(history::cursor(&chat.turns[0].id));
+                }
+                let oldest = chat.turns.first().map(|turn| turn.id.clone());
+                host.hub.set_oldest_turn(&place, channel, oldest);
+                SnapshotState::Chat(Box::new(chat))
+            }
+        };
+        let snapshot = Snapshot {
+            resource: channel.to_owned(),
+            state,
+            from_seq: i64::try_from(place.number).unwrap_or(i64::MAX),
+        };
+        host.work.spawn_blocking(move || to.send(snapshot, place));
+    }
+
+    fn show_activity(&mut self, hub: &Hub, activity: Option<String>) {
+        if self.chat.activity == activity {
+            return;
+        }
+        let action = StateAction::ChatActivityChanged(ChatActivityChangedAction {
+            activity: activity.clone(),
+        });
+        apply_action_to_chat(&mut self.chat, &action);
+        hub.publish(&self.chat.resource, &action, None);
+
+        let changes = PartialChatSummary {
+            activity: activity.clone(),
+            ..PartialChatSummary::default()
+        };
+        let chat = self.chat.resource.clone();
+        let of_chat = StateAction::SessionChatUpdated(SessionChatUpdatedAction { chat, changes });
+        let action = SessionActivityChangedAction { activity };
+        let of_session = StateAction::SessionActivityChanged(action);
+        for action in [of_chat, of_session] {
+            apply_action_to_session(&mut self.state, &action);
+            hub.publish(&self.session, &action, None);
+        }
+    }
+}
+
+impl Job {
+    /// For those who wait for something that doesn't come.
+    fn refuse(self, hub: &Hub, fault: &Fault) {
+        match self {
+            Self::Subscribe { to, .. } => to.refuse(fault.clone()),
+            Self::Act { answer, .. } => answer.send(hub, Err(fault.clone())),
+            Self::UseModel(_, reply) | Self::MoveTo(_, reply) => {
+                Answer::Reply(reply).send(hub, Err(fault.clone()));
+            }
+            // It finds out by itself.
+            Self::Then(work) => work(),
+            _ => {}
+        }
+    }
+}

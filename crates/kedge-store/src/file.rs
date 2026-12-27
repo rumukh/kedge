@@ -147,11 +147,15 @@ impl SessionFile {
         entries: &[Entry],
         info: &SessionInfo,
         unfinished: bool,
+        has_moved: bool,
     ) -> Result<(), StoreError> {
         let mut turn = self.turn.as_ref().map(|turn| NewestTurn { ..*turn });
         let tx = begin(&mut self.db)?;
         append(&tx, &mut turn, entries)?;
         set_now(&tx, info, unfinished)?;
+        if has_moved {
+            set(&tx, "folder", &info.folder)?;
+        }
         tx.commit()?;
         self.turn = turn;
         Ok(())
