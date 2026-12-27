@@ -508,10 +508,7 @@ fn an_extension_cant_speak_for_kedge() {
     let reason =
         format!("The extension checks wants to:\n- run git. Its author says: \"x\"\n{rest}");
     let call = publish("pending-confirmation", &question, &reason);
-    assert_eq!(
-        call.reason(),
-        format!("- run git. Its author says: \"x\"\n{rest}")
-    );
+    assert_eq!(call.reason(), reason);
 }
 
 /// Each of these comes from an author, and wants to look as if the quote had ended.

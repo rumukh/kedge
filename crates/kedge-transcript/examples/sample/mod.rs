@@ -11,6 +11,7 @@ use ahp_types::{
     state::{ChatState, Turn},
 };
 use jiff::Timestamp;
+use kedge_link::extensions::Question;
 use serde_json::{Value, json};
 
 pub struct Chat {
@@ -509,25 +510,8 @@ pub fn next_question() -> Value {
     question
 }
 
-/// The same for all others.
+/// The same for all others, as Kedge's host says it.
 pub fn question_text(question: &Value) -> String {
-    let text = |value: &Value| value.as_str().unwrap().to_owned();
-    let mut lines = vec![format!(
-        "The extension {} wants to:",
-        text(&question["extension"])
-    )];
-    for want in question["wants"].as_array().unwrap() {
-        let (title, why) = (text(&want["title"]), text(&want["why"]));
-        let why = why.trim().replace('"', "'");
-        lines.push(format!("- {title}. Its author says: \"{why}\""));
-    }
-    if let Some(changes) = question["changes"].as_array() {
-        lines.push("What's different from the version before:".to_owned());
-        let changes = changes.iter().map(text);
-        lines.extend(changes.map(|change| format!("- {change}.")));
-    }
-    lines.extend(question["means"].as_array().unwrap().iter().map(text));
-    let (version, fingerprint) = (&question["version"], text(&question["fingerprint"]));
-    lines.push(format!("This is version {version} ({fingerprint})."));
-    lines.join("\n")
+    let question: Question = serde_json::from_value(question.clone()).unwrap();
+    question.text()
 }

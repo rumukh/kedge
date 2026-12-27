@@ -12,6 +12,7 @@ use gpui_kit::{
     *,
 };
 use jiff::{Timestamp, tz::TimeZone};
+use kedge_link::extensions::PrivilegeKind;
 
 use super::{
     Transcript,
@@ -20,7 +21,7 @@ use super::{
     passage::{Gutter, GutterLine, Passage, Texts, Wraps},
 };
 use crate::{
-    call::{Detail, Known, Privilege, Role, Status, Tool},
+    call::{Detail, Known, Role, Status, Tool},
     diff::{self, Change},
     document::{
         Choice, Content, End, Failure, Footer, Gap, Key, Line, Note, Older, Prompt, Question, Row,
@@ -709,12 +710,12 @@ impl RowView {
             }
             Detail::Want(privilege, text) => {
                 let icon = match privilege {
-                    Privilege::Network => Icon::Network,
-                    Privilege::Secret => Icon::Secret,
-                    Privilege::Program => Icon::Command,
-                    Privilege::Folder => Icon::Folder,
-                    Privilege::Conversation => Icon::Conversation,
-                    Privilege::Other => Icon::Other,
+                    PrivilegeKind::Network => Icon::Network,
+                    PrivilegeKind::Secret => Icon::Secret,
+                    PrivilegeKind::Program => Icon::Command,
+                    PrivilegeKind::Folder => Icon::Folder,
+                    PrivilegeKind::Conversation => Icon::Conversation,
+                    PrivilegeKind::Other => Icon::Other,
                 };
                 self.remark(icon, palette.text, text, Class::Body)
             }

@@ -11,7 +11,6 @@ use ahp_types::{
 };
 use jiff::Timestamp;
 use kedge_link::extension::{self, NoteExtra};
-use serde_json::{Map, Value};
 
 use super::{
     Sent, Wish,
@@ -478,7 +477,7 @@ impl Kind {
                 let about = match extra {
                     NoteExtra::Steered => About::Steering,
                     NoteExtra::Unfinished => About::Unfinished,
-                    _ if is_news(part.meta.as_ref()) => About::News,
+                    NoteExtra::News => About::News,
                     _ => About::Other,
                 };
                 Self::Note(note(part.content.as_text(), tone), about)
@@ -582,12 +581,6 @@ impl Call {
             _ => self.took.map(Time::Took),
         }
     }
-}
-
-/// Newer hosts have this kind of note.
-fn is_news(meta: Option<&Map<String, Value>>) -> bool {
-    let kind = meta.and_then(|meta| meta.get(extension::META)?.get("kind")?.as_str());
-    kind == Some("news")
 }
 
 fn block_gap(block: &markdown::Block) -> Gap {

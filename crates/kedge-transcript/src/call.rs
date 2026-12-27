@@ -5,7 +5,10 @@ use std::ops::Range;
 use ahp_types::state::{ToolCallCancellationReason, ToolCallState, ToolInput, ToolResultContent};
 use jiff::Timestamp;
 use kedge_highlight::{Kind, Language, Span};
-use kedge_link::extension::{self, CallEnding, CallExtra};
+use kedge_link::{
+    extension::{self, CallEnding, CallExtra},
+    extensions::PrivilegeKind,
+};
 use serde_json::{Map, Value};
 
 use crate::{
@@ -22,7 +25,6 @@ mod privileges;
 mod tricks;
 
 use input::Arguments;
-pub use privileges::Privilege;
 use privileges::Privileges;
 
 /// An output with more lines than this is folded.
@@ -124,7 +126,7 @@ pub enum Detail {
     Note(Rich),
     Problem(Rich),
     /// Something that an extension wants to do.
-    Want(Privilege, Rich),
+    Want(PrivilegeKind, Rich),
     /// Something that's different from its version before.
     Change(Rich),
     /// Shows or hides the rows after it.
@@ -192,7 +194,7 @@ impl Call {
             code: None,
             note: String::new(),
             took: extra.duration,
-            privileges: Privileges::read(meta),
+            privileges: extra.question.and_then(Privileges::new),
             state: state.clone(),
         };
         call.title = call.find_title();
