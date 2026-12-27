@@ -268,8 +268,12 @@ fn shortened(text: &str, kept: usize) -> String {
     format!("{start}…{end}")
 }
 
-/// Makes the text around it run from right to left. GPUI always starts from the left.
+/// Makes the text after it run from right to left. GPUI always starts from the left.
 const RIGHT_TO_LEFT: char = '\u{200f}';
+/// Does the same for the end of the text before it. It has to be a letter, because macOS leaves out
+/// the space at the end of a line, also if there's something invisible after it. No letter changes
+/// its form beside this one.
+const LAST: char = '\u{5d0}';
 
 impl Shaper for Fonts {
     type Glyphs = Vec<Glyph>;
@@ -282,10 +286,10 @@ impl Shaper for Fonts {
                 glyphs: layout.glyphs,
             };
         }
-        let layout = self.layout(&format!("{RIGHT_TO_LEFT}{text}{RIGHT_TO_LEFT}"), face);
+        let layout = self.layout(&format!("{RIGHT_TO_LEFT}{text}{LAST}"), face);
         let mark = RIGHT_TO_LEFT.len_utf8();
         let mut widths = widths(&layout.glyphs, layout.width, true);
-        // How far the mark at the end has moved everything to the right.
+        // How far the letter at the end has moved everything to the right.
         let is_last = |index: usize| index == mark + text.len();
         let offset = widths
             .iter()

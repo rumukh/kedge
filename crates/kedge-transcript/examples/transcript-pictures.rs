@@ -2,7 +2,7 @@
 //! only has on Linux and macOS, so this is for looking at the transcript while working on it:
 //!
 //! ```sh
-//! cargo run -p kedge-transcript --example pictures -- <folder> [fonts] [names of scenes]
+//! cargo run -p kedge-transcript --example transcript-pictures -- <folder> [fonts] [names of scenes]
 //! ```
 //!
 //! `fonts` is a folder with the fonts of Windows. They make the pictures look like there. Linux
