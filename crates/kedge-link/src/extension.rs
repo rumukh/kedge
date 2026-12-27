@@ -12,7 +12,7 @@
 //! | [`MOVE_SESSION`] | AHP has an action for this, but only for agents that can work in several folders at once |
 //! | [`HOST`], a channel | Signing in through the host, and the folders the user trusts |
 //! | [`IMPORT`] | Sessions of other programs are looked for now and then. This looks now |
-//! | [`SessionExtra`] in sessions | Whether the folder is trusted, which model is next, where an imported session comes from, and what's wrong with one |
+//! | [`SessionExtra`] in sessions | Whether the folder is trusted, which model is next, how full its context is, what everything has cost, where an imported session comes from, and what's wrong with one |
 //! | [`MessageExtra`] in messages | Which other agent has written one |
 //! | [`CallExtra`] in tool calls | How long a command has been running, and whether it was cancelled or lost |
 //! | [`UsageExtra`] in the usage of turns | What a turn costs |

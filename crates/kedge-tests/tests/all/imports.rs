@@ -507,7 +507,9 @@ async fn a_session_without_its_model_and_its_folder_can_go_on() {
     assert_eq!(session.working_directories, Some(vec![expected.clone()]));
     let list = client.list().await;
     assert_eq!(list[0].working_directories, Some(vec![expected.clone()]));
-    assert_eq!(list[0].project.as_ref().unwrap().uri, expected);
+    // The new folder is in the repository of the project.
+    let repository = files::uri(&files::real_path(&rig.project()).unwrap());
+    assert_eq!(list[0].project.as_ref().unwrap().uri, repository);
     let told = |event: &Event| match event {
         Event::SessionChanged { changes, .. } => {
             changes.working_directories == Some(vec![expected.clone()])
