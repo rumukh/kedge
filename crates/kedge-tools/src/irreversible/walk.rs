@@ -35,6 +35,9 @@ const STEP: usize = 200;
 /// Where bash takes a value apart.
 const SPLIT: char = '\u{1}';
 
+/// Where that is. Bash has no others.
+const SPACES: [char; 3] = [' ', '\t', '\n'];
+
 const TOO_LONG: &str = "This is too long for Kedge to check.";
 
 /// Among the names of exported variables, this stands for all of them.
@@ -669,8 +672,8 @@ impl<'a> Walker<'a> {
             };
             if splits && !matches!(piece, Piece::Home) {
                 for value in &mut next {
-                    if value.contains(char::is_whitespace) {
-                        *value = value.replace(char::is_whitespace, &SPLIT.to_string());
+                    if value.contains(SPACES) {
+                        *value = value.replace(SPACES, &SPLIT.to_string());
                     }
                 }
             }
@@ -1225,7 +1228,10 @@ impl<'a> Walker<'a> {
                 let separators: Vec<char> = separators.chars().collect();
                 line.split(&*separators).map(Into::into).collect()
             }
-            _ => line.split_whitespace().map(Into::into).collect(),
+            _ => {
+                let fields = line.split(SPACES).filter(|field| !field.is_empty());
+                fields.map(Into::into).collect()
+            }
         };
         if find_option(arguments, "-a").is_some() {
             self.set(&names[0], fields);

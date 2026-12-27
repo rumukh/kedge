@@ -6,12 +6,14 @@ use std::mem;
 use super::{Command, Piece, Reader, Step, Word};
 
 pub fn parse(script: &str) -> Vec<Step> {
-    let mut reader = Reader::new(script);
+    // `cmd` drops these wherever they are.
+    let script = script.replace('\r', "");
+    let mut reader = Reader::new(&script);
     let mut steps = Vec::new();
     let mut commands = Vec::new();
     let mut command = Command::default();
     loop {
-        reader.eat_while(|char| " \t\r,;=@()".contains(char));
+        reader.eat_while(|char| is_space(char) || ",;=@()".contains(char));
         let Some(next) = reader.peek() else {
             break;
         };
@@ -30,7 +32,7 @@ pub fn parse(script: &str) -> Vec<Step> {
                     reader.next();
                     continue;
                 }
-                reader.eat_while(|char| char == ' ');
+                reader.eat_while(is_space);
                 let target = word(&mut reader);
                 match next {
                     '>' if appends => command.additions.push(target),
@@ -39,7 +41,7 @@ pub fn parse(script: &str) -> Vec<Step> {
                 }
             }
             _ => {
-                let word = word(&mut reader);
+                let mut word = word(&mut reader);
                 let text = word.as_text().unwrap_or_default().to_lowercase();
                 if reader.starts_with(">") && text.len() == 1 && text != "." {
                     // `2>nul`
@@ -49,6 +51,9 @@ pub fn parse(script: &str) -> Vec<Step> {
                     commands.extend(taken(&mut command).filter(|command| !is_harmless(command)));
                     steps.extend(taken(&mut commands).map(Step::Pipeline));
                     continue;
+                }
+                if command.words.is_empty() && next != '"' {
+                    command.words.extend(split_name(&mut word));
                 }
                 command.words.push(word);
                 if text == "do" || is_condition(&command.words) {
@@ -63,9 +68,36 @@ pub fn parse(script: &str) -> Vec<Step> {
     steps
 }
 
+/// All that Unicode has, except for the end of a line.
+fn is_space(char: char) -> bool {
+    char.is_whitespace() && char != '\n'
+}
+
 /// What has been collected, if there's anything.
 fn taken<T: Default + PartialEq>(collected: &mut T) -> Option<T> {
     Some(mem::take(collected)).filter(|taken| *taken != T::default())
+}
+
+/// Takes the name of a program off, if something follows it without a space: `rd/s/q x`. Those that
+/// are a part of `cmd` don't even need a slash: `cd..`.
+fn split_name(word: &mut Word) -> Option<Word> {
+    const OWN: [&str; 19] = [
+        "call", "cd", "chdir", "copy", "del", "dir", "echo", "erase", "md", "mkdir", "mklink",
+        "move", "pushd", "rd", "ren", "rename", "rmdir", "start", "type",
+    ];
+    let Some(Piece::Text(text)) = word.pieces.first_mut() else {
+        return None;
+    };
+    let end = text.find(|char: char| !char.is_alphanumeric())?;
+    let is_own = OWN.contains(&&*text[..end].to_lowercase());
+    let end = if is_own && text[end..].starts_with(['.', '\\', ':', '[', '+']) {
+        end
+    } else {
+        text.find('/')?
+    };
+    let rest = text.split_off(end);
+    let name = mem::replace(text, rest);
+    (!name.is_empty()).then(|| Word::text(name))
 }
 
 /// Without `/s`, `rd` only deletes empty folders and links.
@@ -99,7 +131,7 @@ fn word(reader: &mut Reader) -> Word {
     };
     let mut in_quotes = false;
     while let Some(next) = reader.peek() {
-        if !in_quotes && " \t\r\n,;=&|<>()".contains(next) {
+        if !in_quotes && (is_space(next) || "\n,;=&|<>()".contains(next)) {
             break;
         }
         reader.next();
@@ -150,6 +182,11 @@ mod tests {
         check("for /d %i in (a*) do rd /s %i", "rd /s ?");
         check("rd a & b", "b");
         check("rd /q/s a & rd /q b", "rd /q/s a");
+        check("d\rel a\u{a0}b\u{b}c\r\ne", "del a b c\ne");
+        check(
+            r"rd/s/q a & cd.. & del..\b\* & c.exe/d & e\f g & if 1==1 rd/s h",
+            "rd /s/q a\ncd ..\ndel ..\\b\\*\nc.exe /d\ne\\f g\nrd /s h",
+        );
         check("", "");
     }
 }
