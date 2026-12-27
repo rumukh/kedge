@@ -1,11 +1,9 @@
-//! When a change to a file needs the user's approval.
+//! What an agent may never change without approval.
 
 use std::{
     path::{Path, PathBuf},
     sync::{Arc, PoisonError, RwLock},
 };
-
-use kedge_core::tool::Workplace;
 
 use crate::paths;
 
@@ -60,19 +58,6 @@ impl OwnSettings {
         let path = path.to_lowercase();
         let mut names = self.0.iter().filter_map(|own| own.file_name());
         names.any(|name| path.contains(&name.to_string_lossy().to_lowercase()))
-    }
-
-    /// Why the user has to approve a change to a file. `target` is where the path really leads.
-    pub fn why_ask(&self, target: &Path, place: &Workplace) -> Option<String> {
-        if self.contain(target) {
-            return Some(OWN.into());
-        }
-        if !place.trusted {
-            return Some(UNTRUSTED.into());
-        }
-        let folder = paths::real(&place.folder);
-        let is_inside = folder.is_ok_and(|folder| paths::is_in(target, &folder));
-        (!is_inside).then(|| format!("{} is outside the project.", target.display()))
     }
 }
 
