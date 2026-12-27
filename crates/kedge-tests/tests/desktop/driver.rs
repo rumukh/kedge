@@ -275,6 +275,21 @@ impl Driver {
         }
     }
 
+    /// The user goes to another window. Returns when this one knows it.
+    pub async fn leave(&mut self) {
+        self.window(|window, _| desktop::deactivate(window));
+        while self.window(|window, _| window.is_window_active()) {
+            self.wait(Duration::from_millis(2)).await;
+        }
+    }
+
+    pub async fn come_back(&mut self) {
+        self.window(|window, _| desktop::activate(window));
+        while !self.window(|window, _| window.is_window_active()) {
+            self.wait(Duration::from_millis(2)).await;
+        }
+    }
+
     pub fn press(&mut self, keys: &str) {
         trace(&format!("presses {keys}"));
         self.window(|window, cx| window.press(keys, cx));
