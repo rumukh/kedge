@@ -129,6 +129,11 @@ impl<'a> Places<'a> {
         Err(format!("`{program}` {does} {path}{place}."))
     }
 
+    /// Whether a file may be changed or replaced without asking.
+    pub fn may_change(&self, file: &Path) -> bool {
+        self.judge_here(Harm::Replaces, file, Extent::Itself) == Ok(None)
+    }
+
     /// Returns what's special about a place, or `None` if nobody has to be asked.
     fn judge_here(
         &self,

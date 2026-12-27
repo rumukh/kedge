@@ -6,8 +6,8 @@ use kedge_core::{
 };
 
 use crate::{
-    SessionInfo, StoreError,
-    file::{SessionFile, read_call, read_heads, read_info, read_turn},
+    Branch, SessionInfo, StoreError,
+    file::{SessionFile, read_branches, read_call, read_heads, read_info, read_turn},
 };
 
 /// Shows what a session contains, also while it's running. It has its own connection, so it
@@ -42,6 +42,12 @@ impl Reader {
     /// [`Session::running_turn`](crate::Session::running_turn).
     pub fn turn(&self, id: PromptId) -> Result<Option<Turn>, StoreError> {
         read_turn(self.0.db(), id)
+    }
+
+    /// Other conversations that belong to this one, such as those of sub-agents. The oldest first.
+    /// [`Store::branch`](crate::Store::branch) opens them.
+    pub fn branches(&self) -> Result<Vec<Branch>, StoreError> {
+        read_branches(self.0.db())
     }
 
     /// All records from this one on, complete. The first one is number 1.

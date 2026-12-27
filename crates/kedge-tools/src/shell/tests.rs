@@ -645,6 +645,14 @@ struct Hearts {
     names: Vec<&'static str>,
 }
 
+#[cfg(windows)]
+impl Drop for Hearts {
+    fn drop(&mut self) {
+        // Otherwise their folder can't be deleted.
+        process::settle();
+    }
+}
+
 impl Hearts {
     fn new() -> Self {
         let mut names = vec!["child", "detached"];

@@ -6,7 +6,7 @@ use std::{
     sync::OnceLock,
 };
 
-use super::{Found, Kind, Language, Situation, why_ask};
+use super::{Found, Kind, Language, Situation, may_change, why_ask};
 use crate::trust::OwnSettings;
 
 /// The user's home folder. The project is in it.
@@ -28,6 +28,10 @@ fn ask(language: Language, command: &str) -> Option<String> {
 }
 
 fn ask_where(look: &Look, language: Language, command: &str) -> Option<String> {
+    with_situation(look, language, |situation| why_ask(command, situation))
+}
+
+fn with_situation<T>(look: &Look, language: Language, action: impl FnOnce(&Situation) -> T) -> T {
     let home = Path::new(HOME);
     let variable = |name: &str| match name {
         "HOME" if cfg!(windows) => None,
@@ -36,24 +40,49 @@ fn ask_where(look: &Look, language: Language, command: &str) -> Option<String> {
         "FROM_OUTSIDE" => Some("a b".to_owned()),
         _ => None,
     };
-    why_ask(
-        command,
-        &Situation {
-            language,
-            project: &home.join("project"),
-            folder: &home.join("project"),
-            variable: &variable,
-            own_settings: OWN_SETTINGS.get_or_init(|| {
-                let copilot = home.join(".copilot");
-                OwnSettings::new(vec![
-                    home.join(".kedge").join("permissions.json"),
-                    copilot.join("copilot-instructions.md"),
-                    copilot.join("skills"),
-                ])
-            }),
-            look,
-        },
-    )
+    action(&Situation {
+        language,
+        project: &home.join("project"),
+        folder: &home.join("project"),
+        variable: &variable,
+        own_settings: OWN_SETTINGS.get_or_init(|| {
+            let copilot = home.join(".copilot");
+            OwnSettings::new(vec![
+                home.join(".kedge").join("permissions.json"),
+                copilot.join("copilot-instructions.md"),
+                copilot.join("skills"),
+            ])
+        }),
+        look,
+    })
+}
+
+/// `edit` and `write` go by the same rule as commands.
+#[test]
+fn changing_a_file_is_like_a_command_that_does() {
+    let temporary = Path::new(TEMPORARY).join("a.txt");
+    for (file, is_safe) in [
+        ("project/a.txt", true),
+        ("other/a.txt", false),
+        ("other/new.txt", true),
+        ("other/today.txt", true),
+        (temporary.to_str().unwrap(), true),
+        (".kedge/permissions.json", false),
+        (".copilot/skills/new/SKILL.md", false),
+    ] {
+        let path = Path::new(HOME).join(file);
+        let may = with_situation(&everything_exists, Language::Bash, |it| {
+            may_change(&path, it)
+        });
+        assert_eq!(may, is_safe, "{file}");
+        for (language, command) in [
+            (Language::Bash, "echo a >"),
+            (Language::PowerShell, "Set-Content"),
+        ] {
+            let command = format!("{command} '{}'", path.display());
+            assert_eq!(ask(language, &command).is_none(), is_safe, "{command}");
+        }
+    }
 }
 
 type Look = dyn Fn(&Path) -> Found;

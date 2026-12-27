@@ -1,13 +1,17 @@
 //! Files, with other programs around that hold on to them for a moment.
 
 use std::{
+    fs::{self, OpenOptions},
     io,
-    path::Path,
+    path::{Path, PathBuf},
     thread,
     time::{Duration, Instant},
 };
 
-use rusqlite::{Connection, ErrorCode, OpenFlags, Transaction, TransactionBehavior};
+use rusqlite::{
+    Connection, ErrorCode, OpenFlags, Transaction, TransactionBehavior,
+    backup::{Backup, StepResult},
+};
 
 use crate::StoreError;
 
@@ -93,6 +97,91 @@ fn try_open(path: &Path, flags: OpenFlags, safety: Safety) -> Result<Connection,
         db.execute_batch("PRAGMA synchronous = OFF")?;
     }
     Ok(db)
+}
+
+const UNFINISHED: &str = "
+    PRAGMA journal_mode = OFF;
+    PRAGMA synchronous = OFF;
+    PRAGMA cache_size = -4000;
+    PRAGMA trusted_schema = OFF;
+";
+
+/// Creates a database that nobody else knows yet. That's fast, because nothing in it is safe.
+/// After a failure, only [`remove_database`] helps.
+pub(crate) fn create_unfinished(path: &Path) -> Result<Connection, StoreError> {
+    remove_database(path)?;
+    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
+        | OpenFlags::SQLITE_OPEN_CREATE
+        | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let db = Connection::open_with_flags(path, flags)?;
+    db.execute_batch(UNFINISHED)?;
+    Ok(db)
+}
+
+/// Turns it into one like all others, still under its unfinished name.
+pub(crate) fn close_unfinished(db: Connection) -> Result<(), StoreError> {
+    db.execute_batch("PRAGMA journal_mode = WAL")?;
+    db.close().map_err(|(_, error)| error.into())
+}
+
+/// Opens it once more, to go on.
+pub(crate) fn open_unfinished(path: &Path) -> Result<Connection, StoreError> {
+    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let db = Connection::open_with_flags(path, flags)?;
+    db.execute_batch(UNFINISHED)?;
+    Ok(db)
+}
+
+/// Gives a complete database its name. If there's one already, that one gets the new content.
+pub(crate) fn publish(unfinished: &Path, path: &Path, safety: Safety) -> Result<(), StoreError> {
+    if path.exists() {
+        match open_database(path, false, safety) {
+            Ok(old) => return replace(unfinished, old),
+            // Nobody can read it anyway.
+            Err(StoreError::Damaged(_)) => remove_database(path)?,
+            Err(error) => return Err(error),
+        }
+    }
+    if safety == Safety::PowerCut {
+        let file = retry(|| OpenOptions::new().write(true).open(unfinished))?;
+        file.sync_all()?;
+    }
+    retry(|| fs::rename(unfinished, path))?;
+    if let Some(folder) = path.parent() {
+        sync_folder(folder)?;
+    }
+    Ok(())
+}
+
+/// Writes everything into the database that's there, in one transaction. Others may be reading it,
+/// and a file that's open can't be replaced by another one.
+fn replace(unfinished: &Path, mut old: Connection) -> Result<(), StoreError> {
+    let new = open_database(unfinished, false, Safety::None)?;
+    // This writes all pages at once.
+    let result = Backup::new(&new, &mut old)?.step(-1)?;
+    if result != StepResult::Done {
+        return Err(StoreError::Disk("someone else is writing to it".into()));
+    }
+    old.close().map_err(|(_, error)| error)?;
+    new.close().map_err(|(_, error)| error)?;
+    Ok(remove_database(unfinished)?)
+}
+
+/// The log goes first. Alone, it could be taken for the log of a new file with the same name.
+pub(crate) fn remove_database(path: &Path) -> io::Result<()> {
+    for suffix in ["-wal", "-shm", ""] {
+        let file = with_suffix(path, suffix);
+        if file.exists() {
+            retry(|| fs::remove_file(&file))?;
+        }
+    }
+    Ok(())
+}
+
+fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut path = path.as_os_str().to_owned();
+    path.push(suffix);
+    path.into()
 }
 
 pub(crate) fn begin(db: &mut Connection) -> rusqlite::Result<Transaction<'_>> {

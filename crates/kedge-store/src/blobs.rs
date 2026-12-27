@@ -35,6 +35,11 @@ impl BlobFiles {
         Ok(files)
     }
 
+    pub fn has(&self, id: &BlobId, size: u64) -> bool {
+        let metadata = self.path(id).and_then(fs::metadata);
+        metadata.is_ok_and(|file| file.len() == size)
+    }
+
     fn unfinished(&self) -> PathBuf {
         self.folder.join("unfinished")
     }
