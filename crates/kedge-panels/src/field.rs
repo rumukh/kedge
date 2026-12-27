@@ -5,11 +5,14 @@ use std::rc::Rc;
 use gpui_kit::{
     component::{
         Sizable as _,
-        input::{Input, InputEvent, InputState, Textarea, TextareaState},
+        input::{
+            IndentInline, Input, InputEvent, InputState, OutdentInline, Textarea, TextareaState,
+        },
     },
     prelude::*,
     *,
 };
+use kedge_transcript::view::{NextSpot, PreviousSpot};
 
 use crate::given::Given;
 
@@ -27,6 +30,12 @@ pub enum Heard {
     Sent(String),
     /// The user writes here now.
     Focus,
+}
+
+/// Goes to another part of the panel.
+fn go_on(action: impl Action, window: &mut Window, cx: &mut App) {
+    cx.stop_propagation();
+    window.dispatch_action(action.boxed_clone(), cx);
 }
 
 pub struct Field {
@@ -61,11 +70,7 @@ impl Field {
         let editor = match has_lines {
             false => Editor::Line(cx.new(|cx| InputState::new(window, cx))),
             true => Editor::Lines(cx.new(|cx| {
-                let state = TextareaState::new(window, cx);
-                // Tab goes to what's next.
-                state
-                    .auto_grow(LEAST_LINES, MOST_LINES)
-                    .indent_with_tab(false)
+                TextareaState::new(window, cx).auto_grow(LEAST_LINES, MOST_LINES)
             })),
         };
         let mut given = Given::default();
@@ -162,11 +167,20 @@ impl Field {
                 .aria_label(label)
                 .disabled(is_disabled)
                 .into_any_element(),
-            Editor::Lines(state) => Textarea::new(state)
-                .small()
-                .aria_label(label)
-                .disabled(is_disabled)
-                .into_any_element(),
+            Editor::Lines(state) => {
+                let field = Textarea::new(state)
+                    .small()
+                    .aria_label(label)
+                    .disabled(is_disabled);
+                // It would take these keys for itself.
+                div()
+                    .capture_action(|_: &IndentInline, window, cx| go_on(NextSpot, window, cx))
+                    .capture_action(|_: &OutdentInline, window, cx| {
+                        go_on(PreviousSpot, window, cx);
+                    })
+                    .child(field)
+                    .into_any_element()
+            }
         }
     }
 }

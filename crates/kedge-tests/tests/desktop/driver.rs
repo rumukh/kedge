@@ -12,6 +12,7 @@ use std::{
 use ahp_types::state::{ChatState, TurnState};
 use gpui_kit::{
     AnyWindowHandle, App, AsyncApp, ElementId, Entity, Focusable as _, Window,
+    component::WindowExt as _,
     test::{TestQueryExt as _, TestWindowExt as _},
 };
 use kedge_desktop::{
@@ -338,6 +339,37 @@ impl Driver {
             let place = window.find_by_label(label).bounds().center();
             window.drag(place, place, cx);
         });
+    }
+
+    /// Waits until the window asks something, or until it doesn't any more.
+    pub async fn until_dialog(&mut self, is_there: bool) {
+        let start = Instant::now();
+        while self.window(|window, cx| window.has_active_dialog(cx)) != is_there {
+            assert!(start.elapsed() < self.patience, "dialog: not {is_there}");
+            self.wait(Duration::from_millis(5)).await;
+        }
+        // It moves for a moment.
+        self.wait(Duration::from_millis(300)).await;
+    }
+
+    /// Waits until this is in the field with this label.
+    pub async fn until_field(&mut self, label: &str, text: &str) {
+        let start = Instant::now();
+        loop {
+            let found = self.window(|window, cx| {
+                window.render_frame(cx);
+                let field = window.find_by_label(label);
+                field.value().map(str::to_owned)
+            });
+            if found.as_deref() == Some(text) {
+                return;
+            }
+            assert!(
+                start.elapsed() < self.patience,
+                "{label} has {found:?} instead of {text:?}"
+            );
+            self.wait(Duration::from_millis(5)).await;
+        }
     }
 
     /// Opens the menu of something, and takes the entry at this place.

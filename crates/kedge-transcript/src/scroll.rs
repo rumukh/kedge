@@ -145,6 +145,9 @@ impl<K: Copy + Eq + Hash> Scroll<K> {
 
     /// Takes over changes of the list. `item` says what's in a row after all changes.
     pub fn change(&mut self, changes: &[Change], mut item: impl FnMut(usize) -> Item<K>) {
+        // Whoever reads from the start wants to see what comes before it, unless they went on.
+        let is_at_start =
+            !self.follows && self.anchor == 0 && self.offset >= self.margins.0 - TINY;
         for Change { old, new } in changes {
             let heights: HashMap<K, f32> = self.rows[old.clone()]
                 .iter()
@@ -162,6 +165,9 @@ impl<K: Copy + Eq + Hash> Scroll<K> {
             self.move_anchor(old.start, old.end, &rows);
             self.move_placed(old, &rows);
             self.rows.splice(old.clone(), rows);
+        }
+        if is_at_start {
+            (self.anchor, self.offset, self.share) = (0, self.margins.0, None);
         }
     }
 
@@ -472,9 +478,13 @@ mod tests {
 
     impl List {
         fn new(heights: &[f32]) -> Self {
+            Self::with(Scroll::new((TOP, BOTTOM), 500.0), heights)
+        }
+
+        fn with(scroll: Scroll<u32>, heights: &[f32]) -> Self {
             let mut list = Self {
                 rows: Vec::new(),
-                scroll: Scroll::new((TOP, BOTTOM), 500.0),
+                scroll,
             };
             list.scroll.resize(500.0, HEIGHT);
             let rows: Vec<(u32, f32)> = (1..).zip(heights.iter().copied()).collect();
@@ -546,6 +556,32 @@ mod tests {
         list.replace(last..last + 1, &[(19, 90.0)]);
         list.lay_out();
         assert_eq!(list.top(19), Some(HEIGHT - BOTTOM - 90.0));
+    }
+
+    #[test]
+    fn a_panel_starts_at_its_top_and_shows_what_is_new_there() {
+        let scroll = Scroll::from_start((TOP, BOTTOM), 500.0);
+        let mut list = List::with(scroll, &[40.0; 30]);
+        assert_eq!(list.top(1), Some(TOP));
+        list.replace(0..0, &[(100, 40.0)]);
+        list.lay_out();
+        assert_eq!(list.top(100), Some(TOP));
+
+        // Whoever has gone on reads in peace, also at the end.
+        list.scroll.scroll_by(60.0);
+        list.lay_out();
+        let before = list.top(3);
+        list.replace(0..0, &[(101, 40.0)]);
+        list.lay_out();
+        assert_eq!(list.top(3), before);
+        list.scroll.go_to_end();
+        list.lay_out();
+        let before = list.top(30);
+        assert!(before.is_some());
+        let end = list.rows.len();
+        list.replace(end..end, &[(102, 40.0)]);
+        list.lay_out();
+        assert_eq!(list.top(30), before);
     }
 
     #[test]

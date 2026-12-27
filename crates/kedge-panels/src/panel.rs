@@ -158,6 +158,16 @@ impl Panel {
             .map_or_else(Vec::new, |sheet| sheet.rows())
     }
 
+    /// The numbers of the ones on the screen.
+    pub fn visible(&self, cx: &App) -> Range<usize> {
+        self.rows.read(cx).visible()
+    }
+
+    /// Why the last thing that the user wanted didn't work.
+    pub fn failed(&self) -> Option<&str> {
+        self.failed.as_deref()
+    }
+
     pub fn shown(&self) -> &Shown {
         &self.shown
     }

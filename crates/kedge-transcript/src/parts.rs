@@ -487,10 +487,10 @@ impl Divider<'_> {
         let is_live = self.is_live;
         let shown = (total as usize).min(MOST_ROWS);
         let mut made = made.into_iter().peekable();
-        let between = if heads.is_empty() {
-            Gap::Tiny
-        } else {
-            Gap::None
+        let between = match (heads.is_empty(), is_selectable && is_live) {
+            // These have space of their own.
+            (true, true) | (false, _) => Gap::None,
+            (true, false) => Gap::Small,
         };
         let mut next = 0;
         while next < shown {

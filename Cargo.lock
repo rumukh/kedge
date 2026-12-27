@@ -4433,6 +4433,7 @@ dependencies = [
  "kedge-host",
  "kedge-instructions",
  "kedge-link",
+ "kedge-panels",
  "kedge-tools",
  "kedge-transcript",
  "portable-pty",
