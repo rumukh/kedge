@@ -289,25 +289,24 @@ pub fn subscribe(host: &Arc<Host>, connection: ConnectionId, panel: Panel<'_>, t
 pub fn subscribe_again(host: &Arc<Host>, connection: ConnectionId, panel: Panel<'_>) {
     let (here, key, channel) = (host.clone(), key(panel), panel.uri());
     with_place(host, key.session, move |place| {
+        let catch_up = |state: &PanelState| {
+            here.hub
+                .catch_up(connection, &channel, &panel_changed(state))
+        };
         let extensions = &here.extensions.all;
-        let shown = place.map_err(|fault| fault.message).and_then(|place| {
-            extensions.show(key.clone(), place, connection, |state| {
-                let action = panel_changed(state);
-                here.hub.catch_up(connection, &channel, &action)
-            })
-        });
-        match shown {
-            Ok(true) => {}
-            Ok(false) => extensions.hide(&key, connection),
-            Err(problem) => {
-                let gone = PanelState {
+        match place {
+            Ok(place) => {
+                if !extensions.show_again(key.clone(), place, connection, catch_up) {
+                    extensions.hide(&key, connection);
+                }
+            }
+            Err(fault) => {
+                catch_up(&PanelState {
                     extension: key.extension,
                     panel: key.panel,
-                    problem: Some(problem),
+                    problem: Some(fault.message),
                     ..PanelState::default()
-                };
-                here.hub
-                    .catch_up(connection, &channel, &panel_changed(&gone));
+                });
             }
         }
     });

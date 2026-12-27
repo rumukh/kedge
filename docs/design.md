@@ -63,13 +63,18 @@ A native agent harness that can extend itself while it runs, including its own U
 | `kedge-models` | Copilot sign-in, the model catalogue and the three model APIs |
 | `kedge-import` | Brings sessions from the Copilot desktop app and CLI into Kedge |
 | `kedge-tools` | The agent tools and the check for irreversible commands |
+| `kedge-extensions` | Extensions in the host: versions, checks, approvals, going live and back, and what agents get to read about them |
+| `kedge-builder` | A program that checks and compiles the TypeScript of an extension. It has a workspace of its own, because it needs another version of a library than the desktop app |
+| `kedge-engine` | A program that runs one extension, with QuickJS |
+| `kedge-contain` | Starts such a program so that it can only compute, with a limit for its memory |
+| `kedge-extension-messages` | What these programs, the host and clients tell each other about extensions |
 | `kedge-link` | How host and clients find each other and talk, and what every client needs |
 | `kedge-host` | The host program: runs the loop and serves clients over AHP |
 | `kedge-cli` | `kedge`, a small command-line client |
 | `kedge-editor` | The prompt editor of the desktop app. Its view only exists on Windows so far |
 | `kedge-tests` | Tests of the whole with real processes, a scripted model and harmless tools |
 
-The rest of the desktop app, the extension processes and the supervisor get their own crates later.
+The rest of the desktop app and the supervisor get their own crates later.
 
 ## Rules the code must keep
 
@@ -195,19 +200,50 @@ Extension hooks can add to a request but never rewrite what was already sent.
 
 ## Extensions
 
-Extensions can add agent tools, loop hooks, commands, panels, transcript renderers, themes and keybindings.
+Extensions can add agent tools, loop hooks, commands, panels, transcript renderers, themes and keybindings. Each one is a single TypeScript file.
 
-1. The agent saves a TypeScript file, which becomes an immutable version.
-2. Kedge type-checks and compiles it in a contained process, then loads it in a throwaway process and runs its tests. It has no file, network or process access except what was granted, both here and once live.
-3. If it wants new privileges, the user is asked once. The approval applies only to that exact version.
-4. It goes live: UI changes at once, tools and hooks at the next step of the loop. Calls already running finish on the old version.
-5. If it crashes, hangs or exceeds its limits, Kedge returns to the last good version and the state from before the swap. It tells the agent why, and the user that their last clicks were undone.
+1. The agent saves the file and publishes it with one call. A user can do the same with `kedge extension add`.
+2. Kedge type-checks and compiles it in a contained process, then loads it in a throwaway process, runs its tests and draws its panels, also with the states that are already there. It has no file, network or process access except what was granted, both here and once live. The answer has everything that's wrong, with its place and what to do about it.
+3. If it wants new privileges, the user is asked once. The approval applies only to exactly this source.
+4. It becomes an immutable version and goes live: UI changes at once, tools and hooks at the next step of the loop. Calls already running finish on the old version.
+5. If it crashes, hangs or exceeds its limits, Kedge returns to the last good version and tells the agent why.
 
-`tsrs` checks and compiles the TypeScript. Microsoft's compiler is the fallback, and tests compare the two. Limits count CPU time, so that a busy machine doesn't stop good extensions, and the drawing time of a panel. Large changes are drawn in steps.
+`tsrs` checks and compiles the TypeScript. Microsoft's compiler is the fallback, and tests compare the two.
 
-**UI as data.** Extensions describe their UI with native building blocks (text, lists, inputs, tables, code, diffs, images) and a free-drawing surface. The app draws it, so typing and scrolling never wait for extension code. The same panels work against a remote host.
+**What an agent knows about it.** The tool list never changes, so all of this is behind `ext`: the tools of extensions, and Kedge's own such as `kedge.publish`. `kedge.guide` returns a short guide, the types and an example, in about 7,500 tokens. Until an agent asks for that, extensions cost it only the description of `ext`. With the next prompt, it hears which tools have come, changed or gone, and what has become of its own versions.
 
-Built-in panels use the same slots and can be replaced. Approval and trust prompts can't. The native versions always remain as a safe mode.
+**Privileges.**
+
+- **Without a question,** an extension can compute, keep a state and read the files in the folder of a session. Everything else needs the user: servers, secrets, programs, other folders, changing files, and seeing what the user and the agents write.
+- **The question says what it adds up to.** Next to each privilege is the author's reason. Then Kedge says in its own words what all of them together make possible, such as "So it could send every file in the folders of your sessions to api.github.com."
+- **Only new privileges lead to a question.** A later version that wants the same goes live without one, and the first question says so.
+- **Secrets** are entered by the user and stay in the host. An extension only has a placeholder for one, which the host replaces on the way to the server that the secret is for. Redirects only lead to servers that were approved.
+- **In a folder that isn't trusted,** tools of extensions ask first like all others, unless they only read.
+
+**The same rules as for other tools.** A call is saved before it runs, and never runs again by itself. When it's stopped, so is everything it has started. Its output is limited. What can't be undone needs a `confirm` in the extension. If it runs a program or writes a file without one, Kedge's own check of commands still finds what can't be undone and refuses it.
+
+**States.** An extension has one state for each session and one for all of them. They're plain JSON objects that its code changes directly. Kedge saves them together after each handler, before anyone hears about its result, and then draws its panels again.
+
+- **A new version keeps them.** New fields start with their first value, and fields that it doesn't know stay. If the shape changes, the extension brings a function that makes the old one fit, and that's tried out before it goes live.
+- **If the old version is still busy** when the new one takes over, whatever it changes at its end is added to the new state, field by field.
+
+**Going back.** In its first ten minutes, one failure is enough. The states then become what they were before the version, because it may have ruined them. What's lost by that is kept in a file. A version that has worked for longer just starts again, and only goes back if it fails three times within ten minutes. The states stay as they are then. Without a version to go back to, the extension is switched off. The user can go back or forward to any version, or switch one off, in one step.
+
+- **An error in a handler** isn't a failure. Whoever has clicked or called the tool gets to see it, and everything the handler had started ends.
+- **After an update of Kedge,** all of them are checked again in the background. One that doesn't work any more goes back or is switched off. It never keeps the host or the app from starting, and neither does a damaged file with all of them.
+- **Safe mode.** With `{ "extensions": false }` in `settings.json`, all of them start switched off.
+
+**Nobody's work gets lost.** Every version stays, with its author and what has changed. Agents work on any extension, whoever has written it. If somebody else has published one in the meantime, the agent gets the difference first and puts both together.
+
+**Hooks** hear about each prompt, call and end of a turn. They can add notes for the agent, or refuse a call or have the user asked about it, but they can't change or approve anything. All of them run side by side with a limit of ten seconds, and what they say comes in the order of their names. Without an answer, the agent goes on. After three reminders in a turn, it can stop without asking them again. The user can stop it at any time.
+
+**Limits.** The engine stops code that runs for more than 250 ms, or needs more than 64 MB. If it can't, the host ends the process after 750 ms, and the system when it needs more than 160 MB. Only CPU time counts, so a busy computer doesn't stop good extensions. Tools have 10 minutes, clicks and commands one.
+
+**Processes.** An extension only has one while somebody needs it, and for a minute after that. All of them end with the host. Starting one takes about 10 ms.
+
+**UI as data.** Extensions describe their UI with native building blocks (text, lists, inputs, tables, code, diffs, images). The app draws it, so typing and scrolling never wait for extension code. Only the rows of a list that somebody can see are described. The same panels work against a remote host, and `kedge` shows them as text. A free-drawing surface comes later. The app limits how long it draws, too, and draws large changes in steps.
+
+Built-in panels use the same slots and can be replaced. Approval and trust prompts can't, and links in panels show where they really lead. The native versions always remain as a safe mode.
 
 This protects against mistakes and bad code. It doesn't contain a malicious agent, because the agent also has an unsandboxed shell.
 

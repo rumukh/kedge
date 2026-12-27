@@ -27,10 +27,33 @@ Everything has a name that starts with `x-kedge`, or is under `kedge` in a `_met
 | `x-kedge/useModel` | AHP has a model for each message, but none for an agent that's already working |
 | `x-kedge/moveSession` | AHP only lets clients change folders if a session can have several. All clients then get its `session/workingDirectoryReplaced` |
 | `x-kedge/import` | Kedge looks for [sessions of GitHub Copilot](design.md#importing-copilot-sessions) by itself. With this, a client can ask for it, and hears what couldn't be read |
+| The channel `x-kedge-extensions://`, and one for each open panel that starts with `x-kedge-panel:/` | [Extensions](#extensions): which there are, what they show, and what the user does with them |
 | The channel `x-kedge-host://` | Signing in, trusted folders, the model for new sessions, and how many sessions are still being imported |
 | Details of sessions, prompts, calls, notifications and costs | Whether a folder is trusted, where a session comes from and whether its model or folder is gone, whether a command was lost, what a notification is about, and what a turn costs |
 
 `crates/kedge-link/src/extension.rs` has the details, and `crates/kedge-link/src/client.rs` is a client that uses them.
+
+### Extensions
+
+The code of [extensions](design.md#extensions) only runs in the host. Clients draw what they get and send back what the user has done, so the same extension works on every device.
+
+| Channel, action or request | What it does |
+|---|---|
+| `x-kedge-extensions://`, `x-kedge/extensionsChanged` | All extensions with their commands, panels, themes and problems. After each change, the whole list comes again |
+| `x-kedge/extensionSuggested` | An agent wants to show a panel or a theme to the user. It's an action without a place in the state, so a client that connects later doesn't get it |
+| `x-kedge-panel:/{extension}/{panel}/{session}`, `x-kedge/panelChanged` | A panel for a session, as a tree of building blocks. It's only drawn while a client has subscribed to it. After each change, the whole tree comes again |
+| `x-kedge/showRows` | Which rows of a list the user can see. Without this, a list has its first 100 |
+| `x-kedge/panelEvent` | A click, a changed field or something that was sent. Whatever has changed in the panel arrives before the answer |
+| `x-kedge/runCommand`, `x-kedge/render` | A command of an extension, and a block of code that one can draw |
+| `x-kedge/publishExtension`, `x-kedge/changeExtension`, `x-kedge/setSecret` | What `kedge extension` does: adding a version, going back, switching on and off, removing, and entering a secret |
+| `x-kedge/extensionVersions`, `x-kedge/extensionSource`, `x-kedge/extensionLog` | Everything about one of them |
+
+- **Requests that change something have an ID** and happen once, also if a client repeats them after a lost connection. That ends with the host: if it was restarted in the meantime, nobody knows, and the client has to say so instead of asking again.
+- **A question about privileges is a tool call like any other** that waits for approval. `question` in its details has each privilege with the author's reason, and what they add up to. Clients that don't know it show the same as text.
+- **Something needs a yes first?** Then the answer to `x-kedge/panelEvent` and `x-kedge/runCommand` is an error with the question, and the client sends it again with `confirmed`.
+- **A prompt from an extension** has the origin `tool`, and its details say which one it was. Notes of extensions for the agent and news about extensions are system notifications of their own kinds.
+
+`crates/kedge-link/src/extensions.rs` has the types.
 
 ## What works differently
 

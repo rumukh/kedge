@@ -18,7 +18,7 @@ use futures_util::future::join_all;
 use kedge_core::{id::SessionId, time::Timestamp};
 use kedge_extension_messages::{
     Author, Event, Failure, FailureKind, HookName, Listed, ListedStatus, ListedVersion, Manifest,
-    Needs, PanelState, Setback, Task, parts::Part,
+    Needs, PanelSpec, PanelState, Setback, Task, parts::Part,
 };
 use kedge_store::extensions::{Care, Extensions as Store, Installed, SavedState, VersionInfo};
 use kedge_tools::Access;
@@ -386,6 +386,26 @@ impl Extensions {
         client: u64,
         with: impl FnOnce(&PanelState) -> T,
     ) -> Result<T, String> {
+        let is_there = {
+            let state = self.0.state();
+            let entry = state.entries.get(&key.extension);
+            entry.is_some_and(|entry| entry.panel(&key.panel).is_some())
+        };
+        match is_there {
+            true => Ok(self.0.show(key, place, client, with)),
+            false => Err(format!("There's no panel {}.{}.", key.extension, key.panel)),
+        }
+    }
+
+    /// The same for a client that comes back with a panel that was there. If it isn't any more, the
+    /// client sees that, and also when it's there again.
+    pub fn show_again<T>(
+        &self,
+        key: PanelKey,
+        place: Place,
+        client: u64,
+        with: impl FnOnce(&PanelState) -> T,
+    ) -> T {
         self.0.show(key, place, client, with)
     }
 
@@ -658,6 +678,20 @@ impl Entry {
         self.off.is_none()
     }
 
+    /// Why nobody can use it. Only if it's off.
+    fn why_off(&self) -> Option<String> {
+        let name = &self.version.name;
+        Some(match self.off.as_deref()? {
+            "" => format!("The extension {name} is off."),
+            why => format!("The extension {name} is off, because it doesn't work. {why}"),
+        })
+    }
+
+    fn panel(&self, name: &str) -> Option<&PanelSpec> {
+        let mut panels = self.version.manifest.panels.iter();
+        panels.find(|panel| panel.name == name)
+    }
+
     fn is_on_trial(&self) -> bool {
         now().since(self.created) < TRIAL
     }
@@ -910,8 +944,8 @@ impl Inner {
         let Some(entry) = state.entries.get_mut(name) else {
             return Err(format!("There's no extension called {name}."));
         };
-        if !entry.is_on() {
-            return Err(format!("The extension {name} is off."));
+        if let Some(why) = entry.why_off() {
+            return Err(why);
         }
         let command = make(&entry.version)?;
         self.runner(entry).send(command);
@@ -1302,27 +1336,17 @@ impl Inner {
         place: Place,
         client: u64,
         with: impl FnOnce(&PanelState) -> T,
-    ) -> Result<T, String> {
+    ) -> T {
         let mut state = self.state();
         let State { entries, panels } = &mut *state;
-        let entry = entries
-            .get_mut(&key.extension)
-            .filter(|entry| entry.is_on());
-        let spec = entry.as_ref().and_then(|entry| {
-            let mut panels = entry.version.manifest.panels.iter();
-            panels.find(|panel| panel.name == key.panel).cloned()
-        });
-        let (Some(entry), Some(spec)) = (entry, spec) else {
-            return Err(format!("There's no panel {}.{}.", key.extension, key.panel));
-        };
+        let entry = entries.get_mut(&key.extension);
         let watched = panels.entry(key.clone()).or_insert_with(|| Watched {
             place: place.clone(),
             clients: BTreeMap::new(),
             state: PanelState {
                 extension: key.extension.clone(),
                 panel: key.panel.clone(),
-                title: spec.title,
-                version: entry.version.number,
+                version: entry.as_ref().map_or(0, |entry| entry.version.number),
                 ..PanelState::default()
             },
         });
@@ -1331,10 +1355,36 @@ impl Inner {
         watched.clients.insert(client, Rows::new());
         // If somebody else sees it already, there's nothing to do, unless this one needs other rows.
         if is_new || watched.rows() != before {
-            let command = show_command(&key, watched, &entry.version);
-            self.runner(entry).send(command);
+            self.draw(entry, &key, watched);
         }
-        Ok(with(&watched.state))
+        with(&watched.state)
+    }
+
+    /// Lets the version that counts draw a panel. If that's impossible, the state says why.
+    /// Returns whether it's possible.
+    fn draw(
+        self: &Arc<Self>,
+        entry: Option<&mut Entry>,
+        key: &PanelKey,
+        watched: &mut Watched,
+    ) -> bool {
+        let name = &key.extension;
+        let why = match entry {
+            None => format!("There's no extension called {name} any more."),
+            Some(entry) => match (entry.why_off(), entry.panel(&key.panel)) {
+                (Some(why), _) => why,
+                (None, None) => format!("{name} doesn't have this panel any more."),
+                (None, Some(panel)) => {
+                    watched.state.title.clone_from(&panel.title);
+                    let command = show_command(key, watched, &entry.version);
+                    self.runner(entry).send(command);
+                    return true;
+                }
+            },
+        };
+        watched.state.tree = None;
+        watched.state.problem = Some(why);
+        false
     }
 
     fn show_rows(self: &Arc<Self>, key: &PanelKey, client: u64, rows: Rows) -> Result<(), String> {
@@ -1408,18 +1458,7 @@ impl Inner {
         let State { entries, panels } = &mut *state;
         let mut entry = entries.get_mut(name);
         for (key, watched) in panels.iter_mut().filter(|(key, _)| key.extension == name) {
-            let spec = entry.as_ref().filter(|entry| entry.is_on());
-            let spec = spec.and_then(|entry| {
-                let mut panels = entry.version.manifest.panels.iter();
-                panels.find(|panel| panel.name == key.panel).cloned()
-            });
-            if let (Some(spec), Some(entry)) = (spec, entry.as_mut()) {
-                watched.state.title = spec.title;
-                let command = show_command(key, watched, &entry.version);
-                self.runner(entry).send(command);
-            } else {
-                watched.state.tree = None;
-                watched.state.problem = Some("This panel isn't there any more.".into());
+            if !self.draw(entry.as_deref_mut(), key, watched) {
                 self.host.panel(key, &watched.state);
             }
         }

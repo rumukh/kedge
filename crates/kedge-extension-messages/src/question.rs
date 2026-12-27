@@ -124,8 +124,8 @@ impl Question {
         }
         let _ = write!(
             text,
-            "If you allow it, that counts for this version only ({}).",
-            self.fingerprint
+            "This is version {} ({}).",
+            self.version, self.fingerprint
         );
         text
     }
@@ -205,6 +205,7 @@ fn means(needs: &Needs) -> Vec<String> {
     if servers.is_empty() && programs.is_empty() {
         means.push("It can't send anything to other computers.".into());
     }
+    means.push("Its later versions can do the same without asking again.".into());
     means.into_iter().map(|text| in_one_line(&text)).collect()
 }
 
@@ -260,6 +261,7 @@ mod tests {
     fn the_question_says_what_it_adds_up_to() {
         let question = Question {
             extension: "checks".into(),
+            version: 1,
             fingerprint: "3f9c2a41".into(),
             ..Question::new(None, &checks()).unwrap()
         };
@@ -271,7 +273,8 @@ The extension checks wants to:
 So it could send every file in the folders of your sessions and everything that you and your \
 agents write to api.github.com.
 It can add notes for your agents, and refuse what they want to do. It can't approve anything.
-If you allow it, that counts for this version only (3f9c2a41).";
+Its later versions can do the same without asking again.
+This is version 1 (3f9c2a41).";
         assert_eq!(question.text(), expected);
 
         let asked = format!("This folder isn't trusted.\n{expected}\nOne more.");

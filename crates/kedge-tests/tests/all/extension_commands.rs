@@ -181,7 +181,8 @@ export default extension({
     - use the secret WEATHER_KEY, which you enter, for weather.example. Its author says: \"The \
 server wants one\"
     So it could send every file in the folders of your sessions to weather.example.
-    If you allow it, that counts for this version only (";
+    Its later versions can do the same without asking again.
+    This is version 1 (";
     assert!(question.contains(expected), "{question}");
     let call = json(&rig, &["question", &session])["call"].clone();
     let call = call.as_str().unwrap();

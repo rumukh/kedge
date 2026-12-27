@@ -143,7 +143,7 @@ impl Follower {
     }
 }
 
-fn event_in(uri: &str, event: Done) -> PanelEvent {
+pub fn event_in(uri: &str, event: Done) -> PanelEvent {
     PanelEvent {
         id: Uuid::now_v7(),
         channel: uri.into(),
@@ -412,7 +412,8 @@ export default extension({
     assert_eq!(asked.wants[0].title, "reach news.example");
     assert_eq!(asked.wants[0].why, "Reads the news");
     let means = "So it could send every file in the folders of your sessions to news.example.";
-    assert_eq!(asked.means, [means]);
+    let later = "Its later versions can do the same without asking again.";
+    assert_eq!(asked.means, [means, later]);
     assert!(title.contains(means), "{title}");
     assert_eq!(other_reasons(&title, &asked), Vec::<&str>::new());
     assert!(results(&turn)[0].is_empty());
@@ -830,11 +831,20 @@ async fn whatever_is_wrong_with_extensions_kedge_starts_and_works() {
     let problem = client.until("the problem", |it| {
         it.mirror.extensions.as_ref()?.problem.clone()
     });
-    println!("{}", problem.await);
+    let problem = problem.await;
+    assert!(problem.contains("damaged"), "{problem}");
+    let is_gone = |it: &Follower| (!it.mirror.panels.contains_key(&count)).then_some(());
+    client.until("the end of the panel", is_gone).await;
     assert!(is_complete(&client.ask(&talk, "Still there?").await));
     rig.file("counter.ts", &counter("v2"));
-    client
+    let turn = client
         .ask(&talk, &prompt("Count again", &[publish("counter.ts")]))
         .await;
+    let results = results(&turn);
+    assert!(
+        results[0].starts_with("Version 1 of counter is live."),
+        "{results:?}"
+    );
+    client.open_panel(&count).await;
     client.sees(&count, "v2: 0").await;
 }
