@@ -1,0 +1,725 @@
+//! What a tool call is about: one line when it's closed, and everything when it's open.
+
+use std::ops::Range;
+
+use ahp_types::state::{ToolCallCancellationReason, ToolCallState, ToolInput, ToolResultContent};
+use jiff::Timestamp;
+use kedge_highlight::{Kind, Language, Span};
+use kedge_link::extension::{self, CallEnding, CallExtra};
+use serde_json::{Map, Value};
+
+use crate::{
+    code,
+    contents::{Content, Contents},
+    diff,
+    link::Target,
+    rich::Rich,
+    safe, words,
+};
+
+mod input;
+
+use input::Arguments;
+
+/// An output with more lines than this is folded.
+const LONG: usize = 60;
+
+/// What's left of a folded one, at its start and at its end. The end usually says more.
+const START: usize = 12;
+const END: usize = 36;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Status {
+    /// The model is still writing what it should do.
+    Writing,
+    /// It waits for the user.
+    Asks,
+    /// Since when, if that's known.
+    Running(Option<Timestamp>),
+    /// It goes on when the user has signed in somewhere.
+    NeedsSignIn,
+    Done,
+    Failed,
+    Cancelled,
+    /// Nobody knows what it has done.
+    Lost,
+    NotRun,
+    Denied,
+    Skipped,
+    /// A newer host says something that this version doesn't know.
+    Unknown,
+}
+
+impl Status {
+    pub fn is_over(self) -> bool {
+        !matches!(
+            self,
+            Self::Writing | Self::Asks | Self::Running(_) | Self::NeedsSignIn
+        )
+    }
+
+    /// Whether the user should notice it, even if there are many others.
+    pub fn is_problem(self) -> bool {
+        matches!(self, Self::Failed | Self::Lost | Self::NeedsSignIn)
+    }
+}
+
+/// What calls are counted as.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Tool {
+    Command,
+    Edit,
+    Read,
+    Other,
+}
+
+#[derive(Clone, Debug)]
+pub struct Call {
+    state: ToolCallState,
+    pub tool: Tool,
+    pub status: Status,
+    pub title: String,
+    /// The rest of the title, from this place on, is code.
+    pub code: Option<usize>,
+    /// Why it isn't just done, in a few words.
+    pub note: String,
+    /// In milliseconds.
+    pub took: Option<i64>,
+}
+
+/// A row in an open call.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Detail {
+    /// What the next rows are.
+    Caption(Rich),
+    Code {
+        text: Rich,
+        role: Role,
+        /// Its first line started in the row before.
+        continues: bool,
+        is_first: bool,
+        is_last: bool,
+    },
+    Diff {
+        piece: diff::Piece,
+        is_first: bool,
+        is_last: bool,
+    },
+    /// Stands for lines that aren't shown. A click shows them.
+    Fold(Rich),
+    Note(Rich),
+    Problem(Rich),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Role {
+    Command,
+    Values,
+    Output,
+    File,
+}
+
+/// Which part of an open call a row belongs to. Together with its number in there, it stays the
+/// same when other parts change.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Section {
+    Place,
+    Input,
+    Diff,
+    Start,
+    Fold,
+    End,
+    Rest,
+}
+
+/// Whether everything is there that a question is about.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Known {
+    All,
+    /// It's still being loaded.
+    Coming,
+    /// The host can't say it, or doesn't.
+    Hidden,
+}
+
+pub type Details = Vec<(Section, u32, Detail)>;
+
+impl Call {
+    pub fn new(state: &ToolCallState) -> Self {
+        let meta = match state {
+            ToolCallState::Running(call) => call.meta.as_ref(),
+            ToolCallState::Completed(call) => call.meta.as_ref(),
+            _ => None,
+        };
+        let extra: CallExtra = extension::from_meta(meta).unwrap_or_default();
+        let mut call = Self {
+            tool: match name(state) {
+                "shell" | "bash" | "powershell" => Tool::Command,
+                "edit" | "write" => Tool::Edit,
+                "read" => Tool::Read,
+                _ => Tool::Other,
+            },
+            status: status(state, &extra),
+            title: String::new(),
+            code: None,
+            note: String::new(),
+            took: extra.duration,
+            state: state.clone(),
+        };
+        call.title = call.find_title();
+        if call.tool == Tool::Command && call.title.starts_with("Run ") {
+            call.code = Some("Run ".len());
+        }
+        call.note = call.find_note();
+        call
+    }
+
+    /// Whether there's nothing new.
+    pub fn is(&self, state: &ToolCallState) -> bool {
+        match (&self.state, state) {
+            // Nothing changes after the end, so there's no need to compare long outputs.
+            (ToolCallState::Completed(_), ToolCallState::Completed(_))
+            | (ToolCallState::Cancelled(_), ToolCallState::Cancelled(_)) => true,
+            (old, new) => old == new,
+        }
+    }
+
+    pub fn asks(&self) -> bool {
+        self.status == Status::Asks
+    }
+
+    /// Why the user is asked.
+    pub fn reason(&self) -> String {
+        let reason = match &self.state {
+            ToolCallState::PendingConfirmation(call) => call.confirmation_title.as_ref(),
+            _ => None,
+        };
+        reason.map_or(String::new(), |reason| safe::line(reason.as_text()))
+    }
+
+    fn find_title(&self) -> String {
+        let written;
+        let title = match &self.state {
+            ToolCallState::Streaming(call) => match &call.invocation_message {
+                Some(title) => title.as_text(),
+                None => {
+                    let partial = call.partial_input.as_deref().unwrap_or_default();
+                    written = input::title(self.tool, &call.display_name, partial);
+                    &written
+                }
+            },
+            ToolCallState::PendingConfirmation(call) => call.invocation_message.as_text(),
+            ToolCallState::Running(call) => call.invocation_message.as_text(),
+            ToolCallState::AuthRequired(call) => call.invocation_message.as_text(),
+            ToolCallState::PendingResultConfirmation(call) => call.invocation_message.as_text(),
+            ToolCallState::Completed(call) => call.past_tense_message.as_text(),
+            ToolCallState::Cancelled(call) => call.invocation_message.as_text(),
+            ToolCallState::Unknown(_) => "",
+        };
+        let candidates = [title, name(&self.state), "A call"];
+        let mut titles = candidates.iter().map(|title| safe::line(title));
+        titles.find(|title| !title.is_empty()).unwrap_or_default()
+    }
+
+    fn find_note(&self) -> String {
+        match self.status {
+            Status::Writing => {
+                let ToolCallState::Streaming(call) = &self.state else {
+                    return String::new();
+                };
+                match call.partial_input.as_ref().map_or(0, String::len) {
+                    // A short one takes only a moment.
+                    0..2_000 => String::new(),
+                    size => format!("{} so far", words::size(size as u64)),
+                }
+            }
+            Status::Failed => match self.exit_code() {
+                Some(code) => format!("Exit code {code}"),
+                None => self.problem().unwrap_or_else(|| "Failed".into()),
+            },
+            Status::Cancelled => "Cancelled".into(),
+            Status::Lost => "Lost, so nobody knows what it has done".into(),
+            Status::NotRun => match self.problem() {
+                Some(problem) => format!("Didn't run: {problem}"),
+                None => "Didn't run".into(),
+            },
+            Status::Denied => "Not allowed".into(),
+            Status::Skipped => "Skipped".into(),
+            Status::NeedsSignIn => "Needs you to sign in".into(),
+            Status::Unknown => "This version of Kedge doesn't know what this means".into(),
+            Status::Asks | Status::Running(_) | Status::Done => String::new(),
+        }
+    }
+
+    /// What the host says about a failure, in one line.
+    fn problem(&self) -> Option<String> {
+        let ToolCallState::Completed(call) = &self.state else {
+            return None;
+        };
+        let error = call.error.as_ref()?;
+        let text = error["message"].as_str().or(error.as_str())?;
+        Some(safe::line(text)).filter(|text| !text.is_empty())
+    }
+
+    /// What Kedge's tools say about what they did.
+    fn details(&self, contents: &mut Contents) -> Map<String, Value> {
+        let ToolCallState::Completed(call) = &self.state else {
+            return Map::new();
+        };
+        if let Some(details) = &call.structured_content {
+            return details.clone();
+        }
+        let extra: Option<CallExtra> = extension::from_meta(call.meta.as_ref());
+        let Some(details) = extra.and_then(|extra| extra.details) else {
+            return Map::new();
+        };
+        match contents.get(&details.uri, details.size_hint) {
+            Content::Text(text, None) => serde_json::from_str(text).unwrap_or_default(),
+            _ => Map::new(),
+        }
+    }
+
+    fn exit_code(&self) -> Option<i64> {
+        let ToolCallState::Completed(call) = &self.state else {
+            return None;
+        };
+        call.structured_content.as_ref()?.get("exit_code")?.as_i64()
+    }
+
+    fn input(&self) -> Option<&ToolInput> {
+        match &self.state {
+            ToolCallState::PendingConfirmation(call) => call.tool_input.as_ref(),
+            ToolCallState::Running(call) => call.tool_input.as_ref(),
+            ToolCallState::AuthRequired(call) => call.tool_input.as_ref(),
+            ToolCallState::PendingResultConfirmation(call) => call.tool_input.as_ref(),
+            ToolCallState::Completed(call) => call.tool_input.as_ref(),
+            ToolCallState::Cancelled(call) => call.tool_input.as_ref(),
+            ToolCallState::Streaming(_) | ToolCallState::Unknown(_) => None,
+        }
+    }
+
+    fn output(&self) -> &[ToolResultContent] {
+        let output = match &self.state {
+            ToolCallState::Running(call) => call.content.as_deref(),
+            ToolCallState::PendingResultConfirmation(call) => call.content.as_deref(),
+            ToolCallState::Completed(call) => call.content.as_deref(),
+            _ => None,
+        };
+        output.unwrap_or_default()
+    }
+
+    /// Everything about it. `is_unfolded` says whether the user wants to see all lines.
+    pub fn body(&self, contents: &mut Contents, is_unfolded: bool) -> Details {
+        let mut body = Body::default();
+        if let ToolCallState::Streaming(_) = &self.state {
+            body.add(Section::Input, note("The agent is still writing this."));
+            return body.rows;
+        }
+        let details = self.details(contents);
+        let arguments = Arguments::read(self.input(), contents);
+        let file = arguments.text("path").filter(|_| self.tool.has_file());
+        let language = file.and_then(Language::of_file);
+        if let Some(path) = file {
+            // The arguments have the path as the model has written it.
+            let real = details.get("path").and_then(Value::as_str);
+            let line = arguments.number("offset");
+            let caption = open_file(real.unwrap_or(path), line);
+            body.add(Section::Place, Detail::Caption(caption));
+        }
+        let diff = details.get("diff").and_then(Value::as_str);
+        match diff {
+            Some(diff) => body.add_diff(diff::read(&safe::text(diff), language)),
+            None => self.show_input(&arguments, language, &details, &mut body),
+        }
+        // Otherwise, it would only say again that the file has changed.
+        if diff.is_none() || self.status != Status::Done {
+            let language = language.filter(|_| self.tool == Tool::Read);
+            self.show_output(contents, &details, language, is_unfolded, &mut body);
+        }
+        if let ToolCallState::Cancelled(call) = &self.state
+            && let Some(message) = &call.reason_message
+        {
+            body.add(Section::Rest, note(message.as_text()));
+        }
+        body.rows
+    }
+
+    /// Everything that the user should know before the answer. Nothing is folded.
+    pub fn question(&self, contents: &mut Contents) -> (Details, Known) {
+        let mut body = Body::default();
+        let arguments = Arguments::read(self.input(), contents);
+        let file = arguments.text("path").filter(|_| self.tool.has_file());
+        let language = file.and_then(Language::of_file);
+        if let Some(path) = file {
+            body.add(Section::Place, Detail::Caption(open_file(path, None)));
+        }
+        self.show_input(&arguments, language, &Map::new(), &mut body);
+        let is_mixed = body.rows.iter().any(|(.., detail)| match detail {
+            Detail::Code { text, .. } | Detail::Caption(text) => {
+                safe::has_right_to_left(text.text())
+            }
+            Detail::Diff { piece, .. } => safe::has_right_to_left(piece.text.text()),
+            _ => false,
+        });
+        if is_mixed {
+            let warning = "Some of this is written from right to left, so it may be shown in \
+                           another order than it has.";
+            body.add(Section::Rest, problem(warning));
+        }
+        let known = match arguments {
+            Arguments::Named(_) | Arguments::Raw(_) => Known::All,
+            Arguments::Coming => Known::Coming,
+            Arguments::Failed(_) | Arguments::Hidden => Known::Hidden,
+        };
+        (body.rows, known)
+    }
+
+    fn show_input(
+        &self,
+        arguments: &Arguments,
+        language: Option<Language>,
+        details: &Map<String, Value>,
+        body: &mut Body,
+    ) {
+        let values = match arguments {
+            Arguments::Named(values) => values,
+            Arguments::Raw(text) => {
+                return body.add_code(Role::Values, text, Some(Language::Json));
+            }
+            Arguments::Coming => return body.add(Section::Input, note("Loading…")),
+            Arguments::Failed(why) => {
+                let text = format!("This couldn't be loaded: {why}");
+                return body.add(Section::Input, problem(&text));
+            }
+            Arguments::Hidden => {
+                let text = "The host doesn't say what exactly this is about.";
+                return body.add(Section::Input, problem(text));
+            }
+        };
+        let text = |name: &str| values.get(name).and_then(Value::as_str);
+        // Whatever isn't shown in a better way comes in a list.
+        let mut shown: Vec<&str> = Vec::new();
+        if self.tool.has_file() {
+            shown.push("path");
+        }
+        if self.tool == Tool::Command
+            && let Some(command) = text("command")
+        {
+            let folder = details.get("folder").and_then(Value::as_str);
+            body.add_code(Role::Command, command, Some(input::shell(command, folder)));
+            shown.push("command");
+        }
+        if self.tool == Tool::Edit {
+            if let (Some(old), Some(new)) = (text("old_text"), text("new_text")) {
+                let (old, new) = (safe::text(old), safe::text(new));
+                body.add_diff(diff::between(&old, &new, language));
+                shown.extend(["old_text", "new_text"]);
+            } else if let Some(content) = text("content") {
+                body.add_code(Role::File, content, language);
+                shown.push("content");
+            }
+        }
+        body.add_values(values.iter().filter(|(name, _)| !shown.contains(&&***name)));
+    }
+
+    fn show_output(
+        &self,
+        contents: &mut Contents,
+        details: &Map<String, Value>,
+        language: Option<Language>,
+        is_unfolded: bool,
+        body: &mut Body,
+    ) {
+        let mut text = String::new();
+        let mut has_text = false;
+        let mut others = Vec::new();
+        let mut add = |part: &str| {
+            has_text = true;
+            if !text.is_empty() && !text.ends_with('\n') {
+                text.push('\n');
+            }
+            text.push_str(&safe::output(part));
+        };
+        for part in self.output() {
+            match part {
+                ToolResultContent::Text(part) => add(&part.text),
+                ToolResultContent::Resource(part) => {
+                    let kind = part.content_type.as_deref().unwrap_or("text/plain");
+                    if !kind.starts_with("text/") && !kind.ends_with("json") {
+                        let size = part.size_hint.and_then(|size| u64::try_from(size).ok());
+                        others.push(note(&describe(kind, size)));
+                        continue;
+                    }
+                    match contents.get(&part.uri, part.size_hint) {
+                        Content::Coming => others.push(note("Loading…")),
+                        Content::Text(start, None) => add(start),
+                        Content::Text(start, Some((missing, end))) => {
+                            let size = words::size(*missing);
+                            add(&format!("{start}\n[{size} aren't shown here]\n{end}"));
+                        }
+                        Content::Other(what) => others.push(note(what)),
+                        Content::Failed(why) => {
+                            others.push(problem(&format!("The output couldn't be loaded: {why}")));
+                        }
+                    }
+                }
+                ToolResultContent::EmbeddedResource(part) => {
+                    let size = part.data.len() as u64 / 4 * 3;
+                    others.push(note(&describe(&part.content_type, Some(size))));
+                }
+                ToolResultContent::FileEdit(part) => {
+                    let file = part.after.as_ref().or(part.before.as_ref());
+                    others.extend(file.map(|file| note(&format!("Changed {}", file.uri))));
+                }
+                ToolResultContent::Terminal(part) => {
+                    others.push(note(&format!("Terminal: {}", part.title)));
+                }
+                ToolResultContent::Subagent(part) => {
+                    others.push(note(&format!("Another agent: {}", part.title)));
+                }
+                ToolResultContent::Unknown(_) => {
+                    others.push(note("Something that this version of Kedge can't show"));
+                }
+            }
+        }
+        // The line of the call says it already.
+        if let Some(code) = self.exit_code()
+            && let Some(before) = text.trim_end().strip_suffix(&format!("Exit code: {code}"))
+            && (before.is_empty() || before.ends_with('\n'))
+        {
+            text.truncate(before.len());
+        }
+        if !text.trim().is_empty() {
+            let role = match self.tool {
+                Tool::Read => Role::File,
+                _ => Role::Output,
+            };
+            body.add_output(role, text.trim_end_matches('\n'), language, is_unfolded);
+        } else if has_text && self.tool == Tool::Command {
+            body.add(Section::Rest, note("It printed nothing."));
+        }
+        for other in others {
+            body.add(Section::Rest, other);
+        }
+        if let Some(file) = details.get("full_output").and_then(Value::as_str) {
+            let path = safe::line(file);
+            let target = Target::File { path, line: None };
+            let link = Rich::linked("Open everything it printed", target);
+            body.add(Section::Rest, Detail::Note(link));
+        }
+    }
+}
+
+impl Tool {
+    /// Whether its argument `path` is the file that it's about.
+    fn has_file(self) -> bool {
+        matches!(self, Self::Edit | Self::Read)
+    }
+}
+
+#[derive(Default)]
+struct Body {
+    rows: Details,
+}
+
+impl Body {
+    fn add(&mut self, section: Section, detail: Detail) {
+        let same = self.rows.iter().rev().find(|(it, ..)| *it == section);
+        let number = same.map_or(0, |(_, number, _)| number + 1);
+        self.rows.push((section, number, detail));
+    }
+
+    fn add_code(&mut self, role: Role, text: &str, language: Option<Language>) {
+        let pieces = code::pieces(&safe::text(text), language);
+        self.add_pieces(Section::Input, role, pieces, true, true);
+    }
+
+    /// `is_first` and `is_last` are about the box around all pieces.
+    fn add_pieces(
+        &mut self,
+        section: Section,
+        role: Role,
+        pieces: Vec<code::Piece>,
+        is_first: bool,
+        is_last: bool,
+    ) {
+        let last = pieces.len() - 1;
+        for (index, piece) in pieces.into_iter().enumerate() {
+            let code = Detail::Code {
+                text: piece.text,
+                role,
+                continues: piece.continues,
+                is_first: is_first && index == 0,
+                is_last: is_last && index == last,
+            };
+            self.add(section, code);
+        }
+    }
+
+    fn add_diff(&mut self, pieces: Vec<diff::Piece>) {
+        let last = pieces.len().saturating_sub(1);
+        for (index, piece) in pieces.into_iter().enumerate() {
+            let diff = Detail::Diff {
+                piece,
+                is_first: index == 0,
+                is_last: index == last,
+            };
+            self.add(Section::Diff, diff);
+        }
+    }
+
+    fn add_output(
+        &mut self,
+        role: Role,
+        text: &str,
+        language: Option<Language>,
+        is_unfolded: bool,
+    ) {
+        let count = text.split('\n').count();
+        let pieces = |part: Range<usize>| code::pieces(&text[part], language);
+        if count <= LONG || is_unfolded {
+            return self.add_pieces(Section::Start, role, pieces(0..text.len()), true, true);
+        }
+        let start = nth_line(text, START) - 1;
+        let end = nth_line(text, count - END);
+        self.add_pieces(Section::Start, role, pieces(0..start), true, false);
+        let hidden = words::count(count - START - END, "more line", "more lines");
+        self.add(Section::Fold, Detail::Fold(Rich::literal(&hidden)));
+        self.add_pieces(Section::End, role, pieces(end..text.len()), false, true);
+    }
+
+    /// Shows short values in one list, and long texts below it.
+    fn add_values<'a>(&mut self, values: impl Iterator<Item = (&'a String, &'a Value)>) {
+        let mut list = String::new();
+        let mut spans = Vec::new();
+        let mut long = Vec::new();
+        for (name, value) in values {
+            let text = match value {
+                Value::String(text) if text.trim_end().contains('\n') => {
+                    long.push((name, text));
+                    continue;
+                }
+                Value::String(text) => text.trim_end().to_owned(),
+                Value::Array(_) | Value::Object(_) => {
+                    serde_json::to_string_pretty(value).unwrap_or_default()
+                }
+                other => other.to_string(),
+            };
+            if !list.is_empty() {
+                list.push('\n');
+            }
+            let start = list.len();
+            list.push_str(&safe::line(name));
+            spans.push(Span {
+                range: start..list.len(),
+                kind: Kind::Property,
+            });
+            list.push_str(": ");
+            list.push_str(&safe::text(&text));
+        }
+        if !list.is_empty() {
+            let code = Detail::Code {
+                text: Rich::code(&list, &spans),
+                role: Role::Values,
+                continues: false,
+                is_first: true,
+                is_last: true,
+            };
+            self.add(Section::Input, code);
+        }
+        for (name, text) in long {
+            let caption = Rich::literal(&safe::line(name));
+            self.add(Section::Input, Detail::Caption(caption));
+            self.add_code(Role::Values, text, None);
+        }
+    }
+}
+
+/// Where a line starts. The first one has the number 0.
+fn nth_line(text: &str, number: usize) -> usize {
+    let ends = text.match_indices('\n').map(|(end, _)| end + 1);
+    ends.take(number).last().unwrap_or_default()
+}
+
+fn note(text: &str) -> Detail {
+    Detail::Note(Rich::literal(&safe::text(text)))
+}
+
+fn problem(text: &str) -> Detail {
+    Detail::Problem(Rich::literal(&safe::text(text)))
+}
+
+fn open_file(path: &str, line: Option<u32>) -> Rich {
+    let path = safe::line(path);
+    let target = Target::File { path, line };
+    Rich::linked(&target.describe(), target)
+}
+
+/// Says something about a content that isn't text.
+fn describe(kind: &str, size: Option<u64>) -> String {
+    let what = match kind.starts_with("image/") {
+        true => "A picture",
+        false => "Something that isn't text",
+    };
+    match size {
+        Some(size) => format!("{what} ({kind}, {})", words::size(size)),
+        None => format!("{what} ({kind})"),
+    }
+}
+
+fn status(state: &ToolCallState, extra: &CallExtra) -> Status {
+    match state {
+        ToolCallState::Streaming(_) => Status::Writing,
+        ToolCallState::PendingConfirmation(_) => Status::Asks,
+        ToolCallState::Running(_) => {
+            let since = extra.started_at.as_ref().and_then(|at| at.parse().ok());
+            Status::Running(since)
+        }
+        ToolCallState::AuthRequired(_) => Status::NeedsSignIn,
+        ToolCallState::Completed(call) => match extra.end {
+            Some(CallEnding::Cancelled) => Status::Cancelled,
+            Some(CallEnding::Unknown) => Status::Lost,
+            Some(CallEnding::NotRun) => Status::NotRun,
+            None if call.success => Status::Done,
+            None => Status::Failed,
+        },
+        ToolCallState::Cancelled(call) => match call.reason {
+            ToolCallCancellationReason::Skipped => Status::Skipped,
+            ToolCallCancellationReason::Denied | ToolCallCancellationReason::ResultDenied => {
+                Status::Denied
+            }
+        },
+        // Kedge's host never asks about results.
+        ToolCallState::PendingResultConfirmation(_) | ToolCallState::Unknown(_) => Status::Unknown,
+    }
+}
+
+/// The name of the tool.
+fn name(state: &ToolCallState) -> &str {
+    match state {
+        ToolCallState::Streaming(call) => &call.tool_name,
+        ToolCallState::PendingConfirmation(call) => &call.tool_name,
+        ToolCallState::Running(call) => &call.tool_name,
+        ToolCallState::AuthRequired(call) => &call.tool_name,
+        ToolCallState::PendingResultConfirmation(call) => &call.tool_name,
+        ToolCallState::Completed(call) => &call.tool_name,
+        ToolCallState::Cancelled(call) => &call.tool_name,
+        ToolCallState::Unknown(_) => "",
+    }
+}
+
+pub fn id(state: &ToolCallState) -> &str {
+    match state {
+        ToolCallState::Streaming(call) => &call.tool_call_id,
+        ToolCallState::PendingConfirmation(call) => &call.tool_call_id,
+        ToolCallState::Running(call) => &call.tool_call_id,
+        ToolCallState::AuthRequired(call) => &call.tool_call_id,
+        ToolCallState::PendingResultConfirmation(call) => &call.tool_call_id,
+        ToolCallState::Completed(call) => &call.tool_call_id,
+        ToolCallState::Cancelled(call) => &call.tool_call_id,
+        ToolCallState::Unknown(_) => "",
+    }
+}
+
+#[cfg(test)]
+mod tests;

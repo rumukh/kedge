@@ -24,6 +24,7 @@ kedge-link = { path = "crates/kedge-link" }
 kedge-models = { path = "crates/kedge-models" }
 kedge-store = { path = "crates/kedge-store" }
 kedge-tools = { path = "crates/kedge-tools" }
+kedge-transcript = { path = "crates/kedge-transcript" }
 
 ahp = "1.1"
 ahp-types = "1.1"
@@ -36,6 +37,7 @@ flate2 = "1"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 jiff = { version = "0.2", default-features = false, features = ["std", "tz-system", "tzdb-bundle-platform", "tzdb-zoneinfo"] }
 portable-pty = "0.9"
+pulldown-cmark = { version = "0.13", default-features = false }
 reqwest = { version = "0.13", default-features = false }
 rusqlite = { version = "0.44", features = ["bundled"] }
 rustix = { version = "1", default-features = false, features = ["std"] }
@@ -44,6 +46,7 @@ rustyline = { version = "19", default-features = false, features = ["buffer-redu
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = { version = "1", features = ["raw_value"] }
 sha2 = "0.11"
+similar = "3.3"
 tar = { version = "0.4", default-features = false }
 tempfile = "3"
 thiserror = "2"
@@ -52,6 +55,8 @@ tokio-tungstenite = { version = "0.30", default-features = false, features = ["h
 tokio-util = "0.7"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false }
+unicode-segmentation = "1"
+url = "2"
 uuid = { version = "1", features = ["serde", "v7"] }
 vt100 = "0.18"
 windows-sys = "0.101"

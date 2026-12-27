@@ -1,0 +1,249 @@
+use ahp_types::commands::{ContentEncoding, ResourceReadResult};
+use serde_json::json;
+
+use super::*;
+
+/// A call that has ended.
+fn done(tool: &str, title: &str, arguments: Value, output: &str, details: Value) -> Call {
+    let failed = details.get("exit_code").is_some_and(|code| code != 0);
+    let state = json!({
+        "status": "completed",
+        "toolCallId": "1",
+        "toolName": tool,
+        "displayName": tool,
+        "invocationMessage": title,
+        "pastTenseMessage": title,
+        "toolInput": arguments.to_string(),
+        "confirmed": "not-needed",
+        "success": !failed,
+        "content": [{ "type": "text", "text": output }],
+        "structuredContent": details,
+        "_meta": { "kedge": { "duration": 1500 } },
+    });
+    Call::new(&serde_json::from_value(state).unwrap())
+}
+
+fn call(status: &str, more: Value) -> Call {
+    let mut state = json!({
+        "status": status,
+        "toolCallId": "1",
+        "toolName": "shell",
+        "displayName": "shell",
+        "invocationMessage": "Run make",
+        "pastTenseMessage": "Run make",
+        "confirmed": "not-needed",
+        "success": false,
+    });
+    state
+        .as_object_mut()
+        .unwrap()
+        .extend(more.as_object().unwrap().clone());
+    Call::new(&serde_json::from_value(state).unwrap())
+}
+
+fn show(details: &Details) -> Vec<String> {
+    let rows = details.iter().map(|(section, number, detail)| {
+        let (what, text) = match detail {
+            Detail::Caption(text) => ("caption".to_owned(), text.text()),
+            Detail::Code {
+                text,
+                role,
+                is_first,
+                is_last,
+                ..
+            } => {
+                let start = if *is_first { "[" } else { "" };
+                let end = if *is_last { "]" } else { "" };
+                (format!("{role:?}{start}{end}"), text.text())
+            }
+            Detail::Diff { piece, .. } => ("diff".to_owned(), piece.text.text()),
+            Detail::Fold(text) => ("fold".to_owned(), text.text()),
+            Detail::Note(text) => ("note".to_owned(), text.text()),
+            Detail::Problem(text) => ("problem".to_owned(), text.text()),
+        };
+        format!("{section:?} {number} {what}: {text}")
+    });
+    rows.collect()
+}
+
+fn body(call: &Call) -> Vec<String> {
+    show(&call.body(&mut Contents::default(), false))
+}
+
+#[test]
+fn a_command_shows_what_it_printed() {
+    let arguments = json!({ "command": "cargo test\necho done", "timeout": 60 });
+    let details = json!({ "exit_code": 101, "folder": "/work", "full_output": "/tmp/all.txt" });
+    let output = "running\u{1b}[31m 1 test\u{1b}[0m\nExit code: 101";
+    let call = done("shell", "Run cargo test ...", arguments, output, details);
+    assert_eq!(
+        (call.status, call.note.as_str()),
+        (Status::Failed, "Exit code 101")
+    );
+    assert_eq!(&call.title[call.code.unwrap()..], "cargo test ...");
+    assert_eq!(call.took, Some(1500));
+    let expected = [
+        "Input 0 Command[]: cargo test\necho done",
+        "Input 1 Values[]: timeout: 60",
+        "Start 0 Output[]: running 1 test",
+        "Rest 0 note: Open everything it printed",
+    ];
+    assert_eq!(body(&call), expected);
+
+    let details = json!({ "exit_code": 0, "folder": "/work" });
+    let call = done(
+        "shell",
+        "Run a",
+        json!({ "command": "a" }),
+        "Exit code: 0",
+        details,
+    );
+    let expected = ["Input 0 Command[]: a", "Rest 0 note: It printed nothing."];
+    assert_eq!(body(&call), expected);
+    assert_eq!((call.status, call.note.as_str()), (Status::Done, ""));
+}
+
+#[test]
+fn a_long_output_is_folded() {
+    let output: String = (1..=100).map(|line| format!("{line}\n")).collect();
+    let details = json!({ "exit_code": 0, "folder": "/" });
+    let call = done(
+        "shell",
+        "Run a",
+        json!({ "command": "a" }),
+        &output,
+        details,
+    );
+    let rows = body(&call);
+    assert_eq!(rows.len(), 4);
+    assert!(rows[1].starts_with("Start 0 Output[: 1\n2\n") && rows[1].ends_with("\n12"));
+    assert_eq!(rows[2], "Fold 0 fold: 52 more lines");
+    assert!(rows[3].starts_with("End 0 Output]: 65\n") && rows[3].ends_with("\n100"));
+
+    let all = show(&call.body(&mut Contents::default(), true));
+    assert_eq!(all.len(), 1 + 3);
+    assert!(all[1].contains("\n40") && all[2].starts_with("Start 1 Output: 41\n"));
+}
+
+#[test]
+fn an_edit_shows_what_has_changed() {
+    let arguments = json!({ "path": "a.rs", "old_text": "one\n", "new_text": "two\n" });
+    let diff = "@@ -1,2 +1,2 @@\n x\n-one\n+two\n";
+    let details = json!({ "path": "/work/a.rs", "diff": diff, "is_new": false });
+    let call = done(
+        "edit",
+        "Edit a.rs",
+        arguments.clone(),
+        "Edited a.rs.",
+        details,
+    );
+    let expected = ["Place 0 caption: /work/a.rs", "Diff 0 diff: x\none\ntwo"];
+    assert_eq!(body(&call), expected);
+
+    // Before the answer, only the arguments are known.
+    let input = json!({ "toolName": "edit", "toolInput": arguments.to_string() });
+    let call = super::tests::call("pending-confirmation", input);
+    let (details, known) = call.question(&mut Contents::default());
+    assert_eq!(
+        show(&details),
+        ["Place 0 caption: a.rs", "Diff 0 diff: one\ntwo"]
+    );
+    assert_eq!(known, Known::All);
+}
+
+#[test]
+fn unknown_tools_show_their_arguments() {
+    let arguments = json!({
+        "query": "a\u{202e}b",
+        "limit": 5,
+        "filter": { "kind": ["x"] },
+        "text": "one\ntwo",
+    });
+    let call = done("search", "Search the web", arguments, "Found", json!({}));
+    let expected = [
+        "Input 0 Values[]: filter: {\n  \"kind\": [\n    \"x\"\n  ]\n}\nlimit: 5\nquery: a[U+202E]b",
+        "Input 1 caption: text",
+        "Input 2 Values[]: one\ntwo",
+        "Start 0 Output[]: Found",
+    ];
+    assert_eq!(body(&call), expected);
+}
+
+#[test]
+fn every_ending_says_what_happened() {
+    let end = |end: &str| json!({ "_meta": { "kedge": { "end": end } } });
+    for (state, status, note) in [
+        (
+            call("completed", end("cancelled")),
+            Status::Cancelled,
+            "Cancelled",
+        ),
+        (
+            call("completed", end("unknown")),
+            Status::Lost,
+            "Lost, so nobody knows what it has done",
+        ),
+        (
+            call(
+                "completed",
+                json!({ "error": { "message": "no such\nfile" } }),
+            ),
+            Status::Failed,
+            "no such file",
+        ),
+        (
+            call("cancelled", json!({ "reason": "denied" })),
+            Status::Denied,
+            "Not allowed",
+        ),
+        (
+            call("cancelled", json!({ "reason": "skipped" })),
+            Status::Skipped,
+            "Skipped",
+        ),
+        (call("running", json!({})), Status::Running(None), ""),
+        (
+            call("streaming", json!({ "partialInput": "x".repeat(3000) })),
+            Status::Writing,
+            "3 KB so far",
+        ),
+    ] {
+        assert_eq!((state.status, state.note.as_str()), (status, note));
+    }
+}
+
+#[test]
+fn a_question_waits_until_everything_is_known() {
+    let input = json!({ "toolInput": { "uri": "x:/1", "sizeHint": 9000 } });
+    let call = call("pending-confirmation", input);
+    let mut contents = Contents::default();
+    let (details, known) = call.question(&mut contents);
+    assert_eq!(
+        (show(&details), known),
+        (vec!["Input 0 note: Loading…".into()], Known::Coming)
+    );
+
+    let read = contents.take_wanted().remove(0);
+    let command = "x\n".repeat(200);
+    let result = ResourceReadResult {
+        data: json!({ "command": command }).to_string(),
+        encoding: ContentEncoding::Utf8,
+        content_type: None,
+        size: None,
+    };
+    contents.loaded(&read, Ok(result));
+    let (details, known) = call.question(&mut contents);
+    // Nothing of it is folded.
+    assert_eq!((details.len(), known), (5, Known::All));
+    contents.loaded(&read, Err("gone".into()));
+    let (details, known) = call.question(&mut contents);
+    let expected = vec!["Input 0 problem: This couldn't be loaded: gone".to_owned()];
+    assert_eq!((show(&details), known), (expected, Known::Hidden));
+}
+
+#[test]
+fn a_question_warns_of_text_in_another_direction() {
+    let input = json!({ "toolInput": json!({ "command": "rm א ב" }).to_string() });
+    let (details, _) = call("pending-confirmation", input).question(&mut Contents::default());
+    assert!(show(&details)[1].starts_with("Rest 0 problem: Some of this is written from right"));
+}
