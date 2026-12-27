@@ -18,8 +18,11 @@ use crate::{
 };
 
 mod input;
+mod privileges;
 
 use input::Arguments;
+pub use privileges::Privilege;
+use privileges::Privileges;
 
 /// An output with more lines than this is folded.
 const LONG: usize = 60;
@@ -91,6 +94,8 @@ pub struct Call {
     pub note: String,
     /// In milliseconds.
     pub took: Option<i64>,
+    /// It publishes an extension, and that wants to be allowed something.
+    privileges: Option<Privileges>,
 }
 
 /// A row in an open call.
@@ -115,6 +120,12 @@ pub enum Detail {
     Fold(Rich),
     Note(Rich),
     Problem(Rich),
+    /// Something that an extension wants to do.
+    Want(Privilege, Rich),
+    /// The words of its author. Nobody should take them for something that Kedge says.
+    Quote(Rich),
+    /// What it adds up to. Kedge says that.
+    Means(Rich),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -129,6 +140,7 @@ pub enum Role {
 /// same when other parts change.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Section {
+    Privileges,
     Place,
     Input,
     Diff,
@@ -154,11 +166,7 @@ pub type Details = Vec<(Section, u32, Detail)>;
 
 impl Call {
     pub fn new(state: &ToolCallState) -> Self {
-        let meta = match state {
-            ToolCallState::Running(call) => call.meta.as_ref(),
-            ToolCallState::Completed(call) => call.meta.as_ref(),
-            _ => None,
-        };
+        let meta = meta(state);
         let extra: CallExtra = extension::from_meta(meta).unwrap_or_default();
         let mut call = Self {
             tool: match name(state) {
@@ -172,6 +180,7 @@ impl Call {
             code: None,
             note: String::new(),
             took: extra.duration,
+            privileges: Privileges::read(meta),
             state: state.clone(),
         };
         call.title = call.find_title();
@@ -200,22 +209,33 @@ impl Call {
         self.status == Status::Asks
     }
 
-    /// Whether it writes a whole file, and doesn't only change a part of it.
-    pub fn is_write(&self) -> bool {
-        name(&self.state) == "write"
+    /// What the agent wants to do, in general.
+    pub fn wish(&self) -> String {
+        if let Some(privileges) = &self.privileges {
+            return privileges.wish();
+        }
+        match self.tool {
+            Tool::Command => "The agent wants to run a command".into(),
+            // The title says whether there's something that would be lost.
+            Tool::Edit if name(&self.state) != "write" => "The agent wants to change a file".into(),
+            Tool::Read => "The agent wants to read a file".into(),
+            Tool::Edit | Tool::Other => format!("The agent wants to do this: {}", self.title),
+        }
     }
 
     /// Why the user is asked.
     pub fn reason(&self) -> String {
-        let reason = match &self.state {
-            ToolCallState::PendingConfirmation(call) => call.confirmation_title.as_ref(),
-            _ => None,
+        let ToolCallState::PendingConfirmation(call) = &self.state else {
+            return String::new();
         };
-        // Unlike other messages, the user has to read all of it.
-        reason.map_or(String::new(), |reason| {
-            let reason = safe::short(reason.as_text().trim(), LONGEST_REASON);
-            safe::text(&reason).into_owned()
-        })
+        let Some(reason) = &call.confirmation_title else {
+            return String::new();
+        };
+        let reason = match &self.privileges {
+            Some(privileges) => privileges.other_reasons(reason.as_text()),
+            None => reason.as_text().trim().to_owned(),
+        };
+        safe::text(&safe::ends(&reason, LONGEST_REASON)).into_owned()
     }
 
     fn find_title(&self) -> String {
@@ -319,6 +339,14 @@ impl Call {
         }
     }
 
+    fn arguments(&self, contents: &mut Contents) -> Arguments {
+        let mut arguments = Arguments::read(self.input(), contents);
+        if name(&self.state) == input::EXTENSION {
+            arguments.unfold();
+        }
+        arguments
+    }
+
     fn output(&self) -> &[ToolResultContent] {
         let output = match &self.state {
             ToolCallState::Running(call) => call.content.as_deref(),
@@ -336,8 +364,11 @@ impl Call {
             body.add(Section::Input, note("The agent is still writing this."));
             return body.rows;
         }
+        if let Some(privileges) = &self.privileges {
+            privileges.show(self.status, &mut body);
+        }
         let details = self.details(contents);
-        let arguments = Arguments::read(self.input(), contents);
+        let arguments = self.arguments(contents);
         let file = arguments.text("path").filter(|_| self.tool.has_file());
         let language = file.and_then(Language::of_file);
         if let Some(path) = file {
@@ -369,7 +400,10 @@ impl Call {
     /// colours, because these could say that something is a comment although it runs.
     pub fn question(&self, contents: &mut Contents) -> (Details, Known) {
         let mut body = Body::default();
-        let arguments = Arguments::read(self.input(), contents);
+        if let Some(privileges) = &self.privileges {
+            privileges.show(self.status, &mut body);
+        }
+        let arguments = self.arguments(contents);
         if let Some(path) = arguments.text("path").filter(|_| self.tool.has_file()) {
             body.add(Section::Place, Detail::Caption(open_file(path, None)));
         }
@@ -378,7 +412,8 @@ impl Call {
         let mut warn = |warning: &str| {
             body.add(Section::Rest, Detail::Problem(Rich::sentence(warning)));
         };
-        let texts = arguments.texts();
+        let mut texts = arguments.texts();
+        texts.extend(self.privileges.iter().flat_map(Privileges::titles));
         let command = arguments.text("command");
         let command = command.filter(|_| self.tool == Tool::Command);
         let has_hidden = texts.iter().any(|text| safe::has_hidden(text));
@@ -780,6 +815,21 @@ fn name(state: &ToolCallState) -> &str {
         ToolCallState::Cancelled(call) => &call.tool_name,
         ToolCallState::Unknown(_) => "",
     }
+}
+
+/// What Kedge adds to it.
+fn meta(state: &ToolCallState) -> Option<&Map<String, Value>> {
+    let meta = match state {
+        ToolCallState::Streaming(call) => &call.meta,
+        ToolCallState::PendingConfirmation(call) => &call.meta,
+        ToolCallState::Running(call) => &call.meta,
+        ToolCallState::AuthRequired(call) => &call.meta,
+        ToolCallState::PendingResultConfirmation(call) => &call.meta,
+        ToolCallState::Completed(call) => &call.meta,
+        ToolCallState::Cancelled(call) => &call.meta,
+        ToolCallState::Unknown(_) => return None,
+    };
+    meta.as_ref()
 }
 
 pub fn id(state: &ToolCallState) -> &str {

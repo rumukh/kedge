@@ -1,7 +1,11 @@
 use serde_json::json;
 
 use super::*;
-use crate::{markdown::Markdown, random::Random, sample::Chat};
+use crate::{
+    markdown::Markdown,
+    random::Random,
+    sample::{Chat, question},
+};
 
 /// Selects from one text to another, and copies that. `from` and `to` are in the texts of rows,
 /// and the first row that has them counts.
@@ -174,6 +178,17 @@ fn calls_and_prompts_can_be_told_apart() {
     assert_eq!(copy(&document, "ing.", "Done."), expected);
     // Without signs, because somebody may want to use the code.
     assert_eq!(copy(&document, "x\ny", "z"), "x\ny\n\tz");
+}
+
+#[test]
+fn what_an_extension_wants_is_a_list() {
+    let mut chat = Chat::default();
+    chat.prompt("Go");
+    let id = chat.plan("ext");
+    chat.ask_extension(&id, &question(), "");
+    let document = Document::new(&chat.state);
+    let expected = "wants to\n\n- reach api.github.com\n\n> “Reads";
+    assert_eq!(copy(&document, "wants to", "Reads"), expected);
 }
 
 #[test]

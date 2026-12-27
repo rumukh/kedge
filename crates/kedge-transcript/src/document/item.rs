@@ -11,6 +11,7 @@ use ahp_types::{
 };
 use jiff::Timestamp;
 use kedge_link::extension::{self, NoteExtra};
+use serde_json::{Map, Value};
 
 use super::{
     Sent, Wish,
@@ -19,7 +20,7 @@ use super::{
     },
 };
 use crate::{
-    call::{self, Call, Detail, Section, Tool},
+    call::{self, Call, Detail, Details, Section, Tool},
     contents::Contents,
     markdown::{self, Markdown},
     rich::Rich,
@@ -68,12 +69,22 @@ pub enum Kind {
     Text(Markdown),
     Thought(Thought),
     Call(Box<Call>),
-    Note(Note, NoteExtra),
+    Note(Note, About),
     Failure {
         text: Rich,
         needs_sign_in: bool,
         can_resume: bool,
     },
+}
+
+/// What a note is about, if that matters.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum About {
+    /// The user has steered the agent. The footer says that.
+    Steering,
+    /// The agent got to know what extensions can do for it. Users don't need to read that.
+    News,
+    Other,
 }
 
 pub struct Thought {
@@ -272,8 +283,7 @@ impl Item {
         match &self.kind {
             Kind::Text(text) => text.blocks().is_empty(),
             Kind::Thought(thought) => thought.is_invisible(),
-            // It's a part of the footer.
-            Kind::Note(_, about) => *about == NoteExtra::Steered,
+            Kind::Note(_, about) => *about != About::Other,
             Kind::Call(_) | Kind::Failure { .. } => false,
         }
     }
@@ -339,11 +349,9 @@ impl Item {
                     reason: Rich::sentence(&call.reason()),
                 });
                 let mut rows = vec![row(Place::Question, Gap::Medium, 0, head)];
-                for (section, number, detail) in details {
-                    let gap = detail_gap(&detail);
-                    let place = Place::Detail(section, number);
-                    rows.push(row(place, gap, 0, Content::Detail(detail)));
-                }
+                rows.extend(detail_rows(details, |place, gap, detail| {
+                    row(place, gap, 0, Content::Detail(detail))
+                }));
                 let choice = Content::Choice(Choice {
                     turn: context.turn_id.to_owned(),
                     call: id,
@@ -368,11 +376,10 @@ impl Item {
                 if is_open {
                     let fold = self.key(context.turn, Place::Detail(Section::Fold, 0));
                     let is_unfolded = context.open.contains(&fold);
-                    for (section, number, detail) in call.body(context.contents, is_unfolded) {
-                        let gap = detail_gap(&detail);
-                        let place = Place::Detail(section, number);
-                        rows.push(row(place, gap, 1, Content::Detail(detail)));
-                    }
+                    let details = call.body(context.contents, is_unfolded);
+                    rows.extend(detail_rows(details, |place, gap, detail| {
+                        row(place, gap, 1, Content::Detail(detail))
+                    }));
                 }
                 rows
             }
@@ -439,7 +446,7 @@ impl Kind {
             text: Rich::sentence(&safe::message(text)),
             tone,
         };
-        let other = |text: &str| Self::Note(note(text, Tone::Quiet), NoteExtra::Other);
+        let other = |text: &str| Self::Note(note(text, Tone::Quiet), About::Other);
         match part {
             ResponsePart::Markdown(part) => Self::Text(Markdown::new(&part.content, !can_grow)),
             ResponsePart::Reasoning(part) => {
@@ -454,11 +461,16 @@ impl Kind {
             }
             ResponsePart::ToolCall(part) => Self::Call(Box::new(Call::new(&part.tool_call))),
             ResponsePart::SystemNotification(part) => {
-                let about = extension::from_meta(part.meta.as_ref()).unwrap_or(NoteExtra::Other);
-                let tone = match about {
+                let extra = extension::from_meta(part.meta.as_ref()).unwrap_or(NoteExtra::Other);
+                let tone = match extra {
                     NoteExtra::FreshStretch { .. } => Tone::Border,
                     NoteExtra::Refused => Tone::Warning,
                     _ => Tone::Quiet,
+                };
+                let about = match extra {
+                    NoteExtra::Steered => About::Steering,
+                    _ if is_news(part.meta.as_ref()) => About::News,
+                    _ => About::Other,
                 };
                 Self::Note(note(part.content.as_text(), tone), about)
             }
@@ -486,7 +498,7 @@ impl Kind {
                         &format!("The agent asks: {message}\n{state}"),
                         Tone::Warning,
                     ),
-                    NoteExtra::Other,
+                    About::Other,
                 )
             }
             ResponsePart::Unknown(_) => other("Something that this version of Kedge doesn't know"),
@@ -561,18 +573,12 @@ impl Call {
             _ => self.took.map(Time::Took),
         }
     }
+}
 
-    /// What the agent wants to do, in general.
-    fn wish(&self) -> String {
-        match self.tool {
-            Tool::Command => "The agent wants to run a command".into(),
-            // The title says whether there's something that would be lost.
-            Tool::Edit if self.is_write() => format!("The agent wants to do this: {}", self.title),
-            Tool::Edit => "The agent wants to change a file".into(),
-            Tool::Read => "The agent wants to read a file".into(),
-            Tool::Other => format!("The agent wants to do this: {}", self.title),
-        }
-    }
+/// Newer hosts have this kind of note.
+fn is_news(meta: Option<&Map<String, Value>>) -> bool {
+    let kind = meta.and_then(|meta| meta.get(extension::META)?.get("kind")?.as_str());
+    kind == Some("news")
 }
 
 fn block_gap(block: &markdown::Block) -> Gap {
@@ -586,12 +592,33 @@ fn block_gap(block: &markdown::Block) -> Gap {
     }
 }
 
-fn detail_gap(detail: &Detail) -> Gap {
-    match detail {
-        Detail::Code { is_first: true, .. } | Detail::Diff { is_first: true, .. } => Gap::Small,
-        Detail::Code { .. } | Detail::Diff { .. } | Detail::Fold(_) => Gap::None,
-        Detail::Caption(_) | Detail::Note(_) | Detail::Problem(_) => Gap::Small,
+fn detail_rows(details: Details, row: impl Fn(Place, Gap, Detail) -> Row) -> Vec<Row> {
+    let mut rows = Vec::with_capacity(details.len());
+    let mut was_want = false;
+    for (section, number, detail) in details {
+        let gap = match &detail {
+            Detail::Code { is_first, .. } | Detail::Diff { is_first, .. } if *is_first => {
+                Gap::Small
+            }
+            Detail::Code { .. } | Detail::Diff { .. } | Detail::Fold(_) => Gap::None,
+            // It's about what's above it.
+            Detail::Quote(_) if was_want => Gap::Tiny,
+            Detail::Means(_) if was_want => Gap::Medium,
+            Detail::Caption(_)
+            | Detail::Note(_)
+            | Detail::Problem(_)
+            | Detail::Want(..)
+            | Detail::Quote(_)
+            | Detail::Means(_) => Gap::Small,
+        };
+        was_want = match &detail {
+            Detail::Want(..) => true,
+            Detail::Quote(_) => was_want,
+            _ => false,
+        };
+        rows.push(row(Place::Detail(section, number), gap, detail));
     }
+    rows
 }
 
 /// Uses the old content for each row that still says the same.

@@ -22,6 +22,10 @@ pub enum Icon {
     /// A box in a list of tasks, and one that's done.
     Task,
     Done,
+    Network,
+    Secret,
+    Folder,
+    Conversation,
 }
 
 impl Icon {
@@ -44,6 +48,15 @@ impl Icon {
             Self::Down => "<path d='M8 3v10M4 9l4 4 4-4'/>",
             Self::Copy => "<path d='M5.5 5.5h7v7h-7zM10.5 5.5v-2h-7v7h2'/>",
             Self::Dot => "<circle cx='8' cy='8' r='2.6' fill='black'/>",
+            Self::Network => {
+                "<circle cx='8' cy='8' r='5.5'/><path d='M2.5 8h11M8 2.5c-3.2 3.4-3.2 7.6 0 11M8 \
+                 2.5c3.2 3.4 3.2 7.6 0 11'/>"
+            }
+            Self::Secret => {
+                "<circle cx='5.6' cy='10.4' r='2.6'/><path d='M7.5 8.5L13 3M10.8 5.2l1.9 1.9'/>"
+            }
+            Self::Folder => "<path d='M2.5 12.5v-9h4L8 5.2h5.5v7.3z'/>",
+            Self::Conversation => "<path d='M3 3.5h10v7H7.6L4.8 13v-2.5H3z'/>",
             Self::Task => "<rect x='3' y='3' width='10' height='10' rx='2'/>",
             Self::Done => {
                 "<rect x='3' y='3' width='10' height='10' rx='2'/><path d='M5.5 8.2l1.8 1.8 3.2-3.8'/>"

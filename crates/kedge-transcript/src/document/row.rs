@@ -110,7 +110,7 @@ pub enum Older {
 pub struct Prompt {
     pub text: Rich,
     /// Who wrote it, if it wasn't the user.
-    pub author: Option<&'static str>,
+    pub author: Option<String>,
     pub at: Option<Timestamp>,
     pub is_first: bool,
     pub is_last: bool,
@@ -269,7 +269,10 @@ impl Content {
                 Detail::Caption(text)
                 | Detail::Code { text, .. }
                 | Detail::Note(text)
-                | Detail::Problem(text) => Some(text),
+                | Detail::Problem(text)
+                | Detail::Want(_, text)
+                | Detail::Quote(text)
+                | Detail::Means(text) => Some(text),
                 Detail::Diff { piece, .. } => Some(&piece.text),
                 Detail::Fold(_) => None,
             },

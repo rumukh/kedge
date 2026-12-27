@@ -6,10 +6,10 @@ use std::{cell::RefCell, rc::Rc, time::Duration};
 // Not everything, because GPUI's own `test` would replace the usual one.
 use ahp_types::commands::{ContentEncoding, ResourceReadResult};
 use gpui_kit::{
-    AppContext, Bounds, ClipboardItem, Context, Entity, FocusHandle, Focusable, InteractiveElement,
-    IntoElement, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, ParentElement, Pixels,
-    PlatformInput, Point, Render, ScrollDelta, ScrollEvent, Styled, TestAppContext,
-    VisualTestContext, Window,
+    App, AppContext, Bounds, ClipboardItem, Context, Entity, FocusHandle, Focusable,
+    InteractiveElement, IntoElement, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent,
+    ParentElement, Pixels, PlatformInput, Point, Render, ScrollDelta, ScrollEvent, Styled,
+    TestAppContext, VisualTestContext, Window, canvas,
     component::{self, Root, Theme, ThemeMode, scroll::ScrollbarHandle},
     div, point, px, size,
 };
@@ -39,7 +39,11 @@ struct Frame {
     left: Pixels,
     /// Something else that can have the focus.
     other: FocusHandle,
+    /// Is called whenever there's a new picture.
+    watch: Option<Watch>,
 }
+
+type Watch = Rc<dyn Fn(&Window, &App)>;
 
 impl Render for Frame {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
@@ -52,6 +56,12 @@ impl Render for Frame {
             let place = div().absolute().left(bounds.left()).top(bounds.top());
             place.w(bounds.size.width).h(bounds.size.height).occlude()
         });
+        let watch = self.watch.clone().map(|watch| {
+            let paint = move |_: Bounds<Pixels>, (): (), window: &mut Window, cx: &mut App| {
+                watch(window, cx);
+            };
+            canvas(|_, _, _| (), paint).absolute().size_0()
+        });
         div()
             .size_full()
             .flex()
@@ -59,6 +69,7 @@ impl Render for Frame {
             .child(div().flex_1().min_w_0().h_full().children(transcript))
             .children(cover)
             .children(note)
+            .children(watch)
     }
 }
 
@@ -98,6 +109,7 @@ impl<'a> User<'a> {
                 note: None,
                 left: px(0.0),
                 other: cx.focus_handle(),
+                watch: None,
             });
             *shown.borrow_mut() = Some((transcript, frame.clone()));
             Root::new(frame, window, cx)

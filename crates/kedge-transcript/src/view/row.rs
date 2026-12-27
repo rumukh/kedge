@@ -20,7 +20,7 @@ use super::{
     passage::{Gutter, GutterLine, Passage, Texts, Wraps},
 };
 use crate::{
-    call::{Detail, Known, Role, Status, Tool},
+    call::{Detail, Known, Privilege, Role, Status, Tool},
     diff::{self, Change},
     document::{
         Choice, Content, End, Failure, Footer, Gap, Key, Line, Note, Older, Prompt, Question, Row,
@@ -99,6 +99,9 @@ impl Shared {
         self.palette.space(0.6).into()
     }
 }
+
+/// The space between a sign and its text.
+const REMARK: f32 = 0.5;
 
 /// Nothing that covers something else is narrower than this.
 const NARROW: f32 = 24.0;
@@ -333,7 +336,7 @@ impl RowView {
         let (small, radius) = (palette.space(0.6), palette.radius * 1.5);
         let now = Timestamp::now();
         let time = prompt.at.map(|at| words::time(at, now, &self.shared.zone));
-        let head = [prompt.author.map(str::to_owned), time];
+        let head = [prompt.author.clone(), time];
         let head: Vec<String> = head.into_iter().flatten().collect();
         let has_head = prompt.is_first && !head.is_empty();
         let text = match prompt.code {
@@ -695,7 +698,31 @@ impl RowView {
         match detail {
             Detail::Caption(text) => self.text(text, Class::Small),
             Detail::Note(text) => self.text(text, Class::Small),
-            Detail::Problem(text) => self.remark(Icon::Warning, palette.warning, text),
+            Detail::Problem(text) => {
+                self.remark(Icon::Warning, palette.warning, text, Class::Small)
+            }
+            Detail::Want(privilege, text) => {
+                let icon = match privilege {
+                    Privilege::Network => Icon::Network,
+                    Privilege::Secret => Icon::Secret,
+                    Privilege::Program => Icon::Command,
+                    Privilege::Folder => Icon::Folder,
+                    Privilege::Conversation => Icon::Conversation,
+                    Privilege::Other => Icon::Other,
+                };
+                self.remark(icon, palette.text, text, Class::Body)
+            }
+            Detail::Quote(text) => {
+                let quote = div()
+                    .w_full()
+                    .pl(palette.space(0.6))
+                    .border_l_2()
+                    .border_color(palette.muted.opacity(0.4))
+                    .child(self.text(text, Class::Small));
+                // It belongs to the text above it, which has an icon before it.
+                filled(div().w_full().pl(palette.space(1.0 + REMARK)), quote)
+            }
+            Detail::Means(text) => self.remark(Icon::Info, palette.warning, text, Class::Body),
             Detail::Code {
                 text,
                 role,
@@ -870,7 +897,8 @@ impl RowView {
             Tone::Quiet => (Icon::Info, palette.muted),
             Tone::Border | Tone::Warning => (Icon::Warning, palette.warning),
         };
-        let text = self.remark(icon, color, &note.text).px(palette.space(0.35));
+        let text = self.remark(icon, color, &note.text, Class::Small);
+        let text = text.px(palette.space(0.35));
         match note.tone {
             // Everything above the line is what the model doesn't see any more.
             Tone::Border => div()
@@ -883,18 +911,15 @@ impl RowView {
         }
     }
 
-    /// A small text with a sign that says how important it is.
-    fn remark(&self, icon: Icon, color: Hsla, text: &Rich) -> Div {
-        let line = self.look(Class::Small).line;
+    /// A text with a sign that says what it is.
+    fn remark(&self, icon: Icon, color: Hsla, text: &Rich, class: Class) -> Div {
+        let line = self.look(class).line;
         let place = div().h(line).flex().items_center();
-        let text = div()
-            .flex_1()
-            .min_w_0()
-            .child(self.text(text, Class::Small));
+        let text = div().flex_1().min_w_0().child(self.text(text, class));
         div()
             .w_full()
             .flex()
-            .gap(self.palette().space(0.5))
+            .gap(self.palette().space(REMARK))
             .child(place.child(self.icon(icon, color)))
             .child(text)
     }

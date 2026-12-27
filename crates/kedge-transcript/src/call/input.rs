@@ -7,6 +7,9 @@ use serde_json::{Map, Value};
 use super::Tool;
 use crate::contents::{Content, Contents};
 
+/// The tool that uses those of extensions.
+pub const EXTENSION: &str = "ext";
+
 pub enum Arguments {
     Named(Map<String, Value>),
     /// They aren't what they should be.
@@ -34,6 +37,21 @@ impl Arguments {
         match serde_json::from_str(text) {
             Ok(Value::Object(values)) => Self::Named(values),
             _ => Self::Raw(text.clone()),
+        }
+    }
+
+    /// Models use the tools of extensions through Kedge's tool `ext`. That gets the name of the
+    /// tool, and its arguments as JSON in a text, which nobody could read well.
+    pub fn unfold(&mut self) {
+        let Self::Named(values) = self else { return };
+        let text = values.get("arguments").and_then(Value::as_str);
+        let inner = text.and_then(|text| serde_json::from_str::<Map<String, Value>>(text).ok());
+        let Some(inner) = inner else { return };
+        if inner.keys().any(|name| values.contains_key(name)) {
+            values.insert("arguments".into(), Value::Object(inner));
+        } else {
+            values.remove("arguments");
+            values.extend(inner);
         }
     }
 
@@ -91,6 +109,7 @@ pub fn title(tool: Tool, name: &str, partial: &str) -> String {
         (Tool::Edit, "write") => ("Write", "path"),
         (Tool::Edit, _) => ("Edit", "path"),
         (Tool::Read, _) => ("Read", "path"),
+        (Tool::Other, EXTENSION) => ("Use", "tool"),
         (Tool::Other, _) => return name.to_owned(),
     };
     match first_line(partial, argument) {
@@ -180,6 +199,12 @@ mod tests {
             (Tool::Read, "read", r#"{"pa"#, "read"),
             (Tool::Read, "read", r#"{"path":"a\"#, "read"),
             (Tool::Other, "search", r#"{"path":"a"}"#, "search"),
+            (
+                Tool::Other,
+                "ext",
+                r#"{"tool":"todo.add","arg"#,
+                "Use todo.add",
+            ),
         ] {
             assert_eq!(title(tool, name, partial), expected);
         }

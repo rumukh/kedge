@@ -184,6 +184,27 @@ impl Chat {
         }));
     }
 
+    /// The agent publishes an extension that wants something new. `others` are reasons that have
+    /// nothing to do with that.
+    pub fn ask_extension(&mut self, id: &str, question: &Value, others: &str) {
+        let name = question["extension"].as_str().unwrap();
+        self.act(json!({
+            "type": "chat/toolCallReady",
+            "turnId": self.turn,
+            "toolCallId": id,
+            "invocationMessage": format!("Add the extension {name}: a panel for the checks"),
+            "toolInput": json!({
+                "tool": "kedge.publish",
+                "arguments": json!({
+                    "file": format!("{name}.ts"),
+                    "change": "a panel for the checks",
+                }).to_string(),
+            }).to_string(),
+            "confirmationTitle": format!("{others}\n{}", question_text(question)),
+            "_meta": { "kedge": { "question": question } },
+        }));
+    }
+
     pub fn answer(&mut self, id: &str, approved: bool) {
         let mut action = json!({
             "type": "chat/toolCallConfirmed",
@@ -227,7 +248,7 @@ impl Chat {
             "turnId": self.turn,
             "toolCallId": id,
             "result": result,
-            "_meta": { "kedge": { "duration": took } },
+            "_meta": self.meta(id, json!({ "duration": took })),
         }));
     }
 
@@ -242,7 +263,7 @@ impl Chat {
                 "pastTenseMessage": self.title(id),
                 "content": [{ "type": "resource", "uri": uri, "sizeHint": size }],
             },
-            "_meta": { "kedge": { "duration": 100 } },
+            "_meta": self.meta(id, json!({ "duration": 100 })),
         }));
     }
 
@@ -258,17 +279,28 @@ impl Chat {
                 "content": [],
                 "error": { "message": "It ended early." },
             },
-            "_meta": { "kedge": { "duration": 3_000, "end": end } },
+            "_meta": self.meta(id, json!({ "duration": 3_000, "end": end })),
         }));
     }
 
-    fn title(&self, id: &str) -> Value {
+    fn call(&self, id: &str) -> Value {
         let state = serde_json::to_value(self.state.active_turn.as_ref().unwrap()).unwrap();
         let parts = state["responseParts"].as_array().unwrap();
-        let call = parts
-            .iter()
-            .find(|part| part["toolCall"]["toolCallId"] == id);
-        call.unwrap()["toolCall"]["invocationMessage"].clone()
+        let mut calls = parts.iter().map(|part| &part["toolCall"]);
+        calls.find(|call| call["toolCallId"] == id).unwrap().clone()
+    }
+
+    fn title(&self, id: &str) -> Value {
+        self.call(id)["invocationMessage"].clone()
+    }
+
+    /// What the user was asked stays there for the life of the call.
+    fn meta(&self, id: &str, mut more: Value) -> Value {
+        let question = &self.call(id)["_meta"]["kedge"]["question"];
+        if !question.is_null() {
+            more["question"] = question.clone();
+        }
+        json!({ "kedge": more })
     }
 
     /// A whole command.
@@ -396,4 +428,55 @@ impl Chat {
         }
         self.act(action);
     }
+}
+
+/// What an extension wants, as the host says it to clients that know this.
+pub fn question() -> Value {
+    json!({
+        "extension": "checks",
+        "description": "Shows the state of the GitHub checks for the current commit.",
+        "version": 1,
+        "wants": [
+            {
+                "kind": "network",
+                "title": "reach api.github.com",
+                "why": "Reads the state of the checks",
+            },
+            {
+                "kind": "secret",
+                "title": "use the secret GITHUB_TOKEN, which you enter, for api.github.com",
+                "why": "GitHub only shows the checks with it",
+            },
+            {
+                "kind": "program",
+                "title": "run git",
+                "why": "Finds out which repository and commit you work on",
+            },
+        ],
+        "means": [
+            "So it could send every file in the folders of your sessions to api.github.com.",
+            "What git can do with your files and the internet, the extension can do, too: it runs \
+             with all your rights.",
+        ],
+        "fingerprint": "3f9c2a41",
+    })
+}
+
+/// The same for all others.
+fn question_text(question: &Value) -> String {
+    let text = |value: &Value| value.as_str().unwrap().to_owned();
+    let mut lines = vec![format!(
+        "The extension {} wants to:",
+        text(&question["extension"])
+    )];
+    for want in question["wants"].as_array().unwrap() {
+        let (title, why) = (text(&want["title"]), text(&want["why"]));
+        lines.push(format!("- {title}. Its author says: \"{why}\""));
+    }
+    lines.extend(question["means"].as_array().unwrap().iter().map(text));
+    let fingerprint = text(&question["fingerprint"]);
+    lines.push(format!(
+        "If you allow it, that counts for this version only ({fingerprint})."
+    ));
+    lines.join("\n")
 }

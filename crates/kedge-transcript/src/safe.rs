@@ -138,6 +138,26 @@ pub fn short(text: &str, most: usize) -> Cow<'_, str> {
     }
 }
 
+/// The same for a text that somebody has to read before they decide something. Only the middle is
+/// left out, and it says how much that is.
+pub fn ends(text: &str, most: usize) -> Cow<'_, str> {
+    let count = text.chars().count();
+    if count <= most {
+        return Cow::Borrowed(text);
+    }
+    let place = |number: usize| {
+        let mut chars = text.char_indices();
+        chars.nth(number).map_or(text.len(), |(at, _)| at)
+    };
+    let (start, end) = (place(most / 2), place(count - most / 2));
+    let missing = words::size((end - start) as u64);
+    Cow::Owned(format!(
+        "{}\n[{missing} aren't shown here]\n{}",
+        &text[..start],
+        &text[end..]
+    ))
+}
+
 /// Whether [`code`] would replace some of it by marks.
 pub fn has_hidden(raw: &str) -> bool {
     let mut verdicts = verdicts_for_code(raw);
@@ -494,6 +514,18 @@ mod tests {
         }
         let piled = format!("a{}", "\u{335}".repeat(6));
         assert!(text(&piled).ends_with("[U+0335][U+0335]"));
+    }
+
+    #[test]
+    fn what_has_to_be_read_only_loses_its_middle() {
+        assert_eq!(ends("äöü", 3), "äöü");
+        let text = format!("{}{}{}", "ä".repeat(50), "x".repeat(2_000), "ö".repeat(50));
+        let expected = format!(
+            "{}\n[2 KB aren't shown here]\n{}",
+            "ä".repeat(50),
+            "ö".repeat(50)
+        );
+        assert_eq!(ends(&text, 100), expected);
     }
 
     #[test]

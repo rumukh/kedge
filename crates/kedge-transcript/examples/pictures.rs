@@ -49,7 +49,7 @@ mod look {
     };
     use serde_json::json;
 
-    use crate::sample::Chat;
+    use crate::sample::{Chat, question};
 
     struct Scene {
         name: &'static str,
@@ -132,6 +132,16 @@ mod look {
             ..scene("tricks", tricks)
         },
         scene("offline", offline),
+        scene("extension", extension),
+        Scene {
+            width: 500.0,
+            scale: 1.6,
+            ..scene("extension-160", extension)
+        },
+        Scene {
+            open: &["Add the extension"],
+            ..scene("extension-allowed", extension_allowed)
+        },
         // On many screens, GPUI's pixels aren't whole ones. With this space, the last row ends in
         // the middle of one.
         Scene {
@@ -375,6 +385,32 @@ mod look {
             json!({ "command": command }),
             reason,
         );
+    }
+
+    /// An agent has written an extension, and that wants to be allowed something.
+    fn extension(chat: &mut Chat) {
+        publish(chat);
+    }
+
+    fn extension_allowed(chat: &mut Chat) {
+        let id = publish(chat);
+        chat.answer(&id, true);
+        chat.finish(&id, "Version 1 of checks is live.", json!({}), 640);
+        chat.say("There's a panel now with the state of the checks. It needs your token once.");
+        chat.usage(310_000_000);
+        chat.end(74_000);
+    }
+
+    fn publish(chat: &mut Chat) -> String {
+        chat.start(json!({
+            "text": "Show me the state of the checks for this commit all the time.",
+            "origin": { "kind": "tool" },
+            "_meta": { "kedge": { "sender": "todo-list" } },
+        }));
+        chat.say("I've written a small extension for that.");
+        let id = chat.plan("ext");
+        chat.ask_extension(&id, &question(), "This folder isn't trusted.");
+        id
     }
 
     /// What could mislead somebody who has to decide.

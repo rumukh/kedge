@@ -3,7 +3,7 @@
 use ahp_types::state::ResponsePart;
 use serde_json::json;
 
-use crate::sample::Chat;
+use crate::sample::{Chat, question};
 
 /// Repeatable random numbers.
 pub struct Random(pub u64);
@@ -68,7 +68,10 @@ impl Talk {
                 (Stage::Thought, _) => chat.thought(&id, text, None),
                 (Stage::Planned, 0) => chat.write_arguments(&id, "{\"command\": \"ls"),
                 (Stage::Planned, 1) => {
-                    chat.ask(&id, "Run ls", json!({ "command": "ls" }), "Why");
+                    match random.below(3) {
+                        0 => chat.ask_extension(&id, &question(), "Why"),
+                        _ => chat.ask(&id, "Run ls", json!({ "command": "ls" }), "Why"),
+                    }
                     open[index].1 = Stage::Asks;
                 }
                 (Stage::Planned, _) => {
@@ -93,11 +96,11 @@ impl Talk {
             0..5 => open.push((chat.say(text), Stage::Text)),
             5..7 => open.push((chat.think(""), Stage::Thought)),
             7..13 => open.push((
-                chat.plan(["shell", "edit", "read", "x"][random.below(4)]),
+                chat.plan(["shell", "edit", "read", "ext"][random.below(4)]),
                 Stage::Planned,
             )),
             13 => {
-                let kind = ["repeating", "refused"][random.below(2)];
+                let kind = ["repeating", "refused", "news"][random.below(3)];
                 chat.note(
                     ["Something", "Else"][random.below(2)],
                     json!({ "kind": kind }),
@@ -121,13 +124,6 @@ impl Talk {
         !chat.is_live() && matches!(last, Some(ResponsePart::Error(_)))
     }
 
-    /// The agent asks whether it may run something.
-    pub fn ask(&mut self, chat: &mut Chat, command: &str) {
-        let id = chat.plan("shell");
-        chat.ask(&id, "Run it", json!({ "command": command }), "Why not");
-        self.0.push((id, Stage::Asks));
-    }
-
     /// Somebody has answered that.
     pub fn answer(&mut self, chat: &mut Chat, call: &str, approves: bool) {
         chat.answer(call, approves);
@@ -138,6 +134,24 @@ impl Talk {
             }
             !is_it || approves
         });
+    }
+}
+
+/// Only the tests of the view need these.
+#[cfg(any(windows, kedge_look))]
+impl Talk {
+    /// The agent asks whether it may run something.
+    pub fn ask(&mut self, chat: &mut Chat, command: &str) {
+        let id = chat.plan("shell");
+        chat.ask(&id, "Run it", json!({ "command": command }), "Why not");
+        self.0.push((id, Stage::Asks));
+    }
+
+    /// The same for an extension that wants to be allowed something. That needs more space.
+    pub fn publish(&mut self, chat: &mut Chat) {
+        let id = chat.plan("ext");
+        chat.ask_extension(&id, &question(), "");
+        self.0.push((id, Stage::Asks));
     }
 
     /// The output of a running command is so long that it has to be loaded.

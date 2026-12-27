@@ -9,7 +9,7 @@ use crate::{
 };
 
 /// Knows what the user has seen of each question, but finds it out in another way than the
-/// transcript does. It only looks from time to time, so it isn't as strict.
+/// transcript does, and isn't as strict.
 #[derive(Default)]
 struct Witness {
     /// What a row of a question has said, its height, and the part of it that was visible.
@@ -19,43 +19,52 @@ struct Witness {
 }
 
 impl Witness {
-    fn look(&mut self, user: &mut User) {
-        let (frame, transcript) = (user.frame.clone(), user.transcript.clone());
-        user.cx.update(|window, cx| {
-            let frame = frame.read(cx);
-            let is_visible = window.is_window_active() && !frame.is_hidden && !frame.is_covered;
-            let transcript = transcript.read(cx);
-            let now = cx.background_executor().now();
-            let bounds = transcript.bounds;
-            let height = f32::from(bounds.size.height);
-            let left = f32::from(bounds.left() + (bounds.size.width - transcript.width) * 0.5);
-            let mut buttons = HashMap::new();
-            for (question, rows) in transcript.document.questions() {
-                let last = rows.end - 1;
-                for index in rows.filter(|_| is_visible) {
-                    let row = &transcript.document.rows()[index];
-                    let Some(placed) = transcript.scroll.find(index) else {
-                        continue;
-                    };
-                    let part = (-placed.top).max(0.0)..(height - placed.top).min(placed.height);
-                    let new = (row.content.clone(), placed.height, part.clone());
-                    let (content, before, all) = self.seen.entry(row.key).or_insert(new.clone());
-                    if Arc::ptr_eq(content, &row.content) && (*before - placed.height).abs() < 2.0 {
-                        *all = all.start.min(part.start)..all.end.max(part.end);
-                    } else {
-                        self.seen.insert(row.key, new);
-                    }
-                    if index == last && placed.top >= 0.0 && placed.bottom() <= height {
-                        let place = (left, f32::from(bounds.top()) + placed.top);
-                        let same = self.buttons.get(&question).filter(|(before, _)| {
-                            (before.0 - place.0).abs() < 2.0 && (before.1 - place.1).abs() < 2.0
-                        });
-                        buttons.insert(question, same.copied().unwrap_or((place, now)));
-                    }
+    /// Looks at each picture, and now and then in between.
+    fn watch(user: &mut User) -> Rc<RefCell<Self>> {
+        let witness = Rc::new(RefCell::new(Self::default()));
+        let (frame, looks) = (user.frame.clone(), witness.clone());
+        user.around(|it| {
+            it.watch = Some(Rc::new(move |window, cx| {
+                looks.borrow_mut().look(&frame, window, cx);
+            }));
+        });
+        witness
+    }
+
+    fn look(&mut self, frame: &Entity<Frame>, window: &Window, cx: &App) {
+        let frame = frame.read(cx);
+        let is_visible = window.is_window_active() && !frame.is_hidden && !frame.is_covered;
+        let transcript = frame.transcript.read(cx);
+        let now = cx.background_executor().now();
+        let bounds = transcript.bounds;
+        let height = f32::from(bounds.size.height);
+        let left = f32::from(bounds.left() + (bounds.size.width - transcript.width) * 0.5);
+        let mut buttons = HashMap::new();
+        for (question, rows) in transcript.document.questions() {
+            let last = rows.end - 1;
+            for index in rows.filter(|_| is_visible) {
+                let row = &transcript.document.rows()[index];
+                let Some(placed) = transcript.scroll.find(index) else {
+                    continue;
+                };
+                let part = (-placed.top).max(0.0)..(height - placed.top).min(placed.height);
+                let new = (row.content.clone(), placed.height, part.clone());
+                let (content, before, all) = self.seen.entry(row.key).or_insert(new.clone());
+                if Arc::ptr_eq(content, &row.content) && (*before - placed.height).abs() < 2.0 {
+                    *all = all.start.min(part.start)..all.end.max(part.end);
+                } else {
+                    self.seen.insert(row.key, new);
+                }
+                if index == last && placed.top >= 0.0 && placed.bottom() <= height {
+                    let place = (left, f32::from(bounds.top()) + placed.top);
+                    let same = self.buttons.get(&question).filter(|(before, _)| {
+                        (before.0 - place.0).abs() < 2.0 && (before.1 - place.1).abs() < 2.0
+                    });
+                    buttons.insert(question, same.copied().unwrap_or((place, now)));
                 }
             }
-            self.buttons = buttons;
-        });
+        }
+        self.buttons = buttons;
     }
 
     /// Whether the user can have wanted to answer this question.
@@ -113,7 +122,8 @@ fn act(user: &mut User, talk: &mut Talk, random: &mut Random) -> u64 {
             let after = user.current().filter(is_answer);
             assert!(after.is_none() || after == before, "{before:?} {after:?}");
         }
-        12..14 if user.chat.borrow().is_live() => {
+        12 if user.chat.borrow().is_live() => user.change(|chat| talk.publish(chat)),
+        13 if user.chat.borrow().is_live() => {
             let lines = [1, 3, 60][random.below(3)];
             let command: Vec<String> = (0..lines).map(|line| format!("echo {line}")).collect();
             user.change(|chat| talk.ask(chat, &command.join("\n")));
@@ -211,12 +221,13 @@ fn act(user: &mut User, talk: &mut Talk, random: &mut Random) -> u64 {
     0
 }
 
-/// The steps of somebody who really wants to answer a question. Something else can happen between
-/// them. Returns how long to wait after that.
+/// The steps of somebody who really wants to answer a question, but isn't always patient enough.
+/// Something else can happen between them. Returns how long to wait after that.
 fn answer(user: &mut User, random: &mut Random, step: usize) -> u64 {
     match step {
         0 => {
-            user.cx.simulate_resize(size(px(800.0), px(600.0)));
+            let height = [600.0, 300.0][random.below(2)];
+            user.cx.simulate_resize(size(px(800.0), px(height)));
             user.around(|frame| (frame.is_hidden, frame.is_covered) = (false, false));
             let focus = user.cx.update(|_, cx| user.transcript.focus_handle(cx));
             user.cx.update(|window, cx| {
@@ -224,8 +235,13 @@ fn answer(user: &mut User, random: &mut Random, step: usize) -> u64 {
                 window.focus(&focus, cx);
             });
             user.keys("end");
+            // Some questions need more space than there is.
+            if random.below(2) == 0 {
+                user.keys("pageup");
+                user.keys("end");
+            }
         }
-        1 => return 1_300,
+        1 => return [500, 1_300, 1_300][random.below(3)],
         _ => {
             let name = ["Approve", "Deny"][random.below(2)];
             match random.below(3) {
@@ -241,11 +257,16 @@ fn answer(user: &mut User, random: &mut Random, step: usize) -> u64 {
 }
 
 /// What the app and the host do with what the user wants. Returns how many answers there were.
-fn follow(user: &mut User, talk: &mut Talk, random: &mut Random, witness: &Witness) -> usize {
+fn follow(
+    user: &mut User,
+    talk: &mut Talk,
+    random: &mut Random,
+    witness: &RefCell<Witness>,
+) -> usize {
     let mut answers = 0;
     for want in user.wants() {
         if let Want::Approve { call, .. } | Want::Deny { call, .. } = &want {
-            assert!(witness.agrees(user, call), "{want:?}");
+            assert!(witness.borrow().agrees(user, call), "{want:?}");
             answers += 1;
         }
         let fails = random.below(4) == 0;
@@ -320,11 +341,16 @@ fn anything_can_happen_at_any_time(cx: &mut TestAppContext) {
         let mut random = Random(seed * 1_000_003);
         let mut user = User::new(cx, |chat| chat.prompt("Go"));
         let mut talk = Talk::default();
-        let mut witness = Witness::default();
+        let witness = Witness::watch(&mut user);
+        let look = |user: &mut User| {
+            let frame = user.frame.clone();
+            user.cx
+                .update(|window, cx| witness.borrow_mut().look(&frame, window, cx));
+        };
         let mut next = None;
         for step in 0..200 {
             println!("step {step}");
-            witness.look(&mut user);
+            look(&mut user);
             let is_asked = user.cx.update(|_, cx| {
                 let document = &user.transcript.read(cx).document;
                 document.question().is_some()
@@ -342,7 +368,7 @@ fn anything_can_happen_at_any_time(cx: &mut TestAppContext) {
             answers += follow(&mut user, &mut talk, &mut random, &witness);
             for _ in 0..pause / 20 {
                 user.wait(20);
-                witness.look(&mut user);
+                look(&mut user);
             }
             check(&mut user);
         }

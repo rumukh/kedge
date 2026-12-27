@@ -8,7 +8,7 @@ use crate::{
     call::{Detail, Known},
     markdown::Kind,
     random::{Random, Talk},
-    sample::Chat,
+    sample::{Chat, question},
 };
 
 /// All rows, in a form that's easy to read: the space above, how far it's indented, what it is.
@@ -35,7 +35,12 @@ fn show_content(content: &Content) -> String {
         Content::Older(older) => format!("older {older:?}"),
         Content::Prompt(prompt) => {
             let mut shown = format!("> {text}");
-            for more in prompt.author.iter().copied().chain(prompt.fold.as_deref()) {
+            for more in prompt
+                .author
+                .as_deref()
+                .into_iter()
+                .chain(prompt.fold.as_deref())
+            {
                 shown.push_str(&format!(" ({more})"));
             }
             for attachment in &prompt.attachments {
@@ -199,6 +204,36 @@ fn a_turn_becomes_rows() {
         ":Done claude-opus-5.6, 1 min 5 s, 1.3 credits",
     ];
     assert_eq!(show(&Document::new(&chat.state)), expected);
+}
+
+#[test]
+fn a_prompt_says_who_has_written_it() {
+    let long = "x".repeat(100);
+    let cut = format!("The extension {}…", "x".repeat(40));
+    for (kind, sender, expected) in [
+        ("user", Some("Somebody"), None),
+        ("tool", Some("checks"), Some("The extension checks")),
+        ("tool", None, Some("A tool")),
+        ("tool", Some(&*long), Some(&*cut)),
+        (
+            "agent",
+            Some("Boss\n\u{202e}"),
+            Some("Another agent, “Boss [U+202E]”"),
+        ),
+        ("automation", Some(" "), Some("An automation")),
+    ] {
+        let mut chat = Chat::default();
+        let mut message = json!({ "text": "Go", "origin": { "kind": kind } });
+        if let Some(sender) = sender {
+            message["_meta"] = json!({ "kedge": { "sender": sender } });
+        }
+        chat.start(message);
+        let document = Document::new(&chat.state);
+        let Content::Prompt(prompt) = &*document.rows()[0].content else {
+            panic!("{document:?}", document = show(&document));
+        };
+        assert_eq!(prompt.author.as_deref(), expected);
+    }
 }
 
 #[test]
@@ -450,7 +485,6 @@ fn a_question_stands_alone() {
     assert_eq!(follower.document.nearest(working), Some(last));
 }
 
-/// Several calls can ask at the same time.
 /// Whether there's an older file is what matters most about it.
 #[test]
 fn a_question_says_if_a_file_would_be_replaced() {
@@ -482,6 +516,66 @@ fn a_question_says_all_reasons() {
     let title = "#? The agent wants to do this: Publish it";
     assert_eq!(rows[1], format!("{title}: {shown}"));
 }
+
+#[test]
+fn an_extension_says_what_it_wants() {
+    let mut chat = Chat::default();
+    let mut follower = Follower::new();
+    chat.prompt("Go");
+    let id = chat.plan("ext");
+    let others = "This folder isn't trusted.\nIt was switched off.";
+    chat.ask_extension(&id, &question(), others);
+    follower.check(&chat);
+    let asked = show(&follower.document);
+    let title = format!("#? The agent wants to add the extension checks: {others}");
+    let values = ",detail tool: kedge.publish\nfile: checks.ts\nchange: a panel for the checks";
+    let expected = [
+        "=> Go",
+        &title,
+        ",detail Its author says: “Shows the state of the GitHub checks for the current commit.”",
+        ",detail It wants to",
+        ",detail reach api.github.com",
+        ".detail “Reads the state of the checks”",
+        ",detail use the secret GITHUB_TOKEN, which you enter, for api.github.com",
+        ".detail “GitHub only shows the checks with it”",
+        ",detail run git",
+        ".detail “Finds out which repository and commit you work on”",
+        ":detail So it could send every file in the folders of your sessions to api.github.com.",
+        ",detail What git can do with your files and the internet, the extension can do, too: it \
+         runs with all your rights.",
+        ",detail If you allow it, that counts for version 1 only (3f9c2a41).",
+        values,
+        ":choice",
+        ":working asks",
+    ];
+    assert_eq!(asked, expected);
+    assert!(
+        follower.document.rows()[1..15]
+            .iter()
+            .all(|row| row.is_asked)
+    );
+
+    // Everybody can still see later what was decided.
+    chat.answer(&id, true);
+    chat.finish(&id, "Published.", json!({}), 200);
+    follower.check(&chat);
+    let line = follower.document.rows()[1].key;
+    let changes = follower.document.toggle(line);
+    follower.apply(changes);
+    let decided = show(&follower.document);
+    let title = "#v Done: Add the extension checks: a panel for the checks 200 ms";
+    assert_eq!(decided[1], title);
+    assert_eq!(decided[3], ",  detail You've allowed it to");
+    for (index, row) in expected.iter().enumerate().take(12).skip(4) {
+        assert_eq!(decided[index].replace("  detail", "detail"), *row);
+    }
+    assert_eq!(
+        decided[12],
+        ",  detail That counts for version 1 only (3f9c2a41)."
+    );
+}
+
+/// Several calls can ask at the same time.
 #[test]
 fn every_question_gets_its_contents() {
     let mut chat = Chat::default();
@@ -593,6 +687,7 @@ fn notes_say_what_happened() {
     chat.note("The older part was summarised.", full);
     chat.note("Go on.", json!({ "kind": "cutOff" }));
     chat.note("The model declined.", json!({ "kind": "refused" }));
+    chat.note("Tools of extensions: …", json!({ "kind": "news" }));
     chat.activity(Some("Trying again in 5 s."));
     let mut expected = vec![
         "=> Go",

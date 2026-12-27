@@ -7,11 +7,12 @@ use ahp_types::state::{
     TurnState, UsageInfo,
 };
 use jiff::Timestamp;
-use kedge_link::extension::{self, NoteExtra, UsageExtra};
+use kedge_link::extension::{self, UsageExtra};
+use serde::Deserialize;
 
 use super::{
     Around, Models, Sent, Wish,
-    item::{self, Context, Item, Kind},
+    item::{self, About, Context, Item, Kind},
     row::{Content, End, Footer, Gap, Key, Line, Place, Prompt, Row, Time, What, Working},
 };
 use crate::{
@@ -30,6 +31,10 @@ const MOST_PROBLEMS: usize = 3;
 /// A prompt with more lines than this is folded, and then so many are left.
 const LONG_PROMPT: usize = 24;
 const START_OF_PROMPT: usize = 16;
+
+/// How much is shown of the name of who has written a prompt, in characters. The prompt itself
+/// needs the space.
+const LONGEST_NAME: usize = 40;
 
 /// A turn, whether it's over or not.
 pub struct View<'a> {
@@ -363,14 +368,7 @@ impl Turn {
             let mut ends = text.match_indices('\n').map(|(end, _)| end);
             shown = &text[..ends.nth(START_OF_PROMPT - 1).unwrap_or(text.len())];
         }
-        let author = match &self.message.origin.kind {
-            MessageKind::User => None,
-            MessageKind::Agent => Some("Another agent"),
-            MessageKind::Tool => Some("A tool"),
-            MessageKind::Automation => Some("An automation"),
-            MessageKind::SystemNotification => Some("Kedge"),
-            MessageKind::Unknown(_) => Some("Somebody else"),
-        };
+        let author = author(&self.message);
         let attachments = self.message.attachments.iter().flatten();
         let mut attachments: Vec<String> = attachments.map(label).collect();
         let pieces = prompt::pieces(shown);
@@ -379,7 +377,7 @@ impl Turn {
             let is_last = index == last;
             let prompt = Prompt {
                 text: piece.text,
-                author,
+                author: author.clone(),
                 at: self.since,
                 is_first: index == 0,
                 is_last,
@@ -420,7 +418,7 @@ impl Turn {
 
     fn footer(&self, seen: &Seen, models: &Models) -> Option<Content> {
         let was_steered = self.items.last().is_some_and(
-            |item| matches!(&item.kind, Kind::Note(_, about) if *about == NoteExtra::Steered),
+            |item| matches!(&item.kind, Kind::Note(_, about) if *about == About::Steering),
         );
         let end = match seen.end {
             TurnState::Complete if was_steered => End::Steered,
@@ -606,6 +604,31 @@ fn outstanding(items: &[Item], turn: u32, context: &Context, is_last: bool) -> V
         }
     }
     visible
+}
+
+/// Who has written a prompt, if it wasn't the user.
+fn author(message: &Message) -> Option<String> {
+    #[derive(Deserialize)]
+    struct Extra {
+        sender: String,
+    }
+    let (who, extension) = match &message.origin.kind {
+        MessageKind::User => return None,
+        MessageKind::Agent => ("Another agent", None),
+        MessageKind::Tool => ("A tool", Some("The extension")),
+        MessageKind::Automation => ("An automation", None),
+        MessageKind::SystemNotification => ("Kedge", None),
+        MessageKind::Unknown(_) => ("Somebody else", None),
+    };
+    let extra: Option<Extra> = extension::from_meta(message.meta.as_ref());
+    let name = extra.map_or(String::new(), |extra| {
+        safe::joined(&extra.sender, LONGEST_NAME)
+    });
+    Some(match extension {
+        _ if name.is_empty() => who.to_owned(),
+        Some(extension) => format!("{extension} {name}"),
+        None => format!("{who}, “{name}”"),
+    })
 }
 
 fn label(attachment: &MessageAttachment) -> String {
