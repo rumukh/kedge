@@ -188,11 +188,6 @@ pub enum HookName {
 }
 
 impl HookName {
-    /// Whether it gets to see what the user and the agents write.
-    fn sees_conversation(self) -> bool {
-        self != Self::BeforeEnd
-    }
-
     pub fn as_str(self) -> &'static str {
         match self {
             Self::BeforePrompt => "beforePrompt",
@@ -524,16 +519,12 @@ impl Manifest {
                 )
             });
         }
-        for hook in &self.hooks {
-            let has_reason = self.needs.conversation.is_some();
-            check.that(has_reason || !hook.sees_conversation(), || {
-                format!(
-                    "The hook `{}` sees what the user writes or what agents do. Say why it needs \
-                     that in `needs.conversation`. The user reads it.",
-                    hook.as_str()
-                )
-            });
-        }
+        let has_reason = self.needs.conversation.is_some();
+        check.that(has_reason || self.hooks.is_empty(), || {
+            "Hooks hear from all sessions, and what they say reaches the agents there. Say in \
+             `needs.conversation` why this extension needs that. The user reads it."
+                .into()
+        });
         for language in &self.renderers {
             let is_fine = !language.is_empty() && !language.contains(char::is_whitespace);
             check.that(is_fine, || {
@@ -579,7 +570,7 @@ mod tests {
         Manifest {
             name: "todo".into(),
             description: "A list.".into(),
-            hooks: vec![HookName::BeforeEnd],
+            renderers: vec!["csv".into()],
             ..Manifest::default()
         }
     }
@@ -618,7 +609,7 @@ mod tests {
         let mut manifest = todo();
         manifest.name = "Todo list".into();
         manifest.description = " ".into();
-        manifest.hooks = vec![HookName::BeforePrompt];
+        manifest.hooks = vec![HookName::BeforeEnd];
         manifest.tools.push(ToolSpec {
             name: "add todo".into(),
             description: "Adds one.".into(),
@@ -633,7 +624,7 @@ mod tests {
             "`Todo list` can't be the name of an extension",
             "`description` is empty",
             "`add todo` can't be the name of a tool",
-            "The hook `beforePrompt` sees what the user writes",
+            "Hooks hear from all sessions, and what they say reaches the agents there",
             "`https://example.com/a` in `needs.network` isn't the name of a server",
             "The reason in `needs.network[\"https://example.com/a\"]` is empty",
         ] {

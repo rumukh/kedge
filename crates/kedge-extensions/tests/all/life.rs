@@ -90,7 +90,7 @@ async fn an_agent_adds_a_tool_and_a_panel_with_one_call() {
         .ok("kedge.publish", json!({ "path": "todo.ts" }))
         .await;
     println!("published in {:?}", begun.elapsed());
-    let start = "Version 1 of todo is live. All its tests have passed (3).";
+    let start = "Version 1 of todo is live. All its tests have passed (2).";
     assert!(published.starts_with(start), "{published}");
     assert!(published.contains("- todo.add(title: string, first?: boolean): Adds a todo"));
     assert!(published.contains("Nothing to do"), "{published}");
@@ -108,17 +108,6 @@ async fn an_agent_adds_a_tool_and_a_panel_with_one_call() {
     other.show("todo.todos");
     other.sees("todo.todos", "0 open").await;
 
-    // The user ticks it off, and the agent isn't reminded any more.
-    let remind = async || {
-        let (event, cancel) = (json!({ "notes": 0 }), CancellationToken::new());
-        let extensions = &world.extensions;
-        extensions
-            .hook(HookName::BeforeEnd, event, &session.place, &cancel)
-            .await
-    };
-    let notes = remind().await;
-    assert_eq!(notes[0].0, "todo");
-    assert!(notes[0].1.as_str().unwrap().contains("Buy milk"));
     let tick = Event::Change {
         id: "todos/1/done".into(),
         value: Changed::Checked(true),
@@ -126,7 +115,6 @@ async fn an_agent_adds_a_tool_and_a_panel_with_one_call() {
     let key = session.key("todo.todos");
     world.extensions.event(&key, tick, None).await.unwrap();
     session.sees("todo.todos", "[x] Buy milk").await;
-    assert_eq!(remind().await, []);
 }
 
 /// Agents get these as models to follow.

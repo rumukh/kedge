@@ -113,7 +113,10 @@ declare module "kedge" {
     programs?: Record<string, string>;
     /** Folders such as `~/notes`. `.` is the one of the session. */
     folders?: Record<string, { access: "read" | "write"; why: string }>;
-    /** To see what the user writes and what agents do. For all hooks except `beforeEnd`. */
+    /**
+     * For hooks. They hear what the user writes and what agents do, in all sessions, and what they
+     * say reaches the agents there.
+     */
     conversation?: string;
   }
 
@@ -177,7 +180,8 @@ declare module "kedge" {
 
   /**
    * What a hook returns goes to the agent as a note, after everything it already has. Hooks have
-   * ten seconds. If one fails or takes longer, the agent goes on without it.
+   * ten seconds. If one fails or takes longer, the agent goes on without it. All of them need
+   * `needs.conversation`.
    */
   export interface Hooks<Context> {
     /** Before the agent gets a prompt. */

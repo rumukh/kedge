@@ -41,15 +41,6 @@ export default extension({
     },
   },
 
-  hooks: {
-    beforeEnd({ notes }, { sessionState }) {
-      const left = open(sessionState.todos);
-      if (left.length > 0 && notes === 0) {
-        return `The todo list still has: ${left.map((todo) => todo.title).join("; ")}.`;
-      }
-    },
-  },
-
   panels: {
     todos: {
       title: "Todo",
@@ -122,11 +113,6 @@ export default extension({
       await todos.change("draft", "Call mum");
       await todos.submit("draft");
       assert(todos.text.includes("Call mum"));
-    },
-    async "the agent is reminded once"({ call, hooks }) {
-      await call("add", { title: "Buy milk" });
-      assert((await hooks.beforeEnd({ notes: 0 }))?.includes("Buy milk"));
-      assert((await hooks.beforeEnd({ notes: 1 })) === undefined);
     },
   },
 });
