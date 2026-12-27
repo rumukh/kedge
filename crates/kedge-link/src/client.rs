@@ -50,6 +50,7 @@ use uuid::Uuid;
 
 use crate::{
     extension::{self, Dispatched, Identity, Resume},
+    extensions::ONLY_ONCE,
     pipe::{self, LONGEST_REQUEST, Lines, Stream},
     place::Place,
 };
@@ -152,6 +153,12 @@ pub enum Failure {
     TooLarge,
     #[error("The connection to the host was closed.")]
     Closed,
+    /// Only for requests that must happen [only once](ONLY_ONCE).
+    #[error(
+        "The host was restarted in the meantime, so nobody knows whether this was done. Look before \
+         you try it again."
+    )]
+    Unclear,
 }
 
 impl Failure {
@@ -218,7 +225,8 @@ impl Client {
     }
 
     /// Sends a request until it has an answer, also across lost connections and restarts of the
-    /// host. So it has to be one that can be repeated.
+    /// host. So it has to be one that can be repeated. Those that must happen [only
+    /// once](ONLY_ONCE) fail with [`Failure::Unclear`] when the host was restarted.
     pub async fn request<R: DeserializeOwned>(
         &self,
         method: &str,
@@ -728,6 +736,14 @@ impl Driver {
         let before = self.host.replace(host.clone());
         let restarted = before.is_some_and(|before| before.instance != host.instance);
         self.tell(Event::Connected { host, restarted });
+        if restarted {
+            let is_unclear = |open: &Open| ONLY_ONCE.contains(&open.method.as_str());
+            for (_, open) in self.open.extract_if(.., |_, open| is_unclear(open)) {
+                if let Some(answer) = open.answer {
+                    let _ = answer.send(Err(Failure::Unclear));
+                }
+            }
+        }
 
         for channel in hello.missing {
             if self.channels.remove(&channel).is_some() {

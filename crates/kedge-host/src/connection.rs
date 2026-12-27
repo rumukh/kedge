@@ -55,6 +55,7 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     branches, catalogue,
     content::{self, Content},
+    extensions,
     host::Host,
     hub::{ConnectionId, Outbox, Outgoing, Place, Reply, outbox},
     models::{self, PROVIDER},
@@ -284,6 +285,8 @@ impl Client {
 
     fn leave(&mut self) {
         self.host.hub.disconnect(self.id);
+        // Only now, so that nobody shows it a panel after this.
+        self.host.extensions.all.hide_all(self.id);
         for session in std::mem::take(&mut self.active_in) {
             self.leave_session(session);
         }
@@ -456,8 +459,10 @@ impl Client {
                 host.stop.cancel();
             }
             _ => {
-                let message = format!("Kedge doesn't have the method \"{method}\".");
-                return Err(Fault::new(code::METHOD_NOT_FOUND, message));
+                if !extensions::pass_on(&host, connection, method, params, reply)? {
+                    let message = format!("Kedge doesn't have the method \"{method}\".");
+                    return Err(Fault::new(code::METHOD_NOT_FOUND, message));
+                }
             }
         }
         Ok(())
@@ -499,6 +504,9 @@ impl Client {
     }
 
     fn unsubscribe(&mut self, channel: &str) {
+        if let Some(Channel::Panel(panel)) = Channel::parse(channel) {
+            return extensions::unsubscribe(&self.host, self.id, panel);
+        }
         let Some((part, name)) = part(channel) else {
             return self.host.hub.detach(self.id, channel);
         };
@@ -589,7 +597,10 @@ impl Client {
         let channels = unique(params.subscriptions);
         let meta = extension::to_meta(&self.host.identity);
 
-        if !is_new_here && let Some(missed) = self.host.hub.resume(self.id, &channels, seen) {
+        // What happens in panels isn't logged. Whoever comes back gets the newest state.
+        let is_panel = |uri: &Uri| matches!(Channel::parse(uri), Some(Channel::Panel(_)));
+        let (panels, logged): (Vec<Uri>, Vec<Uri>) = channels.iter().cloned().partition(is_panel);
+        if !is_new_here && let Some(missed) = self.host.hub.resume(self.id, &logged, seen) {
             let (missed, gone, place) = (missed.actions, missed.gone, missed.place);
             let answer = move |reply: Reply| {
                 #[derive(Serialize)]
@@ -612,6 +623,11 @@ impl Client {
                 }))
             };
             self.deliver(reply, vec![place], answer).await;
+            for uri in &panels {
+                if let Some(Channel::Panel(panel)) = Channel::parse(uri) {
+                    extensions::subscribe_again(&self.host, self.id, panel);
+                }
+            }
             return Ok(());
         }
 
@@ -708,6 +724,10 @@ impl Client {
             let state = match Channel::parse(channel) {
                 Some(Channel::Root) => host.root.attach(&host.hub, self.id),
                 Some(Channel::Host) => host.about.attach(&host.hub, self.id),
+                Some(Channel::Extensions) => host.extensions.attach(&host.hub, self.id),
+                Some(Channel::Panel(panel)) => {
+                    return extensions::subscribe(host, self.id, panel, to);
+                }
                 Some(Channel::Branch(name, branch)) => {
                     let (here, connection) = (host.clone(), self.id);
                     let session = names::session_id(name);
@@ -795,7 +815,11 @@ fn part(channel: &str) -> Option<(Part, &str)> {
     match Channel::parse(channel)? {
         Channel::Session(name) => Some((Part::Session, name)),
         Channel::Chat(name) => Some((Part::Chat, name)),
-        Channel::Root | Channel::Host | Channel::Branch(..) => None,
+        Channel::Root
+        | Channel::Host
+        | Channel::Branch(..)
+        | Channel::Extensions
+        | Channel::Panel(_) => None,
     }
 }
 

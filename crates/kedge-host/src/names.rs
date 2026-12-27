@@ -5,7 +5,10 @@ use kedge_core::{
     id::{PromptId, SessionId},
     time::Timestamp,
 };
-use kedge_link::extension;
+use kedge_link::{
+    extension,
+    extensions::{EXTENSIONS, Panel},
+};
 use uuid::Uuid;
 
 use crate::content::Talk;
@@ -33,6 +36,9 @@ pub enum Channel<'a> {
     Chat(&'a str),
     /// Another chat of this session. It can only be read, for example what a sub-agent did.
     Branch(&'a str, SessionId),
+    /// The list of all extensions.
+    Extensions,
+    Panel(Panel<'a>),
 }
 
 impl<'a> Channel<'a> {
@@ -43,6 +49,10 @@ impl<'a> Channel<'a> {
             Some(Self::Root)
         } else if uri == extension::HOST {
             Some(Self::Host)
+        } else if uri == EXTENSIONS {
+            Some(Self::Extensions)
+        } else if let Some(panel) = Panel::parse(uri) {
+            is_fine(&panel.session).then_some(Self::Panel(panel))
         } else if let Some(name) = uri.strip_prefix(SESSION) {
             Some(name).filter(is_fine).map(Self::Session)
         } else {
@@ -67,7 +77,11 @@ pub fn talk(chat: &str) -> Option<Talk> {
             session: session_id(name),
             branch: Some(branch),
         }),
-        Channel::Root | Channel::Host | Channel::Session(_) => None,
+        Channel::Root
+        | Channel::Host
+        | Channel::Session(_)
+        | Channel::Extensions
+        | Channel::Panel(_) => None,
     }
 }
 

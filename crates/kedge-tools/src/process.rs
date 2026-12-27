@@ -26,7 +26,10 @@ mod unix;
 pub use unix::{Running, Stop, no_error_dialogs};
 
 /// How to start a program. It gets no input, and its output and errors go into the same pipe.
+///
+/// Unless it's plain: then the message is its input, and its errors are the notes.
 pub struct Launch<'a> {
+    pub is_plain: bool,
     pub program: &'a OsStr,
     /// Gets the numbers under which the program finds the two pipes in [`Channels`].
     pub arguments: &'a dyn Fn(Channels) -> Vec<OsString>,
@@ -79,6 +82,15 @@ const A_LOT: usize = 16 * 1024;
 #[cfg(any(windows, target_os = "linux"))]
 const PIPE_SIZE: u32 = 256 * 1024;
 
+/// How much of the notes is kept.
+const MOST_NOTES: usize = 16 << 20;
+
 /// How much output to take once everything has ended. It's more than a pipe can hold, so it's all
 /// there is. Something that couldn't be ended could go on writing forever.
 const LAST_OUTPUT: usize = 4 << 20;
+
+/// Keeps notes, but not without end: errors of a plain program can be of any length.
+fn keep(notes: &mut Vec<u8>, more: &[u8]) {
+    let left = MOST_NOTES.saturating_sub(notes.len());
+    notes.extend_from_slice(&more[..more.len().min(left)]);
+}

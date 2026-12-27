@@ -11,7 +11,7 @@ use super::{
 };
 use crate::{
     id::{ExecutionId, PromptId, RequestId},
-    message::{Usage, UserMessage},
+    message::{Part, Usage, UserMessage},
     model::ModelRequest,
     time::Timestamp,
 };
@@ -45,8 +45,13 @@ pub enum Action {
         id: RequestId,
         request: ModelRequest,
     },
-    /// Drop the reply stream of this request. There's nothing to report.
+    /// Drop the reply stream of this request, or stop consulting. There's nothing to report.
     Abort { id: RequestId },
+    /// Ask whoever may have something to say at this moment, such as the hooks of extensions. Report
+    /// it with [`Input::Advised`](super::Input::Advised), also if nobody has. The agent waits for
+    /// that, so don't let it take long. Only comes if
+    /// [`Agent::consults`](super::Agent::consults) is on.
+    Consult { id: RequestId, moment: Moment },
     /// Ask the tool what this call would do, see [`Tool::check`](crate::tool::Tool::check).
     /// Report it with [`Input::Checked`](super::Input::Checked).
     Check(Work),
@@ -59,6 +64,41 @@ pub enum Action {
     Wake { at: Timestamp },
 }
 
+/// A moment in the loop at which others may have something to say.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Moment {
+    /// What others have told the model since then is still in its memory. What they told it before
+    /// that may have gone when its memory was full. `None` before the first request of a session.
+    pub memory: Option<Timestamp>,
+    pub about: Matter,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Matter {
+    /// The model gets the next request. That's what's new since its last reply, or since somebody
+    /// was consulted.
+    Request {
+        prompt: Option<UserMessage>,
+        calls: Vec<DoneCall>,
+    },
+    /// The model thinks that it's done.
+    End {
+        /// How often it was told to go on in this turn.
+        notes: u32,
+    },
+}
+
+/// A call that has run.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DoneCall {
+    pub call: ExecutionId,
+    pub tool: String,
+    /// JSON, as the model has written it.
+    pub arguments: String,
+    pub parts: Vec<Part>,
+    pub is_error: bool,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Work {
     pub call: ExecutionId,
@@ -67,6 +107,8 @@ pub struct Work {
     /// What the tool returned as [`ToolOutcome::state`](crate::tool::ToolOutcome::state) last
     /// time.
     pub state: Option<Value>,
+    /// See [`ToolContext::approved`](crate::tool::ToolContext::approved).
+    pub approved: Option<String>,
 }
 
 /// A change that clients can show. The [module documentation](super) has the matching AHP

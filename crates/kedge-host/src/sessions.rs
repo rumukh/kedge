@@ -223,6 +223,11 @@ impl Sessions {
         }
     }
 
+    /// The summary of an open session.
+    pub fn summary(&self, id: SessionId) -> Option<SessionSummary> {
+        self.lock().threads.get(&id)?.summary.clone()
+    }
+
     pub fn forget(&self, id: SessionId) {
         if let Some(thread) = self.lock().threads.get_mut(&id) {
             thread.summary = None;

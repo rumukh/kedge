@@ -175,6 +175,7 @@ impl Draft {
                 tool: tool.clone(),
                 arguments: arguments.clone(),
                 title: None,
+                asked: None,
                 state: CallState::Writing,
             }),
         }

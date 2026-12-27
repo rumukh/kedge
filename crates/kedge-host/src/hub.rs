@@ -426,6 +426,37 @@ impl Hub {
         self.lock().publish(channel, &action, origin);
     }
 
+    /// The same for an action with the whole new state. Nobody needs it once there's another one, so
+    /// it isn't logged. Whoever comes back has to get the state with [`Hub::catch_up`].
+    pub fn publish_state(&self, channel: &str, action: &StateAction) {
+        if !self.is_watched(channel) {
+            return;
+        }
+        let action = rpc::json_of(action);
+        let inner = &mut *self.lock();
+        inner.last += 1;
+        let frame = rpc::action(channel, &action, inner.last, None, None);
+        inner.send_to_all(channel, &frame);
+    }
+
+    /// For a client that was away and still knows an older state of this channel. This action has
+    /// the current one, and everything that happens from now on comes after it. Returns false if the
+    /// connection is gone. Only for the owner of the channel.
+    pub fn catch_up(&self, id: ConnectionId, channel: &str, action: &StateAction) -> bool {
+        let action = rpc::json_of(action);
+        let inner = &mut *self.lock();
+        if !inner.connections.contains_key(&id) {
+            return false;
+        }
+        inner.join(id, channel);
+        inner.last += 1;
+        let frame = rpc::action(channel, &action, inner.last, None, None);
+        if let Some(connection) = inner.connections.get_mut(&id) {
+            connection.send(frame);
+        }
+        true
+    }
+
     /// Tells a client that its action hasn't changed anything, and why. It gets this again if it
     /// has to reconnect.
     pub fn reject(

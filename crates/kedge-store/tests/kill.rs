@@ -120,6 +120,7 @@ fn serve(store: &Store, number: usize, folder: &Path, prompts: &Receiver<String>
         let (call, decision) = (call.id, Decision::Approve);
         inputs.push_back(Input::Decide { call, decision });
     }
+    session.consults(true);
     loop {
         while let Ok(prompt) = prompts.try_recv() {
             inputs.push_back(prompt_input(&prompt));
@@ -180,6 +181,7 @@ fn step(
                     title: "Run it".into(),
                     read_only: n.is_multiple_of(3),
                     needs_approval: n.is_multiple_of(5).then(|| "Because.".into()),
+                    details: Default::default(),
                 };
                 let (call, check) = (work.call, Ok(check));
                 inputs.push_back(Input::Checked { call, check });
@@ -199,6 +201,10 @@ fn step(
                 };
                 let call = work.call;
                 inputs.push_back(Input::Ran { call, outcome });
+            }
+            Action::Consult { id: request, .. } => {
+                let notes = Vec::new();
+                inputs.push_back(Input::Advised { request, notes });
             }
             Action::Abort { .. } | Action::Cancel { .. } | Action::Wake { .. } => {}
         }

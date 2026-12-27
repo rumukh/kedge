@@ -16,7 +16,11 @@ use memchr::memchr_iter;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::{Count, arguments, blocking, call_check, failure, files, image, paths, text::Encoding};
+use crate::{
+    Count, arguments, blocking, call_check, failure, files, image, paths,
+    text::Encoding,
+    trust::{MOVED_AWAY, away},
+};
 
 /// How much text a model gets at once, in bytes. That's a long source file, and about 12,000
 /// tokens.
@@ -87,7 +91,8 @@ impl Tool for Read {
         let Arguments { path, .. } = arguments(arguments_)?;
         let path = paths::absolute(&place.folder, &path);
         let title = format!("Read {}", paths::short(&path, &place.folder));
-        Ok(call_check(&title, true, None))
+        let why_ask = why_ask(&path, place);
+        Ok(call_check(&title, true, why_ask.as_deref()))
     }
 
     async fn run(&self, arguments_: Value, context: ToolContext) -> ToolOutcome {
@@ -96,12 +101,24 @@ impl Tool for Read {
             let arguments: Arguments = arguments(&arguments_)?;
             let folder = &context.place.folder;
             let path = paths::absolute(folder, &arguments.path);
+            if context.approved.is_none() && why_ask(&path, &context.place).is_some() {
+                return Err(format!("{}: {MOVED_AWAY}", paths::short(&path, folder)));
+            }
             read(&path, &arguments, &context.blobs)
                 .map_err(|problem| format!("{}: {problem}", paths::short(&path, folder)))
         })
         .await
         .unwrap_or_else(failure)
     }
+}
+
+/// Reading changes nothing. But in a repository from the internet, a file or a text could make an
+/// agent look at a path that leads to the server of a stranger, and Windows would sign in there.
+fn why_ask(path: &Path, place: &Workplace) -> Option<String> {
+    if place.trusted {
+        return None;
+    }
+    paths::away_from(&place.folder, path).map(|name| away(&name, false))
 }
 
 fn read(path: &Path, arguments: &Arguments, blobs: &Arc<dyn Blobs>) -> Result<ToolOutcome, String> {
@@ -318,6 +335,41 @@ mod tests {
         let outcome = session.call(&Read::new(), arguments).await;
         assert!(!outcome.is_error, "{}", text(&outcome));
         text(&outcome)
+    }
+
+    /// A repository from the internet could make an agent read from the server of a stranger, and
+    /// Windows would sign in there.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_stranger_never_gets_a_sign_in_without_a_question() {
+        let session = Session::new();
+        let tool = Read::new();
+        let away = json!({ "path": r"\\kedge.invalid\share\a.txt" });
+        let ask = |arguments: &Value, place: &Workplace| {
+            let check = tool.check(arguments, place).unwrap();
+            assert!(check.read_only);
+            check.needs_approval
+        };
+        let mut place = session.place(&tool);
+        assert_eq!(ask(&away, &place), None);
+        place.trusted = false;
+        let reason = ask(&away, &place).unwrap();
+        let expected = "This folder isn't trusted. This is on another computer (kedge.invalid)";
+        assert!(reason.starts_with(expected), "{reason}");
+        assert_eq!(ask(&json!({ "path": "a.txt" }), &place), None);
+
+        // It could only lead there since the check.
+        let context = ToolContext {
+            place,
+            ..session.context(&tool)
+        };
+        let outcome = tool.run(away, context).await;
+        assert!(outcome.is_error);
+        assert!(
+            text(&outcome).contains("the user has to agree"),
+            "{}",
+            text(&outcome)
+        );
     }
 
     #[tokio::test]

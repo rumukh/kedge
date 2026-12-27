@@ -6,8 +6,8 @@ use std::{sync::Arc, time::Duration};
 use kedge_core::{
     agent::{
         Action, Agent, CallState, Decision, Delivery, Entry, Event, Failure, FailureKind, Input,
-        Item, KnownPrompt, Limits, ModelChoice, Output, Prompt, Record, Refusal, Saved, Setup,
-        Status, StretchReason, Taken, Turn, TurnEnd, Work,
+        Item, KnownPrompt, Limits, Matter, ModelChoice, Moment, NoteReason, Output, Prompt, Record,
+        Refusal, Saved, Setup, Status, StretchReason, Taken, Turn, TurnEnd, Work,
     },
     blob::BlobId,
     id::{ExecutionId, PromptId, RequestId, SessionId},
@@ -256,6 +256,7 @@ impl Rig {
             title: format!("{} {}", work.tool, work.arguments),
             read_only,
             needs_approval: needs_approval.map(str::to_owned),
+            details: json!({ "asks": needs_approval.is_some() }),
         };
         let call = work.call;
         let check = Ok(check);
@@ -284,6 +285,30 @@ impl Rig {
         assert_eq!(self.runs().len(), 1);
         self.ran(call, result);
         sent
+    }
+
+    /// The question to others that is open now.
+    fn consults(&mut self) -> (RequestId, Moment) {
+        self.take(|action| match action {
+            Action::Consult { id, moment } => Some((*id, moment.clone())),
+            _ => None,
+        })
+        .expect("nobody else is asked")
+    }
+
+    /// Answers it and returns what it was about.
+    fn advise(&mut self, notes: &[&str]) -> Moment {
+        let (request, moment) = self.consults();
+        let notes = notes.iter().map(|note| {
+            let message = UserMessage {
+                author: Author::Kedge,
+                parts: vec![Part::Text((*note).into())],
+            };
+            (NoteReason::Advice, message)
+        });
+        let notes = notes.collect();
+        self.send(Input::Advised { request, notes }).unwrap();
+        moment
     }
 
     fn ends(&self) -> Vec<(PromptId, TurnEnd)> {
@@ -592,15 +617,20 @@ fn an_approval_survives_a_restart_and_is_answered_once() {
     assert_eq!(
         open[0].state,
         CallState::NeedsApproval {
-            reason: "It deletes files.".into()
+            reason: "It deletes files.".into(),
         }
     );
+    let asked = Some(Box::new(json!({ "asks": true })));
+    assert_eq!(open[0].asked, asked);
     let approve = Input::Decide {
         call: question,
         decision: Decision::Approve,
     };
     rig.send(approve.clone()).unwrap();
-    assert_eq!(rig.runs()[0].call, question);
+    let runs = rig.runs();
+    assert_eq!(runs[0].call, question);
+    // The tool gets to know what the user has read.
+    assert_eq!(runs[0].approved.as_deref(), Some("It deletes files."));
     assert_eq!(rig.send(approve), Err(Refusal::NotOpen));
     rig.ran(question, outcome("gone", false));
 
@@ -613,6 +643,12 @@ fn an_approval_survives_a_restart_and_is_answered_once() {
     })
     .unwrap();
     assert!(rig.runs().is_empty());
+    // Whoever looks at it later sees what the question was.
+    for item in rig.turn(1).items {
+        if let Item::Call(call) = item {
+            assert_eq!(call.asked, asked);
+        }
+    }
     let sent = rig.reply(vec![text("ok")]);
     assert_eq!(sent[2], "Result: gone");
     assert!(sent[3].ends_with("the user didn't allow it. They say: Keep it."));
@@ -1307,4 +1343,164 @@ fn a_session_on_hold_starts_nothing_and_can_be_handed_over() {
     assert_eq!(sent[2], "Result: asked for a handover");
     assert!(sent[3].starts_with("Result!: partly Kedge had to stop this"));
     assert_eq!(sent[4], "User: hm");
+}
+
+/// What others are told when the model gets the next request.
+fn news(moment: &Moment) -> (Option<String>, Vec<String>) {
+    let Matter::Request { prompt, calls } = &moment.about else {
+        panic!("{moment:?} is about the end");
+    };
+    let text = |parts: &[Part]| match parts {
+        [Part::Text(text)] => text.clone(),
+        _ => String::new(),
+    };
+    let prompt = prompt.as_ref().map(|prompt| text(&prompt.parts));
+    let calls = calls.iter().map(|call| {
+        let output = text(&call.parts);
+        format!("{}{} -> {output}", call.tool, call.arguments)
+    });
+    (prompt, calls.collect())
+}
+
+#[test]
+fn others_have_their_say_before_the_model_gets_something_new() {
+    let mut rig = Rig::new();
+    rig.agent.consults(true);
+    rig.send(say(1, "go", Delivery::Queue)).unwrap();
+    assert!(rig.asks_nothing());
+    let first = rig.advise(&["He likes it short."]);
+    assert_eq!(first.memory, None);
+    assert_eq!(news(&first), (Some("go".into()), vec![]));
+    // The model's memory begins here, so whoever has to tell it something for good can do that.
+    let second = rig.advise(&["There are tests, too."]);
+    assert!(second.memory.is_some());
+    assert_eq!(news(&second), (None, vec![]));
+
+    let sent = rig.reply(vec![call("shell", "{\"n\":1}")]);
+    let wanted = [
+        "User: go",
+        "Kedge: He likes it short.",
+        "Kedge: There are tests, too.",
+    ];
+    assert_eq!(sent, wanted);
+    let run = rig.check(false, None);
+    rig.ran(run, outcome("done", false));
+    let third = rig.advise(&[]);
+    assert_eq!(third.memory, second.memory);
+    assert_eq!(news(&third), (None, vec!["shell{\"n\":1} -> done".into()]));
+    assert_eq!(rig.reply(vec![text("ok")]).len(), 5);
+}
+
+#[test]
+fn a_call_that_never_ran_is_no_news() {
+    let mut rig = Rig::new();
+    rig.agent.consults(true);
+    rig.send(say(1, "go", Delivery::Queue)).unwrap();
+    rig.advise(&[]);
+    rig.advise(&[]);
+    rig.reply(vec![call("shell", "{}"), call("nothing", "{}")]);
+    let asked = rig.check(false, Some("Really?"));
+    let decision = Decision::Deny { message: None };
+    let call = asked;
+    rig.send(Input::Decide { call, decision }).unwrap();
+    assert_eq!(news(&rig.advise(&[])), (None, vec![]));
+}
+
+#[test]
+fn somebody_can_keep_the_agent_going_but_not_forever() {
+    let mut rig = Rig::new();
+    rig.agent.consults(true);
+    rig.send(say(1, "go", Delivery::Queue)).unwrap();
+    rig.advise(&[]);
+    rig.advise(&[]);
+    for notes in 0..3 {
+        rig.reply(vec![text("Done.")]);
+        let moment = rig.advise(&["The tests fail."]);
+        assert_eq!(moment.about, Matter::End { notes });
+        assert!(rig.ends().is_empty());
+        // They've just been asked, so the model gets it right away.
+        assert!(!rig.asks_nothing());
+    }
+    let sent = rig.reply(vec![text("Really done.")]);
+    assert_eq!(
+        sent.iter().filter(|it| it.contains("tests fail")).count(),
+        3
+    );
+    assert_eq!(rig.ends(), [(id(1), TurnEnd::Completed)]);
+
+    // With the next prompt, this starts over.
+    rig.send(say(2, "again", Delivery::Queue)).unwrap();
+    rig.advise(&[]);
+    rig.reply(vec![text("Done.")]);
+    let moment = rig.advise(&[]);
+    assert_eq!(moment.about, Matter::End { notes: 0 });
+    assert_eq!(rig.ends().len(), 2);
+}
+
+#[test]
+fn nobody_is_asked_about_the_same_twice() {
+    let mut rig = Rig::new();
+    rig.agent.consults(true);
+    rig.send(say(1, "go", Delivery::Queue)).unwrap();
+    let (request, _) = rig.consults();
+    rig.crash();
+    // Whoever was asked may have done something already, so the agent goes on without an answer.
+    let notes = Vec::new();
+    let late = rig.send(Input::Advised { request, notes });
+    assert_eq!(late, Ok(Taken::TooLate));
+    assert_eq!(rig.reply(vec![call("read", "{}")]), ["User: go"]);
+
+    // The new host only asks others once it knows them.
+    let run = rig.check(true, None);
+    rig.agent.consults(true);
+    rig.ran(run, outcome("text", false));
+    let news = news(&rig.advise(&["Fine."]));
+    assert_eq!(news, (None, vec!["read{} -> text".into()]));
+    rig.crash();
+    let sent = rig.reply(vec![text("ok")]);
+    assert_eq!(sent.last().unwrap(), "Kedge: Fine.");
+}
+
+#[test]
+fn stopping_doesnt_wait_for_others() {
+    let mut rig = Rig::new();
+    rig.agent.consults(true);
+    rig.send(say(1, "go", Delivery::Queue)).unwrap();
+    let (request, _) = rig.consults();
+    rig.send(Input::Stop { turn: id(1) }).unwrap();
+    assert_eq!(rig.ends(), [(id(1), TurnEnd::Stopped)]);
+    let is_dropped = |action: &Action| matches!(action, Action::Abort { id } if *id == request);
+    assert!(rig.actions.iter().any(is_dropped));
+    let notes = Vec::new();
+    let late = rig.send(Input::Advised { request, notes });
+    assert_eq!(late, Ok(Taken::TooLate));
+}
+
+#[test]
+fn others_repeat_themselves_only_if_the_model_may_have_forgotten_it() {
+    let mut rig = Rig::new();
+    rig.agent.consults(true);
+    rig.send(say(1, "go", Delivery::Queue)).unwrap();
+    rig.advise(&[]);
+    let memory = rig.advise(&["These tools are new."]).memory;
+    let too_long = |rig: &mut Rig| {
+        let (request, sent) = rig.ask();
+        let error = error(ModelErrorKind::InputTooLong, None);
+        rig.send(Input::ReplyFailed { request, error }).unwrap();
+        readable(&sent)
+    };
+    // The model hasn't seen that yet, so it stays.
+    for _ in 0..3 {
+        let sent = too_long(&mut rig).join("\n");
+        assert_eq!(sent.matches("These tools are new.").count(), 1, "{sent}");
+    }
+    rig.reply(vec![call("read", "{}")]);
+    let run = rig.check(true, None);
+    rig.ran(run, outcome("text", false));
+    assert_eq!(rig.advise(&[]).memory, memory);
+    // Now it has, so it could go.
+    too_long(&mut rig);
+    let later = rig.advise(&["These tools are new."]);
+    assert!(later.memory > memory);
+    assert_eq!(news(&later), (None, vec![]));
 }
