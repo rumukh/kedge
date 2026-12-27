@@ -1,0 +1,1287 @@
+//! Which version of each extension counts, and everything that others can do with extensions.
+//!
+//! What's on disk decides. Every change goes there first, and then [`Inner::reload`] makes it so in
+//! here: the version before ends what it has begun, and the new one starts when somebody needs it.
+//! So nothing runs for an extension that nobody uses, and a crash at any point leaves a version that
+//! counts.
+
+use std::{
+    collections::{BTreeMap, HashMap, VecDeque},
+    fs, io,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    time::{Duration, Instant, SystemTime},
+};
+
+use futures_util::future::join_all;
+use kedge_core::{id::SessionId, time::Timestamp};
+use kedge_extension_messages::{
+    Author, Event, Failure, FailureKind, HookName, Listed, ListedStatus, ListedVersion, Manifest,
+    Needs, PanelState, Setback, Task, parts::Part,
+};
+use kedge_store::extensions::{Extensions as Store, Installed, SavedState, VersionInfo};
+use kedge_tools::Access;
+use serde::de::DeserializeOwned;
+use serde_json::{Value, value::RawValue};
+use tokio::{runtime::Handle, sync::oneshot};
+use tokio_util::sync::CancellationToken;
+
+use crate::{
+    changes::describe_changes,
+    fetch,
+    process::Process,
+    publish::Prepared,
+    runner::{Command, End, MEMORY, Outcome, Rest, Rows, Runner, Start, Trouble, Version},
+    secrets::Secrets,
+    wishes::{Asking, Outside},
+};
+
+/// For this long after a version was published, a single failure is enough to go back. Afterwards
+/// it has shown that it works, and it takes [`MOST_FAILURES`] within this time.
+const TRIAL: Duration = Duration::from_secs(10 * 60);
+const MOST_FAILURES: usize = 3;
+
+const TOOL: Duration = Duration::from_secs(10 * 60);
+const ACTION: Duration = Duration::from_secs(60);
+/// The agent waits for these.
+const HOOK: Duration = Duration::from_secs(10);
+const QUESTION: Duration = Duration::from_secs(10);
+const DRAWING: Duration = Duration::from_secs(5);
+
+const LOG: usize = 200;
+/// How many rows a list has if nobody has asked for others.
+const FIRST_ROWS: u32 = 100;
+/// How many rows of a list can be described at once.
+const MOST_ROWS: usize = 500;
+
+/// Kedge's own programs for extensions.
+#[derive(Clone, Debug)]
+pub struct Programs {
+    pub engine: PathBuf,
+    pub builder: PathBuf,
+}
+
+/// What [`Extensions`] are made of.
+pub struct Parts {
+    pub store: Store,
+    /// For files, such as the secrets that the user enters.
+    pub folder: PathBuf,
+    pub programs: Programs,
+    pub access: Access,
+    pub host: Arc<dyn Host>,
+    pub runtime: Handle,
+    /// How long the process of an extension stays around when nobody needs it.
+    pub linger: Duration,
+}
+
+impl Parts {
+    pub const LINGER: Duration = Duration::from_secs(60);
+}
+
+/// What extensions want from the host. None of this may take long, or call back.
+pub trait Host: Send + Sync {
+    /// The [list](Extensions::list) has changed.
+    fn changed(&self);
+    /// What the user sees of a panel has changed.
+    fn panel(&self, key: &PanelKey, state: &PanelState);
+    /// The user has done something in an extension that sends a prompt.
+    fn prompt(&self, session: SessionId, extension: &str, text: String);
+    /// An agent has something for the user to look at. It's up to the client what comes of it.
+    fn suggest(&self, session: SessionId, suggestion: Suggestion);
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Suggestion {
+    Theme { extension: String, theme: String },
+    Panel { extension: String, panel: String },
+}
+
+/// A session, as far as extensions have to know it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Place {
+    pub session: SessionId,
+    pub folder: PathBuf,
+    pub trusted: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct PanelKey {
+    pub session: SessionId,
+    pub extension: String,
+    pub panel: String,
+}
+
+/// Everything about extensions in a host. Cheap to clone.
+#[derive(Clone)]
+pub struct Extensions(pub(crate) Arc<Inner>);
+
+pub struct Inner {
+    pub store: Store,
+    pub programs: Programs,
+    pub outside: Outside,
+    pub host: Arc<dyn Host>,
+    pub runtime: Handle,
+    pub folder: PathBuf,
+    pub linger: Duration,
+    /// Never locked for long.
+    state: Mutex<State>,
+    /// One change of what counts at a time.
+    changing: tokio::sync::Mutex<()>,
+    /// What was checked and may be published soon.
+    pub prepared: Mutex<VecDeque<Arc<Prepared>>>,
+}
+
+#[derive(Default)]
+struct State {
+    entries: BTreeMap<String, Entry>,
+    panels: HashMap<PanelKey, Watched>,
+}
+
+struct Entry {
+    version: Arc<Version>,
+    newest: u32,
+    created: Timestamp,
+    /// Why it's off. Empty if the user wants it that way.
+    off: Option<String>,
+    setback: Option<Setback>,
+    author: Author,
+    runner: Option<Runner>,
+    /// The times of the last ones.
+    failures: VecDeque<Instant>,
+    log: VecDeque<String>,
+}
+
+/// A panel that somebody sees.
+struct Watched {
+    place: Place,
+    /// The rows that each client wants to see.
+    clients: BTreeMap<u64, Rows>,
+    state: PanelState,
+}
+
+pub fn now() -> Timestamp {
+    SystemTime::now().into()
+}
+
+/// How something is done for someone.
+#[derive(Clone, Default)]
+pub struct Manner {
+    /// The user has approved exactly this.
+    pub is_approved: bool,
+    pub cancel: CancellationToken,
+    pub progress: Option<Arc<dyn Fn(&str) + Send + Sync>>,
+}
+
+impl Extensions {
+    /// This only reads the list, so no extension can keep the host from starting.
+    pub fn new(parts: Parts) -> Self {
+        let Parts {
+            store,
+            folder,
+            programs,
+            access,
+            host,
+            runtime,
+            linger,
+        } = parts;
+        let installed = store.all().unwrap_or_else(|error| {
+            tracing::error!(%error, "the list of extensions can't be read");
+            Vec::new()
+        });
+        let entries = installed
+            .into_iter()
+            .map(|installed| (installed.name.clone(), Entry::new(installed)))
+            .collect();
+        let secrets = Arc::new(Secrets::new(folder.join("extension-secrets.json")));
+        Self(Arc::new(Inner {
+            store,
+            programs,
+            outside: Outside {
+                access,
+                client: fetch::client(),
+                secrets,
+            },
+            host,
+            runtime,
+            folder,
+            linger,
+            state: Mutex::new(State {
+                entries,
+                panels: HashMap::new(),
+            }),
+            changing: tokio::sync::Mutex::default(),
+            prepared: Mutex::default(),
+        }))
+    }
+
+    /// By name.
+    pub fn list(&self) -> Vec<Listed> {
+        self.0.list()
+    }
+
+    /// The newest one first.
+    pub async fn versions(&self, name: &str) -> Result<Vec<ListedVersion>, String> {
+        let versions = self.0.versions(name).await?;
+        let manifests: Vec<Manifest> = versions.iter().map(|it| read(&it.manifest)).collect();
+        let before = |number: Option<u32>| {
+            let at = versions.iter().position(|it| Some(it.number) == number)?;
+            Some(&manifests[at])
+        };
+        let listed = versions
+            .iter()
+            .zip(&manifests)
+            .map(|(version, manifest)| ListedVersion {
+                number: version.number,
+                created: version.created.0,
+                author: read(&version.author),
+                change: version.change.clone(),
+                changes: describe_changes(before(version.follows), manifest),
+                broken: version.broken.clone(),
+            });
+        Ok(listed.collect())
+    }
+
+    /// The TypeScript of a version, or of the one that counts.
+    pub async fn source(&self, name: &str, version: Option<u32>) -> Result<String, String> {
+        let version = match version {
+            Some(version) => version,
+            None => self.0.current(name)?.number,
+        };
+        self.0.source(name, version).await
+    }
+
+    /// The last lines that an extension has written into its log.
+    pub fn log(&self, name: &str) -> Vec<String> {
+        let state = self.0.state();
+        let entry = state.entries.get(name);
+        entry.map_or_else(Vec::new, |entry| entry.log.iter().cloned().collect())
+    }
+
+    /// Goes to another version, or to the one that this one has replaced. The states stay.
+    pub async fn go_to(&self, name: &str, version: Option<u32>) -> Result<u32, String> {
+        self.0.go_to(name, version).await
+    }
+
+    pub async fn turn_off(&self, name: &str) -> Result<(), String> {
+        let number = self.0.current(name)?.number;
+        self.0.switch(name, number, Some("")).await
+    }
+
+    pub async fn turn_on(&self, name: &str) -> Result<(), String> {
+        let number = self.0.current(name)?.number;
+        self.0.switch(name, number, None).await
+    }
+
+    /// Deletes an extension with all its versions, states and secrets.
+    pub async fn remove(&self, name: &str) -> Result<(), String> {
+        self.0.remove(name).await
+    }
+
+    /// The user has entered a secret. Without a value, it's forgotten.
+    pub async fn set_secret(
+        &self,
+        name: &str,
+        secret: &str,
+        value: Option<String>,
+    ) -> Result<(), String> {
+        let version = self.0.current(name)?;
+        let mut needs = version.manifest.needs.secrets.iter();
+        let need = needs.find(|need| need.name == secret);
+        let need = need
+            .ok_or_else(|| format!("{name} doesn't need a secret called {secret}."))?
+            .clone();
+        let (secrets, name) = (self.0.outside.secrets.clone(), name.to_owned());
+        let saved = self
+            .0
+            .block(move || secrets.set(&name, &need.name, &need.server, value.as_deref()));
+        saved
+            .await
+            .map_err(|error| format!("The secret couldn't be saved: {error}"))?;
+        self.0.host.changed();
+        Ok(())
+    }
+
+    /// The session has been deleted.
+    pub async fn forget_session(&self, session: SessionId) {
+        let inner = self.0.clone();
+        let forgotten = self.0.block(move || inner.store.forget_session(session));
+        if let Err(error) = forgotten.await {
+            tracing::warn!(%session, %error, "extensions couldn't forget a session");
+        }
+    }
+
+    // --- What the user does
+
+    /// Shows a panel to a client from now on, or other rows of it. [`Host::panel`] gets everything
+    /// that comes after what this returns.
+    pub fn show(
+        &self,
+        key: PanelKey,
+        place: Place,
+        client: u64,
+        rows: Rows,
+    ) -> Result<PanelState, String> {
+        self.0.show(key, place, client, rows)
+    }
+
+    /// A client doesn't show a panel any more.
+    pub fn hide(&self, key: &PanelKey, client: u64) {
+        self.0.hide(key, client);
+    }
+
+    /// Something that the user has done in a panel. If they have to be asked first, `Err` says so,
+    /// unless `is_confirmed`.
+    pub async fn event(
+        &self,
+        key: &PanelKey,
+        event: Event,
+        is_confirmed: bool,
+    ) -> Result<(), String> {
+        let (place, confirm) = {
+            let state = self.0.state();
+            let watched = state.panels.get(key);
+            let watched = watched.ok_or("This panel isn't open.")?;
+            let confirm = match &event {
+                Event::Click { id } => watched.state.tree.as_deref().and_then(|tree| {
+                    let part = Part::read(tree.get()).ok()?;
+                    question_of(&part, id)
+                }),
+                _ => None,
+            };
+            (watched.place.clone(), confirm)
+        };
+        if let Some(question) = confirm.as_ref().filter(|_| !is_confirmed) {
+            return Err(format!("The user has to be asked first: {question}"));
+        }
+        let task = Task::Event {
+            panel: key.panel.clone(),
+            event,
+        };
+        let manner = Manner {
+            is_approved: confirm.is_some(),
+            ..Manner::default()
+        };
+        // What the user does in a folder that isn't trusted can still not change anything there.
+        let may_change = place.trusted;
+        let has_panel = |manifest: &Manifest| manifest.panels.iter().any(|it| it.name == key.panel);
+        let done = self.0.work(
+            &key.extension,
+            &place,
+            task,
+            ACTION,
+            may_change,
+            &manner,
+            has_panel,
+        );
+        done.await.map(drop).map_err(|trouble| trouble.to_string())
+    }
+
+    /// Runs a command for the user. Returns what they see of it.
+    pub async fn run_command(
+        &self,
+        extension: &str,
+        command: &str,
+        text: &str,
+        place: &Place,
+        is_confirmed: bool,
+    ) -> Result<Option<String>, String> {
+        let version = self.0.current(extension)?;
+        let mut commands = version.manifest.commands.iter();
+        let spec = commands.find(|spec| spec.name == command);
+        let spec = spec.ok_or_else(|| format!("{extension} has no command {command}."))?;
+        if let Some(question) = spec.confirm.as_ref().filter(|_| !is_confirmed) {
+            return Err(format!("The user has to be asked first: {question}"));
+        }
+        let manner = Manner {
+            is_approved: spec.confirm.is_some(),
+            ..Manner::default()
+        };
+        let task = Task::Command {
+            name: command.to_owned(),
+            text: text.to_owned(),
+        };
+        let is_there = |manifest: &Manifest| manifest.commands.iter().any(|it| it.name == command);
+        let done = self.0.work(
+            extension,
+            place,
+            task,
+            ACTION,
+            place.trusted,
+            &manner,
+            is_there,
+        );
+        let done = done.await.map_err(|trouble| trouble.to_string())?;
+        Ok(serde_json::from_str(done.get()).unwrap_or_default())
+    }
+
+    /// Draws a code block, if an extension can draw this language. The result is a
+    /// [`Part`](kedge_extension_messages::parts::Part).
+    pub async fn render(&self, language: &str, code: &str, place: &Place) -> Option<Box<RawValue>> {
+        let has_it = |manifest: &Manifest| manifest.renderers.iter().any(|it| it == language);
+        let name = {
+            let state = self.0.state();
+            let mut entries = state.entries.iter();
+            let entry = entries.find(|(_, it)| it.is_on() && has_it(&it.version.manifest));
+            entry.map(|(name, _)| name.clone())
+        }?;
+        let task = Task::Render {
+            language: language.to_owned(),
+            code: code.to_owned(),
+        };
+        let manner = Manner::default();
+        let drawn = self
+            .0
+            .work(&name, place, task, DRAWING, false, &manner, has_it);
+        match drawn.await {
+            Ok(tree) if tree.get() == "null" => None,
+            Ok(tree) => match Part::read(tree.get()) {
+                Ok(_) => Some(tree),
+                Err(problem) => {
+                    self.0.log(&name, vec![format!("{language}: {problem}")]);
+                    None
+                }
+            },
+            Err(trouble) => {
+                self.0.log(&name, vec![format!("{language}: {trouble}")]);
+                None
+            }
+        }
+    }
+
+    // --- What agents do
+
+    /// Tells all extensions that want to know about something in the loop. Returns what they have to
+    /// say, by the name of the extension. If one fails or takes too long, it has nothing to say.
+    pub async fn hook(
+        &self,
+        hook: HookName,
+        event: Value,
+        place: &Place,
+        cancel: &CancellationToken,
+    ) -> Vec<(String, Value)> {
+        let has_it = |manifest: &Manifest| manifest.hooks.contains(&hook);
+        let names: Vec<String> = {
+            let state = self.0.state();
+            let entries = state.entries.iter();
+            let entries = entries.filter(|(_, it)| it.is_on() && has_it(&it.version.manifest));
+            entries.map(|(name, _)| name.clone()).collect()
+        };
+        let manner = Manner {
+            cancel: cancel.clone(),
+            ..Manner::default()
+        };
+        let results = names.into_iter().map(async |name| {
+            let task = Task::Hook {
+                name: hook,
+                event: event.clone(),
+            };
+            let done = self
+                .0
+                .work(&name, place, task, HOOK, place.trusted, &manner, has_it);
+            match done.await {
+                Ok(value) => {
+                    let value: Value = serde_json::from_str(value.get()).ok()?;
+                    (!value.is_null()).then_some((name, value))
+                }
+                Err(Trouble::Stopped) => None,
+                Err(trouble) => {
+                    self.0
+                        .log(&name, vec![format!("{} failed: {trouble}", hook.as_str())]);
+                    if matches!(trouble, Trouble::TooLong(_)) {
+                        self.0.hangs(&name, hook).await;
+                    }
+                    None
+                }
+            }
+        });
+        join_all(results).await.into_iter().flatten().collect()
+    }
+}
+
+/// What the user has to be asked before a click on this button.
+fn question_of(part: &Part, wanted: &str) -> Option<String> {
+    let inside: Vec<&Part> = match part {
+        Part::Button { id, confirm, .. } if id == wanted => return confirm.clone(),
+        Part::Column { children, .. } | Part::Row { children, .. } => children.iter().collect(),
+        Part::List { rows, .. } => rows.iter().filter_map(|row| row.content.as_ref()).collect(),
+        Part::Table { rows, .. } => rows
+            .iter()
+            .flat_map(|row| row.cells.iter().flatten())
+            .collect(),
+        _ => return None,
+    };
+    inside
+        .into_iter()
+        .find_map(|part| question_of(part, wanted))
+}
+/// Something that we've saved as JSON. If a newer version of Kedge has written it in another way,
+/// it's as good as empty.
+pub fn read<T: DeserializeOwned + Default>(json: &str) -> T {
+    serde_json::from_str(json).unwrap_or_default()
+}
+
+impl Entry {
+    fn new(installed: Installed) -> Self {
+        Self {
+            version: Arc::new(Version {
+                name: installed.name.as_str().into(),
+                number: installed.version,
+                manifest: Arc::new(read(&installed.manifest)),
+            }),
+            newest: installed.newest,
+            created: installed.created,
+            off: installed.off,
+            setback: installed.trouble.as_deref().map(read),
+            author: read(&installed.author),
+            runner: None,
+            failures: VecDeque::new(),
+            log: VecDeque::new(),
+        }
+    }
+
+    fn is_on(&self) -> bool {
+        self.off.is_none()
+    }
+
+    fn is_on_trial(&self) -> bool {
+        now().since(self.created) < TRIAL
+    }
+
+    /// Whoever counts next takes over. This one ends what it has begun.
+    fn retire(&mut self) {
+        if let Some(runner) = self.runner.take() {
+            runner.send(Command::Retire);
+        }
+    }
+}
+
+impl Watched {
+    /// What all clients together want to see.
+    fn rows(&self) -> Rows {
+        let mut rows = Rows::new();
+        let lists = self.clients.values().flat_map(|rows| rows.keys());
+        for list in lists {
+            let mut wanted = Vec::new();
+            for client in self.clients.values() {
+                match client.get(list) {
+                    Some(rows) => wanted.extend(rows),
+                    None => wanted.extend(0..FIRST_ROWS),
+                }
+            }
+            wanted.sort_unstable();
+            wanted.dedup();
+            wanted.truncate(MOST_ROWS);
+            rows.insert(list.clone(), wanted);
+        }
+        rows
+    }
+}
+
+impl Inner {
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Runs something that waits for the disk or for a program.
+    pub async fn block<T: Send + 'static>(&self, act: impl FnOnce() -> T + Send + 'static) -> T {
+        match self.runtime.spawn_blocking(act).await {
+            Ok(done) => done,
+            Err(error) => match error.try_into_panic() {
+                Ok(panic) => std::panic::resume_unwind(panic),
+                // The host ends, and nobody waits for anything any more.
+                Err(_) => std::future::pending().await,
+            },
+        }
+    }
+
+    pub fn start_engine(&self) -> Result<Process, String> {
+        start(&self.programs.engine, MEMORY)
+    }
+
+    // --- What there is
+
+    fn list(&self) -> Vec<Listed> {
+        let state = self.state();
+        let listed = state.entries.iter().map(|(name, entry)| {
+            let known = self.outside.secrets.names(name);
+            let is_missing = |secret: &(String, String)| !known.contains(secret);
+            let secrets = entry.version.manifest.needs.secrets.iter();
+            let secrets = secrets.map(|need| (need.name.clone(), need.server.clone()));
+            Listed {
+                manifest: Manifest::clone(&entry.version.manifest),
+                version: entry.version.number,
+                newest: entry.newest,
+                status: match entry.off.as_deref() {
+                    None => ListedStatus::On,
+                    Some("") => ListedStatus::Off,
+                    Some(_) => ListedStatus::Broken,
+                },
+                created: entry.created.0,
+                author: entry.author.clone(),
+                setback: entry.setback.clone(),
+                missing_secrets: secrets.filter(is_missing).map(|(name, _)| name).collect(),
+            }
+        });
+        listed.collect()
+    }
+
+    /// The version that counts, whether it's on or not.
+    pub fn current(&self, name: &str) -> Result<Arc<Version>, String> {
+        let state = self.state();
+        match state.entries.get(name) {
+            Some(entry) => Ok(entry.version.clone()),
+            None => {
+                let names: Vec<_> = state.entries.keys().map(String::as_str).collect();
+                Err(match names.is_empty() {
+                    true => format!("There's no extension called {name}. There are none yet."),
+                    false => format!(
+                        "There's no extension called {name}. There is: {}.",
+                        names.join(", ")
+                    ),
+                })
+            }
+        }
+    }
+
+    /// All that are on, with their versions.
+    pub fn live(&self) -> Vec<Arc<Version>> {
+        let state = self.state();
+        let entries = state.entries.values().filter(|entry| entry.is_on());
+        entries.map(|entry| entry.version.clone()).collect()
+    }
+
+    pub fn setback(&self, name: &str) -> Option<Setback> {
+        self.state().entries.get(name)?.setback.clone()
+    }
+
+    /// The newest version, whether or not it counts, and why the extension is off.
+    pub fn newest(&self, name: &str) -> Option<(u32, Option<String>)> {
+        let state = self.state();
+        let entry = state.entries.get(name)?;
+        Some((entry.newest, entry.off.clone()))
+    }
+
+    pub async fn versions(self: &Arc<Self>, name: &str) -> Result<Vec<VersionInfo>, String> {
+        self.current(name)?;
+        let (inner, name) = (self.clone(), name.to_owned());
+        let versions = self.block(move || inner.store.versions(&name)).await;
+        versions.map_err(|error| error.to_string())
+    }
+
+    pub async fn source(self: &Arc<Self>, name: &str, version: u32) -> Result<String, String> {
+        let (inner, wanted) = (self.clone(), name.to_owned());
+        let code = self.block(move || inner.store.code(&wanted, version)).await;
+        let code = code.map_err(|error| error.to_string())?;
+        code.map(|code| code.source)
+            .ok_or_else(|| format!("{name} has no version {version}."))
+    }
+
+    pub fn log(&self, name: &str, lines: Vec<String>) {
+        let mut state = self.state();
+        if let Some(entry) = state.entries.get_mut(name) {
+            entry.log.extend(lines);
+            let extra = entry.log.len().saturating_sub(LOG);
+            entry.log.drain(..extra);
+        }
+    }
+
+    // --- Work
+
+    /// Gives the version that counts something to do and waits for the result. `is_there` says
+    /// whether it can do that at all.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "each says something else about the work"
+    )]
+    pub async fn work(
+        self: &Arc<Self>,
+        name: &str,
+        place: &Place,
+        task: Task,
+        limit: Duration,
+        may_change: bool,
+        manner: &Manner,
+        is_there: impl Fn(&Manifest) -> bool,
+    ) -> Outcome {
+        let (answer, result) = oneshot::channel();
+        let sent = self.send(name, |version| {
+            if !is_there(&version.manifest) {
+                let number = version.number;
+                return Err(format!(
+                    "{name} doesn't have that any more (version {number})."
+                ));
+            }
+            Ok(Command::Start(Box::new(Start {
+                session: place.session,
+                task,
+                asking: asking(version, place, may_change, manner.is_approved),
+                limit,
+                cancel: manner.cancel.clone(),
+                progress: manner.progress.clone(),
+                answer: Some(answer),
+            })))
+        });
+        sent.map_err(Trouble::Kedge)?;
+        let ended = || Err(Trouble::Kedge("Kedge ended while this was running.".into()));
+        result.await.unwrap_or_else(|_| ended())
+    }
+
+    /// Calls a tool. The result is an [`Outcome`](kedge_extension_messages::Outcome).
+    pub async fn call(
+        self: &Arc<Self>,
+        name: &str,
+        tool: &str,
+        input: Value,
+        place: &Place,
+        manner: &Manner,
+    ) -> Outcome {
+        let task = Task::Tool {
+            name: tool.to_owned(),
+            input,
+        };
+        let may_change = place.trusted || manner.is_approved;
+        let is_there = |manifest: &Manifest| manifest.tools.iter().any(|it| it.name == tool);
+        self.work(name, place, task, TOOL, may_change, manner, is_there)
+            .await
+    }
+
+    /// What the user should be asked before a call.
+    pub async fn question(
+        self: &Arc<Self>,
+        name: &str,
+        tool: &str,
+        input: Value,
+        place: &Place,
+    ) -> Result<Option<String>, Trouble> {
+        let task = Task::Confirm {
+            name: tool.to_owned(),
+            input,
+        };
+        let is_there = |manifest: &Manifest| manifest.tools.iter().any(|it| it.name == tool);
+        let manner = Manner::default();
+        let asked = self.work(name, place, task, QUESTION, false, &manner, is_there);
+        Ok(read(asked.await?.get()))
+    }
+
+    /// Sends something to the version that counts, and starts it if necessary.
+    fn send(
+        self: &Arc<Self>,
+        name: &str,
+        make: impl FnOnce(&Arc<Version>) -> Result<Command, String>,
+    ) -> Result<(), String> {
+        let mut state = self.state();
+        let Some(entry) = state.entries.get_mut(name) else {
+            return Err(format!("There's no extension called {name}."));
+        };
+        if !entry.is_on() {
+            return Err(format!("The extension {name} is off."));
+        }
+        let command = make(&entry.version)?;
+        self.runner(entry).send(command);
+        Ok(())
+    }
+
+    fn runner<'a>(self: &Arc<Self>, entry: &'a mut Entry) -> &'a Runner {
+        let version = &entry.version;
+        entry
+            .runner
+            .get_or_insert_with(|| Runner::start(self, version.clone()))
+    }
+
+    /// Whether a runner that has nothing to do may end. From then on, nobody can send it anything.
+    pub fn let_go(
+        &self,
+        version: &Arc<Version>,
+        inbox: &tokio::sync::mpsc::UnboundedReceiver<Command>,
+    ) -> bool {
+        let mut state = self.state();
+        if !inbox.is_empty() {
+            return false;
+        }
+        if let Some(entry) = state.entries.get_mut(&*version.name) {
+            entry.forget_runner(version);
+        }
+        true
+    }
+
+    /// What a version that doesn't count any more has changed at the end of its last work.
+    pub fn merge(
+        self: &Arc<Self>,
+        from: &Version,
+        session: Option<SessionId>,
+        before: Option<String>,
+        after: String,
+    ) {
+        let merged = self.send(&from.name, |version| {
+            if version.number == from.number {
+                return Err("It's the same version.".into());
+            }
+            Ok(Command::Merge {
+                session,
+                before,
+                after,
+                is_foreign: from.number < version.number,
+            })
+        });
+        if let Err(problem) = merged {
+            tracing::info!(name = &*from.name, problem, "a late change got lost");
+        }
+    }
+
+    // --- Failures
+
+    pub fn is_on_trial(&self, version: &Version) -> bool {
+        let state = self.state();
+        let entry = state.entries.get(&*version.name);
+        entry.is_some_and(|entry| entry.version.number == version.number && entry.is_on_trial())
+    }
+
+    /// Counts a failure. Returns whether it's time to go back.
+    pub fn has_failed_enough(&self, version: &Version) -> bool {
+        let mut state = self.state();
+        let entry = state.entries.get_mut(&*version.name);
+        let Some(entry) = entry.filter(|entry| entry.version.number == version.number) else {
+            return false;
+        };
+        let now = Instant::now();
+        entry.failures.push_back(now);
+        entry.failures.retain(|at| now.duration_since(*at) < TRIAL);
+        entry.is_on_trial() || entry.failures.len() >= MOST_FAILURES
+    }
+
+    /// A hook doesn't come to an end. The agent had to wait for it, so that's like a crash.
+    async fn hangs(self: &Arc<Self>, name: &str, hook: HookName) {
+        let Ok(version) = self.current(name) else {
+            return;
+        };
+        if self.has_failed_enough(&version) {
+            let why = format!(
+                "The hook `{}` took longer than {} s, and the agent had to wait for it.",
+                hook.as_str(),
+                HOOK.as_secs()
+            );
+            self.take_back(&version, &why).await;
+        }
+    }
+
+    /// A runner has ended. Decides what comes next, and answers everyone who still waits for it.
+    pub async fn runner_ended(self: &Arc<Self>, version: Arc<Version>, end: End, mut rest: Rest) {
+        let counted = {
+            let mut state = self.state();
+            let entry = state.entries.get_mut(&*version.name);
+            entry.is_some_and(|entry| entry.forget_runner(&version))
+        };
+        let (text, shows_again) = match end {
+            End::Idle => ("It was no longer running.".to_owned(), false),
+            End::Kedge(problem) => {
+                tracing::warn!(name = &*version.name, problem, "an extension can't run");
+                (problem, false)
+            }
+            End::Failed(failure) => {
+                let why = describe(&failure);
+                let has_failed_enough = match failure.kind {
+                    // That was the last one, see `Runner`.
+                    FailureKind::BadPanel => counted,
+                    FailureKind::Stalled => false,
+                    _ => counted && self.has_failed_enough(&version),
+                };
+                tracing::info!(
+                    name = &*version.name,
+                    version = version.number,
+                    why,
+                    "failed"
+                );
+                self.log(&version.name, vec![why.clone()]);
+                let done = match has_failed_enough {
+                    true => self.take_back(&version, &why).await,
+                    false => "It starts again when it's needed, with its last state.".to_owned(),
+                };
+                let name = &version.name;
+                (
+                    format!("The extension {name} has failed: {why}\n{done}"),
+                    true,
+                )
+            }
+        };
+        // By now, nobody can send it anything.
+        while let Ok(command) = rest.inbox.try_recv() {
+            if let Command::Start(start) = command {
+                rest.works.extend(start.answer);
+            }
+        }
+        for answer in rest.works {
+            let _ = answer.send(Err(Trouble::Failed(text.clone())));
+        }
+        if counted && shows_again {
+            self.show_all(&version.name);
+        } else if counted {
+            self.show_problem(&version.name, &text);
+        }
+    }
+
+    /// Goes from a version that doesn't work to the last one that did. Returns what has happened, in
+    /// words for whoever has used it.
+    async fn take_back(self: &Arc<Self>, version: &Version, why: &str) -> String {
+        let _changing = self.changing.lock().await;
+        let (name, broken) = (version.name.to_string(), version.number);
+        let taken = {
+            let (inner, name, why) = (self.clone(), name.clone(), why.to_owned());
+            let undo = self.is_on_trial(version);
+            self.block(move || inner.take_back_on_disk(&name, broken, undo, why))
+                .await
+        };
+        match taken {
+            Ok(Some(setback)) => {
+                self.reload(&name).await;
+                let done = match setback.now {
+                    Some(now) => format!("Kedge went back to version {now} of it."),
+                    None => "It has no other version that works, so it's off now.".into(),
+                };
+                match setback.lost {
+                    Some(file) => format!(
+                        "{done} Its state is the one from before version {broken}, too. What had \
+                         changed since then is in {file}"
+                    ),
+                    None => done,
+                }
+            }
+            Ok(None) => "Another version has taken over in the meantime.".into(),
+            Err(problem) => {
+                tracing::error!(name, problem, "couldn't go back to another version");
+                format!("Kedge couldn't go back to another version: {problem}")
+            }
+        }
+    }
+
+    fn take_back_on_disk(
+        &self,
+        name: &str,
+        broken: u32,
+        undo: bool,
+        why: String,
+    ) -> Result<Option<Setback>, String> {
+        let words = |error: kedge_store::StoreError| error.to_string();
+        let versions = self.store.versions(name).map_err(words)?;
+        let mut setback = Setback {
+            version: broken,
+            why,
+            now: last_good_before(&versions, broken),
+            at: now().0,
+            lost: None,
+        };
+        let lost = self
+            .store
+            .take_back(name, broken, setback.now, undo, &json(&setback), now())
+            .map_err(words)?;
+        let Some(lost) = lost else {
+            return Ok(None);
+        };
+        if !lost.is_empty() {
+            match self.keep_lost(name, broken, &lost) {
+                Ok(file) => {
+                    setback.lost = Some(file.to_string_lossy().into_owned());
+                    let noted = self.store.set_trouble(name, &json(&setback));
+                    noted.map_err(words)?;
+                }
+                Err(error) => tracing::warn!(name, %error, "couldn't keep a lost state"),
+            }
+        }
+        Ok(Some(setback))
+    }
+
+    /// Writes down what somebody has changed with a version that didn't work.
+    fn keep_lost(&self, name: &str, version: u32, lost: &[SavedState]) -> io::Result<PathBuf> {
+        let states = lost.iter().map(|state| {
+            let session = state
+                .session
+                .map_or("all sessions".into(), |id| id.to_string());
+            (session, read::<Value>(&state.json))
+        });
+        let states: serde_json::Map<String, Value> = states.collect();
+        let folder = self.folder.join("extension-states");
+        fs::create_dir_all(&folder)?;
+        let file = folder.join(format!("{name}-{version}.json"));
+        fs::write(&file, serde_json::to_string_pretty(&states)?)?;
+        Ok(file)
+    }
+
+    // --- Changes
+
+    async fn go_to(self: &Arc<Self>, name: &str, version: Option<u32>) -> Result<u32, String> {
+        let versions = self.versions(name).await?;
+        let current = self.current(name)?.number;
+        let find = |number| versions.iter().find(|it| it.number == number);
+        let wanted = match version {
+            Some(version) => version,
+            None => last_good_before(&versions, current)
+                .ok_or_else(|| format!("Version {current} is the first one that works."))?,
+        };
+        let version = find(wanted).ok_or_else(|| format!("{name} has no version {wanted}."))?;
+        if let Some(why) = &version.broken {
+            let why = read::<Setback>(why).why;
+            return Err(format!("Version {wanted} doesn't work: {why}"));
+        }
+        self.switch(name, wanted, None).await?;
+        Ok(wanted)
+    }
+
+    async fn switch(
+        self: &Arc<Self>,
+        name: &str,
+        version: u32,
+        off: Option<&'static str>,
+    ) -> Result<(), String> {
+        let _changing = self.changing.lock().await;
+        let (inner, wanted) = (self.clone(), name.to_owned());
+        let switched = self.block(move || inner.store.switch(&wanted, version, off, now()));
+        switched.await.map_err(|error| error.to_string())?;
+        self.reload(name).await;
+        Ok(())
+    }
+
+    async fn remove(self: &Arc<Self>, name: &str) -> Result<(), String> {
+        self.current(name)?;
+        let _changing = self.changing.lock().await;
+        let (inner, wanted) = (self.clone(), name.to_owned());
+        let removed = self.block(move || {
+            inner.store.remove(&wanted)?;
+            inner.outside.secrets.remove(&wanted)?;
+            Ok::<_, kedge_store::StoreError>(())
+        });
+        removed.await.map_err(|error| error.to_string())?;
+        self.reload(name).await;
+        Ok(())
+    }
+
+    /// Runs a change of what counts, and then makes it so.
+    pub async fn change<T: Send + 'static>(
+        self: &Arc<Self>,
+        name: &str,
+        act: impl FnOnce(&Store) -> Result<T, kedge_store::StoreError> + Send + 'static,
+    ) -> Result<T, String> {
+        let _changing = self.changing.lock().await;
+        let inner = self.clone();
+        let done = self.block(move || act(&inner.store)).await;
+        let done = done.map_err(|error| error.to_string())?;
+        self.reload(name).await;
+        Ok(done)
+    }
+
+    /// Makes what's on disk count from now on.
+    async fn reload(self: &Arc<Self>, name: &str) {
+        let (inner, wanted) = (self.clone(), name.to_owned());
+        let installed = match self.block(move || inner.store.get(&wanted)).await {
+            Ok(installed) => installed,
+            Err(error) => {
+                tracing::error!(name, %error, "an extension can't be read");
+                return;
+            }
+        };
+        {
+            let mut state = self.state();
+            let before = state.entries.remove(name);
+            let entry = installed.map(|installed| {
+                let mut entry = Entry::new(installed);
+                if let Some(mut before) = before {
+                    let is_same = before.version.number == entry.version.number;
+                    if is_same && entry.is_on() {
+                        entry.runner = before.runner.take();
+                        if let Some(runner) = &entry.runner {
+                            entry.version = runner.version.clone();
+                        }
+                    }
+                    before.retire();
+                    entry.log = std::mem::take(&mut before.log);
+                }
+                entry
+            });
+            state
+                .entries
+                .extend(entry.map(|entry| (name.to_owned(), entry)));
+        }
+        self.show_all(name);
+        self.host.changed();
+    }
+
+    // --- Panels
+
+    fn show(
+        self: &Arc<Self>,
+        key: PanelKey,
+        place: Place,
+        client: u64,
+        rows: Rows,
+    ) -> Result<PanelState, String> {
+        let mut state = self.state();
+        let State { entries, panels } = &mut *state;
+        let entry = entries
+            .get_mut(&key.extension)
+            .filter(|entry| entry.is_on());
+        let spec = entry.as_ref().and_then(|entry| {
+            let mut panels = entry.version.manifest.panels.iter();
+            panels.find(|panel| panel.name == key.panel).cloned()
+        });
+        let (Some(entry), Some(spec)) = (entry, spec) else {
+            return Err(format!("There's no panel {}.{}.", key.extension, key.panel));
+        };
+        let watched = panels.entry(key.clone()).or_insert_with(|| Watched {
+            place: place.clone(),
+            clients: BTreeMap::new(),
+            state: PanelState {
+                extension: key.extension.clone(),
+                panel: key.panel.clone(),
+                title: spec.title,
+                version: entry.version.number,
+                ..PanelState::default()
+            },
+        });
+        watched.place = place;
+        let before = watched.clients.insert(client, rows);
+        // Somebody else sees it already, and this one wants nothing special.
+        let is_known = watched.clients.len() > 1 && watched.clients[&client].is_empty();
+        if !is_known || before.is_some_and(|before| !before.is_empty()) {
+            let command = show_command(&key, watched, &entry.version);
+            self.runner(entry).send(command);
+        }
+        Ok(watched.state.clone())
+    }
+
+    fn hide(&self, key: &PanelKey, client: u64) {
+        let mut state = self.state();
+        let State { entries, panels } = &mut *state;
+        let Some(watched) = panels.get_mut(key) else {
+            return;
+        };
+        watched.clients.remove(&client);
+        if !watched.clients.is_empty() {
+            return;
+        }
+        panels.remove(key);
+        let entry = entries.get(&key.extension);
+        if let Some(runner) = entry.and_then(|entry| entry.runner.as_ref()) {
+            runner.send(Command::Hide {
+                session: key.session,
+                panel: key.panel.clone(),
+            });
+        }
+    }
+
+    /// Lets the version that counts draw all panels of an extension that somebody sees.
+    fn show_all(self: &Arc<Self>, name: &str) {
+        let mut state = self.state();
+        let State { entries, panels } = &mut *state;
+        let mut entry = entries.get_mut(name);
+        for (key, watched) in panels.iter_mut().filter(|(key, _)| key.extension == name) {
+            let spec = entry.as_ref().filter(|entry| entry.is_on());
+            let spec = spec.and_then(|entry| {
+                let mut panels = entry.version.manifest.panels.iter();
+                panels.find(|panel| panel.name == key.panel).cloned()
+            });
+            if let (Some(spec), Some(entry)) = (spec, entry.as_mut()) {
+                watched.state.title = spec.title;
+                let command = show_command(key, watched, &entry.version);
+                self.runner(entry).send(command);
+            } else {
+                watched.state.tree = None;
+                watched.state.problem = Some("This panel isn't there any more.".into());
+                self.host.panel(key, &watched.state);
+            }
+        }
+    }
+
+    /// Tells everyone who sees a panel of an extension why nothing happens there.
+    fn show_problem(&self, name: &str, problem: &str) {
+        let mut state = self.state();
+        let panels = state.panels.iter_mut();
+        for (key, watched) in panels.filter(|(key, _)| key.extension == name) {
+            watched.state.problem = Some(problem.to_owned());
+            self.host.panel(key, &watched.state);
+        }
+    }
+
+    pub fn panel_changed(
+        &self,
+        version: &Version,
+        key: &PanelKey,
+        tree: Result<Box<RawValue>, String>,
+    ) {
+        let mut state = self.state();
+        let State { entries, panels } = &mut *state;
+        // It could be the last word of a version that doesn't count any more.
+        let entry = entries.get(&*version.name);
+        let counts = entry.is_some_and(|it| it.version.number == version.number);
+        let Some(watched) = panels.get_mut(key).filter(|_| counts) else {
+            return;
+        };
+        watched.state.version = version.number;
+        match tree {
+            Ok(tree) => {
+                watched.state.tree = Some(tree);
+                watched.state.problem = None;
+            }
+            Err(problem) => watched.state.problem = Some(problem),
+        }
+        // Under the lock, so that everything arrives in the right order.
+        self.host.panel(key, &watched.state);
+    }
+}
+
+impl Entry {
+    /// Returns whether it was the one that's running for the version that counts.
+    fn forget_runner(&mut self, version: &Arc<Version>) -> bool {
+        let is_it = |runner: &mut Runner| Arc::ptr_eq(&runner.version, version);
+        self.runner.take_if(is_it).is_some()
+    }
+}
+
+fn show_command(key: &PanelKey, watched: &Watched, version: &Version) -> Command {
+    let place = &watched.place;
+    Command::Show {
+        panel: key.panel.clone(),
+        asking: asking(version, place, place.trusted, false),
+        session: key.session,
+        rows: watched.rows(),
+    }
+}
+
+fn asking(version: &Version, place: &Place, may_change: bool, is_confirmed: bool) -> Asking {
+    Asking {
+        extension: version.name.clone(),
+        needs: Arc::new(Needs::clone(&version.manifest.needs)),
+        folder: place.folder.clone(),
+        may_change,
+        is_confirmed,
+    }
+}
+
+/// The version to go back to: the one that this one has replaced, or the one before, and so on.
+fn last_good_before(versions: &[VersionInfo], number: u32) -> Option<u32> {
+    let find = |number| versions.iter().find(|version| version.number == number);
+    let mut version = find(number)?;
+    // Whoever goes back and forth can't make this a circle, because a version always follows an older
+    // one.
+    while let Some(before) = version.follows.and_then(find) {
+        if before.broken.is_none() {
+            return Some(before.number);
+        }
+        version = before;
+    }
+    None
+}
+
+/// Why a version has failed, for its author.
+pub fn describe(failure: &Failure) -> String {
+    match failure.stack.is_empty() {
+        true => failure.message.clone(),
+        false => format!("{}\n{}", failure.message, failure.stack),
+    }
+}
+
+fn json(value: &impl serde::Serialize) -> String {
+    serde_json::to_string(value).unwrap_or_default()
+}
+
+pub fn start(program: &Path, memory: u64) -> Result<Process, String> {
+    Process::start(program, memory)
+        .map_err(|error| format!("{} can't be started: {error}", program.display()))
+}

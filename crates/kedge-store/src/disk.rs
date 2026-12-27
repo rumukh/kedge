@@ -178,6 +178,18 @@ pub(crate) fn remove_database(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Makes room for a new database. The damaged one gets another name.
+pub(crate) fn set_aside(path: &Path) -> io::Result<()> {
+    let to = with_suffix(path, ".damaged");
+    for suffix in ["-wal", "-shm", ""] {
+        let from = with_suffix(path, suffix);
+        if from.exists() {
+            retry(|| fs::rename(&from, with_suffix(&to, suffix)))?;
+        }
+    }
+    Ok(())
+}
+
 fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
     let mut path = path.as_os_str().to_owned();
     path.push(suffix);

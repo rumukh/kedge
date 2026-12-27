@@ -199,9 +199,12 @@ pub(super) enum Phase {
     Asked {
         about: About,
         reason: String,
+        details: Value,
     },
     Approved {
         about: About,
+        /// What the user was asked.
+        reason: String,
     },
     Started {
         about: About,
@@ -338,15 +341,17 @@ impl State {
                 title,
                 read_only,
                 reason,
+                details,
             } => self.set_phase(*call, |_| Phase::Asked {
                 about: About {
                     title: title.clone(),
                     read_only: *read_only,
                 },
                 reason: reason.clone(),
+                details: details.clone(),
             }),
             Record::Approved { call } => self.set_phase(*call, |phase| match phase {
-                Phase::Asked { about, .. } => Phase::Approved { about },
+                Phase::Asked { about, reason, .. } => Phase::Approved { about, reason },
                 other => other,
             }),
             Record::CallStarted {

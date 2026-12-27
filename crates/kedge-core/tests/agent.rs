@@ -256,6 +256,7 @@ impl Rig {
             title: format!("{} {}", work.tool, work.arguments),
             read_only,
             needs_approval: needs_approval.map(str::to_owned),
+            details: json!({ "asks": needs_approval.is_some() }),
         };
         let call = work.call;
         let check = Ok(check);
@@ -518,7 +519,8 @@ fn an_approval_survives_a_restart_and_is_answered_once() {
     assert_eq!(
         open[0].state,
         CallState::NeedsApproval {
-            reason: "It deletes files.".into()
+            reason: "It deletes files.".into(),
+            details: json!({ "asks": true }),
         }
     );
     let approve = Input::Decide {
@@ -526,7 +528,10 @@ fn an_approval_survives_a_restart_and_is_answered_once() {
         decision: Decision::Approve,
     };
     rig.send(approve.clone()).unwrap();
-    assert_eq!(rig.runs()[0].call, question);
+    let runs = rig.runs();
+    assert_eq!(runs[0].call, question);
+    // The tool gets to know what the user has read.
+    assert_eq!(runs[0].approved.as_deref(), Some("It deletes files."));
     assert_eq!(rig.send(approve), Err(Refusal::NotOpen));
     rig.ran(question, outcome("gone", false));
 

@@ -335,6 +335,7 @@ impl Conversation {
                     title: format!("Do {}", self.words(2)),
                     read_only: self.dice.one_in(2),
                     needs_approval: self.dice.one_in(3).then(|| "It's risky.".into()),
+                    details: Value::Null,
                 }),
             };
             return self.give(Input::Checked { call, check });

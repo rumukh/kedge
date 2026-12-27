@@ -1,0 +1,803 @@
+//! A version while it runs: its process, what it's doing, and what the user sees of it.
+//!
+//! One task owns all of that and does one thing after the other. So there are no locks, and every
+//! answer of the process is dealt with completely before it gets the next order: first the states are
+//! saved, and only then does anyone get a result that depends on them.
+
+use std::{
+    collections::{BTreeMap, HashMap},
+    fmt,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+use kedge_core::id::SessionId;
+use kedge_extension_messages::{
+    Answer, Ended, Failure, FailureKind, Finish, Manifest, NewPanel, NewState, Order, Reply, Saved,
+    Session, Task, Thrown, Want, Wish, WishId, WorkId, parts::Part,
+};
+use kedge_store::extensions::Care;
+use serde_json::value::RawValue;
+use tokio::sync::{
+    Semaphore,
+    mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel},
+    oneshot,
+};
+use tokio_util::sync::CancellationToken;
+
+use crate::{
+    manager::{Inner, PanelKey, now},
+    positions::Positions,
+    process::{Patience, Process},
+    wishes::Asking,
+};
+
+pub const MEMORY: u64 = 160 << 20;
+
+/// The engine has stricter limits of its own, see `kedge-engine`.
+pub const TO_LOAD: Patience = Patience {
+    cpu: Duration::from_secs(3),
+    total: Duration::from_secs(60),
+};
+const TO_ANSWER: Patience = Patience {
+    cpu: Duration::from_millis(750),
+    total: Duration::from_secs(15),
+};
+
+const REFRESH: Duration = Duration::from_secs(30);
+/// How much an extension can do at once through the host.
+const MOST_WISHES: usize = 20;
+/// How many states of sessions are kept in the process.
+const MOST_STATES: usize = 32;
+
+/// The rows that somebody wants to see, by the ID of their list.
+pub type Rows = BTreeMap<String, Vec<u32>>;
+
+/// Why something has no result.
+#[derive(Clone, Debug)]
+pub enum Trouble {
+    /// The code has thrown an error. Its positions are those in the TypeScript.
+    Threw(Thrown),
+    Stopped,
+    TooLong(Duration),
+    /// The version had to be ended. The text says why, and what has happened since.
+    Failed(String),
+    /// Kedge couldn't do its part.
+    Kedge(String),
+}
+
+impl fmt::Display for Trouble {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self {
+            Self::Threw(thrown) if thrown.stack.is_empty() => f.write_str(&thrown.message),
+            Self::Threw(thrown) => write!(f, "{}\n{}", thrown.message, thrown.stack),
+            Self::Stopped => f.write_str("It was stopped, and so was everything it had started."),
+            Self::TooLong(limit) => write!(
+                f,
+                "It was stopped, because it took longer than {} s.",
+                limit.as_secs()
+            ),
+            Self::Failed(text) | Self::Kedge(text) => f.write_str(text),
+        }
+    }
+}
+
+pub type Outcome = Result<Box<RawValue>, Trouble>;
+
+/// A version that can run.
+#[derive(Debug)]
+pub struct Version {
+    pub name: Arc<str>,
+    pub number: u32,
+    pub manifest: Arc<Manifest>,
+}
+
+/// Something for it to do.
+pub struct Start {
+    pub session: SessionId,
+    pub task: Task,
+    pub asking: Asking,
+    pub limit: Duration,
+    pub cancel: CancellationToken,
+    pub progress: Option<Arc<dyn Fn(&str) + Send + Sync>>,
+    pub answer: Option<oneshot::Sender<Outcome>>,
+}
+
+pub enum Command {
+    Start(Box<Start>),
+    Show {
+        panel: String,
+        asking: Asking,
+        session: SessionId,
+        rows: Rows,
+    },
+    Hide {
+        session: SessionId,
+        panel: String,
+    },
+    /// What a version from before has changed since this one has taken over.
+    Merge {
+        session: Option<SessionId>,
+        before: Option<String>,
+        after: String,
+        is_foreign: bool,
+    },
+    /// Another one has taken over. This one still ends what it has begun.
+    Retire,
+}
+
+/// A handle to the task. If nobody has it any more, the task ends.
+pub struct Runner {
+    pub version: Arc<Version>,
+    commands: UnboundedSender<Command>,
+}
+
+/// Why it has ended.
+pub enum End {
+    /// Nobody needs it any more.
+    Idle,
+    Failed(Failure),
+    /// Kedge couldn't do its part, so it isn't the version's fault.
+    Kedge(String),
+}
+
+/// What it leaves behind.
+pub struct Rest {
+    pub works: Vec<oneshot::Sender<Outcome>>,
+    /// Nothing new comes in here once nobody has a [`Runner`] for it.
+    pub inbox: UnboundedReceiver<Command>,
+}
+
+impl Runner {
+    pub fn start(owner: &Arc<Inner>, version: Arc<Version>) -> Self {
+        let (commands, inbox) = unbounded_channel();
+        let runner = Self {
+            version: version.clone(),
+            commands,
+        };
+        let owner = owner.clone();
+        owner.runtime.clone().spawn(async move {
+            let (end, rest) = match Actor::start(owner.clone(), version.clone()).await {
+                Ok(actor) => actor.run(inbox).await,
+                Err(end) => {
+                    let works = Vec::new();
+                    (end, Rest { works, inbox })
+                }
+            };
+            owner.runner_ended(version, end, rest).await;
+        });
+        runner
+    }
+
+    pub fn send(&self, command: Command) {
+        // It only ends on its own under the lock of the manager. Otherwise it has failed, and
+        // whoever deals with that also answers what comes too late.
+        let _ = self.commands.send(command);
+    }
+}
+
+enum Report {
+    Answered {
+        wish: WishId,
+        work: WorkId,
+        answer: Answer,
+    },
+    Cancelled(WorkId),
+}
+
+struct Work {
+    session: SessionId,
+    asking: Asking,
+    may_prompt: bool,
+    /// The panel that it gets new data for.
+    refreshes: Option<PanelOf>,
+    progress: Option<Arc<dyn Fn(&str) + Send + Sync>>,
+    answer: Option<oneshot::Sender<Outcome>>,
+    /// Ends everything it has started.
+    cancel: CancellationToken,
+    limit: Duration,
+    until: Instant,
+    /// How much of what it wants isn't done yet. It has only ended when that's over.
+    open: usize,
+    result: Option<Outcome>,
+    /// Why it was stopped. From then on, nothing new begins.
+    stopped: Option<Trouble>,
+}
+
+struct Opened {
+    /// As it was last saved.
+    json: Option<String>,
+    used: Instant,
+}
+
+type PanelOf = (SessionId, String);
+
+struct Shown {
+    asking: Asking,
+    /// When it gets new data. `None` while it does, or if it never does.
+    refresh_at: Option<Instant>,
+}
+
+struct Actor {
+    owner: Arc<Inner>,
+    version: Arc<Version>,
+    positions: Positions,
+    process: Process,
+    report: UnboundedSender<Report>,
+    reports: UnboundedReceiver<Report>,
+    works: BTreeMap<WorkId, Work>,
+    next_work: WorkId,
+    states: HashMap<Option<SessionId>, Opened>,
+    shown: BTreeMap<PanelOf, Shown>,
+    wishes: Arc<Semaphore>,
+    is_retired: bool,
+    last_used: Instant,
+}
+
+impl Actor {
+    async fn start(owner: Arc<Inner>, version: Arc<Version>) -> Result<Self, End> {
+        let (theirs, wanted) = (owner.clone(), version.clone());
+        let started = owner.block(move || {
+            let code = theirs.store.code(&wanted.name, wanted.number);
+            let code = code.map_err(|error| error.to_string())?;
+            let code = code.ok_or("Its code is gone.")?;
+            Ok::<_, String>((code, theirs.start_engine()?))
+        });
+        let (code, mut process) = started.await.map_err(End::Kedge)?;
+        let positions = Positions::read(&code.map);
+        let load = Order::Load {
+            javascript: code.javascript,
+        };
+        let reply: Reply = process.ask(&load, TO_LOAD).await.map_err(End::Failed)?;
+        let (report, reports) = unbounded_channel();
+        let actor = Self {
+            owner,
+            version,
+            positions,
+            process,
+            report,
+            reports,
+            works: BTreeMap::new(),
+            next_work: 1,
+            states: HashMap::new(),
+            shown: BTreeMap::new(),
+            wishes: Arc::new(Semaphore::new(MOST_WISHES)),
+            is_retired: false,
+            last_used: Instant::now(),
+        };
+        actor.log(reply.log);
+        match reply.failure {
+            Some(failure) => Err(End::Failed(actor.explain_failure(failure))),
+            None => Ok(actor),
+        }
+    }
+
+    async fn run(mut self, mut inbox: UnboundedReceiver<Command>) -> (End, Rest) {
+        let end = loop {
+            let next = self.next_time();
+            let done = tokio::select! {
+                biased;
+                report = self.reports.recv() => match report {
+                    Some(report) => self.take_report(report).await,
+                    None => Ok(()),
+                },
+                command = inbox.recv() => match command {
+                    Some(command) => self.take(command).await,
+                    // The host ends.
+                    None => break End::Idle,
+                },
+                () = tokio::time::sleep_until(next.into()) => self.on_time().await,
+            };
+            if let Err(end) = done {
+                break end;
+            }
+            if self.is_needed() {
+                self.last_used = Instant::now();
+            } else if self.is_retired
+                || self.last_used.elapsed() >= self.owner.linger
+                    && self.owner.let_go(&self.version, &inbox)
+            {
+                break End::Idle;
+            }
+        };
+        let works = std::mem::take(&mut self.works).into_values();
+        let works = works.filter_map(|work| {
+            work.cancel.cancel();
+            work.answer
+        });
+        let works = works.collect();
+        (end, Rest { works, inbox })
+    }
+
+    fn is_needed(&self) -> bool {
+        !self.works.is_empty() || !self.shown.is_empty()
+    }
+
+    fn next_time(&self) -> Instant {
+        let works = self.works.values();
+        let ends = works.filter(|work| work.stopped.is_none());
+        let ends = ends.map(|work| work.until);
+        let refreshes = self.shown.values().filter_map(|shown| shown.refresh_at);
+        let leave = (!self.is_needed()).then(|| {
+            // If somebody has just asked for something, it looks again a little later.
+            let soon = Instant::now() + Duration::from_millis(100);
+            soon.max(self.last_used + self.owner.linger)
+        });
+        let next = ends.chain(refreshes).chain(leave).min();
+        next.unwrap_or_else(|| Instant::now() + REFRESH)
+    }
+
+    async fn on_time(&mut self) -> Result<(), End> {
+        let now = Instant::now();
+        let works = self.works.iter();
+        let late = works.filter(|(_, work)| work.stopped.is_none() && work.until <= now);
+        let late: Vec<_> = late.map(|(id, work)| (*id, work.limit)).collect();
+        for (work, limit) in late {
+            self.stop(work, Trouble::TooLong(limit));
+        }
+        let shown = self.shown.iter();
+        let due = shown.filter(|(_, shown)| shown.refresh_at.is_some_and(|at| at <= now));
+        let due: Vec<_> = due.map(|(panel, _)| panel.clone()).collect();
+        for panel in due {
+            self.refresh(panel).await?;
+        }
+        Ok(())
+    }
+
+    async fn take(&mut self, command: Command) -> Result<(), End> {
+        match command {
+            Command::Start(start) => self.begin(*start, None).await,
+            Command::Show {
+                panel,
+                asking,
+                session,
+                rows,
+            } => self.show((session, panel), asking, rows).await,
+            Command::Hide { session, panel } => {
+                let order = Order::Hide {
+                    session: session.to_string(),
+                    panel: panel.clone(),
+                };
+                let key = (session, panel);
+                self.shown.remove(&key);
+                self.stop_refreshes(|panel| *panel == key);
+                self.order(&order).await
+            }
+            Command::Merge {
+                session,
+                before,
+                after,
+                is_foreign,
+            } => {
+                self.open(None).await?;
+                self.open(session).await?;
+                let order = Order::Merge {
+                    session: session.map(|id| id.to_string()),
+                    before: before.and_then(|json| RawValue::from_string(json).ok()),
+                    after: RawValue::from_string(after).map_err(|_| broken_state())?,
+                    is_foreign,
+                };
+                self.order(&order).await
+            }
+            Command::Retire => {
+                self.is_retired = true;
+                self.shown.clear();
+                self.stop_refreshes(|_| true);
+                Ok(())
+            }
+        }
+    }
+
+    async fn begin(&mut self, start: Start, refreshes: Option<PanelOf>) -> Result<(), End> {
+        let Start {
+            session,
+            task,
+            asking,
+            limit,
+            cancel,
+            progress,
+            answer,
+        } = start;
+        if cancel.is_cancelled() {
+            if let Some(answer) = answer {
+                let _ = answer.send(Err(Trouble::Stopped));
+            }
+            return Ok(());
+        }
+        let id = self.next_work;
+        self.next_work += 1;
+        let cancel = cancel.child_token();
+        let (watched, report) = (cancel.clone(), self.report.clone());
+        tokio::spawn(async move {
+            watched.cancelled().await;
+            let _ = report.send(Report::Cancelled(id));
+        });
+        // There, the user has asked for something.
+        let may_prompt = matches!(task, Task::Command { .. } | Task::Event { .. });
+        let order = Order::Start {
+            work: id,
+            session: describe(session, &asking),
+            task: Box::new(task),
+        };
+        let work = Work {
+            session,
+            asking,
+            may_prompt,
+            refreshes,
+            progress,
+            answer,
+            cancel,
+            limit,
+            until: Instant::now() + limit,
+            open: 0,
+            result: None,
+            stopped: None,
+        };
+        self.works.insert(id, work);
+        self.open(None).await?;
+        self.open(Some(session)).await?;
+        self.order(&order).await?;
+        self.close_old_states().await
+    }
+
+    async fn take_report(&mut self, report: Report) -> Result<(), End> {
+        match report {
+            Report::Cancelled(work) => {
+                self.stop(work, Trouble::Stopped);
+                Ok(())
+            }
+            Report::Answered { wish, work, answer } => {
+                if let Some(work) = self.works.get_mut(&work) {
+                    work.open -= 1;
+                }
+                self.order(&Order::Answer { wish, answer }).await?;
+                self.settle(work);
+                Ok(())
+            }
+        }
+    }
+
+    /// Ends whatever a piece of work has started. It gets its answer once that's over.
+    fn stop(&mut self, id: WorkId, why: Trouble) {
+        if let Some(work) = self.works.get_mut(&id)
+            && work.stopped.is_none()
+        {
+            work.stopped = Some(why);
+            work.cancel.cancel();
+            self.settle(id);
+        }
+    }
+
+    fn stop_refreshes(&mut self, is_meant: impl Fn(&PanelOf) -> bool) {
+        let is_meant = |work: &Work| work.refreshes.as_ref().is_some_and(&is_meant);
+        let works = self.works.iter().filter(|(_, work)| is_meant(work));
+        let works: Vec<_> = works.map(|(id, _)| *id).collect();
+        for work in works {
+            self.stop(work, Trouble::Stopped);
+        }
+    }
+
+    /// Answers a piece of work if it has come to its end.
+    fn settle(&mut self, id: WorkId) {
+        let is_over =
+            |work: &Work| work.open == 0 && (work.result.is_some() || work.stopped.is_some());
+        if !self.works.get(&id).is_some_and(is_over) {
+            return;
+        }
+        let Some(work) = self.works.remove(&id) else {
+            return;
+        };
+        work.cancel.cancel();
+        let result = match (work.stopped, work.result) {
+            (Some(why), _) => Err(why),
+            (None, Some(result)) => result,
+            (None, None) => Err(Trouble::Stopped),
+        };
+        if let Some(panel) = &work.refreshes {
+            if let Err(trouble) = &result
+                && !matches!(trouble, Trouble::Stopped)
+            {
+                self.log(vec![format!("`refresh` of {} failed: {trouble}", panel.1)]);
+            }
+            let pause = self.pause(&panel.1);
+            if let Some(shown) = self.shown.get_mut(panel) {
+                shown.refresh_at = pause.map(|pause| Instant::now() + pause);
+            }
+        }
+        if let Some(answer) = work.answer {
+            // Whoever wanted it may be gone.
+            let _ = answer.send(result);
+        }
+    }
+
+    // --- Panels
+
+    async fn show(&mut self, key: PanelOf, asking: Asking, rows: Rows) -> Result<(), End> {
+        self.open(None).await?;
+        self.open(Some(key.0)).await?;
+        let order = Order::Show {
+            session: describe(key.0, &asking),
+            panel: key.1.clone(),
+            rows,
+        };
+        let before = self.shown.remove(&key);
+        let is_new = before.is_none();
+        let refresh_at = before.and_then(|shown| shown.refresh_at);
+        self.shown.insert(key.clone(), Shown { asking, refresh_at });
+        self.order(&order).await?;
+        if is_new && self.pause(&key.1).is_some() {
+            self.refresh(key).await?;
+        }
+        Ok(())
+    }
+
+    /// How long to wait between two times that a panel gets new data.
+    fn pause(&self, panel: &str) -> Option<Duration> {
+        let mut panels = self.version.manifest.panels.iter();
+        let spec = panels.find(|spec| spec.name == panel)?;
+        Duration::try_from_secs_f64(spec.refresh?).ok()
+    }
+
+    async fn refresh(&mut self, panel: PanelOf) -> Result<(), End> {
+        let Some(shown) = self.shown.get_mut(&panel) else {
+            return Ok(());
+        };
+        shown.refresh_at = None;
+        let start = Start {
+            session: panel.0,
+            task: Task::Refresh {
+                panel: panel.1.clone(),
+            },
+            asking: shown.asking.clone(),
+            limit: REFRESH,
+            cancel: CancellationToken::new(),
+            progress: None,
+            answer: None,
+        };
+        self.begin(start, Some(panel)).await
+    }
+
+    fn take_panel(&mut self, new: NewPanel) -> Result<(), End> {
+        let Ok(session) = new.session.parse().map(SessionId) else {
+            return Ok(());
+        };
+        let key = PanelKey {
+            session,
+            extension: self.version.name.to_string(),
+            panel: new.panel,
+        };
+        let problem = match new.tree {
+            Finish::Done(tree) => match Part::read(tree.get()) {
+                Ok(_) => {
+                    self.owner.panel_changed(&self.version, &key, Ok(tree));
+                    return Ok(());
+                }
+                Err(problem) => problem,
+            },
+            Finish::Threw(thrown) => Trouble::Threw(self.explain(thrown)).to_string(),
+        };
+        let problem = format!("The panel `{}` can't be drawn. {problem}", key.panel);
+        if !self.is_retired && self.owner.has_failed_enough(&self.version) {
+            return Err(End::Failed(Failure::new(FailureKind::BadPanel, problem)));
+        }
+        self.log(vec![problem.clone()]);
+        self.owner.panel_changed(&self.version, &key, Err(problem));
+        Ok(())
+    }
+
+    // --- States
+
+    /// Makes sure that the process has a state.
+    async fn open(&mut self, session: Option<SessionId>) -> Result<(), End> {
+        if let Some(opened) = self.states.get_mut(&session) {
+            opened.used = Instant::now();
+            return Ok(());
+        }
+        let (owner, version) = (self.owner.clone(), self.version.clone());
+        let saved = self
+            .owner
+            .block(move || owner.store.state(&version.name, session))
+            .await
+            .map_err(|error| End::Kedge(format!("Its state can't be read: {error}")))?;
+        let (saved_by, json) = match saved {
+            Some(saved) => (saved.version, Some(saved.json)),
+            None => (self.version.number, None),
+        };
+        let state = json.clone().map(RawValue::from_string).transpose();
+        let order = Order::Open(Saved {
+            session: session.map(|id| id.to_string()),
+            state: state.map_err(|_| broken_state())?,
+            is_foreign: saved_by < self.version.number,
+        });
+        let used = Instant::now();
+        self.states.insert(session, Opened { json, used });
+        self.order(&order).await
+    }
+
+    async fn close_old_states(&mut self) -> Result<(), End> {
+        while self.states.len() > MOST_STATES {
+            let is_needed = |id: &SessionId| {
+                self.works.values().any(|work| work.session == *id)
+                    || self.shown.keys().any(|(session, _)| session == id)
+            };
+            let open = self.states.iter();
+            let open = open.filter_map(|(id, opened)| Some(((*id)?, opened.used)));
+            let open = open.filter(|(id, _)| !is_needed(id));
+            let Some((session, _)) = open.min_by_key(|(_, used)| *used) else {
+                break;
+            };
+            self.states.remove(&Some(session));
+            let session = session.to_string();
+            self.order(&Order::Close { session }).await?;
+        }
+        Ok(())
+    }
+
+    async fn save(&mut self, states: Vec<NewState>, care: Care) -> Result<(), End> {
+        let mut new = Vec::new();
+        for NewState { session, state } in states {
+            let session = session.map(|id| id.parse().map(SessionId)).transpose();
+            let session = session.map_err(|_| End::Kedge("It has an unknown session.".into()))?;
+            new.push((session, String::from(Box::<str>::from(state))));
+        }
+        let new = Arc::new(new);
+        if !self.is_retired {
+            let (owner, version, new) = (self.owner.clone(), self.version.clone(), new.clone());
+            let is_saved = self.owner.block(move || {
+                let new: Vec<_> = new.iter().map(|(id, json)| (*id, json.as_str())).collect();
+                let undoable = owner.is_on_trial(&version);
+                let (name, number) = (&version.name, version.number);
+                owner
+                    .store
+                    .save_states(name, number, &new, undoable, care, now())
+            });
+            let is_saved = is_saved
+                .await
+                .map_err(|error| End::Kedge(format!("Its state couldn't be saved: {error}")))?;
+            // Otherwise another version has taken over just now.
+            self.is_retired |= !is_saved;
+        }
+        for (session, json) in new.iter() {
+            let opened = Opened {
+                json: Some(json.clone()),
+                used: Instant::now(),
+            };
+            let before = self.states.insert(*session, opened);
+            if self.is_retired {
+                let before = before.and_then(|before| before.json);
+                self.owner
+                    .merge(&self.version, *session, before, json.clone());
+            }
+        }
+        Ok(())
+    }
+
+    // --- The process
+
+    /// Sends an order and deals with everything that follows from it.
+    async fn order(&mut self, order: &Order) -> Result<(), End> {
+        let asked = self.process.ask(order, TO_ANSWER).await;
+        let reply: Reply = asked.map_err(End::Failed)?;
+        self.log(reply.log);
+        if let Some(failure) = reply.failure {
+            return Err(End::Failed(self.explain_failure(failure)));
+        }
+        if !reply.states.is_empty() {
+            // An agent goes on with what it's told, so that has to be true after a power cut, too.
+            let is_for_agent = |ended: &Ended| {
+                let work = self.works.get(&ended.work);
+                work.is_some_and(|work| work.answer.is_some() && !work.may_prompt)
+            };
+            let care = match reply.ended.iter().any(is_for_agent) {
+                true => Care::Sync,
+                false => Care::Quick,
+            };
+            self.save(reply.states, care).await?;
+        }
+        for panel in reply.panels {
+            self.take_panel(panel)?;
+        }
+        // These come before the ends, because work that wants something hasn't ended.
+        for wish in reply.wishes {
+            self.take_wish(wish);
+        }
+        for Ended { work, result } in reply.ended {
+            let result = match result {
+                Finish::Done(value) => Ok(value),
+                Finish::Threw(thrown) => Err(Trouble::Threw(self.explain(thrown))),
+            };
+            if let Some(known) = self.works.get_mut(&work) {
+                known.result = Some(result);
+                self.settle(work);
+            }
+        }
+        Ok(())
+    }
+
+    fn take_wish(&mut self, wish: Wish) {
+        let Wish {
+            id,
+            work: number,
+            want,
+        } = wish;
+        let Some(work) = self.works.get_mut(&number) else {
+            return;
+        };
+        if work.stopped.is_some() {
+            // Without an answer, its code doesn't go on either.
+            return;
+        }
+        match want {
+            Want::Progress { text } => {
+                if let Some(progress) = &work.progress {
+                    progress(&text);
+                }
+            }
+            Want::Prompt { text } => {
+                if work.may_prompt {
+                    let host = &self.owner.host;
+                    host.prompt(work.session, &self.version.name, text);
+                }
+            }
+            want => {
+                work.open += 1;
+                let (owner, asking) = (self.owner.clone(), work.asking.clone());
+                let (cancel, wishes) = (work.cancel.clone(), self.wishes.clone());
+                let report = self.report.clone();
+                let fulfilled = tokio::spawn(async move {
+                    let _turn = wishes.acquire_owned().await;
+                    owner.outside.fulfil(want, &asking, &cancel).await
+                });
+                tokio::spawn(async move {
+                    let crashed = |_| Answer::Failed("Kedge failed while it did this.".into());
+                    let answer = fulfilled.await.unwrap_or_else(crashed);
+                    let _ = report.send(Report::Answered {
+                        wish: id,
+                        work: number,
+                        answer,
+                    });
+                });
+            }
+        }
+    }
+
+    // --- Words
+
+    fn log(&self, lines: Vec<String>) {
+        if !lines.is_empty() {
+            let file = format!("{}.ts", self.version.name);
+            let lines = lines
+                .iter()
+                .map(|line| self.positions.translate(line, &file));
+            self.owner.log(&self.version.name, lines.collect());
+        }
+    }
+
+    /// With positions in the source instead of those in the JavaScript.
+    fn explain(&self, thrown: Thrown) -> Thrown {
+        let file = format!("{}.ts", self.version.name);
+        Thrown {
+            stack: self.positions.translate(&thrown.stack, &file),
+            ..thrown
+        }
+    }
+
+    fn explain_failure(&self, failure: Failure) -> Failure {
+        let file = format!("{}.ts", self.version.name);
+        Failure {
+            stack: self.positions.translate(&failure.stack, &file),
+            ..failure
+        }
+    }
+}
+
+fn describe(session: SessionId, asking: &Asking) -> Session {
+    Session {
+        id: session.to_string(),
+        folder: asking.folder.to_string_lossy().into_owned(),
+    }
+}
+
+fn broken_state() -> End {
+    End::Kedge("Its saved state is broken.".into())
+}

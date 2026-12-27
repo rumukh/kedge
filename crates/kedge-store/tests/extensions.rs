@@ -1,0 +1,192 @@
+//! Versions of extensions and their states.
+
+use std::{fs, time::Duration};
+
+use kedge_core::{id::SessionId, time::Timestamp};
+use kedge_store::{
+    Store,
+    extensions::{Care, Code, Extensions, NewVersion, SavedState},
+};
+use tempfile::TempDir;
+
+fn open(folder: &TempDir) -> (Store, Extensions) {
+    let store = Store::open(folder.path(), Duration::from_secs(5)).unwrap();
+    let extensions = store.extensions().unwrap();
+    (store, extensions)
+}
+
+/// Publishes a version whose code is its number.
+fn publish(extensions: &Extensions, known: Option<u32>) -> Option<u32> {
+    let number = known.unwrap_or(0) + 1;
+    let code = Code {
+        source: format!("source {number}"),
+        javascript: format!("javascript {number}"),
+        map: format!("map {number}"),
+    };
+    let new = NewVersion {
+        name: "todo",
+        author: "me",
+        change: "something",
+        manifest: "{}",
+        code: &code,
+    };
+    extensions
+        .publish(&new, known, Timestamp(u64::from(number)))
+        .unwrap()
+}
+
+fn save(extensions: &Extensions, version: u32, session: Option<SessionId>, json: &str) -> bool {
+    let states = [(session, json)];
+    extensions
+        .save_states("todo", version, &states, true, Care::Quick, Timestamp(9))
+        .unwrap()
+}
+
+fn state(extensions: &Extensions, session: Option<SessionId>) -> Option<(u32, String)> {
+    let state = extensions.state("todo", session).unwrap();
+    state.map(|state| (state.version, state.json))
+}
+
+fn some(version: u32, json: &str) -> Option<(u32, String)> {
+    Some((version, json.to_owned()))
+}
+
+#[test]
+fn versions_stay_as_they_are() {
+    let folder = tempfile::tempdir().unwrap();
+    let (store, extensions) = open(&folder);
+    assert_eq!(publish(&extensions, None), Some(1));
+    assert_eq!(publish(&extensions, Some(1)), Some(2));
+    // Somebody else was faster.
+    assert_eq!(publish(&extensions, Some(1)), None);
+    assert_eq!(publish(&extensions, None), None);
+
+    drop((extensions, store));
+    let (_store, extensions) = open(&folder);
+    let all = extensions.all().unwrap();
+    assert_eq!(all.len(), 1);
+    assert_eq!((all[0].version, all[0].newest), (2, 2));
+    assert_eq!(all[0].since, Timestamp(2));
+    let first = extensions.code("todo", 1).unwrap().unwrap();
+    assert_eq!(first.source, "source 1");
+    assert_eq!(extensions.code("todo", 3).unwrap(), None);
+
+    // Going back doesn't lose anything, and the next version comes after all of them.
+    extensions.switch("todo", 1, None, Timestamp(5)).unwrap();
+    let now = extensions.get("todo").unwrap().unwrap();
+    assert_eq!((now.version, now.newest), (1, 2));
+    assert_eq!(publish(&extensions, Some(2)), Some(3));
+    let versions = extensions.versions("todo").unwrap();
+    let follows: Vec<_> = versions.iter().map(|it| (it.number, it.follows)).collect();
+    assert_eq!(follows, [(3, Some(1)), (2, Some(1)), (1, None)]);
+}
+
+#[test]
+fn a_broken_version_takes_its_changes_with_it() {
+    let folder = tempfile::tempdir().unwrap();
+    let (_store, extensions) = open(&folder);
+    let [old, new, idle] = [(); 3].map(|()| Some(SessionId::new()));
+    publish(&extensions, None);
+    assert!(save(&extensions, 1, None, "shared 1"));
+    assert!(save(&extensions, 1, old, "old 1"));
+    assert!(save(&extensions, 1, idle, "idle 1"));
+
+    publish(&extensions, Some(1));
+    assert!(!save(&extensions, 1, old, "too late"));
+    for json in ["old 2", "old 3"] {
+        assert!(save(&extensions, 2, old, json));
+    }
+    assert!(save(&extensions, 2, new, "new 2"));
+    assert!(save(&extensions, 2, None, "shared 1"));
+
+    let take_back = |undo| {
+        let now = Timestamp(20);
+        extensions.take_back("todo", 2, Some(1), undo, "It crashed.", now)
+    };
+    let mut lost = take_back(true).unwrap().unwrap();
+    lost.sort_by(|a, b| a.json.cmp(&b.json));
+    let expected = [(new, "new 2"), (old, "old 3")].map(|(session, json)| SavedState {
+        session,
+        version: 2,
+        json: json.into(),
+    });
+    assert_eq!(lost, expected);
+    assert_eq!(state(&extensions, None), some(1, "shared 1"));
+    assert_eq!(state(&extensions, old), some(1, "old 1"));
+    assert_eq!(state(&extensions, idle), some(1, "idle 1"));
+    assert_eq!(state(&extensions, new), None);
+    let now = extensions.get("todo").unwrap().unwrap();
+    assert_eq!((now.version, now.off), (1, None));
+    assert_eq!(now.trouble.as_deref(), Some("It crashed."));
+    let versions = extensions.versions("todo").unwrap();
+    assert_eq!(versions[0].broken.as_deref(), Some("It crashed."));
+    assert_eq!(versions[1].broken, None);
+    // It doesn't count any more, so there's nothing to take back.
+    assert_eq!(take_back(true).unwrap(), None);
+}
+
+#[test]
+fn without_a_good_version_the_extension_is_off() {
+    let folder = tempfile::tempdir().unwrap();
+    let (_store, extensions) = open(&folder);
+    publish(&extensions, None);
+    save(&extensions, 1, None, "kept");
+    let lost = extensions
+        .take_back("todo", 1, None, false, "It crashed.", Timestamp(3))
+        .unwrap();
+    assert_eq!(lost, Some(Vec::new()));
+    let now = extensions.get("todo").unwrap().unwrap();
+    assert_eq!((now.version, now.off.as_deref()), (1, Some("It crashed.")));
+    // The next version is on again, and it has the state.
+    publish(&extensions, Some(1));
+    let now = extensions.get("todo").unwrap().unwrap();
+    assert_eq!((now.version, now.off, now.trouble), (2, None, None));
+    assert_eq!(state(&extensions, None), some(1, "kept"));
+}
+
+#[test]
+fn the_states_of_a_session_go_with_it() {
+    let folder = tempfile::tempdir().unwrap();
+    let (_store, extensions) = open(&folder);
+    let [a, b] = [(); 2].map(|()| SessionId::new());
+    publish(&extensions, None);
+    for (session, json) in [(None, "shared"), (Some(a), "a"), (Some(b), "b")] {
+        save(&extensions, 1, session, json);
+    }
+    extensions.set_known(a, "[1]").unwrap();
+    extensions.set_known(a, "[2]").unwrap();
+    assert_eq!(extensions.known(a).unwrap().as_deref(), Some("[2]"));
+    assert_eq!(
+        extensions.recent_states("todo", 2).unwrap()[0].json,
+        "shared"
+    );
+    assert_eq!(extensions.recent_states("todo", 9).unwrap().len(), 3);
+
+    extensions.forget_session(a).unwrap();
+    assert_eq!(state(&extensions, Some(a)), None);
+    assert_eq!(state(&extensions, Some(b)), some(1, "b"));
+    assert_eq!(extensions.known(a).unwrap(), None);
+
+    extensions.remove("todo").unwrap();
+    assert_eq!(extensions.all().unwrap(), []);
+    assert_eq!(state(&extensions, None), None);
+}
+
+#[test]
+fn a_damaged_file_is_set_aside() {
+    let folder = tempfile::tempdir().unwrap();
+    let (store, extensions) = open(&folder);
+    publish(&extensions, None);
+    drop((extensions, store));
+    let file = folder.path().join("extensions.db");
+    fs::write(
+        &file,
+        "This isn't a database, and it's long enough to be noticed. ".repeat(99),
+    )
+    .unwrap();
+    let (_store, extensions) = open(&folder);
+    assert!(extensions.damage().is_some());
+    assert_eq!(extensions.all().unwrap(), []);
+    assert!(folder.path().join("extensions.db.damaged").exists());
+    assert_eq!(publish(&extensions, None), Some(1));
+}

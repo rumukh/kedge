@@ -180,7 +180,7 @@ impl Shell {
 }
 
 /// Those that commands start with.
-fn variables() -> Variables {
+pub fn variables() -> Variables {
     let mut variables = Variables::own();
     // Git would wait for a password that nobody can type.
     if variables.get("GIT_TERMINAL_PROMPT").is_none() {

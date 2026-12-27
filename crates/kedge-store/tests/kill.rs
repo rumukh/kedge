@@ -180,6 +180,7 @@ fn step(
                     title: "Run it".into(),
                     read_only: n.is_multiple_of(3),
                     needs_approval: n.is_multiple_of(5).then(|| "Because.".into()),
+                    details: Default::default(),
                 };
                 let (call, check) = (work.call, Ok(check));
                 inputs.push_back(Input::Checked { call, check });

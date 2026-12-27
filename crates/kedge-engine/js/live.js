@@ -113,18 +113,31 @@ function fit(first, saved) {
   return state;
 }
 
-function open({ session, state: saved, isForeign }) {
+/** A state as this version needs it. */
+function read(session, saved, isForeign) {
   const name = session === SHARED ? "sharedState" : "sessionState";
   // Handlers change it, so it has to be a copy.
   const first = parse(stringify(definition[name] ?? {}));
-  if (saved === null || saved === undefined) {
-    states.set(session, { value: first, json: stringify(first) });
-    return;
-  }
-  const json = stringify(saved);
+  if (saved === null || saved === undefined) return first;
   const box = { [name]: saved };
   if (isForeign) definition.migrate?.(box);
-  states.set(session, { value: fit(first, box[name]), json });
+  return fit(first, box[name]);
+}
+
+function open({ session, state: saved, isForeign }) {
+  const json = saved === null || saved === undefined ? undefined : stringify(saved);
+  const value = read(session, saved, isForeign);
+  states.set(session, { value, json: json ?? stringify(value) });
+}
+
+/** Another version was still busy with something, and that has changed a state in the meantime. */
+function merge({ session, before, after, isForeign }) {
+  const state = states.get(session)?.value;
+  if (!state) return;
+  const old = read(session, before, isForeign);
+  for (const [key, value] of Object.entries(read(session, after, isForeign))) {
+    if (stringify(value) !== stringify(old[key])) state[key] = value;
+  }
 }
 
 /** The states that have changed, as pairs of a session and JSON. */
@@ -426,6 +439,7 @@ function start({ work, session, task }) {
 
 const orders = {
   open,
+  merge,
   close: ({ session }) => states.delete(session),
   start,
   answer,

@@ -168,6 +168,7 @@ impl Player {
             title: "Do it".into(),
             read_only,
             needs_approval: needs_approval.map(str::to_owned),
+            details: Default::default(),
         });
         self.send(Input::Checked { call, check });
         call

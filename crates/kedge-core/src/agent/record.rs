@@ -111,6 +111,9 @@ pub enum Record {
         title: String,
         read_only: bool,
         reason: String,
+        /// See [`CallCheck::details`](crate::tool::CallCheck::details).
+        #[serde(default, skip_serializing_if = "Value::is_null")]
+        details: Value,
     },
     Approved {
         call: ExecutionId,

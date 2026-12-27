@@ -1,0 +1,576 @@
+//! Extensions on disk: every version that was ever live, what the user has decided, and the states.
+//!
+//! A version never changes once it's here. Only which one counts does. What an extension adds and
+//! needs is JSON that this module doesn't look into.
+//!
+//! While a new version proves itself, this keeps what each state was before the version first
+//! changed it. So [`Extensions::take_back`] can undo everything it has done.
+
+use std::sync::{Mutex, MutexGuard, PoisonError};
+
+use kedge_core::{id::SessionId, time::Timestamp};
+use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
+
+use crate::{
+    StoreError,
+    disk::{Safety, begin, open_database, set_aside},
+    file::parse_session_id,
+};
+
+// Later versions may only add columns with a default value and tables.
+const SCHEMA: &str = "
+    PRAGMA application_id = 0x4b656465; -- Kede
+    PRAGMA user_version = 1;
+    CREATE TABLE extensions (
+        name TEXT PRIMARY KEY,
+        -- The version that counts, also while the extension is off.
+        version INTEGER NOT NULL,
+        -- Since when it does.
+        since INTEGER NOT NULL,
+        -- Why it's off. Empty if the user wants it that way.
+        off TEXT,
+        -- What Kedge had to do about it, until somebody does something about that.
+        trouble TEXT
+    ) WITHOUT ROWID;
+    CREATE TABLE versions (
+        name TEXT NOT NULL,
+        number INTEGER NOT NULL,
+        created INTEGER NOT NULL,
+        author TEXT NOT NULL,
+        change TEXT NOT NULL,
+        manifest TEXT NOT NULL,
+        source TEXT NOT NULL,
+        javascript TEXT NOT NULL,
+        map TEXT NOT NULL,
+        -- The version that it has replaced.
+        follows INTEGER,
+        -- Why it can't be used.
+        broken TEXT,
+        PRIMARY KEY (name, number)
+    );
+    CREATE TABLE states (
+        name TEXT NOT NULL,
+        -- Empty for the one that all sessions share.
+        session TEXT NOT NULL,
+        -- Which version has saved it.
+        version INTEGER NOT NULL,
+        changed INTEGER NOT NULL,
+        json TEXT NOT NULL,
+        PRIMARY KEY (name, session)
+    );
+    CREATE TABLE states_before (
+        name TEXT NOT NULL,
+        session TEXT NOT NULL,
+        version INTEGER,
+        changed INTEGER,
+        -- Missing if there was none.
+        json TEXT,
+        PRIMARY KEY (name, session)
+    );
+    -- What the agent of a session has been told about, see `Extensions::known`.
+    CREATE TABLE known (
+        session TEXT PRIMARY KEY,
+        json TEXT NOT NULL
+    );
+";
+
+pub struct Extensions {
+    db: Mutex<Connection>,
+    safety: Safety,
+    damage: Option<String>,
+}
+
+/// An extension and the version of it that counts.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Installed {
+    pub name: String,
+    pub version: u32,
+    /// The highest number there is.
+    pub newest: u32,
+    /// Since when this version counts.
+    pub since: Timestamp,
+    /// When it was published.
+    pub created: Timestamp,
+    pub author: String,
+    /// Why it's off. Empty if the user wants it that way.
+    pub off: Option<String>,
+    /// What Kedge had to do about it, until somebody does something about that.
+    pub trouble: Option<String>,
+    pub manifest: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VersionInfo {
+    pub number: u32,
+    pub created: Timestamp,
+    pub author: String,
+    /// What it changes, in the author's words.
+    pub change: String,
+    pub manifest: String,
+    pub follows: Option<u32>,
+    /// Why it can't be used.
+    pub broken: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Code {
+    pub source: String,
+    pub javascript: String,
+    /// The source map.
+    pub map: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct NewVersion<'a> {
+    pub name: &'a str,
+    pub author: &'a str,
+    pub change: &'a str,
+    pub manifest: &'a str,
+    pub code: &'a Code,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SavedState {
+    /// `None` for the one that all sessions share.
+    pub session: Option<SessionId>,
+    /// Which version has saved it.
+    pub version: u32,
+    pub json: String,
+}
+
+/// How a state is saved.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Care {
+    /// It's on the disk when this returns.
+    Sync,
+    /// It survives everything but a power cut. That's enough for a click, and much faster.
+    Quick,
+}
+
+impl Extensions {
+    pub(crate) fn open(path: &std::path::Path, safety: Safety) -> Result<Self, StoreError> {
+        let mut damage = None;
+        let db = match open_checked(path, safety) {
+            Err(StoreError::Damaged(problem)) => {
+                tracing::error!(problem, "the file with the extensions is damaged");
+                set_aside(path)?;
+                damage = Some(problem);
+                open_checked(path, safety)?
+            }
+            result => result?,
+        };
+        Ok(Self {
+            db: Mutex::new(db),
+            safety,
+            damage,
+        })
+    }
+
+    /// If the file was damaged, Kedge starts without extensions, and this says why. The old file is
+    /// still there, with `.damaged` at the end of its name.
+    pub fn damage(&self) -> Option<&str> {
+        self.damage.as_deref()
+    }
+
+    fn db(&self) -> MutexGuard<'_, Connection> {
+        // A panic can't leave anything half done, because every change is a transaction.
+        self.db.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Runs a change that's on the disk when this returns.
+    fn change<T>(
+        &self,
+        act: impl FnOnce(&Transaction) -> Result<T, StoreError>,
+    ) -> Result<T, StoreError> {
+        self.change_with(Care::Sync, act)
+    }
+
+    fn change_with<T>(
+        &self,
+        care: Care,
+        act: impl FnOnce(&Transaction) -> Result<T, StoreError>,
+    ) -> Result<T, StoreError> {
+        let mut db = self.db();
+        if self.safety == Safety::PowerCut {
+            db.execute_batch(match care {
+                Care::Sync => "PRAGMA synchronous = FULL",
+                Care::Quick => "PRAGMA synchronous = NORMAL",
+            })?;
+        }
+        let tx = begin(&mut db)?;
+        let done = act(&tx)?;
+        tx.commit()?;
+        Ok(done)
+    }
+
+    pub fn all(&self) -> Result<Vec<Installed>, StoreError> {
+        let db = self.db();
+        let mut statement = db.prepare_cached(&format!("{INSTALLED} ORDER BY e.name"))?;
+        let rows = statement.query_map([], installed)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn get(&self, name: &str) -> Result<Option<Installed>, StoreError> {
+        Ok(find(&self.db(), name)?)
+    }
+
+    /// The newest one first.
+    pub fn versions(&self, name: &str) -> Result<Vec<VersionInfo>, StoreError> {
+        let db = self.db();
+        let mut statement = db.prepare_cached(
+            "SELECT number, created, author, change, manifest, follows, broken
+             FROM versions WHERE name = ?1 ORDER BY number DESC",
+        )?;
+        let rows = statement.query_map([name], |row| {
+            Ok(VersionInfo {
+                number: row.get(0)?,
+                created: time(row, 1)?,
+                author: row.get(2)?,
+                change: row.get(3)?,
+                manifest: row.get(4)?,
+                follows: row.get(5)?,
+                broken: row.get(6)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn code(&self, name: &str, version: u32) -> Result<Option<Code>, StoreError> {
+        let db = self.db();
+        let mut statement = db.prepare_cached(
+            "SELECT source, javascript, map FROM versions WHERE name = ?1 AND number = ?2",
+        )?;
+        let code = statement.query_row(params![name, version], |row| {
+            Ok(Code {
+                source: row.get(0)?,
+                javascript: row.get(1)?,
+                map: row.get(2)?,
+            })
+        });
+        Ok(code.optional()?)
+    }
+
+    /// Adds a version and makes it the one that counts. Returns its number.
+    ///
+    /// `known` is the newest one that the author knew about. If there's another one by now, this
+    /// changes nothing and returns `None`.
+    pub fn publish(
+        &self,
+        new: &NewVersion,
+        known: Option<u32>,
+        now: Timestamp,
+    ) -> Result<Option<u32>, StoreError> {
+        self.change(|tx| {
+            let before = find(tx, new.name)?;
+            if before.as_ref().map(|it| it.newest) != known {
+                return Ok(None);
+            }
+            let number = known.unwrap_or(0) + 1;
+            let Code {
+                source,
+                javascript,
+                map,
+            } = new.code;
+            tx.execute(
+                "INSERT INTO versions (name, number, created, author, change, manifest, source,
+                                       javascript, map, follows)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                params![
+                    new.name,
+                    number,
+                    millis(now),
+                    new.author,
+                    new.change,
+                    new.manifest,
+                    source,
+                    javascript,
+                    map,
+                    before.map(|it| it.version),
+                ],
+            )?;
+            tx.execute(
+                "INSERT INTO extensions (name, version, since) VALUES (?1, ?2, ?3)
+                 ON CONFLICT (name) DO UPDATE
+                 SET version = excluded.version, since = excluded.since, off = NULL, trouble = NULL",
+                params![new.name, number, millis(now)],
+            )?;
+            forget_before(tx, new.name)?;
+            Ok(Some(number))
+        })
+    }
+
+    /// The user wants another version, or has switched the extension on or off. The states stay as
+    /// they are.
+    pub fn switch(
+        &self,
+        name: &str,
+        version: u32,
+        off: Option<&str>,
+        now: Timestamp,
+    ) -> Result<(), StoreError> {
+        self.change(|tx| {
+            tx.execute(
+                "UPDATE extensions SET version = ?2, since = ?3, off = ?4, trouble = NULL
+                 WHERE name = ?1",
+                params![name, version, millis(now), off],
+            )?;
+            forget_before(tx, name)
+        })
+    }
+
+    /// Notes that the version that counts is broken, and goes on with another one. Without, the
+    /// extension is off.
+    ///
+    /// With `undo`, the states become what they were before the version has changed them. This
+    /// returns the ones that get lost by that. If another version counts by now, it returns `None`
+    /// and only the note is there.
+    pub fn take_back(
+        &self,
+        name: &str,
+        broken: u32,
+        next: Option<u32>,
+        undo: bool,
+        trouble: &str,
+        now: Timestamp,
+    ) -> Result<Option<Vec<SavedState>>, StoreError> {
+        self.change(|tx| {
+            tx.execute(
+                "UPDATE versions SET broken = ?3 WHERE name = ?1 AND number = ?2",
+                params![name, broken, trouble],
+            )?;
+            let changed = tx.execute(
+                "UPDATE extensions SET version = ?2, since = ?3, off = ?4, trouble = ?5
+                 WHERE name = ?1 AND version = ?6",
+                params![
+                    name,
+                    next.unwrap_or(broken),
+                    millis(now),
+                    next.is_none().then_some(trouble),
+                    trouble,
+                    broken,
+                ],
+            )?;
+            if changed == 0 {
+                return Ok(None);
+            }
+            let mut lost = Vec::new();
+            if undo {
+                let mut statement = tx.prepare(
+                    "SELECT s.session, s.version, s.json FROM states s
+                     JOIN states_before b ON b.name = s.name AND b.session = s.session
+                     WHERE s.name = ?1 AND s.json IS NOT b.json ORDER BY s.session",
+                )?;
+                let rows = statement.query_map([name], saved_state)?;
+                lost = rows.collect::<rusqlite::Result<_>>()?;
+                tx.execute(
+                    "DELETE FROM states WHERE name = ?1
+                     AND session IN (SELECT session FROM states_before WHERE name = ?1)",
+                    [name],
+                )?;
+                tx.execute(
+                    "INSERT INTO states (name, session, version, changed, json)
+                     SELECT name, session, version, changed, json FROM states_before
+                     WHERE name = ?1 AND json IS NOT NULL",
+                    [name],
+                )?;
+            }
+            forget_before(tx, name)?;
+            Ok(Some(lost))
+        })
+    }
+
+    /// Replaces the note about what Kedge had to do.
+    pub fn set_trouble(&self, name: &str, trouble: &str) -> Result<(), StoreError> {
+        self.change(|tx| {
+            tx.execute(
+                "UPDATE extensions SET trouble = ?2 WHERE name = ?1",
+                params![name, trouble],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Deletes an extension with all its versions and states.
+    pub fn remove(&self, name: &str) -> Result<(), StoreError> {
+        self.change(|tx| {
+            for table in ["extensions", "versions", "states", "states_before"] {
+                tx.execute(&format!("DELETE FROM {table} WHERE name = ?1"), [name])?;
+            }
+            Ok(())
+        })
+    }
+
+    pub fn state(
+        &self,
+        name: &str,
+        session: Option<SessionId>,
+    ) -> Result<Option<SavedState>, StoreError> {
+        let db = self.db();
+        let mut statement = db.prepare_cached(
+            "SELECT session, version, json FROM states WHERE name = ?1 AND session = ?2",
+        )?;
+        let state = statement.query_row(params![name, key(session)], saved_state);
+        Ok(state.optional()?)
+    }
+
+    /// The shared state, and those of the sessions that have changed theirs last.
+    pub fn recent_states(&self, name: &str, most: u32) -> Result<Vec<SavedState>, StoreError> {
+        let db = self.db();
+        let mut statement = db.prepare_cached(
+            "SELECT session, version, json FROM states WHERE name = ?1
+             ORDER BY session != '', changed DESC LIMIT ?2",
+        )?;
+        let rows = statement.query_map(params![name, most], saved_state)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Saves what a version has changed. Returns `false` and saves nothing if another version counts
+    /// by now.
+    ///
+    /// With `undoable`, [`Extensions::take_back`] can restore what's there now.
+    pub fn save_states(
+        &self,
+        name: &str,
+        version: u32,
+        states: &[(Option<SessionId>, &str)],
+        undoable: bool,
+        care: Care,
+        now: Timestamp,
+    ) -> Result<bool, StoreError> {
+        self.change_with(care, |tx| {
+            let counts = tx
+                .prepare_cached("SELECT 1 FROM extensions WHERE name = ?1 AND version = ?2")?
+                .exists(params![name, version])?;
+            if !counts {
+                return Ok(false);
+            }
+            for (session, json) in states {
+                let session = key(*session);
+                if undoable {
+                    // Only the first change of a version counts.
+                    tx.prepare_cached(
+                        "INSERT OR IGNORE INTO states_before (name, session, version, changed, json)
+                         SELECT ?1, ?2, s.version, s.changed, s.json FROM (SELECT 1)
+                         LEFT JOIN states s ON s.name = ?1 AND s.session = ?2",
+                    )?
+                    .execute(params![name, session])?;
+                }
+                tx.prepare_cached(
+                    "INSERT INTO states (name, session, version, changed, json)
+                     VALUES (?1, ?2, ?3, ?4, ?5)
+                     ON CONFLICT (name, session) DO UPDATE
+                     SET version = excluded.version, changed = excluded.changed,
+                         json = excluded.json",
+                )?
+                .execute(params![name, session, version, millis(now), json])?;
+            }
+            Ok(true)
+        })
+    }
+
+    /// Whatever [`Extensions::set_known`] has saved for this session.
+    pub fn known(&self, session: SessionId) -> Result<Option<String>, StoreError> {
+        let db = self.db();
+        let mut statement = db.prepare_cached("SELECT json FROM known WHERE session = ?1")?;
+        let known = statement.query_row([session.to_string()], |row| row.get(0));
+        Ok(known.optional()?)
+    }
+
+    /// What the agent of a session has been told about extensions. If a power cut undoes this, it's
+    /// told again.
+    pub fn set_known(&self, session: SessionId, json: &str) -> Result<(), StoreError> {
+        self.change_with(Care::Quick, |tx| {
+            tx.execute(
+                "INSERT INTO known (session, json) VALUES (?1, ?2)
+                 ON CONFLICT (session) DO UPDATE SET json = excluded.json",
+                params![session.to_string(), json],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// The session has been deleted.
+    pub fn forget_session(&self, session: SessionId) -> Result<(), StoreError> {
+        self.change(|tx| {
+            for table in ["states", "states_before", "known"] {
+                let statement = format!("DELETE FROM {table} WHERE session = ?1");
+                tx.execute(&statement, [session.to_string()])?;
+            }
+            Ok(())
+        })
+    }
+}
+
+const INSTALLED: &str = "
+    SELECT e.name, e.version, (SELECT max(number) FROM versions n WHERE n.name = e.name),
+           e.since, e.off, e.trouble, v.manifest, v.created, v.author
+    FROM extensions e JOIN versions v ON v.name = e.name AND v.number = e.version";
+
+fn installed(row: &Row) -> rusqlite::Result<Installed> {
+    Ok(Installed {
+        name: row.get(0)?,
+        version: row.get(1)?,
+        newest: row.get(2)?,
+        since: time(row, 3)?,
+        off: row.get(4)?,
+        trouble: row.get(5)?,
+        manifest: row.get(6)?,
+        created: time(row, 7)?,
+        author: row.get(8)?,
+    })
+}
+
+fn find(db: &Connection, name: &str) -> rusqlite::Result<Option<Installed>> {
+    let mut statement = db.prepare_cached(&format!("{INSTALLED} WHERE e.name = ?1"))?;
+    statement.query_row([name], installed).optional()
+}
+
+fn saved_state(row: &Row) -> rusqlite::Result<SavedState> {
+    Ok(SavedState {
+        session: parse_session_id(&row.get::<_, String>(0)?),
+        version: row.get(1)?,
+        json: row.get(2)?,
+    })
+}
+
+fn time(row: &Row, column: usize) -> rusqlite::Result<Timestamp> {
+    let millis: i64 = row.get(column)?;
+    Ok(Timestamp(millis.cast_unsigned()))
+}
+
+fn millis(time: Timestamp) -> i64 {
+    time.0.cast_signed()
+}
+
+fn key(session: Option<SessionId>) -> String {
+    session.map(|id| id.to_string()).unwrap_or_default()
+}
+
+/// From now on, nobody can go back to what the states were before.
+fn forget_before(tx: &Transaction, name: &str) -> Result<(), StoreError> {
+    tx.execute("DELETE FROM states_before WHERE name = ?1", [name])?;
+    Ok(())
+}
+
+fn open_checked(path: &std::path::Path, safety: Safety) -> Result<Connection, StoreError> {
+    let mut db = open_database(path, true, safety)?;
+    let version: i64 = db.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    if version == 0 {
+        let tx = begin(&mut db)?;
+        tx.execute_batch(SCHEMA)?;
+        tx.commit()?;
+    }
+    let check: String = db.query_row("PRAGMA quick_check(1)", [], |row| row.get(0))?;
+    if check != "ok" {
+        return Err(StoreError::Damaged(check));
+    }
+    // If something is missing, it's better to know now.
+    db.prepare(INSTALLED)?;
+    db.prepare("SELECT session, version, changed, json, name FROM states")?;
+    db.prepare("SELECT session, version, changed, json, name FROM states_before")?;
+    db.prepare("SELECT session, json FROM known")?;
+    db.prepare(
+        "SELECT created, author, change, source, javascript, map, follows, broken FROM versions",
+    )?;
+    Ok(db)
+}

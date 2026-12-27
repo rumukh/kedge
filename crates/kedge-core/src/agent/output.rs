@@ -67,6 +67,8 @@ pub struct Work {
     /// What the tool returned as [`ToolOutcome::state`](crate::tool::ToolOutcome::state) last
     /// time.
     pub state: Option<Value>,
+    /// See [`ToolContext::approved`](crate::tool::ToolContext::approved).
+    pub approved: Option<String>,
 }
 
 /// A change that clients can show. The [module documentation](super) has the matching AHP

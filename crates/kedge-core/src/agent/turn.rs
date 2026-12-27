@@ -109,6 +109,8 @@ pub enum CallState {
     /// Waits for the user, see [`Input::Decide`](super::Input::Decide).
     NeedsApproval {
         reason: String,
+        /// See [`CallCheck::details`](crate::tool::CallCheck::details).
+        details: Value,
     },
     /// The user has approved it. It starts when the calls before it have ended.
     Approved,
@@ -276,10 +278,11 @@ impl Turn {
                 call,
                 title,
                 reason,
+                details,
                 ..
             } => self.change(call, |call| {
                 call.title = Some(title);
-                call.state = CallState::NeedsApproval { reason };
+                call.state = CallState::NeedsApproval { reason, details };
             }),
             Record::Approved { call } => {
                 self.change(call, |call| call.state = CallState::Approved);

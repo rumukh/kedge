@@ -10,6 +10,7 @@ use serde::Deserialize;
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
+mod access;
 mod diff;
 mod edit;
 mod ext;
@@ -25,6 +26,7 @@ mod testing;
 mod text;
 mod trust;
 
+pub use access::{Access, Ended, Program, Reach};
 use edit::{Edit, Write};
 use ext::Ext;
 use files::Permit;
@@ -71,6 +73,11 @@ impl Tools {
         self.own_settings.replace(own_settings);
     }
 
+    /// For the code of extensions. The same own settings count for it.
+    pub fn access(&self) -> Access {
+        Access::new(self.own_settings.clone())
+    }
+
     /// The shell that commands are written for, in words for a model: `bash on Linux`.
     pub fn shell(&self) -> &'static str {
         self.shell.name()
@@ -94,6 +101,7 @@ fn call_check(title: &str, read_only: bool, needs_approval: Option<&str>) -> Cal
         title: in_one_line(title),
         read_only,
         needs_approval: needs_approval.map(in_one_line),
+        details: Value::Null,
     }
 }
 

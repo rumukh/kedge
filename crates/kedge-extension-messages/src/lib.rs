@@ -15,12 +15,17 @@ use std::{
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, value::RawValue};
 
+mod listed;
 mod manifest;
+pub mod parts;
+mod question;
 
+pub use listed::{Author, Listed, ListedStatus, ListedVersion, PanelState, Setback};
 pub use manifest::{
     CommandSpec, FolderAccess, FolderNeed, HookName, Manifest, Need, Needs, PanelSpec, Parameter,
     ParameterType, SecretNeed, Theme, ToolSpec, is_name,
 };
+pub use question::{Privilege, PrivilegeKind, Question};
 
 /// No message is longer than this. That's checked before it's read, so an extension can't make the
 /// host allocate more.
@@ -84,6 +89,14 @@ pub enum Order {
     },
     /// Gives it a state. It needs those that a [`Task`] is about before the task.
     Open(Saved),
+    /// Another version was still busy when this one took over, and has changed a state since. This
+    /// one takes over whatever is different between the two.
+    Merge {
+        session: Option<String>,
+        before: Option<Box<RawValue>>,
+        after: Box<RawValue>,
+        is_foreign: bool,
+    },
     /// It can forget the state of this session.
     Close {
         session: String,
@@ -127,7 +140,7 @@ pub struct Saved {
     pub session: Option<String>,
     /// `None` if there's none yet.
     pub state: Option<Box<RawValue>>,
-    /// Another version has saved it.
+    /// An older version has saved it, so it may have to be changed.
     pub is_foreign: bool,
 }
 

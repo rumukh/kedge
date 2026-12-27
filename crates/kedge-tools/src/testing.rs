@@ -77,6 +77,7 @@ impl Session {
         ToolContext {
             session: SessionId::new(),
             execution: ExecutionId::new(),
+            approved: None,
             place: self.place(tool),
             scratch: self.scratch.clone(),
             blobs: self.blobs.clone(),

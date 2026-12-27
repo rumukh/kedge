@@ -277,6 +277,27 @@ fn a_state_grows_with_the_extension() {
 }
 
 #[test]
+fn what_an_older_version_has_changed_late_is_not_lost() {
+    let mut host = Host::load(
+        r#"
+        sessionState: { items: [], count: 0, name: "" },
+        migrate(saved) { saved.sessionState.items = saved.sessionState.items.map((title) => ({ title })); },
+        tools: { count: { description: "A.", run: (_, { sessionState }) => `${++sessionState.count}` } },"#,
+    );
+    let before = json!({ "items": ["a"], "count": 1 });
+    host.open(Some("s"), Some(before.clone()), true);
+    host.call("count", json!({}));
+    let reply = host.order(json!({
+        "order": "merge", "session": "s", "isForeign": true,
+        "before": before, "after": { "items": ["a", "b"], "count": 1 },
+    }));
+    let items = json!([{ "title": "a" }, { "title": "b" }]);
+    // The count is the one of this version, because the other one hasn't touched it.
+    let state = json!({ "items": items, "count": 2, "name": "" });
+    assert_eq!(reply["states"], json!([{ "session": "s", "state": state }]));
+}
+
+#[test]
 fn a_state_that_cannot_be_saved_changes_nothing() {
     let mut host = Host::load(
         r#"

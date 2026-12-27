@@ -139,6 +139,7 @@ fn start(session: &mut Session, output: &Output) -> Work {
         title: "Run it".into(),
         read_only: false,
         needs_approval: None,
+        details: Default::default(),
     });
     let output = session.handle(NOW, Input::Checked { call, check });
     the_call(&output.unwrap())

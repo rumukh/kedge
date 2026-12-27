@@ -907,14 +907,14 @@ impl Agent {
         let wait = Next::Wait(None);
         let mut reading = 0;
         for planned in self.open_calls() {
-            let about = match planned.phase {
+            let (about, approved) = match planned.phase {
                 Phase::Ended(_) => continue,
                 Phase::Started { about, .. } if about.read_only => {
                     reading += 1;
                     continue;
                 }
                 Phase::Started { .. } | Phase::Asked { .. } => return wait,
-                Phase::Approved { about } => about,
+                Phase::Approved { about, reason } => (about, Some(reason)),
                 Phase::Planned => {
                     if self.live.held {
                         return wait;
@@ -928,10 +928,11 @@ impl Agent {
                                 read_only: check.read_only,
                             };
                             if let Some(reason) = check.needs_approval.clone() {
-                                self.want_approval(fx, planned.id, about, reason);
+                                let details = check.details.clone();
+                                self.want_approval(fx, planned.id, about, reason, details);
                                 return wait;
                             }
-                            about
+                            (about, None)
                         }
                         Some(_) => return wait,
                     }
@@ -945,7 +946,7 @@ impl Agent {
                 return wait;
             }
             let read_only = about.read_only;
-            if !self.start_call(fx, &planned.call, planned.id, about) {
+            if !self.start_call(fx, &planned.call, planned.id, about, approved) {
                 return Next::Again;
             }
             if !read_only {
@@ -960,7 +961,7 @@ impl Agent {
     }
 
     fn check(&mut self, fx: &mut Effects, planned: &PlannedCall) -> Next {
-        let Some(work) = self.work(planned.id, &planned.call) else {
+        let Some(work) = self.work(planned.id, &planned.call, None) else {
             let text = words::TOOL_IS_GONE.to_owned();
             self.end_unrun_call(fx, planned.id, CallEnd::NotRun, text);
             return Next::Again;
@@ -972,7 +973,7 @@ impl Agent {
 
     /// `None` if the call can't run, because the tool was there when the model got the list, but
     /// isn't any more.
-    fn work(&self, id: ExecutionId, call: &ToolCall) -> Option<Work> {
+    fn work(&self, id: ExecutionId, call: &ToolCall, approved: Option<String>) -> Option<Work> {
         let mut tools = self.setup.tools.iter();
         tools.find(|tool| tool.name == call.name)?;
         Some(Work {
@@ -980,10 +981,18 @@ impl Agent {
             tool: call.name.clone(),
             arguments: parse_arguments(&call.arguments).ok()?,
             state: self.state.carried.tool_states.get(&call.name).cloned(),
+            approved,
         })
     }
 
-    fn want_approval(&mut self, fx: &mut Effects, id: ExecutionId, about: About, reason: String) {
+    fn want_approval(
+        &mut self,
+        fx: &mut Effects,
+        id: ExecutionId,
+        about: About,
+        reason: String,
+        details: Value,
+    ) {
         self.live.work.remove(&id);
         self.save(
             fx,
@@ -992,6 +1001,7 @@ impl Agent {
                 title: about.title,
                 read_only: about.read_only,
                 reason,
+                details,
             },
         );
         self.show_call(fx, id);
@@ -1003,8 +1013,9 @@ impl Agent {
         call: &ToolCall,
         id: ExecutionId,
         about: About,
+        approved: Option<String>,
     ) -> bool {
-        let Some(work) = self.work(id, call) else {
+        let Some(work) = self.work(id, call, approved) else {
             let text = words::TOOL_IS_GONE.to_owned();
             self.end_unrun_call(fx, id, CallEnd::NotRun, text);
             return false;
@@ -1190,11 +1201,15 @@ fn show(planned: &PlannedCall) -> Call {
     let mut call = Call::planned(planned.id, &planned.call);
     let (about, state) = match &planned.phase {
         Phase::Planned | Phase::Ended(_) => return call,
-        Phase::Asked { about, reason } => {
-            let reason = reason.clone();
-            (about, CallState::NeedsApproval { reason })
+        Phase::Asked {
+            about,
+            reason,
+            details,
+        } => {
+            let (reason, details) = (reason.clone(), details.clone());
+            (about, CallState::NeedsApproval { reason, details })
         }
-        Phase::Approved { about } => (about, CallState::Approved),
+        Phase::Approved { about, .. } => (about, CallState::Approved),
         Phase::Started {
             about,
             since,

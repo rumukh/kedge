@@ -168,6 +168,7 @@ impl Lab {
         let context = ToolContext {
             session: SessionId::new(),
             execution: ExecutionId::new(),
+            approved: None,
             place: Workplace {
                 folder: self.folder.clone(),
                 trusted: true,

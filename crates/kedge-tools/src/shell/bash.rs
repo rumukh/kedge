@@ -149,6 +149,7 @@ impl Interpreter {
         message.push(0);
 
         let running = Running::start(&Launch {
+            is_plain: false,
             program: self.program.as_os_str(),
             arguments: &|channels| {
                 let start = START
