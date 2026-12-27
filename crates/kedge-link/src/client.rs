@@ -110,6 +110,9 @@ const LONGEST_GOODBYE: Duration = Duration::from_secs(2);
 const FIRST_PAUSE: Duration = Duration::from_secs(1);
 const LONGEST_PAUSE: Duration = Duration::from_secs(30);
 
+/// The first one if looking again costs nothing.
+const SHORTEST_PAUSE: Duration = Duration::from_millis(50);
+
 /// Snapshots of long chats can be huge.
 const LONGEST_MESSAGE: usize = 2 * 1024 * 1024 * 1024 - 2;
 
@@ -549,6 +552,7 @@ impl Driver {
     async fn get_connected(&mut self) -> Option<Connection> {
         let mut told = None;
         let mut pause = FIRST_PAUSE;
+        let mut short_pause = SHORTEST_PAUSE;
         loop {
             let problem = match self.connect().await {
                 Ok(connection) => return Some(connection),
@@ -563,6 +567,11 @@ impl Driver {
                 return None;
             }
             match (&self.options.to, problem.kind) {
+                // Somebody else starts it, and that can be at any moment.
+                (Target::Here { host: None, .. }, _) => {
+                    sleep(short_pause).await;
+                    short_pause = (short_pause * 2).min(FIRST_PAUSE);
+                }
                 (Target::Here { .. }, _) => sleep(FIRST_PAUSE).await,
                 // Another device that has said no will hardly change its mind.
                 (Target::There(way), Kind::Clear) => {

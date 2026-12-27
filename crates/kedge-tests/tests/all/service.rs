@@ -127,6 +127,17 @@ async fn a_service_survives_crashes_and_ends_when_it_should() {
         )
     };
     assert_eq!(client.events.iter().filter(is_new).count(), 3);
+    // A client that could start one itself leaves it to the service.
+    rig.kill_started_hosts();
+    let listed = rig.kedge(&["list"]).output().unwrap();
+    assert!(listed.status.success(), "{listed:?}");
+    let status = rig.kedge(&["status", "--json"]).output().unwrap();
+    let status: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
+    let parent = std::process::Command::new("ps")
+        .args(["-o", "ppid=", "-p", &status["host"]["process"].to_string()])
+        .output();
+    let parent = String::from_utf8(parent.unwrap().stdout).unwrap();
+    assert_eq!(parent.trim(), service.0.id().to_string());
 
     // The computer shuts down.
     kill_process(service.pid(), Signal::TERM).unwrap();

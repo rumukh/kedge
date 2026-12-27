@@ -31,7 +31,11 @@ pub fn replace(path: &Path, content: &[u8]) -> io::Result<()> {
     // Always the same name. So if a program ends here, the next one takes care of it.
     let new = path.with_extension("new");
     let mut options = OpenOptions::new();
-    write(&new, options.write(true).create(true).truncate(true), content)?;
+    write(
+        &new,
+        options.write(true).create(true).truncate(true),
+        content,
+    )?;
     let mut tries = 0;
     loop {
         match fs::rename(&new, path) {

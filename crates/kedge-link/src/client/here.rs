@@ -19,6 +19,9 @@ use crate::{
 /// A host starts within a second, but a virus scanner can take much longer with a new program.
 const LONGEST_START: Duration = Duration::from_secs(60);
 
+/// A service that starts hosts may have to wait for the user's shell first.
+const LONGEST_SERVICE: Duration = Duration::from_secs(30);
+
 /// If another host is using the folder, it lets clients in within this time. If not, it's about to
 /// end, or somebody has killed it.
 const LONGEST_ENTRY: Duration = Duration::from_secs(2);
@@ -52,6 +55,8 @@ pub async fn reach(
         }
         match (&mut starting, host) {
             (_, None) => return Err(Problem::clear("No Kedge host is running.")),
+            // Its hosts know what the user's shell knows, and it looks after them.
+            (None, Some(_)) if start.elapsed() < LONGEST_SERVICE && place.has_service() => {}
             (None, Some(program)) if taken.is_none_or(|since| since.elapsed() > LONGEST_ENTRY) => {
                 place.check().map_err(Problem::clear)?;
                 let (program, place) = (program.clone(), place.clone());

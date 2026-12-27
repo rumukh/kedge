@@ -102,6 +102,21 @@ async fn supervise(program: &Path, place: &Place) -> ExitCode {
             _ = interrupt.recv() => {}
         }
     };
+    // From here on, clients leave it to this one to start hosts.
+    let _service = match place.become_service() {
+        Ok(Some(service)) => service,
+        Ok(None) => {
+            say("There's a service for this folder already.");
+            return ExitCode::FAILURE;
+        }
+        Err(error) => {
+            say(&format!(
+                "Can't write to {}: {error}.",
+                place.folder.display()
+            ));
+            return ExitCode::FAILURE;
+        }
+    };
     let variables = tokio::select! {
         variables = variables(program) => variables,
         () = wanted_by_system() => return ExitCode::SUCCESS,
