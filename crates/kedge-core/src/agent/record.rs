@@ -125,11 +125,15 @@ pub enum Record {
         read_only: bool,
     },
     CallEnded(CallEnded),
+    /// Others were asked whether they have something to say, see
+    /// [`Action::Consult`](super::Action::Consult). Saved before that, so that nobody is asked about
+    /// the same twice.
+    Consulted,
 }
 
 impl Record {
     /// The names of all kinds, as they're stored.
-    pub const KINDS: [&str; 17] = [
+    pub const KINDS: [&str; 18] = [
         "model_chosen",
         "prompt_accepted",
         "prompt_removed",
@@ -147,6 +151,7 @@ impl Record {
         "approved",
         "call_started",
         "call_ended",
+        "consulted",
     ];
 }
 
@@ -293,6 +298,8 @@ pub enum NoteReason {
     CutOff,
     /// The user stopped the turn. Clients that show the end of the turn don't need this.
     Stopped,
+    /// Somebody who was [consulted](super::Action::Consult) had something to say.
+    Advice,
     /// It came as a [note](super::Delivery::Note).
     // Also stands for anything a newer version may add, so it has to come last.
     #[serde(other)]

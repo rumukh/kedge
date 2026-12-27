@@ -13,7 +13,7 @@ use super::{
     context::{self, Plan},
     ids::Ids,
     input::{Decision, Delivery, Input, ModelChoice, Prompt, Refusal, Taken},
-    output::{Action, Event, Output, Step, Work},
+    output::{Action, Event, Matter, Moment, Output, Step, Work},
     record::{
         CallEnd, CallEnded, Entry, Failure, FailureKind, LeftOut, NoteReason, Record, Stretch,
         TurnEnd,
@@ -38,6 +38,9 @@ use crate::{
 const MOST_SQUEEZES: u32 = 4;
 /// How many replies in a row may [end too early](EndsEarly).
 const MOST_CUT_OFF: u32 = 3;
+/// How often a turn goes on because [somebody else](Action::Consult) says so when it's about to
+/// complete.
+pub const MOST_REMINDERS: u32 = 3;
 const LONGEST_PAUSE: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 /// If the clock is set back by more than this, waits are over.
 const CLOCK_TOLERANCE: Duration = Duration::from_secs(60);
@@ -57,6 +60,9 @@ pub struct Agent {
 #[derive(Debug, Default)]
 struct Live {
     held: bool,
+    /// See [`Agent::consults`].
+    consults: bool,
+    consulting: Option<RequestId>,
     asking: Option<Asking>,
     work: HashMap<ExecutionId, Progress>,
     /// When the host wakes us.
@@ -211,6 +217,12 @@ impl Agent {
         fx.into_step(answer)
     }
 
+    /// Whether there are others who may have something to say, see [`Action::Consult`]. It's off
+    /// after a start.
+    pub fn consults(&mut self, consults: bool) {
+        self.live.consults = consults;
+    }
+
     /// Counts from the next request on, see [`Setup`].
     pub fn set_setup(&mut self, setup: Setup) {
         self.setup = setup;
@@ -239,7 +251,8 @@ impl Agent {
     pub fn is_at_rest(&self) -> bool {
         let is_busy =
             |work: &Progress| matches!(work, Progress::Checking | Progress::Running { .. });
-        self.live.asking.is_none() && !self.live.work.values().any(is_busy)
+        let is_waiting = self.live.asking.is_some() || self.live.consulting.is_some();
+        !is_waiting && !self.live.work.values().any(is_busy)
     }
 
     pub fn is_on_hold(&self) -> bool {
@@ -321,6 +334,7 @@ impl Agent {
 
             Input::Reply { request, event } => Ok(self.take_reply(fx, request, event)),
             Input::ReplyFailed { request, error } => Ok(self.take_failure(fx, request, error)),
+            Input::Advised { request, notes } => Ok(self.take_advice(fx, request, notes)),
             Input::Checked { call, check } => Ok(self.take_check(fx, call, check)),
             Input::Ran { call, outcome } => Ok(self.take_outcome(fx, call, outcome)),
 
@@ -561,17 +575,63 @@ impl Agent {
         let text = match too_early {
             _ if stop == StopReason::Refusal => return self.end_turn(fx, TurnEnd::Refused),
             _ if !calls.is_empty() => return,
-            // It was asked already, so it really has nothing more to say.
-            Some(EndsEarly::Empty) if self.state.carried.cut_off > 1 => None,
-            Some(EndsEarly::OutputLimit) => Some(words::REPLY_CUT_OFF),
-            Some(EndsEarly::NoCall) => Some(words::NO_CALL),
-            Some(EndsEarly::Empty) => Some(words::NO_REPLY),
-            None => None,
+            // Others may have to be asked first. Without them, nothing keeps it from ending now.
+            _ if self.state.fresh.is_ending => {
+                if !self.wants_to_consult() {
+                    self.end_turn(fx, TurnEnd::Completed);
+                }
+                return;
+            }
+            Some(EndsEarly::OutputLimit) => words::REPLY_CUT_OFF,
+            Some(EndsEarly::NoCall) => words::NO_CALL,
+            Some(EndsEarly::Empty) | None => words::NO_REPLY,
         };
-        match text {
-            Some(text) => self.note(fx, turn, text, NoteReason::CutOff),
-            None => self.end_turn(fx, TurnEnd::Completed),
+        self.note(fx, turn, text, NoteReason::CutOff);
+    }
+
+    /// Whether others have to be asked before the agent goes on.
+    fn wants_to_consult(&self) -> bool {
+        let fresh = &self.state.fresh;
+        let is_enough = fresh.is_ending && self.state.carried.reminders >= MOST_REMINDERS;
+        self.live.consults && !fresh.consulted && !is_enough
+    }
+
+    fn consult(&mut self, fx: &mut Effects) -> Next {
+        let fresh = self.state.fresh.clone();
+        let moment = Moment {
+            memory: self.state.stretch.as_ref().map(|head| head.since),
+            about: match fresh.is_ending {
+                true => Matter::End {
+                    notes: self.state.carried.reminders,
+                },
+                false => Matter::Request {
+                    prompt: fresh.prompt,
+                    calls: fresh.calls,
+                },
+            },
+        };
+        self.save(fx, Record::Consulted);
+        let id = self.ids.request(fx.now);
+        self.live.consulting = Some(id);
+        fx.actions.push(Action::Consult { id, moment });
+        Next::Wait(None)
+    }
+
+    fn take_advice(
+        &mut self,
+        fx: &mut Effects,
+        request: RequestId,
+        notes: Vec<UserMessage>,
+    ) -> Taken {
+        let is_ours = |consulting: &mut RequestId| *consulting == request;
+        let consulting = self.live.consulting.take_if(is_ours);
+        let (Some(turn), Some(_)) = (self.turn(), consulting) else {
+            return Taken::TooLate;
+        };
+        for note in notes {
+            self.tell(fx, turn, None, note, NoteReason::Advice);
         }
+        Taken::Done
     }
 
     /// The model has refused something before, and it still gets that. Claude then refuses
@@ -745,7 +805,13 @@ impl Agent {
             fx.actions.push(Action::Abort { id });
             fx.events.extend(asking.draft.drop_all(turn));
         }
+        self.stop_consulting(fx);
         self.cancel_calls(fx, Cancelled::ForRestart);
+    }
+
+    fn stop_consulting(&mut self, fx: &mut Effects) {
+        let consulting = self.live.consulting.take();
+        fx.actions.extend(consulting.map(|id| Action::Abort { id }));
     }
 
     fn cancel_calls(&mut self, fx: &mut Effects, why: Cancelled) {
@@ -792,7 +858,7 @@ impl Agent {
         if !self.state.calls.is_empty() {
             return self.work_on_calls(fx);
         }
-        if self.live.held || self.live.asking.is_some() {
+        if self.live.held || self.live.asking.is_some() || self.live.consulting.is_some() {
             return Next::Wait(None);
         }
 
@@ -800,6 +866,13 @@ impl Agent {
         if let Some(prompt) = self.state.next_steering().cloned() {
             self.end_turn(fx, TurnEnd::Steered);
             return self.start_turn(fx, prompt);
+        }
+        if self.state.fresh.is_ending {
+            if self.wants_to_consult() {
+                return self.consult(fx);
+            }
+            self.end_turn(fx, TurnEnd::Completed);
+            return Next::Again;
         }
         let limits = &self.setup.limits;
         let streak = &self.state.carried.streak;
@@ -822,6 +895,9 @@ impl Agent {
             let failing = streak.failures >= limits.hint_after;
             let hint = words::repeating(&streak.tool, streak.calls, failing);
             self.note(fx, turn.id, hint, NoteReason::Repeating);
+        }
+        if self.wants_to_consult() {
+            return self.consult(fx);
         }
         self.take_notes(fx, turn.id);
         self.ask(fx, turn.id)
@@ -875,6 +951,7 @@ impl Agent {
             }
         }
 
+        self.stop_consulting(fx);
         self.cancel_calls(fx, Cancelled::ByUser);
         let until = since + self.setup.limits.stop_grace;
         let gives_up = is_over(fx.now, since, until);

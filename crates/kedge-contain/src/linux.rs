@@ -48,7 +48,9 @@ pub fn hide(_: &mut Command) {}
 pub fn bury(child: &mut Child) {
     if matches!(child.try_wait(), Ok(None)) {
         let process = Pid::from_child(child);
-        let wait = move || drop(waitpid(Some(process), WaitOptions::empty()));
+        let wait = move || {
+            let _ = waitpid(Some(process), WaitOptions::empty());
+        };
         let _ = thread::Builder::new().name("burial".into()).spawn(wait);
     }
 }

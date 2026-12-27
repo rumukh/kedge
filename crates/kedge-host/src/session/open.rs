@@ -368,6 +368,10 @@ impl Open {
                 self.asks.insert(id, asking);
             }
             Action::Abort { id } => drop(self.asks.remove(&id)),
+            Action::Consult { id: request, .. } => {
+                let notes = Vec::new();
+                reports.send(Job::Report(Input::Advised { request, notes }));
+            }
             Action::Check(work) => {
                 let place = self.place(work.state.clone());
                 if place.trusted {

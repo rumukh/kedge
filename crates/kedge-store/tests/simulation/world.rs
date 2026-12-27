@@ -330,6 +330,8 @@ impl<D: Disk> World<D> {
             let found = session.agent().saved_state();
             assert_eq!(found, state, "it came back as something else");
         }
+        let mut session = session;
+        session.consults(self.rng.percent(50));
         self.host = Some(Host {
             session,
             held: true,
@@ -513,7 +515,7 @@ impl<D: Disk> World<D> {
         let Some(host) = &mut self.host else { return };
         let starts_something = matches!(
             action,
-            Action::Ask { .. } | Action::Check(_) | Action::Run(_)
+            Action::Ask { .. } | Action::Check(_) | Action::Run(_) | Action::Consult { .. }
         );
         assert!(
             !host.held || !starts_something,
@@ -547,7 +549,10 @@ impl<D: Disk> World<D> {
                 let is_late = self.rng.percent(50);
                 self.happenings.retain(|_, happening| match happening {
                     Happening::Report {
-                        input: Input::Reply { request, .. } | Input::ReplyFailed { request, .. },
+                        input:
+                            Input::Reply { request, .. }
+                            | Input::ReplyFailed { request, .. }
+                            | Input::Advised { request, .. },
                         ..
                     } => *request != id || is_late,
                     _ => true,
@@ -555,6 +560,25 @@ impl<D: Disk> World<D> {
                 let left: HashSet<u64> = self.happenings.keys().copied().collect();
                 self.future
                     .retain(|Reverse((_, number))| left.contains(number));
+            }
+            Action::Consult { id, moment } => {
+                self.checks.consults(&moment);
+                let count = match self.calm {
+                    true => 0,
+                    false => self.rng.pick(&[0, 0, 0, 1, 2]),
+                };
+                let number = self.count;
+                let notes = (0..count).map(|note| UserMessage {
+                    author: Author::Kedge,
+                    parts: vec![Part::Text(format!("Advice {number}.{note}"))],
+                });
+                let input = Input::Advised {
+                    request: id,
+                    notes: notes.collect(),
+                };
+                let longest = self.rng.pick(&[1, 50, 10_000]);
+                let time = self.rng.below(longest);
+                self.schedule(time, Happening::Report { life, input });
             }
             Action::Check(work) => {
                 self.checks.wants_check(&work);
@@ -785,6 +809,7 @@ fn brief_action(action: &Action) -> String {
     match action {
         Action::Ask { request, .. } => format!("Ask({})", request.history.len()),
         Action::Abort { .. } => "Abort".into(),
+        Action::Consult { moment, .. } => format!("Consult({:?})", moment.about),
         Action::Check(work) => format!("Check({})", work.tool),
         Action::Run(work) => format!("Run({})", work.call),
         Action::Cancel { call } => format!("Cancel({call})"),

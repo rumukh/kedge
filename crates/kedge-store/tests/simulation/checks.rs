@@ -5,8 +5,8 @@ use std::collections::{HashMap, HashSet};
 
 use kedge_core::{
     agent::{
-        Call, CallEnd, CallState, Delivery, Ended, Entry, Event, FailureKind, Item, NoteReason,
-        Prompt, Record, Turn, TurnEnd, TurnHead, Work,
+        Call, CallEnd, CallState, Delivery, Ended, Entry, Event, FailureKind, Item, MOST_REMINDERS,
+        Matter, Moment, NoteReason, Prompt, Record, Turn, TurnEnd, TurnHead, Work,
     },
     id::{ExecutionId, PromptId},
     message::{AssistantPart, Message, Part, StopReason, Usage},
@@ -44,6 +44,16 @@ pub struct Checks {
     last_request: Option<(usize, Vec<String>)>,
     /// What the next request has to contain.
     expected: Vec<String>,
+    /// Others were asked about these.
+    heard_prompts: HashSet<String>,
+    heard_calls: HashSet<ExecutionId>,
+    /// That others were asked is saved before it happens.
+    asked: usize,
+    consulted: usize,
+    /// How often this turn went on because of a note at its end.
+    reminders: u32,
+    /// The model has said its last word.
+    is_ending: bool,
 
     pub counts: Counts,
 }
@@ -66,6 +76,9 @@ pub struct Counts {
     pub refused_again: usize,
     pub too_early: usize,
     pub approvals: usize,
+    pub consulted: usize,
+    pub advised: usize,
+    pub reminded: usize,
 }
 
 struct Planned {
@@ -93,6 +106,9 @@ impl Counts {
         self.refused_again += more.refused_again;
         self.too_early += more.too_early;
         self.approvals += more.approvals;
+        self.consulted += more.consulted;
+        self.advised += more.advised;
+        self.reminded += more.reminded;
     }
 }
 
@@ -136,6 +152,8 @@ impl Checks {
                 assert_eq!(message, &self.accepted[turn].message);
                 self.expected.push(text_of(message));
                 self.turn = Some(*turn);
+                self.reminders = 0;
+                self.is_ending = false;
                 self.counts.prompts += 1;
             }
             Record::TurnResumed { turn } => {
@@ -160,6 +178,13 @@ impl Checks {
             } => {
                 assert!(self.turn.is_some());
                 self.counts.too_early += usize::from(*why == NoteReason::CutOff);
+                let is_advice = *why == NoteReason::Advice;
+                self.counts.advised += usize::from(is_advice);
+                if std::mem::take(&mut self.is_ending) && is_advice {
+                    self.reminders += 1;
+                    self.counts.reminded += 1;
+                    assert!(self.reminders <= MOST_REMINDERS, "it never comes to an end");
+                }
                 if let Some(prompt) = prompt {
                     self.starts(*prompt);
                 }
@@ -171,8 +196,14 @@ impl Checks {
                 self.counts.stretches += 1;
                 self.counts.summaries += usize::from(stretch.summary.is_some());
             }
+            Record::Consulted => {
+                assert!(self.turn.is_some());
+                self.all_calls_have_ended();
+                self.asked += 1;
+            }
             Record::Replied { reply, calls, .. } => {
                 self.all_calls_have_ended();
+                self.is_ending = calls.is_empty();
                 self.refused = reply.stop == StopReason::Refusal;
                 let planned = reply.parts.iter().filter_map(|part| match part {
                     AssistantPart::ToolCall(call) => Some(call),
@@ -297,6 +328,31 @@ impl Checks {
             );
         }
         self.last_request = Some((self.stretches, lines));
+    }
+
+    pub fn consults(&mut self, moment: &Moment) {
+        self.consulted += 1;
+        self.counts.consulted += 1;
+        // A crash may keep them from hearing something, but nobody hears it twice.
+        assert!(self.consulted <= self.asked, "asked before that was saved");
+        assert!(self.running.is_empty(), "something still runs");
+        match &moment.about {
+            Matter::Request { prompt, calls } => {
+                if let Some(prompt) = prompt {
+                    let is_new = self.heard_prompts.insert(text_of(prompt));
+                    assert!(is_new, "somebody hears twice about a prompt");
+                }
+                for call in calls {
+                    assert!(self.executed.contains(&call.call), "it never ran");
+                    let is_new = self.heard_calls.insert(call.call);
+                    assert!(is_new, "somebody hears twice about a call");
+                }
+            }
+            Matter::End { notes } => {
+                assert!(self.is_ending, "the model isn't done");
+                assert_eq!(*notes, self.reminders);
+            }
+        }
     }
 
     pub fn wants_check(&self, work: &Work) {

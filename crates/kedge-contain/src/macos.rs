@@ -31,7 +31,9 @@ pub fn hide(_: &mut Command) {}
 pub fn bury(child: &mut Child) {
     if matches!(child.try_wait(), Ok(None)) {
         let process = Pid::from_child(child);
-        let wait = move || drop(waitpid(Some(process), WaitOptions::empty()));
+        let wait = move || {
+            let _ = waitpid(Some(process), WaitOptions::empty());
+        };
         let _ = thread::Builder::new().name("burial".into()).spawn(wait);
     }
 }
@@ -56,6 +58,7 @@ pub fn thread_cpu_time() -> Duration {
     Duration::new(time.tv_sec as u64, time.tv_nsec as u32)
 }
 
+#[allow(deprecated)] // The suggested crate would only be there for these two numbers.
 pub fn usage(child: &Child) -> io::Result<Usage> {
     // SAFETY: Both structs only have numbers, for which zero is valid.
     let (mut info, mut base): (libc::rusage_info_v2, libc::mach_timebase_info) =

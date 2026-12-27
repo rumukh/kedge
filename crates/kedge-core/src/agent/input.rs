@@ -67,6 +67,13 @@ pub enum Input {
         outcome: ToolOutcome,
     },
 
+    /// What came of an [`Action::Consult`](super::Action::Consult). Each note goes to the model. With
+    /// one, a turn that was about to end goes on.
+    Advised {
+        request: RequestId,
+        notes: Vec<UserMessage>,
+    },
+
     // From the host.
     /// Start nothing new until [`Input::Release`]. What's running goes on. Everything else is
     /// still accepted and saved.

@@ -35,9 +35,9 @@ export default extension({
       },
     },
     later: {
-      description: "Adds to the count, but takes a while.",
-      async run(_, { sessionState }) {
-        await sleep(1500);
+      description: "Adds to the count once there's a file called go.",
+      async run(_, { session, sessionState }) {
+        while ((await session.findFiles("go")).length === 0) await sleep(20);
         sessionState.count += 100;
         return `VERSION: ${sessionState.count}`;
       },
@@ -233,6 +233,7 @@ async fn a_new_version_takes_over_while_the_old_one_is_busy() {
         session.sees("counter.main", "v2: 5").await;
         println!("from the source to the panel in {:?}", begun.elapsed());
         assert_eq!(session.ok("counter.add", json!({})).await, "v2: 6");
+        session.file("go", "");
     };
     let (later, ()) = tokio::join!(later, swap);
     // The old version has ended what it had begun, and nothing of that got lost. Both have changed
@@ -241,6 +242,30 @@ async fn a_new_version_takes_over_while_the_old_one_is_busy() {
     session.sees("counter.main", "v2: 105").await;
     session.click("counter.main", "more").await.unwrap();
     session.sees("counter.main", "v2: 106").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn switching_off_doesnt_undo_what_was_going_on() {
+    let world = World::new();
+    let session = world.session();
+    world.publish(&counter("v1")).await;
+    for (is_soon_back, expected) in [(false, "v1: 101"), (true, "v1: 202")] {
+        let later = session.call("counter.later", json!({}));
+        let switch = async {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            world.extensions.turn_off("counter").await.unwrap();
+            if is_soon_back {
+                world.extensions.turn_on("counter").await.unwrap();
+                session.ok("counter.add", json!({})).await;
+            }
+            session.file("go", "");
+        };
+        let ((is_fine, text), ()) = tokio::join!(later, switch);
+        assert!(is_fine, "{text}");
+        fs::remove_file(session.place.folder.join("go")).unwrap();
+        world.extensions.turn_on("counter").await.unwrap();
+        assert_eq!(session.ok("counter.add", json!({})).await, expected);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

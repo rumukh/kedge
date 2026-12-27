@@ -14,6 +14,7 @@ use serde_json::Value;
 
 use super::{
     input::{Delivery, ModelChoice, Prompt},
+    output::DoneCall,
     record::{CallEnd, CallEnded, Failure, FailureKind, NoteReason, Record, Stretch, TurnEnd},
 };
 use crate::{
@@ -58,6 +59,12 @@ pub struct Carried {
     /// What the running turn has used.
     #[serde(default)]
     pub(super) usage: Usage,
+    /// How often this turn went on because of a note when it was about to complete.
+    #[serde(default)]
+    pub(super) reminders: u32,
+    /// See [`State::unseen_since`]. Only there while a stretch starts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) since: Option<Timestamp>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -148,12 +155,25 @@ pub(super) struct State {
     pub refused: Option<Refused>,
     /// The calls of the last reply, until all of them have ended.
     pub calls: Vec<PlannedCall>,
+    pub fresh: Fresh,
     pub known: HashMap<PromptId, KnownPrompt>,
+}
+
+/// What has happened since the last reply, for others who may have something to say about it.
+#[derive(Clone, Debug, Default)]
+pub(super) struct Fresh {
+    /// They were asked, so the agent can go on.
+    pub consulted: bool,
+    pub prompt: Option<UserMessage>,
+    pub calls: Vec<DoneCall>,
+    /// The model has said its last word. Only somebody else can make it go on.
+    pub is_ending: bool,
 }
 
 /// The fixed part of the current stretch.
 #[derive(Clone, Debug)]
 pub(super) struct Head {
+    pub since: Timestamp,
     pub system: Arc<str>,
     pub tools: Arc<[ToolSpec]>,
     /// How many messages it started with.
@@ -234,6 +254,8 @@ impl Carried {
             cut_off: 0,
             tool_states: BTreeMap::new(),
             usage: Usage::default(),
+            reminders: 0,
+            since: None,
         }
     }
 }
@@ -247,6 +269,7 @@ impl State {
             measured: None,
             refused: None,
             calls: Vec::new(),
+            fresh: Fresh::default(),
             known: known.into_iter().map(|known| (known.id, known)).collect(),
         }
     }
@@ -288,6 +311,11 @@ impl State {
                 self.carried.streak = Streak::default();
                 self.carried.cut_off = 0;
                 self.carried.usage = Usage::default();
+                self.carried.reminders = 0;
+                self.fresh = Fresh {
+                    prompt: Some(message.clone()),
+                    ..Fresh::default()
+                };
                 self.tell(Message::User(message.clone()));
             }
             Record::TurnResumed { turn } => self.resume(*turn, at),
@@ -309,9 +337,20 @@ impl State {
                 if *why == NoteReason::Repeating {
                     self.carried.streak.hinted = true;
                 }
+                // Whatever it's about, the model gets it, so it goes on.
+                if std::mem::take(&mut self.fresh.is_ending) && *why == NoteReason::Advice {
+                    self.carried.reminders += 1;
+                }
                 self.tell(Message::User(message.clone()));
             }
-            Record::StretchStarted(stretch) => self.start_stretch(stretch),
+            Record::Consulted => {
+                self.fresh = Fresh {
+                    consulted: true,
+                    is_ending: self.fresh.is_ending,
+                    ..Fresh::default()
+                };
+            }
+            Record::StretchStarted(stretch) => self.start_stretch(at, stretch),
 
             Record::Replied { reply, calls, .. } => self.take_reply(reply, calls),
             Record::CutShort { reply, .. } => {
@@ -369,6 +408,7 @@ impl State {
             Record::CallEnded(ended) => {
                 self.set_phase(ended.call, |_| Phase::Ended(ended.clone()));
                 self.remember(ended);
+                self.note_done(ended);
                 self.finish_calls();
             }
         }
@@ -414,6 +454,7 @@ impl State {
     }
 
     fn resume(&mut self, turn: PromptId, at: Timestamp) {
+        self.fresh = Fresh::default();
         let failed = self
             .carried
             .failed
@@ -442,6 +483,7 @@ impl State {
     }
 
     fn end_turn(&mut self, end: &TurnEnd) {
+        self.fresh = Fresh::default();
         let carried = &mut self.carried;
         let turn = carried.turn.take();
         // Somebody else takes over in the middle, so what went wrong still matters.
@@ -462,9 +504,25 @@ impl State {
         };
     }
 
-    fn start_stretch(&mut self, stretch: &Stretch) {
+    /// When the model's memory began, if others were asked since then and the model hasn't said
+    /// anything yet. What it hasn't seen is never left out, so it still gets all they've told it.
+    pub fn unseen_since(&self) -> Option<Timestamp> {
+        let head = self.stretch.as_ref().filter(|_| self.fresh.consulted)?;
+        let is_reply = |message: &Arc<Message>| matches!(&**message, Message::Assistant(_));
+        let has_replied = self.history[head.messages..].iter().any(is_reply);
+        (!has_replied).then_some(head.since)
+    }
+
+    fn start_stretch(&mut self, at: Timestamp, stretch: &Stretch) {
         self.carried = stretch.carried.clone();
+        let since = self.carried.since.take();
+        // The model may have forgotten what others have told it, so they're asked again.
+        self.fresh = Fresh {
+            consulted: since.is_some(),
+            ..Fresh::default()
+        };
         self.stretch = Some(Head {
+            since: since.unwrap_or(at),
             system: stretch.system.clone(),
             tools: stretch.tools.clone(),
             messages: stretch.history.len(),
@@ -496,6 +554,10 @@ impl State {
         self.carried.cut_off = match ends_early(reply) {
             Some(_) => self.carried.cut_off + 1,
             None => 0,
+        };
+        self.fresh = Fresh {
+            is_ending: planned.is_empty() && says_last_word(reply, self.carried.cut_off),
+            ..Fresh::default()
         };
         self.calls = planned;
 
@@ -541,6 +603,21 @@ impl State {
         if let Some(call) = self.calls.iter().find(|call| call.id == ended.call) {
             let tool = call.call.name.clone();
             self.carried.tool_states.insert(tool, state.clone());
+        }
+    }
+
+    fn note_done(&mut self, ended: &CallEnded) {
+        // The others never ran.
+        let has_run = matches!(ended.end, CallEnd::Finished | CallEnd::Cancelled);
+        let call = self.calls.iter().find(|call| call.id == ended.call);
+        if let Some(PlannedCall { call, .. }) = call.filter(|_| has_run) {
+            self.fresh.calls.push(DoneCall {
+                call: ended.call,
+                tool: call.name.clone(),
+                arguments: call.arguments.clone(),
+                parts: ended.parts.clone(),
+                is_error: ended.is_error,
+            });
         }
     }
 
@@ -607,6 +684,7 @@ impl State {
             "measured": self.measured.map(|measured| format!("{measured:?}")),
             "refused": self.refused.as_ref().map(|refused| format!("{refused:?}")),
             "calls": self.calls.iter().map(|call| format!("{call:?}")).collect::<Vec<_>>(),
+            "fresh": format!("{:?}", self.fresh),
             "known": known.iter().map(|known| format!("{known:?}")).collect::<Vec<_>>(),
         })
     }
@@ -664,6 +742,16 @@ pub(super) fn ends_early(reply: &AssistantMessage) -> Option<EndsEarly> {
             Some(EndsEarly::NoCall)
         }
         _ => (!has_content(reply)).then_some(EndsEarly::Empty),
+    }
+}
+
+/// Whether nothing follows from a reply without calls. `cut_off` includes this one.
+pub(super) fn says_last_word(reply: &AssistantMessage, cut_off: u32) -> bool {
+    match ends_early(reply) {
+        None => reply.stop != StopReason::Refusal,
+        // It was asked already, so it really has nothing more to say.
+        Some(EndsEarly::Empty) => cut_off > 1,
+        Some(EndsEarly::OutputLimit | EndsEarly::NoCall) => false,
     }
 }
 

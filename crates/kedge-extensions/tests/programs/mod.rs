@@ -34,10 +34,10 @@ fn find(variable: &str, name: &str) -> PathBuf {
         .unwrap();
     assert!(output.status.success(), "{name} can't be built");
     let messages = String::from_utf8(output.stdout).unwrap();
-    let programs = messages.lines().filter_map(|line| {
+    let mut programs = messages.lines().filter_map(|line| {
         let message: serde_json::Value = serde_json::from_str(line).ok()?;
         Some(PathBuf::from(message["executable"].as_str()?))
     });
     let is_it = |program: &PathBuf| program.file_stem().is_some_and(|stem| stem == name);
-    programs.filter(is_it).last().unwrap()
+    programs.find(is_it).unwrap()
 }

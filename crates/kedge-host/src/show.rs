@@ -138,7 +138,7 @@ fn part(item: &Item) -> Option<ResponsePart> {
             let about = match why {
                 NoteReason::Repeating => NoteExtra::Repeating,
                 NoteReason::CutOff => NoteExtra::CutOff,
-                NoteReason::Stopped | NoteReason::Prompt => NoteExtra::Other,
+                NoteReason::Stopped | NoteReason::Advice | NoteReason::Prompt => NoteExtra::Other,
             };
             notification(texts(&message.parts), about)
         }
@@ -325,7 +325,7 @@ impl ShowCall<'_> {
                     invocation_message: None,
                 })
             }
-            CallState::NeedsApproval { reason } => {
+            CallState::NeedsApproval { reason, .. } => {
                 ToolCallState::PendingConfirmation(ToolCallPendingConfirmationState {
                     tool_call_id,
                     tool_name,
@@ -737,7 +737,7 @@ impl Show<'_> {
                     .into_iter()
                     .collect()
             }
-            CallState::NeedsApproval { reason } => {
+            CallState::NeedsApproval { reason, .. } => {
                 let title = StringOrMarkdown::Plain(reason.clone());
                 vec![ready(None, Some(title), None)]
             }

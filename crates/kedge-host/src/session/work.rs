@@ -145,6 +145,7 @@ pub fn run(
         execution: call,
         place,
         scratch,
+        approved: work.approved.clone(),
         blobs: host.store.blobs(),
         cancel: cancel.clone(),
         live_output: {

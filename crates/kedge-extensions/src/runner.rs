@@ -649,7 +649,9 @@ impl Actor {
             new.push((session, String::from(Box::<str>::from(state))));
         }
         let new = Arc::new(new);
-        if !self.is_retired {
+        // Whoever has taken over knows the states better than the disk does.
+        let mut is_replaced = self.is_retired && self.owner.is_replaced(&self.version);
+        if !is_replaced {
             let (owner, version, new) = (self.owner.clone(), self.version.clone(), new.clone());
             let is_saved = self.owner.block(move || {
                 let new: Vec<_> = new.iter().map(|(id, json)| (*id, json.as_str())).collect();
@@ -663,7 +665,8 @@ impl Actor {
                 .await
                 .map_err(|error| End::Kedge(format!("Its state couldn't be saved: {error}")))?;
             // Otherwise another version has taken over just now.
-            self.is_retired |= !is_saved;
+            is_replaced = !is_saved;
+            self.is_retired |= is_replaced;
         }
         for (session, json) in new.iter() {
             let opened = Opened {
@@ -671,7 +674,7 @@ impl Actor {
                 used: Instant::now(),
             };
             let before = self.states.insert(*session, opened);
-            if self.is_retired {
+            if is_replaced {
                 let before = before.and_then(|before| before.json);
                 self.owner
                     .merge(&self.version, *session, before, json.clone());

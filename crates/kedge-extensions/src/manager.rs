@@ -814,6 +814,13 @@ impl Inner {
         true
     }
 
+    /// Whether somebody else runs the extension by now.
+    pub fn is_replaced(&self, version: &Arc<Version>) -> bool {
+        let state = self.state();
+        let entry = state.entries.get(&*version.name);
+        entry.is_some_and(|entry| entry.is_on() && !Arc::ptr_eq(&entry.version, version))
+    }
+
     /// What a version that doesn't count any more has changed at the end of its last work.
     pub fn merge(
         self: &Arc<Self>,
@@ -823,8 +830,8 @@ impl Inner {
         after: String,
     ) {
         let merged = self.send(&from.name, |version| {
-            if version.number == from.number {
-                return Err("It's the same version.".into());
+            if std::ptr::eq(&raw const **version, from) {
+                return Err("It's the same one.".into());
             }
             Ok(Command::Merge {
                 session,

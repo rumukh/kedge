@@ -9,9 +9,9 @@
 //!
 //! 1. **Save, then act.** Everything in [`Step::output`] is based on [`Step::records`], so save
 //!    those first, in one transaction. If saving fails, do nothing from that step.
-//! 2. **Report everything that was started.** Each [`Action::Ask`], [`Action::Check`] and
-//!    [`Action::Run`] needs its answer, also if the code behind it panics. Otherwise the turn
-//!    waits forever.
+//! 2. **Report everything that was started.** Each [`Action::Ask`], [`Action::Check`],
+//!    [`Action::Run`] and [`Action::Consult`] needs its answer, also if the code behind it panics.
+//!    Otherwise the turn waits forever.
 //! 3. **Never run anything on your own.** What a crash has interrupted is settled when the agent
 //!    is restored.
 //!
@@ -43,6 +43,16 @@
 //!
 //! A reply without calls isn't always the end of a turn. If the output limit cut it off, if the
 //! model announced a call but made none, or if it's empty, the model is asked to go on.
+//!
+//! # Others who have a say
+//!
+//! Extensions can follow what an agent does. If the host has some, it switches
+//! [`Agent::consults`] on. Then the agent asks before each request and before a turn completes, and
+//! waits for the answer. What they say goes to the model as notes, after everything it already has.
+//! After [three of them](MOST_REMINDERS), a turn completes in any case.
+//!
+//! That somebody was asked is saved before it happens. So nobody hears about the same call twice,
+//! not even after a crash, and what they wanted to say may get lost then.
 //!
 //! # Showing a session through AHP
 //!
@@ -91,8 +101,8 @@ use std::{sync::Arc, time::Duration};
 pub use self::{
     adopt::Adoption,
     input::{Decision, Delivery, Input, ModelChoice, Prompt, Refusal, Taken},
-    machine::{Agent, NoBeginning, Saved},
-    output::{Action, Event, Output, Step, Work},
+    machine::{Agent, MOST_REMINDERS, NoBeginning, Saved},
+    output::{Action, DoneCall, Event, Matter, Moment, Output, Step, Work},
     record::{
         CallEnd, CallEnded, Entry, Failure, FailureKind, LARGEST_SHOWN, LeftOut, NoteReason,
         Record, Stretch, StretchReason, Thinking, Thought, TurnEnd,
