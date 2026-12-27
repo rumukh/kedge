@@ -250,11 +250,11 @@ Extensions can add agent tools, loop hooks, commands, panels, transcript rendere
 
 | | Median | 95% |
 |---|---|---|
-| From publishing the source of a typical panel until a client has the new one | 90 ms | 181 ms |
-| From a click until the client has the changed panel, with 100 rows | 4 ms | 6 ms |
-| Opening a panel whose extension isn't running | 25 ms | 30 ms |
-| What three hooks add before a request leaves | 2 ms | 1 ms |
-| Starting a host with 24 extensions, until a client has their list | 87 ms | 162 ms |
+| From publishing the source of a typical panel until a client has the new one | 83 ms | 136 ms |
+| From a click until the client has the changed panel, with 100 rows | 4 ms | 5 ms |
+| Opening a panel whose extension isn't running | 21 ms | 35 ms |
+| What three hooks add before a request leaves | 2 ms | 2 ms |
+| Starting a host with 24 extensions, until a client has their list | 67 ms | 86 ms |
 
 **UI as data.** Extensions describe their UI with native building blocks (text, lists, inputs, tables, code, diffs, images). The app draws it, so typing and scrolling never wait for extension code. Only the rows of a list that somebody can see are described. The same panels work against a remote host, and `kedge` shows them as text. A free-drawing surface comes later. The app limits how long it draws, too, and draws large changes in steps.
 
