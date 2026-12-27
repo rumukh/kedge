@@ -155,6 +155,8 @@ fn has_meaning(content: &Content) -> bool {
     match content {
         Content::Block { block, .. } => matches!(block.kind, Kind::Rule),
         Content::Detail(detail) => matches!(detail, Detail::Fold(_)),
+        // It's an empty line between others.
+        Content::Prompt(prompt) => prompt.text.is_empty() && !(prompt.is_first && prompt.is_last),
         _ => false,
     }
 }

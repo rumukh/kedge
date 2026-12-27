@@ -5,10 +5,16 @@
 //! something else, a comment in a script would be a title, and nobody could see how lines are
 //! indented. This way, what's shown is what was sent.
 
-use kedge_highlight::{Language, State};
+use std::{borrow::Cow, ops::Range};
 
-use super::lines::{self, Start};
+use kedge_highlight::{Language, State};
+use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag};
+
 use crate::{code, rich::Rich};
+
+/// What comes after this many bytes of a line says nothing about blocks, but it would take time to
+/// look at it.
+const LONG_LINE: usize = 4_000;
 
 /// A few lines of a prompt, without the last line end.
 #[derive(Clone, Debug, PartialEq)]
@@ -29,11 +35,14 @@ pub fn pieces(text: &str) -> Vec<Piece> {
         has_end,
     } in parts(text)
     {
-        let cuts = code::cut(text, Some(Language::Markdown), State::default(), false);
+        let cuts = match is_code {
+            true => code::pieces(text, Some(Language::Markdown)),
+            false => ordinary(text),
+        };
         let last = cuts.len() - 1;
-        for (index, cut) in cuts.into_iter().enumerate() {
+        for (index, piece) in cuts.into_iter().enumerate() {
             let (is_first, is_last) = (index == 0, index == last);
-            let mut text = cut.piece.text;
+            let mut text = piece.text;
             if is_code {
                 // Only what's between the two lines with the backticks is code.
                 let whole = text.text().len();
@@ -46,7 +55,7 @@ pub fn pieces(text: &str) -> Vec<Piece> {
             }
             pieces.push(Piece {
                 text,
-                continues: cut.piece.continues,
+                continues: piece.continues,
                 code: is_code.then_some((is_first, is_last)),
             });
         }
@@ -64,49 +73,114 @@ struct Part<'a> {
 
 fn parts(text: &str) -> Vec<Part<'_>> {
     let mut parts = Vec::new();
-    let mut fence = None;
-    let (mut start, mut at) = (0, 0);
-    for line in text.split('\n') {
-        let end = at + line.len();
-        // It can be in a list, too.
-        let line = line.trim_start();
-        match (fence, lines::start(line)) {
-            (None, Start::Fence { mark, length, .. }) => {
-                if at > start {
-                    parts.push(Part {
-                        text: &text[start..at - 1],
-                        is_code: false,
-                        has_end: true,
-                    });
-                }
-                (start, fence) = (at, Some((mark, length)));
-            }
-            (Some((mark, length)), _) if lines::ends_fence(line, mark, length) => {
-                parts.push(Part {
-                    text: &text[start..end],
-                    is_code: true,
-                    has_end: true,
-                });
-                (start, fence) = (end + 1, None);
-            }
-            _ => {}
+    let mut start = 0;
+    for (block, has_end) in blocks(text) {
+        if block.start > start {
+            parts.push(Part {
+                text: &text[start..block.start - 1],
+                is_code: false,
+                has_end: true,
+            });
         }
-        at = end + 1;
+        start = block.end + 1;
+        parts.push(Part {
+            text: &text[block],
+            is_code: true,
+            has_end,
+        });
     }
     if let Some(rest) = text.get(start..) {
         parts.push(Part {
             text: rest,
-            is_code: fence.is_some(),
+            is_code: false,
             has_end: false,
         });
     }
     parts
 }
 
+/// The blocks of code, each with all of its lines, and whether their ends are there. The editor
+/// finds them in the same way.
+fn blocks(text: &str) -> Vec<(Range<usize>, bool)> {
+    let mut masked = masked(text);
+    // Below such a line, a block could be the address of a link.
+    if masked.contains("]:") {
+        masked = masked.replace("]:", "];").into();
+    }
+    let options =
+        Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
+    let mut events = Parser::new_ext(&masked, options).into_offset_iter();
+    let mut blocks: Vec<(Range<usize>, bool)> = Vec::new();
+    while let Some((event, range)) = events.next() {
+        let Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(_))) = event else {
+            continue;
+        };
+        let code = events.by_ref().map_while(|(event, range)| match event {
+            Event::End(_) => None,
+            _ => Some(range.end),
+        });
+        let code_end = code.last();
+        let range = range.start..range.start + text[range].trim_end_matches('\n').len();
+        let start = text[..range.start].rfind('\n').map_or(0, |end| end + 1);
+        let end = text[range.end..].find('\n');
+        let end = end.map_or(text.len(), |end| range.end + end);
+        let last = text[..range.end].rfind('\n').map_or(0, |end| end + 1);
+        // In a list or a quote, a block can also stop because that does.
+        let line = text[last..range.end].trim_end();
+        let has_end = last > start
+            && code_end.is_none_or(|end| end <= last)
+            && (line.ends_with("```") || line.ends_with("~~~"));
+        if blocks.last().is_none_or(|(before, _)| before.end < start) {
+            blocks.push((start..end, has_end));
+        }
+    }
+    blocks
+}
+
+fn masked(text: &str) -> Cow<'_, str> {
+    if !text.split('\n').any(|line| line.len() > LONG_LINE) {
+        return Cow::Borrowed(text);
+    }
+    let mut masked = String::with_capacity(text.len());
+    for line in text.split_inclusive('\n') {
+        let (line, end) = match line.strip_suffix('\n') {
+            Some(line) => (line, "\n"),
+            None => (line, ""),
+        };
+        let kept = line.floor_char_boundary(LONG_LINE);
+        masked.push_str(&line[..kept]);
+        masked.extend(std::iter::repeat_n('x', line.len() - kept));
+        masked.push_str(end);
+    }
+    Cow::Owned(masked)
+}
+
+/// Pieces of what isn't in a block of code.
+fn ordinary(text: &str) -> Vec<code::Piece> {
+    let mut spans = Vec::new();
+    let mut state = State::default();
+    let mut start = 0;
+    for line in text.split('\n') {
+        let first = spans.len();
+        state = Language::Markdown.line(line, state, &mut spans);
+        // It only looks like the start of a block, such as the line below an error in Python.
+        if state.is_in_block() {
+            spans.truncate(first);
+            state = State::default();
+        }
+        for span in &mut spans[first..] {
+            span.range = start + span.range.start..start + span.range.end;
+        }
+        start += line.len() + 1;
+    }
+    code::pieces_with(text, &spans)
+}
 #[cfg(test)]
 mod tests {
+    use std::time::{Duration, Instant};
+
     use super::*;
-    use crate::rich::Style;
+    use crate::{random::Random, rich::Style};
 
     /// Each piece with its styles: `~` is quiet, `b` bold, `i` italic, `c` code and `l` a link.
     fn show(text: &str) -> Vec<String> {
@@ -178,8 +252,79 @@ mod tests {
                 "- a\n  ~~~\n  b\n  ~~~",
                 vec!["{~:-} a", "[]{~:  ~~~}\n  b\n{~:  ~~~}"],
             ),
+            // The block ends where its list or quote does.
+            (
+                "1. ```sh\n   a\n   ```\n2. **b**\n- ```\n  c\n- d",
+                vec![
+                    "[]{~:1. ```sh}\n   a\n{~:   ```}",
+                    "{~:2.} {~:**}{b:b}{~:**}",
+                    "[]{~:- ```}\n  c",
+                    "{~:-} d",
+                ],
+            ),
+            (
+                "> ```\n> a\n> ```\n**b**",
+                vec!["[]{~:> ```}\n> a\n{~:> ```}", "{~:**}{b:b}{~:**}"],
+            ),
+            // These lines only look like the start of a block. The first is from Python.
+            (
+                "    return a[\"b\"]\n           ~^^^^^\nKeyError\n\nWhy **that**?",
+                vec![
+                    "    return a[\"b\"]\n           ~^^^^^\nKeyError\n\nWhy {~:**}{b:that}{~:**}?",
+                ],
+            ),
+            (
+                "    json.loads(text)\n    ~~~~~~~~~~^^^^^^\nError: **a**",
+                vec!["    json.loads(text)\n    ~~~~~~~~~~^^^^^^\nError: {~:**}{b:a}{~:**}"],
+            ),
         ] {
             assert_eq!(show(text), expected, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn nothing_gets_lost() {
+        let parts = [
+            "\n", "\n", "\n\n", "```", "~~~~", "```sh", "- ", "1. ", "> ", "  ", "    ", "\t", "a",
+            "**b**", "`c`", "[a]:", "<!--", "-->", "<pre>", "| a |", "---", "ü", "\u{2028}",
+        ];
+        let mut random = Random(7);
+        for _ in 0..3_000 {
+            let count = random.below(40);
+            let text: String = (0..count)
+                .map(|_| parts[random.below(parts.len())])
+                .collect();
+            let mut written = String::new();
+            for (index, piece) in pieces(&text).iter().enumerate() {
+                if index > 0 && !piece.continues {
+                    written.push('\n');
+                }
+                written.push_str(piece.text.source());
+            }
+            assert_eq!(written, text);
+        }
+    }
+
+    /// People paste whole logs. If the time grew with the square of the length, this would take
+    /// minutes.
+    #[test]
+    fn a_long_prompt_is_ready_soon() {
+        for part in [
+            "2026-12-27 12:00:00 INFO  [main] a.b.c - Request <1234> took 12 ms (ok)\n",
+            "```\nx\n```\n",
+            "- ```\n",
+            "> > > > > a\n",
+            "*a _b ",
+            "[[a](",
+            "`a ``b ```c\n",
+            "<!-- <a <b\n",
+            "~~~~^^^^\n    ~~~~\n",
+        ] {
+            let text = part.repeat(100_000 / part.len());
+            let start = Instant::now();
+            pieces(&text);
+            let took = start.elapsed();
+            assert!(took < Duration::from_secs(10), "{part:?} took {took:?}");
         }
     }
 

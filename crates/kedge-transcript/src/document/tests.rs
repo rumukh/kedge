@@ -543,14 +543,15 @@ fn an_extension_says_what_it_wants() {
         ":detail So it could send every file in the folders of your sessions to api.github.com.",
         ",detail What git can do with your files and the internet, the extension can do, too: it \
          runs with all your rights.",
-        ",detail If you allow it, that counts for version 1 only (3f9c2a41).",
+        ",detail Its later versions can do the same without asking again.",
+        ",detail This is version 1 (3f9c2a41).",
         values,
         ":choice",
         ":working asks",
     ];
     assert_eq!(asked, expected);
     assert!(
-        follower.document.rows()[1..15]
+        follower.document.rows()[1..16]
             .iter()
             .all(|row| row.is_asked)
     );
@@ -566,13 +567,9 @@ fn an_extension_says_what_it_wants() {
     let title = "#v Done: Add the extension checks: a panel for the checks 200 ms";
     assert_eq!(decided[1], title);
     assert_eq!(decided[3], ",  detail You've allowed it to");
-    for (index, row) in expected.iter().enumerate().take(12).skip(4) {
+    for (index, row) in expected.iter().enumerate().take(15).skip(4) {
         assert_eq!(decided[index].replace("  detail", "detail"), *row);
     }
-    assert_eq!(
-        decided[12],
-        ",  detail That counts for version 1 only (3f9c2a41)."
-    );
 }
 
 /// Several calls can ask at the same time.

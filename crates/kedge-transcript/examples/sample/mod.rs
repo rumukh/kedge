@@ -439,24 +439,25 @@ pub fn question() -> Value {
         "wants": [
             {
                 "kind": "network",
-                "title": "reach api.github.com",
+                "title": "reach `api.github.com`",
                 "why": "Reads the state of the checks",
             },
             {
                 "kind": "secret",
-                "title": "use the secret GITHUB_TOKEN, which you enter, for api.github.com",
+                "title": "use the secret `GITHUB_TOKEN`, which you enter, for `api.github.com`",
                 "why": "GitHub only shows the checks with it",
             },
             {
                 "kind": "program",
-                "title": "run git",
+                "title": "run `git`",
                 "why": "Finds out which repository and commit you work on",
             },
         ],
         "means": [
-            "So it could send every file in the folders of your sessions to api.github.com.",
-            "What git can do with your files and the internet, the extension can do, too: it runs \
-             with all your rights.",
+            "So it could send every file in the folders of your sessions to `api.github.com`.",
+            "What `git` can do with your files and the internet, the extension can do, too: it \
+             runs with all your rights.",
+            "Its later versions can do the same without asking again.",
         ],
         "fingerprint": "3f9c2a41",
     })
@@ -474,9 +475,7 @@ fn question_text(question: &Value) -> String {
         lines.push(format!("- {title}. Its author says: \"{why}\""));
     }
     lines.extend(question["means"].as_array().unwrap().iter().map(text));
-    let fingerprint = text(&question["fingerprint"]);
-    lines.push(format!(
-        "If you allow it, that counts for this version only ({fingerprint})."
-    ));
+    let (version, fingerprint) = (&question["version"], text(&question["fingerprint"]));
+    lines.push(format!("This is version {version} ({fingerprint})."));
     lines.join("\n")
 }

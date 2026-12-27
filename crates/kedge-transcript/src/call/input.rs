@@ -41,12 +41,17 @@ impl Arguments {
     }
 
     /// Models use the tools of extensions through Kedge's tool `ext`. That gets the name of the
-    /// tool, and its arguments as JSON in a text, which nobody could read well.
+    /// tool, and its arguments, usually as JSON in a text. Nobody could read that well.
     pub fn unfold(&mut self) {
         let Self::Named(values) = self else { return };
-        let text = values.get("arguments").and_then(Value::as_str);
-        let inner = text.and_then(|text| serde_json::from_str::<Map<String, Value>>(text).ok());
-        let Some(inner) = inner else { return };
+        let inner = match values.get("arguments") {
+            Some(Value::String(text)) => serde_json::from_str(text).ok(),
+            Some(Value::Object(inner)) => Some(inner.clone()),
+            _ => None,
+        };
+        let Some(inner): Option<Map<String, Value>> = inner else {
+            return;
+        };
         if inner.keys().any(|name| values.contains_key(name)) {
             values.insert("arguments".into(), Value::Object(inner));
         } else {
