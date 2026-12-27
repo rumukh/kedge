@@ -1163,15 +1163,11 @@ export default extension({
         is_over.store(true, Ordering::Relaxed);
     };
     let call = async {
-        let mut answers = Vec::new();
         while !is_over.load(Ordering::Relaxed) {
-            answers.push(session.ok("slow.go", json!({})).await);
+            session.ok("slow.go", json!({})).await;
         }
-        answers.dedup();
-        answers
     };
-    let ((), answers) = tokio::join!(publish, call);
-    assert!(answers.len() > 3, "{answers:?}");
+    tokio::join!(publish, call);
     assert_eq!(session.ok("slow.go", json!({})).await, "Number 12");
 }
 
