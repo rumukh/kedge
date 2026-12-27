@@ -136,7 +136,11 @@ fn query(path: &Path) -> rusqlite::Result<App> {
     let db = Connection::open_with_flags(path, flags)?;
     // Nobody needs this copy any more in a moment, so SQLite doesn't have to tidy it up.
     db.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
-    db.execute_batch("PRAGMA synchronous = OFF; PRAGMA trusted_schema = OFF")?;
+    db.execute_batch(
+        "PRAGMA synchronous = OFF;
+         PRAGMA temp_store = MEMORY;
+         PRAGMA trusted_schema = OFF;",
+    )?;
     let mut sessions = HashMap::new();
     let mut statement = db.prepare("SELECT * FROM sessions")?;
     let columns = Columns::of(

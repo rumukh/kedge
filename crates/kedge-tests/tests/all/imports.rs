@@ -789,17 +789,20 @@ fn first_call(turn: &Turn) -> &ToolCallState {
     calls(&turn.response_parts).next().unwrap()
 }
 
-/// It happens by itself, and nobody has to wait for it.
+/// It happens by itself, and nobody has to wait for it. It also doesn't need the temporary folder of
+/// the user, and leaves nothing there.
 #[tokio::test(flavor = "multi_thread")]
 async fn everything_is_imported_in_the_background() {
     let copilot = Copilot::new();
     let rig = Rig::with_copilot(copilot.home());
-    let logs = [1, 2, 3, 4, 5].map(|number| {
+    let mut logs = [1, 2, 3, 4, 5].map(|number| {
         let mut log = new_log(&copilot, &rig, number);
         write_a_lot(&mut log);
         log
     });
-    rig.start_host();
+    let nowhere = rig.project().join("nowhere");
+    let nowhere = nowhere.to_str().unwrap();
+    rig.start_host_with(&["TEMP", "TMP", "TMPDIR"].map(|name| (name, nowhere)));
     let mut client = rig.client().await;
     let own = client.new_session(&rig).await;
     let left = |it: &Follower| it.mirror.host.as_ref()?.importing;
@@ -835,6 +838,11 @@ async fn everything_is_imported_in_the_background() {
         _ => None,
     });
     assert_eq!(told.collect::<HashSet<_>>().len(), 5);
+
+    // The next time, only what's new.
+    logs[1].prompt("One more");
+    let report = client.import(false).await;
+    assert_eq!((report.updated, report.problems), (1, vec![]));
 }
 
 /// One bad session never affects the others, and the user learns why it's missing.
