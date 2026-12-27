@@ -286,11 +286,11 @@ fn questions_are_answered_from_anywhere() {
     assert_eq!(question["title"], "Write a.txt");
     assert_eq!(
         question["input"],
-        "{\"content\":\"new\",\"path\":\"a.txt\"}"
+        "{\"path\":\"a.txt\",\"content\":\"new\"}"
     );
     assert_eq!(asked(&rig, &session), question);
     let expected = format!(
-        "? Write a.txt\n  content: new\n  path: a.txt\n  \
+        "? Write a.txt\n  path: a.txt\n  content: new\n  \
          Needs your approval. You don't trust this folder yet.\n\
          To allow it:  kedge approve {session} --call {call}\n\
          To refuse it: kedge deny {session} --call {call} WHY\n"
@@ -389,13 +389,14 @@ fn a_long_question_can_be_read_before_the_answer() {
     let write = call("write", json!({ "path": "long.txt", "content": content }));
     let done = kedge(&rig, &["prompt", &session, &prompt("Write", &[write])]);
     assert_eq!(done.code, 3);
-    assert!(done.err.contains("    This is 0\n"), "{done:?}");
+    let start = "  path: long.txt\n  content:\n    This is 0\n";
+    assert!(done.err.contains(start), "{done:?}");
     assert!(!done.err.contains("This is 399"));
     let hint = "This isn't all of it. `kedge question` shows the rest.";
     assert!(done.err.contains(hint), "{done:?}");
 
     let all = fine(&rig, &["question", &session]);
-    assert!(all.contains("    This is 399\n  path: long.txt\n"), "{all}");
+    assert!(all.contains("    This is 399\n  Needs"), "{all}");
     let question = json(&rig, &["question", &session]);
     let call = question["call"].as_str().unwrap();
     fine(&rig, &["approve", &session, "--call", call]);

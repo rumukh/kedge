@@ -125,7 +125,7 @@ pub enum Event {
     NoHost(String),
     /// The whole state of a channel. It replaces everything that was known about it.
     State(Snapshot),
-    Changed(ActionEnvelope),
+    Changed(Box<ActionEnvelope>),
     /// This channel no longer exists.
     Gone(Uri),
     /// After a reconnect, the host can't show this channel, for this reason. What's known about it
@@ -556,7 +556,7 @@ impl Driver {
         self.seen = self.seen.max(change.server_seq);
         let known = self.channels.get(&change.channel);
         if known.is_some_and(|channel| change.server_seq > channel.from) {
-            self.tell(Event::Changed(change));
+            self.tell(Event::Changed(Box::new(change)));
         }
     }
 

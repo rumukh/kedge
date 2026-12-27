@@ -41,7 +41,9 @@ rustix = { version = "1", default-features = false, features = ["std"] }
 # Without `buffer-redux`, what is typed before the next line starts gets lost on Unix.
 rustyline = { version = "19", default-features = false, features = ["buffer-redux", "with-file-history"] }
 serde = { version = "1", features = ["derive", "rc"] }
-serde_json = { version = "1", features = ["raw_value"] }
+# GPUI turns on `preserve_order`, which then counts for every crate that's built together with it.
+# Kedge has to do the same thing on every system, and with and without a window.
+serde_json = { version = "1", features = ["preserve_order", "raw_value"] }
 sha2 = "0.11"
 tar = { version = "0.4", default-features = false }
 tempfile = "3"

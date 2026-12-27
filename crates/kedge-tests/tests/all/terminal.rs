@@ -236,8 +236,8 @@ fn a_single_command_asks_the_user_in_a_terminal() {
     let mut terminal = Terminal::start(&rig, &["new", &text]);
     terminal.ends_with(&[
         "? Write a.txt",
-        "  content: new",
         "  path: a.txt",
+        "  content: new",
         "  Needs",
         "  Allow it? y, or n and why:",
     ]);
@@ -249,8 +249,8 @@ fn a_single_command_asks_the_user_in_a_terminal() {
     terminal.ends_with(&[
         "  Approved: Write a.txt",
         "? Write b.txt",
-        "  content: new",
         "  path: b.txt",
+        "  content: new",
         "  Needs",
         "  Allow it? y, or n and why:",
     ]);
@@ -304,8 +304,8 @@ fn nobody_can_hide_what_they_want_to_do() {
     let terminal = Terminal::start(&rig, &["new", &prompt("Write", &[write])]);
     terminal.ends_with(&[
         r"? Write a\u{1b}[2K\u{1b}[1Gb\u{202e}.txt",
-        "  content: new",
         r"  path: a\u{1b}[2K\u{1b}[1Gb\u{202e}.txt",
+        "  content: new",
         "  Needs",
         "  Allow it?",
     ]);
@@ -330,12 +330,7 @@ async fn nobody_can_approve_what_isnt_on_the_screen_yet() {
     terminal.ends_with(&["! The agent has only just asked this", ">"]);
 
     proxy.release();
-    terminal.ends_with(&[
-        "  path: long.txt",
-        "  This isn't all of it.",
-        "  Needs",
-        ">",
-    ]);
+    terminal.ends_with(&["xxx", "  This isn't all of it.", "  Needs", ">"]);
     let is_written = || rig.project().join("long.txt").exists();
     assert!(!is_written());
     // Nobody can read as fast as this test, so it has to wait a moment.
