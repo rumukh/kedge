@@ -7,7 +7,7 @@ Read [docs/design.md](docs/design.md) first. [docs/gates.md](docs/gates.md) list
 - Format: `cargo fmt --all`
 - Lint: `cargo clippy --workspace --all-targets -- -D warnings`
 - Test: `cargo test --workspace`
-- Licences and advisories: `cargo deny check`
+- Licences and advisories: `cargo deny --target <target> check`, once for each target in `deny.toml`
 
 If `cargo` isn't found on Windows, prepend `$env:USERPROFILE\.cargo\bin` to `PATH` in the same command.
 
@@ -17,6 +17,7 @@ If `cargo` isn't found on Windows, prepend `$env:USERPROFILE\.cargo\bin` to `PAT
 - **Private data.** This repo is public. Never commit real session logs, credentials, account names or machine-specific paths. Test data is synthetic. Never print a credential, not even part of one.
 - **Copilot runtime.** Always a separate process. Never load or link it into a Kedge process, and never add it to the repo or a release.
 - **UI thread.** No file, process, network or database work, and no waiting for the host or an extension.
+- **The user's desktop is in use.** Tests never open a window on it, take the focus, or read or change the real clipboard. Look at rendered pictures instead, on a virtual display or in CI. If something needs the real screen, ask first.
 - **Save before acting,** and never re-run a command automatically. See "Rules the code must keep" in the design.
 - **Unsafe code** is denied by default. Allow it only in small platform modules, with a comment on why it's sound.
 - **Experiments** live in `spikes/<name>` as their own Cargo workspace, so their dependencies stay out of the product.

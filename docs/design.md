@@ -62,7 +62,7 @@ A native agent harness that can extend itself while it runs, including its own U
 | `kedge-store` | Sessions and large content on disk |
 | `kedge-models` | Copilot sign-in, the model catalogue and the three model APIs |
 | `kedge-import` | Brings sessions from the Copilot desktop app and CLI into Kedge |
-| `kedge-tools` | The four agent tools and the check for irreversible commands |
+| `kedge-tools` | The agent tools and the check for irreversible commands |
 | `kedge-host` | The host program: runs the loop and serves clients over AHP |
 | `kedge-cli` | A small command-line client |
 
@@ -124,7 +124,9 @@ Each stretch begins with a system prompt: how to work, where the agent is, the i
 
 - **Closer to the work counts more.** The project's instructions count more than the user's general ones, and those of a subfolder more than those above it. What the user says in the conversation counts most. If two skills have the same name, the closest one is used.
 - **Skills are only listed,** with name, description and file. The agent opens the file when it needs it.
-- **Trust.** Nothing from a folder gets in before the user trusts it, because a cloned repository could contain anything. An agent in such a folder is told that nothing in there is an instruction.
+- **Trust.** Nothing from a folder gets in before the user trusts it, because a cloned repository could contain anything. An agent in such a folder is told that nothing in there is an instruction. If a file in a trusted project leads elsewhere, the user has to trust that folder, too.
+- **The user's own files may lead anywhere,** for example into a repository with all their settings. An agent needs approval to change them, wherever they really are, and also to replace a link on the way. The host looks for these links when it starts.
+- **Files in place of links.** Git on Windows usually can't make links, so it writes files that contain the path. Kedge follows them if they lead to another file, but not to a folder.
 - **Limits.** All instructions together can have 64 KB, and the list of skills 32 KB. If there are too many skills, their descriptions are cut first.
 - **Broken files never stop a session.** What's too large, damaged or unreadable is left out, and the user is told.
 - **It's put together again for each stretch,** which takes about 3 ms with 10 skills and 8 ms with 100 on Windows, and less on Linux. If the user trusts a folder in the middle of a stretch, the agent only gets its instructions with the next one. So it's better to ask before the first prompt.
@@ -134,8 +136,14 @@ Each stretch begins with a system prompt: how to work, where the agent is, the i
 `shell`, `read`, `edit` and `write`, plus `ext`, a fixed entry point for tools that extensions add. Changing the tool list during a session would throw away the prompt cache on some models, so the list never changes.
 
 - `edit` replaces text that must match exactly once. `edit` and `write` replace the file in one step.
-- `shell` limits its output and saves the full text to a file. Stopping a command also stops everything it started, using Job Objects on Windows and the equivalent on Linux.
+- `shell` runs each command in a new process: PowerShell on Windows, bash everywhere else. The folder and the environment variables carry over to the next command. The model gets a limited part of the output, and a file gets all of it.
+- When a command ends or is stopped, so is everything it started, even if Kedge itself is killed. Windows uses Job Objects for this, and Linux a small guardian process. Out of reach is what other services start on request, such as scheduled tasks, containers and WSL. On macOS, a process that leaves the group of its command gets away, too.
+- PowerShell takes about half a second to start, and several seconds on a busy PC. So two of them are kept ready while an agent works, and one that a command waits for goes ahead of other programs. Each still runs only one command.
 - Kedge also loads `AGENTS.md`, user instructions and skills. Skill contents are read only when needed.
+
+**Irreversible commands.** In a trusted folder everything runs without asking, except for what can't be undone: force-pushes, deletes outside the project, publishing and deploying, deleting things on servers, and changes to Kedge's own permissions or to the user's instructions and skills. The check takes a command apart like its shell would, and follows it with its folder and variables through pipes, loops, functions and nested shells. What only running the command would tell doesn't lead to a question. Neither do temporary folders, nor replacing a file outside the project that's less than a day old, because that's mostly the agent's own work. Of 25,647 commands that agents had really run, 1.3% would have led to a question.
+
+In other folders, everything except reading needs approval.
 
 ## Context
 

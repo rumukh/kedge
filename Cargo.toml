@@ -16,9 +16,11 @@ unsafe_code = "deny"
 
 [workspace.dependencies]
 kedge-core = { path = "crates/kedge-core" }
+kedge-highlight = { path = "crates/kedge-highlight" }
 kedge-import = { path = "crates/kedge-import" }
 kedge-instructions = { path = "crates/kedge-instructions" }
 kedge-store = { path = "crates/kedge-store" }
+kedge-tools = { path = "crates/kedge-tools" }
 
 async-trait = "0.1"
 base64 = "0.23"
@@ -40,3 +42,7 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false }
 uuid = { version = "1", features = ["serde", "v7"] }
 windows-sys = "0.101"
+
+# It runs on every line of code that's shown, so debug builds would feel slow without this.
+[profile.dev.package.kedge-highlight]
+opt-level = 2
