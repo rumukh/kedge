@@ -38,11 +38,12 @@ pub const ONLY_WHEN_OPENED: &str = "import_in_background";
 pub fn new_log(copilot: &Copilot, rig: &Rig, number: u128) -> Log {
     let mut log = copilot.session(number);
     log.model = "scripted-large";
-    let folder = rig.project();
+    // The desktop app writes most folders like this.
+    let prefix = if cfg!(windows) { r"\\?\" } else { "" };
     let about = format!(
-        "id: {}\ncwd: {}\nclient_name: github/cli\nname: Session {number}\n",
+        "id: {}\ncwd: {prefix}{}\nclient_name: github/cli\nname: Session {number}\n",
         log.id,
-        folder.display()
+        rig.project().display()
     );
     fs::write(log.folder.join("workspace.yaml"), about).unwrap();
     log.add(
