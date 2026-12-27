@@ -112,16 +112,18 @@ fn link_folder(target: &Path, link: &Path) {
     }
 }
 
-/// Returns `false` if that isn't allowed. On Windows, it takes special rights.
+/// Returns `false` if that isn't allowed. On Windows, it takes special rights, and the CI has them.
 fn link(target: &str, link: &Path) -> bool {
     // Windows doesn't understand links with slashes.
     let target: PathBuf = Path::new(target).iter().collect();
     #[cfg(unix)]
-    return std::os::unix::fs::symlink(target, link).is_ok();
+    let made = std::os::unix::fs::symlink(target, link);
     #[cfg(windows)]
-    return std::os::windows::fs::symlink_file(target, link).is_ok();
+    let made = std::os::windows::fs::symlink_file(target, link);
+    // Otherwise nobody would notice if some tests did nothing.
+    assert!(made.is_ok() || env::var_os("CI").is_none(), "{made:?}");
+    made.is_ok()
 }
-
 fn listed(prompt: &SystemPrompt) -> Vec<&str> {
     let skills = prompt.skills.iter().filter(|skill| !skill.is_hidden);
     skills.map(|skill| skill.name.as_str()).collect()
