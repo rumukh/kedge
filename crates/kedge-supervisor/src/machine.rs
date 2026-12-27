@@ -1,0 +1,1285 @@
+//! Decides what the supervisor does, without doing anything itself.
+//!
+//! Whoever drives a [`Machine`] tells it what has happened, with [`Machine::handle`], and then does
+//! what [`Machine::advance`] says. It never waits for anything, and it reads no clock. Each time,
+//! it looks at the situation as it is, and not at what has led there. So after a supervisor was
+//! killed, the next one goes on with the same rules, wherever that was.
+//!
+//! # A change
+//!
+//! | [`Stage`] | What happens | What ends it |
+//! |---|---|---|
+//! | `Checking` | The new version shows that it can start. Its host is on standby. The old one works on | The new host is ready |
+//! | `Pausing` | The old host starts nothing new, and waits for what's running | Nothing runs any more |
+//! | `Leaving` | The old host closes everything | It's gone |
+//! | `TakingOver` | The new host opens the sessions | Clients can connect |
+//! | `Probation` | The new host works, and is watched | Some time, and a [proof](Input::Proven) |
+//! | `GoingBack` | The new version has failed, or somebody doesn't want it | Its host is gone |
+//!
+//! Until the end of the probation, the old version is the current one. So whatever fails, and
+//! wherever, there's only one way back.
+//!
+//! If the old host dies on the way, its commands are gone with it, and there's nothing left to wait
+//! for. If the new one dies while nobody watches, for example because the power failed, that isn't
+//! its fault, and it gets another try.
+
+use std::{collections::VecDeque, time::Duration};
+
+use uuid::Uuid;
+
+use crate::{
+    message::{Order, Phase},
+    state::{Change, Known, MOST_ENDED, Outcome, Process, Request, Stage, State, Version},
+};
+
+/// How many versions to remember. There are only folders for the newest ones of them.
+const MOST_BEFORE: usize = 10;
+
+const PING_EVERY: Duration = Duration::from_millis(500);
+
+/// How long everything may take.
+///
+/// All of it is measured in time in which the supervisor could run itself. So nobody gets the blame
+/// if the computer was asleep, or too busy for all of us.
+#[derive(Clone, Debug)]
+pub struct Limits {
+    /// Until a new version is ready. The old one works on, so there's no hurry. The first start of
+    /// a program that the virus scanner doesn't know took up to 13 s on a busy computer.
+    pub check: Duration,
+    /// Until a host has connected after its start, or got on with starting.
+    pub start: Duration,
+    /// Until a host has closed everything and ended. It gives itself 28 s.
+    pub leave: Duration,
+    /// How long a host may be busy with one step while it takes over, and with all of them.
+    pub step: Duration,
+    pub take_over: Duration,
+    /// How long a new version is watched at least.
+    pub probation: Duration,
+    /// How long to wait for the proof that everything works. Without one, the version counts all
+    /// the same: maybe there's just no network.
+    pub proof: Duration,
+    /// How long a host may be stuck, or not answer. Generous, because ending it also ends its
+    /// commands.
+    pub silence: Duration,
+    /// The same on probation, where going back costs little.
+    pub silence_on_probation: Duration,
+    /// So many failures within this time, and the version before comes back.
+    pub failures: usize,
+    pub failing: Duration,
+    /// The pause before the third start in a row. The second one comes at once, and later ones take
+    /// longer and longer.
+    pub pause: Duration,
+    pub longest_pause: Duration,
+    /// How often a new version may start to take over, if it was gone while nobody watched.
+    pub tries: u32,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            check: Duration::from_secs(180),
+            start: Duration::from_secs(60),
+            leave: Duration::from_secs(35),
+            step: Duration::from_secs(20),
+            take_over: Duration::from_secs(120),
+            probation: Duration::from_secs(10),
+            proof: Duration::from_secs(600),
+            silence: Duration::from_secs(30),
+            silence_on_probation: Duration::from_secs(8),
+            failures: 3,
+            failing: Duration::from_secs(600),
+            pause: Duration::from_millis(200),
+            longest_pause: Duration::from_secs(10),
+            tries: 3,
+        }
+    }
+}
+
+/// Something that has happened.
+#[derive(Clone, Debug)]
+pub enum Input {
+    /// A host has connected, maybe once more.
+    Linked {
+        known: Known,
+        phase: Phase,
+        is_proven: bool,
+    },
+    Unlinked(Uuid),
+    Now(Uuid, Phase),
+    /// The answer to [`Action::Ping`].
+    Pong {
+        instance: Uuid,
+        number: u64,
+        /// How long ago it was free for the last time.
+        free: Duration,
+        doing: Option<String>,
+    },
+    /// The agent goes on in the new version, and so does the window.
+    Proven(Uuid),
+    /// The user wants this host to end, and no other one to start.
+    Leaving(Uuid),
+    /// The system has started a host.
+    Started(Uuid, Process),
+    /// It hasn't, for this reason.
+    NotStarted(Uuid, String),
+    /// A host is gone.
+    Exited(Uuid, End),
+    /// What came of [`Action::Check`].
+    Checked(Version, Result<(), String>),
+    /// The answer to [`Action::WaitForFolder`].
+    FolderIsFree,
+    /// Somebody wants another version. Asking again with the same ID does no harm.
+    Wanted(Request),
+    /// The window of this version doesn't work. Saying it again with the same ID does no harm.
+    WindowFailed {
+        id: Uuid,
+        version: Version,
+        problem: String,
+    },
+    /// Everything should end.
+    End,
+}
+
+/// How a host has ended.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum End {
+    /// Nobody wanted that. In words.
+    Crashed(String),
+    /// Another host uses the folder.
+    InUse,
+    /// No version could run here, for this reason. For example because the disk is full.
+    CantRunHere(String),
+    /// By itself, without a problem. Somebody must have wanted it.
+    Fine,
+}
+
+/// Something to do.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Action {
+    /// Answered with [`Input::NotStarted`], or with [`Input::Started`] and one day with
+    /// [`Input::Exited`].
+    Start {
+        instance: Uuid,
+        version: Version,
+        is_standby: bool,
+    },
+    /// At once, without asking it. If it's just being started, as soon as that's done.
+    Kill(Uuid),
+    Tell(Uuid, Order),
+    Ping(Uuid, u64),
+    /// Tells the host how a change has ended. It hears the same ones each time it connects.
+    Report(Uuid, Outcome),
+    /// Tells the host that its version isn't on probation any more.
+    Trust(Uuid),
+    /// Finds out whether a version is whole, and whether its other programs can start.
+    Check(Version),
+    /// Another host has the folder. Says when it's free.
+    WaitForFolder,
+    /// Deletes versions that nobody needs any more, and brings the launchers up to date.
+    TidyUp,
+    /// The supervisor of this version should take over from this one.
+    Succeed(Version),
+    /// Nothing is left to do.
+    Exit,
+}
+
+#[derive(Clone, Debug)]
+struct Host {
+    known: Known,
+    /// The last supervisor was about to start it. Nobody knows whether it did.
+    is_rumour: bool,
+    /// It has never connected, so it can't have done anything yet.
+    is_fresh: bool,
+    is_linked: bool,
+    phase: Phase,
+    is_proven: bool,
+    is_trusted: bool,
+    /// What it was told last over this connection.
+    told: Option<Order>,
+    /// The outcomes that it was told over this connection.
+    reported: Vec<Outcome>,
+    /// When the first ping was sent that it hasn't answered.
+    asked: Option<Duration>,
+    /// It has got on with something at this time, or later.
+    active: Duration,
+    /// The same, but only if it has said so itself.
+    free: Option<Duration>,
+    doing: Option<String>,
+    /// It may be without a connection until then.
+    quiet_until: Duration,
+    /// Since when it should end.
+    leaving: Option<Duration>,
+    /// Why it was killed. It may not be gone yet.
+    killed: Option<String>,
+}
+
+impl Host {
+    fn new(known: Known, now: Duration, patience: Duration) -> Self {
+        Self {
+            known,
+            is_rumour: false,
+            is_fresh: false,
+            is_linked: false,
+            phase: Phase::Starting,
+            is_proven: false,
+            is_trusted: false,
+            told: None,
+            reported: Vec::new(),
+            asked: None,
+            active: now,
+            free: None,
+            doing: None,
+            quiet_until: now + patience,
+            leaving: None,
+            killed: None,
+        }
+    }
+
+    fn is(&self, instance: Uuid) -> bool {
+        self.known.instance == instance
+    }
+
+    /// Whether clients can connect to it.
+    fn works(&self) -> bool {
+        matches!(self.phase, Phase::Serving | Phase::Pausing | Phase::Paused)
+    }
+
+    fn is_ready(&self) -> bool {
+        self.is_linked && self.phase == Phase::Ready
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Role {
+    /// Has the sessions, or gets them back.
+    Active,
+    /// Gets them if all goes well.
+    Candidate,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum Check {
+    NotYet,
+    Running,
+    Done(Result<(), String>),
+}
+
+/// Where a state comes from.
+#[derive(Clone, Debug)]
+pub enum Found {
+    OnDisk(State),
+    /// There was none, or nobody can read it.
+    Guessed(State),
+}
+
+/// See the [module documentation](self).
+#[derive(Clone, Debug)]
+pub struct Machine {
+    limits: Limits,
+    state: State,
+    /// What's on the disk.
+    saved: Option<State>,
+    /// The time in which this supervisor could run.
+    now: Duration,
+    /// In milliseconds since 1970.
+    wall: u64,
+    /// For new IDs.
+    seed: u128,
+    count: u128,
+    active: Option<Host>,
+    candidate: Option<Host>,
+    /// Hosts that the state doesn't know. They get a role, or have to go.
+    strangers: Vec<Host>,
+    /// There was no state, so the current version is only the most likely one.
+    is_guess: bool,
+    check: Check,
+    /// Since when the change has been at this stage.
+    since: Duration,
+    /// When the current version has failed.
+    failures: VecDeque<Duration>,
+    /// Why, the last time.
+    problem: Option<String>,
+    /// The current version may start again then.
+    not_before: Duration,
+    is_folder_taken: bool,
+    next_ping: Duration,
+    is_ending: bool,
+    has_ended: bool,
+    actions: Vec<Action>,
+}
+
+impl Machine {
+    /// Goes on from a state, which has to have a current version. `lives` says whether a process is
+    /// still there. `seed` should be random, except in tests.
+    pub fn new(limits: Limits, found: Found, seed: u128, lives: impl Fn(&Process) -> bool) -> Self {
+        let (state, is_guess) = match found {
+            Found::OnDisk(state) => (state, false),
+            Found::Guessed(state) => (state, true),
+        };
+        let mut machine = Self {
+            limits,
+            saved: (!is_guess).then(|| state.clone()),
+            state,
+            now: Duration::ZERO,
+            wall: 0,
+            seed,
+            count: 0,
+            active: None,
+            candidate: None,
+            strangers: Vec::new(),
+            is_guess,
+            check: Check::NotYet,
+            since: Duration::ZERO,
+            failures: VecDeque::new(),
+            problem: None,
+            not_before: Duration::ZERO,
+            is_folder_taken: false,
+            next_ping: Duration::ZERO,
+            is_ending: false,
+            has_ended: false,
+            actions: Vec::new(),
+        };
+        let silence = machine.limits.silence;
+        let find = |known: &Option<Known>| {
+            let known = known.clone()?;
+            let is_rumour = known.process.is_none();
+            if known.process.is_some_and(|process| !lives(&process)) {
+                return None;
+            }
+            // If it was started after all, it connects soon.
+            let patience = if is_rumour { PING_EVERY * 4 } else { silence };
+            let mut host = Host::new(known, Duration::ZERO, patience);
+            host.is_rumour = is_rumour;
+            Some(host)
+        };
+        machine.active = find(&machine.state.active);
+        machine.candidate = find(&machine.state.candidate);
+        machine.note(Role::Active);
+        machine.note(Role::Candidate);
+        machine
+    }
+
+    pub fn state(&self) -> &State {
+        &self.state
+    }
+
+    /// What's on the disk. Nobody should rely on more than that.
+    pub fn saved(&self) -> Option<&State> {
+        self.saved.as_ref()
+    }
+
+    /// For what only the driver knows, such as the process of the supervisor.
+    pub fn state_mut(&mut self) -> &mut State {
+        &mut self.state
+    }
+
+    /// What the host does that has the sessions. `None` if there's none.
+    pub fn host(&self) -> Option<&Phase> {
+        let candidate = self.candidate.as_ref().filter(|host| host.works());
+        candidate.or(self.active.as_ref()).map(|host| &host.phase)
+    }
+
+    /// Why there's no host.
+    pub fn problem(&self) -> Option<&str> {
+        self.problem.as_deref().filter(|_| self.active.is_none())
+    }
+
+    pub fn is_ending(&self) -> bool {
+        self.is_ending
+    }
+
+    /// These are about to be deleted. As soon as that's saved, nobody goes back to them any more.
+    pub fn forget(&mut self, versions: &[Version]) {
+        let before = &mut self.state.before;
+        before.retain(|version| !versions.contains(version));
+    }
+
+    /// Back to an earlier version, or to the one before this. The error is for whoever wants it.
+    pub fn go_back(&mut self, id: Uuid, to: Option<&str>, at_once: bool) -> Result<(), String> {
+        if self.has_heard_of(id) {
+            return Ok(());
+        }
+        let is_it = |version: &Version| to.is_none_or(|to| version.name == to);
+        let is_undone = self.state.change.as_ref().filter(|it| is_it(&it.from));
+        let version = match is_undone {
+            Some(_) => None,
+            None => {
+                let version = self.state.before.iter().find(|version| is_it(version));
+                Some(version.cloned().ok_or_else(|| match to {
+                    Some(to) => format!("There's no earlier version with the name \"{to}\"."),
+                    None => "There's no version before this one.".to_owned(),
+                })?)
+            }
+        };
+        // Whoever wants this doesn't want a surprise a moment later.
+        for request in std::mem::take(&mut self.state.waiting) {
+            let problem = "Somebody went back to an earlier version before it was its turn.";
+            let from = self.state.current.clone();
+            self.remember(Outcome {
+                id: request.id,
+                from: from.unwrap_or_else(|| request.to.clone()),
+                to: request.to,
+                problem: Some(problem.into()),
+                was_fine: false,
+                at: self.wall,
+            });
+        }
+        match version {
+            None => self.turn_back("Somebody wanted the old version back.".into()),
+            Some(to) => self.state.waiting.push(Request { id, to, at_once }),
+        }
+        Ok(())
+    }
+
+    pub fn handle(&mut self, input: Input) {
+        match input {
+            Input::Linked {
+                known,
+                phase,
+                is_proven,
+            } => self.linked(known, phase, is_proven),
+            Input::Unlinked(instance) => {
+                let strangers = &mut self.strangers;
+                strangers.retain(|host| !host.is(instance) || host.leaving.is_some());
+                let (now, limits) = (self.now, self.limits.clone());
+                if let Some((role, host)) = self.find(instance) {
+                    host.is_linked = false;
+                    host.quiet_until = now
+                        + match role {
+                            Role::Active => limits.silence,
+                            Role::Candidate => limits.silence_on_probation,
+                        };
+                }
+            }
+            Input::Now(instance, phase) => {
+                let now = self.now;
+                let strangers = self.strangers.iter_mut();
+                let hosts = strangers.chain(&mut self.active).chain(&mut self.candidate);
+                for host in hosts.filter(|host| host.is(instance)) {
+                    host.phase = phase.clone();
+                    host.active = now;
+                }
+            }
+            Input::Pong {
+                instance,
+                number,
+                free,
+                doing,
+            } => {
+                if let Some((_, host)) = self.find(instance) {
+                    host.asked = None;
+                    // However long the answer took to get here, it was free at this time or later.
+                    let free = Duration::from_millis(number).saturating_sub(free);
+                    host.active = host.active.max(free);
+                    host.free = host.free.max(Some(free));
+                    host.doing = doing;
+                }
+            }
+            Input::Proven(instance) => {
+                if let Some((_, host)) = self.find(instance) {
+                    host.is_proven = true;
+                }
+            }
+            Input::Leaving(instance) => {
+                self.is_ending |= self.find(instance).is_some();
+            }
+            Input::Started(instance, process) => {
+                if let Some((role, host)) = self.find(instance) {
+                    host.known.process = Some(process);
+                    self.note(role);
+                }
+            }
+            Input::NotStarted(instance, problem) => {
+                self.gone(
+                    instance,
+                    End::Crashed(format!("It didn't start: {problem}")),
+                );
+            }
+            Input::Exited(instance, end) => self.gone(instance, end),
+            Input::Checked(version, result) => {
+                let change = self.state.change.as_ref();
+                let is_it = change.is_some_and(|change| change.request.to == version);
+                if is_it && self.check == Check::Running {
+                    self.check = Check::Done(result);
+                }
+            }
+            Input::FolderIsFree => self.is_folder_taken = false,
+            Input::Wanted(request) => self.wanted(request),
+            Input::WindowFailed {
+                id,
+                version,
+                problem,
+            } => self.window_failed(id, &version, problem),
+            Input::End => self.is_ending = true,
+        }
+    }
+
+    /// Decides what to do now. The state is saved before that's returned, so it's safe to do. If
+    /// that isn't possible, it does as much as it can without.
+    ///
+    /// `now` is the time in which the supervisor could run, and `wall` is in milliseconds since
+    /// 1970.
+    #[must_use]
+    pub fn advance(
+        &mut self,
+        now: Duration,
+        wall: u64,
+        mut save: impl FnMut(&State) -> Result<(), String>,
+    ) -> Vec<Action> {
+        loop {
+            let mut next = self.clone();
+            let mut actions = next.decide(now, wall);
+            if next.saved.as_ref() != Some(&next.state) {
+                match save(&next.state) {
+                    Ok(()) => next.saved = Some(next.state.clone()),
+                    // Nothing has happened yet that can't be undone, so that's the safe way.
+                    Err(problem) if self.may_call_off() => {
+                        self.turn_back(format!("Kedge couldn't save how far it was: {problem}"));
+                        continue;
+                    }
+                    // It's too late for that. If this supervisor is killed now, the next one only
+                    // knows an earlier stage, and gets to an end from there. Maybe to another one,
+                    // so nobody hears about this one yet.
+                    Err(_) => {
+                        let is_report = |action: &mut Action| matches!(action, Action::Report(..));
+                        next.actions = actions.extract_if(.., is_report).collect();
+                    }
+                }
+            }
+            *self = next;
+            return actions;
+        }
+    }
+
+    /// Going back has to work whatever happens, so that isn't called off.
+    fn may_call_off(&self) -> bool {
+        self.state.change.as_ref().is_some_and(|change| {
+            let is_early = matches!(change.stage, Stage::Checking | Stage::Pausing);
+            is_early && !self.state.before.contains(&change.request.to)
+        })
+    }
+
+    fn decide(&mut self, now: Duration, wall: u64) -> Vec<Action> {
+        (self.now, self.wall) = (now, wall);
+        while self.step() {}
+        self.ping();
+        std::mem::take(&mut self.actions)
+    }
+
+    // What has happened.
+
+    fn find(&mut self, instance: Uuid) -> Option<(Role, &mut Host)> {
+        let active = self.active.iter_mut().map(|host| (Role::Active, host));
+        let candidate = self.candidate.iter_mut();
+        let candidate = candidate.map(|host| (Role::Candidate, host));
+        let mut hosts = active.chain(candidate);
+        hosts.find(|(_, host)| host.is(instance))
+    }
+
+    fn host_mut(&mut self, role: Role) -> &mut Option<Host> {
+        match role {
+            Role::Active => &mut self.active,
+            Role::Candidate => &mut self.candidate,
+        }
+    }
+
+    /// Puts it into the state.
+    fn note(&mut self, role: Role) {
+        let known = self.host_mut(role).as_ref().map(|host| host.known.clone());
+        match role {
+            Role::Active => self.state.active = known,
+            Role::Candidate => self.state.candidate = known,
+        }
+    }
+
+    fn stage(&self) -> Option<Stage> {
+        self.state.change.as_ref().map(|change| change.stage)
+    }
+
+    fn linked(&mut self, known: Known, phase: Phase, is_proven: bool) {
+        let now = self.now;
+        let instance = known.instance;
+        let mut stranger = Host::new(known.clone(), now, Duration::ZERO);
+        let (is_known, host) = match self.find(instance) {
+            Some((_, host)) => (true, host),
+            None => (false, &mut stranger),
+        };
+        host.known.process = known.process;
+        host.is_rumour = false;
+        host.is_fresh = false;
+        host.is_linked = true;
+        host.phase = phase;
+        host.is_proven = is_proven;
+        host.is_trusted = false;
+        host.told = None;
+        host.reported.clear();
+        host.asked = None;
+        host.active = now;
+        self.note(Role::Active);
+        self.note(Role::Candidate);
+        if !is_known {
+            let mut strangers = self.strangers.iter();
+            let before = strangers.position(|host| host.is(instance));
+            let before = before.map(|index| self.strangers.swap_remove(index));
+            stranger.leaving = before.and_then(|host| host.leaving);
+            // If it doesn't work, it waits for a supervisor that isn't there any more.
+            if stranger.leaving.is_some() || !stranger.works() {
+                return self.send_away(stranger);
+            }
+            self.strangers.push(stranger);
+        }
+    }
+
+    fn has_heard_of(&self, id: Uuid) -> bool {
+        let change = self.state.change.iter().map(|change| change.request.id);
+        let waiting = self.state.waiting.iter().map(|request| request.id);
+        let ended = self.state.ended.iter().map(|outcome| outcome.id);
+        change.chain(waiting).chain(ended).any(|it| it == id)
+    }
+
+    fn wanted(&mut self, request: Request) {
+        let change = self.state.change.iter_mut();
+        let known = change
+            .map(|change| &mut change.request)
+            .chain(&mut self.state.waiting);
+        for known in known.filter(|known| known.id == request.id) {
+            known.at_once |= request.at_once;
+        }
+        if !self.has_heard_of(request.id) {
+            self.state.waiting.push(request);
+        }
+    }
+
+    fn window_failed(&mut self, id: Uuid, version: &Version, problem: String) {
+        if let Some(change) = &self.state.change {
+            if change.request.to == *version {
+                self.turn_back(problem);
+            }
+        } else if self.state.current.as_ref() == Some(version) && !self.has_heard_of(id) {
+            // The version is in use already, so this is a change like any other one.
+            if self.go_back(id, None, false).is_ok()
+                && let Some(good) = self.state.before.first().cloned()
+            {
+                self.was_fine(good, version.clone(), problem);
+            }
+        }
+    }
+
+    fn gone(&mut self, instance: Uuid, end: End) {
+        self.strangers.retain(|host| !host.is(instance));
+        let Some((role, _)) = self.find(instance) else {
+            return;
+        };
+        let Some(host) = self.host_mut(role).take() else {
+            return;
+        };
+        self.note(role);
+        if self.is_ending {
+            if role == Role::Candidate
+                && let Some(change) = &mut self.state.change
+            {
+                // It isn't its fault.
+                change.tries = 0;
+            }
+            return;
+        }
+        if role == Role::Active && host.leaving.is_some() {
+            return;
+        }
+        // Whoever was killed can't say why.
+        let end = match host.killed {
+            Some(problem) => End::Crashed(problem),
+            None => end,
+        };
+        match (role, end) {
+            (Role::Candidate, End::InUse) => {
+                self.turn_back("Another host uses Kedge's folder.".into());
+            }
+            (Role::Candidate, End::Fine) => self.turn_back("It ended by itself.".into()),
+            (Role::Candidate, End::Crashed(problem) | End::CantRunHere(problem)) => {
+                self.turn_back(problem);
+            }
+            (Role::Active, End::InUse) => {
+                self.is_folder_taken = true;
+                self.actions.push(Action::WaitForFolder);
+            }
+            (Role::Active, End::Fine) => self.is_ending = true,
+            // Another version would have the same trouble.
+            (Role::Active, End::CantRunHere(problem)) => {
+                self.problem = Some(problem);
+                self.not_before = self.now + self.limits.longest_pause / 4;
+            }
+            (Role::Active, End::Crashed(problem)) => self.failed(problem),
+        }
+    }
+
+    /// The current version has failed. The first restart comes at once, then the pauses grow. If it
+    /// goes on like this, the version before comes back: no probation can find everything.
+    fn failed(&mut self, problem: String) {
+        let now = self.now;
+        self.failures.push_back(now);
+        let failing = self.limits.failing;
+        self.failures.retain(|at| now.saturating_sub(*at) < failing);
+        let count = self.failures.len();
+        let doublings = count.saturating_sub(2).min(10) as u32;
+        let pause = match count {
+            0 | 1 => Duration::ZERO,
+            _ => self.limits.pause * 2_u32.pow(doublings),
+        };
+        self.not_before = now + pause.min(self.limits.longest_pause);
+        self.problem = Some(problem.clone());
+        // During a change, another version is on its way.
+        if count >= self.limits.failures && self.state.change.is_none() {
+            self.revert(&format!(
+                "It failed {count} times in a short time. The last time: {problem}"
+            ));
+        }
+    }
+
+    /// The version before counts again, if there's one. Nothing of this one runs any more, so
+    /// there's no need for a change.
+    fn revert(&mut self, problem: &str) {
+        if self.state.before.is_empty() {
+            return;
+        }
+        let good = self.state.before.remove(0);
+        if let Some(bad) = self.state.current.replace(good.clone()) {
+            self.was_fine(good.clone(), bad, problem.to_owned());
+        }
+        self.state.since = self.wall;
+        self.failures.clear();
+        self.not_before = self.now;
+        self.actions.push(Action::Succeed(good));
+    }
+
+    /// Remembers that a version had to go which had passed its probation.
+    fn was_fine(&mut self, good: Version, bad: Version, problem: String) {
+        let ended = self.state.ended.iter().rev();
+        let mut ended = ended.filter(|outcome| outcome.to == bad && outcome.problem.is_none());
+        // Whoever has brought it hears about it.
+        let id = ended.next().map(|outcome| outcome.id);
+        let outcome = Outcome {
+            id: id.unwrap_or_else(|| self.new_id()),
+            from: good,
+            to: bad,
+            problem: Some(problem),
+            was_fine: true,
+            at: self.wall,
+        };
+        self.remember(outcome);
+    }
+
+    fn remember(&mut self, outcome: Outcome) {
+        self.state.ended.push(outcome);
+        let surplus = self.state.ended.len().saturating_sub(MOST_ENDED);
+        self.state.ended.drain(..surplus);
+    }
+
+    fn new_id(&mut self) -> Uuid {
+        self.count += 1;
+        Uuid::from_u128(self.seed.wrapping_add(self.count))
+    }
+
+    // What to do now.
+
+    /// Does one thing. Returns whether there may be more to do.
+    fn step(&mut self) -> bool {
+        self.look_after_strangers();
+        if self.look_after(Role::Active) || self.look_after(Role::Candidate) {
+            return true;
+        }
+        self.report();
+        if self.is_ending {
+            return self.end();
+        }
+        self.trust();
+        let Some(change) = &self.state.change else {
+            return self.work_alone();
+        };
+        let to = change.request.to.clone();
+        let is_early = matches!(
+            change.stage,
+            Stage::Checking | Stage::Pausing | Stage::Leaving
+        );
+        let candidate = self.candidate.as_ref();
+        let has_begun = |host: &Host| host.works() || host.phase == Phase::TakingOver;
+        if is_early && candidate.is_some_and(has_begun) {
+            // The last supervisor got further than it could save.
+            return self.enter(Stage::TakingOver);
+        }
+        match change.stage {
+            Stage::Checking => self.check(to),
+            Stage::Pausing => self.pause(),
+            Stage::Leaving => match &self.active {
+                None => self.enter(Stage::TakingOver),
+                Some(_) => self.let_go(Role::Active),
+            },
+            Stage::TakingOver => self.take_over(to),
+            Stage::Probation => self.watch(),
+            Stage::GoingBack => match &self.candidate {
+                None => self.finish(),
+                Some(_) => self.let_go(Role::Candidate),
+            },
+        }
+    }
+
+    fn send_away(&mut self, mut stranger: Host) {
+        let end = Action::Tell(stranger.known.instance, Order::End);
+        self.actions.push(end);
+        stranger.leaving.get_or_insert(self.now);
+        self.strangers.push(stranger);
+    }
+
+    fn look_after_strangers(&mut self) {
+        let end = self.now.saturating_sub(self.limits.leave);
+        for host in &mut self.strangers {
+            let is_late = host.leaving.is_some_and(|since| since < end);
+            if is_late && host.killed.is_none() {
+                host.killed = Some("It didn't end in time.".into());
+                self.actions.push(Action::Kill(host.known.instance));
+            }
+        }
+    }
+
+    /// Kills a host if something is wrong with it.
+    fn look_after(&mut self, role: Role) -> bool {
+        let is_watched = role == Role::Candidate && self.stage() == Some(Stage::Probation);
+        let (now, limits) = (self.now, self.limits.clone());
+        let Some(host) = self.host_mut(role) else {
+            return false;
+        };
+        if host.killed.is_some() {
+            return false;
+        }
+        if host.is_rumour && now > host.quiet_until {
+            *self.host_mut(role) = None;
+            self.note(role);
+            return true;
+        }
+        if host.leaving.is_some() {
+            return self.let_go(role);
+        }
+        let silence = match is_watched {
+            true => limits.silence_on_probation,
+            false => limits.silence,
+        };
+        let stuck_after = match host.phase {
+            Phase::Starting => limits.start,
+            Phase::TakingOver => limits.step,
+            // The answers only come from time to time.
+            _ if host.works() => silence + PING_EVERY,
+            _ => Duration::MAX,
+        };
+        let problem = if let Phase::Failed(problem) = &host.phase {
+            problem.clone()
+        } else if !host.is_linked {
+            if now <= host.quiet_until {
+                return false;
+            }
+            match host.phase {
+                Phase::Starting => "It didn't get going.".into(),
+                _ => "It doesn't answer any more.".into(),
+            }
+        } else if host.asked.is_some_and(|asked| now > asked + silence) {
+            "It doesn't answer any more.".into()
+        } else if now > host.active.saturating_add(stuck_after) {
+            match &host.doing {
+                Some(doing) => format!("It got stuck while {doing}."),
+                None => "It got stuck.".into(),
+            }
+        } else {
+            return false;
+        };
+        host.killed = Some(problem);
+        let kill = Action::Kill(host.known.instance);
+        self.actions.push(kill);
+        true
+    }
+
+    /// Asks a host to end, if it can still hear that. If it takes too long, it's killed.
+    fn let_go(&mut self, role: Role) -> bool {
+        let (now, limit) = (self.now, self.limits.leave);
+        let Some(host) = self.host_mut(role) else {
+            return false;
+        };
+        if host.killed.is_some() || host.is_rumour {
+            return false;
+        }
+        let since = *host.leaving.get_or_insert(now);
+        // Without a connection, it may be on its way out already.
+        let has_time = now <= since + limit && (host.is_linked || now <= host.quiet_until);
+        if has_time && !host.is_fresh {
+            self.tell(role, Order::End);
+            return false;
+        }
+        host.killed = Some("It didn't end in time.".into());
+        let kill = Action::Kill(host.known.instance);
+        self.actions.push(kill);
+        true
+    }
+
+    fn end(&mut self) -> bool {
+        if self.let_go(Role::Active) || self.let_go(Role::Candidate) {
+            return true;
+        }
+        let is_there = |host: &mut Host| host.leaving.is_none();
+        let strangers = self.strangers.extract_if(.., is_there).collect::<Vec<_>>();
+        for stranger in strangers {
+            self.send_away(stranger);
+        }
+        let hosts = self.active.iter().chain(&self.candidate);
+        if hosts.chain(&self.strangers).next().is_none() && !self.has_ended {
+            self.has_ended = true;
+            self.actions.push(Action::Exit);
+        }
+        false
+    }
+
+    /// Says something once over each connection.
+    fn tell(&mut self, role: Role, order: Order) {
+        if let Some(host) = self.host_mut(role)
+            && host.is_linked
+            && host.told.as_ref() != Some(&order)
+        {
+            host.told = Some(order.clone());
+            let tell = Action::Tell(host.known.instance, order);
+            self.actions.push(tell);
+        }
+    }
+
+    /// Tells the host that works how the last changes have ended.
+    fn report(&mut self) {
+        for host in self.active.iter_mut().chain(&mut self.candidate) {
+            if !host.is_linked || !host.works() {
+                continue;
+            }
+            for outcome in &self.state.ended {
+                if !host.reported.contains(outcome) {
+                    host.reported.push(outcome.clone());
+                    let report = Action::Report(host.known.instance, outcome.clone());
+                    self.actions.push(report);
+                }
+            }
+        }
+    }
+
+    /// Says it to the host of the version that counts.
+    fn trust(&mut self) {
+        let current = self.state.current.as_ref();
+        if let Some(host) = &mut self.active
+            && host.is_linked
+            && !host.is_trusted
+            && current == Some(&host.known.version)
+        {
+            host.is_trusted = true;
+            self.actions.push(Action::Trust(host.known.instance));
+        }
+    }
+
+    /// Without a change.
+    fn work_alone(&mut self) -> bool {
+        if self.active.is_none() {
+            // If nothing works, another version is most welcome.
+            return self.start_current() || self.take_request();
+        }
+        if self.go_on() {
+            return self.take_request();
+        }
+        false
+    }
+
+    /// Lets the old host go on, if it was asked to pause before. Returns whether it works.
+    fn go_on(&mut self) -> bool {
+        let Some(host) = &mut self.active else {
+            return false;
+        };
+        // Whoever was told to end can't take that back.
+        if !host.is_linked || !host.works() || host.leaving.is_some() {
+            return false;
+        }
+        self.problem = None;
+        if host.phase == Phase::Serving && host.told != Some(Order::Pause) {
+            return true;
+        }
+        // It answers with its phase. Until then, it might still say that it has paused.
+        host.phase = Phase::Pausing;
+        self.tell(Role::Active, Order::GoOn);
+        false
+    }
+
+    fn take_request(&mut self) -> bool {
+        if self.state.waiting.is_empty() {
+            return false;
+        }
+        let Some(from) = self.state.current.clone() else {
+            return false;
+        };
+        let request = self.state.waiting.remove(0);
+        if request.to == from {
+            self.remember(Outcome {
+                id: request.id,
+                from: from.clone(),
+                to: from,
+                problem: None,
+                was_fine: false,
+                at: self.wall,
+            });
+            return true;
+        }
+        self.state.change = Some(Change {
+            request,
+            from,
+            stage: Stage::Checking,
+            problem: None,
+            tries: 0,
+        });
+        self.enter(Stage::Checking)
+    }
+
+    fn start_current(&mut self) -> bool {
+        if self.adopt(Role::Active) {
+            return true;
+        }
+        if self.now < self.not_before || self.is_folder_taken {
+            return false;
+        }
+        let Some(version) = self.state.current.clone() else {
+            return false;
+        };
+        self.start(Role::Active, version, false);
+        true
+    }
+
+    fn start(&mut self, role: Role, version: Version, is_standby: bool) {
+        let known = Known {
+            instance: self.new_id(),
+            version: version.clone(),
+            process: None,
+        };
+        let patience = match role {
+            Role::Active => self.limits.start,
+            // The stage has a limit of its own.
+            Role::Candidate => self.limits.check + self.limits.take_over,
+        };
+        self.actions.push(Action::Start {
+            instance: known.instance,
+            version,
+            is_standby,
+        });
+        let mut host = Host::new(known, self.now, patience);
+        host.is_fresh = true;
+        *self.host_mut(role) = Some(host);
+        self.note(role);
+    }
+
+    /// Takes in a host that works, although the state doesn't know it. That only happens if the
+    /// last state is lost.
+    fn adopt(&mut self, role: Role) -> bool {
+        let wanted = match (role, &self.state.change) {
+            (Role::Candidate, Some(change)) => Some(change.request.to.clone()),
+            _ => self.state.current.clone(),
+        };
+        let is_guess = self.is_guess && self.state.change.is_none();
+        let is_there = |host: &mut Host| host.leaving.is_none();
+        let strangers = self.strangers.extract_if(.., is_there).collect::<Vec<_>>();
+        for mut host in strangers {
+            let version = host.known.version.clone();
+            let is_taken = self.host_mut(role).is_some();
+            if is_taken || !host.works() || !(is_guess || wanted.as_ref() == Some(&version)) {
+                self.send_away(host);
+                continue;
+            }
+            self.is_folder_taken = false;
+            self.is_guess = false;
+            if wanted.as_ref() != Some(&version) {
+                // What works counts more than a guess.
+                self.state.before.retain(|before| *before != version);
+                let guess = self.state.current.replace(version);
+                self.state.before.splice(0..0, guess);
+            }
+            host.quiet_until = self.now + self.limits.silence;
+            *self.host_mut(role) = Some(host);
+            self.note(role);
+        }
+        self.host_mut(role).is_some()
+    }
+    // The stages of a change.
+
+    /// Goes on to the next one.
+    fn enter(&mut self, stage: Stage) -> bool {
+        if let Some(change) = &mut self.state.change {
+            change.stage = stage;
+        }
+        self.since = self.now;
+        self.check = Check::NotYet;
+        true
+    }
+
+    /// Every failure leads back in the same way, whatever has failed.
+    fn turn_back(&mut self, problem: String) {
+        if let Some(change) = &mut self.state.change
+            && change.stage != Stage::GoingBack
+        {
+            change.problem = Some(problem);
+            self.enter(Stage::GoingBack);
+        }
+    }
+
+    fn is_late(&self, limit: Duration) -> bool {
+        self.now > self.since + limit
+    }
+
+    fn check(&mut self, to: Version) -> bool {
+        // The old version works on, and starts again if it crashes.
+        if self.active.is_none() && self.start_current() {
+            return true;
+        }
+        self.go_on();
+        if self.is_late(self.limits.check) {
+            self.turn_back("It didn't get ready in time.".into());
+            return true;
+        }
+        match self.check.clone() {
+            Check::NotYet => {
+                self.check = Check::Running;
+                self.actions.push(Action::Check(to));
+                false
+            }
+            Check::Running => false,
+            Check::Done(Err(problem)) => {
+                self.turn_back(problem);
+                true
+            }
+            Check::Done(Ok(())) => match &self.candidate {
+                None => {
+                    self.start(Role::Candidate, to, true);
+                    true
+                }
+                Some(host) => host.is_ready() && self.enter(Stage::Pausing),
+            },
+        }
+    }
+
+    fn pause(&mut self) -> bool {
+        let Some(candidate) = &self.candidate else {
+            // It was gone when this supervisor came, so there's nothing to pause for yet.
+            return self.enter(Stage::Checking);
+        };
+        if !candidate.is_ready() {
+            return false;
+        }
+        let is_urgent = self.state.change.as_ref();
+        let is_urgent = is_urgent.is_some_and(|change| change.request.at_once);
+        match &self.active {
+            // It has crashed, and its commands are gone with it.
+            None => self.enter(Stage::TakingOver),
+            Some(host) if host.phase == Phase::Paused || is_urgent => self.enter(Stage::Leaving),
+            Some(host) if host.works() => {
+                self.tell(Role::Active, Order::Pause);
+                false
+            }
+            Some(_) => false,
+        }
+    }
+
+    fn take_over(&mut self, to: Version) -> bool {
+        let Some(host) = &self.candidate else {
+            // It's gone, and nobody was there to see why.
+            return self.notice_return() || self.adopt(Role::Candidate) || self.try_again(to);
+        };
+        if host.works() {
+            return self.enter(Stage::Probation);
+        }
+        if self.is_late(self.limits.take_over) {
+            self.turn_back("It didn't take over in time.".into());
+            return true;
+        }
+        if host.is_ready() {
+            self.tell(Role::Candidate, Order::TakeOver);
+        }
+        false
+    }
+
+    /// If the old host works, the last supervisor has gone back already, but couldn't save that.
+    fn notice_return(&mut self) -> bool {
+        let change = self.state.change.as_ref();
+        let is_back = change.is_some_and(|change| {
+            let mut hosts = self.strangers.iter().filter(|host| host.works());
+            hosts.any(|host| host.leaving.is_none() && host.known.version == change.from)
+        });
+        if is_back {
+            self.turn_back("It has failed, and Kedge couldn't save why.".into());
+        }
+        is_back
+    }
+
+    fn try_again(&mut self, to: Version) -> bool {
+        let tries = self.limits.tries;
+        let Some(change) = &mut self.state.change else {
+            return false;
+        };
+        change.tries += 1;
+        if change.tries >= tries {
+            self.turn_back("It was gone again and again, and nobody saw why.".into());
+            return true;
+        }
+        self.start(Role::Candidate, to, true);
+        self.enter(Stage::TakingOver)
+    }
+
+    fn watch(&mut self) -> bool {
+        let Some(host) = &self.candidate else {
+            return self.enter(Stage::TakingOver);
+        };
+        // Time alone isn't enough. If it hasn't been free since then, it may be stuck.
+        let enough = Some(self.since + self.limits.probation);
+        let is_fine = host.is_linked && host.free > enough;
+        if is_fine && (host.is_proven || self.is_late(self.limits.proof)) {
+            return self.finish();
+        }
+        false
+    }
+
+    fn finish(&mut self) -> bool {
+        let Some(change) = self.state.change.take() else {
+            return false;
+        };
+        let (from, to) = (change.from, change.request.to);
+        self.remember(Outcome {
+            id: change.request.id,
+            from: from.clone(),
+            to: to.clone(),
+            problem: change.problem.clone(),
+            was_fine: false,
+            at: self.wall,
+        });
+        if change.problem.is_none() {
+            self.state.before.retain(|version| *version != to);
+            self.state.before.insert(0, from);
+            self.state.before.truncate(MOST_BEFORE);
+            self.state.current = Some(to.clone());
+            self.state.since = self.wall;
+            self.active = self.candidate.take();
+            self.note(Role::Active);
+            self.note(Role::Candidate);
+            self.failures.clear();
+            self.actions.push(Action::Succeed(to));
+        }
+        self.actions.push(Action::TidyUp);
+        true
+    }
+
+    fn ping(&mut self) {
+        if self.now < self.next_ping {
+            return;
+        }
+        self.next_ping = self.now + PING_EVERY;
+        let now = self.now;
+        let hosts = self.active.iter_mut().chain(&mut self.candidate);
+        for host in hosts.filter(|host| host.is_linked && host.killed.is_none()) {
+            host.asked.get_or_insert(now);
+            let number = now.as_millis() as u64;
+            self.actions.push(Action::Ping(host.known.instance, number));
+        }
+    }
+}
