@@ -764,7 +764,11 @@ impl Open {
     /// Whoever hears of a change may ask for the list at once, and has to find it there.
     fn update_list(&self) -> SessionSummary {
         let activity = self.chat.activity.clone();
-        let summary = summary::summary(self.agent.info(), &self.marks, activity);
+        let mut summary = summary::summary(self.agent.info(), &self.marks, activity);
+        for chat in summary.chats.iter_mut().flatten() {
+            // The marks only follow at the end of the step.
+            chat.status = Some(self.chat.status);
+        }
         self.host.sessions.remember(self.id, summary.clone());
         summary
     }

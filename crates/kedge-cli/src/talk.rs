@@ -238,11 +238,17 @@ impl Chatting {
         }
     }
 
+    /// Shows a line that isn't about the chat.
+    fn note(&mut self, line: &str) {
+        self.progress.other_output_was_shown();
+        self.console.note(line);
+    }
+
     fn notice(&mut self, event: &Event) {
         match event {
-            Event::Lost => self.console.note("The connection to the host is lost."),
-            Event::NoHost(problem) => self.console.note(&format!("! {problem}")),
-            Event::Connected { restarted, .. } => self.console.note(match restarted {
+            Event::Lost => self.note("The connection to the host is lost."),
+            Event::NoHost(problem) => self.note(&format!("! {problem}")),
+            Event::Connected { restarted, .. } => self.note(match restarted {
                 true => "The host was restarted.",
                 false => "Connected again.",
             }),
@@ -251,12 +257,11 @@ impl Chatting {
             {
                 if !self.is_gone {
                     self.is_gone = true;
-                    self.console
-                        .note("This session was deleted. /open or /new shows another one.");
+                    self.note("This session was deleted. /open or /new shows another one.");
                 }
             }
             Event::Unavailable { channel, problem } if *channel == self.talk.chat => {
-                self.console.note(&format!("! {problem}"));
+                self.note(&format!("! {problem}"));
             }
             Event::SessionChanged { session, changes } if *session != self.talk.session => {
                 let Some(status) = changes.status else { return };
@@ -265,8 +270,7 @@ impl Chatting {
                 if asks(status) && !asks(before) {
                     let id = Talk::new(session).id().to_owned();
                     let id = work::short_id(&id);
-                    self.console
-                        .note(&format!("Session {id} asks for your approval."));
+                    self.note(&format!("Session {id} asks for your approval."));
                 }
             }
             _ => {}
@@ -280,7 +284,7 @@ impl Chatting {
             .is_ok_and(|it| it.active_turn.is_some());
         if is_working {
             if let Err(problem) = work::stop(&mut self.link, &self.talk).await {
-                self.console.note(&format!("! {problem}"));
+                self.note(&format!("! {problem}"));
             }
             return Flow::GoOn;
         }
@@ -289,7 +293,7 @@ impl Chatting {
         if is_second {
             return Flow::Quit;
         }
-        self.console.note("Press Ctrl+C again to leave.");
+        self.note("Press Ctrl+C again to leave.");
         Flow::GoOn
     }
 
@@ -299,6 +303,7 @@ impl Chatting {
         if line.is_empty() {
             return Ok(Flow::GoOn);
         }
+        self.progress.other_output_was_shown();
         let (link, talk) = (&mut self.link, &self.talk);
         let Some(command) = line.strip_prefix('/') else {
             if let Some(question) = question(link.chat(talk)?) {

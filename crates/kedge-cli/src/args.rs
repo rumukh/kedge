@@ -4,6 +4,22 @@ use std::path::PathBuf;
 
 use clap::{CommandFactory, Parser, Subcommand};
 
+/// The help for a session argument, with optional text in front of it.
+macro_rules! session_help {
+    ($($before:literal)*) => {
+        concat!(
+            $($before,)*
+            "A session: its ID, a part of its ID or of its title that no other session has, or `last`."
+        )
+    };
+}
+
+/// What a command gets to name a session.
+const SESSION_HELP: &str = session_help!();
+
+/// What a command gets to name a waiting prompt.
+const WAITING_HELP: &str = "A waiting prompt: its number in the list, or a part of its ID that no other waiting prompt has.";
+
 /// Works with Kedge's agents from a terminal. Without a command, it opens the latest session of
 /// this folder and lets you talk to its agent.
 ///
@@ -68,9 +84,13 @@ pub enum Command {
         prompt: Vec<String>,
     },
     /// Open a session and talk to its agent.
-    Open { session: String },
+    Open {
+        #[arg(help = SESSION_HELP)]
+        session: String,
+    },
     /// Send a prompt and print the answer.
     Prompt {
+        #[arg(help = SESSION_HELP)]
         session: String,
         /// Steer the running agent: it gets the prompt at its next step. Otherwise the prompt
         /// waits until the agent is done.
@@ -84,6 +104,7 @@ pub enum Command {
     },
     /// Wait until the agent is done, and print what it says from now on.
     Wait {
+        #[arg(help = SESSION_HELP)]
         session: String,
         /// Only wait for this prompt.
         prompt: Option<String>,
@@ -93,24 +114,31 @@ pub enum Command {
     },
     /// Show the latest turns of a session.
     Show {
+        #[arg(help = SESSION_HELP)]
         session: String,
         /// How many turns to show.
         #[arg(short = 'n', long, default_value_t = 3)]
         turns: usize,
+        /// Show every turn.
         #[arg(short, long, conflicts_with = "turns")]
         all: bool,
     },
     /// Print everything a call has returned.
     Output {
+        #[arg(help = SESSION_HELP)]
         session: String,
         /// The ID of the call, or its end. See `kedge show --json`. Without it, the last call.
         call: Option<String>,
     },
     /// Show everything about the call that the agent asks for.
-    Question { session: String },
+    Question {
+        #[arg(help = SESSION_HELP)]
+        session: String,
+    },
     /// Approve this call.
     #[command(visible_alias = "allow")]
     Approve {
+        #[arg(help = SESSION_HELP)]
         session: String,
         /// The ID of the call, or its last 8 characters. `kedge question` shows it. In a terminal,
         /// you can leave it out: then you see the question and can answer it.
@@ -119,6 +147,7 @@ pub enum Command {
     },
     /// Don't approve it. The agent goes on without it.
     Deny {
+        #[arg(help = SESSION_HELP)]
         session: String,
         /// Only refuse this call, and not another one that the agent asks for by now.
         #[arg(short, long)]
@@ -127,11 +156,18 @@ pub enum Command {
         reason: Vec<String>,
     },
     /// Stop the agent. Waiting prompts stay.
-    Stop { session: String },
+    Stop {
+        #[arg(help = SESSION_HELP)]
+        session: String,
+    },
     /// Go on with a turn that has failed.
-    Resume { session: String },
+    Resume {
+        #[arg(help = SESSION_HELP)]
+        session: String,
+    },
     /// Show the waiting prompts, or change them.
     Queue {
+        #[arg(help = SESSION_HELP)]
         session: String,
         #[command(subcommand)]
         change: Option<QueueChange>,
@@ -141,13 +177,14 @@ pub enum Command {
     Model {
         /// The model, and maybe how hard it thinks: `name` or `name:level`.
         model: Option<String>,
-        /// For this session. Otherwise it's for new ones.
-        #[arg(short, long)]
+        #[arg(short, long, help = session_help!("For this session. Otherwise it's for new ones. "))]
         session: Option<String>,
     },
     /// Give a session another title.
     Rename {
+        #[arg(help = SESSION_HELP)]
         session: String,
+        /// The new title. Its words can be given one by one, without quotes.
         #[arg(required = true)]
         title: Vec<String>,
     },
@@ -155,6 +192,7 @@ pub enum Command {
     #[command(visible_alias = "rm")]
     Delete {
         #[arg(required = true)]
+        #[arg(help = SESSION_HELP)]
         sessions: Vec<String>,
     },
     /// Sign in to GitHub Copilot, to use its models. If another program such as the GitHub CLI
@@ -174,7 +212,10 @@ pub enum Command {
         folder: Option<PathBuf>,
     },
     /// Take that back.
-    Untrust { folder: Option<PathBuf> },
+    Untrust {
+        /// The current folder if you leave it out.
+        folder: Option<PathBuf>,
+    },
     /// Show how the host is doing.
     Status,
     /// End the host. Commands that are running are stopped, and the agents go on when it starts
@@ -185,12 +226,18 @@ pub enum Command {
 #[derive(Clone, Debug, Subcommand)]
 pub enum QueueChange {
     /// Start a waiting prompt now. Needed after the agent was stopped or has failed.
-    Start { prompt: String },
+    Start {
+        #[arg(help = WAITING_HELP)]
+        prompt: String,
+    },
     /// Take a prompt back.
-    Remove { prompt: String },
+    Remove {
+        #[arg(help = WAITING_HELP)]
+        prompt: String,
+    },
     /// Put these first, in this order.
     Order {
-        #[arg(required = true)]
+        #[arg(required = true, help = WAITING_HELP)]
         prompts: Vec<String>,
     },
 }
@@ -220,5 +267,31 @@ mod tests {
     #[test]
     fn the_arguments_make_sense() {
         Arguments::command().debug_assert();
+    }
+
+    #[test]
+    fn the_program_and_every_command_and_argument_have_a_description() {
+        let root = Arguments::command();
+        assert!(
+            root.get_long_about().is_some(),
+            "the program has no introduction"
+        );
+        let mut missing = Vec::new();
+        check_described(&root, "kedge", &mut missing);
+        assert!(missing.is_empty(), "no description for: {missing:?}");
+    }
+
+    fn check_described(command: &clap::Command, path: &str, missing: &mut Vec<String>) {
+        if command.get_about().is_none() && command.get_long_about().is_none() {
+            missing.push(path.to_owned());
+        }
+        for argument in command.get_arguments().filter(|it| !it.is_hide_set()) {
+            if argument.get_help().is_none() && argument.get_long_help().is_none() {
+                missing.push(format!("{path} {}", argument.get_id()));
+            }
+        }
+        for sub in command.get_subcommands().filter(|it| !it.is_hide_set()) {
+            check_described(sub, &format!("{path} {}", sub.get_name()), missing);
+        }
     }
 }

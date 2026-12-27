@@ -2,6 +2,7 @@
 
 use std::{
     borrow::Cow,
+    env,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -18,9 +19,11 @@ use serde_json::{Value, json};
 use crate::{
     arguments, blocking, call_check,
     diff::Diff,
-    failure, files, paths,
+    failure, files,
+    irreversible::{Found, Language, Situation, may_change},
+    paths,
     text::{self, Encoding},
-    trust::CurrentSettings,
+    trust::{CurrentSettings, OWN, OwnSettings, UNTRUSTED},
 };
 
 pub struct Edit {
@@ -215,8 +218,30 @@ fn check(
 ) -> Result<CallCheck, String> {
     let path = target(path, place)?;
     let title = format!("{action} {}", name(&path, place));
-    let why_ask = own_settings.get().why_ask(&path, place);
+    let why_ask = why_ask(&path, place, &own_settings.get());
     Ok(call_check(&title, false, why_ask.as_deref()))
+}
+
+/// Why the user has to approve a change to a file. `target` is where the path really leads.
+fn why_ask(target: &Path, place: &Workplace, own_settings: &OwnSettings) -> Option<String> {
+    if own_settings.contain(target) {
+        return Some(OWN.into());
+    }
+    if !place.trusted {
+        return Some(UNTRUSTED.into());
+    }
+    let project = paths::real(&place.folder).unwrap_or_else(|_| place.folder.clone());
+    let situation = Situation {
+        project: &project,
+        variable: &|name| env::var(name).ok(),
+        own_settings,
+        look: &Found::at,
+        // Only commands need these two.
+        language: Language::Bash,
+        folder: &project,
+    };
+    (!may_change(target, &situation))
+        .then(|| format!("{} is outside the project.", target.display()))
 }
 
 /// The file that a path leads to.
@@ -680,8 +705,9 @@ mod tests {
         }
     }
 
+    /// Which files outside of the project are safe is tested with the commands that change them.
     #[test]
-    fn changes_outside_need_approval() {
+    fn some_changes_need_approval() {
         let session = Session::new();
         let outside = session.scratch().join("a");
         let settings = session.folder().join("settings");
@@ -698,27 +724,37 @@ mod tests {
             let write = write.check(&arguments, place).unwrap();
             assert!(!edit.read_only && !write.read_only);
             assert_eq!(edit.needs_approval, write.needs_approval);
-            assert!(edit.title.starts_with("Edit ") && write.title.starts_with("Create "));
+            assert!(edit.title.starts_with("Edit "));
             edit.needs_approval
         };
-        for path in ["new", "new/deeper", "./x/../y", "settings/other.json"] {
-            assert_eq!(ask(path, &place), None, "{path}");
-        }
-        for path in [
+        let safe = [
+            "new",
+            "settings/other.json",
             "../a",
-            "x/../../a",
             outside.to_str().unwrap(),
             "way out/a",
             "~/kedge-test",
-        ] {
-            let reason = ask(path, &place).unwrap();
-            assert!(reason.contains("outside"), "{path}: {reason}");
+        ];
+        for path in safe {
+            assert_eq!(ask(path, &place), None, "{path}");
         }
+        // Nothing here ever changes this one. It's old, unless the whole system is from today.
+        let system = if cfg!(windows) {
+            env::var("SystemRoot").unwrap() + r"\win.ini"
+        } else {
+            "/bin/sh".into()
+        };
+        let reason = ask(&system, &place).unwrap_or_default();
+        let is_old = !Found::at(Path::new(&system)).is_recent;
+        assert_eq!(reason.contains("outside the project"), is_old, "{reason}");
         let own = |place: &Workplace| ask("settings/trust.json", place).unwrap();
         assert!(own(&place).contains("Kedge's own"));
 
         place.trusted = false;
-        assert!(ask("new", &place).unwrap().contains("isn't trusted"));
+        for path in safe {
+            let reason = ask(path, &place).unwrap();
+            assert!(reason.contains("isn't trusted"), "{path}: {reason}");
+        }
         assert!(own(&place).contains("Kedge's own"));
     }
 }

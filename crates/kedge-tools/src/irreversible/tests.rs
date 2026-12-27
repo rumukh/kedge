@@ -6,7 +6,7 @@ use std::{
     sync::OnceLock,
 };
 
-use super::{Found, Kind, Language, Situation, why_ask};
+use super::{Found, Kind, Language, Situation, may_change, why_ask};
 use crate::trust::OwnSettings;
 
 /// The user's home folder. The project is in it.
@@ -28,6 +28,10 @@ fn ask(language: Language, command: &str) -> Option<String> {
 }
 
 fn ask_where(look: &Look, language: Language, command: &str) -> Option<String> {
+    with_situation(look, language, |situation| why_ask(command, situation))
+}
+
+fn with_situation<T>(look: &Look, language: Language, action: impl FnOnce(&Situation) -> T) -> T {
     let home = Path::new(HOME);
     let variable = |name: &str| match name {
         "HOME" if cfg!(windows) => None,
@@ -36,24 +40,49 @@ fn ask_where(look: &Look, language: Language, command: &str) -> Option<String> {
         "FROM_OUTSIDE" => Some("a b".to_owned()),
         _ => None,
     };
-    why_ask(
-        command,
-        &Situation {
-            language,
-            project: &home.join("project"),
-            folder: &home.join("project"),
-            variable: &variable,
-            own_settings: OWN_SETTINGS.get_or_init(|| {
-                let copilot = home.join(".copilot");
-                OwnSettings::new(vec![
-                    home.join(".kedge").join("permissions.json"),
-                    copilot.join("copilot-instructions.md"),
-                    copilot.join("skills"),
-                ])
-            }),
-            look,
-        },
-    )
+    action(&Situation {
+        language,
+        project: &home.join("project"),
+        folder: &home.join("project"),
+        variable: &variable,
+        own_settings: OWN_SETTINGS.get_or_init(|| {
+            let copilot = home.join(".copilot");
+            OwnSettings::new(vec![
+                home.join(".kedge").join("permissions.json"),
+                copilot.join("copilot-instructions.md"),
+                copilot.join("skills"),
+            ])
+        }),
+        look,
+    })
+}
+
+/// `edit` and `write` go by the same rule as commands.
+#[test]
+fn changing_a_file_is_like_a_command_that_does() {
+    let temporary = Path::new(TEMPORARY).join("a.txt");
+    for (file, is_safe) in [
+        ("project/a.txt", true),
+        ("other/a.txt", false),
+        ("other/new.txt", true),
+        ("other/today.txt", true),
+        (temporary.to_str().unwrap(), true),
+        (".kedge/permissions.json", false),
+        (".copilot/skills/new/SKILL.md", false),
+    ] {
+        let path = Path::new(HOME).join(file);
+        let may = with_situation(&everything_exists, Language::Bash, |it| {
+            may_change(&path, it)
+        });
+        assert_eq!(may, is_safe, "{file}");
+        for (language, command) in [
+            (Language::Bash, "echo a >"),
+            (Language::PowerShell, "Set-Content"),
+        ] {
+            let command = format!("{command} '{}'", path.display());
+            assert_eq!(ask(language, &command).is_none(), is_safe, "{command}");
+        }
+    }
 }
 
 type Look = dyn Fn(&Path) -> Found;
@@ -1207,6 +1236,64 @@ fn deleting_elsewhere() {
         irm http://localhost:3000/x -Method Delete
         net use x: /delete
         $env:RAILS_ENV = 'test'; rails db:drop
+        ",
+    );
+}
+
+/// Whoever adds a command to `kedge` that only the user should run has to add it here.
+#[test]
+fn deciding_for_the_user() {
+    let commands = r#"
+        kedge trust                                             ## `kedge trust` lets agents do more without asking.
+        kedge --json trust ~/other                              ## lets agents do more
+        ./target/release/kedge trust .                          ## `kedge trust` lets
+        kedge approve last --call 12345678                      ## `kedge approve` lets
+        kedge allow last                                        ## lets agents do more
+        kedge new -y "Fix it"                                   ## `kedge new -y` lets
+        kedge new -f ../other --yes "Fix it"                    ## lets agents do more
+        kedge prompt last "Go on" -y                            ## lets agents do more
+        kedge wait last --yes                                   ## lets agents do more
+        cargo run -p kedge-cli -- trust .                       ## `kedge trust` lets
+        cargo run -q --release --package=kedge-cli trust .      ## `kedge trust` lets
+        cd crates/kedge-cli; cargo run -- wait last -y          ## `kedge wait -y` lets
+        echo y | kedge open last                                ## lets agents do more
+        echo /trust | kedge                                     ## `kedge /trust` lets
+        echo /delete | cargo run --bin kedge                    ## deletes sessions
+        kedge sign-in --plain-text                              ## changes the account
+        kedge sign-out                                          ## changes the account
+        kedge delete old                                        ## `kedge delete` deletes sessions with everything in them.
+        kedge rm old older                                      ## deletes sessions
+        kedge stop-host                                         ## stops what all agents are doing
+    "#;
+    let harmless = r#"
+        kedge; kedge list; kedge status; kedge --help; kedge trust --help
+        kedge untrust .; kedge deny last no; kedge stop last; kedge model x
+        kedge new "Fix it"; kedge prompt last --steer "yes, trust me"; kedge wait last
+        echo "Fix it" | kedge prompt last -; echo "Fix it, yes" | kedge open last
+        cargo run -p kedge-cli -- list; cargo test -p kedge-cli trust; cargo run
+        cargo run -p other -- trust x; cargo run -- trust x
+        git commit -m "kedge trust asks"
+    "#;
+    for language in [Language::Bash, Language::PowerShell] {
+        must_ask(language, commands);
+        must_not_ask(language, harmless);
+    }
+    must_ask(
+        Language::Bash,
+        r"
+        KEDGE_AGENT= kedge trust .                              ## lets agents do more
+        env -u KEDGE_AGENT kedge trust .                        ## lets agents do more
+        printf 'y\n/wait\n' | kedge open last                   ## lets agents do more
+        kedge open last <<'E'⏎/queue x⏎/trust⏎E               ## lets agents do more
+        ",
+    );
+    must_ask(
+        Language::PowerShell,
+        r"
+        $env:KEDGE_AGENT = ''; kedge trust .                    ## lets agents do more
+        & C:\x\kedge.exe trust .                                ## lets agents do more
+        Start-Process kedge -ArgumentList 'trust', '.' -Wait    ## lets agents do more
+        '/wait', 'y' | kedge open last                          ## lets agents do more
         ",
     );
 }

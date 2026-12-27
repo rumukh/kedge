@@ -380,6 +380,58 @@ fn from_project(name: &str, arguments: &[String]) -> Option<Vec<String>> {
     }
 }
 
+/// Whoever develops Kedge also starts it with `cargo run -p kedge-cli -- trust`. What other programs
+/// of a project do, only they know.
+pub fn kedge_from_cargo(arguments: &[String], folder: &str) -> Option<Vec<String>> {
+    const VALUES: &str = "-p --package --bin --example -F --features -j --jobs --profile --target \
+         --target-dir --manifest-path --message-format --color --config -Z -C";
+    let last = |path: &str, at: usize| -> Option<String> {
+        let mut parts = path.rsplit(['/', '\\']).filter(|part| !part.is_empty());
+        parts.nth(at).map(Into::into)
+    };
+    let mut names = Vec::new();
+    let mut is_run = false;
+    let mut rest = arguments;
+    while let [first, others @ ..] = rest {
+        rest = others;
+        if first == "--" {
+            break;
+        } else if first.starts_with('+') {
+            continue;
+        } else if !is_option(first) {
+            if is_run {
+                rest = &arguments[arguments.len() - others.len() - 1..];
+                break;
+            }
+            is_run = ["run", "r"].contains(&first.as_str());
+            if !is_run {
+                return None;
+            }
+            continue;
+        }
+        let (option, value) = match first.split_once('=') {
+            Some((option, value)) => (option, value),
+            None if VALUES.split_whitespace().any(|it| it == first) => {
+                let (value, others) = others.split_first()?;
+                rest = others;
+                (first.as_str(), value.as_str())
+            }
+            None => continue,
+        };
+        match option {
+            "-p" | "--package" | "--bin" => names.push(value.to_owned()),
+            "-C" => names.extend(last(value, 0)),
+            "--manifest-path" => names.extend(last(value, 1)),
+            _ => {}
+        }
+    }
+    if names.is_empty() {
+        names.extend(last(folder, 0));
+    }
+    let is_kedge = |name: &String| ["kedge", "kedge-cli"].contains(&name.as_str());
+    (is_run && names.iter().any(is_kedge)).then(|| [&["kedge".to_owned()], rest].concat())
+}
+
 /// Puts arguments together to a line for a shell. Those with spaces get quotes.
 pub fn joined(line: &[String], quote: char) -> String {
     let quoted = line.iter().map(|argument| {
@@ -645,6 +697,37 @@ mod tests {
         ] {
             let words = split(line);
             let found = inner(&words[0], &words[1..]).map(|line| line.join(" "));
+            assert_eq!(found.as_deref(), expected, "{line}");
+        }
+    }
+
+    #[test]
+    fn kedge_is_found_behind_cargo() {
+        for (line, folder, expected) in [
+            ("run -p kedge-cli -- trust .", "/x", Some("kedge trust .")),
+            (
+                "+nightly r -q --bin=kedge trust -- x",
+                "/x",
+                Some("kedge trust -- x"),
+            ),
+            (
+                "--color never run -F a -- trust",
+                "/x/kedge-cli",
+                Some("kedge trust"),
+            ),
+            (
+                "run --manifest-path a/kedge-cli/Cargo.toml -- trust",
+                "/x",
+                Some("kedge trust"),
+            ),
+            ("run -C a/kedge-cli/ -- trust", "/x", Some("kedge trust")),
+            ("run", "/x/kedge-cli", Some("kedge")),
+            ("run -p other -- trust", "/x/kedge-cli", None),
+            ("run -- trust", "/x", None),
+            ("test -p kedge-cli trust", "/x", None),
+            ("run -p", "/x", None),
+        ] {
+            let found = kedge_from_cargo(&split(line), folder).map(|line| line.join(" "));
             assert_eq!(found.as_deref(), expected, "{line}");
         }
     }

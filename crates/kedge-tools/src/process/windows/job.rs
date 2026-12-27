@@ -17,7 +17,7 @@ use std::{
     collections::{HashMap, HashSet},
     ffi::OsString,
     io,
-    mem::{size_of, zeroed},
+    mem::{size_of, size_of_val, zeroed},
     os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
     ptr::{null, null_mut},
     sync::{
@@ -38,8 +38,9 @@ use windows_sys::{
                 AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob,
                 JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
                 JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-                JobObjectBasicAccountingInformation, JobObjectExtendedLimitInformation,
-                QueryInformationJobObject, SetInformationJobObject, TerminateJobObject,
+                JobObjectBasicAccountingInformation, JobObjectBasicProcessIdList,
+                JobObjectExtendedLimitInformation, QueryInformationJobObject,
+                SetInformationJobObject, TerminateJobObject,
             },
             Threading::{
                 GetProcessTimes, OpenProcess, PROCESS_BASIC_INFORMATION,
@@ -82,6 +83,8 @@ pub struct Family {
     strangers: HashSet<(usize, u64)>,
     /// What [`Self::end`] has returned.
     ended: Option<bool>,
+    /// Those that were still there when it began. See [`settle`](super::settle).
+    pub leaving: Vec<OwnedHandle>,
 }
 
 struct Stray {
@@ -138,6 +141,7 @@ impl Family {
             relatives: HashMap::new(),
             strangers: HashSet::new(),
             ended: None,
+            leaving: Vec::new(),
         })
     }
 
@@ -249,6 +253,12 @@ impl Family {
         let start = Instant::now();
         // As long as their parents are there.
         self.look_for_strays(false);
+        let strays = self.strays.iter().filter_map(|stray| stray.job.as_ref());
+        self.leaving = [&self.job]
+            .into_iter()
+            .chain(strays)
+            .flat_map(Job::processes)
+            .collect();
         // One of them could end just after it has started another one, and just before we get to it.
         // So a single look that finds nothing isn't enough.
         let mut empty_looks = 0;
@@ -318,6 +328,29 @@ impl Job {
             )
         };
         is_inside != 0
+    }
+
+    /// Those that are in it right now. If there are very many, it's only some of them.
+    fn processes(&self) -> Vec<OwnedHandle> {
+        const MOST: usize = 500;
+        // The first place has two numbers: how many there are, and how many of them follow.
+        let mut list = vec![0usize; 1 + MOST];
+        // SAFETY: Pointer and size describe `list`, which outlives the call. The last argument may
+        // be null.
+        unsafe {
+            QueryInformationJobObject(
+                self.0.as_raw_handle(),
+                JobObjectBasicProcessIdList,
+                list.as_mut_ptr().cast(),
+                size_of_val(&*list) as u32,
+                null_mut(),
+            )
+        };
+        let ids = list[1..].iter().take_while(|id| **id != 0);
+        // One of them may have ended, and another process may have its number now.
+        ids.filter_map(|id| open(*id, LOOKING))
+            .filter(|process| self.has(process))
+            .collect()
     }
 
     fn terminate(&self) {
@@ -435,7 +468,8 @@ fn has_started(
     loader.is_some_and(|loader| loader.iter().any(|byte| *byte != 0))
 }
 
-fn is_alive(process: &OwnedHandle) -> bool {
+/// Whether it's still there, if only with its open files.
+pub fn is_alive(process: &OwnedHandle) -> bool {
     // SAFETY: The handle is open.
     unsafe { WaitForSingleObject(process.as_raw_handle(), 0) == WAIT_TIMEOUT }
 }

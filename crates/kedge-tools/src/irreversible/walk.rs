@@ -1380,6 +1380,13 @@ impl<'a> Walker<'a> {
                 let script = Some(programs::joined(line, '\''));
                 self.process(Language::Bash, script, input, |this| this.go_elsewhere())?
             }
+            "cargo" => {
+                let line = programs::kedge_from_cargo(arguments, &self.state.folder);
+                let Some(line) = line else {
+                    return Ok(None);
+                };
+                self.line(line, &[], input)?
+            }
             "su" | "runuser" => {
                 let script = value(arguments, &["-c", "--command"]);
                 self.process(Language::Bash, script, input, |_| {})?

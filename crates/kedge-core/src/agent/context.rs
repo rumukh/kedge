@@ -7,7 +7,8 @@
 use std::sync::Arc;
 
 use super::{
-    ContextUse, Setup,
+    ContextUse, Limits, Setup,
+    input::ModelChoice,
     record::{Stretch, StretchReason},
     state::State,
     words,
@@ -58,7 +59,9 @@ pub(super) fn plan(state: &State, setup: &Setup) -> Plan {
     if is_full || trouble.too_long > head.too_long {
         return shrink(state, setup);
     }
-    if head.tools != setup.tools {
+    // The stretch of an adopted conversation has nothing but its history.
+    let is_adopted = head.system.is_empty() && !setup.system.is_empty();
+    if is_adopted || head.tools != setup.tools {
         return start(StretchReason::NewTools, accepted(state));
     }
     Plan::Ask
@@ -266,13 +269,18 @@ fn error_of_estimate(state: &State) -> f64 {
 
 /// The most tokens the next request may have.
 pub(super) fn limit(state: &State, setup: &Setup) -> u64 {
+    let halvings = state.carried.trouble.too_long.min(16);
+    (model_limit(&state.carried.model, &setup.limits) >> halvings).max(1)
+}
+
+/// The most tokens a request to this model may have if nothing goes wrong.
+pub(super) fn model_limit(model: &ModelChoice, limits: &Limits) -> u64 {
     // Some room is for the request for a summary, and for mistakes in the estimate.
-    let usable = match state.carried.model.max_input_tokens {
+    let usable = match model.max_input_tokens {
         0 => u64::MAX,
         max => max - max / 20,
     };
-    let halvings = state.carried.trouble.too_long.min(16);
-    (setup.limits.context.min(usable) >> halvings).max(1)
+    limits.context.min(usable)
 }
 
 /// How many tokens the next request has. The part that the server has already counted is exact.
@@ -304,11 +312,11 @@ fn fixed(system: &str, tools: &[ToolSpec]) -> u64 {
     text_tokens(system.len() + tools)
 }
 
-fn tokens(history: &[Arc<Message>]) -> u64 {
+pub(super) fn tokens(history: &[Arc<Message>]) -> u64 {
     history.iter().map(|message| message_tokens(message)).sum()
 }
 
-fn message_tokens(message: &Message) -> u64 {
+pub(super) fn message_tokens(message: &Message) -> u64 {
     let size = match message {
         Message::User(message) => parts_tokens(&message.parts),
         Message::ToolResult(result) => parts_tokens(&result.parts),
@@ -387,7 +395,7 @@ fn to_summarise(state: &State, sizes: &Sizes, cleared: Vec<Arc<Message>>) -> Vec
 }
 
 /// The user's own words, as far as they fit. The newest ones matter most.
-fn prompts(old: &[Arc<Message>], budget: u64) -> Vec<Arc<Message>> {
+pub(super) fn prompts(old: &[Arc<Message>], budget: u64) -> Vec<Arc<Message>> {
     let mut left = budget;
     let mut kept = Vec::new();
     for message in old.iter().rev() {
@@ -417,7 +425,7 @@ fn prompts(old: &[Arc<Message>], budget: u64) -> Vec<Arc<Message>> {
 
 /// Cuts the longest texts until everything fits, or until nothing long is left. What the model
 /// has written itself stays.
-fn cut(mut history: Vec<Arc<Message>>, room: u64) -> Vec<Arc<Message>> {
+pub(super) fn cut(mut history: Vec<Arc<Message>>, room: u64) -> Vec<Arc<Message>> {
     let longest = usize::try_from(room.saturating_mul(2)).unwrap_or(usize::MAX);
     // Even if there's no room at all, for example because the system prompt is huge, this helps.
     let mut longest = longest.max(SHORTEST_CUT);
@@ -447,12 +455,20 @@ fn cut_parts(parts: &mut [Part], longest: usize) {
     for part in parts {
         let Part::Text(text) = part else { continue };
         if text.len() > longest {
-            let start = text.floor_char_boundary(longest / 2);
-            let end = text.ceil_char_boundary(text.len() - longest / 2);
-            let note = words::left_out(end - start);
-            *text = format!("{}{note}{}", &text[..start], &text[end..]);
+            *text = shorten(text, longest);
         }
     }
+}
+
+/// Leaves out the middle of a text if it has more bytes than this.
+pub(super) fn shorten(text: &str, longest: usize) -> String {
+    if text.len() <= longest {
+        return text.to_owned();
+    }
+    let start = text.floor_char_boundary(longest / 2);
+    let end = text.ceil_char_boundary(text.len() - longest / 2);
+    let note = words::left_out(end - start);
+    format!("{}{note}{}", &text[..start], &text[end..])
 }
 
 /// Without everything that a server could reject: images, and replies in their original form.

@@ -243,10 +243,11 @@ mod tests {
             let check = check(&tools, folder.path(), "shell", arguments);
             assert_eq!(check.title, expected);
         }
-        let arguments = json!({ "path": "../a\u{202e}b", "content": "" });
-        let check = check(&tools, folder.path(), "write", arguments);
-        for text in [check.title, check.needs_approval.unwrap()] {
-            assert!(text.contains("a\u{fffd}b"), "{text}");
-        }
+        let arguments = json!({ "path": "a\u{202e}b", "content": "" });
+        let write = check(&tools, folder.path(), "write", arguments);
+        assert_eq!(write.title, "Create a\u{fffd}b");
+        let arguments = json!({ "command": "ssh host rm -r /a\u{202e}b" });
+        let question = check(&tools, folder.path(), "shell", arguments).needs_approval;
+        assert!(question.unwrap().contains("a\u{fffd}b"));
     }
 }
