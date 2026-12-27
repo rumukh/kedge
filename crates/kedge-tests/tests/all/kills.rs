@@ -33,7 +33,7 @@ const SESSIONS: usize = 3;
 const SCRIPTS: usize = 5;
 
 /// SplitMix64, so that a run can be repeated as far as that's possible with real processes.
-struct Dice(u64);
+pub struct Dice(pub u64);
 
 impl Dice {
     fn next(&mut self) -> u64 {
@@ -44,11 +44,11 @@ impl Dice {
         value ^ (value >> 31)
     }
 
-    fn below(&mut self, limit: u64) -> u64 {
+    pub fn below(&mut self, limit: u64) -> u64 {
         self.next() % limit
     }
 
-    fn percent(&mut self, chance: u64) -> bool {
+    pub fn percent(&mut self, chance: u64) -> bool {
         self.below(100) < chance
     }
 }

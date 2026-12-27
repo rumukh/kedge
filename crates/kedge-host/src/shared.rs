@@ -1,5 +1,5 @@
-//! The two channels that belong to no session: AHP's root channel, and Kedge's own one about the
-//! host.
+//! The channels that belong to no session: AHP's root channel, and Kedge's own ones about the host
+//! and its extensions.
 
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -9,7 +9,10 @@ use ahp_types::{
     state::{RootState, Snapshot, SnapshotState},
 };
 use kedge_core::model::ModelInfo;
-use kedge_link::extension::{self, HostState, SignIn};
+use kedge_link::{
+    extension::{self, HostState, SignIn},
+    extensions::{EXTENSIONS, ExtensionsState, Listed, Suggested},
+};
 
 use crate::{
     hub::{ConnectionId, Hub, Place},
@@ -139,5 +142,34 @@ impl About {
 
     pub fn change(&self, hub: &Hub, change: impl FnOnce(&mut HostState)) {
         self.0.change(hub, change, HostState::changed);
+    }
+}
+
+/// What clients know about extensions.
+pub struct Shown(Shared<ExtensionsState>);
+
+impl Shown {
+    pub fn new(state: ExtensionsState) -> Self {
+        Self(Shared::new(EXTENSIONS, state))
+    }
+
+    pub fn attach(&self, hub: &Arc<Hub>, connection: ConnectionId) -> Option<(Snapshot, Place)> {
+        let show = |state: ExtensionsState| {
+            let state = serde_json::to_value(state).unwrap_or_default();
+            SnapshotState::Unknown(state)
+        };
+        self.0.attach(hub, connection, show)
+    }
+
+    /// Several things may change at once, so everyone looks at the list only when nobody else is
+    /// telling.
+    pub fn update(&self, hub: &Hub, list: impl FnOnce() -> Vec<Listed>) {
+        let change = |state: &mut ExtensionsState| state.extensions = list();
+        self.0.change(hub, change, ExtensionsState::changed);
+    }
+
+    pub fn suggest(&self, hub: &Hub, suggested: &Suggested) {
+        let _owner = self.0.lock();
+        hub.publish(EXTENSIONS, &suggested.action(), None);
     }
 }

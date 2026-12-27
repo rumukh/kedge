@@ -95,6 +95,7 @@ impl Tool for Run {
             title: format!("Run {}", arguments.id),
             read_only: arguments.read_only,
             needs_approval: arguments.ask.then(|| "The test wants it.".into()),
+            details: Value::Null,
         })
     }
 
@@ -189,6 +190,7 @@ impl Tool for Files {
             title: format!("{doing} {path}"),
             read_only: !self.writes,
             needs_approval: needs_approval.then(|| "You don't trust this folder yet.".into()),
+            details: Value::Null,
         })
     }
 
@@ -227,6 +229,7 @@ impl Tool for Print {
             title: "Print something".into(),
             read_only: true,
             needs_approval: None,
+            details: Value::Null,
         })
     }
 
@@ -256,6 +259,7 @@ impl Tool for Crash {
             title: "Crash".into(),
             read_only: false,
             needs_approval: None,
+            details: Value::Null,
         })
     }
 
@@ -278,6 +282,7 @@ impl Tool for Block {
             title: "Block a thread".into(),
             read_only: true,
             needs_approval: None,
+            details: Value::Null,
         })
     }
 

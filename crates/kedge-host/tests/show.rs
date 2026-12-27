@@ -13,7 +13,7 @@ use ahp_types::state::{
 use kedge_core::{
     agent::{
         Action, Agent, CallState, Decision, Delivery, Entry, Event, Input, Item, Limits,
-        ModelChoice, Prompt, Record, Setup, Turn,
+        ModelChoice, NoteReason, Prompt, Record, Setup, Turn,
     },
     blob::BlobId,
     id::{ExecutionId, PromptId, RequestId, SessionId},
@@ -71,6 +71,8 @@ struct Conversation {
     chat: ChatState,
     model: String,
     writing: Option<Writing>,
+    /// Others have to be heard before the agent goes on.
+    consulting: Option<RequestId>,
     checking: Vec<ExecutionId>,
     running: Vec<ExecutionId>,
     prompts: Vec<PromptId>,
@@ -121,12 +123,15 @@ impl Conversation {
             chat: serde_json::from_value(chat).unwrap(),
             model: String::new(),
             writing: None,
+            consulting: None,
             checking: Vec::new(),
             running: Vec::new(),
             prompts: Vec::new(),
             calls: 0,
             compared: (0, false),
         };
+        let consults = conversation.dice.one_in(2);
+        conversation.agent.consults(consults);
         conversation.give(Input::Release);
         conversation
     }
@@ -141,7 +146,8 @@ impl Conversation {
                     let (request, parts) = (id, Vec::new());
                     self.writing = Some(Writing { request, parts });
                 }
-                Action::Abort { .. } => self.writing = None,
+                Action::Abort { .. } => (self.writing, self.consulting) = (None, None),
+                Action::Consult { id, .. } => self.consulting = Some(id),
                 Action::Check(work) => self.checking.push(work.call),
                 Action::Run(work) => self.running.push(work.call),
                 Action::Cancel { .. } | Action::Wake { .. } => {}
@@ -335,6 +341,10 @@ impl Conversation {
                     title: format!("Do {}", self.words(2)),
                     read_only: self.dice.one_in(2),
                     needs_approval: self.dice.one_in(3).then(|| "It's risky.".into()),
+                    details: match self.dice.one_in(3) {
+                        true => json!({ "question": { "extension": "todo", "version": 3 } }),
+                        false => Value::Null,
+                    },
                 }),
             };
             return self.give(Input::Checked { call, check });
@@ -344,6 +354,19 @@ impl Conversation {
         }
         if self.writing.is_some() {
             return self.write();
+        }
+        if let Some(request) = self.consulting.take() {
+            let has_note = self.dice.one_in(3);
+            let note = has_note.then(|| {
+                let why = self.dice.pick(&[NoteReason::Advice, NoteReason::News]);
+                let message = UserMessage {
+                    author: Author::Kedge,
+                    parts: vec![Part::Text(self.words(9))],
+                };
+                (why, message)
+            });
+            let notes = note.into_iter().collect();
+            return self.give(Input::Advised { request, notes });
         }
         if self.agent.turn().is_some() {
             self.wait(300_000);

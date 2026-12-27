@@ -33,7 +33,8 @@ use ahp_types::{
 };
 use kedge_core::{
     agent::{
-        Action, Event, FailureKind, Input, ModelChoice, Output, Prompt, Refusal, Taken, TurnEnd,
+        Action, Event, FailureKind, Input, ModelChoice, NoteReason, Output, Prompt, Refusal, Taken,
+        TurnEnd,
     },
     id::{ExecutionId, RequestId, SessionId},
     message::{self, UserMessage},
@@ -41,6 +42,7 @@ use kedge_core::{
     time::Timestamp,
     tool::Workplace,
 };
+use kedge_extensions::{self as extensions, News};
 use kedge_import::Source;
 use kedge_link::{
     extension::{self, Context, Cost, SessionExtra},
@@ -77,6 +79,9 @@ const SHORT_TROUBLE: Duration = Duration::from_secs(1);
 
 /// How long a client waits for something that can't be saved.
 const LONGEST_WAIT: Duration = Duration::from_secs(10);
+
+/// Clients learn that the agent waits for extensions if it takes longer than this.
+const SHORT_ADVICE: Duration = Duration::from_secs(1);
 
 /// Saving a step normally takes some milliseconds.
 const SLOW_STEP: Duration = Duration::from_millis(500);
@@ -121,7 +126,9 @@ pub struct Open {
     model: String,
     /// How full the context is, and what the session has cost.
     gauges: Gauges,
+    /// The questions to the model and to extensions.
     asks: HashMap<RequestId, Asking>,
+    consulting: Option<Consulting>,
     /// The number of the sign-in that was used last.
     sign_in: u64,
     runs: HashMap<ExecutionId, Running>,
@@ -159,6 +166,13 @@ struct Late {
     /// `None` if the client has waited for too long.
     answer: Option<Answer>,
     until: Instant,
+}
+
+/// The agent waits for what extensions have to say.
+struct Consulting {
+    since: Instant,
+    /// Whether clients know.
+    is_shown: bool,
 }
 
 struct Wake {
@@ -252,6 +266,7 @@ impl Open {
                 ..Gauges::default()
             },
             asks: HashMap::new(),
+            consulting: None,
             sign_in: 0,
             runs: HashMap::new(),
             trusted_calls: HashSet::new(),
@@ -280,6 +295,8 @@ impl Open {
     /// Passes this to the agent and does what it wants. The events still have to be shown.
     fn give(&mut self, input: Input) -> Result<(Result<Taken, Refusal>, Vec<Event>), Trouble> {
         let start = Instant::now();
+        self.agent
+            .consults(self.host.extensions.all.may_have_news());
         let output = self.agent.handle(now(), input);
         let took = start.elapsed();
         if took > SLOW_STEP {
@@ -309,6 +326,34 @@ impl Open {
         }
     }
 
+    /// The same for what extensions have to say.
+    pub fn take_advice(
+        &mut self,
+        request: RequestId,
+        notes: Vec<(NoteReason, UserMessage)>,
+        news: Option<News>,
+    ) {
+        self.asks.remove(&request);
+        self.end_consulting();
+        let Ok((answer, events)) = self.give(Input::Advised { request, notes }) else {
+            return;
+        };
+        self.show(events);
+        // Only what's saved counts. If this gets lost, the agent hears it once more.
+        if let Some(news) = news.filter(|_| answer == Ok(Taken::Done)) {
+            let (extensions, id) = (self.host.extensions.all.clone(), self.id);
+            let told = async move { extensions.told(id, news).await };
+            self.host.work.spawn(told);
+        }
+    }
+
+    fn end_consulting(&mut self) {
+        let consulting = self.consulting.take();
+        if consulting.is_some_and(|it| it.is_shown) && self.chat.activity.is_some() {
+            self.show_activity(None);
+        }
+    }
+
     /// The same for something that ends what's running. That doesn't wait for the disk.
     pub fn interrupt(&mut self, input: Input) {
         self.report(input);
@@ -320,6 +365,7 @@ impl Open {
     /// Also stops what the agent wanted to start before it can be saved.
     fn stop_work(&mut self) {
         self.asks.clear();
+        self.end_consulting();
         self.reports.brake.pull(self.agent.agent().turn());
     }
 
@@ -379,13 +425,25 @@ impl Open {
                 let asking = work::ask(&self.host, id, request, cancel, reports);
                 self.asks.insert(id, asking);
             }
-            Action::Abort { id } => drop(self.asks.remove(&id)),
+            Action::Abort { id } => {
+                self.asks.remove(&id);
+                self.end_consulting();
+            }
+            Action::Consult { id, moment } => {
+                let place = self.whereabouts();
+                let asking = work::consult(&self.host, id, moment, place, cancel, reports);
+                self.asks.insert(id, asking);
+                self.consulting = Some(Consulting {
+                    since: Instant::now(),
+                    is_shown: false,
+                });
+            }
             Action::Check(work) => {
                 let place = self.place(work.state.clone());
                 if place.trusted {
                     self.trusted_calls.insert(work.call);
                 }
-                work::check(&self.host, work, place, reports);
+                work::check(&self.host, work, place, cancel, reports);
             }
             Action::Run(work) => {
                 let call = work.call;
@@ -403,8 +461,8 @@ impl Open {
                 };
                 match scratch {
                     Ok(scratch) => {
-                        let (host, id) = (&self.host, self.id);
-                        let run = work::run(host, id, work, place, scratch, cancel, reports);
+                        let host = &self.host;
+                        let run = work::run(host, work, place, scratch, cancel, reports);
                         self.runs.insert(call, run);
                     }
                     Err(problem) => {
@@ -424,9 +482,19 @@ impl Open {
 
     fn place(&self, state: Option<serde_json::Value>) -> Workplace {
         Workplace {
+            session: self.id,
             folder: self.agent.info().folder.clone(),
             trusted: self.is_trusted(),
             state,
+        }
+    }
+
+    /// The same for extensions.
+    pub fn whereabouts(&self) -> extensions::Place {
+        extensions::Place {
+            session: self.id,
+            folder: self.folder.clone(),
+            trusted: self.is_trusted(),
         }
     }
 
@@ -528,6 +596,7 @@ impl Open {
         self.has_old_instructions = false;
         self.show_customizations(customizations);
         let (answer, events) = self.start(output)?;
+        self.host.extensions.all.moved(&self.whereabouts());
         self.show(events);
         Ok(answer?.into())
     }
@@ -584,6 +653,8 @@ impl Open {
         };
         let took = unsaved.since.elapsed();
         tracing::info!(session = %self.id, ?took, "the session is saved again");
+        // It may be in another folder now.
+        self.host.extensions.all.moved(&self.whereabouts());
         if let Some(activity) = unsaved.shown_instead_of {
             self.show_activity(activity);
         }
@@ -639,13 +710,21 @@ impl Open {
         };
         let is_over = |late: &&mut Late| late.until <= Instant::now();
         for late in self.late.iter_mut().filter(is_over) {
-            if let Some(answer) = late.answer.take() {
-                let message = format!(
-                    "This isn't saved yet, but it still counts as soon as it is. To send it \
-                     again, use the same ID. {}",
-                    unsaved.problem
-                );
-                answer.send(hub, Err(Fault::internal(message)));
+            let (counts, problem) = ("but it still counts as soon as it is.", &unsaved.problem);
+            match late.answer.take() {
+                // Whoever has clicked has nothing that could be sent again.
+                Some(Answer::Extension(answer)) => {
+                    let _ = answer.send(Err(format!(
+                        "The prompt isn't saved yet, {counts} {problem}"
+                    )));
+                }
+                Some(answer) => {
+                    let message = format!(
+                        "This isn't saved yet, {counts} To send it again, use the same ID. {problem}"
+                    );
+                    answer.send(hub, Err(Fault::internal(message)));
+                }
+                None => {}
             }
         }
         self.late
@@ -664,7 +743,10 @@ impl Open {
         let output = self.runs.values().filter_map(|run| run.show_at);
         let save = self.unsaved.as_ref().map(|unsaved| unsaved.next);
         let late = self.late.iter().filter(|late| late.answer.is_some());
+        let consulting = self.consulting.as_ref().filter(|it| !it.is_shown);
+        let consulting = consulting.map(|it| it.since + SHORT_ADVICE);
         let times = output.chain(wake).chain(save).chain(self.marks_due);
+        let times = times.chain(consulting);
         times.chain(late.map(|late| late.until)).min()
     }
 
@@ -678,6 +760,13 @@ impl Open {
         }
         if self.unsaved.as_ref().is_some_and(|it| it.next <= at) {
             self.save_again();
+        }
+        if let Some(consulting) = &mut self.consulting
+            && !consulting.is_shown
+            && consulting.since + SHORT_ADVICE <= at
+        {
+            consulting.is_shown = true;
+            self.show_activity(Some("Waiting for extensions".into()));
         }
         if self.has_old_instructions {
             self.update_instructions();

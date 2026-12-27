@@ -40,6 +40,7 @@ pub trait Tool: Send + Sync {
 /// Where a session works.
 #[derive(Clone, Debug)]
 pub struct Workplace {
+    pub session: SessionId,
     /// The session's folder. Relative paths start here, unless the tool's state says otherwise.
     pub folder: PathBuf,
     /// Whether the user trusts this folder. If not, everything but reading needs approval.
@@ -56,11 +57,16 @@ pub struct CallCheck {
     pub read_only: bool,
     /// Why the user has to approve the call first. `None` if it can run right away.
     pub needs_approval: Option<String>,
+    /// More about that for user interfaces that know this tool. Everyone else has the words above.
+    pub details: Value,
 }
 
 pub struct ToolContext {
-    pub session: SessionId,
     pub execution: ExecutionId,
+    /// What the user was asked before they approved this call, see [`CallCheck::needs_approval`].
+    /// If the world can have changed since then, the tool has to make sure that it's still about
+    /// the same.
+    pub approved: Option<String>,
     pub place: Workplace,
     /// A folder for files such as the full output of a command. It lives as long as the session.
     pub scratch: PathBuf,

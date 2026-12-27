@@ -40,7 +40,7 @@ use crate::{
 const SHORTEST_PART: usize = 4;
 
 /// Agents can use this program, too. But they can't decide what they're allowed to do.
-fn only_for_users() -> Result<()> {
+pub fn only_for_users() -> Result<()> {
     match env::var_os(AGENT_MARK) {
         Some(_) => Err("An agent can't do this. The user has to.".into()),
         None => Ok(()),
@@ -940,6 +940,13 @@ pub fn describe_sign_in(state: &SignIn) -> String {
             format!("You're signed in{account}{through}.")
         }
     }
+}
+
+/// The same for a time in milliseconds since 1970.
+pub fn ago_since(millis: u64) -> String {
+    let millis = i64::try_from(millis).unwrap_or(i64::MAX);
+    let time = jiff::Timestamp::from_millisecond(millis).unwrap_or(jiff::Timestamp::MAX);
+    ago(&time.to_string())
 }
 
 fn ago(time: &str) -> String {

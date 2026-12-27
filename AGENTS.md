@@ -8,6 +8,7 @@ Read [docs/design.md](docs/design.md) first. [docs/gates.md](docs/gates.md) list
 - Lint: `cargo clippy --workspace --all-targets -- -D warnings`
 - Test: `cargo test --workspace`
 - Licences and advisories: `cargo deny --target <target> check`, once for each target in `deny.toml`
+- `crates/kedge-builder` is a workspace of its own. After a change to it or to `crates/kedge-extensions/api`, run all of these there, too.
 
 If `cargo` isn't found on Windows, prepend `$env:USERPROFILE\.cargo\bin` to `PATH` in the same command.
 

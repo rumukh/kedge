@@ -14,11 +14,13 @@
 //!   branches/<id>/     more files like that, for the branches of an imported session
 //!   blobs/ab/abcd…     images and other large content, named after its hash
 //!   scratch/<id>/      files that tools leave for the session
+//!   extensions.db      all versions of all extensions, and their states
 //!   unfinished/        files that don't count yet
 //! ```
 
 mod blobs;
 mod disk;
+pub mod extensions;
 mod file;
 mod import;
 mod index;

@@ -97,6 +97,9 @@ pub struct Call {
     /// One line for the user, such as `Edit src/main.rs`. `None` until the tool has checked the
     /// call.
     pub title: Option<String>,
+    /// What the user was asked about it, for their client, if there's more than the reason. See
+    /// [`CallCheck::details`](crate::tool::CallCheck::details).
+    pub asked: Option<Box<Value>>,
     pub state: CallState,
 }
 
@@ -161,6 +164,7 @@ impl Call {
             tool: call.name.clone(),
             arguments: call.arguments.clone(),
             title: None,
+            asked: None,
             state: CallState::Planned,
         }
     }
@@ -278,9 +282,11 @@ impl Turn {
                 call,
                 title,
                 reason,
+                details,
                 ..
             } => self.change(call, |call| {
                 call.title = Some(title);
+                call.asked = asked(&details);
                 call.state = CallState::NeedsApproval { reason };
             }),
             Record::Approved { call } => {
@@ -378,4 +384,9 @@ pub(super) fn reply_items(
             })
         })
         .collect()
+}
+
+/// See [`Call::asked`].
+pub(super) fn asked(details: &Value) -> Option<Box<Value>> {
+    (!details.is_null()).then(|| Box::new(details.clone()))
 }

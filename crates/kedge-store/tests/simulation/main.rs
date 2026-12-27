@@ -128,6 +128,9 @@ fn nothing_is_lost_and_nothing_runs_twice() {
             refused_again,
             too_early,
             approvals,
+            consulted,
+            advised,
+            reminded,
         } = counts;
         let least = [
             crashes,
@@ -145,6 +148,9 @@ fn nothing_is_lost_and_nothing_runs_twice() {
             refused_again,
             too_early,
             approvals,
+            consulted,
+            advised,
+            reminded,
         ];
         assert!(least.iter().all(|count| *count > 100), "{least:?}");
     }
