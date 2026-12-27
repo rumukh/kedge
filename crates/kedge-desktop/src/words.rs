@@ -57,7 +57,7 @@ pub fn tokens(count: u64) -> String {
     match count {
         0..1_000 => count.to_string(),
         1_000..999_500 => format!("{}k", (count + 500) / 1_000),
-        _ => format!("{:.1}M", count as f64 / 1e6),
+        _ => format!("{:.1}M", count as f64 / 1e6).replace(".0M", "M"),
     }
 }
 
@@ -75,23 +75,6 @@ pub fn path(path: &Path, home: Option<&Path>) -> String {
 pub fn folder(path: &Path) -> String {
     let name = path.file_name().unwrap_or(path.as_os_str());
     name.to_string_lossy().into_owned()
-}
-
-/// What something costs, in the unit of whoever sells it.
-pub fn cost(nanos: u64, unit: &str) -> String {
-    let count = nanos as f64 / 1e9;
-    let number = match count {
-        0.0 => "0".into(),
-        ..0.1 => "less than 0.1".into(),
-        ..10.0 => format!("{count:.1}"),
-        _ => format!("{count:.0}"),
-    };
-    let unit = match unit {
-        "copilot_ai_credit" if number == "1.0" => "credit",
-        "copilot_ai_credit" => "credits",
-        other => other,
-    };
-    format!("{number} {unit}")
 }
 
 /// The first line that says something, without what makes Markdown look good. It's cut off after so
@@ -161,7 +144,8 @@ mod tests {
     fn numbers_and_lines_are_short() {
         assert_eq!(tokens(950), "950");
         assert_eq!(tokens(82_400), "82k");
-        assert_eq!(tokens(999_900), "1.0M");
+        assert_eq!(tokens(999_900), "1M");
+        assert_eq!(tokens(1_250_000), "1.2M");
         assert_eq!(tokens(1_250_000), "1.2M");
         assert_eq!(
             first_line("\n## **Done:** `x` works\nmore", 80),

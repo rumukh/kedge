@@ -9,8 +9,8 @@ use std::{
 
 use ahp_types::state::{ChatState, TurnState};
 use gpui_kit::{
-    AnyWindowHandle, App, AsyncApp, Entity, Focusable as _, Window,
-    test::{TestQueryExt as _, TestWindowExt as _},
+    AnyWindowHandle, App, AsyncApp, ElementId, Entity, Focusable as _, Window,
+    test::TestWindowExt as _,
 };
 use kedge_desktop::view::{
     app::{self, Running, Start},
@@ -119,6 +119,13 @@ pub fn play(part: impl AsyncFnOnce(&mut Driver) + 'static) {
     end.unwrap();
 }
 
+/// With `KEDGE_TEST_TRACE`, a test says what it's doing.
+fn trace(what: &str) {
+    if env::var_os("KEDGE_TEST_TRACE").is_some() {
+        eprintln!("- {what}");
+    }
+}
+
 pub struct Driver {
     pub frame: Entity<Frame>,
     running: Running,
@@ -139,6 +146,7 @@ impl Driver {
     /// Waits until this finds something.
     pub async fn until<T>(&mut self, what: &str, look: impl Fn(&Frame, &App) -> Option<T>) -> T {
         let start = Instant::now();
+        trace(&format!("waits for {what}"));
         loop {
             let found = self.frame.read_with(&self.cx, |frame, cx| look(frame, cx));
             if let Some(found) = found {
@@ -205,6 +213,7 @@ impl Driver {
     }
 
     pub fn press(&mut self, keys: &str) {
+        trace(&format!("presses {keys}"));
         self.window(|window, cx| window.press(keys, cx));
     }
 
@@ -220,29 +229,18 @@ impl Driver {
         }
     }
 
-    pub fn click(&mut self, id: &'static str) {
+    /// Answers the question of the agent with the keyboard.
+    pub async fn answer(&mut self, is_allowed: bool) {
+        // The buttons don't count at once, so that nobody presses them by mistake.
+        self.wait(Duration::from_millis(1_200)).await;
+        self.press(if is_allowed { "alt-y" } else { "alt-n" });
+    }
+
+    pub fn click(&mut self, id: impl Into<ElementId>) {
         self.window(|window, cx| {
             window.render_frame(cx);
             window.click(id, cx);
         });
-    }
-
-    pub fn has(&mut self, id: &'static str) -> bool {
-        self.window(|window, cx| {
-            window.render_frame(cx);
-            window.try_find(id).is_some()
-        })
-    }
-
-    /// The names of all buttons on the screen.
-    pub fn labels(&mut self) -> Vec<String> {
-        self.window(|window, cx| {
-            window.render_frame(cx);
-            let elements = window.elements().into_iter();
-            elements
-                .filter_map(|element| element.label().map(|label| label.to_string()))
-                .collect()
-        })
     }
 
     /// For people who want to see what a test sees.

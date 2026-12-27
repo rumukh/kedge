@@ -185,11 +185,11 @@ impl List {
 
     fn open_chosen(&mut self, cx: &mut Context<Self>) {
         self.arrange(cx);
-        let sessions = self.rows.iter().filter_map(|row| match row {
+        let mut sessions = self.rows.iter().filter_map(|row| match row {
             Row::Session(key) => Some(key.clone()),
             _ => None,
         });
-        if let Some(key) = sessions.clone().nth(self.chosen).or(sessions.last()) {
+        if let Some(key) = sessions.clone().nth(self.chosen).or(sessions.next_back()) {
             cx.emit(Wanted::Open(key));
         }
     }

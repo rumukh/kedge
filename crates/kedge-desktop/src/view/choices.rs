@@ -180,7 +180,9 @@ impl Choices {
                     .text_size(cx.smaller())
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(cx.quiet());
-                return head.child(self.all[choice].group.clone()).into_any_element();
+                return head
+                    .child(self.all[choice].group.clone())
+                    .into_any_element();
             }
             Row::Choice(choice) => choice,
         };

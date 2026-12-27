@@ -170,7 +170,8 @@ impl Frame {
             let toggle = self.list_button(cx).into_any_element();
             div().occlude().child(toggle)
         });
-        let title = self.pane().map(|pane| {
+        let input = self.title_input(cx);
+        let title = self.pane().filter(|_| input.is_none()).map(|pane| {
             let pane = pane.read(cx);
             let project = self.hosts.read(cx).entry(&pane.key);
             let project = project.map(|entry| entry.project.name.clone());
@@ -221,6 +222,7 @@ impl Frame {
                     .gap(cx.space(0.5))
                     .children(toggle)
                     .children(title)
+                    .children(input)
                     .children(menu),
             )
             .child(caption_buttons(window, cx))
@@ -383,5 +385,6 @@ impl Render for Frame {
                     .child(div().flex_1().min_h_0().child(body)),
             )
             .children(handle)
+            .children(self.palette(cx))
     }
 }

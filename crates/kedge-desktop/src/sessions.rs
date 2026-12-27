@@ -4,6 +4,7 @@
 //! turn starts, or the list would never be still with several agents at work.
 
 use std::{
+    cmp::Reverse,
     collections::{HashMap, HashSet},
     path::PathBuf,
 };
@@ -278,7 +279,7 @@ impl Sessions {
     /// Folders that sessions have worked in, the latest first.
     pub fn folders(&self) -> Vec<PathBuf> {
         let mut entries: Vec<&Entry> = self.all.values().collect();
-        entries.sort_by(|a, b| b.started.cmp(&a.started));
+        entries.sort_by_key(|entry| Reverse(entry.started));
         let mut seen = HashSet::new();
         let folders = entries.into_iter().filter_map(|entry| entry.folder.clone());
         folders

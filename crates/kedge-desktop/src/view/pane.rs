@@ -22,7 +22,11 @@ use gpui_kit::{
 use kedge_core::id::PromptId;
 use kedge_editor::{Editor, Outgoing};
 use kedge_link::client::Failure;
-use kedge_transcript::{view::Transcript, want::Want};
+use kedge_transcript::{
+    document::Position,
+    view::{Scrolled, Transcript},
+    want::Want,
+};
 use tokio::sync::mpsc::unbounded_channel;
 
 use super::{
@@ -40,6 +44,7 @@ use crate::{
 };
 
 mod composer;
+mod models;
 mod waiting;
 
 /// How many turns come at first. The transcript asks for older ones when the user gets there.
@@ -63,6 +68,8 @@ pub enum Event {
     Changed,
     /// The session exists now.
     Started,
+    /// The user is at another place in the chat.
+    Scrolled,
 }
 
 pub struct Pane {
@@ -72,6 +79,8 @@ pub struct Pane {
     /// Only while there's no such session yet.
     start: Option<Entity<Start>>,
     transcript: Option<Entity<Transcript>>,
+    /// Where the user was the last time, until the chat is there.
+    place: Option<Position>,
     pub editor: Entity<Editor>,
     /// When the next prompt that the user sends should reach the agent.
     when: When,
@@ -80,6 +89,7 @@ pub struct Pane {
     /// Those of them that the agent should get when it's done.
     later: Vec<PromptId>,
     waiting: waiting::Waiting,
+    models: models::Models,
     /// The model that the user has chosen for a session that doesn't exist yet.
     model: Option<ModelSelection>,
     /// The turn that the user has just stopped.
@@ -181,11 +191,13 @@ impl Pane {
             chat,
             start,
             transcript: None,
+            place: None,
             editor,
             when: When::Now,
             sending: Vec::new(),
             later: Vec::new(),
             waiting: waiting::Waiting::new(cx),
+            models: models::Models::default(),
             model: None,
             stopping: None,
             trouble: None,
@@ -218,6 +230,17 @@ impl Pane {
 
     pub fn state<'a>(&self, cx: &'a App) -> Option<&'a ChatState> {
         self.host(cx).chat(&self.chat)
+    }
+
+    /// Where the user was, before the chat is there.
+    pub fn go_to(&mut self, place: Option<Position>) {
+        self.place = place;
+    }
+
+    /// Where the user is in the chat, or that it's the end. `None` if there's no chat yet.
+    pub fn place(&self, cx: &App) -> Option<Option<Position>> {
+        let transcript = self.transcript.as_ref()?;
+        Some(transcript.read(cx).position())
     }
 
     pub fn is_new(&self) -> bool {
@@ -378,11 +401,22 @@ impl Pane {
                 show(chat);
             }
         });
-        let transcript = cx.new(|cx| Transcript::new(document, source, cx));
-        let heard = cx.subscribe(&transcript, |this, _, want: &Want, cx| {
+        let place = self.place.take();
+        let transcript = cx.new(|cx| {
+            let mut transcript = Transcript::new(document, source, cx);
+            transcript.set_shows_stop(false, cx);
+            if let Some(place) = place {
+                transcript.go_to(place, cx);
+            }
+            transcript
+        });
+        let wants = cx.subscribe(&transcript, |this, _, want: &Want, cx| {
             this.carry_out(want.clone(), cx);
         });
-        self._subscriptions.push(heard);
+        let moves = cx.subscribe(&transcript, |_, _, _: &Scrolled, cx| {
+            cx.emit(Event::Scrolled);
+        });
+        self._subscriptions.extend([wants, moves]);
         self.transcript = Some(transcript);
         self.tell_models(cx);
         self.chat_changed(cx);
@@ -523,9 +557,9 @@ impl Pane {
         let link = self.host(cx).link.clone();
         let (session, chat) = (self.key.session.clone(), self.chat.clone());
         // The first prompt brings the session into being.
-        let folder = self.start.as_ref().and_then(|start| {
+        let start = self.start.as_ref().and_then(|start| {
             let start = start.read(cx);
-            start.folder().map(PathBuf::from)
+            Some((start.folder()?.to_owned(), start.has_trusted()))
         });
         let model = self.model.clone().filter(|_| self.start.is_some());
         let replaced = outgoing.replaces.as_ref().map(|waiting| {
@@ -540,7 +574,10 @@ impl Pane {
             if let Some(written) = written {
                 select(written, patience).await;
             }
-            if let Some(folder) = folder {
+            if let Some((folder, is_trusted)) = start {
+                if is_trusted {
+                    link.trust(&folder, true).await?;
+                }
                 link.create(&session, &folder).await?;
                 link.subscribe(&session, None).await?;
                 link.subscribe(&chat, Some(TURNS)).await?;
@@ -633,6 +670,16 @@ impl Pane {
         cx.notify();
     }
 
+    /// Answers what the agent asks, as the buttons do.
+    pub fn answer(&mut self, is_allowed: bool, window: &Window, cx: &mut Context<Self>) {
+        if let Some(transcript) = &self.transcript {
+            transcript.update(cx, |transcript, cx| match is_allowed {
+                true => transcript.approve(window, cx),
+                false => transcript.deny(window, cx),
+            });
+        }
+    }
+
     /// Does something with the host, and shows the reason if it doesn't work.
     fn try_to<F>(&mut self, work: F, cx: &mut Context<Self>)
     where
@@ -655,6 +702,24 @@ impl Pane {
     pub fn archive(&mut self, is_archived: bool, cx: &mut Context<Self>) {
         let (link, session) = (self.host(cx).link.clone(), self.key.session.clone());
         self.try_to(async move { link.archive(&session, is_archived).await }, cx);
+    }
+
+    pub fn rename(&mut self, title: String, cx: &mut Context<Self>) {
+        let (link, session) = (self.host(cx).link.clone(), self.key.session.clone());
+        self.try_to(async move { link.rename(&session, &title).await }, cx);
+    }
+
+    /// Nobody can bring it back, so ask first.
+    pub fn delete(&mut self, cx: &mut Context<Self>) {
+        // From now on, there's nothing to save.
+        self.is_restoring = true;
+        if let Some(store) = cx.try_global::<Store>() {
+            store.remove_draft(&self.key, &self.chat);
+        }
+        if self.start.is_none() {
+            let (link, session) = (self.host(cx).link.clone(), self.key.session.clone());
+            self.try_to(async move { link.delete(&session).await }, cx);
+        }
     }
 
     pub fn mark_unread(&mut self, cx: &mut Context<Self>) {

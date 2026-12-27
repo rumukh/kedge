@@ -1,0 +1,135 @@
+//! What the user can do with a whole session: give it another name, or delete it.
+
+use gpui_kit::{
+    AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
+    SharedString, Styled as _, Subscription, Window,
+    component::{
+        Sizable as _, WindowExt as _,
+        button::ButtonVariant,
+        input::{Input, InputEvent, InputState},
+    },
+    div,
+};
+
+use super::Frame;
+use crate::{
+    key::SessionKey,
+    view::{commands, look::Look as _},
+};
+
+/// The title of the session on the screen, while the user changes it.
+pub struct Renaming {
+    key: SessionKey,
+    input: Entity<InputState>,
+    _heard: Subscription,
+}
+
+impl Frame {
+    pub(super) fn rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(pane) = self.pane().filter(|pane| !pane.read(cx).is_new()) else {
+            return;
+        };
+        let (key, title) = {
+            let pane = pane.read(cx);
+            (pane.key.clone(), pane.title(cx))
+        };
+        let input = cx.new(|cx| InputState::new(window, cx));
+        let heard = cx.subscribe_in(&input, window, |this, _, event, window, cx| match event {
+            InputEvent::PressEnter { .. } => {
+                this.end_renaming(true, cx);
+                this.focus_pane(window, cx);
+            }
+            // The user has clicked somewhere else.
+            InputEvent::Blur => this.end_renaming(true, cx),
+            _ => {}
+        });
+        input.update(cx, |input, cx| {
+            input.set_value(title, window, cx);
+            input.focus(window, cx);
+            input.select_all(window, cx);
+        });
+        self.renaming = Some(Renaming {
+            key,
+            input,
+            _heard: heard,
+        });
+        cx.notify();
+    }
+
+    pub(super) fn end_renaming(&mut self, is_wanted: bool, cx: &mut Context<Self>) {
+        let Some(renaming) = self.renaming.take() else {
+            return;
+        };
+        cx.notify();
+        let title = renaming.input.read(cx).value().trim().to_owned();
+        let pane = self.pane().cloned();
+        let pane = pane.filter(|pane| pane.read(cx).key == renaming.key);
+        if let Some(pane) = pane
+            && is_wanted
+            && !title.is_empty()
+            && title != *pane.read(cx).title(cx)
+        {
+            pane.update(cx, |pane, cx| pane.rename(title, cx));
+        }
+    }
+
+    pub(super) fn title_input(&self, cx: &Context<Self>) -> Option<impl IntoElement + use<>> {
+        let renaming = self.renaming.as_ref()?;
+        let input = Input::new(&renaming.input).small();
+        let title = div()
+            .w(cx.space(26.0))
+            .occlude()
+            .key_context(commands::TITLE)
+            .on_action(cx.listener(|this, _: &commands::Leave, window, cx| {
+                this.end_renaming(false, cx);
+                this.focus_pane(window, cx);
+            }))
+            .child(input);
+        Some(title)
+    }
+
+    /// Asks first, because nobody can bring it back.
+    pub(super) fn delete(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(pane) = self.pane() else { return };
+        let (key, title, is_new) = {
+            let pane = pane.read(cx);
+            (pane.key.clone(), pane.title(cx), pane.is_new())
+        };
+        let this = cx.weak_entity();
+        window.open_alert_dialog(cx, move |dialog, _, _| {
+            let text: SharedString = match is_new {
+                true => "Your prompt was never sent, and it will be gone.".into(),
+                false => {
+                    "The conversation will be gone for good. Files that the agent has changed \
+                          stay as they are."
+                        .into()
+                }
+            };
+            let (this, key) = (this.clone(), key.clone());
+            dialog
+                .title(format!("Delete \"{title}\"?"))
+                .description(text)
+                .show_cancel(true)
+                .ok_text("Delete")
+                .ok_variant(ButtonVariant::Danger)
+                .on_ok(move |_, window, cx| {
+                    let _ = this.update(cx, |this, cx| this.remove(&key, window, cx));
+                    true
+                })
+        });
+    }
+
+    fn remove(&mut self, key: &SessionKey, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(index) = self.panes.iter().position(|pane| pane.read(cx).key == *key) else {
+            return;
+        };
+        let pane = self.panes.remove(index);
+        pane.update(cx, |pane, cx| pane.delete(cx));
+        self.is_empty |= index == 0;
+        self.list.update(cx, |list, cx| list.set_current(None, cx));
+        self.tell_unsent(cx);
+        self.save_soon(cx);
+        window.focus(&self.focus, cx);
+        cx.notify();
+    }
+}

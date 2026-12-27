@@ -25,6 +25,8 @@ use crate::{
 };
 
 mod look;
+mod palette;
+mod session;
 
 const NARROWEST_LIST: f32 = 200.0;
 const WIDEST_LIST: f32 = 520.0;
@@ -55,6 +57,8 @@ pub struct Frame {
     /// The host is just marking this one as read.
     marking: Option<SessionKey>,
     painter: Option<Painter>,
+    palette: Option<palette::Palette>,
+    renaming: Option<session::Renaming>,
     focus: FocusHandle,
     _subscriptions: Vec<Subscription>,
 }
@@ -78,6 +82,8 @@ impl Frame {
                 cx.notify();
             }),
             cx.observe_keystrokes(|this, _, _, _| this.paint_soon()),
+            // What had it isn't there any more, and without it, no key would do anything.
+            cx.on_focus_lost(window, |this, window, cx| this.focus_pane(window, cx)),
         ];
         let frame = Self {
             hosts,
@@ -91,6 +97,8 @@ impl Frame {
             stays_new: None,
             marking: None,
             painter: Painter::of(window),
+            palette: None,
+            renaming: None,
             focus: cx.focus_handle(),
             _subscriptions: subscriptions,
         };
@@ -256,9 +264,14 @@ impl Frame {
     ) -> Entity<Pane> {
         let hosts = self.hosts.clone();
         let start = saved.as_ref().and_then(|saved| saved.start.clone());
-        let pane = cx.new(|cx| match start {
-            Some(start) => Pane::start(hosts, key, start.folder, window, cx),
-            None => Pane::open(hosts, key, chat, window, cx),
+        let place = self.state.place_in(&key, &chat);
+        let pane = cx.new(|cx| {
+            let mut pane = match start {
+                Some(start) => Pane::start(hosts, key, start.folder, window, cx),
+                None => Pane::open(hosts, key, chat, window, cx),
+            };
+            pane.go_to(place);
+            pane
         });
         self.follow(&pane, cx);
         if let Some(saved) = saved {
@@ -275,8 +288,11 @@ impl Frame {
 
     /// Both end with the pane.
     fn follow(&mut self, pane: &Entity<Pane>, cx: &mut Context<Self>) {
-        cx.subscribe(pane, |this, _, _: &pane::Event, cx| {
-            this.tell_unsent(cx);
+        cx.subscribe(pane, |this, pane, event, cx| {
+            match event {
+                pane::Event::Scrolled => this.remember_place(&pane, cx),
+                pane::Event::Changed | pane::Event::Started => this.tell_unsent(cx),
+            }
             this.save_soon(cx);
             cx.notify();
         })
@@ -288,8 +304,16 @@ impl Frame {
         .detach();
     }
 
+    fn remember_place(&mut self, pane: &Entity<Pane>, cx: &Context<Self>) {
+        let pane = pane.read(cx);
+        if let Some(place) = pane.place(cx) {
+            self.state.remember_place(&pane.key, &pane.chat, place);
+        }
+    }
+
     fn show(&mut self, pane: Entity<Pane>, window: &mut Window, cx: &mut Context<Self>) {
         let key = pane.read(cx).key.clone();
+        self.end_renaming(true, cx);
         self.panes.insert(0, pane);
         self.is_empty = false;
         if self.stays_new.as_ref() != Some(&key) {
@@ -466,6 +490,12 @@ impl Frame {
             .on_action(cx.listener(|this, _: &commands::Stop, _, cx| {
                 this.with_pane(cx, Pane::stop);
             }))
+            .on_action(cx.listener(|this, _: &commands::Allow, window, cx| {
+                this.with_pane(cx, |pane, cx| pane.answer(true, window, cx));
+            }))
+            .on_action(cx.listener(|this, _: &commands::Deny, window, cx| {
+                this.with_pane(cx, |pane, cx| pane.answer(false, window, cx));
+            }))
             .on_action(cx.listener(|this, _: &commands::AddFiles, _, cx| {
                 this.with_pane(cx, Pane::browse_files);
             }))
@@ -474,6 +504,18 @@ impl Frame {
             }))
             .on_action(cx.listener(|this, _: &commands::SwitchPane, window, cx| {
                 this.with_pane(cx, |pane, cx| pane.switch_focus(window, cx));
+            }))
+            .on_action(cx.listener(|this, _: &commands::ChooseModel, window, cx| {
+                this.with_pane(cx, |pane, cx| pane.toggle_models(window, cx));
+            }))
+            .on_action(cx.listener(|this, _: &commands::ShowCommands, window, cx| {
+                this.show_commands(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &commands::Rename, window, cx| {
+                this.rename(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &commands::Delete, window, cx| {
+                this.delete(window, cx);
             }))
             .on_action(cx.listener(|this, _: &commands::Archive, _, cx| this.archive(cx)))
             .on_action(cx.listener(|this, _: &commands::MarkUnread, _, cx| this.mark_unread(cx)))

@@ -60,6 +60,17 @@ fn with(mut updates: Vec<Update>, more: impl IntoIterator<Item = Update>) -> Vec
     updates
 }
 
+fn finished() -> Vec<Update> {
+    let title = "Drafts survive a crash";
+    with(
+        host(),
+        [
+            world::session(title, world::details(true, 82_400)),
+            world::chat(&world::conversation()),
+        ],
+    )
+}
+
 fn open(frame: &mut Frame, window: &mut Window, cx: &mut Context<Frame>) {
     let key = SessionKey::new(&HostId::here(), world::SESSION);
     frame.open(key, window, cx);
@@ -68,16 +79,7 @@ fn open(frame: &mut Frame, window: &mut Window, cx: &mut Context<Frame>) {
 const SCENES: &[Scene] = &[
     Scene {
         name: "conversation",
-        updates: || {
-            let title = "Drafts survive a crash";
-            with(
-                host(),
-                [
-                    world::session(title, world::details(true, 82_400)),
-                    world::chat(&world::conversation()),
-                ],
-            )
-        },
+        updates: finished,
         then: open,
         typed: "",
         keys: &[],
@@ -162,6 +164,34 @@ const SCENES: &[Scene] = &[
         then: open,
         typed: "",
         keys: &[],
+    },
+    Scene {
+        name: "models",
+        updates: finished,
+        then: open,
+        typed: "",
+        keys: &["ctrl-m", "down", "tab"],
+    },
+    Scene {
+        name: "commands",
+        updates: finished,
+        then: open,
+        typed: "",
+        keys: &["f1", "down"],
+    },
+    Scene {
+        name: "rename",
+        updates: finished,
+        then: open,
+        typed: "",
+        keys: &["f2"],
+    },
+    Scene {
+        name: "delete",
+        updates: finished,
+        then: open,
+        typed: "",
+        keys: &["f1", "d", "e", "l", "e", "t", "e", "enter"],
     },
     Scene {
         name: "search",
@@ -298,6 +328,9 @@ async fn wait(cx: &AsyncApp) {
 }
 
 fn press(key: &'static str, window: &mut Window, cx: &mut App) {
-    let keystroke = Keystroke::parse(key).expect("the key exists");
+    let mut keystroke = Keystroke::parse(key).expect("the key exists");
+    if key.chars().count() == 1 {
+        keystroke.key_char = Some(key.into());
+    }
     window.dispatch_keystroke(keystroke, cx);
 }

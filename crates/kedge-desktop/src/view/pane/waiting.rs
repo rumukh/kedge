@@ -172,6 +172,7 @@ impl Pane {
         // Only those that take a while, or the list would flicker with every prompt.
         let is_slow = |sending: &&Sending| sending.since.elapsed() >= PATIENCE;
         let sending = self.sending.iter().filter(is_slow);
+        let sending = sending.filter(|sending| !self.has_arrived(sending, cx));
         let sending: Vec<Div> = sending
             .map(|sending| self.sending_prompt(sending, cx))
             .collect();
@@ -247,6 +248,12 @@ impl Pane {
             .text_size(cx.smaller())
             .text_color(cx.quiet())
             .child(text)
+    }
+
+    /// The chat already shows it, only the answer of the host isn't here yet.
+    fn has_arrived(&self, sending: &Sending, cx: &App) -> bool {
+        let id = sending.id.to_string();
+        self.turn(cx) == Some(&*id) || self.find_waiting(&id, cx).is_some()
     }
 
     fn sending_prompt(&self, sending: &Sending, cx: &App) -> Div {

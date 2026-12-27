@@ -26,6 +26,8 @@ actions!(
         AddFiles,
         SendLater,
         Stop,
+        Allow,
+        Deny,
         /// To the conversation, or to what the agent asks, or back.
         SwitchPane,
         ShowWaiting,
@@ -43,6 +45,9 @@ actions!(
         MoveDown,
         Remove,
         Leave,
+        // For models.
+        NextLevel,
+        PreviousLevel,
     ]
 );
 
@@ -56,6 +61,10 @@ pub const WAITING: &str = "WaitingPrompts";
 pub const START: &str = "NewSession";
 /// A list to choose from, such as the one with all commands.
 pub const CHOICES: &str = "Choices";
+/// The one with the models.
+pub const MODELS: &str = "Models";
+/// The title of a session while the user changes it.
+pub const TITLE: &str = "Title";
 
 /// A command that the user can find in the list of all commands.
 pub struct Command {
@@ -92,6 +101,8 @@ pub const COMMANDS: &[Command] = commands! {
     ],
     "This session": [
         "Send after this turn" SendLater ["alt-enter"],
+        "Allow what the agent asks for" Allow ["alt-y"],
+        "Deny it" Deny ["alt-n"],
         "Stop the agent" Stop ["ctrl-shift-backspace"],
         "Choose the model" ChooseModel ["ctrl-m"],
         "Add files and images" AddFiles ["ctrl-o"],
@@ -115,6 +126,57 @@ pub const COMMANDS: &[Command] = commands! {
     ],
 };
 
+/// Something that works in one place, so it's not a command.
+pub struct Hint {
+    pub name: &'static str,
+    pub group: &'static str,
+    pub keys: &'static str,
+}
+
+const fn hint(name: &'static str, group: &'static str, keys: &'static str) -> Hint {
+    Hint { name, group, keys }
+}
+
+/// What the editor and the transcript do with keys. They have them, this only tells about them.
+pub const HINTS: &[Hint] = &[
+    hint("Send", "In the prompt", "Enter or Ctrl+Enter"),
+    hint("New line", "In the prompt", "Shift+Enter"),
+    hint("Earlier prompts", "In the prompt", "Up, if it's empty"),
+    hint("Name a file or another session", "In the prompt", "@"),
+    hint("Use a skill", "In the prompt", "/ at the start"),
+    hint("Bold", "In the prompt", "Ctrl+B or **text**"),
+    hint("Italic", "In the prompt", "Ctrl+I or *text*"),
+    hint("Code", "In the prompt", "Ctrl+E or `text`"),
+    hint(
+        "Struck through",
+        "In the prompt",
+        "Ctrl+Shift+X or ~~text~~",
+    ),
+    hint("Paste without formatting", "In the prompt", "Ctrl+Shift+V"),
+    hint(
+        "Scroll",
+        "In the conversation",
+        "Arrows, Page Up, Page Down",
+    ),
+    hint(
+        "Go to the start or the end",
+        "In the conversation",
+        "Home, End",
+    ),
+    hint(
+        "Go to another prompt",
+        "In the conversation",
+        "Alt+Up, Alt+Down",
+    ),
+    hint(
+        "Go to the next button or link",
+        "In the conversation",
+        "Tab",
+    ),
+    hint("Press it", "In the conversation", "Enter"),
+    hint("Copy what's selected", "In the conversation", "Ctrl+C"),
+];
+
 pub fn bind(cx: &mut App) {
     for command in COMMANDS {
         cx.bind_keys(
@@ -132,6 +194,9 @@ pub fn bind(cx: &mut App) {
         ]);
     }
     cx.bind_keys([
+        KeyBinding::new("tab", NextLevel, Some(MODELS)),
+        KeyBinding::new("shift-tab", PreviousLevel, Some(MODELS)),
+        KeyBinding::new("escape", Leave, Some(TITLE)),
         KeyBinding::new("enter", Choose, Some(CHOICES)),
         KeyBinding::new("enter", Choose, Some(WAITING)),
         KeyBinding::new("alt-up", MoveUp, Some(WAITING)),

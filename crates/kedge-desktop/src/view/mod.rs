@@ -8,6 +8,7 @@ use gpui_kit::App;
 use crate::{settings::Settings, store::Store};
 
 pub mod app;
+pub mod choices;
 pub mod commands;
 pub mod files;
 pub mod frame;

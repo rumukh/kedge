@@ -35,7 +35,7 @@ impl Pane {
         } else if self.turn(cx).is_none() {
             "What's next?"
         } else if self.is_asking(cx) {
-            "The agent waits for your answer. What you write here reaches it after that."
+            "Alt+Y allows it, Alt+N denies it. The agent gets what you write here after that."
         } else {
             "Enter tells the agent now, Alt+Enter after this turn"
         };
@@ -47,7 +47,10 @@ impl Pane {
     }
 
     pub(super) fn composer(&self, window: &Window, cx: &mut Context<Self>) -> Div {
-        let model = self.model_button(cx).into_any_element();
+        let model = div()
+            .relative()
+            .children(self.model_menu(cx))
+            .child(self.model_button(cx));
         let send = self.send_buttons(cx);
         let add = Button::new("add")
             .ghost()
@@ -97,7 +100,7 @@ impl Pane {
             .label(label)
             .dropdown_caret(true)
             .tooltip(tip("Choose the model", &commands::ChooseModel))
-            .on_click(commands::run(commands::ChooseModel))
+            .on_click(cx.listener(|this, _, window, cx| this.toggle_models(window, cx)))
     }
 
     /// While the agent works, they say where a prompt goes.
@@ -194,7 +197,7 @@ impl Pane {
                 .child(meter(share, cx))
                 .child(format!("{used} of {limit} tokens"))
         });
-        let cost = extra.cost.map(|cost| words::cost(cost.nanos, &cost.unit));
+        let cost = extra.cost.as_ref().map(kedge_transcript::words::cost);
         div()
             .w_full()
             .h(cx.space(2.0))

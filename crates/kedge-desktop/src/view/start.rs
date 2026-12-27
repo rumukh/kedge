@@ -41,7 +41,7 @@ pub struct Start {
     folder: Option<PathBuf>,
     /// The user doesn't want to trust the folder, at least not now.
     has_declined: bool,
-    /// The host has just taken it. Its new state comes a moment later.
+    /// The user trusts it since a moment ago. The host may not know it yet.
     has_trusted: bool,
     /// Folders of other sessions, the latest first.
     recent: Vec<PathBuf>,
@@ -247,24 +247,33 @@ impl Start {
         cx.notify();
     }
 
+    /// Counts at once. The first prompt makes sure that the host knows it before the agent starts.
     fn trust(&mut self, cx: &mut Context<Self>) {
         let Some(folder) = self.folder.clone() else {
             return;
         };
+        self.has_trusted = true;
+        self.problem = None;
         let link = self.hosts.read(cx).get(&self.host).link.clone();
         let done = cx.background_spawn(async move { link.trust(&folder, true).await });
         cx.spawn(async move |this, cx| {
-            let done = done.await;
-            let _ = this.update(cx, |this, cx| {
-                match done {
-                    Ok(()) => this.has_trusted = true,
-                    Err(problem) => this.problem = Some(problem.to_string().into()),
-                }
-                cx.emit(Event::Chosen);
-                cx.notify();
-            });
+            if let Err(problem) = done.await {
+                let _ = this.update(cx, |this, cx| {
+                    this.has_trusted = false;
+                    this.problem = Some(problem.to_string().into());
+                    cx.emit(Event::Changed);
+                    cx.notify();
+                });
+            }
         })
         .detach();
+        cx.emit(Event::Chosen);
+        cx.notify();
+    }
+
+    /// Whether the user has just said so on this page.
+    pub fn has_trusted(&self) -> bool {
+        self.has_trusted
     }
 
     fn decline(&mut self, cx: &mut Context<Self>) {

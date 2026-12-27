@@ -17,6 +17,7 @@ use ahp_types::{common::Uri, state::ModelSelection};
 use bytes::Bytes;
 use kedge_core::{blob::BlobId, id::PromptId};
 use kedge_editor::{Draft, Image};
+use kedge_transcript::document::Position;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tokio::sync::{oneshot, watch};
 
@@ -33,6 +34,9 @@ const PAUSE: Duration = Duration::from_secs(1);
 /// The skills of so many folders are remembered.
 const MOST_FOLDERS: usize = 100;
 
+/// The same for places in chats.
+const MOST_PLACES: usize = 300;
+
 /// What the window looked like.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -44,6 +48,8 @@ pub struct State {
     /// The skills that agents had in a folder, for a session that doesn't exist yet. The latest
     /// come last.
     pub skills: Vec<(PathBuf, Vec<Skill>)>,
+    /// Where the user was in a chat, unless that was the end. The latest come last.
+    pub places: Vec<(SessionKey, Uri, Position)>,
 }
 
 /// Where the window was, as GPUI measures it.
@@ -91,6 +97,23 @@ impl State {
         let mut known = self.skills.iter();
         let known = known.find(|(known, _)| known == folder);
         known.map_or(&[], |(_, skills)| skills)
+    }
+
+    /// Without a place, it's the end.
+    pub fn remember_place(&mut self, session: &SessionKey, chat: &str, place: Option<Position>) {
+        self.places
+            .retain(|(key, it, _)| key != session || it != chat);
+        if let Some(place) = place {
+            self.places.push((session.clone(), chat.to_owned(), place));
+        }
+        let surplus = self.places.len().saturating_sub(MOST_PLACES);
+        self.places.drain(..surplus);
+    }
+
+    pub fn place_in(&self, session: &SessionKey, chat: &str) -> Option<Position> {
+        let mut known = self.places.iter();
+        let known = known.find(|(key, it, _)| key == session && it == chat);
+        known.map(|(_, _, place)| place.clone())
     }
 }
 
@@ -519,6 +542,30 @@ mod tests {
         assert_eq!(loaded.state, state);
         assert_eq!(loaded.state.skills_in(Path::new("/work")), [skill]);
         assert_eq!(loaded.drafts, [first, second]);
+    }
+
+    #[test]
+    fn a_chat_is_open_where_the_user_was() {
+        let place = |share: f32| -> Position {
+            let place = serde_json::json!({ "turn": "t", "part": 1, "row": 2, "share": share });
+            serde_json::from_value(place).unwrap()
+        };
+        let (a, chat) = (key("a"), key("a").chat());
+        let mut state = State::default();
+        state.remember_place(&a, &chat, Some(place(0.25)));
+        state.remember_place(&a, &chat, Some(place(0.5)));
+        assert_eq!(state.places.len(), 1);
+        assert_eq!(state.place_in(&a, &chat), Some(place(0.5)));
+        assert_eq!(state.place_in(&a, "ahp-chat:/other"), None);
+        for index in 0..MOST_PLACES {
+            state.remember_place(&key(&index.to_string()), &chat, Some(place(0.0)));
+        }
+        assert_eq!(
+            (state.places.len(), state.place_in(&a, &chat)),
+            (MOST_PLACES, None)
+        );
+        state.remember_place(&key("7"), &chat, None);
+        assert_eq!(state.places.len(), MOST_PLACES - 1);
     }
 
     #[test]
