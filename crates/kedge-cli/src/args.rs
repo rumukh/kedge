@@ -137,6 +137,7 @@ pub enum Command {
         change: Option<QueueChange>,
     },
     /// Show the models, or choose one.
+    #[command(visible_alias = "models")]
     Model {
         /// The model, and maybe how hard it thinks: `name` or `name:level`.
         model: Option<String>,
