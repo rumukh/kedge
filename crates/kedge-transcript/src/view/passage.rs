@@ -5,7 +5,7 @@ use std::{cell::RefCell, collections::HashMap, ops::Range, rc::Rc};
 use gpui_kit::*;
 
 use super::palette::Look;
-use crate::document::Key;
+use crate::{document::Key, select::Place};
 
 /// All texts on the screen, by the rows that they're in.
 #[derive(Clone, Default)]
@@ -13,19 +13,19 @@ pub struct Texts(Rc<RefCell<HashMap<Key, Vec<Laid>>>>);
 
 struct Laid {
     /// Where it starts in the text of its row, which can have several in a table.
-    start: usize,
+    start: Place,
     layout: TextLayout,
 }
 
 impl Texts {
-    fn add(&self, key: Key, start: usize, layout: &TextLayout) {
+    fn add(&self, start: &Place, layout: &TextLayout) {
         let mut texts = self.0.borrow_mut();
-        let texts = texts.entry(key).or_default();
-        let layout = layout.clone();
-        match texts.iter_mut().find(|laid| laid.start == start) {
-            Some(laid) => laid.layout = layout,
-            None => texts.push(Laid { start, layout }),
-        }
+        let texts = texts.entry(start.key).or_default();
+        texts.retain(|laid| laid.start.at != start.at);
+        texts.push(Laid {
+            start: start.clone(),
+            layout: layout.clone(),
+        });
     }
 
     /// The row is drawn again, maybe with other texts.
@@ -51,7 +51,7 @@ impl Texts {
     }
 
     /// The place in any text that's nearest to a point.
-    pub fn nearest(&self, point: Point<Pixels>) -> Option<(Key, usize)> {
+    pub fn nearest(&self, point: Point<Pixels>) -> Option<Place> {
         let texts = self.0.borrow();
         let distance = |laid: &Laid| {
             let bounds = laid.layout.bounds();
@@ -62,26 +62,33 @@ impl Texts {
             // Texts below each other are told apart before those beside each other.
             beside(point.y, bounds.top(), bounds.bottom()) * 10_000.0 + across
         };
-        let all = texts
-            .iter()
-            .flat_map(|(key, laid)| laid.iter().map(|laid| (*key, laid)));
-        let (key, laid) = all.min_by(|(_, a), (_, b)| distance(a).total_cmp(&distance(b)))?;
-        Some((key, laid.start + laid.nearest(point)))
+        let mut all = texts.values().flatten();
+        let first = all.next()?;
+        let laid = all.fold(first, |best, laid| match distance(laid) < distance(best) {
+            true => laid,
+            false => best,
+        });
+        Some(laid.place(laid.nearest(point)))
     }
 
     /// The place of the character at a point, if there's one.
-    pub fn exact(&self, key: Key, point: Point<Pixels>) -> Option<usize> {
+    pub fn exact(&self, point: Point<Pixels>) -> Option<Place> {
         let texts = self.0.borrow();
-        let laid = texts.get(&key)?;
-        let laid = laid
-            .iter()
-            .find(|laid| laid.layout.bounds().contains(&point))?;
+        let mut all = texts.values().flatten();
+        let laid = all.find(|laid| laid.layout.bounds().contains(&point))?;
         let at = laid.layout.index_for_position(point).ok()?;
-        Some(laid.start + at)
+        Some(laid.place(at))
     }
 }
 
 impl Laid {
+    fn place(&self, at: usize) -> Place {
+        Place {
+            at: self.start.at + at,
+            ..self.start.clone()
+        }
+    }
+
     fn nearest(&self, point: Point<Pixels>) -> usize {
         let bounds = self.layout.bounds();
         if point.y < bounds.top() {
@@ -123,8 +130,7 @@ pub struct Passage {
     text: StyledText,
     /// The same, for screen readers.
     spoken: SharedString,
-    key: Key,
-    start: usize,
+    start: Place,
     texts: Texts,
     /// Parts of the text with a colour behind them. Later ones cover earlier ones.
     marked: Vec<(Range<usize>, Hsla)>,
@@ -140,15 +146,13 @@ impl Passage {
     pub fn new(
         text: impl Into<SharedString>,
         runs: Vec<TextRun>,
-        key: Key,
-        start: usize,
+        start: Place,
         texts: &Texts,
     ) -> Self {
         let text = text.into();
         Self {
             text: StyledText::new(text.clone()).with_runs(runs),
             spoken: text,
-            key,
             start,
             texts: texts.clone(),
             marked: Vec::new(),
@@ -179,8 +183,8 @@ impl Passage {
     /// Puts a colour behind a part of it. The range is in the text of the row.
     pub fn mark(mut self, range: Option<Range<usize>>, color: Hsla) -> Self {
         if let Some(range) = range {
-            let start = range.start.saturating_sub(self.start);
-            let end = range.end.saturating_sub(self.start);
+            let start = range.start.saturating_sub(self.start.at);
+            let end = range.end.saturating_sub(self.start.at);
             if start < end {
                 self.marked.push((start..end, color));
             }
@@ -303,7 +307,7 @@ impl Element for Passage {
     type PrepaintState = ();
 
     fn id(&self) -> Option<ElementId> {
-        Some(("text", self.start).into())
+        Some(("text", self.start.at).into())
     }
 
     fn a11y_role(&self) -> Option<Role> {
@@ -339,7 +343,7 @@ impl Element for Passage {
     ) {
         self.text
             .prepaint(id, inspector, bounds, &mut (), window, cx);
-        self.texts.add(self.key, self.start, self.text.layout());
+        self.texts.add(&self.start, self.text.layout());
     }
 
     fn paint(

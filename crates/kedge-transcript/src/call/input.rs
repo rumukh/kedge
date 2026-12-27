@@ -46,11 +46,34 @@ impl Arguments {
         self.get(name)?.as_str()
     }
 
+    /// Whether something is true for any text in there.
+    pub fn any_text(&self, check: fn(&str) -> bool) -> bool {
+        match self {
+            Self::Named(values) => any_in_object(values, check),
+            Self::Raw(text) => check(text),
+            Self::Coming | Self::Failed(_) | Self::Hidden => false,
+        }
+    }
+
     pub fn number(&self, name: &str) -> Option<u32> {
         let number = self.get(name)?;
         // Models also write `10.0`.
         let number = number.as_u64().or(number.as_f64().map(|it| it as u64))?;
         u32::try_from(number).ok()
+    }
+}
+
+fn any_in_object(values: &Map<String, Value>, check: fn(&str) -> bool) -> bool {
+    let mut values = values.iter();
+    values.any(|(name, value)| check(name) || any_text(value, check))
+}
+
+fn any_text(value: &Value, check: fn(&str) -> bool) -> bool {
+    match value {
+        Value::String(text) => check(text),
+        Value::Array(values) => values.iter().any(|value| any_text(value, check)),
+        Value::Object(values) => any_in_object(values, check),
+        Value::Null | Value::Bool(_) | Value::Number(_) => false,
     }
 }
 

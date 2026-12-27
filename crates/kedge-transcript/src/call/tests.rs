@@ -238,7 +238,7 @@ fn a_question_waits_until_everything_is_known() {
     contents.loaded(&read, Err("gone".into()));
     let (details, known) = call.question(&mut contents);
     let expected = vec!["Input 0 problem: This couldn't be loaded: gone".to_owned()];
-    assert_eq!((show(&details), known), (expected, Known::Hidden));
+    assert_eq!((show(&details), known), (expected, Known::Failed));
 }
 
 #[test]
@@ -256,12 +256,20 @@ fn a_command_cant_hide_in_a_comment() {
     for arguments in [json!({ "command": command }), json!({ "script": command })] {
         let input = json!({ "toolInput": arguments.to_string(), "invocationMessage": title });
         let call = call("pending-confirmation", input);
-        assert_eq!(call.title, "Run # only a comment ⏎ git push --force");
+        assert_eq!(call.title, "Run # only a comment␍ ⏎ git push --force");
         let (details, _) = call.question(&mut Contents::default());
-        let Some((.., Detail::Code { text, .. })) = details.last() else {
-            panic!("{details:?}");
-        };
-        assert_eq!(text.text(), "# only a comment\ngit push --force");
+        assert!(
+            show(&details)
+                .last()
+                .unwrap()
+                .contains("problem: Some of this has characters")
+        );
+        let mut texts = details.iter().filter_map(|(.., detail)| match detail {
+            Detail::Code { text, .. } => Some(text),
+            _ => None,
+        });
+        let text = texts.next_back().unwrap();
+        assert_eq!(text.text(), "# only a comment␍\ngit push --force");
         if arguments.get("command").is_some() {
             let kind = |part: &str| text.style_at(text.text().find(part).unwrap()).kind;
             assert_eq!(kind("only"), Some(Kind::Comment));

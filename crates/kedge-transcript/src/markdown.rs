@@ -216,8 +216,7 @@ impl Markdown {
         self.solid = (end, self.source.len());
         let mut rest = &self.raw[end..];
         if !is_complete {
-            // What these do depends on what comes next.
-            rest = rest.trim_end_matches(['\u{200C}', '\u{200D}']);
+            rest = safe::clear_part(rest);
         }
         self.source.push_str(&safe::text(rest));
 
@@ -322,7 +321,8 @@ impl Markdown {
         match self.open {
             Open::Nothing => {}
             Open::Text { .. } => self.close_text(end),
-            Open::Code { .. } => self.close_code(end),
+            // Its last line has an end.
+            Open::Code { .. } => self.close_code(self.source[..end].trim_suffix('\n').len()),
         }
     }
 
@@ -355,7 +355,7 @@ impl Markdown {
                 let last = &self.source[self.next..];
                 let end = match lines::may_end_fence(last) {
                     true => self.next.saturating_sub(1),
-                    false => self.source.len(),
+                    false => self.source.trim_suffix('\n').len(),
                 };
                 return self.show_code(end);
             }
@@ -366,7 +366,8 @@ impl Markdown {
         self.blocks.extend(built.blocks.into_iter().map(Arc::new));
     }
 
-    /// Shows the open block of code up to here. All its pieces but the last one are done.
+    /// Shows the open block of code up to here, which is where its last line ends. All its pieces
+    /// but the last one are done.
     fn show_code(&mut self, end: usize) {
         let Open::Code {
             fence,
@@ -382,7 +383,6 @@ impl Markdown {
         };
         // Before the first line of code, the end is before the start.
         let text = self.source.get(*start..end).unwrap_or_default();
-        let text = text.strip_suffix('\n').unwrap_or(text);
         let cuts = code::cut(text, *language, *state, *continues);
         let last = cuts.len() - 1;
         let from = *start;

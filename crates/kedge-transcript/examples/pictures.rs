@@ -176,6 +176,8 @@ mod look {
         };
         let transcript = shown.borrow().clone().ok_or("no transcript")?;
         cx.simulate_window_scale_factor_change(window.into(), 2.0);
+        // Nothing can be approved in the background.
+        cx.update_window(window.into(), |_, window, _| window.activate_window())?;
         for name in scene.open {
             cx.update(|cx| {
                 transcript.update(cx, |transcript, cx| {

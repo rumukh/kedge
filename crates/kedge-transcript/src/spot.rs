@@ -1,7 +1,7 @@
 //! Everything in a row that somebody can do something with, for the mouse and for the keyboard.
 
 use crate::{
-    call::Detail,
+    call::{Detail, Known},
     document::{Content, Older, Way},
     markdown::Kind,
     rich::Rich,
@@ -15,6 +15,8 @@ pub enum Spot {
     Link(usize),
     Approve,
     Deny,
+    /// Loads again what a question is about.
+    Load,
     Resume,
     SignIn,
     Stop,
@@ -31,6 +33,7 @@ pub fn spots(content: &Content) -> Vec<Spot> {
         Content::Detail(Detail::Fold(_)) => spots.push(Spot::Toggle),
         // Whoever only presses Enter hasn't allowed anything.
         Content::Choice(choice) if choice.is_open() => {
+            spots.extend((choice.known == Known::Failed).then_some(Spot::Load));
             spots.extend([Spot::Deny, Spot::Approve]);
         }
         Content::Failure(failure) if !failure.is_resuming => match failure.way {

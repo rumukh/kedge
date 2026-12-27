@@ -134,6 +134,41 @@ fn lists_and_quotes_become_flat() {
     );
 }
 
+/// Drawing thousands of things inside of each other would need too much memory.
+#[test]
+fn nesting_has_a_limit() {
+    for mark in [">", "- ", "1. ", "> - "] {
+        let markdown = Markdown::new(&format!("{}a\n\nb", mark.repeat(300)), true);
+        let block = &markdown.blocks()[0];
+        assert_eq!((block.nest.len(), block.text().unwrap().text()), (16, "a"));
+        assert_eq!(show(&markdown)[1], "b");
+    }
+}
+
+/// So a part of it can be selected while there's still more to come.
+#[test]
+fn code_in_several_lines_knows_its_source() {
+    for (text, shown, source) in [
+        ("- `one\n  \ttwo` three", "tw", "tw"),
+        ("1. `one\n   two` three", "tw", "tw"),
+        ("> a `one\n> two`", "one tw", "one\n> tw"),
+        ("|a|\n|-|\n|`b\\|c`|", "|c", "\\|c"),
+        ("`` ü\nb ``", "b", "b"),
+    ] {
+        let markdown = Markdown::new(text, true);
+        let rich = match &markdown.blocks()[0].kind {
+            Kind::Table(table) => &table.rows[1][0],
+            _ => markdown.blocks()[0].text().unwrap(),
+        };
+        let at = rich.text().find(shown).unwrap();
+        assert_eq!(
+            rich.written(at..at + shown.len()),
+            source.replace("\\|", "|"),
+            "{text}"
+        );
+    }
+}
+
 #[test]
 fn a_quote_knows_where_it_goes_on() {
     let text = "> a\n>\n> - b\n>\n>   c\n> - d\n>\n> > e\n>\n> f\n\n> g";
@@ -161,6 +196,8 @@ fn code_stays_as_it_is() {
             ("```js title=\"x\"\n```", &["code js title=\"x\" []"]),
             ("a\n```\nb\n```", &["a", "^ code  [b]"]),
             ("  ```\n  a\n    b\n  ```\nc", &["code  [a\n  b]", "^ c"]),
+            ("```\n\na\n\n```", &["code  [\na\n]"]),
+            ("- ```\n  a\n\n  ```", &["-(*) code  [a\n]"]),
         ],
         true,
     );
@@ -222,12 +259,30 @@ fn links_say_where_they_lead() {
                 &["{l:good.com}{l+: (evil.com)}"],
             ),
             ("[](https://evil.com)", &["{l+:https://evil.com/}"]),
+            (
+                "a[ ](https://evil.com)b",
+                &["a{l: }{l+:https://evil.com/}b"],
+            ),
+            // What's beside a link can look like a part of it.
+            (
+                "[good](https://evil.com)[.com](https://evil.com)",
+                &["{l:good.com}{l+: (evil.com)}"],
+            ),
+            (
+                "[good](https://evil.com).com",
+                &["{l:good}{l+: (evil.com)}.com"],
+            ),
+            (
+                "good.[com](https://evil.com)",
+                &["good.{l:com}{l+: (evil.com)}"],
+            ),
+            ("Is it good?[a.](https://b.c)Yes", &["Is it good?{l:a.}Yes"]),
             // Nothing is opened that could start a program.
             ("[a](javascript:b)", &["[a](javascript:b)"]),
             ("![Cat](https://a.b/c.png)", &["{l+:Image: }{l:Cat}"]),
             (
-                "![Cat](data:image/png;base64,AAAA)",
-                &["{+:Image: }Cat{+: (data:image/png;base64,AAAA)}"],
+                "![Cat](data:image/png;base64,AAAA \"x\ny\")",
+                &["{+:Image: }Cat{+: (data:image/png;base64,AAAA – x ⏎ y)}"],
             ),
             (
                 "- [a]: b\n\n  > [c\n  > d]: e",
@@ -244,9 +299,49 @@ fn links_say_where_they_lead() {
 }
 
 #[test]
+fn a_link_leads_where_the_writer_wanted() {
+    for (text, expected) in [
+        ("<a@b.cd>", vec!["mailto:a@b.cd"]),
+        // A picture in a link leads to where the link does.
+        (
+            "[![CI](https://a.b/c.svg)](https://a.b/ci)",
+            vec!["https://a.b/ci – https://a.b/c.svg"],
+        ),
+        (
+            "[a ![b](c.png \"C\") d](e.md \"E\") [f](g.md)",
+            vec!["e.md – E – c.png – C", "g.md"],
+        ),
+        ("[main.rs:12](main.rs:12)", vec!["main.rs:12"]),
+        ("«https://a.b/c»", vec!["https://a.b/c"]),
+        // Its text says something else.
+        (
+            "https://good.com@evil.com/ [a](https://b@c.d)",
+            vec!["https://c.d/"],
+        ),
+    ] {
+        let markdown = Markdown::new(text, true);
+        let links = markdown.blocks()[0].text().unwrap().links();
+        let links = links.iter().map(|link| match link.title.is_empty() {
+            true => link.target.describe(),
+            false => format!("{} – {}", link.target.describe(), link.title),
+        });
+        assert_eq!(links.collect::<Vec<_>>(), expected, "{text}");
+    }
+}
+
+#[test]
 fn nothing_is_hidden() {
     check(
         &[
+            // Codes such as `&#x202E;` can be in an address or in the name of a language, too.
+            (
+                "![Cat](x:&#x202E;gpj.exe)",
+                &["{+:Image: }Cat{+: (x:[U+202E]gpj.exe)}"],
+            ),
+            (
+                "- ```&#x202E;txt.exe\n  a\n  ```",
+                &["-(*) code [U+202E]txt.exe [a]"],
+            ),
             ("a <b>c</b> <!-- d -->", &["a <b>c</b> <!-- d -->"]),
             ("<!--\nhidden\n-->\n\na", &["<!--\nhidden\n-->", "a"]),
             ("a &#x202E; b\u{202e}", &["a [U+202E] b[U+202E]"]),
@@ -268,9 +363,33 @@ fn unfinished_marks_count_at_once() {
             ("- **a** b\n- *c", &["-(*) {b:a} b", "^-(*) {i:c}"]),
             ("| a |\n|---|\n| **b", &["table a // {b:b}"]),
             ("2 * 3 and snake_ca", &["2 * 3 and snake_ca"]),
+            // These can't be closed together, but nobody has written what would do it.
+            ("a ~~b ~c", &["a ~~b ~c"]),
+            ("```\na\n\n", &["code  [a\n]"]),
         ],
         false,
     );
+}
+
+/// Each of these would take minutes if something was done again for every mark.
+#[test]
+fn no_text_takes_much_longer_than_others() {
+    const SIZE: usize = 200_000;
+    let fill = |part: &str| part.repeat(SIZE / part.len());
+    for text in [
+        format!("http://a/{}", fill(")")),
+        fill("a *b* "),
+        fill("a <b "),
+        format!("{}{}", fill("_a "), fill("a* ")),
+        fill("http://a.b\n"),
+        fill("[a](b)"),
+        fill("[a]"),
+        format!("```\n{}", fill("a")),
+    ] {
+        for is_complete in [true, false] {
+            assert!(!Markdown::new(&text, is_complete).blocks().is_empty());
+        }
+    }
 }
 
 #[test]
@@ -503,6 +622,14 @@ fn every_word_is_visible() {
             );
         }
         grow(&text, &mut random);
+        // Marks that are only there because the text isn't finished aren't visible.
+        let unfinished = Markdown::new(&text, false);
+        let visible = unfinished.blocks().iter().filter_map(|block| block.text());
+        let visible: String = visible.map(|text| text.text()).collect();
+        for mark in ['*', '_', '~', '`'] {
+            let count = |text: &str| text.matches(mark).count();
+            assert!(count(&visible) <= count(&text), "{text:?}\n{visible}");
+        }
     }
 }
 

@@ -89,6 +89,7 @@ fn show_content(content: &Content) -> String {
             let known = match choice.known {
                 Known::All => "",
                 Known::Coming => " coming",
+                Known::Failed => " failed",
                 Known::Hidden => " hidden",
             };
             let answer = choice

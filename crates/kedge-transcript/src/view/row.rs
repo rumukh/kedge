@@ -1,7 +1,7 @@
 //! How a row looks. Each one is a view of its own, so GPUI can use its picture again for as long as
 //! nothing in it changes.
 
-use std::{ops::Range, rc::Rc};
+use std::{cell::RefCell, collections::HashMap, ops::Range, rc::Rc};
 
 use gpui_kit::{
     component::{
@@ -23,12 +23,13 @@ use crate::{
     call::{Detail, Known, Role, Status, Tool},
     diff::{self, Change},
     document::{
-        Choice, Content, End, Failure, Footer, Gap, Line, Note, Older, Prompt, Question, Row, Time,
-        Tone, Way, What, Working,
+        Choice, Content, End, Failure, Footer, Gap, Key, Line, Note, Older, Prompt, Question, Row,
+        Time, Tone, Way, What, Working,
     },
     guard::Ready,
     markdown::{Alignment, Block, Kind, Marker, Nest, Table},
     rich::Rich,
+    select::Place,
     spot::Spot,
     words,
 };
@@ -37,8 +38,47 @@ use crate::{
 pub struct Shared {
     pub palette: Palette,
     pub texts: Texts,
+    /// Where the buttons of questions are.
+    buttons: RefCell<HashMap<Key, Vec<Hitbox>>>,
     pub transcript: WeakEntity<Transcript>,
-    pub zone: TimeZone,
+    zone: TimeZone,
+}
+
+impl Shared {
+    pub fn new(cx: &Context<Transcript>) -> Rc<Self> {
+        Rc::new(Self {
+            palette: Palette::new(cx),
+            texts: Texts::default(),
+            buttons: RefCell::default(),
+            transcript: cx.weak_entity(),
+            zone: TimeZone::system(),
+        })
+    }
+
+    /// Only these rows are still on the screen.
+    pub fn keep(&self, is_there: impl Fn(Key) -> bool) {
+        self.texts.keep(&is_there);
+        self.buttons.borrow_mut().retain(|key, _| is_there(*key));
+    }
+
+    /// Whether something else was above the buttons of a question in the last picture, such as a
+    /// menu, or the transcript wasn't in there.
+    pub fn was_covered(&self, question: Key, window: &Window) -> bool {
+        let buttons = self.buttons.borrow();
+        let mut buttons = buttons.get(&question).into_iter().flatten();
+        buttons.any(|button| {
+            let inside = button.bounds.extend(Edges::all(px(-2.0)));
+            let corners = [
+                inside.origin,
+                inside.top_right(),
+                inside.bottom_left(),
+                inside.bottom_right(),
+                inside.center(),
+            ];
+            let is_free = |corner: &Point<Pixels>| button.is_hovered_at(*corner, window);
+            !corners.iter().all(is_free)
+        })
+    }
 }
 
 /// What a row looks like besides its content.
@@ -74,11 +114,11 @@ impl RowView {
         (self.row, self.state, self.width) = (row.clone(), state, width);
     }
 
-    pub fn set_state(&mut self, state: State, cx: &mut Context<Self>) {
-        if self.state != state {
-            self.state = state;
-            cx.notify();
-        }
+    /// Returns whether it looks the same as before.
+    pub fn show(&mut self, state: State) -> bool {
+        let is_same = self.state == state;
+        self.state = state;
+        is_same
     }
 
     /// Whether it shows a time that goes on.
@@ -99,7 +139,7 @@ impl RowView {
         let (transcript, key) = (self.shared.transcript.clone(), self.row.key);
         move |_, _, cx| {
             // It's gone if the window is closing.
-            let _ = transcript.update(cx, |transcript, cx| transcript.act(key, spot, cx));
+            let _ = transcript.update(cx, |transcript, cx| transcript.click(key, spot, cx));
         }
     }
 
@@ -112,8 +152,13 @@ impl RowView {
         let shown = SharedString::from(text.text().to_owned());
         let codes = text.styles().iter().filter(|(_, style)| style.code);
         let chips = codes.map(|(range, _)| range.clone()).collect();
-        Passage::new(shown, runs, self.row.key, start, &self.shared.texts)
-            .with_chips(chips, self.palette().chip)
+        Passage::new(
+            shown,
+            runs,
+            Place::new(&self.row, start),
+            &self.shared.texts,
+        )
+        .with_chips(chips, self.palette().chip)
     }
 
     /// A text of this row that shows what's selected in it.
@@ -219,12 +264,26 @@ impl RowView {
         };
         div()
             .debug_selector(|| format!("{spot:?}"))
+            .relative()
             .rounded(self.palette().radius)
             .border_2()
             .border_color(self.ring(spot))
             // Otherwise, a selection would start here.
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(button)
+    }
+
+    /// Remembers where a button of a question is.
+    fn place(&self) -> impl IntoElement {
+        let (shared, key) = (self.shared.clone(), self.row.key);
+        let insert = |bounds: Bounds<Pixels>, window: &mut Window, _: &mut App| {
+            window.insert_hitbox(bounds, HitboxBehavior::Normal)
+        };
+        let remember = move |_: Bounds<Pixels>, hitbox: Hitbox, _: &mut Window, _: &mut App| {
+            let mut buttons = shared.buttons.borrow_mut();
+            buttons.entry(key).or_default().push(hitbox);
+        };
+        canvas(insert, remember).absolute().inset_0()
     }
 
     fn prompt(&self, prompt: &Prompt) -> Div {
@@ -519,7 +578,7 @@ impl RowView {
         let mut runs = palette.runs(&line.title, 0..code, &title);
         runs.extend(palette.runs(&line.title, code..end, &self.look(Class::Code)));
         let text = SharedString::from(line.title.text().to_owned());
-        let passage = Passage::new(text, runs, self.row.key, 0, &self.shared.texts)
+        let passage = Passage::new(text, runs, Place::new(&self.row, 0), &self.shared.texts)
             .in_one_line(title.clone())
             .mark(self.state.selected.clone(), palette.selection);
         let chevron = line.is_open.map(|is_open| {
@@ -720,19 +779,29 @@ impl RowView {
             (Some(false), ..) => "Denying…",
             (None, Known::Coming, _) => "What this is about is still loading.",
             (None, _, Ready::Unseen) => "Scroll through all of it first.",
-            (None, Known::Hidden, _) => "Nobody can say what exactly this would do.",
+            (None, Known::Failed | Known::Hidden, _) => {
+                "Nobody can say what exactly this would do."
+            }
             (None, Known::All, _) => "",
         };
         let allow = Button::new("allow").label("Allow").primary();
         let deny = Button::new("deny").label("Deny").outline();
+        let load = (choice.is_open() && choice.known == Known::Failed).then(|| {
+            let button = Button::new("load").label("Load it again").outline();
+            self.button(button, Spot::Load, true)
+        });
         div()
             .w_full()
             .flex()
             .flex_wrap()
             .items_center()
             .gap(palette.space(0.3))
-            .child(self.button(allow, Spot::Approve, is_ready))
-            .child(self.button(deny, Spot::Deny, is_ready))
+            .child(
+                self.button(allow, Spot::Approve, is_ready)
+                    .child(self.place()),
+            )
+            .child(self.button(deny, Spot::Deny, is_ready).child(self.place()))
+            .children(load)
             // It may come and go, but the height has to stay the same.
             .child(
                 self.label(hint, Class::Small)
@@ -887,6 +956,7 @@ impl RowView {
 impl Render for RowView {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         self.shared.texts.forget(self.row.key);
+        self.shared.buttons.borrow_mut().remove(&self.row.key);
         let palette = self.palette();
         let (space, content) = (self.space(), self.content());
         let row = div()

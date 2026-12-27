@@ -60,13 +60,19 @@ impl Rich {
         Self::code(text, &[])
     }
 
-    /// Code, or whatever else a program has written. `spans` are places in `text`.
-    pub fn code(text: &str, spans: &[Span]) -> Self {
+    /// A line that somebody can click as a whole. So there are no links in it.
+    pub fn title(text: &str) -> Self {
         let mut rich = Self {
             source: text.to_owned(),
             ..Self::default()
         };
         rich.show_all();
+        rich
+    }
+
+    /// Code, or whatever else a program has written. `spans` are places in `text`.
+    pub fn code(text: &str, spans: &[Span]) -> Self {
+        let mut rich = Self::title(text);
         for span in spans {
             let style = Style {
                 kind: Some(span.kind),
@@ -97,9 +103,9 @@ impl Rich {
 
     /// A text that's a link as a whole.
     pub fn linked(text: &str, target: Target) -> Self {
-        let mut rich = Self::literal(text);
+        let mut rich = Self::title(text);
         let shown = 0..rich.text.len();
-        rich.restyle(shown.clone(), |style| style.link = true);
+        rich.restyle(std::slice::from_ref(&shown), |style| style.link = true);
         rich.links = vec![Link {
             shown,
             target,
@@ -110,14 +116,34 @@ impl Rich {
 
     /// Where a part of the source is shown.
     pub fn shown(&self, source: &Range<usize>) -> Range<usize> {
-        let place = |at: usize| {
-            let piece = self.pieces.partition_point(|piece| piece.source.end < at);
-            let piece = self.pieces.get(piece);
-            piece.map_or(self.text.len(), |piece| piece.shown_at(at))
-        };
-        place(source.start)..place(source.end)
+        self.shown_at(source.start)..self.shown_at(source.end)
     }
 
+    fn shown_at(&self, source: usize) -> usize {
+        let piece = self
+            .pieces
+            .partition_point(|piece| piece.source.end < source);
+        let piece = self.pieces.get(piece);
+        piece.map_or(self.text.len(), |piece| piece.shown_at(source))
+    }
+
+    /// Where a place in an older version of this text is now. `None` if what was written before it
+    /// isn't the same any more. `is_end` says that it belongs to what's before it. That makes a
+    /// difference if there are marks at this place, which aren't shown.
+    pub fn moved(&self, old: &Self, at: usize, is_end: bool) -> Option<usize> {
+        let piece = old.pieces.partition_point(|piece| match is_end {
+            true => piece.shown.end < at,
+            false => piece.shown.end <= at,
+        });
+        let source = match old.pieces.get(piece) {
+            None => old.pieces.last().map_or(0, |piece| piece.source.end),
+            Some(piece) if at <= piece.shown.start => piece.source.start,
+            Some(piece) if is_end => piece.source_of(&(piece.shown.start..at)).end,
+            Some(piece) => piece.source_of(&(at..piece.shown.end)).start,
+        };
+        let is_same = self.source.as_bytes().get(..source) == old.source.as_bytes().get(..source);
+        is_same.then(|| self.shown_at(source))
+    }
     /// Shows the source, with spaces instead of tabs.
     fn show_all(&mut self) {
         if !self.source.contains('\t') {
@@ -243,7 +269,16 @@ impl Rich {
         let mut markdown = String::new();
         let mut open: Vec<&Marks> = Vec::new();
         let mut next = self.marks.iter().peekable();
+        let first = self.first_piece(range.start);
+        let before = first.checked_sub(1).map(|index| &self.pieces[index]);
+        // Up to here, the source belongs to pieces that come before.
+        let mut done = before.map_or(0, |piece| piece.source.end);
         for (piece, part) in self.pieces_in(&range) {
+            let marks = self.source.get(done..piece.source.start);
+            // Without its backslash, a character could be a mark.
+            let is_escaped =
+                marks.is_some_and(|marks| marks.ends_with('\\')) && part.start == piece.shown.start;
+            done = piece.source.end;
             if piece.source.is_empty() {
                 continue;
             }
@@ -259,6 +294,9 @@ impl Rich {
                     open.push(marks);
                 }
             }
+            if is_escaped {
+                markdown.push('\\');
+            }
             markdown.push_str(text);
         }
         while let Some(marks) = open.pop() {
@@ -273,13 +311,15 @@ impl Rich {
         markdown.insert_str(end, &self.source[marks.after.clone()]);
     }
 
+    /// The number of the piece with this place in the text.
+    fn first_piece(&self, at: usize) -> usize {
+        self.pieces.partition_point(|piece| piece.shown.end <= at)
+    }
+
     /// All pieces that this touches, each with the part of the text that it touches.
     fn pieces_in(&self, range: &Range<usize>) -> impl Iterator<Item = (&Piece, Range<usize>)> {
         let Range { start, end } = *range;
-        let first = self
-            .pieces
-            .partition_point(|piece| piece.shown.end <= start);
-        let pieces = self.pieces[first..].iter();
+        let pieces = self.pieces[self.first_piece(start)..].iter();
         pieces
             .take_while(move |piece| piece.shown.start < end)
             .map(move |piece| {
@@ -290,49 +330,66 @@ impl Rich {
 
     /// Makes links of all addresses that aren't in one already.
     fn find_addresses(&mut self) {
-        for range in link::addresses(&self.text) {
-            let is_free =
-                |link: &Link| link.shown.end <= range.start || range.end <= link.shown.start;
-            let target = link::target(&self.text[range.clone()]);
-            let (Some(target), true) = (target, self.links.iter().all(is_free)) else {
-                continue;
-            };
-            self.restyle(range.clone(), |style| style.link = true);
-            self.links.push(Link {
-                shown: range,
+        self.links.sort_by_key(|link| link.shown.start);
+        let mut others = self.links.iter().map(|link| link.shown.clone()).peekable();
+        let mut found = link::addresses(&self.text);
+        found.retain(|(range, _)| {
+            while others.next_if(|other| other.end <= range.start).is_some() {}
+            others.peek().is_none_or(|other| range.end <= other.start)
+        });
+        if found.is_empty() {
+            return;
+        }
+        let ranges: Vec<Range<usize>> = found.iter().map(|(range, _)| range.clone()).collect();
+        self.restyle(&ranges, |style| style.link = true);
+        self.links
+            .extend(found.into_iter().map(|(shown, target)| Link {
+                shown,
                 target,
                 title: String::new(),
-            });
-        }
+            }));
+        self.links.sort_by_key(|link| link.shown.start);
     }
 
-    /// Changes the style of a part of the text.
-    fn restyle(&mut self, range: Range<usize>, change: impl Fn(&mut Style)) {
+    /// Changes the style of some parts of the text. They're in order and don't overlap.
+    fn restyle(&mut self, ranges: &[Range<usize>], change: impl Fn(&mut Style)) {
         let changed = |mut style: Style| {
             change(&mut style);
             style
         };
+        let plain = changed(Style::default());
         let old = std::mem::take(&mut self.styles);
         let mut add = |range: Range<usize>, style: Style| {
             if range.start < range.end && style != Style::default() {
                 self.styles.push((range, style));
             }
         };
-        // Up to here, the range is done.
-        let mut done = range.start;
+        let mut ranges = ranges.iter().cloned().peekable();
         for (it, style) in old {
-            add(it.start..it.end.min(range.start), style);
-            if it.end > range.start {
-                add(done..it.start.min(range.end), changed(Style::default()));
-                add(done.max(it.start)..it.end.min(range.end), changed(style));
-                done = done.max(it.end.min(range.end));
+            // Up to here, the text of this style is done.
+            let mut done = it.start;
+            while let Some(range) = ranges.peek_mut()
+                && range.start < it.end
+            {
+                add(range.start..range.end.min(it.start), plain);
+                let start = range.start.max(it.start);
+                let end = range.end.clamp(start, it.end);
+                add(done..start, style);
+                add(start..end, changed(style));
+                done = end;
+                if range.end > it.end {
+                    range.start = it.end;
+                    break;
+                }
+                ranges.next();
             }
-            add(it.start.max(range.end)..it.end, style);
+            add(done..it.end, style);
         }
-        add(done..range.end, changed(Style::default()));
+        for range in ranges {
+            add(range, plain);
+        }
     }
 }
-
 impl Piece {
     fn is_same(&self) -> bool {
         self.shown.len() == self.source.len()
@@ -458,7 +515,6 @@ impl Writer {
         let end = rich.text.trim_end().len();
         rich.cut(end);
         rich.find_addresses();
-        rich.links.sort_by_key(|link| link.shown.start);
         self.rich
     }
 }
@@ -520,26 +576,23 @@ mod tests {
 
     #[test]
     fn styles_can_change_in_the_middle() {
-        let mut rich = Rich::literal("0123456789");
-        rich.restyle(2..8, |style| style.bold = true);
-        rich.restyle(4..6, |style| style.italic = true);
-        rich.restyle(0..3, |style| style.code = true);
-        rich.restyle(7..10, |style| style.link = true);
+        let mut rich = Rich::literal("0123456789-");
+        rich.restyle(&[1..3, 5..8], |style| style.bold = true);
+        rich.restyle(&[2..6, 9..10], |style| style.italic = true);
+        rich.restyle(&[0..1, 7..9, 9..11], |style| style.code = true);
         let shown: Vec<String> = rich
             .styles()
             .iter()
             .map(|(range, style)| {
-                let marks = [
-                    (style.bold, 'b'),
-                    (style.italic, 'i'),
-                    (style.code, 'c'),
-                    (style.link, 'l'),
-                ];
+                let marks = [(style.bold, 'b'), (style.italic, 'i'), (style.code, 'c')];
                 let marks: String = marks.iter().filter(|it| it.0).map(|it| it.1).collect();
                 format!("{}{marks}", &rich.text()[range.clone()])
             })
             .collect();
-        assert_eq!(shown, ["01c", "2bc", "3b", "45bi", "6b", "7bl", "89l"]);
+        let expected = [
+            "0c", "1b", "2bi", "34i", "5bi", "6b", "7bc", "8c", "9ic", "-c",
+        ];
+        assert_eq!(shown, expected);
     }
 
     #[test]
@@ -560,5 +613,9 @@ mod tests {
             "http://localhost:3000/a"
         );
         assert!(rich.link_at(20).is_some() && rich.link_at(2).is_none());
+        // Many of them take no longer than any other text.
+        let many = "http://a.b\n".repeat(20_000);
+        let rich = Rich::literal(&many);
+        assert_eq!((rich.links().len(), rich.styles().len()), (20_000, 20_000));
     }
 }

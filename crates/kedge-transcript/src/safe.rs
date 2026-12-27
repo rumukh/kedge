@@ -11,25 +11,56 @@ use std::borrow::Cow;
 const MOST_COMBINING: usize = 4;
 
 /// What happens with a character.
+#[derive(Clone, Copy, PartialEq)]
 enum Verdict {
     Keep,
     Leave,
+    /// Some programs end a line there, and others don't. So it's a mark and a new line.
     NewLine,
     Mark,
 }
 
 /// Replaces everything that isn't what it looks like. Lines end with `\n` afterwards.
-pub fn text(text: &str) -> Cow<'_, str> {
-    if text.bytes().all(is_harmless) {
-        return Cow::Borrowed(text);
+pub fn text(raw: &str) -> Cow<'_, str> {
+    if raw.bytes().all(is_harmless) {
+        return Cow::Borrowed(raw);
     }
-    let mut safe = String::new();
-    // Up to here, everything is in `safe`.
-    let mut done = 0;
+    replace(raw, verdicts(raw))
+}
+
+/// The same for code and for what an agent wants to do. There, it also matters which kind of space
+/// something is.
+pub fn code(raw: &str) -> Cow<'_, str> {
+    if raw.bytes().all(is_harmless) {
+        return Cow::Borrowed(raw);
+    }
+    replace(raw, verdicts_for_code(raw))
+}
+
+/// Whether [`code`] would replace some of it by marks.
+pub fn has_hidden(raw: &str) -> bool {
+    let mut verdicts = verdicts_for_code(raw);
+    !raw.bytes().all(is_harmless)
+        && verdicts.any(|(.., verdict)| matches!(verdict, Verdict::Mark | Verdict::NewLine))
+}
+
+/// A text that's still growing, without what can't be judged before more of it is there.
+pub fn clear_part(raw: &str) -> &str {
+    let clear = raw.trim_end_matches(['\r', '\u{200C}', '\u{200D}']);
+    match clear.strip_suffix('\u{FE0F}') {
+        Some(before) if before.ends_with(is_on_key) => before,
+        _ => clear,
+    }
+}
+
+type Judged = (usize, char, Verdict);
+
+fn verdicts(text: &str) -> impl Iterator<Item = Judged> {
     let mut before = None;
     let mut combining = 0;
     let mut chars = text.char_indices().peekable();
-    while let Some((at, char)) = chars.next() {
+    std::iter::from_fn(move || {
+        let (at, char) = chars.next()?;
         let after = chars.peek().map(|&(_, char)| char);
         combining = if is_combining(char) { combining + 1 } else { 0 };
         let verdict = match judge(before, char, after) {
@@ -37,15 +68,33 @@ pub fn text(text: &str) -> Cow<'_, str> {
             verdict => verdict,
         };
         before = Some(char);
+        Some((at, char, verdict))
+    })
+}
+
+fn verdicts_for_code(text: &str) -> impl Iterator<Item = Judged> {
+    verdicts(text).map(|(at, char, verdict)| match verdict {
+        // PowerShell takes many of them for a space, but bash doesn't.
+        Verdict::Keep if !char.is_ascii() && char.is_whitespace() => (at, char, Verdict::Mark),
+        _ => (at, char, verdict),
+    })
+}
+
+fn replace(text: &str, verdicts: impl Iterator<Item = Judged>) -> Cow<'_, str> {
+    let mut safe = String::new();
+    // Up to here, everything is in `safe`.
+    let mut done = 0;
+    for (at, char, verdict) in verdicts {
         if let Verdict::Keep = verdict {
             continue;
         }
         safe.push_str(&text[done..at]);
         done = at + char.len_utf8();
-        match verdict {
-            Verdict::Keep | Verdict::Leave => {}
-            Verdict::NewLine => safe.push('\n'),
-            Verdict::Mark => mark(char, &mut safe),
+        if verdict != Verdict::Leave {
+            mark(char, &mut safe);
+        }
+        if verdict == Verdict::NewLine {
+            safe.push('\n');
         }
     }
     if done == 0 {
@@ -85,11 +134,24 @@ pub fn output(raw: &str) -> Cow<'_, str> {
 }
 
 /// Stands for the end of a line where there's only one.
-const LINE_END: &str = "⏎";
+pub const LINE_END: &str = "⏎";
+
+/// A title with more characters than this doesn't say more than a shorter one.
+const LONGEST_TITLE: usize = 300;
 
 /// The same for something that has only one line, such as a title. If there are more, that's
 /// visible: PowerShell ends a comment at a carriage return, so what comes after it may be another
 /// command.
+pub fn title(raw: &str) -> String {
+    let raw = raw.trim_start();
+    let end = raw.char_indices().nth(LONGEST_TITLE).map(|(end, _)| end);
+    match end {
+        Some(end) => line(&raw[..end]) + "…",
+        None => line(raw),
+    }
+}
+
+/// The same without a limit.
 pub fn line(raw: &str) -> String {
     let safe = text(raw.trim());
     let mut line = String::with_capacity(safe.len());
@@ -109,14 +171,18 @@ pub fn line(raw: &str) -> String {
 }
 
 /// The same for what's only read, such as the message of an error. The ends of its lines say
-/// nothing.
-pub fn joined(raw: &str) -> String {
-    text(raw).split_whitespace().collect::<Vec<_>>().join(" ")
+/// nothing. If it has more characters than `most`, the rest isn't shown.
+pub fn joined(raw: &str, most: usize) -> String {
+    let raw = raw.trim_start();
+    let end = raw.char_indices().nth(most).map(|(end, _)| end);
+    let safe = text(&raw[..end.unwrap_or(raw.len())]);
+    let words: Vec<&str> = safe.split_whitespace().collect();
+    words.join(" ") + if end.is_some() { "…" } else { "" }
 }
 
-/// The same for a line of code, which keeps all its spaces.
+/// The same as [`code`] for a single line.
 pub fn code_line(raw: &str) -> Cow<'_, str> {
-    match text(raw) {
+    match code(raw) {
         safe if safe.contains('\n') => Cow::Owned(safe.replace('\n', LINE_END)),
         safe => safe,
     }
@@ -157,26 +223,54 @@ fn judge(before: Option<char>, char: char, after: Option<char>) -> Verdict {
         '\r' if after == Some('\n') => Verdict::Leave,
         '\r' | '\u{2028}' | '\u{2029}' => Verdict::NewLine,
         '\0'..'\u{A0}' => Verdict::Mark,
-        // They join emoji and the letters of some scripts, and do nothing between others.
         '\u{200C}' | '\u{200D}' if before.is_some_and(joins) && after.is_some_and(joins) => {
             Verdict::Keep
         }
-        // They choose how the character before them looks.
+        // They choose how the character before them looks. With another one after it, a digit
+        // becomes a key.
+        '\u{FE0F}' if before.is_some_and(is_on_key) && after == Some('\u{20E3}') => Verdict::Keep,
         '\u{FE00}'..='\u{FE0F}' if before.is_some_and(has_variants) => Verdict::Keep,
         _ if is_invisible(char) => Verdict::Mark,
         _ => Verdict::Keep,
     }
 }
 
+/// Emoji, and the letters of scripts where it matters whether two of them are joined. Between all
+/// others, a character that joins them does nothing.
 fn joins(char: char) -> bool {
-    !char.is_ascii() && (matches!(char, '\u{FE0E}' | '\u{FE0F}') || !is_invisible(char))
+    let has_joined_letters = matches!(char,
+        '\u{590}'..='\u{DFF}'
+        | '\u{1000}'..='\u{109F}'
+        | '\u{1780}'..='\u{18AF}'
+        | '\u{FB1D}'..='\u{FDFF}'
+        | '\u{FE70}'..='\u{FEFC}');
+    let is_emoji = matches!(char,
+        '\u{203C}'..='\u{2BFF}' | '\u{3030}' | '\u{303D}' | '\u{1F000}'..='\u{1FAFF}');
+    matches!(char, '\u{FE0E}' | '\u{FE0F}')
+        || (has_joined_letters || is_emoji) && !is_invisible(char)
 }
 
+fn is_on_key(char: char) -> bool {
+    matches!(char, '0'..='9' | '#' | '*')
+}
+
+/// Signs, emoji, and the letters of East Asia.
 fn has_variants(char: char) -> bool {
-    matches!(char, '0'..='9' | '#' | '*') || !char.is_ascii() && !is_invisible(char)
+    let has_variants = matches!(char,
+        '\u{A9}'
+        | '\u{AE}'
+        | '\u{1000}'..='\u{109F}'
+        | '\u{203C}'..='\u{2BFF}'
+        | '\u{3000}'..='\u{9FFF}'
+        | '\u{A840}'..='\u{A877}'
+        | '\u{F900}'..='\u{FAFF}'
+        | '\u{FF01}'..='\u{FF60}'
+        | '\u{10AC0}'..='\u{10AFF}'
+        | '\u{1F000}'..='\u{3FFFF}');
+    has_variants && !is_invisible(char)
 }
 
-/// Without a picture of its own, and not an ordinary space either.
+/// Without a picture of its own, and not a space either.
 fn is_invisible(char: char) -> bool {
     matches!(char,
         '\u{AD}'
@@ -188,6 +282,7 @@ fn is_invisible(char: char) -> bool {
         | '\u{200B}'..='\u{200F}'
         | '\u{202A}'..='\u{202E}'
         | '\u{2060}'..='\u{206F}'
+        | '\u{2800}'
         | '\u{3164}'
         | '\u{FE00}'..='\u{FE0F}'
         | '\u{FEFF}'
@@ -287,12 +382,30 @@ mod tests {
             ("x\u{e0041}\u{e007f}", "x[U+E0041][U+E007F]"),
             ("a\0b\x1b[31m\x08\x7f", "a␀b␛[31m␈␡"),
             ("\u{feff}a\u{ad}b\u{85}", "[U+FEFF]a[U+00AD]b[U+0085]"),
-            ("a\r\nb\rc\u{2028}d", "a\nb\nc\nd"),
+            // They only do something after or between certain characters.
+            ("rm *\u{fe0f} 1\u{fe0f}", "rm *[U+FE0F] 1[U+FE0F]"),
+            ("па\u{200d}роль", "па[U+200D]роль"),
+            ("ü\u{fe01}❤\u{fe0f}\u{fe0f}", "ü[U+FE01]❤\u{fe0f}[U+FE0F]"),
+            ("a\u{2800}b", "a[U+2800]b"),
+            // Not every program ends a line there.
+            ("a\r\nb\rc\u{2028}d", "a\nb␍\nc[U+2028]\nd"),
         ] {
             assert_eq!(text(raw), shown, "{raw:?}");
+            assert_eq!(code(raw), shown, "{raw:?}");
+            assert!(has_hidden(raw), "{raw:?}");
         }
         let piled = format!("a{}", "\u{335}".repeat(6));
         assert!(text(&piled).ends_with("[U+0335][U+0335]"));
+    }
+
+    #[test]
+    fn code_says_which_space_it_is() {
+        assert_eq!(text("5\u{a0}минут"), "5\u{a0}минут");
+        assert_eq!(code("rm a\u{a0}b"), "rm a[U+00A0]b");
+        assert!(has_hidden("rm a\u{a0}b"));
+        for harmless in ["rm a b\n\tc", "a\r\nb", "echo ü 👍🏽"] {
+            assert!(!has_hidden(harmless), "{harmless:?}");
+        }
     }
 
     #[test]
@@ -332,11 +445,16 @@ mod tests {
     #[test]
     fn titles_have_one_line() {
         assert_eq!(line("  Run  a\tb\r\n"), "Run a b");
-        assert_eq!(line("a\u{2028}b\u{200b}"), "a ⏎ b[U+200B]");
+        assert_eq!(line("a\u{2028}b\u{200b}"), "a[U+2028] ⏎ b[U+200B]");
         assert_eq!(
             line("# only a comment\rgit push"),
-            "# only a comment ⏎ git push"
+            "# only a comment␍ ⏎ git push"
         );
-        assert_eq!(code_line("  a\rb"), "  a⏎b");
+        assert_eq!(code_line("  a\rb\u{a0}"), "  a␍⏎b[U+00A0]");
+        assert_eq!(title(&format!(" {}", "ü".repeat(300))), "ü".repeat(300));
+        assert_eq!(
+            title(&"ü ".repeat(300)),
+            "ü ".repeat(150).trim_end().to_owned() + "…"
+        );
     }
 }

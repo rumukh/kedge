@@ -10,7 +10,7 @@ use jiff::Timestamp;
 use kedge_link::extension::{self, NoteExtra, UsageExtra};
 
 use super::{
-    Models, Wish,
+    Around, Models, Sent, Wish,
     item::{self, Context, Item, Kind},
     row::{Content, End, Footer, Gap, Key, Line, Place, Prompt, Row, Time, What, Working},
 };
@@ -89,6 +89,9 @@ pub struct Turn {
     message: Message,
     since: Option<Timestamp>,
     usage: Option<UsageInfo>,
+    /// The user wants to stop it.
+    stop: Option<Sent>,
+    failures: usize,
     pub items: Vec<Item>,
     next_part: u32,
     /// The parts before this one are at the same place as in the last layout.
@@ -123,6 +126,8 @@ impl Turn {
             message: view.message.clone(),
             since: view.started_at.and_then(|at| at.parse().ok()),
             usage: None,
+            stop: None,
+            failures: 0,
             items: Vec::new(),
             next_part: 0,
             moved: 0,
@@ -163,16 +168,19 @@ impl Turn {
         }
         let items = item::update(&mut self.items, &mut self.next_part, view.parts, is_live);
         self.moved = self.moved.min(items.moved);
+        let failures = self.items.iter().filter(|item| item.is_failure()).count();
+        if !is_live || failures != self.failures {
+            // It's over, or it was over and goes on.
+            self.stop = None;
+        }
+        self.failures = failures;
         has_changed || items.has_changed
     }
 
     /// How it can go on after a failure depends on the turn.
     fn forget_failures(&mut self) {
-        for item in &mut self.items {
-            if let Kind::Failure { .. } = item.kind {
-                item.forget();
-            }
-        }
+        let failures = self.items.iter_mut().filter(|item| item.is_failure());
+        failures.for_each(Item::forget);
     }
 
     /// The first call that waits for an answer.
@@ -182,15 +190,38 @@ impl Turn {
         Some(item.key(self.number, Place::Choice))
     }
 
-    pub fn asks_about(&self, call: &str) -> bool {
-        let mut items = self.items.iter();
-        items.any(|item| matches!(&item.kind, Kind::Call(it) if it.asks() && it.id() == call))
+    /// The failure that has ended it, if nothing has come after that.
+    fn failure(&mut self) -> Option<&mut Item> {
+        let seen = self.seen.as_ref();
+        let has_failed = seen.is_some_and(|seen| seen.end == TurnState::Error);
+        let mut failures = self.items.iter_mut().filter(|item| item.is_failure());
+        failures.next_back().filter(|_| self.is_last && has_failed)
     }
 
-    /// It has failed, and nothing has come after it.
-    pub fn has_failed(&self) -> bool {
-        let seen = self.seen.as_ref();
-        self.is_last && seen.is_some_and(|seen| seen.end == TurnState::Error)
+    /// The user has decided something. `id` is the one of a call or of the turn, and `problem` is
+    /// why it didn't get to the host. Returns whether anything is different now.
+    pub fn sent(&mut self, id: &str, wish: Wish, problem: Option<String>) -> bool {
+        let item = match wish {
+            _ if !self.is_last => None,
+            Wish::Approve | Wish::Deny => self.items.iter_mut().find(|item| item.asks_about(id)),
+            _ if self.id != id => None,
+            Wish::Resume => self.failure(),
+            Wish::Stop => {
+                return self.is_live() && Sent::replace(&mut self.stop, wish, problem);
+            }
+        };
+        item.is_some_and(|item| item.sent(wish, problem))
+    }
+
+    /// The rows that are made of this content have to be made again. Returns whether there are
+    /// any.
+    pub fn forget_content(&mut self, content: &str) -> bool {
+        let mut has_any = false;
+        for item in self.items.iter_mut().filter(|item| item.uses(content)) {
+            item.forget();
+            has_any = true;
+        }
+        has_any
     }
 
     /// The rows of the part with this key have to be made again.
@@ -204,12 +235,15 @@ impl Turn {
 
     /// Makes all rows, but skips those at the start that are the same as the last time. Returns
     /// how many these are, and all others.
-    pub fn lay_out(
-        &mut self,
-        context: &mut Context,
-        activity: Option<&str>,
-        models: &Models,
-    ) -> (usize, Vec<Row>) {
+    pub fn lay_out(&mut self, around: &mut Around) -> (usize, Vec<Row>) {
+        let id = self.id.clone();
+        let context = &mut Context {
+            turn: self.number,
+            turn_id: &id,
+            open: &around.open,
+            contents: &mut around.contents,
+            failure: self.failure().map(|item| item.part),
+        };
         let moved = std::mem::replace(&mut self.moved, usize::MAX);
         let old = std::mem::take(&mut self.chunks);
         let mut rows = Rows::default();
@@ -276,8 +310,8 @@ impl Turn {
         }
 
         let (place, content) = match &self.seen {
-            None => (Place::Working, self.working(context, activity)),
-            Some(seen) => (Place::Footer, self.footer(seen, models)),
+            None => (Place::Working, self.working(around.activity.as_deref())),
+            Some(seen) => (Place::Footer, self.footer(seen, &around.models)),
         };
         let key = Key {
             turn: self.number,
@@ -369,8 +403,8 @@ impl Turn {
         pieces.collect()
     }
 
-    fn working(&self, context: &Context, activity: Option<&str>) -> Option<Content> {
-        let (is_stopping, problem) = context.progress(&self.id, Wish::Stop);
+    fn working(&self, activity: Option<&str>) -> Option<Content> {
+        let (is_stopping, problem) = Sent::progress(&self.stop, Wish::Stop);
         Some(Content::Working(Working {
             turn: self.id.clone(),
             activity: activity.map(safe::line),
@@ -532,7 +566,7 @@ fn group(items: &[Item], is_last: bool) -> Option<Line> {
             has_problem: calls.clone().any(|call| call.status.is_problem()),
         },
         tool: Tool::Other,
-        title: Rich::literal(&title),
+        title: Rich::title(&title),
         code: None,
         note,
         time: (!is_live && took > 0).then_some(Time::Took(took)),

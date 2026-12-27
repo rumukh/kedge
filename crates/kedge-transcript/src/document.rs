@@ -29,7 +29,6 @@ pub use row::{
     Time, Tone, Way, What, Working,
 };
 
-use item::{Context, Item};
 use row::Place;
 use turn::{Turn, View};
 
@@ -53,6 +52,26 @@ struct Sent {
     problem: Option<String>,
 }
 
+impl Sent {
+    /// Notes a wish, or why it didn't get there. Returns whether that's news. A problem isn't, if
+    /// something else has happened since the user has decided.
+    fn replace(sent: &mut Option<Self>, wish: Wish, problem: Option<String>) -> bool {
+        let is_under_way = Self::progress(sent, wish).0;
+        let is_news = problem.is_none() || is_under_way;
+        if is_news {
+            *sent = Some(Self { wish, problem });
+        }
+        is_news
+    }
+
+    /// Whether this wish is on its way, and why it didn't get there.
+    fn progress(sent: &Option<Self>, wish: Wish) -> (bool, Option<String>) {
+        match sent.as_ref().filter(|sent| sent.wish == wish) {
+            Some(sent) => (sent.problem.is_none(), sent.problem.clone()),
+            None => (false, None),
+        }
+    }
+}
 /// Rows that were replaced. Several of these count one after the other.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Change {
@@ -66,15 +85,19 @@ pub struct Document {
     turns: Vec<Turn>,
     rows: Vec<Row>,
     next_turn: u32,
+    /// AHP's cursor for the turns before the first one, and how loading them is going.
+    older: Option<(String, Older)>,
+    around: Around,
+}
+
+/// What rows depend on, besides their own turn.
+#[derive(Default)]
+struct Around {
     /// Everything that the user has opened.
     open: HashSet<Key>,
     contents: Contents,
-    /// By the ID of the call or of the turn.
-    sent: HashMap<String, Sent>,
     models: Models,
     activity: Option<String>,
-    /// AHP's cursor for the turns before the first one, and how loading them is going.
-    older: Option<(String, Older)>,
 }
 
 impl Document {
@@ -164,6 +187,21 @@ impl Document {
         self.turns.last()?.question()
     }
 
+    /// The row that's closest to one that's gone, for example because a question was answered.
+    pub fn nearest(&self, key: Key) -> Option<usize> {
+        let (_, rows) = self.turn_of(key)?;
+        let last = rows.end.checked_sub(1).filter(|_| !rows.is_empty())?;
+        if let Place::Working | Place::Footer = key.place {
+            return Some(last);
+        }
+        // The parts of a turn are in the order of their numbers, except for its first and last row.
+        let is_before = |index: &usize| {
+            let row = self.rows[*index].key;
+            row.part <= key.part && !matches!(row.place, Place::Working | Place::Footer)
+        };
+        Some(rows.rev().find(is_before).unwrap_or(last))
+    }
+
     /// The turn that isn't over.
     pub fn live_turn(&self) -> Option<&str> {
         let last = self.turns.last()?;
@@ -183,48 +221,48 @@ impl Document {
     /// Brings everything up to date.
     pub fn update(&mut self, chat: &ChatState) -> Vec<Change> {
         // It's in the last row of the turn that isn't over.
-        let is_active_elsewhere = self.activity != chat.activity;
-        self.activity.clone_from(&chat.activity);
+        let is_active_elsewhere = self.around.activity != chat.activity;
+        self.around.activity.clone_from(&chat.activity);
         let mut edit = Edit::default();
         self.update_older(chat.turns_next_cursor.as_deref(), &mut edit);
 
         let ended = chat.turns.iter().map(View::ended);
         let active = chat.active_turn.iter().map(View::active);
         let last = chat.turns.len() + usize::from(chat.active_turn.is_some());
-        let mut old = std::mem::take(&mut self.turns);
-        self.turns.reserve(last);
-        // Turns that weren't looked at yet are at the end, in the reverse order.
-        old.reverse();
+        // From the first turn on that isn't where it was, those that weren't found yet, in the
+        // reverse order. Usually there are none, because moving thousands of turns takes time.
+        let mut waiting = Vec::new();
         for (index, view) in ended.chain(active).enumerate() {
-            let is_last = index + 1 == last;
-            let same = old.iter().rposition(|turn| turn.id == view.id);
-            let mut turn = match same {
-                Some(same) => {
-                    for gone in old.drain(same + 1..).rev() {
-                        edit.replace(gone.count, Vec::new());
-                    }
-                    old.pop().expect("it was found")
-                }
-                None => {
-                    self.next_turn += 1;
-                    Turn::new(self.next_turn, &view)
-                }
-            };
-            let count = turn.count;
-            if turn.update(&view, is_last) || turn.is_live() && is_active_elsewhere {
-                let (kept, rows) = self.lay_out(&mut turn);
-                edit.keep(kept);
-                edit.replace(count - kept, rows);
-            } else {
-                edit.keep(count);
+            if self.turns.get(index).is_none_or(|turn| turn.id != view.id) {
+                waiting.extend(self.turns.drain(index..).rev());
+                let turn = self.find_turn(&view, &mut waiting, &mut edit);
+                self.turns.push(turn);
             }
-            self.turns.push(turn);
+            let turn = &mut self.turns[index];
+            let has_changed = turn.update(&view, index + 1 == last);
+            if has_changed || turn.is_live() && is_active_elsewhere {
+                edit.lay_out(turn, &mut self.around);
+            } else {
+                edit.keep(turn.count);
+            }
         }
-        for gone in old.into_iter().rev() {
+        waiting.extend(self.turns.drain(last..).rev());
+        for gone in waiting.into_iter().rev() {
             edit.replace(gone.count, Vec::new());
         }
-        self.forget_sent();
         edit.finish(&mut self.rows)
+    }
+
+    /// The turn that this is about, or a new one. All turns before it are gone.
+    fn find_turn(&mut self, view: &View, waiting: &mut Vec<Turn>, edit: &mut Edit) -> Turn {
+        let Some(same) = waiting.iter().rposition(|turn| turn.id == view.id) else {
+            self.next_turn += 1;
+            return Turn::new(self.next_turn, view);
+        };
+        for gone in waiting.drain(same + 1..).rev() {
+            edit.replace(gone.count, Vec::new());
+        }
+        waiting.pop().expect("it was found")
     }
 
     /// Opens or closes what this row stands for.
@@ -237,19 +275,38 @@ impl Document {
             },
             ..key
         };
-        if !self.open.remove(&key) {
-            self.open.insert(key);
+        let was_open = self.around.open.remove(&key);
+        if !was_open {
+            self.around.open.insert(key);
         }
-        self.renew(&[key])
+        self.make_again(key, !was_open)
+    }
+
+    /// Loads again what a row is about, because that didn't work.
+    pub fn try_again(&mut self, key: Key) -> Vec<Change> {
+        self.make_again(key, true)
+    }
+
+    fn make_again(&mut self, key: Key, tries_again: bool) -> Vec<Change> {
+        self.around.contents.tries_again = tries_again;
+        let changes = self.renew(|turn| {
+            let is_it = turn.number == key.turn;
+            if is_it {
+                turn.forget(key);
+            }
+            is_it
+        });
+        self.around.contents.tries_again = false;
+        changes
     }
 
     pub fn is_open(&self, key: Key) -> bool {
-        self.open.contains(&key)
+        self.around.open.contains(&key)
     }
 
     /// What has to be loaded, because the user wants to see it.
     pub fn take_wanted(&mut self) -> Vec<Read> {
-        self.contents.take_wanted()
+        self.around.contents.take_wanted()
     }
 
     /// Takes a content that has been loaded, or why that didn't work.
@@ -258,28 +315,14 @@ impl Document {
         read: &Read,
         result: Result<ResourceReadResult, String>,
     ) -> Vec<Change> {
-        self.contents.loaded(read, result);
-        // Only what's open can have waited for it, and questions.
-        let open = self.open.iter().copied();
-        let keys: Vec<Key> = open.chain(self.question()).collect();
-        self.renew(&keys)
+        self.around.contents.loaded(read, result);
+        self.renew(|turn| turn.forget_content(&read.uri))
     }
 
     /// Remembers what the user has decided about a call or a turn, until the host knows it. If
     /// there's a problem, the host won't, and the user can decide again.
     pub fn sent(&mut self, id: &str, wish: Wish, problem: Option<String>) -> Vec<Change> {
-        self.sent.insert(id.to_owned(), Sent { wish, problem });
-        let Some(turn) = self.turns.last_mut() else {
-            return Vec::new();
-        };
-        let answered = turn.items.iter_mut().filter(|item| item.can_be_answered());
-        answered.for_each(Item::forget);
-        let key = Key {
-            turn: turn.number,
-            part: 0,
-            place: Place::Working,
-        };
-        self.renew(&[key])
+        self.renew(|turn| turn.sent(id, wish, problem.clone()))
     }
 
     /// Older turns are being loaded, or that didn't work.
@@ -307,21 +350,11 @@ impl Document {
     }
 
     pub fn set_models(&mut self, models: Models) -> Vec<Change> {
-        if models == self.models {
+        if models == self.around.models {
             return Vec::new();
         }
-        self.models = models;
-        let mut edit = Edit::default();
-        edit.keep(self.older_count());
-        let mut turns = std::mem::take(&mut self.turns);
-        for turn in &mut turns {
-            let count = turn.count;
-            let (kept, rows) = self.lay_out(turn);
-            edit.keep(kept);
-            edit.replace(count - kept, rows);
-        }
-        self.turns = turns;
-        edit.finish(&mut self.rows)
+        self.around.models = models;
+        self.renew(|_| true)
     }
 
     /// The turn that a row belongs to, and all rows of it.
@@ -336,60 +369,21 @@ impl Document {
         None
     }
 
-    /// Makes the rows of some parts again, because something else that they depend on has changed.
-    fn renew(&mut self, keys: &[Key]) -> Vec<Change> {
+    /// Lays out some turns again, because something else that they depend on has changed. `forget`
+    /// says for each turn whether it's one of them.
+    fn renew(&mut self, mut forget: impl FnMut(&mut Turn) -> bool) -> Vec<Change> {
         let mut edit = Edit::default();
         edit.keep(self.older_count());
-        let mut turns = std::mem::take(&mut self.turns);
-        for turn in &mut turns {
-            let (count, number) = (turn.count, turn.number);
-            let mut keys = keys.iter().filter(|key| key.turn == number).peekable();
-            if keys.peek().is_none() {
-                edit.keep(count);
-                continue;
+        for turn in &mut self.turns {
+            if forget(turn) {
+                edit.lay_out(turn, &mut self.around);
+                // Not together with the next turn, because there's more that stays between them.
+                edit.flush();
+            } else {
+                edit.keep(turn.count);
             }
-            for key in keys {
-                turn.forget(*key);
-            }
-            let (kept, rows) = self.lay_out(turn);
-            edit.keep(kept);
-            edit.replace(count - kept, rows);
-            // Not together with the next turn, because there's more that stays between them.
-            edit.flush();
         }
-        self.turns = turns;
         edit.finish(&mut self.rows)
-    }
-
-    /// Returns how many rows at the start of the turn are the same as before, and all others.
-    fn lay_out(&mut self, turn: &mut Turn) -> (usize, Vec<Row>) {
-        let id = turn.id.clone();
-        let mut context = Context {
-            turn: turn.number,
-            turn_id: &id,
-            open: &self.open,
-            contents: &mut self.contents,
-            sent: &self.sent,
-            has_failed: turn.has_failed(),
-        };
-        let (kept, rows) = turn.lay_out(&mut context, self.activity.as_deref(), &self.models);
-        turn.count = kept + rows.len();
-        (kept, rows)
-    }
-
-    /// Forgets what the host knows by now.
-    fn forget_sent(&mut self) {
-        if self.sent.is_empty() {
-            return;
-        }
-        let last = self.turns.last();
-        self.sent.retain(|id, sent| {
-            last.is_some_and(|turn| match sent.wish {
-                Wish::Resume => turn.id == *id && turn.has_failed(),
-                Wish::Stop => turn.id == *id && turn.is_live(),
-                Wish::Approve | Wish::Deny => turn.asks_about(id),
-            })
-        });
     }
 
     fn older_count(&self) -> usize {
@@ -442,6 +436,14 @@ impl Edit {
     fn replace(&mut self, count: usize, new: Vec<Row>) {
         self.old += count;
         self.new.extend(new);
+    }
+
+    /// Makes the rows of a turn again, but only those that can have changed.
+    fn lay_out(&mut self, turn: &mut Turn, around: &mut Around) {
+        let (kept, rows) = turn.lay_out(around);
+        let before = std::mem::replace(&mut turn.count, kept + rows.len());
+        self.keep(kept);
+        self.replace(before - kept, rows);
     }
 
     fn flush(&mut self) {

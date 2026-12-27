@@ -71,6 +71,7 @@ fn after_marker(text: &str) -> Option<&str> {
     };
     rest.strip_prefix(' ')
 }
+
 /// Where a table starts, if the line below its head isn't complete yet.
 fn head_of_table(text: &str) -> Option<usize> {
     let whole = text.strip_suffix('\n').unwrap_or(text);
@@ -99,10 +100,62 @@ struct Open {
     length: usize,
 }
 
+/// All marks that aren't closed, from the outside to the inside.
+#[derive(Default)]
+struct Marks {
+    open: Vec<Open>,
+    /// How many of them are `*`, `_` and `~`. Looking through all of them each time takes too long
+    /// if there are thousands.
+    counts: [usize; 3],
+}
+
+impl Marks {
+    fn count(&mut self, mark: u8) -> &mut usize {
+        let index = match mark {
+            b'*' => 0,
+            b'_' => 1,
+            _ => 2,
+        };
+        &mut self.counts[index]
+    }
+
+    fn push(&mut self, open: Open) {
+        *self.count(open.mark) += 1;
+        self.open.push(open);
+    }
+
+    fn truncate(&mut self, length: usize) {
+        while self.open.len() > length {
+            let last = self.open.pop().expect("it isn't empty");
+            *self.count(last.mark) -= 1;
+        }
+    }
+
+    /// The last one of a kind. Everything after it was opened in there and not closed, so it
+    /// doesn't count any more.
+    fn last(&mut self, mark: u8) -> Option<&mut Open> {
+        if *self.count(mark) == 0 {
+            return None;
+        }
+        let at = self.open.iter().rposition(|open| open.mark == mark)?;
+        self.truncate(at + 1);
+        self.open.last_mut()
+    }
+
+    /// What closes all of them.
+    fn closing(&self) -> String {
+        let marks = self.open.iter().rev();
+        marks
+            .map(|open| char::from(open.mark).to_string().repeat(open.length))
+            .collect()
+    }
+}
+
 /// What has to be added to a text so that everything in it is closed, and after how much of it.
 fn missing(text: &str) -> (usize, String) {
     let bytes = text.as_bytes();
-    let mut open: Vec<Open> = Vec::new();
+    let last_angle = text.rfind('>').unwrap_or_default();
+    let mut marks = Marks::default();
     // How many marks were open at each `[`.
     let mut brackets: Vec<usize> = Vec::new();
     let mut at = 0;
@@ -114,18 +167,18 @@ fn missing(text: &str) -> (usize, String) {
                 at += length;
                 match end_of_code(&text[at..], length) {
                     Some(end) => at += end,
-                    None => return (text.len(), "`".repeat(length) + &closing(&open)),
+                    None => return (text.len(), "`".repeat(length) + &marks.closing()),
                 }
             }
             mark @ (b'*' | b'_' | b'~') => {
                 let length = run(&text[at..], mark);
                 let before = text[..at].chars().next_back();
                 let after = text[at + length..].chars().next();
-                take_marks(&mut open, Open { mark, length }, before, after);
+                take_marks(&mut marks, Open { mark, length }, before, after);
                 at += length;
             }
             b'[' => {
-                brackets.push(open.len());
+                brackets.push(marks.open.len());
                 at += 1;
             }
             b']' => {
@@ -137,24 +190,17 @@ fn missing(text: &str) -> (usize, String) {
                 match end_of_address(&text[at..]) {
                     Some(end) => at += end,
                     None => {
-                        open.truncate(outside);
-                        return (at, ")".to_owned() + &closing(&open));
+                        marks.truncate(outside);
+                        return (at, ")".to_owned() + &marks.closing());
                     }
                 }
             }
             // Marks in an address or in HTML mean nothing.
-            b'<' => at += 1 + text[at + 1..].find('>').unwrap_or_default(),
+            b'<' if at < last_angle => at += 1 + text[at + 1..].find('>').unwrap_or_default(),
             _ => at += 1,
         }
     }
-    (text.len(), closing(&open))
-}
-
-fn closing(open: &[Open]) -> String {
-    let marks = open.iter().rev();
-    marks
-        .map(|open| char::from(open.mark).to_string().repeat(open.length))
-        .collect()
+    (text.len(), marks.closing())
 }
 
 /// Where the code after some backticks ends, if it does.
@@ -195,7 +241,7 @@ fn end_of_address(text: &str) -> Option<usize> {
 }
 
 /// Follows the rules of CommonMark for what opens and what closes.
-fn take_marks(open: &mut Vec<Open>, new: Open, before: Option<char>, after: Option<char>) {
+fn take_marks(marks: &mut Marks, new: Open, before: Option<char>, after: Option<char>) {
     let is_space = |char: Option<char>| char.is_none_or(char::is_whitespace);
     let is_punctuation = |char: Option<char>| {
         char.is_some_and(|it| it.is_ascii_punctuation() || !it.is_ascii() && !it.is_alphanumeric())
@@ -210,22 +256,19 @@ fn take_marks(open: &mut Vec<Open>, new: Open, before: Option<char>, after: Opti
 
     let mut length = new.length;
     while closes && length > 0 {
-        let Some(at) = open.iter().rposition(|it| it.mark == new.mark) else {
+        let Some(open) = marks.last(new.mark) else {
             break;
         };
-        // Whatever was opened in there and not closed doesn't count.
-        open.truncate(at + 1);
-        let it = &mut open[at];
-        let both = it.length.min(length);
+        let both = open.length.min(length);
         length -= both;
-        it.length -= both;
-        if it.length == 0 {
-            open.pop();
+        open.length -= both;
+        if open.length == 0 {
+            marks.truncate(marks.open.len() - 1);
         }
     }
     let is_mark = new.mark != b'~' || length <= 2;
     if opens && length > 0 && is_mark {
         let mark = new.mark;
-        open.push(Open { mark, length });
+        marks.push(Open { mark, length });
     }
 }

@@ -28,6 +28,9 @@ const LONG: usize = 60;
 const START: usize = 12;
 const END: usize = 36;
 
+/// How much the line of a call says about a problem, in characters.
+const LONGEST_PROBLEM: usize = 300;
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Status {
     /// The model is still writing what it should do.
@@ -138,7 +141,9 @@ pub enum Known {
     All,
     /// It's still being loaded.
     Coming,
-    /// The host can't say it, or doesn't.
+    /// It couldn't be loaded.
+    Failed,
+    /// The host doesn't say it.
     Hidden,
 }
 
@@ -221,7 +226,7 @@ impl Call {
             ToolCallState::Unknown(_) => "",
         };
         let candidates = [title, name(&self.state), "A call"];
-        let mut titles = candidates.iter().map(|title| safe::line(title));
+        let mut titles = candidates.iter().map(|title| safe::title(title));
         titles.find(|title| !title.is_empty()).unwrap_or_default()
     }
 
@@ -262,7 +267,7 @@ impl Call {
         };
         let error = call.error.as_ref()?;
         let text = error["message"].as_str().or(error.as_str())?;
-        Some(safe::joined(text)).filter(|text| !text.is_empty())
+        Some(safe::joined(text, LONGEST_PROBLEM)).filter(|text| !text.is_empty())
     }
 
     /// What Kedge's tools say about what they did.
@@ -358,14 +363,12 @@ impl Call {
             body.add(Section::Place, Detail::Caption(open_file(path, None)));
         }
         self.show_input(&arguments, language, &Map::new(), &mut body);
-        let is_mixed = body.rows.iter().any(|(.., detail)| match detail {
-            Detail::Code { text, .. } | Detail::Caption(text) => {
-                safe::has_right_to_left(text.text())
-            }
-            Detail::Diff { piece, .. } => safe::has_right_to_left(piece.text.text()),
-            _ => false,
-        });
-        if is_mixed {
+        if arguments.any_text(safe::has_hidden) {
+            let warning = "Some of this has characters that are usually invisible. They're shown \
+                           as marks such as `[U+200B]` or `␍`.";
+            body.add(Section::Rest, Detail::Problem(Rich::sentence(warning)));
+        }
+        if arguments.any_text(safe::has_right_to_left) {
             let warning = "Some of this is written from right to left, so it may be shown in \
                            another order than it has.";
             body.add(Section::Rest, problem(warning));
@@ -373,7 +376,8 @@ impl Call {
         let known = match arguments {
             Arguments::Named(_) | Arguments::Raw(_) => Known::All,
             Arguments::Coming => Known::Coming,
-            Arguments::Failed(_) | Arguments::Hidden => Known::Hidden,
+            Arguments::Failed(_) => Known::Failed,
+            Arguments::Hidden => Known::Hidden,
         };
         (body.rows, known)
     }
@@ -403,7 +407,7 @@ impl Call {
         let text = |name: &str| values.get(name).and_then(Value::as_str);
         // Whatever isn't shown in a better way comes in a list.
         let mut shown: Vec<&str> = Vec::new();
-        if self.tool.has_file() {
+        if self.tool.has_file() && text("path").is_some() {
             shown.push("path");
         }
         if self.tool == Tool::Command
@@ -415,8 +419,7 @@ impl Call {
         }
         if self.tool == Tool::Edit {
             if let (Some(old), Some(new)) = (text("old_text"), text("new_text")) {
-                let (old, new) = (safe::text(old), safe::text(new));
-                body.add_diff(diff::between(&old, &new, language));
+                body.add_diff(diff::between(old, new, language));
                 shown.extend(["old_text", "new_text"]);
             } else if let Some(content) = text("content") {
                 body.add_code(Role::File, content, language);
@@ -437,12 +440,17 @@ impl Call {
         let mut text = String::new();
         let mut has_text = false;
         let mut others = Vec::new();
+        // Only what's written for a terminal can tell it to write over something.
+        let is_for_terminal = self.tool == Tool::Command;
         let mut add = |part: &str| {
             has_text = true;
             if !text.is_empty() && !text.ends_with('\n') {
                 text.push('\n');
             }
-            text.push_str(&safe::output(part));
+            text.push_str(&match is_for_terminal {
+                true => safe::output(part),
+                false => safe::text(part),
+            });
         };
         for part in self.output() {
             match part {
@@ -505,9 +513,8 @@ impl Call {
         for other in others {
             body.add(Section::Rest, other);
         }
-        if let Some(file) = details.get("full_output").and_then(Value::as_str) {
-            let path = safe::line(file);
-            let target = Target::File { path, line: None };
+        let file = details.get("full_output").and_then(Value::as_str);
+        if let Some(target) = file.and_then(|file| Target::file(file, None)) {
             let link = Rich::linked("Open everything it printed", target);
             body.add(Section::Rest, Detail::Note(link));
         }
@@ -534,7 +541,7 @@ impl Body {
     }
 
     fn add_code(&mut self, role: Role, text: &str, language: Option<Language>) {
-        let pieces = code::pieces(&safe::text(text), language);
+        let pieces = code::pieces(&safe::code(text), language);
         self.add_pieces(Section::Input, role, pieces, true, true);
     }
 
@@ -599,17 +606,18 @@ impl Body {
         let mut long = Vec::new();
         for (name, value) in values {
             let text = match value {
-                Value::String(text) => match safe::text(text.trim_end()) {
+                Value::String(raw) => {
+                    let text = safe::code(raw);
                     // In the list, its other lines would look like more values.
-                    text if text.contains('\n') => {
-                        long.push((name, text));
+                    if text.trim_suffix('\n').contains('\n') {
+                        long.push((name, raw));
                         continue;
                     }
-                    text => text,
-                },
+                    safe::code_line(raw)
+                }
                 Value::Array(_) | Value::Object(_) => {
                     let text = serde_json::to_string_pretty(value).unwrap_or_default();
-                    safe::text(&text).into_owned().into()
+                    safe::code(&text).into_owned().into()
                 }
                 other => other.to_string().into(),
             };
@@ -617,7 +625,7 @@ impl Body {
                 list.push('\n');
             }
             let start = list.len();
-            list.push_str(&safe::line(name));
+            list.push_str(&safe::code_line(name));
             spans.push(Span {
                 range: start..list.len(),
                 kind: Kind::Property,
@@ -626,23 +634,16 @@ impl Body {
             list.push_str(&text);
         }
         if !list.is_empty() {
-            let code = Detail::Code {
-                text: Rich::code(&list, &spans),
-                role: Role::Values,
-                continues: false,
-                is_first: true,
-                is_last: true,
-            };
-            self.add(Section::Input, code);
+            let pieces = code::pieces_with(&list, &spans);
+            self.add_pieces(Section::Input, Role::Values, pieces, true, true);
         }
         for (name, text) in long {
-            let caption = Rich::literal(&safe::line(name));
+            let caption = Rich::title(&safe::code_line(name));
             self.add(Section::Input, Detail::Caption(caption));
-            self.add_code(Role::Values, &text, None);
+            self.add_code(Role::Values, text, None);
         }
     }
 }
-
 /// Where a line starts. The first one has the number 0.
 fn nth_line(text: &str, number: usize) -> usize {
     let ends = text.match_indices('\n').map(|(end, _)| end + 1);
@@ -658,9 +659,10 @@ fn problem(text: &str) -> Detail {
 }
 
 fn open_file(path: &str, line: Option<u32>) -> Rich {
-    let path = safe::line(path);
-    let target = Target::File { path, line };
-    Rich::linked(&target.describe(), target)
+    match Target::file(path, line) {
+        Some(target) => Rich::linked(&target.describe(), target),
+        None => Rich::title(&safe::code_line(path)),
+    }
 }
 
 /// Says something about a content that isn't text.

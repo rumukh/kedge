@@ -10,8 +10,11 @@ use crate::{rich::Rich, safe};
 /// How many lines a piece has at most, so that it can be shown quickly.
 const MOST_LINES: usize = 40;
 
-/// More of a line than this isn't shown, in bytes.
-const LONGEST_LINE: usize = 2_000;
+/// No line of a piece starts after this many bytes.
+const MOST_BYTES: usize = 4_000;
+
+/// A piece has no more bytes than this of a line, so a longer one goes on in the next piece.
+const LONG_LINE: usize = 2_000;
 
 /// How many unchanged lines are shown around a change.
 const CONTEXT: usize = 3;
@@ -31,6 +34,8 @@ pub struct Piece {
     /// What's in all of them, without marks and numbers.
     pub text: Rich,
     pub lines: Vec<Line>,
+    /// Its first line started in the piece before.
+    pub continues: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -104,33 +109,42 @@ pub fn read(diff: &str, language: Option<Language>) -> Vec<Piece> {
         match mark {
             '+' => {
                 (line.change, line.old) = (Change::Added, None);
-                new += 1;
+                new = new.saturating_add(1);
             }
             '-' => {
                 (line.change, line.new) = (Change::Removed, None);
-                old += 1;
+                old = old.saturating_add(1);
             }
             // It says that the file has no line end at its end.
             '\\' => continue,
-            _ => {
-                old += 1;
-                new += 1;
-            }
+            _ => (old, new) = (old.saturating_add(1), new.saturating_add(1)),
         }
         lines.push(line);
     }
     pieces(&lines, language)
 }
 
-/// Compares two texts. Nobody knows where they are in the file, so the lines have no numbers.
+/// Compares two texts. Nobody knows where they are in the file, so the lines have no numbers. Every
+/// difference is visible, also if it's only in how a line ends.
 pub fn between(old: &str, new: &str, language: Option<Language>) -> Vec<Piece> {
-    let diff = TextDiff::from_lines(old, new);
+    let count = |what: &str| old.matches(what).count() + new.matches(what).count();
+    let shows_return = !matches!(count("\r\n"), returns if returns == 0 || returns == count("\n"));
+    // If one of them is empty, it's clear without this.
+    let has_both = !old.is_empty() && !new.is_empty();
+    let shows_end = has_both && old.ends_with('\n') != new.ends_with('\n');
+
+    // For some programs, a lone carriage return ends a line. For others, it doesn't.
+    let old: Vec<&str> = old.split_inclusive('\n').collect();
+    let new: Vec<&str> = new.split_inclusive('\n').collect();
+    let diff = TextDiff::from_slices(&old, &new);
     let mut lines = Vec::new();
     for (index, group) in diff.grouped_ops(CONTEXT).iter().enumerate() {
         if index > 0 {
             lines.push(Raw::gap());
         }
         for change in group.iter().flat_map(|op| diff.iter_changes(op)) {
+            let is_last = change.old_index().is_some_and(|it| it + 1 == old.len())
+                || change.new_index().is_some_and(|it| it + 1 == new.len());
             lines.push(Raw {
                 change: match change.tag() {
                     ChangeTag::Equal => Change::Same,
@@ -139,13 +153,26 @@ pub fn between(old: &str, new: &str, language: Option<Language>) -> Vec<Piece> {
                 },
                 old: None,
                 new: None,
-                text: change.value().trim_end_matches(['\n', '\r']).into(),
+                text: shown_line(change.value(), shows_return, shows_end && is_last).into(),
             });
         }
     }
     pieces(&lines, language)
 }
 
+fn shown_line(line: &str, shows_return: bool, shows_end: bool) -> String {
+    let (text, end) = match line.strip_suffix('\n') {
+        Some(text) if shows_end => (text, safe::LINE_END),
+        Some(text) => (text, ""),
+        None => (line, ""),
+    };
+    let text = match text.strip_suffix('\r') {
+        // It's a part of the line end, as everywhere else in the two texts.
+        Some(text) if !shows_return && line.ends_with('\n') => text,
+        _ => text,
+    };
+    format!("{}{end}", safe::code_line(text))
+}
 impl Raw<'_> {
     fn gap() -> Self {
         Raw {
@@ -168,64 +195,104 @@ fn places(line: &str) -> Option<(u32, u32)> {
 }
 
 fn pieces(lines: &[Raw], language: Option<Language>) -> Vec<Piece> {
-    let changed = changed_parts(lines);
     // The old and the new text each have their own comments and strings.
     let (mut old, mut new) = (State::default(), State::default());
     let mut pieces = Vec::new();
-    let parts = lines.chunks(MOST_LINES).zip(changed.chunks(MOST_LINES));
-    for (lines, changed) in parts {
-        let mut text = String::new();
-        let mut spans: Vec<Span> = Vec::new();
-        let mut places = Vec::new();
-        for (line, changed) in lines.iter().zip(changed) {
-            if !places.is_empty() {
-                text.push('\n');
+    let mut open = Open::default();
+    for (line, changed) in lines.iter().zip(changed_parts(lines)) {
+        let mut start = 0;
+        loop {
+            let continues = start > 0;
+            if continues || open.lines.len() == MOST_LINES || open.text.len() >= MOST_BYTES {
+                pieces.extend(open.finish());
+                open.continues = continues;
             }
-            let start = text.len();
-            let shown = &line.text[..line.text.floor_char_boundary(LONGEST_LINE)];
-            text.push_str(shown);
-            if shown.len() < line.text.len() {
-                let rest = line.text.len() - shown.len();
-                text.push_str(&format!(" [{rest} more bytes in this line]"));
+            let end = line.text.floor_char_boundary(start + LONG_LINE);
+            let state = match line.change {
+                Change::Removed => &mut old,
+                _ => &mut new,
+            };
+            open.add(line, start..end, &changed, language, state);
+            match line.change {
+                Change::Same => old = new,
+                Change::Gap => (old, new) = Default::default(),
+                Change::Added | Change::Removed => {}
             }
-            let first = spans.len();
-            if let Some(language) = language {
-                let state = match line.change {
-                    Change::Removed => &mut old,
-                    _ => &mut new,
-                };
-                *state = language.line(shown, *state, &mut spans);
-                match line.change {
-                    Change::Same => old = new,
-                    Change::Gap => (old, new) = Default::default(),
-                    Change::Added | Change::Removed => {}
-                }
+            start = end;
+            if end == line.text.len() {
+                break;
             }
-            for span in &mut spans[first..] {
-                span.range = start + span.range.start..start + span.range.end;
-            }
-            let part = |at: usize| start + at.min(shown.len());
-            places.push((start..text.len(), part(changed.start)..part(changed.end)));
         }
-        let text = Rich::code(&text, &spans);
-        let lines = lines
-            .iter()
-            .zip(places)
-            .map(|(line, (range, changed))| Line {
-                change: line.change,
-                old: line.old,
-                new: line.new,
-                range: text.shown(&range),
-                changed: text.shown(&changed),
-            });
-        pieces.push(Piece {
-            lines: lines.collect(),
-            text,
-        });
     }
+    pieces.extend(open.finish());
     pieces
 }
 
+/// A piece that's being put together.
+#[derive(Default)]
+struct Open {
+    text: String,
+    spans: Vec<Span>,
+    /// Their ranges are places in `text`, where tabs are tabs.
+    lines: Vec<Line>,
+    continues: bool,
+}
+
+impl Open {
+    /// Adds a part of a line, which is usually all of it.
+    fn add(
+        &mut self,
+        line: &Raw,
+        part: Range<usize>,
+        changed: &Range<usize>,
+        language: Option<Language>,
+        state: &mut State,
+    ) {
+        if !self.lines.is_empty() {
+            self.text.push('\n');
+        }
+        let start = self.text.len();
+        let text = &line.text[part.clone()];
+        self.text.push_str(text);
+        if let Some(language) = language {
+            let first = self.spans.len();
+            *state = language.line(text, *state, &mut self.spans);
+            for span in &mut self.spans[first..] {
+                span.range = start + span.range.start..start + span.range.end;
+            }
+        }
+        let place = |at: usize| start + at.clamp(part.start, part.end) - part.start;
+        self.lines.push(Line {
+            change: line.change,
+            old: line.old,
+            new: line.new,
+            range: start..self.text.len(),
+            changed: place(changed.start)..place(changed.end),
+        });
+    }
+
+    fn finish(&mut self) -> Option<Piece> {
+        let Self {
+            text,
+            spans,
+            mut lines,
+            continues,
+        } = std::mem::take(self);
+        if lines.is_empty() {
+            return None;
+        }
+        let text = Rich::code(&text, &spans);
+        for line in &mut lines {
+            line.range = text.shown(&line.range);
+            line.changed = text.shown(&line.changed);
+        }
+        Some(Piece {
+            text,
+            lines,
+            continues,
+        })
+    }
+}
 /// For each line, the part that's different in the line that belongs to it.
 fn changed_parts(lines: &[Raw]) -> Vec<Range<usize>> {
     let mut changed = vec![0..0; lines.len()];
@@ -260,7 +327,7 @@ fn pairs(old: &[Raw], new: &[Raw]) -> Vec<(usize, usize)> {
     if old.len() * new.len() > MOST_COMPARISONS {
         return Vec::new();
     }
-    let is_long = |line: &Raw| line.text.len() > LONGEST_LINE;
+    let is_long = |line: &Raw| line.text.len() > LONG_LINE;
     let mut pairs = Vec::new();
     let mut rest = 0..new.len();
     for (index, line) in old.iter().enumerate().filter(|(_, line)| !is_long(line)) {
@@ -358,7 +425,51 @@ mod tests {
     #[test]
     fn a_line_cant_look_like_two() {
         let shown = show(&read("@@ -1 +1 @@\n+a\r-b\u{202e}\r\n", None));
-        assert_eq!(shown, ["_ 1 +a⏎-b[U+202E]"]);
+        assert_eq!(shown, ["_ 1 +a␍⏎-b[U+202E]"]);
+    }
+
+    /// Whoever only sees what's different after everything invisible has been replaced misses these.
+    #[test]
+    fn every_difference_is_visible() {
+        for (old, new, expected) in [
+            // For bash, the check has become a part of the comment.
+            (
+                "# verify\nverify || exit 1\n",
+                "# verify\rverify || exit 1\n",
+                vec![
+                    "-# verify",
+                    "-verify || exit 1",
+                    "+# verify␍⏎verify || exit 1",
+                ],
+            ),
+            ("a\u{2028}b", "a\nb", vec!["-a[U+2028]⏎b", "+a", "+b"]),
+            ("a[U+202E]", "a\u{202e}", vec!["-a[U+202E]", "+a[U+202E]"]),
+            // Without its end, the last line and the one after it become one.
+            ("# a\n", "# a", vec!["-# a⏎", "+# a"]),
+            ("a\nb", "a\nc\n", vec![" a", "-b", "+c⏎"]),
+            ("a\n", "", vec!["-a"]),
+            ("a\r\n", "a\n", vec!["-a␍⏎", "+a"]),
+            ("a\r\nb\r\n", "a\r\nc\r\n", vec![" a", "-b", "+c"]),
+            ("a", "a", vec![]),
+        ] {
+            let pieces = between(old, new, None);
+            let lines = pieces.iter().flat_map(|piece| {
+                let text = piece.text.text();
+                let lines = piece.lines.iter();
+                lines.map(|line| format!("{}{}", line.change.sign(), &text[line.range.clone()]))
+            });
+            assert_eq!(lines.collect::<Vec<_>>(), expected, "{old:?} {new:?}");
+        }
+    }
+
+    #[test]
+    fn numbers_cant_overflow() {
+        let shown = show(&read(
+            "@@ -4294967295 +4294967295 @@\n a\n b\n-c\n+d\n",
+            None,
+        ));
+        let last = u32::MAX;
+        assert_eq!(shown[2], format!("{last} {last}  b"));
     }
 
     #[test]
@@ -421,18 +532,39 @@ mod tests {
     }
 
     #[test]
-    fn long_diffs_and_lines_are_cut() {
-        let diff = "@@ -0,0 +1,100 @@\n".to_owned() + &"+x\n".repeat(100);
-        let sizes: Vec<usize> = read(&diff, None).iter().map(|it| it.lines.len()).collect();
-        assert_eq!(sizes, [40, 40, 20]);
-        let long = format!("+{}\n", "ü".repeat(3_000));
-        let pieces = read(&long, None);
-        assert!(
-            pieces[0]
-                .text
-                .text()
-                .ends_with("ü [4000 more bytes in this line]")
+    fn long_diffs_and_lines_have_several_pieces() {
+        let sizes = |diff: &str| -> Vec<usize> {
+            let pieces = read(diff, None);
+            pieces.iter().map(|piece| piece.lines.len()).collect()
+        };
+        assert_eq!(sizes(&"+x\n".repeat(100)), [40, 40, 20]);
+        assert_eq!(
+            sizes(&format!("+{}\n", "x".repeat(1_500)).repeat(5)),
+            [3, 2]
         );
+
+        let start = "ü".repeat(1_200);
+        let old = format!("a\n{start} one {start}\nb");
+        let pieces = between(&old, &old.replace("one", "two"), None);
+        let lines: Vec<&Line> = pieces.iter().flat_map(|piece| &piece.lines).collect();
+        let changes: Vec<Change> = lines.iter().map(|line| line.change).collect();
+        let (removed, added) = ([Change::Removed; 3], [Change::Added; 3]);
+        let expected = [&[Change::Same], &removed[..], &added[..], &[Change::Same]].concat();
+        assert_eq!(changes, expected);
+        let continues: Vec<bool> = pieces.iter().map(|piece| piece.continues).collect();
+        assert_eq!(continues, [false, true, true, true, true]);
+        // Every letter is there, and the word that's different is still marked.
+        let count = |piece: &Piece| piece.text.text().matches('ü').count();
+        assert_eq!(pieces.iter().map(count).sum::<usize>(), 4 * 1_200);
+        let changed = |change: Change| -> String {
+            let lines = pieces.iter().flat_map(|piece| {
+                let lines = piece.lines.iter().filter(move |line| line.change == change);
+                lines.map(|line| &piece.text.text()[line.changed.clone()])
+            });
+            lines.collect()
+        };
+        assert_eq!(changed(Change::Removed), "one");
+        assert_eq!(changed(Change::Added), "two");
     }
 
     #[test]

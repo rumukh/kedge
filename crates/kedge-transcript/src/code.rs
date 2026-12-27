@@ -5,7 +5,7 @@
 
 use std::ops::Range;
 
-use kedge_highlight::{Language, State};
+use kedge_highlight::{Language, Span, State};
 
 use crate::rich::Rich;
 
@@ -66,18 +66,48 @@ pub fn pieces(text: &str, language: Option<Language>) -> Vec<Piece> {
     cuts.into_iter().map(|cut| cut.piece).collect()
 }
 
+/// The same for something that isn't code. `spans` are places in `text`, in order.
+pub fn pieces_with(text: &str, spans: &[Span]) -> Vec<Piece> {
+    let mut spans = spans.iter().cloned().peekable();
+    let cuts = cut(text, None, State::default(), false).into_iter();
+    let pieces = cuts.map(|cut| {
+        let Range { start, end } = cut.range;
+        let mut inside = Vec::new();
+        while let Some(span) = spans.peek()
+            && span.range.start < end
+        {
+            let place = |at: usize| at.clamp(start, end) - start;
+            inside.push(Span {
+                range: place(span.range.start)..place(span.range.end),
+                kind: span.kind,
+            });
+            if span.range.end > end {
+                break;
+            }
+            spans.next();
+        }
+        Piece {
+            text: Rich::code(&text[start..end], &inside),
+            continues: cut.piece.continues,
+        }
+    });
+    pieces.collect()
+}
+
 /// How long the first piece is, and where the next one starts.
 fn first(text: &str) -> (usize, Option<usize>) {
+    // Looking further would take a lot of time if there are many pieces without a line end.
+    let near = &text[..text.floor_char_boundary(LIMIT + 1)];
     let mut at = 0;
     for _ in 0..MOST_LINES {
-        let end = text[at..].find('\n').map_or(text.len(), |end| at + end);
-        if end > LIMIT {
-            let end = text.floor_char_boundary(LIMIT);
-            return (end, Some(end));
-        }
-        if end == text.len() {
-            return (end, None);
-        }
+        let end = match near[at..].find('\n') {
+            Some(end) => at + end,
+            None if text.len() <= LIMIT => return (text.len(), None),
+            None => {
+                let end = text.floor_char_boundary(LIMIT);
+                return (end, Some(end));
+            }
+        };
         at = end + 1;
         if at >= MOST_BYTES {
             break;
@@ -145,6 +175,28 @@ mod tests {
                 assert!(cut.range.len() <= LIMIT);
             }
         }
+    }
+
+    #[test]
+    fn styles_go_on_in_the_next_piece() {
+        let text = format!("name: {}\nother: x", "y".repeat(LIMIT));
+        let span = |range: Range<usize>| Span {
+            range,
+            kind: Kind::Property,
+        };
+        let end = text.len();
+        let pieces = pieces_with(
+            &text,
+            &[span(0..4), span(10..end - 8), span(end - 8..end - 3)],
+        );
+        let styles = |piece: &Piece| -> Vec<Range<usize>> {
+            let styles = piece.text.styles().iter();
+            styles.map(|(range, _)| range.clone()).collect()
+        };
+        assert_eq!(styles(&pieces[0]), [0..4, 10..LIMIT]);
+        assert_eq!(pieces[1].text.text(), "yyyyyy\nother: x");
+        assert_eq!(styles(&pieces[1]), [0..7, 7..12]);
+        assert!(pieces[1].continues);
     }
 
     #[test]

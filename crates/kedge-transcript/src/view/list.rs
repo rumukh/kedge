@@ -16,7 +16,7 @@ impl List {
 }
 
 pub struct Prepared {
-    rows: Vec<AnyElement>,
+    elements: Vec<AnyElement>,
     hitbox: Hitbox,
 }
 
@@ -54,23 +54,26 @@ impl Element for List {
         window: &mut Window,
         cx: &mut App,
     ) -> Prepared {
-        let rows = self
+        let layout = self
             .transcript
             .update(cx, |transcript, cx| transcript.lay_out(bounds, window, cx));
         let mask = Some(ContentMask { bounds });
-        let rows = window.with_content_mask(mask, |window| {
-            let rows = rows.into_iter().map(|(mut row, origin)| {
+        window.with_content_mask(mask, |window| {
+            let mut elements = Vec::with_capacity(layout.rows.len() + layout.above.len());
+            for (mut row, origin) in layout.rows {
                 row.prepaint_at(origin, window, cx);
-                row
-            });
-            rows.collect()
-        });
-        self.transcript
-            .update(cx, |transcript, cx| transcript.laid_out(window, cx));
-        Prepared {
-            rows,
-            hitbox: window.insert_hitbox(bounds, HitboxBehavior::Normal),
-        }
+                elements.push(row);
+            }
+            // The mouse can't reach the list where something covers it.
+            let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
+            for (mut element, origin) in layout.above {
+                element.prepaint_at(origin, window, cx);
+                elements.push(element);
+            }
+            self.transcript
+                .update(cx, |transcript, cx| transcript.laid_out(window, cx));
+            Prepared { elements, hitbox }
+        })
     }
 
     fn paint(
@@ -87,11 +90,11 @@ impl Element for List {
         self.listen(&prepared.hitbox, window);
         let mask = Some(ContentMask { bounds });
         window.with_content_mask(mask, |window| {
-            for row in &mut prepared.rows {
-                row.paint(window, cx);
+            for element in &mut prepared.elements {
+                element.paint(window, cx);
             }
         });
-        if self.transcript.read(cx).is_on_link() {
+        if self.transcript.read(cx).hovered.is_some() {
             window.set_cursor_style(CursorStyle::PointingHand, &prepared.hitbox);
         }
     }
@@ -101,12 +104,14 @@ impl List {
     fn listen(&self, hitbox: &Hitbox, window: &mut Window) {
         let (transcript, area) = (self.transcript.clone(), hitbox.clone());
         window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
-            let is_ours = phase.bubble() && event.button == MouseButton::Left;
-            if is_ours && area.is_hovered(window) {
-                transcript.update(cx, |transcript, cx| {
-                    transcript.mouse_down(event, window, cx)
-                });
-            }
+            let is_here = area.is_hovered(window);
+            transcript.update(cx, |transcript, cx| {
+                if phase.capture() {
+                    transcript.pressed(event, is_here);
+                } else if is_here && event.button == MouseButton::Left {
+                    transcript.mouse_down(event, window, cx);
+                }
+            });
         });
         let (transcript, area) = (self.transcript.clone(), hitbox.clone());
         window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
