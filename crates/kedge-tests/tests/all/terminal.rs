@@ -322,11 +322,7 @@ async fn nobody_can_approve_what_isnt_on_the_screen_yet() {
     let write = json!({ "path": "long.txt", "content": content.join("\n") });
     let prompt = prompt("Write", &[call("write", write)]).replace('\n', "\\\r");
     terminal.press(&format!("{prompt}\r"));
-    let asks = || {
-        let list = rig.kedge(&["list"]).output().unwrap();
-        String::from_utf8_lossy(&list.stdout).contains("asks you")
-    };
-    wait_until("the question", asks);
+    proxy.caught().await;
     terminal.press("y\r");
     terminal.ends_with(&["! The agent has only just asked this", ">"]);
 

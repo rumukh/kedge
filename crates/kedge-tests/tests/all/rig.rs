@@ -509,7 +509,14 @@ pub struct Proxy {
     pub place: Place,
     cuts: watch::Sender<u32>,
     freezes: watch::Sender<u32>,
-    held: Arc<Notify>,
+    held: Arc<Held>,
+}
+
+/// A message that has to wait.
+#[derive(Default)]
+struct Held {
+    caught: Notify,
+    released: Notify,
 }
 
 impl Proxy {
@@ -527,15 +534,15 @@ impl Proxy {
         let mut listener = pipe::Listener::bind(&place.pipe).await.unwrap();
         let (cuts, _) = watch::channel(0);
         let (freezes, _) = watch::channel(0);
-        let held = Arc::<Notify>::default();
-        let (target, cut, release) = (rig.place.pipe.clone(), cuts.clone(), held.clone());
+        let held = Arc::<Held>::default();
+        let (target, cut, hold) = (rig.place.pipe.clone(), cuts.clone(), held.clone());
         let freeze = freezes.clone();
         tokio::spawn(async move {
             loop {
                 let client = listener.accept().await.unwrap();
                 let (target, mut cut) = (target.clone(), cut.subscribe());
                 let frozen = (freeze.subscribe(), freeze.subscribe());
-                let holds = holds.map(|text| (text, release.clone()));
+                let holds = holds.map(|text| (text, hold.clone()));
                 tokio::spawn(async move {
                     let Ok(host) = pipe::connect(&target).await else {
                         return;
@@ -569,8 +576,13 @@ impl Proxy {
         self.freezes.send_modify(|freezes| *freezes += 1);
     }
 
+    /// Waits until a message is held back.
+    pub async fn caught(&self) {
+        self.held.caught.notified().await;
+    }
+
     pub fn release(&self) {
-        self.held.notify_one();
+        self.held.released.notify_one();
     }
 
     pub fn options(&self, rig: &Rig) -> Options {
@@ -585,7 +597,7 @@ async fn pass_on(
     from: ReadHalf<pipe::Stream>,
     mut to: WriteHalf<pipe::Stream>,
     mut frozen: watch::Receiver<u32>,
-    mut holds: Option<(&str, Arc<Notify>)>,
+    mut holds: Option<(&str, Arc<Held>)>,
 ) {
     let mut lines = pipe::Lines::new(from, pipe::LONGEST_REQUEST);
     loop {
@@ -596,8 +608,9 @@ async fn pass_on(
         };
         let Ok(Some(line)) = line else { return };
         let has = |text: &str| line.windows(text.len()).any(|it| it == text.as_bytes());
-        if let Some((_, release)) = holds.take_if(|(text, _)| has(text)) {
-            release.notified().await;
+        if let Some((_, held)) = holds.take_if(|(text, _)| has(text)) {
+            held.caught.notify_one();
+            held.released.notified().await;
         }
         let line = [line, b"\n"].concat();
         if to.write_all(&line).await.is_err() || to.flush().await.is_err() {
