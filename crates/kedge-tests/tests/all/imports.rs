@@ -81,16 +81,22 @@ fn prompts(chat: &ChatState) -> Vec<&str> {
     turns.map(|turn| turn.message.text.as_str()).collect()
 }
 
-fn is_importing(chat: &ChatState) -> bool {
-    let activity = chat.activity.as_ref();
-    activity.is_some_and(|activity| activity.starts_with("Importing"))
-}
-
 impl Follower {
-    /// Waits until everything of this session is there.
+    /// Whether the chat only shows the end of this session so far.
+    fn is_coming(&self, talk: &Talk) -> bool {
+        let import = extra(self.session(talk).meta.as_ref()).import;
+        import.is_some_and(|import| import.is_coming)
+    }
+
     async fn until_imported(&mut self, talk: &Talk) {
-        let is_done = |it: &Self| (!is_importing(it.chat(talk))).then_some(());
+        let is_done = |it: &Self| (!it.is_coming(talk)).then_some(());
         self.until("the whole session", is_done).await;
+    }
+
+    /// Opens a session, and waits until everything of it is there.
+    async fn open_all(&mut self, talk: &Talk) {
+        self.open(talk, None).await;
+        self.until_imported(talk).await;
     }
 
     async fn import(&self, all: bool) -> ImportReport {
@@ -194,7 +200,7 @@ async fn all_sessions_are_in_the_list_before_they_are_imported() {
     assert_eq!(root.active_sessions, Some(4));
 
     // Only the one that somebody opens gets into Kedge.
-    client.open(&talk_of(&logs[0]), None).await;
+    client.open_all(&talk_of(&logs[0])).await;
     let list = client.list().await;
     let find = |log: &Log| {
         let session = talk_of(log).session;
@@ -234,7 +240,7 @@ async fn the_user_goes_on_with_a_session_of_copilot() {
     rig.start_host();
     let mut client = rig.client().await;
     let talk = talk_of(&log);
-    client.open(&talk, None).await;
+    client.open_all(&talk).await;
     assert_eq!(prompts(client.chat(&talk)), ["Read it"]);
     let turn = &client.chat(&talk).turns[0];
     assert_eq!(text(turn), "It's long.");
@@ -298,7 +304,8 @@ async fn a_large_session_shows_its_end_first() {
     let talk = talk_of(&log);
     client.open(&talk, Some(2)).await;
     let early = client.chat(&talk).clone();
-    assert!(is_importing(&early), "{:?}", early.activity);
+    assert!(client.is_coming(&talk));
+    assert!(early.activity.is_some());
     assert_eq!(prompts(&early), ["Look", "And now?"]);
     assert!(early.turns_next_cursor.is_some());
     assert_eq!(client.session(&talk).title, "Session 1");
@@ -306,7 +313,7 @@ async fn a_large_session_shows_its_end_first() {
     // Another client comes, and both want something.
     let mut other = rig.client().await;
     other.open(&talk, Some(1)).await;
-    assert!(is_importing(other.chat(&talk)));
+    assert!(other.is_coming(&talk));
     assert_eq!(prompts(other.chat(&talk)), ["And now?"]);
     let output = json!({ "channel": "ahp-root://", "uri": large_output(&early.turns[0]) });
     let older = json!({ "channel": talk.chat, "cursor": early.turns_next_cursor });
@@ -350,7 +357,7 @@ async fn a_session_can_grow_while_its_imported() {
     let talk = talk_of(&log);
     client.open(&talk, Some(3)).await;
     let early = client.chat(&talk).clone();
-    assert!(is_importing(&early), "{:?}", early.activity);
+    assert!(client.is_coming(&talk));
     assert_eq!(early.turns[2].message.text, "Wait");
     log.reply("I've waited.");
     log.prompt("Once more");
@@ -414,9 +421,9 @@ async fn a_deleted_session_never_comes_back() {
     let mut other = rig.client().await;
     assert_eq!(client.list().await.len(), 4);
     // One was never imported, one is, and one is on its way.
-    client.open(&talks[1], None).await;
+    client.open_all(&talks[1]).await;
     client.open(&talks[2], Some(1)).await;
-    assert!(is_importing(client.chat(&talks[2])));
+    assert!(client.is_coming(&talks[2]));
     for talk in &talks[..3] {
         client.delete(talk).await.unwrap();
         let is_gone =
@@ -464,7 +471,7 @@ async fn a_session_without_its_model_and_its_folder_can_go_on() {
     rig.start_host();
     let mut client = rig.client().await;
     let talk = talk_of(&log);
-    client.open(&talk, None).await;
+    client.open_all(&talk).await;
     let flags = |it: &Follower| {
         let extra = extra(it.session(&talk).meta.as_ref());
         (extra.model_missing, extra.folder_missing)
@@ -559,7 +566,7 @@ async fn sub_agents_have_chats_of_their_own() {
     rig.start_host();
     let mut client = rig.client().await;
     let talk = talk_of(&log);
-    client.open(&talk, None).await;
+    client.open_all(&talk).await;
 
     let [main, agent] = &client.session(&talk).chats[..] else {
         panic!("{:?}", client.session(&talk).chats);
@@ -696,7 +703,7 @@ async fn what_cant_be_imported_is_explained() {
     let refused = client.client.subscribe(&talk.session, None).await;
     let refused = refused.unwrap_err().to_string();
     assert!(refused.contains(&problem.problem), "{refused}");
-    client.open(&talk_of(&good), None).await;
+    client.open_all(&talk_of(&good)).await;
     assert_eq!(prompts(client.chat(&talk_of(&good))), ["Hi"]);
 
     // It's worth another try as soon as Copilot has written something.
@@ -745,8 +752,7 @@ async fn killing_the_host_while_it_imports_does_no_harm() {
     assert_eq!(client.list().await.len(), logs.len());
     for log in &logs {
         let talk = talk_of(log);
-        client.open(&talk, None).await;
-        client.until_imported(&talk).await;
+        client.open_all(&talk).await;
         let turns = &client.chat(&talk).turns;
         assert_eq!(turns.last().unwrap().message.text, "The last one");
         assert!(turns.len() == 1 || turns.len() == 21, "{}", turns.len());
