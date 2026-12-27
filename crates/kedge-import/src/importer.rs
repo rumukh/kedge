@@ -1,0 +1,331 @@
+//! All imports of a host.
+
+use std::{
+    collections::{HashMap, hash_map::Entry},
+    fs,
+    ops::ControlFlow,
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Condvar, Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+    time::Duration,
+};
+
+use kedge_core::{agent::Limits, id::SessionId, model::ModelInfo};
+use kedge_store::Store;
+
+use crate::{
+    Background, Found, FoundState, ImportError, Imported, List, Models, News, Progress, Recent,
+    Source, What, background,
+    copilot::{self, Listed, Stamp},
+    import::{Task, Watch},
+    memory::Memory,
+    names::session_id,
+    recent,
+};
+
+/// Brings the sessions of Copilot into a store. Cheap to clone, and any thread can use it.
+///
+/// All calls block, so don't make them on an async thread.
+#[derive(Clone)]
+pub struct Importer(Arc<Inner>);
+
+struct Inner {
+    store: Store,
+    /// Copilot's.
+    home: PathBuf,
+    /// Kedge's.
+    folder: PathBuf,
+    models: Mutex<Models>,
+    memory: Mutex<Memory>,
+    /// What the last look has found.
+    known: Mutex<HashMap<SessionId, Arc<Listed>>>,
+    results: Mutex<HashMap<SessionId, Outcome>>,
+    running: Mutex<HashMap<SessionId, Arc<Run>>>,
+    /// Someone has finished.
+    finished: Condvar,
+}
+
+/// How the last import of a session went.
+#[derive(Clone)]
+struct Outcome {
+    /// What there was to import.
+    stamp: Stamp,
+    title: String,
+    problem: Option<String>,
+}
+
+impl Outcome {
+    fn is_about(&self, listed: &Listed) -> bool {
+        self.stamp == listed.stamp && self.title == listed.title
+    }
+}
+
+/// A session that is being imported right now.
+#[derive(Default)]
+struct Run {
+    done: AtomicU64,
+    total: AtomicU64,
+    /// Somebody waits for it.
+    is_urgent: AtomicBool,
+}
+
+impl Importer {
+    /// `None` if there's no Copilot on this computer.
+    ///
+    /// `folder` is a folder of Kedge, for what has to be remembered and for short-lived files.
+    pub fn new(store: Store, folder: &Path) -> Result<Option<Self>, ImportError> {
+        let home = copilot::home();
+        home.map(|home| Self::with_home(store, folder, &home))
+            .transpose()
+    }
+
+    /// For a Copilot folder in an unusual place.
+    pub fn with_home(store: Store, folder: &Path, home: &Path) -> Result<Self, ImportError> {
+        fs::create_dir_all(folder)?;
+        Ok(Self(Arc::new(Inner {
+            store,
+            home: home.to_owned(),
+            folder: folder.to_owned(),
+            models: Mutex::default(),
+            memory: Mutex::new(Memory::open(folder.join("import.json"))?),
+            known: Mutex::default(),
+            results: Mutex::default(),
+            running: Mutex::default(),
+            finished: Condvar::new(),
+        })))
+    }
+
+    /// Which models there are. Counts for imports that start after this.
+    pub fn set_models(&self, models: &[ModelInfo]) {
+        lock(&self.0.models).0 = models.to_vec();
+    }
+
+    /// Looks for sessions. That takes a few tenths of a second, because it doesn't read any logs.
+    pub fn list(&self) -> Result<List, ImportError> {
+        let (listed, problems) = copilot::list(&self.0.home, &self.0.folder)?;
+        let imported = self.imported()?;
+        let mut known = HashMap::new();
+        let mut sessions = Vec::new();
+        for listed in listed {
+            let id = SessionId(session_id(&listed.name, 0));
+            let state = self.state(id, &listed, imported.get(&listed.name));
+            sessions.push(Found {
+                id,
+                title: listed.title.clone(),
+                folder: listed.folder.clone(),
+                created: listed.created,
+                changed: listed.changed,
+                is_archived: listed.is_archived,
+                client: listed.client,
+                size: listed.stamp.size,
+                is_left_out: lock(&self.0.memory).is_left_out(&listed.name),
+                state,
+            });
+            known.insert(id, Arc::new(listed));
+        }
+        sessions.sort_by_key(|found| std::cmp::Reverse((found.changed, found.id)));
+        *lock(&self.0.known) = known;
+        Ok(List { sessions, problems })
+    }
+
+    fn state(&self, id: SessionId, listed: &Listed, source: Option<&Source>) -> FoundState {
+        let outcome = lock(&self.0.results).get(&id).cloned();
+        let outcome = outcome.filter(|outcome| outcome.is_about(listed));
+        let is_done = outcome.is_some();
+        match (outcome.and_then(|outcome| outcome.problem), source) {
+            (Some(problem), _) => FoundState::Failed(problem),
+            (None, None) => FoundState::New,
+            (None, Some(source)) if is_done || source.is_up_to_date(listed) => FoundState::Imported,
+            (None, Some(_)) => FoundState::Outdated,
+        }
+    }
+
+    /// What the store has from Copilot, by Copilot's IDs. If there are several copies of a
+    /// session, only the newest one counts.
+    fn imported(&self) -> Result<HashMap<String, Source>, ImportError> {
+        let mut sources: HashMap<String, Source> = HashMap::new();
+        for listed in self.0.store.list()? {
+            let Some(source) = Source::of(&listed.info) else {
+                continue;
+            };
+            match sources.entry(source.name.clone()) {
+                Entry::Occupied(known) if known.get().copy > source.copy => {}
+                Entry::Occupied(mut known) => drop(known.insert(source)),
+                Entry::Vacant(slot) => drop(slot.insert(source)),
+            }
+        }
+        Ok(sources)
+    }
+
+    /// What Copilot has with this ID. The ID of a copy is as good as the one of the original.
+    fn known(&self, id: SessionId) -> Result<Arc<Listed>, ImportError> {
+        let find = |id| lock(&self.0.known).get(&id).cloned();
+        if let Some(listed) = find(id) {
+            return Ok(listed);
+        }
+        let source = self.source(id)?;
+        let original = source.map_or(id, |source| SessionId(session_id(&source.name, 0)));
+        if let Some(listed) = find(original) {
+            return Ok(listed);
+        }
+        self.list()?;
+        find(original).ok_or(ImportError::NotFound)
+    }
+
+    fn source(&self, id: SessionId) -> Result<Option<Source>, ImportError> {
+        let listed = self.0.store.list()?;
+        let info = listed.iter().find(|listed| listed.info.id == id);
+        Ok(info.and_then(|listed| Source::of(&listed.info)))
+    }
+
+    /// The end of a session, for someone who wants to see it before it's imported. Takes less than
+    /// a second, no matter how large the session is.
+    pub fn recent(&self, id: SessionId) -> Result<Recent, ImportError> {
+        let listed = self.known(id)?;
+        let models = lock(&self.0.models).clone();
+        recent::recent(&self.task(&listed, &models))
+    }
+
+    /// Imports a session, or adds what's new since the last time. If someone else is already doing
+    /// that, this waits for them.
+    ///
+    /// `watch` is told about ten times per second how far it is, and can stop the import with
+    /// [`ControlFlow::Break`]. Then nothing has changed.
+    pub fn import(
+        &self,
+        id: SessionId,
+        mut watch: impl FnMut(Progress) -> ControlFlow<()>,
+    ) -> Result<Imported, ImportError> {
+        self.import_with(id, true, &mut watch)
+    }
+
+    /// The same, but only half as fast until somebody waits for it.
+    pub(crate) fn import_at_leisure(
+        &self,
+        id: SessionId,
+        watch: Watch<'_>,
+    ) -> Result<Imported, ImportError> {
+        self.import_with(id, false, watch)
+    }
+
+    fn import_with(
+        &self,
+        id: SessionId,
+        is_urgent: bool,
+        watch: Watch<'_>,
+    ) -> Result<Imported, ImportError> {
+        let mut listed = Listed::clone(&*self.known(id)?);
+        let id = SessionId(session_id(&listed.name, 0));
+        let run = self.start_run(id, is_urgent, watch)?;
+        // Before anything is read. If Copilot writes more in the meantime, there's more to do.
+        listed.stamp = Stamp::of(&listed.place)?;
+        let source = self.imported()?.remove(&listed.name);
+        if self.state(id, &listed, source.as_ref()) == FoundState::Imported
+            && let Some(source) = source
+        {
+            return Ok(Imported {
+                session: SessionId(session_id(&source.name, source.copy)),
+                what: What::Unchanged,
+                totals: source.totals,
+            });
+        }
+        let models = lock(&self.0.models).clone();
+        let task = self.task(&listed, &models);
+        let result = task.run(&run.run.is_urgent, &mut |progress| {
+            run.run.done.store(progress.done, Ordering::Relaxed);
+            run.run.total.store(progress.total, Ordering::Relaxed);
+            watch(progress)
+        });
+        // Those say nothing about the session.
+        if !matches!(result, Err(ImportError::Stopped | ImportError::InUse)) {
+            let outcome = Outcome {
+                stamp: listed.stamp,
+                title: listed.title,
+                problem: result.as_ref().err().map(ToString::to_string),
+            };
+            lock(&self.0.results).insert(id, outcome);
+        }
+        result
+    }
+
+    /// Waits until nobody else imports this session.
+    fn start_run(
+        &self,
+        id: SessionId,
+        is_urgent: bool,
+        watch: Watch<'_>,
+    ) -> Result<Running<'_>, ImportError> {
+        const PAUSE: Duration = Duration::from_millis(100);
+        let mut running = lock(&self.0.running);
+        loop {
+            let other = match running.entry(id) {
+                Entry::Vacant(slot) => {
+                    let run = slot.insert(Arc::default()).clone();
+                    run.is_urgent.store(is_urgent, Ordering::Relaxed);
+                    let importer = &self.0;
+                    return Ok(Running { importer, id, run });
+                }
+                Entry::Occupied(slot) => slot.get().clone(),
+            };
+            other.is_urgent.fetch_or(is_urgent, Ordering::Relaxed);
+            let waited = self.0.finished.wait_timeout(running, PAUSE);
+            drop(waited.unwrap_or_else(PoisonError::into_inner));
+            let progress = Progress {
+                done: other.done.load(Ordering::Relaxed),
+                total: other.total.load(Ordering::Relaxed),
+            };
+            if watch(progress).is_break() {
+                return Err(ImportError::Stopped);
+            }
+            running = lock(&self.0.running);
+        }
+    }
+
+    /// The user doesn't want this session in Kedge, or wants it back. For a session that the user
+    /// deletes in Kedge, because otherwise the next import would bring it back.
+    pub fn leave_out(&self, id: SessionId, is_left_out: bool) -> Result<(), ImportError> {
+        let name = match self.source(id)? {
+            Some(source) => source.name,
+            None => self.known(id)?.name.clone(),
+        };
+        Ok(lock(&self.0.memory).leave_out(&name, is_left_out)?)
+    }
+
+    /// Imports everything that's new in a thread of its own, one session after the other. It ends
+    /// when the result is dropped.
+    ///
+    /// `news` is called on that thread.
+    pub fn start(&self, news: impl FnMut(News) + Send + 'static) -> Background {
+        background::start(self.clone(), news)
+    }
+
+    fn task<'a>(&'a self, listed: &'a Listed, models: &'a Models) -> Task<'a> {
+        Task {
+            store: &self.0.store,
+            listed,
+            models,
+            limits: Limits::default(),
+        }
+    }
+}
+
+/// Lets others know when it's over, also after a panic.
+struct Running<'a> {
+    importer: &'a Inner,
+    id: SessionId,
+    run: Arc<Run>,
+}
+
+impl Drop for Running<'_> {
+    fn drop(&mut self) {
+        lock(&self.importer.running).remove(&self.id);
+        self.importer.finished.notify_all();
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    // None of them is ever left half changed.
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
