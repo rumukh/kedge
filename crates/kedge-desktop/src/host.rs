@@ -118,8 +118,7 @@ impl Host {
             }
             Update::SessionChanged { session, changes } => {
                 let moment = self.sessions.change(&session, *changes);
-                let moment = moment.map(|moment| News::Moment(session, moment));
-                [News::List].into_iter().chain(moment).collect()
+                in_the_list(session, moment)
             }
             Update::Session { session, state } => {
                 self.trouble.remove(&session);
@@ -147,6 +146,12 @@ impl Host {
                 }]
             }
         }
+    }
+
+    /// The user has seen this session.
+    pub fn mark_read(&mut self, session: &str) -> Vec<News> {
+        let moment = self.sessions.mark_read(session);
+        in_the_list(session.to_owned(), moment)
     }
 
     fn change(&mut self, channel: &str, action: &StateAction) -> Vec<News> {
@@ -257,6 +262,11 @@ fn comparable(folder: &Path) -> PathBuf {
         true => folder.to_string_lossy().to_lowercase().into(),
         false => folder.to_owned(),
     }
+}
+
+fn in_the_list(session: Uri, moment: Option<Moment>) -> Vec<News> {
+    let moment = moment.map(|moment| News::Moment(session, moment));
+    [News::List].into_iter().chain(moment).collect()
 }
 
 /// What Kedge says about a session, besides what AHP has.
