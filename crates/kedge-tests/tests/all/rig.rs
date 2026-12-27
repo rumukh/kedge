@@ -53,7 +53,7 @@ pub const HOST: &str = env!("CARGO_BIN_EXE_kedge-test-host");
 pub const PROBE: &str = env!("CARGO_BIN_EXE_kedge-test-probe");
 
 /// Nothing in these tests takes this long, unless something is broken or the computer is busy.
-const PATIENCE: Duration = Duration::from_secs(180);
+pub const PATIENCE: Duration = Duration::from_secs(180);
 
 pub struct Rig {
     pub place: Place,

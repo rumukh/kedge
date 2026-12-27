@@ -8,13 +8,14 @@ use std::{
 };
 
 use ahp_types::state::{
-    ChatInteractivity, ChatOrigin, ChatState, SessionStatus, SessionSummary, ToolCallState,
-    ToolResultContent, Turn,
+    ChatInteractivity, ChatOrigin, ChatState, ResponsePart, SessionStatus, SessionSummary,
+    ToolCallState, ToolResultContent, Turn, TurnState,
 };
 use kedge_link::{
     client::{Event, Failure},
     extension::{
-        self, ImportClient, ImportExtra, ImportReport, MessageExtra, SessionExtra, select_model,
+        self, CallEnding, CallExtra, ImportClient, ImportExtra, ImportReport, MessageExtra,
+        NoteExtra, SessionExtra, select_model,
     },
     files,
 };
@@ -38,11 +39,12 @@ pub const ONLY_WHEN_OPENED: &str = "import_in_background";
 pub fn new_log(copilot: &Copilot, rig: &Rig, number: u128) -> Log {
     let mut log = copilot.session(number);
     log.model = "scripted-large";
-    let folder = rig.project();
+    // The desktop app writes most folders like this.
+    let prefix = if cfg!(windows) { r"\\?\" } else { "" };
     let about = format!(
-        "id: {}\ncwd: {}\nclient_name: github/cli\nname: Session {number}\n",
+        "id: {}\ncwd: {prefix}{}\nclient_name: github/cli\nname: Session {number}\n",
         log.id,
-        folder.display()
+        rig.project().display()
     );
     fs::write(log.folder.join("workspace.yaml"), about).unwrap();
     log.add(
@@ -78,6 +80,13 @@ fn import_of(summary: &SessionSummary) -> ImportExtra {
     extra(summary.meta.as_ref())
         .import
         .expect("it was imported")
+}
+
+/// Whether the first list after the next start won't wait for sessions that aren't in the store.
+fn trusts_the_store(rig: &Rig) -> bool {
+    let memory = fs::read(rig.place.folder.join("host.json"));
+    let memory = memory.map(|memory| serde_json::from_slice::<Value>(&memory).unwrap());
+    memory.is_ok_and(|memory| memory["has_imported"] == true)
 }
 
 fn prompts(chat: &ChatState) -> Vec<&str> {
@@ -152,7 +161,7 @@ async fn all_sessions_are_in_the_list_before_they_are_imported() {
     let copilot = Copilot::new();
     let rig = Rig::with_copilot(copilot.home());
     rig.set(&json!({ ONLY_WHEN_OPENED: false }));
-    let mut logs = [1, 2, 3].map(|number| new_log(&copilot, &rig, number));
+    let mut logs = [1, 2, 3, 4].map(|number| new_log(&copilot, &rig, number));
     logs.iter_mut().for_each(|log| log.prompt("Hi"));
     let app = copilot.database();
     let sql = format!(
@@ -165,22 +174,38 @@ async fn all_sessions_are_in_the_list_before_they_are_imported() {
         "client_name: github/autopilot",
     )
     .unwrap();
+    let chat = copilot.home().join("chats/2026-01-01/a-chat");
+    fs::write(
+        logs[3].folder.join("workspace.yaml"),
+        format!("cwd: {}\nname: A chat", chat.display()),
+    )
+    .unwrap();
     rig.start_host();
     let mut client = rig.client().await;
     let own = client.new_session(&rig).await;
 
     let list = client.list().await;
     let find = |talk: &Talk| list.iter().find(|it| it.resource == talk.session).unwrap();
-    assert_eq!(list.len(), 4);
-    let [first, second, third] = logs.each_ref().map(|log| find(&talk_of(log)));
+    assert_eq!(list.len(), 5);
+    let [first, second, third, fourth] = logs.each_ref().map(|log| find(&talk_of(log)));
     assert_eq!(
-        [first, second, third].map(|it| it.title.as_str()),
-        ["Session 1", "From the app", "Session from Copilot"]
+        [first, second, third, fourth].map(|it| it.title.as_str()),
+        [
+            "Session 1",
+            "From the app",
+            "Session from Copilot",
+            "A chat"
+        ]
     );
     let folder = files::uri(&rig.project());
     assert_eq!(first.working_directories, Some(vec![folder.clone()]));
     assert_eq!(first.project.as_ref().unwrap().uri, folder);
     assert_eq!(third.working_directories, None);
+    // Each of these has a folder of its own, which doesn't say what it's about.
+    let is_chat = |it: &SessionSummary| {
+        it.project.is_none() && it.working_directories == Some(vec![files::uri(&chat)])
+    };
+    assert!(is_chat(fourth), "{fourth:?}");
     let has = |it: &SessionSummary, bit| SessionStatus(it.status).contains(bit);
     let is_archived = |it| has(it, SessionStatus::IsArchived);
     assert_eq!(
@@ -203,7 +228,7 @@ async fn all_sessions_are_in_the_list_before_they_are_imported() {
     assert_eq!(import_of(third), expected(ImportClient::Desktop));
     assert_eq!(extra(find(&own).meta.as_ref()).import, None);
     let root = client.mirror.root.as_ref().unwrap();
-    assert_eq!(root.active_sessions, Some(4));
+    assert_eq!(root.active_sessions, Some(5));
 
     // Only the one that somebody opens gets into Kedge.
     client.open_all(&talk_of(&logs[0])).await;
@@ -214,16 +239,21 @@ async fn all_sessions_are_in_the_list_before_they_are_imported() {
     };
     assert!(!import_of(find(&logs[0])).is_coming);
     assert!(import_of(find(&logs[1])).is_coming);
-    assert_eq!((list.len(), client.import(false).await.new), (4, 0));
+    assert_eq!((list.len(), client.import(false).await.new), (5, 0));
+    assert!(!trusts_the_store(&rig));
     let report = client.import(true).await;
-    assert_eq!((report.sessions, report.new, report.updated), (3, 2, 0));
+    assert_eq!((report.sessions, report.new, report.updated), (4, 3, 0));
     assert_eq!(report.problems, []);
     let list = client.list().await;
     let coming = list.iter().filter(|it| {
         let import = extra(it.meta.as_ref()).import;
         import.is_some_and(|import| import.is_coming)
     });
-    assert_eq!((list.len(), coming.count()), (4, 0));
+    assert_eq!((list.len(), coming.count()), (5, 0));
+    let chat = list
+        .iter()
+        .find(|it| it.resource == talk_of(&logs[3]).session);
+    assert!(is_chat(chat.unwrap()));
     let last = list
         .iter()
         .find(|it| it.resource == talk_of(&logs[2]).session);
@@ -490,13 +520,29 @@ async fn a_session_can_grow_while_its_imported() {
     let mut log = new_log(&copilot, &rig, 1);
     write_a_lot(&mut log);
     log.prompt("Wait");
+    log.call("wait", "powershell", json!({ "command": "sleep 1" }));
     rig.start_host();
     let mut client = rig.client().await;
     let talk = talk_of(&log);
     client.open(&talk, Some(3)).await;
     let early = client.chat(&talk).clone();
     assert!(client.is_coming(&talk));
-    assert_eq!(early.turns[2].message.text, "Wait");
+    let wait = &early.turns[2];
+    assert_eq!(wait.message.text, "Wait");
+    // Copilot is still at work on it, so nothing has failed.
+    assert_eq!(wait.state, TurnState::Cancelled);
+    assert!(!SessionStatus(early.status).contains(SessionStatus::Error));
+    let ToolCallState::Completed(call) = first_call(wait) else {
+        panic!("{wait:?}");
+    };
+    let call: CallExtra = extension::from_meta(call.meta.as_ref()).unwrap();
+    assert_eq!(call.end, Some(CallEnding::Unfinished));
+    let Some(ResponsePart::SystemNotification(note)) = wait.response_parts.last() else {
+        panic!("{wait:?}");
+    };
+    let about = extension::from_meta(note.meta.as_ref());
+    assert_eq!(about, Some(NoteExtra::Unfinished));
+    log.result("wait", "Done.");
     log.reply("I've waited.");
     log.prompt("Once more");
     log.add("session.error", json!({ "message": "No power." }));
@@ -789,17 +835,20 @@ fn first_call(turn: &Turn) -> &ToolCallState {
     calls(&turn.response_parts).next().unwrap()
 }
 
-/// It happens by itself, and nobody has to wait for it.
+/// It happens by itself, and nobody has to wait for it. It also doesn't need the temporary folder of
+/// the user, and leaves nothing there.
 #[tokio::test(flavor = "multi_thread")]
 async fn everything_is_imported_in_the_background() {
     let copilot = Copilot::new();
     let rig = Rig::with_copilot(copilot.home());
-    let logs = [1, 2, 3, 4, 5].map(|number| {
+    let mut logs = [1, 2, 3, 4, 5].map(|number| {
         let mut log = new_log(&copilot, &rig, number);
         write_a_lot(&mut log);
         log
     });
-    rig.start_host();
+    let nowhere = rig.project().join("nowhere");
+    let nowhere = nowhere.to_str().unwrap();
+    rig.start_host_with(&["TEMP", "TMP", "TMPDIR"].map(|name| (name, nowhere)));
     let mut client = rig.client().await;
     let own = client.new_session(&rig).await;
     let left = |it: &Follower| it.mirror.host.as_ref()?.importing;
@@ -814,11 +863,13 @@ async fn everything_is_imported_in_the_background() {
     client.open(&last, Some(1)).await;
     client.until_imported(&last).await;
     assert!(left(&client).is_some(), "the others aren't done yet");
+    assert!(!trusts_the_store(&rig));
     client
         .until("the end of the import", |it| {
             left(it).is_none().then_some(())
         })
         .await;
+    assert!(trusts_the_store(&rig));
     let list = client.list().await;
     let is_here = |log: &Log| {
         let session = talk_of(log).session;
@@ -835,6 +886,11 @@ async fn everything_is_imported_in_the_background() {
         _ => None,
     });
     assert_eq!(told.collect::<HashSet<_>>().len(), 5);
+
+    // The next time, only what's new.
+    logs[1].prompt("One more");
+    let report = client.import(false).await;
+    assert_eq!((report.updated, report.problems), (1, vec![]));
 }
 
 /// One bad session never affects the others, and the user learns why it's missing.

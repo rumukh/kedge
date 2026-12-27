@@ -148,6 +148,7 @@ fn part(item: &Item) -> Option<ResponsePart> {
                 NoteReason::CutOff => NoteExtra::CutOff,
                 NoteReason::Advice => NoteExtra::Extension,
                 NoteReason::News => NoteExtra::News,
+                NoteReason::Unfinished => NoteExtra::Unfinished,
                 NoteReason::Stopped | NoteReason::Prompt => NoteExtra::Other,
             };
             notification(texts(&message.parts), about)
@@ -227,7 +228,7 @@ fn turn_state(end: &TurnEnd) -> TurnState {
     match end {
         TurnEnd::Completed | TurnEnd::Steered | TurnEnd::Refused => TurnState::Complete,
         TurnEnd::Failed(_) => TurnState::Error,
-        TurnEnd::Stopped => TurnState::Cancelled,
+        TurnEnd::Stopped | TurnEnd::Unfinished => TurnState::Cancelled,
     }
 }
 
@@ -520,6 +521,7 @@ impl ShowCall<'_> {
                 CallEnd::Cancelled => Some(CallEnding::Cancelled),
                 CallEnd::Unknown => Some(CallEnding::Unknown),
                 CallEnd::NotRun => Some(CallEnding::NotRun),
+                CallEnd::Unfinished => Some(CallEnding::Unfinished),
                 CallEnd::Denied | CallEnd::Skipped | CallEnd::Finished => None,
             },
             details: (size > 0).then(|| reference(&details, size, "application/json")),
@@ -969,11 +971,13 @@ fn turn_ended(turn_id: String, end: &TurnEnd, duration: i64) -> Vec<StateAction>
             part: error(failure),
             meta: None,
         })],
-        TurnEnd::Stopped => vec![StateAction::ChatTurnCancelled(ChatTurnCancelledAction {
-            turn_id,
-            duration,
-            meta: None,
-        })],
+        TurnEnd::Stopped | TurnEnd::Unfinished => {
+            vec![StateAction::ChatTurnCancelled(ChatTurnCancelledAction {
+                turn_id,
+                duration,
+                meta: None,
+            })]
+        }
     }
 }
 

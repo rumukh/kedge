@@ -210,7 +210,9 @@ impl Progress {
         if turn.end.is_some() {
             self.end_text(screen);
         }
-        if turn.end == Some(TurnState::Cancelled) && self.end != turn.end {
+        // If nobody has stopped it, the note above says what's behind that.
+        let is_unfinished = last_note(parts) == Some(NoteExtra::Unfinished);
+        if turn.end == Some(TurnState::Cancelled) && self.end != turn.end && !is_unfinished {
             self.last_call = None;
             screen.note("Stopped.");
         }
@@ -334,10 +336,15 @@ pub fn call_id(call: &ToolCallState) -> &str {
 
 /// Whether the user has steered the agent in this turn, so that its work goes on in the next one.
 pub fn was_steered(turn: &Turn) -> bool {
-    let Some(ResponsePart::SystemNotification(note)) = turn.response_parts.last() else {
-        return false;
-    };
-    extension::from_meta(note.meta.as_ref()) == Some(NoteExtra::Steered)
+    last_note(&turn.response_parts) == Some(NoteExtra::Steered)
+}
+
+/// What a turn ends with, if that's a note.
+fn last_note(parts: &[ResponsePart]) -> Option<NoteExtra> {
+    match parts.last()? {
+        ResponsePart::SystemNotification(note) => extension::from_meta(note.meta.as_ref()),
+        _ => None,
+    }
 }
 
 /// A call that waits for the user.
@@ -520,6 +527,7 @@ fn describe(
                 Some(CallEnding::Cancelled) => "was ended",
                 Some(CallEnding::Unknown) => "was lost, so its outcome is unknown",
                 Some(CallEnding::NotRun) => "couldn't run",
+                Some(CallEnding::Unfinished) => "was still running",
                 None => "has failed",
             }));
             *last_call = None;
@@ -971,6 +979,23 @@ mod tests {
 
         let expected = "> prompt 1\nHel\n\n[The reply broke off. The model starts again.]\nHello.\n\n\
                         [Stopped.]\n";
+        assert_eq!(paper.0, expected);
+    }
+
+    /// Another program was still at work on it.
+    #[test]
+    fn an_unfinished_turn_wasnt_stopped() {
+        let mut call = call("completed");
+        call["toolCall"]["_meta"]["kedge"]["end"] = "unfinished".into();
+        let note = json!({
+            "kind": "systemNotification",
+            "content": "There's more.",
+            "_meta": { "kedge": { "kind": "unfinished" } },
+        });
+        let turn = turn("1", "cancelled", json!([call, note]));
+        let mut paper = Paper::default();
+        Progress::default().follow(&chat(json!([turn]), Value::Null), &mut paper);
+        let expected = "> prompt 1\n[- Run it]\n[  It was still running.]\n[There's more.]\n";
         assert_eq!(paper.0, expected);
     }
 

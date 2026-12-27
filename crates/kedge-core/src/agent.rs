@@ -60,7 +60,7 @@
 //! |---|---|
 //! | [`TurnStarted`](Event::TurnStarted) | `chat/turnStarted`. If `waited`, `queuedMessageId` is the turn's ID too |
 //! | [`TurnResumed`](Event::TurnResumed) | `chat/turnResume` |
-//! | [`TurnEnded`](Event::TurnEnded) | `chat/turnComplete` for `Completed`, `Steered` and `Refused`, `chat/turnCancelled` for `Stopped`, `chat/error` with `resumable: true` for `Failed` |
+//! | [`TurnEnded`](Event::TurnEnded) | `chat/turnComplete` for `Completed`, `Steered` and `Refused`, `chat/turnCancelled` for `Stopped` and `Unfinished`, `chat/error` with `resumable: true` for `Failed` |
 //! | [`ItemAdded`](Event::ItemAdded) | `chat/responsePart`, for a call `chat/toolCallStart` |
 //! | [`TextAdded`](Event::TextAdded) | `chat/delta`, for thinking `chat/reasoning` |
 //! | [`ThinkingEnded`](Event::ThinkingEnded) | `chat/reasoning` with a `duration` and no text |

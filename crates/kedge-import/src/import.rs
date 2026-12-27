@@ -41,7 +41,7 @@ use crate::{
 
 /// Counts the changes to the converter that make a difference. If it was a lower one, the session
 /// is imported from the start.
-pub(crate) const VERSION: u32 = 1;
+pub(crate) const VERSION: u32 = 2;
 
 /// How many records are written at once.
 const BATCH: usize = 200;
@@ -562,7 +562,7 @@ impl Task<'_> {
             branch.flush()?;
             branch.recording.resume()?;
             let tail = branch.recording.last()? + 1;
-            branch.recording.add(&ending.calls)?;
+            branch.recording.add(&ending.loose_ends)?;
             branch.recording.add(ending.end.as_slice())?;
             writer.main.recording.add_branch(&Branch {
                 id: about.id,
@@ -597,7 +597,7 @@ impl Task<'_> {
         main.flush()?;
         let mut session = main.recording;
         let tail = session.last()? + 1;
-        session.add(&ending.calls)?;
+        session.add(&ending.loose_ends)?;
         let model = before.as_ref().and_then(|before| before.model.clone());
         let adopted = model.clone().unwrap_or_else(|| converter.model());
         let stretch = self.adopt(&session, &ending, adopted)?;
@@ -616,6 +616,7 @@ impl Task<'_> {
             title: self.listed.title.clone(),
             is_archived: self.listed.is_archived,
             project: self.listed.project.clone(),
+            is_chat: self.listed.is_chat,
             copy: target.copy,
             copy_of: self.listed.copy_of.clone(),
             changed: state.main.changed,

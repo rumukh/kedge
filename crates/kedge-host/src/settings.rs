@@ -63,6 +63,9 @@ pub struct Memory {
     /// The last known models, so that everything works at once after a start, even offline.
     #[serde(with = "models")]
     pub models: Vec<ModelInfo>,
+    /// Whether everything that other programs had was imported once. Since then, hardly anything is
+    /// missing in the store.
+    pub has_imported: bool,
 }
 
 pub struct Remembered {

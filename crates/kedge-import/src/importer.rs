@@ -165,6 +165,7 @@ impl Importer {
             changed: listed.changed,
             is_archived: listed.is_archived,
             project: listed.project.clone(),
+            is_chat: listed.is_chat,
             client: listed.client,
             size: listed.stamp.size,
             is_left_out: !self.is_wanted(&listed.name, newest),

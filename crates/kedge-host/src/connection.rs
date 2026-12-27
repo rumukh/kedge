@@ -368,7 +368,7 @@ impl Client {
                 if let Some(reply) = reply.take() {
                     self.host.work.spawn_blocking(move || {
                         // Right after the start, it's worth a moment. Nothing else has to wait.
-                        host.imports.wait_for_first_look();
+                        host.imports.wait_for_first_look(&host);
                         // What changes from now on arrives after the list.
                         let Some(place) = host.hub.keep_place(connection) else {
                             return;

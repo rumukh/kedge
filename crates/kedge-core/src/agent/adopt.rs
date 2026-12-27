@@ -165,7 +165,8 @@ impl<'a> Adoption<'a> {
                     let text = words::adopted_failure(&failure.message);
                     self.push(Message::User(words::note(text)));
                 }
-                TurnEnd::Completed | TurnEnd::Steered | TurnEnd::Refused => {}
+                // If it's unfinished, there's a note that says why.
+                TurnEnd::Completed | TurnEnd::Steered | TurnEnd::Refused | TurnEnd::Unfinished => {}
             },
             _ => {}
         }
@@ -328,8 +329,13 @@ fn describe(call: &ToolCall, title: &str, parts: &[Part], ended: Option<&CallEnd
         };
     }
     let output = shorten(output.trim_end(), LONGEST_OUTPUT);
-    let is_error = ended.is_none_or(|ended| ended.is_error);
-    words::adopted_call(title, &call.name, &arguments, &output, is_error)
+    let has_failed = match ended {
+        // It has no result, and what's there instead says why.
+        Some(ended) if ended.end == CallEnd::Unfinished => None,
+        Some(ended) => Some(ended.is_error),
+        None => Some(true),
+    };
+    words::adopted_call(title, &call.name, &arguments, &output, has_failed)
 }
 
 fn is_failure(ended: &CallEnded) -> bool {

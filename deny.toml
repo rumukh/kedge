@@ -24,9 +24,16 @@ allow = [
     "Unicode-3.0",
     "Zlib",
 ]
-# The older text of Unicode-3.0, for tables that this crate has from Unicode. The type checker for
-# extensions needs exactly this version of it.
-exceptions = [{ allow = ["Unicode-DFS-2016"], crate = "unicode-id-start" }]
+# GPUI brings the first two outside of Windows. MPL-2.0 only covers their own files, so Kedge's licence
+# stays as it is. The owner has agreed to `option-ext`, which becomes a part of the program.
+# `cbindgen` only runs while GPUI is built for macOS.
+exceptions = [
+    { crate = "cbindgen", allow = ["MPL-2.0"] },
+    { crate = "option-ext", allow = ["MPL-2.0"] },
+    # The older text of Unicode-3.0, for tables that this crate has from Unicode. The type checker
+    # for extensions needs exactly this version of it.
+    { crate = "unicode-id-start", allow = ["Unicode-DFS-2016"] },
+]
 
 [bans]
 multiple-versions = "allow"

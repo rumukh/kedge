@@ -68,6 +68,7 @@ The code of [extensions](design.md#extensions) only runs in the host. Clients dr
 - **A session has one chat with its agent.** Its title is always "Chat", because AHP has no action that changes the title of a chat. The session has the real title.
 - **Imported sessions can have more chats,** which can only be read. Their names have `/x-kedge-branch/` in them. Some sessions have hundreds, so the list of sessions leaves them out. The state of the session has them.
 - **An imported session may not be complete yet** when somebody opens it. Then `import.isComing` is set in its details, and the chat has its newest turns. Whatever a client wants gets its answer when the rest is there. Usually, nothing of what the client has changes then. If it does, for example because the last turn went on, the host sends `chat/truncated` and `chat/turnsLoaded`.
+- **A turn from another program can be unfinished,** mostly because that program is still at work on it. Nothing has failed, and nobody has stopped it, but AHP can only call it cancelled. So its last part is a system notification that says so, with the kind `unfinished`. A call that was still running then has the `end` `unfinished`.
 - **Large contents are left out** of the state: outputs of more than 2 KB, images and long arguments. Clients read them with `resourceRead` when somebody wants to see them.
 - **A client that asks for no limit** gets up to 64 MB of a chat, and the rest in pages.
 - **A reply that broke off** disappears by sending `chat/turnStarted` again, followed by everything that's still true.

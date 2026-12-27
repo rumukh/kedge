@@ -35,10 +35,15 @@ use crate::{
     names,
     rpc::Fault,
     session::{Job, summary},
+    settings::Memory,
 };
 
 /// How long somebody waits for the first look. Later, the sessions still get into the list.
 const LONGEST_FIRST_LOOK: Duration = Duration::from_secs(3);
+
+/// The same once everything was imported. Then hardly anything is missing, and nobody should wait
+/// for that just because the computer has started a moment ago.
+const SHORT_FIRST_LOOK: Duration = Duration::from_millis(300);
 
 /// The command line connects each time that somebody uses it, so not every client gets a new look.
 const LOOK_EVERY: Duration = Duration::from_secs(60);
@@ -75,6 +80,8 @@ struct State {
     problems: Vec<String>,
     /// How many of this round are left. `None` if nothing is being imported.
     left: Option<u32>,
+    /// Whether this round imports everything that it has found.
+    imports: bool,
     /// The number of the last round that was finished.
     finished: u64,
     /// Everything that was imported, in this order.
@@ -152,12 +159,12 @@ impl Imports {
     }
 
     /// What there is after the first look. If that takes too long, it's what's there by then.
-    fn after_first_look(&self) -> MutexGuard<'_, State> {
+    fn after_first_look(&self, patience: Duration) -> MutexGuard<'_, State> {
         let has_to_wait = self.importer.is_some();
         let is_too_early = |state: &mut State| has_to_wait && !state.has_looked;
         let waited = self
             .changed
-            .wait_timeout_while(self.lock(), LONGEST_FIRST_LOOK, is_too_early);
+            .wait_timeout_while(self.lock(), patience, is_too_early);
         waited.unwrap_or_else(PoisonError::into_inner).0
     }
 
@@ -171,8 +178,13 @@ impl Imports {
 
     /// Blocks until there was a first look, but not for long. Better call this before anything else
     /// has to wait for the answer.
-    pub fn wait_for_first_look(&self) {
-        drop(self.after_first_look());
+    pub fn wait_for_first_look(&self, host: &Host) {
+        drop(
+            self.after_first_look(match host.remembered.get().has_imported {
+                true => SHORT_FIRST_LOOK,
+                false => LONGEST_FIRST_LOOK,
+            }),
+        );
     }
 
     /// Everything that other programs have. Some of it may be in the store as well.
@@ -190,7 +202,9 @@ impl Imports {
                 let needed = list.sessions.iter().filter(|found| found.needs_import());
                 let left = u32::try_from(needed.count()).unwrap_or(u32::MAX);
                 self.compare(host, list);
-                self.lock().left = Some(left).filter(|left| imports && *left > 0);
+                let mut state = self.lock();
+                state.left = Some(left).filter(|left| imports && *left > 0);
+                state.imports = imports;
             }
             News::Progress { .. } => return,
             News::Imported { session, imported } => {
@@ -214,12 +228,22 @@ impl Imports {
                 tracing::error!("couldn't look for sessions: {problem}");
                 let mut state = self.lock();
                 state.has_looked = true;
+                state.imports = false;
                 state.problems = vec![problem];
             }
             News::Finished { round } => {
                 let mut state = self.lock();
                 state.finished = round;
                 state.left = None;
+                let has_all = state.imports;
+                drop(state);
+                if has_all {
+                    let change = |memory: &mut Memory| memory.has_imported = true;
+                    if let Err(error) = host.remembered.change(change) {
+                        // The next start only takes a little longer.
+                        tracing::warn!(%error, "couldn't save that everything is imported");
+                    }
+                }
             }
         }
         let left = self.lock().left;
@@ -394,24 +418,26 @@ impl Imports {
     /// even if the user usually doesn't want it. Blocks, maybe for minutes.
     pub fn import_now(&self, host: &Host, all: bool) -> Result<ImportReport, Fault> {
         const PAUSE: Duration = Duration::from_millis(200);
-        let first = self.lock().imported.len();
-        let round = self.background().as_ref().map(|background| match all {
-            true => background.import_all(),
-            false => background.look_again(),
-        });
-        let Some(round) = round else {
+        let about_to_end = || Fault::internal("The host is about to end.");
+        if self.importer.is_none() {
             let problem = "There are no sessions of GitHub Copilot on this computer.".into();
             let session = None;
             return Ok(ImportReport {
                 problems: vec![ImportProblem { session, problem }],
                 ..ImportReport::default()
             });
-        };
+        }
+        let first = self.lock().imported.len();
+        let round = self.background().as_ref().map(|background| match all {
+            true => background.import_all(),
+            false => background.look_again(),
+        });
+        let round = round.ok_or_else(about_to_end)?;
         let mut state = self.lock();
         state.looked = Some(Instant::now());
         while state.finished < round {
             if host.stop.is_cancelled() {
-                return Err(Fault::internal("The host is about to end."));
+                return Err(about_to_end());
             }
             let waited = self.changed.wait_timeout(state, PAUSE);
             state = waited.unwrap_or_else(PoisonError::into_inner).0;
@@ -453,8 +479,12 @@ impl Imports {
         let is_own = match store.read(id).and_then(|reader| reader.info()) {
             Ok(info) if Source::of(&info).is_none() => return None,
             Ok(_) => true,
-            Err(StoreError::NotFound) if !self.after_first_look().known.contains_key(&id) => {
-                return None;
+            Err(StoreError::NotFound) => {
+                let state = self.after_first_look(LONGEST_FIRST_LOOK);
+                if !state.known.contains_key(&id) {
+                    return None;
+                }
+                false
             }
             Err(_) => false,
         };
@@ -530,7 +560,7 @@ impl Imports {
         // If it's in the store, there's no need to wait.
         let mut state = match info {
             Some(_) => self.lock(),
-            None => self.after_first_look(),
+            None => self.after_first_look(LONGEST_FIRST_LOOK),
         };
         let is_imported = info.and_then(|info| Source::of(&info)).is_some();
         if !is_imported && !state.known.contains_key(&id) {
