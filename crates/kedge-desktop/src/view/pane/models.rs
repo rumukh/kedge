@@ -171,6 +171,7 @@ impl Pane {
             .text_size(cx.small())
             .child(
                 div()
+                    .flex_none()
                     .pr(cx.space(0.5))
                     .text_color(cx.quiet())
                     .child(match has_levels {
@@ -178,10 +179,19 @@ impl Pane {
                         false => "This model has no thinking levels.",
                     }),
             )
-            .children(buttons)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_wrap()
+                    .gap(cx.space(0.1))
+                    .children(buttons),
+            )
             .when(has_levels, |foot| {
-                foot.child(div().flex_1()).child(
+                foot.child(
                     div()
+                        .flex_none()
                         .text_size(cx.smaller())
                         .text_color(cx.quiet())
                         .child("Tab"),
@@ -192,7 +202,7 @@ impl Pane {
             .bottom(relative(1.0))
             .left_0()
             .mb(cx.space(0.4))
-            .w(cx.space(27.0))
+            .w(cx.space(32.0))
             .rounded(theme.radius_lg)
             .border_1()
             .border_color(theme.border)

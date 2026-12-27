@@ -1,7 +1,9 @@
 //! Hands and eyes for the desktop app.
 
 use std::{
-    env, panic,
+    env,
+    ffi::OsStr,
+    panic,
     path::PathBuf,
     process::{Child, Command},
     time::{Duration, Instant},
@@ -29,13 +31,20 @@ const PATIENCE: Duration = Duration::from_secs(60);
 
 pub type Test = (&'static str, fn());
 
+/// Starts the names of tests with a real model. They cost money, so they only run if somebody asks
+/// for them.
+pub const LIVE: &str = "live_";
+
 /// Runs all tests with one of these words in their names, one after the other.
 pub fn run_all(tests: &[Test]) {
     let words: Vec<String> = env::args()
         .skip(1)
         .filter(|word| !word.starts_with('-'))
         .collect();
-    let is_wanted = |name: &str| words.is_empty() || words.iter().any(|word| name.contains(word));
+    let is_wanted = |name: &str| match words.is_empty() {
+        true => !name.starts_with(LIVE),
+        false => words.iter().any(|word| name.contains(word)),
+    };
     let mut failed = Vec::new();
     let mut count = 0;
     for (name, test) in tests.iter().filter(|(name, _)| is_wanted(name)) {
@@ -63,8 +72,13 @@ pub struct Part(Child);
 
 impl Part {
     pub fn start(rig: &Rig, name: &str) -> Self {
+        Self::start_with(rig, name, &[])
+    }
+
+    pub fn start_with(rig: &Rig, name: &str, variables: &[(&str, &OsStr)]) -> Self {
         let mut command = Command::new(env::current_exe().unwrap());
         command.envs(rig.environment()).env(PART, name);
+        command.envs(variables.iter().copied());
         Self(command.spawn().unwrap())
     }
 
@@ -109,6 +123,7 @@ pub fn play(part: impl AsyncFnOnce(&mut Driver) + 'static) {
                 frame: running.frame.clone(),
                 running,
                 cx: cx.clone(),
+                patience: PATIENCE,
             };
             driver.window(|window, _| desktop::activate(window));
             part(&mut driver).await;
@@ -130,6 +145,7 @@ pub struct Driver {
     pub frame: Entity<Frame>,
     running: Running,
     cx: AsyncApp,
+    pub patience: Duration,
 }
 
 impl Driver {
@@ -137,6 +153,14 @@ impl Driver {
         let window: AnyWindowHandle = self.running.window;
         let done = window.update(&mut self.cx, |_, window, cx| work(window, cx));
         done.expect("the window is open")
+    }
+
+    /// Looks at the session on the screen.
+    pub fn look<R>(&self, look: impl FnOnce(&Pane, &App) -> R) -> R {
+        self.frame.read_with(&self.cx, |frame, cx| {
+            let pane = frame.pane().expect("there's a session on the screen");
+            look(pane.read(cx), cx)
+        })
     }
 
     pub async fn wait(&self, time: Duration) {
@@ -152,7 +176,7 @@ impl Driver {
             if let Some(found) = found {
                 return found;
             }
-            if start.elapsed() > PATIENCE {
+            if start.elapsed() > self.patience {
                 self.picture("trouble");
                 panic!("there was no {what}");
             }
@@ -205,7 +229,7 @@ impl Driver {
                 return;
             }
             assert!(
-                start.elapsed() < PATIENCE,
+                start.elapsed() < self.patience,
                 "the prompt doesn't get the focus"
             );
             self.wait(Duration::from_millis(5)).await;

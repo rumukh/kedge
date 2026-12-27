@@ -71,6 +71,28 @@ pub fn path(path: &Path, home: Option<&Path>) -> String {
     }
 }
 
+/// Leaves out folders in the middle of a long path. What's at its end says the most.
+pub fn short_path(path: String, most: usize) -> String {
+    let is_separator = |it: char| it == '/' || it == '\\';
+    if path.chars().count() <= most {
+        return path;
+    }
+    let Some(first) = path.find(is_separator) else {
+        return path;
+    };
+    let (start, rest) = path.split_at(first + 1);
+    let mut shortest = None;
+    for (at, _) in rest.match_indices(is_separator) {
+        let short = format!("{start}…{}", &rest[at..]);
+        let fits = short.chars().count() <= most;
+        shortest = Some(short);
+        if fits {
+            break;
+        }
+    }
+    shortest.unwrap_or(path)
+}
+
 /// The last part of a path, which is what people call a folder.
 pub fn folder(path: &Path) -> String {
     let name = path.file_name().unwrap_or(path.as_os_str());
@@ -146,12 +168,30 @@ mod tests {
         assert_eq!(tokens(82_400), "82k");
         assert_eq!(tokens(999_900), "1M");
         assert_eq!(tokens(1_250_000), "1.2M");
-        assert_eq!(tokens(1_250_000), "1.2M");
         assert_eq!(
             first_line("\n## **Done:** `x` works\nmore", 80),
             "Done: x works"
         );
         assert_eq!(first_line("- one two three", 7), "one two…");
         assert_eq!(first_line("```\n", 7), "");
+    }
+
+    #[test]
+    fn a_long_path_loses_its_middle() {
+        for (long, short) in [
+            (r"~\work\kedge", r"~\work\kedge"),
+            (r"~\work\clients\b\c\kedge", r"~\…\b\c\kedge"),
+            ("/home/me/work/projects/kedge", "/…/projects/kedge"),
+            (
+                r"C:\a\a-very-long-name-that-says-a-lot",
+                r"C:\…\a-very-long-name-that-says-a-lot",
+            ),
+            (
+                r"C:\a-very-long-name-that-says-a-lot",
+                r"C:\a-very-long-name-that-says-a-lot",
+            ),
+        ] {
+            assert_eq!(short_path(long.into(), 18), short);
+        }
     }
 }

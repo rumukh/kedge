@@ -24,13 +24,19 @@ use crate::{
     words,
 };
 
+/// So that there's room for the rest of the line. A tooltip has all of it.
+const LONGEST_PATH: usize = 48;
+
 /// From here on, it's worth knowing that the context gets full.
 const NEARLY_FULL: f32 = 0.8;
 
 impl Pane {
     /// What Enter does now. An empty editor says it.
     pub(super) fn tell_what_enter_does(&mut self, cx: &mut Context<Self>) {
-        let text = if self.start.is_some() {
+        let start = self.start.as_ref();
+        let text = if start.is_some_and(|start| start.read(cx).is_asking(cx)) {
+            "Alt+Y trusts the folder, with Alt+N the agent asks every time"
+        } else if start.is_some() {
             "What should the agent do?"
         } else if self.turn(cx).is_none() {
             "What's next?"
@@ -175,15 +181,13 @@ impl Pane {
     pub(super) fn status_line(&self, cx: &mut Context<Self>) -> Div {
         let folder = self.folder(cx).filter(|_| self.start.is_none());
         let folder = folder.map(|folder| {
-            Button::new("folder")
-                .ghost()
-                .xsmall()
-                .label(words::path(&folder, self.home.as_deref()))
-                .tooltip(tip("Open the folder", &commands::OpenFolder))
-                .on_click(commands::run(commands::OpenFolder))
+            let whole = words::path(&folder, self.home.as_deref());
+            let short = words::short_path(whole.clone(), LONGEST_PATH);
+            let mut button = Button::new("folder").ghost().xsmall().label(short);
+            button = button.tooltip(format!("Open {whole}"));
+            button.on_click(commands::run(commands::OpenFolder))
         });
-        let session = self.host(cx).session(&self.key.session);
-        let extra = session.map(host::extra).unwrap_or_default();
+        let extra = self.extra(cx);
         let trust = extra
             .trusted
             .map(|is_trusted| self.trust_button(is_trusted, cx));

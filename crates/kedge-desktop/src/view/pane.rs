@@ -21,7 +21,7 @@ use gpui_kit::{
 };
 use kedge_core::id::PromptId;
 use kedge_editor::{Editor, Outgoing};
-use kedge_link::client::Failure;
+use kedge_link::{client::Failure, extension::SessionExtra};
 use kedge_transcript::{
     document::Position,
     view::{Scrolled, Transcript},
@@ -309,8 +309,14 @@ impl Pane {
         Some(&turn.id)
     }
 
+    /// What the host says about the session, besides what AHP has.
+    pub fn extra(&self, cx: &App) -> SessionExtra {
+        let session = self.host(cx).session(&self.key.session);
+        session.map(host::extra).unwrap_or_default()
+    }
+
     /// Whether the agent waits for an answer.
-    fn is_asking(&self, cx: &App) -> bool {
+    pub fn is_asking(&self, cx: &App) -> bool {
         let transcript = self.transcript.as_ref();
         transcript.is_some_and(|transcript| transcript.read(cx).document().question().is_some())
     }
@@ -467,6 +473,7 @@ impl Pane {
         let obstacle = start.and_then(|start| start.read(cx).obstacle(cx));
         self.editor
             .update(cx, |editor, cx| editor.set_obstacle(obstacle, cx));
+        self.tell_what_enter_does(cx);
     }
 
     /// The prompts that wait, in the order in which the agent gets them.
@@ -670,8 +677,12 @@ impl Pane {
         cx.notify();
     }
 
-    /// Answers what the agent asks, as the buttons do.
+    /// Answers what the agent asks, as the buttons do. For a new session, it's whether the user
+    /// trusts the folder.
     pub fn answer(&mut self, is_allowed: bool, window: &Window, cx: &mut Context<Self>) {
+        if let Some(start) = &self.start {
+            start.update(cx, |start, cx| start.answer(is_allowed, cx));
+        }
         if let Some(transcript) = &self.transcript {
             transcript.update(cx, |transcript, cx| match is_allowed {
                 true => transcript.approve(window, cx),

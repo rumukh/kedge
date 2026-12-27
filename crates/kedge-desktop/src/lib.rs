@@ -12,6 +12,8 @@ pub mod host;
 pub mod key;
 pub mod link;
 pub mod message;
+#[cfg(windows)]
+pub mod program;
 pub mod sessions;
 pub mod settings;
 pub mod store;

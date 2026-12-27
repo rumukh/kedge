@@ -18,7 +18,7 @@ use gpui_kit::{
 use kedge_link::files::real_path;
 
 use super::{
-    commands,
+    commands::{self, tip},
     hosts::{Changed, Hosts},
     icon::Icon,
     look::Look as _,
@@ -130,13 +130,10 @@ impl Start {
     pub fn obstacle(&self, cx: &App) -> Option<String> {
         match &self.folder {
             None => Some("Choose the folder first in which the agent should work.".into()),
-            Some(folder) if !self.is_trusted(folder, cx) && !self.has_declined => {
+            Some(folder) => self.is_asking(cx).then(|| {
                 let name = words::folder(folder);
-                Some(format!(
-                    "Say first whether you trust the folder \"{name}\"."
-                ))
-            }
-            Some(_) => None,
+                format!("Say first whether you trust the folder \"{name}\".")
+            }),
         }
     }
 
@@ -276,6 +273,20 @@ impl Start {
         self.has_trusted
     }
 
+    /// Whether the user has to say if the folder is trusted.
+    pub fn is_asking(&self, cx: &App) -> bool {
+        let folder = self.folder.as_ref();
+        folder.is_some_and(|folder| !self.is_trusted(folder, cx) && !self.has_declined)
+    }
+
+    pub fn answer(&mut self, is_trusted: bool, cx: &mut Context<Self>) {
+        match self.is_asking(cx) {
+            false => {}
+            true if is_trusted => self.trust(cx),
+            true => self.decline(cx),
+        }
+    }
+
     fn decline(&mut self, cx: &mut Context<Self>) {
         self.has_declined = true;
         cx.emit(Event::Chosen);
@@ -378,7 +389,6 @@ impl Start {
     }
 
     fn chosen(&self, folder: &Path, cx: &mut Context<Self>) -> AnyElement {
-        let is_trusted = self.is_trusted(folder, cx);
         let line = div()
             .h(cx.space(2.9))
             .px(cx.space(0.9))
@@ -393,9 +403,9 @@ impl Start {
                     .label("Change")
                     .on_click(cx.listener(|this, _, window, cx| this.change_folder(window, cx))),
             );
-        let trust = match is_trusted || self.has_declined {
-            true => None,
-            false => Some(self.trust_question(folder, cx).into_any_element()),
+        let trust = match self.is_asking(cx) {
+            true => Some(self.trust_question(folder, cx).into_any_element()),
+            false => None,
         };
         self.card(cx).child(line).children(trust).into_any_element()
     }
@@ -447,6 +457,7 @@ impl Start {
                             .primary()
                             .small()
                             .label("Trust this folder")
+                            .tooltip(tip("The agent works without asking", &commands::Allow))
                             .on_click(cx.listener(|this, _, _, cx| this.trust(cx))),
                     )
                     .child(
@@ -454,6 +465,7 @@ impl Start {
                             .outline()
                             .small()
                             .label("Ask me every time")
+                            .tooltip(tip("The agent asks before every change", &commands::Deny))
                             .on_click(cx.listener(|this, _, _, cx| this.decline(cx))),
                     ),
             )

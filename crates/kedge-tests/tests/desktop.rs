@@ -22,6 +22,9 @@ mod rig;
 #[cfg(windows)]
 #[path = "desktop/tests.rs"]
 mod tests;
+#[cfg(windows)]
+#[path = "desktop/windows.rs"]
+mod windows;
 
 #[cfg(windows)]
 fn main() {

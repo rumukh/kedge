@@ -6,9 +6,10 @@ use std::{
     process::ExitCode,
 };
 
-use kedge_desktop::view::app::{self, Start};
 use kedge_link::{client::HostProgram, place::Place};
 use tracing_subscriber::EnvFilter;
+
+use crate::view::app::{self, Start};
 
 /// The log starts anew when it has this size.
 const LARGEST_LOG: u64 = 4 * 1024 * 1024;

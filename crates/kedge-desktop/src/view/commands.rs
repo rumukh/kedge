@@ -101,8 +101,8 @@ pub const COMMANDS: &[Command] = commands! {
     ],
     "This session": [
         "Send after this turn" SendLater ["alt-enter"],
-        "Allow what the agent asks for" Allow ["alt-y"],
-        "Deny it" Deny ["alt-n"],
+        "Allow it, or trust the folder" Allow ["alt-y"],
+        "Deny it, or don't trust the folder" Deny ["alt-n"],
         "Stop the agent" Stop ["ctrl-shift-backspace"],
         "Choose the model" ChooseModel ["ctrl-m"],
         "Add files and images" AddFiles ["ctrl-o"],

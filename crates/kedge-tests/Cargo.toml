@@ -12,6 +12,9 @@ publish.workspace = true
 name = "kedge-test-cli"
 
 [[bin]]
+name = "kedge-test-desktop"
+
+[[bin]]
 name = "kedge-test-host"
 
 [[bin]]
@@ -46,11 +49,11 @@ tokio = { workspace = true, features = ["fs", "io-util", "macros", "process", "t
 rustix = { workspace = true, features = ["process"] }
 
 [target.'cfg(windows)'.dependencies]
+kedge-desktop.workspace = true
 windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_Threading"] }
 
 [target.'cfg(windows)'.dev-dependencies]
 gpui-kit = { workspace = true, features = ["test-support"] }
-kedge-desktop.workspace = true
 raw-window-handle = "0.6.2"
 windows-sys = { workspace = true, features = [
     "Win32_Foundation",
