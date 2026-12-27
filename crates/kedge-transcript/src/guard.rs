@@ -2,7 +2,8 @@
 //!
 //! A question can appear just where somebody is clicking. So its buttons only count after all of
 //! it was visible, and after they were at the same place for a while. Each question has a guard
-//! of its own, so the next one starts from the beginning, also if it's at the same place.
+//! of its own, so the next one starts from the beginning, also if it's at the same place. If a
+//! question changes, it needs a new guard.
 
 use std::{
     collections::HashMap,
@@ -21,6 +22,17 @@ const SAME_PLACE: f32 = 2.0;
 pub struct Visible {
     pub top: bool,
     pub bottom: bool,
+}
+
+/// Whether the buttons count.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Ready {
+    /// There's something that the user hasn't seen yet.
+    #[default]
+    Unseen,
+    /// If nothing changes for this long.
+    Soon(Duration),
+    Now,
 }
 
 #[derive(Debug)]
@@ -63,13 +75,24 @@ impl<K: Eq + Hash> Guard<K> {
         };
     }
 
-    /// How long it takes until the buttons count. `rows` are all rows of the question. `None` if
-    /// there's something that the user hasn't seen yet.
-    pub fn wait(&self, rows: impl IntoIterator<Item = K>, now: Instant) -> Option<Duration> {
-        let (_, since) = self.place?;
+    /// The user doesn't look at the window any more.
+    pub fn look_away(&mut self) {
+        self.place = None;
+    }
+
+    /// `rows` are all rows of the question.
+    pub fn ready(&self, rows: impl IntoIterator<Item = K>, now: Instant) -> Ready {
         let is_seen = |row: K| self.seen.get(&row).is_some_and(|row| row.top && row.bottom);
-        let has_seen_all = rows.into_iter().all(is_seen);
-        has_seen_all.then(|| PAUSE.saturating_sub(now.saturating_duration_since(since)))
+        if !rows.into_iter().all(is_seen) {
+            return Ready::Unseen;
+        }
+        let Some((_, since)) = self.place else {
+            return Ready::Soon(PAUSE);
+        };
+        match PAUSE.saturating_sub(now.saturating_duration_since(since)) {
+            Duration::ZERO => Ready::Now,
+            rest => Ready::Soon(rest),
+        }
     }
 }
 
@@ -92,19 +115,24 @@ mod tests {
         let start = Instant::now();
         let at = |millis| start + Duration::from_millis(millis);
         let mut guard = Guard::default();
-        assert_eq!(guard.wait(ROWS, at(0)), None);
+        assert_eq!(guard.ready(ROWS, at(0)), Ready::Unseen);
         guard.look(Some(100.0), all(&ROWS), at(0));
-        assert_eq!(guard.wait(ROWS, at(0)), Some(PAUSE));
+        assert_eq!(guard.ready(ROWS, at(0)), Ready::Soon(PAUSE));
         let rest = PAUSE - Duration::from_millis(400);
-        assert_eq!(guard.wait(ROWS, at(400)), Some(rest));
+        assert_eq!(guard.ready(ROWS, at(400)), Ready::Soon(rest));
         guard.look(Some(100.5), all(&ROWS), at(500));
-        assert_eq!(guard.wait(ROWS, at(900)), Some(Duration::ZERO));
+        assert_eq!(guard.ready(ROWS, at(900)), Ready::Now);
 
         // They have moved, so it starts again.
         guard.look(Some(60.0), all(&ROWS), at(1_000));
-        assert_eq!(guard.wait(ROWS, at(1_000)), Some(PAUSE));
+        assert_eq!(guard.ready(ROWS, at(1_000)), Ready::Soon(PAUSE));
         guard.look(None, all(&[1]), at(9_000));
-        assert_eq!(guard.wait(ROWS, at(9_000)), None);
+        assert_eq!(guard.ready(ROWS, at(9_000)), Ready::Soon(PAUSE));
+        guard.look(Some(60.0), all(&ROWS), at(9_000));
+        assert_eq!(guard.ready(ROWS, at(9_900)), Ready::Now);
+        guard.look_away();
+        guard.look(Some(60.0), all(&ROWS), at(20_000));
+        assert_eq!(guard.ready(ROWS, at(20_000)), Ready::Soon(PAUSE));
     }
 
     #[test]
@@ -118,13 +146,13 @@ mod tests {
             bottom: true,
         };
         guard.look(Some(100.0), [(2, half), all(&[3])[0]], start);
-        assert_eq!(guard.wait(ROWS, later), None);
+        assert_eq!(guard.ready(ROWS, later), Ready::Unseen);
         let half = Visible {
             top: true,
             bottom: false,
         };
         guard.look(None, [all(&[1])[0], (2, half)], start);
         guard.look(Some(100.0), all(&[3]), start);
-        assert_eq!(guard.wait(ROWS, later), Some(Duration::ZERO));
+        assert_eq!(guard.ready(ROWS, later), Ready::Now);
     }
 }

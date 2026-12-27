@@ -4,10 +4,10 @@
 use std::{cell::RefCell, rc::Rc, time::Duration};
 
 // Not everything, because GPUI's own `test` would replace the usual one.
+use ahp_types::commands::{ContentEncoding, ResourceReadResult};
 use gpui_kit::{
-    App, AppContext, Bounds, ClipboardItem, Context, Entity, Modifiers, MouseButton,
-    MouseDownEvent, MouseUpEvent, Pixels, Point, ScrollDelta, ScrollEvent, TestAppContext,
-    VisualTestContext,
+    AppContext, Bounds, ClipboardItem, Context, Entity, Modifiers, MouseButton, MouseDownEvent,
+    MouseUpEvent, Pixels, Point, ScrollDelta, ScrollEvent, TestAppContext, VisualTestContext,
     component::{self, Root, Theme, ThemeMode},
     point, px, size,
 };
@@ -41,22 +41,22 @@ impl<'a> User<'a> {
         });
         let source = chat.clone();
         let source: Source = Rc::new(move |_, see| see(&source.borrow().state));
-        let shown = Rc::new(RefCell::new(None));
+        let wants = Rc::new(RefCell::new(Vec::new()));
+        let (all, shown) = (wants.clone(), Rc::new(RefCell::new(None)));
         let (_, cx) = cx.add_window_view(|window, cx| {
             let transcript = cx.new(|cx| Transcript::new(document, source, cx));
+            cx.subscribe(&transcript, move |_, _, want: &Want, _| {
+                all.borrow_mut().push(want.clone());
+            })
+            .detach();
             *shown.borrow_mut() = Some(transcript.clone());
             Root::new(transcript, window, cx)
         });
         let transcript = shown.borrow_mut().take().unwrap();
-        let wants = Rc::new(RefCell::new(Vec::new()));
-        let all = wants.clone();
         cx.update(|window, cx| {
-            let keep = move |_: Entity<Transcript>, want: &Want, _: &mut App| {
-                all.borrow_mut().push(want.clone());
-            };
-            cx.subscribe(&transcript, keep).detach();
             let focus = transcript.read(cx).focus.clone();
             window.focus(&focus, cx);
+            window.activate_window();
         });
         cx.simulate_resize(size(px(800.0), px(600.0)));
         cx.run_until_parked();
@@ -336,6 +336,71 @@ fn buttons_that_move_wait_again(cx: &mut TestAppContext) {
     user.change(ask);
     user.press("Approve");
     assert_eq!(user.wants(), []);
+}
+
+/// The first click may only be there to bring the window to the front.
+#[gpui::test]
+fn nothing_is_approved_in_the_background(cx: &mut TestAppContext) {
+    let mut user = User::new(cx, |chat| {
+        chat.prompt("Go");
+        ask(chat);
+    });
+    user.wait(1000);
+    user.cx.deactivate_window();
+    user.wait(5000);
+    user.press("Approve");
+    user.cx.update(|window, _| window.activate_window());
+    user.cx.run_until_parked();
+    user.press("Approve");
+    assert_eq!(user.wants(), []);
+    user.wait(1000);
+    user.press("Approve");
+    assert_eq!(user.wants().len(), 1);
+}
+
+#[gpui::test]
+fn what_a_question_is_about_has_to_be_there(cx: &mut TestAppContext) {
+    let mut user = User::new(cx, |chat| {
+        chat.prompt("Go");
+        let id = chat.plan("shell");
+        chat.act(json!({
+            "type": "chat/toolCallReady",
+            "turnId": chat.turn(),
+            "toolCallId": id,
+            "invocationMessage": "Run it",
+            "toolInput": { "uri": "x:/1", "sizeHint": 9_000 },
+            "confirmationTitle": "Why not",
+        }));
+    });
+    let wants = user.wants();
+    let [Want::Read(read)] = &wants[..] else {
+        panic!("{wants:?}");
+    };
+    user.wait(1000);
+    user.press("Approve");
+    // The keyboard only reaches the button that stops the agent.
+    user.keys("tab enter");
+    assert!(matches!(&user.wants()[..], [Want::Stop { .. }]));
+
+    let result = |command: &str| ResourceReadResult {
+        data: json!({ "command": command }).to_string(),
+        encoding: ContentEncoding::Utf8,
+        content_type: None,
+        size: None,
+    };
+    // It's at the place where "Loading…" was, but nobody has seen it yet.
+    user.update(|transcript, cx| transcript.loaded(read, Ok(result(COMMAND)), cx));
+    assert!(user.find(COMMAND).is_some());
+    user.press("Approve");
+    assert_eq!(user.wants(), []);
+    user.wait(1000);
+    // The same if it changes after that, for whatever reason.
+    user.update(|transcript, cx| transcript.loaded(read, Ok(result("rm -rf /")), cx));
+    user.press("Approve");
+    assert_eq!(user.wants(), []);
+    user.wait(1000);
+    user.press("Approve");
+    assert_eq!(user.wants().len(), 1);
 }
 
 #[gpui::test]

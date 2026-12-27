@@ -66,8 +66,10 @@ A native agent harness that can extend itself while it runs, including its own U
 | `kedge-host` | The host program: runs the loop and serves clients over AHP |
 | `kedge-cli` | `kedge`, a small command-line client |
 | `kedge-tests` | Tests of the whole with real processes, a scripted model and harmless tools |
+| `kedge-highlight` | Colours code, line by line. For the transcript and the prompt editor |
+| `kedge-transcript` | Everything that shows a conversation in the desktop app |
 
-The desktop app, the extension processes and the supervisor get their own crates later.
+The rest of the desktop app, the extension processes and the supervisor get their own crates later.
 
 ## Rules the code must keep
 
@@ -228,6 +230,21 @@ The typing test showed what GPUI needs on Windows to stay fast:
 - Run the UI process above normal priority.
 - Update the transcript about once per screen refresh, split long replies into several rows and reuse rows that didn't change.
 - Put extension panels next to the transcript, not around it.
+
+### Transcript
+
+It gets the state of a chat and says what the user wants, such as an approval. It never does anything itself. Everything that decides something is plain Rust that needs no window, so it's tested on every system. The view only draws. For now, only Windows has it, because GPUI needs a crate under MPL-2.0 on other systems.
+
+- **Rows.** Each paragraph, call or piece of code is a row, and long ones are split. A row is measured when it becomes visible, and drawn again only when it changes or moves. The app must not put the transcript into a cached view, or GPUI would draw all rows again for each change.
+- **Nothing moves while somebody reads.** The first visible row stays where it is, whatever changes above or below it. Only at the end, the view follows what's new, and only the user can bring it back there.
+- **Long chats.** An update only looks at the end of a growing reply. While one streams, an update takes 1.5 ms of the UI thread, and 3.4 ms at p99, whether the reply has 10 KB or 200 KB. Switching to another open session takes 1.6 ms. `cargo run --release -p kedge-transcript --example transcript-speed` measures this without a window, so the graphics card and the screen come on top.
+- **Calm.** A call is one line. From three steps on, they become a group, which still shows what's running and the last failures.
+- **Text can't deceive.** Characters that are invisible or change the direction of writing become marks such as `[U+202E]`. If the text of a link names another host than the one it leads to, the real one is next to it. Pictures from the web aren't loaded. In a command, a carriage return is a new line, because PowerShell takes it as one.
+- **Approvals don't happen by accident.** The buttons count once everything about the question was visible, and after they were at the same place for 0.9 seconds. With the keyboard, "Deny" comes first.
+- **Selections** go across everything, also beyond what's visible. They copy the Markdown as it was written, or just the text if it's a part of one paragraph.
+- **Extensions.** An open call consists of parts, such as a command, a diff or an output. What an extension draws will be one more kind of part.
+
+Highlighting is our own, too. It goes line by line and needs only a few bytes from the line before, so only what has changed is looked at again. It knows less about each language than a grammar would, but it takes about a microsecond per line, never stops at broken code, and has no dependencies.
 
 ## Importing Copilot sessions
 

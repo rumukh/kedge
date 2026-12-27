@@ -1,7 +1,7 @@
 //! How a row looks. Each one is a view of its own, so GPUI can use its picture again for as long as
 //! nothing in it changes.
 
-use std::{ops::Range, rc::Rc, time::Duration};
+use std::{ops::Range, rc::Rc};
 
 use gpui_kit::{
     component::{
@@ -26,6 +26,7 @@ use crate::{
         Choice, Content, End, Failure, Footer, Gap, Line, Note, Older, Prompt, Question, Row, Time,
         Tone, Way, What, Working,
     },
+    guard::Ready,
     markdown::{Alignment, Block, Kind, Marker, Nest, Table},
     rich::Rich,
     spot::Spot,
@@ -47,9 +48,8 @@ pub struct State {
     pub selected: Option<Range<usize>>,
     /// What the keyboard has reached.
     pub current: Option<Spot>,
-    /// Whether the user has seen everything that a question is about, and for how long its
-    /// buttons still don't count.
-    pub wait: Option<Duration>,
+    /// Whether the buttons of a question count.
+    pub ready: Ready,
 }
 
 pub struct RowView {
@@ -714,13 +714,12 @@ impl RowView {
 
     fn choice(&self, choice: &Choice) -> Div {
         let palette = self.palette();
-        let is_open = choice.answer.is_none() && choice.known != Known::Coming;
-        let is_ready = is_open && self.state.wait == Some(Duration::ZERO);
-        let hint = match (choice.answer, choice.known, self.state.wait) {
+        let is_ready = choice.is_open() && self.state.ready == Ready::Now;
+        let hint = match (choice.answer, choice.known, self.state.ready) {
             (Some(true), ..) => "Allowing…",
             (Some(false), ..) => "Denying…",
             (None, Known::Coming, _) => "What this is about is still loading.",
-            (None, _, None) => "Scroll through all of it first.",
+            (None, _, Ready::Unseen) => "Scroll through all of it first.",
             (None, Known::Hidden, _) => "Nobody can say what exactly this would do.",
             (None, Known::All, _) => "",
         };

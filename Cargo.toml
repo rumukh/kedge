@@ -20,7 +20,6 @@ kedge-cli = { path = "crates/kedge-cli" }
 kedge-core = { path = "crates/kedge-core" }
 kedge-highlight = { path = "crates/kedge-highlight" }
 kedge-host = { path = "crates/kedge-host" }
-kedge-highlight = { path = "crates/kedge-highlight" }
 kedge-instructions = { path = "crates/kedge-instructions" }
 kedge-link = { path = "crates/kedge-link" }
 kedge-models = { path = "crates/kedge-models" }

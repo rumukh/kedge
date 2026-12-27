@@ -36,7 +36,7 @@ use jiff::tz::TimeZone;
 use crate::{
     contents::Read,
     document::{Change, Content, Document, Key, Models, Older, Row},
-    guard::{Guard, Visible},
+    guard::{Guard, PAUSE, Ready, Visible},
     link::{Link, Target},
     markdown::Kind,
     scroll::{Item, Scroll},
@@ -151,6 +151,8 @@ pub struct Transcript {
     current: Option<(Key, Spot)>,
     /// One for each question that waits for an answer.
     guards: HashMap<Key, Guard<Key>>,
+    /// Whether the user works in this window.
+    is_active: bool,
     bar: Bar,
     bounds: Bounds<Pixels>,
     focus: FocusHandle,
@@ -208,6 +210,7 @@ impl Transcript {
             hovered: None,
             current: None,
             guards: HashMap::new(),
+            is_active: false,
             bar: Bar::default(),
             bounds: Bounds::default(),
             focus: cx.focus_handle().tab_stop(true),
@@ -298,9 +301,6 @@ impl Transcript {
 
     /// Something has changed in the document.
     fn apply(&mut self, changes: &[Change], cx: &mut Context<Self>) {
-        for read in self.document.take_wanted() {
-            cx.emit(Want::Read(read));
-        }
         if changes.is_empty() {
             return;
         }
@@ -315,6 +315,15 @@ impl Transcript {
                 is_content: !matches!(&*row.content, Content::Older(_)),
             }
         });
+        // Whoever has seen a question hasn't seen it as it is now.
+        for (question, rows) in self.document.questions() {
+            let is_in = |change: &Change| {
+                change.old.start < rows.end && rows.start < change.old.start + change.new
+            };
+            if changes.iter().any(is_in) {
+                self.guards.remove(&question);
+            }
+        }
         self.selection_changed(cx);
         cx.notify();
     }
@@ -399,7 +408,7 @@ impl Transcript {
                 }
             }
             (Spot::Approve | Spot::Deny, Content::Choice(choice)) => {
-                if self.wait(key, cx) != Some(Duration::ZERO) {
+                if !choice.is_open() || self.ready(key, cx) != Ready::Now {
                     return;
                 }
                 let (turn, call) = (choice.turn.clone(), choice.call.clone());
@@ -430,13 +439,18 @@ impl Transcript {
         cx.emit(Want::LoadOlder { cursor });
     }
 
-    /// How long it takes until the buttons of a question count.
-    fn wait(&self, question: Key, cx: &App) -> Option<Duration> {
+    /// Whether the buttons of a question count.
+    fn ready(&self, question: Key, cx: &App) -> Ready {
         let mut questions = self.document.questions().into_iter();
-        let (_, rows) = questions.find(|(key, _)| *key == question)?;
-        let rows = self.document.rows()[rows].iter().map(|row| row.key);
-        let guard = self.guards.get(&question)?;
-        guard.wait(rows, cx.background_executor().now())
+        let rows = questions.find(|(key, _)| *key == question);
+        match (rows, self.guards.get(&question)) {
+            _ if !self.is_active => Ready::Soon(PAUSE),
+            (Some((_, rows)), Some(guard)) => {
+                let rows = self.document.rows()[rows].iter().map(|row| row.key);
+                guard.ready(rows, cx.background_executor().now())
+            }
+            _ => Ready::Unseen,
+        }
     }
 
     /// Finds out which rows are visible, and returns them with their places.
@@ -453,17 +467,17 @@ impl Transcript {
             self.scroll.set_position(position);
         }
 
-        let waits: HashMap<Key, Option<Duration>> = self
-            .document
-            .questions()
+        self.is_active = window.is_window_active();
+        let questions = self.document.questions();
+        let ready = questions
             .iter()
-            .map(|(key, _)| (*key, self.wait(*key, cx)))
-            .collect();
+            .map(|(key, _)| (*key, self.ready(*key, cx)));
+        let ready: HashMap<Key, Ready> = ready.collect();
         let rows = self.document.rows();
         let mut fresh: HashMap<usize, AnyElement> = HashMap::new();
         let selected = self.selected;
         let (views, shared, current) = (&mut self.views, &self.shared, self.current);
-        let state = |index: usize| state(index, &rows[index], selected, current, &waits);
+        let state = |index: usize| state(index, &rows[index], selected, current, &ready);
         let placed = self.scroll.lay_out(|index| {
             let row = &rows[index];
             let view = match views.get(&row.key) {
@@ -530,6 +544,10 @@ impl Transcript {
     /// Everything is where it should be now, so this looks at what follows from it.
     fn laid_out(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.guard(cx);
+        // Not before the first picture, because the app may not listen until then.
+        for read in self.document.take_wanted() {
+            cx.emit(Want::Read(read));
+        }
         let has_clock = |view: &Entity<RowView>| view.read(cx).has_clock();
         let is_clock_needed = self.views.values().any(has_clock);
         if is_clock_needed && self.clock.is_none() {
@@ -572,6 +590,12 @@ impl Transcript {
         let end = self.scroll.height();
         let mut next: Option<Duration> = None;
         for (question, range) in questions {
+            let guard = self.guards.entry(question).or_default();
+            if !self.is_active {
+                // The first click may only be there to bring the window to the front.
+                guard.look_away();
+                continue;
+            }
             let visible = range.clone().filter_map(|index| {
                 let placed = self.scroll.find(index)?;
                 let visible = Visible {
@@ -582,11 +606,11 @@ impl Transcript {
             });
             let buttons = self.scroll.find(range.end - 1);
             let buttons = buttons.filter(|row| row.top >= 0.0 && row.bottom() <= end + 1.0);
-            let guard = self.guards.entry(question).or_default();
             guard.look(buttons.map(|row| row.top), visible, now);
             let rows = self.document.rows()[range].iter().map(|row| row.key);
-            let wait = guard.wait(rows, now).filter(|wait| !wait.is_zero());
-            next = [next, wait].into_iter().flatten().min();
+            if let (Ready::Soon(rest), Some(_)) = (guard.ready(rows, now), buttons) {
+                next = Some(next.map_or(rest, |next| next.min(rest)));
+            }
         }
         self.pause = next.map(|pause| {
             cx.spawn(async move |this, cx| {
@@ -1102,14 +1126,14 @@ fn state(
     row: &Row,
     selected: Option<Selected>,
     current: Option<(Key, Spot)>,
-    waits: &HashMap<Key, Option<Duration>>,
+    ready: &HashMap<Key, Ready>,
 ) -> State {
     State {
         selected: selected.and_then(|selected| selected.part(index, &row.content)),
         current: current
             .filter(|(key, _)| *key == row.key)
             .map(|(_, spot)| spot),
-        wait: waits.get(&row.key).copied().flatten(),
+        ready: ready.get(&row.key).copied().unwrap_or_default(),
     }
 }
 

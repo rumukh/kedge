@@ -20,7 +20,7 @@ use ahp_types::{
     state::{ChatState, PendingMessageKind},
 };
 use kedge_link::{
-    client::{Client, Event, Options},
+    client::{Client, Event, LONGEST_SILENCE, Options},
     mirror::Mirror,
     place::Place,
 };
@@ -91,6 +91,7 @@ async fn watch(place: &Place, project: &Path) -> Result<()> {
         name: "an example".into(),
         version: "1".into(),
         host: None,
+        longest_silence: LONGEST_SILENCE,
     };
     let start = Instant::now();
     let (client, events) = loop {

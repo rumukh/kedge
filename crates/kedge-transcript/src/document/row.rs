@@ -178,6 +178,13 @@ pub struct Choice {
     pub problem: Option<String>,
 }
 
+impl Choice {
+    /// Whether the user can answer: everything is there, and no answer is on its way.
+    pub fn is_open(&self) -> bool {
+        self.answer.is_none() && self.known != Known::Coming
+    }
+}
+
 /// Something that the host says.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Note {

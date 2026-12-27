@@ -30,7 +30,7 @@ pub fn spots(content: &Content) -> Vec<Spot> {
         Content::Line(line) if line.is_open.is_some() => spots = vec![Spot::Toggle],
         Content::Detail(Detail::Fold(_)) => spots.push(Spot::Toggle),
         // Whoever only presses Enter hasn't allowed anything.
-        Content::Choice(choice) if choice.answer.is_none() => {
+        Content::Choice(choice) if choice.is_open() => {
             spots.extend([Spot::Deny, Spot::Approve]);
         }
         Content::Failure(failure) if !failure.is_resuming => match failure.way {
