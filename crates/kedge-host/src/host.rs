@@ -30,7 +30,7 @@ use tokio::{
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 use crate::{
-    Parts, WarmUp,
+    Parts, Protect, WarmUp,
     hub::Hub,
     models,
     rpc::Fault,
@@ -72,6 +72,7 @@ pub struct Host {
     first_use: &'static str,
     shell: &'static str,
     user_folders: UserFolders,
+    protect: Mutex<Protect>,
     signing_in: Mutex<Option<SigningIn>>,
     /// How often somebody has signed in or out. Only changed together with what `about` says.
     sign_ins: AtomicU64,
@@ -133,6 +134,7 @@ impl Host {
             first_use: parts.first_use,
             shell: parts.shell,
             user_folders: parts.user_folders,
+            protect: Mutex::new(parts.protect),
             signing_in: Mutex::default(),
             sign_ins: AtomicU64::new(0),
             ask_for_models: Notify::new(),
@@ -160,6 +162,14 @@ impl Host {
             date: &date,
         };
         SystemPrompt::new(&self.user_folders, &situation)
+    }
+
+    /// From now on, agents need the user's approval to change what the user's instructions and
+    /// skills are at the moment. Blocks for some milliseconds.
+    pub fn protect_user_files(&self) {
+        // One session after the other, so that the newest list is the one that stays.
+        let protect = self.protect.lock().unwrap_or_else(PoisonError::into_inner);
+        protect(self.user_folders.files());
     }
 
     // Models.

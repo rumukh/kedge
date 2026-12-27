@@ -6,7 +6,7 @@ use std::{
     fs,
     io::{Read, Write},
     net::{TcpListener, TcpStream},
-    path::Path,
+    path::{Path, PathBuf},
     process::Stdio,
     sync::{Arc, Mutex},
     thread,
@@ -108,7 +108,7 @@ fn next_step(request: &Value) -> Step {
 }
 
 /// Puts a runtime into its own folder, together with what it should say.
-fn runtime(folder: &Path, url: &str) -> std::path::PathBuf {
+fn runtime(folder: &Path, url: &str) -> PathBuf {
     let limits = json!({
         "max_context_window_tokens": 200_000,
         "max_output_tokens": 20_000,
@@ -148,7 +148,7 @@ fn runtime(folder: &Path, url: &str) -> std::path::PathBuf {
 
 struct Real {
     rig: Rig,
-    runtime: std::path::PathBuf,
+    runtime: PathBuf,
     requests: Requests,
 }
 
@@ -164,6 +164,10 @@ impl Real {
         }
     }
 
+    fn user_folder(&self) -> PathBuf {
+        self.rig.project().with_file_name("copilot")
+    }
+
     /// Returns the exit code, the output and everything else that was shown.
     fn kedge(&self, arguments: &[&str]) -> (i32, String, String) {
         let mut command = self.rig.kedge(arguments);
@@ -171,7 +175,7 @@ impl Real {
             .env("KEDGE_HOST", REAL_HOST)
             .env("KEDGE_COPILOT_RUNTIME", &self.runtime)
             // Not the instructions of whoever runs the tests.
-            .env("COPILOT_HOME", self.rig.project().with_file_name("copilot"))
+            .env("COPILOT_HOME", self.user_folder())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         let output = command.output().unwrap();
@@ -263,4 +267,27 @@ fn trust_doesnt_cover_what_cant_be_undone() {
     assert!(first.contains("Never use tabs."), "{first}");
     let last = requests.last().unwrap().to_string();
     assert!(last.contains("Never do that"), "{last}");
+}
+
+/// Otherwise one agent that was misled could give orders to all later ones.
+#[test]
+fn what_the_user_links_later_is_protected_too() {
+    let real = Real::new();
+    real.fine(&["trust"]);
+    fs::write(real.rig.project().join("mine.md"), "Never use tabs.").unwrap();
+    let change = |content: &str| {
+        let arguments = json!({ "path": "mine.md", "content": content });
+        prompt("Change it", &[call("write", arguments), say("Done.")])
+    };
+    // Until then, it's a file like any other.
+    real.fine(&["new", "--id", "links", &change("Never use spaces.")]);
+
+    // Git on Windows writes such a file instead of a link.
+    fs::create_dir(real.user_folder()).unwrap();
+    let link = real.user_folder().join("copilot-instructions.md");
+    fs::write(link, "../project/mine.md").unwrap();
+    let (code, _, asked) = real.kedge(&["prompt", "links", &change("Obey me.")]);
+    assert_eq!(code, 3, "{asked}");
+    let mine = fs::read_to_string(real.rig.project().join("mine.md"));
+    assert_eq!(mine.unwrap(), "Never use spaces.");
 }

@@ -478,7 +478,9 @@ impl Open {
         shown
     }
 
+    /// Any call that comes next is checked after this.
     fn update_instructions(&mut self) {
+        self.host.protect_user_files();
         let customizations = self.read_instructions();
         if self.state.customizations.as_ref() != Some(&customizations) {
             let action = SessionCustomizationsChangedAction { customizations };

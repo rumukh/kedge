@@ -27,6 +27,7 @@ fn main() -> ExitCode {
                 copilot: None,
                 shared: None,
             },
+            protect: Box::new(|_| {}),
             // On the thread of a session, just before it asks the model.
             warm_up: Box::new(move || {
                 let is_wanted = fs::remove_file(&crash).is_ok();

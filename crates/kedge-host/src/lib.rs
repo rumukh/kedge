@@ -36,7 +36,7 @@ mod sign_in;
 mod start;
 mod websocket;
 
-use std::sync::Arc;
+use std::{path::PathBuf, sync::Arc};
 
 use kedge_core::{model::ModelProvider, tool::Tool};
 use kedge_instructions::UserFolders;
@@ -58,8 +58,12 @@ pub struct Parts {
     pub shell: &'static str,
     /// Where the user's own instructions and skills are.
     pub user_folders: UserFolders,
+    /// Called with [`UserFolders::files`] after each start of a turn, because the user may have
+    /// linked other files by then. It may block for some milliseconds.
+    pub protect: Protect,
     /// Called whenever it's likely that a tool is needed soon. It has to return at once.
     pub warm_up: WarmUp,
 }
 
+pub type Protect = Box<dyn Fn(Vec<PathBuf>) + Send>;
 pub type WarmUp = Box<dyn Fn() + Send + Sync>;
