@@ -756,10 +756,19 @@ fn going_back_in_copilot_loses_nothing() {
     log.reply("1");
     let one = log.text();
     log.prompt("Two");
-    log.reply("2");
+    log.call(
+        "1",
+        "task",
+        json!({ "description": "Look", "prompt": "Look." }),
+    );
+    log.add_for("a", "subagent.started", json!({ "toolCallId": "1" }));
+    log.add_for("a", "assistant.message", json!({ "content": "Nothing." }));
+    log.result("1", "Nothing.");
     let kedge = Kedge::new(&copilot);
     kedge.import(log.id).unwrap();
     let before = kedge.show(log.id);
+    let agents = kedge.store.read(log.id).unwrap().branches().unwrap();
+    assert_eq!(agents.len(), 1);
     kedge.open(log.id).set_title("Mine".into()).unwrap();
 
     log.go_back_to(&one);
@@ -771,11 +780,17 @@ fn going_back_in_copilot_loses_nothing() {
     assert_eq!(reader.info().unwrap().title, "Mine");
     let branches = reader.branches().unwrap();
     let first = reader.heads(None, 5).unwrap()[0].id;
-    assert_eq!(branches.len(), 1);
-    assert_eq!(branches[0].origin, Origin::Left { after: Some(first) });
-    let left = kedge.store.branch(log.id, branches[0].id).unwrap();
+    // What the sub-agent did in there is still there, too.
+    let (agent, left) = branches
+        .iter()
+        .partition::<Vec<_>, _>(|it| it.id == agents[0].id);
+    assert_eq!((agent.len(), left.len()), (1, 1));
+    assert_eq!(left[0].origin, Origin::Left { after: Some(first) });
+    let agent = kedge.store.branch(log.id, agent[0].id).unwrap();
+    assert_eq!(show(&agent)[..2], ["Look. [ -]", "  Nothing."]);
+    let left = kedge.store.branch(log.id, left[0].id).unwrap();
     assert_eq!(show(&left), before);
-    drop((reader, left));
+    drop((reader, agent, left));
 
     // Once more, to before the first prompt.
     log.go_back_to(&start);
@@ -784,7 +799,7 @@ fn going_back_in_copilot_loses_nothing() {
     assert_eq!(kedge.prompts(log.id), ["Four"]);
     let branches = kedge.store.read(log.id).unwrap().branches().unwrap();
     let origins: Vec<_> = branches.into_iter().map(|branch| branch.origin).collect();
-    assert_eq!(origins.len(), 2);
+    assert_eq!(origins.len(), 3);
     for after in [None, Some(first)] {
         assert!(origins.contains(&Origin::Left { after }));
     }
@@ -973,6 +988,46 @@ fn a_bad_session_never_affects_the_others() {
     background.look_again();
     assert_eq!(until_finished(), [(ids[2], Ok(What::Updated))]);
     assert_eq!(kedge.prompts(ids[2]), ["Hi", "More"]);
+}
+
+#[test]
+fn what_was_cleared_stays_away_from_the_model() {
+    let copilot = Copilot::new();
+    let mut log = copilot.session(1);
+    log.prompt("Old");
+    log.reply("1");
+    log.add("session.context_cleared", json!({}));
+    log.prompt("New");
+    log.reply("2");
+    let kedge = Kedge::new(&copilot);
+    kedge.import(log.id).unwrap();
+    assert_eq!(kedge.prompts(log.id), ["Old", "New"]);
+    let sent = kedge.prompt(log.id, "Go on.");
+    let sent = serde_json::to_string(&sent.history).unwrap();
+    assert!(sent.contains("New") && sent.contains("cleared") && !sent.contains("Old"));
+}
+
+#[test]
+fn a_passing_problem_is_tried_again() {
+    let copilot = Copilot::new();
+    let mut log = copilot.session(1);
+    let image = log.image(b"picture");
+    log.add(
+        "user.message",
+        json!({ "content": "Look", "attachments": [image] }),
+    );
+    let kedge = Kedge::new(&copilot);
+    // There's no way to create the folder for this image.
+    let folder = format!("blobs/{}", &blob(b"picture").0[..2]);
+    let obstacle = kedge.folder.path().join(folder);
+    fs::write(&obstacle, "").unwrap();
+    assert!(matches!(kedge.import(log.id), Err(ImportError::Save(_))));
+    assert!(kedge.store.list().unwrap().is_empty());
+    let state = |kedge: &Kedge| kedge.importer.list().unwrap().sessions[0].state.clone();
+    assert_eq!(state(&kedge), FoundState::New);
+    fs::remove_file(obstacle).unwrap();
+    assert_eq!(kedge.import(log.id).unwrap().what, What::New);
+    assert_eq!(state(&kedge), FoundState::Imported);
 }
 
 #[test]

@@ -89,8 +89,10 @@ pub(crate) fn attached(name: &str, url: Option<&str>, text: Option<&str>) -> Str
     format!("Attached: {name}{url}{text}")
 }
 
+pub(crate) const CLEARED: &str = "The conversation was cleared here, so nothing before it counts.";
+
 pub(crate) fn cleared(first_message: &str) -> String {
-    let mut text = "The conversation was cleared here, so nothing before it counts.".to_owned();
+    let mut text = CLEARED.to_owned();
     if !first_message.trim().is_empty() {
         text += &format!(" It started again with this:\n\n{first_message}");
     }

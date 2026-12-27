@@ -266,6 +266,15 @@ pub enum ImportError {
     Store(#[source] StoreError),
 }
 
+impl ImportError {
+    /// Whether another try is only worth it when Copilot has changed something. Everything else
+    /// may be over in a moment, for example if the disk was full.
+    fn is_lasting(&self) -> bool {
+        use StoreError::Damaged;
+        matches!(self, Self::Empty | Self::Newer | Self::Store(Damaged(_)))
+    }
+}
+
 impl From<io::Error> for ImportError {
     fn from(error: io::Error) -> Self {
         match error.kind() {

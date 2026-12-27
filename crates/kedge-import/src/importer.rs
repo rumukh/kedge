@@ -238,8 +238,7 @@ impl Importer {
             run.run.total.store(progress.total, Ordering::Relaxed);
             watch(progress)
         });
-        // Those say nothing about the session.
-        if !matches!(result, Err(ImportError::Stopped | ImportError::InUse)) {
+        if result.as_ref().err().is_none_or(ImportError::is_lasting) {
             let outcome = Outcome {
                 stamp: listed.stamp,
                 title: listed.title,
@@ -296,9 +295,9 @@ impl Importer {
     }
 
     /// Imports everything that's new in a thread of its own, one session after the other. It ends
-    /// when the result is dropped.
+    /// when the result is dropped, which waits for the thread.
     ///
-    /// `news` is called on that thread.
+    /// `news` is called on that thread, so it shouldn't take long, and it can't drop the result.
     pub fn start(&self, news: impl FnMut(News) + Send + 'static) -> Background {
         background::start(self.clone(), news)
     }

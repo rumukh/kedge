@@ -226,8 +226,8 @@ impl Task<'_> {
         let turns: HashSet<_> = writer.main.recording.turns()?.into_iter().collect();
         let kept = old_turns.iter().take_while(|turn| turns.contains(turn));
         let kept = kept.count();
-        let is_left = |branch: &&Branch| matches!(branch.origin, Origin::Left { .. });
-        for branch in old_branches.iter().filter(is_left) {
+        // If a sub-agent is still in the log, this gets replaced in the end.
+        for branch in &old_branches {
             writer.main.recording.add_branch(branch)?;
         }
         if let (Some(lost), Some(before)) = (old_turns.get(kept), &before) {
@@ -421,9 +421,11 @@ impl Task<'_> {
         let image_size = |blob: &BlobId| Some(blobs.read(blob).ok()?.len() as u64);
         let mut adoption = Adoption::new(words::COPILOT, model, &self.limits, &image_size);
         let summarised = session.newest_stretch()?;
-        if let Some(summary) = summarised.as_ref().and_then(Stretch::summary_text) {
+        let summary = summarised.as_ref().and_then(Stretch::summary_text);
+        if let Some(summary) = summary {
             adoption = adoption.with_summary(summary);
         }
+        let is_cleared = summary.is_some_and(|summary| summary.starts_with(words::CLEARED));
         // It's added later, because it has to be the last record of the turn.
         if let Some(end) = &ending.end {
             let _ = adoption.add(end.clone());
@@ -452,14 +454,16 @@ impl Task<'_> {
         /// How many prompts are read at once.
         const PAGE: usize = 50;
         let mut before = oldest;
-        'pages: loop {
+        let mut has_more = !is_cleared;
+        while has_more {
             let heads = session.heads(before, PAGE)?;
-            let Some(first) = heads.first() else { break };
-            before = Some(first.id);
+            has_more = heads.len() == PAGE;
+            before = heads.first().map(|head| head.id);
             for mut head in heads.into_iter().rev() {
                 name_sender(&mut head.message, &head.extra);
                 if adoption.add_older_prompt(head.message).is_break() {
-                    break 'pages;
+                    has_more = false;
+                    break;
                 }
             }
         }
@@ -677,7 +681,8 @@ impl Output for Writer<'_> {
     }
 
     fn has_image(&self, id: &BlobId, size: Option<u64>) -> bool {
-        size.is_some_and(|size| self.store.has_blob(id, size))
+        let has_size = size.is_some_and(|size| self.store.has_blob(id, size));
+        has_size || self.store.blobs().read(id).is_ok()
     }
 }
 

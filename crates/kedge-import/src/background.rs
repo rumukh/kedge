@@ -25,7 +25,8 @@ pub enum News {
         session: SessionId,
         imported: Imported,
     },
-    /// It didn't work, and `problem` says why, in words for the user. The others go on.
+    /// It didn't work, and `problem` says why, in words for the user. The others go on. Unless it's
+    /// [lasting](crate::FoundState::Failed), the next look tries it again.
     Failed {
         /// `None` if not even the list of sessions could be read.
         session: Option<SessionId>,

@@ -284,7 +284,8 @@ impl<'a> Adoption<'a> {
             let Part::Image { blob, .. } = part else {
                 continue;
             };
-            let size = (self.image_size)(blob).filter(|_| is_recent && self.images < MOST_IMAGES);
+            let may_stay = is_recent && self.images < MOST_IMAGES;
+            let size = may_stay.then(|| (self.image_size)(blob)).flatten();
             match size.map(|size| self.image_bytes + size) {
                 Some(bytes) if bytes <= MOST_IMAGE_BYTES => {
                     self.images += 1;

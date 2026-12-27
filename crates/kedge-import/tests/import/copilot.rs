@@ -209,7 +209,9 @@ pub fn write_everything(log: &mut Log) {
             "result": { "content": "1 test failed" }, "shellExecution": { "exitCode": 101 } }),
     );
     log.add("hook.start", json!({}));
-    let image = log.image(b"picture");
+    let mut image = log.image(b"picture");
+    // Nobody has promised that it's always there.
+    image.as_object_mut().unwrap().remove("byteLength");
     log.add(
         "tool.execution_complete",
         json!({ "toolCallId": "1", "success": true, "result": { "content": "fn main() {}",
