@@ -10,7 +10,9 @@
 //! ```
 //!
 //! The program from the typing test holds a key down in this window and watches the screen. A strip
-//! of black and white cells in the corner of the window says which key presses a picture has.
+//! of black and white cells in the corner of the window says which key presses a picture has. All of
+//! it ends early, and says why, if nobody could see the window: the computer is locked, the display
+//! is off, or something else is in front.
 
 use std::{
     cell::Cell,
@@ -34,6 +36,7 @@ use crate::{
     driver::{Driver, Part, play_on_screen},
     marker::{CELL, HEIGHT, Marker},
     speed::{COUNT, write_sessions},
+    windows,
 };
 
 pub const ON_SCREEN: &str = "KEDGE_ON_SCREEN";
@@ -49,6 +52,10 @@ pub fn on_screen() {
     // Then the window isn't open any longer than it has to be, and the agent never asks.
     for command in ["import", "trust"] {
         assert!(rig.kedge(&[command]).status().unwrap().success());
+    }
+    windows::wake_display();
+    if let Some(problem) = windows::screen_problem() {
+        panic!("nothing can be measured, because {problem}");
     }
     println!("the window comes now and stays for about {seconds} seconds");
     Part::start(&rig, "on_screen").finish();
@@ -177,6 +184,10 @@ pub fn play() {
             let end = loop {
                 if let Some(end) = watch.try_wait().unwrap() {
                     break end;
+                }
+                if let Some(problem) = windows::window_problem(window as _) {
+                    watch.kill().unwrap();
+                    panic!("stopped after {:.0?}, because {problem}", start.elapsed());
                 }
                 assert!(start.elapsed() < Duration::from_secs(seconds + 60));
                 app.wait(Duration::from_millis(100)).await;

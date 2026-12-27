@@ -623,12 +623,13 @@ async fn suggestions(app: &mut Driver) {
 async fn alerts(app: &mut Driver) {
     start(app).await;
     hold("long");
+    hold("more");
     let long = call("run", json!({ "id": "long" }));
     let ask = call("run", json!({ "id": "more", "ask": true }));
     send(app, "Work", &[long, ask, say("All **done**.")]).await;
     app.until_chat("work", |chat| chat.active_turn.is_some())
         .await;
-    app.window(|window, _| desktop::deactivate(window));
+    app.leave().await;
     release("long");
     let texts = |frame: &Frame| -> Vec<String> {
         let alerts = frame.alerts().iter();
@@ -641,17 +642,18 @@ async fn alerts(app: &mut Driver) {
     })
     .await;
     // Nobody can answer what they haven't seen.
-    app.window(|window, _| desktop::activate(window));
+    app.come_back().await;
     app.until_it("no notification", |frame, _| frame.alerts().is_empty())
         .await;
     app.answer(true).await;
-    app.window(|window, _| desktop::deactivate(window));
+    app.leave().await;
+    release("more");
     app.until_it("another one", |frame, _| {
         texts(frame) == ["Work: All done."]
     })
     .await;
     // Whoever is back doesn't need it any more.
-    app.window(|window, _| desktop::activate(window));
+    app.come_back().await;
     app.until_it("a quiet list", |frame, cx| {
         frame.alerts().is_empty() && state_of(frame, "Work", cx) == Some(State::Quiet)
     })
