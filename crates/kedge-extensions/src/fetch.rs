@@ -650,10 +650,7 @@ mod tests {
         assert!(!server.asked().contains("gzip"), "{}", server.asked());
 
         // An error that names the place that a redirect leads to.
-        for location in [
-            format!("https://{value}.invalid/"),
-            format!("{value}://a"),
-        ] {
+        for location in [format!("https://{value}.invalid/"), format!("{value}://a")] {
             let server = Server::start(redirect(&location)).await;
             let url = format!("http://{}/", server.name);
             let problem = ask(&url, &headers, &hex(&server.name)).await.unwrap_err();
