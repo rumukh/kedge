@@ -321,6 +321,65 @@ mod tests {
         }
     }
 
+    /// Earlier versions didn't know that some models cost more in a long conversation.
+    #[test]
+    fn what_an_earlier_version_has_saved_gets_todays_limits() {
+        let info = |id: &str, price_step| ModelInfo {
+            id: id.into(),
+            name: id.into(),
+            vendor: "v".into(),
+            max_input_tokens: 872_000,
+            max_output_tokens: 2,
+            efforts: vec!["low".into()],
+            accepts_images: true,
+            price_step,
+        };
+        let step = PriceStep {
+            tokens: 272_000,
+            input: 2.0,
+            output: 1.5,
+        };
+        let old = r#"{"model":{"model":"gpt","effort":"low","max_input_tokens":872000,
+            "accepts_images":true},"models":[{"id":"gpt","name":"gpt","vendor":"v",
+            "max_input_tokens":872000,"max_output_tokens":2,"efforts":["low"],
+            "accepts_images":true}]}"#;
+        let mut memory: Memory = serde_json::from_str(old).unwrap();
+        let before = memory.next_model().unwrap();
+        assert_eq!(before.long_context, None);
+
+        memory.models = vec![info("claude", None), info("gpt", Some(step))];
+        for (kedge, copilot, expected) in [
+            (None, None, None),
+            (None, Some(true), Some(true)),
+            (Some(false), Some(true), Some(false)),
+        ] {
+            memory.long_context = kedge;
+            memory.copilot_long_context = copilot;
+            let next = memory.next_model().unwrap();
+            assert_eq!(
+                (next.long_context, next.price_step),
+                (expected, Some(272_000))
+            );
+            assert_eq!(next.effort.as_deref(), Some("low"));
+            assert_eq!(memory.choose_again(&before), Some(next));
+            // Whoever has chosen something keeps it.
+            for chosen in [true, false] {
+                let choice = ModelChoice {
+                    long_context: Some(chosen),
+                    ..before.clone()
+                };
+                let again = memory.choose_again(&choice).unwrap();
+                assert_eq!(again.long_context, Some(chosen));
+            }
+        }
+
+        // The last one is gone, and there's nothing to choose with this one.
+        memory.models.pop();
+        memory.long_context = Some(true);
+        let next = memory.next_model().unwrap();
+        assert_eq!((next.model.as_str(), next.long_context), ("claude", None));
+    }
+
     #[test]
     fn a_damaged_file_doesnt_stop_the_host() {
         let folder = tempfile::tempdir().unwrap();

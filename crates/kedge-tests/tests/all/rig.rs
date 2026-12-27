@@ -31,7 +31,7 @@ use kedge_host::Programs;
 use kedge_link::{
     AGENT_MARK,
     client::{Client, Event, Failure, LONGEST_SILENCE, Options},
-    extension::Dispatched,
+    extension::{self, Dispatched, SessionExtra},
     mirror::Mirror,
     pipe,
     place::Place,
@@ -396,6 +396,21 @@ impl Follower {
 
     pub fn session(&self, talk: &Talk) -> &SessionState {
         &self.mirror.sessions[&talk.session]
+    }
+
+    /// What Kedge says about a session, besides what AHP has.
+    pub fn extra(&self, talk: &Talk) -> SessionExtra {
+        extension::from_meta(self.session(talk).meta.as_ref()).unwrap_or_default()
+    }
+
+    /// How long its conversation may get, if there's a choice.
+    pub fn context(&self, talk: &Talk) -> Option<String> {
+        extension::context_of(&self.extra(talk).model?).map(str::to_owned)
+    }
+
+    pub async fn use_model(&self, channel: &str, model: Value) -> Result<Value, Failure> {
+        let params = json!({ "channel": channel, "model": model });
+        self.client.request(extension::USE_MODEL, params).await
     }
 
     pub fn chat(&self, talk: &Talk) -> &ChatState {
