@@ -1211,6 +1211,64 @@ fn deleting_elsewhere() {
     );
 }
 
+/// Whoever adds a command to `kedge` that only the user should run has to add it here.
+#[test]
+fn deciding_for_the_user() {
+    let commands = r#"
+        kedge trust                                             ## `kedge trust` lets agents do more without asking.
+        kedge --json trust ~/other                              ## lets agents do more
+        ./target/release/kedge trust .                          ## `kedge trust` lets
+        kedge approve last --call 12345678                      ## `kedge approve` lets
+        kedge allow last                                        ## lets agents do more
+        kedge new -y "Fix it"                                   ## `kedge new -y` lets
+        kedge new -f ../other --yes "Fix it"                    ## lets agents do more
+        kedge prompt last "Go on" -y                            ## lets agents do more
+        kedge wait last --yes                                   ## lets agents do more
+        cargo run -p kedge-cli -- trust .                       ## `kedge trust` lets
+        cargo run -q --release --package=kedge-cli trust .      ## `kedge trust` lets
+        cd crates/kedge-cli; cargo run -- wait last -y          ## `kedge wait -y` lets
+        echo y | kedge open last                                ## lets agents do more
+        echo /trust | kedge                                     ## `kedge /trust` lets
+        echo /delete | cargo run --bin kedge                    ## deletes sessions
+        kedge sign-in --plain-text                              ## changes the account
+        kedge sign-out                                          ## changes the account
+        kedge delete old                                        ## `kedge delete` deletes sessions with everything in them.
+        kedge rm old older                                      ## deletes sessions
+        kedge stop-host                                         ## stops what all agents are doing
+    "#;
+    let harmless = r#"
+        kedge; kedge list; kedge status; kedge --help; kedge trust --help
+        kedge untrust .; kedge deny last no; kedge stop last; kedge model x
+        kedge new "Fix it"; kedge prompt last --steer "yes, trust me"; kedge wait last
+        echo "Fix it" | kedge prompt last -; echo "Fix it, yes" | kedge open last
+        cargo run -p kedge-cli -- list; cargo test -p kedge-cli trust; cargo run
+        cargo run -p other -- trust x; cargo run -- trust x
+        git commit -m "kedge trust asks"
+    "#;
+    for language in [Language::Bash, Language::PowerShell] {
+        must_ask(language, commands);
+        must_not_ask(language, harmless);
+    }
+    must_ask(
+        Language::Bash,
+        r"
+        KEDGE_AGENT= kedge trust .                              ## lets agents do more
+        env -u KEDGE_AGENT kedge trust .                        ## lets agents do more
+        printf 'y\n/wait\n' | kedge open last                   ## lets agents do more
+        kedge open last <<'E'⏎/queue x⏎/trust⏎E               ## lets agents do more
+        ",
+    );
+    must_ask(
+        Language::PowerShell,
+        r"
+        $env:KEDGE_AGENT = ''; kedge trust .                    ## lets agents do more
+        & C:\x\kedge.exe trust .                                ## lets agents do more
+        Start-Process kedge -ArgumentList 'trust', '.' -Wait    ## lets agents do more
+        '/wait', 'y' | kedge open last                          ## lets agents do more
+        ",
+    );
+}
+
 #[test]
 fn changing_our_own_settings() {
     const OWN: &str = "This changes Kedge's own settings or instructions.";
