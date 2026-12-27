@@ -1,11 +1,11 @@
 //! Takes PowerShell scripts apart.
 
+use std::collections::HashSet;
+
 use super::{Command, DEEPEST, Piece, Reader, Step, Word};
 
 pub fn parse(script: &str, depth: usize) -> Vec<Step> {
-    let mut reader = Reader::new(script);
-    reader.depth = depth;
-    Parser { reader }.steps(None)
+    Parser::new(script, depth).steps(None)
 }
 
 /// What a value in front of a pipe stands for.
@@ -24,6 +24,19 @@ pub fn is_path(property: &str) -> bool {
 
 struct Parser<'a> {
     reader: Reader<'a>,
+    /// The variables that have a text and not a list. `+=` makes a longer text of the one and adds
+    /// something to the other.
+    texts: HashSet<String>,
+}
+
+/// What an assignment does with the value that a variable had before.
+#[derive(Clone, Copy, PartialEq)]
+enum Before {
+    Goes,
+    /// The new one comes next to it.
+    Stays,
+    /// The new one comes behind it, in the same text.
+    IsContinued,
 }
 
 fn is_name(char: char) -> bool {
@@ -35,6 +48,15 @@ fn ends_word(char: char) -> bool {
 }
 
 impl<'a> Parser<'a> {
+    fn new(script: &'a str, depth: usize) -> Self {
+        let mut reader = Reader::new(script);
+        reader.depth = depth;
+        Self {
+            reader,
+            texts: HashSet::new(),
+        }
+    }
+
     /// Up to `end`, or to the end of the script.
     fn steps(&mut self, end: Option<char>) -> Vec<Step> {
         let mut steps = Vec::new();
@@ -82,10 +104,29 @@ impl<'a> Parser<'a> {
         }
         if self.eat_word("function") || self.eat_word("filter") {
             self.skip_spaces();
-            self.reader
+            let name = self
+                .reader
                 .eat_while(|char| !char.is_whitespace() && !matches!(char, '(' | '{'));
             self.skip_spaces();
-            return self.parameters(steps);
+            let mut body = Vec::new();
+            self.parameters(&mut body);
+            self.skip_lines();
+            if self.reader.eat("{") {
+                body.extend(self.steps(Some('}')));
+            }
+            steps.push(Step::Function(without_scope(name), body.into()));
+            return;
+        }
+        // `[CmdletBinding()]` may come first.
+        let start = self.reader.at;
+        for _ in 0..5 {
+            if self.reader.starts_with("[") {
+                self.eat_brackets();
+                self.skip_lines();
+            }
+        }
+        if !self.is_at("param") {
+            self.reader.at = start;
         }
         if self.eat_word("param") {
             self.skip_spaces();
@@ -115,7 +156,7 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// `foreach ($name in values)` or `for (...; ...; ...)`.
+    /// `foreach ($name in values) { ... }` or `for (...; ...; ...)`.
     fn each(&mut self, steps: &mut Vec<Step>) {
         self.skip_spaces();
         if self.reader.starts_with("-") {
@@ -137,7 +178,12 @@ impl<'a> Parser<'a> {
                     Ok(other) => vec![output(other.into())],
                     Err(inner) => vec![output(inner)],
                 };
-                steps.push(Step::Assign(name, values));
+                self.skip_lines();
+                let mut body = Vec::new();
+                if self.reader.eat("{") {
+                    body = self.steps(Some('}'));
+                }
+                steps.push(Step::For(name, values, body));
                 return;
             }
         }
@@ -145,7 +191,7 @@ impl<'a> Parser<'a> {
         steps.extend(self.steps(Some(')')));
     }
 
-    /// The names in front of a block may stand for anything.
+    /// The names of what a function or a script takes.
     fn parameters(&mut self, steps: &mut Vec<Step>) {
         if !self.reader.eat("(") {
             return;
@@ -153,21 +199,31 @@ impl<'a> Parser<'a> {
         let start = self.reader.at;
         self.steps(Some(')'));
         let mut inside = Reader::new(&self.reader.text[start..self.reader.at]);
-        while inside.peek().is_some() {
-            inside.eat_until("$");
-            let name = inside.eat_while(is_name).to_lowercase();
-            if !name.is_empty() && !["true", "false", "null"].contains(&&*name) {
-                steps.push(Step::Assign(name, vec![unknown([])]));
+        let mut names = Vec::new();
+        // Each one may have attributes in front and a default value behind it.
+        let mut depth = 0;
+        let mut has_name = false;
+        while let Some(next) = inside.next() {
+            match next {
+                '(' | '[' | '{' => depth += 1,
+                ')' | ']' | '}' => depth -= 1,
+                ',' if depth == 0 => has_name = false,
+                '$' if depth == 0 && !has_name => {
+                    names.push(inside.eat_while(is_name).to_lowercase());
+                    has_name = true;
+                }
+                _ => {}
             }
         }
+        steps.push(Step::Parameters(names));
     }
 
-    /// If an assignment comes next, skips it up to the value. Returns the names, and whether the
-    /// variables also keep what they had before.
-    fn assignment(&mut self) -> Option<(Vec<String>, bool)> {
+    /// If an assignment comes next, skips it up to the value. Returns the names, and what happens
+    /// to what the variables had before.
+    fn assignment(&mut self) -> Option<(Vec<String>, Before)> {
         let start = self.reader.at;
         let mut names = Vec::new();
-        let mut keeps = false;
+        let mut before = Before::Goes;
         loop {
             while self.reader.starts_with("[") {
                 self.eat_brackets();
@@ -179,7 +235,7 @@ impl<'a> Parser<'a> {
             names.push(self.variable_name());
             // `$x.y = 1` and `$x[0] = 1` change something in it.
             while self.reader.starts_with(".") || self.reader.starts_with("[") {
-                keeps = true;
+                before = Before::Stays;
                 if self.reader.starts_with("[") {
                     self.eat_brackets();
                 } else {
@@ -189,13 +245,22 @@ impl<'a> Parser<'a> {
             }
             self.skip_spaces();
             if self.reader.eat("=") {
-                return Some((names, keeps));
+                return Some((names, before));
             }
-            if ["+=", "-=", "*=", "/=", "%=", "??="]
+            if self.reader.eat("+=") {
+                let is_text = |name: &String| name.starts_with("env:") || self.texts.contains(name);
+                if before == Before::Goes && names.iter().all(is_text) {
+                    before = Before::IsContinued;
+                } else {
+                    before = Before::Stays;
+                }
+                return Some((names, before));
+            }
+            if ["-=", "*=", "/=", "%=", "??="]
                 .iter()
                 .any(|sign| self.reader.eat(sign))
             {
-                return Some((names, true));
+                return Some((names, Before::Stays));
             }
             if !self.reader.eat(",") {
                 break;
@@ -206,7 +271,7 @@ impl<'a> Parser<'a> {
         None
     }
 
-    fn assign(&mut self, first: (Vec<String>, bool), steps: &mut Vec<Step>) {
+    fn assign(&mut self, first: (Vec<String>, Before), steps: &mut Vec<Step>) {
         self.skip_lines();
         let mut assigned = vec![first];
         // `$a = $b = 1`
@@ -215,11 +280,23 @@ impl<'a> Parser<'a> {
             self.skip_lines();
         }
         let values = self.value(steps);
-        for (names, keeps) in assigned.into_iter().rev() {
+        let is_text = matches!(&*values, [value] if value.pieces.iter().all(|piece| {
+            matches!(piece, Piece::Text(_) | Piece::Variable(_))
+        }));
+        for (names, before) in assigned.into_iter().rev() {
             for name in names {
                 let mut values = values.clone();
-                if keeps {
-                    values.insert(0, variable(name.clone()));
+                match (before, &mut *values) {
+                    (Before::Goes, _) if is_text => {
+                        self.texts.insert(name.clone());
+                    }
+                    (Before::Goes, _) => {
+                        self.texts.remove(&name);
+                    }
+                    (Before::IsContinued, [value]) => {
+                        value.pieces.insert(0, Piece::Variable(name.clone()));
+                    }
+                    _ => values.insert(0, variable(name.clone())),
                 }
                 steps.push(Step::Assign(name, values));
             }
@@ -242,7 +319,7 @@ impl<'a> Parser<'a> {
     /// The inside of `@{ name = value; ... }`. The values may be commands.
     fn table(&mut self) -> Word {
         let mut steps = Vec::new();
-        let mut values = Vec::new();
+        let mut entries = Vec::new();
         self.reader.depth += 1;
         if self.reader.depth > DEEPEST {
             self.reader.give_up();
@@ -265,10 +342,10 @@ impl<'a> Parser<'a> {
                 }
                 Some(_) => {
                     let start = self.reader.at;
-                    self.operand();
+                    let name = self.operand().as_text().unwrap_or_default().to_owned();
                     self.skip_spaces();
                     if self.reader.eat("=") {
-                        values.extend(self.value(&mut steps));
+                        entries.push((name, self.value(&mut steps)));
                     }
                     if self.reader.at == start {
                         self.reader.next();
@@ -278,10 +355,10 @@ impl<'a> Parser<'a> {
         }
         self.reader.depth -= 1;
         if !steps.is_empty() {
-            values.push(output(steps));
+            entries.push((String::new(), vec![output(steps)]));
         }
         Word {
-            pieces: vec![Piece::Unknown(values)],
+            pieces: vec![Piece::Table(entries)],
             is_quoted: true,
         }
     }
@@ -519,15 +596,16 @@ impl<'a> Parser<'a> {
             '@' => self.at_sign(),
             next if ends_word(next) => Word::default(),
             _ => {
-                let mut word = Word::default();
-                while let Some(next) = self.reader.peek() {
-                    if ends_word(next) || "+*/%=".contains(next) {
-                        break;
-                    }
-                    self.reader.next();
-                    word.push(next);
+                let text = self
+                    .reader
+                    .eat_while(|char| !ends_word(char) && !"+*/%=".contains(char));
+                if text.is_empty() {
+                    Word::default()
+                } else if is_range(text) {
+                    unknown([])
+                } else {
+                    Word::text(text)
                 }
-                word
             }
         }
     }
@@ -554,13 +632,7 @@ impl<'a> Parser<'a> {
         if self.reader.eat("@\"") {
             self.reader.eat_until("\n");
             let text = self.reader.eat_until("\n\"@");
-            let mut inner = Parser {
-                reader: Reader {
-                    depth: self.reader.depth,
-                    ..Reader::new(text)
-                },
-            };
-            inner.quoted(&mut word, None);
+            Parser::new(text, self.reader.depth).quoted(&mut word, None);
             return self.members(word);
         }
         self.reader.next();
@@ -663,7 +735,12 @@ impl<'a> Parser<'a> {
             if rest.starts_with(".'") || rest.starts_with(".\"") || rest.starts_with(".$") {
                 // `$x.'a name'` and `$x.$name`
                 self.reader.next();
-                let name = self.operand();
+                let mut name = Word::default();
+                if self.reader.starts_with("$") {
+                    name = self.variable();
+                } else {
+                    self.string(&mut name);
+                }
                 word = either(word, name);
                 continue;
             }
@@ -750,7 +827,7 @@ impl<'a> Parser<'a> {
         // `64MB` and `5L`
         let number = word.trim_end_matches(['b', 'd', 'l']);
         let number = number.trim_end_matches(['k', 'm', 'g', 't', 'p']);
-        number.parse::<f64>().is_ok() || word.contains("..")
+        number.parse::<f64>().is_ok() || is_range(&word)
     }
 
     fn skip_spaces(&mut self) {
@@ -800,18 +877,36 @@ fn unknown<const N: usize>(from: [Word; N]) -> Word {
     }
 }
 
-/// Made from both of them. Long chains stay flat.
-fn either(mut first: Word, second: Word) -> Word {
-    let second = (second != Word::default()).then_some(second);
-    if let [Piece::Unknown(from)] = &mut *first.pieces {
-        from.extend(second);
-        return first;
+/// `1..5`
+fn is_range(text: &str) -> bool {
+    text.split_once("..").is_some_and(|(start, end)| {
+        let mut digits = start.chars().chain(end.chars());
+        digits.all(|char| char.is_ascii_digit() || char == '-')
+    })
+}
+
+/// Made from both of them. However long an expression is, this stays flat.
+fn either(first: Word, second: Word) -> Word {
+    let mut from = Vec::new();
+    for word in [first, second] {
+        let mut known = Word {
+            pieces: Vec::new(),
+            is_quoted: true,
+        };
+        for piece in word.pieces {
+            match piece {
+                Piece::Unknown(inner) => from.extend(inner),
+                piece => known.pieces.push(piece),
+            }
+        }
+        if !known.pieces.is_empty() {
+            from.push(known);
+        }
     }
-    let mut word = unknown([first]);
-    if let [Piece::Unknown(from)] = &mut *word.pieces {
-        from.extend(second);
+    Word {
+        pieces: vec![Piece::Unknown(from)],
+        is_quoted: true,
     }
-    word
 }
 
 fn variable(name: String) -> Word {
@@ -918,6 +1013,10 @@ mod tests {
             "a = 1\nb = 1\nd = 2\nc = 2\nx = $x 3",
         );
         check(
+            "$a = 'x'; $a += 'y'; $env:A += \"z\"; $a = @('x'); $a += 'y'",
+            "a = x\na = $ay\nenv:a = $env:az\na = $(write-output x)\na = $a y",
+        );
+        check(
             "$a.b = 1; $a[0] = 2; $a.b.c()",
             "a = $a 1\na = $a 2\nwrite-output $(.c ?{$a})",
         );
@@ -926,8 +1025,9 @@ mod tests {
         check("$a -join ',' | c", "write-output ?{$a ,} | c");
         check(
             "1..3 | c; -not $a",
-            "write-output 1..3 | c\nwrite-output ?{$a}",
+            "write-output ? | c\nwrite-output ?{$a}",
         );
+        check("1 + $a - $b + $c * 2", "write-output ?{1$a $b $c 2}");
     }
 
     #[test]
@@ -948,13 +1048,13 @@ mod tests {
         check("a -b:$false \"$x: y\"", "a -b:$false $x: y");
         check(
             "$a.'b c' | d; $a.$b.c | e",
-            "write-output ?{$a b c} | d\nwrite-output ?{$a ?{$b}} | e",
+            "write-output ?{$a b c} | d\nwrite-output ?{$a $b} | e",
         );
         check(
             "[x]@{ a = b c; 'd' = 1\n e={ f }; g = if ($h) { i } else { j } } | k",
-            "write-output ?{$(b c) 1 $({f}) ? $(write-output $h; i; j)} | k",
+            "write-output @{a=$(b c); d=1; e=$({f}); g=?; =$(write-output $h; i; j)} | k",
         );
-        check("a @{}", "a ?");
+        check("$a = @{ b = 1 }; c @a", "a = @{b=1}\nc $a");
         check("a (b", "a $(b)");
     }
 
@@ -974,16 +1074,26 @@ mod tests {
     #[test]
     fn structures_are_transparent() {
         check("if (a) { b } elseif (c) { d } else { e }", "a\nb\nc\nd\ne");
-        check("foreach ($x in 'a', $b) { rm $x }", "x = a $b\nrm $x");
-        check("foreach ($x in gci y) { rm $x }", "x = $(gci y)\nrm $x");
+        check(
+            "foreach ($x in 'a', $b) { rm $x }; c",
+            "for x = a $b {rm $x}\nc",
+        );
+        check(
+            "foreach ($x in gci y)\n{ rm $x }",
+            "for x = $(gci y) {rm $x}",
+        );
         check(
             "for ($i = 0; $i -lt 3; $i++) { a }",
             "i = 0\nwrite-output ?{$i 3}\nwrite-output $i\na",
         );
         check("try { a } catch [X] { b } finally { c }", "a\nb\nc");
         check(
-            "function f($p) { param($q = 1) rm $p }; f x",
-            "p = ?\nq = ?\nrm $p\nf x",
+            "function f([string]$p = $x, $q) { rm $p }; f x",
+            "f() {param p q; rm $p}\nf x",
+        );
+        check(
+            "filter global:F { [CmdletBinding()] param([Parameter(Mandatory)] [x]$P)\n a }",
+            "f() {param p; a}",
         );
         check(
             "switch ($a) { 'x' { b } default { c } }",

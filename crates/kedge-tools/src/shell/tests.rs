@@ -155,6 +155,20 @@ async fn an_unknown_command_doesnt_stop_the_rest() {
     }
 }
 
+/// If whoever watches the output is slow, the shell is gone before anyone reads its report.
+#[tokio::test]
+async fn a_late_report_still_counts() {
+    let _turn = turn().await;
+    for shell in shells() {
+        let mut session = Session::new();
+        session.live_output = Arc::new(|_| thread::sleep(Duration::from_secs(2)));
+        let command = on("echo a; cd ..; nosuchcommand", "echo a; cd ..; (exit 1)");
+        let outcome = run(&mut session, &shell, command).await;
+        assert_eq!(outcome.details["exit_code"], 1, "{}", text(&outcome));
+        assert!(text(&outcome).contains("\nFolder: "), "{}", text(&outcome));
+    }
+}
+
 #[tokio::test]
 async fn folder_and_variables_carry_over() {
     let _turn = turn().await;

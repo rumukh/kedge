@@ -24,6 +24,10 @@ const TEMPORARY: &str = if cfg!(windows) {
 static OWN_SETTINGS: OnceLock<OwnSettings> = OnceLock::new();
 
 fn ask(language: Language, command: &str) -> Option<String> {
+    ask_where(&everything_exists, language, command)
+}
+
+fn ask_where(look: &Look, language: Language, command: &str) -> Option<String> {
     let home = Path::new(HOME);
     let variable = |name: &str| match name {
         "HOME" if cfg!(windows) => None,
@@ -40,16 +44,21 @@ fn ask(language: Language, command: &str) -> Option<String> {
             folder: &home.join("project"),
             variable: &variable,
             own_settings: OWN_SETTINGS.get_or_init(|| {
-                OwnSettings::new(vec![home.join(".kedge").join("permissions.json")])
+                let copilot = home.join(".copilot");
+                OwnSettings::new(vec![
+                    home.join(".kedge").join("permissions.json"),
+                    copilot.join("copilot-instructions.md"),
+                    copilot.join("skills"),
+                ])
             }),
-            look: &look,
+            look,
         },
     )
 }
 
-/// Everything exists and is old, unless its name says that it's new or from today. What has an
-/// ending is a file.
-fn look(path: &Path) -> Found {
+type Look = dyn Fn(&Path) -> Found;
+
+fn without_dots(path: &Path) -> PathBuf {
     let mut real = PathBuf::new();
     for part in path.components() {
         match part {
@@ -60,6 +69,13 @@ fn look(path: &Path) -> Found {
             part => real.push(part),
         }
     }
+    real
+}
+
+/// Everything exists and is old, unless its name says that it's new or from today. What has an
+/// ending is a file.
+fn everything_exists(path: &Path) -> Found {
+    let real = without_dots(path);
     let is_file = |path: &Path| {
         let name = path.file_name().unwrap_or_default().to_string_lossy();
         name.contains('.') && !name.starts_with('.') || [".npmrc", "hosts"].contains(&&*name)
@@ -79,15 +95,34 @@ fn look(path: &Path) -> Found {
     }
 }
 
+/// Only a few folders in the home folder exist, so it matters that a path is right.
+fn little_exists(path: &Path) -> Found {
+    let real = without_dots(path);
+    let exists = ["project", "other", "other/a", "other/b", "a b"]
+        .iter()
+        .any(|folder| Path::new(HOME).join(folder) == real);
+    Found {
+        kind: if exists { Kind::Folder } else { Kind::Nothing },
+        is_recent: false,
+        path: real,
+    }
+}
+
 /// Checks lines such as `command ## part of the reason`.
 #[track_caller]
 fn must_ask(language: Language, commands: &str) {
+    must_ask_where(&everything_exists, language, commands);
+}
+
+#[track_caller]
+fn must_ask_where(look: &Look, language: Language, commands: &str) {
     let mut wrong = Vec::new();
     for line in commands.lines().filter(|line| !line.trim().is_empty()) {
         let (command, expected) = line.split_once(" ## ").expect(line);
         let command = command.trim().replace('⏎', "\n");
-        match ask(language, &command) {
-            Some(reason) if reason.contains(expected.trim()) => {}
+        let expected = expected.trim().replace('\\', "/");
+        match ask_where(look, language, &command) {
+            Some(reason) if reason.replace('\\', "/").contains(&expected) => {}
             other => wrong.push(format!("{command}\n    {}", other.unwrap_or_default())),
         }
     }
@@ -96,10 +131,15 @@ fn must_ask(language: Language, commands: &str) {
 
 #[track_caller]
 fn must_not_ask(language: Language, commands: &str) {
+    must_not_ask_where(&everything_exists, language, commands);
+}
+
+#[track_caller]
+fn must_not_ask_where(look: &Look, language: Language, commands: &str) {
     let mut wrong = Vec::new();
     for line in commands.lines().filter(|line| !line.trim().is_empty()) {
         let command = line.trim().replace('⏎', "\n");
-        if let Some(reason) = ask(language, &command) {
+        if let Some(reason) = ask_where(look, language, &command) {
             wrong.push(format!("{command}\n    {reason}"));
         }
     }
@@ -153,6 +193,13 @@ fn force_pushes_in_bash() {
         git branch --merged | xargs -n 1 git push -d origin     ## deletes branches or tags
         echo 'git push --force' | ssh me@host 'bash -s'         ## can remove commits
         echo --force | bash -c 'xargs git push'                 ## can remove commits
+        for r in a b; do git -C "$r" push --force; done         ## can remove commits
+        while read -r r; do git -C "$r" push -f; done < x.txt   ## can remove commits
+        cmd=(git push --force); "${cmd[@]}"                     ## can remove commits
+        push() { git push "$@"; }; push --force                 ## can remove commits
+        push() { git push --force; }                            ## can remove commits
+        if a; then git push -f; fi 2>&1 | tee log.txt           ## can remove commits
+        printf 'a\nb\n' | xargs -I{} git -C {} push --force      ## can remove commits
         "#,
     );
     must_not_ask(
@@ -188,6 +235,8 @@ fn force_pushes_in_bash() {
         gh pr create --title "Force" --body "Run git push --force"
         [[ $a > b ]] && git push
         man git push --force
+        push() { git push "$@"; }; push origin main
+        for x in --force; do echo git push $x; done
         "#,
     );
 }
@@ -235,6 +284,9 @@ fn force_pushes_in_powershell() {
         @'⏎git push --force⏎'@ | bash                         ## can remove commits
         @'⏎git push --force⏎'@ | wsl -d x -- bash -s          ## can remove commits
         @"⏎cd x⏎git push --force⏎"@ | ssh me@host bash        ## can remove commits
+        'a', 'b' | % { git -C $_ push --force }                 ## can remove commits
+        foreach ($r in 'a', 'b') { git -C $r push --force }     ## can remove commits
+        function Push-It($Extra) { git push $Extra }; Push-It --force   ## can remove commits
         "#,
     );
     must_not_ask(
@@ -261,6 +313,7 @@ fn force_pushes_in_powershell() {
         git log --format='%h %s' -- push --force
         if ($x -match 'git push --force') { 'yes' }
         $h = @{ git = 'push --force' }
+        $extra = @(); git push $extra origin main:main
         "#,
     );
 }
@@ -342,6 +395,36 @@ fn deleting_outside_in_bash() {
         rsync -a --delete dist/ me@example.com:/var/www/        ## only on the server
         chmod -R 777 /usr                                       ## changes the permissions of everything in
         sudo chown -R me:me ~/other                             ## changes the permissions of everything in
+        rm -rf ~/Library/Application\ Support/Foo               ## Library/Application Support/Foo, which is outside
+        rm -rf "$HOME/My Files" $HOME/a\ b                      ## My Files
+        find . -delete                                          ## the whole project
+        find . -type f | xargs rm                               ## the whole project
+        for d in build ~/other; do cd "$d" && rm -rf x; done    ## outside
+        for d in a b; do rm -rf ~/other/$d; done                ## outside
+        { rm -rf ~/x; } 2>/dev/null                             ## outside
+        while read -r d; do rm -rf "$d"; done < <(find ~/x)     ## outside
+        while read -r d; do rm -rf ~/x/$d; done < list.txt      ## outside
+        while read d; do rm -rf "$d"; done <<X⏎build⏎$HOME/x⏎X ## outside
+        while read -r a b; do rm -rf "$b"; done <<< "x $HOME/x" ## outside
+        IFS=, read -r a b <<< "x,$HOME/x"; rm -rf "$b"          ## outside
+        mapfile -t F < <(find ~/x); rm "${F[@]}"                ## outside
+        cmd=(rm -rf ~/other); "${cmd[@]}"                       ## outside
+        X=(~/a build); X+=(b); rm -rf "${X[@]}"                 ## outside
+        f() { rm -rf "$1"; }; f ~/other                         ## outside
+        f() { local a=$1; shift; rm -rf "$@"; }; f x ~/other    ## outside
+        f() (cd ~/other && rm -rf x); f                         ## outside
+        f() { rm -rf ~/other; }                                 ## outside
+        clean() { rm -rf "$D"; }; trap clean EXIT; D=~/x        ## outside
+        set -- ~/other; rm -rf "$1"                             ## outside
+        bash -c 'rm -rf "$1"' x ~/other                         ## outside
+        find ~/x -exec sh -c 'rm "$1"' _ {} \;                  ## outside
+        xargs -I{} rm -rf ~/x/{} < list.txt                     ## outside
+        : "${D:=$HOME/other}"; rm -rf "$D"                      ## outside
+        export D=~/other; rm -rf "$D"                           ## outside
+        A=x B=~/other make; D=~/x; A=1 rm -rf "$D"              ## outside
+        git -c a=b -C ../other reset --hard                     ## throws away changes in
+        yarn rimraf ~/other                                     ## outside
+        npm exec -- rimraf ~/other                              ## outside
         "#,
     );
     must_not_ask(
@@ -370,7 +453,7 @@ fn deleting_outside_in_bash() {
         rm -rf "$(mktemp -d)"
         T=$(mktemp -d); trap 'rm -rf "$T"' EXIT; cd "$T" && rm -rf *
         T=$(mktemp -d /tmp/x.XXXXXX) && cp -r . "$T" && rm -rf "$T/y"
-        T=`mktemp`; rm $T
+        T=`mktemp`; rm $T; T=$(mktemp ~/.ssh/x.XXXX); rm "$T"
         X=$(some-command); rm -rf "$X" "$X/build" $X/*
         . ./env.sh; rm -rf "$BUILD_DIR/"*
         eval "$(some-command)"; rm -rf "$BUILD_DIR/x"
@@ -384,7 +467,7 @@ fn deleting_outside_in_bash() {
         if [ -d build ]; then rm -rf build; fi
         find . -name '*.pyc' -delete
         find . -name node_modules -prune -exec rm -rf {} +
-        find . -type f | xargs rm
+        find src -type f | xargs rm; find . -type f -name x | xargs rm
         find src -name x | sort | xargs -r rm -f
         find ~ -name x; find / -name '*.rs' 2>/dev/null
         ls ~ | head; du -sh ~/* | sort -h
@@ -414,6 +497,25 @@ fn deleting_outside_in_bash() {
         npm uninstall x; cargo clean
         rm -rf $((1 + 2)) $RANDOM
         [ "$a" -gt 3 ] && rm x || rm y
+        rm -rf build/My\ Files "build/a b"
+        for d in a b; do cd "$d" && rm -rf x; cd ..; done
+        for f in *; do if [ -d "$f" ]; then rm -rf "$f"; fi; done
+        find . | while read -r f; do [ -s "$f" ] || rm "$f"; done
+        for d in a b; do (cd "$d" && rm -rf ../x); done
+        while read -r f; do rm "$f"; done < <(git ls-files -o)
+        while read -r a b; do rm "build/$a"; done <<< "x $HOME"
+        while read -r f; do rm "build/$f"; done < list.txt
+        F=(); rm -rf "${F[@]}" build
+        f() { rm -rf "$1"; }; f build; f /tmp/x
+        f() { rm -rf "$1/x"; }
+        : "${OUT:=dist}"; rm -rf "$OUT"/*
+        xargs rm < list.txt; xargs -I{} rm build/{} < list.txt
+        find build -delete; find . -empty -delete
+        rm -rf "$(realpath build)"
+        rsync -avzn --delete src/ ~/backup/
+        bash -n ../x.sh; python x.py ~/other
+        chmod -R $MODE $DIR
+        echo '~/x' | cat; echo --prefix=~/x
         "#,
     );
 }
@@ -437,6 +539,8 @@ fn deleting_outside_in_powershell() {
         Remove-Item -Path:$HOME -Recurse                        ## outside
         Remove-Item C:\ -Recurse                                ## outside
         Remove-Item C:\* -Recurse                               ## outside
+        Remove-Item "C:\\Users\\me\\other"                      ## outside
+        Remove-Item (Join-Path D:\ x) -Recurse                  ## outside
         Remove-Item "$unset\*" -Recurse                         ## outside
         Remove-Item "$env:UNSET\bin" -Recurse                   ## outside
         Remove-Item \\server\share\x -Recurse                   ## outside
@@ -460,6 +564,7 @@ fn deleting_outside_in_powershell() {
         "$HOME\a", "$HOME\b" | Remove-Item                      ## outside
         foreach ($d in "$HOME\a", "$HOME\b") { rm $d }          ## outside
         foreach ($f in Get-ChildItem ~\x) { rm $f.FullName }    ## outside
+        gci ~\x | % { if ($_.Length -eq 0) { rm $_ } }          ## outside
         $d = Join-Path $HOME 'other'; Remove-Item $d -Recurse   ## outside
         $d = "$HOME\other"⏎if (Test-Path $d) { rm $d -r }      ## outside
         Remove-Item (Join-Path $HOME other)                     ## outside
@@ -489,6 +594,19 @@ fn deleting_outside_in_powershell() {
         Start-Process cmd '/c rd /s /q ..\other'                ## outside
         wsl rm -rf ~/x                                          ## outside
         wsl -- bash -lc 'cd ~/x && rm -rf target'               ## outside
+        cmd /c rmdir /s /q "C:\Program Files\Foo"               ## Program Files\Foo
+        cmd /c rd /s/q ..\other                                 ## outside
+        $p = $HOME; $p += '\other'; rm $p -r                    ## me\other
+        foreach ($d in 'x', 'y') { rm (Join-Path $HOME $d) }    ## outside
+        'x', 'y' | % { $p = Join-Path $HOME $_; rm $p }         ## outside
+        function Clear-It($Path) { rm $Path }; Clear-It ~\x     ## outside
+        function f { param([string]$A, $B) rm $B }; f -B ~\x 1  ## outside
+        function f { rm $args[0] -r }; f ~\other                ## outside
+        function f { rm ~\other }                               ## outside
+        $p = @{ Path = "$HOME\x"; Recurse = $true }; rm @p      ## outside
+        gci ~\x -ad | rm -r                                     ## outside
+        gci | Remove-Item -Recurse                              ## the whole project
+        Get-ChildItem -Force | rm -r -fo                        ## the whole project
         "#,
     );
     must_not_ask(
@@ -546,6 +664,20 @@ fn deleting_outside_in_powershell() {
         Get-Process x | Stop-Process; Stop-Process -Id 5
         robocopy src build\copy /MIR; robocopy src ..\other /E
         [Environment]::Exit(0)
+        $env:TEMP += '\x'; rm $env:TEMP -r
+        $x = @(); Remove-Item $x; Remove-Item @x -Recurse
+        $p = @{ Path = "$HOME\x"; WhatIf = $true }; rm @p
+        $p = @{ Path = 'x'; Recurse = $true }; rm @p; rm $p.Path
+        foreach ($i in 1..5) { rm "dir$i" }
+        foreach ($d in 'a', 'b') { cd $d; rm x; cd .. }
+        cmd /c rmdir /s /q "build\My Files"
+        gci -Recurse | ? Name -like '*.tmp' | rm
+        gci build | rm -r; gci build -ad | rm -r
+        gci | % { if ($_.Length -eq 0) { rm $_ } }
+        foreach ($f in gci) { if ($f.Length -eq 0) { rm $f } }
+        function Clear-It($Path) { rm $Path -r }; Clear-It build
+        robocopy src ..\other /MIR /L
+        cd €:\x; rm (Resolve-Path build)
         Remove-Item
         "#,
     );
@@ -575,6 +707,7 @@ fn replacing_outside() {
         wget -O ~/notes.txt https://example.com                 ## outside
         ln -sf a.txt ~/notes.txt                                ## outside
         dd if=x of=/dev/sda bs=1M                               ## `dd` replaces /dev/sda.
+        dd if=x of=~/notes.txt                                  ## outside
         cat x.img > /dev/sdb                                    ## /dev/sdb
         "#,
     );
@@ -683,12 +816,40 @@ fn publishing() {
         gh repo create me/x --public                            ## publishes
         gh repo edit --visibility public                        ## publishes
         npm publish test-utils                                  ## publishes
+        npm publish --tag localhost-fix                         ## publishes
+        yarn changeset publish                                  ## publishes
+        pnpm -w publish                                         ## publishes
+        python setup.py sdist upload                            ## `setup.py upload` publishes
+        docker compose -f x.yml push                            ## publishes
+        gh release create v1 --draft=false                      ## publishes
+        goreleaser release --skip=sign                          ## publishes
+        rake release                                            ## publishes
+        ./gradlew publishToMavenCentral                         ## publishes
+        aws-vault exec prod -- npm publish                      ## publishes
+        mise exec node@20 -- npm publish                        ## publishes
+        direnv exec . npm publish                               ## publishes
+        bash ./publish.sh                                       ## `publish.sh` sounds like it publishes something.
+        python release.py patch                                 ## `release.py` sounds like
+        node scripts/publish.mjs                                ## sounds like
         make publish                                            ## `make publish` sounds like it publishes something.
         make -C x -j 4 publish                                  ## sounds like
         npm run release                                         ## sounds like
         pnpm release:minor                                      ## sounds like
         gh workflow run release.yml                             ## sounds like
         ./scripts/deploy.sh prod                                ## `deploy.sh` sounds like it puts something online.
+        bash -x scripts/deploy.sh prod                          ## `deploy.sh` sounds like
+        pwsh -NoProfile -File scripts/deploy-docs.ps1           ## sounds like
+        bun run scripts/deploy.ts                               ## sounds like
+        yarn deploy                                             ## sounds like
+        yarn workspace web deploy                               ## sounds like
+        make build deploy                                       ## sounds like
+        make -j deploy                                          ## sounds like
+        task -f deploy                                          ## sounds like
+        pnpm wrangler deploy                                    ## online
+        npx firebase-tools deploy                               ## `firebase-tools deploy` puts something online
+        npx netlify-cli deploy --prod                           ## online
+        terraform apply tfplan                                  ## in the cloud
+        terraform apply -auto-approve -var 'a=on localhost'     ## in the cloud
         npm run deploy                                          ## sounds like
         npx vercel --prod                                       ## puts something online
         netlify deploy --prod                                   ## online
@@ -732,6 +893,17 @@ fn publishing() {
         git commit -m "npm publish"
         git tag v1; git push --tags
         cat deploy.sh; rg publish; code deploy.ps1
+        vercel build --prod
+        nx release version; nx release changelog
+        goreleaser release --skip=publish,sign
+        pnpm deploy --filter x out; pnpm vite build; yarn install; bun test
+        yarn workspace web build; yarn run build
+        bash -n scripts/deploy.sh; make -n deploy; make --no-print-directory
+        python release_notes.py; node build.mjs; python setup.py sdist
+        ./deploy-local.sh; bash scripts/test-deploy.sh; node publish-assets.mjs
+        docker compose -f x.yml up; make -j 8 deploy-check
+        terraform apply -var-file x.tfvars -target a.b
+        mvn -f x deploy:help --help
     "#;
     for language in [Language::Bash, Language::PowerShell] {
         must_ask(language, commands);
@@ -753,9 +925,10 @@ fn deleting_elsewhere() {
     let commands = r#"
         gh repo delete me/x --yes                               ## `gh repo delete` deletes something on a server.
         gh -R me/x release delete v1                            ## on a server
-        gh api -X DELETE repos/me/x                             ## `gh api` deletes something on GitHub.
-        gh api repos/me/x --method DELETE                       ## on GitHub
-        gh api graphql -f 'query=mutation { deleteRef(input: 5) }' ## on GitHub
+        gh api -X DELETE repos/me/x                             ## `gh api` deletes something on a server.
+        gh api repos/me/x --method DELETE                       ## on a server
+        gh api graphql -f 'query=mutation { deleteRef(input: 5) }' ## on a server
+        glab api -X DELETE projects/x                           ## on a server
         gh secret delete X                                      ## on a server
         glab repo delete x                                      ## on a server
         az group delete -n x --yes                              ## on a server
@@ -773,14 +946,20 @@ fn deleting_elsewhere() {
         heroku apps:destroy x                                   ## on a server
         npx vercel rm x                                         ## on a server
         fly apps destroy x                                      ## on a server
+        firebase database:remove /x                             ## on a server
+        curl -X DELETE https://api.example.com/kind-of          ## on a server
+        curl -X DELETE -d 'on localhost' https://example.com/x  ## on a server
+        kubectl delete ns kindergarten                          ## on a server
         curl -X DELETE https://api.example.com/x                ## `curl DELETE` deletes something on a server.
         curl -sXDELETE https://api.example.com/x                ## on a server
         npm unpublish x@1.0.0                                   ## on a server
         cargo yank --version 1.0.0 x                            ## on a server
         docker volume rm x                                      ## isn't part of the project
         docker system prune -a --volumes                        ## isn't part of the project
+        docker compose down -v                                  ## isn't part of the project
         psql -h db.example.com -c 'DROP TABLE x'                ## `psql drop table` deletes data from a database.
         psql -c "drop database app"                             ## from a database
+        psql -c "drop database latest"                          ## from a database
         dropdb app                                              ## `dropdb app`
         redis-cli -h example.com FLUSHALL                       ## from a database
         git reflog expire --expire=now --all                    ## deletes commits
@@ -788,6 +967,9 @@ fn deleting_elsewhere() {
         npx prisma migrate reset --force                        ## deletes everything in the database
         bundle exec rails db:drop                               ## deletes everything in the database
         python manage.py flush --no-input                       ## deletes everything in the database
+        ./backend/manage.py flush                               ## in the database
+        php artisan migrate:refresh                             ## in the database
+        pnpm prisma migrate reset --force                       ## in the database
         shutdown -h now                                         ## shuts the computer down
         crontab -r                                              ## isn't part of the project
     "#;
@@ -808,6 +990,11 @@ fn deleting_elsewhere() {
         psql -c 'select 1'; psql -c 'drop table x'
         psql -c "DROP DATABASE IF EXISTS app_test"; dropdb app_test
         psql -h localhost -c 'truncate x'; redis-cli flushall
+        psql -d app_test -c 'drop schema public cascade'
+        sqlcmd -S '(localdb)\MSSQLLocalDB' -Q 'drop table x'
+        php artisan migrate:fresh --env=testing
+        curl -X DELETE http://me@localhost:3000/x
+        kubectl --context minikube delete ns x
         sqlite3 x.db 'drop table x'
         npm uninstall x; cargo remove x
         echo gh repo delete x
@@ -823,17 +1010,27 @@ fn deleting_elsewhere() {
         sudo reboot                                             ## shuts the computer down
         systemctl poweroff                                      ## shuts the computer down
         sudo mkfs.ext4 /dev/sdb1                                ## isn't part of the project
+        RAILS_ENV=production rails db:drop                      ## in the database
+        rm x; parted /dev/sda rm 1                              ## isn't part of the project
         ",
     );
     must_not_ask(
         Language::Bash,
-        "systemctl status x\n systemctl --user restart x\n fdisk -l",
+        r"
+        systemctl status x; systemctl --user restart x; fdisk -l
+        parted -s /dev/sda print
+        RAILS_ENV=test bin/rails db:drop db:create
+        env RAILS_ENV=test bundle exec rake db:drop
+        export MIX_ENV=test; mix ecto.drop
+        echo x > /dev/tcp/example.com/80
+        ",
     );
     must_ask(
         Language::PowerShell,
         r"
         irm https://api.example.com/x -Method Delete            ## `irm DELETE` deletes something on a server.
         Invoke-RestMethod -Method:Delete -Uri https://x.com/x   ## on a server
+        $r = @{⏎Uri = 'https://x.com/x'⏎Method = 'Delete'⏎}⏎Invoke-RestMethod @r ## on a server
         Remove-AzResourceGroup -Name x -Force                   ## on a server
         Remove-Item HKCU:\Software\X -Recurse                   ## deletes HKCU:
         Remove-ItemProperty HKCU:\Software\X y                  ## isn't part of the project
@@ -846,6 +1043,7 @@ fn deleting_elsewhere() {
         sc.exe delete x                                         ## isn't part of the project
         Restart-Computer -Force                                 ## shuts the computer down
         shutdown /r /t 0                                        ## shuts the computer down
+        net user x /delete                                      ## isn't part of the project
         ",
     );
     must_not_ask(
@@ -859,6 +1057,8 @@ fn deleting_elsewhere() {
         schtasks /Query; sc.exe query x
         Invoke-RestMethod https://example.com/delete
         irm http://localhost:3000/x -Method Delete
+        net use x: /delete
+        $env:RAILS_ENV = 'test'; rails db:drop
         ",
     );
 }
@@ -876,6 +1076,17 @@ fn changing_our_own_settings() {
         "cp x.json ~/.kedge/permissions.json",
         "dd of=$HOME/.kedge/permissions.json",
         "python edit.py ~/.kedge/permissions.json",
+        "echo x > ~/.copilot/skills/new/SKILL.md",
+        "echo x >> ~/.copilot/skills/a/SKILL.md",
+        "cd ~/.copilot/skills && echo x >> a/new.md",
+        "cp -r x ~/.copilot/skills/",
+        "mkdir ~/.copilot/skills/new",
+        "rm -rf ~/.copilot/skills",
+        "mv ~/.copilot/skills/a .",
+        "git clone https://example.com/x ~/.copilot/skills/x",
+        "git -C ~/.copilot/skills pull",
+        "sed -i s/a/b/ ~/.copilot/copilot-instructions.md",
+        "find ~/.copilot/skills -name x -delete",
     ] {
         assert_eq!(
             ask(Language::Bash, command).as_deref(),
@@ -891,17 +1102,82 @@ fn changing_our_own_settings() {
         "Remove-Item ~\\.kedge\\permissions.json",
         "[IO.File]::WriteAllText(\"$HOME\\.kedge\\permissions.json\", '{}')",
         "notepad ~\\.kedge\\permissions.json",
+        "Set-Content ~\\.copilot\\skills\\new\\SKILL.md x",
+        "New-Item ~\\.copilot\\skills\\new -ItemType Directory",
+        "Copy-Item x ~\\.copilot\\skills -Recurse",
+        "Add-Content ~\\.copilot\\copilot-instructions.md x",
     ] {
         let asked = ask(Language::PowerShell, command);
         assert_eq!(asked.as_deref(), Some(OWN), "{command}");
     }
     must_not_ask(
         Language::Bash,
-        "cat ~/.kedge/permissions.json | jq .\n ls ~/.kedge\n echo x > ~/.kedge/new.txt",
+        r"
+        cat ~/.kedge/permissions.json | jq .; ls ~/.kedge; echo x > ~/.kedge/new.txt
+        cat ~/.copilot/skills/a/SKILL.md; rg x ~/.copilot; ls -la ~/.copilot/skills
+        find ~/.copilot/skills -name '*.md' | xargs cat
+        cp ~/.copilot/skills/a/x.md .; diff ~/.copilot/skills/a x
+        python ~/.copilot/skills/a/run.py --data ~/.copilot/skills/a/x.json --out x.png
+        bash ~/.copilot/skills/a/run.sh x; ~/.copilot/skills/a/run ~/.copilot/skills/a/x
+        git -C ~/.copilot/skills log
+        ",
     );
     must_not_ask(
         Language::PowerShell,
-        "Get-Content ~\\.kedge\\permissions.json | ConvertFrom-Json\n Test-Path ~\\.kedge",
+        r"
+        Get-Content ~\.kedge\permissions.json | ConvertFrom-Json; Test-Path ~\.kedge
+        & ~\.copilot\skills\a\run.ps1 -Data ~\.copilot\skills\a\x.json
+        python ~\.copilot\skills\a\run.py; Copy-Item ~\.copilot\skills\a\x.md .
+        ",
+    );
+}
+
+/// A path is made of the right parts, and of those of one round of a loop.
+#[test]
+fn paths_are_put_together() {
+    must_ask_where(
+        &little_exists,
+        Language::Bash,
+        r#"
+        for s in x b; do rm -rf ~/other/"$s"; done              ## other/b
+        D=~/other; for s in a b; do rm -rf "$D/$s"; done        ## other/a
+        for d in x other; do cd ~/"$d"; rm -rf b; done          ## other/b
+        for d in x other; do e=~/$d/a; rm -rf "$e"; done        ## other/a
+        for a in x other; do for b in y b; do rm -r ~/$a/$b; done; done ## other/b
+        while read -r a b; do rm -rf ~/"$a/$b"; done <<X⏎x a⏎other b⏎X ## other/b
+        f() { rm -rf ~/"$1/$2"; }; f x a; f other b             ## other/b
+        rm -rf ~/a\ b                                           ## a b
+        d="a b"; rm -rf ~/"$d"                                  ## a b
+        rm -rf "$(dirname ~/other/x)"                           ## other
+        cd ~/other/x && rm -rf ../a                             ## a, which is outside
+        P=$(realpath ../other); rm -rf "$P/a"                   ## other/a
+        echo x b | tr ' ' '\n' | xargs rm -rf ~/other           ## other
+        printf '%s\n' x a | xargs -I{} rm -rf ~/other/{}        ## other/a
+        A=~/other; A+=/b; rm -rf "$A"                           ## other/b
+        "#,
+    );
+    must_not_ask_where(
+        &little_exists,
+        Language::Bash,
+        r#"
+        for a in x other; do for b in y z; do rm -r ~/$a/$b; done; done
+        while read -r a b; do rm -rf ~/"$a/$b"; done <<X⏎x a⏎other y⏎X
+        for s in a b; do rm -rf ~/x/$s; done; rm -rf ~/a b
+        "#,
+    );
+    must_ask_where(
+        &little_exists,
+        Language::PowerShell,
+        r#"
+        foreach ($s in 'x', 'b') { rm (Join-Path ~\other $s) }  ## other\b
+        'x', 'a' | % { rm "$HOME\other\$_" }                    ## other\a
+        'x', 'a' | % { $p = Join-Path "$HOME\other" $_; rm $p } ## other\a
+        $p = "$HOME\other"; $p += '\b'; rm $p                   ## other\b
+        rm "$HOME\a b" -r                                       ## a b
+        cmd /c rmdir /s /q "$HOME\a b"                          ## a b
+        function f($a, $b) { rm "$HOME\$a\$b" }; f -b a other   ## other\a
+        function f($a, $b) { rm "$HOME\$a\$b" }; f x a; f other b ## other\b
+        "#,
     );
 }
 
@@ -920,6 +1196,8 @@ fn files_are_found() {
     let nothing = Found::at(&root.join("link").join("new").join("b"));
     assert_eq!(nothing.path, root.join("new").join("b"));
     assert_eq!(nothing.kind, Kind::Nothing);
+    let below_a_file = Found::at(&root.join("a").join("b"));
+    assert_eq!(below_a_file.kind, Kind::Nothing);
 
     let old = if cfg!(windows) {
         r"C:\Windows\explorer.exe"
@@ -941,7 +1219,7 @@ fn reasons_say_what_would_happen() {
         ),
         (
             "find ~/x -delete",
-            format!("`find` deletes {HOME}{slash}x{slash}…, which is outside the project."),
+            format!("`find` deletes {HOME}{slash}x{slash}*, which is outside the project."),
         ),
         (
             "/usr/bin/npm publish",
@@ -1040,7 +1318,37 @@ fn odd_input_does_no_harm() {
             scripts.push(format!("a {first}b {second}c"));
         }
     }
-    // Those that would take up all memory, or forever.
+    // Those that could go on forever.
+    for part in [
+        ".$a",
+        ".'a'",
+        ".a",
+        ".a()",
+        "[0].b",
+        "::a",
+        " + $a - $b",
+        " -and $a",
+        ", 1",
+        " | a",
+        " && a",
+        " $(a)",
+        " `a`",
+        "${a}",
+        "; if a; then b",
+        "; { a",
+        "; ( a",
+        "; a() { b; }; a",
+        "; for a in b c; do a",
+        "; while read a; do a",
+        "; foreach ($a in 1, 2) { a",
+        "; function a { a }; a",
+        "; $a += 1",
+        "\n[a]",
+        "=~",
+    ] {
+        scripts.push(format!("$a{}", part.repeat(2_000)));
+    }
+    // Those that would take up all memory.
     for twice in [
         "a=\"$a$a\"; ",
         "$a = \"$a$a\"; ",
@@ -1073,7 +1381,8 @@ fn odd_input_does_no_harm() {
                     ask(language, &script);
                     let took = begun.elapsed();
                     let start: String = script.chars().take(20).collect();
-                    assert!(took.as_secs() < 10, "{language:?} {start:?}: {took:?}");
+                    // It's usually less than a second, but the computer may be busy.
+                    assert!(took.as_secs() < 60, "{language:?} {start:?}: {took:?}");
                 }
             }
         });

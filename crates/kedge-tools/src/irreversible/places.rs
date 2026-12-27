@@ -167,7 +167,11 @@ impl<'a> Places<'a> {
     }
 
     fn locate(&self, path: &str, is_remote: bool) -> Spot {
-        if path.is_empty() || path.starts_with(UNKNOWN) || path.contains("://") {
+        // An address, but not `C://folder`.
+        let is_address = path
+            .split_once("://")
+            .is_some_and(|(kind, _)| kind.len() > 1 && !kind.contains('/'));
+        if path.is_empty() || path.starts_with(UNKNOWN) || is_address {
             return Spot::Nothing;
         }
         if let Some(device) = path.strip_prefix("/dev/") {
@@ -175,7 +179,7 @@ impl<'a> Places<'a> {
             let is_harmless = name.starts_with("tty")
                 || [
                     "null", "stdout", "stderr", "stdin", "fd", "zero", "full", "random", "urandom",
-                    "shm", "pts", "mqueue",
+                    "shm", "pts", "mqueue", "tcp", "udp",
                 ]
                 .contains(&name);
             return if is_harmless {

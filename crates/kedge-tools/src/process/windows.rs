@@ -217,7 +217,7 @@ impl Running {
         let mut next_output = None;
         let mut next_silence = None;
 
-        let end = loop {
+        let mut end = loop {
             let now = Instant::now();
             let is_due = |time: Option<Instant>| time.is_some_and(|time| time <= now);
             if deadline <= now {
@@ -286,6 +286,10 @@ impl Running {
         // closed, because another thread may have started a program at the wrong moment, which
         // then got a copy of the other end.
         self.notes.take_rest(|bytes| notes.extend_from_slice(bytes));
+        if let (End::Exited(_), Progress::Done(code)) = (end, progress(&notes)) {
+            // It was gone before we had read this. Its own exit code says less.
+            end = End::Exited(code);
+        }
         self.output.take_rest(|bytes| output(Some(bytes)));
         output(None);
         Ok(Finished {

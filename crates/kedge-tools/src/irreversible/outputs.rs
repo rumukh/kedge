@@ -25,6 +25,16 @@ impl Walker<'_> {
                 input.to_vec()
             }
         };
+        // `./*` was everything in the folder, and now it's something in there.
+        let passes_some_on = || -> Vec<String> {
+            let some = passes_on()
+                .into_iter()
+                .map(|item| match item.strip_suffix("/*") {
+                    Some(folder) => format!("{folder}/{UNKNOWN}"),
+                    None => item,
+                });
+            some.collect()
+        };
         let paths = || Parameters::new(arguments).paths();
         let absolute = |paths: Vec<String>| -> Vec<String> {
             paths.iter().map(|path| self.absolute(path)).collect()
@@ -51,10 +61,8 @@ impl Walker<'_> {
             | "[" | "exit" | "return" | "wait" | "sleep" | "start-sleep" => Vec::new(),
             "pwd" | "get-location" => vec![self.state.folder.clone()],
 
-            "mktemp" => vec![self.temporary_name(arguments)],
-            "new-temporaryfile" | "[io.path]::gettempfilename" => {
-                vec![format!("{}/{UNKNOWN}", self.temporary_folder())]
-            }
+            // Wherever these are, they're new.
+            "mktemp" | "new-temporaryfile" | "[io.path]::gettempfilename" => unknown(),
             "[io.path]::gettemppath" => vec![format!("{}/", self.temporary_folder())],
             "[environment]::getfolderpath" => {
                 let is_home = arguments
@@ -91,7 +99,8 @@ impl Walker<'_> {
                 .take(1)
                 .map(|path| file_name(path))
                 .collect(),
-            "realpath" | "readlink" | "cygpath" | "wslpath" => plain(arguments, ""),
+            "realpath" | "readlink" => absolute(plain(arguments, "")),
+            "cygpath" | "wslpath" => plain(arguments, ""),
             "resolve-path" | "convert-path" | "get-item" | "new-item" | "mkdir" if !is_bash => {
                 absolute(paths())
             }
@@ -107,10 +116,21 @@ impl Walker<'_> {
             ".trim" | ".trimend" | ".tostring" => arguments.iter().take(1).cloned().collect(),
 
             "get-childitem" => {
-                let mut paths = paths();
-                // The second one is a pattern for names.
-                if paths.len() == 2 && paths[1].contains(['*', '?']) {
-                    paths.pop();
+                let parameters = Parameters::new(arguments);
+                let mut end = '*';
+                if ["filter", "include", "exclude"]
+                    .iter()
+                    .any(|name| parameters.get(name).is_some())
+                {
+                    end = UNKNOWN;
+                }
+                let mut paths = parameters.paths();
+                // The second one may be a pattern for names.
+                if paths.len() == 2 {
+                    end = UNKNOWN;
+                    if paths[1].contains(['*', '?']) {
+                        paths.pop();
+                    }
                 }
                 if paths.is_empty() {
                     paths.push(".".into());
@@ -121,7 +141,7 @@ impl Walker<'_> {
                         if file_name(&path).contains(['*', '?']) {
                             path
                         } else {
-                            format!("{path}/{UNKNOWN}")
+                            format!("{path}/{end}")
                         }
                     })
                     .collect()
@@ -144,10 +164,10 @@ impl Walker<'_> {
             }
             "git" => self.written_by_git(arguments),
 
-            "cat" | "get-content" | "tee" | "tee-object" | "where-object" | "select-object"
-            | "sort-object" | "get-unique" | "out-string" | "grep" | "egrep" | "fgrep" | "rg"
-            | "head" | "tail" | "sort" | "uniq" | "tac" | "sed" | "gsed" | "awk" | "gawk"
-            | "tr" | "cut" | "column" | "shuf" => passes_on(),
+            "cat" | "get-content" | "tee" | "tee-object" | "sort-object" | "get-unique"
+            | "out-string" | "sort" | "uniq" | "tac" | "column" | "shuf" => passes_on(),
+            "where-object" | "select-object" | "grep" | "egrep" | "fgrep" | "rg" | "head"
+            | "tail" | "sed" | "gsed" | "awk" | "gawk" | "tr" | "cut" => passes_some_on(),
             _ => unknown(),
         }
     }
@@ -186,31 +206,10 @@ impl Walker<'_> {
         folder.into()
     }
 
-    /// What `mktemp` writes.
-    fn temporary_name(&self, arguments: &[String]) -> String {
-        let folder = value(arguments, &["-p", "--tmpdir"]).filter(|folder| !folder.is_empty());
-        let in_folder = folder.is_some() || arguments.iter().any(|argument| argument == "-t");
-        let folder = folder.unwrap_or_else(|| self.temporary_folder());
-        match plain(arguments, "-p --suffix").first() {
-            Some(name) => {
-                let name = name.replace("XXX", &UNKNOWN.to_string());
-                if in_folder {
-                    format!("{folder}/{name}")
-                } else {
-                    name
-                }
-            }
-            None => format!("{folder}/{UNKNOWN}"),
-        }
-    }
-
     fn temporary_folder(&self) -> String {
         let folder = ["TMPDIR", "TEMP", "TMP"]
             .iter()
             .find_map(|name| (self.situation.variable)(name));
-        // Bash on Windows has a folder of its own.
-        let is_here = self.state.language != Language::Bash || cfg!(unix);
-        let folder = folder.filter(|_| is_here && !self.state.is_remote);
         let folder = folder.unwrap_or_else(|| "/tmp".into());
         folder.trim_end_matches(['/', '\\']).into()
     }

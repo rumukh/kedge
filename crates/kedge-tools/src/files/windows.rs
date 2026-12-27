@@ -34,7 +34,8 @@ const REPLACE_IF_EXISTS: u32 = 1;
 const POSIX_SEMANTICS: u32 = 2;
 
 /// A new file that isn't in its place yet. Until then, Windows deletes it when it's closed, also
-/// because this process was killed.
+/// because this process was killed. Only at the very beginning and at the very end there are a few
+/// microseconds in which it would stay, empty or complete.
 pub struct Draft {
     file: File,
 }

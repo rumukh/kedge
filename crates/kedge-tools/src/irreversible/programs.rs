@@ -1,7 +1,7 @@
 //! What has to be known about programs to find the one that does the work: other names, and
 //! programs that only run others.
 
-use super::Language;
+use super::{Language, rules::words};
 
 pub fn is_option(argument: &str) -> bool {
     argument.len() > 1 && argument.starts_with('-')
@@ -13,8 +13,12 @@ pub fn find_option<'a>(arguments: &'a [String], option: &str) -> Option<&'a str>
     let mut arguments = arguments.iter().peekable();
     while let Some(argument) = arguments.next() {
         let is_it = if let Some((name, value)) = option.split_once('=') {
-            argument == option
-                || argument == name && arguments.peek().is_some_and(|next| *next == value)
+            // `--skip=publish,sign`
+            let has_it = |given: &str| given.split(',').any(|given| given == value);
+            argument
+                .split_once('=')
+                .is_some_and(|(given, values)| given == name && has_it(values))
+                || argument == name && arguments.peek().is_some_and(|next| has_it(next))
         } else {
             argument == option
                 || argument
@@ -65,8 +69,11 @@ pub fn name(program: &str, language: Language) -> String {
         // `npx rimraf@5`
         name = start;
     }
-    if name.starts_with("python") || name == "py" {
+    if name.starts_with("python") && !name.contains(".py") || name == "py" {
         return "python".into();
+    }
+    if let Some((_, program)) = PACKAGES.iter().find(|(package, _)| *package == name) {
+        return (*program).into();
     }
     if language == Language::PowerShell
         && let Some((_, full)) = ALIASES
@@ -77,6 +84,15 @@ pub fn name(program: &str, language: Language) -> String {
     }
     name.into()
 }
+
+/// Packages whose program has another name: `npx firebase-tools deploy`.
+const PACKAGES: &[(&str, &str)] = &[
+    ("firebase-tools", "firebase"),
+    ("netlify-cli", "netlify"),
+    ("aws-cdk", "cdk"),
+    ("eas-cli", "eas"),
+    ("aws-amplify", "amplify"),
+];
 
 const ALIASES: &[(&str, &str)] = &[
     ("rm del erase rd rmdir ri", "remove-item"),
@@ -110,87 +126,158 @@ const ALIASES: &[(&str, &str)] = &[
     ("nv", "new-variable"),
 ];
 
-/// Programs that do nothing to the files that are given to them.
-pub fn only_reads(name: &str) -> bool {
+/// Whether a program does nothing to the files that are given to it, or only what `files.rs` knows.
+pub fn only_reads(name: &str, arguments: &[String]) -> bool {
     const READING: &str = "cat less more head tail ls stat file wc grep egrep fgrep rg diff cmp \
-         cd echo printf test [ md5sum sha256sum realpath readlink dirname basename tree bat jq \
+         comm cd echo printf test [ md5sum sha256sum sha1sum realpath readlink dirname basename \
+         tree bat jq yq awk gawk cut tr sort uniq nl column shuf tac strings hexdump xxd od base64 \
+         du find fd fdfind sed gsed perl cp source . pushd \
          get-content get-childitem get-item select-string test-path resolve-path convert-path \
-         join-path split-path set-location push-location get-acl get-filehash write-output \
-         write-host format-hex compare-object";
+         join-path split-path set-location push-location get-acl get-filehash get-itemproperty \
+         import-csv import-clixml write-output write-host format-hex compare-object measure-object \
+         copy-item";
+    const READING_GIT: &str =
+        "status log diff show ls-files rev-parse branch remote fetch blame grep";
     READING.split_whitespace().any(|reading| reading == name)
         || name.starts_with("[io.path]::")
         || name.starts_with("[io.file]::read")
         || name.starts_with("[io.file]::exists")
+        || name == "git"
+            && words(name, arguments)
+                .first()
+                .is_some_and(|word| READING_GIT.split(' ').any(|reading| reading == *word))
 }
 
-/// Programs that run another one. After the names comes the word that has to follow, if any, and
-/// the options that take a value.
-const WRAPPERS: &[(&str, &str, &str)] = &[
+/// Programs that run another one: their names, the word that has to follow, if any, the options that
+/// take a value, and how many arguments of its own come before the other program.
+const WRAPPERS: &[(&str, &str, &str, usize)] = &[
     (
         "sudo doas gsudo",
         "",
         "-u -g -p -C -D -h -r -t -T -U --user --group --chdir",
+        0,
     ),
-    ("env cross-env", "", "-u -C --unset --chdir"),
+    ("env cross-env", "", "-u -C --unset --chdir", 0),
     (
         "command builtin exec nohup setsid winpty busybox caffeinate corepack",
         "",
         "-a",
+        0,
     ),
     (
         "time nice ionice",
         "",
         "-n -c -f -o --adjustment --class --format --output",
+        0,
     ),
-    ("timeout gtimeout", "", "-s -k --signal --kill-after"),
+    ("timeout gtimeout", "", "-s -k --signal --kill-after", 1),
     (
         "stdbuf strace ltrace watch",
         "",
         "-i -o -e -n -p --interval",
+        0,
     ),
     (
         "xargs",
         "",
         "-I -n -P -L -d -a -E -s --max-args --max-procs --delimiter --arg-file",
+        0,
     ),
-    ("parallel", "", "-j --jobs"),
+    ("parallel", "", "-j --jobs", 0),
     (
         "npx bunx pnpx uvx",
         "",
         "-p --package --from --with --python",
+        0,
     ),
     (
-        "npm pnpm yarn bun",
-        "exec|dlx|x",
-        "-p --package -C --dir --filter -F -w --workspace",
+        "npm",
+        "exec|x",
+        "-p --package -C --prefix -w --workspace",
+        0,
     ),
+    ("pnpm yarn bun", "exec|dlx|x", PACKAGE_MANAGER_VALUES, 0),
     (
         "uv poetry pdm hatch pipenv rye pixi pipx",
         "run",
         "--with --python -p --package --from",
+        0,
     ),
+    ("deno", "run", "", 0),
     (
-        "doppler op infisical aws-vault",
-        "run|exec",
+        "doppler op infisical",
+        "run",
         "-p -c --env --project --config --env-file",
+        0,
     ),
-    ("bundle", "exec", ""),
-    ("conda mamba micromamba", "run", "-n -p --name --prefix"),
-    ("mise asdf volta fnm", "exec|run|x", "--using"),
-    ("systemd-run", "", "-u -p --unit --property --slice"),
-    ("dotenv direnv", "exec|--", "-e -f"),
-    ("wsl", "", "-d -u --distribution --user --cd --shell-type"),
-    ("ssh", "", SSH_VALUES),
+    ("aws-vault", "exec", "-d --duration --region", 1),
+    ("bundle", "exec", "", 0),
+    ("conda mamba micromamba", "run", "-n -p --name --prefix", 0),
+    ("mise", "exec|x", "", UP_TO_DASHES),
+    ("asdf", "exec", "", 0),
+    ("volta fnm", "exec|run", "--using --node --npm", 0),
+    ("systemd-run", "", "-u -p --unit --property --slice", 0),
+    ("dotenv", "", "-e -f -c", 0),
+    ("direnv", "exec", "", 1),
+    (
+        "wsl",
+        "",
+        "-d -u --distribution --user --cd --shell-type",
+        0,
+    ),
+    ("ssh", "", SSH_VALUES, 0),
 ];
 const SSH_VALUES: &str = "-B -b -c -D -E -e -F -I -i -J -L -l -m -O -o -p -Q -R -S -W -w";
+const PACKAGE_MANAGER_VALUES: &str = "-p --package -C --dir --cwd --filter -F";
+/// Everything in front of `--` is its own.
+const UP_TO_DASHES: usize = usize::MAX;
+
+/// Programs that run a script, and their options that take a value.
+const INTERPRETERS: &[(&str, &str)] = &[
+    ("python", "-W -X"),
+    (
+        "node tsx ts-node",
+        "-r --require --import --loader --experimental-loader --env-file -P --project",
+    ),
+    ("ruby", "-I -r -C -E"),
+    ("php", "-d"),
+];
+
+/// What these package managers can do themselves. They take everything else for a program or a
+/// script of the project.
+const PACKAGE_MANAGERS: &[(&str, &str)] = &[
+    (
+        "pnpm",
+        "add install i install-test it update up upgrade remove rm uninstall un unlink link ln \
+         import rebuild rb prune fetch dedupe audit list ls ll la outdated why licenses test t \
+         start run run-script exec dlx create publish pack server store root bin setup init \
+         deploy doctor config c env patch patch-commit patch-remove cache self-update help \
+         completion login logout whoami view info approve-builds recursive multi m",
+    ),
+    (
+        "yarn",
+        "add install init remove upgrade upgrade-interactive up run exec dlx node npm pack plugin \
+         policies publish rebuild self-update set stage unlink unplug version versions why \
+         workspace workspaces link info import global generate-lock-entry create config check \
+         cache bin autoclean audit constraints dedupe explain search patch patch-commit login \
+         logout list licenses owner tag team test start help outdated",
+    ),
+    (
+        "bun",
+        "run install i add a remove rm update outdated link unlink patch pm build init create \
+         upgrade repl test x publish audit info why exec c completions",
+    ),
+];
 
 /// If a program only runs another one, returns that with its arguments.
-pub fn inner<'a>(name: &str, arguments: &'a [String]) -> Option<&'a [String]> {
-    if name == "python" {
-        let module = arguments.iter().position(|argument| argument == "-m")?;
-        return Some(&arguments[module + 1..]);
+pub fn inner(name: &str, arguments: &[String]) -> Option<Vec<String>> {
+    if let Some(script) = script(name, arguments) {
+        return Some(script.into());
     }
-    let (_, word, values) = WRAPPERS
+    if let Some(line) = from_project(name, arguments) {
+        return Some(line);
+    }
+    let (_, word, values, own) = WRAPPERS
         .iter()
         .find(|(names, ..)| names.split(' ').any(|wrapper| wrapper == name))?;
     let first = arguments.first().map(String::as_str).unwrap_or_default();
@@ -217,40 +304,107 @@ pub fn inner<'a>(name: &str, arguments: &'a [String]) -> Option<&'a [String]> {
     }
     let mut rest = arguments;
     let mut word = Some(*word).filter(|word| !word.is_empty());
-    let mut has_limit = name.ends_with("timeout");
+    let mut own = *own;
     while let [first, others @ ..] = rest {
         if word.is_some_and(|word| word.split('|').any(|word| word == first)) {
             word = None;
         } else if values.split(' ').any(|option| option == first) {
             rest = others.get(1..).unwrap_or_default();
             continue;
+        } else if first == "--" && own == UP_TO_DASHES {
+            own = 0;
         } else if is_option(first) || first.contains('=') {
             // `env A=B program` as well. No program has such a name.
         } else if word.is_some() {
             return None;
-        } else if has_limit {
-            has_limit = false;
+        } else if own > 0 {
+            own = own.saturating_sub(usize::from(own != UP_TO_DASHES));
         } else {
             break;
         }
         rest = others;
     }
-    word.is_none().then_some(rest)
+    word.is_none().then(|| rest.into())
+}
+
+/// The script that an interpreter runs, or `python -m module`, with its arguments.
+fn script<'a>(name: &str, arguments: &'a [String]) -> Option<&'a [String]> {
+    let (_, values) = INTERPRETERS
+        .iter()
+        .find(|(names, _)| names.split(' ').any(|interpreter| interpreter == name))?;
+    let mut rest = arguments;
+    while let [first, others @ ..] = rest {
+        match first.as_str() {
+            "-m" if name == "python" => return Some(others),
+            // The code is among the arguments, or it comes through the pipe.
+            "-" | "-c" | "-e" | "-p" | "--eval" | "--print" => return None,
+            "-r" if name == "php" => return None,
+            option if values.split(' ').any(|it| it == option) => {
+                rest = others.get(1..).unwrap_or_default();
+            }
+            option if is_option(option) => rest = others,
+            _ => return Some(rest),
+        }
+    }
+    None
+}
+
+/// `yarn vite build` runs a program that the project has installed, or one of its own scripts.
+fn from_project(name: &str, arguments: &[String]) -> Option<Vec<String>> {
+    let (_, own) = PACKAGE_MANAGERS
+        .iter()
+        .find(|(manager, _)| *manager == name)?;
+    let after_options = |arguments: &[String]| {
+        let mut rest = arguments;
+        while let [first, others @ ..] = rest
+            && is_option(first)
+        {
+            let has_value = PACKAGE_MANAGER_VALUES.split(' ').any(|it| it == first);
+            rest = others.get(usize::from(has_value)..).unwrap_or_default();
+        }
+        rest.to_vec()
+    };
+    let rest = after_options(arguments);
+    match rest.first()?.as_str() {
+        "run" if name != "pnpm" => Some(after_options(&rest[1..])),
+        "workspace" if name == "yarn" => {
+            let after_name = rest.get(2..).unwrap_or_default();
+            Some([&["yarn".to_owned()], after_name].concat())
+        }
+        word if own.split_whitespace().any(|own| own == word) => None,
+        _ => Some(rest),
+    }
+}
+
+/// Puts arguments together to a line for a shell. Those with spaces get quotes.
+pub fn joined(line: &[String], quote: char) -> String {
+    let quoted = line.iter().map(|argument| {
+        if argument.contains(char::is_whitespace) {
+            // Nothing helps against a quote in `cmd`.
+            let escaped = argument.replace('\'', if quote == '\'' { r"'\''" } else { "'" });
+            format!("{quote}{escaped}{quote}")
+        } else {
+            argument.clone()
+        }
+    });
+    quoted.collect::<Vec<_>>().join(" ")
 }
 
 /// Where the script for a shell is.
 #[derive(Debug, PartialEq)]
-pub enum Script {
-    Text(String),
+pub enum Script<'a> {
+    /// Among the arguments. The rest of them is for the script.
+    Text(String, &'a [String]),
     /// It comes through the pipe.
-    Input,
-    /// Nobody looks into it.
-    File,
+    Input(&'a [String]),
+    /// In a file, which comes first here. Nobody looks into it.
+    File(&'a [String]),
 }
 
-pub fn bash_script(arguments: &[String]) -> Script {
+pub fn bash_script(arguments: &[String]) -> Script<'_> {
     let mut rest = arguments;
     let mut is_text = false;
+    let mut is_input = false;
     while let [first, others @ ..] = rest {
         if !first.starts_with(['-', '+']) {
             break;
@@ -259,20 +413,25 @@ pub fn bash_script(arguments: &[String]) -> Script {
         if first.starts_with("--") {
             continue;
         }
+        if first == "-n" {
+            // It only looks for mistakes.
+            return Script::File(&[]);
+        }
         is_text |= first.contains('c');
+        is_input |= first == "-s";
         // `-euo pipefail`
         if first.ends_with(['o', 'O']) {
             rest = others.get(1..).unwrap_or_default();
         }
     }
     match rest {
-        [text, ..] if is_text => Script::Text(text.clone()),
-        [] => Script::Input,
-        _ => Script::File,
+        [text, given @ ..] if is_text => Script::Text(text.clone(), given),
+        given if is_input || given.is_empty() => Script::Input(given),
+        line => Script::File(line),
     }
 }
 
-pub fn powershell_script(name: &str, arguments: &[String]) -> Script {
+pub fn powershell_script<'a>(name: &str, arguments: &'a [String]) -> Script<'a> {
     let mut rest = arguments;
     while let [first, others @ ..] = rest {
         let lower = first.to_lowercase();
@@ -283,14 +442,14 @@ pub fn powershell_script(name: &str, arguments: &[String]) -> Script {
         // Names may be cut short.
         let is = |full: &str| !option.is_empty() && full.starts_with(option);
         if option.is_empty() {
-            return Script::Input;
+            return Script::Input(rest);
         } else if is("command") {
             break;
         } else if is("encodedcommand") || option == "ec" {
             let code = others.first().and_then(|code| from_base64(code));
-            return code.map_or(Script::File, Script::Text);
+            return Script::Text(code.unwrap_or_default(), &[]);
         } else if is("file") {
-            return Script::File;
+            return Script::File(rest);
         } else if [
             "executionpolicy",
             "windowstyle",
@@ -313,11 +472,13 @@ pub fn powershell_script(name: &str, arguments: &[String]) -> Script {
         }
     }
     match rest {
-        [] => Script::Input,
-        [only] if only == "-" => Script::Input,
+        [] => Script::Input(rest),
+        [only] if only == "-" => Script::Input(&[]),
         // Without an option, PowerShell 7 takes it for a file and the old one for a command.
-        [first, ..] if name == "pwsh" && first.to_lowercase().ends_with(".ps1") => Script::File,
-        _ => Script::Text(rest.join(" ")),
+        [first, ..] if name == "pwsh" && first.to_lowercase().ends_with(".ps1") => {
+            Script::File(rest)
+        }
+        _ => Script::Text(rest.join(" "), &[]),
     }
 }
 
@@ -415,6 +576,9 @@ mod tests {
             ("@changesets/cli@latest", "changesets"),
             ("@vscode/vsce", "vsce"),
             ("python3.12", "python"),
+            ("python_version.py", "python_version.py"),
+            ("firebase-tools@13", "firebase"),
+            ("@aws-amplify/cli", "amplify"),
             ("[System.IO.File]::Delete", "[io.file]::delete"),
             (".", "."),
             ("./deploy.sh", "deploy.sh"),
@@ -436,7 +600,24 @@ mod tests {
             ("pnpm install", None),
             ("uv run --with x twine upload", Some("twine upload")),
             ("python -m twine upload", Some("twine upload")),
-            ("python x.py", None),
+            ("python -u x.py -m a", Some("x.py -m a")),
+            ("python -c x", None),
+            ("python - x", None),
+            ("node --import tsx a/x.mts b", Some("a/x.mts b")),
+            ("node -e x", None),
+            ("php artisan x", Some("artisan x")),
+            ("deno run -A x.ts", Some("x.ts")),
+            ("yarn --cwd a vite build", Some("vite build")),
+            ("yarn run -T vite build", Some("vite build")),
+            ("yarn workspace a vite build", Some("yarn vite build")),
+            ("yarn add vite", None),
+            ("pnpm run vite", None),
+            ("pnpm -F a vite", Some("vite")),
+            ("bun x.ts", Some("x.ts")),
+            ("aws-vault exec prod -- a b", Some("a b")),
+            ("mise exec node@20 npm@9 -- a b", Some("a b")),
+            ("direnv exec . a b", Some("a b")),
+            ("npx a -- b", Some("a -- b")),
             ("nohup", Some("")),
             ("command -v git", None),
             ("wsl -d x --cd y -- rm z", Some("rm z")),
@@ -444,37 +625,40 @@ mod tests {
             ("git push", None),
         ] {
             let words = split(line);
-            let found = inner(&words[0], &words[1..]).map(|inner| inner.join(" "));
+            let found = inner(&words[0], &words[1..]).map(|line| line.join(" "));
             assert_eq!(found.as_deref(), expected, "{line}");
         }
     }
 
     #[test]
     fn scripts_are_found() {
-        let text = |text: &str| Script::Text(text.into());
+        let show = |script: Script| match script {
+            Script::Text(text, given) => format!("{text} | {}", given.join(" ")),
+            Script::Input(given) => format!("< {}", given.join(" ")),
+            Script::File(line) => format!("file {}", line.join(" ")),
+        };
         for (line, expected) in [
-            (r#"bash -c "a b" x"#, text("a b")),
-            (r#"bash -euo pipefail -lc "a b""#, text("a b")),
-            ("bash x.sh -c", Script::File),
-            ("bash -s", Script::Input),
+            (r#"bash -c "a b" x y"#, "a b | x y"),
+            (r#"bash -euo pipefail -lc "a b""#, "a b | "),
+            ("bash -x x.sh -c", "file x.sh -c"),
+            ("bash -n x.sh", "file "),
+            ("bash -s x", "< x"),
+            ("bash", "< "),
         ] {
             let words = split(line);
-            assert_eq!(bash_script(&words[1..]), expected, "{line}");
+            assert_eq!(show(bash_script(&words[1..])), expected, "{line}");
         }
         for (line, expected) in [
-            ("pwsh -nop -c a b", text("a b")),
-            ("powershell -ExecutionPolicy Bypass a b", text("a b")),
-            ("powershell -ep Bypass -File x.ps1", Script::File),
-            ("pwsh -NoProfile -Command -", Script::Input),
-            ("pwsh -enc cgBtACAA5AA=", text("rm ä")),
-            ("pwsh x.ps1", Script::File),
+            ("pwsh -nop -c a b", "a b | "),
+            ("powershell -ExecutionPolicy Bypass a b", "a b | "),
+            ("powershell -ep Bypass -File x.ps1 a", "file x.ps1 a"),
+            ("pwsh -NoProfile -Command -", "< "),
+            ("pwsh -enc cgBtACAA5AA=", "rm ä | "),
+            ("pwsh x.ps1 a", "file x.ps1 a"),
         ] {
             let words = split(line);
-            assert_eq!(
-                powershell_script(&words[0], &words[1..]),
-                expected,
-                "{line}"
-            );
+            let script = powershell_script(&words[0], &words[1..]);
+            assert_eq!(show(script), expected, "{line}");
         }
         assert_eq!(from_base64("not base64!"), None);
     }

@@ -75,7 +75,9 @@ fn is_harmless(command: &Command) -> bool {
         .iter()
         .map(|word| word.as_text().unwrap_or_default().to_lowercase());
     let program = words.next().unwrap_or_default();
-    ["rd", "rmdir"].contains(&&*program) && !words.any(|word| word == "/s")
+    // Switches don't need spaces: `/s/q`.
+    let is_deep = |word: String| word.starts_with('/') && word.split('/').any(|it| it == "s");
+    ["rd", "rmdir"].contains(&&*program) && !words.any(is_deep)
 }
 
 /// Whether this is all of `if exist x`, `if not a==b` or something like it.
@@ -147,6 +149,7 @@ mod tests {
         check("if a==b del c", "del c");
         check("for /d %i in (a*) do rd /s %i", "rd /s ?");
         check("rd a & b", "b");
+        check("rd /q/s a & rd /q b", "rd /q/s a");
         check("", "");
     }
 }

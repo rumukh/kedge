@@ -12,8 +12,9 @@
 //! depends on its files ([`files`], [`places`]) or its arguments ([`rules`]).
 
 use std::{
-    fs, io,
+    fs, io, mem,
     path::{Path, PathBuf},
+    rc::Rc,
     time::Duration,
 };
 
@@ -90,7 +91,12 @@ impl Found {
                     Kind::File
                 }
             }
-            Err(problem) if problem.kind() == io::ErrorKind::NotFound => Kind::Nothing,
+            Err(problem)
+                if [io::ErrorKind::NotFound, io::ErrorKind::NotADirectory]
+                    .contains(&problem.kind()) =>
+            {
+                Kind::Nothing
+            }
             // If we may not look at it, something is there.
             Err(_) => Kind::File,
         };
@@ -107,15 +113,22 @@ pub fn why_ask(command: &str, situation: &Situation) -> Option<String> {
     walk::Walker::new(situation).look_at(command)
 }
 
-/// A script consists of pipelines and assignments. Loops and conditions don't matter here: what's
-/// in them may run, so it's as if it always did.
+/// A script consists of these. Conditions don't matter here: what's behind them may run, so it's as
+/// if it always did.
 #[derive(Clone, Debug, PartialEq)]
 enum Step {
     Pipeline(Vec<Command>),
-    /// Several values are those of a list, or those that a loop goes through.
+    /// Several values are those of a list.
     Assign(String, Vec<Word>),
     /// Something with a current folder of its own, such as `(cd x; ls)`.
     Scope(Vec<Step>),
+    /// A loop in which a variable has one of the values after the other.
+    For(String, Vec<Word>, Vec<Step>),
+    /// A loop that goes on for as long as there's something to read.
+    While(Vec<Step>),
+    Function(String, Rc<[Step]>),
+    /// Names for the arguments of the current function.
+    Parameters(Vec<String>),
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -128,8 +141,23 @@ struct Command {
     additions: Vec<Word>,
     /// Text that's given to it as input.
     input: Option<Word>,
-    /// Blocks of code among the arguments, as PowerShell has them.
+    /// Blocks of code among the arguments, as PowerShell has them, or a structure that something is
+    /// piped into.
     blocks: Vec<Vec<Step>>,
+    /// Variables that only this command gets: `A=1 make`.
+    variables: Vec<(String, Vec<Word>)>,
+}
+
+impl Command {
+    /// If this is only a structure that nothing is piped into or redirected, returns what's in it.
+    fn take_structure(&mut self) -> Option<Vec<Step>> {
+        let blocks = mem::take(&mut self.blocks);
+        if !blocks.is_empty() && *self == Self::default() {
+            return Some(blocks.concat());
+        }
+        self.blocks = blocks;
+        None
+    }
 }
 
 /// One argument, made of pieces that follow each other without a space.
@@ -143,11 +171,17 @@ struct Word {
 #[derive(Clone, Debug, PartialEq)]
 enum Piece {
     Text(String),
+    /// The user's home folder, written as `~`.
+    Home,
     Variable(String),
     /// The variable, or something else if it's empty.
     Default(String, Word),
+    /// The same, but the variable also gets that value.
+    Assigned(String, Word),
     /// What commands write, as in `$(...)`.
     Output(Vec<Step>),
+    /// Values with names. As `@name`, PowerShell makes parameters of them.
+    Table(Vec<(String, Vec<Word>)>),
     /// Only running it would tell. If it's made from something else, that's in here.
     Unknown(Vec<Word>),
 }
@@ -252,15 +286,30 @@ impl<'a> Reader<'a> {
 fn show(steps: &[Step]) -> String {
     let words = |words: &[Word]| words.iter().map(show_word).collect::<Vec<_>>().join(" ");
     let mut lines = Vec::new();
+    let inside = |steps: &[Step]| show(steps).replace('\n', "; ");
     for step in steps {
         match step {
             Step::Assign(name, values) => lines.push(format!("{name} = {}", words(values))),
-            Step::Scope(inner) => lines.push(format!("({})", show(inner).replace('\n', "; "))),
+            Step::Scope(inner) => lines.push(format!("({})", inside(inner))),
+            Step::For(name, values, body) => {
+                lines.push(format!(
+                    "for {name} = {} {{{}}}",
+                    words(values),
+                    inside(body)
+                ));
+            }
+            Step::While(body) => lines.push(format!("while {{{}}}", inside(body))),
+            Step::Function(name, body) => lines.push(format!("{name}() {{{}}}", inside(body))),
+            Step::Parameters(names) => lines.push(format!("param {}", names.join(" "))),
             Step::Pipeline(commands) => {
                 let commands: Vec<String> = commands
                     .iter()
                     .map(|command| {
-                        let mut parts = vec![words(&command.words)];
+                        let variables = command.variables.iter();
+                        let mut parts: Vec<String> = variables
+                            .map(|(name, values)| format!("{name}={}", words(values)))
+                            .collect();
+                        parts.push(words(&command.words));
                         let outputs = command.outputs.iter();
                         parts.extend(outputs.map(|output| format!("> {}", show_word(output))));
                         let additions = command.additions.iter();
@@ -268,9 +317,8 @@ fn show(steps: &[Step]) -> String {
                         let input = command.input.iter();
                         parts.extend(input.map(|input| format!("< {}", show_word(input))));
                         let blocks = command.blocks.iter();
-                        parts.extend(
-                            blocks.map(|block| format!("{{{}}}", show(block).replace('\n', "; "))),
-                        );
+                        parts.extend(blocks.map(|block| format!("{{{}}}", inside(block))));
+                        parts.retain(|part| !part.is_empty());
                         parts.join(" ").trim().to_owned()
                     })
                     .collect();
@@ -286,9 +334,16 @@ fn show_word(word: &Word) -> String {
     let inner = |words: &[Word]| words.iter().map(show_word).collect::<Vec<_>>().join(" ");
     let pieces = word.pieces.iter().map(|piece| match piece {
         Piece::Text(text) => text.replace('\n', "\\n"),
+        Piece::Home => "{home}".into(),
         Piece::Variable(name) => format!("${name}"),
         Piece::Default(name, default) => format!("${name}:{}", show_word(default)),
+        Piece::Assigned(name, default) => format!("${name}:={}", show_word(default)),
         Piece::Output(steps) => format!("$({})", show(steps).replace('\n', "; ")),
+        Piece::Table(entries) => {
+            let entries = entries.iter();
+            let entries = entries.map(|(name, values)| format!("{name}={}", inner(values)));
+            format!("@{{{}}}", entries.collect::<Vec<_>>().join("; "))
+        }
         Piece::Unknown(from) if from.is_empty() => "?".into(),
         Piece::Unknown(from) => format!("?{{{}}}", inner(from)),
     });
