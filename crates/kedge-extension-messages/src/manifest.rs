@@ -1,0 +1,620 @@
+//! What an extension adds, as it says itself.
+//!
+//! Kedge keeps this with each version. So it knows the tools and panels of an extension without
+//! running it. These types are saved and sent to clients, so they may only grow.
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+
+/// In characters. The user reads these.
+const LONGEST_TITLE: usize = 80;
+const LONGEST_DESCRIPTION: usize = 300;
+const LONGEST_REASON: usize = 200;
+/// Agents get this one each time they ask which tools there are.
+const LONGEST_TOOL_DESCRIPTION: usize = 2_000;
+
+const MOST_OF_A_KIND: usize = 50;
+const DEEPEST_PARAMETER: usize = 5;
+
+/// Faster than this, nobody would notice the difference, but the computer would.
+const SHORTEST_REFRESH: f64 = 2.0;
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Manifest {
+    pub name: String,
+    pub description: String,
+    pub needs: Needs,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub tools: Vec<ToolSpec>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub commands: Vec<CommandSpec>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub panels: Vec<PanelSpec>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub hooks: Vec<HookName>,
+    /// The languages of code blocks that it draws.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub renderers: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub themes: Vec<Theme>,
+    /// How many tests it has.
+    pub tests: usize,
+}
+
+/// What it may do beyond keeping its own state. The user has to agree.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Needs {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub network: Vec<Need>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub secrets: Vec<SecretNeed>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub programs: Vec<Need>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub folders: Vec<FolderNeed>,
+    /// Why it wants to see what the user writes and what agents do.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub conversation: Option<String>,
+}
+
+/// A server or a program.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Need {
+    pub name: String,
+    pub why: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SecretNeed {
+    pub name: String,
+    /// It's only sent to this one.
+    pub server: String,
+    pub why: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FolderNeed {
+    /// `.` for the one of the session. `~` stands for the home folder.
+    pub path: String,
+    pub access: FolderAccess,
+    pub why: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum FolderAccess {
+    Read,
+    Write,
+}
+
+impl Needs {
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ToolSpec {
+    pub name: String,
+    pub description: String,
+    pub parameters: Vec<Parameter>,
+    pub read_only: bool,
+    /// Whether it may want the user to be asked before a call.
+    pub confirms: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Parameter {
+    /// Empty for the items of an array.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub name: String,
+    pub r#type: ParameterType,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(skip_serializing_if = "is_false")]
+    pub optional: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub r#enum: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub minimum: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub maximum: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub items: Option<Box<Parameter>>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub properties: Vec<Parameter>,
+}
+
+fn is_false(value: &bool) -> bool {
+    !value
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ParameterType {
+    #[default]
+    String,
+    Number,
+    Integer,
+    Boolean,
+    Array,
+    Object,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct CommandSpec {
+    pub name: String,
+    pub title: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+    /// What the user is asked first.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub confirm: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct PanelSpec {
+    pub name: String,
+    pub title: String,
+    /// How often it gets new data, in seconds.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub refresh: Option<f64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum HookName {
+    BeforePrompt,
+    BeforeCall,
+    AfterCall,
+    BeforeEnd,
+}
+
+impl HookName {
+    /// Whether it gets to see what the user and the agents write.
+    fn sees_conversation(self) -> bool {
+        self != Self::BeforeEnd
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::BeforePrompt => "beforePrompt",
+            Self::BeforeCall => "beforeCall",
+            Self::AfterCall => "afterCall",
+            Self::BeforeEnd => "beforeEnd",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Theme {
+    pub name: String,
+    pub title: String,
+    pub dark: bool,
+    /// Such as `#1e1e2e`, by what they are for. What's missing comes from Kedge's own theme.
+    pub colors: Map<String, Value>,
+    #[serde(skip_serializing_if = "Map::is_empty")]
+    pub syntax: Map<String, Value>,
+}
+
+/// Whether an extension can have this name.
+pub fn is_name(name: &str) -> bool {
+    let is_fine = |char: char| char.is_ascii_lowercase() || char.is_ascii_digit() || char == '-';
+    name.starts_with(|char: char| char.is_ascii_lowercase())
+        && name.len() <= 40
+        && name.chars().all(is_fine)
+}
+
+/// The same for what's in it, such as a tool.
+fn is_inner_name(name: &str) -> bool {
+    let is_fine = |char: char| char.is_ascii_alphanumeric() || matches!(char, '-' | '_');
+    name.starts_with(|char: char| char.is_ascii_alphabetic())
+        && name.len() <= 60
+        && name.chars().all(is_fine)
+}
+
+/// `api.github.com`, `localhost:8080` or `*.example.com`.
+fn is_server(name: &str) -> bool {
+    let name = name.strip_prefix("*.").unwrap_or(name);
+    let (host, port) = name.split_once(':').unwrap_or((name, "1"));
+    let is_fine = |part: &str| {
+        let is_fine =
+            |char: char| char.is_ascii_lowercase() || char.is_ascii_digit() || char == '-';
+        !part.is_empty() && part.chars().all(is_fine)
+    };
+    port.parse::<u16>().is_ok_and(|port| port > 0) && host.split('.').all(is_fine)
+}
+
+/// `ctrl-shift-t`. With neither `ctrl` nor `alt`, it would be in the way when somebody types. With
+/// both, too: on many keyboards, that's the key for further characters.
+fn is_key(key: &str) -> bool {
+    const NAMED: [&str; 14] = [
+        "enter",
+        "escape",
+        "space",
+        "tab",
+        "backspace",
+        "delete",
+        "up",
+        "down",
+        "left",
+        "right",
+        "home",
+        "end",
+        "pageup",
+        "pagedown",
+    ];
+    let mut parts: Vec<&str> = key.split('-').collect();
+    let last = parts.pop().unwrap_or_default();
+    let mut chars = last.chars();
+    let is_char = matches!((chars.next(), chars.next()), (Some(char), None)
+        if !char.is_whitespace() && !char.is_uppercase());
+    let is_function = last
+        .strip_prefix('f')
+        .and_then(|number| number.parse::<u8>().ok())
+        .is_some_and(|number| (1..=24).contains(&number));
+    let has = |modifier: &str| parts.contains(&modifier);
+    let are_known = parts
+        .iter()
+        .all(|part| matches!(*part, "ctrl" | "alt" | "shift"));
+    (is_char || is_function || NAMED.contains(&last))
+        && are_known
+        && (has("ctrl") != has("alt") || is_function)
+}
+
+fn is_color(value: &Value) -> bool {
+    let Some(digits) = value.as_str().and_then(|value| value.strip_prefix('#')) else {
+        return false;
+    };
+    matches!(digits.len(), 3 | 6 | 8) && digits.chars().all(|char| char.is_ascii_hexdigit())
+}
+
+/// Collects what's wrong, in words for the author.
+struct Check(Vec<String>);
+
+impl Check {
+    fn that(&mut self, is_fine: bool, problem: impl FnOnce() -> String) {
+        if !is_fine {
+            self.0.push(problem());
+        }
+    }
+
+    fn text(&mut self, what: &str, text: &str, longest: usize) {
+        self.that(!text.trim().is_empty(), || format!("{what} is empty."));
+        self.that(text.chars().count() <= longest, || {
+            format!("{what} is too long. The limit is {longest} characters.")
+        });
+    }
+
+    fn names<'a>(&mut self, kind: &str, names: impl Iterator<Item = &'a str>) {
+        let mut count = 0;
+        for name in names {
+            count += 1;
+            self.that(is_inner_name(name), || {
+                format!(
+                    "`{name}` can't be the name of a {kind}. Names start with a letter, and have \
+                     only letters, digits, - and _."
+                )
+            });
+        }
+        self.that(count <= MOST_OF_A_KIND, || {
+            format!("There are too many {kind}s. The limit is {MOST_OF_A_KIND}.")
+        });
+    }
+
+    fn parameter(&mut self, path: &str, parameter: &Parameter, depth: usize) {
+        if depth > DEEPEST_PARAMETER {
+            return self.0.push(format!("{path} has too many levels."));
+        }
+        let is_whole = parameter.r#type == ParameterType::Array;
+        self.that(is_whole == parameter.items.is_some(), || {
+            format!("{path}: an array needs `items`, and nothing else has them.")
+        });
+        if let Some(items) = &parameter.items {
+            self.parameter(&format!("{path}[]"), items, depth + 1);
+        }
+        for property in &parameter.properties {
+            self.parameter(&format!("{path}.{}", property.name), property, depth + 1);
+        }
+    }
+
+    fn needs(&mut self, needs: &Needs) {
+        let reasons = needs
+            .network
+            .iter()
+            .map(|need| (format!("needs.network[\"{}\"]", need.name), &need.why))
+            .chain(
+                needs
+                    .programs
+                    .iter()
+                    .map(|need| (format!("needs.programs.{}", need.name), &need.why)),
+            )
+            .chain(
+                needs
+                    .secrets
+                    .iter()
+                    .map(|need| (format!("needs.secrets.{}.why", need.name), &need.why)),
+            )
+            .chain(
+                needs
+                    .folders
+                    .iter()
+                    .map(|need| (format!("needs.folders[\"{}\"].why", need.path), &need.why)),
+            )
+            .chain(
+                needs
+                    .conversation
+                    .iter()
+                    .map(|why| ("needs.conversation".to_owned(), why)),
+            );
+        for (place, why) in reasons {
+            self.text(&format!("The reason in `{place}`"), why, LONGEST_REASON);
+        }
+        for Need { name, .. } in &needs.network {
+            self.that(is_server(name), || {
+                format!(
+                    "`{name}` in `needs.network` isn't the name of a server. Write only that, such \
+                     as `api.github.com`, without `https://` and without a path."
+                )
+            });
+        }
+        for SecretNeed { name, server, .. } in &needs.secrets {
+            let is_fine =
+                |char: char| char.is_ascii_uppercase() || char.is_ascii_digit() || char == '_';
+            let is_name = name.starts_with(|char: char| char.is_ascii_uppercase())
+                && name.chars().all(is_fine);
+            self.that(is_name, || {
+                format!("The secret `{name}` needs a name such as `GITHUB_TOKEN`.")
+            });
+            let is_known = needs.network.iter().any(|need| need.name == *server);
+            self.that(is_known, || {
+                format!("The secret `{name}` is for {server}. Add that to `needs.network`, too.")
+            });
+        }
+        for Need { name, .. } in &needs.programs {
+            let is_name = !name.is_empty() && !name.contains(['/', '\\', ' ', ':']);
+            self.that(is_name, || {
+                format!(
+                    "`{name}` in `needs.programs` isn't the name of a program. Write only that, \
+                     such as `git`, without a path and without arguments."
+                )
+            });
+        }
+        for FolderNeed { path, .. } in &needs.folders {
+            let is_absolute = path.starts_with('/')
+                || matches!(path.as_bytes(), [letter, b':', b'/' | b'\\', ..] if letter.is_ascii_alphabetic());
+            let is_fine = path == "."
+                || path == "~"
+                || path.starts_with("~/")
+                || (is_absolute && path.len() > 3);
+            self.that(is_fine && !path.split(['/', '\\']).any(|part| part == ".."), || {
+                format!(
+                    "`{path}` in `needs.folders` has to be `.` for the folder of the session, or a \
+                     whole path such as `~/notes`."
+                )
+            });
+        }
+    }
+}
+
+impl Manifest {
+    /// What's wrong with it, in words for the author. The type checker has already found the rest.
+    pub fn problems(&self) -> Vec<String> {
+        let mut check = Check(Vec::new());
+        let name = &self.name;
+        check.that(is_name(name) && name != "kedge", || {
+            format!(
+                "`{name}` can't be the name of an extension. Names have only lower-case letters, \
+                 digits and dashes, such as `todo-list`. `kedge` is taken."
+            )
+        });
+        check.text("`description`", &self.description, LONGEST_DESCRIPTION);
+
+        check.names("tool", self.tools.iter().map(|it| it.name.as_str()));
+        for tool in &self.tools {
+            let name = &tool.name;
+            let what = format!("The description of the tool `{name}`");
+            check.text(&what, &tool.description, LONGEST_TOOL_DESCRIPTION);
+            for parameter in &tool.parameters {
+                let path = format!("The parameter `{}` of the tool `{name}`", parameter.name);
+                check.parameter(&path, parameter, 0);
+            }
+        }
+        check.names("command", self.commands.iter().map(|it| it.name.as_str()));
+        for command in &self.commands {
+            let name = &command.name;
+            let what = format!("The title of the command `{name}`");
+            check.text(&what, &command.title, LONGEST_TITLE);
+            if let Some(confirm) = &command.confirm {
+                let what = format!("`confirm` of the command `{name}`");
+                check.text(&what, confirm, LONGEST_DESCRIPTION);
+            }
+            let key = command.key.as_deref();
+            check.that(key.is_none_or(is_key), || {
+                format!(
+                    "`{}` can't be the key of the command `{name}`. Write it like `ctrl-shift-t`: \
+                     ctrl or alt, maybe shift, and then a key. Not ctrl with alt, because on many \
+                     keyboards that types a character.",
+                    key.unwrap_or_default()
+                )
+            });
+        }
+        check.names("panel", self.panels.iter().map(|it| it.name.as_str()));
+        for panel in &self.panels {
+            let name = &panel.name;
+            let what = format!("The title of the panel `{name}`");
+            check.text(&what, &panel.title, LONGEST_TITLE);
+            let is_fine = |seconds: f64| seconds >= SHORTEST_REFRESH;
+            check.that(panel.refresh.is_none_or(is_fine), || {
+                format!(
+                    "The panel `{name}` gets new data too often. At least {SHORTEST_REFRESH} \
+                     seconds have to be in between."
+                )
+            });
+        }
+        for hook in &self.hooks {
+            let has_reason = self.needs.conversation.is_some();
+            check.that(has_reason || !hook.sees_conversation(), || {
+                format!(
+                    "The hook `{}` sees what the user writes or what agents do. Say why it needs \
+                     that in `needs.conversation`. The user reads it.",
+                    hook.as_str()
+                )
+            });
+        }
+        for language in &self.renderers {
+            let is_fine = !language.is_empty() && !language.contains(char::is_whitespace);
+            check.that(is_fine, || {
+                format!("`{language}` in `renderers` isn't the name of a language, such as `csv`.")
+            });
+        }
+        check.names("theme", self.themes.iter().map(|it| it.name.as_str()));
+        for theme in &self.themes {
+            let name = &theme.name;
+            let what = format!("The title of the theme `{name}`");
+            check.text(&what, &theme.title, LONGEST_TITLE);
+            for (key, value) in theme.colors.iter().chain(&theme.syntax) {
+                check.that(is_color(value), || {
+                    format!("`{key}` of the theme `{name}` has to be a colour such as `#1e1e2e`.")
+                });
+            }
+        }
+        check.needs(&self.needs);
+
+        let adds_something = !self.tools.is_empty()
+            || !self.commands.is_empty()
+            || !self.panels.is_empty()
+            || !self.hooks.is_empty()
+            || !self.renderers.is_empty()
+            || !self.themes.is_empty();
+        check.that(adds_something, || {
+            "The extension adds nothing. Give it tools, commands, panels, hooks, renderers or \
+             themes."
+                .into()
+        });
+        check.0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn todo() -> Manifest {
+        Manifest {
+            name: "todo".into(),
+            description: "A list.".into(),
+            hooks: vec![HookName::BeforeEnd],
+            ..Manifest::default()
+        }
+    }
+
+    #[test]
+    fn a_manifest_that_is_fine_has_no_problems() {
+        let mut manifest = todo();
+        manifest.commands.push(CommandSpec {
+            name: "tidyUp".into(),
+            title: "Tidy up".into(),
+            key: Some("ctrl-shift-f5".into()),
+            confirm: None,
+        });
+        manifest.needs = Needs {
+            network: vec![Need {
+                name: "api.github.com".into(),
+                why: "Reads the checks".into(),
+            }],
+            secrets: vec![SecretNeed {
+                name: "GITHUB_TOKEN".into(),
+                server: "api.github.com".into(),
+                why: "For private repositories".into(),
+            }],
+            folders: vec![FolderNeed {
+                path: "~/notes".into(),
+                access: FolderAccess::Write,
+                why: "Keeps the notes".into(),
+            }],
+            ..Needs::default()
+        };
+        assert_eq!(manifest.problems(), [""; 0]);
+    }
+
+    #[test]
+    fn all_problems_are_found_at_once() {
+        let mut manifest = todo();
+        manifest.name = "Todo list".into();
+        manifest.description = " ".into();
+        manifest.hooks = vec![HookName::BeforePrompt];
+        manifest.tools.push(ToolSpec {
+            name: "add todo".into(),
+            description: "Adds one.".into(),
+            ..ToolSpec::default()
+        });
+        manifest.needs.network.push(Need {
+            name: "https://example.com/a".into(),
+            why: String::new(),
+        });
+        let problems = manifest.problems().join("\n");
+        for expected in [
+            "`Todo list` can't be the name of an extension",
+            "`description` is empty",
+            "`add todo` can't be the name of a tool",
+            "The hook `beforePrompt` sees what the user writes",
+            "`https://example.com/a` in `needs.network` isn't the name of a server",
+            "The reason in `needs.network[\"https://example.com/a\"]` is empty",
+        ] {
+            assert!(problems.contains(expected), "{expected}\n---\n{problems}");
+        }
+        assert_eq!(problems.lines().count(), 6, "{problems}");
+    }
+
+    #[test]
+    fn keys_never_get_in_the_way_of_typing() {
+        for key in ["ctrl-t", "alt-shift-up", "ctrl-,", "f5", "shift-f12"] {
+            assert!(is_key(key), "{key}");
+        }
+        for key in [
+            "t",
+            "shift-t",
+            "ctrl",
+            "ctrl-T",
+            "cmd-t",
+            "ctrl-foo",
+            "",
+            "f0",
+            "ctrl-alt-t",
+        ] {
+            assert!(!is_key(key), "{key}");
+        }
+    }
+
+    #[test]
+    fn servers_have_no_address() {
+        for server in [
+            "localhost:8080",
+            "*.example.com",
+            "api.github.com",
+            "127.0.0.1",
+        ] {
+            assert!(is_server(server), "{server}");
+        }
+        for server in [
+            "",
+            "*",
+            "a b",
+            "example.com/x",
+            "Example.com",
+            "a..b",
+            "a:0",
+            "a:b",
+        ] {
+            assert!(!is_server(server), "{server}");
+        }
+    }
+}

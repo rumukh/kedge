@@ -1,0 +1,367 @@
+//! QuickJS with limits of its own. They stop a bad extension gently and say what was wrong. The
+//! host's limits are the ones that can't be escaped.
+
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+    time::Duration,
+};
+
+use base64::{Engine as _, prelude::BASE64_STANDARD};
+use kedge_contain::thread_cpu_time;
+use kedge_extension_messages::{Failure, FailureKind, Finish, Saved, Thrown};
+use rquickjs::{
+    CaughtError, Context, Ctx, Error, Function, Module, Object, Persistent, Promise, Runtime,
+    Value,
+    function::IntoArgs,
+    loader::{ImportAttributes, Loader, Resolver},
+    promise::PromiseState,
+};
+
+const MEMORY: usize = 64 << 20;
+
+/// Below what the thread has, so that deep recursion is an error in the extension and not a crash.
+const STACK: usize = 512 << 10;
+
+/// For loading the module.
+const LOAD_TIME: Duration = Duration::from_secs(1);
+
+/// For everything that follows from one order. That's much for a computer, but a user who clicks
+/// would notice it.
+const TURN_TIME: Duration = Duration::from_millis(250);
+
+pub const TEST_TIME: Duration = Duration::from_secs(1);
+
+/// Counts only the time in which the engine really runs. A busy or sleeping computer doesn't make a
+/// good extension look stuck.
+#[derive(Default)]
+struct Clock {
+    allowed: Cell<Duration>,
+    stop_at: Cell<Duration>,
+    has_stopped: Cell<bool>,
+}
+
+impl Clock {
+    fn allow(&self, time: Duration) {
+        self.allowed.set(time);
+        self.stop_at.set(thread_cpu_time() + time);
+        self.has_stopped.set(false);
+    }
+
+    fn is_over(&self) -> bool {
+        let is_over = thread_cpu_time() > self.stop_at.get();
+        self.has_stopped.set(self.has_stopped.get() || is_over);
+        is_over
+    }
+}
+
+/// A rejected promise and its error, for as long as no code has handled it.
+type Lost = Rc<RefCell<Vec<(Persistent<Value<'static>>, Persistent<Value<'static>>)>>>;
+
+pub struct Engine {
+    // These go first, because they belong to the context.
+    lost: Lost,
+    obey: Persistent<Function<'static>>,
+    finish: Persistent<Function<'static>>,
+    context: Context,
+    clock: Rc<Clock>,
+}
+
+impl Engine {
+    /// Runs the module of an extension. Also returns what the extension adds, as JSON.
+    pub fn load(javascript: &str) -> Result<(Self, String), Failure> {
+        let no_memory = |error: Error| Failure::new(FailureKind::TooMuchMemory, error.to_string());
+        let runtime = Runtime::new().map_err(no_memory)?;
+        runtime.set_memory_limit(MEMORY);
+        runtime.set_max_stack_size(STACK);
+        let clock = Rc::new(Clock::default());
+        clock.allow(LOAD_TIME);
+        let interrupt = clock.clone();
+        runtime.set_interrupt_handler(Some(Box::new(move || interrupt.is_over())));
+        runtime.set_loader(BuiltIn, BuiltIn);
+        let lost = Lost::default();
+        let noted = lost.clone();
+        runtime.set_host_promise_rejection_tracker(Some(Box::new(
+            move |ctx, promise, reason, is_handled| {
+                let mut lost = noted.borrow_mut();
+                if is_handled {
+                    let is_it = |known: &Persistent<Value<'static>>| {
+                        known.clone().restore(&ctx).is_ok_and(|it| it == promise)
+                    };
+                    lost.retain(|(known, _)| !is_it(known));
+                } else {
+                    let entry = (
+                        Persistent::save(&ctx, promise),
+                        Persistent::save(&ctx, reason),
+                    );
+                    lost.push(entry);
+                }
+            },
+        )));
+        let context = Context::full(&runtime).map_err(no_memory)?;
+
+        let (manifest, obey, finish) = enter(&context, &clock, |ctx| {
+            install_native(ctx)?;
+            import(ctx, "kedge:globals")?;
+            let (module, done) = Module::declare(ctx.clone(), EXTENSION, javascript)?.eval()?;
+            drain(ctx, &clock)?;
+            match done.state() {
+                PromiseState::Pending => {
+                    let message = "The file waits for something while it's loaded. Only handlers \
+                                   can do that.";
+                    return Err(rquickjs::Exception::throw_type(ctx, message));
+                }
+                _ => done.finish::<()>()?,
+            }
+            let exported: Value = module.get("default")?;
+            let load: Function = import(ctx, "kedge:tests")?.get("load")?;
+            let manifest: String = load.call((exported,))?;
+            let live = import(ctx, "kedge:live")?;
+            let function =
+                |name: &str| Ok::<_, Error>(Persistent::save(ctx, live.get::<_, Function>(name)?));
+            Ok((manifest, function("obey")?, function("finish")?))
+        })?;
+        let engine = Self {
+            lost,
+            obey,
+            finish,
+            context,
+            clock,
+        };
+        Ok((engine, manifest))
+    }
+
+    /// Runs whatever follows from an order. Returns the reply. Both are JSON.
+    pub fn obey(&self, order: &str) -> Result<String, Failure> {
+        self.clock.allow(TURN_TIME);
+        self.enter(|ctx| {
+            let (obey, finish) = (self.obey.clone(), self.finish.clone());
+            obey.restore(ctx)?.call::<_, ()>((order,))?;
+            drain(ctx, &self.clock)?;
+            self.note_lost(ctx)?;
+            finish.restore(ctx)?.call(())
+        })
+    }
+
+    /// Tells the author about errors that no code has handled.
+    fn note_lost(&self, ctx: &Ctx) -> rquickjs::Result<()> {
+        let lost = std::mem::take(&mut *self.lost.borrow_mut());
+        if !lost.is_empty() {
+            let note: Function = import(ctx, "kedge:live")?.get("noteLost")?;
+            for (_, reason) in lost {
+                note.call::<_, ()>((reason.restore(ctx)?,))?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn take_log(&self) -> Vec<String> {
+        let taken = self.enter(|ctx| {
+            let take: Function = import(ctx, "kedge:live")?.get("takeLog")?;
+            take.call(())
+        });
+        taken.unwrap_or_default()
+    }
+
+    pub fn test_names(&self) -> Result<Vec<String>, Failure> {
+        let names: String = self.call_tests("testNames", ())?;
+        Ok(serde_json::from_str(&names).unwrap_or_default())
+    }
+
+    /// Runs one test. `None` if it's fine. Each needs an engine that hasn't done anything else.
+    pub fn run_test(&self, name: &str) -> Result<Option<Thrown>, Failure> {
+        self.clock.allow(TEST_TIME);
+        let thrown: Option<String> = self.enter(|ctx| {
+            let run: Function = import(ctx, "kedge:tests")?.get("runTest")?;
+            let promise: Promise = run.call((name,))?;
+            drain(ctx, &self.clock)?;
+            match promise.state() {
+                PromiseState::Pending => {
+                    let message = "The test never comes to its end, because it waits for something \
+                                   that doesn't happen.";
+                    Err(rquickjs::Exception::throw_message(ctx, message))
+                }
+                _ => promise.finish(),
+            }
+        })?;
+        let read = |json: String| serde_json::from_str(&json).unwrap_or_default();
+        Ok(thrown.map(read).or(self.lost_errors()?))
+    }
+
+    /// The errors that nobody has handled until now, as one.
+    pub fn lost_errors(&self) -> Result<Option<Thrown>, Failure> {
+        let lost: Option<String> = self.enter(|ctx| {
+            self.note_lost(ctx)?;
+            let lost: Function = import(ctx, "kedge:tests")?.get("lostErrors")?;
+            lost.call(())
+        })?;
+        Ok(lost.map(|json| serde_json::from_str(&json).unwrap_or_default()))
+    }
+
+    /// Draws all panels once, with these states or with fresh ones.
+    pub fn draw_all(&self, saved: &[Saved]) -> Result<Vec<(String, Finish)>, Failure> {
+        self.clock.allow(TEST_TIME);
+        let saved = serde_json::to_string(saved).unwrap_or_default();
+        let drawn: String = self.call_tests("drawAll", (saved,))?;
+        let drawn: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_str(&drawn).unwrap_or_default();
+        let read = |(panel, tree)| Some((panel, serde_json::from_value(tree).ok()?));
+        Ok(drawn.into_iter().filter_map(read).collect())
+    }
+
+    fn call_tests<T, A>(&self, name: &str, arguments: A) -> Result<T, Failure>
+    where
+        T: for<'js> rquickjs::FromJs<'js>,
+        A: for<'js> IntoArgs<'js>,
+    {
+        self.enter(|ctx| {
+            let function: Function = import(ctx, "kedge:tests")?.get(name)?;
+            function.call(arguments)
+        })
+    }
+
+    fn enter<T>(
+        &self,
+        act: impl for<'js> FnOnce(&Ctx<'js>) -> rquickjs::Result<T>,
+    ) -> Result<T, Failure> {
+        enter(&self.context, &self.clock, act)
+    }
+}
+
+/// Runs something in the engine, and turns whatever goes wrong into a reason that the author can
+/// use.
+fn enter<T>(
+    context: &Context,
+    clock: &Clock,
+    act: impl for<'js> FnOnce(&Ctx<'js>) -> rquickjs::Result<T>,
+) -> Result<T, Failure> {
+    context.with(|ctx| act(&ctx).map_err(|error| failure(&ctx, clock, error)))
+}
+
+fn failure(ctx: &Ctx, clock: &Clock, error: Error) -> Failure {
+    let mut out_of_memory = matches!(error, Error::Allocation);
+    let mut stack = String::new();
+    let message = match CaughtError::from_error(ctx, error) {
+        CaughtError::Exception(exception) => {
+            let name: String = exception
+                .as_object()
+                .get("name")
+                .unwrap_or_else(|_| "Error".into());
+            let message = exception.message().unwrap_or_default();
+            stack = exception.stack().unwrap_or_default();
+            format!("{name}: {message}")
+        }
+        // There wasn't even enough left for the error itself.
+        CaughtError::Value(value) if value.is_null() => {
+            out_of_memory = true;
+            String::new()
+        }
+        other => other.to_string(),
+    };
+    let is_own = |line: &&str| line.contains("extension:");
+    let stack: Vec<&str> = stack.lines().filter(is_own).map(str::trim).collect();
+    let stack = stack.join("\n");
+    if clock.has_stopped.get() {
+        let message = format!(
+            "It ran for more than {} ms without a break. If that's not an endless loop, do less at \
+             once, for example by keeping results in the state.",
+            clock.allowed.get().as_millis()
+        );
+        return Failure {
+            kind: FailureKind::TooSlow,
+            message,
+            stack,
+        };
+    }
+    if out_of_memory || message.starts_with("InternalError: out of memory") {
+        return Failure {
+            kind: FailureKind::TooMuchMemory,
+            message: format!(
+                "It needs more memory than the {} MB it may have.",
+                MEMORY >> 20
+            ),
+            stack,
+        };
+    }
+    Failure {
+        kind: FailureKind::Threw,
+        message,
+        stack,
+    }
+}
+
+/// Lets everything run that was waiting for its turn. A promise that's still open after that waits
+/// for a later order.
+fn drain(ctx: &Ctx, clock: &Clock) -> rquickjs::Result<()> {
+    while let Err(error) = ctx.drain_jobs() {
+        let error = error.into_value(ctx)?;
+        if clock.has_stopped.get() {
+            return Err(ctx.throw(error));
+        }
+    }
+    Ok(())
+}
+
+/// What JavaScript has no way to do.
+fn install_native(ctx: &Ctx) -> rquickjs::Result<()> {
+    let native = Object::new(ctx.clone())?;
+    let to = Function::new(ctx.clone(), |text: String| BASE64_STANDARD.encode(text))?;
+    let from = Function::new(ctx.clone(), |text: String| {
+        let bytes = BASE64_STANDARD.decode(text).unwrap_or_default();
+        String::from_utf8_lossy(&bytes).into_owned()
+    })?;
+    native.set("toBase64", to)?;
+    native.set("fromBase64", from)?;
+    ctx.globals().set("kedgeNative", native)
+}
+
+fn import<'js>(ctx: &Ctx<'js>, name: &str) -> rquickjs::Result<Object<'js>> {
+    let import: Promise = Module::import(ctx, name)?;
+    import.finish()
+}
+
+const EXTENSION: &str = "extension";
+
+/// The only modules there are.
+struct BuiltIn;
+
+impl Resolver for BuiltIn {
+    fn resolve<'js>(
+        &mut self,
+        _: &Ctx<'js>,
+        base: &str,
+        name: &str,
+        _: Option<ImportAttributes<'js>>,
+    ) -> rquickjs::Result<String> {
+        let is_ours = base != EXTENSION;
+        if source(name).is_some() && (name == "kedge" || is_ours) {
+            return Ok(name.into());
+        }
+        let problem = "extensions can only import from \"kedge\"";
+        Err(Error::new_resolving_message(base, name, problem))
+    }
+}
+
+impl Loader for BuiltIn {
+    fn load<'js>(
+        &mut self,
+        ctx: &Ctx<'js>,
+        name: &str,
+        _: Option<ImportAttributes<'js>>,
+    ) -> rquickjs::Result<Module<'js>> {
+        let source = source(name).ok_or_else(|| Error::new_loading(name))?;
+        Module::declare(ctx.clone(), name, source)
+    }
+}
+
+fn source(module: &str) -> Option<&'static str> {
+    Some(match module {
+        "kedge" => include_str!("../js/kedge.js"),
+        "kedge:globals" => include_str!("../js/globals.js"),
+        "kedge:live" => include_str!("../js/live.js"),
+        "kedge:manifest" => include_str!("../js/manifest.js"),
+        "kedge:parts" => include_str!("../js/parts.js"),
+        "kedge:tests" => include_str!("../js/tests.js"),
+        _ => return None,
+    })
+}

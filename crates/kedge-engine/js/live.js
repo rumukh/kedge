@@ -1,0 +1,489 @@
+// Everything that a running extension has: its states, its panels, the work it's doing, and what it
+// wants from the host.
+//
+// The host gives an order, and then everything runs that can. After that, `finish` collects what has
+// followed from it. So nothing in here ever waits for the host. What does, such as `fetch`, is a
+// promise that a later order settles.
+
+import { Drawing, clean, show as asText } from "kedge:parts";
+
+const { parse, stringify } = JSON;
+
+/** In characters of JSON. Larger ones belong into a file. */
+const LARGEST_STATE = 1_000_000;
+/** For each order. */
+const MOST_LINES = 200;
+const LONGEST_LINE = 2_000;
+/** Without anyone asking for others, a list has these. */
+const FIRST_ROWS = 100;
+
+/** The name of the state for all sessions. A session can't be called like that. */
+const SHARED = null;
+
+let definition;
+/** By the ID of their session. */
+const states = new Map();
+/** The panels that the user sees. */
+const panels = new Map();
+/** The promises that wait for the host. */
+const waiting = new Map();
+let nextWish = 1;
+/** The work that has led to what's running at the moment. */
+let current;
+/** Answers wishes instead of the host. Only in tests. */
+let world;
+let isDrawing = false;
+
+let ended = [];
+let wishes = [];
+let log = [];
+let lost = [];
+/** An error after which nobody knows what's still right in here. */
+let fatal;
+
+export const extension = (made) => ({ ...made, kind: "extension" });
+
+/** Takes over what the file exports. */
+export function use(exported) {
+  if (exported?.kind !== "extension") {
+    throw new TypeError("The file has to end up with `export default extension({ ... })`.");
+  }
+  definition = exported;
+  return definition;
+}
+
+export const useWorld = (answer) => {
+  world = answer;
+};
+
+// --- Errors
+
+/** Where in the author's code something has happened. */
+export const placesIn = (stack) =>
+  String(stack ?? "")
+    .split("\n")
+    .filter((line) => line.includes("extension:"))
+    .map((line) => line.trim())
+    .join("\n");
+
+/** With no memory left at all, there isn't even an error, but only null. */
+const isOutOfMemory = (error) =>
+  error === null || (error?.name === "InternalError" && error.message.includes("out of memory"));
+
+/** An error as data. One that the author throws on purpose needs no name and no position. */
+export function describe(error) {
+  if (isOutOfMemory(error)) {
+    fatal = { error };
+    return { message: "It needs more memory than it may have.", stack: "" };
+  }
+  if (!(error instanceof Error)) return { message: `${asText(error)} was thrown.`, stack: "" };
+  const isPlain = error.name === "Error" && error.constructor === Error;
+  return {
+    message: clean(isPlain ? error.message : `${error.name}: ${error.message}`) || error.name,
+    stack: isPlain && !error.isFromKedge ? "" : placesIn(error.stack),
+  };
+}
+
+export function write(...values) {
+  if (log.length === MOST_LINES) log.push("(The rest is missing, because it's too much.)");
+  if (log.length > MOST_LINES) return;
+  const describeAll = (value) => {
+    if (!(value instanceof Error)) return asText(value);
+    return [describe(value).message, placesIn(value.stack)].filter(Boolean).join("\n");
+  };
+  log.push(clean(values.map(describeAll).join(" ")).slice(0, LONGEST_LINE));
+}
+
+// --- States
+
+const kindOf = (value) => (Array.isArray(value) ? "array" : typeof value);
+
+/**
+ * What was saved, as far as this version can use it. A field that's new, or that has become
+ * something else, starts with its first value. One that this version doesn't know stays, because
+ * the next one may want it again.
+ */
+function fit(first, saved) {
+  const state = { ...first, ...saved };
+  for (const [key, value] of Object.entries(first)) {
+    const isFine =
+      state[key] === null || value === null || kindOf(state[key]) === kindOf(value);
+    if (!isFine) state[key] = value;
+  }
+  return state;
+}
+
+function open({ session, state: saved, isForeign }) {
+  const name = session === SHARED ? "sharedState" : "sessionState";
+  // Handlers change it, so it has to be a copy.
+  const first = parse(stringify(definition[name] ?? {}));
+  if (saved === null || saved === undefined) {
+    states.set(session, { value: first, json: stringify(first) });
+    return;
+  }
+  const json = stringify(saved);
+  const box = { [name]: saved };
+  if (isForeign) definition.migrate?.(box);
+  states.set(session, { value: fit(first, box[name]), json });
+}
+
+/** The states that have changed, as pairs of a session and JSON. */
+function changedStates(problems) {
+  const changed = [];
+  for (const [session, state] of states) {
+    try {
+      const json = stringify(state.value);
+      if (json === state.json) continue;
+      if (json.length > LARGEST_STATE) {
+        throw new RangeError(
+          `The state has ${json.length} characters as JSON, and ${LARGEST_STATE} is the limit. ` +
+            `Nothing was changed.`,
+        );
+      }
+      state.json = json;
+      changed.push([session, json]);
+    } catch (error) {
+      // It goes on as if the last handler hadn't changed anything.
+      for (const key of Object.keys(state.value)) delete state.value[key];
+      Object.assign(state.value, parse(state.json));
+      problems.push(error);
+    }
+  }
+  return changed;
+}
+
+// --- Wishes
+
+/** `api.github.com` or `localhost:8080`. */
+function serverOf(url) {
+  const [, server, port] = /^https?:\/\/(?:[^/?#]*@)?([^/?#:]+)(?::(\d+))?/i.exec(url) ?? [];
+  if (!server) throw new TypeError(`An address starts with https:// or http://, not ${url}`);
+  return server.toLowerCase() + (port ? `:${port}` : "");
+}
+
+const isServer = (server, known) =>
+  known.startsWith("*.") ? server.endsWith(known.slice(1)) : server === known;
+
+/** Whether a path or a pattern starts in one of these folders. */
+const isIn = (path, [folder, { access }], isWrite) => {
+  if (isWrite && access !== "write") return false;
+  const isAbsolute = /^(?:[/\\~]|[a-z]:)/i.test(path);
+  return folder === "." ? !isAbsolute : path.replaceAll("\\", "/").startsWith(folder.replaceAll("\\", "/"));
+};
+
+/**
+ * Says what's missing in `needs`. The host checks it again, but tests run without a host, and
+ * that's when the author should hear about it.
+ */
+function checkNeeds(want) {
+  const { network = {}, secrets = {}, programs = {}, folders = {} } = definition?.needs ?? {};
+  const fail = (what, example) => {
+    throw new Error(`${what} Add ${example}, with a reason that the user reads.`);
+  };
+  const { program, path, pattern } = want;
+  if (want.want === "fetch") {
+    const server = serverOf(want.url);
+    if (!Object.keys(network).some((known) => isServer(server, known))) {
+      fail(`\`needs.network\` doesn't have ${server}.`, `{ ${stringify(server)}: "..." }`);
+    }
+    const texts = [want.url, want.body ?? "", ...Object.values(want.headers)].join("\n");
+    for (const [, name] of texts.matchAll(/\{\{secret:(.*?)\}\}/g)) {
+      const known = secrets[name];
+      if (!known) {
+        const example = `{ ${name}: { server: ${stringify(server)}, why: "..." } }`;
+        fail(`\`needs.secrets\` doesn't have ${name}.`, example);
+      }
+      if (!isServer(server, known.server)) {
+        throw new Error(`The secret ${name} is for ${known.server}, so ${server} can't get it.`);
+      }
+    }
+  } else if (want.want === "run" && !(program in programs)) {
+    fail(`\`needs.programs\` doesn't have ${program}.`, `{ ${stringify(program)}: "..." }`);
+  } else if (want.want === "writeFile" && !Object.entries(folders).some((it) => isIn(path, it, true))) {
+    fail(
+      `\`needs.folders\` has no folder where ${path} could be written.`,
+      `{ ".": { access: "write", why: "..." } } for the folder of the session`,
+    );
+  } else if (want.want === "readFile" || want.want === "findFiles") {
+    const all = [[".", { access: "read" }], ...Object.entries(folders)];
+    const where = path ?? pattern;
+    if (!all.some((it) => isIn(where, it, false))) {
+      const example = `{ "~/notes": { access: "read", why: "..." } } with the right folder`;
+      fail(`${where} isn't in the folder of the session, and not in \`needs.folders\`.`, example);
+    }
+  }
+}
+
+/** Asks the host for something that only it can do. */
+export function wish(want) {
+  if (isDrawing) {
+    throw new Error(
+      "`view` only says what the user sees. It runs again and again, so other things belong into a " +
+        "handler such as `onClick`, or into `refresh`.",
+    );
+  }
+  checkNeeds(want);
+  if (world) return Promise.resolve().then(() => world(want));
+  if (current === undefined) {
+    throw new Error("This only works in handlers, and not while the file is loaded.");
+  }
+  const id = nextWish++;
+  const work = current;
+  wishes.push({ id, work, want });
+  // Otherwise nobody could see where an error comes from.
+  const { stack } = new Error();
+  return new Promise((resolve, reject) => waiting.set(id, { resolve, reject, work, stack }));
+}
+
+/** The same for something that has no answer. */
+function tell(want) {
+  if (isDrawing || world || current === undefined) return void wish(want);
+  wishes.push({ id: nextWish++, work: current, want });
+}
+
+function answer({ wish, answer }) {
+  const waits = waiting.get(wish);
+  if (!waits) return;
+  waiting.delete(wish);
+  current = waits.work;
+  if (answer.failed === undefined) return waits.resolve(answer.done);
+  const error = new Error(answer.failed);
+  error.stack = waits.stack;
+  error.isFromKedge = true;
+  waits.reject(error);
+}
+
+export const sleep = async (milliseconds) => {
+  await wish({ want: "sleep", ms: Math.max(0, Math.round(Number(milliseconds) || 0)) });
+};
+/** The host recognises this and puts in the real one. */
+export const secret = (name) => `{{secret:${name}}}`;
+
+const sessionFor = ({ id, folder }) => ({
+  id,
+  folder,
+  readFile: async (path) => wish({ want: "readFile", path: String(path) }),
+  writeFile: async (path, text) => {
+    await wish({ want: "writeFile", path: String(path), text: clean(text) });
+  },
+  findFiles: async (pattern) => wish({ want: "findFiles", pattern: String(pattern) }),
+  run: async (program, args = [], { input, seconds } = {}) =>
+    wish({ want: "run", program: String(program), args: args.map(String), input, seconds }),
+});
+
+const prompt = (text) => tell({ want: "prompt", text: clean(text) });
+const progress = (text) => tell({ want: "progress", text: clean(text) });
+
+/** What every handler gets. */
+export function contextOf(session, more) {
+  return {
+    sessionState: states.get(session.id).value,
+    sharedState: states.get(SHARED).value,
+    session: sessionFor(session),
+    ...more,
+  };
+}
+
+// --- Panels
+
+const keyOf = (session, panel) => `${session}\n${panel}`;
+
+function show({ session, panel, rows }) {
+  const key = keyOf(session.id, panel);
+  const known = panels.get(key);
+  panels.set(key, { handlers: new Map(), ...known, session, panel, rows, isOld: true });
+}
+
+/** Describes a panel anew. Its handlers belong to what the user sees then. */
+export function draw({ session, panel, rows }) {
+  const wanted = rows
+    ? (id) => rows[id] ?? Array.from({ length: FIRST_ROWS }, (_, index) => index)
+    : undefined;
+  const handlers = new Map();
+  isDrawing = true;
+  try {
+    const part = definition.panels[panel].view(contextOf(session, { prompt }));
+    const tree = new Drawing(handlers, wanted).draw(part);
+    if (!tree) throw new TypeError("`view` has to return something to draw.");
+    return { tree, handlers };
+  } finally {
+    isDrawing = false;
+  }
+}
+
+/** The same for something that never changes and has no handlers. */
+export function drawOnce(part) {
+  return part === undefined || part === null ? undefined : new Drawing().draw(part);
+}
+
+/** The panels that look different now, as pairs of a panel and JSON. */
+function changedPanels(changed) {
+  const isAffected = ({ session, isOld }) =>
+    isOld || changed.some(([id]) => id === SHARED || id === session.id);
+  const drawn = [];
+  for (const panel of panels.values()) {
+    if (!isAffected(panel)) continue;
+    let result;
+    try {
+      const { tree, handlers } = draw(panel);
+      panel.handlers = handlers;
+      result = { done: tree };
+    } catch (error) {
+      result = { threw: describe(error) };
+    }
+    const json = stringify(result);
+    if (json !== panel.json || panel.isOld) drawn.push([panel, json]);
+    panel.json = json;
+    panel.isOld = false;
+  }
+  return drawn;
+}
+
+// --- Work
+
+/** What a tool returns, as data. */
+export function outcomeOf(result) {
+  if (typeof result === "string") return { text: clean(result) };
+  if (typeof result?.text !== "string") {
+    throw new TypeError(
+      `The tool has returned ${asText(result)?.slice(0, 200)}. The agent needs a text, or ` +
+        `{ text, view }.`,
+    );
+  }
+  return { text: clean(result.text), view: drawOnce(result.view) };
+}
+
+const textOrNothing = (value) => {
+  if (value === undefined || value === null || value === "") return null;
+  if (typeof value !== "string") throw new TypeError(`This has to be a text: ${asText(value)}`);
+  return clean(value);
+};
+
+function verdictOf(value) {
+  if (value === undefined || value === null) return null;
+  const { deny, ask } = value;
+  if (typeof (deny ?? ask) === "string") return deny === undefined ? { ask } : { deny };
+  throw new TypeError(`A hook has to return { deny } or { ask } with a text, not ${asText(value)}`);
+}
+
+/** What each kind of work runs, and what it makes of the result. */
+const tasks = {
+  tool: {
+    run: ({ name, input }, session) =>
+      definition.tools[name].run(input, contextOf(session, { progress })),
+    read: outcomeOf,
+  },
+  confirm: {
+    run: ({ name, input }, session) => definition.tools[name].confirm?.(input, contextOf(session)),
+    read: textOrNothing,
+  },
+  command: {
+    run: ({ name, text }, session) =>
+      definition.commands[name].run(text, contextOf(session, { prompt })),
+    read: textOrNothing,
+  },
+  hook: {
+    run: ({ name, event }, session) => definition.hooks?.[name]?.(event, contextOf(session)),
+    read: (value, { name }) => (name === "beforeCall" ? verdictOf(value) : textOrNothing(value)),
+  },
+  event: {
+    run({ panel, event }, session) {
+      const handlers = panels.get(keyOf(session.id, panel))?.handlers;
+      const [[name, details]] = Object.entries(event);
+      const part = handlers?.get(details.id);
+      if (part && !part.disabled) return part[name]?.(details.value ?? details.key);
+    },
+    read: () => null,
+  },
+  refresh: {
+    run: ({ panel }, session) => definition.panels[panel].refresh?.run(contextOf(session)),
+    read(_, { panel }, session) {
+      // It may show the time or something else that isn't in the state.
+      const shown = panels.get(keyOf(session.id, panel));
+      if (shown) shown.isOld = true;
+      return null;
+    },
+  },
+  render: {
+    run: ({ language, code }) => definition.renderers[language]?.(code),
+    read: (part) => drawOnce(part) ?? null,
+  },
+};
+
+function start({ work, session, task }) {
+  current = work;
+  const { run, read } = tasks[task.task];
+  const done = (value) => ended.push({ work, result: { done: read(value, task, session) ?? null } });
+  const threw = (error) => ended.push({ work, result: { threw: describe(error) } });
+  try {
+    const value = run(task, session);
+    if (typeof value?.then !== "function") return done(value);
+    Promise.resolve(value).then(done).catch(threw);
+  } catch (error) {
+    threw(error);
+  }
+}
+
+const orders = {
+  open,
+  close: ({ session }) => states.delete(session),
+  start,
+  answer,
+  show,
+  hide: ({ session, panel }) => panels.delete(keyOf(session, panel)),
+};
+
+export function obey(json) {
+  const order = parse(json);
+  current = undefined;
+  orders[order.order](order);
+}
+
+/** Checks the states after a handler has run. Only for tests. */
+export function settleStates() {
+  const problems = [];
+  changedStates(problems);
+  if (problems.length > 0) throw problems[0];
+}
+
+/** Everything that has followed from the last order, as JSON. */
+export function finish() {
+  if (fatal) throw fatal.error;
+  // The author has to know about them.
+  for (const error of takeLost()) write("Nobody has handled an error:", error);
+  const problems = [];
+  const changed = changedStates(problems);
+  for (const problem of problems) {
+    write(problem);
+    // Whoever waits for it would think that it's saved.
+    for (const work of ended) work.result = { threw: describe(problem) };
+  }
+  const drawn = changedPanels(changed);
+  if (fatal) throw fatal.error;
+  const fields = [
+    `"states":[${changed.map(([session, json]) => `{"session":${stringify(session)},"state":${json}}`)}]`,
+    `"panels":[${drawn.map(([{ session, panel }, json]) => `{"session":${stringify(session.id)},"panel":${stringify(panel)},"tree":${json}}`)}]`,
+    `"ended":${stringify(ended)}`,
+    `"wishes":${stringify(wishes)}`,
+    `"log":${stringify(log)}`,
+  ];
+  ended = [];
+  wishes = [];
+  log = [];
+  return `{${fields.join(",")}}`;
+}
+
+/** An error that no code has caught. */
+export const noteLost = (error) => void lost.push(error);
+
+export const takeLost = () => {
+  const errors = lost;
+  lost = [];
+  return errors;
+};
+
+export const takeLog = () => {
+  const lines = log;
+  log = [];
+  return lines;
+};

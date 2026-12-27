@@ -77,7 +77,10 @@ declare module "kedge" {
     writeFile(path: string, text: string): Promise<void>;
     /** The files that fit a pattern such as `src/*.rs`. `**` stands for any folders. Leaves out what Git ignores. */
     findFiles(pattern: string): Promise<string[]>;
-    /** Runs a program, without a shell. Needs `needs.programs`. Look at the exit code yourself. */
+    /**
+     * Runs a program, without a shell. Needs `needs.programs`. Look at the exit code yourself. After
+     * `seconds` it's stopped, and this fails. That's 60 if you leave it out, and 600 at most.
+     */
     run(
       program: string,
       args?: readonly string[],
@@ -114,7 +117,7 @@ declare module "kedge" {
   }
 
   /**
-   * Stands for a secret in a header of `fetch`, such as `Bearer ${secret("GITHUB_TOKEN")}`. Kedge
+   * Stands for a secret in `fetch`, such as `Bearer ${secret("GITHUB_TOKEN")}` in a header. Kedge
    * puts in the real one when the request leaves. The extension never gets to see it.
    */
   export function secret(name: string): string;
@@ -155,7 +158,10 @@ declare module "kedge" {
   export interface Command<Context> {
     /** Such as `Remove what's done`. */
     title: string;
-    /** Such as `ctrl-alt-t`. On a Mac, `ctrl` is the command key. The user can choose another one. */
+    /**
+     * Such as `ctrl-shift-t` or `alt-t`. On a Mac, `ctrl` is the command key. Don't use `ctrl` with
+     * `alt`: on many keyboards, that types a character. Without effect if the key is already taken.
+     */
     key?: string;
     /** What the user is asked first. For everything that can't be undone. */
     confirm?: string;
@@ -240,7 +246,7 @@ declare module "kedge" {
   export function code(value: string, options?: { language?: string }): Node;
   /** What has changed from one text to the other. */
   export function diff(before: string, after: string, options?: { path?: string }): Node;
-  /** Opens in the browser. */
+  /** Opens in the browser. The user also sees the address if the label doesn't say it. */
   export function link(label: string, url: string): Node;
   export function image(options: {
     /** In Base64. */
@@ -349,8 +355,10 @@ declare module "kedge" {
     /** What's missing comes from Kedge's own theme. */
     colors: {
       background?: Hex;
-      /** Behind code, fields and everything else that stands out. */
+      /** What lies on top of it, such as menus and cards. */
       surface?: Hex;
+      /** Behind the list of sessions. */
+      sidebar?: Hex;
       border?: Hex;
       text?: Hex;
       /** Less important text. */
@@ -383,7 +391,7 @@ declare module "kedge" {
   export interface Test<SessionState, SharedState, Tools> {
     sessionState: SessionState;
     sharedState: SharedState;
-    /** Calls a tool the way an agent does. Returns what the agent gets. */
+    /** Calls a tool the way an agent does. Returns what the agent gets, or fails like the tool. */
     call<Name extends keyof Tools>(tool: Name, args: Arguments<Tools[Name]>): Promise<string>;
     /** Returns what the user sees. */
     command(name: string, text?: string): Promise<string | undefined>;
@@ -431,6 +439,8 @@ declare module "kedge" {
   export function assert(condition: unknown, message?: string): asserts condition;
   /** Also compares what's in objects and arrays. */
   export function assertEqual<T>(actual: T, expected: T, message?: string): void;
+  /** Wants an error with this in its message: `await assertThrows(() => call("add", {}), "text")`. */
+  export function assertThrows(action: () => unknown, part?: string): Promise<void>;
 
   export function sleep(milliseconds: number): Promise<void>;
 

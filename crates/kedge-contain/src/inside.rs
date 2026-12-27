@@ -1,0 +1,64 @@
+//! For the program on the inside: ends quickly and says why.
+//!
+//! On Windows, a program that aborts is held by Windows Error Reporting for up to 20 seconds while
+//! it writes a crash report. Meanwhile, the host couldn't tell a crash from slow work.
+#![allow(unsafe_code)]
+
+use std::alloc::{GlobalAlloc, Layout, System};
+
+use crate::platform;
+
+/// The process ran out of memory.
+pub const OUT_OF_MEMORY: i32 = 86;
+/// Kedge's own code in the process panicked.
+pub const PANICKED: i32 = 87;
+
+/// Has to be the first thing that the program does.
+pub fn settle_in() {
+    platform::settle_in();
+    std::panic::set_hook(Box::new(|_| platform::exit_now(PANICKED)));
+}
+
+/// Call this once every thread that the program needs is running. From then on, it can't start
+/// another program.
+pub fn start_nothing_more() {
+    platform::start_nothing_more();
+}
+
+/// Ends the process when memory runs out, where the usual allocator would abort it.
+/// Set it as the program's `#[global_allocator]`.
+#[derive(Debug)]
+pub struct Allocator;
+
+impl Allocator {
+    fn check(memory: *mut u8) -> *mut u8 {
+        if memory.is_null() {
+            platform::exit_now(OUT_OF_MEMORY);
+        }
+        memory
+    }
+}
+
+// SAFETY: Every call goes to the system's allocator unchanged. The only addition is that a failed
+// allocation ends the process instead of returning.
+unsafe impl GlobalAlloc for Allocator {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        // SAFETY: The caller keeps the same promises that the system's allocator asks for.
+        Self::check(unsafe { System.alloc(layout) })
+    }
+
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        // SAFETY: As in `alloc`.
+        Self::check(unsafe { System.alloc_zeroed(layout) })
+    }
+
+    unsafe fn realloc(&self, memory: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+        // SAFETY: As in `alloc`.
+        Self::check(unsafe { System.realloc(memory, layout, size) })
+    }
+
+    unsafe fn dealloc(&self, memory: *mut u8, layout: Layout) {
+        // SAFETY: As in `alloc`.
+        unsafe { System.dealloc(memory, layout) }
+    }
+}
