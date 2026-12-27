@@ -683,8 +683,10 @@ async fn the_choice_of_a_long_context_comes_from_copilot() {
     rig.kill_host();
     rig.start_host();
     let mut client = rig.client().await;
+    // After this, the host has looked at Copilot's sessions again.
     client.import(true).await;
-    assert_eq!(next(&client).as_deref(), Some(DEFAULT_CONTEXT));
+    let choice = client.until("the choice for new sessions", next).await;
+    assert_eq!(choice, DEFAULT_CONTEXT);
     let new = client.new_session(&rig).await;
     assert_eq!(client.context(&new).as_deref(), Some(DEFAULT_CONTEXT));
 }
