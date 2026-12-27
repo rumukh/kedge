@@ -12,7 +12,7 @@ pub fn duration(millis: i64) -> String {
             0 => format!("{seconds} s"),
             tenths => format!("{seconds}.{tenths} s"),
         },
-        0..60 => format!("{seconds} s"),
+        10..60 => format!("{seconds} s"),
         60..3_600 => match seconds % 60 {
             0 => format!("{} min", seconds / 60),
             rest => format!("{} min {rest} s", seconds / 60),

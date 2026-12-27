@@ -186,6 +186,14 @@ impl Rich {
         })
     }
 
+    /// What comes before the text in the source, such as the mark of a list item.
+    pub fn lead(&self) -> &str {
+        let text = self.pieces.first().map_or(0, |piece| piece.source.start);
+        let marks = self.marks.first().filter(|marks| marks.shown.start == 0);
+        let start = marks.map_or(text, |marks| marks.before.start.min(text));
+        &self.source[..start]
+    }
+
     /// What this part of the text is worth on its own: just its text, or Markdown if there's
     /// something in it that text can't express.
     pub fn copy(&self, range: Range<usize>) -> String {
@@ -344,7 +352,8 @@ pub struct Writer {
 }
 
 impl Writer {
-    pub fn len(&self) -> usize {
+    /// Where the next text will be shown.
+    pub fn end(&self) -> usize {
         self.rich.text.len()
     }
 
@@ -357,13 +366,13 @@ impl Writer {
         if text.is_empty() {
             return;
         }
-        let start = self.len();
+        let start = self.end();
         if text.contains('\t') {
             self.rich.text.push_str(&text.replace('\t', " "));
         } else {
             self.rich.text.push_str(text);
         }
-        let shown = start..self.len();
+        let shown = start..self.end();
         if style != Style::default() {
             match self.rich.styles.last_mut() {
                 Some((last, same)) if last.end == start && *same == style => last.end = shown.end,
@@ -385,7 +394,7 @@ impl Writer {
 
     /// From here on, the text has another style. In the source, it starts with these marks.
     pub fn open(&mut self, marks: Range<usize>, change: impl FnOnce(&mut Style)) {
-        let at = self.len();
+        let at = self.end();
         self.open.push((self.rich.marks.len(), self.style));
         self.rich.marks.push(Marks {
             shown: at..at,
@@ -397,7 +406,7 @@ impl Writer {
 
     /// Ends what was opened last. Returns the text in it.
     pub fn close(&mut self, marks: Range<usize>) -> Range<usize> {
-        let end = self.len();
+        let end = self.end();
         let Some((index, style)) = self.open.pop() else {
             return end..end;
         };

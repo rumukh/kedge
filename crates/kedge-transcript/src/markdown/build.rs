@@ -371,7 +371,7 @@ impl Builder<'_> {
     }
 
     fn remember_link(&mut self, address: &str, title: &str) {
-        let start = self.writer(self.covered).len();
+        let start = self.writer(self.covered).end();
         self.links.push(OpenLink {
             start,
             address: written(address).into_owned(),
@@ -391,7 +391,7 @@ impl Builder<'_> {
             title,
         } = link;
         let writer = self.writer(range.start);
-        let end = writer.len();
+        let end = writer.end();
         match link::target(&address) {
             _ if is_unfinished => {}
             Some(target) => {
@@ -401,7 +401,7 @@ impl Builder<'_> {
                 } else if let Some(real) = link::surprise(text, &target) {
                     writer.add(&format!(" ({real})"));
                 }
-                let shown = start..writer.len();
+                let shown = start..writer.end();
                 writer.link(Link {
                     shown,
                     target,
