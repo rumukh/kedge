@@ -23,6 +23,12 @@ pub const NO_KEYRING: &str = "KEDGE_TEST_NO_KEYRING";
 /// With this variable, another program has already signed in.
 pub const OTHER_SIGN_IN: &str = "KEDGE_TEST_OTHER_SIGN_IN";
 
+/// The folder of GitHub Copilot's own programs. Without this variable, there's none.
+pub const COPILOT: &str = "KEDGE_TEST_COPILOT";
+
+/// After how many milliseconds the host closes a session that nobody needs.
+pub const LINGER: &str = "KEDGE_TEST_LINGER";
+
 /// With this variable, there are no models before somebody has signed in.
 pub const SIGN_IN_FIRST: &str = "KEDGE_TEST_SIGN_IN_FIRST";
 

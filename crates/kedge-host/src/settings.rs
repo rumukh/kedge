@@ -19,12 +19,24 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 const LONGEST_BUSY: Duration = Duration::from_secs(5);
 
 /// Changed only by the user, and read when the host starts.
-#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(default)]
 pub struct Settings {
     /// The port of the WebSocket for other AHP clients. Without it, there's none.
     pub websocket_port: Option<u16>,
+    /// Whether the sessions of other programs are imported before anyone needs them. If not, they're
+    /// still in the list, but Kedge only gets a copy of those that the user opens.
+    pub import_in_background: bool,
     // `administrator` is there as well, but `Place::check` reads it before there's a log.
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            websocket_port: None,
+            import_in_background: true,
+        }
+    }
 }
 
 impl Settings {
@@ -47,6 +59,9 @@ pub struct Memory {
     /// The last known models, so that everything works at once after a start, even offline.
     #[serde(with = "models")]
     pub models: Vec<ModelInfo>,
+    /// Whether everything that other programs had was imported once. Since then, hardly anything is
+    /// missing in the store.
+    pub has_imported: bool,
 }
 
 pub struct Remembered {
@@ -108,6 +123,23 @@ impl Remembered {
             *self.lock() = changed;
         }
         Ok(())
+    }
+
+    /// Whether there's still a model with this name. `None` if nobody knows any models yet.
+    pub fn has_model(&self, id: &str) -> Option<bool> {
+        let memory = self.lock();
+        let mut models = memory.models.iter();
+        (!memory.models.is_empty()).then(|| models.any(|info| info.id == id))
+    }
+
+    /// The same choice with what the model can do now. `None` if there's no such model.
+    pub fn choose_again(&self, choice: &ModelChoice) -> Option<ModelChoice> {
+        let memory = self.lock();
+        let mut models = memory.models.iter();
+        let info = models.find(|info| info.id == choice.model)?;
+        let effort = choice.effort.clone();
+        let effort = effort.filter(|effort| info.efforts.contains(effort));
+        Some(ModelChoice::new(info, effort))
     }
 
     /// Whether the user trusts this folder or one above it. It has to be written like the ones
@@ -272,6 +304,7 @@ mod tests {
         fs::write(&path, "\u{feff}{ \"websocket_port\": 4242 }").unwrap();
         let settings = Settings::read(folder.path()).unwrap();
         assert_eq!(settings.websocket_port, Some(4242));
+        assert!(settings.import_in_background);
 
         fs::write(&path, "{ websocket_port }").unwrap();
         assert!(Settings::read(folder.path()).is_err());

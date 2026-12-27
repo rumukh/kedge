@@ -2,6 +2,8 @@
 
 use serde_json::Value;
 
+use crate::copilot::plain;
+
 /// The longest title, in characters.
 const LONGEST: usize = 120;
 
@@ -123,6 +125,7 @@ fn first_line(text: &str) -> String {
 
 /// Relative to the folder if it's in there.
 fn short(path: &str, folder: &str) -> String {
+    let path = plain(path);
     let is_separator = |c| c == '/' || c == '\\';
     let folder = folder.trim_end_matches(is_separator);
     // Windows doesn't distinguish between large and small letters, and Copilot doesn't either.
@@ -134,7 +137,7 @@ fn short(path: &str, folder: &str) -> String {
         true => path[folder.len()..]
             .trim_start_matches(is_separator)
             .to_owned(),
-        false => path.to_owned(),
+        false => path,
     }
 }
 
@@ -160,6 +163,11 @@ mod tests {
                 "view",
                 json!({"path": r"c:\Work\app\src\main.rs"}),
                 r"Read src\main.rs",
+            ),
+            (
+                "view",
+                json!({"path": r"\\?\C:\work\app\a.rs"}),
+                "Read a.rs",
             ),
             (
                 "view",

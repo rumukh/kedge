@@ -38,7 +38,7 @@ const MOST_IMAGES: usize = 8;
 const MOST_IMAGE_BYTES: u64 = 10_000_000;
 /// The most bytes of a note that isn't recent.
 const LONGEST_OLD_NOTE: usize = 500;
-/// How many tokens the introduction has, without the summary.
+/// How many tokens the introduction has, without the summary and the files.
 const INTRODUCTION: u64 = 300;
 
 /// Puts together the stretch with which an agent can go on. It takes the records of the
@@ -53,6 +53,8 @@ pub struct Adoption<'a> {
     most_prompts: u64,
     /// See [`Adoption::with_summary`].
     summary: Option<String>,
+    /// See [`Adoption::with_files`].
+    files: String,
 
     /// The newest first.
     pieces: Vec<Piece>,
@@ -99,6 +101,7 @@ impl<'a> Adoption<'a> {
             most_recent: limit / 10 * 3,
             most_prompts: limit / 10,
             summary: None,
+            files: String::new(),
             pieces: Vec::new(),
             size: INTRODUCTION,
             steps: 0,
@@ -121,6 +124,14 @@ impl<'a> Adoption<'a> {
         let summary = shorten(summary.trim(), longest);
         self.size += message_tokens(&Message::User(words::note(summary.as_str())));
         self.summary = Some(summary);
+        self
+    }
+
+    /// The other program keeps files with these names in this folder, and they belong to the
+    /// conversation. The agent only learns where they are.
+    pub fn with_files(mut self, folder: &str, names: &[&str]) -> Self {
+        self.files = words::adopted_files(&self.from, folder, names);
+        self.size += message_tokens(&Message::User(words::note(self.files.as_str())));
         self
     }
 
@@ -154,7 +165,8 @@ impl<'a> Adoption<'a> {
                     let text = words::adopted_failure(&failure.message);
                     self.push(Message::User(words::note(text)));
                 }
-                TurnEnd::Completed | TurnEnd::Steered | TurnEnd::Refused => {}
+                // If it's unfinished, there's a note that says why.
+                TurnEnd::Completed | TurnEnd::Steered | TurnEnd::Refused | TurnEnd::Unfinished => {}
             },
             _ => {}
         }
@@ -180,7 +192,8 @@ impl<'a> Adoption<'a> {
         let mut history = prompts(&self.prompts, self.most_prompts);
         let summary = self.summary.as_deref();
         let is_cut = self.is_cut;
-        let about = words::adopted(&self.from, summary, is_cut, !history.is_empty());
+        let has_prompts = !history.is_empty();
+        let about = words::adopted(&self.from, summary, is_cut, has_prompts, &self.files);
         let summary_at = summary.map(|_| history.len());
         history.push(Arc::new(Message::User(words::note(about))));
 
@@ -316,8 +329,13 @@ fn describe(call: &ToolCall, title: &str, parts: &[Part], ended: Option<&CallEnd
         };
     }
     let output = shorten(output.trim_end(), LONGEST_OUTPUT);
-    let is_error = ended.is_none_or(|ended| ended.is_error);
-    words::adopted_call(title, &call.name, &arguments, &output, is_error)
+    let has_failed = match ended {
+        // It has no result, and what's there instead says why.
+        Some(ended) if ended.end == CallEnd::Unfinished => None,
+        Some(ended) => Some(ended.is_error),
+        None => Some(true),
+    };
+    words::adopted_call(title, &call.name, &arguments, &output, has_failed)
 }
 
 fn is_failure(ended: &CallEnded) -> bool {

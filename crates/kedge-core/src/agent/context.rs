@@ -67,6 +67,14 @@ pub(super) fn plan(state: &State, setup: &Setup) -> Plan {
     Plan::Ask
 }
 
+/// Everything that's there, but with the current system prompt. The tools start over.
+pub(super) fn renewed(state: &State, setup: &Setup) -> Stretch {
+    let material = accepted(state);
+    let mut stretch = stretch(state, setup, StretchReason::NewTools, material, None);
+    stretch.carried.tool_states.clear();
+    stretch
+}
+
 /// What a fresh stretch is made of.
 struct Material {
     history: Vec<Arc<Message>>,

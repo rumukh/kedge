@@ -14,7 +14,11 @@ use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system}
 use serde_json::json;
 use vt100::Parser;
 
-use crate::rig::{CLI, Proxy, Rig, wait_until};
+use crate::{
+    copilot::Copilot,
+    imports::{ONLY_WHEN_OPENED, new_log, write_a_lot},
+    rig::{CLI, PATIENCE, Proxy, Rig, wait_until},
+};
 
 const UP: &str = "\x1b[A";
 const CTRL_C: &str = "\x03";
@@ -133,7 +137,7 @@ impl Terminal {
                 return;
             }
             assert!(
-                start.elapsed().as_secs() < 30,
+                start.elapsed() < PATIENCE,
                 "expected {expected:#?} at the end of\n{}\n\n{}",
                 lines.join("\n"),
                 self.raw.lock().unwrap()
@@ -294,6 +298,48 @@ fn enter_never_stops_what_the_agent_says() {
     let lines = terminal.everything().into_iter();
     let lines: Vec<String> = lines.filter(|line| line.starts_with("Line ")).collect();
     assert_eq!(lines, said);
+    terminal.press("/quit\r");
+    assert_eq!(terminal.wait_for_end(), 0);
+}
+
+/// The end of a large session is there at once, and nothing on the screen comes again with the rest.
+#[test]
+fn a_session_of_copilot_is_shown_before_all_of_it_is_there() {
+    let copilot = Copilot::new();
+    let rig = Rig::with_copilot(copilot.home());
+    rig.set(&json!({ ONLY_WHEN_OPENED: false }));
+    let mut log = new_log(&copilot, &rig, 1);
+    write_a_lot(&mut log);
+    for name in ["One", "Two", "Three"] {
+        log.prompt(name);
+        log.reply(&format!("{name} is done."));
+    }
+    // It's missing, but nobody knows that yet.
+    std::fs::write(log.folder.join("workspace.yaml"), "name: Old").unwrap();
+    let mut terminal = Terminal::start(&rig, &["open", "Old"]);
+    terminal.ends_with(&[
+        "> Three",
+        "Three is done.",
+        "Importing this session from Copilot.",
+        "/help shows what you can do.",
+        ">",
+    ]);
+    // It waits until the agent has everything that came before.
+    terminal.press("Go on\r");
+    terminal.ends_with(&[
+        "All of it is here now.",
+        "! Its folder doesn't exist any more. /move chooses another one.",
+        "> Go on",
+        "From here on, the agent has other tools.",
+        "Deterministic echo: Go on",
+        ">",
+    ]);
+    let lines = terminal.everything();
+    let count = |text: &str| lines.iter().filter(|line| *line == text).count();
+    let shown = ["> One", "Two is done.", "> Three", "Three is done."].map(count);
+    assert_eq!(shown, [1; 4], "{lines:#?}");
+    terminal.press("/more\r");
+    terminal.ends_with(&["Old answer 19", "Up to here, that was older.", ">"]);
     terminal.press("/quit\r");
     assert_eq!(terminal.wait_for_end(), 0);
 }

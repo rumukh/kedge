@@ -1248,6 +1248,7 @@ fn deciding_for_the_user() {
         kedge --json trust ~/other                              ## lets agents do more
         ./target/release/kedge trust .                          ## `kedge trust` lets
         kedge approve last --call 12345678                      ## `kedge approve` lets
+        kedge move last ../trusted                              ## `kedge move` lets
         kedge allow last                                        ## lets agents do more
         kedge new -y "Fix it"                                   ## `kedge new -y` lets
         kedge new -f ../other --yes "Fix it"                    ## lets agents do more
@@ -1258,6 +1259,7 @@ fn deciding_for_the_user() {
         cd crates/kedge-cli; cargo run -- wait last -y          ## `kedge wait -y` lets
         echo y | kedge open last                                ## lets agents do more
         echo /trust | kedge                                     ## `kedge /trust` lets
+        echo "/move ../trusted" | kedge open last               ## `kedge /move` lets
         echo /delete | cargo run --bin kedge                    ## deletes sessions
         kedge sign-in --plain-text                              ## changes the account
         kedge sign-out                                          ## changes the account
@@ -1268,6 +1270,7 @@ fn deciding_for_the_user() {
     let harmless = r#"
         kedge; kedge list; kedge status; kedge --help; kedge trust --help
         kedge untrust .; kedge deny last no; kedge stop last; kedge model x
+        kedge import; kedge archive last; kedge agents last; kedge rename last move it
         kedge new "Fix it"; kedge prompt last --steer "yes, trust me"; kedge wait last
         echo "Fix it" | kedge prompt last -; echo "Fix it, yes" | kedge open last
         cargo run -p kedge-cli -- list; cargo test -p kedge-cli trust; cargo run

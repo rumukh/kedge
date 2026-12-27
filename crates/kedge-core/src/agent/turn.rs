@@ -242,6 +242,8 @@ impl Turn {
             }
             Record::RequestFailed { usage, .. } => self.head.usage += usage.unwrap_or_default(),
             Record::Noted { message, why, .. } => self.items.push(Item::Note { message, why }),
+            // Between two turns, it's about the next one.
+            Record::StretchStarted(_) if self.head.ended.is_some() => {}
             Record::StretchStarted(stretch) => {
                 if let Some(usage) = &stretch.summary {
                     self.head.usage += *usage;

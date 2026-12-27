@@ -12,9 +12,10 @@
 use std::{
     io,
     path::{Path, PathBuf},
+    time::{Duration, Instant},
 };
 
-use memchr::{memchr, memrchr};
+use memchr::{memchr, memmem, memrchr};
 use serde::{Deserialize, Serialize, de::IgnoredAny};
 use sha2::{Digest, Sha256};
 
@@ -294,6 +295,24 @@ impl Lines {
     }
 }
 
+/// The line that starts here, unless it's very long.
+fn read_line(file: &Path, start: u64) -> io::Result<Option<Vec<u8>>> {
+    const FIRST: usize = 64 * 1024;
+    const MOST: usize = 16 * 1024 * 1024;
+    let mut line = vec![0; FIRST];
+    loop {
+        let (read, _) = read_at(file, start, &mut line)?;
+        if let Some(end) = memchr(b'\n', &line[..read]) {
+            line.truncate(end);
+            return Ok(Some(line));
+        }
+        if read < line.len() || line.len() >= MOST {
+            return Ok(None);
+        }
+        line.resize(line.len() * 4, 0);
+    }
+}
+
 fn lines_of(text: &[u8]) -> impl Iterator<Item = &[u8]> {
     let mut rest = text;
     let lines = std::iter::from_fn(move || {
@@ -304,6 +323,12 @@ fn lines_of(text: &[u8]) -> impl Iterator<Item = &[u8]> {
         (!line.is_empty() || !rest.is_empty()).then_some(line)
     });
     lines.filter(|line| !line.trim_ascii().is_empty())
+}
+
+/// A line somewhere in a journal.
+pub(crate) struct Place {
+    offset: u64,
+    pub line: Vec<u8>,
 }
 
 /// The newest part of a journal, to look at the end first.
@@ -352,6 +377,65 @@ impl Tail {
         self.text = text;
         self.offset = offset;
         Ok(())
+    }
+
+    /// Looks through what comes before all of this, without keeping it: for the newest line that
+    /// has one of these starts and fits. `None` if there's none, or if it takes until after this
+    /// time.
+    ///
+    /// If `below` is an earlier find, this only looks further up.
+    pub fn find_before(
+        &self,
+        below: Option<&Place>,
+        starts: &[&str],
+        fits: impl Fn(&[u8]) -> bool,
+        until: Instant,
+    ) -> Result<Option<Place>, JournalError> {
+        let after_break: Vec<String> = starts.iter().map(|it| format!("\n{it}")).collect();
+        let finders: Vec<_> = after_break.iter().map(memmem::FinderRev::new).collect();
+        let longest = after_break.iter().map(String::len).max().unwrap_or(1);
+        let mut text = vec![0; PIECE + longest];
+        let mut end = below.map_or(self.offset, |below| below.offset);
+        let find = |offset: u64, end: u64| -> io::Result<Option<Place>> {
+            let line = read_line(&self.file, offset)?;
+            let line = line.filter(|line| offset < end && fits(line));
+            Ok(line.map(|line| Place { offset, line }))
+        };
+        while end > 0 && Instant::now() < until {
+            let offset = end.saturating_sub(PIECE as u64);
+            // A little more, because half of it could be in what was read before.
+            let size = (end - offset) as usize + longest - 1;
+            let (read, _) = read_at(&self.file, offset, &mut text[..size])?;
+            let mut rest = &text[..read];
+            while let Some(found) = finders.iter().filter_map(|it| it.rfind(rest)).max() {
+                if let Some(place) = find(offset + found as u64 + 1, end)? {
+                    return Ok(Some(place));
+                }
+                rest = &rest[..found];
+            }
+            // There's no line break before the first line.
+            let is_it = |start: &&str| text[..read].starts_with(start.as_bytes());
+            if offset == 0 && starts.iter().any(is_it) {
+                return Ok(find(0, end)?);
+            }
+            end = offset;
+        }
+        Ok(None)
+    }
+
+    /// The same, but only right at the start of the file. That takes no time.
+    pub fn find_at_start(
+        &self,
+        starts: &[&str],
+        fits: impl Fn(&[u8]) -> bool,
+    ) -> Result<Option<Place>, JournalError> {
+        const START: u64 = 64 * 1024;
+        let below = Place {
+            offset: self.offset.min(START),
+            line: Vec::new(),
+        };
+        let until = Instant::now() + Duration::from_secs(1);
+        self.find_before(Some(&below), starts, fits, until)
     }
 
     /// All complete lines, the newest first, with the place where each starts.

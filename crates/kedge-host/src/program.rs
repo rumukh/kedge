@@ -13,7 +13,7 @@ use kedge_models::{
 use kedge_store::Store;
 use kedge_tools::Tools;
 
-use crate::{Account, Parts, SignedIn, User, start};
+use crate::{Account, LINGER, Parts, SignedIn, User, start};
 
 pub fn main() -> ExitCode {
     start::main_with(parts)
@@ -28,8 +28,10 @@ fn parts(place: &Place, store: &Store) -> Result<Parts, String> {
     // Everything in the folder except `scratch`, where agents may write.
     let own = [
         "blobs",
+        "branches",
         "copilot",
         "host.json",
+        "import",
         "index.db",
         "sessions",
         "settings.json",
@@ -45,12 +47,14 @@ fn parts(place: &Place, store: &Store) -> Result<Parts, String> {
         first_use: FIRST_USE,
         tools: tools.all().to_vec(),
         shell: tools.shell(),
+        copilot: kedge_import::home(),
         user_folders,
         protect: Box::new({
             let tools = tools.clone();
             move |files| tools.protect(protected(files))
         }),
         warm_up: Box::new(move || tools.warm_up()),
+        linger: LINGER,
     })
 }
 

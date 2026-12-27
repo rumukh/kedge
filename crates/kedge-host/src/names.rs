@@ -8,8 +8,14 @@ use kedge_core::{
 use kedge_link::extension;
 use uuid::Uuid;
 
+use crate::content::Talk;
+
 const SESSION: &str = "ahp-session:/";
 const CHAT: &str = "ahp-chat:/";
+
+/// Between the name of a session and the ID of one of its branches. No session may have this in its
+/// name.
+const BRANCH: &str = "/x-kedge-branch/";
 
 /// For IDs made from names. Never change it, or saved sessions get other names.
 const NAMESPACE: Uuid = Uuid::from_u128(0x6b65_6467_6500_4e61_ad65_7300_0000_0001);
@@ -23,13 +29,16 @@ pub enum Channel<'a> {
     Host,
     /// A session with this name.
     Session(&'a str),
-    /// The chat of the session with this name. Every session has exactly one.
+    /// The chat with the agent of the session with this name. Every session has exactly one.
     Chat(&'a str),
+    /// Another chat of this session. It can only be read, for example what a sub-agent did.
+    Branch(&'a str, SessionId),
 }
 
 impl<'a> Channel<'a> {
     pub fn parse(uri: &'a str) -> Option<Self> {
-        let is_fine = |name: &&str| !name.is_empty() && name.len() <= LONGEST_NAME;
+        let is_fine =
+            |name: &&str| !name.is_empty() && name.len() <= LONGEST_NAME && !name.contains(BRANCH);
         if uri == ROOT_RESOURCE_URI {
             Some(Self::Root)
         } else if uri == extension::HOST {
@@ -37,8 +46,28 @@ impl<'a> Channel<'a> {
         } else if let Some(name) = uri.strip_prefix(SESSION) {
             Some(name).filter(is_fine).map(Self::Session)
         } else {
-            uri.strip_prefix(CHAT).filter(is_fine).map(Self::Chat)
+            let name = uri.strip_prefix(CHAT)?;
+            match name.split_once(BRANCH) {
+                Some((name, branch)) => {
+                    let id = Uuid::try_parse(branch).ok()?;
+                    let is_fine = is_fine(&name) && id.to_string() == branch;
+                    is_fine.then_some(Self::Branch(name, SessionId(id)))
+                }
+                None => Some(name).filter(is_fine).map(Self::Chat),
+            }
         }
+    }
+}
+
+/// The conversation that a chat shows. `None` if it's another channel.
+pub fn talk(chat: &str) -> Option<Talk> {
+    match Channel::parse(chat)? {
+        Channel::Chat(name) => Some(session_id(name).into()),
+        Channel::Branch(name, branch) => Some(Talk {
+            session: session_id(name),
+            branch: Some(branch),
+        }),
+        Channel::Root | Channel::Host | Channel::Session(_) => None,
     }
 }
 
@@ -48,6 +77,15 @@ pub fn session_uri(name: &str) -> String {
 
 pub fn chat_uri(name: &str) -> String {
     format!("{CHAT}{name}")
+}
+
+pub fn branch_uri(name: &str, branch: SessionId) -> String {
+    format!("{}{branch}", branches_of(name))
+}
+
+/// What the chats of all branches of a session start with.
+pub fn branches_of(name: &str) -> String {
+    format!("{CHAT}{name}{BRANCH}")
 }
 
 /// Clients choose the names of sessions, and AHP allows any text.
@@ -100,6 +138,20 @@ mod tests {
             Channel::parse("ahp-chat:/turn 1"),
             Some(Channel::Chat("turn 1"))
         );
+        assert_eq!(Channel::parse("ahp-chat:/a/b"), Some(Channel::Chat("a/b")));
+        let branch = SessionId::new();
+        assert_eq!(
+            Channel::parse(&branch_uri("a/b", branch)),
+            Some(Channel::Branch("a/b", branch))
+        );
+        // Otherwise nobody could tell whose chat it is.
+        for uri in [
+            format!("ahp-session:/a/x-kedge-branch/{branch}"),
+            "ahp-chat:/a/x-kedge-branch/b".into(),
+            format!("ahp-chat://x-kedge-branch/{branch}"),
+        ] {
+            assert_eq!(Channel::parse(&uri), None, "{uri}");
+        }
         assert_eq!(Channel::parse("ahp-session:/"), None);
         assert_eq!(Channel::parse("ahp-terminal:/1"), None);
     }
