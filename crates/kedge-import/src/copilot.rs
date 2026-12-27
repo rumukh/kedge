@@ -8,10 +8,12 @@ use std::{
 };
 
 use kedge_core::time::Timestamp;
+use kedge_store::SessionInfo;
 use memchr::memmem;
 use serde::{Deserialize, Serialize};
 
 use crate::{
+    Source,
     database::{self, Details},
     event::parse_time,
     files::read_small,
@@ -58,6 +60,25 @@ pub(crate) struct Listed {
     pub copy_of: Option<String>,
     /// Something couldn't be read this time, so the title and the folder may be wrong.
     pub is_uncertain: bool,
+}
+
+impl Listed {
+    /// The same, but with what's known from the last time.
+    pub fn with_known(&self, source: Source, info: &SessionInfo) -> Self {
+        Self {
+            name: self.name.clone(),
+            place: self.place.clone(),
+            title: source.title,
+            folder: info.folder.clone(),
+            created: info.created,
+            changed: self.changed,
+            is_archived: self.is_archived,
+            client: source.client,
+            stamp: self.stamp,
+            copy_of: source.copy_of,
+            is_uncertain: source.is_uncertain,
+        }
+    }
 }
 
 /// Tells whether a log has changed.

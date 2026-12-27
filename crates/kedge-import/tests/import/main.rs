@@ -24,7 +24,7 @@ use kedge_core::{
 use kedge_import::{
     Client, FoundState, ImportError, Imported, Importer, News, Progress, Source, Totals, What,
 };
-use kedge_store::{Origin, Reader, Session, Store};
+use kedge_store::{Branch, Origin, Reader, Session, Store};
 use rusqlite::{Connection, types::ValueRef};
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -54,6 +54,30 @@ impl Kedge {
             store,
             importer,
         }
+    }
+
+    /// Kedge is closed, something happens to its files, and it starts again. The list of sessions is
+    /// rebuilt from them.
+    fn restart(self, copilot: &Copilot, change: impl FnOnce(&Path)) -> Self {
+        let Self {
+            folder,
+            store,
+            importer,
+        } = self;
+        drop((store, importer));
+        change(folder.path());
+        fs::remove_file(folder.path().join("index.db")).unwrap();
+        Self::start(folder, copilot)
+    }
+
+    /// As if another version of Kedge had imported this session.
+    fn with_version(self, version: u32, copilot: &Copilot, id: SessionId) -> Self {
+        self.restart(copilot, |folder| {
+            let db = Connection::open(folder.join(format!("sessions/{id}.db"))).unwrap();
+            let sql = "UPDATE info SET value = json_set(value, '$.version', ?1, '$.state', 'other')
+                WHERE key IN ('import', 'extra:import')";
+            assert_eq!(db.execute(sql, [version]).unwrap(), 2);
+        })
     }
 
     fn import(&self, id: SessionId) -> Result<Imported, ImportError> {
@@ -490,25 +514,10 @@ fn an_import_of_another_version_is_replaced_or_left_alone() {
     write_everything(&mut log);
     let at_once = Kedge::new(&copilot);
     at_once.import(log.id).unwrap();
-    // As if this version of Kedge had never imported it.
-    let as_from = |version: u32| {
+    let as_from = |version| {
         let kedge = Kedge::new(&copilot);
         kedge.import(log.id).unwrap();
-        let Kedge {
-            folder,
-            store,
-            importer,
-        } = kedge;
-        drop((store, importer));
-        let own = folder.path().join(format!("sessions/{}.db", log.id));
-        let db = Connection::open(own).unwrap();
-        let sql = "UPDATE info SET value = json_set(value, '$.version', ?1, '$.state', 'other')
-            WHERE key IN ('import', 'extra:import')";
-        assert_eq!(db.execute(sql, [version]).unwrap(), 2);
-        drop(db);
-        // It's rebuilt from the sessions.
-        fs::remove_file(folder.path().join("index.db")).unwrap();
-        Kedge::start(folder, &copilot)
+        kedge.with_version(version, &copilot, log.id)
     };
     let state = |kedge: &Kedge| kedge.importer.list().unwrap().sessions[0].state.clone();
 
@@ -825,10 +834,9 @@ fn going_back_in_copilot_loses_nothing() {
     }
 }
 
-/// The sub-agent is still there after that, but some of what it did isn't.
-#[test]
-fn going_back_while_a_sub_agent_works() {
-    let copilot = Copilot::new();
+/// A session in which a sub-agent is at work during both prompts. Also returns how the log was
+/// before the second one.
+fn with_a_sub_agent(copilot: &Copilot) -> (Log, Vec<u8>) {
     let mut log = copilot.session(1);
     log.prompt("One");
     log.call(
@@ -837,58 +845,202 @@ fn going_back_while_a_sub_agent_works() {
         json!({ "description": "Look", "prompt": "Look." }),
     );
     log.result("1", "It has started.");
-    let find = |log: &mut Log, what: &str| {
-        log.add_for("a", "assistant.message", json!({ "content": what }));
-    };
-    log.add_for(
-        "a",
-        "subagent.started",
-        json!({ "toolCallId": "1", "agentName": "explore" }),
-    );
+    let started = json!({ "toolCallId": "1", "agentName": "explore" });
+    log.add_for("a", "subagent.started", started);
     find(&mut log, "First");
     log.reply("1");
     let one = log.text();
     log.prompt("Two");
     find(&mut log, "Second");
-    let kedge = Kedge::new(&copilot);
-    kedge.import(log.id).unwrap();
-    // Somebody looks at it all the time.
-    let reader = kedge.store.read(log.id).unwrap();
-    let agent = reader.branches().unwrap()[0].clone();
-    let id = log.id;
-    let open = |branch| show(&kedge.store.branch(id, branch).unwrap());
-    let agent_reader = kedge.store.branch(log.id, agent.id).unwrap();
-    let before = show(&agent_reader);
-    assert_eq!(before[1..3], ["  First", "  Second"]);
+    (log, one)
+}
 
+fn find(log: &mut Log, what: &str) {
+    log.add_for("a", "assistant.message", json!({ "content": what }));
+}
+
+/// The sub-agent is still there after that, but some of what it did isn't.
+#[test]
+fn going_back_while_a_sub_agent_works() {
+    for version in [None, Some(0)] {
+        let copilot = Copilot::new();
+        let (mut log, one) = with_a_sub_agent(&copilot);
+        let id = log.id;
+        let mut kedge = Kedge::new(&copilot);
+        kedge.import(id).unwrap();
+        if let Some(version) = version {
+            kedge = kedge.with_version(version, &copilot, id);
+        }
+        // Somebody looks at it all the time.
+        let reader = kedge.store.read(id).unwrap();
+        let agent = reader.branches().unwrap()[0].clone();
+        let open = |branch| show(&kedge.store.branch(id, branch).unwrap());
+        let agent_reader = kedge.store.branch(id, agent.id).unwrap();
+        let before = show(&agent_reader);
+        assert_eq!(before[1..3], ["  First", "  Second"]);
+
+        log.go_back_to(&one);
+        log.prompt("Three");
+        find(&mut log, "Third");
+        kedge.import(id).unwrap();
+        assert_eq!(kedge.prompts(id), ["One", "Three"]);
+        assert_eq!(show(&agent_reader)[1..3], ["  First", "  Third"]);
+        let branches = reader.branches().unwrap();
+        let kept = "explore (before going back)";
+        let kept = branches.iter().find(|it| it.title == kept).unwrap();
+        assert_eq!(kept.origin, agent.origin);
+        assert_eq!(open(kept.id), before);
+        let is_left = |it: &&Branch| matches!(it.origin, Origin::Left { .. });
+        let left = branches.iter().find(is_left).unwrap();
+        assert_eq!(branches.len(), 3);
+        let left = kedge.store.branch(id, left.id).unwrap();
+        assert_eq!(left.branches().unwrap(), slice::from_ref(kept));
+
+        // Once more. What was kept before stays, too.
+        log.go_back_to(&one);
+        kedge.import(id).unwrap();
+        assert_eq!(kedge.prompts(id), ["One"]);
+        assert_eq!(reader.branches().unwrap().len(), 5);
+        assert_eq!(open(kept.id), before);
+    }
+}
+
+/// Going back takes several steps. Whatever Kedge has done before it dies, the next import ends up
+/// with the same.
+#[test]
+fn a_crash_after_going_back_loses_nothing() {
+    let copilot = Copilot::new();
+    let (mut log, one) = with_a_sub_agent(&copilot);
+    let id = log.id;
+    let kedge = Kedge::new(&copilot);
+    kedge.import(id).unwrap();
+    let agent = kedge.store.read(id).unwrap().branches().unwrap()[0].id;
+    let names = [
+        format!("sessions/{id}.db"),
+        format!("branches/{id}/{agent}.db"),
+    ];
+    let read = |kedge: &Kedge| {
+        names
+            .each_ref()
+            .map(|name| fs::read(kedge.folder.path().join(name)))
+    };
+    let old = read(&kedge).map(Result::unwrap);
     log.go_back_to(&one);
     log.prompt("Three");
     find(&mut log, "Third");
-    kedge.import(log.id).unwrap();
-    assert_eq!(kedge.prompts(log.id), ["One", "Three"]);
-    assert_eq!(show(&agent_reader)[1..3], ["  First", "  Third"]);
-    let branches = reader.branches().unwrap();
-    let kept = branches
-        .iter()
-        .find(|it| it.title == "explore (before going back)")
-        .unwrap();
-    assert_eq!(kept.origin, agent.origin);
-    assert_eq!(open(kept.id), before);
-    let left = branches
-        .iter()
-        .find(|it| matches!(it.origin, Origin::Left { .. }))
-        .unwrap();
-    assert_eq!(branches.len(), 3);
-    let left = kedge.store.branch(log.id, left.id).unwrap();
-    assert_eq!(left.branches().unwrap(), slice::from_ref(kept));
+    kedge.import(id).unwrap();
+    let expected = dump(kedge.folder.path());
+    let kept = "INSERT INTO branches SELECT * FROM new.branches WHERE true
+        ON CONFLICT (id) DO NOTHING";
 
-    // Going back to where it hadn't done anything new changes nothing for it.
-    log.go_back_to(&one);
-    kedge.import(log.id).unwrap();
-    assert_eq!(kedge.prompts(log.id), ["One"]);
-    assert_eq!(reader.branches().unwrap().len(), 5);
+    // The copies are there, but nothing was replaced.
+    let kedge = kedge.restart(&copilot, |folder| {
+        for (name, content) in names.iter().zip(&old) {
+            fs::write(folder.join(name), content).unwrap();
+        }
+    });
+    kedge.import(id).unwrap();
+    assert_eq!(dump(kedge.folder.path()), expected);
+
+    // The old session knows them, and the file of the sub-agent is already the new one.
+    let kedge = kedge.restart(&copilot, |folder| {
+        let session = folder.join(&names[0]);
+        let new = folder.join("new.db");
+        fs::rename(&session, &new).unwrap();
+        fs::write(&session, &old[0]).unwrap();
+        let db = Connection::open(&session).unwrap();
+        db.execute("ATTACH ?1 AS new", [new.to_str().unwrap()])
+            .unwrap();
+        assert_eq!(db.execute(kept, []).unwrap(), 2);
+        fs::write(folder.join(format!("branches/{id}/torn")), "").unwrap();
+    });
+    kedge.import(id).unwrap();
+    assert_eq!(dump(kedge.folder.path()), expected);
 }
 
+/// The sub-agent has started before the place that the user goes back to, but it has only said
+/// something after that.
+#[test]
+fn a_sub_agent_can_start_once_more() {
+    let copilot = Copilot::new();
+    let mut log = copilot.session(1);
+    log.prompt("One");
+    log.add_for("a", "subagent.started", json!({ "agentName": "explore" }));
+    let one = log.text();
+    find(&mut log, "First");
+    let kedge = Kedge::new(&copilot);
+    kedge.import(log.id).unwrap();
+    log.go_back_to(&one);
+    kedge.import(log.id).unwrap();
+    find(&mut log, "Second");
+    kedge.import(log.id).unwrap();
+    let branches = kedge.store.read(log.id).unwrap().branches().unwrap();
+    let shown = branches.iter().map(|branch| {
+        let shown = show(&kedge.store.branch(log.id, branch.id).unwrap());
+        (branch.title.as_str(), shown[1..shown.len() - 1].join("/"))
+    });
+    let mut shown: Vec<_> = shown.collect();
+    shown.sort();
+    let expected = [
+        ("explore", "  Second".to_owned()),
+        ("explore (before going back)", "  First".to_owned()),
+    ];
+    assert_eq!(shown, expected);
+}
+
+/// Nobody can read the file of the sub-agent any more, and that must not keep the rest away.
+#[test]
+fn a_damaged_branch_is_replaced() {
+    let copilot = Copilot::new();
+    let (mut log, one) = with_a_sub_agent(&copilot);
+    let id = log.id;
+    let mut kedge = Kedge::new(&copilot);
+    kedge.import(id).unwrap();
+    let agent = kedge.store.read(id).unwrap().branches().unwrap()[0].id;
+    for (text, goes_back) in [("Third", false), ("Fourth", true)] {
+        kedge = kedge.restart(&copilot, |folder| {
+            let file = folder.join(format!("branches/{id}/{agent}.db"));
+            fs::write(file, "nonsense").unwrap();
+        });
+        if goes_back {
+            log.go_back_to(&one);
+        }
+        find(&mut log, text);
+        kedge.import(id).unwrap();
+        let shown = show(&kedge.store.branch(id, agent).unwrap());
+        assert_eq!(shown[1], "  First");
+        assert_eq!(shown[shown.len() - 2], format!("  {text}"));
+    }
+}
+
+/// The older files of a log can be deleted at any time. What was imported from them stays.
+#[test]
+fn starting_again_loses_nothing_that_copilot_has_deleted() {
+    let copilot = Copilot::new();
+    let mut log = copilot.session(1);
+    log.prompt("One");
+    fs::rename(log.file(), log.folder.join("events.1.jsonl")).unwrap();
+    let link = json!({ "previousFile": "events.1.jsonl" });
+    log.add("session.journal_link", link);
+    log.prompt("Two");
+    let kedge = Kedge::new(&copilot);
+    kedge.import(log.id).unwrap();
+    fs::remove_file(log.folder.join("events.1.jsonl")).unwrap();
+    // That's no reason to do anything.
+    log.prompt("Three");
+    kedge.import(log.id).unwrap();
+    assert_eq!(kedge.prompts(log.id), ["One", "Two", "Three"]);
+
+    let kedge = kedge.with_version(0, &copilot, log.id);
+    kedge.import(log.id).unwrap();
+    assert_eq!(kedge.prompts(log.id), ["Two", "Three"]);
+    let branches = kedge.store.read(log.id).unwrap().branches().unwrap();
+    assert_eq!(branches.len(), 1);
+    let left = kedge.store.branch(log.id, branches[0].id).unwrap();
+    let prompts = left.heads(None, 9).unwrap().into_iter();
+    let prompts = prompts.map(|head| show_message(&head.message));
+    assert_eq!(prompts.collect::<Vec<_>>(), ["One", "Two", "Three"]);
+}
 /// Copilot can be told to start a new file now and then.
 #[test]
 fn a_log_in_several_files_is_one_session() {
@@ -1067,10 +1219,12 @@ fn a_look_that_fails_halfway_changes_no_titles() {
     log.raw(line);
     assert_eq!(look(), (1, FoundState::Outdated));
     assert_eq!(kedge.import(log.id).unwrap().what, What::Updated);
-    assert_eq!(
-        (info().title, info().folder),
-        (before.title, before.folder.clone())
-    );
+    let after = info();
+    assert_eq!(after.title, before.title);
+    assert_eq!(after.created, before.created);
+    assert_eq!(after.folder, before.folder);
+    let client = |info| Source::of(info).unwrap().client;
+    assert_eq!(client(&after), client(&before));
 
     // A session that's new at such a moment gets the rest later.
     fs::write(&database, good).unwrap();
@@ -1089,29 +1243,35 @@ fn a_look_that_fails_halfway_changes_no_titles() {
 
 #[test]
 fn a_session_that_the_user_deletes_stays_away() {
-    let copilot = Copilot::new();
-    let ids = [1, 2].map(|number| {
-        let mut log = copilot.session(number);
-        log.prompt("Hi");
-        log.id
-    });
-    let kedge = Kedge::new(&copilot);
-    // Both are waiting for their turn when the user deletes one of them.
-    let (sender, news) = mpsc::channel();
-    let importer = kedge.importer.clone();
-    let _background = kedge.importer.start(move |news| {
-        if let News::Found(_) = news {
-            importer.leave_out(ids[0], true).unwrap();
-        }
-        sender.send(news).unwrap();
-    });
-    let is_over = |news: &News| matches!(news, News::Finished);
-    while !is_over(&news.recv_timeout(Duration::from_secs(60)).unwrap()) {}
-    let listed = kedge.store.list().unwrap();
-    let listed: Vec<_> = listed.iter().map(|listed| listed.info.id).collect();
-    assert_eq!(listed, [ids[1]]);
+    // The user deletes one of two while both are waiting for their turn, or in the middle of it.
+    for is_running in [false, true] {
+        let copilot = Copilot::new();
+        let ids = [1, 2].map(|number| {
+            let mut log = copilot.session(number);
+            log.prompt("Hi");
+            log.id
+        });
+        let kedge = Kedge::new(&copilot);
+        let (sender, news) = mpsc::channel();
+        let importer = kedge.importer.clone();
+        let _background = kedge.importer.start(move |news| {
+            let is_now = match &news {
+                News::Found(_) => !is_running,
+                News::Progress { session, .. } => is_running && *session == ids[0],
+                _ => false,
+            };
+            if is_now {
+                importer.leave_out(ids[0], true).unwrap();
+            }
+            sender.send(news).unwrap();
+        });
+        let is_over = |news: &News| matches!(news, News::Finished);
+        while !is_over(&news.recv_timeout(Duration::from_secs(60)).unwrap()) {}
+        let listed = kedge.store.list().unwrap();
+        let listed: Vec<_> = listed.iter().map(|listed| listed.info.id).collect();
+        assert_eq!(listed, [ids[1]]);
+    }
 }
-
 #[test]
 fn a_bad_session_never_affects_the_others() {
     let copilot = Copilot::new();

@@ -41,11 +41,11 @@ const FIRST: usize = 1024 * 1024;
 /// More than that is never in memory. If a turn is even longer, its end has to do.
 const MOST: usize = 64 * 1024 * 1024;
 
-/// After this long, what's there has to do. The rest takes about as long again, and everything
-/// together has to stay below a second.
+/// After this long, what's there has to do. Everything together has to stay below a second, even
+/// if the computer is busy with something else.
 const READING: Duration = Duration::from_millis(300);
-/// The same for the images. The import gets those that are still missing.
-const IMAGES: Duration = Duration::from_millis(800);
+/// The same for the images, from the start of it all. The import gets those that are missing.
+const IMAGES: Duration = Duration::from_millis(600);
 /// How many images are saved at once. Mostly that's waiting for the disk.
 const SAVERS: usize = 4;
 

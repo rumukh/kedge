@@ -88,6 +88,22 @@ impl Import {
         self.start(self.store.branch_path(self.session, id), false)
     }
 
+    /// Lets the session that's there now know these branches, before anything of it is replaced.
+    pub fn add_branches(&self, branches: &[Branch]) -> Result<(), StoreError> {
+        let session = SessionFile::open(&self.store.path(self.session), self.safety())?;
+        let session = session.ok_or(StoreError::NotFound)?;
+        session.start_change()?;
+        for branch in branches {
+            session.add_branch(branch)?;
+        }
+        session.commit()
+    }
+
+    /// Deletes the file of a branch. Nobody may know it any more.
+    pub fn remove_branch(&self, id: SessionId) -> Result<(), StoreError> {
+        Ok(remove_database(&self.store.branch_path(self.session, id))?)
+    }
+
     /// Saves the session, or one of its branches, as it is now under another ID, because it's about
     /// to be replaced. The new session has to [know](Recording::add_branch) it.
     ///
@@ -273,9 +289,9 @@ impl Recording<'_> {
         })
     }
 
-    /// A record as it was saved. If two recordings of the same source have the same one with the
-    /// same number, they also have the same ones before it.
-    pub fn raw_record(&self, number: i64) -> Result<Option<String>, StoreError> {
+    /// The kind of a record, and all of it as it was saved. If two recordings of the same source
+    /// have the same one with the same number, they also have the same ones before it.
+    pub fn raw_record(&self, number: i64) -> Result<Option<(String, String)>, StoreError> {
         self.file()?.raw_record(number)
     }
 
@@ -311,6 +327,11 @@ impl Recording<'_> {
     /// Lets the session know a branch, or something new about it.
     pub fn add_branch(&self, branch: &Branch) -> Result<(), StoreError> {
         self.file()?.add_branch(branch)
+    }
+
+    /// Lets the session forget a branch. Its file has to be [removed](Import::remove_branch), too.
+    pub fn forget_branch(&self, id: SessionId) -> Result<(), StoreError> {
+        self.file()?.remove_branch(id)
     }
 
     /// Makes it count, all at once. The branches of a session have to be finished before it.

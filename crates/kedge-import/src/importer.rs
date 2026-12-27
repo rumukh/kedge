@@ -9,6 +9,7 @@ use std::{
         Arc, Condvar, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
+    thread::{self, ThreadId},
     time::Duration,
 };
 
@@ -66,12 +67,14 @@ impl Outcome {
 }
 
 /// A session that is being imported right now.
-#[derive(Default)]
 struct Run {
+    thread: ThreadId,
     done: AtomicU64,
     total: AtomicU64,
     /// Somebody waits for it.
     is_urgent: AtomicBool,
+    /// The user doesn't want this session any more.
+    is_unwanted: AtomicBool,
 }
 
 impl Importer {
@@ -87,11 +90,13 @@ impl Importer {
     /// For a Copilot folder in an unusual place.
     pub fn with_home(store: Store, folder: &Path, home: &Path) -> Result<Self, ImportError> {
         let scratch = folder.join("scratch");
-        // Whatever a crash has left there.
-        if scratch.exists() {
-            fs::remove_dir_all(&scratch)?;
-        }
         fs::create_dir_all(&scratch)?;
+        // Whatever a crash has left there.
+        for left_over in fs::read_dir(&scratch)?.flatten() {
+            if let Err(error) = fs::remove_dir_all(left_over.path()) {
+                tracing::warn!(%error, "couldn't remove what was left over");
+            }
+        }
         Ok(Self(Arc::new(Inner {
             store,
             home: home.to_owned(),
@@ -224,7 +229,10 @@ impl Importer {
         if lock(&self.0.memory).is_left_out(&listed.name) {
             return Ok(None);
         }
-        self.import_now(id, &listed, &run.run, watch).map(Some)
+        match self.import_now(id, &listed, &run.run, watch) {
+            Err(ImportError::Stopped) if run.run.is_unwanted.load(Ordering::Relaxed) => Ok(None),
+            result => result.map(Some),
+        }
     }
 
     fn import_now(
@@ -252,7 +260,11 @@ impl Importer {
         let result = task.run(&run.is_urgent, &mut |progress| {
             run.done.store(progress.done, Ordering::Relaxed);
             run.total.store(progress.total, Ordering::Relaxed);
-            watch(progress)
+            watch(progress)?;
+            match run.is_unwanted.load(Ordering::Relaxed) {
+                true => ControlFlow::Break(()),
+                false => ControlFlow::Continue(()),
+            }
         });
         if result.as_ref().err().is_none_or(ImportError::is_lasting) {
             let outcome = Outcome {
@@ -278,8 +290,14 @@ impl Importer {
         loop {
             let other = match running.entry(id) {
                 Entry::Vacant(slot) => {
-                    let run = slot.insert(Arc::default()).clone();
-                    run.is_urgent.store(is_urgent, Ordering::Relaxed);
+                    let run = Run {
+                        thread: thread::current().id(),
+                        done: AtomicU64::new(0),
+                        total: AtomicU64::new(0),
+                        is_urgent: AtomicBool::new(is_urgent),
+                        is_unwanted: AtomicBool::new(false),
+                    };
+                    let run = slot.insert(Arc::new(run)).clone();
                     let importer = &self.0;
                     return Ok(Running { importer, id, run });
                 }
@@ -302,15 +320,33 @@ impl Importer {
     /// The user doesn't want this session in Kedge, or wants it back.
     ///
     /// Has to be called before an imported session is deleted from the store. Otherwise the next
-    /// import would bring it back. If it's being imported right now, this waits until that's done.
+    /// import would bring it back. If it's being imported right now, that stops.
     pub fn leave_out(&self, id: SessionId, is_left_out: bool) -> Result<(), ImportError> {
+        /// An import stops within a fraction of a second, unless it's just being saved.
+        const PATIENCE: Duration = Duration::from_secs(10);
         let name = match self.source(id)? {
             Some(source) => source.name,
             None => self.known(id)?.name.clone(),
         };
+        // Before anything else, so that no other import can start.
+        lock(&self.0.memory).leave_out(&name, is_left_out)?;
         let original = SessionId(session_id(&name, 0));
-        let _run = self.start_run(original, true, &mut |_| ControlFlow::Continue(()))?;
-        Ok(lock(&self.0.memory).leave_out(&name, is_left_out)?)
+        let running = lock(&self.0.running);
+        let Some(run) = running.get(&original).filter(|_| is_left_out).cloned() else {
+            return Ok(());
+        };
+        run.is_unwanted.store(true, Ordering::Relaxed);
+        // Nobody can wait for himself. That's someone who is just being told about the progress.
+        if run.thread != thread::current().id() {
+            let is_running = |running: &mut HashMap<SessionId, Arc<Run>>| {
+                running
+                    .get(&original)
+                    .is_some_and(|it| Arc::ptr_eq(it, &run))
+            };
+            let finished = &self.0.finished;
+            let _ = finished.wait_timeout_while(running, PATIENCE, is_running);
+        }
+        Ok(())
     }
 
     /// Imports everything that's new in a thread of its own, one session after the other. It ends

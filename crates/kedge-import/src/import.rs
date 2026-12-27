@@ -103,27 +103,50 @@ struct Old {
     record: Option<String>,
 }
 
+/// How to find out whether everything of an old recording is in a new one, too.
+#[derive(Clone, Copy)]
+enum Check {
+    /// The same events always lead to the same records.
+    Records,
+    /// Another version may have made other records of them, but not other turns.
+    Turns,
+    /// Something is missing, but nobody can tell what.
+    Doubt,
+}
+
 impl Old {
     fn of(recording: &Recording<'_>, tail: i64) -> Result<Self, ImportError> {
-        let last = tail - 1;
+        // These also say how large a model is, and that can change.
+        let depends_on_models = |kind: &str| matches!(kind, "stretch_started" | "model_chosen");
+        let mut last = tail;
+        let record = loop {
+            last -= 1;
+            match recording.raw_record(last)? {
+                Some((kind, _)) if depends_on_models(&kind) => {}
+                record => break record.map(|(_, record)| record),
+            }
+        };
         Ok(Self {
             turns: recording.turns()?,
             last,
-            record: recording.raw_record(last)?,
+            record,
         })
     }
 
-    /// Whether everything is in the new recording as well. Another version may have made other
-    /// records of the same events, so then only the turns count.
-    fn is_in(&self, new: &Recording<'_>, is_same_version: bool) -> Result<bool, ImportError> {
-        if is_same_version {
-            return Ok(new.raw_record(self.last)? == self.record);
-        }
-        let turns = new.turns()?;
-        Ok(self.turns.iter().all(|turn| turns.contains(turn)))
+    fn is_in(&self, new: &Recording<'_>, check: Check) -> Result<bool, ImportError> {
+        Ok(match check {
+            Check::Records => {
+                let record = new.raw_record(self.last)?;
+                record.map(|(_, record)| record) == self.record
+            }
+            Check::Turns => {
+                let turns = new.turns()?;
+                self.turns.iter().all(|turn| turns.contains(turn))
+            }
+            Check::Doubt => false,
+        })
     }
 }
-
 /// What an import needs to know.
 pub(crate) struct Task<'a> {
     pub store: &'a Store,
@@ -185,12 +208,25 @@ impl Task<'_> {
                 title: saved.title.clone(),
                 model,
             };
+            // What's known is better than what couldn't be read this time.
+            let listed = match Source::of(&before.info) {
+                Some(source) if self.listed.is_uncertain => {
+                    self.listed.with_known(source, &before.info)
+                }
+                _ => self.listed.clone(),
+            };
+            let task = Task {
+                store: self.store,
+                listed: &listed,
+                models: self.models,
+                limits: self.limits.clone(),
+            };
             let lines = Lines::from(journal.clone(), &saved.bookmark)?;
             let is_cut = lines.is_none();
             let mut session = session;
             if let Some((lines, state)) = lines.zip(state).filter(|_| !import.is_torn()) {
                 let before = before.clone();
-                match self.go_on(
+                match task.go_on(
                     &import,
                     &target,
                     session,
@@ -208,7 +244,7 @@ impl Task<'_> {
                 }
                 session = import.session()?.ok_or(StoreError::NotFound)?;
             }
-            return self.import_again(
+            return task.import_again(
                 &import,
                 &target,
                 session,
@@ -297,23 +333,33 @@ impl Task<'_> {
         for branch in &old_branches {
             writer.main.recording.add_branch(branch)?;
         }
-        if is_cut {
-            let is_same_version = saved.version == VERSION;
-            let old = (old_session, old_branches);
-            self.keep_what_was_cut(import, &mut writer, old, &before.info, is_same_version)?;
-        }
+        let check = match (saved.version == VERSION, is_cut) {
+            (true, _) => Check::Records,
+            (false, false) => Check::Turns,
+            (false, true) => Check::Doubt,
+        };
+        let old = (old_session, old_branches);
+        self.keep_what_is_gone(
+            import,
+            &mut writer,
+            &converter.state,
+            old,
+            &before.info,
+            check,
+        )?;
         let what = What::Updated;
         self.finish(target, writer, converter, &lines, Some(before), what)
     }
 
-    /// The user has gone back in Copilot. What isn't in the log any more stays in branches.
-    fn keep_what_was_cut(
+    /// Usually the user has gone back in Copilot. What isn't in the log any more stays in branches.
+    fn keep_what_is_gone(
         &self,
         import: &Import,
         writer: &mut Writer<'_>,
+        state: &State,
         (session, branches): (Old, Vec<Branch>),
         info: &SessionInfo,
-        is_same_version: bool,
+        check: Check,
     ) -> Result<(), ImportError> {
         // The same history always gets the same ID, also after a crash.
         let id = |old: &Old, name: &str| {
@@ -321,54 +367,76 @@ impl Task<'_> {
             let name = format!("{}\0left {name}\0{history}", self.listed.name);
             SessionId(names::session_id(&name, 0))
         };
-        let mut kept_agents = Vec::new();
-        for branch in branches {
-            // If there's no new file for it, the old one stays as it is.
-            let Some(new) = writer.branches.get_mut(&branch.id) else {
-                continue;
-            };
-            let old = import.branch(branch.id)?;
-            let saved = old.as_ref().map(Recording::state).transpose()?.flatten();
-            let saved = saved.and_then(|saved| SavedBranch::deserialize(saved).ok());
-            let (Some(old), Some(saved)) = (old, saved) else {
-                continue;
-            };
-            let records = Old::of(&old, saved.tail)?;
-            drop(old);
-            new.flush()?;
-            new.recording.resume()?;
-            let is_there = records.is_in(&new.recording, is_same_version)?;
-            new.recording.pause()?;
-            if is_there {
+        let agents = state.agents.values().filter_map(|talk| talk.about.as_ref());
+        let agents: HashSet<SessionId> = agents.map(|about| about.id).collect();
+        // The originals with what takes their place, and those that must not stay.
+        let mut instead = Vec::new();
+        let mut silent = Vec::new();
+        for branch in &branches {
+            let new = writer.branches.get_mut(&branch.id);
+            if new.is_none() && !agents.contains(&branch.id) {
+                // It isn't in the log any more, so its file stays as it is.
                 continue;
             }
-            let kept = Branch {
-                id: id(&records, &branch.id.to_string()),
-                title: words::before_going_back(&branch.title),
-                ..branch
+            let is_there = |old: &Old| {
+                let Some(new) = new else {
+                    return Ok(false);
+                };
+                new.flush()?;
+                new.recording.resume()?;
+                let is_there = old.is_in(&new.recording, check);
+                new.recording.pause()?;
+                is_there
             };
-            import.keep(Some(branch.id), &kept, &[])?;
-            writer.main.recording.add_branch(&kept)?;
-            kept_agents.push((branch.id, kept));
+            let kept = match read_branch(import, branch.id)? {
+                Some(old) if !is_there(&old)? => Some(Branch {
+                    id: id(&old, &branch.id.to_string()),
+                    title: words::before_going_back(&branch.title),
+                    ..branch.clone()
+                }),
+                _ => None,
+            };
+            if !writer.branches.contains_key(&branch.id) {
+                // It has just started. Whatever comes next must not be added to the old file.
+                writer.main.recording.forget_branch(branch.id)?;
+                silent.push(branch.id);
+            }
+            if let Some(kept) = kept {
+                import.keep(Some(branch.id), &kept, &[])?;
+                instead.push((branch.id, kept));
+            }
         }
 
+        let mut kept: Vec<Branch> = instead.iter().map(|(_, kept)| kept.clone()).collect();
         let new = &writer.main.recording;
-        if session.is_in(new, is_same_version)? {
-            return Ok(());
+        if !session.is_in(new, check)? {
+            let turns: HashSet<_> = new.turns()?.into_iter().collect();
+            let common = session.turns.iter().take_while(|turn| turns.contains(turn));
+            let left = Branch {
+                id: id(&session, ""),
+                title: words::LEFT.into(),
+                origin: Origin::Left {
+                    after: common.last().copied(),
+                },
+                created: info.created,
+                changed: info.changed,
+            };
+            // Otherwise it's there since an attempt that broke off, and complete.
+            if !branches.iter().any(|branch| branch.id == left.id) {
+                import.keep(None, &left, &instead)?;
+                kept.push(left);
+            }
         }
-        let turns: HashSet<_> = new.turns()?.into_iter().collect();
-        let common = session.turns.iter().take_while(|turn| turns.contains(turn));
-        let left = Branch {
-            id: id(&session, ""),
-            title: words::LEFT.into(),
-            origin: Origin::Left {
-                after: common.last().copied(),
-            },
-            created: info.created,
-            changed: info.changed,
-        };
-        import.keep(None, &left, &kept_agents)?;
-        Ok(new.add_branch(&left)?)
+        for branch in &kept {
+            new.add_branch(branch)?;
+        }
+        // From here on, files are replaced. If Kedge dies then, the next attempt can't find out any
+        // more what's missing. So the old session has to know it already.
+        import.add_branches(&kept)?;
+        for id in silent {
+            import.remove_branch(id)?;
+        }
+        Ok(())
     }
     /// Whether Copilot has anything new that the user would see.
     fn has_news(
@@ -480,7 +548,7 @@ impl Task<'_> {
         let chosen = model.clone().map(Record::ModelChosen);
         session.add(chosen.map(|record| Entry { at, record }).as_slice())?;
 
-        let mut source = Source {
+        let source = Source {
             from: crate::COPILOT.into(),
             name: self.listed.name.clone(),
             client: self.listed.client,
@@ -494,21 +562,13 @@ impl Task<'_> {
             is_uncertain: self.listed.is_uncertain,
         };
         let mut info = self.info(target);
-        let mut title = words::title(&source.title, state.first_words.as_deref(), target.copy);
+        let title = words::title(&source.title, state.first_words.as_deref(), target.copy);
         info.title = title.clone();
         if let Some(before) = before {
-            let known = Source::of(&before.info);
-            if let (true, Some(known)) = (self.listed.is_uncertain, known) {
-                // What's known is better than what couldn't be read this time.
-                info.folder = before.info.folder;
-                (source.title, source.is_uncertain) = (known.title, known.is_uncertain);
-                title = before.title.clone();
+            if before.info.title != before.title {
+                // The user has changed it in Kedge.
+                info.title = before.info.title;
             }
-            // If the user has changed the title in Kedge, it stays.
-            info.title = match before.info.title == before.title {
-                true => title.clone(),
-                false => before.info.title,
-            };
             info.extra = before.info.extra;
         }
         info.changed = state.main.changed;
@@ -617,6 +677,22 @@ fn status(ending: &Ending) -> Status {
             ..
         }) => Status::Failed,
         _ => Status::Idle,
+    }
+}
+
+/// `None` if there's nothing in it that could be kept.
+fn read_branch(import: &Import, id: SessionId) -> Result<Option<Old>, ImportError> {
+    let branch = match import.branch(id) {
+        Err(StoreError::Damaged(_)) => return Ok(None),
+        branch => branch?,
+    };
+    let Some(branch) = branch else {
+        return Ok(None);
+    };
+    let saved = branch.state()?.map(SavedBranch::deserialize);
+    match saved {
+        Some(Ok(saved)) => Old::of(&branch, saved.tail).map(Some),
+        _ => Ok(None),
     }
 }
 

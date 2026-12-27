@@ -274,10 +274,13 @@ impl SessionFile {
         Ok(self.db.query_row(more, [last], |row| row.get(0))?)
     }
 
-    /// A record as it was saved. `None` if there's none with this number.
-    pub fn raw_record(&self, seq: i64) -> Result<Option<String>, StoreError> {
-        let record = "SELECT at || body || ifnull(bulk, '') FROM log WHERE seq = ?1";
-        let record = self.db.query_row(record, [seq], |row| row.get(0));
+    /// The kind of a record, and all of it as it was saved. `None` if there's none with this
+    /// number.
+    pub fn raw_record(&self, seq: i64) -> Result<Option<(String, String)>, StoreError> {
+        let record = "SELECT kind, at || body || ifnull(bulk, '') FROM log WHERE seq = ?1";
+        let record = self
+            .db
+            .query_row(record, [seq], |row| Ok((row.get(0)?, row.get(1)?)));
         Ok(record.optional()?)
     }
 
