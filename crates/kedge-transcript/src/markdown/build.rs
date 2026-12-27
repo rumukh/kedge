@@ -12,7 +12,7 @@ use super::{
 use crate::{
     code,
     link::{self, Link},
-    rich::{Rich, Writer},
+    rich::{Rich, Style, Writer},
     safe,
 };
 
@@ -868,19 +868,36 @@ fn widths(text: &Rich) -> (f32, f32) {
             (word, line) = (0.0, 0.0);
             continue;
         }
-        let style = text.style_at(at);
-        let mut width = width(char);
-        if style.code {
-            width = f32::max(width, 0.55);
-        } else if style.bold {
-            width *= 1.07;
-        }
+        let width = styled_width(char, text.style_at(at));
         line += width;
         word = if char == ' ' { 0.0 } else { word + width };
         least = least.max(word);
         most = most.max(line);
     }
     (least, most)
+}
+
+fn styled_width(char: char, style: Style) -> f32 {
+    let width = width(char);
+    if style.code {
+        width.max(0.55)
+    } else if style.bold {
+        width * 1.07
+    } else {
+        width
+    }
+}
+
+/// How much wider a font is than the widths in [`Column`], or 1 if it isn't. `measure` knows how
+/// wide a character is in the font for this style, as a multiple of the font's size.
+pub fn breadth(style: Style, measure: impl Fn(char) -> Option<f32>) -> f32 {
+    let samples = ["0123456789", "etaoinshrdlucm", "ETAOINSHRDLUCM"];
+    let ratios = samples.iter().filter_map(|sample| {
+        let real = sample.chars().map(&measure).sum::<Option<f32>>()?;
+        let expected = sample.chars().map(|char| styled_width(char, style));
+        Some(real / expected.sum::<f32>())
+    });
+    ratios.fold(1.0, f32::max)
 }
 
 fn width(char: char) -> f32 {

@@ -1,9 +1,9 @@
 //! Chats in which anything can happen, for tests. It's the same each time.
 
 use ahp_types::state::ResponsePart;
-use serde_json::json;
+use serde_json::{Value, json};
 
-use crate::sample::{Chat, question};
+use crate::sample::{Chat, next_question, question};
 
 /// Repeatable random numbers.
 pub struct Random(pub u64);
@@ -69,7 +69,7 @@ impl Talk {
                 (Stage::Planned, 0) => chat.write_arguments(&id, "{\"command\": \"ls"),
                 (Stage::Planned, 1) => {
                     match random.below(3) {
-                        0 => chat.ask_extension(&id, &question(), "Why"),
+                        0 => chat.ask_extension(&id, &any_question(random), "Why"),
                         _ => chat.ask(&id, "Run ls", json!({ "command": "ls" }), "Why"),
                     }
                     open[index].1 = Stage::Asks;
@@ -135,11 +135,7 @@ impl Talk {
             !is_it || approves
         });
     }
-}
 
-/// Only the tests of the view need these.
-#[cfg(any(windows, kedge_look))]
-impl Talk {
     /// The agent asks whether it may run something.
     pub fn ask(&mut self, chat: &mut Chat, command: &str) {
         let id = chat.plan("shell");
@@ -148,9 +144,9 @@ impl Talk {
     }
 
     /// The same for an extension that wants to be allowed something. That needs more space.
-    pub fn publish(&mut self, chat: &mut Chat) {
+    pub fn publish(&mut self, chat: &mut Chat, random: &mut Random) {
         let id = chat.plan("ext");
-        chat.ask_extension(&id, &question(), "");
+        chat.ask_extension(&id, &any_question(random), "");
         self.0.push((id, Stage::Asks));
     }
 
@@ -164,5 +160,12 @@ impl Talk {
             let (id, _) = self.0.remove(index);
             chat.finish_large(&id, &format!("x:/{id}"), 90_000);
         }
+    }
+}
+
+fn any_question(random: &mut Random) -> Value {
+    match random.below(2) {
+        0 => question(),
+        _ => next_question(),
     }
 }

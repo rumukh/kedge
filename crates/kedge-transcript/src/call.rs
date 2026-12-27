@@ -124,6 +124,13 @@ pub enum Detail {
     Problem(Rich),
     /// Something that an extension wants to do.
     Want(Privilege, Rich),
+    /// Something that's different from its version before.
+    Change(Rich),
+    /// Shows or hides the rows after it.
+    Toggle {
+        text: String,
+        is_open: bool,
+    },
     /// The words of its author. Nobody should take them for something that Kedge says.
     Quote(Rich),
     /// What it adds up to. Kedge says that.
@@ -143,6 +150,8 @@ pub enum Role {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Section {
     Privileges,
+    /// The row that shows the code of an extension, and that code.
+    Code,
     Place,
     Input,
     Diff,
@@ -360,15 +369,15 @@ impl Call {
         output.unwrap_or_default()
     }
 
-    /// Everything about it. `is_unfolded` says whether the user wants to see all lines.
-    pub fn body(&self, contents: &mut Contents, is_unfolded: bool) -> Details {
+    /// Everything about it. `is_open` says whether the user has opened the first row of a section.
+    pub fn body(&self, contents: &mut Contents, is_open: impl Fn(Section) -> bool) -> Details {
         let mut body = Body::default();
         if let ToolCallState::Streaming(_) = &self.state {
             body.add(Section::Input, note("The agent is still writing this."));
             return body.rows;
         }
         if let Some(privileges) = &self.privileges {
-            privileges.show(self.status, &mut body);
+            privileges.show(self.status, is_open(Section::Code), &mut body);
         }
         let details = self.details(contents);
         let arguments = self.arguments(contents);
@@ -383,12 +392,13 @@ impl Call {
         }
         let diff = details.get("diff").and_then(Value::as_str);
         match diff {
-            Some(diff) => body.add_diff(diff::read(diff, language)),
+            Some(diff) => body.add_diff(Section::Diff, diff::read(diff, language)),
             None => self.show_input(&arguments, language, Some(&details), &mut body),
         }
         // Otherwise, it would only say again that the file has changed.
         if diff.is_none() || self.status != Status::Done {
             let language = language.filter(|_| self.tool == Tool::Read);
+            let is_unfolded = is_open(Section::Fold);
             self.show_output(contents, &details, language, is_unfolded, &mut body);
         }
         if let ToolCallState::Cancelled(call) = &self.state
@@ -399,12 +409,17 @@ impl Call {
         body.rows
     }
 
-    /// Everything that the user should know before the answer. Nothing is folded, and code has no
-    /// colours, because these could say that something is a comment although it runs.
-    pub fn question(&self, contents: &mut Contents) -> (Details, Known) {
+    /// Everything that the user should know before the answer. Nothing is folded, except for the code
+    /// of an extension, because most people can't read that. Code has no colours, because these could
+    /// say that something is a comment although it runs.
+    pub fn question(
+        &self,
+        contents: &mut Contents,
+        is_open: impl Fn(Section) -> bool,
+    ) -> (Details, Known) {
         let mut body = Body::default();
         if let Some(privileges) = &self.privileges {
-            privileges.show(self.status, &mut body);
+            privileges.show(self.status, is_open(Section::Code), &mut body);
         }
         let arguments = self.arguments(contents);
         if let Some(path) = arguments.text("path").filter(|_| self.tool.has_file()) {
@@ -416,7 +431,7 @@ impl Call {
             body.add(Section::Rest, Detail::Problem(Rich::sentence(warning)));
         };
         let mut texts = arguments.texts();
-        texts.extend(self.privileges.iter().flat_map(Privileges::titles));
+        texts.extend(self.privileges.iter().flat_map(Privileges::texts));
         let command = arguments.text("command");
         let command = command.filter(|_| self.tool == Tool::Command);
         let has_hidden = texts.iter().any(|text| safe::has_hidden(text));
@@ -505,7 +520,7 @@ impl Call {
                         Section::Input,
                         note("The old and the new text are the same."),
                     ),
-                    false => body.add_diff(diff::between(old, new, language)),
+                    false => body.add_diff(Section::Diff, diff::between(old, new, language)),
                 }
                 shown.extend(["old_text", "new_text"]);
             } else if let Some(content) = text("content") {
@@ -655,7 +670,7 @@ impl Body {
         }
     }
 
-    fn add_diff(&mut self, pieces: Vec<diff::Piece>) {
+    fn add_diff(&mut self, section: Section, pieces: Vec<diff::Piece>) {
         let last = pieces.len().saturating_sub(1);
         for (index, piece) in pieces.into_iter().enumerate() {
             let diff = Detail::Diff {
@@ -663,7 +678,7 @@ impl Body {
                 is_first: index == 0,
                 is_last: index == last,
             };
-            self.add(Section::Diff, diff);
+            self.add(section, diff);
         }
     }
 

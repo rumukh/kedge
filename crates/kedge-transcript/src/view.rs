@@ -350,13 +350,17 @@ impl Transcript {
                 is_content: !matches!(&*row.content, Content::Older(_)),
             }
         });
-        // Whoever has seen a question hasn't seen it as it is now.
-        for (question, rows) in self.document.questions() {
-            let is_in = |change: &Change| {
-                change.old.start < rows.end && rows.start < change.old.start + change.new
+        // Whoever has seen a question hasn't seen what's different in it now.
+        for (question, range) in self.document.questions() {
+            let Some(guard) = self.guards.get_mut(&question) else {
+                continue;
             };
-            if changes.iter().any(is_in) {
-                self.guards.remove(&question);
+            for change in changes {
+                let new = change.old.start..change.old.start + change.new;
+                if new.start < range.end && range.start < new.end {
+                    let new = new.start.max(range.start)..new.end.min(range.end);
+                    guard.change(rows[new].iter().map(|row| row.key));
+                }
             }
         }
         self.current = self.current.and_then(|current| self.follow(current));

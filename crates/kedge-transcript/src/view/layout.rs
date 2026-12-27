@@ -226,7 +226,7 @@ impl Transcript {
             let guard = self.guards.entry(question).or_default();
             let rows = &self.document.rows()[range.clone()];
             let visible = range.clone().zip(rows).filter_map(|(index, row)| {
-                let placed = self.scroll.find(index).filter(|_| is_active)?;
+                let placed = self.scroll.find(index)?;
                 let start = (free.start - placed.top).max(0.0);
                 let end = (free.end - placed.top).min(placed.height);
                 (start < end).then_some(Visible {
@@ -235,14 +235,13 @@ impl Transcript {
                     part: start..end,
                 })
             });
-            let is_free = |row: &&Placed| {
-                is_active && free.start <= row.top && row.bottom() - below <= free.end
-            };
+            let is_free = |row: &&Placed| free.start <= row.top && row.bottom() - below <= free.end;
             let buttons = self.scroll.find(range.end - 1).filter(is_free);
             let place = buttons.map(|row| (origin.x.into(), f32::from(origin.y) + row.top));
-            guard.look(place, visible, now);
+            guard.look(place, visible, is_active, now);
             let ready = guard.ready(rows.iter().map(|row| row.key), now);
-            if let (Ready::Soon(rest), Some(_)) = (ready, place) {
+            // Nothing changes in the background, however long it takes.
+            if let (Ready::Soon(rest), Some(_), true) = (ready, place, is_active) {
                 next = Some(next.map_or(rest, |next| next.min(rest)));
             }
             all.insert(question, ready);

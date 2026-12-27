@@ -1,8 +1,8 @@
 //! The prompt editor of the desktop app: Markdown that gets its looks while the user types, with
 //! chips for files, sessions, images and long texts.
 //!
-//! `Editor` is a GPUI view, for now only on Windows. What doesn't need a window is plain Rust and
-//! works everywhere.
+//! `Editor` is a GPUI view. What doesn't need a window is plain Rust. On Linux and macOS, it's only a
+//! preview: there's no formatted text from the clipboard, for example.
 //!
 //! # How the app uses it
 //!
@@ -29,9 +29,6 @@
 //! way around that, see `drop_files`. For files that are dropped next to it, the app has to do the
 //! same, and can then give them to `Editor::add_files`.
 
-// Only the view uses most of this, and for now there's no view on Linux and macOS.
-#![cfg_attr(not(windows), allow(dead_code))]
-
 mod boundaries;
 mod clean;
 mod code;
@@ -50,11 +47,9 @@ mod suggest;
 #[cfg(test)]
 mod testing;
 mod text;
-#[cfg(windows)]
 mod view;
 
 pub use content::{Draft, File, Image, Outgoing, Part, Prompt, Session};
 pub use field::Event;
 pub use suggest::{Choice, Query, Suggestion, Trigger};
-#[cfg(windows)]
 pub use view::{Editor, init, init_for_tests};
