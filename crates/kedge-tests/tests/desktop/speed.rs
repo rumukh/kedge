@@ -36,6 +36,7 @@ use crate::{
     desktop,
     driver::{Driver, Part, play},
     rig::Rig,
+    tests::is_called,
     windows,
 };
 
@@ -306,7 +307,7 @@ async fn switching(app: &mut Driver) {
 /// Types while a reply comes in. The keys come from another thread, as from a keyboard.
 async fn typing(app: &mut Driver) {
     app.until_pane("the large session", |pane, cx| {
-        pane.title(cx) == format!("Session {COUNT}")
+        is_called(pane, &format!("Session {COUNT}"), cx)
     })
     .await;
     app.until_editor().await;

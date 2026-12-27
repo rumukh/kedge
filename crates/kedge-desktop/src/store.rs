@@ -139,6 +139,8 @@ pub struct Start {
     pub folder: Option<PathBuf>,
     /// The user doesn't want to trust the folder.
     pub has_declined: bool,
+    /// The user trusts it, but the host didn't know that yet.
+    pub has_trusted: bool,
     pub model: Option<ModelSelection>,
 }
 

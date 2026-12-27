@@ -26,8 +26,8 @@
 //! Keys that mean nothing to the editor go on to the app, for example Escape without an open list.
 //!
 //! GPUI ignores dropped files if the last thing the user did was press a key. The editor has its own
-//! way around that, see `drop_files`. For files that are dropped next to it, the app has to do the
-//! same, and can then give them to `Editor::add_files`.
+//! way around that, see `drop_files`. For files that are dropped next to its text, the app has to do
+//! the same if not `Editor::is_dropping`, and can then give them to `Editor::add_files`.
 
 // Only the view uses most of this, and for now there's no view on Linux and macOS.
 #![cfg_attr(not(windows), allow(dead_code))]

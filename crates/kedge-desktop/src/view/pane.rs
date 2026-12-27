@@ -11,13 +11,20 @@ use std::{
 
 use ahp_types::{
     common::Uri,
+    errors::ahp_error_codes::{NOT_FOUND, SESSION_NOT_FOUND},
     state::{ChatState, ModelSelection, PendingMessage, PendingMessageKind},
 };
-use futures_util::future::select;
+use futures_util::{
+    FutureExt as _,
+    future::{Shared, join_all, select},
+};
 use gpui_kit::{
-    AnyElement, App, AppContext as _, Context, Div, Entity, EventEmitter, ExternalPaths,
-    FocusHandle, Focusable, InteractiveElement as _, IntoElement, ParentElement as _, Render,
-    SharedString, Styled as _, Subscription, Task, Window, div,
+    AnyElement, App, AppContext as _, Context, DispatchPhase, Div, DragMoveEvent, Entity,
+    EventEmitter, ExternalPaths, FocusHandle, Focusable, HitboxBehavior, InteractiveElement as _,
+    IntoElement, MouseButton, MouseUpEvent, ParentElement as _, Render, SharedString, Styled as _,
+    Subscription, Task, Window, canvas,
+    component::{Sizable as _, button::Button},
+    div,
 };
 use kedge_core::id::PromptId;
 use kedge_editor::{Editor, Outgoing};
@@ -27,7 +34,7 @@ use kedge_transcript::{
     view::{Scrolled, Transcript},
     want::Want,
 };
-use tokio::sync::mpsc::unbounded_channel;
+use tokio::sync::{mpsc::unbounded_channel, oneshot};
 
 use super::{
     commands,
@@ -42,7 +49,7 @@ use crate::{
     note::Note,
     settings::Settings,
     store::{self, Saved, Store},
-    work::When,
+    work::{When, insist},
 };
 
 mod composer;
@@ -91,12 +98,15 @@ pub struct Pane {
     /// Where the user was the last time, until the chat is there.
     place: Option<Position>,
     pub editor: Entity<Editor>,
-    /// When the next prompt that the user sends should reach the agent.
-    when: When,
-    /// Prompts that the host doesn't have yet.
+    /// When the next prompt that the user sends should reach the agent, if they have said that.
+    when: Option<When>,
+    /// Prompts that the host doesn't have yet. Each of them waits for the one before.
     sending: Vec<Sending>,
     /// Those of them that the agent should get when it's done.
     later: Vec<PromptId>,
+    /// Changes of waiting prompts from before the app was closed. Only the chat knows what else
+    /// belongs to these prompts, so they go out when it's there.
+    held: Vec<Outgoing>,
     waiting: waiting::Waiting,
     models: models::Models,
     /// The model that the user has chosen for a session that doesn't exist yet.
@@ -105,8 +115,10 @@ pub struct Pane {
     stopping: Option<String>,
     /// The user has pressed Escape once. As long as this waits, the second time stops the agent.
     interrupting: Option<Task<()>>,
+    /// Asks the host for the session.
+    following: Task<()>,
     /// Why there's nothing to see.
-    trouble: Option<SharedString>,
+    trouble: Option<Trouble>,
     opened: Instant,
     /// Something that the user wanted didn't work.
     problem: Option<SharedString>,
@@ -127,16 +139,58 @@ pub struct Pane {
     saving: Option<Task<()>>,
     /// The draft is still being read. Until it's here, nothing may take its place on the disk.
     is_restoring: bool,
+    /// Files that the user holds over this, and doesn't let go of yet.
+    dropping: Option<ExternalPaths>,
     _subscriptions: Vec<Subscription>,
 }
 
+/// A prompt on its way to the host.
 struct Sending {
     id: PromptId,
+    /// The waiting prompt that it changes or removes, as the host had it.
+    replaces: Option<PendingMessage>,
     line: SharedString,
     since: Instant,
     when: When,
     /// Why it takes a while.
     problem: Option<SharedString>,
+    end: End,
+    /// It's given up when this is gone.
+    _task: Task<()>,
+}
+
+impl Sending {
+    /// Whether it needs a word by now.
+    fn is_slow(&self) -> bool {
+        self.since.elapsed() >= PATIENCE
+    }
+}
+
+/// What a prompt does with those that wait at the host.
+enum What {
+    New,
+    Change(String),
+    /// Also says when the agent would have got it.
+    Remove(String, When),
+}
+
+/// Nothing goes to the host any more when this is ready.
+type End = Shared<oneshot::Receiver<()>>;
+
+enum Trouble {
+    /// There's no such session any more.
+    Gone,
+    /// The host can't show it, for this reason. Maybe it can the next time.
+    NotShown(SharedString),
+}
+
+impl Trouble {
+    fn text(&self) -> SharedString {
+        match self {
+            Self::Gone => "This session doesn't exist any more.".into(),
+            Self::NotShown(why) => format!("This session can't be opened. {why}").into(),
+        }
+    }
 }
 
 impl EventEmitter<Event> for Pane {}
@@ -160,7 +214,7 @@ impl Pane {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let pane = Self::new(hosts, key, chat, None, window, cx);
+        let mut pane = Self::new(hosts, key, chat, None, window, cx);
         pane.follow(cx);
         pane
     }
@@ -216,14 +270,16 @@ impl Pane {
             transcript: None,
             place: None,
             editor,
-            when: When::Now,
+            when: None,
             sending: Vec::new(),
             later: Vec::new(),
+            held: Vec::new(),
             waiting: waiting::Waiting::new(cx),
             models: models::Models::default(),
             model: None,
             stopping: None,
             interrupting: None,
+            following: Task::ready(()),
             trouble: None,
             opened: Instant::now(),
             problem: None,
@@ -237,6 +293,7 @@ impl Pane {
             line: SharedString::default(),
             saving: None,
             is_restoring: false,
+            dropping: None,
             _subscriptions: subscriptions,
         };
         pane.settings_changed(cx);
@@ -278,33 +335,30 @@ impl Pane {
 
     /// Whether the user has written nothing yet.
     pub fn is_blank(&self, cx: &App) -> bool {
-        self.sending.is_empty() && self.editor.read(cx).is_empty()
+        let editor = self.editor.read(cx);
+        self.sending.is_empty() && editor.is_empty() && !editor.is_leaving() && !self.is_restoring
     }
 
     /// Whether nothing gets lost if this isn't here any more.
     pub fn can_close(&self, cx: &App) -> bool {
-        self.is_blank(cx) && self.editor.read(cx).changing().is_none()
+        self.is_blank(cx) && self.editor.read(cx).draft().is_empty()
     }
 
-    pub fn title(&self, cx: &App) -> SharedString {
-        if self.start.is_some() {
-            let line = self
-                .sending
-                .first()
-                .map_or(&self.line, |sending| &sending.line);
-            return match line.is_empty() {
-                true => "New session".into(),
-                false => line.clone(),
-            };
-        }
-        let title = self
-            .hosts
-            .read(cx)
-            .entry(&self.key)
-            .map(|entry| &entry.title);
-        let title = title.or_else(|| Some(&self.host(cx).session(&self.key.session)?.title));
-        let title = title.filter(|title| !title.is_empty());
-        title.map_or("New session".into(), |title| title.clone().into())
+    /// `None` as long as nobody knows it.
+    pub fn title(&self, cx: &App) -> Option<SharedString> {
+        let title = if self.start.is_some() {
+            let first = self.sending.first();
+            first.map_or(&self.line, |sending| &sending.line).clone()
+        } else {
+            let entry = self.hosts.read(cx).entry(&self.key);
+            let title = entry.map(|entry| &entry.title);
+            let title = title.or_else(|| Some(&self.host(cx).session(&self.key.session)?.title));
+            title?.clone().into()
+        };
+        Some(match title.is_empty() {
+            true => "New session".into(),
+            false => title,
+        })
     }
 
     /// Where keys go when the user comes here.
@@ -335,7 +389,8 @@ impl Pane {
         let entry = self.hosts.read(cx).entry(&self.key);
         let is_damaged = entry.is_some_and(|entry| entry.damage.is_some());
         match self.state(cx) {
-            _ if self.trouble.is_some() || is_damaged => false,
+            // It can't be sent, but whoever has written it wants to have it.
+            _ if self.trouble.is_some() || is_damaged => !self.editor.read(cx).is_empty(),
             Some(chat) => !host::is_read_only(chat.interactivity.as_ref()),
             None => self.chat == self.key.chat(),
         }
@@ -359,24 +414,47 @@ impl Pane {
     }
 
     /// Asks the host for everything about the session, and for what changes in it.
-    fn follow(&self, cx: &mut Context<Self>) {
+    fn follow(&mut self, cx: &mut Context<Self>) {
         let link = self.host(cx).link.clone();
         let channels = [
             (self.key.session.clone(), None),
             (self.chat.clone(), Some(TURNS)),
         ];
-        cx.spawn(async move |this, cx| {
+        self.following = cx.spawn(async move |this, cx| {
             for (channel, turns) in channels {
                 if let Err(problem) = link.subscribe(&channel, turns).await {
-                    let _ = this.update(cx, |this, cx| {
-                        this.trouble = Some(problem.to_string().into());
-                        cx.notify();
-                    });
+                    let _ = this.update(cx, |this, cx| this.not_shown(&problem, cx));
                     return;
                 }
             }
-        })
-        .detach();
+        });
+    }
+
+    fn not_shown(&mut self, problem: &Failure, cx: &mut Context<Self>) {
+        if self.transcript.is_some() {
+            // An old state is better than none.
+            self.problem = Some(problem.to_string().into());
+        } else {
+            self.trouble = Some(match problem.code() {
+                Some(NOT_FOUND | SESSION_NOT_FOUND) => Trouble::Gone,
+                _ => Trouble::NotShown(problem.to_string().into()),
+            });
+            self.look_for_obstacles(cx);
+        }
+        cx.notify();
+    }
+
+    /// Asks once more for a session that the host couldn't show.
+    pub fn try_again(&mut self, cx: &mut Context<Self>) {
+        if !matches!(self.trouble, Some(Trouble::NotShown(_))) {
+            return;
+        }
+        self.trouble = None;
+        self.opened = Instant::now();
+        self.follow(cx);
+        self.word_later(cx);
+        self.look_for_obstacles(cx);
+        cx.notify();
     }
 
     /// Says what's going on if it takes longer than usual.
@@ -402,15 +480,21 @@ impl Pane {
                 cx.notify();
             }
             News::Gone(channel) if *channel == self.chat || *channel == self.key.session => {
-                self.trouble = Some("This session doesn't exist any more.".into());
+                self.trouble = Some(Trouble::Gone);
                 self.transcript = None;
+                self.look_for_obstacles(cx);
                 cx.notify();
             }
             News::Models => {
                 self.tell_models(cx);
                 cx.notify();
             }
-            News::Connection => cx.notify(),
+            News::Connection => {
+                if self.host(cx).is_connected() {
+                    self.try_again(cx);
+                }
+                cx.notify();
+            }
             News::About => {
                 self.look_for_obstacles(cx);
                 cx.notify();
@@ -424,6 +508,9 @@ impl Pane {
         self.look_at_chat(cx);
         if self.start.take().is_some() {
             cx.emit(Event::Started);
+        }
+        for change in std::mem::take(&mut self.held) {
+            self.send(change, cx);
         }
         self.look_for_obstacles(cx);
         cx.notify();
@@ -510,9 +597,10 @@ impl Pane {
     }
 
     fn look_for_obstacles(&mut self, cx: &mut Context<Self>) {
-        let obstacle = match &self.start {
-            Some(start) => start.read(cx).obstacle(cx),
-            None => self.all_notes(cx).iter().find_map(Note::obstacle),
+        let obstacle = match (&self.start, &self.trouble) {
+            (Some(start), _) => start.read(cx).obstacle(cx),
+            (None, Some(trouble)) => Some(trouble.text().into()),
+            (None, None) => self.all_notes(cx).iter().find_map(Note::obstacle),
         };
         self.editor
             .update(cx, |editor, cx| editor.set_obstacle(obstacle, cx));
@@ -554,7 +642,7 @@ impl Pane {
 
     /// Sends what's in the editor.
     pub fn send_prompt(&mut self, when: When, cx: &mut Context<Self>) {
-        self.when = when;
+        self.when = Some(when);
         self.editor.update(cx, |editor, cx| editor.send(cx));
         // It doesn't always send something. For example, the user may have to look at it first.
         // Then this doesn't count for the next prompt.
@@ -562,13 +650,17 @@ impl Pane {
         cx.defer(move |cx| {
             let _ = this.update(cx, |this, cx| {
                 if !this.editor.read(cx).is_leaving() {
-                    this.when = When::default();
+                    this.when = None;
                 }
             });
         });
     }
 
     fn send(&mut self, outgoing: Outgoing, cx: &mut Context<Self>) {
+        if outgoing.replaces.is_some() && self.state(cx).is_none() {
+            self.held.push(outgoing);
+            return;
+        }
         self.problem = None;
         if let Some(trust) = self.trust.take() {
             self.hidden.push(trust);
@@ -576,24 +668,11 @@ impl Pane {
         let id = outgoing.id;
         // It may be from before the app was closed.
         let when = match self.later.contains(&id) {
-            true => When::Later,
-            false => std::mem::take(&mut self.when),
+            true => Some(When::Later),
+            false => self.when.take(),
         };
-        if when == When::Later && !self.later.contains(&id) {
+        if when == Some(When::Later) && !self.later.contains(&id) {
             self.later.push(id);
-        }
-        if outgoing.replaces.is_none() {
-            self.sending.push(Sending {
-                id,
-                line: message::line(&outgoing.prompt).into(),
-                since: Instant::now(),
-                when,
-                problem: None,
-            });
-            if let Some(transcript) = &self.transcript {
-                transcript.update(cx, |transcript, cx| transcript.go_to_end(cx));
-            }
-            self.word_later(cx);
         }
         // It's saved before it's sent. But if the disk is full, that's no reason to keep it here.
         self.save(cx);
@@ -620,16 +699,35 @@ impl Pane {
             let start = start.read(cx);
             Some((start.folder()?.to_owned(), start.has_trusted()))
         });
-        let model = self.model.clone().filter(|_| self.start.is_some());
-        let replaced = outgoing.replaces.as_ref().map(|waiting| {
-            let old = self.find_waiting(waiting, cx);
-            let when = old.map_or(When::Later, |old| When::of(old.kind));
-            let kept = old
-                .map(|old| message::kept(&old.message))
-                .unwrap_or_default();
-            (waiting.clone(), when, kept)
-        });
+        let line = message::line(&outgoing.prompt);
+        let changes = outgoing.replaces;
+        let old = changes.as_ref().and_then(|it| self.find_waiting(it, cx));
+        let old = old.cloned();
+        let old_when = old.as_ref().map(|old| When::of(old.kind));
+        let when = when.or(old_when).unwrap_or_default();
+        let (model, kept) = match &old {
+            Some(old) => (old.message.model.clone(), message::kept(&old.message)),
+            None => {
+                let model = self.model.clone().filter(|_| self.start.is_some());
+                (model, Vec::new())
+            }
+        };
+        if let (Some(transcript), None) = (&self.transcript, &changes) {
+            transcript.update(cx, |transcript, cx| transcript.go_to_end(cx));
+        }
+        let what = match changes {
+            None => What::New,
+            Some(id) if outgoing.prompt.is_empty() => What::Remove(id, old_when.unwrap_or(when)),
+            Some(id) => What::Change(id),
+        };
+        let before = self.sending.last().map(|sending| sending.end.clone());
+        let (running, end) = oneshot::channel::<()>();
         let done = cx.background_spawn(async move {
+            // It's gone with the last step, also if nobody wants the result any more.
+            let _running = running;
+            if let Some(before) = before {
+                let _ = before.await;
+            }
             if let Some(written) = written {
                 select(written, patience).await;
             }
@@ -641,28 +739,51 @@ impl Pane {
                 link.subscribe(&session, None).await?;
                 link.subscribe(&chat, Some(TURNS)).await?;
             }
-            let prompt = &outgoing.prompt;
-            match replaced {
-                None => {
-                    let prompt = message::message(prompt, model, Vec::new());
-                    let trouble = |problem| drop(trouble.send(problem));
-                    link.prompt(&chat, &id.to_string(), prompt, when, trouble)
-                        .await
+            let prompt = message::message(&outgoing.prompt, model, kept);
+            let trouble = |problem| drop(trouble.send(problem));
+            match what {
+                What::New => {
+                    let id = id.to_string();
+                    insist(|| link.prompt(&chat, &id, &prompt, when), trouble).await
                 }
-                Some((waiting, when, _)) if prompt.is_empty() => {
-                    link.remove_waiting(&chat, &waiting, when).await
+                What::Change(id) => {
+                    insist(|| link.change_waiting(&chat, &id, &prompt, when), trouble).await
                 }
-                Some((waiting, when, kept)) => {
-                    let prompt = message::message(prompt, None, kept);
-                    link.change_waiting(&chat, &waiting, prompt, when).await
+                What::Remove(id, when) => {
+                    insist(|| link.remove_waiting(&chat, &id, when), trouble).await
                 }
             }
         });
-        cx.spawn(async move |this, cx| {
-            let done = done.await;
-            let _ = this.update(cx, |this, cx| this.sent(id, done, cx));
-        })
-        .detach();
+        self.sending.push(Sending {
+            id,
+            replaces: old,
+            line: line.into(),
+            since: Instant::now(),
+            when,
+            problem: None,
+            end: end.shared(),
+            _task: cx.spawn(async move |this, cx| {
+                let done = done.await;
+                let _ = this.update(cx, |this, cx| this.sent(id, done, cx));
+            }),
+        });
+        self.word_later(cx);
+        self.lock_start(cx);
+        // The list shows a session with its first prompt, also if that was written very fast.
+        cx.emit(Event::Changed);
+    }
+
+    /// Whether the session is coming into being right now, with the folder and the model that the
+    /// user has chosen.
+    fn is_locked(&self) -> bool {
+        self.start.is_some() && !self.sending.is_empty()
+    }
+
+    fn lock_start(&self, cx: &mut Context<Self>) {
+        let is_locked = self.is_locked();
+        if let Some(start) = &self.start {
+            start.update(cx, |start, cx| start.set_locked(is_locked, cx));
+        }
     }
 
     fn sent(&mut self, id: PromptId, done: Result<(), Failure>, cx: &mut Context<Self>) {
@@ -677,6 +798,7 @@ impl Pane {
             return cx.notify();
         }
         self.sending.retain(|sending| sending.id != id);
+        self.lock_start(cx);
         self.later.retain(|later| *later != id);
         self.editor.update(cx, |editor, cx| match done {
             Ok(()) => editor.arrived(id, cx),
@@ -817,18 +939,21 @@ impl Pane {
         self.try_to(async move { link.rename(&session, &title).await }, cx);
     }
 
-    /// Nobody can bring it back, so ask first. If there are several chats, only one of them has to
-    /// tell the host.
-    pub fn delete(&mut self, tells_host: bool, cx: &mut Context<Self>) {
-        // From now on, there's nothing to save.
+    /// Whether the host has this session, or may have it by now.
+    pub fn may_exist(&self) -> bool {
+        self.start.is_none() || !self.sending.is_empty()
+    }
+
+    /// From now on, nothing is saved, and nothing goes to the host. What was on its way there has
+    /// come to an end when the result is ready.
+    pub fn give_up(&mut self, cx: &mut Context<Self>) -> impl Future<Output = ()> + Send + use<> {
+        self.saving = None;
         self.is_restoring = true;
         if let Some(store) = cx.try_global::<Store>() {
             store.remove_draft(&self.key, &self.chat);
         }
-        if self.start.is_none() && tells_host {
-            let (link, session) = (self.host(cx).link.clone(), self.key.session.clone());
-            self.try_to(async move { link.delete(&session).await }, cx);
-        }
+        let ends = self.sending.drain(..).map(|sending| sending.end);
+        join_all(ends.collect::<Vec<_>>()).map(drop)
     }
 
     pub fn mark_unread(&mut self, cx: &mut Context<Self>) {
@@ -855,6 +980,9 @@ impl Pane {
     }
 
     pub fn choose_model(&mut self, model: ModelSelection, cx: &mut Context<Self>) {
+        if self.is_locked() {
+            return;
+        }
         if self.start.is_some() {
             self.model = Some(model);
             self.save_soon(cx);
@@ -896,6 +1024,7 @@ impl Pane {
             store::Start {
                 folder: start.folder().map(PathBuf::from),
                 has_declined: start.has_declined(),
+                has_trusted: start.has_trusted(),
                 model: self.model.clone(),
             }
         });
@@ -914,8 +1043,8 @@ impl Pane {
     pub fn restore(&mut self, saved: Saved, cx: &mut Context<Self>) {
         self.later = saved.later;
         if let (Some(start), Some(saved)) = (&self.start, saved.start) {
+            start.update(cx, |start, cx| start.restore(&saved, cx));
             self.model = saved.model;
-            start.update(cx, |start, cx| start.restore(saved.has_declined, cx));
             self.look_for_obstacles(cx);
         }
         let mut draft = saved.draft;
@@ -947,14 +1076,23 @@ impl Pane {
 
 /// How it looks.
 impl Pane {
-    fn empty(&self, cx: &App) -> Option<Div> {
+    /// Why there's nothing to see, and what the user can do.
+    fn empty(&self, cx: &mut Context<Self>) -> Option<Div> {
         let entry = self.hosts.read(cx).entry(&self.key);
         let damage = entry.and_then(|entry| entry.damage.clone());
         let damage = damage.map(|why| {
             let text = format!("This session can't be opened. {why} Its file is still there.");
-            text.into()
+            SharedString::from(text)
         });
-        let trouble = damage.or_else(|| self.trouble.clone());
+        let may_work = damage.is_none() && matches!(self.trouble, Some(Trouble::NotShown(_)));
+        let again = may_work.then(|| {
+            Button::new("again")
+                .small()
+                .outline()
+                .label("Try again")
+                .on_click(cx.listener(|this, _, _, cx| this.try_again(cx)))
+        });
+        let trouble = damage.or_else(|| self.trouble.as_ref().map(Trouble::text));
         let is_slow = self.opened.elapsed() >= PATIENCE;
         let text = trouble.or_else(|| match self.host(cx).is_connected() {
             true => is_slow.then(|| "Loading…".into()),
@@ -966,11 +1104,14 @@ impl Pane {
             div()
                 .size_full()
                 .flex()
+                .flex_col()
                 .items_center()
                 .justify_center()
+                .gap(cx.space(0.9))
                 .p(cx.space(2.0))
                 .text_color(cx.quiet())
-                .child(div().max_w(cx.space(30.0)).child(text)),
+                .child(div().max_w(cx.space(30.0)).child(text))
+                .children(again),
         )
     }
 
@@ -990,6 +1131,39 @@ impl Pane {
             Some(transcript) if self.trouble.is_none() => transcript.clone().into_any_element(),
             _ => self.empty(cx).unwrap_or_else(div).into_any_element(),
         }
+    }
+}
+
+/// Files that are dropped next to the text. The editor takes those that are dropped into it.
+impl Pane {
+    fn files_moved(&mut self, event: &DragMoveEvent<ExternalPaths>, cx: &App) {
+        let is_here = event.bounds.contains(&event.event.position);
+        self.dropping = is_here.then(|| event.drag(cx).clone());
+    }
+
+    /// GPUI's own `on_drop` ignores files if the last thing that the user did was typing.
+    fn drop_area(cx: &Context<Self>) -> impl IntoElement + use<> {
+        let this = cx.entity();
+        canvas(
+            |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
+            move |_, hitbox, window, _| {
+                window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
+                    if event.button != MouseButton::Left || phase != DispatchPhase::Capture {
+                        return;
+                    }
+                    let is_here = hitbox.is_hovered_at(event.position, window);
+                    this.update(cx, |this, cx| {
+                        let files = this.dropping.take();
+                        let is_ours = is_here && !this.editor.read(cx).is_dropping();
+                        if let Some(files) = files.filter(|_| is_ours) {
+                            this.take_files(files.paths(), window, cx);
+                        }
+                    });
+                });
+            },
+        )
+        .absolute()
+        .size_full()
     }
 }
 
@@ -1021,6 +1195,7 @@ impl Render for Pane {
         });
         div()
             .size_full()
+            .relative()
             .flex()
             .flex_col()
             .track_focus(&self.focus)
@@ -1029,9 +1204,9 @@ impl Render for Pane {
                 false => commands::READ_ONLY,
             })
             .on_action(cx.listener(|this, _: &commands::Interrupt, _, cx| this.interrupt(cx)))
-            .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
-                this.take_files(paths.paths(), window, cx);
-            }))
+            .on_drag_move(cx.listener(|this, event, _, cx| this.files_moved(event, cx)))
+            .on_file_drop_exit(cx.listener(|this, _, _, _| this.dropping = None))
+            .child(Self::drop_area(cx))
             .child(div().flex_1().min_h_0().child(body))
             .children(below)
     }
