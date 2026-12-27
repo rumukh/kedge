@@ -22,7 +22,7 @@ use std::{
 use kedge_link::{
     devices::{Network, PairingCode, Rights},
     extension::{self, ADDRESSES_CHANGED, AddressesChanged},
-    pipe::Stream,
+    pipe::{Counted, Stream},
     remote::{
         address::{Address, PORT, is_private},
         pairing::{Conversation, Reply, own_name},
@@ -56,6 +56,10 @@ const MOST_FROM_ONE: usize = 8;
 const MOST_FAILURES: usize = 100;
 const MOST_FAILURES_OF_ONE: usize = 30;
 const FORGET_FAILURE: Duration = Duration::from_secs(10);
+
+/// Where one of the user's devices has come from before, there's so much more room. A device tries
+/// several ways at once and gives up all but one, and to the host, those have failed.
+const FOR_FRIENDS: usize = 10;
 
 /// How long to wait before trying again to listen.
 const PAUSE: Duration = Duration::from_secs(5);
@@ -185,7 +189,10 @@ async fn receive(host: &Arc<Host>, listener: &TcpListener, strangers: &Strangers
                     if !is_private(from) && !host.settings.network_public {
                         continue;
                     }
-                    let Some(stranger) = strangers.let_in(from) else { continue };
+                    let Some(stranger) = strangers.let_in(from) else {
+                        tracing::debug!(%from, "there are too many strangers");
+                        continue;
+                    };
                     let (host, front) = (host.clone(), Handle::current());
                     // Finding out who somebody is takes some arithmetic, and those who are already
                     // here shouldn't notice.
@@ -226,6 +233,8 @@ async fn meet(
     let from = stranger.from.to_string();
     let _ = stream.set_nodelay(true);
     let _ = SockRef::from(&stream).set_send_buffer_size(SEND_BUFFER as usize);
+    let stream = Counted::new(stream);
+    let arrivals = stream.arrivals.clone();
     let devices = host.devices.clone();
     let door = |purpose| match purpose {
         Purpose::Talk => door,
@@ -237,7 +246,7 @@ async fn meet(
         Err(_) => return tracing::debug!(from, "a stranger took too long"),
     };
     stranger.is_a_friend();
-    let stream = Stream::new(visitor.stream);
+    let stream = Stream::with_arrivals(visitor.stream, arrivals);
     if visitor.purpose == Purpose::Pair {
         let answer = async |introduction| {
             let addresses = addresses_of(&host, port).await;
@@ -393,11 +402,13 @@ impl Strangers {
         let of_one = crowd.failures.iter().filter(|(_, it)| *it == network);
         let failures_of_one = of_one.count();
         let here_from_one = crowd.here.get(&network).copied().unwrap_or_default();
+        let is_friend = crowd.friends.contains(&network);
         let is_crowded = crowd.here.values().sum::<usize>() >= MOST_STRANGERS
             || crowd.failures.len() >= MOST_FAILURES;
-        if here_from_one >= MOST_FROM_ONE
-            || failures_of_one >= MOST_FAILURES_OF_ONE
-            || is_crowded && !crowd.friends.contains(&network)
+        let room = if is_friend { FOR_FRIENDS } else { 1 };
+        if here_from_one >= MOST_FROM_ONE * room
+            || failures_of_one >= MOST_FAILURES_OF_ONE * room
+            || is_crowded && !is_friend
         {
             return None;
         }
@@ -485,6 +496,11 @@ mod tests {
             .filter(|it| try_it(&format!("10.0.0.{it}")))
             .count();
         assert_eq!(tries, MOST_FAILURES - MOST_FAILURES_OF_ONE - 1);
+
+        // A device of the user's has more room, but not all of it.
+        strangers.lock().friends.insert(ip("10.1.0.1"));
+        let tries = (0..1_000).filter(|_| try_it("10.1.0.1")).count();
+        assert_eq!(tries, MOST_FAILURES_OF_ONE * FOR_FRIENDS);
     }
 
     #[test]

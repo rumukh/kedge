@@ -28,7 +28,7 @@ use super::{
     known::{Device, Known},
     tls::{self, Purpose, Trouble},
 };
-use crate::pipe::Stream;
+use crate::pipe::{Counted, Stream};
 
 /// Somebody is waiting for the connection, and a try costs next to nothing. Without a second one
 /// every now and then, it could take minutes until a line is used that works again.
@@ -37,11 +37,14 @@ const LONGEST_PAUSE: Duration = Duration::from_secs(1);
 /// A host that's being restarted is there again in a moment.
 const FIRST_PAUSE: Duration = Duration::from_millis(50);
 
-/// So many tries for the same address can be on their way at the same time.
+/// So many tries for the same address can be on their way at the same time. A new one only starts if
+/// the last one takes long. Otherwise, the other device would see many that break off for no reason.
 const MOST_TRIES: usize = 3;
+const LONG_TRY: Duration = Duration::from_millis(500);
 
-/// So many addresses are tried in every round. The others only get their turn now and then, and so
-/// do names, because looking them up asks half of the network.
+/// So many addresses are tried in every round. The first one worked last time, so it has a head start
+/// of a round, and so on. The others only get their turn now and then, and so do names, because
+/// looking them up asks half of the network.
 const FAVOURITES: usize = 3;
 const NOW_AND_THEN: u32 = 5;
 
@@ -92,7 +95,8 @@ impl Search {
 
 async fn search(way: Way, mut tell: impl FnMut(String)) -> Stream {
     let mut tries = JoinSet::new();
-    let mut under_way: HashMap<Address, usize> = HashMap::new();
+    // How many there are for each address, and when the last one has started.
+    let mut under_way: HashMap<Address, (usize, Instant)> = HashMap::new();
     let mut misses: HashMap<Address, Miss> = HashMap::new();
     let mut pause = FIRST_PAUSE;
     for round in 0_u32.. {
@@ -104,12 +108,18 @@ async fn search(way: Way, mut tell: impl FnMut(String)) -> Stream {
                 if !misses.is_empty() {
                     tell(describe(&device.name, misses.values()));
                 }
+                let has_numbers = device.addresses.iter().any(|it| it.ip().is_some());
                 for (index, address) in device.addresses.iter().enumerate() {
-                    let is_favourite = index < FAVOURITES && address.ip().is_some();
-                    let is_due = is_favourite || round % NOW_AND_THEN == 0;
-                    let count = under_way.entry(address.clone()).or_default();
-                    if is_due && *count < MOST_TRIES {
-                        *count += 1;
+                    let is_fast = address.ip().is_some() || !has_numbers;
+                    let is_due = match index < FAVOURITES && is_fast {
+                        true => round as usize >= index,
+                        false => round % NOW_AND_THEN == NOW_AND_THEN - 1,
+                    };
+                    let now = Instant::now();
+                    let (count, last) = under_way.entry(address.clone()).or_insert((0, now));
+                    let is_stuck = *count < MOST_TRIES && now - *last > LONG_TRY;
+                    if is_due && (*count == 0 || is_stuck) {
+                        (*count, *last) = (*count + 1, now);
                         let (address, me, them) = (address.clone(), me.clone(), device.key);
                         tries.spawn(async move {
                             let result = knock(&address, &me, them, Purpose::Talk).await;
@@ -132,7 +142,7 @@ async fn search(way: Way, mut tell: impl FnMut(String)) -> Stream {
             let Ok((address, result)) = done else {
                 continue;
             };
-            if let Some(count) = under_way.get_mut(&address) {
+            if let Some((count, _)) = under_way.get_mut(&address) {
                 *count -= 1;
             }
             match result {
@@ -191,10 +201,12 @@ pub async fn knock(
     purpose: Purpose,
 ) -> Result<Stream, Miss> {
     let stream = timeout(LONGEST_CONNECT, open(address)).await;
-    let stream = stream.map_err(|_| Miss::Silence)??;
+    let stream = Counted::new(stream.map_err(|_| Miss::Silence)??);
+    let arrivals = stream.arrivals.clone();
     let secure = timeout(LONGEST_HANDSHAKE, tls::connect(stream, me, them, purpose)).await;
     let secure = secure.map_err(|_| Miss::Silence)?;
-    secure.map(Stream::new).map_err(|error| {
+    let secure = secure.map(|stream| Stream::with_arrivals(stream, arrivals));
+    secure.map_err(|error| {
         let trouble = tls::trouble(&error);
         trouble.map_or(Miss::Broken, Miss::Wrong)
     })
@@ -387,8 +399,9 @@ mod tests {
         drop(gone);
         let (pair, way) = Pair::new(vec![address.clone()]);
         let mut search = Search::new(way);
+        // If the pauses went on growing, the next one would be almost six seconds long after this.
         assert!(
-            timeout(Duration::from_secs(4), search.found())
+            timeout(Duration::from_secs(7), search.found())
                 .await
                 .is_err()
         );
@@ -399,8 +412,9 @@ mod tests {
         pair.listen(listener.unwrap());
         let start = Instant::now();
         search.found().await;
+        // A second, and some more on a busy computer.
         let took = start.elapsed();
-        assert!(took < Duration::from_millis(1_900), "{took:?}");
+        assert!(took < Duration::from_secs(4), "{took:?}");
     }
 
     #[tokio::test]

@@ -187,6 +187,11 @@ impl World {
 
 /// Runs a test in a network of its own.
 fn with_network<F: Future>(test: impl FnOnce(Network) -> F + Send + 'static) {
+    // What the client on the laptop thinks, for whoever wants to understand a result.
+    if std::env::var_os("KEDGE_SHOW_ROUNDS").is_some() {
+        let log = tracing_subscriber::fmt().with_env_filter("kedge_link=debug");
+        let _ = log.with_ansi(false).with_writer(std::io::stderr).try_init();
+    }
     // The threads of the runtime are where the one that starts them is.
     let thread = std::thread::Builder::new().name("network".into());
     let done = thread.spawn(|| {
@@ -284,6 +289,7 @@ fn controls_work_again_soon_after_the_host_was_killed() {
         measure(&client, what, || world.server.kill_host(), start).await;
     });
 }
+
 /// The laptop is in another network, and the old connection is dead without a word.
 #[test]
 #[ignore = "needs root"]
@@ -389,32 +395,49 @@ fn a_slow_line_is_slow_but_not_dead() {
         let world = World::new(network).await;
         let mut client = world.client().await;
         let talk = client.new_session(&world.server).await;
-        // One megabit in a second is a phone in the countryside.
-        world.network.treat("netem delay 60ms rate 1mbit");
         let mut local = world.server.client().await;
         local.open(&talk, None).await;
-        let events = client.events.len();
-        let long = "All work and no play. ".repeat(70_000);
-        let start = Instant::now();
-        let sending = client.ask(&talk, &long);
-        let mut others = Vec::new();
-        let work = async {
-            loop {
-                let start = Instant::now();
-                use_it(&local).await;
-                others.push(start.elapsed());
-                sleep(Duration::from_millis(100)).await;
-            }
-        };
-        let turn = tokio::select! {
-            turn = sending => turn,
-            () = work => unreachable!(),
-        };
-        assert!(is_complete(&turn));
-        println!("1.5 MB there and back took {:?}", start.elapsed());
-        assert!(sum_up("a local client meanwhile", others) < Duration::from_millis(200));
-        let is_lost = |event: &Event| matches!(event, Event::Lost { .. });
-        assert!(!client.events[events..].iter().any(is_lost));
+        for (what, how, count) in [
+            (
+                "1.5 MB with 1 Mbit/s",
+                "netem delay 60ms rate 1mbit",
+                70_000,
+            ),
+            // What's left of a mobile contract at the end of the month.
+            (
+                "65 KB with 64 kbit/s",
+                "netem delay 100ms rate 64kbit",
+                3_000,
+            ),
+        ] {
+            world.network.treat(how);
+            let events = client.events.len();
+            let long = "All work and no play. ".repeat(count);
+            let start = Instant::now();
+            let sending = client.ask(&talk, &long);
+            let mut others = Vec::new();
+            let work = async {
+                loop {
+                    let start = Instant::now();
+                    use_it(&local).await;
+                    others.push(start.elapsed());
+                    sleep(Duration::from_millis(100)).await;
+                }
+            };
+            let turn = tokio::select! {
+                turn = sending => turn,
+                () = work => unreachable!(),
+            };
+            assert!(is_complete(&turn));
+            println!("{what}, there and back: {:?}", start.elapsed());
+            let slowest = sum_up("  a local client meanwhile", others);
+            assert!(slowest < Duration::from_millis(200));
+            let is_lost = |event: &&Event| matches!(event, Event::Lost { .. });
+            let lost = client.events[events..].iter().filter(is_lost).count();
+            println!("  the connection was lost {lost} times");
+            assert_eq!(lost, 0);
+        }
+        assert_eq!(world.server.requests().len(), 2);
     });
 }
 

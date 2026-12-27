@@ -9,7 +9,7 @@ use std::{
     process::Command,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU16, Ordering},
     },
     time::Duration,
 };
@@ -102,10 +102,7 @@ impl Pair {
 /// A device that others can only reach through the line. It has no host yet.
 pub async fn server() -> (Rig, Line) {
     let server = Rig::new();
-    let port = {
-        let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        listener.local_addr().unwrap().port()
-    };
+    let port = free_port();
     let line = Line::to(port).await;
     let settings = json!({
         "network_address": "127.0.0.1",
@@ -115,6 +112,20 @@ pub async fn server() -> (Rig, Line) {
     let file = server.place.folder.join("settings.json");
     fs::write(file, settings.to_string()).unwrap();
     (server, line)
+}
+
+/// The host opens it a moment later, and once more after each restart. So it mustn't be one that the
+/// system gives to somebody else meanwhile, and those are all above 32,000.
+fn free_port() -> u16 {
+    static COUNT: AtomicU16 = AtomicU16::new(0);
+    let start = (std::process::id() * 61 % 9_000) as u16;
+    loop {
+        let count = COUNT.fetch_add(1, Ordering::Relaxed);
+        let port = 21_000 + (start + count) % 9_000;
+        if std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port)).is_ok() {
+            return port;
+        }
+    }
 }
 
 /// Pairs the two like their users would, but without `kedge`.
@@ -244,6 +255,7 @@ async fn connect(
         }
     }
 }
+
 async fn pass_on(
     mut from: OwnedReadHalf,
     mut to: OwnedWriteHalf,

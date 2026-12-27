@@ -242,7 +242,12 @@ impl Drop for Rig {
                 .name()
                 .unwrap_or("test")
                 .replace("::", "-");
-            fs::write(Path::new(&folder).join(format!("{test}.log")), self.log()).unwrap();
+            // A test with two devices has two of them, but often only one has a host.
+            let name = self.folder.path().file_name().unwrap().to_string_lossy();
+            let file = format!("{test}{name}.log");
+            if !self.log().is_empty() {
+                fs::write(Path::new(&folder).join(file), self.log()).unwrap();
+            }
         }
         if thread::panicking() {
             let log = self.log();

@@ -49,23 +49,27 @@ pub async fn connect(pipe: &Path) -> io::Result<Stream> {
 trait Both: AsyncRead + AsyncWrite + Send + Unpin {}
 impl<T: AsyncRead + AsyncWrite + Send + Unpin> Both for T {}
 
-pub struct Stream {
-    both: Box<dyn Both>,
-    arrivals: Traffic,
-}
+pub struct Stream(Counted<Box<dyn Both>>);
 
 impl Stream {
     /// Anything that carries bytes both ways.
     pub fn new(stream: impl AsyncRead + AsyncWrite + Send + Unpin + 'static) -> Stream {
-        Stream {
-            both: Box::new(stream),
-            arrivals: Traffic::default(),
-        }
+        Self::with_arrivals(stream, Traffic::default())
+    }
+
+    /// The same if the bytes come in packets, as with TLS. On a slow line, a single one can take
+    /// seconds. So `arrivals` is what [counts](Counted) the bytes below that.
+    pub fn with_arrivals(
+        stream: impl AsyncRead + AsyncWrite + Send + Unpin + 'static,
+        arrivals: Traffic,
+    ) -> Stream {
+        let inner = Box::new(stream);
+        Stream(Counted { inner, arrivals })
     }
 
     /// When the other side has said something.
     pub fn arrivals(&self) -> Traffic {
-        self.arrivals.clone()
+        self.0.arrivals.clone()
     }
 }
 
@@ -91,6 +95,58 @@ impl Traffic {
     pub fn last(&self) -> Instant {
         let (start, last) = &*self.0;
         *start + Duration::from_millis(last.load(Ordering::Relaxed))
+    }
+}
+
+/// Notes when something arrives through what's inside.
+pub struct Counted<S> {
+    pub inner: S,
+    pub arrivals: Traffic,
+}
+
+impl<S> Counted<S> {
+    pub fn new(inner: S) -> Self {
+        let arrivals = Traffic::default();
+        Self { inner, arrivals }
+    }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for Counted<S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut task::Context<'_>,
+        buffer: &mut ReadBuf<'_>,
+    ) -> task::Poll<io::Result<()>> {
+        let before = buffer.filled().len();
+        let read = Pin::new(&mut self.inner).poll_read(cx, buffer);
+        if buffer.filled().len() > before {
+            self.arrivals.note();
+        }
+        read
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for Counted<S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut task::Context<'_>,
+        bytes: &[u8],
+    ) -> task::Poll<io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, bytes)
+    }
+
+    fn poll_flush(
+        mut self: Pin<&mut Self>,
+        cx: &mut task::Context<'_>,
+    ) -> task::Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: Pin<&mut Self>,
+        cx: &mut task::Context<'_>,
+    ) -> task::Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
     }
 }
 
@@ -121,12 +177,7 @@ impl AsyncRead for Stream {
         cx: &mut task::Context<'_>,
         buffer: &mut ReadBuf<'_>,
     ) -> task::Poll<io::Result<()>> {
-        let before = buffer.filled().len();
-        let read = Pin::new(&mut self.both).poll_read(cx, buffer);
-        if buffer.filled().len() > before {
-            self.arrivals.note();
-        }
-        read
+        Pin::new(&mut self.0).poll_read(cx, buffer)
     }
 }
 
@@ -136,21 +187,21 @@ impl AsyncWrite for Stream {
         cx: &mut task::Context<'_>,
         bytes: &[u8],
     ) -> task::Poll<io::Result<usize>> {
-        Pin::new(&mut self.both).poll_write(cx, bytes)
+        Pin::new(&mut self.0).poll_write(cx, bytes)
     }
 
     fn poll_flush(
         mut self: Pin<&mut Self>,
         cx: &mut task::Context<'_>,
     ) -> task::Poll<io::Result<()>> {
-        Pin::new(&mut self.both).poll_flush(cx)
+        Pin::new(&mut self.0).poll_flush(cx)
     }
 
     fn poll_shutdown(
         mut self: Pin<&mut Self>,
         cx: &mut task::Context<'_>,
     ) -> task::Poll<io::Result<()>> {
-        Pin::new(&mut self.both).poll_shutdown(cx)
+        Pin::new(&mut self.0).poll_shutdown(cx)
     }
 }
 

@@ -4278,6 +4278,7 @@ dependencies = [
  "socket2",
  "tempfile",
  "tokio",
+ "tracing-subscriber",
  "uuid",
  "vt100",
  "windows-sys 0.101.0",

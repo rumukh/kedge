@@ -244,6 +244,27 @@ async fn every_command_works_for_another_device() {
     assert!(gone.err.contains("Can't reach server"), "{gone:?}");
 }
 
+/// A script can be quick, and it can do several things at once. That mustn't look like somebody who
+/// tries to break in.
+#[tokio::test(flavor = "multi_thread")]
+async fn many_commands_in_a_row_all_get_through() {
+    let pair = Pair::new().await;
+    // As far away as a server in the same country.
+    let far = Duration::from_millis(15);
+    pair.line.set(Weather::Slow(far, 10_000_000));
+    std::thread::scope(|scope| {
+        for _ in 0..6 {
+            scope.spawn(|| (0..15).for_each(|_| drop(fine(&mut pair.kedge(&["list"])))));
+        }
+    });
+    let log = pair.server.log();
+    let count = |text: &str| log.matches(text).count();
+    assert_eq!(count("there are too many strangers"), 0);
+    let wasted = count("turned a stranger away");
+    println!("{wasted} of the tries were for nothing");
+    assert!(wasted < 45, "{wasted}");
+}
+
 /// Everything that somebody can ask a host for, except for what those who only watch may do.
 const FORBIDDEN: [&str; 17] = [
     "createSession",
@@ -524,6 +545,25 @@ async fn a_dead_connection_is_replaced_at_once() {
     }
     assert_eq!(pair.server.requests().len(), 3);
 }
+
+/// A second connection can be found although the line is only slow. It doesn't work any faster then.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_long_way_only_takes_longer() {
+    let pair = Pair::new().await;
+    let mut client = pair.client().await;
+    let talk = client.new_session(&pair.server).await;
+    // More than three seconds until an answer is there.
+    let far = Duration::from_millis(1_600);
+    pair.line.set(Weather::Slow(far, 1_000_000));
+    for number in 0..5 {
+        let turn = client.ask(&talk, &format!("number {number}")).await;
+        assert!(is_complete(&turn));
+    }
+    pair.line.set(Weather::Fine);
+    assert!(is_complete(&client.ask(&talk, "Back at home").await));
+    assert_eq!(pair.server.requests().len(), 6);
+}
+
 /// Somebody watches a large output over a bad line. Everyone else mustn't notice.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_slow_device_holds_nobody_up() {

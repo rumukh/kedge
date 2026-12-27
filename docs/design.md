@@ -44,7 +44,7 @@ A native agent harness that can extend itself while it runs, including its own U
           |       extension <--+     |      +--> Copilot runtime
           |       process            v                         |
           |                    shell commands                  |
-          +---------------- AHP over WebSocket ----------------+
+          +------------------ AHP over TLS --------------------+
 ```
 
 - **The UI is only a client.** It uses the same protocol for this machine and for others. Closing or crashing it never stops an agent.
@@ -177,6 +177,7 @@ Extension hooks can add to a request but never rewrite what was already sent.
 ## Host
 
 - **Clients start it** when there's none, and it outlives them. A folder can have only one host. When several start at once, one wins and the others end.
+- **On a Linux server, it can be a service** (`kedge service install`), so that it starts with the computer and nobody has to log in. systemd starts a small parent. That one asks the user's shell for its environment, because otherwise agents wouldn't find what `.profile` and `.bashrc` set, and starts the host with it. If the host dies, the next one is there after a moment. Clients leave it to the service then to start hosts.
 - **Each open session has a thread of its own** with its agent. A slow disk holds up only that session, and so does a crash: the session is opened again from the disk. After a minute without work and without anyone watching, it's closed.
 - **Clients never wait for work.** Threads that do nothing else serve them. Models, tools and files use others.
 - **Each step has the same order:** save, start what follows, tell all clients, answer the one that asked. So a client that has an answer has already seen everything that led to it.
@@ -274,10 +275,38 @@ Kedge brings over the sessions of the Copilot desktop app and CLI. It makes a co
 
 ## Remote control
 
-- Pairing uses a one-time code. Each device then has its own key, set to full control or view only, which can be revoked.
-- AHP doesn't cover host restarts, duplicate requests or device permissions. Kedge adds these as clearly named [protocol extensions](ahp.md#what-kedge-adds).
-- Network listening is off by default, always needs a key and rejects browser pages.
-- v1 connects over a private network such as Tailscale or a LAN. LAN traffic is encrypted with a key pinned during pairing.
+The user works with the sessions on another device as if they were here: in the desktop app, or with `kedge --on NAME` and any command. [server.md](server.md) says how to set up a server.
+
+**Pairing.** `kedge pair` shows a command with an address and a code. Run on the other device, it makes the two know each other. From then on, each proves who it is with a key of its own, and no secret goes over the line any more.
+
+- **The code** has 16 letters and digits: 75 random bits, and one letter to notice typos. It's good for ten minutes and one device. Both sides make the same two temporary keys from it, and only talk to somebody who has the other one. So whoever listens learns nothing, and whoever wants to get in between has to guess the whole code.
+- **Why it isn't shorter:** a short code needs a special key exchange. The one for Rust that was audited, `opaque-ke`, depends on a library whose calculations can [give secrets away through the time that they take](https://rustsec.org/advisories/RUSTSEC-2026-0387), and nobody has audited `spake2`. With enough random bits, ordinary TLS is enough, and most people copy the command anyway.
+- **A server has several addresses,** and they change. It tells its devices all of them, while pairing and whenever there are new ones, and they try them side by side.
+
+**The connection** is TLS 1.3 with raw public keys instead of certificates (RFC 7250). The keys are Ed25519, and the exchange combines X25519 with ML-KEM-768, so that recordings stay secret even if somebody has a quantum computer one day. Each side accepts exactly the one key that it knows. Nobody can come back without a whole handshake, so a removed device can't use an old ticket. The library is `rustls`, which was [audited](https://github.com/rustls/rustls/blob/main/audit/TLS-01-report.pdf), with AWS-LC, which Kedge already uses to talk to the models.
+
+**What a device may do:**
+
+- **Full control** is everything that the user can do at the host itself. **View only** sees everything and changes nothing.
+- **The host only knows what a viewer may do,** in one list for all requests, actions and channels. Whatever somebody adds later needs full control, unless they put it into that list.
+- **A lost device** is locked out with `kedge devices revoke NAME`, also from another device: `kedge --on server devices revoke NAME`. That counts at once and ends its connections, even if the disk can't save it. More rights only count once they're saved.
+- **Agents can't pair devices or change rights.** It's like approving and trusting: `kedge` refuses it, and the check of commands asks the user.
+- **Files** on the other device can be listed and read, to choose a folder or to look at what an agent has made. Kedge's own folder is out of reach: whoever has its keys could pass for this device, also after they were locked out.
+
+**Strangers:**
+
+- **The host only listens while somebody is wanted:** a paired device, or one that's being paired. It uses port 7373, on all networks of the computer, but it only answers private addresses such as those of a LAN or Tailscale. `settings.json` can change this with `network_port`, `network_address`, `network_public` and `network_announce`.
+- **Web pages can't get in,** because the port speaks nothing but TLS with these keys. Not even an error comes back that a browser could read.
+- **Before they've proved who they are,** visitors get one handshake, and ten seconds for it. Only so many can try at once, in total and from one address, and after too many failures they have to wait. Where one of the user's devices has come from before, it still gets in when there's a crowd.
+
+**When the network fails:**
+
+- **Whatever the user has asked for waits** on their device until the host has answered, and the host does it once. That goes for prompts, answers to questions and everything else.
+- **Silence is noticed.** With each request, and after two seconds without a word, the client asks for a sign of life. If there's none after a second, or if the computer has slept, it looks for another connection, but it keeps the old one until the new one works.
+- **Slow isn't dead.** A line that always answers late gets more time, and an outage doesn't count for that. A long message holds up everything behind it, so the host says every half second that it's still getting some of it. Each byte is a sign of life.
+- **A slow device holds nobody up.** It has a queue of its own, like every client.
+
+What an attacker in the same network can still do: see that two devices talk to each other, when and how much. Cut the connection. Keep strangers' places at the door busy, so that a new device has to wait. Whoever holds an unlocked device with full control can do everything on the other one, until somebody revokes it. The keys are files that only the user can read.
 
 ## Speed budgets
 

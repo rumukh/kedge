@@ -113,6 +113,11 @@ pub struct AddressesChanged {
     pub addresses: Vec<Address>,
 }
 
+/// A notification without anything in it, for another device that's sending a long message. The
+/// host has got some more of it. Until all of it is there, it can't hear the question whether it's
+/// still there.
+pub const LISTENING: &str = "x-kedge/listening";
+
 /// What the host should know about a client that comes back.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

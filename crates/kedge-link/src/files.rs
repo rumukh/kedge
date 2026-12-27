@@ -118,6 +118,7 @@ fn from_uri(uri: &str, style: PathStyle) -> Option<Vec<u8>> {
     }
     Some(path)
 }
+
 /// The places where paths can start on Windows, such as `C:`.
 #[cfg(windows)]
 pub fn drives() -> Vec<String> {

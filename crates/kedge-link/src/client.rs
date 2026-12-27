@@ -10,7 +10,7 @@
 //!
 //! A network doesn't say that it's gone, and neither does a computer that falls asleep. So the task
 //! notices silence. If the host is on another device, it then looks for a second connection at
-//! once, but it keeps the first one until it has found it: maybe the line is only slow.
+//! once, but it keeps the first one until the second one works: maybe the line is only slow.
 
 mod here;
 
@@ -101,6 +101,11 @@ const LONGEST_ANSWER: Duration = Duration::from_secs(10);
 
 /// So many of the last answers say how slow a line is.
 const ROUND_TRIPS: usize = 5;
+
+/// A message of this many bytes keeps a slow line busy for a while, and everything else waits behind
+/// it. A second connection would only make that worse, so it gets at least this much time.
+const LONG_MESSAGE: usize = 16 * 1024;
+const LONG_MESSAGE_ANSWER: Duration = Duration::from_secs(4);
 
 /// If an alarm goes off this late, the computer has slept.
 const NAP: Duration = Duration::from_secs(3);
@@ -284,9 +289,13 @@ impl Client {
             last_request: 0,
             open: BTreeMap::new(),
             last_dispatch: 0,
-            last_word: SystemTime::now(),
+            last_word: (Instant::now(), SystemTime::now()),
             asked: None,
             round_trips: VecDeque::new(),
+            long_message: None,
+            has_answers: false,
+            wasted: 0,
+            is_lost: false,
             search: None,
             hello: FIRST_HELLO,
         };
@@ -372,12 +381,21 @@ struct Driver {
     /// Requests without an answer, in the order in which they were sent.
     open: BTreeMap<u64, Open>,
     last_dispatch: i64,
-    /// When something has arrived for the last time.
-    last_word: SystemTime,
+    /// When something has arrived for the last time, on both clocks.
+    last_word: (Instant, SystemTime),
     /// When we've asked whether the host is still there, if there's no answer yet.
     asked: Option<Instant>,
     /// How long that has taken the last times.
     round_trips: VecDeque<Duration>,
+    /// The last request with a long message, if it may still be on its way. As everything arrives in
+    /// order, an answer to a later request says that it's there.
+    long_message: Option<u64>,
+    /// Whether anything has been answered over this connection, besides the greeting.
+    has_answers: bool,
+    /// How many connections in a row were given up without that.
+    wasted: u32,
+    /// Whether the user knows that there's no connection, or that it doesn't answer.
+    is_lost: bool,
     /// Looks for another device, also while there's a connection that may be dead.
     search: Option<Search>,
     /// How long another device may take to say hello.
@@ -541,11 +559,18 @@ impl Driver {
                 Served::Done => return current.outgoing.finish().await,
                 Served::Lost => {}
                 Served::Better(stream) => {
-                    drop(current);
-                    connection = self.begin(stream).await.ok();
-                    if connection.is_none() {
-                        self.tell_lost();
-                    }
+                    // The old one may only be slow, so it stays until the new one works.
+                    connection = Some(match self.begin(stream).await {
+                        Ok(better) => {
+                            self.wasted = match self.has_answers {
+                                true => 0,
+                                false => self.wasted + 1,
+                            };
+                            self.has_answers = false;
+                            better
+                        }
+                        Err(_) => current,
+                    });
                 }
             }
         }
@@ -591,15 +616,21 @@ impl Driver {
         let _ = self.events.send(event);
     }
 
-    fn tell_connected(&self, restarted: bool) {
+    fn tell_connected(&mut self, restarted: bool) {
+        self.is_lost = false;
         if let Some(host) = &self.host {
             let host = Box::new(host.clone());
             self.tell(Event::Connected { host, restarted });
         }
     }
 
-    fn tell_lost(&self) {
-        let since = self.last_word;
+    /// Once is enough.
+    fn tell_lost(&mut self) {
+        if self.is_lost {
+            return;
+        }
+        self.is_lost = true;
+        let since = self.last_word.1;
         self.tell(Event::Lost { since });
         if let Target::There(way) = &self.options.to {
             let way = way.clone();
@@ -612,27 +643,28 @@ impl Driver {
         }
     }
 
-    /// How long the host may take to say that it's still there.
+    /// How long the host may take to say that it's still there. It doubles with every connection
+    /// that was given up before anything had got through. Otherwise, a long message on a very slow
+    /// line could begin again and again, and never arrive.
     fn longest_answer(&self) -> Duration {
-        longest_answer(self.options.patience.answer, &self.round_trips)
+        let mut usual = longest_answer(self.options.patience.answer, &self.round_trips);
+        if self.long_message.is_some() {
+            usual = usual.max(LONG_MESSAGE_ANSWER);
+        }
+        let longest = LONGEST_HELLO.max(usual);
+        (usual * 2_u32.pow(self.wasted.min(10))).min(longest)
     }
 
     async fn serve(&mut self, connection: &mut Connection) -> Served {
         self.asked = None;
         self.search = None;
         let mut doubts_since = Instant::now();
-        // Whether the user knows about the doubts.
-        let mut has_told = false;
-        let mut last_word = Instant::now();
-        self.last_word = SystemTime::now();
         loop {
-            let arrived = connection.arrivals.last();
-            if arrived > last_word {
-                last_word = arrived;
+            let last_word = connection.arrivals.last();
+            if last_word != self.last_word.0 {
                 // Later, the computer may have slept, and not every clock counts that.
-                self.last_word = SystemTime::now()
-                    .checked_sub(arrived.elapsed())
-                    .unwrap_or(SystemTime::UNIX_EPOCH);
+                let at = SystemTime::now().checked_sub(last_word.elapsed());
+                self.last_word = (last_word, at.unwrap_or(SystemTime::UNIX_EPOCH));
             }
             let too_quiet = Alarm::at(match self.asked {
                 None => last_word + self.options.patience.silence,
@@ -646,6 +678,7 @@ impl Driver {
                     None => pending().await,
                 }
             };
+            let is_lost = self.is_lost;
             let (is_searching, search) = (self.search.is_some(), &mut self.search);
             let another = async {
                 match search {
@@ -666,8 +699,7 @@ impl Driver {
                 line = connection.lines.next() => match line {
                     Ok(Some(line)) => {
                         self.search = None;
-                        if has_told {
-                            has_told = false;
+                        if is_lost {
                             self.tell_connected(false);
                         }
                         let asked = self.asked.take();
@@ -686,6 +718,13 @@ impl Driver {
                     break;
                 }
                 stream = another => {
+                    self.search = None;
+                    if connection.arrivals.last() > doubts_since {
+                        tracing::info!("the host was only slow");
+                        // Another connection would have to begin with everything again.
+                        self.asked = Some(Instant::now());
+                        continue;
+                    }
                     tracing::info!("there's a better connection to the host");
                     return Served::Better(stream);
                 }
@@ -700,6 +739,12 @@ impl Driver {
                             break;
                         }
                         (asked, Target::There(way)) if asked.is_some() || too_quiet.is_late() => {
+                            tracing::info!(
+                                silence = ?last_word.elapsed(),
+                                asked = ?asked.map(|asked| asked.elapsed()),
+                                waiting = connection.outgoing.waiting.load(Ordering::Relaxed),
+                                "the host doesn't answer, so there may be a better connection"
+                            );
                             self.search = Some(Search::new(way.clone()));
                             doubts_since = Instant::now();
                             if asked.is_none() {
@@ -710,15 +755,18 @@ impl Driver {
                     }
                 }
                 () = sleep_until((doubts_since + LONGEST_DOUBT).into()),
-                    if is_searching && !has_told => {
-                    has_told = true;
-                    self.tell_lost();
+                    if is_searching && !is_lost => {
+                    if connection.arrivals.last() > doubts_since {
+                        // A part of a long message is a sign of life, too.
+                        self.search = None;
+                        self.asked = Some(Instant::now());
+                    } else {
+                        self.tell_lost();
+                    }
                 }
             }
         }
-        if !has_told {
-            self.tell_lost();
-        }
+        self.tell_lost();
         Served::Lost
     }
 
@@ -789,6 +837,13 @@ impl Driver {
             return;
         }
         self.open.insert(self.last_request, open);
+        self.send(connection, self.last_request, message);
+    }
+
+    fn send(&mut self, connection: &Connection, request: u64, message: String) {
+        if message.len() >= LONG_MESSAGE {
+            self.long_message = Some(request);
+        }
         connection.outgoing.send(message);
     }
 
@@ -867,6 +922,9 @@ impl Driver {
         let Some(open) = message.id.and_then(|id| self.open.remove(&id)) else {
             return Ok(());
         };
+        self.has_answers = true;
+        self.long_message
+            .take_if(|long| message.id.is_some_and(|id| id >= *long));
         if open.is_ping()
             && let Some(asked) = asked
         {
@@ -990,8 +1048,10 @@ impl Driver {
         let mut connection = Connection::new(stream);
         self.greet(&mut connection).await?;
         self.open.retain(|_, open| !open.is_ping());
-        for (id, open) in &self.open {
-            connection.outgoing.send(open.message(*id));
+        self.long_message = None;
+        let again = self.open.iter().map(|(id, open)| (*id, open.message(*id)));
+        for (id, message) in again.collect::<Vec<_>>() {
+            self.send(&connection, id, message);
         }
         Ok(connection)
     }
@@ -1285,7 +1345,94 @@ impl From<io::Error> for Problem {
 
 #[cfg(test)]
 mod tests {
+    use tokio::net::TcpListener;
+
     use super::*;
+    use crate::{
+        devices::Rights,
+        remote::{
+            address::Address,
+            key::DeviceKey,
+            known::Device,
+            tls::{Door, Purpose},
+        },
+    };
+
+    /// Hears the next message, and says that everything is fine.
+    async fn answer(connection: &mut (Lines<ReadHalf<Stream>>, WriteHalf<Stream>)) {
+        let line = connection.0.next().await.unwrap();
+        let message: Value = serde_json::from_slice(line.expect("it's still open")).unwrap();
+        if let Some(id) = message.get("id") {
+            let answer = json!({ "jsonrpc": "2.0", "id": id, "result": {} });
+            let answer = format!("{answer}\n");
+            connection.1.write_all(answer.as_bytes()).await.unwrap();
+            connection.1.flush().await.unwrap();
+        }
+    }
+
+    /// The first connection takes a while to answer. The second one proves who it is, but then it
+    /// says nothing at all.
+    #[tokio::test]
+    async fn a_second_connection_that_doesnt_work_costs_nothing() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let base = tempfile::tempdir().unwrap();
+        let [server, laptop] = ["server", "laptop"].map(|name| base.path().join(name));
+        let load = |folder| {
+            std::fs::create_dir(folder).unwrap();
+            DeviceKey::load(folder).unwrap()
+        };
+        let (key, _) = (load(&server), load(&laptop));
+        let device = Device {
+            name: "server".into(),
+            key: key.public(),
+            rights: Rights::Full,
+            addresses: vec![Address::new("127.0.0.1", port)],
+            is_renamed: false,
+            last_seen: None,
+        };
+        let device = Known::new(&laptop).add(device).unwrap().id();
+        let moment = Duration::from_millis(100);
+        let (client, _events) = Client::start(Options {
+            to: Target::There(Way {
+                folder: laptop,
+                device,
+            }),
+            name: "a test".into(),
+            version: "1".into(),
+            patience: Patience {
+                silence: moment,
+                answer: moment,
+            },
+        });
+        let accept = async || {
+            let (stream, _) = listener.accept().await.unwrap();
+            let door = Door::new(&key, Purpose::Talk, |_| true).unwrap();
+            let visitor = tls::accept(stream, |_| door).await.unwrap();
+            let (read, write) = tokio::io::split(Stream::new(visitor.stream));
+            (Lines::new(read, LONGEST_REQUEST), write)
+        };
+
+        let mut first = accept().await;
+        answer(&mut first).await;
+        // The connection only stays as long as somebody has the client.
+        let asking = client.clone();
+        let mut asked = tokio::spawn(async move {
+            let params = json!({ "channel": ROOT_RESOURCE_URI });
+            asking.request::<Value>("listSessions", params).await
+        });
+        let _second = accept().await;
+        // By then, the client doesn't wait for its greeting any more.
+        sleep(FIRST_HELLO + moment * 3).await;
+        let answered = loop {
+            tokio::select! {
+                answered = &mut asked => break answered,
+                () = answer(&mut first) => {}
+            }
+        };
+        assert_eq!(answered.unwrap().unwrap(), json!({}));
+        drop(client);
+    }
 
     #[test]
     fn an_outage_doesnt_look_like_a_slow_line() {

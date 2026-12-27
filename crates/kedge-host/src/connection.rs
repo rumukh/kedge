@@ -49,7 +49,7 @@ use tokio::{
     runtime::Handle,
     sync::oneshot,
     task::block_in_place,
-    time::{Instant, sleep_until, timeout, timeout_at},
+    time::{Instant, sleep, timeout, timeout_at},
 };
 use tokio_tungstenite::{
     WebSocketStream,
@@ -95,6 +95,9 @@ const LONGEST_WRITE: Duration = Duration::from_secs(30);
 /// A device that says nothing for this long is gone. Kedge's clients ask much more often whether
 /// the host is still there.
 const LONGEST_SILENCE: Duration = Duration::from_secs(90);
+
+/// How often a device hears that more of its long message has arrived.
+const RECEIPT: Duration = Duration::from_millis(500);
 
 /// How long the last messages may take when the connection ends.
 pub const LONGEST_GOODBYE: Duration = Duration::from_secs(2);
@@ -157,12 +160,13 @@ pub fn over_websocket(stream: WebSocketStream<TcpStream>) -> (Source, Target) {
 }
 
 impl Source {
-    /// The error is `InvalidData` if a message is too long.
-    async fn next(&mut self) -> io::Result<Option<Cow<'_, [u8]>>> {
+    /// The error is `InvalidData` if a message is too long. `tell` is called every now and then
+    /// while a long one arrives from another device.
+    async fn next(&mut self, tell: impl Fn()) -> io::Result<Option<Cow<'_, [u8]>>> {
         match self {
             Self::Pipe(lines) => Ok(lines.next().await?.map(Cow::Borrowed)),
             Self::Network(lines, arrivals) => {
-                while !is_there_in_time(lines, arrivals).await? {}
+                wait_for_message(lines, arrivals, tell).await?;
                 Ok(lines.next().await?.map(Cow::Borrowed))
             }
             Self::Web(messages) => loop {
@@ -183,18 +187,25 @@ impl Source {
     }
 }
 
-/// Waits for a message. Returns false if it's still on its way, and an error if nothing has arrived
-/// for too long.
-async fn is_there_in_time(
+/// It's an error if nothing at all arrives for too long.
+async fn wait_for_message(
     lines: &mut Lines<ReadHalf<Stream>>,
     arrivals: &Traffic,
-) -> io::Result<bool> {
-    let end = arrivals.last() + LONGEST_SILENCE;
-    tokio::select! {
-        there = lines.is_there() => there.map(|_| true),
-        () = sleep_until(end.into()) => match arrivals.last().elapsed() < LONGEST_SILENCE {
-            true => Ok(false),
-            false => Err(io::ErrorKind::TimedOut.into()),
+    tell: impl Fn(),
+) -> io::Result<()> {
+    let mut told = Instant::now().into_std();
+    loop {
+        tokio::select! {
+            biased;
+            there = lines.is_there() => return there.map(drop),
+            () = sleep(RECEIPT) => {}
+        }
+        let last = arrivals.last();
+        if last > told {
+            told = last;
+            tell();
+        } else if last.elapsed() > LONGEST_SILENCE {
+            return Err(io::ErrorKind::TimedOut.into());
         }
     }
 }
@@ -288,9 +299,17 @@ pub async fn serve(host: Arc<Host>, (mut source, target): (Source, Target), who:
         );
     }
     tracing::debug!(connection = id, "a client has connected");
+    let listening = rpc::notification(extension::LISTENING, &json!({ "channel": extension::HOST }));
     loop {
+        // The first message a client gets has to be the answer to its greeting.
+        let (hub, has_said_hello) = (client.host.hub.clone(), client.name.is_some());
+        let tell = || {
+            if has_said_hello {
+                hub.send_ahead(id, listening.clone());
+            }
+        };
         let message = tokio::select! {
-            message = source.next() => message,
+            message = source.next(tell) => message,
             () = end.cancelled() => break,
         };
         match message {
