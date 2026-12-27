@@ -28,7 +28,10 @@ impl Scroll {
     fn follow(&mut self, selected: usize, count: usize) {
         if selected != self.selected || selected == 0 && self.first >= count {
             self.selected = selected;
-            self.first = self.first.min(selected).max((selected + 1).saturating_sub(ROWS));
+            self.first = self
+                .first
+                .min(selected)
+                .max((selected + 1).saturating_sub(ROWS));
         }
         self.first = self.first.min(count.saturating_sub(ROWS));
     }
@@ -88,7 +91,9 @@ pub fn element(editor: &mut Editor, trigger: Trigger, cx: &mut Context<Editor>) 
             .when(is_selected, |row| {
                 row.bg(theme.accent).text_color(theme.accent_foreground)
             })
-            .when(!is_selected, |row| row.hover(|row| row.bg(theme.list_hover)))
+            .when(!is_selected, |row| {
+                row.hover(|row| row.bg(theme.list_hover))
+            })
             .children(icon)
             .child(
                 div()

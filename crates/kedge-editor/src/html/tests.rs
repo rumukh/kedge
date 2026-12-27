@@ -28,7 +28,10 @@ fn text_without_formatting_stays_plain() {
 
 #[test]
 fn inline_formatting() {
-    check("a <b>b</b> <i>c</i> <s>d</s> <code>e</code>", "a **b** *c* ~~d~~ `e`");
+    check(
+        "a <b>b</b> <i>c</i> <s>d</s> <code>e</code>",
+        "a **b** *c* ~~d~~ `e`",
+    );
     check("<strong>a <em>b</em></strong> c", "**a *b*** c");
     check("<em>a <strong>b</strong> c</em>", "*a **b** c*");
     check("<b>a</b><b>b</b>", "**ab**");
@@ -43,7 +46,10 @@ fn inline_formatting() {
 
 #[test]
 fn what_isnt_formatting_isnt_taken_for_it() {
-    check("<b>a</b> 2 * 3 * 4, snake_case_name", "**a** 2 * 3 * 4, snake_case_name");
+    check(
+        "<b>a</b> 2 * 3 * 4, snake_case_name",
+        "**a** 2 * 3 * 4, snake_case_name",
+    );
     check("<b>a</b> *b* _c_", "**a** \\*b\\* \\_c\\_");
     check("<b>a</b><br># b", "**a**\n\\# b");
     check("<b>a</b>* b", "**a*** b");
@@ -56,8 +62,14 @@ fn links() {
         "see [this **page**](https://a.b/c%20d).",
     );
     check("<a href='https://a.b/'>https://a.b</a>", "https://a.b");
-    check("<a href='mailto:me@a.b'>me@a.b</a> <b>x</b>", "me@a.b **x**");
-    check("<b>x</b> <a href='javascript:void(0)'>do it</a>", "**x** do it");
+    check(
+        "<a href='mailto:me@a.b'>me@a.b</a> <b>x</b>",
+        "me@a.b **x**",
+    );
+    check(
+        "<b>x</b> <a href='javascript:void(0)'>do it</a>",
+        "**x** do it",
+    );
     check("<b>x</b> <a href='#top'>up</a>", "**x** up");
     check("a<a href='https://a.b'> b </a>c", "a [b](https://a.b) c");
 }
@@ -228,7 +240,10 @@ fn the_clipboard_says_where_the_page_is() {
         SourceURL:https://example.org/?a=1\r\n<html><body><!--StartFragment--><b>\xc3\xa4</b>\
         <!--EndFragment--></body></html>\0\0";
     let html = from_clipboard(content);
-    assert!(html.starts_with("<html>") && html.ends_with("</html>"), "{html}");
+    assert!(
+        html.starts_with("<html>") && html.ends_with("</html>"),
+        "{html}"
+    );
     check(&html, "**ä**");
     assert_eq!(from_clipboard(b"nothing"), "");
 }
@@ -256,7 +271,19 @@ fn deep_nesting_does_no_harm() {
 #[test]
 fn random_pages_keep_their_text() {
     let tags = [
-        "b", "i", "s", "code", "p", "div", "ul", "ol", "li", "h2", "blockquote", "span", "em",
+        "b",
+        "i",
+        "s",
+        "code",
+        "p",
+        "div",
+        "ul",
+        "ol",
+        "li",
+        "h2",
+        "blockquote",
+        "span",
+        "em",
     ];
     let mut random = Random::new(31);
     for _ in 0..rounds(3_000) {
@@ -280,7 +307,11 @@ fn random_pages_keep_their_text() {
                     html += random.one_of(&["", " ", "*", "_", "`", "# ", "- "]);
                     html.push(last);
                     expected.push(last);
-                    last = if last == 'z' { 'a' } else { (last as u8 + 1) as char };
+                    last = if last == 'z' {
+                        'a'
+                    } else {
+                        (last as u8 + 1) as char
+                    };
                     html += random.one_of(&["", " ", "*", "_", "~~", "1. "]);
                 }
             }

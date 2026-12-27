@@ -27,7 +27,9 @@ impl Render for Details {
         let small = theme.font_size * 0.8125;
         let image = self.image.clone().map(|image| {
             // Its pixels are as small as those of the screen, but never too small to see it.
-            let size = image.size(0).map(|pixels| px(i32::from(pixels) as f32 / 2.));
+            let size = image
+                .size(0)
+                .map(|pixels| px(i32::from(pixels) as f32 / 2.));
             img(image)
                 .w(size.width)
                 .h(size.height)

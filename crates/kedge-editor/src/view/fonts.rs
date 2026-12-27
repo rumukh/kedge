@@ -212,11 +212,8 @@ impl Fonts {
         let mut kept = 80;
         let label = loop {
             let shown = shortened(text, kept);
-            let layout = self.layout_with(
-                &shown,
-                font(self.typeface.text.clone()),
-                self.label_size(),
-            );
+            let layout =
+                self.layout_with(&shown, font(self.typeface.text.clone()), self.label_size());
             let width = f32::from(layout.width);
             if width <= LONGEST_LABEL || kept <= 3 {
                 break Rc::new(Label {

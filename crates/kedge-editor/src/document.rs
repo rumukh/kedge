@@ -347,7 +347,6 @@ impl Document {
         });
     }
 
-
     /// Puts something above everything else. The cursor stays with its text.
     pub fn insert_above(&mut self, mut new: Fragment) {
         if new.is_empty() {

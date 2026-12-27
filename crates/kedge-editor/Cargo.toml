@@ -8,6 +8,11 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+# It needs the main thread for its window.
+[[test]]
+name = "keyboard"
+harness = false
+
 [dependencies]
 bytes.workspace = true
 html5ever = "0.27.0"
@@ -35,6 +40,7 @@ windows-sys = { version = "0.101.0", features = [
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",
 ] }
+
 [target.'cfg(windows)'.dev-dependencies]
 gpui-kit = { workspace = true, features = ["test-support"] }
 raw-window-handle = "0.6.2"
@@ -44,6 +50,7 @@ windows-sys = { version = "0.101.0", features = [
     "Win32_Security",
     "Win32_System_StationsAndDesktops",
     "Win32_System_Threading",
+    "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_WindowsAndMessaging",
 ] }
 

@@ -82,8 +82,8 @@ impl Clipboard {
 
     fn read_text(&self) -> Option<String> {
         let content = self.read(CF_UNICODETEXT.into())?;
-        let units = content.chunks_exact(2);
-        let units = units.map(|unit| u16::from_le_bytes([unit[0], unit[1]]));
+        let units = content.as_chunks().0.iter();
+        let units = units.map(|unit| u16::from_le_bytes(*unit));
         let units: Vec<u16> = units.take_while(|unit| *unit != 0).collect();
         Some(String::from_utf16_lossy(&units))
     }

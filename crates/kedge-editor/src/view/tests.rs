@@ -23,6 +23,7 @@ use crate::{
     desk::{Destination, Outgoing},
     layout::{Face, Shaper as _},
     suggest::{Choice, Query},
+    testing::{Random, rounds},
 };
 
 fn text_system() -> Arc<dyn PlatformTextSystem> {
@@ -73,7 +74,9 @@ fn open(prompt: &str) -> Test {
         .detach();
         window.activate_window();
         window.focus(&editor.focus_handle(cx), cx);
-        editor.update(cx, |editor, cx| editor.restore(Prompt::from(prompt).into(), cx));
+        editor.update(cx, |editor, cx| {
+            editor.restore(Prompt::from(prompt).into(), cx)
+        });
     });
     let mut test = Test { editor, cx, events };
     test.cx.run_until_parked();
@@ -91,9 +94,10 @@ impl Test {
         &mut self,
         work: impl FnOnce(&mut Editor, &mut Window, &mut Context<Editor>) -> R,
     ) -> R {
-        let result = self
-            .cx
-            .update(|window, cx| self.editor.update(cx, |editor, cx| work(editor, window, cx)));
+        let result = self.cx.update(|window, cx| {
+            self.editor
+                .update(cx, |editor, cx| work(editor, window, cx))
+        });
         self.cx.run_until_parked();
         result
     }
@@ -430,7 +434,10 @@ fn copy_and_paste_keeps_chips() {
     test.keys("ctrl-shift-v");
     assert_eq!(test.text(), "see src/a.rs see src/a.rs |");
     test.keys("shift-home shift-delete shift-insert ctrl-insert");
-    assert_eq!(test.text(), "see \u{fffc} see \u{fffc} |".replace("\u{fffc}", "src/a.rs"));
+    assert_eq!(
+        test.text(),
+        "see \u{fffc} see \u{fffc} |".replace("\u{fffc}", "src/a.rs")
+    );
 }
 
 /// Answers when the test wants it to.
@@ -559,7 +566,10 @@ fn copied_files_become_chips_or_paths() {
 #[test]
 fn dropped_images_are_read_and_other_files_stay_files() {
     let folder = tempfile::tempdir().unwrap();
-    let (good, bad) = (folder.path().join("good.png"), folder.path().join("bad.png"));
+    let (good, bad) = (
+        folder.path().join("good.png"),
+        folder.path().join("bad.png"),
+    );
     std::fs::write(&good, png()).unwrap();
     std::fs::write(&bad, "text").unwrap();
     let other = folder.path().join("notes.txt");
@@ -602,7 +612,12 @@ fn a_list_can_be_used_with_the_mouse() {
     test.wait(300);
     let names = ["main.rs", "mod.rs", "more.rs"];
     test.update(|editor, _, cx| {
-        editor.answer(id, names.iter().map(|name| suggestion(name)).collect(), true, cx);
+        editor.answer(
+            id,
+            names.iter().map(|name| suggestion(name)).collect(),
+            true,
+            cx,
+        );
     });
     // The list is right below the sign, because there's no room above it.
     let sign = test.point_at(0);
@@ -654,4 +669,102 @@ fn a_draft_keeps_everything() {
     let mut again = open("");
     again.update(|editor, _, cx| editor.restore(draft, cx));
     assert_eq!(again.text(), "first\n\nsecon|d");
+}
+
+/// Whatever happens in whatever order, it can be drawn, and nothing panics.
+#[test]
+fn everything_can_be_drawn_in_any_order() {
+    let keys = [
+        "left",
+        "right",
+        "up",
+        "down",
+        "home",
+        "end",
+        "pageup",
+        "pagedown",
+        "shift-left",
+        "shift-down",
+        "ctrl-shift-right",
+        "ctrl-shift-home",
+        "ctrl-home",
+        "ctrl-end",
+        "enter",
+        "shift-enter",
+        "tab",
+        "shift-tab",
+        "escape",
+        "backspace",
+        "ctrl-backspace",
+        "delete",
+        "ctrl-z",
+        "ctrl-z",
+        "ctrl-y",
+        "ctrl-b",
+        "ctrl-e",
+        "ctrl-a",
+        "ctrl-c",
+        "ctrl-x",
+        "ctrl-v",
+        "ctrl-shift-v",
+    ];
+    let mut random = Random::new(41);
+    for _ in 0..rounds(20) {
+        let text = random.text(30);
+        let mut test = open(&text);
+        for _ in 0..60 {
+            let place = point(
+                px(random.below(440) as f32 - 20.),
+                px(random.below(250) as f32),
+            );
+            match random.below(12) {
+                0..=3 => {
+                    let text = random.text(4);
+                    test.update(|it, window, cx| it.replace_text_in_range(None, &text, window, cx));
+                }
+                4..=6 => test.keys(random.one_of(&keys)),
+                7 => {
+                    let text = random.text(2);
+                    let cursor = Some(0..text.encode_utf16().count());
+                    test.update(|editor, window, cx| {
+                        editor.replace_and_mark_text_in_range(None, &text, cursor, window, cx);
+                    });
+                }
+                8 => test.click(place, 1 + random.below(3), Modifiers::none()),
+                9 => {
+                    let modifiers = Modifiers::none();
+                    test.cx
+                        .simulate_mouse_down(place, MouseButton::Left, modifiers);
+                    let place = place + point(px(-90.), px(140.));
+                    test.cx
+                        .simulate_mouse_move(place, MouseButton::Left, modifiers);
+                    test.wait(40);
+                    test.cx
+                        .simulate_mouse_up(place, MouseButton::Left, modifiers);
+                }
+                10 => {
+                    let size = size(px(random.below(500) as f32), px(random.below(700) as f32));
+                    test.cx.simulate_resize(size);
+                }
+                _ => {
+                    let file = File {
+                        path: "a/b.rs".into(),
+                        label: "b.rs".into(),
+                    };
+                    test.update(|editor, _, cx| editor.add_files(vec![file], cx));
+                }
+            }
+            for event in test.events.take() {
+                match event {
+                    Event::Query(query) => test.update(|editor, _, cx| {
+                        editor.answer(query.id, vec![suggestion("a.rs")], true, cx);
+                    }),
+                    Event::Send(outgoing) => {
+                        test.update(|editor, _, cx| editor.is_safe(outgoing.id, cx));
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
 }

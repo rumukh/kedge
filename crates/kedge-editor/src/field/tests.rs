@@ -140,10 +140,18 @@ fn up_and_down_remember_where_the_cursor_came_from() {
     let down = go(To::Down);
     check("abcd‸ef\nab\nabcdef", &[down, down], "abcdef\nab\nabcd‸ef");
     let left = go(To::Left);
-    check("abcd‸ef\nab\nabcdef", &[down, left, down], "abcdef\nab\na‸bcdef");
+    check(
+        "abcd‸ef\nab\nabcdef",
+        &[down, left, down],
+        "abcdef\nab\na‸bcdef",
+    );
     // The end of a row is a place of its own.
     let end = go(To::RowEnd);
-    check("‸one two three\nabcdefgh", &[end, down], "one two three‸\nabcdefgh");
+    check(
+        "‸one two three\nabcdefgh",
+        &[end, down],
+        "one two three‸\nabcdefgh",
+    );
 }
 
 #[test]
@@ -233,7 +241,10 @@ fn a_file_can_be_mentioned_with_the_keyboard_alone() {
     field.type_text("@");
     field.type_text("m");
     let query = query(&mut field);
-    assert_eq!((query.trigger, query.text.as_str()), (Trigger::Mention, "m"));
+    assert_eq!(
+        (query.trigger, query.text.as_str()),
+        (Trigger::Mention, "m")
+    );
     field.answer(query.id, vec![file("main.rs"), file("mod.rs")], true);
     assert!(field.run(go(To::Down)));
     assert!(field.run(Command::Enter));
@@ -400,7 +411,14 @@ fn the_cursor_stays_in_view_while_it_moves() {
     let mut field = field(&"some words that need several rows\n".repeat(20));
     let mut random = Random::new(3);
     for _ in 0..200 {
-        let to = random.one_of(&[To::Up, To::Down, To::PageUp, To::Left, To::End, To::PageDown]);
+        let to = random.one_of(&[
+            To::Up,
+            To::Down,
+            To::PageUp,
+            To::Left,
+            To::End,
+            To::PageDown,
+        ]);
         field.run(go(to));
         field.show(10., 4.);
         let (_, y) = field.locate_cursor();
@@ -755,7 +773,12 @@ fn everything_works_in_any_order() {
                 }
                 21 => field.change(random.one_of(&["1", "2"]).into(), "waiting".into()),
                 22 => field.restore(field.draft()),
-                _ => size = (1. + random.below(200) as f32 / 10., 1. + random.below(5) as f32),
+                _ => {
+                    size = (
+                        1. + random.below(200) as f32 / 10.,
+                        1. + random.below(5) as f32,
+                    )
+                }
             }
             for event in field.take_events() {
                 match event {
@@ -773,7 +796,10 @@ fn everything_works_in_any_order() {
             let mut fresh = Field::new(Font::default());
             let content = field.document().content();
             *fresh.desk.document_mut() = Document::new(&content, field.document().selection());
-            let rows: Vec<_> = shown.iter().map(|shown| (shown.line, shown.index)).collect();
+            let rows: Vec<_> = shown
+                .iter()
+                .map(|shown| (shown.line, shown.index))
+                .collect();
             fresh.show(size.0, size.1);
             fresh.scroll_to(0.);
             let all = fresh.show(size.0, 1e9);

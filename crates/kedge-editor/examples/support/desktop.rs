@@ -17,8 +17,9 @@ use windows_sys::Win32::{
             CreateDesktopW, GetThreadDesktop, GetUserObjectInformationW, UOI_NAME,
         },
         Threading::{
-            CreateProcessW, GetCurrentThreadId, GetExitCodeProcess, INFINITE, PROCESS_INFORMATION,
-            STARTUPINFOW, WaitForSingleObject,
+            ABOVE_NORMAL_PRIORITY_CLASS, CreateProcessW, GetCurrentProcess, GetCurrentThreadId,
+            GetExitCodeProcess, INFINITE, PROCESS_INFORMATION, STARTUPINFOW, SetPriorityClass,
+            WaitForSingleObject,
         },
     },
     UI::WindowsAndMessaging::{PostMessageW, WA_ACTIVE, WM_ACTIVATE},
@@ -54,7 +55,9 @@ pub fn hide() {
     }
     let desktop = wide(NAME);
     let program = env::current_exe().expect("the program has a path");
-    let arguments = env::args().skip(1).map(|argument| format!(" \"{argument}\""));
+    let arguments = env::args()
+        .skip(1)
+        .map(|argument| format!(" \"{argument}\""));
     let command = format!("\"{}\"{}", program.display(), arguments.collect::<String>());
     let mut command = wide(command);
     let mut code = 1;
@@ -101,12 +104,24 @@ pub fn hide() {
 pub fn assert_hidden() {
     assert_eq!(current(), NAME, "this would open a window on the screen");
 }
-/// Tells a window that it's the active one. On the hidden desktop, nobody else does.
-pub fn activate(window: &gpui_kit::Window) {
+/// What Windows calls a window.
+#[allow(dead_code)]
+pub fn handle(window: &gpui_kit::Window) -> HWND {
     let handle = HasWindowHandle::window_handle(window).expect("the window is there");
     let RawWindowHandle::Win32(handle) = handle.as_raw() else {
         unreachable!("this is Windows");
     };
-    let window = handle.hwnd.get() as HWND;
-    unsafe { PostMessageW(window, WM_ACTIVATE, WA_ACTIVE as WPARAM, 0) };
+    handle.hwnd.get() as HWND
+}
+
+/// Tells a window that it's the active one. On the hidden desktop, nobody else does.
+#[allow(dead_code)]
+pub fn activate(window: &gpui_kit::Window) {
+    unsafe { PostMessageW(handle(window), WM_ACTIVATE, WA_ACTIVE as WPARAM, 0) };
+}
+
+/// As the desktop app does it, so that other programs don't hold up the window.
+#[allow(dead_code)]
+pub fn raise_priority() {
+    unsafe { SetPriorityClass(GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS) };
 }

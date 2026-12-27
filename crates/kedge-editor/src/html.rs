@@ -182,7 +182,12 @@ fn property(style: &str, name: &str) -> Option<String> {
 
 fn is_monospaced(fonts: &str) -> bool {
     let names = [
-        "mono", "consolas", "courier", "menlo", "monaco", "fira code",
+        "mono",
+        "consolas",
+        "courier",
+        "menlo",
+        "monaco",
+        "fira code",
     ];
     names.iter().any(|name| fonts.contains(name))
 }
@@ -311,7 +316,9 @@ impl Reader {
                     // Outlook and Word leave no space between paragraphs if their style says so.
                     let is_tight = ["margin", "margin-bottom"].iter().any(|name| {
                         property(&css, name).is_some_and(|value| {
-                            value.split(' ').all(|part| part.starts_with('0') && !part.contains('.'))
+                            value
+                                .split(' ')
+                                .all(|part| part.starts_with('0') && !part.contains('.'))
                         })
                     });
                     let is_word = attribute(node, "class").is_some_and(|it| it.contains("Mso"));
@@ -351,7 +358,10 @@ impl Reader {
         }
         // Spaces and line ends in a row are one space, unless they can't be broken.
         let mut shown = String::with_capacity(text.len());
-        let last = self.runs.last().and_then(|run| run.text.chars().next_back());
+        let last = self
+            .runs
+            .last()
+            .and_then(|run| run.text.chars().next_back());
         let mut is_after_space = last.is_none_or(|last| last == ' ' || last == '\n');
         for character in text.chars() {
             let is_space = character.is_ascii_whitespace();
@@ -432,7 +442,17 @@ impl Reader {
             text: text.into(),
         };
         // Some editors make one block for each line, and some web pages as well.
-        if let (Some((_, Block::Code { text: above, language })), true, true) = (
+        if let (
+            Some((
+                _,
+                Block::Code {
+                    text: above,
+                    language,
+                },
+            )),
+            true,
+            true,
+        ) = (
             self.blocks.last_mut(),
             self.runs.is_empty(),
             self.gap <= Gap::Line && tag(node) != "pre",
@@ -621,7 +641,9 @@ fn language(node: &Handle, depth: usize) -> Option<String> {
 /// `mso-list:l0 level2 lfo1` is an item of a list in a list.
 fn word_list_level(css: &str) -> Option<usize> {
     let list = property(css, "mso-list")?;
-    let level = list.split(' ').find_map(|part| part.strip_prefix("level"))?;
+    let level = list
+        .split(' ')
+        .find_map(|part| part.strip_prefix("level"))?;
     level.parse().ok()
 }
 
@@ -818,12 +840,15 @@ fn with_signs(runs: &[Run]) -> String {
             let address = link.strip_prefix("mailto:").unwrap_or(link);
             let (before, text) = text.split_at(text.len() - text.trim_start().len());
             let (text, after) = text.split_at(text.trim_end().len());
-            *&mut out += before;
+            out += before;
             if text.is_empty() || text == address || text == link.trim_end_matches('/') {
                 out += text;
             } else {
                 let marked = with_signs(&trimmed(inside));
-                let link = link.replace(' ', "%20").replace('(', "%28").replace(')', "%29");
+                let link = link
+                    .replace(' ', "%20")
+                    .replace('(', "%28")
+                    .replace(')', "%29");
                 let _ = write!(out, "[{}]({link})", marked.replace('\n', " "));
             }
             out += after;
@@ -848,24 +873,44 @@ fn with_signs(runs: &[Run]) -> String {
             continue;
         }
         // Signs must touch the text that they're for, and can't go over an empty line.
-        let (before, rest) = run.text.split_at(run.text.len() - run.text.trim_start().len());
+        let (before, rest) = run
+            .text
+            .split_at(run.text.len() - run.text.trim_start().len());
         let (text, after) = rest.split_at(rest.trim_end().len());
         if text.is_empty() {
-            let next = runs.get(index).map(|next| signs(&next.style)).unwrap_or_default();
-            let kept: Vec<&str> = open.iter().copied().filter(|it| next.contains(it)).collect();
+            let next = runs
+                .get(index)
+                .map(|next| signs(&next.style))
+                .unwrap_or_default();
+            let kept: Vec<&str> = open
+                .iter()
+                .copied()
+                .filter(|it| next.contains(it))
+                .collect();
             change_signs(&mut out, &mut open, &kept);
             out += &run.text;
             continue;
         }
         let wanted = signs(&run.style);
-        let kept: Vec<&str> = open.iter().copied().filter(|it| wanted.contains(it)).collect();
+        let kept: Vec<&str> = open
+            .iter()
+            .copied()
+            .filter(|it| wanted.contains(it))
+            .collect();
         change_signs(&mut out, &mut open, &kept);
         out += before;
         change_signs(&mut out, &mut open, &wanted);
         out += text;
-        let next = runs.get(index).map(|next| signs(&next.style)).unwrap_or_default();
+        let next = runs
+            .get(index)
+            .map(|next| signs(&next.style))
+            .unwrap_or_default();
         if !after.is_empty() {
-            let kept: Vec<&str> = open.iter().copied().filter(|it| next.contains(it)).collect();
+            let kept: Vec<&str> = open
+                .iter()
+                .copied()
+                .filter(|it| next.contains(it))
+                .collect();
             change_signs(&mut out, &mut open, &kept);
         }
         out += after;

@@ -1,6 +1,9 @@
 //! Small pictures for the chips and larger ones for a closer look.
 
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::{HashMap, VecDeque},
+    sync::Arc,
+};
 
 use gpui_kit::{Context, RenderImage};
 use image::{Frame, RgbaImage};
@@ -16,10 +19,15 @@ use crate::{
 /// Whoever drops a larger file doesn't want to show it to a model.
 const LARGEST_FILE: u64 = 100 * 1024 * 1024;
 
+/// How many are kept. Each takes up to 3 MB, and they can be made again.
+const MOST: usize = 20;
+
 #[derive(Default)]
 pub struct Previews {
     /// `None` while one is on its way, or if there can't be one.
     known: HashMap<BlobId, Option<Preview>>,
+    /// From old to new.
+    order: VecDeque<BlobId>,
 }
 
 #[derive(Clone)]
@@ -54,7 +62,14 @@ impl Previews {
     }
 
     fn add(&mut self, blob: BlobId, preview: Preview) {
+        self.order.retain(|known| *known != blob);
+        self.order.push_back(blob.clone());
         self.known.insert(blob, Some(preview));
+        if self.order.len() > MOST
+            && let Some(oldest) = self.order.pop_front()
+        {
+            self.known.remove(&oldest);
+        }
     }
 
     /// Makes the preview of an image that came with a draft or an earlier prompt.

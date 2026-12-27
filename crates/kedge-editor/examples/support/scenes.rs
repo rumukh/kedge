@@ -12,7 +12,9 @@ use gpui_kit::{
 };
 use image::{Rgba, RgbaImage};
 use kedge_core::blob::BlobId;
-use kedge_editor::{Choice, Editor, Event, File, Image, Part, Prompt, Session, Suggestion, Trigger};
+use kedge_editor::{
+    Choice, Editor, Event, File, Image, Part, Prompt, Session, Suggestion, Trigger,
+};
 
 use crate::desktop;
 
@@ -73,7 +75,9 @@ fn chips() -> Prompt {
             label: label.into(),
         })
     };
-    let log: String = (1..=312).map(|line| format!("[{line}] connected\n")).collect();
+    let log: String = (1..=312)
+        .map(|line| format!("[{line}] connected\n"))
+        .collect();
     Prompt {
         parts: vec![
             Part::Text("The window in ".into()),
@@ -132,6 +136,7 @@ fn scenes() -> Vec<Scene> {
         Scene {
             typed: "Look at @main",
             keys: &["down"],
+            height: 420.,
             ..scene("list", "")
         },
         Scene {
@@ -141,7 +146,13 @@ fn scenes() -> Vec<Scene> {
         },
         scene("languages", LANGUAGES),
         Scene {
-            keys: &["ctrl-home", "down", "down", "ctrl-shift-down", "ctrl-shift-right"],
+            keys: &[
+                "ctrl-home",
+                "down",
+                "down",
+                "ctrl-shift-down",
+                "ctrl-shift-right",
+            ],
             ..scene("selection", TEXT)
         },
         Scene {
@@ -191,6 +202,7 @@ impl Render for Frame {
                 div()
                     .flex()
                     .flex_col()
+                    .bg(theme.background)
                     .border_1()
                     .border_color(theme.input)
                     .rounded(theme.radius_lg)
@@ -259,7 +271,9 @@ async fn take(scene: &Scene, cx: &mut AsyncApp) -> RgbaImage {
         window.remove_window();
         picture
     });
-    let picture = picture.expect("the window is open").expect("it can be drawn");
+    let picture = picture
+        .expect("the window is open")
+        .expect("it can be drawn");
     let (width, height) = ((WIDTH * SCALE) as u32, (height * SCALE) as u32);
     image::imageops::crop_imm(&picture, 0, 0, width, height).to_image()
 }
@@ -355,7 +369,10 @@ fn suggestions(trigger: Trigger) -> Vec<Suggestion> {
     };
     if trigger == Trigger::Command {
         return vec![
-            command("/review", "Looks for mistakes in the changes of this branch"),
+            command(
+                "/review",
+                "Looks for mistakes in the changes of this branch",
+            ),
             command("/release", "Prepares a new version"),
             command("/rename", "Gives the session another name"),
         ];

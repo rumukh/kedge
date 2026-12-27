@@ -244,7 +244,9 @@ impl Editor {
                 })
             }
             Some((Content::Files(paths), _)) => {
-                let chips = paths.iter().map(|path| self.chip_for(super::file(path), cx));
+                let chips = paths
+                    .iter()
+                    .map(|path| self.chip_for(super::file(path), cx));
                 let chips = chips.collect();
                 self.field.paste_chips(mark, chips);
                 return;

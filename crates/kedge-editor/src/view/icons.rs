@@ -51,6 +51,13 @@ impl Icon {
         let name = self.name().into();
         let content = Some(self.content().as_bytes());
         // Without its icon, a chip still says what it is.
-        let _ = window.paint_svg(area, name, content, TransformationMatrix::default(), color, cx);
+        let _ = window.paint_svg(
+            area,
+            name,
+            content,
+            TransformationMatrix::default(),
+            color,
+            cx,
+        );
     }
 }

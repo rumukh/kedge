@@ -11,20 +11,20 @@ use super::Editor;
 use crate::layout::Caret;
 
 impl Editor {
-    fn from_utf16(&self, range: &Range<usize>) -> Range<usize> {
+    fn in_bytes(&self, range: &Range<usize>) -> Range<usize> {
         let text = self.field.document().text();
         let start = text.at_utf16(range.start);
         start..text.at_utf16(range.end).max(start)
     }
 
-    fn to_utf16(&self, range: &Range<usize>) -> Range<usize> {
+    fn in_utf16(&self, range: &Range<usize>) -> Range<usize> {
         let text = self.field.document().text();
         text.utf16_at(range.start)..text.utf16_at(range.end)
     }
 
     fn select_utf16(&mut self, range: Option<Range<usize>>) {
         if let Some(range) = range {
-            let range = self.from_utf16(&range);
+            let range = self.in_bytes(&range);
             self.field.select_range(range);
         }
     }
@@ -38,8 +38,8 @@ impl EntityInputHandler for Editor {
         _: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<String> {
-        let range = self.from_utf16(&range);
-        *adjusted_range = Some(self.to_utf16(&range));
+        let range = self.in_bytes(&range);
+        *adjusted_range = Some(self.in_utf16(&range));
         Some(self.field.document().text().as_str()[range].to_owned())
     }
 
@@ -52,14 +52,14 @@ impl EntityInputHandler for Editor {
         let document = self.field.document();
         let selection = document.selection();
         Some(UTF16Selection {
-            range: self.to_utf16(&document.selected()),
+            range: self.in_utf16(&document.selected()),
             reversed: selection.head < selection.anchor,
         })
     }
 
     fn marked_text_range(&self, _: &mut Window, _: &mut Context<Self>) -> Option<Range<usize>> {
         let range = self.field.document().composing()?;
-        Some(self.to_utf16(&range))
+        Some(self.in_utf16(&range))
     }
 
     fn unmark_text(&mut self, _: &mut Window, cx: &mut Context<Self>) {
@@ -109,7 +109,7 @@ impl EntityInputHandler for Editor {
         _: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
-        let position = self.from_utf16(&range).start;
+        let position = self.in_bytes(&range).start;
         let view = self.view?;
         let row_height = self.field.shaper().row_height();
         let caret = Caret {

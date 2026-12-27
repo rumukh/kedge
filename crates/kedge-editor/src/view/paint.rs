@@ -5,8 +5,8 @@ use std::ops::Range;
 use gpui_kit::{
     AnyElement, App, AvailableSpace, Bounds, Context, CursorStyle, DispatchPhase, Element,
     ElementId, ElementInputHandler, Entity, GlobalElementId, Hitbox, HitboxBehavior, Hsla,
-    InspectorElementId, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, Pixels, Point, ScrollEvent, Style as BoxStyle, UnderlineStyle, Window,
+    InspectorElementId, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    Pixels, Point, ScrollEvent, Style as BoxStyle, UnderlineStyle, Window,
     component::{ActiveTheme as _, Theme},
     fill, point, px, relative, size,
 };
@@ -65,7 +65,7 @@ impl Palette {
             code_background: theme.muted,
             chip_background: theme.secondary,
             chip_text: theme.secondary_foreground,
-            quote: theme.border,
+            quote: theme.muted_foreground.opacity(0.4),
             selection: theme.selection,
             cursor: theme.caret,
         }
@@ -81,7 +81,6 @@ impl Palette {
         }
     }
 }
-
 
 impl Element for Surface {
     type RequestLayoutState = ();
@@ -569,7 +568,6 @@ impl Painter<'_> {
     }
 
     fn paint_chip(&self, chip: &Chip, area: Bounds<Pixels>, window: &mut Window, cx: &App) {
-
         let fonts = self.editor.field.shaper();
         let area = Bounds::from_corners(
             area.origin + point(px(CHIP_MARGIN), px(2.)),
@@ -662,13 +660,9 @@ const LIST_WIDTH: Pixels = px(440.);
 
 impl Editor {
     /// The list for `@` and `/`, next to the sign that opened it.
-    fn prepare_list(
-        &mut self,
-        text: Bounds<Pixels>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(list) = self.field.suggestions().list() else {
+    fn prepare_list(&mut self, text: Bounds<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        // It comes back with the focus.
+        let Some(list) = self.field.suggestions().list().filter(|_| self.is_focused) else {
             return;
         };
         if list.items().is_empty() && list.is_waiting() && !self.waits_long {
@@ -708,7 +702,3 @@ impl Editor {
         window.defer_draw(element, point(x, y), 1, None);
     }
 }
-
-
-
-

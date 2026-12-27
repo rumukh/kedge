@@ -324,7 +324,6 @@ impl Blocks {
 }
 
 impl Walk<'_> {
-
     fn line_at(&self, position: usize) -> usize {
         self.starts.partition_point(|&start| start <= position) - 1
     }

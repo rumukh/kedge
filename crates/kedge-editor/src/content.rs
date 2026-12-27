@@ -158,6 +158,11 @@ pub struct Selection {
 }
 
 impl Draft {
+    /// What the user is writing, for example to show it in a list of sessions.
+    pub fn prompt(&self) -> &Prompt {
+        &self.prompt
+    }
+
     /// Whether nothing would be lost without it.
     pub fn is_empty(&self) -> bool {
         self.prompt.parts.is_empty() && self.waiting.is_none() && self.leaving.is_empty()

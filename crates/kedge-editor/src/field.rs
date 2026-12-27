@@ -168,6 +168,11 @@ impl<S: Shaper> Field<S> {
         self.desk.document()
     }
 
+    /// Whether there's nothing but spaces and empty lines. Chips are more than that.
+    pub fn is_blank(&self) -> bool {
+        self.document().text().as_str().trim().is_empty()
+    }
+
     pub fn suggestions(&self) -> &Suggestions {
         &self.suggestions
     }
@@ -772,7 +777,10 @@ impl<S: Shaper> Field<S> {
         if !self.suggestions.answer(id, items, is_last) || !self.chooses_later {
             return;
         }
-        let has_items = self.suggestions.list().is_some_and(|it| !it.items().is_empty());
+        let has_items = self
+            .suggestions
+            .list()
+            .is_some_and(|it| !it.items().is_empty());
         self.chooses_later = !is_last && !has_items;
         if has_items {
             self.choose(None);

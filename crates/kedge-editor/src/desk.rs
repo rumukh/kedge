@@ -328,7 +328,9 @@ mod tests {
 
     fn sent(desk: &mut Desk) -> Vec<(Destination, Prompt)> {
         let ready = desk.send().into_iter();
-        ready.map(|outgoing| (outgoing.to, outgoing.prompt)).collect()
+        ready
+            .map(|outgoing| (outgoing.to, outgoing.prompt))
+            .collect()
     }
 
     fn new(prompt: impl Into<Prompt>) -> (Destination, Prompt) {

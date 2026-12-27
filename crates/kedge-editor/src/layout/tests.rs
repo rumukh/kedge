@@ -212,7 +212,7 @@ fn every_place_for_the_cursor_can_be_clicked() {
                     let drawn = row.x_of(byte, is_before);
                     assert!((drawn - edge).abs() < 0.01, "{drawn} {edge} in {line:?}");
                     let found = row.character_at(x).map(|found| found.range);
-                assert_eq!(found, Some(character.range.clone()));
+                    assert_eq!(found, Some(character.range.clone()));
                 }
             }
         });
@@ -317,7 +317,13 @@ fn a_point_leads_to_the_place_that_is_drawn_there() {
             shaper: &Font::default(),
         };
         layout.scroll(from, random.below(50) as f32 / 10.);
-        for Visible { line, index, y, row } in layout.visible(from, 4.) {
+        for Visible {
+            line,
+            index,
+            y,
+            row,
+        } in layout.visible(from, 4.)
+        {
             let x = row.left - 1. + random.below(200) as f32 / 10.;
             let hit = layout.hit(from, x, y + 0.5);
             let location = layout.locate(from, hit.caret);

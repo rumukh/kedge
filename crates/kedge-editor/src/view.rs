@@ -8,10 +8,10 @@ use std::{
 };
 
 use gpui_kit::{
-    App, Bounds, Context, DragMoveEvent, EventEmitter, ExternalPaths, FocusHandle, Focusable, FontWeight, InteractiveElement as _,
-    IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, ParentElement as _, Pixels, Point,
-    Render, ScrollEvent, SharedString, StatefulInteractiveElement as _, Styled as _,
-    Subscription, Task, Window,
+    App, Bounds, Context, DragMoveEvent, EventEmitter, ExternalPaths, FocusHandle, Focusable,
+    FontWeight, InteractiveElement as _, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent,
+    ParentElement as _, Pixels, Point, Render, ScrollEvent, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window,
     accesskit::Role,
     component::{ActiveTheme as _, menu::ContextMenuExt as _, scroll::Scrollbar},
     div,
@@ -245,8 +245,9 @@ impl Editor {
         self.follow_up(cx);
     }
 
+    /// Whether there's nothing to send.
     pub fn is_empty(&self) -> bool {
-        self.field.document().is_empty()
+        self.field.is_blank()
     }
 }
 
@@ -491,11 +492,15 @@ impl Render for Editor {
                 .child(hint)
         });
         let notice = self.field.notice().map(|notice| {
+            let mark = div().flex_none().size(small * 0.5).bg(theme.warning);
             div()
+                .flex()
+                .items_center()
+                .gap_2()
                 .px(paint::MARGIN_X)
                 .pb(paint::MARGIN_Y)
                 .text_size(small)
-                .text_color(theme.warning)
+                .child(mark.rounded(small))
                 .child(SharedString::from(notice.to_owned()))
         });
         let text = window
@@ -524,6 +529,7 @@ impl Render for Editor {
             .flex()
             .flex_col()
             .w_full()
+            .when(self.dropping.is_some(), |this| this.bg(theme.drop_target))
             .children(changing)
             .child(
                 div()

@@ -15,7 +15,9 @@ mod scenes;
 #[cfg(windows)]
 fn main() {
     desktop::hide();
-    let folder = std::env::args().nth(1).expect("the folder for the pictures");
+    let folder = std::env::args()
+        .nth(1)
+        .expect("the folder for the pictures");
     let only = std::env::args().nth(2);
     scenes::draw(folder.into(), only);
 }

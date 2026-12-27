@@ -184,11 +184,8 @@ fn encode(mut image: DynamicImage) -> Option<Encoded> {
 
 fn png(image: &DynamicImage) -> Option<Vec<u8>> {
     let mut content = Vec::new();
-    let encoder = PngEncoder::new_with_quality(
-        &mut content,
-        CompressionType::Default,
-        PngFilter::Adaptive,
-    );
+    let encoder =
+        PngEncoder::new_with_quality(&mut content, CompressionType::Default, PngFilter::Adaptive);
     // Eight bits for each colour are enough, and half the size.
     let (width, height) = (image.width(), image.height());
     let result = if image.color().has_alpha() {
