@@ -23,7 +23,7 @@ use serde_json::Value;
 
 use crate::{
     Branch, SessionInfo, StoreError,
-    disk::{Safety, begin, close_unfinished, create_unfinished, open_database},
+    disk::{Safety, begin, close_unfinished, create_unfinished, open_database, open_unfinished},
     row::{from_row, to_row},
 };
 
@@ -228,6 +228,20 @@ impl SessionFile {
         Ok(Self { db, turn: None })
     }
 
+    /// Goes on with a new file after a [break](SessionFile::pause).
+    pub fn go_on_with_new(path: &Path) -> Result<Self, StoreError> {
+        let db = open_unfinished(path)?;
+        let turn = newest_turn(&db)?;
+        db.execute_batch("BEGIN")?;
+        Ok(Self { db, turn })
+    }
+
+    /// Closes a new file, but only for a while.
+    pub fn pause(self) -> Result<(), StoreError> {
+        self.commit()?;
+        self.db.close().map_err(|(_, error)| error.into())
+    }
+
     /// Everyone else sees the file as it was until [`SessionFile::commit`].
     pub fn start_change(&self) -> Result<(), StoreError> {
         self.db.execute_batch("BEGIN IMMEDIATE")?;
@@ -245,7 +259,26 @@ impl SessionFile {
     }
 
     pub fn add(&mut self, entries: &[Entry]) -> Result<(), StoreError> {
-        append(&self.db, &mut self.turn, entries)
+        append(&self.db, &mut self.turn, entries).map_err(|error| match error {
+            // A turn or a result that's there already. Trying again wouldn't help.
+            StoreError::Disk(text) if text.contains("constraint failed") => {
+                StoreError::Damaged(text)
+            }
+            error => error,
+        })
+    }
+
+    /// Whether an agent has added more than the choice of a model after this record.
+    pub fn has_more_since(&self, last: i64) -> Result<bool, StoreError> {
+        let more = "SELECT EXISTS (SELECT 1 FROM log WHERE seq > ?1 AND kind <> 'model_chosen')";
+        Ok(self.db.query_row(more, [last], |row| row.get(0))?)
+    }
+
+    /// A record as it was saved. `None` if there's none with this number.
+    pub fn raw_record(&self, seq: i64) -> Result<Option<String>, StoreError> {
+        let record = "SELECT at || body || ifnull(bulk, '') FROM log WHERE seq = ?1";
+        let record = self.db.query_row(record, [seq], |row| row.get(0));
+        Ok(record.optional()?)
     }
 
     /// The number of the last record. Zero if there's none.
@@ -328,6 +361,12 @@ impl SessionFile {
 
     pub fn set_info(&self, info: &SessionInfo) -> Result<(), StoreError> {
         set_info(&self.db, info, false)
+    }
+
+    pub fn remove_branch(&self, id: SessionId) -> Result<(), StoreError> {
+        let sql = "DELETE FROM branches WHERE id = ?1";
+        self.db.execute(sql, [id.to_string()])?;
+        Ok(())
     }
 
     pub fn add_branch(&self, branch: &Branch) -> Result<(), StoreError> {

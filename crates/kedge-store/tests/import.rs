@@ -1,6 +1,8 @@
 //! Sessions that another program has recorded.
 
-use std::{collections::BTreeMap, fs, ops::ControlFlow, path::Path, sync::Arc, time::Duration};
+use std::{
+    collections::BTreeMap, fs, ops::ControlFlow, path::Path, slice, sync::Arc, time::Duration,
+};
 
 use kedge_core::{
     agent::{
@@ -275,68 +277,109 @@ fn an_import_knows_what_an_agent_has_added() {
     assert_eq!(since(), Since::More);
 }
 
+fn branch(number: u128, origin: Origin) -> Branch {
+    Branch {
+        id: SessionId(Uuid::from_u128(number)),
+        title: format!("Branch {number}"),
+        origin,
+        created: Timestamp(number as u64),
+        changed: NOW,
+    }
+}
+
 #[test]
 fn branches_belong_to_their_session() {
     let folder = temporary_folder();
     let store = open(folder.path());
     first_import(&store);
-    let id = |number| SessionId(Uuid::from_u128(number));
-    let branch = |number, origin| Branch {
-        id: id(number),
-        title: format!("Branch {number}"),
-        origin,
-        created: Timestamp(number as u64),
-        changed: NOW,
-    };
-    let left = branch(20, Origin::Left { after: None });
     let call = Some(ExecutionId(Uuid::from_u128(1)));
     let agent = branch(10, Origin::Agent { call });
 
-    // The session is replaced, and what it was before becomes a branch.
     let import = store.import(SESSION).unwrap();
     assert!(import.branch(agent.id).unwrap().is_none());
     let mut recording = import.new_branch(agent.id).unwrap();
     recording.add(&turn(5)).unwrap();
-    recording
-        .finish(&info(agent.id, "Agent"), &json!("x"))
-        .unwrap();
-    import.keep_as_branch(&left).unwrap();
-    let mut session = import.new_session().unwrap();
-    session.add(&turn(2)).unwrap();
-    session.add_branch(&left).unwrap();
-    session
-        .add_branch(&branch(10, Origin::Agent { call: None }))
-        .unwrap();
+    // Not all of them can be open all the time.
+    recording.pause().unwrap();
+    assert!(recording.last().is_err());
+    recording.resume().unwrap();
+    recording.add(&turn(6)).unwrap();
+    let state = json!("x");
+    recording.finish(&info(agent.id, "Agent"), &state).unwrap();
+    let session = go_on(&import);
+    let unknown = branch(10, Origin::Agent { call: None });
+    session.add_branch(&unknown).unwrap();
     session.add_branch(&agent).unwrap();
-    session.finish(&info(SESSION, "New"), &json!(2)).unwrap();
+    session.finish(&info(SESSION, "A"), &json!(2)).unwrap();
     drop(import);
 
     // Only the session is in the list.
     assert_eq!(store.list().unwrap().len(), 1);
-    let reader = store.read(SESSION).unwrap();
-    assert_eq!(turns(&reader), [(2, 1, None)]);
-    assert_eq!(reader.branches().unwrap(), [agent.clone(), left.clone()]);
-    drop(reader);
-    let reader = store.branch(SESSION, left.id).unwrap();
-    assert_eq!(turns(&reader), [(1, 1, Some(TurnEnd::Completed))]);
-    assert_eq!(reader.info().unwrap().title, left.title);
-    assert_eq!(reader.info().unwrap().id, left.id);
-    drop(reader);
-
-    let import = store.import(SESSION).unwrap();
-    let mut recording = import.branch(agent.id).unwrap().unwrap();
-    assert_eq!(recording.state().unwrap(), Some(json!("x")));
-    recording.add(&turn(6)).unwrap();
-    recording
-        .finish(&info(agent.id, "Agent"), &json!("y"))
-        .unwrap();
-    drop(import);
+    let branches = store.read(SESSION).unwrap().branches().unwrap();
+    assert_eq!(branches, slice::from_ref(&agent));
     let reader = store.branch(SESSION, agent.id).unwrap();
     assert_eq!(turns(&reader), [(5, 1, None), (6, 1, None)]);
     drop(reader);
 
     store.delete(SESSION).unwrap();
-    let branch = store.branch(SESSION, left.id);
+    let branch = store.branch(SESSION, agent.id);
     assert!(matches!(branch, Err(StoreError::NotFound)));
     assert!(!folder.path().join(format!("branches/{SESSION}")).exists());
+}
+
+/// Somebody shows the session all the time while it's replaced. What it was before stays.
+#[test]
+fn a_session_is_replaced_while_someone_reads_it() {
+    let folder = temporary_folder();
+    let store = open(folder.path());
+    first_import(&store);
+    let agent = branch(10, Origin::Agent { call: None });
+    let write_agent = |import: &Import, number| {
+        let mut recording = import.new_branch(agent.id).unwrap();
+        recording.add(&turn(number)).unwrap();
+        recording
+            .finish(&info(agent.id, "Agent"), &Value::Null)
+            .unwrap();
+    };
+    let import = store.import(SESSION).unwrap();
+    write_agent(&import, 5);
+    let session = go_on(&import);
+    session.add_branch(&agent).unwrap();
+    session.finish(&info(SESSION, "A"), &json!(1)).unwrap();
+    assert!(!import.is_torn());
+    let readers = [
+        store.read(SESSION).unwrap(),
+        store.branch(SESSION, agent.id).unwrap(),
+    ];
+    let before = readers.each_ref().map(turns);
+
+    let kept = branch(11, agent.origin.clone());
+    let left = branch(20, Origin::Left { after: None });
+    import.keep(Some(agent.id), &kept, &[]).unwrap();
+    import
+        .keep(None, &left, &[(agent.id, kept.clone())])
+        .unwrap();
+    write_agent(&import, 6);
+    // If Kedge dies now, the session doesn't know yet what its sub-agent has done.
+    assert!(import.is_torn());
+    let mut session = import.new_session().unwrap();
+    session.add(&turn(2)).unwrap();
+    for branch in [&agent, &kept, &left] {
+        session.add_branch(branch).unwrap();
+    }
+    assert_eq!(turns(&readers[0]), before[0]);
+    session.finish(&info(SESSION, "New"), &json!(2)).unwrap();
+    assert!(!import.is_torn());
+    drop(import);
+
+    assert_eq!(turns(&readers[0]), [(2, 1, None)]);
+    assert_eq!(turns(&readers[1]), [(6, 1, None)]);
+    let branches = readers[0].branches().unwrap();
+    assert_eq!(branches, [agent, kept.clone(), left.clone()]);
+    let left = store.branch(SESSION, left.id).unwrap();
+    assert_eq!(turns(&left), before[0]);
+    assert_eq!(left.info().unwrap().title, "Branch 20");
+    assert_eq!(left.branches().unwrap(), slice::from_ref(&kept));
+    let kept = store.branch(SESSION, kept.id).unwrap();
+    assert_eq!(turns(&kept), before[1]);
 }

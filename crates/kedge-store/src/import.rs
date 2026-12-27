@@ -5,7 +5,8 @@
 //!
 //! A new file only gets its name once it's complete. One that's there already changes in a single
 //! transaction. So whoever reads it sees all of an import or nothing. But a session and its
-//! branches are several files. If Kedge dies after some of them, they have more than the others.
+//! branches are several files. If Kedge dies after some of them, the session is
+//! [torn](Import::is_torn).
 
 use std::{fs, ops::ControlFlow, path::PathBuf};
 
@@ -19,7 +20,7 @@ use serde_json::Value;
 
 use crate::{
     Reader, SessionInfo, Store, StoreError,
-    disk::{Safety, open_database, publish, remove_database},
+    disk::{Safety, open_database, publish, remove_database, retry, sync_folder},
     file::{SessionFile, read_branches, read_heads, read_info},
     store::Ticket,
 };
@@ -87,10 +88,21 @@ impl Import {
         self.start(self.store.branch_path(self.session, id), false)
     }
 
-    /// Saves the session as it is now as one of its branches, because it's about to be replaced.
-    /// The new one has to [know](Recording::add_branch) it.
-    pub fn keep_as_branch(&self, branch: &Branch) -> Result<(), StoreError> {
-        let session = open_database(&self.store.path(self.session), false, self.safety())?;
+    /// Saves the session, or one of its branches, as it is now under another ID, because it's about
+    /// to be replaced. The new session has to [know](Recording::add_branch) it.
+    ///
+    /// Branches that were kept like that before take the place of the originals in it.
+    pub fn keep(
+        &self,
+        which: Option<SessionId>,
+        branch: &Branch,
+        instead: &[(SessionId, Branch)],
+    ) -> Result<(), StoreError> {
+        let path = match which {
+            Some(id) => self.store.branch_path(self.session, id),
+            None => self.store.path(self.session),
+        };
+        let session = open_database(&path, false, self.safety())?;
         let unfinished = self.unfinished(branch.id)?;
         remove_database(&unfinished)?;
         let name = unfinished
@@ -109,10 +121,25 @@ impl Import {
             changed: branch.changed,
             ..info
         })?;
+        for (original, kept) in instead {
+            copy.remove_branch(*original)?;
+            copy.add_branch(kept)?;
+        }
         copy.commit()?;
         drop(copy);
         let path = self.store.branch_path(self.session, branch.id);
         self.publish(&unfinished, &path)
+    }
+
+    /// Whether Kedge died when some branches were finished, but not the session. Then they may have
+    /// more than the session knows, and it has to be written from the start.
+    pub fn is_torn(&self) -> bool {
+        self.mark().exists()
+    }
+
+    /// Exists for as long as the session may be torn.
+    fn mark(&self) -> PathBuf {
+        self.store.branches_folder(self.session).join("torn")
     }
 
     fn open(&self, path: PathBuf, is_listed: bool) -> Result<Option<Recording<'_>>, StoreError> {
@@ -184,6 +211,23 @@ impl Recording<'_> {
         self.file.as_ref().ok_or(StoreError::NotFound)
     }
 
+    /// Closes a new file for a while, because not too many can be open at once. Until it's
+    /// [resumed](Recording::resume), nothing else works. One that was there before stays open,
+    /// because nobody may see half of a change.
+    pub fn pause(&mut self) -> Result<(), StoreError> {
+        if self.unfinished.is_none() {
+            return Ok(());
+        }
+        self.file.take().map_or(Ok(()), SessionFile::pause)
+    }
+
+    pub fn resume(&mut self) -> Result<(), StoreError> {
+        if let (None, Some(unfinished)) = (&self.file, &self.unfinished) {
+            self.file = Some(SessionFile::go_on_with_new(unfinished)?);
+        }
+        Ok(())
+    }
+
     /// What it was before this import. `None` if it's new.
     pub fn info(&self) -> Result<Option<SessionInfo>, StoreError> {
         if self.unfinished.is_some() {
@@ -215,18 +259,24 @@ impl Recording<'_> {
 
     /// What an agent has added after this record.
     pub fn since(&self, last: i64) -> Result<Since, StoreError> {
-        if self.last()? <= last {
+        let file = self.file()?;
+        if file.last()? <= last {
             return Ok(Since::Nothing);
         }
-        let entries = self.file()?.entries(last + 1)?;
-        let mut chosen = None;
-        for entry in entries {
-            match entry.record {
-                Record::ModelChosen(model) => chosen = Some(model),
-                _ => return Ok(Since::More),
-            }
+        if file.has_more_since(last)? {
+            return Ok(Since::More);
         }
-        Ok(chosen.map_or(Since::More, Since::Model))
+        let newest = file.entries(last + 1)?.pop();
+        Ok(match newest.map(|entry| entry.record) {
+            Some(Record::ModelChosen(model)) => Since::Model(model),
+            _ => Since::More,
+        })
+    }
+
+    /// A record as it was saved. If two recordings of the same source have the same one with the
+    /// same number, they also have the same ones before it.
+    pub fn raw_record(&self, number: i64) -> Result<Option<String>, StoreError> {
+        self.file()?.raw_record(number)
     }
 
     /// Goes through all records, the newest first, for as long as `visit` wants to.
@@ -275,6 +325,13 @@ impl Recording<'_> {
             // If Kedge dies now, somebody will look into it again.
             store.index().mark(info.id)?;
         }
+        let mark = self.import.mark();
+        let is_there = store.path(self.import.session).exists();
+        if !self.is_listed && is_there && !mark.exists() {
+            fs::create_dir_all(store.branches_folder(self.import.session))?;
+            fs::File::create(&mark)?.sync_all()?;
+            sync_folder(&store.branches_folder(self.import.session))?;
+        }
         match &self.unfinished {
             Some(unfinished) => {
                 file.complete()?;
@@ -284,6 +341,12 @@ impl Recording<'_> {
         }
         if self.is_listed {
             store.update_index(info, false);
+            if mark.exists()
+                && let Err(error) = retry(|| fs::remove_file(&mark))
+            {
+                // Then the next import writes everything once more.
+                tracing::warn!(%error, "couldn't remove a mark");
+            }
         }
         Ok(())
     }
