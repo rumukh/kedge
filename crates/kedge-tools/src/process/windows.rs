@@ -11,7 +11,10 @@ use std::{
         io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle},
     },
     ptr::{null, null_mut},
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -54,8 +57,8 @@ use super::{
 };
 
 mod job;
-use job::Family;
 pub use job::MARK;
+use job::{Family, is_alive};
 
 /// PowerShell cuts tables off at the width of its console, even if nobody sees that one. The
 /// default of 120 cuts off many paths.
@@ -79,7 +82,7 @@ pub struct Running {
     // Goes first, so that nothing uses the pipes any more when they close.
     family: Family,
     process: OwnedHandle,
-    /// Whether it still goes ahead of other programs.
+    /// Whether it goes ahead of other programs as long as its command doesn't run.
     goes_ahead: bool,
     message: OwnedHandle,
     notes: Incoming,
@@ -196,6 +199,18 @@ impl Running {
         self.family.end();
     }
 
+    fn go_ahead(&self, goes_ahead: bool) {
+        let class = if goes_ahead {
+            ABOVE_NORMAL_PRIORITY_CLASS
+        } else {
+            NORMAL_PRIORITY_CLASS
+        };
+        if self.goes_ahead {
+            // SAFETY: The handle is valid for as long as `self` lives.
+            unsafe { SetPriorityClass(self.process.as_raw_handle(), class) };
+        }
+    }
+
     /// Sends the program its message and waits until it has ended. Then ends what it left behind.
     ///
     /// The first limit is for [`Progress::Starting`], and the second one begins after it. `output`
@@ -210,6 +225,7 @@ impl Running {
         mut output: impl FnMut(Option<&[u8]>),
     ) -> io::Result<Finished> {
         let _ahead = Ahead::new();
+        settle();
         let mut deadline = Instant::now() + limits.0;
         let mut is_starting = true;
         let mut next_look = Instant::now() + LOOK_INTERVAL;
@@ -270,11 +286,7 @@ impl Running {
                         Progress::Running => {
                             if mem::take(&mut is_starting) {
                                 deadline = Instant::now() + limits.1;
-                            }
-                            if mem::take(&mut self.goes_ahead) {
-                                // SAFETY: The handle is valid for as long as `self` lives.
-                                let process = self.process.as_raw_handle();
-                                unsafe { SetPriorityClass(process, NORMAL_PRIORITY_CLASS) };
+                                self.go_ahead(false);
                             }
                         }
                         Progress::Done(code) => break End::Exited(code),
@@ -294,7 +306,12 @@ impl Running {
             }
         };
         drop(message);
+        // The next command waits for it, see `settle`.
+        self.go_ahead(true);
         let survivors = !self.family.end();
+        if !survivors {
+            leaving().append(&mut self.family.leaving);
+        }
 
         // Everything that was written is in the pipes by now. This doesn't wait until they're
         // closed, because another thread may have started a program at the wrong moment, which
@@ -311,6 +328,37 @@ impl Running {
             notes,
             survivors,
         })
+    }
+}
+
+/// Processes that have ended, but may not have closed their files and folders yet. PowerShell takes 20
+/// ms for that, and ten times as long on a busy PC.
+fn leaving() -> MutexGuard<'static, Vec<OwnedHandle>> {
+    static LEAVING: Mutex<Vec<OwnedHandle>> = Mutex::new(Vec::new());
+    let mut leaving = LEAVING.lock().unwrap_or_else(PoisonError::into_inner);
+    leaving.retain(is_alive);
+    leaving
+}
+
+/// Waits for them, so that a command can delete the folder that the last one was in, or replace the
+/// program that it has run. Usually they're long gone, because the model had to think in between.
+/// That's why the last command doesn't do the waiting.
+pub fn settle() {
+    let begun = Instant::now();
+    loop {
+        // Others may be waiting for the same one.
+        let next = leaving().first().map(OwnedHandle::try_clone);
+        let Some(Ok(process)) = next else {
+            return;
+        };
+        let left = PATIENCE.saturating_sub(begun.elapsed());
+        if left.is_zero() {
+            // Nobody should have to wait for these again.
+            leaving().clear();
+            return;
+        }
+        // SAFETY: The handle is open.
+        unsafe { WaitForSingleObject(process.as_raw_handle(), left.as_millis() as u32) };
     }
 }
 
