@@ -61,6 +61,7 @@ A native agent harness that can extend itself while it runs, including its own U
 | `kedge-instructions` | The system prompt, with the instructions and skills of the user and the project |
 | `kedge-store` | Sessions and large content on disk |
 | `kedge-models` | Copilot sign-in, the model catalogue and the three model APIs |
+| `kedge-import` | Brings sessions from the Copilot desktop app and CLI into Kedge |
 | `kedge-tools` | The agent tools and the check for irreversible commands |
 | `kedge-host` | The host program: runs the loop and serves clients over AHP |
 | `kedge-cli` | A small command-line client |
@@ -167,6 +168,7 @@ Extension hooks can add to a request but never rewrite what was already sent.
 - **The list of sessions** is a file of its own and can be rebuilt. A session is marked there before its file changes. So after a crash, the host knows which sessions may have unfinished work without opening all of them.
 - **The format only grows.** An older version skips what it doesn't know. A new kind of record must therefore never change what the model gets, what's waiting or what's running.
 - **If saving fails,** for example because the disk is full, nothing is confirmed, shown or run until it works again.
+- **A session can have branches.** Each is a conversation of its own, in a file of the same kind, and can only be read. So far, only [imported sessions](#importing-copilot-sessions) have them.
 - **Images of deleted sessions stay** for now. Each session lists the ones it needs, so a clean-up can be added later.
 
 ## Extensions
@@ -211,9 +213,28 @@ The typing test showed what GPUI needs on Windows to stay fast:
 
 ## Importing Copilot sessions
 
-Kedge reads sessions from the Copilot desktop app and CLI. The originals are only ever read. Importing makes a copy, and importing again adds only new events. Sessions are listed immediately and converted in the background. Opening one that isn't converted yet shows its most recent part first.
+Kedge brings over the sessions of the Copilot desktop app and CLI. It makes a copy, and the originals are only ever read.
 
-Real histories branch, contain unfinished tool calls and embed images, so the importer must handle all three.
+**What the user sees:**
+
+- **All sessions are there at once,** with the titles from the app. They're converted in the background, the newest first.
+- **One that isn't converted yet** shows its most recent part in less than a second. Kedge reads the log backwards for that. Everything gets its ID from Copilot's IDs, so what's shown first is still the same when the whole session is there.
+- **Importing again adds what's new.** If the user has gone on with a session in both programs, there are two from then on. The one from Copilot gets what's new there.
+- **Branches:** what a sub-agent did, and what Copilot doesn't have any more. Usually that's because the user went back to an earlier prompt there.
+- **Whatever can't be read** is counted, and the session says so. It never stops an import or affects other sessions.
+
+**How it works:**
+
+- **Never in Copilot's way.** On Windows, most programs can't replace a file while someone else has it open. So Kedge has at most one file open, for about a millisecond at a time, and Windows tells it when another program needs that file. SQLite would write next to the app's database, so it only gets to see a copy.
+- **The order in the log is what counts.** Each event names the one before it. That looks like a tree with many branches, but it only means that Copilot has written something internal in between.
+- **The end is only true for now.** Copilot may still be working when a session is imported. So the results of open calls, the end of the turn and what the agent needs to go on are taken back by the next import. Two imports, at any moment, give exactly the same file as one.
+- **A new file only gets its name when it's complete.** A file that's there changes in one transaction. So a crash leaves the old one or the new one.
+- **Nobody notices it.** An import works for 10 ms and then rests for as long, unless somebody waits for it. A thread with a low priority would never get on while the computer is busy.
+- **Copilot changes.** Unknown events and fields are normal. If a later version of Kedge understands more, it imports everything once more.
+
+**When the user goes on with a session,** the model gets no calls of Copilot's tools, because it would try to make more of them. Notes say what they did. The most recent part has all outputs, up to 30% of the budget. Older steps are one line per call, as far as they fit. What's older still is replaced by Copilot's last summary, if there's one, and by the user's own prompts. This takes no model call. If the result is large, the agent soon writes a summary, as in any conversation that got too long.
+
+**What gets lost:** encrypted thinking, which only its own server can read, Copilot's system prompts and hooks, and who approved what.
 
 ## Remote control
 

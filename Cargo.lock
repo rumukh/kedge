@@ -806,6 +806,25 @@ name = "kedge-host"
 version = "0.0.0"
 
 [[package]]
+name = "kedge-import"
+version = "0.0.0"
+dependencies = [
+ "base64",
+ "kedge-core",
+ "kedge-store",
+ "memchr",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror",
+ "tracing",
+ "uuid",
+ "windows-sys 0.101.0",
+]
+
+[[package]]
 name = "kedge-instructions"
 version = "0.0.0"
 dependencies = [
