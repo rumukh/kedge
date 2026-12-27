@@ -80,6 +80,8 @@ pub struct Pane {
     hosts: Entity<Hosts>,
     pub key: SessionKey,
     pub chat: Uri,
+    /// Has it until there's something that can do more with it.
+    focus: FocusHandle,
     /// Only while there's no such session yet.
     start: Option<Entity<Start>>,
     transcript: Option<Entity<Transcript>>,
@@ -105,6 +107,8 @@ pub struct Pane {
     problem: Option<SharedString>,
     /// Notes that the user doesn't want to see any more.
     hidden: Vec<Note>,
+    /// Whether the folder is trusted, as long as the user has neither said it nor sent anything.
+    trust: Option<Note>,
     placeholder: &'static str,
     home: Option<PathBuf>,
     /// Looks for files.
@@ -134,9 +138,10 @@ impl EventEmitter<Event> for Pane {}
 
 impl Focusable for Pane {
     fn focus_handle(&self, cx: &App) -> FocusHandle {
-        match (&self.start, &self.transcript) {
-            (None, Some(transcript)) if self.is_read_only(cx) => transcript.focus_handle(cx),
-            _ => self.editor.focus_handle(cx),
+        match &self.transcript {
+            _ if self.can_write(cx) => self.editor.focus_handle(cx),
+            Some(transcript) => transcript.focus_handle(cx),
+            None => self.focus.clone(),
         }
     }
 }
@@ -201,6 +206,7 @@ impl Pane {
             hosts,
             key,
             chat,
+            focus: cx.focus_handle(),
             start,
             transcript: None,
             place: None,
@@ -216,6 +222,7 @@ impl Pane {
             opened: Instant::now(),
             problem: None,
             hidden: Vec::new(),
+            trust: None,
             placeholder: "",
             home: std::env::home_dir(),
             looking: Task::ready(()),
@@ -314,9 +321,18 @@ impl Pane {
         entry.folder.clone()
     }
 
-    pub fn is_read_only(&self, cx: &App) -> bool {
-        let chat = self.state(cx);
-        chat.is_some_and(|chat| host::is_read_only(chat.interactivity.as_ref()))
+    /// Whether there's a prompt. The user doesn't have to wait for the chat before writing one.
+    pub fn can_write(&self, cx: &App) -> bool {
+        if self.start.is_some() {
+            return true;
+        }
+        let entry = self.hosts.read(cx).entry(&self.key);
+        let is_damaged = entry.is_some_and(|entry| entry.damage.is_some());
+        match self.state(cx) {
+            _ if self.trouble.is_some() || is_damaged => false,
+            Some(chat) => !host::is_read_only(chat.interactivity.as_ref()),
+            None => self.chat == self.key.chat(),
+        }
     }
 
     /// The turn that the agent works on.
@@ -333,8 +349,7 @@ impl Pane {
 
     /// Whether the agent waits for an answer.
     pub fn is_asking(&self, cx: &App) -> bool {
-        let transcript = self.transcript.as_ref();
-        transcript.is_some_and(|transcript| transcript.read(cx).document().question().is_some())
+        self.state(cx).is_some_and(host::is_asking)
     }
 
     /// Asks the host for everything about the session, and for what changes in it.
@@ -375,6 +390,7 @@ impl Pane {
             News::Opened(chat) if *chat == self.chat => self.chat_opened(cx),
             News::Chat(chat) if *chat == self.chat => self.chat_changed(cx),
             News::Session(session) if *session == self.key.session => {
+                self.ask_for_trust(cx);
                 self.look_for_obstacles(cx);
                 self.tell_skills(cx);
                 cx.notify();
@@ -539,6 +555,9 @@ impl Pane {
 
     fn send(&mut self, outgoing: Outgoing, cx: &mut Context<Self>) {
         self.problem = None;
+        if let Some(trust) = self.trust.take() {
+            self.hidden.push(trust);
+        }
         let id = outgoing.id;
         // It may be from before the app was closed.
         let when = match self.later.contains(&id) {
@@ -916,8 +935,11 @@ impl Pane {
 
 impl Render for Pane {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.focus.is_focused(window) && self.focus_handle(cx) != self.focus {
+            cx.defer_in(window, |this, window, cx| this.focus(window, cx));
+        }
         let body = self.body(cx);
-        let can_write = self.start.is_some() || self.transcript.is_some() && !self.is_read_only(cx);
+        let can_write = self.can_write(cx);
         let below = can_write.then(|| {
             div()
                 .w_full()
@@ -937,12 +959,12 @@ impl Render for Pane {
                         .child(self.status_line(cx)),
                 )
         });
-        let is_read_only = self.start.is_none() && self.is_read_only(cx);
         div()
             .size_full()
             .flex()
             .flex_col()
-            .when(is_read_only, |pane| pane.key_context(commands::READ_ONLY))
+            .track_focus(&self.focus)
+            .when(!can_write, |pane| pane.key_context(commands::READ_ONLY))
             .child(div().flex_1().min_h_0().child(body))
             .children(below)
     }

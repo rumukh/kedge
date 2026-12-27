@@ -4282,6 +4282,7 @@ dependencies = [
  "kedge-cli",
  "kedge-core",
  "kedge-desktop",
+ "kedge-editor",
  "kedge-host",
  "kedge-instructions",
  "kedge-link",

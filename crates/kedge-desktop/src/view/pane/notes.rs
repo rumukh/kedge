@@ -20,9 +20,23 @@ impl Pane {
         if self.start.is_some() {
             return Vec::new();
         }
-        let notes = Note::all(self.host(cx), &self.key.session, &self.chat);
+        let mut notes = Note::all(self.host(cx), &self.key.session, &self.chat);
+        // Choosing a model is already going on with a session, but the user hasn't answered yet.
+        if let Some(trust) = &self.trust
+            && !notes.contains(trust)
+            && self.extra(cx).trusted == Some(false)
+        {
+            notes.push(trust.clone());
+        }
         let is_shown = |note: &Note| !self.hidden.contains(note);
         notes.into_iter().filter(is_shown).collect()
+    }
+
+    pub(super) fn ask_for_trust(&mut self, cx: &gpui_kit::App) {
+        if self.trust.is_none() {
+            let mut notes = self.all_notes(cx).into_iter();
+            self.trust = notes.find(|note| matches!(note, Note::Untrusted(_)));
+        }
     }
 
     /// Above the prompt.

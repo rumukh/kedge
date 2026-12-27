@@ -232,6 +232,12 @@ impl Editor {
         self.follow_up(cx);
     }
 
+    /// What the list that's open offers. Empty if there's none.
+    pub fn suggested(&self) -> &[Suggestion] {
+        let list = self.field.suggestions().list();
+        list.map_or(&[], |list| list.items())
+    }
+
     /// Does the same as Ctrl+Enter, for a button.
     pub fn send(&mut self, cx: &mut Context<Self>) {
         self.end_composition(cx);

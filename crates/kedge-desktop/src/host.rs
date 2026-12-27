@@ -15,8 +15,8 @@ use ahp_types::{
     common::Uri,
     state::{
         ChatInteractivity, ChatState, ChatSummary, ChildCustomization, Customization,
-        CustomizationLoadState, DirectoryCustomization, ModelSelection, SessionModelInfo,
-        SessionState,
+        CustomizationLoadState, DirectoryCustomization, ModelSelection, ResponsePart,
+        SessionModelInfo, SessionState, ToolCallState,
     },
 };
 use kedge_link::extension::{self, HostState, SessionExtra, THINKING_LEVEL};
@@ -267,6 +267,20 @@ pub fn levels(model: &SessionModelInfo) -> Vec<&str> {
 /// The level in a choice, if there's one.
 pub fn level(choice: &ModelSelection) -> Option<&str> {
     choice.config.as_ref()?.get(THINKING_LEVEL)?.as_str()
+}
+
+/// Whether the agent waits until the user allows something.
+pub fn is_asking(chat: &ChatState) -> bool {
+    let parts = chat
+        .active_turn
+        .iter()
+        .flat_map(|turn| &turn.response_parts);
+    parts.rev().any(|part| {
+        let ResponsePart::ToolCall(part) = part else {
+            return false;
+        };
+        matches!(part.tool_call, ToolCallState::PendingConfirmation(_))
+    })
 }
 
 /// The chats of a session that the user may see. The one with the user comes first.

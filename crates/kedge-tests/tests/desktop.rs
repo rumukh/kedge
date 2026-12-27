@@ -10,6 +10,10 @@
 //! With a folder in `KEDGE_PICTURES`, the tests leave pictures there of what they see.
 
 #[cfg(windows)]
+#[allow(dead_code)]
+#[path = "../../kedge-import/tests/import/copilot.rs"]
+mod copilot;
+#[cfg(windows)]
 #[path = "../../kedge-editor/examples/support/desktop.rs"]
 mod desktop;
 #[cfg(windows)]

@@ -6,13 +6,17 @@ use ahp_types::state::{PendingMessageKind, ToolCallState, TurnState};
 use gpui_kit::App;
 use kedge_desktop::{
     sessions::State,
+    settings::{Appearance, Settings, TextSize},
     view::{frame::Frame, pane::Pane},
 };
+use kedge_editor::Part;
 use kedge_tests::script::{Step, call, prompt, say};
 use serde_json::json;
 
 use crate::{
-    driver::{Driver, Part, Test, play as play_with},
+    copilot::Copilot,
+    desktop,
+    driver::{Driver, Part as Process, Test, play as play_with},
     rig::{Rig, calls},
     windows,
 };
@@ -28,23 +32,37 @@ pub const ALL: &[Test] = &[
     ("sessions_are_renamed_archived_and_deleted", || {
         one_part("sessions");
     }),
+    ("files_and_skills_are_suggested", || one_part("suggestions")),
+    ("whoever_looks_away_is_told", || one_part("alerts")),
+    ("settings_count_at_once_and_stay", || {
+        let rig = Rig::with_host();
+        Process::start(&rig, "settings/before").finish();
+        Process::start(&rig, "settings/after").finish();
+    }),
+    ("sessions_of_copilot_can_go_on", || {
+        let copilot = Copilot::new();
+        let rig = Rig::with_copilot(copilot.home());
+        write_session(&copilot, &rig);
+        rig.start_host();
+        Process::start(&rig, "copilot").finish();
+    }),
     ("everything_is_as_it_was_after_a_restart", || {
         let rig = Rig::with_host();
-        Part::start(&rig, "restart/before").finish();
-        Part::start(&rig, "restart/after").finish();
+        Process::start(&rig, "restart/before").finish();
+        Process::start(&rig, "restart/after").finish();
     }),
     ("a_crash_loses_nothing", || {
         let rig = Rig::with_host();
-        let before = Part::start(&rig, "crash/before");
+        let before = Process::start(&rig, "crash/before");
         rig.wait_for_file("typed");
         // It takes this long at most until a draft is safe.
         std::thread::sleep(Duration::from_secs(1));
         before.kill();
-        Part::start(&rig, "crash/after").finish();
+        Process::start(&rig, "crash/after").finish();
     }),
     ("the_host_can_be_restarted", || {
         let rig = Rig::with_host();
-        let part = Part::start(&rig, "host");
+        let part = Process::start(&rig, "host");
         rig.wait_for_file("works");
         rig.kill_host();
         rig.start_host();
@@ -66,8 +84,8 @@ pub const ALL: &[Test] = &[
             ("KEDGE_HOST", host.as_os_str()),
             ("COPILOT_HOME", copilot.as_os_str()),
         ];
-        Part::start_with(&rig, "live/before", &variables).finish();
-        Part::start_with(&rig, "live/after", &variables).finish();
+        Process::start_with(&rig, "live/before", &variables).finish();
+        Process::start_with(&rig, "live/after", &variables).finish();
         let end = rig.kedge(&["stop-host"]).status().unwrap();
         assert!(end.success());
     }),
@@ -75,7 +93,7 @@ pub const ALL: &[Test] = &[
 
 fn one_part(name: &str) {
     let rig = Rig::with_host();
-    Part::start(&rig, name).finish();
+    Process::start(&rig, name).finish();
 }
 
 impl Rig {
@@ -97,6 +115,11 @@ pub fn play(part: &str) {
         "stop" => play_with(stop),
         "models" => play_with(models),
         "sessions" => play_with(sessions),
+        "suggestions" => play_with(suggestions),
+        "alerts" => play_with(alerts),
+        "settings/before" => play_with(change_settings),
+        "settings/after" => play_with(see_settings),
+        "copilot" => play_with(imported),
         "restart/before" => play_with(before_a_restart),
         "restart/after" => play_with(after_a_restart),
         "crash/before" => play_with(before_a_crash),
@@ -175,7 +198,7 @@ fn state_of(frame: &Frame, title: &str, cx: &App) -> Option<State> {
 
 /// What a double click does. The other tests start the app in their own process.
 fn program() {
-    crate::desktop::assert_hidden();
+    desktop::assert_hidden();
     let mut app = Command::new(env!("CARGO_BIN_EXE_kedge-test-desktop"))
         .spawn()
         .unwrap();
@@ -489,6 +512,196 @@ async fn sessions(app: &mut Driver) {
         state_of(frame, "Two", cx).is_none() && frame.pane().is_none()
     })
     .await;
+}
+
+async fn suggestions(app: &mut Driver) {
+    let project = PathBuf::from(project());
+    let skill = project.join(".agents/skills/tidy");
+    std::fs::create_dir_all(&skill).unwrap();
+    let about = "---\nname: tidy\ndescription: Puts everything in its place\n---\nTidy up.\n";
+    std::fs::write(skill.join("SKILL.md"), about).unwrap();
+    std::fs::create_dir(project.join("src")).unwrap();
+    std::fs::write(project.join("src/look.rs"), "").unwrap();
+    start(app).await;
+    app.write("See @look");
+    let has = |label: &'static str| {
+        move |pane: &Pane, cx: &App| {
+            let suggested = pane.editor.read(cx).suggested();
+            suggested.first().is_some_and(|it| it.label == label)
+        }
+    };
+    app.until_pane("the file", has("look.rs")).await;
+    app.picture("file");
+    app.press("enter");
+    app.until_pane("the file in the prompt", |pane, cx| {
+        let draft = pane.editor.read(cx).draft();
+        let mut parts = draft.prompt().parts.iter();
+        parts.any(|part| matches!(part, Part::File(file) if file.path.ends_with("look.rs")))
+    })
+    .await;
+    app.write(&prompt("", &[say("I see.")]));
+    app.press("enter");
+    app.until_turns(1).await;
+
+    app.write("/ti");
+    app.until_pane("the skill", has("/tidy")).await;
+    app.picture("skill");
+    app.press("enter");
+    app.until_pane("the skill in the prompt", |pane, cx| {
+        draft(pane, cx) == "/tidy "
+    })
+    .await;
+    // The next session in this folder knows it from the start.
+    app.press("ctrl-n");
+    app.press("enter");
+    app.until_editor().await;
+    app.write("/ti");
+    app.until_pane("the skill", has("/tidy")).await;
+    app.press("enter");
+    // Another session can be named, too.
+    app.write("See");
+    app.press("enter");
+}
+
+async fn alerts(app: &mut Driver) {
+    start(app).await;
+    hold("long");
+    let long = call("run", json!({ "id": "long" }));
+    let ask = call("run", json!({ "id": "more", "ask": true }));
+    send(app, "Work", &[long, ask, say("All **done**.")]).await;
+    app.until_chat("work", |chat| chat.active_turn.is_some())
+        .await;
+    app.window(|window, _| desktop::deactivate(window));
+    release("long");
+    let texts = |frame: &Frame| -> Vec<String> {
+        let alerts = frame.alerts().iter();
+        alerts
+            .map(|alert| format!("{}: {}", alert.title, alert.text))
+            .collect()
+    };
+    app.until_it("a notification", |frame, _| {
+        texts(frame) == ["Work: The agent needs your answer."]
+    })
+    .await;
+    // Nobody can answer what they haven't seen.
+    app.window(|window, _| desktop::activate(window));
+    app.until_it("no notification", |frame, _| frame.alerts().is_empty())
+        .await;
+    app.answer(true).await;
+    app.window(|window, _| desktop::deactivate(window));
+    app.until_it("another one", |frame, _| {
+        texts(frame) == ["Work: All done."]
+    })
+    .await;
+    // Whoever is back doesn't need it any more.
+    app.window(|window, _| desktop::activate(window));
+    app.until_it("a quiet list", |frame, cx| {
+        frame.alerts().is_empty() && state_of(frame, "Work", cx) == Some(State::Quiet)
+    })
+    .await;
+}
+
+async fn change_settings(app: &mut Driver) {
+    start(app).await;
+    app.write("A prompt that says how large everything is.");
+    app.press("ctrl-,");
+    app.wait(Duration::from_millis(500)).await;
+    app.click(("appearance", 2_usize));
+    app.click(("text", 3_usize));
+    app.click(("enter", 1_usize));
+    app.wait(Duration::from_millis(500)).await;
+    app.picture("page");
+    app.press("escape");
+    app.until_editor().await;
+    app.press("ctrl-=");
+    app.press("enter");
+    app.until_pane("a new line", |pane, cx| draft(pane, cx).ends_with(".\n"))
+        .await;
+    app.picture("large");
+}
+
+async fn see_settings(app: &mut Driver) {
+    app.until_editor().await;
+    let settings = app.window(|_, cx| cx.global::<Settings>().clone());
+    let expected = Settings {
+        appearance: Appearance::Dark,
+        text: TextSize::Huge,
+        enter_is_new_line: true,
+    };
+    assert_eq!(settings, expected);
+    app.picture("after");
+}
+
+/// As the Copilot CLI would have recorded it in the folder of the project, with a model that
+/// doesn't exist any more.
+fn write_session(copilot: &Copilot, rig: &Rig) {
+    let mut log = copilot.session(1);
+    let folder = rig.project();
+    let about = format!(
+        "id: {}\ncwd: {}\nclient_name: github/cli\nname: From Copilot\n",
+        log.id,
+        folder.display()
+    );
+    std::fs::write(log.folder.join("workspace.yaml"), about).unwrap();
+    log.prompt("Ask somebody");
+    log.call("1", "task", json!({ "prompt": "Look." }));
+    let started = json!({ "toolCallId": "1", "agentDescription": "The one who looks" });
+    log.add_for("a", "subagent.started", started);
+    let asked = json!({ "content": "Look.", "source": "agent-main" });
+    log.add_for("a", "user.message", asked);
+    log.add_for("a", "assistant.message", json!({ "content": "I see." }));
+    log.add_for("a", "subagent.completed", json!({ "toolCallId": "1" }));
+    log.result("1", "I see.");
+    log.reply("They see.");
+}
+
+async fn imported(app: &mut Driver) {
+    app.until_it("the session of Copilot", |frame, cx| {
+        state_of(frame, "From Copilot", cx).is_some()
+    })
+    .await;
+    app.press("ctrl-k");
+    app.write("copilot");
+    app.press("enter");
+    app.until_pane("all of it", |pane, cx| {
+        let import = pane.extra(cx).import;
+        import.is_some_and(|import| !import.is_coming) && pane.state(cx).is_some()
+    })
+    .await;
+    app.until_turns(1).await;
+    app.picture("notes");
+
+    // What a sub-agent did can be read, and that's all.
+    app.press("f7");
+    app.press("down");
+    app.press("enter");
+    app.until_pane("the sub-agent", |pane, cx| !pane.can_write(cx))
+        .await;
+    app.until_turns(1).await;
+    app.picture("sub-agent");
+    app.press("escape");
+    app.until_pane("the conversation", |pane, cx| {
+        pane.chat == pane.key.chat() && pane.can_write(cx)
+    })
+    .await;
+
+    // Its model is gone, so nothing is sent before the user has chosen another one.
+    app.until_editor().await;
+    app.write(&prompt("Go on", &[say("Yes.")]));
+    app.press("enter");
+    app.wait(Duration::from_millis(300)).await;
+    app.picture("no-model");
+    app.click(("model", 1_usize));
+    app.press("enter");
+    app.until_pane("a model", |pane, cx| !pane.extra(cx).model_missing)
+        .await;
+    app.click(("trust-it", 0_usize));
+    app.until_pane("trust", |pane, cx| pane.extra(cx).trusted == Some(true))
+        .await;
+    app.until_editor().await;
+    app.press("enter");
+    app.until_turns(2).await;
+    app.picture("goes-on");
 }
 
 /// What the agent has said at the end.

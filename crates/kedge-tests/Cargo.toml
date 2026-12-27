@@ -54,6 +54,7 @@ windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_
 
 [target.'cfg(windows)'.dev-dependencies]
 gpui-kit = { workspace = true, features = ["test-support"] }
+kedge-editor.workspace = true
 raw-window-handle = "0.6.2"
 windows-sys = { workspace = true, features = [
     "Win32_Foundation",
