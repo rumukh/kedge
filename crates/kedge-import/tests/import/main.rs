@@ -7,6 +7,7 @@ use std::{
     fs,
     ops::ControlFlow,
     path::Path,
+    slice,
     sync::{Arc, mpsc},
     time::{Duration, UNIX_EPOCH},
 };
@@ -29,7 +30,7 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 use uuid::Uuid;
 
-use copilot::{Copilot, blob, write_everything};
+use copilot::{Copilot, Log, blob, write_everything};
 
 /// A Kedge that knows this Copilot.
 struct Kedge {
@@ -172,7 +173,7 @@ fn everything_that_can_be_shown() {
         "  failed: No network.".into(),
         "  Both are done.".into(),
         "  fresh: Full".into(),
-        "= Completed after 18s".into(),
+        "= Completed after 20s".into(),
         "How is it going? [m-2 -]".into(),
         "  CutOff: Kedge: Copilot told the agent to go on, because it wasn't done yet.".into(),
         "  > Finish the task | Finished: (No output.)".into(),
@@ -191,7 +192,6 @@ fn everything_that_can_be_shown() {
     let reader = kedge.store.read(log.id).unwrap();
     let branches = reader.branches().unwrap();
     let shown = branches.iter().map(|branch| {
-        assert!(matches!(branch.origin, Origin::Agent { call: Some(_) }));
         let reader = kedge.store.branch(log.id, branch.id).unwrap();
         (branch.title.as_str(), show(&reader))
     });
@@ -208,6 +208,14 @@ fn everything_that_can_be_shown() {
                 "= Failed: Too many tests.",
             ],
         ),
+        (
+            "Sub-agent",
+            vec![
+                "Kedge: The agent went on by itself. [ -]",
+                "  Hello.",
+                "= Completed after 1s",
+            ],
+        ),
     ];
     let shown: Vec<_> = shown.collect();
     for ((title, shown), expected) in shown.iter().zip(expected) {
@@ -216,7 +224,12 @@ fn everything_that_can_be_shown() {
             expected
         );
     }
-    assert_eq!(shown.len(), 2);
+    assert_eq!(shown.len(), 3);
+    let calls = branches.iter().map(|branch| match branch.origin {
+        Origin::Agent { call } => call.is_some(),
+        Origin::Left { .. } => panic!("nobody has gone back"),
+    });
+    assert_eq!(calls.collect::<Vec<_>>(), [true, true, false]);
 
     let info = reader.info().unwrap();
     assert_eq!(info.title, "Session 1");
@@ -240,15 +253,15 @@ fn everything_that_can_be_shown() {
     ];
     assert_eq!(left_out.collect::<Vec<_>>(), expected);
     let expected = Totals {
-        events: 53,
-        turns: 8,
-        replies: 10,
+        events: 55,
+        turns: 9,
+        replies: 11,
         calls: 9,
         notes: 2,
         summaries: 1,
         images: 2,
-        agents: 2,
-        empty_replies: 1,
+        agents: 3,
+        empty_replies: 2,
         calls_without_result: 2,
         images_missing: 1,
         left_out: totals.left_out.clone(),
@@ -363,20 +376,16 @@ fn a_crash_between_the_files_does_no_harm() {
     let mut log = copilot.session(1);
     write_everything(&mut log);
     let text = log.text();
-    let at_once = Kedge::new(&copilot);
-    at_once.import(log.id).unwrap();
-
-    // The first import ends while both of them are at work.
     let modified = fs::metadata(log.file()).unwrap().modified().unwrap();
-    fs::write(log.file(), first_part(&text)).unwrap();
+    // The first import ends while two of them are at work.
+    let part = first_part(&text);
+    fs::write(log.file(), part).unwrap();
     let kedge = Kedge::new(&copilot);
     kedge.import(log.id).unwrap();
     let own = [format!("sessions/{}.db", log.id), "index.db".into()];
     let own = own.map(|name| kedge.folder.path().join(name));
     let half = own.each_ref().map(|file| fs::read(file).unwrap());
     fs::write(log.file(), &text).unwrap();
-    let file = fs::File::options().write(true).open(log.file()).unwrap();
-    file.set_modified(modified).unwrap();
     kedge.import(log.id).unwrap();
     let Kedge {
         folder,
@@ -384,10 +393,19 @@ fn a_crash_between_the_files_does_no_harm() {
         importer,
     } = kedge;
     drop((store, importer));
-    own.iter()
-        .zip(half)
-        .for_each(|(file, content)| fs::write(file, content).unwrap());
+    for (file, content) in own.iter().zip(half) {
+        fs::write(file, content).unwrap();
+    }
+    fs::write(folder.path().join(format!("branches/{}/torn", log.id)), "").unwrap();
+    let scratch = folder.path().join("import/scratch/left over");
+    fs::create_dir(&scratch).unwrap();
+
+    let file = fs::File::options().write(true).open(log.file()).unwrap();
+    file.set_modified(modified).unwrap();
+    let at_once = Kedge::new(&copilot);
+    at_once.import(log.id).unwrap();
     let kedge = Kedge::start(folder, &copilot);
+    assert!(!scratch.exists());
     assert_eq!(kedge.import(log.id).unwrap().what, What::Updated);
     assert_same(&kedge, &at_once, "");
 }
@@ -701,14 +719,16 @@ fn going_on_in_both_programs_makes_two_sessions() {
         .open(id)
         .handle(NOW, Input::UseModel(model.clone()))
         .unwrap();
+    say("One and a half");
+    kedge.import(id).unwrap();
     say("Two");
     assert_eq!(kedge.import(id).unwrap().what, What::Updated);
-    assert_eq!(kedge.prompts(id), ["One", "Two"]);
+    assert_eq!(kedge.prompts(id), ["One", "One and a half", "Two"]);
     assert_eq!(*kedge.open(id).agent().model(), model);
 
     kedge.prompt(id, "In Kedge");
     let mine = kedge.show(id);
-    assert_eq!(kedge.prompts(id), ["One", "Two", "In Kedge"]);
+    assert_eq!(kedge.prompts(id)[2..], ["Two", "In Kedge"]);
     let imported = kedge.import(id).unwrap();
     assert_eq!((imported.session, imported.what), (id, What::Unchanged));
 
@@ -717,7 +737,7 @@ fn going_on_in_both_programs_makes_two_sessions() {
     let copy = imported.session;
     assert_eq!(imported.what, What::Copied);
     assert_ne!(copy, id);
-    assert_eq!(kedge.prompts(copy), ["One", "Two", "Three"]);
+    assert_eq!(kedge.prompts(copy)[2..], ["Two", "Three"]);
     assert_eq!(kedge.show(id), mine);
     let info = kedge.store.read(copy).unwrap().info().unwrap();
     assert_eq!(info.title, "Session 1 (from Copilot)");
@@ -727,7 +747,7 @@ fn going_on_in_both_programs_makes_two_sessions() {
     say("Four");
     let imported = kedge.import(copy).unwrap();
     assert_eq!((imported.session, imported.what), (copy, What::Updated));
-    assert_eq!(kedge.prompts(copy), ["One", "Two", "Three", "Four"]);
+    assert_eq!(kedge.prompts(copy)[2..], ["Two", "Three", "Four"]);
     assert_eq!(kedge.show(id), mine);
     assert_eq!(
         kedge.importer.list().unwrap().sessions[0].state,
@@ -803,6 +823,70 @@ fn going_back_in_copilot_loses_nothing() {
     for after in [None, Some(first)] {
         assert!(origins.contains(&Origin::Left { after }));
     }
+}
+
+/// The sub-agent is still there after that, but some of what it did isn't.
+#[test]
+fn going_back_while_a_sub_agent_works() {
+    let copilot = Copilot::new();
+    let mut log = copilot.session(1);
+    log.prompt("One");
+    log.call(
+        "1",
+        "task",
+        json!({ "description": "Look", "prompt": "Look." }),
+    );
+    log.result("1", "It has started.");
+    let find = |log: &mut Log, what: &str| {
+        log.add_for("a", "assistant.message", json!({ "content": what }));
+    };
+    log.add_for(
+        "a",
+        "subagent.started",
+        json!({ "toolCallId": "1", "agentName": "explore" }),
+    );
+    find(&mut log, "First");
+    log.reply("1");
+    let one = log.text();
+    log.prompt("Two");
+    find(&mut log, "Second");
+    let kedge = Kedge::new(&copilot);
+    kedge.import(log.id).unwrap();
+    // Somebody looks at it all the time.
+    let reader = kedge.store.read(log.id).unwrap();
+    let agent = reader.branches().unwrap()[0].clone();
+    let id = log.id;
+    let open = |branch| show(&kedge.store.branch(id, branch).unwrap());
+    let agent_reader = kedge.store.branch(log.id, agent.id).unwrap();
+    let before = show(&agent_reader);
+    assert_eq!(before[1..3], ["  First", "  Second"]);
+
+    log.go_back_to(&one);
+    log.prompt("Three");
+    find(&mut log, "Third");
+    kedge.import(log.id).unwrap();
+    assert_eq!(kedge.prompts(log.id), ["One", "Three"]);
+    assert_eq!(show(&agent_reader)[1..3], ["  First", "  Third"]);
+    let branches = reader.branches().unwrap();
+    let kept = branches
+        .iter()
+        .find(|it| it.title == "explore (before going back)")
+        .unwrap();
+    assert_eq!(kept.origin, agent.origin);
+    assert_eq!(open(kept.id), before);
+    let left = branches
+        .iter()
+        .find(|it| matches!(it.origin, Origin::Left { .. }))
+        .unwrap();
+    assert_eq!(branches.len(), 3);
+    let left = kedge.store.branch(log.id, left.id).unwrap();
+    assert_eq!(left.branches().unwrap(), slice::from_ref(kept));
+
+    // Going back to where it hadn't done anything new changes nothing for it.
+    log.go_back_to(&one);
+    kedge.import(log.id).unwrap();
+    assert_eq!(kedge.prompts(log.id), ["One"]);
+    assert_eq!(reader.branches().unwrap().len(), 5);
 }
 
 /// Copilot can be told to start a new file now and then.
@@ -920,6 +1004,112 @@ fn titles_and_archived_sessions() {
         kedge.import(id).unwrap();
     }
     assert_eq!(ids.map(title)[..3], ["New", "Mine", "Session 3"]);
+}
+
+/// It's only the first prompt for as long as nobody has named the session.
+#[test]
+fn a_session_without_a_title_gets_one_later() {
+    let copilot = Copilot::new();
+    let mut log = copilot.session(1);
+    let about = log.folder.join("workspace.yaml");
+    fs::write(&about, "cwd: here").unwrap();
+    let start = log.text();
+    log.prompt("One");
+    let kedge = Kedge::new(&copilot);
+    let id = log.id;
+    let title = || {
+        kedge.importer.list().unwrap();
+        kedge.import(id).unwrap();
+        kedge.store.read(id).unwrap().info().unwrap().title
+    };
+    assert_eq!(title(), "One");
+    log.go_back_to(&start);
+    let line = log.line(None, "user.message", json!({ "content": "Two" }));
+    log.raw(line);
+    assert_eq!(title(), "Two");
+    fs::write(&about, "cwd: here\nname: Named").unwrap();
+    assert_eq!(title(), "Named");
+}
+
+/// What's known doesn't get lost when something can't be read for a while.
+#[test]
+fn a_look_that_fails_halfway_changes_no_titles() {
+    let copilot = Copilot::new();
+    let mut log = copilot.session(1);
+    log.prompt("One");
+    let app = copilot.database();
+    let sql = format!(
+        "INSERT INTO sessions VALUES ('{}', 'From the app', NULL)",
+        log.id
+    );
+    app.execute(&sql, []).unwrap();
+    drop(app);
+    let kedge = Kedge::new(&copilot);
+    let look = || {
+        let list = kedge.importer.list().unwrap();
+        (list.problems.len(), list.sessions[0].state.clone())
+    };
+    let id = log.id;
+    let info = || kedge.store.read(id).unwrap().info().unwrap();
+    assert_eq!(look(), (0, FoundState::New));
+    kedge.import(log.id).unwrap();
+    let before = info();
+    assert_eq!(before.title, "From the app");
+
+    let database = copilot.home().join("data.db");
+    let good = fs::read(&database).unwrap();
+    fs::write(&database, "nonsense").unwrap();
+    assert_eq!(look(), (1, FoundState::Imported));
+    let about = log.folder.join("workspace.yaml");
+    fs::remove_file(&about).unwrap();
+    fs::create_dir(&about).unwrap();
+    let line = log.line(None, "user.message", json!({ "content": "Two" }));
+    log.raw(line);
+    assert_eq!(look(), (1, FoundState::Outdated));
+    assert_eq!(kedge.import(log.id).unwrap().what, What::Updated);
+    assert_eq!(
+        (info().title, info().folder),
+        (before.title, before.folder.clone())
+    );
+
+    // A session that's new at such a moment gets the rest later.
+    fs::write(&database, good).unwrap();
+    assert_eq!(look(), (1, FoundState::Imported));
+    let other = Kedge::new(&copilot);
+    other.import(log.id).unwrap();
+    let info = || other.store.read(log.id).unwrap().info().unwrap();
+    assert_eq!(info().folder, Path::new(""));
+    fs::remove_dir(&about).unwrap();
+    fs::write(&about, format!("cwd: {}", before.folder.display())).unwrap();
+    let list = other.importer.list().unwrap();
+    assert_eq!(list.sessions[0].state, FoundState::Outdated);
+    other.import(log.id).unwrap();
+    assert_eq!(info().folder, before.folder);
+}
+
+#[test]
+fn a_session_that_the_user_deletes_stays_away() {
+    let copilot = Copilot::new();
+    let ids = [1, 2].map(|number| {
+        let mut log = copilot.session(number);
+        log.prompt("Hi");
+        log.id
+    });
+    let kedge = Kedge::new(&copilot);
+    // Both are waiting for their turn when the user deletes one of them.
+    let (sender, news) = mpsc::channel();
+    let importer = kedge.importer.clone();
+    let _background = kedge.importer.start(move |news| {
+        if let News::Found(_) = news {
+            importer.leave_out(ids[0], true).unwrap();
+        }
+        sender.send(news).unwrap();
+    });
+    let is_over = |news: &News| matches!(news, News::Finished);
+    while !is_over(&news.recv_timeout(Duration::from_secs(60)).unwrap()) {}
+    let listed = kedge.store.list().unwrap();
+    let listed: Vec<_> = listed.iter().map(|listed| listed.info.id).collect();
+    assert_eq!(listed, [ids[1]]);
 }
 
 #[test]

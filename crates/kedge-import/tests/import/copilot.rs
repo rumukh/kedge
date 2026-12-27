@@ -296,6 +296,11 @@ pub fn write_everything(log: &mut Log) {
         "subagent.failed",
         json!({ "toolCallId": "6", "error": "Too many tests." }),
     );
+    // Nothing says where this one comes from, or that it's done.
+    let hello = json!({ "content": "Hello.", "toolRequests": [] });
+    log.add_for("agent-0", "assistant.message", hello);
+    let hidden = json!({ "content": "", "reasoningOpaque": "x" });
+    log.add_for("agent-0", "assistant.message", hidden);
     log.result("6", "Written.");
     log.add(
         "system.notification",

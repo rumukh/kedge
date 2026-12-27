@@ -108,8 +108,11 @@ impl Guard {
         } != 0;
         // SAFETY: this only reads a number.
         let is_pending = !is_answered && unsafe { GetLastError() } == ERROR_IO_PENDING;
-        // If it was refused, Windows doesn't touch `request` any more.
-        is_pending.then_some(Self {
+        if !is_pending {
+            // Then Windows doesn't touch `request` any more, and nobody would ever set the event.
+            return None;
+        }
+        Some(Self {
             file: Some(file),
             event,
             request,
@@ -199,5 +202,19 @@ mod tests {
         assert!(!guard.is_wanted());
         fs::write(&path, "others can write").unwrap();
         assert!(Guard::new(&folder.path().join("nothing")).is_none());
+    }
+
+    /// Not every file can have one. Then it has to be quick all the same.
+    #[test]
+    fn without_a_guard_nobody_waits() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("a");
+        fs::write(&path, "text").unwrap();
+        let file = File::options().read(true).write(true).open(&path).unwrap();
+        // SQLite has such locks on its files.
+        file.lock_shared().unwrap();
+        let start = Instant::now();
+        assert!(Guard::new(&path).is_none());
+        assert!(start.elapsed() < Duration::from_secs(5));
     }
 }

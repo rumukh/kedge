@@ -5,7 +5,7 @@
 //! until there's enough to show, or until the time is up.
 
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     sync::{Arc, Mutex, PoisonError, mpsc},
     thread,
     time::{Duration, Instant},
@@ -26,6 +26,7 @@ use crate::{
     event::{AssistantMessage, BinaryAsset, Event, mend},
     import::Task,
     journal::{Journal, JournalError, Tail},
+    names::blob_id,
     priority::Hurry,
     words,
 };
@@ -37,6 +38,8 @@ const PLENTY: usize = 16 * 1024 * 1024;
 
 /// How much is read at first. After that it's twice as much each time.
 const FIRST: usize = 1024 * 1024;
+/// More than that is never in memory. If a turn is even longer, its end has to do.
+const MOST: usize = 64 * 1024 * 1024;
 
 /// After this long, what's there has to do. The rest takes about as long again, and everything
 /// together has to stay below a second.
@@ -70,8 +73,8 @@ pub(crate) fn recent(task: &Task<'_>) -> Result<Recent, ImportError> {
         let journal = Journal::find(&task.listed.place)?;
         match read_tail(&journal, start) {
             Ok((tail, starts)) => {
-                let (recent, images) = show(task, &tail, &starts);
-                save_images(task.store, tail, images, start);
+                let (recent, images, inline) = show(task, &tail, &starts);
+                save_images(task.store, (tail, inline), images, start);
                 return Ok(recent);
             }
             Err(JournalError::Changed) => {}
@@ -100,7 +103,8 @@ fn read_tail(journal: &Journal, start: Instant) -> Result<(Tail, Vec<usize>), Jo
         let time = start.elapsed();
         let per_second = tail.size() as f64 / time.as_secs_f64();
         let possible = per_second * READING.saturating_sub(time).as_secs_f64();
-        size = (size * 2).min(possible as usize);
+        let room = MOST.saturating_sub(tail.size());
+        size = (size * 2).min(possible as usize).min(room);
         if is_enough || size < FIRST {
             return Ok((tail, starts));
         }
@@ -114,8 +118,11 @@ fn is_start(line: &[u8]) -> bool {
     !is_other && Event::read(&mend(line)).is_ok_and(|event| starts_turn(&event))
 }
 
+/// Images that aren't assets, but part of an event.
+type Inline = HashMap<BlobId, Vec<u8>>;
+
 /// Also returns the images that are needed, the newest first.
-fn show(task: &Task<'_>, tail: &Tail, starts: &[usize]) -> (Recent, Vec<BlobId>) {
+fn show(task: &Task<'_>, tail: &Tail, starts: &[usize]) -> (Recent, Vec<BlobId>, Inline) {
     let shown = &starts[..starts.len().min(TURNS)];
     let place = shown.last().copied().unwrap_or(0);
     let lines = || tail.lines_from(place).filter(|line| !is_asset(line));
@@ -125,10 +132,7 @@ fn show(task: &Task<'_>, tail: &Tail, starts: &[usize]) -> (Recent, Vec<BlobId>)
     let events = lines().filter_map(|line| Event::read(line).ok());
     let mut replies = events.filter(|it| it.kind == "assistant.message" && it.agent.is_none());
     let model = replies.find_map(|reply| reply.data::<AssistantMessage>().model);
-    let mut entries = Entries {
-        entries: Vec::new(),
-        store: task.store,
-    };
+    let mut entries = Entries::default();
     let middle = lines().find_map(|line| Event::read(line).ok());
     let middle = middle.filter(|_| starts.is_empty() && !tail.is_all());
     for line in tail.lines_before(place).filter(|line| chooses_model(line)) {
@@ -150,6 +154,7 @@ fn show(task: &Task<'_>, tail: &Tail, starts: &[usize]) -> (Recent, Vec<BlobId>)
     entries.entries.extend(ending.calls);
     entries.entries.extend(ending.end);
 
+    let inline = std::mem::take(&mut entries.inline);
     let mut turns = entries.into_turns();
     let mut images = Vec::new();
     for turn in turns.iter_mut().rev() {
@@ -167,7 +172,7 @@ fn show(task: &Task<'_>, tail: &Tail, starts: &[usize]) -> (Recent, Vec<BlobId>)
         turns,
         has_older: starts.len() > TURNS || !tail.is_all(),
     };
-    (recent, images)
+    (recent, images, inline)
 }
 
 fn beginning_missing(turn: &convert::Turn, model: Option<String>) -> Entry {
@@ -214,19 +219,19 @@ fn shorten(part: &mut Part) {
 
 /// Saves as many as possible in time. Syncing a file can take long, so nobody waits for a thread
 /// that isn't done by then.
-fn save_images(store: &Store, tail: Tail, mut images: Vec<BlobId>, start: Instant) {
+fn save_images(store: &Store, content: (Tail, Inline), mut images: Vec<BlobId>, start: Instant) {
     let mut known = HashSet::new();
     images.retain(|blob| known.insert(blob.clone()));
     let savers = images.len().min(SAVERS);
-    let left = Arc::new((tail, Mutex::new(images.into_iter())));
+    let left = Arc::new((content, Mutex::new(images.into_iter())));
     let (done, all_done) = mpsc::channel::<()>();
     for _ in 0..savers {
         let (store, left, done) = (store.clone(), left.clone(), done.clone());
         let work = move || {
-            let (tail, images) = &*left;
+            let (content, images) = &*left;
             let next = || images.lock().unwrap_or_else(PoisonError::into_inner).next();
             while let Some(blob) = next().filter(|_| start.elapsed() < IMAGES) {
-                save_image(&store, tail, &blob);
+                save_image(&store, content, &blob);
             }
             drop(done);
         };
@@ -239,7 +244,7 @@ fn save_images(store: &Store, tail: Tail, mut images: Vec<BlobId>, start: Instan
     let _ = all_done.recv_timeout(IMAGES.saturating_sub(start.elapsed()));
 }
 
-fn save_image(store: &Store, tail: &Tail, blob: &BlobId) {
+fn save_image(store: &Store, (tail, inline): &(Tail, Inline), blob: &BlobId) {
     if store.blobs().read(blob).is_ok() {
         return;
     }
@@ -248,26 +253,27 @@ fn save_image(store: &Store, tail: &Tail, blob: &BlobId) {
         let start = &line[..line.len().min(400)];
         is_asset(line) && memmem::find(start, blob.0.as_bytes()).is_some()
     };
-    let line = tail.lines_from(0).find(is_it);
-    let event = line.and_then(|line| Event::read(line).ok());
-    let content = event.map(|event| {
-        let asset: BinaryAsset<'_> = event.data();
-        BASE64_STANDARD.decode(asset.data.as_bytes())
-    });
+    let asset = || {
+        let line = tail.lines_from(0).find(is_it)?;
+        let asset: BinaryAsset<'_> = Event::read(line).ok()?.data();
+        BASE64_STANDARD.decode(asset.data.as_bytes()).ok()
+    };
     // If it isn't there, it's further up in the log.
-    if let Some(Ok(content)) = content
+    if let Some(content) = inline.get(blob).cloned().or_else(asset)
         && let Err(error) = store.blobs().write(&content)
     {
         tracing::warn!(%error, "couldn't save an image");
     }
 }
+
 /// What the main conversation gets.
-struct Entries<'a> {
+#[derive(Default)]
+struct Entries {
     entries: Vec<Entry>,
-    store: &'a Store,
+    inline: Inline,
 }
 
-impl Entries<'_> {
+impl Entries {
     fn into_turns(self) -> Vec<Turn> {
         let mut turns: Vec<Vec<Entry>> = Vec::new();
         for entry in self.entries {
@@ -290,7 +296,7 @@ impl Entries<'_> {
     }
 }
 
-impl Output for Entries<'_> {
+impl Output for Entries {
     fn add(&mut self, agent: Option<&About>, entry: Entry) -> Result<(), ImportError> {
         if agent.is_none() {
             self.entries.push(entry);
@@ -299,7 +305,9 @@ impl Output for Entries<'_> {
     }
 
     fn save_image(&mut self, content: &[u8]) -> Result<BlobId, ImportError> {
-        self.store.blobs().write(content).map_err(ImportError::Save)
+        let id = blob_id(content);
+        self.inline.insert(id.clone(), content.to_owned());
+        Ok(id)
     }
 
     fn has_image(&self, _: &BlobId, _: Option<u64>) -> bool {

@@ -628,8 +628,9 @@ impl<O: Output> Speaker<'_, O> {
             .add(self.talk.about.as_ref(), Entry { at, record })
     }
 
-    /// Something has happened in the open turn.
+    /// Something has happened in the open turn, so it would end in another way now.
     fn touch(&mut self) {
+        self.has_changed = true;
         let at = self.at;
         self.talk.changed = self.talk.changed.max(at);
         if let Some(turn) = &mut self.talk.turn {
@@ -894,9 +895,8 @@ impl<O: Output> Speaker<'_, O> {
         let is_others = self.talk.usage_of.as_ref().is_some_and(other_call);
         let used = self.talk.usage.take().filter(|_| !is_others);
         let used = used.or_else(|| {
-            let output = said.output_tokens?;
             Some(message::Usage {
-                output,
+                output: said.output_tokens?.0,
                 ..message::Usage::default()
             })
         });

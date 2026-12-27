@@ -171,6 +171,9 @@ pub struct Source {
     stamp: Stamp,
     #[serde(default)]
     version: u32,
+    /// See [`Listed::is_uncertain`].
+    #[serde(default)]
+    is_uncertain: bool,
 }
 
 impl Source {
@@ -184,7 +187,12 @@ impl Source {
 
     /// Whether there's nothing new since then. A newer version of Kedge knew at least as much.
     fn is_up_to_date(&self, listed: &Listed) -> bool {
-        self.version >= import::VERSION && self.stamp == listed.stamp && self.title == listed.title
+        self.version >= import::VERSION && self.stamp == listed.stamp && self.has_same_title(listed)
+    }
+
+    /// As far as one can tell.
+    fn has_same_title(&self, listed: &Listed) -> bool {
+        listed.is_uncertain || (self.title == listed.title && !self.is_uncertain)
     }
 }
 

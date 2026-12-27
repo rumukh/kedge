@@ -28,6 +28,11 @@ pub(crate) fn title(title: &str, first_words: Option<&str>, copy: u32) -> String
 /// The name of what the user has left behind by going back to an earlier prompt.
 pub(crate) const LEFT: &str = "Before going back";
 
+/// The same for a sub-agent that was at work then.
+pub(crate) fn before_going_back(title: &str) -> String {
+    format!("{title} (before going back)")
+}
+
 /// Tells the model who has written a prompt, if it wasn't the user.
 pub(crate) fn sender(kind: &str, name: Option<&str>) -> String {
     match (kind, name) {

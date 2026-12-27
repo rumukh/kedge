@@ -139,10 +139,16 @@ pub(crate) fn parse_time(text: &str) -> Option<Timestamp> {
     let hours = time.next()?.parse::<i64>().ok()?;
     let minutes = time.next()?.parse::<i64>().ok()?;
     let seconds = time.next().unwrap_or("0").parse::<f64>().ok()?;
+    if !(0..=24).contains(&hours) || !(0..60).contains(&minutes) || !(0.0..61.0).contains(&seconds)
+    {
+        return None;
+    }
     let zone = match zone.split_at_checked(1) {
         Some((sign @ ("+" | "-"), zone)) => {
             let (hours, minutes) = zone.split_once(':').unwrap_or((zone, "0"));
-            let zone = hours.parse::<i64>().ok()? * 60 + minutes.parse::<i64>().ok()?;
+            // No zone is more than a day away.
+            let zone = i64::from(hours.parse::<u8>().ok()?) * 60;
+            let zone = zone + i64::from(minutes.parse::<u8>().ok()?);
             if sign == "+" { zone } else { -zone }
         }
         _ => 0,
@@ -281,7 +287,7 @@ pub(crate) struct AssistantMessage {
     #[serde(deserialize_with = "lenient")]
     pub api_call_id: Option<String>,
     #[serde(deserialize_with = "lenient")]
-    pub output_tokens: Option<u64>,
+    pub output_tokens: Option<Count>,
     #[serde(deserialize_with = "lenient_list")]
     pub tool_requests: Vec<ToolRequest>,
 }
@@ -424,9 +430,10 @@ impl TryFrom<f64> for Count {
     type Error = &'static str;
 
     fn try_from(number: f64) -> Result<Self, Self::Error> {
-        match number >= 0.0 {
+        // Many of them have to fit into a sum.
+        match (0.0..1e14).contains(&number) {
             true => Ok(Self(number.round() as u64)),
-            false => Err("it's negative"),
+            false => Err("that can't be"),
         }
     }
 }
@@ -505,7 +512,17 @@ mod tests {
         ] {
             assert_eq!(parse_time(text), Some(Timestamp(millis)), "{text}");
         }
-        for text in ["", "yesterday", "2026-13-01T00:00:00Z", "2026-12-26", "T"] {
+        for text in [
+            "",
+            "yesterday",
+            "2026-13-01T00:00:00Z",
+            "2026-12-26",
+            "T",
+            "2026-01-01T00:00:9e99Z",
+            "2026-01-01T00:00:NaNZ",
+            "2026-01-01T99999999999999999:00Z",
+            "2026-01-01T00:00:00+9223372036854775807:00",
+        ] {
             assert_eq!(parse_time(text), None, "{text}");
         }
     }
@@ -539,18 +556,14 @@ mod tests {
 
     #[test]
     fn numbers_can_have_a_fraction() {
-        let usage: Usage = serde_json::from_str(
-            r#"{"inputTokens":7,"outputTokens":-1,"copilotUsage":{"totalNanoAiu":23456789012.75}}"#,
-        )
-        .unwrap();
+        let usage = r#"{"inputTokens":7,"outputTokens":-1,"cacheReadTokens":1e300,
+            "copilotUsage":{"totalNanoAiu":23456789012.75}}"#;
+        let usage: Usage = serde_json::from_str(usage).unwrap();
         assert_eq!((usage.input_tokens.0, usage.output_tokens.0), (7, 0));
-        assert_eq!(
-            usage.copilot_usage.total_nano_aiu.unwrap().0,
-            23_456_789_013
-        );
-        assert_eq!(surprises(), 1);
+        let cost = usage.copilot_usage.total_nano_aiu.unwrap();
+        assert_eq!(cost.0, 23_456_789_013);
+        assert_eq!(surprises(), 2);
     }
-
     #[test]
     fn half_characters() {
         for (text, mended) in [

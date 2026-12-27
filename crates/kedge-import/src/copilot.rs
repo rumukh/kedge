@@ -56,6 +56,8 @@ pub(crate) struct Listed {
     pub stamp: Stamp,
     /// The session that this one started as a copy of.
     pub copy_of: Option<String>,
+    /// Something couldn't be read this time, so the title and the folder may be wrong.
+    pub is_uncertain: bool,
 }
 
 /// Tells whether a log has changed.
@@ -91,7 +93,9 @@ pub(crate) fn home() -> Option<PathBuf> {
 /// The second list says in words for the user what couldn't be read.
 pub(crate) fn list(home: &Path, scratch: &Path) -> io::Result<(Vec<Listed>, Vec<String>)> {
     let mut problems = Vec::new();
-    let mut details = database::read(home, scratch).unwrap_or_else(|error| {
+    let details = database::read(home, scratch);
+    let is_uncertain = details.is_err();
+    let mut details = details.unwrap_or_else(|error| {
         tracing::warn!(%error, "couldn't read the titles of the Copilot app");
         problems.push(format!(
             "The titles from the Copilot app couldn't be read ({error}). Other names are shown \
@@ -108,15 +112,29 @@ pub(crate) fn list(home: &Path, scratch: &Path) -> io::Result<(Vec<Listed>, Vec<
             continue;
         };
         let details = details.remove(&name).unwrap_or_default();
-        sessions.extend(look_at(name, entry.path(), details));
+        sessions.extend(look_at(name, entry.path(), details, is_uncertain));
+    }
+    if !is_uncertain {
+        let count = sessions
+            .iter()
+            .filter(|session| session.is_uncertain)
+            .count();
+        if count > 0 {
+            problems.push(format!(
+                "Copilot's notes about {count} of the sessions couldn't be read, so their folder \
+                 may be missing."
+            ));
+        }
     }
     Ok((sessions, problems))
 }
 
 /// `None` if there's nothing to import.
-fn look_at(name: String, place: PathBuf, details: Details) -> Option<Listed> {
+fn look_at(name: String, place: PathBuf, details: Details, is_uncertain: bool) -> Option<Listed> {
     let stamp = Stamp::of(&place).ok()?;
     let about = about(&place);
+    let is_uncertain = is_uncertain || about.is_err();
+    let about = about.unwrap_or_default();
     let about = |name: &str| about.get(name).filter(|text| !text.is_empty());
     let client = about("client_name").map_or("", String::as_str);
     if NOT_LISTED.contains(&client) || !has_prompt(&place, stamp) {
@@ -145,15 +163,21 @@ fn look_at(name: String, place: PathBuf, details: Details) -> Option<Listed> {
         },
         stamp,
         copy_of: details.copy_of,
+        is_uncertain,
         name,
         place,
     })
 }
 
-fn about(place: &Path) -> BTreeMap<String, String> {
-    let file = read_small(&place.join("workspace.yaml"), 1024 * 1024);
-    let text = file.map(|file| String::from_utf8_lossy(&file).into_owned());
-    workspace::parse(&text.unwrap_or_default())
+fn about(place: &Path) -> io::Result<BTreeMap<String, String>> {
+    match read_small(&place.join("workspace.yaml"), 1024 * 1024) {
+        Ok(file) => Ok(workspace::parse(&String::from_utf8_lossy(&file))),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(BTreeMap::new()),
+        Err(error) => {
+            tracing::warn!(%error, "couldn't read what Copilot says about a session");
+            Err(error)
+        }
+    }
 }
 
 fn has_prompt(place: &Path, stamp: Stamp) -> bool {

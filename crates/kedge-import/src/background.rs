@@ -147,7 +147,8 @@ fn import_all(importer: &Importer, wishes: &Wishes, news: &mut impl FnMut(News))
         // A mistake of ours shouldn't keep all other sessions away.
         let result = catch_unwind(AssertUnwindSafe(import));
         match result {
-            Ok(Ok(imported)) => news(News::Imported { session, imported }),
+            Ok(Ok(Some(imported))) => news(News::Imported { session, imported }),
+            Ok(Ok(None)) => {}
             Ok(Err(ImportError::Stopped)) => return,
             // It's tried again the next time. Or it's gone by now, and nobody misses it.
             Ok(Err(ImportError::InUse | ImportError::NotFound)) => {}

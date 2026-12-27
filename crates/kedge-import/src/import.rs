@@ -24,10 +24,10 @@ use std::{
 use kedge_core::{
     agent::{Adoption, Entry, Limits, ModelChoice, Record, Status, Stretch, TurnEnd},
     blob::BlobId,
-    id::SessionId,
+    id::{PromptId, SessionId},
     message::{Part, UserMessage},
 };
-use kedge_store::{Branch, Import, Origin, Recording, SessionInfo, Since, Store};
+use kedge_store::{Branch, Import, Origin, Recording, SessionInfo, Since, Store, StoreError};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -64,6 +64,10 @@ struct Saved {
     /// The number of the first record that's only true for now, and of the last one of all.
     tail: i64,
     last: i64,
+    /// The title that the import has given it. If it has another one now, the user has changed it.
+    title: String,
+    /// The user has chosen this model in Kedge, but hasn't gone on with it yet.
+    model: Option<ModelChoice>,
     state: Value,
 }
 
@@ -78,10 +82,46 @@ impl Saved {
 /// The same for the conversation with a sub-agent.
 #[derive(Serialize, Deserialize)]
 struct SavedBranch {
-    /// It has everything up to this event. That can be more than the session has, see
-    /// [`kedge_store::Import`].
-    events: u64,
     tail: i64,
+}
+
+/// What a session was before this import.
+#[derive(Clone)]
+struct Before {
+    info: SessionInfo,
+    /// See [`Saved::title`].
+    title: String,
+    /// See [`Saved::model`].
+    model: Option<ModelChoice>,
+}
+
+/// What an earlier import has recorded, without its tail.
+struct Old {
+    turns: Vec<PromptId>,
+    /// The number of the last record, and the record itself.
+    last: i64,
+    record: Option<String>,
+}
+
+impl Old {
+    fn of(recording: &Recording<'_>, tail: i64) -> Result<Self, ImportError> {
+        let last = tail - 1;
+        Ok(Self {
+            turns: recording.turns()?,
+            last,
+            record: recording.raw_record(last)?,
+        })
+    }
+
+    /// Whether everything is in the new recording as well. Another version may have made other
+    /// records of the same events, so then only the turns count.
+    fn is_in(&self, new: &Recording<'_>, is_same_version: bool) -> Result<bool, ImportError> {
+        if is_same_version {
+            return Ok(new.raw_record(self.last)? == self.record);
+        }
+        let turns = new.turns()?;
+        Ok(self.turns.iter().all(|turn| turns.contains(turn)))
+    }
 }
 
 /// What an import needs to know.
@@ -123,7 +163,7 @@ impl Task<'_> {
             let target = Target { id, copy };
             let Some(session) = import.session()? else {
                 let session = import.new_session()?;
-                return self.import_all(&import, &target, session, journal, None, pace);
+                return self.import_all(&import, &target, session, journal, pace);
             };
             let Some(Value::Object(saved)) = session.state()? else {
                 // It has nothing to do with Copilot.
@@ -135,17 +175,48 @@ impl Task<'_> {
             let saved = saved.ok_or(ImportError::Newer)?;
             let state = saved.state();
             let model = match session.since(saved.last)? {
-                Since::Nothing => None,
+                Since::Nothing => saved.model.clone(),
                 Since::Model(model) => Some(model),
                 Since::More if self.has_news(&saved, state, &journal, pace)? => continue,
                 Since::More => return target.unchanged(&session),
             };
-            let lines = Lines::from(journal.clone(), &saved.bookmark)?;
-            let Some((lines, state)) = lines.zip(state) else {
-                return self.import_again(&import, &target, session, journal, model, pace);
+            let before = Before {
+                info: session.info()?.ok_or(StoreError::NotFound)?,
+                title: saved.title.clone(),
+                model,
             };
-            let tail = saved.tail;
-            return self.go_on(&import, &target, session, lines, (state, tail), model, pace);
+            let lines = Lines::from(journal.clone(), &saved.bookmark)?;
+            let is_cut = lines.is_none();
+            let mut session = session;
+            if let Some((lines, state)) = lines.zip(state).filter(|_| !import.is_torn()) {
+                let before = before.clone();
+                match self.go_on(
+                    &import,
+                    &target,
+                    session,
+                    lines,
+                    (state, saved.tail),
+                    before,
+                    pace,
+                ) {
+                    // For example because the log repeats something from before the bookmark. From
+                    // the start, that's no problem.
+                    Err(ImportError::Store(StoreError::Damaged(problem))) => {
+                        tracing::warn!(problem, "couldn't add to an imported session");
+                    }
+                    result => return result,
+                }
+                session = import.session()?.ok_or(StoreError::NotFound)?;
+            }
+            return self.import_again(
+                &import,
+                &target,
+                session,
+                (saved, is_cut),
+                journal,
+                before,
+                pace,
+            );
         }
         Err(ImportError::NotFound)
     }
@@ -159,24 +230,23 @@ impl Task<'_> {
         mut session: Recording<'_>,
         mut lines: Lines,
         (state, tail): (State, i64),
-        model: Option<ModelChoice>,
+        before: Before,
         pace: &mut Pace<'_>,
     ) -> Result<Imported, ImportError> {
-        let before = session.info()?.unwrap_or_else(|| self.info(target));
-        let known = Source::of(&before);
+        let known = Source::of(&before.info);
         session.take_back(tail)?;
         let events = state.events;
         let mut converter = self.converter(state);
         let mut writer = Writer::new(self.store, import, session);
         read_all(&mut lines, &mut converter, &mut writer, pace)?;
-        let is_same = known.is_some_and(|known| known.title == self.listed.title);
+        let is_same = known.is_some_and(|known| known.has_same_title(self.listed));
         // Without any news, only the stamp isn't the same. If it stayed as it is, somebody would
         // look into the log again and again.
         let what = match converter.state.events == events && is_same {
             true => What::Unchanged,
             false => What::Updated,
         };
-        self.finish(target, writer, converter, &lines, Some(before), model, what)
+        self.finish(target, writer, converter, &lines, Some(before), what)
     }
 
     /// Imports everything.
@@ -186,7 +256,6 @@ impl Task<'_> {
         target: &Target,
         session: Recording<'_>,
         journal: Journal,
-        before: Option<SessionInfo>,
         pace: &mut Pace<'_>,
     ) -> Result<Imported, ImportError> {
         let mut lines = Lines::new(journal);
@@ -198,66 +267,109 @@ impl Task<'_> {
         } else {
             What::New
         };
-        self.finish(target, writer, converter, &lines, before, None, what)
+        self.finish(target, writer, converter, &lines, None, what)
     }
 
-    /// Imports everything once more, because what's there isn't the start of it any more.
+    /// Imports everything once more, because what's there isn't the start of it any more, or because
+    /// nobody can go on with it.
+    #[allow(clippy::too_many_arguments)]
     fn import_again(
         &self,
         import: &Import,
         target: &Target,
         old: Recording<'_>,
+        (saved, is_cut): (Saved, bool),
         journal: Journal,
-        model: Option<ModelChoice>,
+        before: Before,
         pace: &mut Pace<'_>,
     ) -> Result<Imported, ImportError> {
-        let before = old.info()?;
-        let old_turns = old.turns()?;
+        let old_session = Old::of(&old, saved.tail)?;
         let old_branches = old.branches()?;
-        // It has to be closed before it's replaced.
+        // As long as it's open, nobody can write to it.
         drop(old);
 
         let mut lines = Lines::new(journal);
         let mut converter = self.converter(State::default());
         let mut writer = Writer::new(self.store, import, import.new_session()?);
         read_all(&mut lines, &mut converter, &mut writer, pace)?;
-
         writer.main.flush()?;
-        let turns: HashSet<_> = writer.main.recording.turns()?.into_iter().collect();
-        let kept = old_turns.iter().take_while(|turn| turns.contains(turn));
-        let kept = kept.count();
         // If a sub-agent is still in the log, this gets replaced in the end.
         for branch in &old_branches {
             writer.main.recording.add_branch(branch)?;
         }
-        if let (Some(lost), Some(before)) = (old_turns.get(kept), &before) {
-            let name = format!("left {lost}");
-            let branch = Branch {
-                id: SessionId(names::session_id(
-                    &format!("{}\0{name}", self.listed.name),
-                    0,
-                )),
-                title: words::LEFT.into(),
-                origin: Origin::Left {
-                    after: kept.checked_sub(1).map(|last| old_turns[last]),
-                },
-                created: before.created,
-                changed: before.changed,
-            };
-            import.keep_as_branch(&branch)?;
-            writer.main.recording.add_branch(&branch)?;
+        if is_cut {
+            let is_same_version = saved.version == VERSION;
+            let old = (old_session, old_branches);
+            self.keep_what_was_cut(import, &mut writer, old, &before.info, is_same_version)?;
         }
-        self.finish(
-            target,
-            writer,
-            converter,
-            &lines,
-            before,
-            model,
-            What::Updated,
-        )
+        let what = What::Updated;
+        self.finish(target, writer, converter, &lines, Some(before), what)
     }
 
+    /// The user has gone back in Copilot. What isn't in the log any more stays in branches.
+    fn keep_what_was_cut(
+        &self,
+        import: &Import,
+        writer: &mut Writer<'_>,
+        (session, branches): (Old, Vec<Branch>),
+        info: &SessionInfo,
+        is_same_version: bool,
+    ) -> Result<(), ImportError> {
+        // The same history always gets the same ID, also after a crash.
+        let id = |old: &Old, name: &str| {
+            let history = old.record.as_deref().unwrap_or_default();
+            let name = format!("{}\0left {name}\0{history}", self.listed.name);
+            SessionId(names::session_id(&name, 0))
+        };
+        let mut kept_agents = Vec::new();
+        for branch in branches {
+            // If there's no new file for it, the old one stays as it is.
+            let Some(new) = writer.branches.get_mut(&branch.id) else {
+                continue;
+            };
+            let old = import.branch(branch.id)?;
+            let saved = old.as_ref().map(Recording::state).transpose()?.flatten();
+            let saved = saved.and_then(|saved| SavedBranch::deserialize(saved).ok());
+            let (Some(old), Some(saved)) = (old, saved) else {
+                continue;
+            };
+            let records = Old::of(&old, saved.tail)?;
+            drop(old);
+            new.flush()?;
+            new.recording.resume()?;
+            let is_there = records.is_in(&new.recording, is_same_version)?;
+            new.recording.pause()?;
+            if is_there {
+                continue;
+            }
+            let kept = Branch {
+                id: id(&records, &branch.id.to_string()),
+                title: words::before_going_back(&branch.title),
+                ..branch
+            };
+            import.keep(Some(branch.id), &kept, &[])?;
+            writer.main.recording.add_branch(&kept)?;
+            kept_agents.push((branch.id, kept));
+        }
+
+        let new = &writer.main.recording;
+        if session.is_in(new, is_same_version)? {
+            return Ok(());
+        }
+        let turns: HashSet<_> = new.turns()?.into_iter().collect();
+        let common = session.turns.iter().take_while(|turn| turns.contains(turn));
+        let left = Branch {
+            id: id(&session, ""),
+            title: words::LEFT.into(),
+            origin: Origin::Left {
+                after: common.last().copied(),
+            },
+            created: info.created,
+            changed: info.changed,
+        };
+        import.keep(None, &left, &kept_agents)?;
+        Ok(new.add_branch(&left)?)
+    }
     /// Whether Copilot has anything new that the user would see.
     fn has_news(
         &self,
@@ -275,9 +387,11 @@ impl Task<'_> {
         };
         let mut converter = self.converter(state);
         let mut news = News(false);
-        read_all(&mut lines, &mut converter, &mut news, pace)?;
-
-        Ok(news.0)
+        match read_all(&mut lines, &mut converter, &mut news, pace) {
+            // It has seen enough.
+            Err(ImportError::Stopped) if news.0 => Ok(true),
+            result => result.map(|()| false),
+        }
     }
 
     fn converter(&self, state: State) -> Converter<'_> {
@@ -305,8 +419,7 @@ impl Task<'_> {
         mut writer: Writer<'_>,
         converter: Converter<'_>,
         lines: &Lines,
-        before: Option<SessionInfo>,
-        model: Option<ModelChoice>,
+        before: Option<Before>,
         what: What,
     ) -> Result<Imported, ImportError> {
         let state = &converter.state;
@@ -324,6 +437,7 @@ impl Task<'_> {
             };
             let branch = writer.branch(about)?;
             branch.flush()?;
+            branch.recording.resume()?;
             let tail = branch.recording.last()? + 1;
             branch.recording.add(&ending.calls)?;
             branch.recording.add(ending.end.as_slice())?;
@@ -343,10 +457,7 @@ impl Task<'_> {
                 status: status(&ending),
                 extra: BTreeMap::new(),
             };
-            let saved = SavedBranch {
-                events: state.events,
-                tail,
-            };
+            let saved = SavedBranch { tail };
             if let Some(branch) = writer.branches.remove(&about.id) {
                 branch.recording.finish(&info, &json!(saved))?;
             }
@@ -358,6 +469,7 @@ impl Task<'_> {
         let mut session = main.recording;
         let tail = session.last()? + 1;
         session.add(&ending.calls)?;
+        let model = before.as_ref().and_then(|before| before.model.clone());
         let adopted = model.clone().unwrap_or_else(|| converter.model());
         let stretch = self.adopt(&session, &ending, adopted)?;
         let at = ending.end.as_ref().map_or(state.main.changed, |end| end.at);
@@ -365,10 +477,10 @@ impl Task<'_> {
         // The end of the turn has to be its last record.
         session.add(&[Entry { at, record }])?;
         session.add(ending.end.as_slice())?;
-        let chosen = model.map(Record::ModelChosen);
+        let chosen = model.clone().map(Record::ModelChosen);
         session.add(chosen.map(|record| Entry { at, record }).as_slice())?;
 
-        let source = Source {
+        let mut source = Source {
             from: crate::COPILOT.into(),
             name: self.listed.name.clone(),
             client: self.listed.client,
@@ -379,17 +491,25 @@ impl Task<'_> {
             totals: state.sum_up(),
             stamp: self.listed.stamp,
             version: VERSION,
+            is_uncertain: self.listed.is_uncertain,
         };
         let mut info = self.info(target);
-        let title = |title: &str| words::title(title, state.first_words.as_deref(), target.copy);
-        info.title = title(&self.listed.title);
+        let mut title = words::title(&source.title, state.first_words.as_deref(), target.copy);
+        info.title = title.clone();
         if let Some(before) = before {
-            // If the user has changed the title in Kedge, it stays.
-            let known = Source::of(&before);
-            if known.is_none_or(|known| title(&known.title) != before.title) {
-                info.title = before.title;
+            let known = Source::of(&before.info);
+            if let (true, Some(known)) = (self.listed.is_uncertain, known) {
+                // What's known is better than what couldn't be read this time.
+                info.folder = before.info.folder;
+                (source.title, source.is_uncertain) = (known.title, known.is_uncertain);
+                title = before.title.clone();
             }
-            info.extra = before.extra;
+            // If the user has changed the title in Kedge, it stays.
+            info.title = match before.info.title == before.title {
+                true => title.clone(),
+                false => before.info.title,
+            };
+            info.extra = before.info.extra;
         }
         info.changed = state.main.changed;
         info.status = status(&ending);
@@ -400,6 +520,8 @@ impl Task<'_> {
             bookmark: lines.bookmark(),
             tail,
             last: session.last()?,
+            title,
+            model,
             state: json!(converter.state),
         };
         session.finish(&info, &json!(saved))?;
@@ -535,12 +657,11 @@ impl Pace<'_> {
 fn read_all(
     lines: &mut Lines,
     converter: &mut Converter<'_>,
-    output: &mut impl Count,
+    output: &mut impl Output,
     pace: &mut Pace<'_>,
 ) -> Result<(), ImportError> {
     loop {
         pace.keep(lines)?;
-        output.next_event(converter.state.events + 1);
         let takes_repeated = lines.repeats_what_is_missing();
         match lines.next() {
             Ok(Some(Line::Text(line))) => converter.read(line, takes_repeated, output)?,
@@ -559,18 +680,13 @@ fn read_all(
     }
 }
 
-/// An output that wants to know which event it's about.
-trait Count: Output {
-    fn next_event(&mut self, number: u64);
-}
-
 /// Only finds out whether there's anything at all.
 struct News(bool);
 
 impl Output for News {
     fn add(&mut self, _: Option<&About>, _: Entry) -> Result<(), ImportError> {
         self.0 = true;
-        Ok(())
+        Err(ImportError::Stopped)
     }
 
     fn save_image(&mut self, _: &[u8]) -> Result<BlobId, ImportError> {
@@ -582,47 +698,48 @@ impl Output for News {
     }
 }
 
-impl Count for News {
-    fn next_event(&mut self, _: u64) {}
-}
-
 /// Writes the session and the conversations with its sub-agents.
 struct Writer<'a> {
     store: &'a Store,
     import: &'a Import,
     main: Conversation<'a>,
     branches: BTreeMap<SessionId, Conversation<'a>>,
-    event: u64,
 }
 
 struct Conversation<'a> {
     recording: Recording<'a>,
     /// What's still to be written.
     entries: Vec<Entry>,
-    /// It already has everything up to this event.
-    events: u64,
+    /// A session can have hundreds of sub-agents. So their files are only open while something is
+    /// written to them.
+    is_branch: bool,
 }
 
 impl<'a> Conversation<'a> {
-    fn new(recording: Recording<'a>, events: u64) -> Self {
+    fn new(recording: Recording<'a>, is_branch: bool) -> Self {
         Self {
             recording,
-            entries: Vec::with_capacity(BATCH),
-            events,
+            entries: Vec::new(),
+            is_branch,
         }
     }
 
     fn add(&mut self, entry: Entry) -> Result<(), ImportError> {
         self.entries.push(entry);
-        if self.entries.len() >= BATCH {
+        let most = if self.is_branch { BATCH / 4 } else { BATCH };
+        if self.entries.len() >= most {
             self.flush()?;
         }
         Ok(())
     }
 
     fn flush(&mut self) -> Result<(), ImportError> {
+        self.recording.resume()?;
         self.recording.add(&self.entries)?;
         self.entries.clear();
+        if self.is_branch {
+            self.recording.pause()?;
+        }
         Ok(())
     }
 }
@@ -632,9 +749,8 @@ impl<'a> Writer<'a> {
         Self {
             store,
             import,
-            main: Conversation::new(session, 0),
+            main: Conversation::new(session, false),
             branches: BTreeMap::new(),
-            event: 0,
         }
     }
 
@@ -646,34 +762,29 @@ impl<'a> Writer<'a> {
         };
         // If the session is new, whatever is there is left over from something else.
         let is_new = self.main.recording.info()?.is_none();
-        let known = if is_new {
-            None
-        } else {
-            self.import.branch(about.id)?
+        let known = match is_new {
+            true => None,
+            false => self.import.branch(about.id)?,
         };
         if let Some(mut recording) = known
             && let Some(saved) = recording.state()?
             && let Ok(saved) = SavedBranch::deserialize(saved)
         {
             recording.take_back(saved.tail)?;
-            return Ok(slot.insert(Conversation::new(recording, saved.events)));
+            return Ok(slot.insert(Conversation::new(recording, true)));
         }
-        let recording = self.import.new_branch(about.id)?;
-        Ok(slot.insert(Conversation::new(recording, 0)))
+        let mut recording = self.import.new_branch(about.id)?;
+        recording.pause()?;
+        Ok(slot.insert(Conversation::new(recording, true)))
     }
 }
 
 impl Output for Writer<'_> {
     fn add(&mut self, agent: Option<&About>, entry: Entry) -> Result<(), ImportError> {
-        let event = self.event;
-        let conversation = match agent {
-            Some(about) => self.branch(about)?,
-            None => &mut self.main,
-        };
-        if event <= conversation.events {
-            return Ok(());
+        match agent {
+            Some(about) => self.branch(about)?.add(entry),
+            None => self.main.add(entry),
         }
-        conversation.add(entry)
     }
 
     fn save_image(&mut self, content: &[u8]) -> Result<BlobId, ImportError> {
@@ -685,13 +796,6 @@ impl Output for Writer<'_> {
         has_size || self.store.blobs().read(id).is_ok()
     }
 }
-
-impl Count for Writer<'_> {
-    fn next_event(&mut self, number: u64) {
-        self.event = number;
-    }
-}
-
 /// Tells the model if a prompt wasn't written by the user.
 fn name_sender(message: &mut UserMessage, extra: &Value) {
     let from = &extra["from"];

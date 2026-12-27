@@ -45,9 +45,7 @@ pub(crate) fn read(home: &Path, scratch: &Path) -> io::Result<HashMap<String, De
     if !home.join(NAME).exists() {
         return Ok(HashMap::new());
     }
-    let folder = tempfile::Builder::new()
-        .prefix("titles-")
-        .tempdir_in(scratch)?;
+    let folder = tempfile::tempdir_in(scratch)?;
     copy(home, folder.path())?;
     query(&folder.path().join(NAME)).map_err(io::Error::other)
 }

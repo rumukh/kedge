@@ -1,6 +1,6 @@
 //! IDs for things that have other IDs in Copilot.
 
-use kedge_core::time::Timestamp;
+use kedge_core::{blob::BlobId, time::Timestamp};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
@@ -41,6 +41,12 @@ impl Names {
             (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
         })
     }
+}
+
+/// The name that an image gets in the store.
+pub(crate) fn blob_id(content: &[u8]) -> BlobId {
+    let hash = Sha256::digest(content);
+    BlobId(hash.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
 /// The ID that a session of Copilot gets in Kedge. Usually it's the same.

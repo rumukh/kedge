@@ -35,8 +35,8 @@ struct Inner {
     store: Store,
     /// Copilot's.
     home: PathBuf,
-    /// Kedge's.
-    folder: PathBuf,
+    /// Kedge's own, for short-lived files.
+    scratch: PathBuf,
     models: Mutex<Models>,
     memory: Mutex<Memory>,
     /// What the last look has found.
@@ -53,12 +53,15 @@ struct Outcome {
     /// What there was to import.
     stamp: Stamp,
     title: String,
+    /// See [`Listed::is_uncertain`].
+    is_uncertain: bool,
     problem: Option<String>,
 }
 
 impl Outcome {
     fn is_about(&self, listed: &Listed) -> bool {
-        self.stamp == listed.stamp && self.title == listed.title
+        let has_same_title = self.title == listed.title && !self.is_uncertain;
+        self.stamp == listed.stamp && (has_same_title || listed.is_uncertain)
     }
 }
 
@@ -83,11 +86,16 @@ impl Importer {
 
     /// For a Copilot folder in an unusual place.
     pub fn with_home(store: Store, folder: &Path, home: &Path) -> Result<Self, ImportError> {
-        fs::create_dir_all(folder)?;
+        let scratch = folder.join("scratch");
+        // Whatever a crash has left there.
+        if scratch.exists() {
+            fs::remove_dir_all(&scratch)?;
+        }
+        fs::create_dir_all(&scratch)?;
         Ok(Self(Arc::new(Inner {
             store,
             home: home.to_owned(),
-            folder: folder.to_owned(),
+            scratch,
             models: Mutex::default(),
             memory: Mutex::new(Memory::open(folder.join("import.json"))?),
             known: Mutex::default(),
@@ -104,7 +112,7 @@ impl Importer {
 
     /// Looks for sessions. That takes a few tenths of a second, because it doesn't read any logs.
     pub fn list(&self) -> Result<List, ImportError> {
-        let (listed, problems) = copilot::list(&self.0.home, &self.0.folder)?;
+        let (listed, problems) = copilot::list(&self.0.home, &self.0.scratch)?;
         let imported = self.imported()?;
         let mut known = HashMap::new();
         let mut sessions = Vec::new();
@@ -198,27 +206,35 @@ impl Importer {
         id: SessionId,
         mut watch: impl FnMut(Progress) -> ControlFlow<()>,
     ) -> Result<Imported, ImportError> {
-        self.import_with(id, true, &mut watch)
+        let listed = self.known(id)?;
+        let id = SessionId(session_id(&listed.name, 0));
+        let run = self.start_run(id, true, &mut watch)?;
+        self.import_now(id, &listed, &run.run, &mut watch)
     }
 
-    /// The same, but only half as fast until somebody waits for it.
+    /// The same, but only half as fast until somebody waits for it. `None` if the user doesn't want
+    /// this session (any more).
     pub(crate) fn import_at_leisure(
         &self,
         id: SessionId,
         watch: Watch<'_>,
-    ) -> Result<Imported, ImportError> {
-        self.import_with(id, false, watch)
+    ) -> Result<Option<Imported>, ImportError> {
+        let listed = self.known(id)?;
+        let run = self.start_run(id, false, watch)?;
+        if lock(&self.0.memory).is_left_out(&listed.name) {
+            return Ok(None);
+        }
+        self.import_now(id, &listed, &run.run, watch).map(Some)
     }
 
-    fn import_with(
+    fn import_now(
         &self,
         id: SessionId,
-        is_urgent: bool,
+        listed: &Listed,
+        run: &Run,
         watch: Watch<'_>,
     ) -> Result<Imported, ImportError> {
-        let mut listed = Listed::clone(&*self.known(id)?);
-        let id = SessionId(session_id(&listed.name, 0));
-        let run = self.start_run(id, is_urgent, watch)?;
+        let mut listed = listed.clone();
         // Before anything is read. If Copilot writes more in the meantime, there's more to do.
         listed.stamp = Stamp::of(&listed.place)?;
         let source = self.imported()?.remove(&listed.name);
@@ -233,15 +249,16 @@ impl Importer {
         }
         let models = lock(&self.0.models).clone();
         let task = self.task(&listed, &models);
-        let result = task.run(&run.run.is_urgent, &mut |progress| {
-            run.run.done.store(progress.done, Ordering::Relaxed);
-            run.run.total.store(progress.total, Ordering::Relaxed);
+        let result = task.run(&run.is_urgent, &mut |progress| {
+            run.done.store(progress.done, Ordering::Relaxed);
+            run.total.store(progress.total, Ordering::Relaxed);
             watch(progress)
         });
         if result.as_ref().err().is_none_or(ImportError::is_lasting) {
             let outcome = Outcome {
                 stamp: listed.stamp,
                 title: listed.title,
+                is_uncertain: listed.is_uncertain,
                 problem: result.as_ref().err().map(ToString::to_string),
             };
             lock(&self.0.results).insert(id, outcome);
@@ -285,12 +302,14 @@ impl Importer {
     /// The user doesn't want this session in Kedge, or wants it back.
     ///
     /// Has to be called before an imported session is deleted from the store. Otherwise the next
-    /// import would bring it back.
+    /// import would bring it back. If it's being imported right now, this waits until that's done.
     pub fn leave_out(&self, id: SessionId, is_left_out: bool) -> Result<(), ImportError> {
         let name = match self.source(id)? {
             Some(source) => source.name,
             None => self.known(id)?.name.clone(),
         };
+        let original = SessionId(session_id(&name, 0));
+        let _run = self.start_run(original, true, &mut |_| ControlFlow::Continue(()))?;
         Ok(lock(&self.0.memory).leave_out(&name, is_left_out)?)
     }
 
