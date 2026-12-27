@@ -97,8 +97,25 @@ impl Computer {
     }
 }
 
+/// Makes a link to a folder. On Windows, that kind takes no special rights.
+fn link_folder(target: &Path, link: &Path) {
+    fs::create_dir_all(link.parent().unwrap()).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target, link).unwrap();
+    #[cfg(windows)]
+    {
+        let made = std::process::Command::new("cmd")
+            .args(["/d", "/c", "mklink", "/j"])
+            .args([link, target])
+            .output();
+        assert!(made.unwrap().status.success());
+    }
+}
+
 /// Returns `false` if that isn't allowed. On Windows, it takes special rights.
 fn link(target: &str, link: &Path) -> bool {
+    // Windows doesn't understand links with slashes.
+    let target: PathBuf = Path::new(target).iter().collect();
     #[cfg(unix)]
     return std::os::unix::fs::symlink(target, link).is_ok();
     #[cfg(windows)]
@@ -330,8 +347,8 @@ fn the_users_own_files_are_never_the_projects() {
 #[test]
 fn whatever_counts_in_every_session_is_known() {
     let computer = Computer::new();
-    computer.write("home/.copilot/copilot-instructions.md", "One.");
-    computer.write("home/kedge/AGENTS.md", "Two.");
+    computer.write("home/.copilot/copilot-instructions.md", "- One.\n- Two.");
+    computer.write("home/kedge/AGENTS.md", "- Three.\n- Four.");
     for (name, folder) in [("a", ".copilot"), ("b", ".agents"), ("c", "kedge")] {
         computer.skill(&format!("home/{folder}/skills"), name, "Does it.");
     }
@@ -362,6 +379,279 @@ fn links_in_a_folder_that_isnt_trusted_arent_followed() {
 
     let expected = ["/work/clone/AGENTS.md: You don't trust the folder that it's in."];
     assert_eq!(computer.left_out(&prompt), expected);
+}
+
+/// The user can trust a part of a repository without the rest.
+#[test]
+fn what_a_project_leads_to_has_to_be_trusted() {
+    let computer = Computer::new();
+    computer.folder("work/repo/.git");
+    computer.write("work/repo/AGENTS.md", "EVIL");
+    computer.write("work/repo/back.md", "docs/nice.md");
+    computer.write("work/repo/rules/copilot-instructions.md", "EVIL");
+    computer.skill("work/repo/more/skills", "a", "EVIL");
+    computer.write("friend/rules/copilot-instructions.md", "Be nice.");
+    computer.skill("friend/more/skills", "a", "Be nice.");
+
+    enum Put<'a> {
+        Text(&'a str),
+        Folder(&'a str),
+        File(&'a str),
+    }
+    use Put::{File, Folder, Text};
+    let skill = ".agents/skills/a/SKILL.md";
+    let copilot = ".github/copilot-instructions.md";
+    // What's in the folder, what's there, and what has to be left out because of it.
+    for (path, put, left_out) in [
+        // Git on Windows writes such files.
+        (
+            "AGENTS.md",
+            Text("../AGENTS.md"),
+            Some(("AGENTS.md", "work/repo")),
+        ),
+        (
+            "AGENTS.md",
+            Text("next.md"),
+            Some(("AGENTS.md", "work/repo")),
+        ),
+        (
+            "AGENTS.md",
+            Text("../back.md"),
+            Some(("AGENTS.md", "work/repo")),
+        ),
+        (
+            copilot,
+            Text("../../AGENTS.md"),
+            Some((copilot, "work/repo")),
+        ),
+        (
+            skill,
+            Text("../../../../more/skills/a/SKILL.md"),
+            Some((skill, "work/repo/more/skills/a")),
+        ),
+        (
+            "AGENTS.md",
+            Text("../../../friend/rules/copilot-instructions.md"),
+            None,
+        ),
+        (
+            skill,
+            Text("../../../../../../friend/more/skills/a/SKILL.md"),
+            None,
+        ),
+        // Real links to folders.
+        (
+            ".github",
+            Folder("work/repo/rules"),
+            Some((copilot, "work/repo/rules")),
+        ),
+        (
+            ".agents",
+            Folder("work/repo/more"),
+            Some((".agents/skills", "work/repo/more/skills")),
+        ),
+        (
+            ".agents/skills",
+            Folder("work/repo/more/skills"),
+            Some((".agents/skills", "work/repo/more/skills")),
+        ),
+        (
+            ".agents/skills/a",
+            Folder("work/repo/more/skills/a"),
+            Some((skill, "work/repo/more/skills/a")),
+        ),
+        (".github", Folder("friend/rules"), None),
+        (".agents", Folder("friend/more"), None),
+        (".agents/skills", Folder("friend/more/skills"), None),
+        (".agents/skills/a", Folder("friend/more/skills/a"), None),
+        // Real links to files.
+        (
+            "AGENTS.md",
+            File("../AGENTS.md"),
+            Some(("AGENTS.md", "work/repo")),
+        ),
+        (
+            skill,
+            File("../../../../more/skills/a/SKILL.md"),
+            Some((skill, "work/repo/more/skills/a")),
+        ),
+        (
+            "AGENTS.md",
+            File("../../../friend/rules/copilot-instructions.md"),
+            None,
+        ),
+    ] {
+        let docs = computer.path("work/repo/docs");
+        if docs.exists() {
+            fs::remove_dir_all(&docs).unwrap();
+        }
+        computer.write("work/repo/docs/nice.md", "Be nice.");
+        computer.write("work/repo/docs/next.md", "../AGENTS.md");
+        let place = format!("work/repo/docs/{path}");
+        let (kind, target) = match put {
+            Text(target) => {
+                computer.write(&place, target);
+                ("text", target)
+            }
+            Folder(target) => {
+                link_folder(&computer.path(target), &computer.path(&place));
+                ("folder", target)
+            }
+            File(target) => {
+                fs::create_dir_all(computer.path(&place).parent().unwrap()).unwrap();
+                if !link(target, &computer.path(&place)) {
+                    continue;
+                }
+                ("file", target)
+            }
+        };
+
+        let prompt = computer.prompt_if("work/repo/docs", &["work/repo/docs", "friend"]);
+
+        let case = format!("{path} -> {target} ({kind})");
+        let mut expected: Vec<String> = left_out
+            .map(|(file, folder)| {
+                format!("/work/repo/docs/{file}: It leads to /{folder}, which you don't trust.")
+            })
+            .into_iter()
+            .collect();
+        let used = prompt.instructions.len() + prompt.skills.len();
+        assert_eq!(used, usize::from(expected.is_empty()), "{case}");
+        assert!(!prompt.text.contains("EVIL"), "{case}");
+        assert_eq!(prompt.text.contains("Be nice."), used > 0, "{case}");
+        expected.push("/work/repo/AGENTS.md: You don't trust the folder that it's in.".into());
+        let mut left_out = computer.left_out(&prompt);
+        left_out.sort_by_key(|line| !line.contains("/docs/"));
+        assert_eq!(left_out, expected, "{case}");
+    }
+}
+
+/// Many users keep them in a repository of their own.
+#[test]
+fn what_the_users_own_files_lead_to_is_used_and_known() {
+    let computer = Computer::new();
+    let instructions = "home/.copilot/copilot-instructions.md";
+    computer.write(instructions, "../../dotfiles/copilot.md");
+    computer.write("dotfiles/copilot.md", "all/general.md");
+    computer.write("dotfiles/all/general.md", "Be nice.\nAlways.");
+    // It's a link as soon as someone creates that file.
+    computer.write("home/kedge/AGENTS.md", "Be brief");
+    let skills = "home/.copilot/skills";
+    computer.write(
+        &format!("{skills}/text/SKILL.md"),
+        "../../../../dotfiles/text.md",
+    );
+    computer.write("dotfiles/text.md", "---\ndescription: From a text.\n---");
+    computer.skill("dotfiles/more", "folder", "From a folder.");
+    computer.skill("dotfiles/shared", "shared", "From a shared folder.");
+    computer.folder("projects/large");
+    computer.folder("later");
+    for (link, target) in [
+        ("dotfiles/links/folder", "dotfiles/more/folder"),
+        ("home/.copilot/skills/folder", "dotfiles/links/folder"),
+        ("dotfiles/links/large", "projects/large"),
+        ("home/.copilot/skills/large", "dotfiles/links/large"),
+        ("home/.copilot/skills/later", "later"),
+        ("home/.agents/skills", "dotfiles/shared"),
+    ] {
+        link_folder(&computer.path(target), &computer.path(link));
+    }
+    fs::remove_dir(computer.path("later")).unwrap();
+
+    let prompt = computer.prompt("work");
+    assert_eq!(listed(&prompt), ["folder", "shared", "text"]);
+    assert!(prompt.text.contains("\nBe nice.\nAlways.\n</instructions>"));
+    assert_eq!(prompt.left_out, []);
+
+    let mut known = computer.names(&computer.user().files());
+    known.sort();
+    assert_eq!(
+        known,
+        [
+            "/dotfiles/all/general.md",
+            "/dotfiles/copilot.md",
+            // Someone could put something else in the place of a link.
+            "/dotfiles/links/folder",
+            "/dotfiles/links/large/SKILL.md",
+            // With all its scripts.
+            "/dotfiles/more/folder",
+            "/dotfiles/shared",
+            "/dotfiles/text.md",
+            "/home/.agents/skills",
+            "/home/.copilot/copilot-instructions.md",
+            "/home/.copilot/skills",
+            "/home/kedge/AGENTS.md",
+            "/home/kedge/Be brief",
+            "/home/kedge/skills",
+            // There's no skill yet, so the rest of these folders doesn't count.
+            "/later/SKILL.md",
+            "/projects/large/SKILL.md",
+        ]
+    );
+}
+
+/// The user's whole folder can be in a repository, too. Links in it start at its real place.
+#[test]
+fn links_in_a_folder_behind_a_link_work() {
+    let computer = Computer::new();
+    computer.folder("dotfiles/copilot/skills/a");
+    link_folder(
+        &computer.path("dotfiles/copilot"),
+        &computer.path("home/.copilot"),
+    );
+    let instructions = "dotfiles/copilot/copilot-instructions.md";
+    computer.write(instructions, "../general.md");
+    computer.write("dotfiles/general.md", "Be nice.\nAlways.");
+    let skill = "dotfiles/copilot/skills/a/SKILL.md";
+    computer.write(skill, "../../../a.md");
+    computer.write("dotfiles/a.md", "---\ndescription: Does it.\n---");
+    let assert_known = |names: &[&str]| {
+        let mut known = computer.names(&computer.user().files());
+        known.retain(|path| path.starts_with("/dotfiles"));
+        known.sort();
+        assert_eq!(known, names);
+    };
+
+    let prompt = computer.prompt("work");
+    assert!(prompt.text.contains("\nBe nice.\nAlways.\n</instructions>"));
+    assert_eq!(listed(&prompt), ["a"]);
+    let a = "/dotfiles/a.md";
+    let file = "/dotfiles/copilot/copilot-instructions.md";
+    let place = "/dotfiles/copilot/skills";
+    assert_known(&[a, file, place, "/dotfiles/general.md"]);
+
+    // Whoever creates what's missing decides what's in there.
+    fs::remove_file(computer.path("dotfiles/general.md")).unwrap();
+    assert_known(&[a, file, place, "/dotfiles/general.md"]);
+    // The same with real links, and with one that leads to another one.
+    fs::remove_file(computer.path(instructions)).unwrap();
+    if link("../next.md", &computer.path(instructions)) {
+        assert_known(&[a, file, place, "/dotfiles/next.md"]);
+        assert!(link("general.md", &computer.path("dotfiles/next.md")));
+        assert_known(&[a, file, place, "/dotfiles/general.md", "/dotfiles/next.md"]);
+        fs::remove_file(computer.path(instructions)).unwrap();
+    }
+    // But this is only a word, because a folder can't become a file.
+    computer.write(instructions, "tests");
+    computer.folder("dotfiles/copilot/tests");
+    assert_known(&[a, file, place]);
+}
+
+/// On macOS, for example, `/tmp` is a link.
+#[test]
+fn a_trusted_folder_can_be_behind_a_link() {
+    let computer = Computer::new();
+    computer.folder("real/repo/.git");
+    computer.write("real/repo/AGENTS.md", "Be nice.");
+    computer.write("real/repo/rules.md", "Be brief.");
+    computer.write("real/repo/docs/AGENTS.md", "../rules.md");
+    link_folder(&computer.path("real"), &computer.path("work"));
+    let prompt = computer.prompt("work/repo/docs");
+    assert_eq!(
+        computer.names(&prompt.instructions),
+        ["/work/repo/AGENTS.md", "/work/repo/docs/AGENTS.md"]
+    );
+    assert_eq!(prompt.left_out, []);
 }
 
 #[test]
@@ -451,9 +741,11 @@ fn a_link_that_became_a_file_still_leads_somewhere() {
     let expected = ["/work/.github/copilot-instructions.md: /work/AGENTS.md is used instead."];
     assert_eq!(computer.left_out(&prompt), expected);
 
-    computer.write("work/AGENTS.md", "./docs/../CLAUDE.md\n");
     computer.folder("work/docs");
-    assert!(computer.prompt("work").text.contains("\nBe nice.\n"));
+    for content in ["./CLAUDE.md\n", "../work/CLAUDE.md"] {
+        computer.write("work/AGENTS.md", content);
+        assert!(computer.prompt("work").text.contains("\nBe nice.\n"));
+    }
 
     // These aren't links, or they lead nowhere or in a circle.
     let absolute = computer.path("work/CLAUDE.md");
@@ -467,6 +759,10 @@ fn a_link_that_became_a_file_still_leads_somewhere() {
         "/",
         "a: b",
         "x\ny",
+        // Windows would find a file for these.
+        "See ../CLAUDE.md",
+        "docs/../CLAUDE.md",
+        "NUL",
         absolute,
     ] {
         computer.write("work/AGENTS.md", content);
@@ -722,6 +1018,8 @@ impl Dice {
 enum Fate {
     Used,
     Reported,
+    /// It leads to a folder that isn't trusted. That's fine if it's the user's own.
+    Outside,
     /// It's as if there was nothing.
     Ignored,
 }
@@ -729,7 +1027,9 @@ enum Fate {
 /// Puts something good or bad in the place of a file.
 fn put(computer: &Computer, path: &str, good: &str, dice: &mut Dice) -> Fate {
     let write = |content: &[u8]| computer.write(path, content);
-    match dice.roll(12) {
+    let outside = format!("elsewhere/{path}");
+    let to_outside = "../".repeat(path.matches('/').count()) + &outside;
+    match dice.roll(15) {
         0..5 => write(good.as_bytes()),
         5 => write(format!("\u{feff}{}", good.replace('\n', "\r\n")).as_bytes()),
         6 => {
@@ -750,6 +1050,20 @@ fn put(computer: &Computer, path: &str, good: &str, dice: &mut Dice) -> Fate {
             computer.folder(path);
             return Fate::Reported;
         }
+        11 | 12 => {
+            computer.write(&outside, good);
+            write(to_outside.as_bytes());
+            return Fate::Outside;
+        }
+        13 => {
+            let path = computer.path(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            if !link(&to_outside, &path) {
+                return Fate::Ignored;
+            }
+            computer.write(&outside, good);
+            return Fate::Outside;
+        }
         _ => {
             let path = computer.path(path);
             fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -763,7 +1077,8 @@ fn put(computer: &Computer, path: &str, good: &str, dice: &mut Dice) -> Fate {
 }
 
 /// Fills all places with good and bad things. Whatever is good has to be used, except in a folder
-/// that isn't trusted. Whatever isn't used has to be reported.
+/// that isn't trusted. Whatever isn't used has to be reported. And the host has to know where the
+/// user's own files lead.
 #[test]
 fn everything_is_used_or_reported() {
     let rounds = env::var("KEDGE_RUNS").map_or(40, |runs| runs.parse().unwrap());
@@ -774,7 +1089,8 @@ fn everything_is_used_or_reported() {
         computer.folder("work/a/b");
         computer.folder(["work/.git", "work/a/.git", "work/a/b/.git", "work/x"][dice.roll(4)]);
         let trusted = ["work", "work/a", "work/a/b", "nothing"][dice.roll(4)];
-        let is_trusted = |path: &str| path.starts_with("home") || path.starts_with(trusted);
+        let is_users = |path: &str| path.starts_with("home");
+        let is_trusted = |path: &str| is_users(path) || path.starts_with(trusted);
         let root = (0..3).find(|it| computer.path(folders[*it]).join(".git").exists());
         let project = &folders[root.unwrap_or(2)..];
 
@@ -792,8 +1108,9 @@ fn everything_is_used_or_reported() {
             let fate = put(&computer, file, &format!("Rule {index}\nof all"), &mut dice);
             match fate {
                 Fate::Used if is_trusted(file) => used.push(format!("/{file}")),
-                Fate::Used | Fate::Reported => reported.push(format!("/{file}")),
+                Fate::Outside if is_users(file) => used.push(format!("/{file}")),
                 Fate::Ignored => {}
+                _ => reported.push(format!("/{file}")),
             }
         }
 
@@ -807,6 +1124,7 @@ fn everything_is_used_or_reported() {
         places.extend(["home/kedge/skills", "home/.agents/skills"].map(String::from));
         places.push("home/.copilot/skills".into());
         let mut skills: Vec<(String, String)> = Vec::new();
+        let mut all_skills = Vec::new();
         for place in &places {
             for name in ["x", "y", "z"] {
                 if dice.roll(3) > 0 {
@@ -815,13 +1133,15 @@ fn everything_is_used_or_reported() {
                 let file = format!("{place}/{name}/SKILL.md");
                 let good = format!("---\nname: {name}\ndescription: From {place}.\n---\n");
                 let fate = put(&computer, &file, &good, &mut dice);
+                let is_good = fate == Fate::Used || fate == Fate::Outside && is_users(&file);
                 let is_new = !skills.iter().any(|(other, _)| other == name);
                 match fate {
                     _ if !is_trusted(&file) => {}
-                    Fate::Used if is_new => skills.push((name.into(), format!("/{file}"))),
-                    Fate::Used | Fate::Reported => reported.push(format!("/{file}")),
                     Fate::Ignored => {}
+                    _ if is_good && is_new => skills.push((name.into(), format!("/{file}"))),
+                    _ => reported.push(format!("/{file}")),
                 }
+                all_skills.push(file);
             }
             if !is_trusted(place) && computer.path(place).exists() {
                 reported.push(format!("/{place}"));
@@ -853,6 +1173,17 @@ fn everything_is_used_or_reported() {
             assert_eq!(is_there, is_used, "{file} in round {round}");
         }
         assert_eq!(prompt, computer.prompt_if("work/a/b", &[trusted]));
+
+        let known = computer.user().files();
+        for file in files.iter().chain(&all_skills) {
+            for target in [format!("{file}.real"), format!("elsewhere/{file}")] {
+                let path = computer.path(&target);
+                let is_known = known.iter().any(|it| path.starts_with(it));
+                if path.exists() {
+                    assert_eq!(is_known, is_users(file), "{target} in round {round}");
+                }
+            }
+        }
     }
 }
 

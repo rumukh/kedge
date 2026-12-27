@@ -28,13 +28,22 @@
 //! # Trust
 //!
 //! Nothing from a folder gets into the text before the user trusts it, because it could be from
-//! anyone. Each folder counts for itself. So if the user only trusts a part of a repository, the
-//! instructions of the folders above it stay out.
+//! anyone. Trust covers everything in a folder, but not what's above it. So if the user only trusts
+//! a part of a repository, the instructions of the folders above it stay out.
+//!
+//! # Links
+//!
+//! What a project's file leads to has to be in a folder that the user trusts, too. Only the user's
+//! own files may lead anywhere.
+//!
+//! Git on Windows usually can't make links, so it writes files that contain the path. They count as
+//! links if they lead to another file, but not if they lead to a folder.
 //!
 //! # For the host
 //!
 //! An agent may only change [`UserFolders::files`] with the user's approval. Otherwise a web page
-//! that misleads one agent could give orders to all later ones.
+//! that misleads one agent could give orders to all later ones. The list knows the links that are
+//! there at that moment. One that's added later is only in a new list.
 //!
 //! Call [`SystemPrompt::new`] whenever a fresh stretch may start: when a session opens, before each
 //! turn, and when the user trusts a folder. It takes a few milliseconds, on a thread that may
@@ -54,7 +63,7 @@ mod instructions;
 mod skills;
 mod words;
 
-use files::Files;
+use files::{Files, Reader};
 
 /// Where the user keeps what counts in all their projects. None of them has to exist.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -81,10 +90,29 @@ impl UserFolders {
         }
     }
 
-    /// The files and folders in there that count. Whoever changes them decides what every agent
-    /// does from then on, so an agent should only do that with the user's approval.
+    /// The files and folders in there that count, and all the places that links lead to from there.
+    /// Whoever changes them decides what every agent does from then on, so an agent should only do
+    /// that with the user's approval.
+    ///
+    /// It follows the links, so it blocks for some milliseconds.
     pub fn files(&self) -> Vec<PathBuf> {
-        [self.instructions(), self.skills()].concat()
+        let (mut files, places) = (self.instructions(), self.skills());
+        let reader = Reader::new();
+        let trail = |path: &PathBuf| reader.trail(Path::new(""), path);
+        let mut paths: Vec<_> = files.iter().flat_map(trail).collect();
+        for trail in places.iter().map(trail) {
+            let skills = trail.last().map(|place| skills::trails(place, reader));
+            paths.extend(trail);
+            paths.extend(skills.unwrap_or_default());
+        }
+        files.extend(places);
+        // Most of them are in a folder that's already there.
+        for path in paths {
+            if !files.iter().any(|known| path.starts_with(known)) {
+                files.push(path);
+            }
+        }
+        files
     }
 
     /// The later ones count more.
@@ -112,8 +140,10 @@ pub struct Situation<'a> {
     /// The session's folder. It has to be absolute and without links, so that the folders above it
     /// are the ones that it's really in.
     pub folder: &'a Path,
-    /// Whether the user trusts a folder. This gets the session's folder, and those above it up to
-    /// the root of the repository.
+    /// Whether the user trusts a folder or one above it. This gets the session's folder, those
+    /// above it up to the root of the repository, and those that links from there lead to. The
+    /// latter are as [`canonicalize`](std::fs::canonicalize) returns them, but without `\\?\` if
+    /// they are on a drive and shorter than 260 bytes.
     pub is_trusted: &'a dyn Fn(&Path) -> bool,
     /// What runs the agent's commands, such as `PowerShell 7`.
     pub shell: &'a str,
@@ -159,7 +189,8 @@ pub enum Reason {
     NotTrusted,
     /// Instructions with the same text or a skill with the same name are used instead.
     Replaced(PathBuf),
-    /// Something is wrong with it, so the user should know.
+    /// Something is wrong with it, so the user should know. For example, it's a link to a folder
+    /// that they don't trust.
     Problem(String),
 }
 
@@ -177,7 +208,7 @@ impl SystemPrompt {
     /// Blocks until all files are read.
     pub fn new(user: &UserFolders, situation: &Situation) -> Self {
         let project = Project::new(situation);
-        let files = Files::new();
+        let files = Files::new(project.trusted(), situation.is_trusted);
         let mut left_out = Vec::new();
         let instructions = instructions::find(user, &project, &files, &mut left_out);
         let skills = skills::find(user, &project, &files, &mut left_out);
@@ -226,5 +257,13 @@ impl<'a> Project<'a> {
     /// Whether the user trusts the session's folder.
     fn is_trusted(&self) -> bool {
         self.folders.first().is_some_and(|folder| folder.is_trusted)
+    }
+
+    /// The topmost folder that the user trusts. They trust everything in it, too.
+    fn trusted(&self) -> Option<&'a Path> {
+        let mut from_the_top = self.folders.iter().rev();
+        from_the_top
+            .find(|folder| folder.is_trusted)
+            .map(|folder| folder.path)
     }
 }
