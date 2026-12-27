@@ -535,7 +535,10 @@ impl Task<'_> {
             writer.main.recording.add_branch(&Branch {
                 id: about.id,
                 title: about.title.clone(),
-                origin: Origin::Agent { call: about.call },
+                origin: Origin::Agent {
+                    call: about.call,
+                    caller: about.caller,
+                },
                 created: about.created,
                 changed: talk.changed,
             })?;
@@ -580,6 +583,7 @@ impl Task<'_> {
             client: self.listed.client,
             title: self.listed.title.clone(),
             is_archived: self.listed.is_archived,
+            project: self.listed.project.clone(),
             copy: target.copy,
             copy_of: self.listed.copy_of.clone(),
             changed: state.main.changed,

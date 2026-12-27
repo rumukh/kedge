@@ -42,9 +42,13 @@ pub struct Branch {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Origin {
-    /// What a sub-agent did. `call` is the one that started it, if that's known. It can be in the
-    /// session or in another branch.
-    Agent { call: Option<ExecutionId> },
+    /// What a sub-agent did. `call` is the one that started it, if that's known. It's in the
+    /// session, or in the branch `caller` if that was another sub-agent.
+    Agent {
+        call: Option<ExecutionId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        caller: Option<SessionId>,
+    },
     /// The user went back from here and took another way. `after` is the last turn that both have,
     /// or `None` if they have none. The branch has everything from the beginning.
     Left { after: Option<PromptId> },

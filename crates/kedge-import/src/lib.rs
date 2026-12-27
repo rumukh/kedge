@@ -67,7 +67,7 @@ pub use self::{
 };
 
 /// The value of [`Source::from`].
-const COPILOT: &str = "copilot";
+pub const COPILOT: &str = "copilot";
 
 /// What [`Importer::list`] has found.
 #[derive(Clone, Debug, Default)]
@@ -92,12 +92,25 @@ pub struct Found {
     pub changed: Timestamp,
     /// In the desktop app. The import only says so, and does nothing with it.
     pub is_archived: bool,
+    /// `None` if nobody knows one.
+    pub project: Option<Project>,
     pub client: Client,
     /// The size of its log, in bytes.
     pub size: u64,
     /// The user doesn't want it in Kedge, see [`Importer::leave_out`].
     pub is_left_out: bool,
+    /// Somebody is importing it right now, so nobody can open it.
+    pub is_running: bool,
     pub state: FoundState,
+}
+
+/// What a session belongs to: a repository, also if the session had a worktree of its own.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Project {
+    /// The main checkout. It may not exist any more.
+    pub folder: PathBuf,
+    /// As the user calls it.
+    pub name: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -159,6 +172,8 @@ pub struct Source {
     /// Whether it was archived in the desktop app.
     #[serde(default)]
     pub is_archived: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<Project>,
     /// Zero, unless the user went on with a session in both programs. Then this is the number of
     /// the copy.
     #[serde(default)]
@@ -198,7 +213,9 @@ impl Source {
 
     /// About everything that isn't in the log, as far as one can tell.
     fn agrees_with(&self, listed: &Listed) -> bool {
-        let is_same = self.title == listed.title && self.is_archived == listed.is_archived;
+        let is_same = self.title == listed.title
+            && self.is_archived == listed.is_archived
+            && self.project == listed.project;
         listed.is_uncertain || (is_same && !self.is_uncertain)
     }
 }
@@ -234,6 +251,14 @@ pub struct Totals {
     pub images_missing: u64,
     /// How many events of each kind mean nothing to Kedge.
     pub left_out: BTreeMap<String, u64>,
+}
+
+impl Totals {
+    /// What isn't in the copy although it was in the session, in words for the user. `None` if
+    /// nothing is missing.
+    pub fn missing(&self) -> Option<String> {
+        words::missing(self)
+    }
 }
 
 /// The models that Kedge can use.

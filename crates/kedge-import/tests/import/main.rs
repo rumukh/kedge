@@ -256,7 +256,10 @@ fn everything_that_can_be_shown() {
     }
     assert_eq!(shown.len(), 3);
     let calls = branches.iter().map(|branch| match branch.origin {
-        Origin::Agent { call } => call.is_some(),
+        Origin::Agent { call, caller } => {
+            assert_eq!(caller, None);
+            call.is_some()
+        }
         Origin::Left { .. } => panic!("nobody has gone back"),
     });
     assert_eq!(calls.collect::<Vec<_>>(), [true, true, false]);
@@ -271,6 +274,11 @@ fn everything_that_can_be_shown() {
     );
     let totals = source.totals;
     assert_eq!(totals, imported.totals);
+    assert_eq!(
+        totals.missing().unwrap(),
+        "Missing: an image that Copilot hasn't kept."
+    );
+    assert_eq!(Totals::default().missing(), None);
     let left_out = totals
         .left_out
         .iter()
@@ -1095,6 +1103,41 @@ fn start_once_more(has_summary: bool) {
     assert_eq!(shown, expected);
 }
 
+#[test]
+fn a_sub_agent_can_have_one_of_its_own() {
+    let copilot = Copilot::new();
+    let mut log = copilot.session(1);
+    log.prompt("One");
+    log.call("1", "task", json!({ "prompt": "Look." }));
+    let started = |call: &str, name: &str| json!({ "toolCallId": call, "agentName": name });
+    log.add_for("a", "subagent.started", started("1", "outer"));
+    let request =
+        json!({ "toolCallId": "2", "name": "task", "arguments": { "prompt": "Closer." } });
+    let calls = json!({ "content": "", "toolRequests": [request] });
+    log.add_for("a", "assistant.message", calls);
+    log.add_for("b", "subagent.started", started("2", "inner"));
+    log.add_for("b", "assistant.message", json!({ "content": "Hello." }));
+    let kedge = Kedge::new(&copilot);
+    kedge.import(log.id).unwrap();
+
+    let main = kedge.store.read(log.id).unwrap();
+    let mut branches = main.branches().unwrap();
+    branches.sort_by(|a, b| b.title.cmp(&a.title));
+    let [outer, inner] = &branches[..] else {
+        panic!("{branches:?}");
+    };
+    let started_by = |branch: &Branch| match branch.origin {
+        Origin::Agent { call, caller } => (call.unwrap(), caller),
+        Origin::Left { .. } => panic!("nobody has gone back"),
+    };
+    let (call, caller) = started_by(outer);
+    assert!(caller.is_none() && main.call(call).unwrap().is_some());
+    let (call, caller) = started_by(inner);
+    assert!(caller == Some(outer.id) && main.call(call).unwrap().is_none());
+    let outer = kedge.store.branch(log.id, outer.id).unwrap();
+    assert!(outer.call(call).unwrap().is_some());
+}
+
 /// The file of the sub-agent can't be read any more, and that must not keep the rest away.
 #[test]
 fn a_damaged_branch_is_replaced() {
@@ -1310,6 +1353,58 @@ fn titles_and_archived_sessions() {
     kedge.importer.list().unwrap();
     kedge.import(ids[1]).unwrap();
     assert!(!is_archived(ids[1]));
+}
+
+/// The folder of a session is often a worktree that's gone by now. The repository tells more.
+#[test]
+fn every_session_knows_its_repository() {
+    let copilot = Copilot::new();
+    let about = [
+        "cwd: /trees/a",
+        "cwd: /trees/b\ngit_root: /trees/b\nrepository: Me/Tools",
+        "cwd: /own/web/src\ngit_root: /own/web\nrepository: me/website",
+        "cwd: /own/x/y\ngit_root: /own/x",
+        "cwd: /own",
+    ];
+    let mut number = 0;
+    let ids = about.map(|about| {
+        number += 1;
+        let mut log = copilot.session(number);
+        log.prompt("Hi");
+        fs::write(log.folder.join("workspace.yaml"), about).unwrap();
+        log.id
+    });
+    let app = copilot.database();
+    let sql = format!(
+        "ALTER TABLE workspaces ADD COLUMN project_id TEXT;
+         CREATE TABLE projects (id TEXT, name TEXT, main_repo_path TEXT, github_owner TEXT,
+             github_repo TEXT);
+         INSERT INTO projects VALUES ('p', 'My tools', '/main/tools', 'me', 'tools');
+         INSERT INTO sessions VALUES ('{0}', NULL, NULL);
+         INSERT INTO workspaces VALUES ('{0}', 'A', NULL, 'p');",
+        ids[0]
+    );
+    app.execute_batch(&sql).unwrap();
+    let kedge = Kedge::new(&copilot);
+    let project = |id| {
+        kedge.importer.list().unwrap();
+        kedge.import(id).unwrap();
+        let info = kedge.store.read(id).unwrap().info().unwrap();
+        let project = Source::of(&info).unwrap().project?;
+        Some((project.folder.to_str().unwrap().to_owned(), project.name))
+    };
+    let expected = [
+        Some(("/main/tools", "My tools")),
+        Some(("/main/tools", "My tools")),
+        Some(("/own/web", "website")),
+        Some(("/own/x", "x")),
+        None,
+    ];
+    let expected = expected.map(|it| it.map(|(folder, name)| (folder.to_owned(), name.to_owned())));
+    assert_eq!(ids.map(project), expected);
+    app.execute_batch("UPDATE projects SET name = 'Tools'")
+        .unwrap();
+    assert_eq!(project(ids[1]).unwrap().1, "Tools");
 }
 
 /// It's only the first prompt for as long as nobody has named the session.

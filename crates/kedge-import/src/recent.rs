@@ -420,6 +420,7 @@ mod tests {
             client: Client::Cli,
             stamp: Stamp::default(),
             copy_of: None,
+            project: None,
             is_uncertain: false,
         };
         let task = Task {

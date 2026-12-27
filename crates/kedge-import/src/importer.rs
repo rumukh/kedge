@@ -17,8 +17,8 @@ use kedge_core::{agent::Limits, id::SessionId, model::ModelInfo};
 use kedge_store::Store;
 
 use crate::{
-    Background, Found, FoundState, ImportError, Imported, List, Models, News, Progress, Recent,
-    Source, What, background,
+    Background, Found, FoundState, ImportError, Imported, List, Models, News, Progress, Project,
+    Recent, Source, What, background,
     copilot::{self, Listed, Stamp},
     import::{Task, Watch},
     memory::Memory,
@@ -59,6 +59,7 @@ struct Outcome {
     stamp: Stamp,
     title: String,
     is_archived: bool,
+    project: Option<Project>,
     /// See [`Listed::is_uncertain`].
     is_uncertain: bool,
     /// The newest copy that the store had after that.
@@ -69,7 +70,9 @@ struct Outcome {
 impl Outcome {
     /// If the user has deleted a copy since then, it doesn't say anything any more.
     fn is_about(&self, listed: &Listed, newest: Option<&Source>) -> bool {
-        let is_same = self.title == listed.title && self.is_archived == listed.is_archived;
+        let is_same = self.title == listed.title
+            && self.is_archived == listed.is_archived
+            && self.project == listed.project;
         self.stamp == listed.stamp
             && (listed.is_uncertain || (is_same && !self.is_uncertain))
             && self.newest == newest.map(|newest| newest.copy)
@@ -161,9 +164,11 @@ impl Importer {
             created: listed.created,
             changed: listed.changed,
             is_archived: listed.is_archived,
+            project: listed.project.clone(),
             client: listed.client,
             size: listed.stamp.size,
             is_left_out: !self.is_wanted(&listed.name, newest),
+            is_running: lock(&self.0.running).contains_key(&listed.name),
             state: self.state(listed, newest),
         }
     }
@@ -344,6 +349,7 @@ impl Importer {
                 stamp: listed.stamp,
                 title: listed.title.clone(),
                 is_archived: listed.is_archived,
+                project: listed.project.clone(),
                 is_uncertain: listed.is_uncertain,
                 newest,
                 problem: result.as_ref().err().map(ToString::to_string),

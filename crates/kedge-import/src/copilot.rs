@@ -13,8 +13,8 @@ use memchr::memmem;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    Source,
-    database::{self, Details},
+    Project, Source,
+    database::{self, App, Details},
     event::parse_time,
     files::read_small,
     workspace,
@@ -58,6 +58,7 @@ pub(crate) struct Listed {
     pub stamp: Stamp,
     /// The session that this one started as a copy of.
     pub copy_of: Option<String>,
+    pub project: Option<Project>,
     /// Something couldn't be read this time, so the title and the folder may be wrong.
     pub is_uncertain: bool,
 }
@@ -76,6 +77,7 @@ impl Listed {
             client: source.client,
             stamp: Stamp::default(),
             copy_of: source.copy_of,
+            project: source.project,
             is_uncertain: source.is_uncertain,
         }
     }
@@ -135,15 +137,18 @@ pub(crate) fn files_next_to(place: &Path) -> Vec<&'static str> {
 /// The second list says in words for the user what couldn't be read.
 pub(crate) fn list(home: &Path, scratch: &Path) -> io::Result<(Vec<Listed>, Vec<String>)> {
     let mut problems = Vec::new();
-    let details = database::read(home, scratch);
-    let is_uncertain = details.is_err();
-    let mut details = details.unwrap_or_else(|error| {
+    let app = database::read(home, scratch);
+    let is_uncertain = app.is_err();
+    let App {
+        sessions: mut details,
+        projects,
+    } = app.unwrap_or_else(|error| {
         tracing::warn!(%error, "couldn't read the titles of the Copilot app");
         problems.push(format!(
             "The titles from the Copilot app couldn't be read ({error}). Other names are shown \
              instead."
         ));
-        HashMap::new()
+        App::default()
     });
     let folder = home.join(SESSIONS);
     let mut sessions = Vec::new();
@@ -154,7 +159,8 @@ pub(crate) fn list(home: &Path, scratch: &Path) -> io::Result<(Vec<Listed>, Vec<
             continue;
         };
         let details = details.remove(&name).unwrap_or_default();
-        sessions.extend(look_at(name, entry.path(), details, is_uncertain));
+        let found = look_at(name, entry.path(), details, &projects, is_uncertain);
+        sessions.extend(found);
     }
     if !is_uncertain {
         let count = sessions
@@ -172,7 +178,13 @@ pub(crate) fn list(home: &Path, scratch: &Path) -> io::Result<(Vec<Listed>, Vec<
 }
 
 /// `None` if there's nothing to import.
-fn look_at(name: String, place: PathBuf, details: Details, is_uncertain: bool) -> Option<Listed> {
+fn look_at(
+    name: String,
+    place: PathBuf,
+    details: Details,
+    projects: &HashMap<String, Project>,
+    is_uncertain: bool,
+) -> Option<Listed> {
     let stamp = Stamp::of(&place).ok()?;
     let about = about(&place);
     let is_uncertain = is_uncertain || about.is_err();
@@ -187,7 +199,18 @@ fn look_at(name: String, place: PathBuf, details: Details, is_uncertain: bool) -
     let title = details.title.as_ref().or_else(|| about("name"));
     // It may have several lines.
     let title = title.and_then(|title| title.lines().map(str::trim).find(|it| !it.is_empty()));
+    let repository = about("repository");
+    let of_app = || projects.get(&repository?.to_lowercase()).cloned();
+    // Without the app, nobody says where the main checkout is.
+    let of_folder = || {
+        let folder = PathBuf::from(about("git_root")?);
+        let name = repository.and_then(|name| name.rsplit('/').next().map(str::to_owned));
+        let name = name.or_else(|| Some(folder.file_name()?.to_string_lossy().into_owned()))?;
+        Some(Project { folder, name })
+    };
+    let project = details.project.clone();
     Some(Listed {
+        project: project.or_else(of_app).or_else(of_folder),
         title: title.unwrap_or_default().to_owned(),
         folder: about("cwd").map(PathBuf::from).unwrap_or_default(),
         created: details

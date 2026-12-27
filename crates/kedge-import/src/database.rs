@@ -17,7 +17,7 @@ use kedge_core::time::Timestamp;
 use rusqlite::{Connection, OpenFlags, Row, Statement, config::DbConfig};
 use sha2::{Digest, Sha256};
 
-use crate::{event::parse_time, files::read_at};
+use crate::{Project, event::parse_time, files::read_at};
 
 const NAME: &str = "data.db";
 /// What isn't in the database itself yet, or shouldn't be there any more.
@@ -38,12 +38,21 @@ pub(crate) struct Details {
     pub changed: Option<Timestamp>,
     /// The session that this one started as a copy of.
     pub copy_of: Option<String>,
+    pub project: Option<Project>,
 }
 
-/// By Copilot's IDs. It's empty if this computer doesn't have the desktop app.
-pub(crate) fn read(home: &Path, scratch: &Path) -> io::Result<HashMap<String, Details>> {
+/// Everything that the app knows. It's empty if this computer doesn't have the app.
+#[derive(Debug, Default)]
+pub(crate) struct App {
+    /// By Copilot's IDs.
+    pub sessions: HashMap<String, Details>,
+    /// By the name of the repository on GitHub, in small letters, like `owner/name`.
+    pub projects: HashMap<String, Project>,
+}
+
+pub(crate) fn read(home: &Path, scratch: &Path) -> io::Result<App> {
     if !home.join(NAME).exists() {
-        return Ok(HashMap::new());
+        return Ok(App::default());
     }
     let folder = tempfile::tempdir_in(scratch)?;
     copy(home, folder.path())?;
@@ -122,7 +131,7 @@ fn hash_of(path: &Path, length: u64, mut copy: Option<&mut File>) -> io::Result<
     Ok(hash.finalize().into())
 }
 
-fn query(path: &Path) -> rusqlite::Result<HashMap<String, Details>> {
+fn query(path: &Path) -> rusqlite::Result<App> {
     let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
     let db = Connection::open_with_flags(path, flags)?;
     // Nobody needs this copy any more in a moment, so SQLite doesn't have to tidy it up.
@@ -154,27 +163,61 @@ fn query(path: &Path) -> rusqlite::Result<HashMap<String, Details>> {
                 created: time(created),
                 changed: time(changed),
                 copy_of,
+                project: None,
             },
         );
     }
     drop(rows);
 
+    // Older versions of the app may not have the other tables.
+    let mut app = App {
+        sessions,
+        projects: HashMap::new(),
+    };
+    let mut projects = HashMap::new();
+    if let Ok(mut statement) = db.prepare("SELECT * FROM projects") {
+        let names = [
+            "id",
+            "name",
+            "main_repo_path",
+            "github_owner",
+            "github_repo",
+        ];
+        let columns = Columns::of(&statement, names);
+        let mut rows = statement.query([])?;
+        while let Some(row) = rows.next()? {
+            let [id, name, folder, owner, repository] = columns.values(row);
+            let (Some(id), Some(name), Some(folder)) = (id, name, folder) else {
+                continue;
+            };
+            let folder = folder.into();
+            let project = Project { folder, name };
+            if let Some((owner, repository)) = owner.zip(repository) {
+                let name = format!("{owner}/{repository}").to_lowercase();
+                app.projects.insert(name, project.clone());
+            }
+            projects.insert(id, project);
+        }
+    }
+
     // Most sessions belong to a workspace. Then the app shows its name instead of the title, and
     // it's the workspace that gets archived.
     let Ok(mut statement) = db.prepare("SELECT * FROM workspaces") else {
-        return Ok(sessions);
+        return Ok(app);
     };
-    let columns = Columns::of(&statement, ["session_id", "name", "archived_at"]);
+    let names = ["session_id", "name", "archived_at", "project_id"];
+    let columns = Columns::of(&statement, names);
     let mut rows = statement.query([])?;
     while let Some(row) = rows.next()? {
-        let [id, name, archived] = columns.values(row);
-        let Some(details) = id.and_then(|id| sessions.get_mut(&id)) else {
+        let [id, name, archived, project] = columns.values(row);
+        let Some(details) = id.and_then(|id| app.sessions.get_mut(&id)) else {
             continue;
         };
         details.title = name.or(details.title.take());
         details.is_archived |= archived.is_some();
+        details.project = project.and_then(|id| projects.get(&id).cloned());
     }
-    Ok(sessions)
+    Ok(app)
 }
 
 /// Where some columns are. Other versions of the app may not have all of them.
@@ -204,14 +247,19 @@ mod tests {
         PRAGMA journal_mode = WAL;
         CREATE TABLE sessions (id TEXT, title TEXT, title_source TEXT, archived_at TEXT,
             created_at TEXT, updated_at TEXT, forked_from_session_id TEXT);
-        CREATE TABLE workspaces (id TEXT, session_id TEXT, name TEXT, archived_at TEXT);
+        CREATE TABLE workspaces (id TEXT, session_id TEXT, name TEXT, archived_at TEXT,
+            project_id TEXT);
+        CREATE TABLE projects (id TEXT, name TEXT, main_repo_path TEXT, github_owner TEXT,
+            github_repo TEXT);
         INSERT INTO sessions VALUES
             ('a', 'Chat', 'user', NULL, '2026-01-01T00:00:00.007Z', NULL, NULL),
             ('b', 'Title', 'agent', NULL, NULL, NULL, 'a'),
             ('c', NULL, 'auto', '2026-01-01T00:00:00.000Z', NULL, NULL, NULL);
         INSERT INTO workspaces VALUES
-            ('1', 'b', 'Name', '2026-01-01T00:00:00.000Z'), ('2', NULL, 'x', NULL),
-            ('3', 'c', 'C', NULL), ('4', 'gone', 'x', NULL);";
+            ('1', 'b', 'Name', '2026-01-01T00:00:00.000Z', 'p'), ('2', NULL, 'x', NULL, 'p'),
+            ('3', 'c', 'C', NULL, 'gone'), ('4', 'gone', 'x', NULL, NULL);
+        INSERT INTO projects VALUES ('p', 'Kedge', '/work/kedge', 'Somebody', 'kedge'),
+            ('q', 'Local', '/work/local', NULL, NULL);";
 
     fn titles(details: &HashMap<String, Details>) -> Vec<(&str, Option<&str>, bool)> {
         let mut titles: Vec<_> = details
@@ -225,12 +273,14 @@ mod tests {
     #[test]
     fn titles_come_from_a_copy() {
         let (home, scratch) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-        assert!(read(home.path(), scratch.path()).unwrap().is_empty());
+        let nothing = read(home.path(), scratch.path()).unwrap();
+        assert!(nothing.sessions.is_empty() && nothing.projects.is_empty());
         // The app has it open, and most of it is only in its log.
         let app = Connection::open(home.path().join(NAME)).unwrap();
         app.execute_batch(SCHEMA).unwrap();
         let before = files(home.path());
-        let details = read(home.path(), scratch.path()).unwrap();
+        let known = read(home.path(), scratch.path()).unwrap();
+        let details = known.sessions;
         let expected = [
             ("a", Some("Chat"), false),
             ("b", Some("Name"), true),
@@ -239,13 +289,20 @@ mod tests {
         assert_eq!(titles(&details), expected);
         assert_eq!(details["a"].created, Some(Timestamp(1_767_225_600_007)));
         assert_eq!(details["b"].copy_of.as_deref(), Some("a"));
+        let project = Project {
+            folder: "/work/kedge".into(),
+            name: "Kedge".into(),
+        };
+        assert_eq!(details["b"].project, Some(project.clone()));
+        assert_eq!(details["c"].project, None);
+        assert_eq!(known.projects, [("somebody/kedge".into(), project)].into());
         assert_eq!(files(home.path()), before);
         assert_eq!(fs::read_dir(scratch.path()).unwrap().count(), 0);
 
         // An older version without workspaces, and something that isn't a database.
         app.execute_batch("DROP TABLE workspaces; ALTER TABLE sessions DROP COLUMN archived_at")
             .unwrap();
-        let details = read(home.path(), scratch.path()).unwrap();
+        let details = read(home.path(), scratch.path()).unwrap().sessions;
         assert_eq!(titles(&details)[1], ("b", Some("Title"), false));
         drop(app);
         fs::write(home.path().join(NAME), "nonsense").unwrap();
@@ -307,9 +364,10 @@ mod tests {
             });
             let mut good = 0;
             for _ in 0..5 {
-                let Ok(details) = read(home.path(), scratch.path()) else {
+                let Ok(app) = read(home.path(), scratch.path()) else {
                     continue;
                 };
+                let details = app.sessions;
                 good += 1;
                 assert_eq!(details.len(), 40);
                 let first = &details["0"].title;
