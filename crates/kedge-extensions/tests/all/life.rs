@@ -560,6 +560,10 @@ export default extension({
       if (input.command === "slow NAME") await sleep(60_000);
       if (input.command === "throw NAME") throw new Error("Oh.");
       if (input.command === "hang NAME") while (true) {}
+      if (input.command === "slow c" && ["b"].includes("NAME")) {
+        // It always wants something, so there's always something to do.
+        await Promise.all(Array.from({ length: 64 }, async () => { while (true) await sleep(0); }));
+      }
       return { ask: `NAME: ${tool} ${input.command}` };
     },
   },
@@ -587,7 +591,7 @@ async fn hooks_have_an_order_and_a_limit_and_never_stop_the_loop() {
     assert_eq!(hook("hang a").await, ["b", "c"]);
     assert_eq!(hook("ls").await, ["a", "b", "c"]);
     let begun = Instant::now();
-    assert_eq!(hook("slow c").await, ["a", "b"]);
+    assert_eq!(hook("slow c").await, ["a"]);
     let took = begun.elapsed();
     let is_right = took > Duration::from_secs(9) && took < Duration::from_secs(20);
     assert!(is_right, "{took:?}");
@@ -1058,4 +1062,163 @@ export default extension({
     // One that nobody sees doesn't load anything.
     world.extensions.hide(&session.key("watcher.main"), 1);
     assert!(refresh("watcher.main").await.is_err());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_late_change_is_saved_or_the_agent_hears_that_it_is_not() {
+    let world = World::new();
+    let session = world.session();
+    for (is_changed, expected) in [(false, "new: 101"), (true, "new: 103")] {
+        world.publish(&counter("old")).await;
+        let later = session.call("counter.later", json!({}));
+        let switch = async {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            world.publish(&counter("new")).await;
+            if is_changed {
+                session.ok("counter.add", json!({})).await;
+            }
+            // Now nobody can put both changes together.
+            world.extensions.turn_off("counter").await.unwrap();
+            session.file("go", "");
+        };
+        let ((is_fine, text), ()) = tokio::join!(later, switch);
+        assert_eq!(is_fine, !is_changed, "{text}");
+        assert_eq!(text.contains("couldn't be saved"), is_changed, "{text}");
+        fs::remove_file(session.place.folder.join("go")).unwrap();
+        world.extensions.turn_on("counter").await.unwrap();
+        assert_eq!(session.ok("counter.add", json!({})).await, expected);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_removed_extension_leaves_nothing_behind() {
+    let world = World::new();
+    let session = world.session();
+    world.publish(&counter("old")).await;
+    let id = session.place.session;
+    let news = world.extensions.news(id, "a").await.unwrap();
+    world.extensions.told(id, news).await;
+    let later = session.call("counter.later", json!({}));
+    let replace = async {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        world.extensions.remove("counter").await.unwrap();
+        // Agents hear about that, even if it was the last one.
+        assert!(world.extensions.may_have_news());
+        let news = world.extensions.news(id, "a").await.unwrap();
+        assert!(news.text.contains("counter"), "{}", news.text);
+        assert_eq!(world.publish(&counter("other")).await, 2);
+        session.file("go", "");
+    };
+    let (later, ()) = tokio::join!(later, replace);
+    assert_eq!(later, (false, "The extension was removed.".to_owned()));
+    assert_eq!(session.ok("counter.add", json!({})).await, "other: 1");
+
+    // Nor does it go on in a panel that somebody still has open.
+    let beat = r#"
+import { extension, text } from "kedge";
+export default extension({
+  name: "beat",
+  description: "Writes a file every two seconds.",
+  needs: { folders: { ".": { access: "write", why: "Writes" } } },
+  panels: {
+    main: {
+      title: "Beat",
+      refresh: { seconds: 2, run: ({ session }) => session.writeFile(`beats/${Date.now()}`, "") },
+      view: () => text("Beating"),
+    },
+  },
+});
+"#;
+    world.publish(beat).await;
+    session.show("beat.main");
+    let count = || fs::read_dir(session.place.folder.join("beats")).map_or(0, Iterator::count);
+    while count() < 2 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    world.extensions.remove("beat").await.unwrap();
+    let before = count();
+    session.sees("beat.main", "no extension called beat").await;
+    tokio::time::sleep(Duration::from_millis(2_500)).await;
+    assert_eq!(count(), before);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_slow_hook_of_an_older_version_says_nothing_about_the_new_one() {
+    let world = World::new();
+    let session = world.session();
+    let hooks = HOOKS.replace("NAME", "a");
+    world.publish(&hooks).await;
+    let hook = async |command: &str| {
+        let event = json!({ "tool": "shell", "input": { "command": command } });
+        let (place, cancel) = (&session.place, CancellationToken::new());
+        let extensions = &world.extensions;
+        let results = extensions.hook(HookName::BeforeCall, event, place, &cancel);
+        results.await.len()
+    };
+    let publish = async {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        world.publish(&change(&hooks, "{ ask:", "{ deny:")).await;
+    };
+    let (slow, ()) = tokio::join!(hook("slow a"), publish);
+    assert_eq!((slow, hook("ls").await), (0, 1));
+    let listed = &world.extensions.list()[0];
+    assert_eq!((listed.version, &listed.setback), (2, &None));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_state_for_all_sessions_is_enough() {
+    let world = World::new();
+    let session = world.session();
+    let source = |version: &str| {
+        let source = r#"
+import { extension, text } from "kedge";
+export default extension({
+  name: "shared",
+  description: "Counts for everyone.",
+  sharedState: { count: 0 },
+  tools: { more: { description: "Adds one.", run: (_, { sharedState }) => `${++sharedState.count}` } },
+  panels: { main: { title: "Count", view: ({ sharedState }) => text(`VERSION: ${sharedState.count}`) } },
+});
+"#;
+        source.replace("VERSION", version)
+    };
+    world.publish(&source("one")).await;
+    session.ok("shared.more", json!({})).await;
+    // The panels are drawn with what's there before the version goes live.
+    world.publish(&source("two")).await;
+    session.show("shared.main");
+    session.sees("shared.main", "two: 1").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn whoever_sends_a_prompt_hears_what_came_of_it() {
+    let world = World::new();
+    let session = world.session();
+    let source = r#"
+import { extension } from "kedge";
+export default extension({
+  name: "sender",
+  description: "Sends prompts.",
+  commands: {
+    send: {
+      title: "Send",
+      run(text, { prompt }) {
+        prompt(text);
+        return "Sent.";
+      },
+    },
+  },
+});
+"#;
+    world.publish(source).await;
+    let send = async |text: &str| {
+        let extensions = &world.extensions;
+        let sent = extensions.run_command("sender", "send", text, &session.place, false);
+        sent.await
+    };
+    assert_eq!(send("Hello").await, Ok(Some("Sent.".into())));
+    assert_eq!(*world.host.prompts.lock().unwrap(), ["sender: Hello"]);
+    let problem = send("Refuse this").await.unwrap_err();
+    assert_eq!(problem, "The prompt wasn't sent: There's no model.");
+    assert_eq!(send("Hello again").await, Ok(Some("Sent.".into())));
 }

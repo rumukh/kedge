@@ -225,7 +225,7 @@ Extensions can add agent tools, loop hooks, commands, panels, transcript rendere
 **States.** An extension has one state for each session and one for all of them. They're plain JSON objects that its code changes directly. Kedge saves them together after each handler, before anyone hears about its result, and then draws its panels again.
 
 - **A new version keeps them.** New fields start with their first value, and fields that it doesn't know stay. If the shape changes, the extension brings a function that makes the old one fit, and that's tried out before it goes live.
-- **If the old version is still busy** when the new one takes over, whatever it changes at its end is added to the new state, field by field.
+- **If the old version is still busy** when the new one takes over, whatever it changes at its end is added to the new state, field by field. If that isn't possible any more, its work ends with an error, so nobody believes that it was saved.
 
 **Going back.** In its first ten minutes, one failure is enough. The states then become what they were before the version, because it may have ruined them. What's lost by that is kept in a file. A version that has worked for longer just starts again, and only goes back if it fails three times within ten minutes. The states stay as they are then. Without a version to go back to, the extension is switched off. The user can go back or forward to any version, or switch one off, in one step.
 
@@ -233,9 +233,9 @@ Extensions can add agent tools, loop hooks, commands, panels, transcript rendere
 - **After an update of Kedge,** all of them are checked again in the background. One that doesn't work any more goes back or is switched off. It never keeps the host or the app from starting, and neither does a damaged file with all of them.
 - **Safe mode.** With `{ "extensions": false }` in `settings.json`, all of them start switched off.
 
-**Nobody's work gets lost.** Every version stays, with its author and what has changed. Agents work on any extension, whoever has written it. If somebody else has published one in the meantime, the agent gets the difference first and puts both together.
+**Nobody's work gets lost.** Every version stays, with its author and what has changed. Agents work on any extension, whoever has written it. If somebody else has published one in the meantime, the agent gets the difference first and puts both together. If the user removes an extension, only its last number stays. Another one with the same name goes on from there, so nobody mistakes its versions for the old ones.
 
-**Hooks** hear about each prompt, call and end of a turn. They can add notes for the agent, or refuse a call or have the user asked about it, but they can't change or approve anything. All of them run side by side with a limit of ten seconds, and what they say comes in the order of their names. Without an answer, the agent goes on. After three reminders in a turn, it can stop without asking them again. The user can stop it at any time.
+**Hooks** hear about each prompt, call and end of a turn. They can add notes for the agent, or refuse a call or have the user asked about it, but they can't change or approve anything. All of them run side by side with a limit of ten seconds, and what they say comes in the order of their names. Without an answer, the agent goes on. After three reminders in a turn, it can stop without asking them again. The user can stop it at any time. If Kedge ends before it has their answer, it asks them again about the same call, because going on without it could be dangerous.
 
 **Limits.** The engine stops code that runs for more than 250 ms, or needs more than 64 MB. If it can't, the host ends the process after 750 ms, and the system when it needs more than 160 MB. Only CPU time counts, so a busy computer doesn't stop good extensions. Tools have 10 minutes, clicks and commands one.
 

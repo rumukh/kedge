@@ -3,7 +3,7 @@
 //! Kedge keeps this with each version. So it knows the tools and panels of an extension without
 //! running it. These types are saved and sent to clients, so they may only grow.
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Map, Value};
 
 use crate::words::is_tricky;
@@ -420,7 +420,37 @@ impl Check {
     }
 }
 
+/// Leaves out what this version of Kedge doesn't know.
+fn keep_known<T: DeserializeOwned>(all: &mut Map<String, Value>, name: &str) {
+    if let Some(Value::Array(items)) = all.get_mut(name) {
+        items.retain(|item| T::deserialize(item).is_ok());
+    }
+}
+
 impl Manifest {
+    /// Reads one that Kedge has saved or sent. If a newer version of Kedge has done that, there can
+    /// be something in it that this one doesn't know. Then only that is missing.
+    pub fn read(json: Value) -> Self {
+        if let Ok(manifest) = Self::deserialize(&json) {
+            return manifest;
+        }
+        let Value::Object(mut all) = json else {
+            return Self::default();
+        };
+        keep_known::<ToolSpec>(&mut all, "tools");
+        keep_known::<CommandSpec>(&mut all, "commands");
+        keep_known::<PanelSpec>(&mut all, "panels");
+        keep_known::<HookName>(&mut all, "hooks");
+        keep_known::<Theme>(&mut all, "themes");
+        if let Some(Value::Object(needs)) = all.get_mut("needs") {
+            keep_known::<Need>(needs, "network");
+            keep_known::<SecretNeed>(needs, "secrets");
+            keep_known::<Need>(needs, "programs");
+            keep_known::<FolderNeed>(needs, "folders");
+        }
+        serde_json::from_value(Value::Object(all)).unwrap_or_default()
+    }
+
     /// What's wrong with it, in words for the author. The type checker has already found the rest.
     pub fn problems(&self) -> Vec<String> {
         let mut check = Check(Vec::new());
@@ -521,7 +551,10 @@ impl Manifest {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use super::*;
+    use crate::listed::{Listed, ListedStatus};
 
     fn todo() -> Manifest {
         Manifest {
@@ -588,6 +621,47 @@ mod tests {
             assert!(problems.contains(expected), "{expected}\n---\n{problems}");
         }
         assert_eq!(problems.lines().count(), 6, "{problems}");
+    }
+
+    #[test]
+    fn what_a_newer_kedge_has_added_is_only_left_out() {
+        let json = json!({
+            "name": "todo",
+            "hooks": ["beforeDream", "beforeEnd"],
+            "panels": [{ "name": "main", "title": "Todos", "refresh": 60 }],
+            "tools": [
+                { "name": "paint", "parameters": [{ "name": "color", "type": "color" }] },
+                { "name": "list", "readOnly": true },
+            ],
+            "needs": {
+                "folders": [
+                    { "path": "~/a", "access": "watch", "why": "Looks" },
+                    { "path": "~/b", "access": "read", "why": "Reads" },
+                ],
+                "camera": "Smile",
+            },
+            "sounds": [1],
+        });
+        let manifest = Manifest::read(json);
+        assert_eq!(manifest.name, "todo");
+        assert_eq!(manifest.hooks, [HookName::BeforeEnd]);
+        assert_eq!(manifest.panels[0].refresh, Some(60.0));
+        let tools: Vec<_> = manifest.tools.iter().map(|it| it.name.as_str()).collect();
+        assert_eq!(tools, ["list"]);
+        let folders: Vec<_> = manifest
+            .needs
+            .folders
+            .iter()
+            .map(|it| it.path.as_str())
+            .collect();
+        assert_eq!(folders, ["~/b"]);
+
+        let list: Vec<Listed> = serde_json::from_value(json!([
+            { "manifest": { "name": "a", "hooks": ["beforeDream"] }, "status": "dreaming" },
+        ]))
+        .unwrap();
+        assert_eq!(list[0].manifest.name, "a");
+        assert_eq!(list[0].status, ListedStatus::Other);
     }
 
     #[test]

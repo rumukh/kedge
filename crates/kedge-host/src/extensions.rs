@@ -2,7 +2,7 @@
 //! in the loop of an agent. What they are and how they run is in [`kedge_extensions`].
 
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     path::Path,
     sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak},
     time::Duration,
@@ -35,7 +35,7 @@ use kedge_store::{Store, StoreError};
 use kedge_tools::Access;
 use serde::Serialize;
 use serde_json::{Value, json, value::RawValue};
-use tokio::runtime::Handle;
+use tokio::{runtime::Handle, sync::oneshot};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -45,21 +45,25 @@ use crate::{
     names::{self, Channel},
     prompts,
     rpc::{self, Fault},
-    session::{Job, Subscriber},
+    session::{Answer, Job, Subscriber},
     shared::Shown,
 };
 
 /// In bytes. An agent reads it before it goes on, so an extension shouldn't tell it stories.
 const LONGEST_NOTE: usize = 8_000;
 
-/// How many requests the host remembers that must happen only once.
-const REMEMBERED: usize = 1_000;
+/// Of how many requests that must happen only once the host remembers the results.
+const RESULTS: usize = 1_000;
+/// And of how many that they're done. A client that repeats one comes back within minutes.
+const REQUESTS: usize = 100_000;
 
 pub struct Extensions {
     pub all: All,
     outlet: Arc<Outlet>,
     shown: Shown,
     once: Once,
+    /// The panels of clients that have come back and don't know the newest state yet.
+    returning: Mutex<HashSet<(ConnectionId, PanelKey)>>,
 }
 
 /// What it takes to have extensions, except for what every host has.
@@ -106,7 +110,14 @@ impl Extensions {
                 problem,
             }),
             once: Once::default(),
+            returning: Mutex::default(),
         })
+    }
+
+    fn returning(&self) -> MutexGuard<'_, HashSet<(ConnectionId, PanelKey)>> {
+        self.returning
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     /// From now on, extensions can reach sessions.
@@ -170,13 +181,21 @@ impl kedge_extensions::Host for Outlet {
         self.hub.publish_state(&channel, &panel_changed(state));
     }
 
-    fn prompt(&self, session: SessionId, extension: &str, text: String) {
+    fn prompt(
+        &self,
+        session: SessionId,
+        extension: &str,
+        text: String,
+    ) -> BoxFuture<'static, Result<(), String>> {
+        let (answer, sent) = oneshot::channel();
         if let Some(host) = self.host() {
             let prompt = prompts::from_extension(extension, text);
-            let extension = extension.to_owned();
-            let job = Job::Prompt { prompt, extension };
+            let answer = Answer::Extension(answer);
+            let job = Job::Prompt { prompt, answer };
             host.sessions.send(&host, session, job);
         }
+        let ending = || Err("The host is about to end, so the prompt may be lost.".into());
+        async move { sent.await.unwrap_or_else(|_| ending()) }.boxed()
     }
 
     fn suggest(&self, session: SessionId, suggestion: Suggestion) {
@@ -209,9 +228,41 @@ impl kedge_extensions::Host for Outlet {
 
 /// Requests that a client repeats after a lost connection, although they must happen only once.
 #[derive(Default)]
-struct Once(Mutex<VecDeque<(Uuid, Done)>>);
+struct Once(Mutex<Requests>);
 
 type Done = Shared<BoxFuture<'static, Result<Value, Fault>>>;
+
+#[derive(Default)]
+struct Requests {
+    /// `None` if it's over, and too long ago for its result.
+    known: HashMap<Uuid, Option<Done>>,
+    /// In the order in which they came.
+    order: VecDeque<Uuid>,
+    /// How many of the first ones have no result any more.
+    without_result: usize,
+}
+
+impl Requests {
+    fn add(&mut self, id: Uuid, done: Done) {
+        self.known.insert(id, Some(done));
+        self.order.push_back(id);
+        while self.order.len() - self.without_result > RESULTS {
+            let is_over = |done: &Option<Done>| done.as_ref().is_none_or(|it| it.peek().is_some());
+            match self.known.get_mut(&self.order[self.without_result]) {
+                Some(done) if is_over(done) => *done = None,
+                // One that still runs is never forgotten.
+                _ => break,
+            }
+            self.without_result += 1;
+        }
+        while self.order.len() > REQUESTS && self.without_result > 0 {
+            self.without_result -= 1;
+            if let Some(oldest) = self.order.pop_front() {
+                self.known.remove(&oldest);
+            }
+        }
+    }
+}
 
 impl Once {
     /// `start` has to begin the work before it returns, so that everything happens in order. It
@@ -222,16 +273,19 @@ impl Once {
         id: Uuid,
         start: impl FnOnce() -> BoxFuture<'static, Result<R, Fault>>,
     ) -> Done {
-        let mut known = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some((_, done)) = known.iter().find(|(it, _)| *it == id) {
-            return done.clone();
+        let mut requests = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(done) = requests.known.get(&id) {
+            let too_late = || {
+                let fault = "This was already done, but so long ago that the result is gone.";
+                futures_util::future::ready(Err(Fault::internal(fault)))
+                    .boxed()
+                    .shared()
+            };
+            return done.clone().unwrap_or_else(too_late);
         }
         let done = start().map(|done| Ok(serde_json::to_value(done?).unwrap_or_default()));
         let done = done.boxed().shared();
-        known.push_back((id, done.clone()));
-        if known.len() > REMEMBERED {
-            known.pop_front();
-        }
+        requests.add(id, done.clone());
         work.spawn(done.clone());
         done
     }
@@ -288,6 +342,8 @@ pub fn subscribe(host: &Arc<Host>, connection: ConnectionId, panel: Panel<'_>, t
 /// The same for a client that has come back. It still knows an older state.
 pub fn subscribe_again(host: &Arc<Host>, connection: ConnectionId, panel: Panel<'_>) {
     let (here, key, channel) = (host.clone(), key(panel), panel.uri());
+    let returning = (connection, key.clone());
+    host.extensions.returning().insert(returning.clone());
     with_place(host, key.session, move |place| {
         let catch_up = |state: &PanelState| {
             here.hub
@@ -309,6 +365,7 @@ pub fn subscribe_again(host: &Arc<Host>, connection: ConnectionId, panel: Panel<
                 });
             }
         }
+        here.extensions.returning().remove(&returning);
     });
 }
 
@@ -368,10 +425,26 @@ pub fn pass_on(
                 confirmed,
             } = rpc::params(params)?;
             let key = panel_key(&channel)?;
-            answer_once(host, reply, id, || {
-                let done = all.event(&key, event, confirmed);
-                done.map(|done| done.map_err(Fault::internal)).boxed()
-            });
+            let (session, mut reply) = (key.session, reply.take());
+            let is_returning = host
+                .extensions
+                .returning()
+                .contains(&(connection, key.clone()));
+            let begin = move || {
+                answer_once(&here, &mut reply, id, || {
+                    let done = all.event(&key, event, confirmed);
+                    done.map(|done| done.map_err(Fault::internal)).boxed()
+                });
+            };
+            match is_returning {
+                // It may ask for something once more, and what has changed since comes before the
+                // answer to that.
+                true => {
+                    let job = Job::Then(Box::new(begin));
+                    host.sessions.send(host, session, job);
+                }
+                false => begin(),
+            }
         }
         link::RUN_COMMAND => {
             let params: RunCommand = rpc::params(params)?;
@@ -427,9 +500,12 @@ pub fn pass_on(
         }
         link::SET_SECRET => {
             let params: SetSecret = rpc::params(params)?;
-            answer(host, reply, async move {
-                let set = all.set_secret(&params.extension, &params.secret, params.value);
-                set.await.map_err(Fault::invalid)
+            answer_once(host, reply, params.id, || {
+                let set = async move {
+                    let set = all.set_secret(&params.extension, &params.secret, params.value);
+                    set.await.map_err(Fault::invalid)
+                };
+                set.boxed()
             });
         }
         link::EXTENSION_VERSIONS => {
@@ -701,4 +777,46 @@ fn shorten(text: &str) -> String {
         "{}\n(The rest is left out, because it's too long.)",
         &text[..end]
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+
+    #[tokio::test]
+    async fn a_repeated_request_never_runs_twice() {
+        let once = Once::default();
+        let count = AtomicUsize::new(0);
+        let run = |id, answer: BoxFuture<'static, Result<Value, Fault>>| {
+            once.run(&Handle::current(), id, || {
+                count.fetch_add(1, Ordering::Relaxed);
+                answer
+            })
+        };
+        let ready = |value: Value| futures_util::future::ready(Ok(value)).boxed();
+        let [slow, quick] = [(); 2].map(|()| Uuid::now_v7());
+        let (finish, finished) = oneshot::channel();
+        let slow_one = run(slow, async { Ok(finished.await.unwrap()) }.boxed());
+        assert_eq!(run(quick, ready(json!(1))).await.unwrap(), 1);
+        assert_eq!(run(quick, ready(json!(2))).await.unwrap(), 1);
+        for _ in 0..RESULTS + 10 {
+            run(Uuid::now_v7(), ready(json!(3))).await.unwrap();
+        }
+        // It still runs, no matter how much has happened since.
+        let again = run(slow, ready(json!(4)));
+        finish.send(json!("slow")).unwrap();
+        assert_eq!(slow_one.await.unwrap(), "slow");
+        assert_eq!(again.await.unwrap(), "slow");
+        for _ in 0..RESULTS + 10 {
+            run(Uuid::now_v7(), ready(json!(3))).await.unwrap();
+        }
+        let ran = count.load(Ordering::Relaxed);
+        for id in [slow, quick] {
+            let fault = run(id, ready(json!(5))).await.unwrap_err();
+            assert!(fault.message.contains("already done"), "{}", fault.message);
+        }
+        assert_eq!(count.load(Ordering::Relaxed), ran);
+    }
 }

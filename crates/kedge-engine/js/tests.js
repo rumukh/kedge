@@ -295,7 +295,9 @@ export const lostErrors = () => {
  */
 export function drawAll(json) {
   const saved = parse(json);
-  openStates(saved.length > 0 ? saved : fresh);
+  // There may be a state for all sessions, but none of a session yet.
+  openStates(fresh);
+  openStates(saved);
   const sessions = saved.map((state) => state.session).filter((id) => id !== null);
   const drawn = {};
   for (const id of sessions.length > 0 ? sessions : [session.id]) {

@@ -1,7 +1,7 @@
 //! What clients get to know about extensions. These types may only grow.
 
-use serde::{Deserialize, Serialize};
-use serde_json::value::RawValue;
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::{Value, value::RawValue};
 
 use crate::manifest::Manifest;
 
@@ -9,6 +9,7 @@ use crate::manifest::Manifest;
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Listed {
+    #[serde(deserialize_with = "read_manifest")]
     pub manifest: Manifest,
     pub version: u32,
     /// The highest number that a version of it has.
@@ -25,6 +26,11 @@ pub struct Listed {
     pub missing_secrets: Vec<String>,
 }
 
+/// The host can be newer than the client.
+fn read_manifest<'de, D: Deserializer<'de>>(manifest: D) -> Result<Manifest, D::Error> {
+    Ok(Manifest::read(Value::deserialize(manifest)?))
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum ListedStatus {
@@ -34,6 +40,9 @@ pub enum ListedStatus {
     Off,
     /// None of its versions works.
     Broken,
+    /// Something that a newer version of Kedge has.
+    #[serde(other)]
+    Other,
 }
 
 /// Who has published a version.

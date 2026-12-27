@@ -121,7 +121,7 @@ impl Player {
             parts: vec![text(words)],
         };
         let notes = notes.iter();
-        let notes = notes.map(|(reason, words)| (reason.clone(), message(words)));
+        let notes = notes.map(|(reason, words)| (*reason, message(words)));
         let notes = notes.collect();
         self.send(Input::Advised { request, notes });
     }

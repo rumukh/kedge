@@ -670,15 +670,19 @@ async fn users_run_commands_and_see_code_drawn() {
     let problem = run(&client, command(&talk, "gone", "")).await.unwrap_err();
     assert!(problem.to_string().contains("no command gone"), "{problem}");
 
-    // It's a prompt of the user, but everyone sees where it comes from.
+    // It's a prompt of the user, but everyone sees where it comes from. As soon as the command is
+    // done, it can't get lost any more.
     run(&client, command(&talk, "send", "help me"))
         .await
         .unwrap();
+    rig.kill_host();
+    rig.start_host();
+    let last = |it: &Follower, text: &str| {
+        let turn = it.chat(&talk).turns.last()?;
+        (turn.message.text == text).then(|| turn.clone())
+    };
     let turn = client
-        .until("the turn", |it| {
-            let turn = it.chat(&talk).turns.last()?;
-            (turn.message.text == "Please help me").then(|| turn.clone())
-        })
+        .until("the turn", |it| last(it, "Please help me"))
         .await;
     let sender: MessageExtra = extension::from_meta(turn.message.meta.as_ref()).unwrap();
     assert_eq!(sender.sender, "toolbox");
@@ -700,6 +704,19 @@ async fn users_run_commands_and_see_code_drawn() {
     );
     let drawn = client.ask_host::<Rendered>(link::RENDER, draw("whisper"));
     assert!(drawn.await.unwrap().tree.is_none());
+
+    // The disk refuses for so long that nobody can wait for it.
+    let file = rig.lock_file_of(&talk);
+    let late = run(&client, command(&talk, "send", "later")).await;
+    let late = late.unwrap_err().to_string();
+    assert!(
+        late.contains("The prompt isn't saved yet, but it still counts"),
+        "{late}"
+    );
+    drop(file);
+    client
+        .until("the late turn", |it| last(it, "Please later"))
+        .await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -776,9 +793,8 @@ async fn panels_follow_every_client_that_shows_them() {
         .unwrap();
     client.sees(&main, "2 clicks in below").await;
 
-    // The process of an extension that nobody needs ends, but the state stays.
+    // A panel goes with its session.
     client.client.unsubscribe(&main);
-    other.client.unsubscribe(&main);
     let params = json!({ "channel": talk.session });
     client
         .ask_host::<Value>("disposeSession", params)
@@ -786,6 +802,52 @@ async fn panels_follow_every_client_that_shows_them() {
         .unwrap();
     let gone = client.client.subscribe(&main, None).await;
     assert_eq!(gone.unwrap_err().code(), Some(-32001));
+    let is_gone = |it: &Follower| (!it.mirror.panels.contains_key(&main)).then_some(());
+    other.until("the end of the panel", is_gone).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_repeated_click_gets_its_answer_after_what_it_has_changed() {
+    let (rig, mut client, talk) = start().await;
+    rig.file("counter.ts", &counter("v1"));
+    client
+        .ask(&talk, &prompt("Count", &[publish("counter.ts")]))
+        .await;
+    let count = panel(&talk, "counter.main");
+    client.open_panel(&count).await;
+    client.sees(&count, "v1: 0").await;
+    let proxy = Proxy::holding(&rig, link::PANEL_CHANGED).await;
+    let mut other = Follower::connect(proxy.options(&rig)).await;
+    other.open_panel(&count).await;
+    other.sees(&count, "v1: 0").await;
+
+    // The session waits for the disk, so everything that needs it comes late.
+    let file = rig.lock_file_of(&talk);
+    let id = Uuid::now_v7().to_string();
+    let prompt = client.prompt(&talk, &id, "Wait");
+    let click = async {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let clicked = other
+            .client
+            .request::<Value>(link::PANEL_EVENT, event_in(&count, click("more")));
+        let cut = async {
+            // It's done, but whoever has clicked never hears about it.
+            proxy.caught().await;
+            proxy.cut();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            proxy.release();
+            tokio::time::sleep(Duration::from_millis(700)).await;
+            drop(file);
+        };
+        tokio::join!(clicked, cut).0.unwrap();
+    };
+    tokio::join!(prompt, click).0.unwrap();
+    other.until("what's already there", |_| Some(())).await;
+    assert!(
+        look(&other, &count).contains("v1: 1"),
+        "{}",
+        look(&other, &count)
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -168,9 +168,17 @@ fn the_states_of_a_session_go_with_it() {
     assert_eq!(state(&extensions, Some(b)), some(1, "b"));
     assert_eq!(extensions.known(a).unwrap(), None);
 
+    assert!(!extensions.is_known().unwrap());
+    extensions.set_known(b, "[1]").unwrap();
+    assert!(extensions.is_known().unwrap());
+
     extensions.remove("todo").unwrap();
     assert_eq!(extensions.all().unwrap(), []);
     assert_eq!(state(&extensions, None), None);
+    // Somebody may still know version 1.
+    assert_eq!(publish(&extensions, None), Some(2));
+    assert_eq!(state(&extensions, None), None);
+    assert_eq!(extensions.versions("todo").unwrap().len(), 1);
 }
 
 #[test]
@@ -206,4 +214,52 @@ fn a_file_that_cant_be_used_keeps_nobody_from_starting() {
     assert_eq!(extensions.all().unwrap(), []);
     // Whatever somebody publishes now is there until the host ends.
     assert_eq!(publish(&extensions, None), Some(1));
+}
+
+#[test]
+fn switching_off_and_on_keeps_what_there_was_before() {
+    let folder = tempfile::tempdir().unwrap();
+    let (_store, extensions) = open(&folder);
+    publish(&extensions, None);
+    save(&extensions, 1, None, "five");
+    publish(&extensions, Some(1));
+    save(&extensions, 2, None, "seven");
+    let switch = |version, off| {
+        extensions
+            .switch("todo", version, off, Timestamp(5))
+            .unwrap()
+    };
+    switch(2, Some(""));
+    // The user doesn't want it any more, so it stays off, whatever goes wrong now.
+    let back = |now| extensions.take_back("todo", 2, Some(1), true, "It crashed.", Timestamp(now));
+    assert_eq!(back(6).unwrap(), None);
+    assert_eq!(
+        extensions.get("todo").unwrap().unwrap().off.as_deref(),
+        Some("")
+    );
+    switch(2, None);
+    let lost = back(7).unwrap().unwrap();
+    assert_eq!(lost[0].json, "seven");
+    assert_eq!(state(&extensions, None), some(1, "five"));
+}
+
+#[test]
+fn an_older_version_can_only_save_what_nobody_else_has_changed() {
+    let folder = tempfile::tempdir().unwrap();
+    let (_store, extensions) = open(&folder);
+    let [a, b] = [(); 2].map(|()| Some(SessionId::new()));
+    publish(&extensions, None);
+    save(&extensions, 1, a, "a");
+    save(&extensions, 1, b, "b");
+    publish(&extensions, Some(1));
+    save(&extensions, 2, b, "new b");
+    assert!(!save(&extensions, 1, a, "late a"));
+    extensions
+        .switch("todo", 2, Some(""), Timestamp(5))
+        .unwrap();
+    assert!(save(&extensions, 1, a, "late a"));
+    assert!(save(&extensions, 1, None, "late"));
+    assert!(!save(&extensions, 1, b, "late b"));
+    assert_eq!(state(&extensions, a), some(1, "late a"));
+    assert_eq!(state(&extensions, b), some(2, "new b"));
 }

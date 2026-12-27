@@ -4,7 +4,11 @@
 //! agent hears about the tools of extensions in notes, which come after everything it already has:
 //! all of them at the beginning, and later only what has changed.
 
-use std::{collections::BTreeMap, fmt::Write, sync::Arc};
+use std::{
+    collections::BTreeMap,
+    fmt::Write,
+    sync::{Arc, atomic::Ordering},
+};
 
 use kedge_core::id::SessionId;
 use kedge_extension_messages::{Author, Manifest, ToolSpec};
@@ -12,7 +16,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     input::signature,
-    manager::{Extensions, Inner, read},
+    manager::{Extensions, Inner, read, read_manifest},
     runner::Version,
 };
 
@@ -76,6 +80,7 @@ impl Inner {
     }
 
     async fn set_known(self: &Arc<Self>, session: SessionId, known: Known) {
+        self.is_known.store(true, Ordering::Relaxed);
         let inner = self.clone();
         let saved = self.block(move || {
             let json = serde_json::to_string(&known).unwrap_or_default();
@@ -175,7 +180,7 @@ impl Inner {
     pub async fn manifest(self: &Arc<Self>, name: &str, version: u32) -> Option<Manifest> {
         let versions = self.versions(name).await.ok()?;
         let version = versions.iter().find(|it| it.number == version)?;
-        Some(read(&version.manifest))
+        Some(read_manifest(&version.manifest))
     }
 }
 

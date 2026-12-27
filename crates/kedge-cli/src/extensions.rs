@@ -77,6 +77,7 @@ fn status(listed: &Listed) -> &'static str {
         ListedStatus::On => "on",
         ListedStatus::Off => "off",
         ListedStatus::Broken => "broken",
+        ListedStatus::Other => "unknown",
     }
 }
 
@@ -342,6 +343,7 @@ pub async fn set_secret(
 ) -> Result<()> {
     only_for_users()?;
     let params = SetSecret {
+        id: Uuid::now_v7(),
         channel: EXTENSIONS.into(),
         extension: name.to_owned(),
         secret: secret.to_owned(),

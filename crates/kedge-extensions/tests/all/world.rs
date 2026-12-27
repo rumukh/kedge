@@ -9,6 +9,7 @@ use std::{
 };
 
 use bytes::Bytes;
+use futures_util::future::BoxFuture;
 use kedge_core::{
     blob::{BlobId, Blobs},
     id::{ExecutionId, SessionId},
@@ -41,9 +42,18 @@ impl Host for Noted {
         panels.insert(key.clone(), state.clone());
     }
 
-    fn prompt(&self, _: SessionId, extension: &str, text: String) {
+    fn prompt(
+        &self,
+        _: SessionId,
+        extension: &str,
+        text: String,
+    ) -> BoxFuture<'static, Result<(), String>> {
+        if text == "Refuse this" {
+            return Box::pin(async { Err("The prompt wasn't sent: There's no model.".into()) });
+        }
         let mut prompts = self.prompts.lock().unwrap();
         prompts.push(format!("{extension}: {text}"));
+        Box::pin(async { Ok(()) })
     }
 
     fn suggest(&self, _: SessionId, suggestion: Suggestion) {

@@ -79,6 +79,15 @@ const SCHEMA: &str = "
     );
 ";
 
+/// The highest number that an extension had when it was removed. If there's another one with this
+/// name later, it goes on from there, because agents may still know the old ones.
+const REMOVED: &str = "
+    CREATE TABLE IF NOT EXISTS removed (
+        name TEXT PRIMARY KEY,
+        newest INTEGER NOT NULL
+    ) WITHOUT ROWID;
+";
+
 pub struct Extensions {
     db: Mutex<Connection>,
     safety: Safety,
@@ -182,6 +191,7 @@ impl Extensions {
             ));
             let db = Connection::open_in_memory()?;
             db.execute_batch(SCHEMA)?;
+            db.execute_batch(REMOVED)?;
             Ok::<_, StoreError>(db)
         });
         Ok(Self {
@@ -289,7 +299,16 @@ impl Extensions {
             if before.as_ref().map(|it| it.newest) != known {
                 return Ok(None);
             }
-            let number = known.unwrap_or(0) + 1;
+            let removed = || {
+                let newest = "SELECT newest FROM removed WHERE name = ?1";
+                let newest = tx.query_row(newest, [new.name], |row| row.get(0));
+                newest.optional()
+            };
+            let last = match known {
+                Some(known) => known,
+                None => removed()?.unwrap_or(0),
+            };
+            let number = last + 1;
             let Code {
                 source,
                 javascript,
@@ -334,12 +353,19 @@ impl Extensions {
         now: Timestamp,
     ) -> Result<(), StoreError> {
         self.change(|tx| {
+            let is_other = "SELECT 1 FROM extensions WHERE name = ?1 AND version != ?2";
+            let is_other = tx
+                .prepare_cached(is_other)?
+                .exists(params![name, version])?;
             tx.execute(
                 "UPDATE extensions SET version = ?2, since = ?3, off = ?4, trouble = NULL
                  WHERE name = ?1",
                 params![name, version, millis(now), off],
             )?;
-            forget_before(tx, name)
+            if is_other {
+                forget_before(tx, name)?;
+            }
+            Ok(())
         })
     }
 
@@ -347,8 +373,8 @@ impl Extensions {
     /// extension is off.
     ///
     /// With `undo`, the states become what they were before the version has changed them. This
-    /// returns the ones that get lost by that. If another version counts by now, it returns `None`
-    /// and only the note is there.
+    /// returns the ones that get lost by that. If another version counts by now, or the user has
+    /// switched the extension off, it returns `None` and only the note is there.
     pub fn take_back(
         &self,
         name: &str,
@@ -365,7 +391,7 @@ impl Extensions {
             )?;
             let changed = tx.execute(
                 "UPDATE extensions SET version = ?2, since = ?3, off = ?4, trouble = ?5
-                 WHERE name = ?1 AND version = ?6",
+                 WHERE name = ?1 AND version = ?6 AND off IS NULL",
                 params![
                     name,
                     next.unwrap_or(broken),
@@ -429,6 +455,11 @@ impl Extensions {
     /// Deletes an extension with all its versions and states.
     pub fn remove(&self, name: &str) -> Result<(), StoreError> {
         self.change(|tx| {
+            tx.execute(
+                "INSERT OR REPLACE INTO removed (name, newest)
+                 SELECT name, max(number) FROM versions WHERE name = ?1 GROUP BY name",
+                [name],
+            )?;
             for table in ["extensions", "versions", "states", "states_before"] {
                 tx.execute(&format!("DELETE FROM {table} WHERE name = ?1"), [name])?;
             }
@@ -461,7 +492,9 @@ impl Extensions {
     }
 
     /// Saves what a version has changed. Returns `false` and saves nothing if another version counts
-    /// by now.
+    /// by now. The exception is one that's switched off and hasn't changed the same states: nobody
+    /// runs it, so nobody else could take over the change. It sees later that an older version has
+    /// saved them.
     ///
     /// With `undoable`, [`Extensions::take_back`] can restore what's there now.
     pub fn save_states(
@@ -473,11 +506,17 @@ impl Extensions {
         care: Care,
         now: Timestamp,
     ) -> Result<bool, StoreError> {
+        let sessions: Vec<_> = states.iter().map(|(session, _)| key(*session)).collect();
+        let sessions = serde_json::to_string(&sessions).unwrap_or_default();
         self.change_with(care, |tx| {
-            let counts = tx
-                .prepare_cached("SELECT 1 FROM extensions WHERE name = ?1 AND version = ?2")?
-                .exists(params![name, version])?;
-            if !counts {
+            let may_save = tx
+                .prepare_cached(
+                    "SELECT 1 FROM extensions WHERE name = ?1 AND (version = ?2 OR off IS NOT NULL
+                     AND NOT EXISTS (SELECT 1 FROM states WHERE name = ?1 AND version > ?2
+                                     AND session IN (SELECT value FROM json_each(?3))))",
+                )?
+                .exists(params![name, version, sessions])?;
+            if !may_save {
                 return Ok(false);
             }
             for (session, json) in states {
@@ -502,6 +541,12 @@ impl Extensions {
             }
             Ok(true)
         })
+    }
+
+    /// Whether some agent has been told something about extensions.
+    pub fn is_known(&self) -> Result<bool, StoreError> {
+        let is_known = "SELECT EXISTS (SELECT 1 FROM known)";
+        Ok(self.db().query_row(is_known, [], |row| row.get(0))?)
     }
 
     /// Whatever [`Extensions::set_known`] has saved for this session.
@@ -597,6 +642,7 @@ fn open_checked(path: &Path, safety: Safety) -> Result<Connection, StoreError> {
         tx.execute_batch(SCHEMA)?;
         tx.commit()?;
     }
+    db.execute_batch(REMOVED)?;
     let check: String = db.query_row("PRAGMA quick_check(1)", [], |row| row.get(0))?;
     if check != "ok" {
         return Err(StoreError::Damaged(check));

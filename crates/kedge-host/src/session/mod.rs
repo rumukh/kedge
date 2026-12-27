@@ -102,7 +102,7 @@ pub enum Job {
     /// The user has done something in an extension that sends this.
     Prompt {
         prompt: Prompt,
-        extension: String,
+        answer: Answer,
     },
     /// A client that took part in the session has gone.
     Left {
@@ -190,6 +190,8 @@ impl Subscriber {
 /// How a client learns what came of something it wants.
 pub enum Answer {
     Reply(Reply),
+    /// An extension has sent a prompt. The error is for the user.
+    Extension(oneshot::Sender<Result<(), String>>),
     /// AHP's `dispatchAction` has no answer. If something is refused, the action comes back.
     Rejection {
         connection: ConnectionId,
@@ -205,6 +207,11 @@ impl Answer {
             Self::Reply(reply) => reply.send(done.map(|accepted| Dispatched {
                 already: accepted == Accepted::Already,
             })),
+            // It may not wait any more.
+            Self::Extension(answer) => {
+                let refused = |fault: Fault| format!("The prompt wasn't sent: {}", fault.message);
+                let _ = answer.send(done.map(drop).map_err(refused));
+            }
             Self::Rejection {
                 connection,
                 channel,
@@ -478,15 +485,12 @@ impl Actor {
                 let open = self.open();
                 work(open.map(|open| open.whereabouts()));
             }
-            Job::Prompt { prompt, extension } => {
-                let taken = match self.open() {
+            Job::Prompt { prompt, answer } => {
+                let done = match self.open() {
                     Ok(open) => open.take_prompt(prompt),
                     Err(fault) => Err(fault.into()),
                 };
-                if let Err(Trouble::Refused(fault)) = taken {
-                    let problem = format!("A prompt wasn't sent: {}", fault.message);
-                    self.host.extensions.all.note(&extension, problem);
-                }
+                self.answer(answer, done);
             }
             Job::Outdated => {
                 if self.open.as_ref().is_some_and(Open::may_be_replaced) {

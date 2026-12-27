@@ -7,7 +7,10 @@
 use std::{
     collections::{BTreeMap, HashMap},
     fmt,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -95,6 +98,9 @@ pub struct Version {
     pub name: Arc<str>,
     pub number: u32,
     pub manifest: Arc<Manifest>,
+    /// Whether the extension was removed. All of its versions share this. If somebody adds another
+    /// one with the same name later, that has its own.
+    pub is_removed: Arc<AtomicBool>,
 }
 
 /// Something for it to do.
@@ -145,8 +151,13 @@ pub struct LateState {
     pub after: String,
 }
 
+/// The same version can run again before the last one has quite ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RunnerId(u64);
+
 /// A handle to the task. If nobody has it any more, the task ends.
 pub struct Runner {
+    pub id: RunnerId,
     pub version: Arc<Version>,
     commands: UnboundedSender<Command>,
 }
@@ -169,21 +180,24 @@ pub struct Rest {
 
 impl Runner {
     pub fn start(owner: &Arc<Inner>, version: Arc<Version>) -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let id = RunnerId(NEXT.fetch_add(1, Ordering::Relaxed));
         let (commands, inbox) = unbounded_channel();
         let runner = Self {
+            id,
             version: version.clone(),
             commands,
         };
         let owner = owner.clone();
         owner.runtime.clone().spawn(async move {
-            let (end, rest) = match Actor::start(owner.clone(), version.clone()).await {
+            let (end, rest) = match Actor::start(owner.clone(), id, version.clone()).await {
                 Ok(actor) => actor.run(inbox).await,
                 Err(end) => {
                     let works = Vec::new();
                     (end, Rest { works, inbox })
                 }
             };
-            owner.runner_ended(version, end, rest).await;
+            owner.runner_ended(id, version, end, rest).await;
         });
         runner
     }
@@ -200,6 +214,11 @@ enum Report {
         wish: WishId,
         work: WorkId,
         answer: Answer,
+    },
+    /// A prompt can't get lost any more, or it wasn't sent.
+    Prompted {
+        work: WorkId,
+        sent: Result<(), String>,
     },
     Cancelled(WorkId),
 }
@@ -240,6 +259,7 @@ struct Shown {
 }
 
 struct Actor {
+    id: RunnerId,
     owner: Arc<Inner>,
     version: Arc<Version>,
     positions: Positions,
@@ -258,7 +278,7 @@ struct Actor {
 }
 
 impl Actor {
-    async fn start(owner: Arc<Inner>, version: Arc<Version>) -> Result<Self, End> {
+    async fn start(owner: Arc<Inner>, id: RunnerId, version: Arc<Version>) -> Result<Self, End> {
         let (theirs, wanted) = (owner.clone(), version.clone());
         let started = owner.block(move || {
             let code = theirs.store.code(&wanted.name, wanted.number);
@@ -274,6 +294,7 @@ impl Actor {
         let reply: Reply = process.ask(&load, TO_LOAD).await.map_err(End::Failed)?;
         let (report, reports) = unbounded_channel();
         let actor = Self {
+            id,
             owner,
             version,
             positions,
@@ -300,8 +321,8 @@ impl Actor {
         let mut is_open = true;
         let end = loop {
             let next = self.next_time();
+            // In no order, so that nobody can keep the others waiting.
             let done = tokio::select! {
-                biased;
                 report = self.reports.recv() => match report {
                     Some(report) => self.take_report(report).await,
                     None => Ok(()),
@@ -311,7 +332,7 @@ impl Actor {
                     // Nobody can send it anything any more, but it may still be busy.
                     None => {
                         is_open = false;
-                        self.is_retired = true;
+                        self.retire();
                         Ok(())
                     }
                 },
@@ -324,7 +345,7 @@ impl Actor {
                 self.last_used = Instant::now();
             } else if self.is_retired
                 || self.last_used.elapsed() >= self.owner.linger
-                    && self.owner.let_go(&self.version, &inbox)
+                    && self.owner.let_go(self.id, &self.version, &inbox)
             {
                 break End::Idle;
             }
@@ -440,12 +461,17 @@ impl Actor {
                 Ok(())
             }
             Command::Retire => {
-                self.is_retired = true;
-                self.shown.clear();
-                self.stop_refreshes(|_| true);
+                self.retire();
                 Ok(())
             }
         }
+    }
+
+    /// Another version draws the panels from now on, or nobody does.
+    fn retire(&mut self) {
+        self.is_retired = true;
+        self.shown.clear();
+        self.stop_refreshes(|_| true);
     }
 
     async fn begin(&mut self, start: Start, refreshes: Option<PanelOf>) -> Result<(), End> {
@@ -511,6 +537,19 @@ impl Actor {
                 }
                 self.order(&Order::Answer { wish, answer }).await?;
                 self.settle(work);
+                Ok(())
+            }
+            Report::Prompted { work: id, sent } => {
+                if let Some(work) = self.works.get_mut(&id) {
+                    work.open -= 1;
+                }
+                match sent {
+                    Ok(()) => self.settle(id),
+                    Err(problem) => {
+                        self.log(vec![problem.clone()]);
+                        self.stop(id, Trouble::Kedge(problem));
+                    }
+                }
                 Ok(())
             }
         }
@@ -723,6 +762,9 @@ impl Actor {
         // Whoever has taken over knows the states better than the disk does. But that one can fail
         // in the meantime, and then somebody else has taken over.
         for _ in 0..3 {
+            if self.version.is_removed.load(Ordering::Relaxed) {
+                return Err(End::Kedge("The extension was removed.".into()));
+            }
             if self.is_retired && self.owner.is_replaced(&self.version) {
                 if self.owner.merge(&self.version, late.clone(), care).await {
                     return Ok(());
@@ -748,8 +790,12 @@ impl Actor {
             self.owner.is_settled().await;
             self.is_retired = true;
         }
-        tracing::warn!(name = &*self.version.name, "a late change got lost");
-        Ok(())
+        // Whoever has asked for it must not hear that all is well.
+        Err(End::Kedge(format!(
+            "Its state couldn't be saved, because another version of {} has taken over and is \
+             switched off or doesn't work.",
+            self.version.name
+        )))
     }
 
     // --- The process
@@ -777,11 +823,9 @@ impl Actor {
         }
         if !reply.states.is_empty() {
             // An agent goes on with what it's told, so that has to be true after a power cut, too.
-            let is_for_agent = |ended: &Ended| {
-                let work = self.works.get(&ended.work);
-                work.is_some_and(|work| !work.may_prompt && work.refreshes.is_none())
-            };
-            let care = match reply.ended.iter().any(is_for_agent) {
+            // It may only hear about this change later.
+            let is_for_agent = |work: &Work| !work.may_prompt && work.refreshes.is_none();
+            let care = match self.works.values().any(is_for_agent) {
                 true => Care::Sync,
                 false => care,
             };
@@ -831,8 +875,15 @@ impl Actor {
             Want::Prompt { text } if work.may_prompt => {
                 work.prompts += 1;
                 if work.prompts <= MOST_PROMPTS {
+                    // Whoever has clicked only hears that it's done when it is.
+                    work.open += 1;
                     let host = &self.owner.host;
-                    host.prompt(work.session, &self.version.name, text);
+                    let sent = host.prompt(work.session, &self.version.name, text);
+                    let report = self.report.clone();
+                    tokio::spawn(async move {
+                        let sent = sent.await;
+                        let _ = report.send(Report::Prompted { work: number, sent });
+                    });
                 } else if work.prompts == MOST_PROMPTS + 1 {
                     self.log(vec![format!(
                         "It wanted to send more than {MOST_PROMPTS} prompts at once, so the others \

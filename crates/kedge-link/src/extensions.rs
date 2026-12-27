@@ -174,11 +174,12 @@ pub struct ShowRows {
 }
 
 /// These have an [ID](PanelEvent::id), so that they happen only once.
-pub const ONLY_ONCE: [&str; 4] = [
+pub const ONLY_ONCE: [&str; 5] = [
     PANEL_EVENT,
     RUN_COMMAND,
     PUBLISH_EXTENSION,
     CHANGE_EXTENSION,
+    SET_SECRET,
 ];
 
 /// A request with [`PanelEvent`] to the channel of a panel. It's answered when the extension is done
@@ -330,6 +331,8 @@ pub const SET_SECRET: &str = "x-kedge/setSecret";
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SetSecret {
+    /// See [`PanelEvent::id`].
+    pub id: Uuid,
     pub channel: Uri,
     pub extension: String,
     pub secret: String,

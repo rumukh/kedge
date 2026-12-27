@@ -44,7 +44,12 @@ impl Mirror {
                         self.host = serde_json::from_value(state).ok();
                     }
                     SnapshotState::Unknown(state) if channel == EXTENSIONS => {
-                        self.extensions = serde_json::from_value(state).ok();
+                        let unreadable = |error| ExtensionsState {
+                            problem: Some(format!("The host has sent something strange: {error}")),
+                            ..ExtensionsState::default()
+                        };
+                        let state = serde_json::from_value(state);
+                        self.extensions = Some(state.unwrap_or_else(unreadable));
                     }
                     SnapshotState::Unknown(state) if Panel::parse(&channel).is_some() => {
                         self.panels
@@ -83,6 +88,11 @@ impl Mirror {
                 self.panels.remove(channel);
             }
             Event::SessionRemoved(session) => {
+                let is_there = |channel: &Uri| {
+                    let panel = Panel::parse(channel);
+                    panel.is_none_or(|panel| !session.ends_with(&format!(":/{}", panel.session)))
+                };
+                self.panels.retain(|channel, _| is_there(channel));
                 let session = self.sessions.remove(session);
                 for chat in session.into_iter().flat_map(|it| it.chats) {
                     self.chats.remove(&chat.resource);

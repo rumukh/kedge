@@ -392,6 +392,8 @@ impl Chatting {
         if line.is_empty() {
             return Ok(Flow::GoOn);
         }
+        // A yes only counts right after the question. Later, it could mean something else.
+        let unsure = self.unsure.take();
         self.progress.other_output_was_shown();
         let (link, talk) = (&mut self.link, &self.talk);
         let Some(command) = line.strip_prefix('/') else {
@@ -596,7 +598,7 @@ impl Chatting {
                     Some(event) => self.use_panel(panel, event, false).await?,
                 }
             }
-            "yes" => match self.unsure.take() {
+            "yes" => match unsure {
                 Some(Unsure::Panel { panel, event }) => self.use_panel(panel, event, true).await?,
                 Some(Unsure::Command { name, text }) => self.run_command(name, text, true).await?,
                 None => return Err("There's nothing to say yes to.".into()),

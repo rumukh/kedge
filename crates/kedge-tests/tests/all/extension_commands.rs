@@ -226,6 +226,9 @@ fn a_talk_uses_extensions() {
         "/extension toolbox",
         "/toolbox.greet Ada",
         "/toolbox.wipe",
+        "/toolbox.greet Bob",
+        "/yes",
+        "/toolbox.wipe",
         "/yes",
         "/panel toolbox.main click more",
         "/panel toolbox.main click reset",
@@ -252,5 +255,7 @@ fn a_talk_uses_extensions() {
     ] {
         assert!(done.out.contains(expected), "{expected}\n---\n{}", done.out);
     }
+    // The first yes came too late, because it could have been about something else.
+    assert_eq!(done.out.matches("Gone.").count(), 1, "{}", done.out);
     let _: Value = json(&rig, &["extension"]);
 }

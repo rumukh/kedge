@@ -178,7 +178,10 @@ declare module "kedge" {
   export interface Hooks<Context> {
     /** Before the agent gets a prompt. */
     beforePrompt?(event: { prompt: string }, context: Context): Note | Promise<Note>;
-    /** Before a call runs. The agent gets the reason if it's denied. `ask` lets the user decide. */
+    /**
+     * Before a call runs. The agent gets the reason if it's denied. `ask` lets the user decide. If
+     * Kedge ends in the middle of this, it hears about the same call again.
+     */
     beforeCall?(
       event: Call,
       context: Context,

@@ -275,7 +275,8 @@ impl Open {
     /// Passes this to the agent and does what it wants. The events still have to be shown.
     fn give(&mut self, input: Input) -> Result<(Result<Taken, Refusal>, Vec<Event>), Trouble> {
         let start = Instant::now();
-        self.agent.consults(self.host.extensions.all.are_there());
+        self.agent
+            .consults(self.host.extensions.all.may_have_news());
         let output = self.agent.handle(now(), input);
         let took = start.elapsed();
         if took > SLOW_STEP {
@@ -573,9 +574,9 @@ impl Open {
         self.folder = folder;
         self.is_folder_missing = false;
         self.has_old_instructions = false;
-        self.host.extensions.all.moved(&self.whereabouts());
         self.show_customizations(customizations);
         let (answer, events) = self.start(output)?;
+        self.host.extensions.all.moved(&self.whereabouts());
         self.show(events);
         Ok(answer?.into())
     }
@@ -632,6 +633,8 @@ impl Open {
         };
         let took = unsaved.since.elapsed();
         tracing::info!(session = %self.id, ?took, "the session is saved again");
+        // It may be in another folder now.
+        self.host.extensions.all.moved(&self.whereabouts());
         if let Some(activity) = unsaved.shown_instead_of {
             self.show_activity(activity);
         }
@@ -687,13 +690,21 @@ impl Open {
         };
         let is_over = |late: &&mut Late| late.until <= Instant::now();
         for late in self.late.iter_mut().filter(is_over) {
-            if let Some(answer) = late.answer.take() {
-                let message = format!(
-                    "This isn't saved yet, but it still counts as soon as it is. To send it \
-                     again, use the same ID. {}",
-                    unsaved.problem
-                );
-                answer.send(hub, Err(Fault::internal(message)));
+            let (counts, problem) = ("but it still counts as soon as it is.", &unsaved.problem);
+            match late.answer.take() {
+                // Whoever has clicked has nothing that could be sent again.
+                Some(Answer::Extension(answer)) => {
+                    let _ = answer.send(Err(format!(
+                        "The prompt isn't saved yet, {counts} {problem}"
+                    )));
+                }
+                Some(answer) => {
+                    let message = format!(
+                        "This isn't saved yet, {counts} To send it again, use the same ID. {problem}"
+                    );
+                    answer.send(hub, Err(Fault::internal(message)));
+                }
+                None => {}
             }
         }
         self.late
