@@ -239,14 +239,48 @@ pub enum CallEnding {
     NotRun,
 }
 
-/// Under [`META`] in a system notification.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct NoteExtra {
+/// Under [`META`] in a system notification: what it's about. Its text says the same in words.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum NoteExtra {
+    /// From here on, the model doesn't see everything any more that came before.
+    FreshStretch {
+        why: StretchReason,
+        /// How many old outputs and images were taken out.
+        cleared: u32,
+        /// Whether a summary has replaced the oldest part.
+        summarised: bool,
+    },
     /// The user has steered the agent, so this turn has ended here, and the next one goes on with
-    /// its work. AHP would call it complete.
-    #[serde(default)]
-    pub steered: bool,
+    /// its work. AHP calls it complete.
+    Steered,
+    /// The model declined to go on, so the turn has ended here.
+    Refused,
+    /// The agent repeated itself, and was told so.
+    Repeating,
+    /// A reply ended too early, so the model was asked to go on.
+    CutOff,
+    /// Anything else, also what a newer host may add.
+    #[serde(other)]
+    Other,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum StretchReason {
+    /// Kedge has other tools now.
+    NewTools,
+    /// The server had rejected the conversation, or the model had kept refusing to go on. So
+    /// whatever could be the reason was taken out.
+    Repair,
+    /// The conversation had become too long for the model.
+    // Also stands for anything a newer version may add, so it has to come last.
+    #[serde(other)]
+    Full,
 }
 
 /// Under [`META`] in the usage of a turn.
@@ -267,6 +301,8 @@ pub struct Cost {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use super::*;
 
     #[test]
@@ -290,5 +326,26 @@ mod tests {
         let received: StateAction = serde_json::from_str(&sent).unwrap();
 
         assert_eq!(HostState::from_action(&received), Some(state));
+    }
+
+    #[test]
+    fn a_newer_host_can_have_other_notes() {
+        let read = |note: Value| serde_json::from_value::<NoteExtra>(note).unwrap();
+        let stretch = json!({ "kind": "freshStretch", "cleared": 3, "summarised": false });
+        for (why, expected) in [
+            ("newTools", StretchReason::NewTools),
+            ("something new", StretchReason::Full),
+        ] {
+            let mut note = stretch.clone();
+            note["why"] = why.into();
+            let expected = NoteExtra::FreshStretch {
+                why: expected,
+                cleared: 3,
+                summarised: false,
+            };
+            assert_eq!(read(note), expected);
+        }
+        let new = json!({ "kind": "something new", "more": true });
+        assert_eq!(read(new), NoteExtra::Other);
     }
 }

@@ -252,15 +252,18 @@ pub async fn stop_host() -> Result<u8> {
             return Ok(DONE);
         }
         has_seen_one = true;
-        // This client mustn't start another one.
-        match Link::connect_to(place.clone(), None).await {
+        let ask = async {
+            // This client mustn't start another one.
+            let mut link = Link::connect_to(place.clone(), None).await?;
+            link.ask_host(extension::STOP_HOST).await.map(|_| link)
+        };
+        match ask.await {
             Ok(link) => break link,
             Err(problem) if start.elapsed() > LONGEST_END => return Err(problem),
             // It has only just started, or it's already about to end.
             Err(_) => {}
         }
     };
-    link.ask_host(extension::STOP_HOST).await?;
     link.is_patient = true;
     tokio::select! {
         is_unused = is_unused(LONGEST_END) => match is_unused? {

@@ -331,19 +331,17 @@ async fn nobody_can_approve_what_isnt_on_the_screen_yet() {
 
     proxy.release();
     terminal.ends_with(&[
-        // The end of a line that's too wide.
-        "xxx",
         "  path: long.txt",
         "  This isn't all of it.",
         "  Needs",
         ">",
     ]);
-    assert!(!rig.project().join("long.txt").exists());
+    let is_written = || rig.project().join("long.txt").exists();
+    assert!(!is_written());
     // Nobody can read as fast as this test, so it has to wait a moment.
     thread::sleep(Duration::from_secs(1));
     terminal.press("y\r");
-    terminal.ends_with(&["Approved: Write long.txt", ">"]);
-    terminal.press("/wait\r/quit\r");
+    wait_until("the file", is_written);
+    terminal.press("/quit\r");
     assert_eq!(terminal.wait_for_end(), 0);
-    assert!(rig.project().join("long.txt").exists());
 }

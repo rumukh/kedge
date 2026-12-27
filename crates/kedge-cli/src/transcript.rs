@@ -285,7 +285,7 @@ pub fn was_steered(turn: &Turn) -> bool {
     let Some(ResponsePart::SystemNotification(note)) = turn.response_parts.last() else {
         return false;
     };
-    extension::from_meta::<NoteExtra>(note.meta.as_ref()).is_some_and(|extra| extra.steered)
+    extension::from_meta(note.meta.as_ref()) == Some(NoteExtra::Steered)
 }
 
 /// A call that waits for the user.

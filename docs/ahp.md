@@ -26,7 +26,7 @@ Everything has a name that starts with `x-kedge`, or is under `kedge` in a `_met
 | `x-kedge/dispatchAction` | `dispatchAction` has no answer, so after a lost connection nobody knows whether a prompt arrived. This one can be repeated until there is an answer, and still counts once |
 | `x-kedge/useModel` | AHP has a model for each message, but none for an agent that's already working |
 | The channel `x-kedge-host://` | Signing in, trusted folders and the model for new sessions |
-| Details of sessions, calls and costs | Whether a folder is trusted, whether a command was lost, and what a turn costs |
+| Details of sessions, calls, notifications and costs | Whether a folder is trusted, whether a command was lost, what a notification is about, and what a turn costs |
 
 `crates/kedge-link/src/extension.rs` has the details, and `crates/kedge-link/src/client.rs` is a client that uses them.
 
@@ -38,7 +38,8 @@ Everything has a name that starts with `x-kedge`, or is under `kedge` in a `_met
 - **If something crashes** while a client waits for its answer, the host closes the connection instead of guessing. The client comes back and asks again.
 - **`fetchTurns` wants the newest cursor** that the client has got. With an older one, there would be a hole, so it's a conflict.
 - **`customizations`** has the folders with instructions and skills. If one is disabled, the user doesn't trust it. If one is degraded, something in it can't be used, and the message says why.
-- **A steering message starts a turn at once if the agent isn't working.** AHP says to keep it until there's another turn. But then a message that arrives a moment after the end of a turn would wait until the user writes something else.
+- **A steering message ends the running turn** after its current step and starts the next one, which goes on with the same work. AHP can only call the first one complete. So its last part is a system notification that says so, with the kind `steered`. Whoever waits for the end of the work should then wait for the next turn, as `kedge` does.
+- **If the agent isn't working, a steering message starts a turn at once.** AHP says to keep it until there's another turn. But then a message that arrives a moment after the end of a turn would wait until the user writes something else.
 - **A session has one chat.** Its title is always "Chat", because AHP has no action that changes the title of a chat. The session has the real title.
 - **Large contents are left out** of the state: outputs of more than 2 KB, images and long arguments. Clients read them with `resourceRead` when somebody wants to see them.
 - **A client that asks for no limit** gets up to 64 MB of a chat, and the rest in pages.

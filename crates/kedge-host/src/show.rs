@@ -134,33 +134,38 @@ fn part(item: &Item) -> Option<ResponsePart> {
             why: NoteReason::Stopped,
             ..
         } => return None,
-        Item::Note { message, .. } => notification(texts(&message.parts)),
+        Item::Note { message, why } => {
+            let about = match why {
+                NoteReason::Repeating => NoteExtra::Repeating,
+                NoteReason::CutOff => NoteExtra::CutOff,
+                NoteReason::Stopped | NoteReason::Prompt => NoteExtra::Other,
+            };
+            notification(texts(&message.parts), about)
+        }
         Item::FreshStretch {
             why,
             cleared,
             summarised,
-        } => notification(fresh_stretch(*why, *cleared, *summarised)),
+        } => fresh_stretch(*why, *cleared, *summarised),
         Item::Failed(failure) => ResponsePart::Error(error(failure)),
         Item::Call(_) => return None,
     })
 }
 
-fn notification(text: impl Into<String>) -> ResponsePart {
+fn notification(text: impl Into<String>, about: NoteExtra) -> ResponsePart {
     ResponsePart::SystemNotification(SystemNotificationResponsePart {
         content: StringOrMarkdown::Plain(text.into()),
-        meta: None,
+        meta: extension::to_meta(&about),
     })
 }
 
 fn refused() -> ResponsePart {
-    notification("The model declined to go on.")
+    notification("The model declined to go on.", NoteExtra::Refused)
 }
 
 fn steered() -> ResponsePart {
-    ResponsePart::SystemNotification(SystemNotificationResponsePart {
-        content: StringOrMarkdown::Plain("The agent goes on with the next message.".into()),
-        meta: extension::to_meta(&NoteExtra { steered: true }),
-    })
+    let text = "The agent goes on with the next message.";
+    notification(text, NoteExtra::Steered)
 }
 
 fn texts(parts: &[Part]) -> String {
@@ -171,24 +176,41 @@ fn texts(parts: &[Part]) -> String {
     texts.collect::<Vec<_>>().join("\n")
 }
 
-fn fresh_stretch(why: StretchReason, cleared: u32, summarised: bool) -> String {
-    match why {
-        StretchReason::Full if summarised => {
+fn fresh_stretch(why: StretchReason, cleared: u32, summarised: bool) -> ResponsePart {
+    use kedge_link::extension::StretchReason as Shown;
+    let (why, text) = match why {
+        StretchReason::Full if summarised => (
+            Shown::Full,
             "The conversation became too long for the model, so its older part was summarised."
-                .into()
-        }
-        StretchReason::Full => format!(
-            "The conversation became too long for the model, so {cleared} old outputs and images \
-             were cleared. The model doesn't see them any more."
+                .into(),
         ),
-        StretchReason::NewTools => "From here on, the agent has other tools.".into(),
-        StretchReason::Repair => {
+        StretchReason::Full => (
+            Shown::Full,
+            format!(
+                "The conversation became too long for the model, so {cleared} old outputs and \
+                 images were cleared. The model doesn't see them any more."
+            ),
+        ),
+        StretchReason::NewTools => (
+            Shown::NewTools,
+            "From here on, the agent has other tools.".into(),
+        ),
+        StretchReason::Repair => (
+            Shown::Repair,
             "The conversation wasn't accepted any more, so everything that could be the reason, \
              such as images, is now left out for the model."
-                .into()
+                .into(),
+        ),
+        StretchReason::First => {
+            return notification("The conversation starts here.", NoteExtra::Other);
         }
-        StretchReason::First => "The conversation starts here.".into(),
-    }
+    };
+    let about = NoteExtra::FreshStretch {
+        why,
+        cleared,
+        summarised,
+    };
+    notification(text, about)
 }
 
 fn turn_state(end: &TurnEnd) -> TurnState {
