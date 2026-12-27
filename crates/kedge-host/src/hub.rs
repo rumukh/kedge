@@ -26,10 +26,16 @@ use ahp_types::{
 use kedge_link::devices::Rights;
 use serde::Serialize;
 use serde_json::value::RawValue;
-use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use tokio::sync::{
+    OwnedSemaphorePermit,
+    mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel},
+};
 use tokio_util::sync::CancellationToken;
 
-use crate::rpc::{self, Fault, Frame, RequestId};
+use crate::{
+    once::{Key, Once},
+    rpc::{self, Fault, Frame, RequestId},
+};
 
 /// The log is for clients that reconnect. Those that come later get whole states instead.
 const LONGEST_LOG: usize = 10_000;
@@ -747,6 +753,10 @@ pub struct Reply {
     hub: Arc<Hub>,
     connection: ConnectionId,
     id: Option<RequestId>,
+    /// Who else wants to know the answer.
+    once: Option<(Arc<Once>, Key)>,
+    /// One of the requests that a device can have under way.
+    permit: Option<OwnedSemaphorePermit>,
 }
 
 impl Reply {
@@ -755,7 +765,21 @@ impl Reply {
             hub,
             connection,
             id: Some(id),
+            once: None,
+            permit: None,
         }
+    }
+
+    /// The answer also counts if the same request comes again.
+    pub fn once(mut self, once: Arc<Once>, key: Key) -> Self {
+        self.once = Some((once, key));
+        self
+    }
+
+    /// Held until there's an answer.
+    pub fn with_permit(mut self, permit: Option<OwnedSemaphorePermit>) -> Self {
+        self.permit = permit;
+        self
     }
 
     pub fn send(self, result: Result<impl Serialize, Fault>) {
@@ -772,9 +796,15 @@ impl Reply {
     /// the next one can. So it doesn't refuse anything then, and the client asks the next one.
     pub fn into_frame(mut self, result: Result<impl Serialize, Fault>) -> Option<Frame> {
         let id = self.id.take()?;
+        let is_final = result.is_ok() || !self.hub.stop.is_cancelled();
+        if let Some((once, key)) = self.once.take() {
+            let outcome = result.as_ref().map_err(Fault::clone);
+            let outcome = outcome.map(|it| serde_json::to_value(it).unwrap_or_default());
+            once.end(&key, is_final.then_some(outcome));
+        }
         match result {
             Ok(result) => Some(rpc::answer(&id, &result)),
-            Err(_) if self.hub.stop.is_cancelled() => None,
+            Err(_) if !is_final => None,
             Err(fault) => Some(rpc::refusal(&id, &fault)),
         }
     }
@@ -782,6 +812,9 @@ impl Reply {
 
 impl Drop for Reply {
     fn drop(&mut self) {
+        if let Some((once, key)) = self.once.take() {
+            once.end(&key, None);
+        }
         let Some(id) = self.id.take().filter(|_| !self.hub.stop.is_cancelled()) else {
             return;
         };

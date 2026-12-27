@@ -1,12 +1,13 @@
-//! The files on this computer, for clients on other ones. Somebody there wants to choose a folder, or
-//! to see a file that an agent has written about.
+//! The files on this computer, for clients on other ones. Somebody there wants to choose a folder, to
+//! see a file that an agent has written about, or to give one to an agent.
 //!
 //! These aren't for devices that may only watch. Everyone else can do all of this through an agent
 //! anyway, except for what's in [Kedge's own folder](keep_out).
 
 use std::{
+    collections::BinaryHeap,
     fs, io,
-    io::{Read, Seek, SeekFrom},
+    io::{Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     time::SystemTime,
 };
@@ -18,7 +19,14 @@ use ahp_types::{
     },
     errors::ahp_error_codes as ahp,
 };
-use kedge_link::files;
+use base64::{Engine, prelude::BASE64_STANDARD};
+use kedge_link::{
+    extension::{AddFile, AddedFile},
+    files, save,
+    text::is_tricky,
+};
+
+use same_file::is_same_file;
 
 use crate::{content, names, rpc::Fault};
 
@@ -45,29 +53,41 @@ pub fn list(kedge: &Path, params: &ResourceListParams) -> Result<ResourceListRes
             path.display()
         )));
     }
-    let mut entries = Vec::new();
-    for found in fs::read_dir(&path).map_err(fault)?.flatten() {
+    let found = fs::read_dir(&path).map_err(fault)?.flatten();
+    let entries = found.filter_map(|found| {
         // Other names can't be written as text, so nobody could ask for them.
-        let Ok(name) = found.file_name().into_string() else {
-            continue;
-        };
+        let name = found.file_name().into_string().ok()?;
         let is_folder = match found.file_type() {
             // Where the link leads is what counts.
             Ok(kind) if kind.is_symlink() => fs::metadata(found.path()).is_ok_and(|it| it.is_dir()),
             kind => kind.is_ok_and(|it| it.is_dir()),
         };
-        entries.push((!is_folder, name.to_lowercase(), name));
+        Some((!is_folder, name.to_lowercase(), name))
+    });
+    let (first, count) = first_of(entries, MOST_ENTRIES);
+    if count > MOST_ENTRIES {
+        tracing::warn!(path = %path.display(), count, "didn't list everything");
     }
-    entries.sort_unstable();
-    if entries.len() > MOST_ENTRIES {
-        tracing::warn!(path = %path.display(), count = entries.len(), "didn't list everything");
-        entries.truncate(MOST_ENTRIES);
-    }
-    let entries = entries.into_iter();
+    let entries = first.into_iter();
     let entries = entries.map(|(is_file, _, name)| entry(name, !is_file));
     Ok(ResourceListResult {
         entries: entries.collect(),
     })
+}
+
+/// The first ones in order, and how many there are of all. It never needs more memory than for
+/// these, not even with millions.
+fn first_of<T: Ord>(all: impl Iterator<Item = T>, most: usize) -> (Vec<T>, usize) {
+    let mut first = BinaryHeap::new();
+    let mut count = 0;
+    for one in all {
+        count += 1;
+        first.push(one);
+        if first.len() > most {
+            first.pop();
+        }
+    }
+    (first.into_sorted_vec(), count)
 }
 
 fn entry(name: String, is_folder: bool) -> DirectoryEntry {
@@ -133,15 +153,96 @@ pub fn read(kedge: &Path, params: &ResourceReadParams) -> Result<ResourceReadRes
     Ok(content::answer(params, &bytes, info.len(), kind))
 }
 
+/// Answers [`ADD_FILE`](kedge_link::extension::ADD_FILE). `scratch` is the folder for the files of
+/// the session. Blocks.
+pub fn add(scratch: &Path, piece: &AddFile) -> Result<AddedFile, Fault> {
+    let folder = scratch.join("added").join(piece.id.to_string());
+    let path = folder.join(harmless(&piece.name));
+    let fault = |error| Fault::internal(format!("Can't save {}: {error}.", path.display()));
+    let complete = AddedFile {
+        file: Some(files::uri(&path)),
+    };
+    // The answer to the last piece may have got lost.
+    if path.exists() {
+        return Ok(complete);
+    }
+    let data = BASE64_STANDARD.decode(&piece.data);
+    let data = data.map_err(|_| Fault::invalid("`data` isn't Base64."))?;
+    let end = piece.position.checked_add(data.len() as u64);
+    let end = end.filter(|end| *end <= piece.size);
+    let end = end.ok_or_else(|| Fault::invalid("There's more of it than `size` says."))?;
+
+    fs::create_dir_all(&folder).map_err(fault)?;
+    let unfinished = folder.with_extension("part");
+    let mut options = fs::OpenOptions::new();
+    let options = options.create(true).truncate(false).write(true);
+    let mut file = options.open(&unfinished).map_err(fault)?;
+    if file.metadata().map_err(fault)?.len() < piece.position {
+        let message = "Something before this piece is missing.";
+        return Err(Fault::new(ahp::CONFLICT, message));
+    }
+    let written = file.seek(SeekFrom::Start(piece.position));
+    written.and_then(|_| file.write_all(&data)).map_err(fault)?;
+    if end < piece.size {
+        return Ok(AddedFile { file: None });
+    }
+    // The prompt that names it will be on the disk, too.
+    file.sync_all().map_err(fault)?;
+    drop(file);
+    save::rename(&unfinished, &path).map_err(fault)?;
+    Ok(complete)
+}
+
+/// The name of a file on another device, as the name of one here. It can't lead anywhere else, and
+/// every system can open it.
+fn harmless(name: &str) -> String {
+    /// In characters. With four bytes each, no file system takes many more.
+    const LONGEST: usize = 60;
+    let is_fine = |c: char| !is_tricky(c) && !r#"/\:*?"<>|"#.contains(c) && !"\n\t".contains(c);
+    let name: String = name
+        .chars()
+        .map(|c| if is_fine(c) { c } else { '_' })
+        .collect();
+    // Windows would leave out what's at the end.
+    let name = name.trim_end_matches(|c: char| c == '.' || c.is_whitespace());
+    let name = name.trim_start();
+    // The end says what kind of file it is.
+    let count = name.chars().count();
+    let name: String = name.chars().skip(count.saturating_sub(LONGEST)).collect();
+    match name.is_empty() || is_device(&name) {
+        true => format!("file {name}").trim_end().to_owned(),
+        false => name,
+    }
+}
+
+/// Whether Windows would take this for a device, wherever it is.
+fn is_device(name: &str) -> bool {
+    let start = name.split('.').next().unwrap_or_default();
+    let start = start.trim_end().to_ascii_uppercase();
+    let number = start.strip_prefix("COM").or(start.strip_prefix("LPT"));
+    let is_number = |text: &str| matches!(text, "¹" | "²" | "³") || text.parse::<u8>().is_ok();
+    let others = ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"];
+    others.contains(&start.as_str()) || number.is_some_and(is_number)
+}
+
 /// Whoever has read Kedge's keys can pass for this device, also after somebody has locked them out.
 /// Only the files that agents leave for their sessions are fine.
+///
+/// This keeps the keys from ending up on other devices by accident. It's no wall: whoever may do
+/// everything can also ask an agent for them. `path` has to be real, but a folder can have several
+/// real paths, for example if the computer shares it in its network. So this looks whether it's the
+/// same folder, and not whether it has the same name.
 fn keep_out(kedge: &Path, path: &Path) -> Result<(), Fault> {
-    match path.starts_with(kedge) && !path.starts_with(kedge.join("scratch")) {
-        true => Err(Fault::new(
+    let is_kedge = |folder: &&Path| is_same_file(folder, kedge).unwrap_or(false);
+    let Some(folder) = path.ancestors().find(is_kedge) else {
+        return Ok(());
+    };
+    match path.starts_with(folder.join("scratch")) {
+        true => Ok(()),
+        false => Err(Fault::new(
             ahp::PERMISSION_DENIED,
             "Kedge's own files are nobody else's business.",
         )),
-        false => Ok(()),
     }
 }
 
@@ -180,6 +281,59 @@ mod tests {
     }
 
     #[test]
+    fn a_file_from_elsewhere_comes_in_pieces() {
+        let scratch = tempfile::tempdir().unwrap();
+        let id = uuid::Uuid::now_v7();
+        let add = |position: usize, data: &str| {
+            let piece = AddFile {
+                channel: "ahp-session:/a".into(),
+                id,
+                name: "../../a.txt".into(),
+                size: 6,
+                position: position as u64,
+                data: BASE64_STANDARD.encode(data),
+            };
+            let added = add(scratch.path(), &piece);
+            added.map(|it| it.file).map_err(|fault| fault.code)
+        };
+        assert_eq!(add(3, "def"), Err(ahp::CONFLICT));
+        assert_eq!(add(0, "abc"), Ok(None));
+        // The answer to that got lost.
+        assert_eq!(add(0, "abc"), Ok(None));
+        assert!(add(3, "defg").is_err());
+        let file = add(3, "def").unwrap().unwrap();
+        assert_eq!(add(3, "def"), Ok(Some(file.clone())));
+        let path = files::path(&file).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "abcdef");
+        let folder = scratch.path().join("added").join(id.to_string());
+        assert_eq!(path.parent(), Some(&*folder));
+        let left = fs::read_dir(scratch.path().join("added")).unwrap();
+        assert_eq!(left.count(), 1, "only the folder with the file");
+    }
+
+    #[test]
+    fn no_name_from_elsewhere_does_any_harm() {
+        for (name, here) in [
+            ("Größe 1.tar.gz", "Größe 1.tar.gz"),
+            (".env", ".env"),
+            ("com.apple.log", "com.apple.log"),
+            (r"C:\a\b.txt", "C__a_b.txt"),
+            ("a.txt:stream", "a.txt_stream"),
+            ("cod\u{202e}txt.exe", "cod_txt.exe"),
+            (" a. . ", "a"),
+            ("..", "file"),
+            ("", "file"),
+            ("nul", "file nul"),
+            ("Com7.txt", "file Com7.txt"),
+            ("LPT² .log", "file LPT² .log"),
+        ] {
+            assert_eq!(harmless(name), here, "{name:?}");
+        }
+        let long = harmless(&format!("{}.txt", "ä".repeat(500)));
+        assert_eq!((long.chars().count(), long.ends_with("ä.txt")), (60, true));
+    }
+
+    #[test]
     fn a_folder_shows_its_folders_first() {
         let folder = tempfile::tempdir().unwrap();
         for name in ["b", "Zoo", ".hidden"] {
@@ -201,6 +355,8 @@ mod tests {
         let missing = list(&folder.path().join("missing")).unwrap_err();
         assert_eq!(missing.code, ahp::NOT_FOUND);
         assert!(list(&folder.path().join("a.txt")).is_err());
+        let many = [5, 1, 4, 2, 3].into_iter();
+        assert_eq!(first_of(many, 3), (vec![1, 2, 3], 5));
     }
 
     /// Somebody may want to go to another drive.
@@ -265,10 +421,18 @@ mod tests {
             assert_eq!(read(link.join("device-key")), denied);
         }
         #[cfg(windows)]
-        assert_eq!(
-            read(kedge.with_file_name("KEDGE").join("DEVICE-KEY")),
-            denied
-        );
+        {
+            let other_case = kedge.with_file_name("KEDGE").join("DEVICE-KEY");
+            assert_eq!(read(other_case), denied);
+            // Windows shares each drive with administrators, also with those at the computer itself.
+            let shared = kedge.to_str().unwrap().replacen(':', "$", 1);
+            let shared = PathBuf::from(format!(r"\\127.0.0.1\{shared}"));
+            if shared.is_dir() {
+                println!("{} works", shared.display());
+                assert_eq!(read(shared.join("device-key")), denied);
+                assert_eq!(read(shared.join("scratch/1/a")), Ok("text".into()));
+            }
+        }
         let list = list(&kedge, &params(&files::uri(&kedge), json!({})));
         assert_eq!(list.unwrap_err().code, ahp::PERMISSION_DENIED);
     }

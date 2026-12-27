@@ -2,18 +2,26 @@
 //!
 //! What counts is in the memory. A device that loses rights loses them there first, so that not even
 //! a slow disk can keep it in. A device that gets rights only has them once they're saved.
+//!
+//! Whatever a device has asked for before that doesn't give it back what it has lost: requests that
+//! are still waiting look once more whether the [`Asker`] may do this, and no code stays good.
 
 use std::{
     fs, io,
+    net::IpAddr,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    sync::{
+        Arc, Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
-use ahp_types::errors::ahp_error_codes::NOT_FOUND;
+use ahp_types::errors::ahp_error_codes::{NOT_FOUND, PERMISSION_DENIED};
 use kedge_core::time::Timestamp;
 use kedge_link::{
     devices::{DevicesState, Network, PairedDevice, Pairing, PairingCode, Rights},
+    pipe::Traffic,
     remote::{
         address::Address,
         code::Code,
@@ -26,7 +34,10 @@ use kedge_link::{
     text::clean_name,
 };
 use serde::{Deserialize, Serialize};
-use tokio::{runtime::Handle, sync::watch};
+use tokio::{
+    runtime::Handle,
+    sync::{Semaphore, watch},
+};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -38,6 +49,17 @@ const FILE: &str = "devices.json";
 /// How long a code is good. The user only has to go from one device to the other.
 const CODE_LIFETIME: Duration = Duration::from_secs(600);
 
+/// How many requests a device can have under way, over all of its connections. If there are more, they
+/// wait on their way here. Otherwise, one device could keep all threads busy, and nobody could lock
+/// it out.
+const MOST_REQUESTS: usize = 100;
+
+/// Each program on a device needs one. The rest are leftovers of outages.
+const MOST_CONNECTIONS: usize = 64;
+
+/// A device tries to come back at once after it was locked out, unless the line is bad.
+const LONGEST_FAREWELL: Duration = Duration::from_secs(60);
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 struct Saved {
     name: String,
@@ -48,6 +70,8 @@ struct Saved {
     #[serde(default)]
     paired_by: Option<String>,
     #[serde(default)]
+    paired_by_id: Option<DeviceId>,
+    #[serde(default)]
     last_seen: Option<Timestamp>,
     #[serde(default)]
     address: Option<String>,
@@ -57,16 +81,28 @@ struct Known {
     saved: Saved,
     /// Ends all of its connections.
     end: CancellationToken,
-    /// The connections, and since when they're there.
-    connections: Vec<(Uuid, Timestamp)>,
+    connections: Vec<Connection>,
+    /// How many more requests it can have under way.
+    requests: Arc<Semaphore>,
+}
+
+struct Connection {
+    number: Uuid,
+    since: Timestamp,
+    traffic: Traffic,
+    end: CancellationToken,
 }
 
 /// Somebody is pairing a device.
 struct Waiting {
     shown: Pairing,
+    /// What the device proves with the code. Somebody with an older code has another one.
+    code: PublicKey,
     door: Door,
-    paired_by: Option<String>,
-    until: Instant,
+    paired_by: Option<(DeviceId, String)>,
+    /// When the code isn't good any more, on both clocks. One of them may stand still while the
+    /// computer sleeps, and somebody may set the other one.
+    until: (Instant, Timestamp),
     /// The device that has used the code. It may ask again if it hasn't got the answer.
     used_by: Option<PublicKey>,
 }
@@ -75,6 +111,9 @@ struct Waiting {
 struct Inner {
     known: Vec<Known>,
     waiting: Option<Waiting>,
+    /// Until when the host listens, even if there's no device left. Somebody who was just locked out
+    /// comes back, and should hear why it doesn't work any more.
+    farewell: Option<Instant>,
 }
 
 pub struct Devices {
@@ -84,6 +123,8 @@ pub struct Devices {
     /// Held by whoever writes the list, or needs it to stay as it is until it's written. Nobody who
     /// only wants to know something waits for that.
     saving: Mutex<()>,
+    /// Somebody is about to save the list as it will be then.
+    will_save: AtomicBool,
     pub shown: AboutDevices,
     /// Whether there's a device to wait for. If not, the host doesn't listen.
     pub wanted: watch::Sender<bool>,
@@ -103,11 +144,48 @@ pub struct Visit {
     pub rights: Rights,
     /// Fires when the device may not go on like this.
     pub end: CancellationToken,
+    /// One for each request that's under way.
+    pub requests: Arc<Semaphore>,
+}
+
+impl Visit {
+    pub fn device(&self) -> DeviceId {
+        self.key.id()
+    }
+
+    pub fn asker(&self) -> Asker {
+        Asker {
+            end: self.end.clone(),
+            device: Some((self.key.id(), self.name.clone())),
+        }
+    }
 }
 
 impl Drop for Visit {
     fn drop(&mut self) {
         self.devices.clone().leave(self);
+    }
+}
+
+/// Who wants something that takes a while. What counts is what they may do when it happens, and not
+/// when they've asked.
+#[derive(Clone, Default)]
+pub struct Asker {
+    /// Never fires for somebody at this computer.
+    end: CancellationToken,
+    device: Option<(DeviceId, String)>,
+}
+
+impl Asker {
+    /// Look at this with the lock that whoever locks a device out needs as well.
+    fn check(&self) -> Result<(), Fault> {
+        match self.end.is_cancelled() {
+            true => {
+                let message = "This device may not do that any more.";
+                Err(Fault::new(PERMISSION_DENIED, message))
+            }
+            false => Ok(()),
+        }
     }
 }
 
@@ -140,6 +218,7 @@ impl Devices {
             shown: AboutDevices::new(inner.show(Network::default())),
             inner: Mutex::new(inner),
             saving: Mutex::new(()),
+            will_save: AtomicBool::new(false),
             wanted,
             work,
             stop,
@@ -192,19 +271,43 @@ impl Devices {
     /// Saves the list as it is. Blocks.
     fn save(&self) -> Result<(), Fault> {
         let guard = self.saving();
+        self.will_save.store(false, Ordering::Relaxed);
         let list = self.lock().list();
         self.write(&list, &guard)
     }
 
     // Visits.
 
+    /// Where the devices were when they were here last.
+    pub fn addresses(&self) -> Vec<IpAddr> {
+        let inner = self.lock();
+        let addresses = inner
+            .known
+            .iter()
+            .filter_map(|it| it.saved.address.as_ref());
+        addresses.filter_map(|it| it.parse().ok()).collect()
+    }
+
     /// Lets a device in that has proved who it is. `None` if somebody has removed it just now.
-    pub fn admit(self: &Arc<Self>, hub: &Arc<Hub>, key: PublicKey, address: &str) -> Option<Visit> {
+    pub fn admit(
+        self: &Arc<Self>,
+        hub: &Arc<Hub>,
+        key: PublicKey,
+        address: &str,
+        traffic: Traffic,
+    ) -> Option<Visit> {
         let number = Uuid::now_v7();
         let visit = {
             let mut inner = self.lock();
             let known = inner.find(&key.id())?;
-            known.connections.push((number, now()));
+            known.make_room();
+            let end = known.end.child_token();
+            known.connections.push(Connection {
+                number,
+                since: now(),
+                traffic,
+                end: end.clone(),
+            });
             known.saved.last_seen = Some(now());
             known.saved.address = Some(address.to_owned());
             Visit {
@@ -214,7 +317,8 @@ impl Devices {
                 number,
                 name: known.saved.name.clone(),
                 rights: known.saved.rights,
-                end: known.end.child_token(),
+                end,
+                requests: known.requests.clone(),
             }
         };
         self.tell(hub);
@@ -223,24 +327,26 @@ impl Devices {
 
     fn leave(self: Arc<Self>, visit: &Visit) {
         if let Some(known) = self.lock().find(&visit.key.id()) {
-            known.connections.retain(|(it, _)| *it != visit.number);
+            known.connections.retain(|it| it.number != visit.number);
             known.saved.last_seen = Some(now());
         }
         self.tell(&visit.hub);
-        // It's only for information, so it doesn't matter if this doesn't work.
-        let work = self.work.clone();
-        work.spawn_blocking(move || self.save());
+        // It's only for information, so it doesn't matter if this doesn't work. After an outage, many
+        // connections end at once, and one time is enough.
+        if !self.will_save.swap(true, Ordering::Relaxed) {
+            let work = self.work.clone();
+            work.spawn_blocking(move || self.save());
+        }
     }
 
     // Pairing.
 
-    /// Makes a code. The addresses in the result are still missing. `paired_by` is the name of the
-    /// device that asks for it, if it's another one.
+    /// Makes a code. The addresses in the result are still missing.
     pub fn start_pairing(
         &self,
         hub: &Hub,
         rights: Rights,
-        paired_by: Option<String>,
+        asker: Asker,
     ) -> Result<PairingCode, Fault> {
         let failed = |error: io::Error| Fault::internal(format!("Can't make a code: {error}."));
         let code = Code::random().map_err(failed)?;
@@ -249,20 +355,26 @@ impl Devices {
         let door = Door::new(&keys.host, Purpose::Pair, move |key| *key == device);
         let door = door.map_err(failed)?;
         let id = Uuid::now_v7().to_string();
-        let expires_at = names::time(now() + CODE_LIFETIME);
-        let shown = Pairing {
-            id: id.clone(),
-            rights,
-            expires_at: expires_at.clone(),
+        let until = (Instant::now() + CODE_LIFETIME, now() + CODE_LIFETIME);
+        let expires_at = names::time(until.1);
+        let waiting = Waiting {
+            shown: Pairing {
+                id: id.clone(),
+                rights,
+                expires_at: expires_at.clone(),
+                used_by: None,
+            },
+            code: device,
+            door,
+            paired_by: asker.device.clone(),
+            until,
             used_by: None,
         };
-        self.lock().waiting = Some(Waiting {
-            shown,
-            door,
-            paired_by,
-            until: Instant::now() + CODE_LIFETIME,
-            used_by: None,
-        });
+        {
+            let inner = &mut *self.lock();
+            asker.check()?;
+            inner.waiting = Some(waiting);
+        }
         self.tell(hub);
         Ok(PairingCode {
             id,
@@ -278,17 +390,17 @@ impl Devices {
         self.tell(hub);
     }
 
-    /// Forgets a code that's too old. Returns when to look again.
-    pub fn end_old_pairing(&self, hub: &Hub) -> Option<Instant> {
-        let (was_old, next) = {
-            let waiting = &mut self.lock().waiting;
-            let old = waiting.take_if(|waiting| waiting.until <= Instant::now());
-            (old.is_some(), waiting.as_ref().map(|it| it.until))
+    /// Forgets what's over: a code that's too old, or somebody who was locked out a while ago.
+    pub fn look_at_clock(&self, hub: &Hub) {
+        let is_news = {
+            let inner = &mut *self.lock();
+            let code = inner.waiting.take_if(|waiting| !waiting.is_good());
+            let farewell = inner.farewell.take_if(|until| *until <= Instant::now());
+            code.is_some() || farewell.is_some()
         };
-        if was_old {
+        if is_news {
             self.tell(hub);
         }
-        next
     }
 
     /// How to answer a device that wants to be paired. `None` if nobody waits for one.
@@ -298,21 +410,27 @@ impl Devices {
         waiting.map(|waiting| waiting.door.clone())
     }
 
-    /// A device that knows the code says who it is. Blocks.
+    /// A device says who it is. `code` is what it has proved with its code. Meanwhile, there may be
+    /// another code, which is maybe for more than this one. Blocks.
     pub fn introduce(
         &self,
         hub: &Hub,
+        code: PublicKey,
         introduction: &Introduction,
         address: &str,
         addresses: Vec<Address>,
     ) -> Reply {
+        let is_it = |waiting: &&mut Waiting| waiting.is_good() && waiting.code == code;
+        let too_late = || {
+            let problem = "This code isn't good any more. `kedge pair` makes a new one.";
+            Reply::Refused(problem.into())
+        };
         let key = introduction.key;
         let guard = self.saving();
         let (list, new) = {
             let inner = &mut *self.lock();
-            let Some(waiting) = inner.waiting.as_mut().filter(|it| it.is_good()) else {
-                let problem = "This code isn't good any more. `kedge pair` makes a new one.";
-                return Reply::Refused(problem.into());
+            let Some(waiting) = inner.waiting.as_mut().filter(is_it) else {
+                return too_late();
             };
             if *waiting.used_by.get_or_insert(key) != key {
                 let problem = "Another device has already used this code. If you don't know which \
@@ -326,12 +444,14 @@ impl Devices {
                 .collect::<Vec<_>>();
             list.retain(|it| it.key != key);
             let others = list.iter().map(|it| it.name.as_str());
+            let (paired_by_id, paired_by) = waiting.paired_by.clone().unzip();
             let new = Saved {
                 name: free_among(&clean_name(&introduction.name), others),
                 key,
                 rights: waiting.shown.rights,
                 paired_at: now(),
-                paired_by: waiting.paired_by.clone(),
+                paired_by,
+                paired_by_id,
                 last_seen: None,
                 address: Some(address.to_owned()),
             };
@@ -342,14 +462,26 @@ impl Devices {
             return Reply::Refused(fault.message);
         }
         let rights = new.rights;
-        {
+        let left = {
             let inner = &mut *self.lock();
-            // If it was here with other rights, it has to come back.
-            inner.remove(&key.id());
-            inner.add(new, &self.stop);
-            if let Some(waiting) = &mut inner.waiting {
-                waiting.shown.used_by = waiting.used_by.map(|key| key.id());
+            match inner.waiting.as_mut().filter(|it| it.code == code) {
+                Some(waiting) => {
+                    waiting.shown.used_by = Some(key.id());
+                    // If it was here with other rights, it has to come back.
+                    inner.remove(&key.id());
+                    inner.add(new, &self.stop);
+                    None
+                }
+                None => Some(inner.list()),
             }
+        };
+        if let Some(list) = left {
+            // While this was being saved, somebody has taken the code back, or has locked a device
+            // out. So the disk has to say again what it said before.
+            if let Err(fault) = self.write(&list, &guard) {
+                tracing::error!("{}", fault.message);
+            }
+            return too_late();
         }
         drop(guard);
         self.tell(hub);
@@ -364,6 +496,18 @@ impl Devices {
 
     // Changes.
 
+    /// Makes sure that a device can only watch from now on, whatever the disk does. Then
+    /// [`Devices::change`] has to save it.
+    pub fn limit(&self, hub: &Hub, id: &DeviceId) -> Result<(), Fault> {
+        {
+            let inner = &mut *self.lock();
+            inner.set_rights(id, Rights::ViewOnly, &self.stop)?;
+            inner.waiting = None;
+        }
+        self.tell(hub);
+        Ok(())
+    }
+
     /// Blocks.
     pub fn change(
         &self,
@@ -371,16 +515,18 @@ impl Devices {
         id: &DeviceId,
         name: Option<&str>,
         rights: Option<Rights>,
+        asker: &Asker,
     ) -> Result<(), Fault> {
-        // This doesn't wait for anything.
-        if rights == Some(Rights::ViewOnly) {
-            let inner = &mut *self.lock();
-            inner.set_rights(id, Rights::ViewOnly, &self.stop)?;
-            inner.end_code_of(id);
-        }
-        self.tell(hub);
+        // Whoever only takes rights away may do that to themselves, too, and then they've lost them
+        // by now.
+        let is_limit = rights == Some(Rights::ViewOnly) && name.is_none();
+        let check = || if is_limit { Ok(()) } else { asker.check() };
         let guard = self.saving();
-        let mut list = self.lock().list();
+        let mut list = {
+            let inner = self.lock();
+            check()?;
+            inner.list()
+        };
         let name = name.map(clean_name);
         let is_taken = |it: &Saved| {
             let name = name.as_ref().map(|name| name.to_lowercase());
@@ -398,6 +544,8 @@ impl Devices {
         self.write(&list, &guard)?;
         {
             let inner = &mut *self.lock();
+            // If not, whoever has locked the asker out is waiting to save the list as it is.
+            check()?;
             if let Some(rights) = rights {
                 inner.set_rights(id, rights, &self.stop)?;
             }
@@ -410,27 +558,43 @@ impl Devices {
         Ok(())
     }
 
-    /// Locks a device out, whatever the disk does. If it's gone already, that's fine: somebody may
-    /// have asked twice because of a lost connection. Blocks.
-    pub fn remove(&self, hub: &Hub, id: &DeviceId) -> Result<(), Fault> {
+    /// Locks a device out, whatever the disk does. Then somebody has to [save](Devices::save_lockout)
+    /// it. If it's gone already, that's fine.
+    pub fn lock_out(&self, hub: &Hub, id: &DeviceId) {
         {
             let inner = &mut *self.lock();
             if inner.remove(id) {
                 tracing::info!(device = %id, "a device was removed");
             }
-            inner.end_code_of(id);
+            inner.waiting = None;
         }
         self.tell(hub);
+    }
+
+    /// Blocks.
+    pub fn save_lockout(&self) -> Result<(), Fault> {
         self.save().map_err(|fault| {
             let problem = "The device is locked out, but only until the host starts again.";
             Fault::internal(format!("{problem} {}", fault.message))
         })
     }
 }
-
 impl Waiting {
     fn is_good(&self) -> bool {
-        self.until > Instant::now()
+        self.until.0 > Instant::now() && self.until.1 > now()
+    }
+}
+
+impl Known {
+    /// If there are too many connections, the one goes that has been silent for longest. After an
+    /// outage, there's nobody at the other end any more.
+    fn make_room(&mut self) {
+        while self.connections.len() >= MOST_CONNECTIONS {
+            let connections = self.connections.iter().enumerate();
+            let oldest = connections.min_by_key(|(_, it)| it.traffic.arrivals.last());
+            let Some((at, _)) = oldest else { return };
+            self.connections.swap_remove(at).end.cancel();
+        }
     }
 }
 
@@ -448,6 +612,7 @@ impl Inner {
             saved,
             end: stop.child_token(),
             connections: Vec::new(),
+            requests: Arc::new(Semaphore::new(MOST_REQUESTS)),
         });
     }
 
@@ -455,14 +620,11 @@ impl Inner {
     fn remove(&mut self, id: &DeviceId) -> bool {
         let is_it = |known: &mut Known| known.saved.key.id() == *id;
         let removed = self.known.extract_if(.., is_it);
-        removed.map(|known| known.end.cancel()).count() > 0
-    }
-
-    /// A device can use its code again if it hasn't got the answer. But it shouldn't get back what
-    /// somebody has taken from it since.
-    fn end_code_of(&mut self, id: &DeviceId) {
-        let is_its = |waiting: &mut Waiting| waiting.used_by.is_some_and(|key| key.id() == *id);
-        self.waiting.take_if(is_its);
+        let is_gone = removed.map(|known| known.end.cancel()).count() > 0;
+        if is_gone {
+            self.farewell = Some(Instant::now() + LONGEST_FAREWELL);
+        }
+        is_gone
     }
 
     /// If they're others than before, the device has to come back with them.
@@ -482,19 +644,20 @@ impl Inner {
     }
 
     fn wants_visitors(&self) -> bool {
-        !self.known.is_empty() || self.waiting.is_some()
+        !self.known.is_empty() || self.waiting.is_some() || self.farewell.is_some()
     }
 
     fn show(&self, network: Network) -> DevicesState {
         let devices = self.known.iter().map(|known| {
             let saved = &known.saved;
-            let since = known.connections.iter().map(|(_, since)| *since).min();
+            let since = known.connections.iter().map(|it| it.since).min();
             PairedDevice {
                 id: saved.key.id(),
                 name: saved.name.clone(),
                 rights: saved.rights,
                 paired_at: names::time(saved.paired_at),
                 paired_by: saved.paired_by.clone(),
+                paired_by_id: saved.paired_by_id.clone(),
                 connected_since: since.map(names::time),
                 last_seen: saved.last_seen.map(names::time),
                 address: saved.address.clone(),
@@ -541,22 +704,66 @@ mod tests {
             Arc::new(devices.unwrap())
         }
 
+        /// With the code that's good at the moment.
         fn pair(&self, devices: &Devices, name: &str, key: PublicKey) -> Reply {
+            let code = current_code(devices).unwrap_or(key);
+            self.pair_with(devices, code, name, key)
+        }
+
+        fn pair_with(
+            &self,
+            devices: &Devices,
+            code: PublicKey,
+            name: &str,
+            key: PublicKey,
+        ) -> Reply {
             let introduction = Introduction {
                 name: name.into(),
                 key,
             };
-            devices.introduce(&self.hub, &introduction, "10.0.0.2", Vec::new())
+            devices.introduce(&self.hub, code, &introduction, "10.0.0.2", Vec::new())
         }
 
         /// With a code that's just been made.
         fn pair_new(&self, devices: &Devices, name: &str, rights: Rights) -> PublicKey {
             let key = new_key();
-            devices.start_pairing(&self.hub, rights, None).unwrap();
+            self.show_code(devices, rights);
             let reply = self.pair(devices, name, key);
             assert!(matches!(reply, Reply::Welcome { rights: got, .. } if got == rights));
             key
         }
+
+        fn show_code(&self, devices: &Devices, rights: Rights) {
+            let code = devices.start_pairing(&self.hub, rights, Asker::default());
+            code.unwrap();
+        }
+
+        fn visit(&self, devices: &Arc<Devices>, key: PublicKey) -> Option<Visit> {
+            devices.admit(&self.hub, key, "10.0.0.2", Traffic::default())
+        }
+
+        /// Like the connection of a client does it.
+        fn remove(&self, devices: &Devices, key: PublicKey) -> Result<(), Fault> {
+            devices.lock_out(&self.hub, &key.id());
+            devices.save_lockout()
+        }
+
+        fn set(&self, devices: &Devices, key: PublicKey, rights: Rights, asker: &Asker) -> bool {
+            let id = key.id();
+            if rights == Rights::ViewOnly {
+                devices.limit(&self.hub, &id).unwrap();
+            }
+            let changed = devices.change(&self.hub, &id, None, Some(rights), asker);
+            changed.is_ok()
+        }
+    }
+
+    fn current_code(devices: &Devices) -> Option<PublicKey> {
+        devices.lock().waiting.as_ref().map(|it| it.code)
+    }
+
+    fn is_refused(reply: &Reply) -> bool {
+        matches!(reply, Reply::Refused(_))
     }
 
     fn new_key() -> PublicKey {
@@ -575,8 +782,11 @@ mod tests {
             Reply::Refused(_)
         ));
 
-        let paired_by = Some("tower".to_owned());
-        let code = devices.start_pairing(&place.hub, Rights::Full, paired_by);
+        let tower = Asker {
+            device: Some((new_key().id(), "tower".into())),
+            ..Asker::default()
+        };
+        let code = devices.start_pairing(&place.hub, Rights::Full, tower);
         assert!(*devices.wanted.borrow());
         assert!(devices.pairing_door().is_some());
         let first = place.pair(&devices, "laptop", laptop);
@@ -619,7 +829,8 @@ mod tests {
             devices.into_iter().map(|it| it.name).collect::<Vec<_>>()
         };
         assert_eq!(names(), ["laptop\\u{202e}", "LAPTOP\\u{202e}-2"]);
-        let rename = |name| devices.change(&place.hub, &first.id(), Some(name), None);
+        let anybody = Asker::default();
+        let rename = |name| devices.change(&place.hub, &first.id(), Some(name), None, &anybody);
         assert!(rename("laptop\u{202e}-2").is_err());
         rename("  desk ").unwrap();
         assert_eq!(names()[0], "desk");
@@ -630,11 +841,9 @@ mod tests {
         let place = Place::new();
         let devices = place.open();
         let laptop = place.pair_new(&devices, "laptop", Rights::Full);
-        let visit = || devices.admit(&place.hub, laptop, "10.0.0.2");
-        let set = |rights| {
-            let id = laptop.id();
-            devices.change(&place.hub, &id, None, Some(rights)).unwrap();
-        };
+        let visit = || place.visit(&devices, laptop);
+        let anybody = Asker::default();
+        let set = |rights| assert!(place.set(&devices, laptop, rights, &anybody));
 
         let first = visit().unwrap();
         assert!(devices.shown.get().devices[0].connected_since.is_some());
@@ -642,32 +851,144 @@ mod tests {
         assert!(!first.end.is_cancelled(), "that's what it had");
         set(Rights::ViewOnly);
         assert!(first.end.is_cancelled());
-        let again = place.pair(&devices, "laptop", laptop);
-        assert!(
-            matches!(again, Reply::Refused(_)),
-            "its code gives nothing back"
-        );
         drop(first);
         assert!(devices.shown.get().devices[0].connected_since.is_none());
         let second = visit().unwrap();
         assert_eq!(second.rights, Rights::ViewOnly);
         assert_eq!(place.open().shown.get().devices[0].rights, Rights::ViewOnly);
 
-        let phone = place.pair_new(&devices, "phone", Rights::Full);
-        devices.remove(&place.hub, &phone.id()).unwrap();
-        let again = place.pair(&devices, "phone", phone);
-        assert!(
-            matches!(again, Reply::Refused(_)),
-            "it can't come back with its code"
-        );
-        assert!(*devices.wanted.borrow());
-        devices.remove(&place.hub, &laptop.id()).unwrap();
+        place.remove(&devices, laptop).unwrap();
         assert!(second.end.is_cancelled());
         assert!(visit().is_none() && !devices.is_known(&laptop));
+        devices.look_at_clock(&place.hub);
+        assert!(*devices.wanted.borrow(), "it should hear why it's out");
+        devices.lock().farewell = Some(Instant::now());
+        devices.look_at_clock(&place.hub);
         assert!(!*devices.wanted.borrow(), "there's nobody left to wait for");
         assert!(!place.open().is_known(&laptop));
         // For whoever hasn't got the answer.
-        devices.remove(&place.hub, &laptop.id()).unwrap();
+        place.remove(&devices, laptop).unwrap();
+    }
+
+    /// Whoever has lost something doesn't get it back with what they've asked for before.
+    #[test]
+    fn nothing_from_before_a_lockout_counts_after_it() {
+        let place = Place::new();
+        let devices = place.open();
+        let lost = place.pair_new(&devices, "laptop", Rights::Full);
+        for rights in [Some(Rights::ViewOnly), None] {
+            let visit = place.visit(&devices, lost).unwrap();
+            // It has its own code from pairing, and it has asked for another one.
+            let old = current_code(&devices).unwrap();
+            let new = devices.start_pairing(&place.hub, Rights::Full, visit.asker());
+            assert!(new.is_ok());
+            let codes = [old, current_code(&devices).unwrap()];
+            // It has also asked for everything that it could ever need, but the disk is slow.
+            let writing = devices.saving();
+            let asker = visit.asker();
+            thread::scope(|scope| {
+                let widening = scope.spawn(|| {
+                    let id = lost.id();
+                    let full = Some(Rights::Full);
+                    devices.change(&place.hub, &id, None, full, &asker)
+                });
+                thread::sleep(Duration::from_millis(20));
+                match rights {
+                    Some(_) => devices.limit(&place.hub, &lost.id()).unwrap(),
+                    None => devices.lock_out(&place.hub, &lost.id()),
+                }
+                drop(writing);
+                assert!(widening.join().unwrap().is_err());
+            });
+            match rights {
+                Some(_) => assert!(place.set(&devices, lost, Rights::ViewOnly, &visit.asker())),
+                None => devices.save_lockout().unwrap(),
+            }
+            for code in codes {
+                assert!(is_refused(&place.pair_with(&devices, code, "laptop", lost)));
+                assert!(is_refused(&place.pair_with(
+                    &devices,
+                    code,
+                    "new",
+                    new_key()
+                )));
+            }
+            let again = devices.start_pairing(&place.hub, Rights::Full, visit.asker());
+            assert!(again.is_err());
+            for devices in [&devices, &place.open()] {
+                let known = devices.shown.get().devices;
+                assert_eq!(known.first().map(|it| it.rights), rights);
+            }
+            place.show_code(&devices, Rights::Full);
+        }
+    }
+
+    /// The device hasn't got the answer, so it introduces itself again. At that moment, somebody
+    /// locks it out.
+    #[test]
+    fn an_introduction_never_undoes_a_lockout() {
+        let place = Place::new();
+        let devices = place.open();
+        for round in 0..6 {
+            let start = Instant::now();
+            let lost = place.pair_new(&devices, "laptop", Rights::Full);
+            // Most of this is the disk, and it will take about as long once more.
+            let took = start.elapsed();
+            thread::scope(|scope| {
+                scope.spawn(|| place.pair(&devices, "laptop", lost));
+                thread::sleep(took * round / 6);
+                place.remove(&devices, lost).unwrap();
+            });
+            assert!(!devices.is_known(&lost) && !place.open().is_known(&lost));
+        }
+    }
+
+    /// Somebody has a code with which they can only watch, and then another one is made for somebody
+    /// else.
+    #[test]
+    fn a_code_only_gives_what_it_was_made_for() {
+        let place = Place::new();
+        let devices = place.open();
+        place.show_code(&devices, Rights::ViewOnly);
+        let code = current_code(&devices).unwrap();
+        place.show_code(&devices, Rights::Full);
+        let guest = new_key();
+        assert!(is_refused(&place.pair_with(&devices, code, "guest", guest)));
+        assert!(!devices.is_known(&guest));
+        // The other one is still good.
+        assert!(!is_refused(&place.pair(&devices, "laptop", new_key())));
+
+        // While a computer sleeps, not every clock goes on.
+        for clock in [0, 1] {
+            place.show_code(&devices, Rights::Full);
+            if let Some(waiting) = &mut devices.lock().waiting {
+                match clock {
+                    0 => waiting.until.0 = Instant::now(),
+                    _ => waiting.until.1 = now(),
+                }
+            }
+            assert!(is_refused(&place.pair(&devices, "late", new_key())));
+            assert!(devices.pairing_door().is_none());
+        }
+    }
+
+    /// After many outages, all that's left of them are connections without anybody at the other end.
+    #[test]
+    fn a_device_always_gets_in() {
+        let place = Place::new();
+        let devices = place.open();
+        let laptop = place.pair_new(&devices, "laptop", Rights::ViewOnly);
+        let visits: Vec<_> = (0..MOST_CONNECTIONS)
+            .map(|_| place.visit(&devices, laptop).unwrap())
+            .collect();
+        for connection in &devices.lock().known[0].connections[1..] {
+            thread::sleep(Duration::from_millis(1));
+            connection.traffic.arrivals.note();
+        }
+        let one_more = place.visit(&devices, laptop).unwrap();
+        assert!(visits[0].end.is_cancelled());
+        let others = visits[1..].iter().chain([&one_more]);
+        assert!(others.into_iter().all(|it| !it.end.is_cancelled()));
     }
 
     /// Nobody can write the list, because there's a folder in its place.
@@ -679,27 +1000,21 @@ mod tests {
             place.pair_new(&devices, "laptop", Rights::Full),
             place.pair_new(&devices, "phone", Rights::ViewOnly),
         );
-        let visit = devices.admit(&place.hub, laptop, "10.0.0.2").unwrap();
+        let visit = place.visit(&devices, laptop).unwrap();
         fs::remove_file(place.folder.path().join(FILE)).unwrap();
         fs::create_dir_all(place.folder.path().join(FILE).join("full")).unwrap();
 
         // More rights need the disk.
-        devices
-            .start_pairing(&place.hub, Rights::Full, None)
-            .unwrap();
+        place.show_code(&devices, Rights::Full);
         let tablet = new_key();
-        assert!(matches!(
-            place.pair(&devices, "tablet", tablet),
-            Reply::Refused(_)
-        ));
+        assert!(is_refused(&place.pair(&devices, "tablet", tablet)));
         assert!(!devices.is_known(&tablet));
-        let widen = devices.change(&place.hub, &phone.id(), None, Some(Rights::Full));
-        assert!(widen.is_err());
-        let visit_of_phone = devices.admit(&place.hub, phone, "10.0.0.3").unwrap();
+        assert!(!place.set(&devices, phone, Rights::Full, &Asker::default()));
+        let visit_of_phone = place.visit(&devices, phone).unwrap();
         assert_eq!(visit_of_phone.rights, Rights::ViewOnly);
 
         // Fewer rights don't.
-        let removed = devices.remove(&place.hub, &laptop.id()).unwrap_err();
+        let removed = place.remove(&devices, laptop).unwrap_err();
         assert!(
             removed.message.contains("locked out"),
             "{}",
@@ -707,26 +1022,6 @@ mod tests {
         );
         assert!(visit.end.is_cancelled() && !devices.is_known(&laptop));
     }
-
-    #[test]
-    fn a_slow_disk_doesnt_keep_a_device_in() {
-        let place = Place::new();
-        let devices = place.open();
-        let laptop = place.pair_new(&devices, "laptop", Rights::Full);
-        let visit = devices.admit(&place.hub, laptop, "10.0.0.2").unwrap();
-        let writing = devices.saving();
-        thread::scope(|scope| {
-            let removing = scope.spawn(|| devices.remove(&place.hub, &laptop.id()));
-            while !visit.end.is_cancelled() {
-                thread::sleep(Duration::from_millis(1));
-            }
-            assert!(!devices.is_known(&laptop));
-            assert!(!removing.is_finished());
-            drop(writing);
-            removing.join().unwrap().unwrap();
-        });
-    }
-
     #[test]
     fn a_damaged_list_lets_nobody_in() {
         let place = Place::new();

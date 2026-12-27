@@ -7,17 +7,18 @@ use std::{fmt, fs, io, path::Path, sync::Arc};
 
 use aws_lc_rs::{
     digest,
-    signature::{Ed25519KeyPair, KeyPair},
+    signature::{ED25519, Ed25519KeyPair, KeyPair, UnparsedPublicKey},
 };
 use base64::{Engine, prelude::BASE64_STANDARD};
 use rustls::{
+    SignatureScheme,
     crypto::aws_lc_rs::sign::any_eddsa_type,
     pki_types::{CertificateDer, PrivatePkcs8KeyDer, pem::PemObject},
     sign::CertifiedKey,
 };
 use serde::{Deserialize, Serialize};
 
-use super::letters;
+use super::{letters, tls::Binding};
 use crate::save;
 
 /// Where the private key is, in Kedge's folder.
@@ -46,6 +47,37 @@ impl PublicKey {
         let key = der.strip_prefix(&BEFORE_KEY)?;
         key.try_into().ok().map(Self)
     }
+
+    /// Whether this side of the connection really has this key.
+    pub(super) fn is_proved(&self, proof: &Proof, side: Side, binding: &Binding) -> bool {
+        let signature = letters::read(&proof.0).unwrap_or_default();
+        let key = UnparsedPublicKey::new(&ED25519, &self.0);
+        key.verify(&self.statement(side, binding), &signature)
+            .is_ok()
+    }
+
+    /// What a [`Proof`] signs. In a handshake, TLS signs something that starts with 64 spaces, so
+    /// neither can be taken for the other.
+    fn statement(&self, side: Side, binding: &Binding) -> Vec<u8> {
+        let side = match side {
+            Side::Host => "kedge pairing 1, the key of the host: ",
+            Side::Device => "kedge pairing 1, the key of the device: ",
+        };
+        [side.as_bytes(), &self.0, &binding.0].concat()
+    }
+}
+
+/// Everybody can say that a public key is theirs. This shows that it's true: only the one with the
+/// private key can sign what only the two ends of a connection know.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Proof(String);
+
+/// Who has signed a [`Proof`]. So nobody can send one back as their own.
+#[derive(Clone, Copy, Debug)]
+pub enum Side {
+    Host,
+    Device,
 }
 
 impl From<PublicKey> for String {
@@ -150,6 +182,17 @@ impl DeviceKey {
 
     pub fn public(&self) -> PublicKey {
         self.public
+    }
+
+    pub(super) fn prove(&self, side: Side, binding: &Binding) -> io::Result<Proof> {
+        let signer = self
+            .certified
+            .key
+            .choose_scheme(&[SignatureScheme::ED25519]);
+        let signer = signer.ok_or_else(|| io::Error::other("this key can't sign anything"))?;
+        let signature = signer.sign(&self.public.statement(side, binding));
+        let signature = signature.map_err(io::Error::other)?;
+        Ok(Proof(letters::write(&signature)))
     }
 }
 

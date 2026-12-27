@@ -9,10 +9,12 @@
 //! yet are sent again. That's safe, because the host accepts everything with an ID once.
 //!
 //! A network doesn't say that it's gone, and neither does a computer that falls asleep. So the task
-//! notices silence. If the host is on another device, it then looks for a second connection at
-//! once, but it keeps the first one until the second one works: maybe the line is only slow.
+//! notices silence. If the host is on another device, it then begins a [`Rescue`] at once, but it
+//! goes on with the first connection until a second one works: maybe the line is only slow.
 
 mod here;
+mod rescue;
+mod upload;
 
 use std::{
     collections::{BTreeMap, HashSet, VecDeque},
@@ -32,7 +34,9 @@ use ahp_types::{
         SubscribeView,
     },
     common::{ROOT_RESOURCE_URI, Uri},
-    errors::ahp_error_codes::{NOT_FOUND, SESSION_NOT_FOUND, UNSUPPORTED_PROTOCOL_VERSION},
+    errors::ahp_error_codes::{
+        NOT_FOUND, PERMISSION_DENIED, SESSION_NOT_FOUND, UNSUPPORTED_PROTOCOL_VERSION,
+    },
     messages::JsonRpcError,
     notifications::{
         PartialSessionSummary, SessionAddedParams, SessionRemovedParams,
@@ -54,13 +58,14 @@ use tokio::{
 use uuid::Uuid;
 
 pub use self::here::HostProgram;
+use self::rescue::Rescue;
 use crate::{
-    extension::{self, AddressesChanged, Dispatched, Identity, Resume, Welcome},
+    extension::{self, AddressesChanged, Dispatched, Identity, LISTENING, Resume, Welcome},
     pipe::{self, LONGEST_REQUEST, Lines, Stream, Traffic},
     place::Place,
     remote::{
         known::Known,
-        reach::{Search, Way},
+        reach::Way,
         tls::{self, Trouble},
     },
 };
@@ -89,12 +94,19 @@ const LONGEST_TROUBLE: Duration = Duration::from_secs(5);
 /// end, and on a busy computer the next one needs some time.
 const LONGEST_CHANGE: Duration = Duration::from_secs(30);
 
-/// After this long, the user should know that another device isn't there. The search goes on.
+/// After this long, the user should know why another device isn't there. The search goes on.
 const LONGEST_SEARCH: Duration = Duration::from_secs(3);
+
+/// How often the reason may change while nothing else happens.
+const LOOK_AT_REASON: Duration = Duration::from_secs(1);
 
 /// If another device doesn't answer and there's no second connection after this time, the user
 /// should know that, too.
 const LONGEST_DOUBT: Duration = Duration::from_secs(2);
+
+/// Another device gives up if it hears nothing for 90 seconds. While a long message arrives, this one
+/// would have nothing to say, so it says that it's listening.
+const LONGEST_SILENCE: Duration = Duration::from_secs(20);
 
 /// A slow line gets more time to say that it's still there, but not more than this.
 const LONGEST_ANSWER: Duration = Duration::from_secs(10);
@@ -123,6 +135,10 @@ const SHORTEST_PAUSE: Duration = Duration::from_millis(50);
 
 /// Snapshots of long chats can be huge.
 const LONGEST_MESSAGE: usize = 2 * 1024 * 1024 * 1024 - 2;
+
+/// The same for another device, which may have been taken over by somebody. It shouldn't be able to
+/// fill up the memory here.
+const LONGEST_FROM_THERE: usize = 512 * 1024 * 1024;
 
 #[derive(Clone, Debug)]
 pub struct Options {
@@ -296,8 +312,8 @@ impl Client {
             has_answers: false,
             wasted: 0,
             is_lost: false,
-            search: None,
-            hello: FIRST_HELLO,
+            told: None,
+            rescue: None,
         };
         (Self { orders }, received, driver)
     }
@@ -396,10 +412,10 @@ struct Driver {
     wasted: u32,
     /// Whether the user knows that there's no connection, or that it doesn't answer.
     is_lost: bool,
+    /// Why that's so, as far as the user knows.
+    told: Option<String>,
     /// Looks for another device, also while there's a connection that may be dead.
-    search: Option<Search>,
-    /// How long another device may take to say hello.
-    hello: Duration,
+    rescue: Option<Rescue>,
 }
 
 #[derive(Default)]
@@ -426,19 +442,35 @@ struct Open {
 
 struct Connection {
     lines: Lines<ReadHalf<Stream>>,
-    arrivals: Traffic,
+    traffic: Traffic,
     outgoing: Outgoing,
 }
 
 impl Connection {
-    fn new(stream: Stream) -> Self {
-        let arrivals = stream.arrivals();
+    fn new(stream: Stream, longest_message: usize) -> Self {
+        let traffic = stream.traffic();
         let (read, write) = tokio::io::split(stream);
         Self {
-            lines: Lines::new(read, LONGEST_MESSAGE),
-            arrivals,
-            outgoing: Outgoing::new(write),
+            lines: Lines::new(read, longest_message),
+            outgoing: Outgoing::new(write, traffic.clone()),
+            traffic,
         }
+    }
+
+    /// When this side should say that it's still there. `before` is when it has done so.
+    fn silent_until(&self, before: Instant) -> Instant {
+        self.traffic.departures.last().max(before) + LONGEST_SILENCE
+    }
+
+    fn unsubscribe(&self, channel: &str) {
+        let params = json!({ "channel": channel });
+        let message = json!({ "jsonrpc": "2.0", "method": "unsubscribe", "params": params });
+        self.outgoing.send(message.to_string());
+    }
+
+    fn say_listening(&self) {
+        let message = json!({ "jsonrpc": "2.0", "method": LISTENING, "params": {} });
+        self.outgoing.send(message.to_string());
     }
 }
 
@@ -449,26 +481,29 @@ struct Outgoing {
     messages: Option<UnboundedSender<String>>,
     /// How many bytes are still here.
     waiting: Arc<AtomicUsize>,
-    departures: Traffic,
+    traffic: Traffic,
     writer: JoinHandle<()>,
 }
 
 impl Outgoing {
-    fn new(mut to: WriteHalf<Stream>) -> Self {
+    fn new(mut to: WriteHalf<Stream>, traffic: Traffic) -> Self {
         let (messages, mut queue) = unbounded_channel::<String>();
-        let (waiting, departures) = (Arc::<AtomicUsize>::default(), Traffic::default());
+        let waiting = Arc::<AtomicUsize>::default();
         let writer = {
-            let (waiting, departures) = (waiting.clone(), departures.clone());
+            let (waiting, departures) = (waiting.clone(), traffic.departures.clone());
             tokio::spawn(async move {
                 while let Some(message) = queue.recv().await {
                     let moved = |count| {
                         waiting.fetch_sub(count, Ordering::Relaxed);
-                        departures.note();
                     };
                     let message = message.as_bytes();
-                    let written = pipe::write_all(&mut to, message, LONGEST_HELLO, moved).await;
-                    let flushed = timeout(LONGEST_HELLO, to.flush()).await;
-                    if written.is_err() || !matches!(flushed, Ok(Ok(()))) {
+                    let patience = LONGEST_HELLO;
+                    let write = pipe::write_all(&mut to, message, &departures, patience, moved);
+                    if write.await.is_err() {
+                        return;
+                    }
+                    let flush = pipe::while_moving(to.flush(), &departures, patience);
+                    if flush.await.is_err() {
                         return;
                     }
                 }
@@ -478,7 +513,7 @@ impl Outgoing {
         Self {
             messages: Some(messages),
             waiting,
-            departures,
+            traffic,
             writer,
         }
     }
@@ -494,7 +529,8 @@ impl Outgoing {
 
     /// Whether a long message is on its way at the moment. An answer can't come before that's done.
     fn is_moving(&self, within: Duration) -> bool {
-        self.waiting.load(Ordering::Relaxed) > 0 && self.departures.last().elapsed() < within
+        let last = self.traffic.departures.last();
+        self.waiting.load(Ordering::Relaxed) > 0 && last.elapsed() < within
     }
 
     async fn finish(&mut self) {
@@ -516,7 +552,7 @@ enum Served {
     Done,
     Lost,
     /// This one works, and the last one hasn't answered for a while.
-    Better(Stream),
+    Better(Connection),
 }
 
 /// Any message from the host.
@@ -558,27 +594,13 @@ impl Driver {
             match self.serve(&mut current).await {
                 Served::Done => return current.outgoing.finish().await,
                 Served::Lost => {}
-                Served::Better(stream) => {
-                    // The old one may only be slow, so it stays until the new one works.
-                    connection = Some(match self.begin(stream).await {
-                        Ok(better) => {
-                            self.wasted = match self.has_answers {
-                                true => 0,
-                                false => self.wasted + 1,
-                            };
-                            self.has_answers = false;
-                            better
-                        }
-                        Err(_) => current,
-                    });
-                }
+                Served::Better(better) => connection = Some(better),
             }
         }
     }
 
     /// Tries until it works. `None` if nobody needs the client any more.
     async fn get_connected(&mut self) -> Option<Connection> {
-        let mut told = None;
         let mut pause = FIRST_PAUSE;
         let mut short_pause = SHORTEST_PAUSE;
         loop {
@@ -586,11 +608,7 @@ impl Driver {
                 Ok(connection) => return Some(connection),
                 Err(problem) => problem,
             };
-            // Once is enough.
-            if told.as_ref() != Some(&problem.text) {
-                self.tell(Event::NoHost(problem.text.clone()));
-                told = Some(problem.text);
-            }
+            self.tell_no_host(problem.text);
             if self.queue.is_closed() {
                 return None;
             }
@@ -616,8 +634,16 @@ impl Driver {
         let _ = self.events.send(event);
     }
 
+    /// Once is enough.
+    fn tell_no_host(&mut self, problem: String) {
+        if self.told.as_ref() != Some(&problem) {
+            self.tell(Event::NoHost(problem.clone()));
+            self.told = Some(problem);
+        }
+    }
+
     fn tell_connected(&mut self, restarted: bool) {
-        self.is_lost = false;
+        (self.is_lost, self.told) = (false, None);
         if let Some(host) = &self.host {
             let host = Box::new(host.clone());
             self.tell(Event::Connected { host, restarted });
@@ -657,10 +683,11 @@ impl Driver {
 
     async fn serve(&mut self, connection: &mut Connection) -> Served {
         self.asked = None;
-        self.search = None;
+        self.rescue = None;
         let mut doubts_since = Instant::now();
+        let mut listening = Instant::now();
         loop {
-            let last_word = connection.arrivals.last();
+            let last_word = connection.traffic.arrivals.last();
             if last_word != self.last_word.0 {
                 // Later, the computer may have slept, and not every clock counts that.
                 let at = SystemTime::now().checked_sub(last_word.elapsed());
@@ -679,10 +706,12 @@ impl Driver {
                 }
             };
             let is_lost = self.is_lost;
-            let (is_searching, search) = (self.search.is_some(), &mut self.search);
+            let is_far = matches!(self.options.to, Target::There(_));
+            let silent_until = connection.silent_until(listening);
+            let (is_searching, rescue) = (self.rescue.is_some(), &mut self.rescue);
             let another = async {
-                match search {
-                    Some(search) => search.found().await,
+                match rescue {
+                    Some(rescue) => rescue.found().await,
                     None => pending().await,
                 }
             };
@@ -698,7 +727,7 @@ impl Driver {
                 () = look_again => self.ask_for_missing(connection),
                 line = connection.lines.next() => match line {
                     Ok(Some(line)) => {
-                        self.search = None;
+                        self.rescue = None;
                         if is_lost {
                             self.tell_connected(false);
                         }
@@ -717,19 +746,29 @@ impl Driver {
                     tracing::warn!("the host takes nothing any more");
                     break;
                 }
-                stream = another => {
-                    self.search = None;
-                    if connection.arrivals.last() > doubts_since {
+                another = another => match another {
+                    _ if connection.traffic.arrivals.last() > doubts_since => {
                         tracing::info!("the host was only slow");
                         // Another connection would have to begin with everything again.
+                        self.rescue = None;
                         self.asked = Some(Instant::now());
-                        continue;
                     }
-                    tracing::info!("there's a better connection to the host");
-                    return Served::Better(stream);
-                }
+                    Ok(better) => {
+                        tracing::info!("there's a better connection to the host");
+                        self.wasted = match self.has_answers {
+                            true => 0,
+                            false => self.wasted + 1,
+                        };
+                        return Served::Better(self.go_on_with(better));
+                    }
+                    // It's the same host, so this connection is over as well.
+                    Err(problem) if problem.kind == Kind::Clear => break,
+                    Err(problem) => {
+                        tracing::info!(problem.text, "another connection doesn't work either");
+                    }
+                },
                 () = sleep_until(too_quiet.at.into()), if !is_searching => {
-                    let is_news = connection.arrivals.last() > last_word;
+                    let is_news = connection.traffic.arrivals.last() > last_word;
                     let is_busy = connection.outgoing.is_moving(self.longest_answer());
                     match (self.asked, &self.options.to) {
                         _ if is_news => {}
@@ -745,7 +784,7 @@ impl Driver {
                                 waiting = connection.outgoing.waiting.load(Ordering::Relaxed),
                                 "the host doesn't answer, so there may be a better connection"
                             );
-                            self.search = Some(Search::new(way.clone()));
+                            self.rescue = Some(Rescue::new(way.clone(), self.greeting()));
                             doubts_since = Instant::now();
                             if asked.is_none() {
                                 self.ask_for_life(connection);
@@ -756,13 +795,22 @@ impl Driver {
                 }
                 () = sleep_until((doubts_since + LONGEST_DOUBT).into()),
                     if is_searching && !is_lost => {
-                    if connection.arrivals.last() > doubts_since {
+                    if connection.traffic.arrivals.last() > doubts_since {
                         // A part of a long message is a sign of life, too.
-                        self.search = None;
+                        self.rescue = None;
                         self.asked = Some(Instant::now());
                     } else {
                         self.tell_lost();
                     }
+                }
+                () = sleep(LOOK_AT_REASON), if is_searching && is_lost => {
+                    if let Some(problem) = self.rescue.as_ref().and_then(Rescue::problem) {
+                        self.tell_no_host(problem);
+                    }
+                }
+                () = sleep_until(silent_until.into()), if is_far => {
+                    listening = Instant::now();
+                    connection.say_listening();
                 }
             }
         }
@@ -811,12 +859,7 @@ impl Driver {
                         let _ = answer.send(Ok(RawValue::NULL.to_owned()));
                     }
                 }
-                let message = json!({
-                    "jsonrpc": "2.0",
-                    "method": "unsubscribe",
-                    "params": { "channel": channel },
-                });
-                return connection.outgoing.send(message.to_string());
+                return connection.unsubscribe(&channel);
             }
         };
         self.ask(connection, open);
@@ -908,10 +951,11 @@ impl Driver {
     fn hear_state(&mut self, snapshot: Snapshot) {
         let from = u64::try_from(snapshot.from_seq).unwrap_or_default();
         self.seen = self.seen.max(from);
+        // Somebody may have lost interest while it was on its way.
         if let Some(channel) = self.channels.get_mut(&snapshot.resource) {
             channel.from = from;
+            self.tell(Event::State(snapshot));
         }
-        self.tell(Event::State(snapshot));
     }
 
     fn hear_answer(
@@ -963,7 +1007,12 @@ impl Driver {
         let Some(missing) = self.missing.get_mut(&channel) else {
             return;
         };
-        if matches!(error.code, NOT_FOUND | SESSION_NOT_FOUND) {
+        // The last one means that this device may only watch now, and that it doesn't get to see this
+        // any more.
+        if matches!(
+            error.code,
+            NOT_FOUND | SESSION_NOT_FOUND | PERMISSION_DENIED
+        ) {
             self.missing.remove(&channel);
             return self.tell(Event::Gone(channel));
         }
@@ -1009,7 +1058,8 @@ impl Driver {
             return Err(Problem::clear("The host isn't on this computer."));
         };
         let (stream, started) = here::reach(place, host.as_ref()).await?;
-        let connection = self.begin(stream).await?;
+        let found = greet(stream, self.greeting(), LONGEST_HELLO, true).await?;
+        let connection = self.go_on_with(found);
         let host = self.host.as_ref().map(|host| host.identity.process);
         if let Some(mut started) = started
             && started.id() != host
@@ -1024,77 +1074,60 @@ impl Driver {
     /// If this fails, the search may still go on.
     async fn connect_there(&mut self, way: &Way) -> Result<Connection, Problem> {
         let start = Instant::now();
+        let greeting = self.greeting();
+        let new = || Rescue::new(way.clone(), greeting);
+        let rescue = self.rescue.get_or_insert_with(new);
         loop {
-            let search = self.search.get_or_insert_with(|| Search::new(way.clone()));
             let rest = LONGEST_SEARCH.saturating_sub(start.elapsed());
-            let Ok(stream) = timeout(rest, search.found()).await else {
-                return Err(Problem::unclear(search.problem()));
-            };
-            self.search = None;
-            let problem = match self.begin(stream).await {
-                Ok(connection) => return Ok(connection),
-                Err(problem) => problem,
-            };
-            if problem.kind == Kind::Clear || start.elapsed() > LONGEST_SEARCH {
-                return Err(problem);
+            if timeout(rest, rescue.reach()).await.is_err() {
+                let problem = rescue.problem();
+                let problem = problem.unwrap_or_else(|| "Looking for the other device.".into());
+                return Err(Problem::unclear(problem));
             }
-            // It's about to end, and the next one isn't there yet.
-            sleep(Duration::from_millis(100)).await;
+            // From here on, it's only slow.
+            match rescue.hear_hello().await {
+                Ok(found) => return Ok(self.go_on_with(found)),
+                Err(problem) if problem.kind == Kind::Clear => return Err(problem),
+                Err(problem) if start.elapsed() > LONGEST_SEARCH => return Err(problem),
+                Err(_) => {}
+            }
         }
     }
 
-    /// Says hello, and sends again what has no answer yet.
-    async fn begin(&mut self, stream: Stream) -> Result<Connection, Problem> {
-        let mut connection = Connection::new(stream);
-        self.greet(&mut connection).await?;
+    /// From now on, this connection is the one that counts. Whatever has no answer yet is sent again.
+    fn go_on_with(&mut self, found: Found) -> Connection {
+        let Found {
+            connection,
+            hello,
+            channels,
+        } = found;
+        (self.rescue, self.has_answers) = (None, false);
+        // Somebody may have lost interest since the greeting.
+        let is_over = |channel: &&Uri| !self.channels.contains_key(*channel);
+        let over = channels.iter().filter(is_over);
+        over.for_each(|channel| connection.unsubscribe(channel));
+        self.welcome(hello);
         self.open.retain(|_, open| !open.is_ping());
         self.long_message = None;
         let again = self.open.iter().map(|(id, open)| (*id, open.message(*id)));
         for (id, message) in again.collect::<Vec<_>>() {
             self.send(&connection, id, message);
         }
-        Ok(connection)
+        connection
     }
 
-    async fn greet(&mut self, connection: &mut Connection) -> Result<(), Problem> {
-        let (method, params) = self.greeting();
+    fn greeting(&self) -> Greeting {
+        let channels: Vec<Uri> = self.channels.keys().cloned().collect();
+        let (method, params) = self.hello(channels.clone());
         let message = json!({ "jsonrpc": "2.0", "id": 0, "method": method, "params": params });
-        connection.outgoing.send(message.to_string());
-        let silence = "The host doesn't answer.";
-        match &self.options.to {
-            Target::Here { .. } => {
-                if !has_answer(connection, LONGEST_HELLO).await? {
-                    return Err(Problem::clear(silence));
-                }
-            }
-            Target::There(_) => {
-                if !has_answer(connection, self.hello).await? {
-                    self.hello = (self.hello * 2).min(LONGEST_HELLO);
-                    return Err(Problem::unclear(silence));
-                }
-            }
+        Greeting {
+            message: message.to_string(),
+            channels,
         }
-        let line = connection.lines.next().await?;
-        let line = line.ok_or_else(|| Problem::dropped("The host closed the connection."))?;
-        let strange =
-            |error| Problem::clear(format!("The host answered something strange: {error}."));
-        let answer: Message = serde_json::from_slice(line).map_err(strange)?;
-        if let Some(error) = answer.error {
-            return Err(Problem::clear(match error.code {
-                UNSUPPORTED_PROTOCOL_VERSION => OTHER_VERSION.into(),
-                _ => error.message,
-            }));
-        }
-        let hello = answer.result.map_or("{}", RawValue::get);
-        let hello: Hello = serde_json::from_str(hello).map_err(strange)?;
-        self.hello = FIRST_HELLO;
-        self.welcome(hello);
-        Ok(())
     }
 
-    fn greeting(&self) -> (&'static str, Value) {
+    fn hello(&self, subscriptions: Vec<Uri>) -> (&'static str, Value) {
         let channel = ROOT_RESOURCE_URI.to_owned();
-        let subscriptions: Vec<Uri> = self.channels.keys().cloned().collect();
         if self.host.is_none() {
             let params = InitializeParams {
                 channel,
@@ -1182,7 +1215,7 @@ impl Driver {
         if let (Target::There(way), Some(device)) = (&self.options.to, host.device) {
             let way = way.clone();
             spawn_blocking(move || {
-                let news = (&*device.name, host.rights, &device.addresses[..]);
+                let news = (host.rights, &device.addresses[..]);
                 let known = Known::new(&way.folder);
                 if let Err(error) = known.update(&way.device, None, Some(news)) {
                     tracing::warn!(%error, "couldn't change the list of devices");
@@ -1226,19 +1259,77 @@ impl Alarm {
     }
 }
 
+/// The first message over a new connection.
+#[derive(Clone)]
+struct Greeting {
+    message: String,
+    /// What the client wants to follow from then on.
+    channels: Vec<Uri>,
+}
+
+/// A connection over which the host has said hello.
+struct Found {
+    connection: Connection,
+    hello: Hello,
+    /// The same as in the [`Greeting`].
+    channels: Vec<Uri>,
+}
+
+/// Says hello, and waits for the answer. `patience` is for silence: if a long state is on its way,
+/// that may take as long as it needs.
+async fn greet(
+    stream: Stream,
+    greeting: Greeting,
+    patience: Duration,
+    is_here: bool,
+) -> Result<Found, Problem> {
+    let (longest, silence) = match is_here {
+        true => (LONGEST_MESSAGE, Kind::Clear),
+        false => (LONGEST_FROM_THERE, Kind::Unclear),
+    };
+    let mut connection = Connection::new(stream, longest);
+    connection.outgoing.send(greeting.message);
+    if !has_answer(&mut connection, patience).await? {
+        return Err(Problem::new(silence, "The host doesn't answer."));
+    }
+    let line = connection.lines.next().await?;
+    let line = line.ok_or_else(|| Problem::dropped("The host closed the connection."))?;
+    let strange = |error| Problem::clear(format!("The host answered something strange: {error}."));
+    let answer: Message = serde_json::from_slice(line).map_err(strange)?;
+    if let Some(error) = answer.error {
+        return Err(Problem::clear(match error.code {
+            UNSUPPORTED_PROTOCOL_VERSION => OTHER_VERSION.into(),
+            _ => error.message,
+        }));
+    }
+    let hello = answer.result.map_or("{}", RawValue::get);
+    let hello = serde_json::from_str(hello).map_err(strange)?;
+    Ok(Found {
+        connection,
+        hello,
+        channels: greeting.channels,
+    })
+}
+
 /// Waits for a message, for as long as something of it arrives. Returns false if nothing does.
 async fn has_answer(connection: &mut Connection, patience: Duration) -> io::Result<bool> {
     let start = Instant::now();
+    let mut listening = start;
     loop {
-        let last = connection.arrivals.last().max(start);
+        let last = connection.traffic.arrivals.last().max(start);
+        let silent_until = connection.silent_until(listening);
         tokio::select! {
             biased;
             // The end of the connection is something, too.
             there = connection.lines.is_there() => return there.map(|_| true),
             () = sleep_until((last + patience).into()) => {
-                if connection.arrivals.last().max(start) == last {
+                if connection.traffic.arrivals.last().max(start) == last {
                     return Ok(false);
                 }
+            }
+            () = sleep_until(silent_until.into()) => {
+                listening = Instant::now();
+                connection.say_listening();
             }
         }
     }
@@ -1294,8 +1385,9 @@ impl Open {
 const OTHER_VERSION: &str = "This is another version of Kedge, and the two don't understand each \
                              other. Update the older one.";
 
-const NOT_WELCOME: &str = "The other device doesn't let this one in any more. If that's a mistake, \
-                           pair the two again.";
+/// What [`Event::NoHost`] says if the other device has locked this one out.
+pub const NOT_WELCOME: &str = "The other device doesn't let this one in any more. If that's a \
+                               mistake, pair the two again.";
 
 /// Why there's no connection.
 struct Problem {
@@ -1358,82 +1450,145 @@ mod tests {
         },
     };
 
-    /// Hears the next message, and says that everything is fine.
-    async fn answer(connection: &mut (Lines<ReadHalf<Stream>>, WriteHalf<Stream>)) {
-        let line = connection.0.next().await.unwrap();
-        let message: Value = serde_json::from_slice(line.expect("it's still open")).unwrap();
-        if let Some(id) = message.get("id") {
-            let answer = json!({ "jsonrpc": "2.0", "id": id, "result": {} });
-            let answer = format!("{answer}\n");
-            connection.1.write_all(answer.as_bytes()).await.unwrap();
-            connection.1.flush().await.unwrap();
+    /// Another device with a host that only does what a test wants.
+    struct Far {
+        listener: TcpListener,
+        key: DeviceKey,
+        laptop: Way,
+        _folder: tempfile::TempDir,
+    }
+
+    /// How long the client waits for signs of life.
+    const MOMENT: Duration = Duration::from_millis(100);
+
+    impl Far {
+        async fn new() -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let base = tempfile::tempdir().unwrap();
+            let [server, laptop] = ["server", "laptop"].map(|name| base.path().join(name));
+            let load = |folder| {
+                std::fs::create_dir(folder).unwrap();
+                DeviceKey::load(folder).unwrap()
+            };
+            let (key, _) = (load(&server), load(&laptop));
+            let device = Device {
+                name: "server".into(),
+                key: key.public(),
+                rights: Rights::Full,
+                addresses: vec![Address::new("127.0.0.1", port)],
+                last_seen: None,
+            };
+            let device = Known::new(&laptop).add(device).unwrap().id();
+            Self {
+                listener,
+                key,
+                laptop: Way {
+                    folder: laptop,
+                    device,
+                },
+                _folder: base,
+            }
+        }
+
+        fn client(&self) -> (Client, UnboundedReceiver<Event>) {
+            Client::start(Options {
+                to: Target::There(self.laptop.clone()),
+                name: "a test".into(),
+                version: "1".into(),
+                patience: Patience {
+                    silence: MOMENT,
+                    answer: MOMENT,
+                },
+            })
+        }
+
+        async fn accept(&self) -> Line {
+            let (stream, _) = self.listener.accept().await.unwrap();
+            let door = Door::new(&self.key, Purpose::Talk, |_| true).unwrap();
+            let visitor = tls::accept(stream, |_| door).await.unwrap();
+            let (read, write) = tokio::io::split(Stream::new(visitor.stream));
+            Line(Lines::new(read, LONGEST_REQUEST), write)
         }
     }
 
-    /// The first connection takes a while to answer. The second one proves who it is, but then it
-    /// says nothing at all.
-    #[tokio::test]
-    async fn a_second_connection_that_doesnt_work_costs_nothing() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let base = tempfile::tempdir().unwrap();
-        let [server, laptop] = ["server", "laptop"].map(|name| base.path().join(name));
-        let load = |folder| {
-            std::fs::create_dir(folder).unwrap();
-            DeviceKey::load(folder).unwrap()
-        };
-        let (key, _) = (load(&server), load(&laptop));
-        let device = Device {
-            name: "server".into(),
-            key: key.public(),
-            rights: Rights::Full,
-            addresses: vec![Address::new("127.0.0.1", port)],
-            is_renamed: false,
-            last_seen: None,
-        };
-        let device = Known::new(&laptop).add(device).unwrap().id();
-        let moment = Duration::from_millis(100);
-        let (client, _events) = Client::start(Options {
-            to: Target::There(Way {
-                folder: laptop,
-                device,
-            }),
-            name: "a test".into(),
-            version: "1".into(),
-            patience: Patience {
-                silence: moment,
-                answer: moment,
-            },
-        });
-        let accept = async || {
-            let (stream, _) = listener.accept().await.unwrap();
-            let door = Door::new(&key, Purpose::Talk, |_| true).unwrap();
-            let visitor = tls::accept(stream, |_| door).await.unwrap();
-            let (read, write) = tokio::io::split(Stream::new(visitor.stream));
-            (Lines::new(read, LONGEST_REQUEST), write)
-        };
+    struct Line(Lines<ReadHalf<Stream>>, WriteHalf<Stream>);
 
-        let mut first = accept().await;
-        answer(&mut first).await;
-        // The connection only stays as long as somebody has the client.
-        let asking = client.clone();
-        let mut asked = tokio::spawn(async move {
-            let params = json!({ "channel": ROOT_RESOURCE_URI });
-            asking.request::<Value>("listSessions", params).await
-        });
-        let _second = accept().await;
-        // By then, the client doesn't wait for its greeting any more.
-        sleep(FIRST_HELLO + moment * 3).await;
-        let answered = loop {
-            tokio::select! {
-                answered = &mut asked => break answered,
-                () = answer(&mut first) => {}
+    impl Line {
+        /// Hears the next message, and says that everything is fine.
+        async fn answer(&mut self) {
+            let line = self.0.next().await.unwrap();
+            let message: Value = serde_json::from_slice(line.expect("it's still open")).unwrap();
+            if let Some(id) = message.get("id") {
+                let answer = json!({ "jsonrpc": "2.0", "id": id, "result": {} });
+                let answer = format!("{answer}\n");
+                self.1.write_all(answer.as_bytes()).await.unwrap();
+                self.1.flush().await.unwrap();
             }
-        };
-        assert_eq!(answered.unwrap().unwrap(), json!({}));
-        drop(client);
+        }
+
+        async fn answer_until<T>(&mut self, done: impl Future<Output = T>) -> T {
+            let mut done = std::pin::pin!(done);
+            loop {
+                tokio::select! {
+                    done = &mut done => return done,
+                    () = self.answer() => {}
+                }
+            }
+        }
     }
 
+    /// The first connection only takes a while to answer. The second one proves who it is, but then
+    /// it says nothing.
+    #[tokio::test]
+    async fn a_connection_counts_until_another_one_works() {
+        let far = Far::new().await;
+        let (client, _events) = far.client();
+        let mut first = far.accept().await;
+        first.answer().await;
+        let params = json!({ "channel": ROOT_RESOURCE_URI });
+        let ask = || client.request::<Value>("listSessions", &params);
+        let mut asked = Box::pin(ask());
+        let mut second = tokio::select! {
+            second = far.accept() => second,
+            _ = &mut asked => unreachable!("nobody has answered"),
+        };
+        // It doesn't have to wait until the second one gives up.
+        let answered = timeout(FIRST_HELLO / 2, first.answer_until(asked)).await;
+        assert_eq!(answered.unwrap().unwrap(), json!({}));
+
+        // The next time, nothing comes from the first one any more.
+        let mut asked = Box::pin(ask());
+        let mut third = tokio::select! {
+            third = far.accept() => third,
+            _ = &mut asked => unreachable!("nobody has answered"),
+        };
+        assert_eq!(third.answer_until(asked).await.unwrap(), json!({}));
+        assert!(matches!(second.0.next().await, Ok(Some(_))), "its greeting");
+        assert!(!matches!(second.0.next().await, Ok(Some(_))), "it's over");
+    }
+
+    /// The connection is still open, but nobody is there any more. Without a reason, a script would
+    /// wait for ever.
+    #[tokio::test]
+    async fn everyone_learns_why_a_silent_device_isnt_there() {
+        let far = Far::new().await;
+        let (_client, mut events) = far.client();
+        let mut line = far.accept().await;
+        line.answer().await;
+        assert!(matches!(events.recv().await, Some(Event::Connected { .. })));
+        let Far { listener, .. } = far;
+        drop(listener);
+        assert!(matches!(events.recv().await, Some(Event::Lost { .. })));
+        let Some(Event::NoHost(problem)) = events.recv().await else {
+            panic!("no reason");
+        };
+        assert!(problem.starts_with("Can't reach server."), "{problem}");
+
+        // It has only slept.
+        let is_back = async { matches!(events.recv().await, Some(Event::Connected { .. })) };
+        assert!(line.answer_until(is_back).await);
+    }
     #[test]
     fn an_outage_doesnt_look_like_a_slow_line() {
         let usual = Duration::from_secs(1);

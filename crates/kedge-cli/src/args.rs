@@ -274,13 +274,14 @@ pub enum Command {
     },
     /// Let another device work with the sessions here.
     ///
-    /// Without an address, this shows a command with a code. Run that command on the other device,
-    /// and the two know each other from then on.
+    /// Without an address, this shows a command and a code. Run the command on the other device and
+    /// enter the code, and the two know each other from then on.
     Pair {
         /// Where the device is that shows the code.
-        #[arg(requires = "code")]
         address: Option<String>,
-        /// The code that it shows.
+        /// The code that it shows. Better leave it out: then `kedge` asks for it, or a script can
+        /// write it to the standard input. Other users of a computer can often see the arguments of
+        /// every program.
         code: Option<String>,
         /// The other device sees everything here, but it can't change anything.
         #[arg(long, conflicts_with = "address")]

@@ -48,6 +48,10 @@ pub struct PairedDevice {
     /// Which device has allowed it. Missing if that was done on this computer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub paired_by: Option<String>,
+    /// The same, but this doesn't change if the device gets another name. Whoever locks out a lost
+    /// device should also look at those that were let in from there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paired_by_id: Option<DeviceId>,
     /// Since when it's connected. Missing if it isn't.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub connected_since: Option<String>,

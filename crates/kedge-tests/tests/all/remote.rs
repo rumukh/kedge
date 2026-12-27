@@ -11,18 +11,27 @@ use std::{
 use ahp_types::errors::ahp_error_codes::PERMISSION_DENIED;
 use kedge_link::{
     client::{Event, Failure},
-    devices::{CHANGE_DEVICE, DEVICES, PAIR, REMOVE_DEVICE, Rights, STOP_PAIRING},
+    devices::{
+        CHANGE_DEVICE, DEVICES, PAIR, PairingCode, REMOVE_DEVICE, Rights, STOP_PAIRING,
+        StartPairing,
+    },
     extension::{self, HOST, SignIn},
     files,
-    remote::{key::DeviceKey, known::Known, pairing::own_name, reach::knock, tls::Purpose},
+    remote::{
+        key::DeviceKey,
+        known::Known,
+        pairing::{self, own_name},
+        reach::knock,
+    },
 };
 use kedge_tests::script::{Step, call, prompt, say};
 use serde_json::{Value, json};
+use tokio::time::sleep;
 
 use crate::{
     cli::{Done, end, start},
     copilot::Copilot,
-    imports::{ask_an_agent, new_log},
+    imports::{ONLY_WHEN_OPENED, ask_an_agent, new_log},
     pair::{self, Pair, Weather},
     raw::Raw,
     rig::{Follower, Rig, eventually, is_complete, text, turn_started},
@@ -53,11 +62,10 @@ async fn two_commands_pair_two_devices() {
     let mut out = out.map(Result::unwrap);
     let command = out.find(|line| line.trim_start().starts_with("kedge pair "));
     let command = command.unwrap();
-    let words: Vec<&str> = command.split_whitespace().skip(1).collect();
-    let [_, address, code] = words[..] else {
-        panic!("{command}")
-    };
+    let address = command.trim().strip_prefix("kedge pair ").unwrap();
     assert_eq!(address, line.address.to_string());
+    let code = out.find(|line| line.starts_with("  ")).unwrap();
+    let code = code.trim();
 
     // Whoever makes a mistake hears it at once.
     let typo = match code.strip_prefix('A') {
@@ -68,11 +76,17 @@ async fn two_commands_pair_two_devices() {
     assert_eq!(wrong.code, 1, "{wrong:?}");
     assert!(wrong.err.contains("typo"), "{wrong:?}");
 
-    // It doesn't matter how the code is written.
+    // Nobody else at the laptop gets to see the code, and it doesn't matter how it's written.
     let spoken = code.to_lowercase().replace('-', " ");
-    let paired = fine(&mut laptop.kedge(&["pair", address, &spoken]));
+    let mut pairing = laptop.kedge(&["pair", address]);
+    let mut pairing = start(pairing.stdin(Stdio::piped()));
+    writeln!(pairing.stdin.take().unwrap(), "{spoken}").unwrap();
+    let paired = end(pairing);
     let name = own_name();
-    assert!(paired.contains(&format!("Paired with {name}.")), "{paired}");
+    assert!(
+        paired.out.contains(&format!("Paired with {name}.")),
+        "{paired:?}"
+    );
     assert!(showing.wait().unwrap().success());
     assert!(out.any(|line| line.contains("is paired now")));
 
@@ -306,12 +320,13 @@ async fn many_commands_in_a_row_all_get_through() {
 }
 
 /// Everything that somebody can ask a host for, except for what those who only watch may do.
-const FORBIDDEN: [&str; 19] = [
+const FORBIDDEN: [&str; 20] = [
     "createSession",
     "disposeSession",
     "resolveSessionConfig",
     "resourceList",
     "resourceResolve",
+    extension::ADD_FILE,
     extension::DISPATCH,
     extension::FIND_FILES,
     extension::IMPORT,
@@ -390,10 +405,7 @@ async fn a_device_that_only_watches_sees_everything_and_changes_nothing() {
     assert_eq!(devices.unwrap_err().code(), Some(PERMISSION_DENIED));
 
     // The same without an answer, the way other clients of AHP do it.
-    let me = DeviceKey::load(&pair.laptop.place.folder).unwrap();
-    let known = Known::new(&pair.laptop.place.folder).list().unwrap();
-    let stream = knock(&pair.line.address, &me, known[0].key, Purpose::Talk).await;
-    let mut raw = Raw::over(stream.unwrap());
+    let mut raw = Raw::over(pair.knock().await);
     raw.hello(&[&talk.chat]).await;
     let action = json!(turn_started("b", "Do something"));
     let params = json!({ "channel": talk.chat, "clientSeq": 1, "action": action });
@@ -429,6 +441,14 @@ async fn a_lost_device_is_out_at_once() {
     lost.until("the reply", |it| it.chat(&talk).active_turn.clone())
         .await;
 
+    // It follows the list of devices, and it has a code that it could give to anybody.
+    lost.client.subscribe(DEVICES, None).await.unwrap();
+    let code = StartPairing {
+        channel: DEVICES.into(),
+        rights: Rights::Full,
+    };
+    let code: PairingCode = lost.client.request(PAIR, code).await.unwrap();
+
     let laptop = pair.laptop_id();
     let limit = [
         "--on",
@@ -448,6 +468,19 @@ async fn a_lost_device_is_out_at_once() {
     };
     lost.until("fewer rights", is_limited).await;
     assert!(lost.prompt(&talk, "b", "More").await.is_err());
+    // Whatever changes in the list from now on is none of its business.
+    let is_gone = |event: &Event| matches!(event, Event::Gone(channel) if channel == DEVICES);
+    let is_gone = |it: &Follower| it.events.iter().any(is_gone).then_some(());
+    lost.until("no list any more", is_gone).await;
+    let stranger = Rig::new();
+    let addresses = [pair.line.address.clone()];
+    let code = code.code.parse().unwrap();
+    let paired = pairing::pair(&stranger.place.folder, &addresses, &code, "stranger").await;
+    assert!(paired.is_err());
+    lost.list().await;
+    let seen = format!("{:?}", lost.events);
+    let devices = seen.rfind(DEVICES).unwrap();
+    assert!(seen[..devices].ends_with("Gone(\""), "it's the last word");
 
     let revoke = ["--on", "server", "devices", "revoke", laptop.as_str()];
     fine(&mut phone.kedge(&revoke));
@@ -473,6 +506,114 @@ async fn a_lost_device_is_out_at_once() {
     let phone_id = DeviceKey::load(&phone.place.folder).unwrap().public().id();
     fine(&mut phone.kedge(&["--on", "server", "devices", "revoke", phone_id.as_str()]));
     assert_eq!(run(&mut phone.kedge(&["--on", "server", "list"])).code, 1);
+}
+
+/// Each of these requests takes half a minute, because the image may still be imported. Together,
+/// they could keep the whole host busy.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_device_cant_keep_the_host_too_busy_to_lock_it_out() {
+    let copilot = Copilot::new();
+    let server = Rig::with_copilot(copilot.home());
+    server.set(&json!({ ONLY_WHEN_OPENED: false }));
+    let line = pair::only_way_to(&server).await;
+    new_log(&copilot, &server, 1).prompt("Hi");
+    server.start_host();
+    let pair = Pair::between(server, line, Rights::ViewOnly).await;
+    assert_eq!(fine(&mut pair.kedge(&["list"])).lines().count(), 1);
+
+    let mut raw = Raw::over(pair.knock().await);
+    raw.hello(&[]).await;
+    let image = format!("x-kedge-content:/blob/{}", "0".repeat(64));
+    let read = json!({ "channel": "ahp-root://", "uri": image });
+    let read = json!({ "jsonrpc": "2.0", "id": 7, "method": "resourceRead", "params": read });
+    let flood = tokio::spawn(async move {
+        for _ in 0..3_000 {
+            raw.send(&read.to_string()).await;
+        }
+        raw
+    });
+    sleep(Duration::from_millis(500)).await;
+    let start = Instant::now();
+    let laptop = pair.laptop_id();
+    fine(&mut pair.server.kedge(&["devices", "revoke", laptop.as_str()]));
+    let took = start.elapsed();
+    println!("locked out after {took:?}");
+    assert!(took < Duration::from_secs(10), "{took:?}");
+    flood.abort();
+}
+
+/// The answer has got lost, so the request comes again. By then, somebody has changed it back.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_repeated_request_undoes_nothing() {
+    let pair = Pair::with_rights(Rights::ViewOnly).await;
+    let laptop = pair.laptop_id();
+    let rights = || {
+        let list = as_json(&mut pair.server.kedge(&["devices"]));
+        list["canConnect"]["devices"][0]["rights"].clone()
+    };
+    let widen = json!({ "channel": DEVICES, "device": laptop, "rights": "full" });
+    let mut first = Raw::connect(&pair.server).await;
+    first.hello(&[]).await;
+    let answer = first.request(CHANGE_DEVICE, widen.clone()).await;
+    assert!(answer["error"].is_null(), "{answer}");
+    assert_eq!(rights(), "full");
+    let limit = ["devices", "rights", laptop.as_str(), "view-only"];
+    fine(&mut pair.server.kedge(&limit));
+
+    let mut again = Raw::connect(&pair.server).await;
+    again.name.clone_from(&first.name);
+    again.hello(&[]).await;
+    let answer = again.request(CHANGE_DEVICE, widen.clone()).await;
+    assert!(answer["error"].is_null(), "{answer}");
+    assert_eq!(rights(), "viewOnly");
+    // If the user really wants it once more, that's another request.
+    again.request(CHANGE_DEVICE, widen).await;
+    assert_eq!(rights(), "full");
+}
+
+/// The host dies while a device locks itself out. Whatever `kedge` says then has to be true.
+#[tokio::test(flavor = "multi_thread")]
+async fn nobody_hears_that_theyre_out_if_they_arent() {
+    let pair = Pair::new().await;
+    let laptop = pair.laptop_id();
+    // The host waits for this one, so it's always there to say no to the other one.
+    pair::introduce(&pair.server, &pair.line, &Rig::new(), Rights::Full).await;
+    for round in 0..5 {
+        let revoking = start(&mut pair.kedge(&["devices", "revoke", laptop.as_str()]));
+        sleep(Duration::from_millis(70 * round)).await;
+        pair.server.kill_host();
+        pair.server.start_host();
+        let done = end(revoking);
+        let list = fine(&mut pair.server.kedge(&["devices", "--json"]));
+        let is_out = !list.contains(laptop.as_str());
+        println!("round {round}: {}, out: {is_out}", done.code);
+        assert_eq!(done.code == 0, is_out, "{done:?}");
+        if is_out {
+            pair::introduce(&pair.server, &pair.line, &pair.laptop, Rights::Full).await;
+        }
+    }
+}
+
+/// A device that's gone may have let others in, and they're still there.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_guests_of_a_lost_device_are_named() {
+    let pair = Pair::new().await;
+    let code = as_json(&mut pair.kedge(&["pair"]));
+    let open = run(&mut pair.server.kedge(&["devices"]));
+    assert!(open.err.contains("gets full control"), "{open:?}");
+    let guest = Rig::new();
+    let addresses = [pair.line.address.clone()];
+    let code = code["code"].as_str().unwrap().parse().unwrap();
+    let paired = pairing::pair(&guest.place.folder, &addresses, &code, "guest").await;
+    paired.unwrap();
+    let listed = fine(&mut pair.server.kedge(&["devices"]));
+    assert!(listed.contains(", let in by laptop"), "{listed}");
+    let revoked = run(&mut pair.server.kedge(&["devices", "revoke", "laptop"]));
+    assert_eq!(revoked.code, 0, "{revoked:?}");
+    assert!(
+        revoked.err.contains("laptop has let in guest."),
+        "{revoked:?}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -516,7 +657,7 @@ async fn strangers_and_web_pages_get_nothing() {
     // And somebody who pretends to be the server.
     let me = DeviceKey::load(&pair.laptop.place.folder).unwrap();
     let other = DeviceKey::load(&stranger.place.folder).unwrap().public();
-    let other = knock(&pair.line.address, &me, other, Purpose::Talk).await;
+    let other = knock(&pair.line.address, &me, other).await;
     assert!(other.is_err());
     fine(&mut pair.kedge(&["list"]));
 }
@@ -604,6 +745,56 @@ async fn a_long_way_only_takes_longer() {
     pair.line.set(Weather::Fine);
     assert!(is_complete(&client.ask(&talk, "Back at home").await));
     assert_eq!(pair.server.requests().len(), 6);
+}
+
+/// The user drops a file on a prompt. The agent is somewhere else, and so is the host by the time
+/// that all of it has arrived.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_gets_a_file_from_another_device() {
+    let pair = Pair::new().await;
+    let mut client = pair.client().await;
+    let talk = client.new_session(&pair.server).await;
+    let content: Vec<u8> = (0..3_000_000_u32).map(|it| (it % 251) as u8).collect();
+    let here = pair.laptop.project().join("large.bin");
+    std::fs::write(&here, &content).unwrap();
+    pair.line
+        .set(Weather::Slow(Duration::from_millis(10), 3_000_000));
+    let adding = {
+        let (client, session) = (client.client.clone(), talk.session.clone());
+        let here = here.clone();
+        tokio::spawn(async move { client.add_file(&session, &here).await })
+    };
+    for _ in 0..3 {
+        sleep(Duration::from_millis(250)).await;
+        pair.line.cut();
+        // Nobody has to wait for the file.
+        let start = Instant::now();
+        assert!(is_complete(&client.ask(&talk, "Meanwhile").await));
+        assert!(start.elapsed() < Duration::from_secs(5));
+    }
+    pair.server.kill_host();
+    pair.server.start_host();
+    let there = adding.await.unwrap().unwrap();
+    let there = files::path(&there).unwrap();
+    assert!(there.ends_with("large.bin"), "{there:?}");
+    assert_eq!(std::fs::read(&there).unwrap(), content);
+
+    let nothing = pair.laptop.project().join("empty");
+    std::fs::write(&nothing, "").unwrap();
+    let there = client.client.add_file(&talk.session, &nothing).await;
+    let there = files::path(&there.unwrap()).unwrap();
+    assert_eq!(std::fs::read(&there).unwrap(), b"");
+    let folder = pair.laptop.project();
+    for (session, path, problem) in [
+        (&*talk.session, &folder, "it isn't a file"),
+        ("ahp-session:/nobody", &here, "no such session"),
+    ] {
+        let refused = client.client.add_file(session, path).await.unwrap_err();
+        assert!(refused.contains(problem), "{refused}");
+    }
+    // It goes away together with the session.
+    fine(&mut pair.kedge(&["delete", &talk.session]));
+    assert!(!there.exists());
 }
 
 /// Somebody watches a large output over a bad line. Everyone else mustn't notice.

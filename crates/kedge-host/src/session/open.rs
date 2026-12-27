@@ -43,7 +43,7 @@ use kedge_core::{
 };
 use kedge_import::Source;
 use kedge_link::{
-    extension::{self, SessionExtra},
+    extension::{self, AddFile, AddedFile, SessionExtra},
     files,
 };
 use kedge_store::{Session, StoreError};
@@ -420,6 +420,11 @@ impl Open {
         }
         let scratch = self.host.store.scratch(self.id)?;
         Ok(self.scratch.insert(scratch).clone())
+    }
+
+    pub fn add_file(&mut self, piece: &AddFile) -> Result<AddedFile, Fault> {
+        let folder = self.scratch()?;
+        crate::files::add(&folder, piece)
     }
 
     pub fn is_at_rest(&self) -> bool {

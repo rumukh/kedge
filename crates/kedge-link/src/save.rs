@@ -36,19 +36,32 @@ pub fn replace(path: &Path, content: &[u8]) -> io::Result<()> {
         options.write(true).create(true).truncate(true),
         content,
     )?;
+    rename(&new, path).inspect_err(|_| {
+        let _ = fs::remove_file(&new);
+    })?;
+    sync_folder_of(path)
+}
+
+/// Without this, the old file can be back after a power cut. Windows takes care of it by itself.
+fn sync_folder_of(path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    if let Some(folder) = path.parent() {
+        return File::open(folder)?.sync_all();
+    }
+    let _ = path;
+    Ok(())
+}
+
+/// Waits a moment if a virus scanner or a backup is just looking at one of the two. Blocks.
+pub fn rename(from: &Path, to: &Path) -> io::Result<()> {
     let mut tries = 0;
     loop {
-        match fs::rename(&new, path) {
-            // A virus scanner or a backup may be looking at it.
+        match fs::rename(from, to) {
             Err(_) if cfg!(windows) && tries < 50 => {
                 tries += 1;
                 thread::sleep(Duration::from_millis(10));
             }
-            Err(error) => {
-                let _ = fs::remove_file(&new);
-                return Err(error);
-            }
-            Ok(()) => return Ok(()),
+            done => return done,
         }
     }
 }
@@ -70,7 +83,9 @@ pub fn create(path: &Path, content: &[u8]) -> io::Result<bool> {
         Err(_) => Ok(false),
     };
     let _ = fs::remove_file(&new);
-    created
+    let created = created?;
+    sync_folder_of(path)?;
+    Ok(created)
 }
 
 fn write(path: &Path, options: &mut OpenOptions, content: &[u8]) -> io::Result<()> {

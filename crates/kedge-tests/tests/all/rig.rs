@@ -88,14 +88,17 @@ impl Rig {
         rig
     }
 
-    /// What the user has written into `settings.json`. Counts for hosts that start after this.
+    /// Adds this to what the user has written into `settings.json`. Counts for hosts that start after
+    /// this.
     pub fn set(&self, settings: &Value) {
         fs::create_dir_all(&self.place.folder).unwrap();
-        fs::write(
-            self.place.folder.join("settings.json"),
-            settings.to_string(),
-        )
-        .unwrap();
+        let file = self.place.folder.join("settings.json");
+        let before = fs::read(&file).unwrap_or_default();
+        let mut all: Value = serde_json::from_slice(&before).unwrap_or_else(|_| json!({}));
+        for (name, value) in settings.as_object().unwrap() {
+            all[name] = value.clone();
+        }
+        fs::write(file, all.to_string()).unwrap();
     }
 
     pub fn with_host() -> Self {

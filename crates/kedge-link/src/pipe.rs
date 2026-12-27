@@ -8,7 +8,7 @@
 use std::{
     io,
     path::Path,
-    pin::Pin,
+    pin::{Pin, pin},
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -19,7 +19,7 @@ use std::{
 
 use tokio::{
     io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf},
-    time::timeout,
+    time::timeout_at,
 };
 
 /// The longest message that a host takes, in bytes. Prompts can have several images. A client
@@ -54,60 +54,66 @@ pub struct Stream(Counted<Box<dyn Both>>);
 impl Stream {
     /// Anything that carries bytes both ways.
     pub fn new(stream: impl AsyncRead + AsyncWrite + Send + Unpin + 'static) -> Stream {
-        Self::with_arrivals(stream, Traffic::default())
+        Self::with_traffic(stream, Traffic::default())
     }
 
     /// The same if the bytes come in packets, as with TLS. On a slow line, a single one can take
-    /// seconds. So `arrivals` is what [counts](Counted) the bytes below that.
-    pub fn with_arrivals(
+    /// seconds. So `traffic` is what [counts](Counted) the bytes below that.
+    pub fn with_traffic(
         stream: impl AsyncRead + AsyncWrite + Send + Unpin + 'static,
-        arrivals: Traffic,
+        traffic: Traffic,
     ) -> Stream {
         let inner = Box::new(stream);
-        Stream(Counted { inner, arrivals })
+        Stream(Counted { inner, traffic })
     }
 
-    /// When the other side has said something.
-    pub fn arrivals(&self) -> Traffic {
-        self.0.arrivals.clone()
+    pub fn traffic(&self) -> Traffic {
+        self.0.traffic.clone()
     }
 }
 
-/// When bytes have last moved. A long message over a slow line takes a while, and that doesn't mean
-/// that nobody is there.
-#[derive(Clone, Debug)]
-pub struct Traffic(Arc<(Instant, AtomicU64)>);
+/// When bytes have last moved through a connection. A long message over a slow line takes a while,
+/// and that doesn't mean that nobody is there.
+#[derive(Clone, Debug, Default)]
+pub struct Traffic {
+    pub arrivals: Moment,
+    /// What has left this program. The system still keeps some of it for a while.
+    pub departures: Moment,
+}
 
-impl Default for Traffic {
+/// If nothing has happened yet, it's when this was made.
+#[derive(Clone, Debug)]
+pub struct Moment(Arc<(Instant, AtomicU64)>);
+
+impl Default for Moment {
     fn default() -> Self {
         Self(Arc::new((Instant::now(), AtomicU64::new(0))))
     }
 }
 
-impl Traffic {
+impl Moment {
     pub fn note(&self) {
         let (start, last) = &*self.0;
         let millis = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
         last.store(millis, Ordering::Relaxed);
     }
 
-    /// If nothing has moved yet, it's the start of the connection.
     pub fn last(&self) -> Instant {
         let (start, last) = &*self.0;
         *start + Duration::from_millis(last.load(Ordering::Relaxed))
     }
 }
 
-/// Notes when something arrives through what's inside.
+/// Notes when something moves through what's inside.
 pub struct Counted<S> {
     pub inner: S,
-    pub arrivals: Traffic,
+    pub traffic: Traffic,
 }
 
 impl<S> Counted<S> {
     pub fn new(inner: S) -> Self {
-        let arrivals = Traffic::default();
-        Self { inner, arrivals }
+        let traffic = Traffic::default();
+        Self { inner, traffic }
     }
 }
 
@@ -120,7 +126,7 @@ impl<S: AsyncRead + Unpin> AsyncRead for Counted<S> {
         let before = buffer.filled().len();
         let read = Pin::new(&mut self.inner).poll_read(cx, buffer);
         if buffer.filled().len() > before {
-            self.arrivals.note();
+            self.traffic.arrivals.note();
         }
         read
     }
@@ -132,7 +138,11 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Counted<S> {
         cx: &mut task::Context<'_>,
         bytes: &[u8],
     ) -> task::Poll<io::Result<usize>> {
-        Pin::new(&mut self.inner).poll_write(cx, bytes)
+        let written = Pin::new(&mut self.inner).poll_write(cx, bytes);
+        if matches!(written, task::Poll::Ready(Ok(1..))) {
+            self.traffic.departures.note();
+        }
+        written
     }
 
     fn poll_flush(
@@ -150,22 +160,40 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Counted<S> {
     }
 }
 
-/// How much goes out in one piece, in bytes. Even a very slow line takes that within seconds.
+/// How much goes out in one piece, in bytes.
 const PIECE: usize = 16 * 1024;
 
-/// Writes a message, however long it takes. It only fails if nothing moves for `patience`. `moved`
-/// gets to know about each piece.
+/// Waits until this has written something, however long that takes. It only fails if nothing leaves
+/// for `patience`. On a very slow line, even a small buffer can take a minute.
+pub async fn while_moving<T>(
+    write: impl Future<Output = io::Result<T>>,
+    departures: &Moment,
+    patience: Duration,
+) -> io::Result<T> {
+    let mut write = pin!(write);
+    let mut last = Instant::now();
+    loop {
+        if let Ok(done) = timeout_at((last + patience).into(), &mut write).await {
+            return done;
+        }
+        if departures.last() <= last {
+            let problem = "the other side takes nothing";
+            return Err(io::Error::new(io::ErrorKind::TimedOut, problem));
+        }
+        last = departures.last();
+    }
+}
+
+/// Writes a message like [`while_moving`]. `moved` gets to know about each piece.
 pub async fn write_all(
     to: &mut (impl AsyncWrite + Unpin),
     message: &[u8],
+    departures: &Moment,
     patience: Duration,
     mut moved: impl FnMut(usize),
 ) -> io::Result<()> {
-    let stuck = |_| io::Error::new(io::ErrorKind::TimedOut, "the other side takes nothing");
     for piece in message.chunks(PIECE) {
-        timeout(patience, to.write_all(piece))
-            .await
-            .map_err(stuck)??;
+        while_moving(to.write_all(piece), departures, patience).await?;
         moved(piece.len());
     }
     Ok(())
@@ -510,6 +538,32 @@ mod tests {
     use tokio::io::AsyncWriteExt;
 
     use super::*;
+
+    /// Even one piece can take longer than anybody's patience.
+    #[tokio::test]
+    async fn a_very_slow_line_only_takes_longer() {
+        let (near, mut far) = tokio::io::duplex(8);
+        let mut near = Counted::new(near);
+        let departures = near.traffic.departures.clone();
+        let patience = Duration::from_millis(400);
+        let slow = tokio::spawn(async move {
+            let mut bytes = [0; 8];
+            for _ in 0..10 {
+                tokio::time::sleep(patience / 4).await;
+                far.read_exact(&mut bytes).await.unwrap();
+            }
+            far
+        });
+        let start = Instant::now();
+        let written = write_all(&mut near, &[1; 80], &departures, patience, |_| {});
+        written.await.unwrap();
+        assert!(start.elapsed() > patience);
+
+        // Now nobody reads any more.
+        let _far = slow.await.unwrap();
+        let written = write_all(&mut near, &[1; 80], &departures, patience, |_| {});
+        assert_eq!(written.await.unwrap_err().kind(), io::ErrorKind::TimedOut);
+    }
 
     #[tokio::test]
     async fn messages_of_any_size_get_through_both_ways() {

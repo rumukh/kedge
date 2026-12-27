@@ -2,6 +2,7 @@
 
 use std::{
     env,
+    ffi::OsString,
     fs::{self, TryLockError},
     io,
     path::{Path, PathBuf},
@@ -29,10 +30,15 @@ pub struct Place {
 impl Place {
     /// The usual folder of the current user, unless `KEDGE_FOLDER` or `KEDGE_PIPE` say otherwise.
     pub fn from_env() -> io::Result<Place> {
-        let set = |name| env::var_os(name).filter(|value| !value.is_empty());
+        Self::from_variables(|name| env::var_os(name))
+    }
+
+    /// Where a program looks that gets these variables.
+    pub fn from_variables(get: impl Fn(&str) -> Option<OsString>) -> io::Result<Place> {
+        let set = |name: &str| get(name).filter(|value| !value.is_empty());
         let folder = match set("KEDGE_FOLDER") {
             Some(folder) => folder.into(),
-            None => usual_folder().ok_or_else(|| {
+            None => usual_folder(set).ok_or_else(|| {
                 io::Error::other(
                     "There's no home folder for Kedge's data. Set KEDGE_FOLDER to a folder.",
                 )
@@ -151,16 +157,17 @@ fn is_administrator() -> bool {
     false
 }
 
-fn usual_folder() -> Option<PathBuf> {
+fn usual_folder(set: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
+    let home = || set("HOME").map(PathBuf::from).or_else(env::home_dir);
     if cfg!(windows) {
-        Some(PathBuf::from(env::var_os("LOCALAPPDATA")?).join("Kedge"))
+        Some(PathBuf::from(set("LOCALAPPDATA")?).join("Kedge"))
     } else if cfg!(target_os = "macos") {
-        Some(env::home_dir()?.join("Library/Application Support/Kedge"))
+        Some(home()?.join("Library/Application Support/Kedge"))
     } else {
-        let data = match env::var_os("XDG_DATA_HOME").map(PathBuf::from) {
+        let data = match set("XDG_DATA_HOME").map(PathBuf::from) {
             // The specification says to ignore relative paths.
             Some(data) if data.is_absolute() => data,
-            _ => env::home_dir()?.join(".local/share"),
+            _ => home()?.join(".local/share"),
         };
         Some(data.join("kedge"))
     }

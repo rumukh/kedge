@@ -52,8 +52,8 @@ async fn run(arguments: Arguments) -> Result<u8> {
         view_only,
     }) = &arguments.command
     {
-        if let (Some(address), Some(code)) = (address, code) {
-            return devices::use_code(address, code, arguments.json).await;
+        if let Some(address) = address {
+            return devices::use_code(address, code.as_deref(), arguments.json).await;
         }
         let mut link = Link::connect(arguments.on.as_deref()).await?;
         // There, Ctrl+C takes the code back.

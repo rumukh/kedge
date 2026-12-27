@@ -38,6 +38,7 @@ use crate::{
     hub::Hub,
     imports::Imports,
     models, network,
+    once::Once,
     rpc::Fault,
     session::Job,
     sessions::Sessions,
@@ -63,6 +64,7 @@ pub struct Host {
     pub remembered: Remembered,
     /// The other devices that may connect.
     pub devices: Arc<Devices>,
+    pub once: Arc<Once>,
     pub finder: Finder,
     pub root: Root,
     pub about: About,
@@ -149,6 +151,7 @@ impl Host {
             imports,
             remembered,
             devices: devices.into(),
+            once: Arc::default(),
             finder: Finder::default(),
             models: parts.models,
             tools: Tools::new(parts.tools),

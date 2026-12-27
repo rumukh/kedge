@@ -493,6 +493,7 @@ impl Job {
             Self::UseModel(_, reply) | Self::MoveTo(_, reply) => {
                 Answer::Reply(reply).send(hub, Err(fault.clone()));
             }
+            Self::AddFile(_, reply) => reply.send(Err::<(), _>(fault.clone())),
             // It finds out by itself.
             Self::Then(work) => work(),
             _ => {}

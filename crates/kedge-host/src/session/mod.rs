@@ -30,7 +30,10 @@ use kedge_core::{
     agent::Input,
     id::{ExecutionId, SessionId},
 };
-use kedge_link::{extension::Dispatched, files};
+use kedge_link::{
+    extension::{AddFile, Dispatched},
+    files,
+};
 use kedge_store::{NewSession, StoreError};
 use serde_json::Value;
 use tokio::sync::oneshot;
@@ -93,6 +96,8 @@ pub enum Job {
     UseModel(ModelSelection, Reply),
     /// From now on, the agent works in this folder.
     MoveTo(PathBuf, Reply),
+    /// A file for the agent.
+    AddFile(AddFile, Reply),
     /// Something that needs all of the session on the disk. It mustn't block.
     Then(Box<dyn FnOnce() + Send>),
     /// A client that took part in the session has gone.
@@ -131,6 +136,7 @@ impl Job {
                 | Self::Act { .. }
                 | Self::UseModel(..)
                 | Self::MoveTo(..)
+                | Self::AddFile(..)
                 | Self::Then(_)
         )
     }
@@ -455,6 +461,9 @@ impl Actor {
                     Err(fault) => Err(fault.into()),
                 };
                 self.answer(Answer::Reply(reply), done);
+            }
+            Job::AddFile(piece, reply) => {
+                reply.send(self.open().and_then(|open| open.add_file(&piece)));
             }
             Job::Then(work) => work(),
             Job::Outdated => {

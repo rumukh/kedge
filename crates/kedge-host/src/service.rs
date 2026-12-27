@@ -8,6 +8,7 @@
 use std::{
     env,
     ffi::{OsStr, OsString},
+    fs::File,
     io::{self, Write},
     os::unix::{ffi::OsStrExt, process::CommandExt},
     path::{Path, PathBuf},
@@ -74,7 +75,16 @@ pub fn run() -> ExitCode {
         Ok((program, place, runtime.map_err(|error| error.to_string())?))
     };
     match prepared() {
-        Ok((program, place, runtime)) => runtime.block_on(supervise(&program, &place)),
+        Ok((program, place, runtime)) => {
+            let ended = runtime.block_on(supervise(&program, place));
+            ended.map_or_else(
+                |problem| {
+                    say(&problem);
+                    ExitCode::FAILURE
+                },
+                |()| ExitCode::SUCCESS,
+            )
+        }
         Err(problem) => {
             say(&problem);
             ExitCode::FAILURE
@@ -87,14 +97,14 @@ fn say(text: &str) {
     let _ = writeln!(io::stderr(), "{text}");
 }
 
-async fn supervise(program: &Path, place: &Place) -> ExitCode {
+/// Returns when the system wants this to end. The error is for the log.
+async fn supervise(program: &Path, mut place: Place) -> Result<(), String> {
     let signals = (
         signal(SignalKind::terminate()),
         signal(SignalKind::interrupt()),
     );
     let (Ok(mut terminate), Ok(mut interrupt)) = signals else {
-        say("Can't wait for the end of the service.");
-        return ExitCode::FAILURE;
+        return Err("Can't wait for the end of the service.".into());
     };
     let mut wanted_by_system = async || {
         tokio::select! {
@@ -103,50 +113,45 @@ async fn supervise(program: &Path, place: &Place) -> ExitCode {
         }
     };
     // From here on, clients leave it to this one to start hosts.
-    let _service = match place.become_service() {
-        Ok(Some(service)) => service,
-        Ok(None) => {
-            say("There's a service for this folder already.");
-            return ExitCode::FAILURE;
-        }
-        Err(error) => {
-            say(&format!(
-                "Can't write to {}: {error}.",
-                place.folder.display()
-            ));
-            return ExitCode::FAILURE;
-        }
-    };
+    let mut service = become_service(&place)?;
     let variables = tokio::select! {
         variables = variables(program) => variables,
-        () = wanted_by_system() => return ExitCode::SUCCESS,
+        () = wanted_by_system() => return Ok(()),
     };
+    // The shell may say something else about where the user keeps their data. Then that's where the
+    // host will be, and where clients look for it.
+    let get = |wanted: &str| {
+        let mut variables = variables.iter();
+        let found = variables.find(|(name, _)| name == wanted);
+        found.map(|(_, value)| value.clone())
+    };
+    let real = Place::from_variables(get).map_err(|error| error.to_string())?;
+    if real != place {
+        real.check()?;
+        service = become_service(&real)?;
+        place = real;
+    }
     let mut pause = Duration::ZERO;
     loop {
         let start = Instant::now();
         let mut host = Command::new(program);
         host.env_clear().envs(variables.iter().cloned());
         host.stdin(Stdio::null());
-        let mut host = match host.spawn() {
-            Ok(host) => host,
-            Err(error) => {
-                say(&format!("Can't start {}: {error}.", program.display()));
-                return ExitCode::FAILURE;
-            }
-        };
+        let cant_start = |error| format!("Can't start {}: {error}.", program.display());
+        let mut host = host.spawn().map_err(cant_start)?;
         let end = tokio::select! {
             end = host.wait() => end,
             () = wanted_by_system() => {
                 end_politely(host.id());
                 let _ = host.wait().await;
-                return ExitCode::SUCCESS;
+                return Ok(());
             }
         };
         let code = end.as_ref().ok().and_then(|end| end.code());
         let rest = async {
             if code == Some(IN_USE) {
                 say("Another host is running. This one waits until it ends.");
-                wait_until_unused(place).await;
+                wait_until_unused(&place).await;
                 return;
             }
             match end {
@@ -165,14 +170,22 @@ async fn supervise(program: &Path, place: &Place) -> ExitCode {
             // Somebody has wanted this, maybe because of a new version or other settings of the
             // shell. So everything starts anew, including this program.
             let error = std::process::Command::new(program).arg("--service").exec();
-            say(&format!("Can't start {}: {error}.", program.display()));
-            return ExitCode::FAILURE;
+            drop(service);
+            return Err(cant_start(error));
         }
         tokio::select! {
             () = rest => {}
-            () = wanted_by_system() => return ExitCode::SUCCESS,
+            () = wanted_by_system() => return Ok(()),
         }
     }
+}
+
+/// It counts for as long as the file is open.
+fn become_service(place: &Place) -> Result<File, String> {
+    let folder = place.folder.display();
+    let service = place.become_service();
+    let service = service.map_err(|error| format!("Can't write to {folder}: {error}."))?;
+    service.ok_or_else(|| format!("There's a service for {folder} already."))
 }
 
 fn end_politely(process: Option<u32>) {

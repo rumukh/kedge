@@ -9,7 +9,7 @@ Do all of this as the user whose projects the agents should work on, not as root
 There are no packages yet, so the server builds Kedge itself. That needs about 4 GB of disk space and 2 GB of memory. On Debian and Ubuntu:
 
 ```sh
-sudo apt install build-essential curl git
+sudo apt update && sudo apt install -y build-essential curl git
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
 . ~/.cargo/env
 

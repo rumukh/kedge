@@ -86,13 +86,8 @@ async fn install(json: bool) -> Result<()> {
     line(&format!("The host is a service now, version {version}."));
     match lingers {
         Ok(()) => note("It starts with the computer, also if nobody logs in."),
-        Err(problem) => {
-            let name = env::var("USER").unwrap_or_else(|_| "NAME".into());
-            note(&format!(
-                "! It only runs while you're logged in. {problem} `sudo loginctl enable-linger \
-                 {name}` changes that."
-            ));
-        }
+        // Most systems only allow it with `sudo`, so the reason doesn't help anybody.
+        Err(_) => note(&format!("! {}", only_while_logged_in())),
     }
     if was_running {
         note(
@@ -151,9 +146,7 @@ async fn status(json: bool) -> Result<()> {
     });
     match lingers {
         true => line("It starts with the computer, also if nobody logs in."),
-        false => {
-            line("It only runs while you're logged in. `sudo loginctl enable-linger` changes that.")
-        }
+        false => line(&only_while_logged_in()),
     }
     if !runs {
         note(&format!("`journalctl --user -u {UNIT}` says why."));
@@ -254,9 +247,20 @@ async fn linger() -> Result<()> {
 }
 
 async fn lingers() -> bool {
-    let user = env::var("USER").or_else(|_| env::var("LOGNAME"));
-    let user = user.unwrap_or_default();
+    let user = user().unwrap_or_default();
     Path::new("/var/lib/systemd/linger").join(user).is_file()
+}
+
+fn user() -> Option<String> {
+    let name = env::var("USER").or_else(|_| env::var("LOGNAME"));
+    name.ok().filter(|name| !name.is_empty())
+}
+
+fn only_while_logged_in() -> String {
+    let name = user().unwrap_or_else(|| "NAME".into());
+    format!(
+        "It only runs while you're logged in. `sudo loginctl enable-linger {name}` changes that."
+    )
 }
 
 #[cfg(test)]

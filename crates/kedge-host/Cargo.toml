@@ -24,6 +24,7 @@ kedge-link.workspace = true
 kedge-models.workspace = true
 kedge-store.workspace = true
 kedge-tools.workspace = true
+same-file.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 socket2.workspace = true

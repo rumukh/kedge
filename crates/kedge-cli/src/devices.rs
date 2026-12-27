@@ -2,6 +2,7 @@
 
 use std::{
     env,
+    io::{self, Write},
     time::{Duration, SystemTime},
 };
 
@@ -23,18 +24,24 @@ use kedge_link::{
     },
 };
 use serde_json::{Value, json};
-use tokio::{signal::ctrl_c, task::JoinSet, time::timeout};
+use tokio::{
+    signal::ctrl_c,
+    task::{JoinSet, spawn_blocking},
+    time::timeout,
+};
 
 use crate::{
     args::{DeviceRights, DevicesChange},
     link::{self, Link, Result},
     once::{DONE, INTERRUPTED, line, print_json},
-    screen::note,
+    screen::{has_user, note},
     work::{ago, clock, only_for_users},
 };
 
 /// Whoever wants to know which devices are there doesn't want to wait for those that aren't.
 const LONGEST_LOOK: Duration = Duration::from_secs(5);
+
+const LOST_DEVICE: &str = "https://github.com/rumukh/kedge/blob/main/docs/server.md#a-lost-device";
 
 // Pairing.
 
@@ -59,7 +66,7 @@ pub async fn show_code(link: &mut Link, view_only: bool, json: bool) -> Result<u
         print_json(&code);
         return Ok(DONE);
     }
-    explain(link, &code, rights);
+    explain(link, &code, rights)?;
 
     tokio::select! {
         biased;
@@ -95,17 +102,25 @@ fn put_first(addresses: &mut [String], ssh: Option<String>) {
     }
 }
 
-fn explain(link: &Link, code: &PairingCode, rights: Rights) {
+fn explain(link: &Link, shown: &PairingCode, rights: Rights) -> Result<()> {
+    // It can come from another device, and the user is going to copy it into a shell. So it has to be
+    // what it should be.
+    let code: Code = shown.code.parse()?;
+    let addresses = shown.addresses.iter().map(|it| it.parse());
+    let addresses = addresses.collect::<Result<Vec<Address>>>()?;
+    let addresses: Vec<String> = addresses.iter().map(Address::to_string).collect();
     let (here, everything) = match link.there() {
         Some(name) => (format!("on {name}"), "everything"),
         None => ("here".into(), "everything that you can do"),
     };
-    let (best, others) = match &code.addresses[..] {
+    let (best, others) = match &addresses[..] {
         [best, others @ ..] => (best.as_str(), others),
         [] => ("ADDRESS", &[][..]),
     };
     line("Run this on the other device:\n");
-    line(&format!("  kedge pair {best} {}\n", code.code));
+    line(&format!("  kedge pair {best}\n"));
+    line("It asks for this code:\n");
+    line(&format!("  {code}\n"));
     note(&match rights {
         Rights::Full => format!("After that, it can do {everything} {here}."),
         Rights::ViewOnly => format!("After that, it sees everything {here}, but can't change it."),
@@ -116,8 +131,9 @@ fn explain(link: &Link, code: &PairingCode, rights: Rights) {
     }
     note(&format!(
         "The code is for one device, and it's good until {}. Ctrl+C takes it back.",
-        at(&code.expires_at)
+        at(&shown.expires_at)
     ));
+    Ok(())
 }
 
 /// The time of the host, the way the clock here shows it.
@@ -142,10 +158,13 @@ async fn user_of(link: &mut Link, code: &str) -> Result<PairedDevice> {
 }
 
 /// Uses a code that another device shows.
-pub async fn use_code(address: &str, code: &str, json: bool) -> Result<u8> {
+pub async fn use_code(address: &str, code: Option<&str>, json: bool) -> Result<u8> {
     only_for_users()?;
     let address: Address = address.parse()?;
-    let code: Code = code.parse()?;
+    let code: Code = match code {
+        Some(code) => code.parse()?,
+        None => ask_for_code().await?,
+    };
     let place = Place::from_env().map_err(|error| error.to_string())?;
     let device = pair(&place.folder, &[address], &code, &own_name()).await?;
     let link = Link::connect(Some(device.id().as_str())).await;
@@ -170,6 +189,28 @@ pub async fn use_code(address: &str, code: &str, json: bool) -> Result<u8> {
         "`{program} list` shows its sessions, and `{program}` opens the latest one."
     ));
     Ok(DONE)
+}
+
+/// A script writes the code to the standard input.
+async fn ask_for_code() -> Result<Code> {
+    let read = || {
+        let mut line = String::new();
+        let count = io::stdin().read_line(&mut line)?;
+        Ok::<_, io::Error>((count > 0).then_some(line))
+    };
+    let is_person = has_user();
+    loop {
+        if is_person {
+            let _ = write!(anstream::stderr(), "The code on the other device: ");
+        }
+        let line = spawn_blocking(read).await;
+        let line = line.map_err(|error| error.to_string())?;
+        let line = line.map_err(|error| format!("Can't read the code: {error}."))?;
+        match line.ok_or("There's no code.")?.parse::<Code>() {
+            Err(problem) if is_person => note(&problem),
+            code => return code,
+        }
+    }
 }
 
 // The lists.
@@ -221,6 +262,18 @@ pub async fn list(link: &mut Link, json: bool) -> Result<()> {
             .map_or("here".into(), |name| format!("on {name}"));
         line(&format!("These can work with the sessions {here}:"));
         state.devices.iter().for_each(|it| line(&describe(it)));
+    }
+    if let Some(pairing) = state.pairing.filter(|it| it.used_by.is_none()) {
+        let rights = match pairing.rights {
+            Rights::Full => "full control",
+            Rights::ViewOnly => "a view only",
+        };
+        note(&format!(
+            "Until {}, whoever has a certain code gets {rights}. `{} pair` makes another one, and \
+             Ctrl+C takes that back.",
+            at(&pairing.expires_at),
+            link.program()
+        ));
     }
     if let Some(problem) = &state.network.problem {
         note(&format!("! {problem}"));
@@ -286,7 +339,13 @@ fn describe(device: &PairedDevice) -> String {
         (None, None) => "hasn't connected yet".into(),
     };
     let from = device.address.as_ref().map(|it| format!(" ({it})"));
-    let state = format!("{state}{}", from.unwrap_or_default());
+    let by = device.paired_by.as_ref();
+    let by = by.map(|name| format!(", let in by {name}"));
+    let state = format!(
+        "{state}{}{}",
+        from.unwrap_or_default(),
+        by.unwrap_or_default()
+    );
     row(&device.name, device.rights, &state)
 }
 
@@ -302,6 +361,7 @@ fn row(name: &str, rights: Rights, state: &str) -> String {
 
 pub async fn change(link: &mut Link, change: DevicesChange, json: bool) -> Result<()> {
     only_for_users()?;
+    let is_lockout = matches!(change, DevicesChange::Revoke { .. });
     let (text, device) = match change {
         DevicesChange::Revoke { device } => {
             let device = find(&link.devices().await?, &device);
@@ -361,6 +421,9 @@ pub async fn change(link: &mut Link, change: DevicesChange, json: bool) -> Resul
         })),
         false => line(&text),
     }
+    if is_lockout && !json {
+        explain_loss(link, &device).await;
+    }
     Ok(())
 }
 
@@ -381,6 +444,29 @@ async fn revoke(link: &mut Link, device: &PairedDevice) -> Result<()> {
     }
     let removed = link.request::<Value>(REMOVE_DEVICE, params);
     removed.await.map(drop)
+}
+
+/// If somebody else has had the device, there may be more to do.
+async fn explain_loss(link: &mut Link, lost: &PairedDevice) {
+    let name = &lost.name;
+    // Whoever has locked themselves out doesn't get to see this any more.
+    let Ok(state) = link.devices().await else {
+        return;
+    };
+    let is_guest = |it: &&PairedDevice| it.paired_by_id.as_ref() == Some(&lost.id);
+    let guests = state.devices.iter().filter(is_guest);
+    let guests: Vec<&str> = guests.map(|it| it.name.as_str()).collect();
+    if !guests.is_empty() {
+        let guests = guests.join(", ");
+        note(&format!(
+            "! {name} has let in {guests}. If that wasn't you, lock them out as well."
+        ));
+    }
+    if lost.rights == Rights::Full {
+        note(&format!(
+            "If somebody else has used {name}, there's more to do: {LOST_DEVICE}"
+        ));
+    }
 }
 
 async fn change_device(

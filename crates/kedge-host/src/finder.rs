@@ -139,18 +139,23 @@ impl Finder {
 
     /// Drops `over` at the end, which tells everyone who waits.
     fn read(&self, folder: &Path, over: watch::Sender<()>) {
+        // The folder may be forgotten before this is done, and then somebody else may be reading it
+        // once more.
+        let mine = over.subscribe();
+        let is_mine = |reading: &Reading| reading.end.same_channel(&mine);
         let is_complete = walk(folder, |files| {
             let mut folders = self.lock();
             let Some(known) = folders.get_mut(folder) else {
                 return false;
             };
-            if let Some(reading) = &mut known.reading {
-                reading.files.push(files.into());
-            }
+            let Some(reading) = known.reading.as_mut().filter(|it| is_mine(it)) else {
+                return false;
+            };
+            reading.files.push(files.into());
             known.asked_at.elapsed() < LONGEST_INTEREST
         });
         if let Some(known) = self.lock().get_mut(folder)
-            && let Some(reading) = known.reading.take()
+            && let Some(reading) = known.reading.take_if(|it| is_mine(it))
             && is_complete
         {
             known.known = Some((reading.files, Instant::now()));
@@ -305,6 +310,29 @@ mod tests {
 
     fn paths(files: &[FoundFile]) -> Vec<&str> {
         files.iter().map(|file| &*file.path).collect()
+    }
+
+    #[test]
+    fn a_search_that_was_forgotten_doesnt_mix_with_the_next_one() {
+        let folder = tempfile::tempdir().unwrap();
+        fs::write(folder.path().join("a.txt"), "").unwrap();
+        let (_next, end) = watch::channel(());
+        let finder = Finder::default();
+        let next = Folder {
+            asked_at: Instant::now(),
+            known: None,
+            reading: Some(Reading {
+                files: Vec::new(),
+                end,
+            }),
+        };
+        finder.lock().insert(folder.path().to_owned(), next);
+        let (forgotten, _) = watch::channel(());
+        finder.read(folder.path(), forgotten);
+        let folders = finder.lock();
+        let next = &folders[folder.path()];
+        assert!(next.known.is_none());
+        assert_eq!(next.reading.as_ref().unwrap().files.len(), 0);
     }
 
     #[test]

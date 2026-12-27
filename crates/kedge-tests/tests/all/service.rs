@@ -10,8 +10,15 @@ use std::{
 };
 
 use kedge_link::client::Event;
+#[cfg(target_os = "linux")]
+use kedge_link::{
+    client::{Options, Target},
+    place::Place,
+};
 use rustix::process::{Pid, Signal, kill_process};
 
+#[cfg(target_os = "linux")]
+use crate::rig::wait_until;
 use crate::rig::{Follower, Rig, eventually, is_complete};
 
 /// Goes first, or it would start another host.
@@ -98,6 +105,35 @@ async fn a_service_knows_what_the_users_shell_knows() {
     if cfg!(target_os = "linux") {
         assert!(variables_of(third).contains(&"FROM_SYSTEM=1".to_owned()));
     }
+}
+
+/// Some users keep their data somewhere else, and only their shell knows where. Their other programs
+/// look there, too.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_service_is_where_the_shell_says() {
+    let rig = Rig::new();
+    let home = rig.project().join("home");
+    fs::create_dir(&home).unwrap();
+    let elsewhere = home.join("elsewhere");
+    let shell = write_shell(
+        &rig,
+        &format!("export XDG_DATA_HOME='{}'", elsewhere.display()),
+    );
+    let mut command = rig.service();
+    command.env("SHELL", shell).env("HOME", &home);
+    command.env_remove("KEDGE_FOLDER").env_remove("KEDGE_PIPE");
+    let _service = Service(command.spawn().unwrap());
+    let place = Place::new(&elsewhere.join("kedge")).unwrap();
+    wait_until("the service", || place.has_service());
+    let wanted = Options {
+        to: Target::Here { place, host: None },
+        ..rig.options()
+    };
+    let client = Follower::connect(wanted).await;
+    assert!(client.mirror.host.is_some() || !client.events.is_empty());
+    let first = Place::new(&home.join(".local/share/kedge")).unwrap();
+    assert!(!first.has_service());
 }
 
 #[tokio::test(flavor = "multi_thread")]

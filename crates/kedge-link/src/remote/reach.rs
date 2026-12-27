@@ -26,7 +26,8 @@ use super::{
     address::Address,
     key::{DeviceId, DeviceKey, PublicKey},
     known::{Device, Known},
-    tls::{self, Purpose, Trouble},
+    pairing::Conversation,
+    tls::{self, Binding, Purpose, Trouble},
 };
 use crate::pipe::{Counted, Stream};
 
@@ -42,11 +43,9 @@ const FIRST_PAUSE: Duration = Duration::from_millis(50);
 const MOST_TRIES: usize = 3;
 const LONG_TRY: Duration = Duration::from_millis(500);
 
-/// So many addresses are tried in every round. The first one worked last time, so it has a head start
-/// of a round, and so on. The others only get their turn now and then, and so do names, because
-/// looking them up asks half of the network.
-const FAVOURITES: usize = 3;
-const NOW_AND_THEN: u32 = 5;
+/// The first address worked last time, so it has a head start of one round before the next one, and
+/// so on. Names only get their turn every other round, because looking them up can take a while.
+const NAMES_EVERY: u32 = 2;
 
 const LONGEST_CONNECT: Duration = Duration::from_secs(3);
 const LONGEST_HANDSHAKE: Duration = Duration::from_secs(5);
@@ -66,16 +65,16 @@ pub struct Way {
 /// Goes on until it has found the device.
 pub struct Search {
     found: Pin<Box<dyn Future<Output = Stream> + Send>>,
-    problem: Arc<Mutex<String>>,
+    problem: Arc<Mutex<Option<String>>>,
 }
 
 impl Search {
     pub fn new(way: Way) -> Self {
-        let problem = Arc::new(Mutex::new("Looking for the other device.".to_owned()));
+        let problem = Arc::<Mutex<Option<String>>>::default();
         let tell = problem.clone();
         Self {
             found: Box::pin(search(way, move |text| {
-                *tell.lock().unwrap_or_else(PoisonError::into_inner) = text;
+                *tell.lock().unwrap_or_else(PoisonError::into_inner) = Some(text);
             })),
             problem,
         }
@@ -86,8 +85,8 @@ impl Search {
         (&mut self.found).await
     }
 
-    /// Why it hasn't been found yet, for the user.
-    pub fn problem(&self) -> String {
+    /// Why it hasn't been found yet, for the user. `None` if nothing has gone wrong so far.
+    pub fn problem(&self) -> Option<String> {
         let problem = self.problem.lock();
         problem.unwrap_or_else(PoisonError::into_inner).clone()
     }
@@ -110,10 +109,9 @@ async fn search(way: Way, mut tell: impl FnMut(String)) -> Stream {
                 }
                 let has_numbers = device.addresses.iter().any(|it| it.ip().is_some());
                 for (index, address) in device.addresses.iter().enumerate() {
-                    let is_fast = address.ip().is_some() || !has_numbers;
-                    let is_due = match index < FAVOURITES && is_fast {
+                    let is_due = match address.ip().is_some() || !has_numbers {
                         true => round as usize >= index,
-                        false => round % NOW_AND_THEN == NOW_AND_THEN - 1,
+                        false => round % NAMES_EVERY == NAMES_EVERY - 1,
                     };
                     let now = Instant::now();
                     let (count, last) = under_way.entry(address.clone()).or_insert((0, now));
@@ -122,7 +120,7 @@ async fn search(way: Way, mut tell: impl FnMut(String)) -> Stream {
                         (*count, *last) = (*count + 1, now);
                         let (address, me, them) = (address.clone(), me.clone(), device.key);
                         tries.spawn(async move {
-                            let result = knock(&address, &me, them, Purpose::Talk).await;
+                            let result = knock(&address, &me, them).await;
                             (address, result)
                         });
                     }
@@ -194,18 +192,33 @@ pub enum Miss {
 }
 
 /// Tries one address. If it works, the device has proved who it is.
-pub async fn knock(
+pub async fn knock(address: &Address, me: &DeviceKey, them: PublicKey) -> Result<Stream, Miss> {
+    let reached = reach(address, me, them, Purpose::Talk).await;
+    reached.map(|(stream, _)| stream)
+}
+
+/// The same with the keys that come from a code.
+pub(super) async fn knock_with_code(
+    address: &Address,
+    me: &DeviceKey,
+    them: PublicKey,
+) -> Result<Conversation, Miss> {
+    let (stream, binding) = reach(address, me, them, Purpose::Pair).await?;
+    Ok(Conversation::new(stream, binding))
+}
+
+async fn reach(
     address: &Address,
     me: &DeviceKey,
     them: PublicKey,
     purpose: Purpose,
-) -> Result<Stream, Miss> {
+) -> Result<(Stream, Binding), Miss> {
     let stream = timeout(LONGEST_CONNECT, open(address)).await;
     let stream = Counted::new(stream.map_err(|_| Miss::Silence)??);
-    let arrivals = stream.arrivals.clone();
+    let traffic = stream.traffic.clone();
     let secure = timeout(LONGEST_HANDSHAKE, tls::connect(stream, me, them, purpose)).await;
     let secure = secure.map_err(|_| Miss::Silence)?;
-    let secure = secure.map(|stream| Stream::with_arrivals(stream, arrivals));
+    let secure = secure.map(|(stream, binding)| (Stream::with_traffic(stream, traffic), binding));
     secure.map_err(|error| {
         let trouble = tls::trouble(&error);
         trouble.map_or(Miss::Broken, Miss::Wrong)
@@ -334,7 +347,6 @@ mod tests {
                 key: server.public(),
                 rights: Rights::Full,
                 addresses,
-                is_renamed: false,
                 last_seen: None,
             };
             let device = Known::new(&laptop).add(device).unwrap().id();
@@ -405,7 +417,7 @@ mod tests {
                 .await
                 .is_err()
         );
-        let problem = search.problem();
+        let problem = search.problem().unwrap();
         assert!(problem.starts_with("Can't reach server."), "{problem}");
 
         let listener = TcpListener::bind((address.host.as_str(), address.port)).await;

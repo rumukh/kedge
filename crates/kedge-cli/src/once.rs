@@ -19,7 +19,7 @@ use uuid::Uuid;
 use crate::{
     args::{Command, How, Origin, QueueChange},
     devices,
-    link::{Link, Result, Talk},
+    link::{Link, Result, Talk, is_quotable, is_word},
     screen::{self, Page, Script, Silent, has_user, print},
     transcript::{Input, Progress, Question, Screen, question, show_turn},
     work::{self, Answer, End, Prompt},
@@ -88,9 +88,10 @@ pub async fn run(link: &mut Link, command: Command, json: bool) -> Result<u8> {
                 Script.note(&format!("Session {}", talk.id()));
                 link.open(&talk, 1).await?;
                 if let Some(warning) = work::describe_trust(link, &talk) {
-                    let program = link.program();
+                    let (program, folder) = (link.program(), link.path(&folder));
                     let folder = match link.there() {
-                        Some(_) => format!(" \"{}\"", link.path(&folder)),
+                        Some(_) if is_quotable(&folder) => format!(" \"{folder}\""),
+                        Some(_) => " FOLDER".into(),
                         None => String::new(),
                     };
                     Script.note(&format!(
@@ -302,7 +303,7 @@ pub async fn run(link: &mut Link, command: Command, json: bool) -> Result<u8> {
 
 /// Returns when the host on another device has ended. Maybe something there starts a new one.
 pub async fn stop_host_there(link: &mut Link) -> Result<u8> {
-    link.ask_host(extension::STOP_HOST).await?;
+    link.stop_host().await?;
     let start = Instant::now();
     loop {
         match timeout(LONGEST_END.saturating_sub(start.elapsed()), link.next()).await {
@@ -345,7 +346,7 @@ pub async fn stop_host_here() -> Result<u8> {
         let ask = async {
             // This client mustn't start another one.
             let mut link = Link::connect_here(place.clone(), None).await?;
-            link.ask_host(extension::STOP_HOST).await.map(|_| link)
+            link.stop_host().await.map(|()| link)
         };
         match ask.await {
             Ok(link) => break link,
@@ -513,6 +514,9 @@ fn as_json(question: &Question) -> Value {
 
 fn how_to_answer(link: &Link, talk: &Talk, question: &Question) -> String {
     let (program, session, call) = (link.program(), talk.id(), &question.call);
+    if !is_word(session) || !is_word(call) {
+        return format!("`{program} approve` allows it, and `{program} deny` refuses it.");
+    }
     format!(
         "To allow it:  {program} approve {session} --call {call}\n\
          To refuse it: {program} deny {session} --call {call} WHY"

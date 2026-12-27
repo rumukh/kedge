@@ -32,6 +32,7 @@ mod log;
 mod models;
 mod names;
 mod network;
+mod once;
 mod program;
 mod prompts;
 mod rpc;

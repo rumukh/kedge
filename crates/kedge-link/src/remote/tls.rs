@@ -10,8 +10,8 @@
 use std::{fmt, io, sync::Arc, time::Duration};
 
 use rustls::{
-    AlertDescription, CertificateError, ClientConfig, DigitallySignedStruct, DistinguishedName,
-    Error, ServerConfig, SignatureScheme,
+    AlertDescription, CertificateError, ClientConfig, ConnectionCommon, DigitallySignedStruct,
+    DistinguishedName, Error, ServerConfig, SignatureScheme,
     client::{
         AlwaysResolvesClientRawPublicKeys, Resumption,
         danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
@@ -89,12 +89,25 @@ pub async fn connect<S: AsyncRead + AsyncWrite + Unpin>(
     me: &DeviceKey,
     them: PublicKey,
     purpose: Purpose,
-) -> io::Result<TlsStream<S>> {
+) -> io::Result<(TlsStream<S>, Binding)> {
     let config = client(me, them, purpose).map_err(io::Error::other)?;
     // The standard wants a name, but nobody gets to see it.
     let name = ServerName::try_from("kedge").map_err(io::Error::other)?;
     let stream = TlsConnector::from(config).connect(name, stream).await?;
-    Ok(stream.into())
+    let binding = Binding::of(stream.get_ref().1)?;
+    Ok((stream.into(), binding))
+}
+
+/// Something that only the two ends of a connection know. Every connection has another one. RFC 9266
+/// calls it `tls-exporter`.
+pub struct Binding(pub(super) [u8; 32]);
+
+impl Binding {
+    fn of<Data>(connection: &ConnectionCommon<Data>) -> io::Result<Self> {
+        let label = b"EXPORTER-Channel-Binding";
+        let exported = connection.export_keying_material([0; 32], label, None);
+        exported.map(Self).map_err(io::Error::other)
+    }
 }
 
 /// How a host answers those that want to connect.
@@ -119,6 +132,7 @@ const LONGEST_GOODBYE: Duration = Duration::from_secs(1);
 /// Somebody who has the right key.
 pub struct Visitor<S> {
     pub stream: TlsStream<S>,
+    pub binding: Binding,
     pub key: PublicKey,
     pub purpose: Purpose,
 }
@@ -151,9 +165,11 @@ pub async fn accept<S: AsyncRead + AsyncWrite + Unpin>(
                 Some(protocol) if protocol == Purpose::Pair.protocol() => Purpose::Pair,
                 _ => Purpose::Talk,
             };
+            let binding = Binding::of(connection)?;
             let stream = stream.into();
             Ok(Visitor {
                 stream,
+                binding,
                 key,
                 purpose,
             })
@@ -339,7 +355,7 @@ mod tests {
     use tokio::net::{TcpListener, TcpStream};
 
     use super::*;
-    use crate::remote::code::Code;
+    use crate::remote::{code::Code, key::Side};
 
     fn new_device() -> DeviceKey {
         DeviceKey::load(tempfile::tempdir().unwrap().path()).unwrap()
@@ -369,7 +385,7 @@ mod tests {
         purpose: Purpose,
     ) -> io::Result<Vec<u8>> {
         let stream = TcpStream::connect(listener.local_addr()?).await?;
-        let mut stream = connect(stream, me, them, purpose).await?;
+        let (mut stream, _) = connect(stream, me, them, purpose).await?;
         stream.write_all(b"hello").await?;
         let mut answer = Vec::new();
         stream.read_to_end(&mut answer).await?;
@@ -491,6 +507,35 @@ mod tests {
             assert_eq!(seen.unwrap(), laptop_key);
             assert_eq!(answer.unwrap(), b"hello");
         }
+    }
+
+    /// Otherwise, whoever has a code could introduce themselves with the key of somebody else.
+    #[tokio::test]
+    async fn a_proof_only_counts_for_one_side_of_one_connection() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (server, laptop) = (new_device(), new_device());
+        let (server_key, laptop_key) = (server.public(), laptop.public());
+        let meet = async || {
+            let visit = async {
+                let stream = TcpStream::connect(listener.local_addr()?).await?;
+                connect(stream, &laptop, server_key, Purpose::Talk).await
+            };
+            let answer = async {
+                let (stream, _) = listener.accept().await?;
+                accept(stream, |purpose| only(&server, purpose, laptop_key)).await
+            };
+            let (there, here) = tokio::join!(visit, answer);
+            (there.unwrap().1, here.unwrap().binding)
+        };
+        let (at_laptop, at_server) = meet().await;
+        let (of_another, _) = meet().await;
+
+        let proof = laptop.prove(Side::Device, &at_laptop).unwrap();
+        let is_good = |key: PublicKey, side, binding| key.is_proved(&proof, side, binding);
+        assert!(is_good(laptop_key, Side::Device, &at_server));
+        assert!(!is_good(laptop_key, Side::Host, &at_server));
+        assert!(!is_good(laptop_key, Side::Device, &of_another));
+        assert!(!is_good(server_key, Side::Device, &at_server));
     }
 
     #[tokio::test]

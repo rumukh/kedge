@@ -4161,6 +4161,7 @@ dependencies = [
  "kedge-store",
  "kedge-tools",
  "rustix",
+ "same-file",
  "serde",
  "serde_json",
  "socket2",

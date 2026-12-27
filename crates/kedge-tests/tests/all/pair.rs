@@ -16,12 +16,13 @@ use std::{
 use kedge_link::{
     client::Target,
     devices::{DEVICES, PAIR, PairingCode, Rights, StartPairing},
+    pipe::Stream,
     remote::{
         address::Address,
         key::{DeviceId, DeviceKey},
         known::Known,
         pairing::pair,
-        reach::Way,
+        reach::{Way, knock},
     },
 };
 use serde_json::json;
@@ -89,6 +90,15 @@ impl Pair {
         let mut command = self.laptop.kedge(&["--on", "server"]);
         command.args(arguments);
         command
+    }
+
+    /// A connection for somebody at the laptop who writes their messages by hand.
+    pub async fn knock(&self) -> Stream {
+        let folder = &self.laptop.place.folder;
+        let me = DeviceKey::load(folder).unwrap();
+        let server = Known::new(folder).get(&self.way.device).unwrap().unwrap();
+        let stream = knock(&self.line.address, &me, server.key).await;
+        stream.unwrap()
     }
 
     /// How the server knows the laptop.

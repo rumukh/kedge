@@ -1,8 +1,8 @@
 //! How two devices get to know each other.
 //!
 //! The host shows a [`Code`] and waits. The user enters it on the other device, which connects with
-//! the keys that come from the code. Then each tells the other its real key, and from then on, they
-//! only use those.
+//! the keys that come from the code. Then each tells the other its real key and proves that it's its
+//! own. From then on, they only use those.
 
 use std::{
     env, io,
@@ -19,11 +19,11 @@ use tokio::{
 
 use super::{
     address::Address,
-    code::Code,
-    key::{DeviceKey, PublicKey},
+    code::{Code, PairingKeys},
+    key::{DeviceKey, Proof, PublicKey, Side},
     known::{Device, Known},
-    reach::{Miss, describe_all, knock},
-    tls::Purpose,
+    reach::{Miss, describe_all, knock_with_code},
+    tls::Binding,
 };
 use crate::{
     devices::Rights,
@@ -63,26 +63,60 @@ pub enum Reply {
 }
 
 /// One side of the conversation. Whoever is on the other side knows the code.
-pub struct Conversation(Stream);
+pub struct Conversation {
+    stream: Stream,
+    binding: Binding,
+}
+
+/// Something that names a key, and the proof that it's the key of whoever says it.
+#[derive(Serialize, Deserialize)]
+struct Signed<T> {
+    says: T,
+    proof: Proof,
+}
 
 impl Conversation {
-    pub fn new(stream: Stream) -> Self {
-        Self(stream)
+    pub fn new(stream: Stream, binding: Binding) -> Self {
+        Self { stream, binding }
     }
 
-    /// For the host: listens to the new device, and answers.
-    pub async fn answer(self, reply: impl AsyncFnOnce(Introduction) -> Reply) -> io::Result<()> {
-        let (read, mut write) = split(self.0);
-        let introduction = hear(&mut Lines::new(read, LONGEST_MESSAGE)).await?;
-        say(&mut write, &reply(introduction).await).await?;
+    /// For the host: listens to the new device, and answers. `me` is the real key of the host.
+    pub async fn answer(
+        self,
+        me: &DeviceKey,
+        reply: impl AsyncFnOnce(Introduction) -> Reply,
+    ) -> io::Result<()> {
+        let (read, mut write) = split(self.stream);
+        let device: Signed<Introduction> = hear(&mut Lines::new(read, LONGEST_MESSAGE)).await?;
+        check(device.says.key, &device.proof, Side::Device, &self.binding)?;
+        let says = reply(device.says).await;
+        let proof = me.prove(Side::Host, &self.binding)?;
+        say(&mut write, &Signed { says, proof }).await?;
         write.shutdown().await
     }
 
     /// For the new device.
-    async fn introduce(self, me: &Introduction) -> io::Result<Reply> {
-        let (read, mut write) = split(self.0);
-        say(&mut write, me).await?;
-        hear(&mut Lines::new(read, LONGEST_MESSAGE)).await
+    async fn introduce(self, me: &DeviceKey, name: &str) -> io::Result<Reply> {
+        let (read, mut write) = split(self.stream);
+        let says = Introduction {
+            name: name.to_owned(),
+            key: me.public(),
+        };
+        let proof = me.prove(Side::Device, &self.binding)?;
+        say(&mut write, &Signed { says, proof }).await?;
+        let host: Signed<Reply> = hear(&mut Lines::new(read, LONGEST_MESSAGE)).await?;
+        if let Reply::Welcome { key, .. } = &host.says {
+            check(*key, &host.proof, Side::Host, &self.binding)?;
+        }
+        Ok(host.says)
+    }
+}
+
+/// Otherwise, somebody could introduce another device than their own, and change what that one may do.
+fn check(key: PublicKey, proof: &Proof, side: Side, binding: &Binding) -> io::Result<()> {
+    match key.is_proved(proof, side, binding) {
+        true => Ok(()),
+        false => Err(io::Error::other("this is the key of somebody else")),
     }
 }
 
@@ -118,11 +152,7 @@ pub async fn pair(
         let load = load.map_err(|error| error.to_string())?;
         load.map_err(|error| format!("Can't read the key of this device: {error}."))?
     };
-    let introduction = Introduction {
-        name: name.to_owned(),
-        key: me.public(),
-    };
-    let (address, reply) = find(addresses, &keys.device, keys.host.public(), &introduction).await?;
+    let (address, reply) = find(addresses, &keys, &me, name).await?;
     let device = match reply {
         Reply::Refused(problem) => return Err(problem),
         Reply::Welcome { key, .. } if key == me.public() => {
@@ -142,7 +172,6 @@ pub async fn pair(
                 key,
                 rights,
                 addresses: all,
-                is_renamed: false,
                 last_seen: Some(SystemTime::now()),
             }
         }
@@ -156,18 +185,19 @@ pub async fn pair(
 /// Tries all addresses side by side, until one leads to somebody with this code.
 async fn find(
     addresses: &[Address],
+    code: &PairingKeys,
     me: &DeviceKey,
-    them: PublicKey,
-    introduction: &Introduction,
+    name: &str,
 ) -> Result<(Address, Reply), String> {
     let end = Instant::now() + LONGEST_SEARCH;
     let mut tries = JoinSet::new();
     for address in addresses.iter().cloned() {
-        let (me, introduction) = (me.clone(), introduction.clone());
+        let (for_now, them) = (code.device.clone(), code.host.public());
+        let (me, name) = (me.clone(), name.to_owned());
         tries.spawn(async move {
             loop {
-                let miss = match knock(&address, &me, them, Purpose::Pair).await {
-                    Ok(stream) => match Conversation(stream).introduce(&introduction).await {
+                let miss = match knock_with_code(&address, &for_now, them).await {
+                    Ok(conversation) => match conversation.introduce(&me, &name).await {
                         Ok(reply) => return (address, Ok(reply)),
                         Err(_) => Miss::Broken,
                     },
@@ -222,10 +252,10 @@ mod tests {
     use crate::remote::tls::{self, Door};
 
     /// Shows this code, and answers everyone who has it.
-    async fn show(code: &Code, reply: Reply) -> Address {
+    async fn show(code: &Code, me: &DeviceKey, reply: Reply) -> Address {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = Address::new("127.0.0.1", listener.local_addr().unwrap().port());
-        let keys = code.keys().unwrap();
+        let (keys, me) = (code.keys().unwrap(), me.clone());
         tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
                 let device = keys.device.public();
@@ -233,8 +263,9 @@ mod tests {
                 let stream = tls::accept(stream, |purpose| door(purpose).unwrap()).await;
                 let Ok(visitor) = stream else { continue };
                 let reply = reply.clone();
-                let conversation = Conversation::new(Stream::new(visitor.stream));
-                let _ = conversation.answer(async |_| reply).await;
+                let stream = Stream::new(visitor.stream);
+                let conversation = Conversation::new(stream, visitor.binding);
+                let _ = conversation.answer(&me, async |_| reply).await;
             }
         });
         address
@@ -248,7 +279,8 @@ mod tests {
     async fn a_device_remembers_what_it_was_told() {
         let (server, laptop) = folders();
         let code = Code::random().unwrap();
-        let key = DeviceKey::load(server.path()).unwrap().public();
+        let me = DeviceKey::load(server.path()).unwrap();
+        let key = me.public();
         let other: Address = "100.64.0.7".parse().unwrap();
         let reply = Reply::Welcome {
             name: "server\u{202e}".into(),
@@ -256,7 +288,7 @@ mod tests {
             rights: Rights::ViewOnly,
             addresses: vec![other.clone()],
         };
-        let address = show(&code, reply).await;
+        let address = show(&code, &me, reply).await;
 
         let addresses = [address.clone()];
         let paired = pair(laptop.path(), &addresses, &code, "laptop")
@@ -282,8 +314,9 @@ mod tests {
             let folder = laptop.path();
             pair(folder, &[address], code, "laptop").await.unwrap_err()
         };
+        let me = DeviceKey::load(server.path()).unwrap();
         let refused = Reply::Refused("Another device was faster.".into());
-        let address = show(&code, refused).await;
+        let address = show(&code, &me, refused).await;
         assert_eq!(
             try_it(address.clone(), &code).await,
             "Another device was faster."
@@ -291,20 +324,47 @@ mod tests {
         let problem = try_it(address, &Code::random().unwrap()).await;
         assert!(problem.contains("shows another code"), "{problem}");
 
+        let me = DeviceKey::load(laptop.path()).unwrap();
         let own = Reply::Welcome {
             name: "laptop".into(),
-            key: DeviceKey::load(laptop.path()).unwrap().public(),
+            key: me.public(),
             rights: Rights::Full,
             addresses: Vec::new(),
         };
-        let address = show(&code, own).await;
+        let address = show(&code, &me, own).await;
         let problem = try_it(address, &code).await;
         assert!(problem.contains("Enter it on the other one"), "{problem}");
 
         let problem = try_it("no-such-name.invalid".parse().unwrap(), &code).await;
         assert!(problem.contains("isn't a name"), "{problem}");
         assert_eq!(Known::new(laptop.path()).list().unwrap(), []);
-        drop(server);
+    }
+
+    /// Whoever has a code could take rights away from another device that way.
+    #[tokio::test]
+    async fn nobody_can_introduce_somebody_else() {
+        let (server, laptop) = folders();
+        let [me, other] = [&server, &laptop].map(|it| DeviceKey::load(it.path()).unwrap());
+        for (signer, is_fine) in [(&other, true), (&me, false)] {
+            let (here, mut there) = tokio::io::duplex(10_000);
+            let binding = || Binding([7; 32]);
+            let signed = Signed {
+                says: Introduction {
+                    name: "laptop".into(),
+                    key: other.public(),
+                },
+                proof: signer.prove(Side::Device, &binding()).unwrap(),
+            };
+            say(&mut there, &signed).await.unwrap();
+            let mut is_heard = false;
+            let reply = async |_| {
+                is_heard = true;
+                Reply::Refused("It's only a test.".into())
+            };
+            let conversation = Conversation::new(Stream::new(here), binding());
+            let answered = conversation.answer(&me, reply).await;
+            assert_eq!((answered.is_ok(), is_heard), (is_fine, is_fine));
+        }
     }
 
     #[test]

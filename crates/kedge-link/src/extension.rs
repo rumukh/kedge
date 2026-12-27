@@ -11,6 +11,7 @@
 //! | [`Resume`] in the parameters of `reconnect` | A restarted host doesn't know how much of a chat its client wanted. It would send thousands of turns |
 //! | [`DISPATCH`] | `dispatchAction` has no answer. After a lost connection, nobody knows whether a prompt arrived |
 //! | [`FIND_FILES`] | The files for `@` in a prompt. AHP's `completions` can't say that there's more to come |
+//! | [`ADD_FILE`] | A file from the client's device for the agent. With AHP's `resourceWrite`, a client would have to know a good place for it |
 //! | [`USE_MODEL`] | AHP only has a model for each message, so a running agent can't be given another one |
 //! | [`MOVE_SESSION`] | AHP has an action for this, but only for agents that can work in several folders at once |
 //! | [`HOST`], a channel | Signing in through the host, and the folders the user trusts |
@@ -117,9 +118,9 @@ pub struct AddressesChanged {
     pub addresses: Vec<Address>,
 }
 
-/// A notification without anything in it, for another device that's sending a long message. The
-/// host has got some more of it. Until all of it is there, it can't hear the question whether it's
-/// still there.
+/// A notification without anything in it. While a long message arrives from another device, whoever
+/// gets it says this every now and then, on both sides. Otherwise, the other one would hear nothing
+/// for so long that it would take the connection for dead.
 pub const LISTENING: &str = "x-kedge/listening";
 
 /// What the host should know about a client that comes back.
@@ -194,6 +195,40 @@ pub struct FoundFile {
     /// From the folder on, with `/`.
     pub path: String,
     pub is_folder: bool,
+}
+
+/// A request with [`AddFile`], answered with [`AddedFile`]. It gives the agent of a session a file
+/// that's only on the client's device, for example because the user has dropped it on the prompt.
+/// The host keeps it until the session is deleted. [`Client::add_file`](crate::client::Client::add_file)
+/// does all of this.
+pub const ADD_FILE: &str = "x-kedge/addFile";
+
+/// A piece of the file. They come one after the other, so that nothing else has to wait for a large
+/// one. Each can be repeated.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AddFile {
+    /// The session.
+    pub channel: Uri,
+    /// The client makes it up, and it's the same for all pieces.
+    pub id: Uuid,
+    /// The name of the file, without its folder.
+    pub name: String,
+    /// How long the whole file is, in bytes.
+    pub size: u64,
+    /// Where in the file this piece begins. If something before it is missing, the answer is AHP's
+    /// error for a conflict, and the client has to start again.
+    pub position: u64,
+    /// In Base64.
+    pub data: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AddedFile {
+    /// Where the agent finds it, once it's complete.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<Uri>,
 }
 
 /// A request with [`MoveSession`]. From then on, the agent works in another folder. Only while it
@@ -371,9 +406,19 @@ pub struct ImportProblem {
     pub problem: String,
 }
 
-/// A request to [`HOST`] without other parameters. The host ends as soon as it has answered.
-/// Commands that are running are stopped, and the agents go on when a host starts again.
+/// A request to [`HOST`] with [`StopHost`]. The host ends as soon as it has answered. Commands that
+/// are running are stopped, and the agents go on when a host starts again.
 pub const STOP_HOST: &str = "x-kedge/stopHost";
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StopHost {
+    pub channel: Uri,
+    /// The [instance](Identity::instance) that should end. If the answer gets lost, the client asks
+    /// again, and by then it may be the next host that hears it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance: Option<Uuid>,
+}
 
 /// Under [`META`] in the state of a session and in lists of sessions.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]

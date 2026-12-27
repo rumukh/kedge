@@ -18,9 +18,9 @@ use ahp_types::{
     state::{ChatState, SessionModelInfo, SessionState, SessionSummary, ToolInput, Turn},
 };
 use kedge_link::{
-    client::{Client, Event, Failure, HostProgram, Options, Patience, Target},
+    client::{Client, Event, Failure, HostProgram, NOT_WELCOME, Options, Patience, Target},
     devices::{DEVICES, DevicesState},
-    extension::{Dispatched, HOST, HostState, Welcome},
+    extension::{Dispatched, HOST, HostState, STOP_HOST, StopHost, Welcome},
     files,
     mirror::Mirror,
     place::Place,
@@ -105,6 +105,20 @@ impl Talk {
     }
 }
 
+/// Whether every shell takes this for one word and nothing else. Users copy the commands that this
+/// program suggests, and a part of them can come from another device, which may be in the wrong hands
+/// by now.
+pub fn is_word(text: &str) -> bool {
+    let is_fine = |c: char| c.is_alphanumeric() || matches!(c, '-' | '_' | '.');
+    !text.is_empty() && !text.starts_with('-') && text.chars().all(is_fine)
+}
+
+/// The same for a path in double quotes.
+pub fn is_quotable(path: &str) -> bool {
+    let is_fine = |c: char| c.is_alphanumeric() || r" -_.,+=@()/\:~".contains(c);
+    path.chars().all(is_fine) && !path.ends_with('\\')
+}
+
 /// How this program introduces itself.
 pub fn options(to: Target) -> Options {
     let patience = match &to {
@@ -183,9 +197,7 @@ impl Link {
         let Some(device) = &self.there else {
             return "kedge".into();
         };
-        // Every shell has its own rules for the rest.
-        let is_easy = |c: char| c.is_alphanumeric() || matches!(c, '-' | '_' | '.');
-        match device.name.chars().all(is_easy) && !device.name.starts_with('-') {
+        match is_word(&device.name) {
             true => format!("kedge --on {}", device.name),
             false => format!("kedge --on {}", device.id()),
         }
@@ -291,6 +303,13 @@ impl Link {
     fn mirror_event(&mut self, event: &Event) {
         self.mirror.apply(event);
         match event {
+            // The reason comes a moment later.
+            Event::Lost { .. } => {
+                if let (Some(name), None) = (self.there(), &self.no_host) {
+                    let problem = format!("There's no connection to {name}.");
+                    self.no_host = Some((Instant::now(), problem));
+                }
+            }
             Event::NoHost(problem) => {
                 let since = self.no_host.take().map(|(since, _)| since);
                 self.no_host = Some((since.unwrap_or_else(Instant::now), problem.clone()));
@@ -430,22 +449,37 @@ impl Link {
     }
 
     /// The same for the last thing that this device may do there. Then there may be no answer, but
-    /// if it doesn't get in any more, it has worked.
+    /// if the other one doesn't let it in any more, it has worked.
     pub async fn request_last(&mut self, method: &str, params: impl Serialize) -> Result<()> {
         let client = self.client.clone();
         let mut answer = pin!(client.request::<Value>(method, params));
         loop {
+            let end = self.end_of_patience();
             tokio::select! {
                 biased;
                 answer = &mut answer => {
                     return answer.map(drop).map_err(|failure| failure.to_string());
                 }
-                event = self.events.recv() => match event {
-                    None | Some(Event::NoHost(_)) => return Ok(()),
-                    Some(_) => {}
-                }
+                event = self.events.recv() => match self.take_in(event)? {
+                    Event::NoHost(problem) if problem == NOT_WELCOME => return Ok(()),
+                    event => {
+                        self.missed.push_back(event);
+                        self.tell_connection();
+                    }
+                },
+                problem = give_up(end) => return Err(problem),
             }
         }
+    }
+
+    /// Returns when the host is about to end. The next one can stay.
+    pub async fn stop_host(&mut self) -> Result<()> {
+        let params = StopHost {
+            channel: HOST.into(),
+            instance: Some(self.host().identity.instance),
+        };
+        let stopped = self.request::<Value>(STOP_HOST, params);
+        stopped.await.map(drop)
     }
 
     /// Asks something about the host itself.
@@ -690,4 +724,38 @@ pub fn host_program() -> Result<PathBuf> {
     }
     let program = env::current_exe().map_err(|error| error.to_string())?;
     Ok(program.with_file_name(format!("kedge-host{}", env::consts::EXE_SUFFIX)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_users_copy_into_a_shell_does_nothing_else() {
+        for fine in ["server", "mein-süßer_server.2", "7F3A"] {
+            assert!(is_word(fine), "{fine}");
+        }
+        for (path, is_fine) in [
+            ("/home/me/My project (2)", true),
+            (r"C:\Users\me\kedge", true),
+            (r"C:\Users\me\", false),
+        ] {
+            assert_eq!(is_quotable(path), is_fine, "{path}");
+        }
+        // PowerShell takes the curly quotes for straight ones.
+        for evil in [
+            "a\"; rm -rf ~; \"",
+            "a”; calc; “",
+            "$(id)",
+            "`id`",
+            "%PATH%",
+            "a\nid",
+            "a & calc",
+            "a | sh",
+            "a\u{202e}b",
+        ] {
+            assert!(!is_word(evil) && !is_quotable(evil), "{evil:?}");
+        }
+        assert!(!is_word("--on") && !is_word("two words") && !is_word(""));
+    }
 }

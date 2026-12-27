@@ -28,16 +28,15 @@ const MOMENT: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Device {
-    /// Nobody else has the same one. The user can change it.
+    /// Nobody else has the same one. At first, it's what the device calls itself, but from then on,
+    /// only the user can change it. Otherwise, one could take the name of another one, and get what
+    /// was meant for that.
     pub name: String,
     pub key: PublicKey,
     /// What this device may do there, as of the last connection.
     pub rights: Rights,
     /// The one that worked last comes first.
     pub addresses: Vec<Address>,
-    /// The user has given it this name, so what it calls itself doesn't matter any more.
-    #[serde(default)]
-    pub is_renamed: bool,
     /// When there was a connection for the last time. It's only right to the minute.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_seen: Option<SystemTime>,
@@ -103,21 +102,19 @@ impl Known {
         Ok(result)
     }
 
-    /// Remembers a device after pairing. If it's known already, the user keeps their name for it.
+    /// Remembers a device after pairing. If it's known already, it keeps the name that it has here.
     pub fn add(&self, mut device: Device) -> io::Result<Device> {
         device.addresses.truncate(MOST_ADDRESSES);
         self.change(|list| {
-            if let Some(known) = list.iter_mut().find(|it| it.key == device.key) {
-                if known.is_renamed {
-                    device.name = known.name.clone();
-                    device.is_renamed = true;
-                }
-                known.name.clear();
-            }
-            device.name = free_name(&device.name, list);
             match list.iter_mut().find(|it| it.key == device.key) {
-                Some(known) => known.clone_from(&device),
-                None => list.push(device.clone()),
+                Some(known) => {
+                    device.name.clone_from(&known.name);
+                    known.clone_from(&device);
+                }
+                None => {
+                    device.name = free_name(&device.name, list);
+                    list.push(device.clone());
+                }
             }
             device
         })
@@ -134,7 +131,6 @@ impl Known {
             let device = list.iter_mut().find(|it| is_it(it));
             let device = device.ok_or("This device isn't in the list any more.")?;
             device.name = name;
-            device.is_renamed = true;
             Ok(device.clone())
         });
         renamed.map_err(|error| error.to_string())?
@@ -150,7 +146,7 @@ impl Known {
         &self,
         id: &DeviceId,
         found_at: Option<&Address>,
-        news: Option<(&str, Rights, &[Address])>,
+        news: Option<(Rights, &[Address])>,
     ) -> io::Result<()> {
         self.change(|list| {
             let Some(at) = list.iter().position(|device| device.id() == *id) else {
@@ -158,13 +154,11 @@ impl Known {
             };
             let mut device = list.remove(at);
             device.was_seen(SystemTime::now());
-            if let Some((name, rights, addresses)) = news {
-                if !device.is_renamed && !name.is_empty() {
-                    device.name = free_name(&clean_name(name), list);
-                }
+            if let Some((rights, addresses)) = news {
                 device.rights = rights;
                 // The others stay behind them: one may be a name that only works in some networks.
-                let old = std::mem::replace(&mut device.addresses, addresses.to_vec());
+                let addresses = addresses.iter().take(MOST_ADDRESSES).cloned().collect();
+                let old = std::mem::replace(&mut device.addresses, addresses);
                 let first = old.first().cloned();
                 device.addresses.extend(old);
                 device.addresses.splice(0..0, first);
@@ -261,7 +255,6 @@ mod tests {
             key: DeviceKey::load(folder.path()).unwrap().public(),
             rights: Rights::Full,
             addresses: addresses.iter().map(|it| it.parse().unwrap()).collect(),
-            is_renamed: false,
             last_seen: None,
         }
     }
@@ -324,28 +317,27 @@ mod tests {
         // It has moved, and now it's also in Tailscale. The name isn't in its own list.
         let new = ["10.0.0.9", "100.64.0.1"].map(|it| it.parse().unwrap());
         known
-            .update(&id, None, Some(("tower", Rights::ViewOnly, &new)))
+            .update(&id, None, Some((Rights::ViewOnly, &new)))
             .unwrap();
-        assert_eq!(
-            addresses(&now()),
-            ["10.0.0.1", "10.0.0.9", "100.64.0.1", "server"]
-        );
-        assert_eq!((&*now().name, now().rights), ("tower", Rights::ViewOnly));
+        let expected = ["10.0.0.1", "10.0.0.9", "100.64.0.1", "server"];
+        assert_eq!(addresses(&now()), expected);
+        assert_eq!(now().rights, Rights::ViewOnly);
 
         let before = known.stamp();
         known
-            .update(&id, None, Some(("tower", Rights::ViewOnly, &new)))
+            .update(&id, None, Some((Rights::ViewOnly, &new)))
             .unwrap();
         assert_eq!(known.stamp(), before, "nothing new, so nothing is written");
-        known.rename(&id, "attic").unwrap();
+
+        // Nobody needs that many, and comparing them all would take an hour.
+        let many: Vec<Address> = (0..1_000_000)
+            .map(|it: u32| Address::new(std::net::Ipv4Addr::from(it), 1))
+            .collect();
         known
-            .update(&id, None, Some(("tower", Rights::Full, &new)))
+            .update(&id, None, Some((Rights::ViewOnly, &many)))
             .unwrap();
-        assert_eq!(
-            now().name,
-            "attic",
-            "the name that the user has given it stays"
-        );
+        assert_eq!(now().addresses.len(), MOST_ADDRESSES);
+        assert_eq!(addresses(&now())[0], "10.0.0.1");
     }
 
     #[test]

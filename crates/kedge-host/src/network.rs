@@ -40,6 +40,7 @@ use tokio::{
 
 use crate::{
     connection::{self, Who},
+    devices::Asker,
     host::Host,
     rpc::Fault,
     settings::Settings,
@@ -74,7 +75,7 @@ const ROUNDS_PER_LOOK: u32 = 6;
 /// Listens as long as somebody is wanted, until the host ends.
 pub async fn listen(host: Arc<Host>) {
     let mut wanted = host.devices.wanted.subscribe();
-    let strangers = Strangers::default();
+    let strangers = Strangers::with_friends(host.devices.addresses());
     loop {
         tokio::select! {
             is_wanted = wanted.wait_for(|wanted| *wanted) => {
@@ -205,7 +206,7 @@ async fn receive(host: &Arc<Host>, listener: &TcpListener, strangers: &Strangers
                 }
             },
             _ = rounds.tick() => {
-                host.devices.end_old_pairing(&host.hub);
+                host.devices.look_at_clock(&host.hub);
                 if round.is_multiple_of(ROUNDS_PER_LOOK) {
                     let new = addresses_of(host, port).await;
                     if !addresses.is_empty() && addresses != new {
@@ -234,7 +235,7 @@ async fn meet(
     let _ = stream.set_nodelay(true);
     let _ = SockRef::from(&stream).set_send_buffer_size(SEND_BUFFER as usize);
     let stream = Counted::new(stream);
-    let arrivals = stream.arrivals.clone();
+    let traffic = stream.traffic.clone();
     let devices = host.devices.clone();
     let door = |purpose| match purpose {
         Purpose::Talk => door,
@@ -246,22 +247,25 @@ async fn meet(
         Err(_) => return tracing::debug!(from, "a stranger took too long"),
     };
     stranger.is_a_friend();
-    let stream = Stream::with_arrivals(visitor.stream, arrivals);
+    let stream = Stream::with_traffic(visitor.stream, traffic.clone());
     if visitor.purpose == Purpose::Pair {
         let answer = async |introduction| {
             let addresses = addresses_of(&host, port).await;
-            let (hub, from) = (host.hub.clone(), from.clone());
-            let introduce = move || devices.introduce(&hub, &introduction, &from, addresses);
+            let (hub, from, code) = (host.hub.clone(), from.clone(), visitor.key);
+            let introduce = move || devices.introduce(&hub, code, &introduction, &from, addresses);
             spawn_blocking(introduce).await.unwrap_or_else(|_| {
                 Reply::Refused("The host couldn't do this. Its log says more.".into())
             })
         };
-        let paired = Conversation::new(stream).answer(answer);
-        if !matches!(timeout(LONGEST_HANDSHAKE, paired).await, Ok(Ok(()))) {
-            tracing::warn!(from, "a device broke off while it was being paired");
+        let conversation = Conversation::new(stream, visitor.binding);
+        let paired = conversation.answer(host.devices.key(), answer);
+        match timeout(LONGEST_HANDSHAKE, paired).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => tracing::warn!(from, %error, "couldn't pair a device"),
+            Err(_) => tracing::warn!(from, "a device took too long to introduce itself"),
         }
-    } else if let Some(visit) = devices.admit(&host.hub, visitor.key, &from) {
-        let ends = connection::over_network(stream);
+    } else if let Some(visit) = devices.admit(&host.hub, visitor.key, &from, traffic) {
+        let ends = connection::over_network(stream, visit.rights);
         front.spawn(connection::serve(host, ends, Who::Device(visit)));
     }
 }
@@ -270,9 +274,9 @@ async fn meet(
 pub async fn start_pairing(
     host: &Arc<Host>,
     rights: Rights,
-    paired_by: Option<String>,
+    asker: Asker,
 ) -> Result<PairingCode, Fault> {
-    let mut code = host.devices.start_pairing(&host.hub, rights, paired_by)?;
+    let mut code = host.devices.start_pairing(&host.hub, rights, asker)?;
     let start = Instant::now();
     let port = loop {
         let network = host.devices.shown.get().network;
@@ -389,6 +393,15 @@ struct Stranger {
 }
 
 impl Strangers {
+    /// Those that have been here before the last start of the host still count.
+    fn with_friends(addresses: Vec<IpAddr>) -> Self {
+        let friends = addresses.into_iter().map(network_of).collect();
+        Self(Arc::new(Mutex::new(Crowd {
+            friends,
+            ..Crowd::default()
+        })))
+    }
+
     fn lock(&self) -> MutexGuard<'_, Crowd> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -484,7 +497,8 @@ mod tests {
 
     #[test]
     fn nobody_can_fail_all_the_time() {
-        let strangers = Strangers::default();
+        // One of the user's devices was here before the last start of the host.
+        let strangers = Strangers::with_friends(vec![ip("10.1.0.1")]);
         let try_it = |from: &str| strangers.let_in(ip(from)).is_some();
         // It can't get around the limit with other addresses of its own.
         let tries = (0..100)
@@ -497,8 +511,7 @@ mod tests {
             .count();
         assert_eq!(tries, MOST_FAILURES - MOST_FAILURES_OF_ONE - 1);
 
-        // A device of the user's has more room, but not all of it.
-        strangers.lock().friends.insert(ip("10.1.0.1"));
+        // The user's device has more room, but not all of it.
         let tries = (0..1_000).filter(|_| try_it("10.1.0.1")).count();
         assert_eq!(tries, MOST_FAILURES_OF_ONE * FOR_FRIENDS);
     }
