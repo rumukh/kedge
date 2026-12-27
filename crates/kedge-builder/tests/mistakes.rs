@@ -1,9 +1,8 @@
 //! What authors get wrong, and what they hear about it.
 //!
-//! Microsoft's compiler decides what's wrong with a file, see `tests/mistakes/expected.txt`. To ask
-//! it again, set `KEDGE_TSC` to the `tsc` of the version below. That needs Node:
-//!
-//!     npm install --prefix <folder> typescript@7.1.2
+//! Microsoft's compiler decides what's wrong with a file, see `tests/mistakes/expected.txt`. To
+//! compare that with the compiler again, install it with `npm ci --prefix tests/typescript`. With
+//! `KEDGE_UPDATE=1`, the tests then write down what it says.
 
 use std::{
     env, fs,
@@ -64,10 +63,22 @@ fn it_finds_the_same_as_microsofts_compiler() {
     assert_eq!(found, expected());
 }
 
+/// Microsoft's compiler, if it's installed.
+fn tsc() -> Option<PathBuf> {
+    let systems = fs::read_dir(here("tests/typescript/node_modules/@typescript")).ok()?;
+    let mut systems = systems.map(|system| system.unwrap().path());
+    let program = format!("lib/tsc{}", env::consts::EXE_SUFFIX);
+    systems.find_map(|system| Some(system.join(&program)).filter(|program| program.exists()))
+}
+
 #[test]
 fn the_expected_problems_are_those_of_microsofts_compiler() {
-    let Some(tsc) = env::var_os("KEDGE_TSC") else {
-        println!("KEDGE_TSC isn't set, so there's nothing to compare with.");
+    let Some(tsc) = tsc() else {
+        assert!(
+            env::var_os("CI").is_none(),
+            "Microsoft's compiler isn't installed"
+        );
+        println!("Microsoft's compiler isn't installed, so there's nothing to compare with.");
         return;
     };
     let types = here("../kedge-extensions/api/kedge.d.ts");
@@ -170,4 +181,14 @@ export default extension({
         .map(|it| (it.line, it.column, it.code))
         .collect();
     assert_eq!(found, [(4, 19, 0), (14, 86, 0)]);
+}
+
+#[test]
+fn only_what_cannot_be_read_gives_no_javascript() {
+    let javascript = |name: &str| {
+        let file = here(&format!("tests/mistakes/{name}.ts"));
+        build(&fs::read_to_string(file).unwrap()).javascript
+    };
+    assert!(javascript("syntax-error").is_none());
+    assert!(javascript("misspelled-state").unwrap().contains("cuont"));
 }

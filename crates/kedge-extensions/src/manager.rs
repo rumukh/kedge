@@ -31,7 +31,9 @@ use crate::{
     fetch,
     process::Process,
     publish::Prepared,
-    runner::{Command, End, MEMORY, Outcome, Rest, Rows, Runner, Start, Trouble, Version},
+    runner::{
+        Command, End, MEMORY, Outcome, Progress, Rest, Rows, Runner, Start, Trouble, Version,
+    },
     secrets::Secrets,
     wishes::{Asking, Outside},
 };
@@ -88,6 +90,8 @@ pub trait Host: Send + Sync {
     fn prompt(&self, session: SessionId, extension: &str, text: String);
     /// An agent has something for the user to look at. It's up to the client what comes of it.
     fn suggest(&self, session: SessionId, suggestion: Suggestion);
+    /// The title of a session, if it has one.
+    fn title(&self, session: SessionId) -> Option<String>;
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -166,10 +170,12 @@ pub fn now() -> Timestamp {
 /// How something is done for someone.
 #[derive(Clone, Default)]
 pub struct Manner {
-    /// The user has approved exactly this.
+    /// The user has approved the call. So it may change something, even if the folder isn't trusted.
     pub is_approved: bool,
+    /// The user was asked in the words of the extension. So it may also do what can't be undone.
+    pub is_confirmed: bool,
     pub cancel: CancellationToken,
-    pub progress: Option<Arc<dyn Fn(&str) + Send + Sync>>,
+    pub progress: Option<Progress>,
 }
 
 impl Extensions {
@@ -358,7 +364,7 @@ impl Extensions {
             event,
         };
         let manner = Manner {
-            is_approved: confirm.is_some(),
+            is_confirmed: confirm.is_some(),
             ..Manner::default()
         };
         // What the user does in a folder that isn't trusted can still not change anything there.
@@ -393,7 +399,7 @@ impl Extensions {
             return Err(format!("The user has to be asked first: {question}"));
         }
         let manner = Manner {
-            is_approved: spec.confirm.is_some(),
+            is_confirmed: spec.confirm.is_some(),
             ..Manner::default()
         };
         let task = Task::Command {
@@ -650,6 +656,10 @@ impl Inner {
         entries.map(|entry| entry.version.clone()).collect()
     }
 
+    pub fn names(&self) -> Vec<String> {
+        self.state().entries.keys().cloned().collect()
+    }
+
     pub fn setback(&self, name: &str) -> Option<Setback> {
         self.state().entries.get(name)?.setback.clone()
     }
@@ -714,7 +724,7 @@ impl Inner {
             Ok(Command::Start(Box::new(Start {
                 session: place.session,
                 task,
-                asking: asking(version, place, may_change, manner.is_approved),
+                asking: asking(version, place, may_change, manner.is_confirmed),
                 limit,
                 cancel: manner.cancel.clone(),
                 progress: manner.progress.clone(),

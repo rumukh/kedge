@@ -41,7 +41,8 @@ pub struct Build {
 #[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Built {
-    /// Missing if there are problems.
+    /// Missing if the source can't even be read. With other problems, it's still good enough to find
+    /// more of them.
     pub javascript: Option<String>,
     /// The source map of the JavaScript.
     pub map: Option<String>,

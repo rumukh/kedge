@@ -84,6 +84,9 @@ impl fmt::Display for Trouble {
 
 pub type Outcome = Result<Box<RawValue>, Trouble>;
 
+/// Gets what a call says about how far it is.
+pub type Progress = Arc<dyn Fn(&str) + Send + Sync>;
+
 /// A version that can run.
 #[derive(Debug)]
 pub struct Version {
@@ -99,7 +102,7 @@ pub struct Start {
     pub asking: Asking,
     pub limit: Duration,
     pub cancel: CancellationToken,
-    pub progress: Option<Arc<dyn Fn(&str) + Send + Sync>>,
+    pub progress: Option<Progress>,
     pub answer: Option<oneshot::Sender<Outcome>>,
 }
 
@@ -191,7 +194,7 @@ struct Work {
     may_prompt: bool,
     /// The panel that it gets new data for.
     refreshes: Option<PanelOf>,
-    progress: Option<Arc<dyn Fn(&str) + Send + Sync>>,
+    progress: Option<Progress>,
     answer: Option<oneshot::Sender<Outcome>>,
     /// Ends everything it has started.
     cancel: CancellationToken,
@@ -273,6 +276,7 @@ impl Actor {
     }
 
     async fn run(mut self, mut inbox: UnboundedReceiver<Command>) -> (End, Rest) {
+        let mut is_open = true;
         let end = loop {
             let next = self.next_time();
             let done = tokio::select! {
@@ -281,10 +285,14 @@ impl Actor {
                     Some(report) => self.take_report(report).await,
                     None => Ok(()),
                 },
-                command = inbox.recv() => match command {
+                command = inbox.recv(), if is_open => match command {
                     Some(command) => self.take(command).await,
-                    // The host ends.
-                    None => break End::Idle,
+                    // Nobody can send it anything any more, but it may still be busy.
+                    None => {
+                        is_open = false;
+                        self.is_retired = true;
+                        Ok(())
+                    }
                 },
                 () = tokio::time::sleep_until(next.into()) => self.on_time().await,
             };

@@ -82,8 +82,12 @@ fn build_here(source: &str) -> Built {
         find_missing(source, file, &mut problems);
     }
     problems.sort_by_key(|problem| (problem.line, problem.column));
-    if !problems.is_empty() {
-        problems.truncate(MOST_PROBLEMS);
+    problems.truncate(MOST_PROBLEMS);
+    // TypeScript has these numbers for what isn't even TypeScript.
+    if problems
+        .iter()
+        .any(|problem| (1000..2000).contains(&problem.code))
+    {
         return Built {
             problems,
             ..Built::default()
@@ -108,7 +112,7 @@ fn build_here(source: &str) -> Built {
     Built {
         javascript,
         map,
-        problems: Vec::new(),
+        problems,
     }
 }
 

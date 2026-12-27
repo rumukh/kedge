@@ -1189,6 +1189,7 @@ version = "0.0.0"
 dependencies = [
  "async-trait",
  "base64",
+ "bytes",
  "futures-util",
  "kedge-contain",
  "kedge-core",
@@ -1196,6 +1197,7 @@ dependencies = [
  "kedge-store",
  "kedge-tools",
  "reqwest",
+ "rusqlite",
  "serde",
  "serde_json",
  "sha2",

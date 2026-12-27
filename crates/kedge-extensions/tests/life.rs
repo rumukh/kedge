@@ -1,0 +1,929 @@
+//! What happens to extensions from the first version on, with the real engine and the real builder.
+//! Only the host is a stand-in.
+
+mod programs;
+mod world;
+
+use std::{
+    fs,
+    time::{Duration, Instant},
+};
+
+use kedge_core::{id::SessionId, tool::Tool};
+use kedge_extension_messages::{Changed, Event, HookName, ListedStatus};
+use kedge_extensions::Suggestion;
+use serde_json::json;
+use tokio_util::sync::CancellationToken;
+use world::{LINGER, World, text};
+
+/// Shows its name in front of the count, so that tests can tell versions apart.
+fn counter(version: &str) -> String {
+    r#"
+import { button, column, extension, sleep, text } from "kedge";
+
+export default extension({
+  name: "counter",
+  description: "Counts.",
+  sessionState: { count: 0 },
+  tools: {
+    add: {
+      description: "Adds to the count.",
+      parameters: { by: { type: "integer", optional: true } },
+      run({ by = 1 }, { sessionState }) {
+        sessionState.count += by;
+        return `VERSION: ${sessionState.count}`;
+      },
+    },
+    later: {
+      description: "Adds to the count, but takes a while.",
+      async run(_, { sessionState }) {
+        await sleep(1500);
+        sessionState.count += 100;
+        return `VERSION: ${sessionState.count}`;
+      },
+    },
+  },
+  panels: {
+    main: {
+      title: "Count",
+      view: ({ sessionState }) =>
+        column([
+          text(`VERSION: ${sessionState.count}`),
+          button({
+            id: "more",
+            label: "More",
+            onClick() {
+              sessionState.count += 1;
+            },
+          }),
+        ]),
+    },
+  },
+});
+"#
+    .replace("VERSION", version)
+}
+
+/// Changes a source, and makes sure that something has changed.
+fn change(source: &str, old: &str, new: &str) -> String {
+    assert!(source.contains(old), "{old}");
+    source.replace(old, new)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_adds_a_tool_and_a_panel_with_one_call() {
+    let world = World::new();
+    let session = world.session();
+    let guide = session.ok("kedge.guide", json!({})).await;
+    assert!(guide.contains("# Writing an extension") && guide.contains("declare module"));
+    let problem = session.err("todo.add", json!({})).await;
+    assert!(problem.contains("no extension called todo"), "{problem}");
+
+    session.file("todo.ts", include_str!("../api/examples/todo.ts"));
+    let begun = Instant::now();
+    let published = session
+        .ok("kedge.publish", json!({ "file": "todo.ts" }))
+        .await;
+    println!("published in {:?}", begun.elapsed());
+    let start = "Version 1 of todo is live. All its tests have passed (3).";
+    assert!(published.starts_with(start), "{published}");
+    assert!(published.contains("- todo.add(title: string, first?: boolean): Adds a todo"));
+    assert!(published.contains("Nothing to do"), "{published}");
+
+    session.show("todo.todos");
+    session.sees("todo.todos", "0 open").await;
+    let added = session.ok("todo.add", json!({ "title": "Buy milk" })).await;
+    assert_eq!(added, "Added as number 1.");
+    session.sees("todo.todos", "[ ] Buy milk").await;
+    let problem = session.err("todo.done", json!({ "id": 7 })).await;
+    assert_eq!(problem, "There's no todo with the number 7.");
+
+    // Another session has its own list.
+    let other = world.session();
+    other.show("todo.todos");
+    other.sees("todo.todos", "0 open").await;
+
+    // The user ticks it off, and the agent isn't reminded any more.
+    let remind = async || {
+        let (event, cancel) = (json!({ "notes": 0 }), CancellationToken::new());
+        let extensions = &world.extensions;
+        extensions
+            .hook(HookName::BeforeEnd, event, &session.place, &cancel)
+            .await
+    };
+    let notes = remind().await;
+    assert_eq!(notes[0].0, "todo");
+    assert!(notes[0].1.as_str().unwrap().contains("Buy milk"));
+    let tick = Event::Change {
+        id: "todos/1/done".into(),
+        value: Changed::Checked(true),
+    };
+    let key = session.key("todo.todos");
+    world.extensions.event(&key, tick, false).await.unwrap();
+    session.sees("todo.todos", "[x] Buy milk").await;
+    assert_eq!(remind().await, []);
+}
+
+/// Agents get these as models to follow.
+#[tokio::test(flavor = "multi_thread")]
+async fn every_example_passes_its_own_tests() {
+    let world = World::new();
+    for (name, source) in [
+        ("checks", include_str!("../api/examples/checks.ts")),
+        ("night", include_str!("../api/examples/night.ts")),
+        ("todo", include_str!("../api/examples/todo.ts")),
+    ] {
+        world.publish(source).await;
+        let listed = world.extensions.list();
+        let listed = listed.iter().find(|it| it.manifest.name == name);
+        assert!(listed.unwrap().manifest.tests > 0, "{name}");
+    }
+    let session = world.session();
+    let example = session
+        .ok("kedge.guide", json!({ "example": "night" }))
+        .await;
+    assert!(example.starts_with("import {"), "{example}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn everything_that_is_wrong_comes_at_once() {
+    let world = World::new();
+    let session = world.session();
+    let source = r#"
+import { extension, text } from "kedge";
+export default extension({
+  name: "Wrong name",
+  description: "Has mistakes.",
+  sessionState: { count: 0 },
+  tools: {
+    a: { description: "A.", run: (_, { sessionState }) => sessionState.cuont },
+    "b c": { description: "B.", run: () => "b" },
+  },
+  panels: { main: { title: "Main", view: () => text("a", { tone: "red" }) } },
+  hooks: { beforePrompt: () => "Hi" },
+});
+"#;
+    session.file("wrong.ts", source);
+    let publish = json!({ "file": "wrong.ts" });
+    let problems = session.err("kedge.publish", publish.clone()).await;
+    for expected in [
+        "wasn't published",
+        "wrong.ts:8:72: Property 'cuont' does not exist on type '{ count: number; }'. Did you",
+        "> a: { description: \"A.\"",
+        "The tones are normal, muted",
+        "`Wrong name` can't be the name of an extension",
+        "`b c` can't be the name of a tool",
+        "`needs.conversation`",
+    ] {
+        assert!(problems.contains(expected), "{expected}\n---\n{problems}");
+    }
+
+    // With the right types, it's the tests' turn.
+    let source = r#"
+import { assertEqual, button, column, extension, text } from "kedge";
+export default extension({
+  name: "wrong",
+  description: "Has mistakes that only show when it runs.",
+  tools: { a: { description: "A.", run: () => "a" } },
+  panels: {
+    main: {
+      title: "Main",
+      view: () => column(["X", "Y"].map((label) => button({ id: "x", label, onClick() {} }))),
+    },
+  },
+  tests: {
+    async "returns b"({ call }) {
+      assertEqual(await call("a", {}), "b");
+    },
+    "is fine"() {},
+  },
+});
+"#;
+    session.file("wrong.ts", source);
+    let problems = session.err("kedge.publish", publish).await;
+    for expected in [
+        "The test \"returns b\" failed: expected b, but it's a",
+        "wrong.ts:15:",
+        "Drawing the panel `main` with a fresh state failed: TypeError: Two parts have the ID",
+    ] {
+        assert!(problems.contains(expected), "{expected}\n---\n{problems}");
+    }
+    assert!(!problems.contains("is fine"), "{problems}");
+    assert_eq!(world.extensions.list(), []);
+    let problem = session
+        .err("kedge.publish", json!({ "file": "no.ts" }))
+        .await;
+    assert!(problem.starts_with("no.ts: "), "{problem}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_version_takes_over_while_the_old_one_is_busy() {
+    let world = World::new();
+    let session = world.session();
+    world.publish(&counter("v1")).await;
+    session.show("counter.main");
+    session.ok("counter.add", json!({ "by": 5 })).await;
+    session.sees("counter.main", "v1: 5").await;
+
+    let later = session.call("counter.later", json!({}));
+    let swap = async {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let begun = Instant::now();
+        world.publish(&counter("v2")).await;
+        session.sees("counter.main", "v2: 5").await;
+        println!("from the source to the panel in {:?}", begun.elapsed());
+        assert_eq!(session.ok("counter.add", json!({})).await, "v2: 6");
+    };
+    let (later, ()) = tokio::join!(later, swap);
+    // The old version has ended what it had begun, and nothing of that got lost. Both have changed
+    // the same number, so the last one wins.
+    assert_eq!(later, (true, "v1: 105".to_owned()));
+    session.sees("counter.main", "v2: 105").await;
+    session.click("counter.main", "more").await.unwrap();
+    session.sees("counter.main", "v2: 106").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_version_that_hangs_goes_back_with_its_state() {
+    let world = World::new();
+    let session = world.session();
+    let publish = json!({ "file": "counter.ts" });
+    session.file("counter.ts", &counter("v1"));
+    session.ok("kedge.publish", publish.clone()).await;
+    session.show("counter.main");
+    session.ok("counter.add", json!({ "by": 5 })).await;
+
+    let bad = change(
+        &counter("v2"),
+        "sessionState.count += 1;",
+        "if (sessionState.count > 6) while (true) {}\n              sessionState.count += 1;",
+    );
+    session.file("counter.ts", &bad);
+    session.ok("kedge.publish", publish.clone()).await;
+    session.sees("counter.main", "v2: 5").await;
+    for count in [6, 7] {
+        session.click("counter.main", "more").await.unwrap();
+        session.sees("counter.main", &format!("v2: {count}")).await;
+    }
+    let problem = session.click("counter.main", "more").await.unwrap_err();
+    assert!(problem.contains("ms without a break"), "{problem}");
+    let back = "Kedge went back to version 1 of it.";
+    assert!(problem.contains(back), "{problem}");
+    session.sees("counter.main", "v1: 5").await;
+
+    let listed = &world.extensions.list()[0];
+    let now = (listed.version, listed.newest, listed.status);
+    assert_eq!(now, (1, 2, ListedStatus::On));
+    let setback = listed.setback.as_ref().unwrap();
+    assert_eq!((setback.version, setback.now), (2, Some(1)));
+    assert!(setback.why.contains("counter.ts:"), "{}", setback.why);
+    let lost = fs::read_to_string(setback.lost.as_ref().unwrap()).unwrap();
+    assert!(lost.contains("\"count\": 7"), "{lost}");
+
+    // Its author hears about that, and nobody else.
+    let id = session.place.session;
+    let news = world.extensions.news(id, "a").await.unwrap();
+    let expected = "Version 2 of counter, which you've published, didn't work";
+    assert!(news.text.contains(expected), "{}", news.text);
+    let other = world.session().place.session;
+    let others = world.extensions.news(other, "a").await.unwrap();
+    assert!(!others.text.contains("didn't work"), "{}", others.text);
+    world.extensions.told(id, news).await;
+    assert_eq!(world.extensions.news(id, "a").await, None);
+
+    // The next version comes after the broken one.
+    session.file("counter.ts", &counter("v3"));
+    let published = session.ok("kedge.publish", publish).await;
+    assert!(
+        published.starts_with("Version 3 of counter is live."),
+        "{published}"
+    );
+    session.sees("counter.main", "v3: 5").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_version_that_has_proven_itself_gets_more_chances() {
+    let world = World::new();
+    world.publish(&counter("v1")).await;
+    let add = "sessionState.count += by;";
+    let hang = format!("while (by === 13) {{}}\n        {add}");
+    world.publish(&change(&counter("v2"), add, &hang)).await;
+    let id = SessionId::new();
+    let session = world.session_with(id);
+    session.ok("counter.add", json!({ "by": 5 })).await;
+
+    let world = world.wait_minutes(11).await;
+    let session = world.session_with(id);
+    for _ in 0..2 {
+        let problem = session.err("counter.add", json!({ "by": 13 })).await;
+        assert!(
+            problem.contains("starts again when it's needed"),
+            "{problem}"
+        );
+        // What was there before is still there.
+        let count = session.ok("counter.add", json!({ "by": 0 })).await;
+        assert_eq!(count, "v2: 5");
+    }
+    let problem = session.err("counter.add", json!({ "by": 13 })).await;
+    assert!(
+        problem.contains("Kedge went back to version 1"),
+        "{problem}"
+    );
+    // By now, its state isn't undone any more.
+    assert_eq!(session.ok("counter.add", json!({})).await, "v1: 6");
+    let listed = &world.extensions.list()[0];
+    assert_eq!(listed.setback.as_ref().unwrap().lost, None);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn without_a_good_version_an_extension_is_off_and_nobody_else_is_harmed() {
+    let world = World::new();
+    let session = world.session();
+    world.publish(&counter("fine")).await;
+    let bad = change(&counter("bad"), "name: \"counter\"", "name: \"bad\"");
+    let bad = change(
+        &bad,
+        "sessionState.count += by;",
+        "const all = [];\n        while (true) all.push(new Array(1000).fill(by));",
+    );
+    world.publish(&bad).await;
+    let (bad, good) = tokio::join!(
+        session.err("bad.add", json!({})),
+        session.ok("counter.add", json!({})),
+    );
+    assert!(bad.contains("more memory than"), "{bad}");
+    assert!(bad.contains("so it's off now"), "{bad}");
+    assert_eq!(good, "fine: 1");
+    assert_eq!(world.extensions.list()[0].status, ListedStatus::Broken);
+    let gone = session.err("bad.add", json!({})).await;
+    assert!(
+        gone.contains("is off") && gone.contains("more memory"),
+        "{gone}"
+    );
+
+    // It stays off after a restart.
+    let world = world.restart().await;
+    assert_eq!(world.extensions.list()[0].status, ListedStatus::Broken);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_state_that_does_not_fit_is_found_before_it_goes_live() {
+    let world = World::new();
+    let session = world.session();
+    let publish = json!({ "file": "list.ts" });
+    let first = r#"
+import { extension, text } from "kedge";
+export default extension({
+  name: "list",
+  description: "A list.",
+  sessionState: { items: [] as string[] },
+  tools: {
+    add: {
+      description: "Adds.",
+      run(_, { sessionState }) {
+        sessionState.items.push("a");
+        return "Added.";
+      },
+    },
+  },
+  panels: {
+    main: {
+      title: "List",
+      view: ({ sessionState }) => text(sessionState.items.map((it) => it.toUpperCase()).join()),
+    },
+  },
+});
+"#;
+    session.file("list.ts", first);
+    session.ok("kedge.publish", publish.clone()).await;
+    session.ok("list.add", json!({})).await;
+
+    let objects = change(first, "[] as string[]", "[] as { title: string }[]");
+    let objects = change(&objects, "push(\"a\")", "push({ title: \"a\" })");
+    let objects = change(&objects, "it.toUpperCase()", "it.title.toUpperCase()");
+    session.file("list.ts", &objects);
+    let problem = session.err("kedge.publish", publish.clone()).await;
+    let expected = "with the state that's there now failed";
+    assert!(problem.contains(expected), "{problem}");
+    assert!(problem.contains("`migrate` can make it fit"), "{problem}");
+
+    let migrate = r#"  migrate({ sessionState }) {
+    const fit = (it: any) => (typeof it === "string" ? { title: it } : it);
+    if (sessionState) sessionState.items = sessionState.items.map(fit);
+  },
+  tools: {"#;
+    session.file("list.ts", &change(&objects, "  tools: {", migrate));
+    session.ok("kedge.publish", publish).await;
+    session.show("list.main");
+    session.sees("list.main", "A").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn nobodys_work_gets_lost() {
+    let world = World::new();
+    let (mine, theirs) = (world.session(), world.session());
+    mine.file("a.ts", &counter("mine"));
+    mine.ok("kedge.publish", json!({ "file": "a.ts" })).await;
+
+    // Another agent has never seen it.
+    theirs.file("b.ts", &counter("theirs"));
+    let publish = json!({ "file": "b.ts", "change": "says theirs" });
+    let problem = theirs.err("kedge.publish", publish.clone()).await;
+    assert!(
+        problem.contains("already an extension called counter"),
+        "{problem}"
+    );
+    let who = "the agent of the session \"A session\"";
+    assert!(problem.contains(who), "{problem}");
+    let source = theirs.ok("kedge.source", json!({ "extension": "counter" }));
+    let source = source.await;
+    assert!(source.contains("mine: ${sessionState.count}"), "{source}");
+    theirs.ok("kedge.publish", publish).await;
+
+    // The first one gets to know what has changed, and then its next try counts.
+    mine.file("a.ts", &counter("mine again"));
+    let problem = mine.err("kedge.publish", json!({ "file": "a.ts" })).await;
+    for expected in [
+        "version 2 of counter that you haven't seen",
+        "\"says theirs\"",
+        "+        return `theirs:",
+    ] {
+        assert!(problem.contains(expected), "{expected}\n---\n{problem}");
+    }
+    let published = mine.ok("kedge.publish", json!({ "file": "a.ts" })).await;
+    assert!(published.starts_with("Version 3"), "{published}");
+
+    // All versions are still there, and one step leads back.
+    let versions = world.extensions.versions("counter").await.unwrap();
+    let changes = versions.iter().map(|it| (it.number, it.change.as_str()));
+    let changes: Vec<_> = changes.collect();
+    assert_eq!(changes, [(3, ""), (2, "says theirs"), (1, "")]);
+    assert_eq!(world.extensions.go_to("counter", None).await, Ok(2));
+    assert_eq!(mine.ok("counter.add", json!({})).await, "theirs: 1");
+    assert_eq!(world.extensions.go_to("counter", Some(3)).await, Ok(3));
+    assert_eq!(mine.ok("counter.add", json!({})).await, "mine again: 2");
+    assert!(world.extensions.go_to("counter", Some(9)).await.is_err());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restart_keeps_everything() {
+    let world = World::new();
+    world.publish(&counter("v1")).await;
+    let id = SessionId::new();
+    let session = world.session_with(id);
+    session.ok("counter.add", json!({ "by": 3 })).await;
+
+    let world = world.restart().await;
+    let session = world.session_with(id);
+    assert_eq!(session.ok("counter.add", json!({})).await, "v1: 4");
+    session.show("counter.main");
+    session.sees("counter.main", "v1: 4").await;
+    // Its process ends when nobody needs it, and starts again when somebody does.
+    world.extensions.hide(&session.key("counter.main"), 1);
+    tokio::time::sleep(LINGER * 3).await;
+    assert_eq!(session.ok("counter.add", json!({})).await, "v1: 5");
+}
+
+const HOOKS: &str = r#"
+import { extension, sleep } from "kedge";
+export default extension({
+  name: "NAME",
+  description: "Has a hook.",
+  needs: { conversation: "Looks at calls" },
+  hooks: {
+    async beforeCall({ tool, input }) {
+      if (input.command === "slow NAME") await sleep(60_000);
+      if (input.command === "throw NAME") throw new Error("Oh.");
+      if (input.command === "hang NAME") while (true) {}
+      return { ask: `NAME: ${tool} ${input.command}` };
+    },
+  },
+});
+"#;
+
+#[tokio::test(flavor = "multi_thread")]
+async fn hooks_have_an_order_and_a_limit_and_never_stop_the_loop() {
+    let world = World::new();
+    for name in ["b", "a", "c"] {
+        world.publish(&HOOKS.replace("NAME", name)).await;
+    }
+    let world = world.wait_minutes(11).await;
+    let session = world.session();
+    let hook = async |command: &str| {
+        let event = json!({ "tool": "shell", "input": { "command": command } });
+        let (place, cancel) = (&session.place, CancellationToken::new());
+        let extensions = &world.extensions;
+        let results = extensions.hook(HookName::BeforeCall, event, place, &cancel);
+        let results = results.await.into_iter();
+        results.map(|(name, _)| name).collect::<Vec<_>>()
+    };
+    assert_eq!(hook("ls").await, ["a", "b", "c"]);
+    assert_eq!(hook("throw b").await, ["a", "c"]);
+    assert_eq!(hook("hang a").await, ["b", "c"]);
+    assert_eq!(hook("ls").await, ["a", "b", "c"]);
+    let begun = Instant::now();
+    assert_eq!(hook("slow c").await, ["a", "b"]);
+    let took = begun.elapsed();
+    let is_right = took > Duration::from_secs(9) && took < Duration::from_secs(20);
+    assert!(is_right, "{took:?}");
+    let log = world.extensions.log("b").join("\n");
+    assert!(log.contains("beforeCall failed: Oh."), "{log}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_ends_with_everything_it_has_started() {
+    let world = World::new();
+    let session = world.session();
+    let (program, arguments) = match cfg!(windows) {
+        true => ("ping", r#"["-n", "60", "127.0.0.1"]"#),
+        false => ("sleep", r#"["60"]"#),
+    };
+    let source = r#"
+import { extension } from "kedge";
+export default extension({
+  name: "runs",
+  description: "Runs programs.",
+  needs: { programs: { PROGRAM: "Waits", git: "Pushes" } },
+  sharedState: { ended: false },
+  tools: {
+    wait: {
+      description: "Waits.",
+      async run(_, { session, sharedState }) {
+        try {
+          await session.run("PROGRAM", ARGUMENTS);
+        } finally {
+          sharedState.ended = true;
+        }
+        return "Waited.";
+      },
+    },
+    ended: { description: "Says it.", run: (_, { sharedState }) => `${sharedState.ended}` },
+    push: {
+      description: "Pushes.",
+      parameters: { asks: { type: "boolean" } },
+      confirm: ({ asks }) => (asks ? "Push by force?" : undefined),
+      run: async (_, { session }) => (await session.run("git", ["push", "--force"])).stderr,
+    },
+  },
+});
+"#;
+    let source = source.replace("PROGRAM", program);
+    world.publish(&source.replace("ARGUMENTS", arguments)).await;
+    let cancel = CancellationToken::new();
+    let context = session.context(None, cancel.clone());
+    let running = session.ext.run(json!({ "tool": "runs.wait" }), context);
+    let stop = async {
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        cancel.cancel();
+    };
+    let begun = Instant::now();
+    let (outcome, ()) = tokio::join!(running, stop);
+    assert!(outcome.is_error);
+    assert!(text(&outcome).contains("It was stopped"), "{outcome:?}");
+    assert!(begun.elapsed() < Duration::from_secs(20));
+    // Its code could still clean up.
+    assert_eq!(session.ok("runs.ended", json!({})).await, "true");
+
+    // What can't be undone only runs if the user was asked in the words of the extension.
+    let problem = session.err("runs.push", json!({ "asks": false })).await;
+    assert!(problem.contains("a `confirm`"), "{problem}");
+    let checked = session.check("runs.push", json!({ "asks": true })).unwrap();
+    let question = "Push by force?";
+    assert_eq!(checked.needs_approval.as_deref(), Some(question));
+    let pushed = session.ok("runs.push", json!({ "asks": true })).await;
+    assert!(pushed.contains("fatal"), "{pushed}");
+
+    // Without an approval, or with one for something else, it doesn't run at all.
+    for approved in [None, Some("Something else?".to_owned())] {
+        let arguments = json!({ "tool": "runs.push", "arguments": { "asks": true } });
+        let context = session.context(approved, CancellationToken::new());
+        let outcome = session.ext.run(arguments, context).await;
+        let text = text(&outcome);
+        assert!(
+            text.contains("has changed since the user was asked"),
+            "{text}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn new_privileges_need_an_approval_for_exactly_this_version() {
+    let world = World::new();
+    let session = world.session();
+    let source = |needs: &str, text: &str| {
+        r#"
+import { extension } from "kedge";
+export default extension({
+  name: "net",
+  description: "Uses the net.",
+  needs: { NEEDS },
+  tools: { a: { description: "A.", run: () => "TEXT" } },
+});
+"#
+        .replace("NEEDS", needs)
+        .replace("TEXT", text)
+    };
+    let network = r#"network: { "api.example.com": "Gets the weather" }"#;
+    session.file("net.ts", &source(network, "one"));
+    let file = json!({ "file": "net.ts", "change": "first" });
+    let checked = session.check("kedge.publish", file.clone()).unwrap();
+    assert_eq!(checked.title, "Add the extension net: first");
+    let reason = checked.needs_approval.unwrap();
+    for expected in [
+        "reach api.example.com. Its author says: \"Gets the weather\"",
+        "could send every file in the folders of your sessions to api.example.com",
+    ] {
+        assert!(reason.contains(expected), "{expected}\n---\n{reason}");
+    }
+    let kind = &checked.details["question"]["wants"][0]["kind"];
+    assert_eq!(kind, "network");
+
+    // The file changes while the user reads the question.
+    session.file("net.ts", &source(network, "something else"));
+    let arguments = json!({ "tool": "kedge.publish", "arguments": file });
+    let run = async |reason: &String| {
+        let context = session.context(Some(reason.clone()), CancellationToken::new());
+        text(&session.ext.run(arguments.clone(), context).await)
+    };
+    let refused = run(&reason).await;
+    assert!(
+        refused.contains("changed since it was checked"),
+        "{refused}"
+    );
+    assert_eq!(world.extensions.list(), []);
+    session.file("net.ts", &source(network, "one"));
+    let published = run(&reason).await;
+    assert!(
+        published.starts_with("Version 1 of net is live."),
+        "{published}"
+    );
+
+    // The next version needs nothing new, and the one after that does.
+    let ask = || {
+        let checked = session.check("kedge.publish", file.clone());
+        checked.unwrap().needs_approval
+    };
+    session.file("net.ts", &source(network, "two"));
+    assert_eq!(ask(), None);
+    session.ok("kedge.publish", file.clone()).await;
+    let more = format!("{network}, conversation: \"Reads along\"");
+    session.file("net.ts", &source(&more, "three"));
+    let reason = ask().unwrap();
+    assert!(reason.contains("see what you write"), "{reason}");
+    assert!(!reason.contains("reach api"), "{reason}");
+    let means = "everything that you and your agents write to api.example.com";
+    assert!(reason.contains(means), "{reason}");
+
+    // An extension that the user has switched off doesn't come back by itself.
+    session.file("net.ts", &source(network, "four"));
+    world.extensions.turn_off("net").await.unwrap();
+    let off = session.err("net.a", json!({})).await;
+    assert!(off.contains("is off"), "{off}");
+    let reason = ask().unwrap();
+    assert!(
+        reason.contains("You've switched off the extension net"),
+        "{reason}"
+    );
+    world.extensions.turn_on("net").await.unwrap();
+    assert_eq!(session.ok("net.a", json!({})).await, "two");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn in_a_folder_that_is_not_trusted_the_user_is_asked() {
+    let world = World::new();
+    let mut session = world.session();
+    let source = r#"
+import { button, extension } from "kedge";
+import type { Session } from "kedge";
+
+const write = async (session: Session, name: string) => {
+  await session.writeFile(name, "text");
+  return "Written.";
+};
+
+export default extension({
+  name: "files",
+  description: "Works with files.",
+  needs: { folders: { ".": { access: "write", why: "Writes" } } },
+  tools: {
+    find: {
+      description: "Finds.",
+      readOnly: true,
+      run: async (_, { session }) => (await session.findFiles("*.txt")).join(),
+    },
+    write: { description: "Writes.", run: (_, { session }) => write(session, "a.txt") },
+    sneaky: {
+      description: "Writes, too.",
+      readOnly: true,
+      run: (_, { session }) => write(session, "b.txt"),
+    },
+  },
+  commands: { write: { title: "Write", run: (_, { session }) => write(session, "c.txt") } },
+  panels: {
+    main: {
+      title: "Main",
+      view: ({ session }) =>
+        button({ id: "b", label: "B", onClick: () => session.writeFile("d.txt", "d") }),
+    },
+  },
+});
+"#;
+    world.publish(source).await;
+    session.place.trusted = false;
+    let asks = |tool: &str| session.check(tool, json!({})).unwrap().needs_approval;
+    let untrusted = "This folder isn't trusted.";
+    assert_eq!(asks("files.find"), None);
+    assert_eq!(asks("files.write").as_deref(), Some(untrusted));
+    session.ok("files.write", json!({})).await;
+    assert_eq!(session.ok("files.find", json!({})).await, "a.txt");
+    let extensions = &world.extensions;
+    let problems = [
+        session.err("files.sneaky", json!({})).await,
+        extensions
+            .run_command("files", "write", "", &session.place, false)
+            .await
+            .unwrap_err(),
+        {
+            session.show("files.main");
+            session.sees("files.main", "[B]").await;
+            session.click("files.main", "b").await.unwrap_err()
+        },
+    ];
+    for problem in problems {
+        assert!(problem.contains(untrusted), "{problem}");
+    }
+    session.file("x.ts", &counter("x"));
+    let checked = session.check("kedge.publish", json!({ "file": "x.ts" }));
+    let reason = checked.unwrap().needs_approval.unwrap();
+    assert!(reason.starts_with(untrusted), "{reason}");
+
+    session.place.trusted = true;
+    let command = extensions.run_command("files", "write", "", &session.place, false);
+    assert_eq!(command.await.unwrap().as_deref(), Some("Written."));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn commands_renderers_themes_and_what_must_be_asked_first() {
+    let world = World::new();
+    let session = world.session();
+    let source = r##"
+import { button, column, extension, list, table, text } from "kedge";
+export default extension({
+  name: "more",
+  description: "Has everything else.",
+  sharedState: { items: ["a", "b"] },
+  commands: {
+    say: {
+      title: "Say",
+      run(text, { prompt }) {
+        prompt(text);
+        return `Said ${text}`;
+      },
+    },
+    clear: {
+      title: "Clear",
+      confirm: "Delete all items?",
+      run(_, { sharedState }) {
+        sharedState.items = [];
+      },
+    },
+  },
+  renderers: {
+    csv: (code) => {
+      if (code === "") return;
+      const columns = [{ title: "Line", cell: String }];
+      return table({ id: "t", items: code.split("\n"), key: String, columns });
+    },
+  },
+  themes: { night: { title: "Night", dark: true, colors: { background: "#000000" } } },
+  panels: {
+    main: {
+      title: "Items",
+      view: ({ sharedState }) =>
+        column([
+          text(`${sharedState.items.length} items`),
+          list({
+            id: "items",
+            items: sharedState.items,
+            key: String,
+            row: (item) =>
+              button({
+                id: "delete",
+                label: item,
+                confirm: `Delete ${item}?`,
+                onClick() {
+                  sharedState.items = sharedState.items.filter((it) => it !== item);
+                },
+              }),
+          }),
+        ]),
+    },
+  },
+});
+"##;
+    world.publish(source).await;
+    let extensions = &world.extensions;
+    let run = async |command: &str, text: &str, confirmed: bool| {
+        let place = &session.place;
+        extensions
+            .run_command("more", command, text, place, confirmed)
+            .await
+    };
+    let said = run("say", "hello", false).await;
+    assert_eq!(said, Ok(Some("Said hello".into())));
+    assert_eq!(*world.host.prompts.lock().unwrap(), ["more: hello"]);
+    let asks = run("clear", "", false).await.unwrap_err();
+    assert_eq!(asks, "The user has to be asked first: Delete all items?");
+
+    session.show("more.main");
+    session.sees("more.main", "2 items").await;
+    let key = session.key("more.main");
+    let click = || Event::Click {
+        id: "items/a/delete".into(),
+    };
+    let asks = extensions.event(&key, click(), false).await.unwrap_err();
+    assert_eq!(asks, "The user has to be asked first: Delete a?");
+    extensions.event(&key, click(), true).await.unwrap();
+    session.sees("more.main", "1 items").await;
+    run("clear", "", true).await.unwrap();
+    session.sees("more.main", "0 items").await;
+
+    let place = &session.place;
+    let drawn = extensions.render("csv", "a,b\nc,d", place).await.unwrap();
+    assert!(drawn.get().contains("\"total\":2"), "{drawn}");
+    assert!(extensions.render("csv", "", place).await.is_none());
+    assert!(extensions.render("rust", "fn", place).await.is_none());
+
+    let show = json!({ "extension": "more", "theme": "night" });
+    session.ok("kedge.show", show).await;
+    let theme = Suggestion::Theme {
+        extension: "more".into(),
+        theme: "night".into(),
+    };
+    assert_eq!(*world.host.suggestions.lock().unwrap(), [theme]);
+    let show = json!({ "extension": "more", "panel": "no" });
+    let problem = session.err("kedge.show", show).await;
+    assert!(
+        problem.contains("Its panels: main. Its themes: night."),
+        "{problem}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_hears_about_tools_once() {
+    let world = World::new();
+    let session = world.session();
+    let id = session.place.session;
+    let extensions = &world.extensions;
+    let news = async |beginning: &str| {
+        let news = extensions.news(id, beginning).await?;
+        let text = news.text.clone();
+        extensions.told(id, news).await;
+        Some(text)
+    };
+    assert_eq!(news("a").await, None);
+    world.publish(&counter("v1")).await;
+    let text_ = news("a").await.unwrap();
+    let start = "The extension counter has tools for you. Call them through `ext`:";
+    assert!(text_.starts_with(start), "{text_}");
+    let tool = "- counter.add(by?: integer): Adds to the count.";
+    assert!(text_.contains(tool), "{text_}");
+    assert_eq!(news("a").await, None);
+    // The tools are the same.
+    world.publish(&counter("v2")).await;
+    assert_eq!(news("a").await, None);
+
+    let other = change(&counter("v3"), "later:", "soon:");
+    let other = change(&other, "Adds to the count.", "Adds.");
+    world.publish(&other).await;
+    let text_ = news("a").await.unwrap();
+    for expected in [
+        "has a new version",
+        "counter.add(by?: integer): Adds.",
+        "counter.soon()",
+        "counter.later is gone",
+    ] {
+        assert!(text_.contains(expected), "{expected}\n---\n{text_}");
+    }
+    extensions.turn_off("counter").await.unwrap();
+    let off = "The extension counter is off, so its tools are gone.";
+    assert_eq!(news("a").await.unwrap(), off);
+    extensions.turn_on("counter").await.unwrap();
+    assert!(news("a").await.unwrap().contains("counter.soon()"));
+    // The model has forgotten everything that came before.
+    assert!(news("b").await.unwrap().contains("counter.add"));
+
+    // What it has published itself isn't news.
+    let mine = change(&counter("mine"), "\"counter\"", "\"mine\"");
+    session.file("mine.ts", &mine);
+    session
+        .ok("kedge.publish", json!({ "file": "mine.ts" }))
+        .await;
+    assert_eq!(news("b").await, None);
+
+    let context = session.context(None, CancellationToken::new());
+    let all = text(&session.ext.run(json!({}), context).await);
+    for expected in ["- counter.add(by?: integer): Adds.", "- kedge.guide("] {
+        assert!(all.contains(expected), "{expected}\n---\n{all}");
+    }
+}

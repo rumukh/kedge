@@ -24,6 +24,9 @@ allow = [
     "Unicode-3.0",
     "Zlib",
 ]
+# The older text of Unicode-3.0, for tables that this crate has from Unicode. The type checker for
+# extensions needs exactly this version of it.
+exceptions = [{ allow = ["Unicode-DFS-2016"], crate = "unicode-id-start" }]
 
 [bans]
 multiple-versions = "allow"

@@ -12,8 +12,8 @@ use std::{
 };
 
 use kedge_extension_messages::{
-    Author, Build, Built, Failure, FailureKind, Manifest, Needs, Order, Problem, Question, Reply,
-    Saved, parts, parts::Part,
+    Author, Build, Built, Failure, FailureKind, Manifest, Order, Problem, Question, Reply, Saved,
+    parts, parts::Part,
 };
 use kedge_store::extensions::{Code, NewVersion};
 use serde_json::value::RawValue;
@@ -300,9 +300,8 @@ impl Inner {
         let manifest = &prepared.manifest;
         let current = self.current(&manifest.name).ok();
         let before = current.as_ref().map(|version| &version.manifest.needs);
-        let before = before.map(Needs::clone);
         let newest = self.newest(&manifest.name);
-        let question = Question::new(before.as_ref(), &manifest.needs)?;
+        let question = Question::new(before, &manifest.needs)?;
         Some(Question {
             extension: manifest.name.clone(),
             description: manifest.description.clone(),
