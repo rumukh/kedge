@@ -371,15 +371,33 @@ fn panel_uri(talk: &Talk, name: &str) -> Result<String> {
     Ok(panel.uri())
 }
 
-/// Shows a panel from now on. Returns once there's something to see.
+/// Shows a panel from now on. Returns once it has everything that it loads.
 pub async fn open_panel(link: &mut Link, talk: &Talk, name: &str) -> Result<PanelState> {
     let uri = panel_uri(talk, name)?;
     link.follow(&uri).await?;
-    link.until(|mirror| {
+    let state = link.until(|mirror| {
         let state = mirror.panels.get(&uri)?;
         (state.tree.is_some() || state.problem.is_some()).then(|| state.clone())
-    })
-    .await
+    });
+    let state = state.await?;
+    let listed = find(link, &state.extension).await?;
+    let mut panels = listed.manifest.panels.iter();
+    let loads = panels.any(|panel| panel.name == state.panel && panel.refresh.is_some());
+    if !loads || state.problem.is_some() {
+        return Ok(state);
+    }
+    let params = PanelEvent {
+        id: Uuid::now_v7(),
+        channel: uri.clone(),
+        event: Event::Refresh,
+        confirmed: false,
+    };
+    let loaded = link.request::<Value>(extensions::PANEL_EVENT, params).await;
+    let mut state = link.mirror().panels.get(&uri).cloned().unwrap_or(state);
+    if let Err(problem) = loaded {
+        state.problem.get_or_insert(problem.to_string());
+    }
+    Ok(state)
 }
 
 pub fn close_panel(link: &mut Link, talk: &Talk, name: &str) {

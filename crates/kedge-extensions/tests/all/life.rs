@@ -992,3 +992,62 @@ async fn an_agent_hears_about_tools_once() {
         assert!(all.contains(expected), "{expected}\n---\n{all}");
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_panel_loads_its_data_when_it_opens_and_when_somebody_wants_it() {
+    let world = World::new();
+    let session = world.session();
+    let source = r#"
+import { extension, sleep, text } from "kedge";
+export default extension({
+  name: "watcher",
+  description: "Watches a file.",
+  sessionState: { seen: "nothing", count: 0 },
+  panels: {
+    main: {
+      title: "File",
+      refresh: {
+        seconds: 2,
+        async run({ session, sessionState }) {
+          const seen = await session.readFile("watched.txt");
+          if (seen === "broken") throw new Error("Nobody can read that.");
+          await sleep(200);
+          sessionState.seen = seen;
+          sessionState.count += 1;
+        },
+      },
+      view: ({ sessionState }) => text(`${sessionState.seen}, ${sessionState.count}`),
+    },
+    quiet: { title: "Quiet", view: () => text("There's nothing to load.") },
+  },
+});
+"#;
+    world.publish(source).await;
+    let refresh = async |panel: &str| {
+        let extensions = &world.extensions;
+        let refreshed = extensions.event(&session.key(panel), Event::Refresh, false);
+        refreshed.await
+    };
+    session.file("watched.txt", "one");
+    session.show("watcher.main");
+    // It has begun by itself, and these wait for the same.
+    let (one, other) = tokio::join!(refresh("watcher.main"), refresh("watcher.main"));
+    assert_eq!((one, other), (Ok(()), Ok(())));
+    assert!(session.look("watcher.main").starts_with("one, 1"));
+    refresh("watcher.main").await.unwrap();
+    assert!(session.look("watcher.main").starts_with("one, 2"));
+    // Later, it looks again on its own.
+    session.file("watched.txt", "two");
+    session.sees("watcher.main", "two, 3").await;
+
+    session.file("watched.txt", "broken");
+    let problem = refresh("watcher.main").await.unwrap_err();
+    assert_eq!(problem, "Nobody can read that.");
+    assert!(session.look("watcher.main").starts_with("two, 3"));
+
+    session.show("watcher.quiet");
+    refresh("watcher.quiet").await.unwrap();
+    // One that nobody sees doesn't load anything.
+    world.extensions.hide(&session.key("watcher.main"), 1);
+    assert!(refresh("watcher.main").await.is_err());
+}

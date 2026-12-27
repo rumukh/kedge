@@ -105,11 +105,17 @@ pub struct Start {
     pub limit: Duration,
     pub cancel: CancellationToken,
     pub progress: Option<Progress>,
-    pub answer: Option<oneshot::Sender<Outcome>>,
+    pub answers: Vec<oneshot::Sender<Outcome>>,
 }
 
 pub enum Command {
     Start(Box<Start>),
+    /// Somebody wants new data in a panel now.
+    Refresh {
+        session: SessionId,
+        panel: String,
+        answer: oneshot::Sender<Outcome>,
+    },
     Show {
         panel: String,
         asking: Asking,
@@ -206,7 +212,8 @@ struct Work {
     /// The panel that it gets new data for.
     refreshes: Option<PanelOf>,
     progress: Option<Progress>,
-    answer: Option<oneshot::Sender<Outcome>>,
+    /// Everyone who waits for it.
+    answers: Vec<oneshot::Sender<Outcome>>,
     /// Ends everything it has started.
     cancel: CancellationToken,
     limit: Duration,
@@ -323,9 +330,9 @@ impl Actor {
             }
         };
         let works = std::mem::take(&mut self.works).into_values();
-        let works = works.filter_map(|work| {
+        let works = works.flat_map(|work| {
             work.cancel.cancel();
-            work.answer
+            work.answers
         });
         let works = works.collect();
         (end, Rest { works, inbox })
@@ -361,7 +368,7 @@ impl Actor {
         let due = shown.filter(|(_, shown)| shown.refresh_at.is_some_and(|at| at <= now));
         let due: Vec<_> = due.map(|(panel, _)| panel.clone()).collect();
         for panel in due {
-            self.refresh(panel).await?;
+            self.refresh(panel, Vec::new()).await?;
         }
         Ok(())
     }
@@ -369,6 +376,26 @@ impl Actor {
     async fn take(&mut self, command: Command) -> Result<(), End> {
         match command {
             Command::Start(start) => self.begin(*start, None).await,
+            Command::Refresh {
+                session,
+                panel,
+                answer,
+            } => {
+                let panel = (session, panel);
+                let loads = self.pause(&panel.1).is_some();
+                let mut works = self.works.values_mut();
+                // One is enough, no matter how many want it.
+                let running = works
+                    .find(|work| work.refreshes.as_ref() == Some(&panel) && work.stopped.is_none());
+                match running {
+                    Some(work) => work.answers.push(answer),
+                    None if loads => self.refresh(panel, vec![answer]).await?,
+                    None => {
+                        let _ = answer.send(Ok(RawValue::NULL.to_owned()));
+                    }
+                }
+                Ok(())
+            }
             Command::Show {
                 panel,
                 asking,
@@ -429,12 +456,10 @@ impl Actor {
             limit,
             cancel,
             progress,
-            answer,
+            answers,
         } = start;
         if cancel.is_cancelled() {
-            if let Some(answer) = answer {
-                let _ = answer.send(Err(Trouble::Stopped));
-            }
+            answer_all(answers, &Err(Trouble::Stopped));
             return Ok(());
         }
         let id = self.next_work;
@@ -459,7 +484,7 @@ impl Actor {
             prompts: 0,
             refreshes,
             progress,
-            answer,
+            answers,
             cancel,
             limit,
             until: Instant::now() + limit,
@@ -540,10 +565,7 @@ impl Actor {
                 shown.refresh_at = pause.map(|pause| Instant::now() + pause);
             }
         }
-        if let Some(answer) = work.answer {
-            // Whoever wanted it may be gone.
-            let _ = answer.send(result);
-        }
+        answer_all(work.answers, &result);
     }
 
     // --- Panels
@@ -562,7 +584,7 @@ impl Actor {
         self.shown.insert(key.clone(), Shown { asking, refresh_at });
         self.order(&order).await?;
         if is_new && self.pause(&key.1).is_some() {
-            self.refresh(key).await?;
+            self.refresh(key, Vec::new()).await?;
         }
         Ok(())
     }
@@ -574,8 +596,16 @@ impl Actor {
         Duration::try_from_secs_f64(spec.refresh?).ok()
     }
 
-    async fn refresh(&mut self, panel: PanelOf) -> Result<(), End> {
+    async fn refresh(
+        &mut self,
+        panel: PanelOf,
+        answers: Vec<oneshot::Sender<Outcome>>,
+    ) -> Result<(), End> {
         let Some(shown) = self.shown.get_mut(&panel) else {
+            answer_all(
+                answers,
+                &Err(Trouble::Kedge("This panel isn't open.".into())),
+            );
             return Ok(());
         };
         shown.refresh_at = None;
@@ -588,7 +618,7 @@ impl Actor {
             limit: REFRESH,
             cancel: CancellationToken::new(),
             progress: None,
-            answer: None,
+            answers,
         };
         self.begin(start, Some(panel)).await
     }
@@ -749,7 +779,7 @@ impl Actor {
             // An agent goes on with what it's told, so that has to be true after a power cut, too.
             let is_for_agent = |ended: &Ended| {
                 let work = self.works.get(&ended.work);
-                work.is_some_and(|work| work.answer.is_some() && !work.may_prompt)
+                work.is_some_and(|work| !work.may_prompt && work.refreshes.is_none())
             };
             let care = match reply.ended.iter().any(is_for_agent) {
                 true => Care::Sync,
@@ -860,6 +890,13 @@ impl Actor {
             stack: self.positions.translate(&failure.stack, &file),
             ..failure
         }
+    }
+}
+
+/// Whoever wanted it may be gone, and that's fine.
+fn answer_all(answers: Vec<oneshot::Sender<Outcome>>, result: &Outcome) {
+    for answer in answers {
+        let _ = answer.send(result.clone());
     }
 }
 

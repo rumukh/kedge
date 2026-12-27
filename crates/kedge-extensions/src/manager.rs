@@ -461,6 +461,16 @@ impl Extensions {
     }
 
     fn begin_event(&self, key: &PanelKey, event: Event, is_confirmed: bool) -> Begun {
+        if event == Event::Refresh {
+            let (answer, result) = oneshot::channel();
+            let command = Command::Refresh {
+                session: key.session,
+                panel: key.panel.clone(),
+                answer,
+            };
+            let sent = self.0.send(&key.extension, |_| Ok(command));
+            return sent.map(|()| result).map_err(Trouble::Kedge);
+        }
         let (place, confirm) = {
             let state = self.0.state();
             let watched = state.panels.get(key);
@@ -890,7 +900,7 @@ impl Inner {
                 limit,
                 cancel: manner.cancel.clone(),
                 progress: manner.progress.clone(),
-                answer: Some(answer),
+                answers: vec![answer],
             })))
         });
         sent.map_err(Trouble::Kedge)?;
@@ -1077,8 +1087,10 @@ impl Inner {
         };
         // By now, nobody can send it anything.
         while let Ok(command) = rest.inbox.try_recv() {
-            if let Command::Start(start) = command {
-                rest.works.extend(start.answer);
+            match command {
+                Command::Start(start) => rest.works.extend(start.answers),
+                Command::Refresh { answer, .. } => rest.works.push(answer),
+                _ => {}
             }
         }
         for answer in rest.works {

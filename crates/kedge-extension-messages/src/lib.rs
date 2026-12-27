@@ -213,10 +213,24 @@ pub struct Outcome {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub enum Event {
-    Click { id: String },
-    Change { id: String, value: Changed },
-    Submit { id: String, value: String },
-    Select { id: String, key: String },
+    Click {
+        id: String,
+    },
+    Change {
+        id: String,
+        value: Changed,
+    },
+    Submit {
+        id: String,
+        value: String,
+    },
+    Select {
+        id: String,
+        key: String,
+    },
+    /// Not about a part of it: the user wants to see what's new. If the panel can't load anything,
+    /// nothing happens.
+    Refresh,
 }
 
 /// The new value of a field or a checkbox.

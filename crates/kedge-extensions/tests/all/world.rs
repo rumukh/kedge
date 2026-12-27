@@ -266,7 +266,7 @@ impl Session<'_> {
     }
 
     /// What the user sees in a panel, and the problem with it if there's one.
-    fn look(&self, panel: &str) -> String {
+    pub fn look(&self, panel: &str) -> String {
         let panels = self.world.host.panels.lock().unwrap();
         let Some(state) = panels.get(&self.key(panel)) else {
             return String::new();

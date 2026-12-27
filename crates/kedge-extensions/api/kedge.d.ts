@@ -216,7 +216,10 @@ declare module "kedge" {
      * the state and never changes it. Handlers in it, such as `onClick`, do that.
      */
     view(context: Context & Prompting): Node;
-    /** Gets data: when the panel opens, and then every so many seconds as long as it's visible. */
+    /**
+     * Gets data: when the panel opens, and then every so many seconds, at least 2, as long as it's
+     * visible.
+     */
     refresh?: { seconds: number; run(context: Context): void | Promise<void> };
   }
 

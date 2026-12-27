@@ -35,6 +35,7 @@ use kedge_core::{
     message::{CostUnit, Part, Usage, UserMessage},
     time::Timestamp,
 };
+use kedge_extensions::plain_title;
 use kedge_link::{
     extension::{self, CallEnding, CallExtra, NoteExtra, UsageExtra, select_model},
     extensions::Question,
@@ -293,8 +294,12 @@ impl ShowCall<'_> {
     }
 
     fn title(&self) -> StringOrMarkdown {
-        let title = self.call.title.as_ref().unwrap_or(&self.call.tool);
-        StringOrMarkdown::Plain(title.clone())
+        let call = self.call;
+        let title = call.title.clone().or_else(|| match &*call.tool {
+            "ext" => plain_title(&call.arguments),
+            _ => None,
+        });
+        StringOrMarkdown::Plain(title.unwrap_or_else(|| call.tool.clone()))
     }
 
     fn input(&self) -> Option<ToolInput> {

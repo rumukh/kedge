@@ -343,9 +343,17 @@ async fn a_bad_version_goes_back_on_its_own_and_its_author_hears_why() {
     let listed = client.extension("counter", |it| it.setback.is_some()).await;
     assert_eq!((listed.version, listed.newest), (1, 2));
 
+    // One with mistakes gets nowhere, and everyone sees what the agent has tried.
+    rig.file("broken.ts", "import");
     let turn = client
-        .ask(&talk, &prompt("How is it?", &[say("Let me see.")]))
+        .ask(&talk, &prompt("How is it?", &[publish("broken.ts")]))
         .await;
+    let call = calls(&turn.response_parts).next().unwrap();
+    let ToolCallState::Completed(call) = call else {
+        panic!("{call:?}");
+    };
+    assert_eq!(call.invocation_message.as_text(), "Publish an extension");
+    assert!(results(&turn)[0].contains("broken.ts:1:"), "{turn:?}");
     let news = notes(&turn, &NoteExtra::News);
     assert!(news[0].contains("Version 2 of counter, which you've published, didn't work"));
     assert!(news[0].contains("counter.ts:"), "{news:?}");

@@ -391,7 +391,10 @@ impl Tool for Ext {
             Wanted::Own(own, input) => {
                 let extension = text(&input, "extension");
                 match own {
-                    Own::Guide => allowed("Read how to write extensions", true),
+                    Own::Guide => match text(&input, "example") {
+                        "" => allowed("Read how to write extensions", true),
+                        example => allowed(&format!("Read the example {example}"), true),
+                    },
                     Own::Source => allowed(&format!("Get the source of {extension}"), true),
                     Own::Status => allowed(&format!("Look at the state of {extension}"), true),
                     Own::Show => allowed(&format!("Show something of {extension}"), true),
@@ -925,6 +928,16 @@ fn shorten(text: String, context: &ToolContext) -> String {
         end - start,
         &text[end..]
     )
+}
+
+/// For a call of `ext` that couldn't be checked, for example because the extension that it wants to
+/// publish has mistakes.
+pub fn plain_title(arguments: &str) -> Option<String> {
+    let (tool, _) = called_tool(&serde_json::from_str(arguments).ok()?)?;
+    Some(match &*tool {
+        "kedge.publish" => "Publish an extension".into(),
+        tool => in_one_line(&format!("Use {tool}")),
+    })
 }
 
 /// The tool that a call of `ext` is really about, such as `todo.add`, and its arguments.
