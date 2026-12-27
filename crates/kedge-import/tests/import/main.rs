@@ -35,9 +35,10 @@ use copilot::{Copilot, Log, blob, write_everything};
 
 /// A Kedge that knows this Copilot.
 struct Kedge {
-    folder: TempDir,
     store: Store,
     importer: Importer,
+    /// Comes last, because on Windows it can only be deleted when nobody uses it any more.
+    folder: TempDir,
 }
 
 impl Kedge {
