@@ -418,24 +418,26 @@ impl Imports {
     /// even if the user usually doesn't want it. Blocks, maybe for minutes.
     pub fn import_now(&self, host: &Host, all: bool) -> Result<ImportReport, Fault> {
         const PAUSE: Duration = Duration::from_millis(200);
-        let first = self.lock().imported.len();
-        let round = self.background().as_ref().map(|background| match all {
-            true => background.import_all(),
-            false => background.look_again(),
-        });
-        let Some(round) = round else {
+        let about_to_end = || Fault::internal("The host is about to end.");
+        if self.importer.is_none() {
             let problem = "There are no sessions of GitHub Copilot on this computer.".into();
             let session = None;
             return Ok(ImportReport {
                 problems: vec![ImportProblem { session, problem }],
                 ..ImportReport::default()
             });
-        };
+        }
+        let first = self.lock().imported.len();
+        let round = self.background().as_ref().map(|background| match all {
+            true => background.import_all(),
+            false => background.look_again(),
+        });
+        let round = round.ok_or_else(about_to_end)?;
         let mut state = self.lock();
         state.looked = Some(Instant::now());
         while state.finished < round {
             if host.stop.is_cancelled() {
-                return Err(Fault::internal("The host is about to end."));
+                return Err(about_to_end());
             }
             let waited = self.changed.wait_timeout(state, PAUSE);
             state = waited.unwrap_or_else(PoisonError::into_inner).0;

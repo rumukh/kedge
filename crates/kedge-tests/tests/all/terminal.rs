@@ -17,7 +17,7 @@ use vt100::Parser;
 use crate::{
     copilot::Copilot,
     imports::{ONLY_WHEN_OPENED, new_log, write_a_lot},
-    rig::{CLI, Proxy, Rig, wait_until},
+    rig::{CLI, PATIENCE, Proxy, Rig, wait_until},
 };
 
 const UP: &str = "\x1b[A";
@@ -137,7 +137,7 @@ impl Terminal {
                 return;
             }
             assert!(
-                start.elapsed().as_secs() < 30,
+                start.elapsed() < PATIENCE,
                 "expected {expected:#?} at the end of\n{}\n\n{}",
                 lines.join("\n"),
                 self.raw.lock().unwrap()
