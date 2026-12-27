@@ -1,0 +1,297 @@
+//! What the app gets from the editor and gives to it: prompts and drafts.
+//!
+//! These types are saved, so they may only grow. An older version of Kedge must be able to read
+//! what a newer one has saved, because a failed update brings the older one back. It skips what it
+//! doesn't know, but never loses the rest.
+
+use std::{fmt, sync::Arc};
+
+use bytes::Bytes;
+use kedge_core::blob::BlobId;
+use serde::{Deserialize, Deserializer, Serialize, de::IgnoredAny};
+
+/// What the user has written, from beginning to end.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Prompt {
+    #[serde(deserialize_with = "known_parts")]
+    pub parts: Vec<Part>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Part {
+    /// Markdown.
+    Text(String),
+    Image(Image),
+    File(File),
+    Session(Session),
+    /// A long text that the user has pasted. The editor shows it as a chip, so that it doesn't bury
+    /// the rest. For a model it's text like any other.
+    Pasted(Arc<str>),
+}
+
+/// An image that every model can read: PNG, JPEG, GIF or WebP.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Image {
+    /// The same content always has the same ID.
+    pub blob: BlobId,
+    pub media_type: String,
+    /// In pixels.
+    pub width: u32,
+    pub height: u32,
+    /// The name of its file, if it had one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Isn't part of what's saved, because a draft is saved again and again. Keep it under its ID
+    /// instead, once. If it's missing here, the editor can't show a preview.
+    #[serde(skip)]
+    pub content: Option<Bytes>,
+}
+
+impl PartialEq for Image {
+    fn eq(&self, other: &Self) -> bool {
+        self.blob == other.blob && self.name == other.name
+    }
+}
+
+impl fmt::Debug for Image {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self { blob, name, .. } = self;
+        write!(f, "Image({blob}, {name:?})")
+    }
+}
+
+/// A file or a folder.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct File {
+    /// As the agent needs it. That may be on another machine with another system.
+    pub path: String,
+    /// What the chip says, usually the file's name.
+    pub label: String,
+}
+
+/// Another session with an agent.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Session {
+    pub id: String,
+    pub title: String,
+}
+
+impl Prompt {
+    /// Whether there's nothing to send.
+    pub fn is_empty(&self) -> bool {
+        self.parts.iter().all(|part| match part {
+            Part::Text(text) => text.trim().is_empty(),
+            _ => false,
+        })
+    }
+
+    /// Everything as text, for titles and lists. Chips become what they are called.
+    pub fn plain_text(&self) -> String {
+        let parts = self.parts.iter().map(|part| match part {
+            Part::Text(text) => text.as_str(),
+            Part::Image(image) => image.name.as_deref().unwrap_or("image"),
+            Part::File(file) => &file.label,
+            Part::Session(session) => &session.title,
+            Part::Pasted(text) => text,
+        });
+        parts.collect()
+    }
+
+    pub fn images(&self) -> impl Iterator<Item = &Image> {
+        self.parts.iter().filter_map(|part| match part {
+            Part::Image(image) => Some(image),
+            _ => None,
+        })
+    }
+
+    pub fn images_mut(&mut self) -> impl Iterator<Item = &mut Image> {
+        self.parts.iter_mut().filter_map(|part| match part {
+            Part::Image(image) => Some(image),
+            _ => None,
+        })
+    }
+}
+
+impl From<&str> for Prompt {
+    fn from(text: &str) -> Self {
+        Self {
+            parts: vec![Part::Text(text.into())],
+        }
+    }
+}
+
+/// Everything in the editor that would be lost if the app ended now.
+///
+/// It's cheap to get and to clone. Before saving it, save the content of its [images](Self::images)
+/// that aren't saved yet.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Draft {
+    pub(crate) prompt: Prompt,
+    #[serde(default)]
+    pub(crate) selection: Selection,
+    /// The waiting prompt that the user is changing while the rest waits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) waiting: Option<Waiting>,
+    /// What the user has sent, but the app doesn't have yet, because an image isn't ready.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) leaving: Vec<Prompt>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct Waiting {
+    /// How the app calls it.
+    pub key: String,
+    pub prompt: Prompt,
+    #[serde(default)]
+    pub selection: Selection,
+}
+
+/// From where to where, in bytes of the text with one character for each chip.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Selection {
+    /// Where it was started.
+    pub anchor: usize,
+    /// Where the cursor is.
+    pub head: usize,
+}
+
+impl Draft {
+    /// Whether nothing would be lost without it.
+    pub fn is_empty(&self) -> bool {
+        self.prompt.parts.is_empty() && self.waiting.is_none() && self.leaving.is_empty()
+    }
+
+    pub fn images(&self) -> impl Iterator<Item = &Image> {
+        let waiting = self.waiting.iter().map(|waiting| &waiting.prompt);
+        let prompts = std::iter::once(&self.prompt).chain(waiting);
+        prompts.chain(&self.leaving).flat_map(Prompt::images)
+    }
+
+    /// For the app to add their content after loading a draft.
+    pub fn images_mut(&mut self) -> impl Iterator<Item = &mut Image> {
+        let waiting = self.waiting.iter_mut().map(|waiting| &mut waiting.prompt);
+        let prompts = std::iter::once(&mut self.prompt).chain(waiting);
+        let prompts = prompts.chain(&mut self.leaving);
+        prompts.flat_map(Prompt::images_mut)
+    }
+}
+
+impl From<Prompt> for Draft {
+    fn from(prompt: Prompt) -> Self {
+        Self {
+            prompt,
+            ..Self::default()
+        }
+    }
+}
+
+/// Skips the parts that only a newer version knows.
+fn known_parts<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<Part>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Maybe {
+        Known(Part),
+        Unknown(IgnoredAny),
+    }
+    let parts = Vec::<Maybe>::deserialize(deserializer)?;
+    let known = parts.into_iter().filter_map(|part| match part {
+        Maybe::Known(part) => Some(part),
+        Maybe::Unknown(_) => None,
+    });
+    Ok(known.collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn image() -> Image {
+        Image {
+            blob: BlobId("ab12".into()),
+            media_type: "image/png".into(),
+            width: 640,
+            height: 480,
+            name: Some("shot.png".into()),
+            content: Some(Bytes::from_static(b"not really")),
+        }
+    }
+
+    /// If this fails, older versions of Kedge can't read new drafts, or the other way round.
+    #[test]
+    fn the_saved_form_stays_the_same() {
+        let draft = Draft {
+            prompt: Prompt {
+                parts: vec![
+                    Part::Text("See ".into()),
+                    Part::File(File {
+                        path: "src/main.rs".into(),
+                        label: "main.rs".into(),
+                    }),
+                    Part::Image(image()),
+                    Part::Session(Session {
+                        id: "7".into(),
+                        title: "Fix it".into(),
+                    }),
+                    Part::Pasted("log".into()),
+                ],
+            },
+            selection: Selection { anchor: 0, head: 4 },
+            waiting: Some(Waiting {
+                key: "w".into(),
+                prompt: "changed".into(),
+                selection: Selection { anchor: 1, head: 1 },
+            }),
+            leaving: vec!["sent".into()],
+        };
+        let saved = serde_json::to_string(&draft).unwrap();
+        let expected = concat!(
+            r#"{"prompt":[{"text":"See "},{"file":{"path":"src/main.rs","label":"main.rs"}},"#,
+            r#"{"image":{"blob":"ab12","media_type":"image/png","width":640,"height":480,"name":"shot.png"}},"#,
+            r#"{"session":{"id":"7","title":"Fix it"}},{"pasted":"log"}],"#,
+            r#""selection":{"anchor":0,"head":4},"#,
+            r#""waiting":{"key":"w","prompt":[{"text":"changed"}],"selection":{"anchor":1,"head":1}},"#,
+            r#""leaving":[[{"text":"sent"}]]}"#
+        );
+        assert_eq!(saved, expected);
+        assert_eq!(serde_json::from_str::<Draft>(&saved).unwrap(), draft);
+    }
+
+    #[test]
+    fn what_only_a_newer_version_knows_is_skipped() {
+        let saved =
+            r#"{"prompt":[{"text":"a"},{"hologram":{"depth":3}},"new",{"text":"b"}],"new":1}"#;
+        let draft: Draft = serde_json::from_str(saved).unwrap();
+        let expected = vec![Part::Text("a".into()), Part::Text("b".into())];
+        assert_eq!(draft.prompt.parts, expected);
+    }
+
+    #[test]
+    fn all_images_of_a_draft_are_found() {
+        let prompt = Prompt {
+            parts: vec![Part::Image(image()), "x".into()],
+        };
+        let mut draft = Draft {
+            prompt: prompt.clone(),
+            waiting: Some(Waiting {
+                key: String::new(),
+                prompt: prompt.clone(),
+                selection: Selection::default(),
+            }),
+            leaving: vec![prompt.clone(), prompt],
+            ..Draft::default()
+        };
+        assert_eq!(draft.images().count(), 4);
+        for image in draft.images_mut() {
+            image.content = None;
+        }
+        assert!(draft.images().all(|image| image.content.is_none()));
+    }
+
+    impl From<&str> for Part {
+        fn from(text: &str) -> Self {
+            Self::Text(text.into())
+        }
+    }
+}

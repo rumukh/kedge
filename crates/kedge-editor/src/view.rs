@@ -1,0 +1,537 @@
+//! The editor on the screen.
+//!
+//! What it does is in [`Field`]. This passes on keys, the mouse and the clipboard, and draws.
+
+use std::{
+    path::Path,
+    time::{Duration, Instant},
+};
+
+use gpui_kit::{
+    App, Bounds, Context, DragMoveEvent, EventEmitter, ExternalPaths, FocusHandle, Focusable, FontWeight, InteractiveElement as _,
+    IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, ParentElement as _, Pixels, Point,
+    Render, ScrollEvent, SharedString, StatefulInteractiveElement as _, Styled as _,
+    Subscription, Task, Window,
+    accesskit::Role,
+    component::{ActiveTheme as _, menu::ContextMenuExt as _, scroll::Scrollbar},
+    div,
+    prelude::FluentBuilder as _,
+};
+
+use crate::{
+    content::{Draft, File, Prompt},
+    field::{Event, Field},
+    suggest::Suggestion,
+};
+
+mod chips;
+mod clipboard;
+mod fonts;
+mod icons;
+mod input;
+mod keys;
+mod list;
+mod paint;
+mod previews;
+mod scroll;
+mod windows;
+
+use clipboard::{Clipboard, Private, Windows};
+use fonts::{Fonts, Typeface};
+use keys::{Copy, Cut, Paste, PastePlain, Run};
+use paint::Surface;
+use previews::Previews;
+use scroll::ScrollBar;
+
+/// The editor has room for this many rows, also if it's empty. That way, most prompts don't move
+/// what's above it.
+const FEWEST_ROWS: usize = 3;
+/// How much of the window's height it takes at most.
+const LARGEST_SHARE: f32 = 0.4;
+
+/// Lists that come quickly shouldn't flicker.
+const PATIENCE: Duration = Duration::from_millis(200);
+
+/// Call this once, when the app starts, after gpui-kit's own `init`.
+pub fn init(cx: &mut App) {
+    keys::bind(cx);
+    Clipboard::install(Windows, cx);
+}
+
+/// The same for tests. Copy and paste only work within the process, so that they never touch the
+/// clipboard of whoever is using the computer.
+pub fn init_for_tests(cx: &mut App) {
+    keys::bind(cx);
+    Clipboard::install(Private::default(), cx);
+}
+
+/// The prompt editor, see the [crate's description](crate).
+pub struct Editor {
+    field: Field<Fonts>,
+    focus: FocusHandle,
+    is_focused: bool,
+    placeholder: SharedString,
+    /// Where the text was in the last frame, without the space around it.
+    view: Option<Bounds<Pixels>>,
+    is_cursor_on: bool,
+    blinking: Task<()>,
+    is_dragging: bool,
+    /// Goes on scrolling while the mouse is outside of the view.
+    dragging: Task<()>,
+    /// Where files would go if they were dropped now.
+    drop_at: Option<Point<Pixels>>,
+    improving: Task<()>,
+    /// Whether the app takes long to find something.
+    waits_long: bool,
+    waiting: Task<()>,
+    list: list::Scroll,
+    scroll_bar: ScrollBar,
+    previews: Previews,
+    _subscriptions: [Subscription; 3],
+}
+
+impl EventEmitter<Event> for Editor {}
+
+impl Focusable for Editor {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
+/// For the app.
+impl Editor {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let focus = cx.focus_handle().tab_stop(true);
+        let fonts = Fonts::new(window.text_system().clone(), Typeface::of(cx.theme()));
+        let subscriptions = [
+            cx.on_focus(&focus, window, |this, _, cx| {
+                this.is_focused = true;
+                this.blink(cx);
+                cx.notify();
+            }),
+            cx.on_blur(&focus, window, |this, _, cx| {
+                this.is_focused = false;
+                this.blinking = Task::ready(());
+                this.end_composition(cx);
+                this.follow_up(cx);
+            }),
+            cx.observe_window_activation(window, |_, _, cx| cx.notify()),
+        ];
+        Self {
+            field: Field::new(fonts),
+            is_focused: focus.is_focused(window),
+            focus,
+            placeholder: SharedString::default(),
+            view: None,
+            is_cursor_on: true,
+            blinking: Task::ready(()),
+            is_dragging: false,
+            dragging: Task::ready(()),
+            drop_at: None,
+            improving: Task::ready(()),
+            waits_long: false,
+            waiting: Task::ready(()),
+            list: list::Scroll::default(),
+            scroll_bar: ScrollBar::default(),
+            previews: Previews::default(),
+            _subscriptions: subscriptions,
+        }
+    }
+
+    /// What an empty editor says.
+    pub fn set_placeholder(&mut self, text: impl Into<SharedString>, cx: &mut Context<Self>) {
+        self.placeholder = text.into();
+        cx.notify();
+    }
+
+    /// Whether Enter sends and Shift+Enter starts a new line, which is how it starts, or the other
+    /// way round. Ctrl+Enter always sends.
+    pub fn set_enter_sends(&mut self, enter_sends: bool) {
+        self.field.set_enter_sends(enter_sends);
+    }
+
+    /// Say here why nothing can be sent at the moment, or `None` if it can. The user sees it when
+    /// they try, and the prompt stays.
+    pub fn set_obstacle(&mut self, reason: Option<String>, cx: &mut Context<Self>) {
+        self.field.set_obstacle(reason);
+        cx.notify();
+    }
+
+    /// Prompts that the user can bring back with the up arrow, from old to new. The editor adds
+    /// what's sent from here.
+    pub fn set_earlier(&mut self, prompts: Vec<Prompt>) {
+        self.field.set_earlier(prompts);
+    }
+
+    /// Commands that the editor should recognise from the start, each with its `/`. It also learns
+    /// them from the suggestions.
+    pub fn set_commands(&mut self, commands: Vec<String>, cx: &mut Context<Self>) {
+        self.field.set_commands(commands);
+        cx.notify();
+    }
+
+    /// Shows what the app has found for an [`Event::Query`], the best first. The app can do that
+    /// several times, each time with everything it has found so far. `is_last` says that there will
+    /// be no more. Answers to old queries are ignored.
+    pub fn answer(
+        &mut self,
+        query: u64,
+        suggestions: Vec<Suggestion>,
+        is_last: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.field.answer(query, suggestions, is_last);
+        self.follow_up(cx);
+    }
+
+    /// Does the same as Ctrl+Enter, for a button.
+    pub fn send(&mut self, cx: &mut Context<Self>) {
+        self.field.send();
+        self.follow_up(cx);
+    }
+
+    /// The host has the prompt with this ID, so the draft doesn't have to keep it any more.
+    pub fn is_safe(&mut self, id: u64, cx: &mut Context<Self>) {
+        self.field.is_safe(id);
+        self.follow_up(cx);
+    }
+
+    /// The prompt with this ID couldn't be sent. It comes back above what the user has typed since,
+    /// and the user sees the reason.
+    pub fn has_failed(&mut self, id: u64, reason: impl Into<String>, cx: &mut Context<Self>) {
+        self.field.has_failed(id, reason.into());
+        self.follow_up(cx);
+    }
+
+    /// Puts a waiting prompt into the editor, so that the user can change it. The draft stays as it
+    /// is and comes back afterwards. `key` is whatever the app calls it.
+    ///
+    /// The changed prompt comes with an [`Event::Send`], and if the user leaves it as it was, there
+    /// is an [`Event::Kept`].
+    pub fn change(&mut self, key: impl Into<String>, prompt: Prompt, cx: &mut Context<Self>) {
+        self.field.change(key.into(), prompt);
+        self.follow_up(cx);
+    }
+
+    /// The key of the waiting prompt that the user is changing.
+    pub fn changing(&self) -> Option<&str> {
+        self.field.changing()
+    }
+
+    /// Goes back to the draft, for example because the waiting prompt was sent in the meantime.
+    pub fn stop_changing(&mut self, cx: &mut Context<Self>) {
+        self.field.stop_changing();
+        self.follow_up(cx);
+    }
+
+    /// Everything that would be lost if the app ended now.
+    pub fn draft(&self) -> Draft {
+        self.field.draft()
+    }
+
+    /// Brings a draft back. If the user has already typed something, that stays below it.
+    pub fn restore(&mut self, draft: Draft, cx: &mut Context<Self>) {
+        self.field.restore(draft);
+        self.follow_up(cx);
+    }
+
+    /// Puts files into the prompt where the cursor is. Images become images.
+    pub fn add_files(&mut self, files: Vec<File>, cx: &mut Context<Self>) {
+        let chips = files.into_iter().map(|file| self.chip_for(file, cx));
+        let chips = chips.collect();
+        self.field.insert_chips(chips);
+        self.follow_up(cx);
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.field.document().is_empty()
+    }
+}
+
+/// What the user does.
+impl Editor {
+    /// Tells the app and the screen about what has just happened.
+    fn follow_up(&mut self, cx: &mut Context<Self>) {
+        for event in self.field.take_events() {
+            match &event {
+                Event::Query(_) => self.wait_for_list(cx),
+                Event::Changed => self.improve_later(cx),
+                _ => {}
+            }
+            cx.emit(event);
+        }
+        self.blink(cx);
+        cx.notify();
+    }
+
+    /// Keeps the preview of an input method as it is, and tells the input method.
+    fn end_composition(&mut self, cx: &mut Context<Self>) {
+        if self.field.finish_composition() {
+            // It answers at once, but GPUI can't listen before this is done.
+            cx.spawn(async move |_, _| windows::cancel_composition())
+                .detach();
+        }
+    }
+
+    fn run(&mut self, Run(command): &Run, _: &mut Window, cx: &mut Context<Self>) {
+        self.end_composition(cx);
+        if !self.field.run(*command) {
+            cx.propagate();
+        }
+        self.follow_up(cx);
+    }
+
+    /// Where a point of the window is: how far from the left edge of the text, and how many rows
+    /// below the upper edge of the view.
+    fn point(&self, position: Point<Pixels>) -> Option<(f32, f32)> {
+        let from = position - self.view?.origin;
+        let row_height = self.field.shaper().row_height();
+        Some((from.x.into(), from.y / row_height))
+    }
+
+    fn mouse_down(&mut self, event: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let Some((x, y)) = self.point(event.position) else {
+            return;
+        };
+        match event.button {
+            MouseButton::Left => {
+                self.end_composition(cx);
+                let character = self.field.hit(x, y).character;
+                let is_unfolded = event.click_count == 2
+                    && character.is_some_and(|character| self.field.unfold(character.range.start));
+                if !is_unfolded {
+                    let is_extending = event.modifiers.shift;
+                    self.field.press(x, y, event.click_count, is_extending);
+                    self.is_dragging = true;
+                }
+            }
+            MouseButton::Right => self.field.press_for_menu(x, y),
+            _ => return,
+        }
+        self.follow_up(cx);
+    }
+
+    fn mouse_moved(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
+        if event.dragging() {
+            self.drag_to(event.position, cx);
+        } else {
+            // The button was released where nobody has told us.
+            self.stop_dragging(cx);
+        }
+    }
+
+    fn drag_to(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
+        let Some((x, y)) = self.point(position) else {
+            return;
+        };
+        self.dragging = Task::ready(());
+        if self.field.drag(x, y) {
+            self.dragging = cx.spawn(async move |this, cx| {
+                loop {
+                    let frame = Duration::from_millis(16);
+                    cx.background_executor().timer(frame).await;
+                    let goes_on = this.update(cx, |this, cx| {
+                        let goes_on = this.field.drag(x, y);
+                        this.follow_up(cx);
+                        goes_on
+                    });
+                    if !goes_on.unwrap_or(false) {
+                        return;
+                    }
+                }
+            });
+        }
+        self.follow_up(cx);
+    }
+
+    fn stop_dragging(&mut self, cx: &mut Context<Self>) {
+        self.field.release();
+        self.is_dragging = false;
+        self.dragging = Task::ready(());
+        self.follow_up(cx);
+    }
+
+    fn scroll_wheel(&mut self, event: &ScrollEvent, cx: &mut Context<Self>) {
+        let row_height = self.field.shaper().row_height();
+        let rows = -(event.delta.pixel_delta(row_height).y / row_height);
+        let before = self.field.extent().0;
+        self.field.scroll(rows);
+        self.update_extent();
+        if (self.field.extent().0 - before).abs() > 0.001 {
+            cx.stop_propagation();
+            cx.notify();
+        }
+    }
+
+    /// Starts to blink again, so that the cursor is always visible while it moves.
+    fn blink(&mut self, cx: &mut Context<Self>) {
+        self.is_cursor_on = true;
+        let policy = cx.theme().cursor_blink;
+        let Some(interval) = policy.interval().filter(|_| self.is_focused) else {
+            self.blinking = Task::ready(());
+            return;
+        };
+        let started = Instant::now();
+        self.blinking = cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(interval).await;
+                let is_over = policy
+                    .idle_timeout()
+                    .is_some_and(|timeout| started.elapsed() >= timeout);
+                let updated = this.update(cx, |this, cx| {
+                    this.is_cursor_on = is_over || !this.is_cursor_on;
+                    cx.notify();
+                });
+                if is_over || updated.is_err() {
+                    return;
+                }
+            }
+        });
+    }
+
+    fn wait_for_list(&mut self, cx: &mut Context<Self>) {
+        self.waits_long = false;
+        self.waiting = cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(PATIENCE).await;
+            let _ = this.update(cx, |this, cx| {
+                this.waits_long = true;
+                cx.notify();
+            });
+        });
+    }
+
+    /// Finds out in spare time how many rows there really are. That only matters to the scroll bar.
+    fn improve_later(&mut self, cx: &mut Context<Self>) {
+        self.improving = cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(50))
+                    .await;
+                let has_more = this.update(cx, |this, cx| {
+                    let start = Instant::now();
+                    let has_time = || start.elapsed() < Duration::from_millis(3);
+                    let has_more = this.field.improve(has_time);
+                    if !has_more {
+                        cx.notify();
+                    }
+                    has_more
+                });
+                if !has_more.unwrap_or(false) {
+                    return;
+                }
+            }
+        });
+    }
+
+    fn follow_theme(&mut self, window: &Window, cx: &App) {
+        let typeface = Typeface::of(cx.theme());
+        if typeface != *self.field.shaper().typeface() {
+            let fonts = Fonts::new(window.text_system().clone(), typeface);
+            self.field.set_shaper(fonts);
+        }
+    }
+}
+
+fn file(path: &Path) -> File {
+    let name = path.file_name().unwrap_or(path.as_os_str());
+    File {
+        path: path.to_string_lossy().into_owned(),
+        label: name.to_string_lossy().into_owned(),
+    }
+}
+
+/// Files that are dropped.
+impl Editor {
+    fn drop_files(&mut self, paths: &ExternalPaths, window: &Window, cx: &mut Context<Self>) {
+        self.drop_at = None;
+        let Some((x, y)) = self.point(window.mouse_position()) else {
+            return;
+        };
+        self.field.press(x, y, 1, false);
+        self.field.release();
+        let files = paths.paths().iter().map(|path| file(path));
+        self.add_files(files.collect(), cx);
+    }
+
+    fn files_moved(&mut self, event: &DragMoveEvent<ExternalPaths>, cx: &mut Context<Self>) {
+        let is_inside = event.bounds.contains(&event.event.position);
+        let place = is_inside.then_some(event.event.position);
+        if self.drop_at != place {
+            self.drop_at = place;
+            cx.notify();
+        }
+    }
+}
+
+impl Render for Editor {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.follow_theme(window, cx);
+        let theme = cx.theme();
+        let small = theme.font_size * 0.8125;
+        let quiet = theme.muted_foreground;
+        let changing = self.changing().map(|_| {
+            let hint = div().text_color(quiet).child("Esc keeps it as it was");
+            div()
+                .flex()
+                .justify_between()
+                .px(paint::MARGIN_X)
+                .pt(paint::MARGIN_Y)
+                .text_size(small)
+                .child(
+                    div()
+                        .font_weight(FontWeight::MEDIUM)
+                        .child("Changing a waiting prompt"),
+                )
+                .child(hint)
+        });
+        let notice = self.field.notice().map(|notice| {
+            div()
+                .px(paint::MARGIN_X)
+                .pb(paint::MARGIN_Y)
+                .text_size(small)
+                .text_color(theme.warning)
+                .child(SharedString::from(notice.to_owned()))
+        });
+        let text = window
+            .is_a11y_active()
+            .then(|| SharedString::from(self.field.document().text().as_str().to_owned()));
+
+        div()
+            .id("prompt-editor")
+            .key_context(keys::CONTEXT)
+            .track_focus(&self.focus)
+            .role(Role::MultilineTextInput)
+            .aria_label("Prompt")
+            .aria_placeholder(self.placeholder.clone())
+            .when_some(text, |this, text| this.aria_value(text))
+            .on_action(cx.listener(Self::run))
+            .on_action(cx.listener(|this, _: &Cut, _, cx| this.cut(cx)))
+            .on_action(cx.listener(|this, _: &Copy, _, cx| this.copy(cx)))
+            .on_action(cx.listener(|this, _: &Paste, _, cx| this.paste(false, cx)))
+            .on_action(cx.listener(|this, _: &PastePlain, _, cx| this.paste(true, cx)))
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
+                this.drop_files(paths, window, cx);
+            }))
+            .on_drag_move(cx.listener(|this, event, _, cx| this.files_moved(event, cx)))
+            .relative()
+            .flex()
+            .flex_col()
+            .w_full()
+            .children(changing)
+            .child(
+                div()
+                    .relative()
+                    .flex()
+                    .flex_grow(1.)
+                    .child(Surface(cx.entity()))
+                    .child(Scrollbar::vertical(&self.scroll_bar)),
+            )
+            .children(notice)
+            .context_menu(|menu, _, _| {
+                menu.menu("Cut", Box::new(Cut))
+                    .menu("Copy", Box::new(Copy))
+                    .menu("Paste", Box::new(Paste))
+                    .menu("Paste as plain text", Box::new(PastePlain))
+            })
+    }
+}
