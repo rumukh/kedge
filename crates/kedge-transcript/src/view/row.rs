@@ -1,0 +1,1131 @@
+//! How a row looks. Each one is a view of its own, so GPUI can use its picture again for as long as
+//! nothing in it changes.
+
+use std::{cell::RefCell, collections::HashMap, ops::Range, rc::Rc};
+
+use gpui_kit::{
+    component::{
+        Disableable, Sizable,
+        button::{Button, ButtonVariants},
+    },
+    prelude::*,
+    *,
+};
+use jiff::{Timestamp, tz::TimeZone};
+
+use super::{
+    Transcript,
+    icon::Icon,
+    palette::{Class, Look, Palette},
+    passage::{Gutter, GutterLine, Passage, Texts, Wraps},
+};
+use crate::{
+    call::{Detail, Known, Privilege, Role, Status, Tool},
+    diff::{self, Change},
+    document::{
+        Choice, Content, End, Failure, Footer, Gap, Key, Line, Note, Older, Prompt, Question, Row,
+        Time, Tone, Way, What, Working,
+    },
+    guard::Ready,
+    markdown::{Alignment, Block, Kind, Marker, Nest, Table},
+    rich::Rich,
+    select::Place,
+    spot::Spot,
+    words,
+};
+
+/// What all rows have in common.
+pub struct Shared {
+    pub palette: Palette,
+    pub texts: Texts,
+    /// Where the rows of questions are.
+    places: RefCell<HashMap<Key, Hitbox>>,
+    pub transcript: WeakEntity<Transcript>,
+    zone: TimeZone,
+}
+
+impl Shared {
+    pub fn new(cx: &Context<Transcript>) -> Rc<Self> {
+        Rc::new(Self {
+            palette: Palette::new(cx),
+            texts: Texts::default(),
+            places: RefCell::default(),
+            transcript: cx.weak_entity(),
+            zone: TimeZone::system(),
+        })
+    }
+
+    /// Only these rows are still on the screen.
+    pub fn keep(&self, is_there: impl Fn(Key) -> bool) {
+        self.texts.keep(&is_there);
+        self.places.borrow_mut().retain(|key, _| is_there(*key));
+    }
+
+    /// Whether something else was above a part of a question's row in the last picture, such as a
+    /// menu, or the transcript wasn't in there.
+    pub fn was_covered(&self, row: Key, part: Range<f32>, window: &Window) -> bool {
+        let places = self.places.borrow();
+        let Some(place) = places.get(&row) else {
+            return true;
+        };
+        // At the very edge, it could already be the next one.
+        let start = place.bounds.origin + point(px(1.0), px(part.start + 1.0));
+        let width = (f32::from(place.bounds.size.width) - 2.0).max(0.0);
+        let height = (part.end - part.start - 2.0).max(0.0);
+        let steps = |length: f32| (length / NARROW).ceil().max(1.0) as usize;
+        let (columns, lines) = (steps(width), steps(height));
+        let mut points = (0..=lines).flat_map(|line| {
+            let top = height * line as f32 / lines as f32;
+            (0..=columns).map(move |column| {
+                let left = width * column as f32 / columns as f32;
+                start + point(px(left), px(top))
+            })
+        });
+        !points.all(|point| place.is_hovered_at(point, window))
+    }
+
+    /// The same for the buttons of a question.
+    pub fn were_buttons_covered(&self, question: Key, window: &Window) -> bool {
+        let height = {
+            let places = self.places.borrow();
+            let place = places.get(&question);
+            place.map_or(0.0, |place| f32::from(place.bounds.size.height))
+        };
+        self.was_covered(question, 0.0..height - self.below_buttons(), window)
+    }
+
+    /// The space below the buttons of a question. It doesn't matter whether that's visible.
+    pub fn below_buttons(&self) -> f32 {
+        self.palette.space(0.6).into()
+    }
+}
+
+/// The space between a sign and its text.
+const REMARK: f32 = 0.5;
+
+/// Nothing that covers something else is narrower than this.
+const NARROW: f32 = 24.0;
+
+/// What a row looks like besides its content.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct State {
+    /// The part of its text that's selected.
+    pub selected: Option<Range<usize>>,
+    /// What the keyboard has reached.
+    pub current: Option<Spot>,
+    /// Whether the buttons of a question count.
+    pub ready: Ready,
+}
+
+pub struct RowView {
+    row: Row,
+    state: State,
+    width: Pixels,
+    shared: Rc<Shared>,
+}
+
+impl RowView {
+    pub fn new(row: Row, state: State, width: Pixels, shared: &Rc<Shared>) -> Self {
+        Self {
+            row,
+            state,
+            width,
+            shared: shared.clone(),
+        }
+    }
+
+    /// Takes over what the row is now. It has to be measured after that.
+    pub fn update(&mut self, row: &Row, state: State, width: Pixels) {
+        (self.row, self.state, self.width) = (row.clone(), state, width);
+    }
+
+    /// Returns whether it looks the same as before.
+    pub fn show(&mut self, state: State) -> bool {
+        let is_same = self.state == state;
+        self.state = state;
+        is_same
+    }
+
+    /// Whether it shows a time that goes on.
+    pub fn has_clock(&self) -> bool {
+        match &*self.row.content {
+            Content::Line(line) => matches!(line.time, Some(Time::Since(_))),
+            Content::Working(working) => working.since.is_some() && !working.asks,
+            _ => false,
+        }
+    }
+
+    fn palette(&self) -> &Palette {
+        &self.shared.palette
+    }
+
+    /// Does what a spot is for.
+    fn act(&self, spot: Spot) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static {
+        let (transcript, key) = (self.shared.transcript.clone(), self.row.key);
+        move |_, _, cx| {
+            // It's gone if the window is closing.
+            let _ = transcript.update(cx, |transcript, cx| transcript.click(key, spot, cx));
+        }
+    }
+
+    fn look(&self, class: Class) -> Look {
+        self.palette().look(class)
+    }
+
+    fn plain_passage(&self, text: &Rich, start: usize, look: &Look) -> Passage {
+        let runs = self.palette().runs(text, 0..text.text().len(), look);
+        let shown = SharedString::from(text.text().to_owned());
+        let codes = text.styles().iter().filter(|(_, style)| style.code);
+        let mut chips: Vec<Range<usize>> = Vec::new();
+        for (range, _) in codes {
+            match chips.last_mut().filter(|last| last.end == range.start) {
+                Some(last) => last.end = range.end,
+                None => chips.push(range.clone()),
+            }
+        }
+        let is_other_font = runs.iter().all(|run| run.font.family != look.font.family);
+        let place = Place::new(&self.row, start);
+        let passage = Passage::new(shown, runs, place, &self.shared.texts)
+            .with_chips(chips, self.palette().chip);
+        match is_other_font {
+            true => passage.level_with(look.clone()),
+            false => passage,
+        }
+    }
+
+    /// A text of this row that shows what's selected in it.
+    fn passage(&self, text: &Rich, start: usize, look: &Look) -> Passage {
+        let palette = self.palette();
+        let current = match self.state.current {
+            Some(Spot::Link(at)) => {
+                let link = at.checked_sub(start).and_then(|at| text.link_at(at));
+                link.map(|link| start + link.shown.start..start + link.shown.end)
+            }
+            _ => None,
+        };
+        self.plain_passage(text, start, look)
+            .mark(current, palette.ring.opacity(0.35))
+            .mark(self.state.selected.clone(), palette.selection)
+    }
+
+    fn text(&self, text: &Rich, class: Class) -> Div {
+        self.text_with(text, self.look(class))
+    }
+
+    fn text_with(&self, text: &Rich, look: Look) -> Div {
+        let passage = self.passage(text, 0, &look);
+        sized(&look).w_full().cursor_text().child(passage)
+    }
+
+    /// `continues` says that its first line has started in the row before.
+    fn code(&self, text: &Rich, continues: bool) -> Div {
+        let look = self.look(Class::Code);
+        let wraps = self.wraps(self.palette().space(0.5), continues);
+        let passage = self.passage(text, 0, &look).with_wraps(wraps);
+        sized(&look).w_full().cursor_text().child(passage)
+    }
+
+    fn wraps(&self, distance: Pixels, continues: bool) -> Wraps {
+        Wraps {
+            color: self.palette().muted.opacity(0.7),
+            distance,
+            continues,
+        }
+    }
+
+    fn label(&self, text: impl Into<SharedString>, class: Class) -> Div {
+        sized(&self.look(class)).child(text.into())
+    }
+
+    fn icon(&self, icon: Icon, color: Hsla) -> Svg {
+        icon.show(self.palette().space(1.0), color)
+    }
+
+    /// Whether the keyboard is at this spot.
+    fn ring(&self, spot: Spot) -> Hsla {
+        match self.state.current == Some(spot) {
+            true => self.palette().ring,
+            false => transparent_black(),
+        }
+    }
+
+    fn space(&self) -> Pixels {
+        let palette = self.palette();
+        match self.row.gap {
+            Gap::None => Pixels::ZERO,
+            Gap::Tiny => palette.space(0.1),
+            Gap::Small => palette.space(0.4),
+            Gap::Medium => palette.space(0.8),
+            Gap::Large => palette.space(1.3),
+            Gap::Turn => palette.space(2.2),
+        }
+    }
+
+    fn content(&self) -> AnyElement {
+        match &*self.row.content {
+            Content::Older(older) => grown(self.older(older)),
+            Content::Prompt(prompt) => grown(self.prompt(prompt)),
+            Content::Block { block, is_thought } => grown(self.block(block, *is_thought)),
+            Content::Line(line) => grown(self.line(line)),
+            Content::Detail(detail) => grown(self.detail(detail)),
+            Content::Question(question) => grown(self.question(question)),
+            Content::Choice(choice) => grown(self.choice(choice)),
+            Content::Note(note) => grown(self.note(note)),
+            Content::Failure(failure) => grown(self.failure(failure)),
+            Content::Footer(footer) => grown(self.footer(footer)),
+            Content::Working(working) => grown(self.working(working)),
+        }
+    }
+
+    fn older(&self, older: &Older) -> Div {
+        let row = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap(self.palette().space(0.4))
+            .py(self.palette().space(0.8));
+        match older {
+            Older::Waiting | Older::Loading => {
+                row.child(self.label("Loading older turns…", Class::Small))
+            }
+            Older::Failed(problem) => {
+                let text = format!("The older turns couldn't be loaded: {problem}");
+                let button = Button::new("older").label("Try again").small();
+                row.child(self.label(text, Class::Small)).child(self.button(
+                    button,
+                    Spot::LoadOlder,
+                    true,
+                ))
+            }
+        }
+    }
+
+    /// A button that only does something if it's enabled. The keyboard reaches it in another way.
+    fn button(&self, button: Button, spot: Spot, is_enabled: bool) -> Div {
+        let button = button.tab_stop(false).disabled(!is_enabled);
+        let button = match is_enabled {
+            true => button.on_click(self.act(spot)),
+            false => button,
+        };
+        div()
+            .debug_selector(|| format!("{spot:?}"))
+            .relative()
+            .rounded(self.palette().radius)
+            .border_2()
+            .border_color(self.ring(spot))
+            // Otherwise, a selection would start here.
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(button)
+    }
+
+    /// Remembers where the row is. It has to be above everything else in there.
+    fn place(&self) -> impl IntoElement {
+        let (shared, key) = (self.shared.clone(), self.row.key);
+        let insert = |bounds: Bounds<Pixels>, window: &mut Window, _: &mut App| {
+            window.insert_hitbox(bounds, HitboxBehavior::Normal)
+        };
+        let remember = move |_: Bounds<Pixels>, hitbox: Hitbox, _: &mut Window, _: &mut App| {
+            shared.places.borrow_mut().insert(key, hitbox);
+        };
+        canvas(insert, remember).absolute().inset_0()
+    }
+
+    fn prompt(&self, prompt: &Prompt) -> Div {
+        let palette = self.palette();
+        let (small, radius) = (palette.space(0.6), palette.radius * 1.5);
+        let now = Timestamp::now();
+        let time = prompt.at.map(|at| words::time(at, now, &self.shared.zone));
+        let head = [prompt.author.clone(), time];
+        let head: Vec<String> = head.into_iter().flatten().collect();
+        let has_head = prompt.is_first && !head.is_empty();
+        let text = match prompt.code {
+            None => self.text(&prompt.text, Class::Body),
+            Some((is_first, is_last)) => {
+                let code = self.code(&prompt.text, prompt.continues);
+                let inside = palette.space(0.45);
+                let around = |row: Div, space: Pixels| {
+                    row.when(is_first, |row| row.pt(space))
+                        .when(is_last, |row| row.pb(space))
+                };
+                let code = around(div().w_full(), inside)
+                    .px(palette.space(0.8))
+                    .bg(palette.background.opacity(0.7))
+                    .when(is_first, |row| row.rounded_t(palette.radius))
+                    .when(is_last, |row| row.rounded_b(palette.radius))
+                    .child(code);
+                filled(around(div().w_full(), palette.space(0.3)), code)
+            }
+        };
+        let text = filled(div().flex_1().min_w_0(), text);
+        let line = div().w_full().flex().gap(palette.space(1.0)).child(text);
+        let line = line.when(has_head, |row| {
+            let head = self.label(head.join(" · "), Class::Small);
+            let line = self.look(Class::Body).line;
+            row.child(head.h(line).flex_none().flex().items_center())
+        });
+        let row = div()
+            .w_full()
+            .relative()
+            .bg(palette.prompt)
+            .px(palette.space(0.9))
+            .when(prompt.is_first, |row| row.pt(small).rounded_t(radius))
+            .when(prompt.is_last, |row| row.pb(small).rounded_b(radius));
+        filled(row, line)
+            .when(!prompt.attachments.is_empty(), |row| {
+                let names = format!("Attached: {}", prompt.attachments.join(", "));
+                row.child(self.label(names, Class::Small).pt(palette.space(0.3)))
+            })
+            .children(prompt.fold.as_ref().map(|fold| {
+                let button = Button::new("fold").label(fold.clone()).small().ghost();
+                div()
+                    .flex()
+                    .pt(palette.space(0.3))
+                    .child(self.button(button, Spot::Toggle, true))
+            }))
+    }
+
+    fn block(&self, block: &Block, is_thought: bool) -> Div {
+        let mut look = self.look(match &block.kind {
+            Kind::Heading(level, _) => Class::Heading(*level),
+            _ => Class::Body,
+        });
+        if is_thought {
+            look.color = self.palette().muted;
+            look.size *= 0.93;
+        }
+        let line = look.line;
+        let content = match &block.kind {
+            Kind::Text(text) | Kind::Heading(_, text) => self.text_with(text, look),
+            Kind::Code(code) => {
+                let info = code.is_first.then_some(&*code.fence.info);
+                let text = self.code(&code.text, code.continues);
+                self.code_box(text, info, code.is_first, code.is_last)
+            }
+            Kind::Table(table) => self.table(table, block),
+            Kind::Rule => {
+                let line = div().w_full().h(px(1.0)).bg(self.palette().border);
+                div().w_full().py(self.palette().space(0.4)).child(line)
+            }
+        };
+        self.nested(block, content, line)
+    }
+
+    /// Puts a block into its lists and quotes.
+    fn nested(&self, block: &Block, content: Div, line: Pixels) -> Div {
+        let palette = self.palette();
+        let mut row = content;
+        let mut markers = Some(&block.markers).filter(|markers| !markers.is_empty());
+        // The space above it is inside of what also contains the row above.
+        let spaced = |row: Div| filled(div().w_full().pt(self.space()), row);
+        for (depth, nest) in block.nest.iter().enumerate().rev() {
+            if depth + 1 == block.shared {
+                row = spaced(row);
+            }
+            row = match nest {
+                Nest::Quote => {
+                    let quote = div().w_full().pl(palette.space(0.8));
+                    filled(quote.border_l_2().border_color(palette.border), row)
+                }
+                Nest::List => {
+                    let marker = markers.take().map(|markers| {
+                        let markers = markers.iter().map(|marker| self.marker(*marker, line));
+                        div()
+                            .absolute()
+                            .left_0()
+                            .top_0()
+                            .w(self.indent() - palette.space(0.4))
+                            .flex()
+                            .justify_end()
+                            .gap(palette.space(0.2))
+                            .children(markers)
+                    });
+                    let item = div().w_full().relative().pl(self.indent());
+                    filled(item.children(marker), row)
+                }
+            };
+        }
+        match block.shared {
+            0 => spaced(row),
+            _ => row,
+        }
+    }
+
+    /// How far each list is indented.
+    fn indent(&self) -> Pixels {
+        self.palette().space(1.7)
+    }
+
+    fn marker(&self, marker: Marker, line: Pixels) -> Div {
+        let palette = self.palette();
+        let place = div()
+            .h(line)
+            .flex()
+            .items_center()
+            .text_color(palette.muted);
+        match marker {
+            Marker::Bullet => place.child("•"),
+            Marker::Number(number, end) => place.child(format!("{number}{end}")),
+            Marker::Task { is_done } => {
+                let (icon, color) = match is_done {
+                    true => (Icon::Done, palette.active),
+                    false => (Icon::Task, palette.muted),
+                };
+                place.child(self.icon(icon, color))
+            }
+        }
+    }
+
+    /// The box around code. Long code is in several rows, each with a part of the box.
+    fn code_box(&self, code: Div, info: Option<&str>, is_first: bool, is_last: bool) -> Div {
+        let palette = self.palette();
+        let info = info.filter(|info| !info.is_empty());
+        let row = self.boxed(is_first, is_last).group("code");
+        row.when_some(info, |row, info| {
+            let info = SharedString::from(info.to_owned());
+            row.child(self.label(info, Class::Small).pb(palette.space(0.2)))
+        })
+        .child(code)
+        .when(is_first, |row| row.child(self.copy_button()))
+    }
+
+    fn boxed(&self, is_first: bool, is_last: bool) -> Div {
+        let palette = self.palette();
+        div()
+            .w_full()
+            .relative()
+            .overflow_hidden()
+            .bg(palette.surface)
+            .border_color(palette.border)
+            .border_x_1()
+            .px(palette.space(0.8))
+            .when(is_first, |row| {
+                row.border_t_1()
+                    .rounded_t(palette.radius)
+                    .pt(palette.space(0.5))
+            })
+            .when(is_last, |row| {
+                row.border_b_1()
+                    .rounded_b(palette.radius)
+                    .pb(palette.space(0.5))
+            })
+    }
+
+    /// Copies everything in the box. It's only there while the mouse is.
+    fn copy_button(&self) -> Div {
+        let palette = self.palette();
+        let (transcript, key) = (self.shared.transcript.clone(), self.row.key);
+        let button = div()
+            .id("copy")
+            .p(palette.space(0.25))
+            .rounded(palette.radius)
+            .bg(palette.background)
+            .cursor_pointer()
+            .hover(|style| style.bg(palette.hover))
+            .child(self.icon(Icon::Copy, palette.muted))
+            .on_click(move |_, _, cx| {
+                let _ = transcript.update(cx, |transcript, cx| transcript.copy_box(key, cx));
+            });
+        div()
+            .debug_selector(|| "copy".into())
+            .absolute()
+            .top(palette.space(0.3))
+            .right(palette.space(0.3))
+            .invisible()
+            .group_hover("code", |style| style.visible())
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(button)
+    }
+
+    fn table(&self, table: &Table, block: &Block) -> Div {
+        let palette = self.palette();
+        let padding = palette.space(0.6);
+        let lists = block
+            .nest
+            .iter()
+            .filter(|nest| **nest == Nest::List)
+            .count();
+        let quotes = block.nest.len() - lists;
+        let outside = self.indent() * lists as f32 + palette.space(0.95) * quotes as f32;
+        let widths = widths(table, self.width - outside, palette.size, padding * 2.0);
+        let look = self.look(Class::Body);
+        let mut head = look.clone();
+        head.font.weight = FontWeight::SEMIBOLD;
+        let mut cells = table.cells();
+        let rows = table.rows.iter().enumerate().map(|(index, row)| {
+            let is_head = table.is_first && index == 0;
+            let look = if is_head { &head } else { &look };
+            let cells = cells.by_ref().take(row.len()).map(|cell| {
+                let column = table.columns.get(cell.column);
+                let alignment = column.map_or(Alignment::Left, |column| column.alignment);
+                let place = div()
+                    .w(*widths.get(cell.column).unwrap_or(&Pixels::ZERO))
+                    .flex_none()
+                    .px(padding)
+                    .py(palette.space(0.3))
+                    .flex();
+                let place = match alignment {
+                    Alignment::Left => place,
+                    Alignment::Center => place.justify_center(),
+                    Alignment::Right => place.justify_end(),
+                };
+                let passage = self.passage(cell.text, cell.start, look);
+                place.child(sized(look).min_w_0().cursor_text().child(passage))
+            });
+            let border = if is_head { 1.0 } else { 0.6 };
+            div()
+                .flex()
+                .border_b_1()
+                .border_color(palette.border.opacity(border))
+                .children(cells.collect::<Vec<_>>())
+        });
+        div()
+            .w_full()
+            .flex()
+            .child(div().flex().flex_col().children(rows.collect::<Vec<_>>()))
+    }
+
+    fn line(&self, line: &Line) -> Stateful<Div> {
+        let palette = self.palette();
+        let small = self.look(Class::Small);
+        let (icon, color) = match line.what {
+            What::Thought { is_over } => {
+                let color = if is_over {
+                    palette.muted
+                } else {
+                    palette.active
+                };
+                (Icon::Thought, color)
+            }
+            What::Group { is_live, .. } => {
+                let color = if is_live {
+                    palette.active
+                } else {
+                    palette.muted
+                };
+                (Icon::Group, color)
+            }
+            What::Call(status) => (tool_icon(line.tool), self.status_color(status)),
+        };
+        let note_color = match line.what {
+            What::Call(Status::Failed)
+            | What::Group {
+                has_problem: true, ..
+            } => palette.danger,
+            What::Call(Status::Lost | Status::NeedsSignIn | Status::NotRun) => palette.warning,
+            _ => palette.muted,
+        };
+        let time = line.time.and_then(|time| match time {
+            // That's as good as no time at all.
+            Time::Took(took) if took < 100 => None,
+            Time::Took(took) => Some(words::duration(took)),
+            Time::Since(since) => Some(words::elapsed(since, Timestamp::now())),
+        });
+        let mut title = self.look(Class::Line);
+        if let What::Thought { .. } = line.what {
+            title.color = palette.muted;
+        }
+        let end = line.title.text().len();
+        let code = line.code.unwrap_or(end);
+        let mut runs = palette.runs(&line.title, 0..code, &title);
+        runs.extend(palette.runs(&line.title, code..end, &self.look(Class::Code)));
+        let text = SharedString::from(line.title.text().to_owned());
+        let passage = Passage::new(text, runs, Place::new(&self.row, 0), &self.shared.texts)
+            .in_one_line(title.clone())
+            .mark(self.state.selected.clone(), palette.selection);
+        let chevron = line.is_open.map(|is_open| {
+            let icon = if is_open { Icon::Open } else { Icon::Closed };
+            self.icon(icon, palette.muted.opacity(0.7))
+        });
+        let can_open = line.is_open.is_some();
+        div()
+            .id("line")
+            .role(accesskit::Role::Button)
+            .aria_label(format!("{} {}", line.title.text(), line.note))
+            .when_some(line.is_open, |row, is_open| row.aria_expanded(is_open))
+            .w_full()
+            .flex()
+            .items_center()
+            .gap(palette.space(0.5))
+            .px(palette.space(0.35))
+            .py(palette.space(0.12))
+            .rounded(palette.radius)
+            .border_1()
+            .border_color(self.ring(Spot::Toggle))
+            .when(can_open, |row| {
+                row.cursor_pointer()
+                    .hover(|style| style.bg(palette.hover))
+                    .on_click(self.act(Spot::Toggle))
+            })
+            .child(self.icon(icon, color))
+            .child(
+                sized(&title)
+                    .min_w_0()
+                    .flex_shrink_1()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .child(passage),
+            )
+            .when(!line.note.is_empty(), |row| {
+                let note = sized(&small)
+                    .text_color(note_color)
+                    .flex_none()
+                    .max_w(relative(0.5))
+                    .truncate();
+                row.child(note.child(SharedString::from(line.note.clone())))
+            })
+            .child(div().flex_1())
+            .children(time.map(|time| sized(&small).flex_none().child(time)))
+            .children(chevron)
+    }
+
+    fn status_color(&self, status: Status) -> Hsla {
+        let palette = self.palette();
+        match status {
+            Status::Writing | Status::Running(_) => palette.active,
+            Status::Failed => palette.danger,
+            Status::Lost | Status::NeedsSignIn | Status::NotRun | Status::Asks => palette.warning,
+            Status::Done
+            | Status::Cancelled
+            | Status::Denied
+            | Status::Skipped
+            | Status::Unfinished
+            | Status::Unknown => palette.muted,
+        }
+    }
+
+    fn detail(&self, detail: &Detail) -> Div {
+        let palette = self.palette();
+        match detail {
+            Detail::Caption(text) => self.text(text, Class::Small),
+            Detail::Note(text) => self.text(text, Class::Small),
+            Detail::Problem(text) => {
+                self.remark(Icon::Warning, palette.warning, text, Class::Small)
+            }
+            Detail::Want(privilege, text) => {
+                let icon = match privilege {
+                    Privilege::Network => Icon::Network,
+                    Privilege::Secret => Icon::Secret,
+                    Privilege::Program => Icon::Command,
+                    Privilege::Folder => Icon::Folder,
+                    Privilege::Conversation => Icon::Conversation,
+                    Privilege::Other => Icon::Other,
+                };
+                self.remark(icon, palette.text, text, Class::Body)
+            }
+            Detail::Quote(text) => {
+                let quote = div()
+                    .w_full()
+                    .pl(palette.space(0.6))
+                    .border_l_2()
+                    .border_color(palette.muted.opacity(0.4))
+                    .child(self.text(text, Class::Small));
+                // It belongs to the text above it, which has an icon before it.
+                filled(div().w_full().pl(palette.space(1.0 + REMARK)), quote)
+            }
+            Detail::Means(text) => self.remark(Icon::Info, palette.warning, text, Class::Body),
+            Detail::Code {
+                text,
+                role,
+                continues,
+                is_first,
+                is_last,
+            } => {
+                let code = self.code(text, *continues);
+                let row = self.code_box(code, None, *is_first, *is_last);
+                match role {
+                    Role::Command => row.bg(palette.background),
+                    Role::Values | Role::Output | Role::File => row,
+                }
+            }
+            Detail::Diff {
+                piece,
+                is_first,
+                is_last,
+            } => self.diff(piece, *is_first, *is_last),
+            Detail::Fold(text) => {
+                let label = SharedString::from(text.text().to_owned());
+                let button = Button::new("fold").label(label).small().ghost();
+                self.boxed(false, false)
+                    .flex()
+                    .justify_center()
+                    .py(palette.space(0.2))
+                    .child(self.button(button, Spot::Toggle, true))
+            }
+        }
+    }
+
+    fn diff(&self, piece: &diff::Piece, is_first: bool, is_last: bool) -> Div {
+        let palette = self.palette();
+        let look = self.look(Class::Code);
+        let largest = piece
+            .lines
+            .iter()
+            .filter_map(|line| line.old.max(line.new))
+            .max();
+        let digits = largest.map_or(0, |number| number.to_string().len().max(3));
+        let lines = piece.lines.iter().enumerate().map(|(index, line)| {
+            let is_start = index > 0 || !piece.continues;
+            let number = line.new.or(line.old).filter(|_| is_start);
+            let number = number.map_or(String::new(), |number| number.to_string());
+            let color = match line.change {
+                Change::Added => Some(palette.added),
+                Change::Removed => Some(palette.removed),
+                Change::Same | Change::Gap => None,
+            };
+            let sign = match line.change {
+                _ if !is_start => " ",
+                Change::Gap => "⋯",
+                change => change.sign(),
+            };
+            GutterLine {
+                label: format!("{number:>digits$} {sign}").into(),
+                color: color.map(|color| color.opacity(0.1)),
+            }
+        });
+        let gutter = Gutter {
+            lines: lines.collect(),
+            goes_on: !is_last,
+            look: Look {
+                color: palette.muted,
+                ..look.clone()
+            },
+            padding: palette.space(0.8),
+        };
+        // A sign, and a space on both sides of it.
+        let column = look.size * 0.6;
+        let width = column * (digits + 3) as f32;
+        let mut passage = self
+            .plain_passage(&piece.text, 0, &look)
+            .with_gutter(gutter, width)
+            .with_wraps(self.wraps(column * 2.0, piece.continues));
+        for line in &piece.lines {
+            let color = match line.change {
+                Change::Added => palette.added,
+                _ => palette.removed,
+            };
+            let changed = Some(line.changed.clone()).filter(|changed| changed.start < changed.end);
+            passage = passage.mark(changed, color.opacity(0.22));
+        }
+        let passage = passage.mark(self.state.selected.clone(), palette.selection);
+        self.boxed(is_first, is_last)
+            .group("code")
+            .child(sized(&look).w_full().pl(width).cursor_text().child(passage))
+            .when(is_first, |row| row.child(self.copy_button()))
+    }
+
+    fn question(&self, question: &Question) -> Div {
+        let palette = self.palette();
+        let head = Look {
+            font: self.look(Class::Heading(9)).font,
+            ..self.look(Class::Body)
+        };
+        div()
+            .w_full()
+            .flex()
+            .gap(palette.space(0.6))
+            .child(
+                div()
+                    .h(head.line)
+                    .flex()
+                    .items_center()
+                    .child(self.icon(Icon::Warning, palette.warning)),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(sized(&head).child(SharedString::from(question.title.clone())))
+                    .when(!question.reason.is_empty(), |text| {
+                        text.child(self.text(&question.reason, Class::Body))
+                    }),
+            )
+    }
+
+    fn choice(&self, choice: &Choice) -> Div {
+        let palette = self.palette();
+        let is_ready = choice.is_open() && self.state.ready == Ready::Now;
+        let hint = match (choice.answer, choice.known, self.state.ready) {
+            (Some(true), ..) => "Allowing…",
+            (Some(false), ..) => "Denying…",
+            (None, Known::Coming, _) => "What this is about is still loading.",
+            (None, _, Ready::Unseen) => "Scroll through all of it first.",
+            (None, Known::Failed | Known::Hidden, _) => {
+                "Nobody can say what exactly this would do."
+            }
+            (None, Known::All, _) => "",
+        };
+        let allow = Button::new("allow").label("Allow");
+        let allow = match choice.known {
+            Known::All | Known::Coming => allow.primary(),
+            // It shouldn't be the first thing to do.
+            Known::Failed | Known::Hidden => allow.outline(),
+        };
+        let deny = Button::new("deny").label("Deny").outline();
+        let load = (choice.is_open() && choice.known == Known::Failed).then(|| {
+            let button = Button::new("load").label("Load it again").primary();
+            self.button(button, Spot::Load, true)
+        });
+        div()
+            .w_full()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(palette.space(0.3))
+            .child(self.button(allow, Spot::Approve, is_ready))
+            .child(self.button(deny, Spot::Deny, is_ready))
+            .children(load)
+            // It may come and go, but the height has to stay the same.
+            .child(
+                self.label(hint, Class::Small)
+                    .when(!hint.is_empty(), |label| {
+                        label.debug_selector(|| "hint".into())
+                    })
+                    .pl(palette.space(0.4))
+                    .flex_1()
+                    .min_w_0()
+                    .truncate(),
+            )
+            .children(choice.problem.as_ref().map(|problem| {
+                let text = format!("Your answer didn't get through: {problem}");
+                self.label(text, Class::Small).text_color(palette.danger)
+            }))
+    }
+
+    fn note(&self, note: &Note) -> Div {
+        let palette = self.palette();
+        let (icon, color) = match note.tone {
+            Tone::Quiet => (Icon::Info, palette.muted),
+            Tone::Border | Tone::Warning => (Icon::Warning, palette.warning),
+        };
+        let text = self.remark(icon, color, &note.text, Class::Small);
+        let text = text.px(palette.space(0.35));
+        match note.tone {
+            // Everything above the line is what the model doesn't see any more.
+            Tone::Border => div()
+                .w_full()
+                .border_t_1()
+                .border_color(palette.warning.opacity(0.6))
+                .pt(palette.space(0.5))
+                .child(text),
+            Tone::Quiet | Tone::Warning => text,
+        }
+    }
+
+    /// A text with a sign that says what it is.
+    fn remark(&self, icon: Icon, color: Hsla, text: &Rich, class: Class) -> Div {
+        let line = self.look(class).line;
+        let place = div().h(line).flex().items_center();
+        let text = div().flex_1().min_w_0().child(self.text(text, class));
+        div()
+            .w_full()
+            .flex()
+            .gap(self.palette().space(REMARK))
+            .child(place.child(self.icon(icon, color)))
+            .child(text)
+    }
+
+    fn failure(&self, failure: &Failure) -> Div {
+        let palette = self.palette();
+        let is_over = failure.way == Way::Over;
+        let color = if is_over {
+            palette.muted
+        } else {
+            palette.danger
+        };
+        let look = Look {
+            color: if is_over { palette.muted } else { palette.text },
+            ..self.look(Class::Body)
+        };
+        let place = div().h(look.line).flex().items_center();
+        let again = Button::new("resume").label(match failure.is_resuming {
+            true => "Going on…",
+            false => "Try again",
+        });
+        let again = self.button(again.outline().small(), Spot::Resume, !failure.is_resuming);
+        let sign_in = Button::new("sign-in").label("Sign in").primary().small();
+        let sign_in = self.button(sign_in, Spot::SignIn, true);
+        let buttons = match failure.way {
+            Way::Over | Way::Prompt => Vec::new(),
+            Way::Resume => vec![again],
+            Way::SignIn => vec![sign_in, again],
+        };
+        let problem = failure.problem.as_ref().map(|problem| {
+            let text = format!("That didn't work: {problem}");
+            self.label(text, Class::Small).text_color(palette.danger)
+        });
+        div()
+            .w_full()
+            .flex()
+            .gap(palette.space(0.6))
+            .when(!is_over, |row| {
+                row.p(palette.space(0.7))
+                    .rounded(palette.radius)
+                    .border_1()
+                    .border_color(palette.danger.opacity(0.5))
+                    .bg(palette.danger.opacity(0.06))
+            })
+            .when(is_over, |row| row.px(palette.space(0.35)))
+            .child(place.child(self.icon(Icon::Cross, color)))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(self.text_with(&failure.text, look))
+                    .when(!buttons.is_empty(), |text| {
+                        let row = div().flex().gap(palette.space(0.2)).pt(palette.space(0.4));
+                        text.child(row.children(buttons))
+                    })
+                    .children(problem),
+            )
+    }
+
+    fn footer(&self, footer: &Footer) -> Div {
+        let end = match footer.end {
+            End::Done | End::Unfinished => None,
+            End::Stopped => Some("Stopped"),
+            End::Failed => Some("Failed"),
+            End::Steered => Some("Goes on with the next message"),
+        };
+        let parts = end
+            .into_iter()
+            .map(str::to_owned)
+            .chain(footer.parts.iter().cloned());
+        let text = parts.collect::<Vec<_>>().join(" · ");
+        self.label(text, Class::Small)
+            .px(self.palette().space(0.35))
+    }
+
+    fn working(&self, working: &Working) -> Div {
+        let palette = self.palette();
+        let text = match &working.activity {
+            _ if working.asks => "Waiting for your answer".to_owned(),
+            _ if working.is_stopping => "Stopping…".to_owned(),
+            Some(activity) => activity.clone(),
+            None => "Working".to_owned(),
+        };
+        let color = if working.asks {
+            palette.warning
+        } else {
+            palette.active
+        };
+        let since = working.since.filter(|_| !working.asks);
+        let time = since.map(|since| words::elapsed(since, Timestamp::now()));
+        let problem = working.problem.as_ref().map(|problem| {
+            let text = format!("It couldn't be stopped: {problem}");
+            self.label(text, Class::Small).text_color(palette.danger)
+        });
+        let stop = Button::new("stop").label("Stop").small().ghost();
+        div()
+            .w_full()
+            .flex()
+            .items_center()
+            .gap(palette.space(0.5))
+            .px(palette.space(0.35))
+            .child(self.icon(Icon::Dot, color))
+            .child(self.label(text, Class::Small))
+            .children(time.map(|time| self.label(time, Class::Small)))
+            .when(working.has_stop, |row| {
+                row.child(self.button(stop, Spot::Stop, !working.is_stopping))
+            })
+            .children(problem)
+    }
+}
+
+impl Render for RowView {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        self.shared.texts.forget(self.row.key);
+        let palette = self.palette();
+        let (space, content) = (self.space(), self.content());
+        let row = div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .pl(palette.space(1.5) * f32::from(self.row.level));
+        if let Content::Block { .. } = &*self.row.content {
+            // It has its space already.
+            return row.child(content);
+        }
+        if !self.row.is_asked {
+            return row.pt(space).child(content);
+        }
+        // Rows of a question have a common frame, so the space between them is in there.
+        let is_first = matches!(&*self.row.content, Content::Question(_));
+        let is_last = matches!(&*self.row.content, Content::Choice(_));
+        let inside = palette.space(0.8);
+        let row = row.relative().when(is_first, |row| row.pt(space));
+        let frame = div()
+            .w_full()
+            .flex_grow_1()
+            .flex()
+            .flex_col()
+            .px(inside)
+            .pt(if is_first { inside } else { space })
+            .bg(palette.warning.opacity(0.07))
+            .border_color(palette.warning.opacity(0.6))
+            .border_x_1()
+            .when(is_first, |row| row.border_t_1().rounded_t(palette.radius))
+            .when(is_last, |row| {
+                row.border_b_1()
+                    .rounded_b(palette.radius)
+                    .pb(px(self.shared.below_buttons()))
+            })
+            .child(content);
+        row.child(frame).child(self.place())
+    }
+}
+
+/// Rows have whole pixels of the screen, and what's in them often hasn't. So a row can be a bit
+/// higher than what's in it, and that has to grow then. Otherwise, there would be a thin line
+/// between the rows of a box or a frame.
+fn grown(content: impl Styled + IntoElement) -> AnyElement {
+    content.flex_grow_1().into_any_element()
+}
+
+/// The same for something inside of something else.
+fn filled(outside: Div, inside: Div) -> Div {
+    outside.flex().flex_col().child(inside.flex_grow_1())
+}
+
+fn sized(look: &Look) -> Div {
+    div()
+        .font(look.font.clone())
+        .text_size(look.size)
+        .line_height(look.line)
+        .text_color(look.color)
+}
+
+fn tool_icon(tool: Tool) -> Icon {
+    match tool {
+        Tool::Command => Icon::Command,
+        Tool::Edit => Icon::Edit,
+        Tool::Read => Icon::Read,
+        Tool::Other => Icon::Other,
+    }
+}
+
+/// How wide the columns of a table are. If there isn't enough space, those with much text get
+/// more of it, but each has at least enough for its longest word, if that's possible.
+fn widths(table: &Table, space: Pixels, size: Pixels, padding: Pixels) -> Vec<Pixels> {
+    let columns = table.columns.iter();
+    let sizes = columns.map(|column| {
+        // The widths are only estimates.
+        let least = size * column.least * 1.08 + padding + px(2.0);
+        let most = size * column.most * 1.08 + padding + px(2.0);
+        (f32::from(least), f32::from(most))
+    });
+    let sizes: Vec<(f32, f32)> = sizes.collect();
+    let space = f32::from(space).max(1.0);
+    let least: f32 = sizes.iter().map(|size| size.0).sum();
+    let most: f32 = sizes.iter().map(|size| size.1).sum();
+    let widths = sizes.iter().map(|size| {
+        px(if most <= space {
+            size.1
+        } else if least <= space {
+            size.0 + (size.1 - size.0) * (space - least) / (most - least)
+        } else {
+            size.0 * space / least
+        })
+    });
+    widths.collect()
+}

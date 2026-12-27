@@ -1,0 +1,655 @@
+//! The parts of a turn, each with the rows that it would have if it stood alone.
+
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
+
+use ahp_types::{
+    common::Uri,
+    state::{ReasoningResponsePart, ResponsePart},
+};
+use jiff::Timestamp;
+use kedge_link::extension::{self, NoteExtra};
+use serde_json::{Map, Value};
+
+use super::{
+    Sent, Wish,
+    row::{
+        Choice, Content, Failure, Gap, Key, Line, Note, Place, Question, Row, Time, Tone, Way, What,
+    },
+};
+use crate::{
+    call::{self, Call, Detail, Details, Section, Tool},
+    contents::Contents,
+    markdown::{self, Markdown},
+    rich::Rich,
+    safe, words,
+};
+
+/// Thinking without a text is only worth a line if it took as long as this, in milliseconds.
+const LONG_THOUGHT: i64 = 5_000;
+
+/// What rows depend on, besides the part itself.
+pub struct Context<'a> {
+    pub turn: u32,
+    pub turn_id: &'a str,
+    /// Everything that the user has opened.
+    pub open: &'a HashSet<Key>,
+    pub contents: &'a mut Contents,
+    /// The part whose failure has ended the turn, if nothing has come after that.
+    pub failure: Option<u32>,
+}
+
+/// How a part is found again.
+#[derive(Clone, Debug, PartialEq)]
+enum Id {
+    Named(String),
+    /// Parts without a name are counted.
+    Nth(u8, usize),
+}
+
+pub struct Item {
+    /// Its number in keys.
+    pub part: u32,
+    id: Id,
+    pub kind: Kind,
+    rows: Vec<Row>,
+    /// The rows have to be made again from this one on.
+    stale: Option<usize>,
+    /// Something is different since its turn was laid out.
+    pub has_changed: bool,
+    /// What the user has decided about it. Whatever the host says about it after that is newer.
+    sent: Option<Sent>,
+    /// The large contents that its rows are made of.
+    used: Vec<Uri>,
+}
+
+pub enum Kind {
+    Text(Markdown),
+    Thought(Thought),
+    Call(Box<Call>),
+    Note(Note, About),
+    Failure {
+        text: Rich,
+        needs_sign_in: bool,
+        can_resume: bool,
+    },
+}
+
+/// What a note is about, if that matters.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum About {
+    /// The user has steered the agent. The footer says that.
+    Steering,
+    /// The agent got to know what extensions can do for it. Users don't need to read that.
+    News,
+    /// Why the turn has no end: another program was at it, or was closed.
+    Unfinished,
+    Other,
+}
+
+pub struct Thought {
+    text: Markdown,
+    since: Option<Timestamp>,
+    pub took: Option<i64>,
+    pub is_over: bool,
+}
+
+/// Counts parts without a name.
+#[derive(Default)]
+struct Counts([usize; 5]);
+
+impl Counts {
+    /// Whether this is the name of the part. `count` is what [`Self::next`] says about it.
+    fn is(id: &Id, part: &ResponsePart, count: usize) -> bool {
+        match (id, name(part)) {
+            (Id::Named(id), Ok(name)) => id == name,
+            (Id::Nth(kind, number), Err(same)) => *kind == same && *number == count,
+            _ => false,
+        }
+    }
+
+    fn next(&mut self, part: &ResponsePart) -> usize {
+        match name(part) {
+            Ok(_) => 0,
+            Err(kind) => {
+                let count = &mut self.0[usize::from(kind)];
+                *count += 1;
+                *count
+            }
+        }
+    }
+}
+
+/// The name of a part, or its kind if it has none.
+fn name(part: &ResponsePart) -> Result<&str, u8> {
+    match part {
+        ResponsePart::Markdown(part) => Ok(&part.id),
+        ResponsePart::Reasoning(part) => Ok(&part.id),
+        ResponsePart::InputRequest(part) => Ok(&part.request.id),
+        ResponsePart::ToolCall(part) => match call::id(&part.tool_call) {
+            "" => Err(0),
+            id => Ok(id),
+        },
+        ResponsePart::SystemNotification(_) => Err(1),
+        ResponsePart::Error(_) => Err(2),
+        ResponsePart::ContentRef(_) => Err(3),
+        ResponsePart::Unknown(_) => Err(4),
+    }
+}
+
+/// What's different in the items of a turn.
+pub struct Difference {
+    pub has_changed: bool,
+    /// The items before this one are still at the same place.
+    pub moved: usize,
+}
+
+/// Brings the items of a turn up to date. `is_live` says whether the last one can still grow.
+pub fn update(
+    items: &mut Vec<Item>,
+    next_part: &mut u32,
+    parts: &[ResponsePart],
+    is_live: bool,
+) -> Difference {
+    let mut counts = Counts::default();
+    let mut has_changed = false;
+    let mut moved = usize::MAX;
+    for (index, part) in parts.iter().enumerate() {
+        let can_grow = is_live && index + 1 == parts.len();
+        let count = counts.next(part);
+        let same = items[index..]
+            .iter()
+            .position(|item| Counts::is(&item.id, part, count));
+        match same {
+            Some(gone) => {
+                // A reply that broke off starts again without some of its parts.
+                if gone > 0 {
+                    moved = moved.min(index);
+                    items.drain(index..index + gone);
+                }
+                has_changed |= items[index].update(part, can_grow);
+            }
+            None => {
+                moved = moved.min(index);
+                *next_part += 1;
+                let id = match name(part) {
+                    Ok(name) => Id::Named(name.to_owned()),
+                    Err(kind) => Id::Nth(kind, count),
+                };
+                items.insert(index, Item::new(*next_part, id, part, can_grow));
+            }
+        }
+    }
+    if items.len() > parts.len() {
+        moved = moved.min(parts.len());
+        items.truncate(parts.len());
+    }
+    Difference {
+        has_changed: has_changed || moved < usize::MAX,
+        moved,
+    }
+}
+
+impl Item {
+    fn new(part_number: u32, id: Id, part: &ResponsePart, can_grow: bool) -> Self {
+        Self {
+            part: part_number,
+            id,
+            kind: Kind::new(part, can_grow),
+            rows: Vec::new(),
+            stale: Some(0),
+            has_changed: true,
+            sent: None,
+            used: Vec::new(),
+        }
+    }
+
+    /// Its rows have to be made again, because something else that they depend on has changed.
+    pub fn forget(&mut self) {
+        (self.stale, self.has_changed) = (Some(0), true);
+    }
+
+    /// Nobody can see it at the moment, so it needs no rows.
+    pub fn hide(&mut self) {
+        (self.rows, self.used) = Default::default();
+        (self.stale, self.has_changed) = (Some(0), false);
+    }
+
+    pub fn uses(&self, content: &str) -> bool {
+        self.used.iter().any(|used| used == content)
+    }
+
+    /// The user has decided something about it, see [`Sent::replace`].
+    pub fn sent(&mut self, wish: Wish, problem: Option<String>) -> bool {
+        let is_news = Sent::replace(&mut self.sent, wish, problem);
+        if is_news {
+            self.forget();
+        }
+        is_news
+    }
+
+    fn update(&mut self, part: &ResponsePart, can_grow: bool) -> bool {
+        let first = match (&mut self.kind, part) {
+            (Kind::Text(text), ResponsePart::Markdown(part)) => {
+                text.update(&part.content, !can_grow)
+            }
+            (Kind::Thought(thought), ResponsePart::Reasoning(part)) => {
+                thought.update(part, can_grow)
+            }
+            (Kind::Call(call), ResponsePart::ToolCall(part)) => {
+                let is_same = call.is(&part.tool_call);
+                if !is_same {
+                    **call = Call::new(&part.tool_call);
+                }
+                (!is_same).then_some(0)
+            }
+            // Usually, nothing of the others changes. But a reply can also come again with
+            // something else under the same name.
+            (kind, _) => {
+                let new = Kind::new(part, can_grow);
+                (!kind.says_the_same(&new)).then(|| {
+                    *kind = new;
+                    0
+                })
+            }
+        };
+        self.stale = [self.stale, first].into_iter().flatten().min();
+        if first.is_some() {
+            (self.has_changed, self.sent) = (true, None);
+        }
+        first.is_some()
+    }
+
+    /// The one line that stands for it, if it has one.
+    pub fn is_step(&self) -> bool {
+        match &self.kind {
+            Kind::Call(call) => !call.asks(),
+            Kind::Thought(_) => true,
+            _ => false,
+        }
+    }
+
+    /// Whether it's a call with this ID that waits for the user.
+    pub fn asks_about(&self, call: &str) -> bool {
+        matches!(&self.kind, Kind::Call(it) if it.asks() && it.id() == call)
+    }
+
+    pub fn is_failure(&self) -> bool {
+        matches!(self.kind, Kind::Failure { .. })
+    }
+
+    /// Whether there's nothing of it to see.
+    pub fn is_invisible(&self) -> bool {
+        match &self.kind {
+            Kind::Text(text) => text.blocks().is_empty(),
+            Kind::Thought(thought) => thought.is_invisible(),
+            Kind::Note(_, about) => matches!(about, About::Steering | About::News),
+            Kind::Call(_) | Kind::Failure { .. } => false,
+        }
+    }
+
+    pub fn key(&self, turn: u32, place: Place) -> Key {
+        Key {
+            turn,
+            part: self.part,
+            place,
+        }
+    }
+
+    /// The rows of this part, and how many of them at the start are the same as the last time.
+    /// The gap above the first one isn't right yet.
+    pub fn rows(&mut self, context: &mut Context) -> (&[Row], usize) {
+        self.has_changed = false;
+        let Some(first) = self.stale.take() else {
+            return (&self.rows, self.rows.len());
+        };
+        // In a long text, everything but its end stays as it is.
+        let first = first.min(self.rows.len());
+        let old = self.rows.split_off(first);
+        let mut new = match &self.kind {
+            Kind::Text(text) => self.text_rows(context.turn, text, first, false),
+            _ => self.make_rows(context),
+        };
+        self.used = context.contents.take_used();
+        keep_same(&old, &mut new);
+        self.rows.extend(new);
+        (&self.rows, first)
+    }
+
+    fn make_rows(&self, context: &mut Context) -> Vec<Row> {
+        let is_asked = matches!(&self.kind, Kind::Call(call) if call.asks());
+        let row = |place, gap, level, content| Row {
+            key: self.key(context.turn, place),
+            gap,
+            level,
+            is_asked,
+            content: Arc::new(content),
+        };
+        let is_open = context.open.contains(&self.key(context.turn, Place::Line));
+        match &self.kind {
+            Kind::Text(text) => self.text_rows(context.turn, text, 0, false),
+            Kind::Thought(thought) => {
+                let line = Content::Line(thought.line(is_open));
+                let mut rows = vec![row(Place::Line, Gap::Small, 0, line)];
+                if is_open {
+                    rows.extend(self.text_rows(context.turn, &thought.text, 0, true));
+                    if let Some(first) = rows.get_mut(1) {
+                        first.gap = Gap::Small;
+                    }
+                }
+                rows
+            }
+            Kind::Call(call) if call.asks() => {
+                let (details, known) = call.question(context.contents);
+                let id = call.id().to_owned();
+                let approve = Sent::progress(&self.sent, Wish::Approve);
+                let deny = Sent::progress(&self.sent, Wish::Deny);
+                let head = Content::Question(Question {
+                    title: call.wish(),
+                    reason: Rich::sentence(&call.reason()),
+                });
+                let mut rows = vec![row(Place::Question, Gap::Medium, 0, head)];
+                rows.extend(detail_rows(details, |place, gap, detail| {
+                    row(place, gap, 0, Content::Detail(detail))
+                }));
+                let choice = Content::Choice(Choice {
+                    turn: context.turn_id.to_owned(),
+                    call: id,
+                    known,
+                    answer: (approve.0 || deny.0).then_some(approve.0),
+                    problem: approve.1.or(deny.1),
+                });
+                rows.push(row(Place::Choice, Gap::Medium, 0, choice));
+                rows
+            }
+            Kind::Call(call) => {
+                let line = Content::Line(Line {
+                    what: What::Call(call.status),
+                    tool: call.tool,
+                    title: Rich::title(&call.title),
+                    code: call.code,
+                    note: call.note.clone(),
+                    time: call.time(),
+                    is_open: Some(is_open),
+                });
+                let mut rows = vec![row(Place::Line, Gap::Small, 0, line)];
+                if is_open {
+                    let fold = self.key(context.turn, Place::Detail(Section::Fold, 0));
+                    let is_unfolded = context.open.contains(&fold);
+                    let details = call.body(context.contents, is_unfolded);
+                    rows.extend(detail_rows(details, |place, gap, detail| {
+                        row(place, gap, 1, Content::Detail(detail))
+                    }));
+                }
+                rows
+            }
+            Kind::Note(note, _) => {
+                vec![row(
+                    Place::Line,
+                    Gap::Medium,
+                    0,
+                    Content::Note(note.clone()),
+                )]
+            }
+            Kind::Failure {
+                text,
+                needs_sign_in,
+                can_resume,
+            } => {
+                let way = if context.failure != Some(self.part) {
+                    Way::Over
+                } else if *needs_sign_in {
+                    Way::SignIn
+                } else if *can_resume {
+                    Way::Resume
+                } else {
+                    Way::Prompt
+                };
+                let (is_resuming, problem) = match way {
+                    // The host knows it by now.
+                    Way::Over => (false, None),
+                    _ => Sent::progress(&self.sent, Wish::Resume),
+                };
+                let failure = Content::Failure(Failure {
+                    turn: context.turn_id.to_owned(),
+                    text: text.clone(),
+                    way,
+                    is_resuming,
+                    problem,
+                });
+                vec![row(Place::Line, Gap::Medium, 0, failure)]
+            }
+        }
+    }
+
+    /// The rows of a text, from this block on.
+    fn text_rows(&self, turn: u32, text: &Markdown, first: usize, is_thought: bool) -> Vec<Row> {
+        let blocks = text.blocks().iter().enumerate().skip(first);
+        blocks
+            .map(|(index, block)| Row {
+                key: self.key(turn, Place::Block(index as u32)),
+                gap: block_gap(block),
+                level: is_thought.into(),
+                is_asked: false,
+                content: Arc::new(Content::Block {
+                    block: block.clone(),
+                    is_thought,
+                }),
+            })
+            .collect()
+    }
+}
+
+impl Kind {
+    fn new(part: &ResponsePart, can_grow: bool) -> Self {
+        let note = |text: &str, tone| Note {
+            text: Rich::sentence(&safe::message(text)),
+            tone,
+        };
+        let other = |text: &str| Self::Note(note(text, Tone::Quiet), About::Other);
+        match part {
+            ResponsePart::Markdown(part) => Self::Text(Markdown::new(&part.content, !can_grow)),
+            ResponsePart::Reasoning(part) => {
+                let mut thought = Thought {
+                    text: Markdown::default(),
+                    since: None,
+                    took: None,
+                    is_over: false,
+                };
+                thought.update(part, can_grow);
+                Self::Thought(thought)
+            }
+            ResponsePart::ToolCall(part) => Self::Call(Box::new(Call::new(&part.tool_call))),
+            ResponsePart::SystemNotification(part) => {
+                let extra = extension::from_meta(part.meta.as_ref()).unwrap_or(NoteExtra::Other);
+                let tone = match extra {
+                    NoteExtra::FreshStretch { .. } => Tone::Border,
+                    NoteExtra::Refused => Tone::Warning,
+                    _ => Tone::Quiet,
+                };
+                let about = match extra {
+                    NoteExtra::Steered => About::Steering,
+                    NoteExtra::Unfinished => About::Unfinished,
+                    _ if is_news(part.meta.as_ref()) => About::News,
+                    _ => About::Other,
+                };
+                Self::Note(note(part.content.as_text(), tone), about)
+            }
+            ResponsePart::Error(part) => Self::Failure {
+                text: Rich::literal(&safe::message(&part.error.message)),
+                needs_sign_in: part.error.error_type == "signInNeeded",
+                can_resume: part.resumable == Some(true),
+            },
+            ResponsePart::ContentRef(part) => {
+                let kind = part.content_type.as_deref().unwrap_or("unknown type");
+                let size = part.size_hint.and_then(|size| u64::try_from(size).ok());
+                let size = size.map_or(String::new(), |size| format!(", {}", words::size(size)));
+                other(&format!(
+                    "A content that Kedge can't show yet ({kind}{size})"
+                ))
+            }
+            ResponsePart::InputRequest(part) => {
+                let message = part.request.message.as_deref().unwrap_or("Something");
+                let state = match &part.response {
+                    Some(_) => "It has been answered.",
+                    None => "Kedge can't answer such questions yet.",
+                };
+                Self::Note(
+                    note(
+                        &format!("The agent asks: {message}\n{state}"),
+                        Tone::Warning,
+                    ),
+                    About::Other,
+                )
+            }
+            ResponsePart::Unknown(_) => other("Something that this version of Kedge doesn't know"),
+        }
+    }
+}
+
+impl Kind {
+    /// For those that don't change on their own.
+    fn says_the_same(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Note(note, about), Self::Note(other, same)) => note == other && about == same,
+            (
+                Self::Failure {
+                    text,
+                    needs_sign_in,
+                    can_resume,
+                },
+                Self::Failure {
+                    text: other,
+                    needs_sign_in: needs,
+                    can_resume: can,
+                },
+            ) => text == other && needs_sign_in == needs && can_resume == can,
+            _ => false,
+        }
+    }
+}
+
+impl Thought {
+    /// Returns the first row that may be different.
+    fn update(&mut self, part: &ReasoningResponsePart, can_grow: bool) -> Option<usize> {
+        let is_over = !can_grow || part.duration.is_some();
+        let has_changed = is_over != self.is_over || part.duration != self.took;
+        self.is_over = is_over;
+        self.took = part.duration;
+        self.since = part.started_at.as_ref().and_then(|at| at.parse().ok());
+        let text = self.text.update(&part.content, is_over);
+        (has_changed || text.is_some()).then_some(0)
+    }
+
+    /// Some models don't say what they think.
+    fn is_invisible(&self) -> bool {
+        let is_short = self.took.is_none_or(|took| took < LONG_THOUGHT);
+        self.text.blocks().is_empty() && self.is_over && is_short
+    }
+
+    fn line(&self, is_open: bool) -> Line {
+        let title = match (self.is_over, self.took) {
+            (false, _) => "Thinking".to_owned(),
+            (true, Some(took)) if took >= 1_000 => format!("Thought for {}", words::duration(took)),
+            (true, _) => "Thought".to_owned(),
+        };
+        Line {
+            what: What::Thought {
+                is_over: self.is_over,
+            },
+            tool: Tool::Other,
+            title: Rich::title(&title),
+            code: None,
+            note: String::new(),
+            time: self.since.filter(|_| !self.is_over).map(Time::Since),
+            is_open: (!self.text.blocks().is_empty()).then_some(is_open),
+        }
+    }
+}
+
+impl Call {
+    fn time(&self) -> Option<Time> {
+        match self.status {
+            call::Status::Running(since) => since.map(Time::Since),
+            _ => self.took.map(Time::Took),
+        }
+    }
+}
+
+/// Newer hosts have this kind of note.
+fn is_news(meta: Option<&Map<String, Value>>) -> bool {
+    let kind = meta.and_then(|meta| meta.get(extension::META)?.get("kind")?.as_str());
+    kind == Some("news")
+}
+
+fn block_gap(block: &markdown::Block) -> Gap {
+    match &block.kind {
+        _ if block.continues => Gap::None,
+        markdown::Kind::Code(code) if !code.is_first => Gap::None,
+        markdown::Kind::Table(table) if !table.is_first => Gap::None,
+        markdown::Kind::Heading(..) => Gap::Large,
+        markdown::Kind::Text(_) if block.is_tight => Gap::Small,
+        _ => Gap::Medium,
+    }
+}
+
+fn detail_rows(details: Details, row: impl Fn(Place, Gap, Detail) -> Row) -> Vec<Row> {
+    let mut rows = Vec::with_capacity(details.len());
+    let mut was_want = false;
+    for (section, number, detail) in details {
+        let gap = match &detail {
+            Detail::Code { is_first, .. } | Detail::Diff { is_first, .. } if *is_first => {
+                Gap::Small
+            }
+            Detail::Code { .. } | Detail::Diff { .. } | Detail::Fold(_) => Gap::None,
+            // It's about what's above it.
+            Detail::Quote(_) if was_want => Gap::Tiny,
+            Detail::Means(_) if was_want => Gap::Medium,
+            Detail::Caption(_)
+            | Detail::Note(_)
+            | Detail::Problem(_)
+            | Detail::Want(..)
+            | Detail::Quote(_)
+            | Detail::Means(_) => Gap::Small,
+        };
+        was_want = match &detail {
+            Detail::Want(..) => true,
+            Detail::Quote(_) => was_want,
+            _ => false,
+        };
+        rows.push(row(Place::Detail(section, number), gap, detail));
+    }
+    rows
+}
+
+/// Uses the old content for each row that still says the same.
+fn keep_same(old: &[Row], new: &mut [Row]) {
+    // Most rows are still at the same place.
+    let mut others = HashMap::new();
+    for (index, row) in new.iter_mut().enumerate() {
+        let same = match old.get(index).filter(|old| old.key == row.key) {
+            Some(same) => Some(same),
+            None => {
+                if others.is_empty() {
+                    others.extend(old.iter().map(|row| (row.key, row)));
+                }
+                others.get(&row.key).copied()
+            }
+        };
+        if let Some(same) = same.filter(|same| is_equal(&same.content, &row.content)) {
+            row.content = same.content.clone();
+        }
+    }
+}
+
+fn is_equal(old: &Content, new: &Content) -> bool {
+    match (old, new) {
+        // Blocks that haven't changed are the same objects already, so this saves a comparison.
+        (Content::Block { block: old, .. }, Content::Block { block: new, .. }) => {
+            Arc::ptr_eq(old, new)
+        }
+        (old, new) => old == new,
+    }
+}

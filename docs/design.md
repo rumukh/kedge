@@ -73,6 +73,8 @@ A native agent harness that can extend itself while it runs, including its own U
 | `kedge-cli` | `kedge`, a small command-line client |
 | `kedge-editor` | The prompt editor of the desktop app. Its view only exists on Windows so far |
 | `kedge-tests` | Tests of the whole with real processes, a scripted model and harmless tools |
+| `kedge-highlight` | Colours code, line by line. For the transcript and the prompt editor |
+| `kedge-transcript` | Everything that shows a conversation in the desktop app |
 
 The rest of the desktop app and the supervisor get their own crates later.
 
@@ -281,6 +283,24 @@ The typing test showed what GPUI needs on Windows to stay fast:
 - Run the UI process above normal priority.
 - Update the transcript about once per screen refresh, split long replies into several rows and reuse rows that didn't change.
 - Put extension panels next to the transcript, not around it.
+
+### Transcript
+
+It gets the state of a chat and says what the user wants, such as an approval. It never does anything itself. Everything that decides something is plain Rust that needs no window, so it's tested on every system. The view only draws. For now, only Windows has it, because GPUI needs a crate under MPL-2.0 on other systems.
+
+- **Rows.** Each paragraph, call or piece of code is a row, and long ones are split. A row is measured when it becomes visible, and drawn again only when it changes or moves. The app must not put the transcript into a cached view, or GPUI would draw all rows again for each change.
+- **Nothing moves while somebody reads.** The first visible row stays where it is, whatever changes above or below it. Only at the end, the view follows what's new, and only the user can bring it back there. The place can be saved. It names the turn, the part and the row, so it's still right after a restart, also if older turns have to be loaded first.
+- **Long chats.** An update only looks at the end of a growing reply. While one streams, an update takes 2 ms of the UI thread, and 3.5 ms at p99, whether the reply has 10 KB or 200 KB. With 3,000 loaded turns, switching to another open session takes 2 ms, and opening a prepared one 17 ms. A document can be prepared on another thread, and it's freed on one, because each of the two would take longer than a frame. `cargo run --release -p kedge-transcript --example transcript-speed` measures this without a window, so the graphics card and the screen come on top.
+- **Calm.** A call is one line. From three steps on, they become a group, which still shows what's running and the last failures.
+- **Prompts look as in the editor.** Their markup is still there, but quiet. People paste logs and scripts, and as finished Markdown, `__init__` would lose its lines and a comment would become a title.
+- **Text can't deceive.** Characters that are invisible or change the direction of writing become marks such as `[U+202E]`. If the text of a link looks like another address than the one it leads to, the real one is next to it. Pictures from the web aren't loaded, and no link opens a file on another computer, because that would tell it who the user is.
+- **Lines are what they look like.** PowerShell takes a lone carriage return as the end of a line, and bash doesn't. So it's shown as a new line with a mark. Where a long line of code goes on in the next row of the screen, there's a small hook beside it. Otherwise, the rest of a comment could look like a command.
+- **Approvals don't happen by accident.** A question shows everything that would happen, uncut, and an edit shows every difference, also if both texts look the same. Code in it has no colours, because they could say that something is a comment although it runs. The buttons count once every part of it was visible, and after they were at the same place in the window for 0.9 seconds with nothing above them. With the keyboard, "Deny" comes first. A key of the app only answers the question that's marked, or the only one on the screen. A test lets a chat and its user do anything at random, and has its own idea of what the user has seen.
+- **What an extension wants is always visible.** If an agent publishes one that needs new privileges, the question lists them and says what they add up to. What the author says about them is a quote, so nobody takes it for something that Kedge says. The call still shows it later.
+- **Selections** go across everything, also beyond what's visible. They copy the Markdown as it was written, or just the text if it's a part of one paragraph.
+- **Extensions.** An open call consists of parts, such as a command, a diff or an output. What an extension draws will be one more kind of part.
+
+Highlighting is our own, too. It goes line by line and needs only a few bytes from the line before, so only what has changed is looked at again. It knows less about each language than a grammar would, but it takes about a microsecond per line, never stops at broken code, and has no dependencies.
 
 ### Prompt editor
 

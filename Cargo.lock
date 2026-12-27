@@ -4354,6 +4354,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "kedge-transcript"
+version = "0.0.0"
+dependencies = [
+ "ahp",
+ "ahp-types",
+ "base64",
+ "gpui",
+ "gpui-kit",
+ "jiff 0.2.46",
+ "kedge-highlight",
+ "kedge-link",
+ "pulldown-cmark",
+ "serde",
+ "serde_json",
+ "similar 3.3.0",
+ "tempfile",
+ "tokio",
+ "unicode-segmentation",
+ "url",
+ "uuid",
+]
+
+[[package]]
 name = "khronos-egl"
 version = "6.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"

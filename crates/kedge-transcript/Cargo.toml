@@ -1,0 +1,40 @@
+[package]
+name = "kedge-transcript"
+description = "Shows a conversation in Kedge's desktop app"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+ahp-types.workspace = true
+base64.workspace = true
+jiff.workspace = true
+kedge-highlight.workspace = true
+kedge-link.workspace = true
+pulldown-cmark.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+similar.workspace = true
+unicode-segmentation.workspace = true
+url.workspace = true
+
+# Only Windows has the view yet, because GPUI needs a crate under MPL-2.0 on other systems. To look
+# at it there anyway, build with `RUSTFLAGS="--cfg kedge_look"`.
+[target.'cfg(any(windows, kedge_look))'.dependencies]
+gpui.workspace = true
+gpui-kit.workspace = true
+
+[dev-dependencies]
+ahp.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
+uuid.workspace = true
+
+[target.'cfg(any(windows, kedge_look))'.dev-dependencies]
+gpui-kit = { workspace = true, features = ["test-support"] }
+
+[lints]
+workspace = true
