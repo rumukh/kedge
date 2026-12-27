@@ -46,7 +46,7 @@ use std::time::Duration;
 
 use crate::{
     content::{Content, Talk},
-    models, names, prompts,
+    names, prompts,
 };
 
 /// Inputs of more bytes than this are only referenced.
@@ -156,8 +156,9 @@ fn part(item: &Item) -> Option<ResponsePart> {
         Item::FreshStretch {
             why,
             cleared,
+            images,
             summarised,
-        } => fresh_stretch(*why, *cleared, *summarised),
+        } => fresh_stretch(*why, (*cleared, *images), *summarised),
         Item::Failed(failure) => ResponsePart::Error(error(failure)),
         Item::Call(_) => return None,
     })
@@ -187,21 +188,29 @@ fn texts(parts: &[Part]) -> String {
     texts.collect::<Vec<_>>().join("\n")
 }
 
-fn fresh_stretch(why: StretchReason, cleared: u32, summarised: bool) -> ResponsePart {
+fn fresh_stretch(
+    why: StretchReason,
+    (cleared, images): (u32, u32),
+    summarised: bool,
+) -> ResponsePart {
     use kedge_link::extension::StretchReason as Shown;
+    let made_room = || match summarised {
+        true => {
+            "The older part of the conversation was summarised to make room. You still see all \
+                 of it here."
+                .to_owned()
+        }
+        false => made_room(cleared, images),
+    };
     let (why, text) = match why {
-        StretchReason::Full if summarised => (
-            Shown::Full,
-            "The conversation became too long for the model, so its older part was summarised."
-                .into(),
-        ),
-        StretchReason::Full => (
-            Shown::Full,
-            format!(
-                "The conversation became too long for the model, so {cleared} old outputs and \
-                 images were cleared. The model doesn't see them any more."
-            ),
-        ),
+        StretchReason::Full => (Shown::Full, made_room()),
+        StretchReason::TooLong => {
+            let text = format!(
+                "The conversation was too long for the model. {}",
+                made_room()
+            );
+            (Shown::TooLong, text)
+        }
         StretchReason::NewTools => (
             Shown::NewTools,
             "From here on, the agent has other tools.".into(),
@@ -219,9 +228,26 @@ fn fresh_stretch(why: StretchReason, cleared: u32, summarised: bool) -> Response
     let about = NoteExtra::FreshStretch {
         why,
         cleared,
+        images,
         summarised,
     };
     notification(text, about)
+}
+
+fn made_room(outputs: u32, images: u32) -> String {
+    let outputs = match outputs {
+        // Even without anything old, the longest texts may have been cut.
+        0 => return "Long texts were cut to make room. You still see all of them here.".into(),
+        1 => "1 old output".to_owned(),
+        more => format!("{more} old outputs"),
+    };
+    let (images, verb, them) = match (images, outputs.starts_with("1 ")) {
+        (0, true) => (String::new(), "was", "it"),
+        (0, false) => (String::new(), "were", "them"),
+        (1, _) => (" and 1 image".into(), "were", "them"),
+        (more, _) => (format!(" and {more} images"), "were", "them"),
+    };
+    format!("{outputs}{images} {verb} cleared to make room. The agent can read {them} again.")
 }
 
 fn turn_state(end: &TurnEnd) -> TurnState {
@@ -623,7 +649,7 @@ impl Show<'_> {
                 action.into_iter().collect()
             }
             Event::Summarising { .. } => {
-                let doing = "Summarising the conversation, because it's too long for the model";
+                let doing = "Summarising the older part of the conversation, to make room";
                 return vec![activity(Some(doing.into()))];
             }
             Event::Retrying { failure, at, .. } => {
@@ -945,7 +971,8 @@ fn turn_started(
     waited: bool,
 ) -> StateAction {
     let turn_id = prompts::name(turn, extra);
-    let model = models::selection(model);
+    // The same as in a turn that comes from the disk.
+    let model = select_model(&model.model, model.effort.as_deref());
     StateAction::ChatTurnStarted(ChatTurnStartedAction {
         started_at: names::time(at),
         message: prompts::show(message, extra, Some(model)),

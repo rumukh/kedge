@@ -1,8 +1,12 @@
 //! What a model gets: how large it is, and what goes out when it gets too large.
 //!
-//! Within a stretch, requests only grow. When one would get too large, a fresh stretch starts in
-//! one go: old bulky tool output is cleared, and if that isn't enough, the model writes a summary
-//! of the older part. The shares follow <https://arxiv.org/abs/2609.20804>.
+//! Within a stretch, requests only grow, so the server finds nearly all of each one in its cache.
+//! When one would get [too large](ModelChoice::context_limit), a fresh stretch starts in one go: old
+//! bulky tool output is cleared, and if that isn't enough, the model writes a summary of the older
+//! part. The shares follow <https://arxiv.org/abs/2609.20804>.
+//!
+//! A fresh stretch is the expensive moment, because nothing of it is in the cache. So it comes as
+//! late as the model allows, and then it's [small](LARGEST_WHOLE).
 
 use std::sync::Arc;
 
@@ -10,7 +14,8 @@ use super::{
     ContextUse, Limits, Setup,
     input::ModelChoice,
     record::{Stretch, StretchReason},
-    state::State,
+    retell::retell,
+    state::{Measured, State},
     words,
 };
 use crate::{
@@ -18,6 +23,14 @@ use crate::{
     tool::ToolSpec,
 };
 
+/// If nobody knows how much a model takes, a request may have this many tokens.
+const UNKNOWN: u64 = 200_000;
+/// The shares of a fresh stretch are of at most this many tokens, however much the model takes.
+/// Everything in there costs the full price once more, or even twice that for the cache, and every
+/// step after it reads it again.
+pub(super) const LARGEST_WHOLE: u64 = 400_000;
+/// Another model may count this many tokens for each one that the last model has counted.
+const OTHER_COUNT: f64 = 1.25;
 /// Roughly what an image costs, in tokens.
 const IMAGE: u64 = 1_600;
 /// Old tool output of more bytes than this is cleared.
@@ -27,6 +40,53 @@ const SHORTEST_CUT: usize = 2_000;
 /// If the server has rejected the input as too long this often, everything old goes out without a
 /// summary, and so do all images.
 const DESPERATE: u32 = 3;
+
+impl ModelChoice {
+    /// The most tokens a request may have before a fresh stretch starts.
+    ///
+    /// That's 80% of what the model takes. The rest is for what a single step can add, for mistakes
+    /// in the estimate and for the request for a summary. If long requests cost more, it's 90% of
+    /// what the model takes at the [normal price](Self::price_step), unless the user wants a
+    /// [long context](Self::long_context).
+    pub fn context_limit(&self) -> u64 {
+        self.limit(self.long_context == Some(true))
+    }
+
+    /// Whether it makes a difference if the user wants a [long context](Self::long_context).
+    pub fn has_long_context(&self) -> bool {
+        self.limit(true) > self.limit(false)
+    }
+
+    fn limit(&self, may_cost_more: bool) -> u64 {
+        let limit = match self.max_input_tokens {
+            0 => UNKNOWN,
+            max => max / 10 * 8,
+        };
+        match self.price_step {
+            Some(step) if !may_cost_more => limit.min(step / 10 * 9),
+            _ => limit,
+        }
+    }
+
+    /// The most tokens of a single request.
+    fn most(&self) -> u64 {
+        match self.max_input_tokens {
+            0 => u64::MAX,
+            max => max - max / 20,
+        }
+    }
+
+    /// Whether the last request can be sent once more, with a little at its end. Then most of it
+    /// comes from the server's cache.
+    fn can_repeat(&self, last: &Measured) -> bool {
+        const LITTLE: u64 = 1_000;
+        let most = match self.price_step {
+            Some(step) if self.long_context != Some(true) => self.most().min(step),
+            _ => self.most(),
+        };
+        last.model == self.model && last.input + LITTLE <= most
+    }
+}
 
 /// What to do before the next request.
 pub(super) enum Plan {
@@ -80,8 +140,9 @@ struct Material {
     history: Vec<Arc<Message>>,
     /// See [`Stretch::summary_at`].
     summary: Option<usize>,
-    /// How many outputs and images were cleared.
+    /// How many outputs were cleared, and how many images were in them.
     cleared: u32,
+    images: u32,
 }
 
 /// The history without what a model has refused. A fresh stretch never has it, because the model
@@ -94,13 +155,16 @@ fn accepted(state: &State) -> Material {
             history: history.clone(),
             summary,
             cleared: 0,
+            images: 0,
         };
     };
     let mut kept = history[..refused.messages.start].to_vec();
     // The last calls are still there and need results.
     let results = history[refused.messages.clone()].iter();
+    let mut images = 0;
     kept.extend(results.map_while(|message| match &**message {
         Message::ToolResult(result) => {
+            images += text_size(&result.parts).1 as u32;
             let mut result = result.clone();
             result.parts = vec![Part::Text(words::OUTPUT_REFUSED.into())];
             Some(Arc::new(Message::ToolResult(result)))
@@ -117,7 +181,23 @@ fn accepted(state: &State) -> Material {
         history: kept,
         summary: summary.filter(|at| *at < refused.messages.start),
         cleared,
+        images,
     }
+}
+
+/// The same for a stretch that has to be small. No other model has any use for the original form
+/// of a reply, which mostly consists of encrypted thinking.
+fn compact(state: &State) -> Material {
+    let mut material = accepted(state);
+    let model = &state.carried.model.model;
+    for message in &mut material.history {
+        if let Message::Assistant(reply) = &**message
+            && reply.model != *model
+        {
+            *message = without_original(message);
+        }
+    }
+    material
 }
 
 fn shrink(state: &State, setup: &Setup) -> Plan {
@@ -125,21 +205,33 @@ fn shrink(state: &State, setup: &Setup) -> Plan {
     if state.carried.trouble.too_long >= DESPERATE {
         return Plan::Start(Box::new(summarised(state, setup, None, None)));
     }
-    let mut material = accepted(state);
+    let mut material = compact(state);
     let history = &material.history;
     let (old, recent) = history.split_at(sizes.recent(history));
-    let (cleared, count) = clear(old);
+    let (cleared, count, images) = clear(old);
     let old_size = tokens(&cleared);
-    let is_enough = sizes.fixed + old_size + tokens(recent) <= sizes.target;
+    let is_enough = sizes.fixed + old_size + tokens(recent) <= sizes.target();
     // Without anything old, a summary would only repeat what's there anyway.
-    if !is_enough && old_size > sizes.limit / 20 {
-        return Plan::Summarise(to_summarise(state, &sizes, cleared));
+    if !is_enough && old_size > sizes.whole / 20 {
+        return Plan::Summarise(to_summarise(state, &sizes, &material));
     }
     // Every message is still in its place, and so is an older summary.
     material.history = cut([&cleared, recent].concat(), sizes.room());
     material.cleared += count;
-    let stretch = stretch(state, setup, StretchReason::Full, material, None);
+    material.images += images;
+    let stretch = stretch(state, setup, full(state, setup), material, None);
     Plan::Start(Box::new(stretch))
+}
+
+/// Why it has to get smaller.
+fn full(state: &State, setup: &Setup) -> StretchReason {
+    let known = state.stretch.as_ref().map_or(0, |head| head.too_long);
+    let is_rejected = state.carried.trouble.too_long > known;
+    let max = state.carried.model.max_input_tokens;
+    match is_rejected || (max > 0 && used(state, setup) > max) {
+        true => StretchReason::TooLong,
+        false => StretchReason::Full,
+    }
 }
 
 /// The stretch that starts with a summary. `None` if the model didn't write one. Then an older one
@@ -151,11 +243,11 @@ pub(super) fn summarised(
     usage: Option<Usage>,
 ) -> Stretch {
     let sizes = Sizes::new(state, setup);
-    let mut material = accepted(state);
+    let mut material = compact(state);
     let before = material.summary.map(|at| material.history.remove(at));
     let (old, recent) = material.history.split_at(sizes.recent(&material.history));
 
-    let mut history = prompts(old, sizes.limit / 10);
+    let mut history = prompts(old, sizes.whole / 10);
     material.summary = Some(history.len());
     history.push(match (summary, before) {
         (None, Some(before)) => without_the_rest(before),
@@ -171,7 +263,7 @@ pub(super) fn summarised(
         history.extend(recent.iter().map(without));
     }
     material.history = cut(history, sizes.room());
-    stretch(state, setup, StretchReason::Full, material, usage)
+    stretch(state, setup, full(state, setup), material, usage)
 }
 
 /// Says in a summary that nothing is known about what came after it.
@@ -201,6 +293,7 @@ fn stretch(
         tools: setup.tools.clone(),
         history: material.history,
         cleared: material.cleared,
+        cleared_images: material.images,
         summary,
         summary_at: material.summary,
         carried,
@@ -209,9 +302,10 @@ fn stretch(
 
 /// All of them in our own estimate, so that they can be compared with [`tokens`].
 struct Sizes {
-    limit: u64,
-    /// A fresh stretch should be this small, so that the next one isn't needed soon.
-    target: u64,
+    /// The most that the model takes.
+    most: u64,
+    /// What the shares are of, see [`whole`].
+    whole: u64,
     /// The system prompt and the tools.
     fixed: u64,
     /// The least number of recent steps to keep, even if they're large.
@@ -220,10 +314,12 @@ struct Sizes {
 
 impl Sizes {
     fn new(state: &State, setup: &Setup) -> Self {
-        let limit = (limit(state, setup) as f64 / error_of_estimate(state)) as u64;
+        let model = &state.carried.model;
+        let error = error_of_estimate(state);
+        let estimate = |tokens: u64| (tokens as f64 / error) as u64;
         Self {
-            limit,
-            target: limit / 10 * 6,
+            most: estimate(model.most()),
+            whole: estimate(limit(state, setup).min(whole(model, &setup.limits))),
             fixed: fixed(&setup.system, &setup.tools),
             // At the end not even one, so that no single step can block a session for good.
             steps: match state.carried.trouble.too_long {
@@ -234,19 +330,29 @@ impl Sizes {
         }
     }
 
+    /// A fresh stretch should be this small, so that the next one isn't needed soon.
+    fn target(&self) -> u64 {
+        self.whole / 10 * 6
+    }
+
     fn room(&self) -> u64 {
-        self.target.saturating_sub(self.fixed)
+        self.target().saturating_sub(self.fixed)
     }
 
     /// Where the part starts that stays unchanged.
     fn recent(&self, history: &[Arc<Message>]) -> usize {
-        let budget = self.limit / 10 * 3;
-        let (mut start, mut size, mut steps) = (history.len(), 0, 0);
+        let budget = self.whole / 10 * 3;
+        // The rest is for the user's prompts and a summary.
+        let most = self.most.saturating_sub(self.fixed + self.whole / 10 * 2);
+        let (mut start, mut size, mut least, mut steps) = (history.len(), 0, 0, 0);
         for (index, message) in history.iter().enumerate().rev() {
             size += message_tokens(message);
+            least += least_tokens(message);
             // The model hasn't seen these yet, so they have to stay in any case.
             let is_new = steps == 0 && matches!(&**message, Message::User(_));
-            if size > budget && steps >= self.steps && !is_new {
+            // A model that takes much more may have written more than this one can read.
+            let is_needed = steps < self.steps && least <= most;
+            if size > budget && !is_needed && !is_new {
                 break;
             }
             match &**message {
@@ -268,42 +374,55 @@ impl Sizes {
 /// Without this, a fresh stretch could still be too large by the server's count. Then every step
 /// would start another one.
 fn error_of_estimate(state: &State) -> f64 {
-    let (Some(measured), Some(head)) = (state.measured, &state.stretch) else {
+    let (Some(measured), Some(head)) = (&state.measured, &state.stretch) else {
         return 1.0;
     };
     let sent = &state.history[..measured.sent];
     let estimate = fixed(&head.system, &head.tools) + tokens(sent);
-    (measured.input as f64 / estimate.max(1) as f64).clamp(0.3, 8.0)
+    let error = (measured.input as f64 / estimate.max(1) as f64).clamp(0.3, 8.0);
+    match measured.model == state.carried.model.model {
+        true => error,
+        false => error.max(OTHER_COUNT),
+    }
 }
 
-/// The most tokens the next request may have.
+/// The most tokens the next request may have. If the server has rejected one, it's half of that,
+/// and half as many again each time.
 pub(super) fn limit(state: &State, setup: &Setup) -> u64 {
-    let halvings = state.carried.trouble.too_long.min(16);
-    (model_limit(&state.carried.model, &setup.limits) >> halvings).max(1)
+    let trouble = &state.carried.trouble;
+    let limit = model_limit(&state.carried.model, &setup.limits);
+    let limit = limit.min(trouble.rejected.unwrap_or(u64::MAX));
+    (limit >> trouble.too_long.min(16)).max(1)
 }
 
 /// The most tokens a request to this model may have if nothing goes wrong.
-pub(super) fn model_limit(model: &ModelChoice, limits: &Limits) -> u64 {
-    // Some room is for the request for a summary, and for mistakes in the estimate.
-    let usable = match model.max_input_tokens {
-        0 => u64::MAX,
-        max => max - max / 20,
-    };
-    limits.context.min(usable)
+fn model_limit(model: &ModelChoice, limits: &Limits) -> u64 {
+    limits.context.min(model.context_limit())
 }
 
-/// How many tokens the next request has. The part that the server has already counted is exact.
-pub(super) fn used(state: &State, setup: &Setup) -> u64 {
-    match state.measured {
-        Some(measured) => measured.tokens + tokens(&state.history[measured.messages..]),
-        None => {
-            let fixed = match &state.stretch {
-                Some(head) => fixed(&head.system, &head.tools),
-                None => fixed(&setup.system, &setup.tools),
-            };
-            fixed + tokens(&state.history)
-        }
+/// What the shares of a fresh stretch are of. In a long context, it's as small as in any other, so
+/// it starts at the normal price again.
+pub(super) fn whole(model: &ModelChoice, limits: &Limits) -> u64 {
+    let limit = model_limit(model, limits);
+    limit.min(model.limit(false)).min(LARGEST_WHOLE)
+}
+
+/// How many tokens the next request has.
+fn used(state: &State, setup: &Setup) -> u64 {
+    match &state.stretch {
+        Some(_) => size(state),
+        None => fixed(&setup.system, &setup.tools) + tokens(&state.history),
     }
+}
+
+/// The same once there's a stretch. The part that the server has already counted is exact.
+pub(super) fn size(state: &State) -> u64 {
+    if let Some(measured) = &state.measured {
+        return measured.tokens + tokens(&state.history[measured.messages..]);
+    }
+    let head = state.stretch.as_ref();
+    let fixed = head.map_or(0, |head| fixed(&head.system, &head.tools));
+    fixed + tokens(&state.history)
 }
 
 pub(super) fn context_use(state: &State, setup: &Setup) -> ContextUse {
@@ -343,6 +462,21 @@ pub(super) fn message_tokens(message: &Message) -> u64 {
     size + 8
 }
 
+/// How many tokens are left of a message that was [cut] as much as possible.
+fn least_tokens(message: &Message) -> u64 {
+    let parts = match message {
+        Message::User(message) => &message.parts,
+        Message::ToolResult(result) => &result.parts,
+        Message::Assistant(_) => return message_tokens(message),
+    };
+    let least = parts.iter().map(|part| match part {
+        // The cut gets shorter by half each time, so it can end just before that.
+        Part::Text(text) => text_tokens(text.len().min(2 * SHORTEST_CUT)),
+        Part::Image { .. } => IMAGE,
+    });
+    least.sum::<u64>() + 8
+}
+
 fn parts_tokens(parts: &[Part]) -> u64 {
     parts
         .iter()
@@ -354,7 +488,7 @@ fn parts_tokens(parts: &[Part]) -> u64 {
 }
 
 /// A token is about 3.5 bytes of code or English.
-fn text_tokens(bytes: usize) -> u64 {
+pub(super) fn text_tokens(bytes: usize) -> u64 {
     bytes as u64 * 2 / 7
 }
 
@@ -367,9 +501,9 @@ fn text_size(parts: &[Part]) -> (usize, usize) {
         })
 }
 
-/// Clears bulky tool output.
-fn clear(history: &[Arc<Message>]) -> (Vec<Arc<Message>>, u32) {
-    let mut count = 0;
+/// Clears bulky tool output. Also returns how many outputs that were, and how many images they had.
+fn clear(history: &[Arc<Message>]) -> (Vec<Arc<Message>>, u32, u32) {
+    let (mut count, mut all_images) = (0, 0);
     let history = history
         .iter()
         .map(|message| {
@@ -381,26 +515,30 @@ fn clear(history: &[Arc<Message>]) -> (Vec<Arc<Message>>, u32) {
                 return message.clone();
             }
             count += 1;
+            all_images += images as u32;
             let mut result = result.clone();
             result.parts = vec![Part::Text(words::output_cleared(bytes, images))];
             Arc::new(Message::ToolResult(result))
         })
         .collect();
-    (history, count)
+    (history, count, all_images)
 }
 
 /// What the model gets to write a summary of it.
-fn to_summarise(state: &State, sizes: &Sizes, cleared: Vec<Arc<Message>>) -> Vec<Arc<Message>> {
-    let max = state.carried.model.max_input_tokens;
-    // The last request is still in the server's cache, so repeating it costs little.
-    let last_request = state
-        .measured
-        .filter(|measured| max == 0 || measured.tokens < max - max / 20)
-        .filter(|_| state.carried.trouble.too_long == 0 && state.refused.is_none())
-        .map(|measured| state.history[..measured.sent].to_vec());
-    let mut history = last_request.unwrap_or_else(|| cut(cleared, sizes.limit - sizes.limit / 10));
-    history.push(Arc::new(Message::User(words::note(words::SUMMARISE))));
-    history
+fn to_summarise(state: &State, sizes: &Sizes, material: &Material) -> Vec<Arc<Message>> {
+    let model = &state.carried.model;
+    let is_accepted = state.carried.trouble.too_long == 0 && state.refused.is_none();
+    let last = state.measured.as_ref().filter(|_| is_accepted);
+    if let Some(last) = last.filter(|last| model.can_repeat(last)) {
+        let mut history = state.history[..last.sent].to_vec();
+        history.push(Arc::new(Message::User(words::note(words::SUMMARISE))));
+        return history;
+    }
+    // Anything else costs the full price, and it has to fit. So it's only told what has happened.
+    let room = (sizes.whole / 10 * 9).saturating_sub(sizes.fixed);
+    let told = retell(&material.history, material.summary, room);
+    let text = words::summarise_told(&told);
+    vec![Arc::new(Message::User(words::note(text)))]
 }
 
 /// The user's own words, as far as they fit. The newest ones matter most.
@@ -485,15 +623,22 @@ fn plain(history: &[Arc<Message>]) -> Vec<Arc<Message>> {
     history
         .iter()
         .map(|message| match &**message {
-            Message::Assistant(reply) if reply.native.is_some() => {
-                Arc::new(Message::Assistant(AssistantMessage {
-                    native: None,
-                    ..reply.clone()
-                }))
-            }
+            Message::Assistant(_) => without_original(message),
             _ => without_images(message, words::IMAGE_CLEARED),
         })
         .collect()
+}
+
+fn without_original(message: &Arc<Message>) -> Arc<Message> {
+    match &**message {
+        Message::Assistant(reply) if reply.native.is_some() => {
+            Arc::new(Message::Assistant(AssistantMessage {
+                native: None,
+                ..reply.clone()
+            }))
+        }
+        _ => message.clone(),
+    }
 }
 
 /// The history as this model can read it.

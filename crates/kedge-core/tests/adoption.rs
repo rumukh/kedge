@@ -23,10 +23,8 @@ const NOW: Timestamp = Timestamp(1_000_000);
 
 fn model(max_input_tokens: u64) -> ModelChoice {
     ModelChoice {
-        model: "m".into(),
-        effort: None,
         max_input_tokens,
-        accepts_images: true,
+        ..ModelChoice::unknown("m")
     }
 }
 
@@ -313,10 +311,11 @@ fn everything_fits_in_the_budget() {
         }
         let limits = Limits::default();
         let model = model(max_input_tokens);
+        // A large model could take more, but all of it has to be paid for once more.
+        let most = (model.context_limit() / 10 * 9).min(240_000);
         let stretch = recording.adopt(Adoption::new("Theirs", model, &limits, &small_images));
-        let limit = limits.context.min(max_input_tokens);
-        let share = stretch.size() * 100 / limit;
-        assert!((30..=90).contains(&share), "{share}% of {limit}");
+        let share = stretch.size() * 100 / most;
+        assert!((33..=100).contains(&share), "{share}% of {most}");
 
         let sent = readable(&stretch.history);
         let images = |line: &str| line.matches(" +").count();
@@ -355,7 +354,7 @@ fn a_summary_stands_for_what_is_older() {
     // However long it is, there's room for the rest.
     let long = "word ".repeat(2_000_000);
     let stretch = recording.adopt(adoption().with_summary(&long));
-    assert!(stretch.size() <= limits.context / 10 * 9);
+    assert!(stretch.size() <= model(0).context_limit() / 10 * 9);
     let sent = readable(&stretch.history);
     assert_eq!(sent[1..], ["User: Now the tests.", "Assistant: Done."]);
 }

@@ -140,8 +140,17 @@ async fn models_that_cannot_be_called_are_left_out() {
             max_output_tokens: 128_000,
             efforts: efforts.into(),
             accepts_images: true,
+            // Long requests cost the same.
+            price_step: None,
         }
     );
+    let steps = models[1..].iter().map(|model| model.info.price_step);
+    let gpt = PriceStep {
+        tokens: 272_000,
+        input: 2.0,
+        output: 1.5,
+    };
+    assert_eq!(steps.collect::<Vec<_>>(), [None, Some(gpt), None]);
     assert!(models[0].adaptive_thinking && !models[1].adaptive_thinking);
 
     // One answer is enough for everything, and then the runtime has to go.

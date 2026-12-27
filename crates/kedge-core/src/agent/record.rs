@@ -323,8 +323,11 @@ pub struct Stretch {
     pub system: Arc<str>,
     pub tools: Arc<[ToolSpec]>,
     pub history: Vec<Arc<Message>>,
-    /// How many old tool outputs and images were cleared.
+    /// How many old tool outputs were cleared.
     pub cleared: u32,
+    /// How many images were in them. Earlier versions didn't count these.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub cleared_images: u32,
     /// What the summary has used, if the model wrote one for this stretch.
     pub summary: Option<Usage>,
     /// Where the history has the summary of everything older, which may come from an earlier
@@ -344,11 +347,16 @@ impl Stretch {
             tools: Arc::from([]),
             history: Vec::new(),
             cleared: self.cleared,
+            cleared_images: self.cleared_images,
             summary: self.summary,
             summary_at: None,
             carried: Carried::new(self.carried.model.clone()),
         }
     }
+}
+
+fn is_zero(count: &u32) -> bool {
+    *count == 0
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -362,7 +370,11 @@ pub enum StretchReason {
     /// server had rejected the request, that's images and replies in their original form. If the
     /// model kept refusing, it's what the model had refused first.
     Repair,
-    /// The context was full.
+    /// The model couldn't have taken it any more. Either its server has said so, or the model is a
+    /// smaller one than before.
+    TooLong,
+    /// The conversation had reached its [limit](super::ModelChoice::context_limit). That's normal
+    /// upkeep, and the model could have taken more.
     // Also stands for anything a newer version may add, so it has to come last.
     #[serde(other)]
     Full,

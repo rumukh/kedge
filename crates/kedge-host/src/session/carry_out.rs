@@ -13,7 +13,7 @@ use ahp_types::{
     },
 };
 use kedge_core::{
-    agent::{Decision, Delivery, Input, Prompt, Refusal, Taken},
+    agent::{Decision, Delivery, Input, ModelChoice, Prompt, Refusal, Taken},
     id::{ExecutionId, PromptId},
 };
 use kedge_link::files;
@@ -259,9 +259,8 @@ impl Open {
         message: &Message,
         delivery: Delivery,
     ) -> Result<Prompt, Fault> {
-        let known = self.host.remembered.get().models;
         let model = message.model.as_ref();
-        let model = model.map(|model| models::choose(model, &known)).transpose();
+        let model = model.map(|model| self.choose(model)).transpose();
         let is_known = |open: &Self| open.has_prompt(names::prompt_id(name));
         let model = match model {
             // It came before, when there still was this model. So that's no reason to refuse it.
@@ -311,8 +310,16 @@ impl Open {
         self.pass_on(Input::RemovePrompt(names::prompt_id(&old.id)))
     }
 
+    /// If it says nothing about how long the conversation may get, this doesn't change.
+    fn choose(&self, model: &ModelSelection) -> Result<ModelChoice, Fault> {
+        let memory = self.host.remembered.get();
+        let long_context = self.agent.agent().model().long_context;
+        let long_context = long_context.or(memory.long_context());
+        models::choose(model, &memory.models, long_context)
+    }
+
     pub fn use_model(&mut self, model: &ModelSelection) -> Result<Accepted, Trouble> {
-        let choice = models::choose(model, &self.host.remembered.get().models)?;
+        let choice = self.choose(model)?;
         let accepted = self.pass_on(Input::UseModel(choice.clone()))?;
         if accepted == Accepted::Already {
             // Without an event, nobody else does this.

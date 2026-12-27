@@ -1192,7 +1192,7 @@ impl Agent {
     }
 
     fn start_stretch(&mut self, fx: &mut Effects, turn: PromptId, stretch: Stretch) {
-        let item = Item::fresh_stretch(stretch.why, stretch.cleared, stretch.summary.is_some());
+        let item = Item::fresh_stretch(&stretch);
         self.save(fx, Record::StretchStarted(Box::new(stretch)));
         let event = item.map(|item| Event::ItemAdded { turn, item });
         fx.events.extend(event);

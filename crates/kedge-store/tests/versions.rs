@@ -237,10 +237,11 @@ fn write_everything(folder: &Path) -> Vec<String> {
         title: "Everything".into(),
         folder: "somewhere".into(),
         model: ModelChoice {
-            model: "claude-haiku-5.5".into(),
             effort: Some("high".into()),
             max_input_tokens: 1_000_000,
-            accepts_images: true,
+            price_step: Some(100_000),
+            long_context: Some(true),
+            ..ModelChoice::unknown("claude-haiku-5.5")
         },
     };
     let mut session = store.create(new, setup(), now).unwrap();
@@ -292,10 +293,8 @@ fn write_everything(folder: &Path) -> Vec<String> {
     player.stream(request, pieces);
     player.send(Input::Stop { turn: id(3) });
     player.send(Input::UseModel(ModelChoice {
-        model: "gpt-6-luna".into(),
-        effort: None,
         max_input_tokens: 1_000_000,
-        accepts_images: true,
+        ..ModelChoice::unknown("gpt-6-luna")
     }));
 
     // In the middle of a command, the host dies.
