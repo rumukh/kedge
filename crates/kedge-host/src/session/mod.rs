@@ -457,9 +457,11 @@ impl Actor {
         if names::is_special(name) && open.marks.name.is_none() {
             open.marks.name = Some(name.to_owned());
             let marks = open.marks.to_json();
-            open.agent.set_extra(Marks::KEY, Some(marks))?;
-            // All names in there are made from this one.
+            let saved = open.agent.set_extra(Marks::KEY, Some(marks));
+            // All names in there are made from this one. And if it isn't saved, whoever tries again
+            // has to get here again.
             self.open = None;
+            saved?;
             self.open()?;
         }
         Ok(())
@@ -578,8 +580,7 @@ impl Open {
                 }
                 let oldest = chat.turns.first().map(|turn| turn.id.clone());
                 let oldest = oldest.or(chat.active_turn.as_ref().map(|turn| turn.id.clone()));
-                host.hub
-                    .set_oldest_turn(connection, &snapshot.resource, oldest);
+                host.hub.set_oldest_turn(&place, &snapshot.resource, oldest);
             }
             to.send(snapshot, place);
         });

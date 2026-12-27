@@ -12,6 +12,7 @@ use std::{
 use kedge_core::{agent::ModelChoice, model::ModelInfo};
 #[cfg(test)]
 use kedge_link::files::real_path;
+use kedge_link::place::SETTINGS;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 /// A virus scanner or a backup may keep a file busy for a moment.
@@ -23,14 +24,13 @@ const LONGEST_BUSY: Duration = Duration::from_secs(5);
 pub struct Settings {
     /// The port of the WebSocket for other AHP clients. Without it, there's none.
     pub websocket_port: Option<u16>,
-    /// On Windows, whether a host may run as administrator.
-    pub administrator: bool,
+    // `administrator` is there as well, but `Place::check` reads it before there's a log.
 }
 
 impl Settings {
     /// The error is for the user.
     pub fn read(folder: &Path) -> Result<Self, String> {
-        let path = folder.join("settings.json");
+        let path = folder.join(SETTINGS);
         read(&path)
             .map(Option::unwrap_or_default)
             .map_err(|error| format!("Can't read {}: {error}.", path.display()))

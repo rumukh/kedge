@@ -38,7 +38,9 @@ use serde_json::{Value, json, value::RawValue};
 use tokio::{
     io::{AsyncWriteExt, BufWriter, ReadHalf, WriteHalf},
     net::TcpStream,
+    runtime::Handle,
     sync::oneshot,
+    task::block_in_place,
     time::{Instant, timeout, timeout_at},
 };
 use tokio_tungstenite::{
@@ -67,6 +69,9 @@ pub const LONGEST_GOODBYE: Duration = Duration::from_secs(2);
 /// Without it, most clients think that the session is gone. Kedge's own ones ask once more.
 const LONGEST_OPENING: Duration = Duration::from_secs(30);
 const LONGEST_OPENING_FOR_KEDGE: Duration = Duration::from_secs(3);
+
+/// In bytes. Reading a larger message takes some time, and other clients shouldn't notice.
+const LARGE_MESSAGE: usize = 1024 * 1024;
 
 pub enum Source {
     Pipe(Lines<ReadHalf<Stream>>),
@@ -165,6 +170,9 @@ pub async fn serve(host: Arc<Host>, (mut source, target): (Source, Target)) {
             () = end.cancelled() => break,
         };
         match message {
+            Ok(Some(message)) if message.len() > LARGE_MESSAGE => {
+                block_in_place(|| Handle::current().block_on(client.hear(&message)));
+            }
             Ok(Some(message)) => client.hear(&message).await,
             Ok(None) => break,
             Err(error) => {
@@ -623,6 +631,9 @@ impl Client {
         turns: impl Fn(&str) -> Option<usize>,
         patience: Duration,
     ) -> (Vec<Snapshot>, Vec<Place>) {
+        // Whatever happens from now on comes after the answer, also in channels that are missing
+        // in it.
+        let first = self.host.hub.keep_place(self.id);
         let mut coming = Vec::new();
         for channel in unique(channels) {
             let (collector, snapshot) = oneshot::channel();
@@ -635,7 +646,9 @@ impl Client {
         for snapshot in coming {
             arrived.extend(timeout_at(until, snapshot).await.ok().and_then(Result::ok));
         }
-        arrived.into_iter().unzip()
+        let (snapshots, mut places): (_, Vec<_>) = arrived.into_iter().unzip();
+        places.extend(first);
+        (snapshots, places)
     }
 
     /// Writing long chats as JSON takes a while, so that happens somewhere else.
@@ -691,7 +704,11 @@ impl Client {
             origin: self.origin(params.client_seq),
             answer,
         };
-        self.host.sessions.send(&self.host, session, job);
+        let sessions = &self.host.sessions;
+        sessions.send(&self.host, session, job);
+        if let StateAction::ChatTurnCancelled(stop) = &params.action {
+            sessions.brake(session, names::prompt_id(&stop.turn_id));
+        }
     }
 
     fn origin(&self, client_seq: i64) -> ActionOrigin {

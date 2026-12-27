@@ -88,6 +88,12 @@ pub fn calls<'a>(calls: impl IntoIterator<Item = (&'a str, Value)>) -> Step {
 /// How many milliseconds it takes to say which models there are.
 pub const DELAY: &str = "KEDGE_TEST_MODELS_AFTER";
 
+/// With this file in the host's folder, asking which models there are crashes once.
+pub const CRASH: &str = "crash-models";
+
+/// With this one, there's only the first model.
+pub const FEWER: &str = "fewer-models";
+
 const START: &str = "```script\n";
 const END: &str = "\n```";
 
@@ -148,6 +154,8 @@ impl ModelProvider for ScriptedModel {
         if std::env::var_os(SIGN_IN_FIRST).is_some() && !is_signed_in() {
             return Err(error(ModelErrorKind::SignInNeeded, "Sign in first."));
         }
+        let once = fs::remove_file(self.log.with_file_name(CRASH));
+        assert!(once.is_err(), "the test wants the list of models to crash");
         let model = |id: &str, name: &str, efforts: &[&str]| ModelInfo {
             id: id.into(),
             name: name.into(),
@@ -157,10 +165,14 @@ impl ModelProvider for ScriptedModel {
             efforts: efforts.iter().map(ToString::to_string).collect(),
             accepts_images: true,
         };
-        Ok(vec![
+        let mut models = vec![
             model("scripted-large", "Scripted large", &["low", "high"]),
             model("scripted-small", "Scripted small", &[]),
-        ])
+        ];
+        if self.log.with_file_name(FEWER).exists() {
+            models.truncate(1);
+        }
+        Ok(models)
     }
 
     async fn reply(&self, request: ModelRequest) -> Result<ReplyStream, ModelError> {

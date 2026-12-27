@@ -510,18 +510,18 @@ pub struct Proxy {
 }
 
 impl Proxy {
-    pub fn new(rig: &Rig) -> Self {
-        Self::start(rig, None)
+    pub async fn new(rig: &Rig) -> Self {
+        Self::start(rig, None).await
     }
 
     /// Each connection gets the first message with this text only after [`Proxy::release`].
-    pub fn holding(rig: &Rig, text: &'static str) -> Self {
-        Self::start(rig, Some(text))
+    pub async fn holding(rig: &Rig, text: &'static str) -> Self {
+        Self::start(rig, Some(text)).await
     }
 
-    fn start(rig: &Rig, holds: Option<&'static str>) -> Self {
+    async fn start(rig: &Rig, holds: Option<&'static str>) -> Self {
         let mut place = Place::new(&rig.folder.path().join("proxy")).unwrap();
-        let mut listener = pipe::Listener::bind(&place.pipe).unwrap();
+        let mut listener = pipe::Listener::bind(&place.pipe).await.unwrap();
         let (cuts, _) = watch::channel(0);
         let held = Arc::<Notify>::default();
         let (target, cut, release) = (rig.place.pipe.clone(), cuts.clone(), held.clone());

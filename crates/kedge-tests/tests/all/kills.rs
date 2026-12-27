@@ -419,7 +419,7 @@ async fn nothing_is_lost_and_nothing_runs_twice() {
         }),
         ..world.rig.options()
     };
-    let proxy = Proxy::new(&world.rig);
+    let proxy = Proxy::new(&world.rig).await;
     let witnesses_are_done = Arc::new(AtomicBool::new(false));
     let witnesses = [direct, proxy.options(&world.rig)]
         .map(|options| tokio::spawn(Witness::watch(options, witnesses_are_done.clone())));

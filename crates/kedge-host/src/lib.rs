@@ -20,6 +20,7 @@ mod customizations;
 mod history;
 mod host;
 mod hub;
+mod log;
 mod models;
 mod names;
 mod program;

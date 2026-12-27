@@ -315,7 +315,7 @@ fn nobody_can_hide_what_they_want_to_do() {
 async fn nobody_can_approve_what_isnt_on_the_screen_yet() {
     let rig = Rig::with_host();
     // Only the answer to `resourceRead` has this.
-    let proxy = Proxy::holding(&rig, "\"encoding\":");
+    let proxy = Proxy::holding(&rig, "\"encoding\":").await;
     let mut terminal = Terminal::start_with(&rig, &[], &proxy.place.pipe);
     terminal.ends_with(&["/help shows what you can do.", ">"]);
     let write = json!({ "path": "long.txt", "content": "x".repeat(5_000) });

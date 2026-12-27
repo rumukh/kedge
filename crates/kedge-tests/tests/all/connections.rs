@@ -80,7 +80,7 @@ async fn two_clients_work_on_the_same_session() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_client_picks_up_in_the_middle_of_a_reply() {
     let rig = Rig::with_host();
-    let proxy = Proxy::new(&rig);
+    let proxy = Proxy::new(&rig).await;
     let mut client = Follower::connect(proxy.options(&rig)).await;
     let talk = client.new_session(&rig).await;
     client
@@ -126,7 +126,7 @@ async fn a_client_picks_up_in_the_middle_of_a_reply() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_prompt_sent_while_the_connection_is_down_arrives_once() {
     let rig = Rig::with_host();
-    let proxy = Proxy::new(&rig);
+    let proxy = Proxy::new(&rig).await;
     let mut client = Follower::connect(proxy.options(&rig)).await;
     let talk = client.new_session(&rig).await;
 

@@ -4,7 +4,7 @@
 //! gets, so that all copies stay the same.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::PathBuf,
     sync::Arc,
     time::{Duration, Instant, SystemTime},
@@ -113,6 +113,8 @@ pub struct Open {
     model: String,
     asks: HashMap<RequestId, Asking>,
     runs: HashMap<ExecutionId, Running>,
+    /// Calls that may run without a question, but only because the user trusts the folder.
+    trusted_calls: HashSet<ExecutionId>,
     scratch: Option<PathBuf>,
     wake: Option<Wake>,
     reports: Inbox,
@@ -238,6 +240,7 @@ impl Open {
             model,
             asks: HashMap::new(),
             runs: HashMap::new(),
+            trusted_calls: HashSet::new(),
             scratch: None,
             wake: None,
             reports,
@@ -279,6 +282,11 @@ impl Open {
                 event: ReplyEvent::Finished(_),
             } => drop(self.asks.remove(request)),
             Input::Ran { call, .. } => drop(self.runs.remove(call)),
+            // The user has to approve it anyway.
+            Input::Checked { call, check } if !matches!(check, Ok(it) if it.needs_approval.is_none()) =>
+            {
+                self.trusted_calls.remove(call);
+            }
             _ => {}
         }
         if let Ok((_, events)) = self.give(input) {
@@ -294,11 +302,10 @@ impl Open {
         }
     }
 
+    /// Also stops what the agent wanted to start before it can be saved.
     fn stop_work(&mut self) {
         self.asks.clear();
-        for run in self.runs.values() {
-            run.cancel.cancel();
-        }
+        self.reports.brake.pull(self.agent.agent().turn());
     }
 
     /// Passes on what a client wants, and shows what follows from it.
@@ -312,9 +319,13 @@ impl Open {
                 _ => return Err(self.refuse_for_now().into()),
             }
         }
-        // The first stretch is about to start. The user may have opened the session long ago.
-        let is_new = self.chat.turns.is_empty() && self.chat.active_turn.is_none();
-        if is_new && matches!(input, Input::Prompt(_)) {
+        // A stretch may be about to start, and the user may have changed something since the last
+        // turn.
+        let starts = matches!(
+            input,
+            Input::Prompt(_) | Input::StartPrompt(_) | Input::Resume { .. }
+        );
+        if starts && self.chat.active_turn.is_none() {
             self.update_instructions();
         }
         let is_stop = matches!(input, Input::Stop { .. });
@@ -351,27 +362,42 @@ impl Open {
 
     fn start_work(&mut self, action: Action) {
         let reports = self.reports.clone();
+        let cancel = reports.brake.token(self.agent.agent().turn());
         match action {
             Action::Ask { id, request } => {
                 (self.host.warm_up)();
-                let asking = work::ask(&self.host, id, request, reports);
+                let asking = work::ask(&self.host, id, request, cancel, reports);
                 self.asks.insert(id, asking);
             }
             Action::Abort { id } => drop(self.asks.remove(&id)),
             Action::Check(work) => {
                 let place = self.place(work.state.clone());
+                if place.trusted {
+                    self.trusted_calls.insert(work.call);
+                }
                 work::check(&self.host, work, place, reports);
             }
             Action::Run(work) => {
                 let call = work.call;
                 let place = self.place(work.state.clone());
-                match self.scratch() {
+                let was_trusted = self.trusted_calls.remove(&call);
+                let scratch = match self.scratch() {
+                    // It was about to run when the user took the trust back.
+                    Ok(_) if was_trusted && !place.trusted => Err(
+                        "It didn't run, because the user doesn't trust this folder any more. If \
+                         you still need it, make the same call again, so that they can approve it."
+                            .into(),
+                    ),
+                    Ok(scratch) => Ok(scratch),
+                    Err(error) => Err(format!("Kedge couldn't create its scratch folder. {error}")),
+                };
+                match scratch {
                     Ok(scratch) => {
-                        let run = work::run(&self.host, self.id, work, place, scratch, reports);
+                        let (host, id) = (&self.host, self.id);
+                        let run = work::run(host, id, work, place, scratch, cancel, reports);
                         self.runs.insert(call, run);
                     }
-                    Err(error) => {
-                        let problem = format!("Kedge couldn't create its scratch folder. {error}");
+                    Err(problem) => {
                         let outcome = work::failed(problem);
                         reports.send(Job::Report(Input::Ran { call, outcome }));
                     }
@@ -547,6 +573,8 @@ impl Open {
                 answer.send(hub, Err(Fault::internal(message)));
             }
         }
+        self.late
+            .retain(|late| late.asked.is_some() || late.answer.is_some());
     }
 
     // Time.

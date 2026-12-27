@@ -69,28 +69,31 @@ pub fn load_turns(
     };
     let id = names::session_id(name);
     let reader = host.store.read(id)?;
-    let oldest = host.hub.oldest_turn(connection, channel);
-    let before = match &params.cursor {
-        Some(cursor) => {
+    let known = host.hub.oldest_turn(connection, channel);
+    let oldest = known.as_ref().map(|known| known.turn.as_ref());
+    let has_changed = || {
+        // The client has asked before it got a new state. There would be a hole.
+        let message = "You have other turns now, so take the cursor that came with them.";
+        Fault::too_late(message)
+    };
+    let before = match (&params.cursor, oldest) {
+        (_, Some(None)) => return Err(has_changed()),
+        (Some(cursor), oldest) => {
             let turn = history::read_cursor(cursor);
             let turn = turn.ok_or_else(|| Fault::invalid("This cursor isn't from here."))?;
-            if let Some(Some(oldest)) = oldest
-                && names::prompt_id(&oldest) != turn
+            if let Some(Some(Some(oldest))) = oldest
+                && names::prompt_id(oldest) != turn
             {
-                // The client has asked before it got a new state. There would be a hole.
-                let message = "You have other turns now, so take the cursor that came with them.";
-                return Err(Fault::too_late(message));
+                return Err(has_changed());
             }
             turn
         }
-        None => match oldest {
-            Some(Some(turn)) => names::prompt_id(&turn),
-            Some(None) => return Ok(FetchTurnsResult {}),
-            None => {
-                let message = "Kedge doesn't know which turns you have. Send the cursor, too.";
-                return Err(Fault::invalid(message));
-            }
-        },
+        (None, Some(Some(Some(turn)))) => names::prompt_id(turn),
+        (None, Some(Some(None))) => return Ok(FetchTurnsResult {}),
+        (None, None) => {
+            let message = "Kedge doesn't know which turns you have. Send the cursor, too.";
+            return Err(Fault::invalid(message));
+        }
     };
     let page = history::page(&reader, id, before, Limit::PAGE)?;
     let Some(oldest) = page.turns.first().map(|turn| turn.id.clone()) else {
@@ -101,11 +104,13 @@ pub fn load_turns(
         };
     };
     let cursor = page.has_older.then(|| history::cursor(&oldest));
-    host.hub.set_oldest_turn(connection, channel, Some(oldest));
     let loaded = StateAction::ChatTurnsLoaded(ChatTurnsLoadedAction {
         turns: page.turns,
         turns_next_cursor: cursor,
     });
-    host.hub.publish_to(connection, channel, &loaded);
-    Ok(FetchTurnsResult {})
+    let hub = &host.hub;
+    match hub.add_older_turns(connection, channel, known.as_ref(), oldest, &loaded) {
+        true => Ok(FetchTurnsResult {}),
+        false => Err(has_changed()),
+    }
 }

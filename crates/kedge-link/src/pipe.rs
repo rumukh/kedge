@@ -16,10 +16,10 @@ pub const LONGEST_REQUEST: usize = 128 * 1024 * 1024;
 pub struct Listener(system::Listener);
 
 impl Listener {
-    /// Call this only as the owner of the folder's lock, because on Unix it replaces what an
-    /// earlier host has left behind.
-    pub fn bind(pipe: &Path) -> io::Result<Listener> {
-        system::Listener::bind(pipe).map(Listener)
+    /// Call this only as the owner of the folder's lock. Whatever is in the way then is from an
+    /// earlier host.
+    pub async fn bind(pipe: &Path) -> io::Result<Listener> {
+        system::Listener::bind(pipe).await.map(Listener)
     }
 
     /// An error is about one client or about a lack of resources. The listener still works.
@@ -132,10 +132,12 @@ mod system {
         io, mem,
         os::windows::io::AsRawHandle,
         path::Path,
-        time::{Duration, Instant},
     };
 
-    use tokio::net::windows::named_pipe::{ClientOptions, NamedPipeServer, ServerOptions};
+    use tokio::{
+        net::windows::named_pipe::{ClientOptions, NamedPipeServer, ServerOptions},
+        time::{Duration, Instant, sleep},
+    };
 
     use super::Stream;
     use crate::windows;
@@ -144,6 +146,9 @@ mod system {
 
     /// A host that lets nobody in for this long is stuck.
     const LONGEST_BUSY: Duration = Duration::from_secs(5);
+
+    /// If the pipe of a dead host is still there after this time, it's from another program.
+    const LONGEST_CLEANUP: Duration = Duration::from_secs(10);
 
     pub struct Listener {
         name: OsString,
@@ -154,15 +159,30 @@ mod system {
     }
 
     impl Listener {
-        pub fn bind(name: &Path) -> io::Result<Listener> {
+        pub async fn bind(name: &Path) -> io::Result<Listener> {
             let user = windows::user()?;
             let name = name.as_os_str().to_owned();
-            let waiting = create(&name, &user, true)?;
-            Ok(Listener {
-                name,
-                user,
-                waiting,
-            })
+            let start = Instant::now();
+            loop {
+                match create(&name, &user, true) {
+                    Ok(waiting) => {
+                        return Ok(Listener {
+                            name,
+                            user,
+                            waiting,
+                        });
+                    }
+                    // If a host is killed, Windows needs a moment to clean up, and so do its
+                    // clients.
+                    Err(error)
+                        if error.kind() == io::ErrorKind::PermissionDenied
+                            && start.elapsed() < LONGEST_CLEANUP =>
+                    {
+                        sleep(Duration::from_millis(10)).await;
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
         }
 
         pub async fn accept(&mut self) -> io::Result<Stream> {
@@ -199,7 +219,7 @@ mod system {
                     if error.raw_os_error() == Some(ERROR_PIPE_BUSY)
                         && start.elapsed() < LONGEST_BUSY =>
                 {
-                    tokio::time::sleep(Duration::from_millis(2)).await;
+                    sleep(Duration::from_millis(2)).await;
                 }
                 Err(error) => return Err(error),
             }
@@ -210,18 +230,29 @@ mod system {
     mod tests {
         use super::*;
 
-        #[tokio::test]
+        #[tokio::test(start_paused = true)]
         async fn the_pipe_of_another_program_is_not_replaced() {
             let name = format!(r"\\.\pipe\kedge-test-{}", uuid::Uuid::now_v7());
-            let _theirs = ServerOptions::new().create(&name).unwrap();
+            let theirs = ServerOptions::new().create(&name).unwrap();
+            let name = Path::new(&name);
 
-            assert!(Listener::bind(Path::new(&name)).is_err());
+            assert!(Listener::bind(name).await.is_err());
+
+            // But the one of a dead host goes away.
+            let bind = tokio::spawn({
+                let name = name.to_owned();
+                async move { Listener::bind(&name).await }
+            });
+            sleep(Duration::from_secs(1)).await;
+            assert!(!bind.is_finished());
+            drop(theirs);
+            assert!(bind.await.unwrap().is_ok());
         }
 
         #[tokio::test]
         async fn nobody_else_is_in_the_access_list() {
             let name = format!(r"\\.\pipe\kedge-test-{}", uuid::Uuid::now_v7());
-            let _listener = Listener::bind(Path::new(&name)).unwrap();
+            let _listener = Listener::bind(Path::new(&name)).await.unwrap();
             // `icacls` can't read pipes, but .NET can.
             let script = format!(
                 "$ErrorActionPreference = 'Stop'; \
@@ -256,7 +287,7 @@ mod system {
     pub struct Listener(UnixListener);
 
     impl Listener {
-        pub fn bind(path: &Path) -> io::Result<Listener> {
+        pub async fn bind(path: &Path) -> io::Result<Listener> {
             // The caller owns the folder, so this belonged to a host that's gone.
             match fs::remove_file(path) {
                 Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
@@ -308,10 +339,10 @@ mod system {
         async fn only_the_owner_can_open_the_socket_and_a_dead_one_is_replaced() {
             let folder = tempfile::tempdir().unwrap();
             let path = folder.path().join("host.sock");
-            drop(Listener::bind(&path).unwrap());
+            drop(Listener::bind(&path).await.unwrap());
             assert!(path.exists(), "a killed host leaves its socket behind");
 
-            let mut listener = Listener::bind(&path).unwrap();
+            let mut listener = Listener::bind(&path).await.unwrap();
             let mode = fs::metadata(&path).unwrap().permissions().mode();
             assert_eq!(mode & 0o777, 0o600);
             let (accepted, connected) = tokio::join!(listener.accept(), connect(&path));
@@ -330,7 +361,7 @@ mod tests {
     async fn messages_of_any_size_get_through_both_ways() {
         let folder = tempfile::tempdir().unwrap();
         let place = crate::place::Place::new(folder.path()).unwrap();
-        let mut listener = Listener::bind(&place.pipe).unwrap();
+        let mut listener = Listener::bind(&place.pipe).await.unwrap();
         let echo = tokio::spawn(async move {
             // Two clients one after the other, so that a second instance is needed.
             for _ in 0..2 {

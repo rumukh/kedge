@@ -12,7 +12,7 @@ use ahp_types::{
 };
 use kedge_core::{
     agent::{Decision, Delivery, Input, Prompt, Refusal, Taken},
-    id::ExecutionId,
+    id::{ExecutionId, PromptId},
 };
 use kedge_store::StoreError;
 use uuid::Uuid;
@@ -237,8 +237,23 @@ impl Open {
         delivery: Delivery,
     ) -> Result<Prompt, Fault> {
         let known = self.host.remembered.get().models;
+        let model = message.model.as_ref();
+        let model = model.map(|model| models::choose(model, &known)).transpose();
+        let model = match model {
+            // It came before, when there still was this model. So that's no reason to refuse it.
+            Err(_) if self.has_prompt(names::prompt_id(name)) => None,
+            model => model?,
+        };
         let blobs = self.host.store.blobs();
-        prompts::read(name, message, delivery, &known, &*blobs)
+        prompts::read(name, message, delivery, model, &*blobs)
+    }
+
+    fn has_prompt(&self, id: PromptId) -> bool {
+        let agent = self.agent.agent();
+        let reader = || self.host.store.read(self.id).ok();
+        agent.turn() == Some(id)
+            || agent.waiting().iter().any(|waiting| waiting.id == id)
+            || reader().is_some_and(|reader| matches!(reader.turn(id), Ok(Some(_))))
     }
 
     fn unqueue(&mut self, old: &ChatPendingMessageRemovedAction) -> Result<Accepted, Trouble> {

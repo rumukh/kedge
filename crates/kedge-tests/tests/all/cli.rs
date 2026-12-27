@@ -182,6 +182,30 @@ fn the_first_session_waits_for_the_models() {
 }
 
 #[test]
+fn the_host_goes_on_looking_for_models_after_a_crash() {
+    let rig = Rig::new();
+    std::fs::write(rig.place.folder.join(script::CRASH), "").unwrap();
+    // Whoever asks before the crash gets to know about it, and everyone else has to wait a bit.
+    let hello = || kedge(&rig, &["new", "Hello"]).code == 0;
+    wait_until("an answer", hello);
+    let crash = "the test wants the list of models to crash";
+    assert!(rig.log().contains(crash));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_folder_that_others_can_open_stays_as_it_is() {
+    use std::os::unix::fs::PermissionsExt;
+    let rig = Rig::new();
+    let folder = &rig.place.folder;
+    std::fs::set_permissions(folder, PermissionsExt::from_mode(0o755)).unwrap();
+    let done = kedge(&rig, &["status"]);
+    assert_eq!(done.code, 1, "{done:?}");
+    assert!(done.err.contains("chmod go-rwx"), "{done:?}");
+    assert!(std::fs::read_dir(folder).unwrap().next().is_none());
+}
+
+#[test]
 fn a_prompt_prints_what_the_model_says() {
     let rig = Rig::new();
     let session = new_session(&rig);

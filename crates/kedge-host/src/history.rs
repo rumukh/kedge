@@ -34,6 +34,9 @@ impl Limit {
     };
 }
 
+/// In turns.
+const LARGEST_BATCH: usize = 100;
+
 pub struct Page {
     /// Oldest first.
     pub turns: Vec<Turn>,
@@ -48,19 +51,28 @@ pub fn page(
     before: PromptId,
     limit: Limit,
 ) -> Result<Page, StoreError> {
-    let heads = reader.heads(Some(before), limit.turns + 1)?;
     let mut turns = Vec::new();
     let mut size = 0;
     let mut has_older = false;
-    for head in heads.iter().rev() {
-        if turns.len() == limit.turns || size > limit.bytes {
-            has_older = true;
-            break;
+    let mut before = before;
+    'page: loop {
+        // Each has a whole prompt, so not all at once.
+        let count = (limit.turns + 1 - turns.len()).min(LARGEST_BATCH);
+        let heads = reader.heads(Some(before), count)?;
+        for head in heads.iter().rev() {
+            if turns.len() == limit.turns || size > limit.bytes {
+                has_older = true;
+                break 'page;
+            }
+            if let Some(turn) = reader.turn(head.id)? {
+                let turn = show::turn(session, &turn);
+                size += weigh(&turn);
+                turns.push(turn);
+            }
         }
-        if let Some(turn) = reader.turn(head.id)? {
-            let turn = show::turn(session, &turn);
-            size += weigh(&turn);
-            turns.push(turn);
+        match heads.first() {
+            Some(oldest) => before = oldest.id,
+            None => break,
         }
     }
     turns.reverse();

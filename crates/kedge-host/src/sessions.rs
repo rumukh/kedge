@@ -6,14 +6,15 @@ use std::{
     sync::{
         Arc, Condvar, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicBool, AtomicU64, Ordering},
-        mpsc::{Sender, channel},
+        mpsc::{SendError, Sender, channel},
     },
     thread,
     time::{Duration, Instant},
 };
 
 use ahp_types::state::SessionSummary;
-use kedge_core::id::SessionId;
+use kedge_core::id::{PromptId, SessionId};
+use tokio_util::sync::CancellationToken;
 
 use crate::{
     host::Host,
@@ -34,13 +35,56 @@ pub struct Inbox {
     jobs: Sender<Job>,
     /// How many jobs were sent. Counted before they are, so it's never too low.
     sent: Arc<AtomicU64>,
+    pub brake: Arc<Brake>,
 }
 
 impl Inbox {
     /// Returns false if the thread is gone, and so is the job. Whoever waits for a reply is told.
     pub fn send(&self, job: Job) -> bool {
+        self.give(job).is_none()
+    }
+
+    /// Returns the job if the thread is gone.
+    fn give(&self, job: Job) -> Option<Job> {
         self.sent.fetch_add(1, Ordering::SeqCst);
-        self.jobs.send(job).is_ok()
+        self.jobs.send(job).err().map(|SendError(job)| job)
+    }
+}
+
+/// Ends what a turn has started. The thread of its session may be waiting for a slow disk, but the
+/// user wants an end now.
+#[derive(Default)]
+pub struct Brake(Mutex<(Option<PromptId>, CancellationToken)>);
+
+impl Brake {
+    /// For something that this turn starts.
+    pub fn token(&self, turn: Option<PromptId>) -> CancellationToken {
+        self.of(turn).child_token()
+    }
+
+    /// Also ends what the turn starts from now on.
+    pub fn pull(&self, turn: Option<PromptId>) {
+        self.of(turn).cancel();
+    }
+
+    /// For other threads. They can't know which turn comes next.
+    fn pull_if_current(&self, turn: PromptId) {
+        let current = self.lock();
+        if current.0 == Some(turn) {
+            current.1.cancel();
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, (Option<PromptId>, CancellationToken)> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn of(&self, turn: Option<PromptId>) -> CancellationToken {
+        let mut current = self.lock();
+        if current.0 != turn {
+            *current = (turn, CancellationToken::new());
+        }
+        current.1.clone()
     }
 }
 
@@ -113,11 +157,27 @@ impl Sessions {
 
     /// Gives a job to a session. If it has no thread, it gets one.
     pub fn send(&self, host: &Arc<Host>, id: SessionId, job: Job) {
-        let mut inner = self.lock();
-        let thread = inner.threads.entry(id).or_insert_with(|| start(host, id));
-        // As long as the lock is held, the thread can't leave. But it may have crashed.
-        if !thread.inbox.send(job) {
-            inner.threads.remove(&id);
+        let mut job = job;
+        // The thread may have crashed a moment ago. Then the next one gets the job.
+        for _ in 0..2 {
+            let mut inner = self.lock();
+            // As long as the lock is held, the thread can't leave.
+            let thread = inner.threads.entry(id).or_insert_with(|| start(host, id));
+            match thread.inbox.give(job) {
+                None => return,
+                Some(back) => job = back,
+            }
+            let gone = inner.threads.remove(&id);
+            drop(inner);
+            reset(host, gone);
+        }
+    }
+
+    /// Ends what this turn has started, if it's the one that's running. The session gets to know
+    /// that the user wants this from a [`Job::Act`] that has to come first.
+    pub fn brake(&self, id: SessionId, turn: PromptId) {
+        if let Some(thread) = self.lock().threads.get(&id) {
+            thread.inbox.brake.pull_if_current(turn);
         }
     }
 
@@ -198,23 +258,15 @@ impl Sessions {
         let gone = inner.threads.get_mut(&id).is_some_and(is_it);
         let gone = gone.then(|| inner.threads.remove(&id)).flatten();
         self.left.notify_all();
+        let is_recent = |last: &Instant| last.elapsed() <= FORGET_CRASHES;
+        inner.crashes.retain(|_, (_, last)| is_recent(last));
         let (count, last) = inner.crashes.entry(id).or_insert((0, Instant::now()));
-        if last.elapsed() > FORGET_CRASHES {
-            *count = 0;
-        }
         *count += 1;
         *last = Instant::now();
         let count = *count;
         drop(inner);
 
-        // Nobody knows what clients were told last. Only now, because they come back at once, and
-        // then this thread mustn't be in the way.
-        if let Some(summary) = gone.and_then(|thread| thread.summary)
-            && let Some(Channel::Session(name)) = Channel::parse(&summary.resource)
-        {
-            host.hub.reset(&names::chat_uri(name));
-            host.hub.reset(&names::session_uri(name));
-        }
+        reset(host, gone);
         if count > MOST_CRASHES {
             tracing::error!(session = %id, "a session keeps crashing, so it stays closed");
             return;
@@ -228,11 +280,23 @@ impl Sessions {
     }
 }
 
+/// Nobody knows what clients were told last about a session that has crashed. They come back at
+/// once, so by then its thread mustn't be in the way any more.
+fn reset(host: &Host, gone: Option<Thread>) {
+    if let Some(summary) = gone.and_then(|thread| thread.summary)
+        && let Some(Channel::Session(name)) = Channel::parse(&summary.resource)
+    {
+        host.hub.reset(&names::chat_uri(name));
+        host.hub.reset(&names::session_uri(name));
+    }
+}
+
 fn start(host: &Arc<Host>, id: SessionId) -> Thread {
     let (jobs, received) = channel();
     let inbox = Inbox {
         jobs,
         sent: Arc::new(AtomicU64::new(0)),
+        brake: Arc::default(),
     };
     let pulse = Arc::new(Pulse::new());
     let thread = Thread {

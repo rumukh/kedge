@@ -219,8 +219,22 @@ impl Host {
         });
     }
 
-    /// Keeps the list of models up to date. Runs as long as the host.
+    /// Keeps the list of models up to date. Runs as long as the host, whatever crashes in there.
     pub async fn follow_models(self: Arc<Self>) {
+        while let Err(crash) = tokio::spawn(self.clone().keep_models_current()).await
+            && crash.is_panic()
+        {
+            self.about.set_preparing(&self.hub, None);
+            {
+                let mut wanted = self.models_wanted();
+                wanted.answered = wanted.asked;
+                wanted.problem = "Something crashed. Kedge's log says more.".into();
+            }
+            tokio::time::sleep(FIRST_RETRY).await;
+        }
+    }
+
+    async fn keep_models_current(self: Arc<Self>) {
         let mut retry = FIRST_RETRY;
         loop {
             let asked = self.models_wanted().asked;

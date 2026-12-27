@@ -13,7 +13,7 @@ The host speaks [AHP](https://microsoft.github.io/agent-host-protocol/) 1.1, and
 
 The key stays the same until you delete its file. On a computer that several people use, keep the WebSocket off: while your host isn't running, someone else could listen on its port, and a client that connects then would tell them the key.
 
-Kedge's folder is `%LOCALAPPDATA%\Kedge` on Windows, `~/.local/share/kedge` on Linux and `~/Library/Application Support/Kedge` on macOS. `KEDGE_FOLDER` and `KEDGE_PIPE` move it, for example for tests.
+Kedge's folder is `%LOCALAPPDATA%\Kedge` on Windows, `~/.local/share/kedge` on Linux and `~/Library/Application Support/Kedge` on macOS. `KEDGE_FOLDER` and `KEDGE_PIPE` move it, for example for tests. Kedge creates its folder so that only you can open it. If you choose one that exists already, make sure that this is true for it, too. On Linux and macOS, the host doesn't start otherwise.
 
 ## What Kedge adds
 
@@ -64,7 +64,7 @@ What the suite doesn't cover is in Kedge's own tests in `crates/kedge-tests`: th
 ```sh
 cargo build -p kedge-tests
 export KEDGE_FOLDER=/tmp/kedge-conformance
-mkdir -p $KEDGE_FOLDER && echo '{ "websocket_port": 18999 }' > $KEDGE_FOLDER/settings.json
+mkdir -p -m 700 $KEDGE_FOLDER && echo '{ "websocket_port": 18999 }' > $KEDGE_FOLDER/settings.json
 target/debug/kedge-test-host &
 cd agent-host-protocol-samples/tools/ahp-conformance && npm install
 export KEY="Bearer $(cat $KEDGE_FOLDER/websocket-key)"

@@ -43,6 +43,7 @@ use tokio::{
         mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel},
         oneshot,
     },
+    task::spawn_blocking,
     time::{sleep, sleep_until, timeout},
 };
 use uuid::Uuid;
@@ -781,8 +782,14 @@ async fn reach(options: &Options) -> Result<(Stream, Option<Child>), Problem> {
             (None, Some(program))
                 if taken.is_none_or(|since| since.elapsed() > LONGEST_SILENCE) =>
             {
-                starting = Some(start_host(program, &options.place).map_err(|error| {
-                    let path = program.path.display();
+                options.place.check().map_err(Problem::Clear)?;
+                let (program, place) = (program.clone(), options.place.clone());
+                let path = program.path.clone();
+                // A virus scanner may want to look at it first.
+                let started = spawn_blocking(move || start_host(&program, &place)).await;
+                let started = started.unwrap_or_else(|error| Err(io::Error::other(error)));
+                starting = Some(started.map_err(|error| {
+                    let path = path.display();
                     Problem::Clear(format!("Can't start the Kedge host, {path}: {error}."))
                 })?);
             }

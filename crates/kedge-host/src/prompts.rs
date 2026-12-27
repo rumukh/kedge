@@ -13,7 +13,6 @@ use kedge_core::{
     blob::Blobs,
     id::PromptId,
     message::{Author, Part, UserMessage},
-    model::ModelInfo,
 };
 use kedge_link::files;
 use serde::{Deserialize, Serialize};
@@ -46,21 +45,18 @@ impl Extra {
     }
 }
 
-/// Turns the message of a client into a prompt. Blocks if it has images, because those are saved.
+/// Turns the message of a client into a prompt. `model` is the one that the client has chosen for
+/// it. Blocks if the message has images, because those are saved.
 pub fn read(
     name: &str,
     message: &Message,
     delivery: Delivery,
-    known: &[ModelInfo],
+    model: Option<ModelChoice>,
     blobs: &dyn Blobs,
 ) -> Result<Prompt, Fault> {
     if message.agent.is_some() {
         return Err(Fault::invalid("Kedge doesn't have custom agents."));
     }
-    let model = message.model.as_ref();
-    let model = model
-        .map(|model| models::choose(model, known))
-        .transpose()?;
 
     let mut parts = vec![Part::Text(message.text.clone())];
     let mut attachments = Vec::new();
@@ -327,7 +323,7 @@ mod tests {
 
     fn read_json(name: &str, message: Value) -> Result<Prompt, Fault> {
         let message = serde_json::from_value(message).unwrap();
-        read(name, &message, Delivery::Queue, &[], &FakeBlobs::default())
+        read(name, &message, Delivery::Queue, None, &FakeBlobs::default())
     }
 
     fn shown(prompt: &Prompt) -> Value {

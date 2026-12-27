@@ -5,15 +5,18 @@ use std::{
     time::{Duration, Instant},
 };
 
-use ahp_types::state::{ToolCallState, Turn, TurnState};
+use ahp_types::{
+    actions::StateAction,
+    state::{ToolCallState, Turn, TurnState},
+};
 use kedge_link::{
     client::{Event, Failure as Problem},
-    extension::{self, SignIn},
+    extension::{self, Dispatched, SignIn},
     pipe::LONGEST_REQUEST,
 };
 use kedge_tests::{
     NO_KEYRING, SIGN_IN_FIRST,
-    script::{DELAY, Failure, Step, call, calls, prompt, say},
+    script::{self, DELAY, Failure, Step, call, calls, prompt, say},
 };
 use serde_json::{Value, json};
 
@@ -287,6 +290,47 @@ async fn the_agent_works_without_questions_in_trusted_folders() {
         .request::<Value>(extension::TRUST_FOLDER, missing)
         .await;
     assert_eq!(refused.unwrap_err().code(), Some(-32602));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn trust_can_end_at_the_last_moment() {
+    let rig = Rig::with_host();
+    let mut client = rig.client().await;
+    let talk = client.new_session(&rig).await;
+    let trust = |trusted: bool| {
+        let folder = rig.project().to_string_lossy().into_owned();
+        let params = json!({ "channel": ABOUT, "folder": folder, "trusted": trusted });
+        let client = client.client.clone();
+        async move {
+            let done = client.request::<Value>(extension::TRUST_FOLDER, params);
+            done.await.unwrap();
+        }
+    };
+    trust(true).await;
+    let look = rig.place.folder.join("look");
+    fs::write(&look, "").unwrap();
+    let write = json!({ "path": "a.txt", "content": "x", "look": look });
+    let script = [call("write", write), say("ok")];
+    client
+        .prompt(&talk, "a", &prompt("Write", &script))
+        .await
+        .unwrap();
+    // The tool already knows that the user trusts the folder.
+    crate::rig::eventually("a look at the call", || async {
+        look.with_extension("seen").exists().then_some(())
+    })
+    .await;
+    trust(false).await;
+    fs::remove_file(&look).unwrap();
+
+    let turn = client.end_of(&talk, "a").await;
+    let call = json!(calls_of(&turn.response_parts).next());
+    assert_eq!(call["success"], false, "{call}");
+    assert!(
+        call.to_string().contains("doesn't trust this folder"),
+        "{call}"
+    );
+    assert!(!rig.project().join("a.txt").exists());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -642,21 +686,92 @@ async fn a_command_can_be_stopped_although_nothing_can_be_saved() {
     rig.command("long").await;
 
     let file = rig.lock_file_of(&talk);
-    let stop = tokio::spawn({
-        let (client, chat) = (client.client.clone(), talk.chat.clone());
-        let stop = json!({ "type": "chat/turnCancelled", "turnId": "a", "duration": 0 });
-        let stop = serde_json::from_value(stop).unwrap();
-        async move { client.dispatch(&chat, &stop).await }
-    });
+    let stopped = Instant::now();
+    let stop = tokio::spawn(stop(&client, &talk, "a"));
     crate::rig::eventually("the end of the command", || async {
         rig.log().contains("a call has ended").then_some(())
     })
     .await;
+    // The session waits for the file for 5 seconds before it can do anything else.
+    let took = stopped.elapsed();
+    assert!(took < Duration::from_secs(4), "it took {took:?}");
     assert_eq!(rig.ledger()["long"], (1, 0));
     drop(file);
     stop.await.unwrap().unwrap();
     let turn = client.end_of(&talk, "a").await;
     assert_eq!(turn.state, TurnState::Cancelled);
+}
+
+fn stop(
+    client: &Follower,
+    talk: &Talk,
+    turn: &str,
+) -> impl Future<Output = Result<Dispatched, Problem>> + use<> {
+    let (client, chat) = (client.client.clone(), talk.chat.clone());
+    let stop = json!({ "type": "chat/turnCancelled", "turnId": turn, "duration": 0 });
+    let stop: StateAction = serde_json::from_value(stop).unwrap();
+    async move { client.dispatch(&chat, &stop).await }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_command_that_waits_for_the_disk_never_starts_after_a_stop() {
+    let rig = Rig::with_host();
+    let mut client = rig.client().await;
+    let talk = client.new_session(&rig).await;
+    let look = rig.place.folder.join("look");
+    fs::write(&look, "").unwrap();
+    let script = [call("run", json!({ "id": "late", "look": look }))];
+    client
+        .prompt(&talk, "a", &prompt("Run", &script))
+        .await
+        .unwrap();
+    crate::rig::eventually("a look at the call", || async {
+        look.with_extension("seen").exists().then_some(())
+    })
+    .await;
+    let file = rig.lock_file_of(&talk);
+    fs::remove_file(&look).unwrap();
+    crate::rig::eventually("trouble with the disk", || async {
+        rig.log().contains("couldn't save a step").then_some(())
+    })
+    .await;
+
+    let stop = tokio::spawn(stop(&client, &talk, "a"));
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    drop(file);
+    stop.await.unwrap().unwrap();
+    let turn = client.end_of(&talk, "a").await;
+    assert_eq!(turn.state, TurnState::Cancelled);
+    assert!(rig.ledger().is_empty(), "{:?}", rig.ledger());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_repeated_prompt_counts_although_its_model_is_gone() {
+    let rig = Rig::with_host();
+    let mut client = rig.client().await;
+    let talk = client.new_session(&rig).await;
+    let with_model = |id: &str| {
+        let mut action = json!(turn_started(id, "Hello"));
+        action["message"]["model"] = json!({ "id": "scripted-small" });
+        serde_json::from_value::<StateAction>(action).unwrap()
+    };
+    let sent = client.client.dispatch(&talk.chat, &with_model("a")).await;
+    assert!(!sent.unwrap().already);
+    client.end_of(&talk, "a").await;
+
+    rig.kill_host();
+    fs::write(rig.place.folder.join(script::FEWER), "").unwrap();
+    rig.start_host();
+    let has_fewer = |it: &Follower| {
+        let models = &it.mirror.root.as_ref()?.agents[0].models;
+        (models.len() == 1).then_some(())
+    };
+    client.until("fewer models", has_fewer).await;
+    let again = client.client.dispatch(&talk.chat, &with_model("a")).await;
+    assert!(again.unwrap().already);
+    let new = client.client.dispatch(&talk.chat, &with_model("b")).await;
+    assert!(new.is_err(), "nobody can answer this one");
+    assert_eq!(rig.requests().len(), 1);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -675,6 +790,7 @@ async fn a_session_that_crashes_is_opened_again() {
     assert_eq!(rig.requests().len(), 2);
     let is_gone = |event: &Event| matches!(event, Event::Gone(_));
     assert!(!client.events.iter().any(is_gone), "it was never deleted");
+    assert!(rig.log().contains("the test wants a session to crash"));
     assert_eq!(client.chat(&talk).turns.len(), 2);
 }
 
