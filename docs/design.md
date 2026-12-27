@@ -239,7 +239,17 @@ Extensions can add agent tools, loop hooks, commands, panels, transcript rendere
 
 **Limits.** The engine stops code that runs for more than 250 ms, or needs more than 64 MB. If it can't, the host ends the process after 750 ms, and the system when it needs more than 160 MB. Only CPU time counts, so a busy computer doesn't stop good extensions. Tools have 10 minutes, clicks and commands one.
 
-**Processes.** An extension only has one while somebody needs it, and for a minute after that. All of them end with the host. Starting one takes about 10 ms.
+**Processes.** An extension only has one while somebody needs it, and for a minute after that. All of them end with the host. One needs 1.4 MB of memory of its own, and 3 MB with a panel of 100 rows.
+
+**Speed,** measured through the protocol with release builds on a busy PC, see `kedge-tests/tests/all/speed.rs`:
+
+| | Median | 95% |
+|---|---|---|
+| From publishing the source of a typical panel until a client has the new one | 90 ms | 181 ms |
+| From a click until the client has the changed panel, with 100 rows | 4 ms | 6 ms |
+| Opening a panel whose extension isn't running | 25 ms | 30 ms |
+| What three hooks add before a request leaves | 2 ms | 1 ms |
+| Starting a host with 24 extensions, until a client has their list | 87 ms | 162 ms |
 
 **UI as data.** Extensions describe their UI with native building blocks (text, lists, inputs, tables, code, diffs, images). The app draws it, so typing and scrolling never wait for extension code. Only the rows of a list that somebody can see are described. The same panels work against a remote host, and `kedge` shows them as text. A free-drawing surface comes later. The app limits how long it draws, too, and draws large changes in steps.
 

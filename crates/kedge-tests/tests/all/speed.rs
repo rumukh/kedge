@@ -466,7 +466,9 @@ async fn speed_of_extensions() {
     for name in ["first", "second", "third"] {
         publish(&client, &HOOK.replace("NAME", name), None).await;
     }
-    let times = prompts(&rig, &mut client, &talk, "with").await;
+    // In this one, there's nothing to do, or the example would remind the agent of that.
+    let other = client.new_session(&rig).await;
+    let times = prompts(&rig, &mut client, &other, "with").await;
     sum_up("from a prompt to the request, with three hooks", times);
 
     // Another start, with all of them.
