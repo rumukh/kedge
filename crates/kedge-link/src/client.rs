@@ -15,7 +15,7 @@
 mod here;
 
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, HashSet, VecDeque},
     future::pending,
     io,
     sync::{
@@ -96,8 +96,11 @@ const LONGEST_SEARCH: Duration = Duration::from_secs(3);
 /// should know that, too.
 const LONGEST_DOUBT: Duration = Duration::from_secs(2);
 
-/// No host gets more time than this to say that it's still there.
-const LONGEST_ANSWER: Duration = Duration::from_secs(30);
+/// A slow line gets more time to say that it's still there, but not more than this.
+const LONGEST_ANSWER: Duration = Duration::from_secs(10);
+
+/// So many of the last answers say how slow a line is.
+const ROUND_TRIPS: usize = 5;
 
 /// If an alarm goes off this late, the computer has slept.
 const NAP: Duration = Duration::from_secs(3);
@@ -283,7 +286,7 @@ impl Client {
             last_dispatch: 0,
             last_word: SystemTime::now(),
             asked: None,
-            slowest: Duration::ZERO,
+            round_trips: VecDeque::new(),
             search: None,
             hello: FIRST_HELLO,
         };
@@ -373,8 +376,8 @@ struct Driver {
     last_word: SystemTime,
     /// When we've asked whether the host is still there, if there's no answer yet.
     asked: Option<Instant>,
-    /// How long that has taken at most, lately.
-    slowest: Duration,
+    /// How long that has taken the last times.
+    round_trips: VecDeque<Duration>,
     /// Looks for another device, also while there's a connection that may be dead.
     search: Option<Search>,
     /// How long another device may take to say hello.
@@ -609,11 +612,9 @@ impl Driver {
         }
     }
 
-    /// How long the host may take to say that it's still there. One that has needed longer lately
-    /// gets more time, because another connection wouldn't make it any faster.
+    /// How long the host may take to say that it's still there.
     fn longest_answer(&self) -> Duration {
-        let usual = (self.slowest * 3).min(LONGEST_ANSWER);
-        self.options.patience.answer.max(usual)
+        longest_answer(self.options.patience.answer, &self.round_trips)
     }
 
     async fn serve(&mut self, connection: &mut Connection) -> Served {
@@ -771,6 +772,11 @@ impl Driver {
             }
         };
         self.ask(connection, open);
+        // Somebody waits for this, and the answer may take long. Whether the other device is there
+        // at all should be clear sooner than that.
+        if self.asked.is_none() && matches!(self.options.to, Target::There(_)) {
+            self.ask_for_life(connection);
+        }
     }
 
     fn ask(&mut self, connection: &Connection, open: Open) {
@@ -864,8 +870,10 @@ impl Driver {
         if open.is_ping()
             && let Some(asked) = asked
         {
-            // A slow answer counts for a while.
-            self.slowest = asked.elapsed().max(self.slowest * 9 / 10);
+            self.round_trips.push_back(asked.elapsed());
+            if self.round_trips.len() > ROUND_TRIPS {
+                self.round_trips.pop_front();
+            }
         }
         let result = match (message.error, message.result) {
             (Some(error), _) => Err(Failure::Refused(error)),
@@ -1124,6 +1132,19 @@ impl Driver {
     }
 }
 
+/// A slow line needs more time than the `usual` one, and another connection wouldn't make it any
+/// faster. An outage also makes an answer slow, but only that one. If it counted, the next outage
+/// would be noticed much later. So it's the one in the middle that counts.
+fn longest_answer(usual: Duration, round_trips: &VecDeque<Duration>) -> Duration {
+    let mut times: Vec<Duration> = round_trips.iter().copied().collect();
+    times.sort();
+    match times.len() {
+        // Too few to tell the two apart.
+        ..3 => usual,
+        count => usual.max((times[(count - 1) / 2] * 3).min(LONGEST_ANSWER)),
+    }
+}
+
 struct Alarm {
     at: Instant,
     /// The same moment on the clock on the wall.
@@ -1259,5 +1280,39 @@ impl From<io::Error> for Problem {
             Some(Trouble::Refused) => Self::clear(NOT_WELCOME),
             _ => Self::dropped(format!("The connection to the host broke: {error}.")),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_outage_doesnt_look_like_a_slow_line() {
+        let usual = Duration::from_secs(1);
+        let wait = |times: &[u64]| {
+            let times = times.iter().copied().map(Duration::from_millis);
+            longest_answer(usual, &times.collect())
+        };
+        assert_eq!(wait(&[]), usual);
+        assert_eq!(wait(&[3_000]), usual, "maybe that was an outage");
+        assert_eq!(wait(&[5, 8, 7, 5, 6]), usual);
+        assert_eq!(wait(&[5, 3_000, 7, 5, 6]), usual);
+        assert_eq!(wait(&[4_000, 5, 3_000, 5, 6]), usual);
+        // Every answer takes this long.
+        assert_eq!(wait(&[900, 700, 800]), Duration::from_millis(2_400));
+        assert_eq!(wait(&[9_000; 5]), LONGEST_ANSWER);
+    }
+
+    #[test]
+    fn an_alarm_that_comes_too_late_means_that_the_computer_has_slept() {
+        let now = Instant::now();
+        assert!(!Alarm::at(now).is_late());
+        let ago = now.checked_sub(NAP + Duration::from_secs(1)).unwrap();
+        assert!(Alarm::at(ago).is_late());
+        // Not every clock goes on while a computer sleeps, but the one on the wall does.
+        let mut alarm = Alarm::at(now);
+        alarm.clock -= NAP + Duration::from_secs(1);
+        assert!(alarm.is_late());
     }
 }

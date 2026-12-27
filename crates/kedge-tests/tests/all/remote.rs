@@ -502,25 +502,28 @@ async fn a_prompt_on_a_terrible_line_arrives_once() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_dead_connection_is_replaced_before_anybody_notices() {
+async fn a_dead_connection_is_replaced_at_once() {
     let pair = Pair::new().await;
     let mut client = pair.client().await;
     let talk = client.new_session(&pair.server).await;
+    // Answers that an outage has held up mustn't make the client more patient.
+    for _ in 0..2 {
+        pair.line.set(Weather::Gone);
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        pair.line.set(Weather::Fine);
+        client.list().await;
+    }
     for number in 0..3 {
         pair.line.forget();
         let start = Instant::now();
         let turn = client.ask(&talk, &format!("number {number}")).await;
         assert!(is_complete(&turn));
         // Without help, TCP would go on trying for a quarter of an hour.
-        assert!(
-            start.elapsed() < Duration::from_secs(20),
-            "{:?}",
-            start.elapsed()
-        );
+        let time = start.elapsed();
+        assert!(time < Duration::from_secs(4), "{time:?}");
     }
     assert_eq!(pair.server.requests().len(), 3);
 }
-
 /// Somebody watches a large output over a bad line. Everyone else mustn't notice.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_slow_device_holds_nobody_up() {

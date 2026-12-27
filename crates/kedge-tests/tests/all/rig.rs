@@ -138,6 +138,17 @@ impl Rig {
         assert!(before.is_none(), "there's already a host");
     }
 
+    /// The same on another computer, which is a network namespace.
+    #[cfg(target_os = "linux")]
+    pub fn start_host_in(&self, namespace: &str) {
+        let mut command = self.command_for("ip");
+        // `ip` becomes the host, so it's still the same process.
+        command.args(["netns", "exec", namespace, HOST]);
+        command.stdout(Stdio::null()).stderr(Stdio::inherit());
+        let before = self.host().replace(command.spawn().unwrap());
+        assert!(before.is_none(), "there's already a host");
+    }
+
     /// Ends it without a warning, like a crash or a power failure.
     pub fn kill_host(&self) {
         let mut host = self.host().take().expect("a host");

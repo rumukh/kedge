@@ -4,6 +4,8 @@ mod beyond;
 mod cli;
 mod connections;
 mod kills;
+#[cfg(target_os = "linux")]
+mod network;
 mod pair;
 mod raw;
 mod real;
