@@ -22,6 +22,7 @@ const LARGEST_LOG: u64 = 4 * 1024 * 1024;
 
 /// For `is_test`, see [`Start::is_test`].
 pub fn run(is_test: bool) -> ExitCode {
+    system::warm_up();
     let fail = |problem: String| {
         tracing::error!("{problem}");
         eprintln!("{problem}");

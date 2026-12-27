@@ -60,7 +60,6 @@ pub struct Running {
 /// Runs until the user closes the window. `then` is called once it's there.
 pub fn run(start: Start, then: impl FnOnce(Running, &mut AsyncApp) + 'static) -> io::Result<()> {
     system::mark_start("app");
-    system::warm_up();
     system::raise_priority();
     let folder = folder(&start.place);
     let reading = {

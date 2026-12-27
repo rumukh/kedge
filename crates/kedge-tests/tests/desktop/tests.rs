@@ -1,6 +1,11 @@
 //! What people do with the app.
 
-use std::{env, path::PathBuf, process::Command, time::Duration};
+use std::{
+    env,
+    path::{Path, PathBuf},
+    process::Command,
+    time::{Duration, Instant},
+};
 
 use ahp_types::state::{ChatState, PendingMessageKind, ToolCallState, TurnState};
 use gpui_kit::App;
@@ -73,6 +78,16 @@ pub const ALL: &[Test] = &[
 /// These take long or cost money.
 pub const ON_REQUEST: &[Test] = &[
     ("measure", speed::measure),
+    // For whoever wants to see their own sessions of Copilot in Kedge. `KEDGE_TEST_COPILOT` is
+    // Copilot's folder. The pictures in `KEDGE_PICTURES` are as private as the sessions.
+    ("look_at_copilot", || {
+        let home = env::var_os("KEDGE_TEST_COPILOT").expect("KEDGE_TEST_COPILOT is missing");
+        let rig = Rig::with_copilot(Path::new(&home));
+        // Only what's opened is copied.
+        rig.set(&json!({ "import_in_background": false }));
+        rig.start_host();
+        Process::start(&rig, "look").finish();
+    }),
     ("live_task", || {
         let rig = Rig::new();
         let host = env::current_exe().unwrap();
@@ -131,6 +146,7 @@ pub fn play(part: &str) {
         "crash/after" => play_with(after_a_crash),
         "host" => play_with(while_the_host_restarts),
         "measure" => speed::play_measure(),
+        "look" => play_with(look_at_copilot),
         "live/before" => play_with(live_before),
         "live/after" => play_with(live_after),
         _ => panic!("nobody knows the part {part}"),
@@ -882,6 +898,36 @@ async fn after_a_crash(app: &mut Driver) {
     app.until_turns(1).await;
     app.until_pane("draft", |pane, cx| draft(pane, cx) == "Half a sen")
         .await;
+}
+
+/// Goes through the newest sessions. Says nothing about them but how long they took.
+async fn look_at_copilot(app: &mut Driver) {
+    app.until_it("sessions", |frame, cx| {
+        frame.hosts().read(cx).entries().next().is_some()
+    })
+    .await;
+    app.wait(Duration::from_secs(5)).await;
+    app.picture("list");
+    let count = env::var("KEDGE_COUNT").map_or(12, |count| count.parse().unwrap());
+    for number in 0..count {
+        let start = Instant::now();
+        app.press("ctrl-pagedown");
+        app.until_pane("a chat", |pane, cx| pane.state(cx).is_some())
+            .await;
+        println!(
+            "{number:>2}: its end was there after {:.0?}",
+            start.elapsed()
+        );
+        app.wait(Duration::from_millis(500)).await;
+        app.picture(&format!("{number}-a"));
+        app.until_pane("all of it", |pane, cx| {
+            pane.state(cx).is_some_and(|chat| chat.activity.is_none())
+        })
+        .await;
+        println!("    and all of it after {:.1?}", start.elapsed());
+        app.wait(Duration::from_millis(500)).await;
+        app.picture(&format!("{number}-b"));
+    }
 }
 
 async fn while_the_host_restarts(app: &mut Driver) {

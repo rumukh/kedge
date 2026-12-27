@@ -8,7 +8,7 @@ use std::{
 use ahp_types::common::Uri;
 use gpui_kit::{
     AppContext as _, Bounds, ClipboardItem, Context, Entity, FocusHandle, InteractiveElement,
-    Subscription, Task, Window, WindowBounds,
+    SharedString, Subscription, Task, Window, WindowBounds,
     component::{WindowExt as _, notification::Notification},
 };
 use kedge_link::client::Failure;
@@ -79,6 +79,8 @@ pub struct Frame {
     renaming: Option<session::Renaming>,
     /// Why nothing gets to the disk.
     not_saved: Option<String>,
+    /// What Windows calls this window.
+    title: SharedString,
     focus: FocusHandle,
     _subscriptions: Vec<Subscription>,
 }
@@ -131,6 +133,7 @@ impl Frame {
             picker: None,
             renaming: None,
             not_saved: None,
+            title: "Kedge".into(),
             focus: cx.focus_handle(),
             _subscriptions: subscriptions,
         };
@@ -173,6 +176,18 @@ impl Frame {
             }
         })
         .detach();
+    }
+
+    /// For whoever looks for it among other windows.
+    fn tell_title(&mut self, window: &mut Window, cx: &Context<Self>) {
+        let title: SharedString = match self.pane().map(|pane| pane.read(cx).title(cx)) {
+            Some(title) => format!("{title} – Kedge").into(),
+            None => "Kedge".into(),
+        };
+        if self.title != title {
+            window.set_window_title(&title);
+            self.title = title;
+        }
     }
 
     fn paint_soon(&self) {

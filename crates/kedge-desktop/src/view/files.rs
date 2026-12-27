@@ -7,8 +7,14 @@ use kedge_transcript::link::Target;
 
 /// Follows a link that the user has clicked. `folder` is where the agent works.
 ///
-/// A file is never run. The user sees it in the editor or in its folder.
-pub fn open(target: Target, folder: Option<PathBuf>, cx: &mut App) {
+/// A file is never run. The user sees it in the editor or in its folder. `missing` gets the path of
+/// one that isn't there.
+pub fn open(
+    target: Target,
+    folder: Option<PathBuf>,
+    missing: impl FnOnce(&Path, &mut App) + 'static,
+    cx: &mut App,
+) {
     match target {
         Target::Address(address) => cx.open_url(&address),
         Target::File { path, line } => {
@@ -24,7 +30,7 @@ pub fn open(target: Target, folder: Option<PathBuf>, cx: &mut App) {
             cx.spawn(async move |cx| {
                 let (exists, has_editor, path) = find.await;
                 cx.update(|cx| match (exists, has_editor) {
-                    (false, _) => {}
+                    (false, _) => missing(&path, cx),
                     (true, true) if path.is_file() => cx.open_url(&editor_link(&path, line)),
                     (true, _) => cx.reveal_path(&path),
                 })

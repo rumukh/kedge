@@ -40,10 +40,12 @@ use windows_sys::Win32::{
         SystemInformation::GetSystemTimePreciseAsFileTime,
         Threading::{
             ABOVE_NORMAL_PRIORITY_CLASS, GetCurrentProcess, GetCurrentThread, GetProcessTimes,
-            SetPriorityClass, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
+            INFINITE, SetPriorityClass, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
         },
     },
-    UI::WindowsAndMessaging::{MB_ICONERROR, MessageBoxW},
+    UI::WindowsAndMessaging::{
+        GetCaretBlinkTime, MB_ICONERROR, MessageBoxW, SPI_GETCARETTIMEOUT, SystemParametersInfoW,
+    },
 };
 
 fn wide(text: impl AsRef<OsStr>) -> Vec<u16> {
@@ -65,6 +67,18 @@ pub fn is_registered(scheme: &str) -> bool {
         )
     };
     found == ERROR_SUCCESS
+}
+
+/// How fast the cursor blinks, and after which time without a key it stops, as the user wants it
+/// everywhere in Windows. Without the first, it doesn't blink. Without the second, it never stops.
+pub fn caret() -> (Option<Duration>, Option<Duration>) {
+    let known =
+        |time: u32| (time != 0 && time != INFINITE).then(|| Duration::from_millis(time.into()));
+    let mut timeout = 0_u32;
+    let blink = unsafe { GetCaretBlinkTime() };
+    let place = (&raw mut timeout).cast();
+    unsafe { SystemParametersInfoW(SPI_GETCARETTIMEOUT, 0, place, 0) };
+    (known(blink), known(timeout))
 }
 
 /// Tells the user why there's no window. Waits until the user has seen it.
@@ -94,25 +108,19 @@ pub fn mark_start(step: &str) {
     }
 }
 
-/// GPUI needs some parts of Windows that take long to start, and it waits for them on the UI thread,
-/// one after the other. This starts them at the same time on other threads. Most of the time goes
-/// into the graphics driver.
+/// GPUI needs some parts of Windows that take long to start, and it waits for them on the UI
+/// thread, one after the other. This starts them at the same time on other threads.
+///
+/// The graphics driver takes longest by far. NVIDIA's checks its own signature in each process,
+/// which are more than 100 MB. So call this first of all.
 pub fn warm_up() {
+    raise_priority();
     // Then all of these threads can use COM, and what they start stays.
     if unsafe { CoIncrementMTAUsage() }.is_err() {
         return;
     }
-    let parts: [(&str, fn()); 3] = [
-        ("driver", start_driver),
-        ("screen readers", start_automation),
-        ("touchpads", start_manipulation),
-    ];
-    for (name, start) in parts {
-        let start = move || {
-            start();
-            mark_start(name);
-        };
-        let _ = thread::Builder::new().name(name.into()).spawn(start);
+    for start in [start_driver, start_automation, start_manipulation] {
+        let _ = thread::Builder::new().name("warm-up".into()).spawn(start);
     }
 }
 
@@ -131,6 +139,7 @@ fn start_driver() {
             None,
         )
     };
+    mark_start("driver");
     if result.is_ok() {
         // If nobody used it any more, Windows could unload it again.
         let _ = thread::Builder::new().spawn(move || {
@@ -247,5 +256,12 @@ mod tests {
     fn it_knows_what_windows_can_open() {
         assert!(is_registered("https") || is_registered("http"));
         assert!(!is_registered("kedge-nobody-has-this"));
+    }
+
+    #[test]
+    fn a_cursor_blinks_slowly() {
+        let (blink, timeout) = caret();
+        assert!(blink.is_none_or(|time| time >= Duration::from_millis(100)));
+        assert!(timeout.is_none_or(|time| time >= Duration::from_millis(100)));
     }
 }

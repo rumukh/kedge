@@ -9,11 +9,12 @@ use std::{path::Path, rc::Rc};
 
 use gpui_kit::{
     App, Hsla, Pixels, SharedString, WindowAppearance,
-    component::{ActiveTheme as _, Theme, ThemeConfig, ThemeMode},
+    component::{ActiveTheme as _, Theme, ThemeConfig, ThemeMode, input::CursorBlink},
     px,
 };
 use serde_json::{Value, json};
 
+use super::system;
 use crate::settings::{Appearance, Settings};
 
 /// Windows 11 has the first one of each.
@@ -56,6 +57,7 @@ impl gpui_kit::Global for Fonts {}
 /// Call this before gpui-kit's own `init`, so that it doesn't look for fonts.
 pub fn prepare(fonts: Fonts, settings: &Settings, cx: &mut App) {
     let mut theme = Theme::default();
+    theme.cursor_blink = blink();
     theme.light_theme = config(ThemeMode::Light, &fonts, settings);
     theme.dark_theme = config(ThemeMode::Dark, &fonts, settings);
     cx.set_global(theme);
@@ -74,6 +76,16 @@ pub fn apply(settings: &Settings, system: WindowAppearance, cx: &mut App) {
         Appearance::System => system.into(),
     };
     Theme::change(mode, None, cx);
+}
+
+/// The whole window is drawn anew each time, so it matters that the cursor stops at some point.
+fn blink() -> CursorBlink {
+    let (interval, timeout) = system::caret();
+    let blink = CursorBlink::blinking(interval.unwrap_or_default());
+    match timeout {
+        Some(timeout) => blink.with_idle_timeout(timeout),
+        None => blink,
+    }
 }
 
 fn config(mode: ThemeMode, fonts: &Fonts, settings: &Settings) -> Rc<ThemeConfig> {

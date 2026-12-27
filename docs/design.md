@@ -66,12 +66,13 @@ A native agent harness that can extend itself while it runs, including its own U
 | `kedge-link` | How host and clients find each other and talk, and what every client needs |
 | `kedge-host` | The host program: runs the loop and serves clients over AHP |
 | `kedge-cli` | `kedge`, a small command-line client |
+| `kedge-desktop` | The desktop app: the window with sessions, conversation and prompt. Its view only exists on Windows so far |
 | `kedge-editor` | The prompt editor of the desktop app. Its view only exists on Windows so far |
 | `kedge-highlight` | Colours code, line by line. For the transcript and the prompt editor |
 | `kedge-transcript` | Everything that shows a conversation in the desktop app |
 | `kedge-tests` | Tests of the whole with real processes, a scripted model and harmless tools |
 
-The rest of the desktop app, the extension processes and the supervisor get their own crates later.
+The extension processes and the supervisor get their own crates later.
 
 ## Rules the code must keep
 
@@ -228,12 +229,37 @@ This protects against mistakes and bad code. It doesn't contain a malicious agen
 
 ## Desktop app
 
+`kedge-desktop` is the window in which the user works all day: the list of sessions, the conversation and the prompt. It's a client like `kedge`. What it shows comes from a host. It only keeps what the window looked like, the settings and the drafts.
+
+**What the user sees:**
+
+- **The list says who needs something:** who waits for an answer, who has failed, who works and what's new. It's grouped by project or by time, and chats without a project have a group of their own. Rows only change places when a turn starts, so they don't jump while somebody reads.
+- **Now or later.** While the agent works, there are two buttons. With "Send now", it gets the prompt at its next step, and with "After this turn", it finishes first. What waits is above the prompt. There the user can change, move, start and remove it.
+- **A new session starts with its folder,** and then with the question whether the agent may work there without asking. The session only comes into being with its first prompt.
+- **One list has all commands and their keys.** Everything works without a mouse. A key that stops or allows something can't do it by accident: Escape has to come twice, and a question only takes an answer once the user has seen all of it.
+- **A problem is a sentence and says what to do,** mostly with a button for it: no connection, a host that doesn't start, nobody signed in, the download before the first use, a model or a folder that's gone, a full disk.
+- **Notifications** come a second after an agent is done, has failed or asks for something, and only if the window isn't active. They lead to the session and go away when the user comes back.
+- **After a restart, it's as it was:** the window, the session, the place in the conversation and the drafts.
+
+**How it works:**
+
+- **The view only draws.** What decides is plain Rust that needs no window, such as which rows the list has or what happens to a prompt. It's tested on every system.
+- **The UI thread never waits.** Each host has a connection on other threads. They read what it says and turn a chat into rows, so the UI thread only gets the result. Even letting go of a long chat happens elsewhere, because that alone could take 50 ms.
+- **A prompt is on the disk before it goes out,** with the ID that it keeps. If the app or the host ends in between, it's sent again, and the host takes it once. If the disk is full, the app says so and sends it all the same.
+- **Each open chat has a pane.** The twelve latest ones stay, so going back takes no time. All others come from the host again, their last ten turns first.
+- **A session belongs to a host,** and the code never assumes that there's only one. So sessions on other devices only need a connection to them.
+- **Room for extensions.** Panels go next to the conversation, not around it, and commands into the list of all commands.
+- **One look.** Colours, fonts and sizes are only in gpui-kit's theme, which the editor and the transcript use, too.
+- **One app for each folder of Kedge.** Another start only shows the window that's already there.
+- **Starting.** Most of the time goes into the graphics driver. Meanwhile, other threads connect to the host, read the drafts and start the parts of Windows that the window will need.
+- **Nothing to do costs nothing.** The cursor stops blinking after a while, as everywhere in Windows, because each blink draws the window anew.
+- **Tests use the app like a person,** with keys, a mouse, a real host and a scripted model. The window is on a desktop that Windows never shows, so they don't disturb anybody. `cargo test --release -p kedge-tests --test desktop -- measure` measures how long people wait.
+
 The typing test showed what GPUI needs on Windows to stay fast:
 
 - Ask Windows for a paint after every change. GPUI alone can stop showing frames while keys arrive ([gpui#126](https://github.com/zed-industries/gpui/issues/126)).
 - Run the UI process above normal priority.
 - Update the transcript about once per screen refresh, split long replies into several rows and reuse rows that didn't change.
-- Put extension panels next to the transcript, not around it.
 
 ### Prompt editor
 

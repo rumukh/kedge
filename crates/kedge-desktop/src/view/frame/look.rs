@@ -431,6 +431,7 @@ const CLOSE: &str = "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 10 10'
 
 impl Render for Frame {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.tell_title(window, cx);
         let host = self.hosts.read(cx).here();
         let notices = [
             self.not_saved.clone().map(Notice::NotSaved),

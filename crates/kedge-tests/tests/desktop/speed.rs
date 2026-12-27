@@ -16,6 +16,7 @@ use std::{
     path::Path,
     process::Command,
     rc::Rc,
+    sync::{Arc, Mutex},
     thread,
     time::{Duration, Instant},
 };
@@ -317,7 +318,8 @@ async fn typing(app: &mut Driver) {
         turn.is_some_and(|turn| !turn.response_parts.is_empty())
     })
     .await;
-    let sent: Rc<RefCell<VecDeque<Instant>>> = Rc::default();
+    // Each is in here before Windows has the key.
+    let sent: Arc<Mutex<VecDeque<Instant>>> = Arc::default();
     let times = Times::default();
     let editor = app.look(|pane, _| pane.editor.clone());
     let heard = {
@@ -325,7 +327,7 @@ async fn typing(app: &mut Driver) {
         app.window(|window, cx| {
             window.subscribe(&editor, cx, move |_, event, window, _| {
                 if let kedge_editor::Event::Changed = event
-                    && let Some(start) = sent.borrow_mut().pop_front()
+                    && let Some(start) = sent.lock().unwrap().pop_front()
                 {
                     let times = times.clone();
                     after_paint(window, move || times.borrow_mut().push(start.elapsed()));
@@ -337,33 +339,37 @@ async fn typing(app: &mut Driver) {
         app.window(|window, _| desktop::handle(window) as isize),
         Instant::now() + Duration::from_secs(25),
     );
-    let (pressed, mut presses) = unbounded_channel();
     let keyboard = thread::spawn(move || {
         let mut random = 7_u64;
         while Instant::now() < stop {
             random = random.wrapping_mul(6_364_136_223_846_793_005) + 1;
             thread::sleep(Duration::from_millis(45 + (random >> 58)));
-            let _ = pressed.send(Instant::now());
+            sent.lock().unwrap().push_back(Instant::now());
             windows::press(window, b'X');
         }
     });
     // Whoever holds up the UI thread also holds up this.
-    let mut waits = Vec::new();
-    while !keyboard.is_finished() {
-        let start = Instant::now();
-        app.wait(Duration::from_millis(4)).await;
-        waits.push(start.elapsed().saturating_sub(Duration::from_millis(4)));
-        while let Ok(start) = presses.try_recv() {
-            sent.borrow_mut().push_back(start);
+    let (asked, mut asks) = unbounded_channel();
+    let clock = thread::spawn(move || {
+        while Instant::now() < stop {
+            thread::sleep(Duration::from_millis(3));
+            let _ = asked.send(Instant::now());
         }
+    });
+    let mut waits = Vec::new();
+    while let Some(asked) = asks.recv().await {
+        waits.push(asked.elapsed());
     }
+    clock.join().unwrap();
+    keyboard.join().unwrap();
+    app.wait(Duration::from_millis(200)).await;
     drop(heard);
     app.picture("typing");
     sum_up(
         "from a key to the window, while a reply comes in",
         times.take(),
     );
-    sum_up("the UI thread does something else for", waits);
+    sum_up("until the UI thread has time for something else", waits);
     app.press("ctrl-shift-backspace");
     app.until_chat("the end", |chat| chat.active_turn.is_none())
         .await;
@@ -379,6 +385,7 @@ fn host() -> u32 {
 /// Ends the host as if it had crashed. The app starts another one.
 async fn restarting(app: &mut Driver) {
     let (mut connected, mut answered) = (Vec::new(), Vec::new());
+    let session = app.look(|pane, _| pane.key.session.clone());
     let is_connected =
         |app: &Driver| app.frame_now(|frame, cx| frame.hosts().read(cx).here().is_connected());
     for _ in 0..10 {
@@ -391,9 +398,10 @@ async fn restarting(app: &mut Driver) {
             app.wait(Duration::from_millis(1)).await;
         }
         connected.push(start.elapsed());
+        // The host has to save this before it answers.
         let hosts = app.hosts();
         let link = app.window(|_, cx| hosts.read(cx).here().link.clone());
-        link.look_for_sessions().await.unwrap();
+        link.mark_read(&session, true).await.unwrap();
         answered.push(start.elapsed());
         app.wait(Duration::from_secs(2)).await;
     }

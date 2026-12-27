@@ -4,7 +4,7 @@
 //! going back to them takes no time.
 
 use std::{
-    path::PathBuf,
+    path::{Path, PathBuf},
     rc::Rc,
     time::{Duration, Instant},
 };
@@ -704,7 +704,17 @@ impl Pane {
                 })
                 .detach();
             }
-            Want::Open(target) => super::files::open(target, self.folder(cx), cx),
+            Want::Open(target) => {
+                let this = cx.weak_entity();
+                let missing = move |path: &Path, cx: &mut App| {
+                    let problem = format!("{} isn't there.", path.display());
+                    let _ = this.update(cx, |this, cx| {
+                        this.problem = Some(problem.into());
+                        cx.notify();
+                    });
+                };
+                super::files::open(target, self.folder(cx), missing, cx);
+            }
             want => {
                 let action = want.action();
                 let cursor = match &want {
