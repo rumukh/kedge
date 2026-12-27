@@ -7,8 +7,7 @@ use ahp_types::state::{
     TurnState, UsageInfo,
 };
 use jiff::Timestamp;
-use kedge_link::extension::{self, UsageExtra};
-use serde::Deserialize;
+use kedge_link::extension::{self, MessageExtra, UsageExtra};
 
 use super::{
     Around, Models, Sent, Wish,
@@ -611,10 +610,6 @@ fn outstanding(items: &[Item], turn: u32, context: &Context, is_last: bool) -> V
 
 /// Who has written a prompt, if it wasn't the user.
 fn author(message: &Message) -> Option<String> {
-    #[derive(Deserialize)]
-    struct Extra {
-        sender: String,
-    }
     let (who, extension) = match &message.origin.kind {
         MessageKind::User => return None,
         MessageKind::Agent => ("Another agent", None),
@@ -623,7 +618,7 @@ fn author(message: &Message) -> Option<String> {
         MessageKind::SystemNotification => ("Kedge", None),
         MessageKind::Unknown(_) => ("Somebody else", None),
     };
-    let extra: Option<Extra> = extension::from_meta(message.meta.as_ref());
+    let extra: Option<MessageExtra> = extension::from_meta(message.meta.as_ref());
     let name = extra.map_or(String::new(), |extra| {
         safe::joined(&extra.sender, LONGEST_NAME)
     });
