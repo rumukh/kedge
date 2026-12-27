@@ -1,4 +1,29 @@
-//! The prompt editor.
+//! The prompt editor of the desktop app: Markdown that gets its looks while the user types, with
+//! chips for files, sessions, images and long texts.
+//!
+//! `Editor` is a GPUI view, for now only on Windows. What doesn't need a window is plain Rust and
+//! works everywhere.
+//!
+//! # How the app uses it
+//!
+//! Call `init` once, and make an `Editor` for each session. It's as wide as its place, grows with
+//! the text up to a part of the window, and then scrolls. It tells the app what happens with
+//! [`Event`]s, and there's an example in its description.
+//!
+//! - **Save** the [`Draft`] soon after each [`Event::Changed`]. The content of images isn't in what
+//!   serde writes. Save it once under its ID, and fill it in after loading.
+//! - **Search** when an [`Event::Query`] comes, and give the answer whenever it's there.
+//! - **Send** what comes with [`Event::Send`], but save the draft first. The prompt stays in it until
+//!   the app says that it has arrived. So whatever happens in between, it's still there: the editor
+//!   that gets the draft sends the prompt again with the same ID, and the host accepts it once.
+//! - **At the start,** look at the drafts of all sessions. One that has [something on its
+//!   way](Draft::sent) needs its editor right away, not only when the user opens the session.
+//!
+//! Keys that mean nothing to the editor go on to the app, for example Escape without an open list.
+//!
+//! GPUI ignores dropped files if the last thing the user did was press a key. The editor has its own
+//! way around that. For files that are dropped next to it, the app has to do the same, and can then
+//! give them to the editor.
 
 // Only the view uses most of this, and for now there's no view on Linux and macOS.
 #![cfg_attr(not(windows), allow(dead_code))]
@@ -24,8 +49,7 @@ mod text;
 #[cfg(windows)]
 mod view;
 
-pub use content::{Draft, File, Image, Part, Prompt, Session};
-pub use desk::{Destination, Outgoing};
+pub use content::{Draft, File, Image, Outgoing, Part, Prompt, Session};
 pub use field::Event;
 pub use suggest::{Choice, Query, Suggestion, Trigger};
 #[cfg(windows)]

@@ -4029,6 +4029,7 @@ dependencies = [
  "unicode-bidi",
  "unicode-linebreak",
  "unicode-segmentation",
+ "uuid",
  "windows-sys 0.101.0",
 ]
 

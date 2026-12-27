@@ -2,8 +2,10 @@
 
 use std::{cell::Cell, ops::Range};
 
+use kedge_core::blob::BlobId;
+
 use crate::{
-    content::Selection,
+    content::{Image, Selection},
     document::Document,
     fragment::{Chip, Fragment},
     layout::{Face, Shaped, Shaper},
@@ -171,6 +173,17 @@ impl Shaper for Font {
 
     fn space(&self) -> f32 {
         1.
+    }
+}
+
+pub fn image() -> Image {
+    Image {
+        blob: BlobId("1".into()),
+        media_type: "image/png".into(),
+        width: 1,
+        height: 1,
+        name: None,
+        content: None,
     }
 }
 

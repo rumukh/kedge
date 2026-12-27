@@ -1,10 +1,9 @@
 use super::*;
 use crate::{
     content::{File, Part},
-    desk::Destination,
     fragment::Picture,
     suggest::{Choice, Trigger},
-    testing::{Font, Random, document, marked, rounds},
+    testing::{Font, Random, document, image, marked, rounds},
 };
 
 /// Ten characters wide and four rows high.
@@ -176,7 +175,7 @@ fn enter_sends_and_shift_enter_doesnt() {
     assert_eq!(text(&field), "‸");
     let sent = sent(&mut field);
     assert_eq!(sent[0].prompt, "a\nb".into());
-    assert_eq!(sent[0].to, Destination::Session);
+    assert_eq!(sent[0].replaces, None);
 }
 
 #[test]
@@ -546,7 +545,7 @@ fn nothing_disturbs_an_input_method() {
     let mark = field.start_paste();
     field.compose("に", None);
     field.paste(mark, plain("X"), false);
-    field.has_failed(id, "No connection.".into());
+    field.failed(id, "No connection.".into());
     assert_eq!(text(&field), "に‸");
     assert_eq!(field.document().composing(), Some(0..3));
     field.compose("にほ", None);
@@ -598,7 +597,7 @@ fn a_waiting_prompt_can_be_changed_and_left_alone() {
     field.type_text("!");
     field.run(Command::Enter);
     let outgoing = sent(&mut field).remove(0);
-    assert_eq!(outgoing.to, Destination::Waiting("7".into()));
+    assert_eq!(outgoing.replaces, Some("7".into()));
     assert_eq!(outgoing.prompt, "waiting!".into());
     assert_eq!(text(&field), "my draft‸");
 
@@ -609,6 +608,26 @@ fn a_waiting_prompt_can_be_changed_and_left_alone() {
     let expected = [Event::Kept("9".into()), Event::Changed];
     assert_eq!(field.take_events(), expected);
     assert_eq!(text(&field), "my draft‸");
+}
+
+#[test]
+fn what_the_user_has_changed_survives_the_waiting_prompt() {
+    let mut field = field("my draft‸");
+    field.change("7".into(), "waiting".into());
+    field.take_events();
+    field.stopped_waiting("It was just sent.".into());
+    assert_eq!(text(&field), "my draft‸");
+    assert_eq!(field.take_events(), [Event::Changed]);
+
+    field.change("7".into(), "waiting".into());
+    field.type_text("!");
+    field.stopped_waiting("It was just sent.".into());
+    assert_eq!(text(&field), "waiting!\n\nmy draft‸");
+    assert_eq!(field.notice(), Some("It was just sent."));
+
+    field.clear_notice();
+    field.stopped_waiting("It was just sent.".into());
+    assert_eq!(field.notice(), None, "the user wasn't changing anything");
 }
 
 #[test]
@@ -625,7 +644,7 @@ fn the_app_learns_about_every_change_once() {
         unreachable!();
     };
     assert!(!field.draft().is_empty());
-    field.is_safe(id);
+    field.arrived(id);
     assert_eq!(field.take_events(), [Event::Changed]);
     assert!(field.draft().is_empty());
 }
@@ -637,8 +656,25 @@ fn a_draft_can_come_back_while_the_user_is_typing() {
     field.compose("ew", None);
     field.restore(draft);
     assert_eq!(text(&field), "new‸");
+    assert_eq!(field.draft().prompt().plain_text(), "old\n\nnew");
     field.type_text("ew");
     assert_eq!(text(&field), "old\n\nnew‸");
+}
+
+#[test]
+fn what_was_on_its_way_comes_again_with_the_draft() {
+    let mut before = field("a‸");
+    before.run(Command::Enter);
+    let sent = sent(&mut before);
+    before.type_text("b");
+
+    let mut after = field("‸");
+    after.restore(before.draft());
+    let expected = [Event::Send(sent[0].clone()), Event::Changed];
+    assert_eq!(after.take_events(), expected);
+    assert_eq!(text(&after), "b‸");
+    after.failed(sent[0].id, "No connection.".into());
+    assert_eq!(text(&after), "a\n\nb‸");
 }
 
 #[test]
@@ -648,9 +684,23 @@ fn an_image_can_be_sent_before_it_was_read() {
     field.insert_chips(vec![Chip::Image(picture.clone())]);
     field.run(Command::Enter);
     assert_eq!(sent(&mut field), []);
+    picture.arrived(Some(image()));
+    field.pictures_arrived();
+    let expected = vec![Part::Text("a ".into()), Part::Image(image())];
+    assert_eq!(sent(&mut field)[0].prompt.parts, expected);
+}
+
+#[test]
+fn a_prompt_isnt_sent_without_its_image() {
+    let picture = std::sync::Arc::new(Picture::loading(None));
+    let mut field = field("a‸");
+    field.insert_chips(vec![Chip::Image(picture.clone())]);
+    field.run(Command::Enter);
     picture.arrived(None);
     field.pictures_arrived();
-    assert_eq!(sent(&mut field)[0].prompt, "a".into());
+    assert_eq!(sent(&mut field), []);
+    assert_eq!(text(&field), "a  ‸");
+    assert_eq!(field.notice(), Some("An image couldn't be read."));
 }
 
 #[test]
@@ -675,8 +725,8 @@ fn chips_keep_a_distance_from_words() {
     assert_eq!(text(&field), "a \u{fffc} \u{fffc} ‸");
 }
 
-/// Whatever happens in whatever order: nothing panics, the cursor is in the view after a key, and
-/// the rows are the same as if they were made anew.
+/// Whatever happens in whatever order: nothing panics, the cursor is in the view after a key, the
+/// rows are the same as if they were made anew, and nothing gets lost if the app ends.
 #[test]
 fn everything_works_in_any_order() {
     let commands = [
@@ -783,8 +833,11 @@ fn everything_works_in_any_order() {
             for event in field.take_events() {
                 match event {
                     Event::Query(query) => open.push(query.id),
-                    Event::Send(outgoing) if random.below(2) == 0 => field.is_safe(outgoing.id),
-                    Event::Send(outgoing) => field.has_failed(outgoing.id, "Failed.".into()),
+                    Event::Send(outgoing) => match random.below(3) {
+                        0 => field.arrived(outgoing.id),
+                        1 => field.failed(outgoing.id, "Failed.".into()),
+                        _ => {}
+                    },
                     _ => {}
                 }
             }
@@ -810,5 +863,30 @@ fn everything_works_in_any_order() {
                 assert_eq!(shown.row.range, same.row.range);
             }
         }
+
+        let draft = field.draft();
+        let waiting = draft.waiting.iter().map(|waiting| &waiting.prompt);
+        let mut prompts = waiting.chain(&draft.unfinished).chain([&draft.prompt]);
+        if prompts.any(|prompt| Fragment::from_prompt(prompt).to_prompt() != *prompt) {
+            // Characters that were typed one by one can be too many together.
+            continue;
+        }
+        let saved = serde_json::to_string(&draft).unwrap();
+        let mut restored = Field::new(Font::default());
+        restored.restore(serde_json::from_str(&saved).unwrap());
+        assert_eq!(sent(&mut restored), draft.sent);
+        let mut again = restored.draft();
+        if !draft.unfinished.is_empty() {
+            let text = again.prompt.plain_text();
+            for prompt in draft.unfinished.iter().chain([&draft.prompt]) {
+                assert!(
+                    text.contains(&prompt.plain_text()),
+                    "{prompt:?} in {text:?}"
+                );
+            }
+            (again.prompt, again.selection) = (draft.prompt.clone(), draft.selection);
+            again.unfinished = draft.unfinished.clone();
+        }
+        assert_eq!(again, draft);
     }
 }

@@ -21,13 +21,13 @@ use crate::{
 };
 
 mod line;
-mod row;
+pub mod row;
 #[cfg(test)]
 mod tests;
 
 use line::{Line, Run};
 use row::Character;
-pub use row::{Item, Row, What};
+pub use row::Row;
 
 /// How a piece of text is drawn, as far as that changes its width.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]

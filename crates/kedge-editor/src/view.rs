@@ -17,6 +17,7 @@ use gpui_kit::{
     div,
     prelude::FluentBuilder as _,
 };
+use kedge_core::id::PromptId;
 
 use crate::{
     content::{Draft, File, Prompt},
@@ -67,7 +68,43 @@ pub fn init_for_tests(cx: &mut App) {
     Clipboard::install(Private::default(), cx);
 }
 
-/// The prompt editor, see the [crate's description](crate).
+/// The prompt editor. Make one for each session, and see the [crate's description](crate).
+///
+/// ```no_run
+/// use gpui_kit::{AppContext as _, Context, Entity, Window};
+/// use kedge_editor::{Draft, Editor, Event, Outgoing, Query};
+///
+/// struct Session {
+///     editor: Entity<Editor>,
+/// }
+///
+/// impl Session {
+///     fn new(draft: Draft, window: &mut Window, cx: &mut Context<Self>) -> Self {
+///         let editor = cx.new(|cx| Editor::new(window, cx));
+///         cx.subscribe(&editor, Self::heard).detach();
+///         editor.update(cx, |editor, cx| {
+///             editor.set_placeholder("What should the agent do?", cx);
+///             editor.restore(draft, cx);
+///         });
+///         Self { editor }
+///     }
+///
+///     fn heard(&mut self, editor: Entity<Editor>, event: &Event, cx: &mut Context<Self>) {
+///         match event {
+///             Event::Changed => self.save_soon(cx),
+///             Event::Query(query) => self.look_for(query, cx),
+///             Event::Send(outgoing) => self.save_and_send(editor.read(cx).draft(), outgoing, cx),
+///             Event::Kept(_) => {}
+///         }
+///     }
+///     # fn save_soon(&self, _: &mut Context<Self>) {}
+///     # fn look_for(&self, _: &Query, _: &mut Context<Self>) {}
+///     # fn save_and_send(&self, _: Draft, _: &Outgoing, _: &mut Context<Self>) {}
+/// }
+/// ```
+///
+/// Later, `look_for` gives what it finds to [`Editor::answer`], and `save_and_send` calls
+/// [`Editor::arrived`] or [`Editor::failed`].
 pub struct Editor {
     field: Field<Fonts>,
     focus: FocusHandle,
@@ -188,20 +225,24 @@ impl Editor {
 
     /// Does the same as Ctrl+Enter, for a button.
     pub fn send(&mut self, cx: &mut Context<Self>) {
+        self.end_composition(cx);
         self.field.send();
         self.follow_up(cx);
     }
 
     /// The host has the prompt with this ID, so the draft doesn't have to keep it any more.
-    pub fn is_safe(&mut self, id: u64, cx: &mut Context<Self>) {
-        self.field.is_safe(id);
+    pub fn arrived(&mut self, id: PromptId, cx: &mut Context<Self>) {
+        self.field.arrived(id);
         self.follow_up(cx);
     }
 
-    /// The prompt with this ID couldn't be sent. It comes back above what the user has typed since,
-    /// and the user sees the reason.
-    pub fn has_failed(&mut self, id: u64, reason: impl Into<String>, cx: &mut Context<Self>) {
-        self.field.has_failed(id, reason.into());
+    /// The host doesn't have the prompt with this ID and won't get it. It comes back above what the
+    /// user has typed since, and the user sees the reason.
+    ///
+    /// If it isn't certain that the host doesn't have it, send it again instead. Otherwise the user
+    /// may send it a second time, and then it has another ID.
+    pub fn failed(&mut self, id: PromptId, reason: impl Into<String>, cx: &mut Context<Self>) {
+        self.field.failed(id, reason.into());
         self.follow_up(cx);
     }
 
@@ -211,6 +252,7 @@ impl Editor {
     /// The changed prompt comes with an [`Event::Send`], and if the user leaves it as it was, there
     /// is an [`Event::Kept`].
     pub fn change(&mut self, key: impl Into<String>, prompt: Prompt, cx: &mut Context<Self>) {
+        self.end_composition(cx);
         self.field.change(key.into(), prompt);
         self.follow_up(cx);
     }
@@ -220,18 +262,34 @@ impl Editor {
         self.field.changing()
     }
 
-    /// Goes back to the draft, for example because the waiting prompt was sent in the meantime.
+    /// Does the same as Escape, for a button: it goes back to the draft, and the waiting prompt
+    /// stays as it was.
     pub fn stop_changing(&mut self, cx: &mut Context<Self>) {
+        self.end_composition(cx);
         self.field.stop_changing();
         self.follow_up(cx);
     }
 
+    /// The waiting prompt that the user is changing isn't waiting any more, for example because the
+    /// agent has just got it. What the user has changed goes to the draft, and the user sees the
+    /// reason.
+    pub fn stopped_waiting(&mut self, reason: impl Into<String>, cx: &mut Context<Self>) {
+        self.end_composition(cx);
+        self.field.stopped_waiting(reason.into());
+        self.follow_up(cx);
+    }
+
     /// Everything that would be lost if the app ended now.
+    ///
+    /// This takes a millisecond or two for each megabyte of text, so call it to save the draft, and
+    /// not for each [`Event::Changed`].
     pub fn draft(&self) -> Draft {
         self.field.draft()
     }
 
     /// Brings a draft back. If the user has already typed something, that stays below it.
+    ///
+    /// What was on its way to the host comes again as an [`Event::Send`], so listen to those first.
     pub fn restore(&mut self, draft: Draft, cx: &mut Context<Self>) {
         self.field.restore(draft);
         self.follow_up(cx);

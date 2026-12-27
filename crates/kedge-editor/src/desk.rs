@@ -4,10 +4,10 @@
 //! Nothing here may lose what the user has typed. Whatever takes the place of a text puts that text
 //! aside, puts it above, or leaves it to undo.
 
-use std::collections::VecDeque;
+use kedge_core::id::PromptId;
 
 use crate::{
-    content::{Draft, Prompt, Selection, Waiting},
+    content::{Draft, Outgoing, Prompt, Selection, Waiting},
     document::Document,
     fragment::Fragment,
 };
@@ -23,11 +23,18 @@ pub struct Desk {
     /// From old to new.
     earlier: Vec<Prompt>,
     recalled: Option<Recalled>,
-    /// Sent, but with images that aren't ready yet.
-    leaving: VecDeque<(Destination, Fragment)>,
-    /// The app has them, but hasn't said yet that they're safe.
+    /// Sent, but with images that aren't ready yet, or after a prompt with such images.
+    leaving: Vec<Leaving>,
+    /// The app has them, but hasn't said yet what became of them.
     given: Vec<Outgoing>,
-    last_id: u64,
+}
+
+#[derive(Debug)]
+struct Leaving {
+    id: PromptId,
+    content: Fragment,
+    /// The key of the waiting prompt that it takes the place of, and what that says.
+    waiting: Option<(String, Prompt)>,
 }
 
 #[derive(Debug)]
@@ -43,24 +50,6 @@ struct Recalled {
     index: usize,
     revision: u64,
     selection: Selection,
-}
-
-/// A prompt that the user has sent.
-///
-/// Until the app says that it's safe, it stays in the [`Draft`].
-#[derive(Clone, Debug, PartialEq)]
-pub struct Outgoing {
-    pub id: u64,
-    pub to: Destination,
-    pub prompt: Prompt,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub enum Destination {
-    /// A new prompt.
-    Session,
-    /// The waiting prompt with this key, which it replaces. It can be empty.
-    Waiting(String),
 }
 
 impl Desk {
@@ -84,48 +73,60 @@ impl Desk {
     pub fn send(&mut self) -> Vec<Outgoing> {
         self.document.finish_composition();
         let content = self.document.content();
-        if let Some(changing) = self.changing.take() {
+        let waiting = self.changing.take().map(|changing| {
             self.document = changing.draft;
-            let destination = Destination::Waiting(changing.key);
-            self.leaving.push_back((destination, content));
-        } else if !content.to_prompt().is_empty() || content.is_loading() {
+            (changing.key, changing.original)
+        });
+        if waiting.is_none() {
+            if content.is_blank() {
+                return self.ready();
+            }
             self.document.take();
-            self.leaving.push_back((Destination::Session, content));
         }
         self.recalled = None;
+        self.leaving.push(Leaving {
+            id: PromptId::new(),
+            content,
+            waiting,
+        });
         self.ready()
     }
 
     /// Call this when an image was read. Everything leaves in the order in which it was sent.
     pub fn ready(&mut self) -> Vec<Outgoing> {
-        let mut ready = Vec::new();
-        while let Some((to, content)) = self
-            .leaving
-            .pop_front_if(|(_, content)| !content.is_loading())
-        {
-            let prompt = trimmed(content.to_prompt());
-            // If nothing is left without the images that couldn't be read, there's nothing to send.
-            if prompt.is_empty() && to == Destination::Session {
-                continue;
-            }
-            if to == Destination::Session && self.earlier.last() != Some(&prompt) {
-                self.earlier.push(prompt.clone());
-            }
-            self.last_id += 1;
-            let id = self.last_id;
-            ready.push(Outgoing { id, to, prompt });
-        }
-        self.given.extend_from_slice(&ready);
+        let mut waiting = self.leaving.iter();
+        let first = waiting.position(|leaving| leaving.content.is_loading());
+        let ready = self.leaving.drain(..first.unwrap_or(self.leaving.len()));
+        let ready: Vec<_> = ready
+            .map(|leaving| Outgoing {
+                id: leaving.id,
+                replaces: leaving.waiting.map(|(key, _)| key),
+                prompt: trimmed(leaving.content.to_prompt()),
+            })
+            .collect();
+        self.give(&ready);
         ready
     }
 
+    fn give(&mut self, outgoing: &[Outgoing]) {
+        for Outgoing {
+            replaces, prompt, ..
+        } in outgoing
+        {
+            if replaces.is_none() && self.earlier.last() != Some(prompt) {
+                self.earlier.push(prompt.clone());
+            }
+        }
+        self.given.extend_from_slice(outgoing);
+    }
+
     /// Forgets a prompt that nothing can happen to any more.
-    pub fn is_safe(&mut self, id: u64) -> bool {
+    pub fn arrived(&mut self, id: PromptId) -> bool {
         self.take_given(id).is_some()
     }
 
     /// Puts a prompt that couldn't be sent back above the draft.
-    pub fn put_back(&mut self, id: u64) -> bool {
+    pub fn put_back(&mut self, id: PromptId) -> bool {
         let Some(outgoing) = self.take_given(id) else {
             return false;
         };
@@ -133,12 +134,13 @@ impl Desk {
         true
     }
 
-    fn take_given(&mut self, id: u64) -> Option<Outgoing> {
+    fn take_given(&mut self, id: PromptId) -> Option<Outgoing> {
         let index = self.given.iter().position(|outgoing| outgoing.id == id)?;
         Some(self.given.remove(index))
     }
 
-    fn put_above(&mut self, prompt: &Prompt) {
+    /// Puts a text above the draft that would have no place otherwise.
+    pub fn put_above(&mut self, prompt: &Prompt) {
         self.draft_mut().insert_above(Fragment::from_prompt(prompt));
     }
 
@@ -233,28 +235,34 @@ impl Desk {
                 let waiting = Waiting {
                     key: changing.key.clone(),
                     prompt: self.document.content().to_prompt(),
-                    selection: self.document.selection(),
+                    selection: self.document.saved_selection(),
                 };
                 (&changing.draft, Some(waiting))
             }
         };
-        let given = self.given.iter().map(|outgoing| outgoing.prompt.clone());
-        let leaving = self.leaving.iter().map(|(_, content)| content.to_prompt());
+        let unfinished = self.leaving.iter();
         Draft {
             prompt: draft.content().to_prompt(),
-            selection: draft.selection(),
+            selection: draft.saved_selection(),
             waiting,
-            leaving: given.chain(leaving).collect(),
+            sent: self.given.clone(),
+            unfinished: unfinished
+                .map(|leaving| leaving.content.to_prompt())
+                .collect(),
         }
     }
 
     /// Brings a saved draft back. If the user has already typed something, that stays below it.
-    pub fn restore(&mut self, draft: Draft) {
+    ///
+    /// Returns what was on its way to the host. Nobody knows whether it got there, so it has to be
+    /// sent again.
+    pub fn restore(&mut self, draft: Draft) -> Vec<Outgoing> {
         let Draft {
             prompt,
             selection,
             waiting,
-            leaving,
+            mut sent,
+            unfinished,
         } = draft;
         let content = Fragment::from_prompt(&prompt);
         let document = self.draft_mut();
@@ -263,26 +271,49 @@ impl Desk {
         } else {
             document.insert_above(content);
         }
-        // They were on their way, but nobody knows how far they got. The user can decide.
-        for prompt in leaving.iter().rev() {
+        // They may be incomplete, so the user has to look at them again.
+        for prompt in unfinished.iter().rev() {
             self.put_above(prompt);
         }
-        if let Some(Waiting {
-            key,
-            prompt,
-            selection,
-        }) = waiting
-        {
-            self.change(key, prompt);
-            self.document.select(selection.anchor, selection.head);
+        match waiting {
+            // The user is already changing another one.
+            Some(waiting) if self.changing.is_some() => self.put_above(&waiting.prompt),
+            Some(waiting) => {
+                let Selection { anchor, head } = waiting.selection;
+                self.change(waiting.key, waiting.prompt);
+                self.document.select(anchor, head);
+            }
+            None => {}
         }
+        sent.retain(|sent| self.given.iter().all(|given| given.id != sent.id));
+        self.give(&sent);
+        sent
     }
 
     /// Takes out images that turned out to be unreadable. Returns whether there were any.
+    ///
+    /// Without them, a prompt isn't what the user has sent. So it comes back, and a waiting prompt
+    /// stays as it was.
     pub fn drop_unreadable(&mut self) -> bool {
         let mut has_some = self.document.drop_unreadable();
         if let Some(changing) = &mut self.changing {
             has_some |= changing.draft.drop_unreadable();
+        }
+        let mut returned = Vec::new();
+        self.leaving.retain_mut(|leaving| {
+            if !leaving.content.drop_unreadable() {
+                return true;
+            }
+            has_some = true;
+            let original = leaving.waiting.as_ref();
+            let original = original.map(|(_, original)| Fragment::from_prompt(original));
+            returned.push(std::mem::take(&mut leaving.content));
+            leaving.content = original.unwrap_or_default();
+            leaving.waiting.is_some()
+        });
+        returned.retain(|content| !content.is_blank());
+        for content in returned.into_iter().rev() {
+            self.draft_mut().insert_above(content);
         }
         has_some
     }
@@ -312,8 +343,9 @@ mod tests {
 
     use super::*;
     use crate::{
-        content::{Image, Part},
+        content::Part,
         fragment::{Chip, Picture},
+        testing::image,
     };
 
     fn typed(text: &str) -> Desk {
@@ -326,32 +358,18 @@ mod tests {
         desk.document().text().as_str()
     }
 
-    fn sent(desk: &mut Desk) -> Vec<(Destination, Prompt)> {
+    /// Each with the key of the waiting prompt that it replaces.
+    fn sent(desk: &mut Desk) -> Vec<(Option<String>, Prompt)> {
         let ready = desk.send().into_iter();
         ready
-            .map(|outgoing| (outgoing.to, outgoing.prompt))
+            .map(|outgoing| (outgoing.replaces, outgoing.prompt))
             .collect()
-    }
-
-    fn new(prompt: impl Into<Prompt>) -> (Destination, Prompt) {
-        (Destination::Session, prompt.into())
-    }
-
-    fn image() -> Image {
-        Image {
-            blob: kedge_core::blob::BlobId("1".into()),
-            media_type: "image/png".into(),
-            width: 1,
-            height: 1,
-            name: None,
-            content: None,
-        }
     }
 
     #[test]
     fn sending_empties_the_editor_and_undo_brings_it_back() {
         let mut desk = typed("\n\n  fix it \n");
-        assert_eq!(sent(&mut desk), [new("  fix it")]);
+        assert_eq!(sent(&mut desk), [(None, "  fix it".into())]);
         assert_eq!(text(&desk), "");
         assert!(desk.document_mut().undo());
         assert_eq!(text(&desk), "\n\n  fix it \n");
@@ -385,18 +403,24 @@ mod tests {
     }
 
     #[test]
-    fn an_unreadable_image_doesnt_hold_up_the_rest() {
+    fn a_prompt_comes_back_if_its_image_cant_be_read() {
         let picture = Arc::new(Picture::loading(None));
         let chip = Fragment::from_chip(Chip::Image(picture.clone()));
-        let mut desk = Desk::default();
+        let mut desk = typed("see ");
         desk.document_mut().insert(chip.clone());
         assert_eq!(desk.send(), []);
-        desk.document_mut().type_text("a");
+        desk.document_mut().type_text("next");
+        assert_eq!(desk.send(), []);
+        desk.document_mut().insert(chip.clone());
+        assert_eq!(desk.send(), []);
         desk.document_mut().insert(chip);
+        desk.document_mut().type_text("a");
+
         picture.arrived(None);
-        assert_eq!(desk.ready(), []);
         assert!(desk.drop_unreadable());
-        assert_eq!(text(&desk), "a");
+        assert_eq!(text(&desk), "see \n\na");
+        assert_eq!(desk.ready()[0].prompt, "next".into());
+        assert_eq!(desk.ready(), []);
         assert!(!desk.drop_unreadable());
     }
 
@@ -411,17 +435,39 @@ mod tests {
     }
 
     #[test]
-    fn a_sent_prompt_stays_in_the_draft_until_its_safe() {
+    fn a_sent_prompt_stays_in_the_draft_until_it_has_arrived() {
         let mut desk = typed("one");
         let one = desk.send()[0].id;
         desk.document_mut().type_text("two");
         let two = desk.send()[0].id;
-        assert_eq!(desk.draft().leaving, ["one".into(), "two".into()]);
-        assert!(desk.is_safe(one));
-        assert_eq!(desk.draft().leaving, ["two".into()]);
-        assert!(desk.is_safe(two));
-        assert!(!desk.is_safe(two));
+        let sent = |desk: &Desk| -> Vec<(PromptId, String)> {
+            let draft = desk.draft();
+            let sent = draft.sent().iter();
+            sent.map(|sent| (sent.id, sent.prompt.plain_text()))
+                .collect()
+        };
+        assert_eq!(sent(&desk), [(one, "one".into()), (two, "two".into())]);
+        assert!(desk.arrived(one));
+        assert_eq!(sent(&desk), [(two, "two".into())]);
+        assert!(desk.arrived(two));
+        assert!(!desk.arrived(two));
         assert!(desk.draft().is_empty());
+    }
+
+    #[test]
+    fn after_a_crash_a_prompt_is_sent_again_with_the_same_id() {
+        let mut desk = typed("one");
+        let outgoing = desk.send();
+        desk.document_mut().type_text("draft");
+        let mut restored = Desk::default();
+        assert_eq!(restored.restore(desk.draft()), outgoing);
+        assert_eq!(text(&restored), "draft");
+        assert!(!restored.draft().sent().is_empty(), "it can crash again");
+        assert_eq!(restored.restore(desk.draft()), [], "only once");
+        assert!(restored.arrived(outgoing[0].id));
+        restored.document_mut().set(Fragment::default());
+        assert!(restored.recall(true));
+        assert_eq!(text(&restored), "one");
     }
 
     #[test]
@@ -434,8 +480,8 @@ mod tests {
         desk.document_mut().type_text("!");
         desk.put_above(&"failed".into());
 
-        let changed = (Destination::Waiting("7".into()), "waiting!".into());
-        assert_eq!(sent(&mut desk), [changed]);
+        assert_eq!(sent(&mut desk), [(Some("7".into()), "waiting!".into())]);
+        assert_eq!(desk.draft().sent()[0].replaces, Some("7".into()));
         assert_eq!((text(&desk), desk.changing()), ("failed\n\nmy draft", None));
         assert_eq!(desk.document().head(), 9);
         while desk.document_mut().undo() {}
@@ -447,8 +493,24 @@ mod tests {
         let mut desk = Desk::default();
         desk.change("7".into(), "waiting".into());
         desk.document_mut().set(Fragment::default());
-        let emptied = (Destination::Waiting("7".into()), Prompt::default());
-        assert_eq!(sent(&mut desk), [emptied]);
+        assert_eq!(sent(&mut desk), [(Some("7".into()), Prompt::default())]);
+    }
+
+    #[test]
+    fn an_unreadable_image_doesnt_empty_a_waiting_prompt() {
+        let picture = Arc::new(Picture::loading(None));
+        let mut desk = Desk::default();
+        desk.change("7".into(), "waiting".into());
+        desk.document_mut().set(Fragment::from_text("changed "));
+        let chip = Fragment::from_chip(Chip::Image(picture.clone()));
+        desk.document_mut().insert(chip);
+        assert_eq!(desk.send(), []);
+        picture.arrived(None);
+        assert!(desk.drop_unreadable());
+        let ready = desk.ready().remove(0);
+        assert_eq!(ready.replaces, Some("7".into()));
+        assert_eq!(ready.prompt, "waiting".into());
+        assert_eq!(text(&desk), "changed ");
     }
 
     #[test]
@@ -513,15 +575,18 @@ mod tests {
         let mut desk = typed("draft");
         desk.document_mut().select(1, 3);
         let picture = Arc::new(Picture::loading(None));
-        desk.leaving
-            .push_back((Destination::Session, Fragment::from_prompt(&"sent ".into())));
-        let chip = Fragment::from_chip(Chip::Image(picture));
-        desk.leaving[0].1.push(chip);
+        let mut content = Fragment::from_prompt(&"sent ".into());
+        content.push(Fragment::from_chip(Chip::Image(picture)));
+        desk.leaving.push(Leaving {
+            id: PromptId::new(),
+            content,
+            waiting: None,
+        });
         desk.change("7".into(), "waiting".into());
         desk.document_mut().move_to(2);
 
         let mut restored = Desk::default();
-        restored.restore(desk.draft());
+        assert_eq!(restored.restore(desk.draft()), [], "its image is missing");
         assert_eq!(restored.changing(), Some("7"));
         assert_eq!(
             (text(&restored), restored.document().head()),
@@ -541,6 +606,18 @@ mod tests {
         assert_eq!(desk.document().head(), desk.document().text().len());
         desk.restore(Draft::default());
         assert_eq!(text(&desk), "old\n\nnew");
+    }
+
+    #[test]
+    fn a_draft_doesnt_interrupt_the_change_of_a_waiting_prompt() {
+        let mut old = typed("old");
+        old.change("7".into(), "seven".into());
+        let mut desk = typed("new");
+        desk.change("8".into(), "eight".into());
+        desk.restore(old.draft());
+        assert_eq!((text(&desk), desk.changing()), ("eight", Some("8")));
+        desk.stop_changing();
+        assert_eq!(text(&desk), "seven\n\nold\n\nnew");
     }
 
     #[test]

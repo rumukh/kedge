@@ -7,7 +7,7 @@
 use std::{fmt, sync::Arc};
 
 use bytes::Bytes;
-use kedge_core::blob::BlobId;
+use kedge_core::{blob::BlobId, id::PromptId};
 use serde::{Deserialize, Deserializer, Serialize, de::IgnoredAny};
 
 /// What the user has written, from beginning to end.
@@ -122,10 +122,24 @@ impl From<&str> for Prompt {
     }
 }
 
+/// A prompt that the user has sent.
+///
+/// It stays in the [`Draft`] until the app says what became of it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Outgoing {
+    /// For the host. It never accepts the same ID twice, so after a crash or a lost connection, it's
+    /// safe to send it again.
+    pub id: PromptId,
+    /// The waiting prompt that this one takes the place of. It can be empty then, which means that
+    /// the user doesn't want to send it any more.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replaces: Option<String>,
+    pub prompt: Prompt,
+}
+
 /// Everything in the editor that would be lost if the app ended now.
 ///
-/// It's cheap to get and to clone. Before saving it, save the content of its [images](Self::images)
-/// that aren't saved yet.
+/// Before saving it, save the content of its [images](Self::images) that isn't saved yet.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Draft {
     pub(crate) prompt: Prompt,
@@ -134,9 +148,12 @@ pub struct Draft {
     /// The waiting prompt that the user is changing while the rest waits.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) waiting: Option<Waiting>,
-    /// What the user has sent, but the app doesn't have yet, because an image isn't ready.
+    /// Nobody has said yet what became of them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub(crate) leaving: Vec<Prompt>,
+    pub(crate) sent: Vec<Outgoing>,
+    /// The user has sent them, but some of their images weren't ready. Those are missing here.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) unfinished: Vec<Prompt>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -163,22 +180,33 @@ impl Draft {
         &self.prompt
     }
 
+    /// Prompts that were on their way to the host when the draft was saved. An editor sends them
+    /// again when it gets the draft.
+    pub fn sent(&self) -> &[Outgoing] {
+        &self.sent
+    }
+
     /// Whether nothing would be lost without it.
     pub fn is_empty(&self) -> bool {
-        self.prompt.parts.is_empty() && self.waiting.is_none() && self.leaving.is_empty()
+        self.prompt.parts.is_empty()
+            && self.waiting.is_none()
+            && self.sent.is_empty()
+            && self.unfinished.is_empty()
     }
 
     pub fn images(&self) -> impl Iterator<Item = &Image> {
         let waiting = self.waiting.iter().map(|waiting| &waiting.prompt);
-        let prompts = std::iter::once(&self.prompt).chain(waiting);
-        prompts.chain(&self.leaving).flat_map(Prompt::images)
+        let sent = self.sent.iter().map(|sent| &sent.prompt);
+        let prompts = std::iter::once(&self.prompt).chain(waiting).chain(sent);
+        prompts.chain(&self.unfinished).flat_map(Prompt::images)
     }
 
     /// For the app to add their content after loading a draft.
     pub fn images_mut(&mut self) -> impl Iterator<Item = &mut Image> {
         let waiting = self.waiting.iter_mut().map(|waiting| &mut waiting.prompt);
-        let prompts = std::iter::once(&mut self.prompt).chain(waiting);
-        let prompts = prompts.chain(&mut self.leaving);
+        let sent = self.sent.iter_mut().map(|sent| &mut sent.prompt);
+        let prompts = std::iter::once(&mut self.prompt).chain(waiting).chain(sent);
+        let prompts = prompts.chain(&mut self.unfinished);
         prompts.flat_map(Prompt::images_mut)
     }
 }
@@ -248,7 +276,12 @@ mod tests {
                 prompt: "changed".into(),
                 selection: Selection { anchor: 1, head: 1 },
             }),
-            leaving: vec!["sent".into()],
+            sent: vec![Outgoing {
+                id: PromptId(uuid::Uuid::nil()),
+                replaces: Some("v".into()),
+                prompt: "sent".into(),
+            }],
+            unfinished: vec!["see".into()],
         };
         let saved = serde_json::to_string(&draft).unwrap();
         let expected = concat!(
@@ -257,7 +290,8 @@ mod tests {
             r#"{"session":{"id":"7","title":"Fix it"}},{"pasted":"log"}],"#,
             r#""selection":{"anchor":0,"head":4},"#,
             r#""waiting":{"key":"w","prompt":[{"text":"changed"}],"selection":{"anchor":1,"head":1}},"#,
-            r#""leaving":[[{"text":"sent"}]]}"#
+            r#""sent":[{"id":"00000000-0000-0000-0000-000000000000","replaces":"v","#,
+            r#""prompt":[{"text":"sent"}]}],"unfinished":[[{"text":"see"}]]}"#
         );
         assert_eq!(saved, expected);
         assert_eq!(serde_json::from_str::<Draft>(&saved).unwrap(), draft);
@@ -284,7 +318,12 @@ mod tests {
                 prompt: prompt.clone(),
                 selection: Selection::default(),
             }),
-            leaving: vec![prompt.clone(), prompt],
+            sent: vec![Outgoing {
+                id: PromptId::new(),
+                replaces: None,
+                prompt: prompt.clone(),
+            }],
+            unfinished: vec![prompt],
             ..Draft::default()
         };
         assert_eq!(draft.images().count(), 4);

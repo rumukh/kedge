@@ -64,12 +64,11 @@ impl Colours {
         let mut place = language(document, fence);
         let start = (fence + 1).max(visible.start.saturating_sub(FAR));
         let start = start.min(visible.start.max(fence + 1));
-        for index in start..visible.end {
+        for (index, line) in (start..visible.end).zip(&mut self.lines[start..]) {
             if kind(index) != Kind::Code {
                 place = language(document, index);
                 continue;
             }
-            let line = &mut self.lines[index];
             let Some(before) = place else {
                 *line = None;
                 continue;
@@ -211,7 +210,17 @@ mod tests {
     #[test]
     fn changes_give_the_same_colours_as_a_new_document() {
         let mut random = Random::new(51);
-        let pieces = ["```rust\n", "```\n", "/*", "*/", "\"", "let a = 1;", "\n", "// b", "fn c()"];
+        let pieces = [
+            "```rust\n",
+            "```\n",
+            "/*",
+            "*/",
+            "\"",
+            "let a = 1;",
+            "\n",
+            "// b",
+            "fn c()",
+        ];
         for _ in 0..rounds(300) {
             let mut document = document("");
             let mut colours = Colours::default();

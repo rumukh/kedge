@@ -19,7 +19,10 @@ use super::{
 use crate::{
     fragment::Chip,
     images,
-    layout::{Face, Item, Location, Shaper, Visible, What},
+    layout::{
+        Face, Location, Shaper, Visible,
+        row::{Item, What},
+    },
     markdown::Style,
 };
 

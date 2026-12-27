@@ -4,13 +4,14 @@
 
 use std::{ops::Range, sync::Arc};
 
+use kedge_core::id::PromptId;
 use kedge_highlight::Span;
 
 use crate::{
     boundaries::{next_word, previous_word},
     code::Colours,
-    content::{Draft, Prompt},
-    desk::{Desk, Outgoing},
+    content::{Draft, Outgoing, Prompt},
+    desk::Desk,
     document::{Document, DocumentId, Mark},
     fragment::{Chip, Fragment},
     layout::{Caret, Hit, Layout, Location, Shaper, Source, Visible},
@@ -71,7 +72,9 @@ pub enum Event {
     Changed,
     /// The user is looking for something. Show what there is, see [`Suggestion`].
     Query(Query),
-    /// The user has sent this. Say what became of it, see [`Outgoing`].
+    /// The user has sent this. Save the [`Draft`], give it to the host, and say what became of it.
+    ///
+    /// If that didn't happen because the app ended, it comes again with the restored draft.
     Send(Outgoing),
     /// The user doesn't want to change the waiting prompt with this key any more. It stays as it
     /// was.
@@ -137,7 +140,7 @@ enum Unit {
 
 enum Later {
     Fill(Mark, Fragment),
-    PutBack(u64),
+    PutBack(PromptId),
     Restore(Box<Draft>),
     DropUnreadable,
 }
@@ -318,7 +321,7 @@ impl<S: Shaper> Field<S> {
             Command::Tab if document.can_indent() => document.indent(),
             Command::ShiftTab if document.can_indent() => document.outdent(),
             Command::Tab | Command::ShiftTab => return false,
-            Command::Escape => return self.stop_changing_now(),
+            Command::Escape => return self.leave_waiting(),
             Command::DeleteBack => document.delete_back(),
             Command::DeleteForward => document.delete_forward(),
             Command::DeleteWordBack => document.delete_word_back(),
@@ -730,14 +733,25 @@ impl<S: Shaper> Field<S> {
     }
 
     /// The app has a prompt, and nothing can happen to it any more.
-    pub fn is_safe(&mut self, id: u64) {
-        self.has_changed |= self.desk.is_safe(id);
+    pub fn arrived(&mut self, id: PromptId) {
+        self.has_changed |= self.desk.arrived(id);
     }
 
     /// The app couldn't do anything with a prompt.
-    pub fn has_failed(&mut self, id: u64, reason: String) {
+    pub fn failed(&mut self, id: PromptId, reason: String) {
         self.notice = Some(reason);
         self.arrive_soon(Later::PutBack(id));
+    }
+
+    /// The waiting prompt that the user is changing isn't waiting any more. If the user has already
+    /// changed something, that goes to the draft.
+    pub fn stopped_waiting(&mut self, reason: String) {
+        self.act(false, |this| {
+            if let Some((_, changed)) = this.stop_changing_now() {
+                this.notice = Some(reason);
+                this.desk.put_above(&changed.unwrap_or_default());
+            }
+        });
     }
 
     /// Shows a waiting prompt for the user to change, see [`Desk::change`].
@@ -746,7 +760,7 @@ impl<S: Shaper> Field<S> {
             return;
         }
         self.act(false, |this| {
-            this.stop_changing_now();
+            this.leave_waiting();
             this.desk.document_mut().finish_composition();
             this.desk.change(key, prompt);
         });
@@ -758,22 +772,39 @@ impl<S: Shaper> Field<S> {
 
     /// Goes back to the draft. The waiting prompt stays as it was.
     pub fn stop_changing(&mut self) {
-        self.act(false, Self::stop_changing_now);
+        self.act(false, Self::leave_waiting);
     }
 
-    fn stop_changing_now(&mut self) -> bool {
-        // What was about to happen isn't about the text that comes now.
-        self.sends_later = false;
-        self.chooses_later = false;
-        let stopped = self.desk.stop_changing();
-        let was_changing = stopped.is_some();
-        let kept = stopped.map(|(key, _)| Event::Kept(key));
+    /// Returns whether there was one.
+    fn leave_waiting(&mut self) -> bool {
+        let kept = self.stop_changing_now().map(|(key, _)| Event::Kept(key));
+        let was_changing = kept.is_some();
         self.events.extend(kept);
         was_changing
     }
 
+    fn stop_changing_now(&mut self) -> Option<(String, Option<Prompt>)> {
+        // What was about to happen isn't about the text that comes now.
+        self.sends_later = false;
+        self.chooses_later = false;
+        self.desk.stop_changing()
+    }
+
     pub fn draft(&self) -> Draft {
-        self.desk.draft()
+        let draft = self.desk.draft();
+        let mut late = self.later.iter().filter_map(|later| match later {
+            Later::Restore(draft) => Some(draft.as_ref().clone()),
+            _ => None,
+        });
+        let Some(first) = late.next() else {
+            return draft;
+        };
+        // Until an input method is done, another draft can't be shown, but it must not get lost.
+        let mut desk = Desk::default();
+        for draft in [draft, first].into_iter().chain(late) {
+            desk.restore(draft);
+        }
+        desk.draft()
     }
 
     pub fn restore(&mut self, draft: Draft) {
@@ -921,7 +952,10 @@ impl<S: Shaper> Field<S> {
         match later {
             Later::Fill(mark, new) => self.desk.document_mut().fill(mark, new),
             Later::PutBack(id) => _ = self.desk.put_back(id),
-            Later::Restore(draft) => self.desk.restore(*draft),
+            Later::Restore(draft) => {
+                let again = self.desk.restore(*draft);
+                self.events.extend(again.into_iter().map(Event::Send));
+            }
             Later::DropUnreadable => {
                 if self.desk.drop_unreadable() {
                     self.notice = Some("An image couldn't be read.".into());

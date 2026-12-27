@@ -119,6 +119,15 @@ impl Chip {
         matches!(self, Self::Image(picture) if picture.is_loading())
     }
 
+    pub fn is_lost(&self) -> bool {
+        matches!(self, Self::Image(picture) if picture.is_lost())
+    }
+
+    /// Whether there's nothing yet that could be saved or sent.
+    pub fn is_missing(&self) -> bool {
+        self.to_part().is_none()
+    }
+
     /// What the chip says.
     pub fn label(&self) -> &str {
         match self {
@@ -249,6 +258,29 @@ impl Fragment {
     /// Whether an image is still missing.
     pub fn is_loading(&self) -> bool {
         self.chips.iter().any(Chip::is_loading)
+    }
+
+    /// Whether there's nothing but spaces and empty lines.
+    pub fn is_blank(&self) -> bool {
+        self.text.trim().is_empty()
+    }
+
+    /// Takes out images that can't be read. Returns whether there were any.
+    pub fn drop_unreadable(&mut self) -> bool {
+        if !self.chips.iter().any(Chip::is_lost) {
+            return false;
+        }
+        let mut chips = std::mem::take(&mut self.chips).into_iter();
+        let text = std::mem::take(&mut self.text);
+        for piece in text.split_inclusive(CHIP) {
+            self.text += piece.trim_end_matches(CHIP);
+            if piece.ends_with(CHIP)
+                && let Some(chip) = chips.next().filter(|chip| !chip.is_lost())
+            {
+                self.push(Self::from_chip(chip));
+            }
+        }
+        true
     }
 
     pub fn push(&mut self, mut more: Self) {

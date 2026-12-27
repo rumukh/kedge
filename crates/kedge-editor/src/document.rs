@@ -153,6 +153,20 @@ impl Document {
         self.selection
     }
 
+    /// Where the selection is in a saved text. Images that aren't ready are missing there.
+    pub fn saved_selection(&self) -> Selection {
+        let saved = |position: usize| {
+            let chips = self.chips.iter().take_while(|placed| placed.at < position);
+            let missing = chips.filter(|placed| placed.chip.is_missing()).count();
+            position - missing * CHIP.len_utf8()
+        };
+        let Selection { anchor, head } = self.selection;
+        Selection {
+            anchor: saved(anchor),
+            head: saved(head),
+        }
+    }
+
     /// Where the cursor is.
     pub fn head(&self) -> usize {
         self.selection.head
@@ -386,8 +400,7 @@ impl Document {
 
     /// Takes out chips of images that can't be read. Returns whether there were any.
     pub fn drop_unreadable(&mut self) -> bool {
-        let is_lost = |chip: &Chip| matches!(chip, Chip::Image(picture) if picture.is_lost());
-        let chips = self.chips.iter().filter(|placed| is_lost(&placed.chip));
+        let chips = self.chips.iter().filter(|placed| placed.chip.is_lost());
         let places: Vec<usize> = chips.map(|placed| placed.at).collect();
         if places.is_empty() {
             return false;

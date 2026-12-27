@@ -19,8 +19,7 @@ use super::{
     *,
 };
 use crate::{
-    content::{Image, Part},
-    desk::{Destination, Outgoing},
+    content::{Image, Outgoing, Part},
     layout::{Face, Shaper as _},
     suggest::{Choice, Query},
     testing::{Random, rounds},
@@ -197,7 +196,7 @@ fn keys_arrive() {
     test.keys("a shift-enter b enter");
     let sent = test.sent();
     assert_eq!(sent[0].prompt, "a\nb".into());
-    assert_eq!(sent[0].to, Destination::Session);
+    assert_eq!(sent[0].replaces, None);
 }
 
 #[test]
@@ -215,7 +214,7 @@ fn the_app_decides_when_and_how_to_send() {
     assert_eq!(test.text(), "a\n|");
     test.keys("shift-enter");
     let id = test.sent()[0].id;
-    test.update(|editor, _, cx| editor.has_failed(id, "No connection.", cx));
+    test.update(|editor, _, cx| editor.failed(id, "No connection.", cx));
     assert_eq!(test.text(), "a|");
 }
 
@@ -665,10 +664,12 @@ fn other_fonts_change_the_layout() {
 fn a_draft_keeps_everything() {
     let mut test = open("first");
     test.keys("enter s e c o n d left");
+    let sent = test.sent();
     let draft = test.update(|editor, _, _| editor.draft());
     let mut again = open("");
     again.update(|editor, _, cx| editor.restore(draft, cx));
-    assert_eq!(again.text(), "first\n\nsecon|d");
+    assert_eq!(again.text(), "secon|d");
+    assert_eq!(again.sent(), sent);
 }
 
 /// Whatever happens in whatever order, it can be drawn, and nothing panics.
@@ -760,7 +761,7 @@ fn everything_can_be_drawn_in_any_order() {
                         editor.answer(query.id, vec![suggestion("a.rs")], true, cx);
                     }),
                     Event::Send(outgoing) => {
-                        test.update(|editor, _, cx| editor.is_safe(outgoing.id, cx));
+                        test.update(|editor, _, cx| editor.arrived(outgoing.id, cx));
                     }
                     _ => {}
                 }

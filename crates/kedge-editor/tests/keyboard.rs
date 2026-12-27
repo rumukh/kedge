@@ -9,13 +9,16 @@
 #[path = "../examples/support/desktop.rs"]
 mod desktop;
 #[cfg(windows)]
-#[path = "keyboard/windows.rs"]
-mod windows;
+#[path = "keyboard/keys.rs"]
+mod keys;
+#[cfg(windows)]
+#[path = "support/window.rs"]
+mod window;
 
 #[cfg(windows)]
 fn main() {
     desktop::hide();
-    windows::test();
+    window::run(kedge_editor::init_for_tests, keys::test);
 }
 
 #[cfg(not(windows))]
