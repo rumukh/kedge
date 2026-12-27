@@ -116,7 +116,7 @@ fn killing_an_import_does_no_harm() {
     }
     assert_same(&survivor, &at_once, "");
     let unfinished = fs::read_dir(survivor.folder.path().join("unfinished"));
-    assert!(unfinished.is_ok_and(|files| files.count() == 0));
+    assert_eq!(unfinished.map_or(0, |files| files.count()), 0);
 }
 
 /// Copilot writes a bit more, but not beyond this.

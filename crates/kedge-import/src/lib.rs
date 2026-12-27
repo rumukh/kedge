@@ -8,13 +8,25 @@
 //! 1. [`Importer::new`] when it starts, and [`Importer::set_models`] when it knows them.
 //! 2. [`Importer::list`] says at once which sessions there are. Those that Kedge already has are
 //!    in the [store](kedge_store::Store) as well, with the same ID.
-//! 3. [`Importer::start`] imports all of them in the background, the newest first.
+//! 3. [`Importer::start`] imports all of them in the background, the newest first. With
+//!    [`Background::look_again`], it gets what has been added since then.
 //! 4. If the user opens one that isn't there yet, [`Importer::recent`] has its end in less than a
 //!    second. [`Importer::import`] gets the whole session before all others.
+//! 5. [`Importer::leave_out`] before the user deletes an imported session. Otherwise it comes back.
 //!
-//! An imported session is like any other. [`Source::of`] says where it comes from and what's
-//! missing in it. When the user goes on with it, the model gets what
-//! [`Adoption`](kedge_core::agent::Adoption) says.
+//! All calls block. A session that's [open](kedge_store::Store::session) can't be imported again
+//! until it's closed.
+//!
+//! An imported session is like any other, with a few additions:
+//!
+//! - [`Source::of`] says where it comes from and what's missing in it.
+//! - Its [branches](kedge_store::Reader::branches) are what its sub-agents did, and what was there
+//!   before the user went back in Copilot. [`Store::branch`](kedge_store::Store::branch) opens
+//!   them.
+//! - If a prompt was written by another agent or an automation, its `extra` has something like
+//!   `{"from": {"kind": "agent", "name": "…"}}`. The name may be `null`.
+//! - When the user goes on with it, the model gets what
+//!   [`Adoption`](kedge_core::agent::Adoption) says.
 //!
 //! # What an import does
 //!
@@ -75,6 +87,7 @@ pub struct Found {
     pub folder: PathBuf,
     pub created: Timestamp,
     pub changed: Timestamp,
+    /// In the desktop app. The import only says so, and does nothing with it.
     pub is_archived: bool,
     pub client: Client,
     /// The size of its log, in bytes.
@@ -175,7 +188,7 @@ impl Source {
     }
 }
 
-/// What was in a session, and what's missing in the copy.
+/// What was in a session with all of its sub-agents, and what's missing in the copy.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Totals {
