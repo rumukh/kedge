@@ -135,6 +135,11 @@ impl End {
             let until = until.min(Instant::now() + limits.choosing);
             let below = end.beginning.as_ref();
             end.choice = tail.find_before(below, &CHOICES, chooses_model, until)?;
+            if end.choice.is_none() {
+                // If there wasn't enough time, it's probably still as it was at the start.
+                let first = tail.first_line()?;
+                end.choice = first.filter(|first| chooses_model(&first.line));
+            }
         }
         Ok(end)
     }
@@ -223,7 +228,7 @@ fn show(task: &Task<'_>, end: &End) -> (Recent, Vec<BlobId>, Inline) {
         let _ = converter.read(line, true, &mut entries);
     }
     let ending = converter.ending(None);
-    entries.entries.extend(ending.calls);
+    entries.entries.extend(ending.loose_ends);
     entries.entries.extend(ending.end);
 
     let inline = std::mem::take(&mut entries.inline);
@@ -466,18 +471,20 @@ mod tests {
             models: &Models::default(),
             limits: Default::default(),
         };
-        let recent = |looking| {
+        let recent = |looking, choosing| {
             let limits = Limits {
                 most: FIRST,
                 reading: Duration::from_secs(60),
                 looking: Duration::from_secs(looking),
-                choosing: Duration::from_secs(60),
+                choosing: Duration::from_secs(choosing),
             };
             recent_within(&task, limits).unwrap()
         };
-        let Recent { turns, has_older } = recent(60);
+        let Recent { turns, has_older } = recent(60, 60);
+        // It's still what was chosen at the start.
+        assert_eq!(recent(60, 0).turns, turns);
         // Without enough time, there's only its end.
-        let hasty = recent(0);
+        let hasty = recent(0, 0);
 
         let go_on = &mut |_| ControlFlow::Continue(());
         task.run(0, &AtomicBool::new(true), go_on).unwrap();

@@ -624,7 +624,11 @@ impl Streak {
             CallEnd::Finished | CallEnd::NotRun if ended.is_error => self.failures += 1,
             CallEnd::Finished | CallEnd::NotRun => self.failures = 0,
             // These say nothing about the call itself.
-            CallEnd::Cancelled | CallEnd::Unknown | CallEnd::Denied | CallEnd::Skipped => {}
+            CallEnd::Cancelled
+            | CallEnd::Unknown
+            | CallEnd::Denied
+            | CallEnd::Skipped
+            | CallEnd::Unfinished => {}
         }
     }
 }

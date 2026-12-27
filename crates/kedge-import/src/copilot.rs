@@ -115,6 +115,27 @@ pub fn home() -> Option<PathBuf> {
     home.filter(|home| home.join(SESSIONS).is_dir())
 }
 
+/// A path the way most programs write it, so that the same folder always has the same name.
+///
+/// On Windows, the desktop app puts `\\?\` in front of many paths. That's only needed for very long
+/// ones, and not every program can work in such a folder. Others write the drive with a small letter.
+pub(crate) fn plain(path: &str) -> String {
+    const LONGEST: usize = 259;
+    let has_drive = |path: &str| {
+        let [letter, b':', b'\\' | b'/', ..] = path.as_bytes() else {
+            return false;
+        };
+        letter.is_ascii_alphabetic()
+    };
+    let short = path.strip_prefix(r"\\?\");
+    let short = short.filter(|short| has_drive(short) && short.len() <= LONGEST);
+    let mut plain = short.unwrap_or(path).to_owned();
+    if has_drive(&plain) {
+        plain[..1].make_ascii_uppercase();
+    }
+    plain
+}
+
 /// Where everything about this session is.
 pub(crate) fn place(home: &Path, name: &str) -> PathBuf {
     home.join(SESSIONS).join(name)
@@ -155,6 +176,7 @@ pub(crate) fn list(home: &Path, scratch: &Path) -> io::Result<(Vec<Listed>, Vec<
         App::default()
     });
     let folder = home.join(SESSIONS);
+    let chats = PathBuf::from(plain(&home.join(CHATS).to_string_lossy()));
     let mut sessions = Vec::new();
     for entry in fs::read_dir(&folder)? {
         // A session can disappear at any moment.
@@ -165,7 +187,7 @@ pub(crate) fn list(home: &Path, scratch: &Path) -> io::Result<(Vec<Listed>, Vec<
         let details = details.remove(&name).unwrap_or_default();
         let found = look_at(name, entry.path(), details, &projects, is_uncertain);
         sessions.extend(found.map(|found| Listed {
-            is_chat: found.project.is_none() && found.folder.starts_with(home.join(CHATS)),
+            is_chat: found.project.is_none() && found.folder.starts_with(&chats),
             ..found
         }));
     }
@@ -210,7 +232,7 @@ fn look_at(
     let of_app = || projects.get(&repository?.to_lowercase()).cloned();
     // Without the app, nobody says where the main checkout is.
     let of_folder = || {
-        let folder = PathBuf::from(about("git_root")?);
+        let folder = PathBuf::from(plain(about("git_root")?));
         let name = repository.and_then(|name| name.rsplit('/').next().map(str::to_owned));
         let name = name.or_else(|| Some(folder.file_name()?.to_string_lossy().into_owned()))?;
         Some(Project { folder, name })
@@ -219,7 +241,7 @@ fn look_at(
     Some(Listed {
         project: project.or_else(of_app).or_else(of_folder),
         title: title.unwrap_or_default().to_owned(),
-        folder: about("cwd").map(PathBuf::from).unwrap_or_default(),
+        folder: about("cwd").map(|it| plain(it).into()).unwrap_or_default(),
         created: details
             .created
             .or_else(|| time("created_at"))
@@ -264,4 +286,28 @@ fn has_prompt(place: &Path, stamp: Stamp) -> bool {
             .iter()
             .any(|kind| memmem::find(&log, kind.as_bytes()).is_some())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_folder_always_has_the_same_name() {
+        let long = format!(r"\\?\C:\{}", "x".repeat(300));
+        for (path, expected) in [
+            (r"\\?\C:\work\app", r"C:\work\app"),
+            (r"c:\work", r"C:\work"),
+            (r"\\?\d:\work", r"D:\work"),
+            // This one doesn't work without it.
+            (&long, &long),
+            (r"\\?\UNC\server\share", r"\\?\UNC\server\share"),
+            (r"\\server\share", r"\\server\share"),
+            ("/home/me/c:", "/home/me/c:"),
+            ("c:", "c:"),
+            ("", ""),
+        ] {
+            assert_eq!(plain(path), expected);
+        }
+    }
 }

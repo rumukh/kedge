@@ -17,7 +17,8 @@
 //! | An image | A blob |
 //!
 //! Copilot has no event for the end of a turn. It only shows in hindsight, when the next one
-//! starts. So a turn stays open here, and [`Converter::ending`] says how it would end now.
+//! starts. So a turn stays open here, and [`Converter::ending`] says how it would end now. If the
+//! agent wasn't done, nothing has failed: usually it's still at work.
 //!
 //! The order of the lines is what counts. Every event also names the one before it. That looks like
 //! a tree with thousands of branches, but it only means that something was written in between.
@@ -171,8 +172,8 @@ struct Call {
 /// they aren't true any more.
 #[derive(Debug, Default)]
 pub(crate) struct Ending {
-    /// For the calls that have no result.
-    pub calls: Vec<Entry>,
+    /// For the calls that have no result, and for the turn if it's unfinished.
+    pub loose_ends: Vec<Entry>,
     pub turn: Option<(PromptId, Timestamp)>,
     /// The end of the turn.
     pub end: Option<Entry>,
@@ -447,9 +448,15 @@ impl Talk {
             return Ending::default();
         };
         let end = turn.end(None);
+        let note = turn.unfinished(&end);
+        let is_at_work = note.is_some() && !turn.is_interrupted;
         let calls = self.calls.values().filter(|call| !call.has_ended);
+        let calls = calls.map(|call| match is_at_work {
+            true => no_result(call, turn.changed, CallEnd::Unfinished, words::RUNNING_CALL),
+            false => lost(call, turn.changed, &end),
+        });
         Ending {
-            calls: calls.map(|call| lost(call, turn.changed, &end)).collect(),
+            loose_ends: calls.chain(note).collect(),
             turn: Some((turn.id, turn.started)),
             end: Some(Entry {
                 at: turn.changed,
@@ -478,18 +485,25 @@ impl Turn {
             (None, _) if self.is_done => TurnEnd::Completed,
             // Copilot doesn't say that the user steers if the agent only waited for an answer.
             (None, Some(_)) if !self.is_interrupted => TurnEnd::Steered,
-            (None, Some(_)) => failed(words::INTERRUPTED),
-            (None, None) if self.is_interrupted => failed(words::INTERRUPTED),
-            (None, None) => failed(words::UNFINISHED),
+            (None, _) => TurnEnd::Unfinished,
         }
     }
-}
 
-fn failed(message: &str) -> TurnEnd {
-    TurnEnd::Failed(Failure {
-        kind: FailureKind::Other,
-        message: message.into(),
-    })
+    /// Says why there's no more of it, if it ends like that.
+    fn unfinished(&self, end: &TurnEnd) -> Option<Entry> {
+        let text = match self.is_interrupted {
+            true => words::INTERRUPTED,
+            false => words::STILL_WORKING,
+        };
+        (*end == TurnEnd::Unfinished).then(|| Entry {
+            at: self.changed,
+            record: Record::Noted {
+                prompt: None,
+                message: note(text),
+                why: NoteReason::Unfinished,
+            },
+        })
+    }
 }
 
 /// The end of a call that never got a result.
@@ -498,6 +512,10 @@ fn lost(call: &Call, at: Timestamp, end: &TurnEnd) -> Entry {
         TurnEnd::Stopped => (CallEnd::Cancelled, words::STOPPED_CALL),
         _ => (CallEnd::Unknown, words::LOST_CALL),
     };
+    no_result(call, at, end, text)
+}
+
+fn no_result(call: &Call, at: Timestamp, end: CallEnd, text: &str) -> Entry {
     Entry {
         at,
         record: Record::CallEnded(CallEnded {
@@ -783,6 +801,9 @@ impl<O: Output> Speaker<'_, O> {
             if !call.has_ended {
                 self.lose_call(&call, turn.changed, &end)?;
             }
+        }
+        if let Some(Entry { at, record }) = turn.unfinished(&end) {
+            self.add(at, record)?;
         }
         self.add(turn.changed, Record::TurnEnded { turn: turn.id, end })
     }

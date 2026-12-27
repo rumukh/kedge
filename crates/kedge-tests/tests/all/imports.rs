@@ -8,13 +8,14 @@ use std::{
 };
 
 use ahp_types::state::{
-    ChatInteractivity, ChatOrigin, ChatState, SessionStatus, SessionSummary, ToolCallState,
-    ToolResultContent, Turn,
+    ChatInteractivity, ChatOrigin, ChatState, ResponsePart, SessionStatus, SessionSummary,
+    ToolCallState, ToolResultContent, Turn, TurnState,
 };
 use kedge_link::{
     client::{Event, Failure},
     extension::{
-        self, ImportClient, ImportExtra, ImportReport, MessageExtra, SessionExtra, select_model,
+        self, CallEnding, CallExtra, ImportClient, ImportExtra, ImportReport, MessageExtra,
+        NoteExtra, SessionExtra, select_model,
     },
     files,
 };
@@ -38,11 +39,12 @@ pub const ONLY_WHEN_OPENED: &str = "import_in_background";
 pub fn new_log(copilot: &Copilot, rig: &Rig, number: u128) -> Log {
     let mut log = copilot.session(number);
     log.model = "scripted-large";
-    let folder = rig.project();
+    // The desktop app writes most folders like this.
+    let prefix = if cfg!(windows) { r"\\?\" } else { "" };
     let about = format!(
-        "id: {}\ncwd: {}\nclient_name: github/cli\nname: Session {number}\n",
+        "id: {}\ncwd: {prefix}{}\nclient_name: github/cli\nname: Session {number}\n",
         log.id,
-        folder.display()
+        rig.project().display()
     );
     fs::write(log.folder.join("workspace.yaml"), about).unwrap();
     log.add(
@@ -78,6 +80,13 @@ fn import_of(summary: &SessionSummary) -> ImportExtra {
     extra(summary.meta.as_ref())
         .import
         .expect("it was imported")
+}
+
+/// Whether the first list after the next start won't wait for sessions that aren't in the store.
+fn trusts_the_store(rig: &Rig) -> bool {
+    let memory = fs::read(rig.place.folder.join("host.json"));
+    let memory = memory.map(|memory| serde_json::from_slice::<Value>(&memory).unwrap());
+    memory.is_ok_and(|memory| memory["has_imported"] == true)
 }
 
 fn prompts(chat: &ChatState) -> Vec<&str> {
@@ -231,6 +240,7 @@ async fn all_sessions_are_in_the_list_before_they_are_imported() {
     assert!(!import_of(find(&logs[0])).is_coming);
     assert!(import_of(find(&logs[1])).is_coming);
     assert_eq!((list.len(), client.import(false).await.new), (5, 0));
+    assert!(!trusts_the_store(&rig));
     let report = client.import(true).await;
     assert_eq!((report.sessions, report.new, report.updated), (4, 3, 0));
     assert_eq!(report.problems, []);
@@ -510,13 +520,29 @@ async fn a_session_can_grow_while_its_imported() {
     let mut log = new_log(&copilot, &rig, 1);
     write_a_lot(&mut log);
     log.prompt("Wait");
+    log.call("wait", "powershell", json!({ "command": "sleep 1" }));
     rig.start_host();
     let mut client = rig.client().await;
     let talk = talk_of(&log);
     client.open(&talk, Some(3)).await;
     let early = client.chat(&talk).clone();
     assert!(client.is_coming(&talk));
-    assert_eq!(early.turns[2].message.text, "Wait");
+    let wait = &early.turns[2];
+    assert_eq!(wait.message.text, "Wait");
+    // Copilot is still at work on it, so nothing has failed.
+    assert_eq!(wait.state, TurnState::Cancelled);
+    assert!(!SessionStatus(early.status).contains(SessionStatus::Error));
+    let ToolCallState::Completed(call) = first_call(wait) else {
+        panic!("{wait:?}");
+    };
+    let call: CallExtra = extension::from_meta(call.meta.as_ref()).unwrap();
+    assert_eq!(call.end, Some(CallEnding::Unfinished));
+    let Some(ResponsePart::SystemNotification(note)) = wait.response_parts.last() else {
+        panic!("{wait:?}");
+    };
+    let about = extension::from_meta(note.meta.as_ref());
+    assert_eq!(about, Some(NoteExtra::Unfinished));
+    log.result("wait", "Done.");
     log.reply("I've waited.");
     log.prompt("Once more");
     log.add("session.error", json!({ "message": "No power." }));
@@ -839,11 +865,13 @@ async fn everything_is_imported_in_the_background() {
     client.open(&last, Some(1)).await;
     client.until_imported(&last).await;
     assert!(left(&client).is_some(), "the others aren't done yet");
+    assert!(!trusts_the_store(&rig));
     client
         .until("the end of the import", |it| {
             left(it).is_none().then_some(())
         })
         .await;
+    assert!(trusts_the_store(&rig));
     let list = client.list().await;
     let is_here = |log: &Log| {
         let session = talk_of(log).session;

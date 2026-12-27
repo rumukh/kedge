@@ -423,6 +423,12 @@ impl Tail {
         Ok(None)
     }
 
+    /// `None` if it's very long.
+    pub fn first_line(&self) -> io::Result<Option<Place>> {
+        let line = read_line(&self.file, 0)?;
+        Ok(line.map(|line| Place { offset: 0, line }))
+    }
+
     /// All complete lines, the newest first, with the place where each starts.
     pub fn lines(&self) -> impl Iterator<Item = (usize, &[u8])> {
         let mut end = self.text.len();

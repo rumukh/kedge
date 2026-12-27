@@ -272,7 +272,7 @@ Kedge brings over the sessions of the Copilot desktop app and CLI. It makes a co
 
 **What the user sees:**
 
-- **All sessions are in the list at once,** with the titles from the app. The list says where each one comes from, whether it's archived and which repository it's about, also if its worktree is long gone. Chats that never had a repository don't get one here either. None of them counts as unread.
+- **All sessions are in the list at once,** with the titles from the app. The list says where each one comes from, whether it's archived and which repository it's about, also if its worktree is long gone. Chats that never had a repository don't get one here either. None of them counts as unread. Until everything was imported once, the first list waits up to 3 seconds for a look at Copilot's folder. After that, it doesn't have to, and what's new arrives a moment later.
 - **They're converted in the background,** the newest first. Kedge starts with that by itself, and looks for something new when a client connects or asks. With `{ "import_in_background": false }` in `settings.json`, only sessions that somebody opens are copied. The others are still in the list.
 - **One that isn't converted yet** shows its most recent part in less than a second. Kedge reads the log backwards for that. Everything gets its ID from Copilot's IDs, so what's shown first is still the same when the whole session is there. What the user does in the meantime waits, and then happens in the same order.
 - **The user can go on with every session.** Often its model or its folder is gone. Kedge says so, and the user chooses another one.
@@ -285,7 +285,7 @@ Kedge brings over the sessions of the Copilot desktop app and CLI. It makes a co
 
 - **Never in Copilot's way.** On Windows, most programs can't replace a file while someone else has it open. So Kedge has at most one file open, for about a millisecond at a time, and Windows tells it when another program needs that file. SQLite would write next to the app's database, so it only gets to see a copy.
 - **The order in the log is what counts.** Each event names the one before it. That looks like a tree with many branches, but it only means that Copilot has written something internal in between.
-- **The end is only true for now.** Copilot may still be working when a session is imported. So the results of open calls, the end of the turn and what the agent needs to go on are taken back by the next import. Two imports, at any moment, give exactly the same file as one.
+- **The end is only true for now.** Copilot may still be working when a session is imported. Such a turn hasn't failed. It's shown as unfinished, with a note for the user and the model. The results of open calls, the end of the turn and what the agent needs to go on are taken back by the next import. Two imports, at any moment, give exactly the same file as one.
 - **A new file only gets its name when it's complete.** A file that's there changes in one transaction. So a crash leaves the old one or the new one.
 - **A session has the same ID before and after its import.** So the list, the clients and the user never have to know where it is at the moment.
 - **An open session is imported, too.** Its thread closes the file for a moment and then tells clients what's different. It never waits for the import itself, so the user can still delete the session or go away.

@@ -17,7 +17,7 @@ use kedge_core::time::Timestamp;
 use rusqlite::{Connection, OpenFlags, Row, Statement, config::DbConfig};
 use sha2::{Digest, Sha256};
 
-use crate::{Project, event::parse_time, files::read_at};
+use crate::{Project, copilot::plain, event::parse_time, files::read_at};
 
 const NAME: &str = "data.db";
 /// What isn't in the database itself yet, or shouldn't be there any more.
@@ -194,7 +194,7 @@ fn query(path: &Path) -> rusqlite::Result<App> {
             let (Some(id), Some(name), Some(folder)) = (id, name, folder) else {
                 continue;
             };
-            let folder = folder.into();
+            let folder = plain(&folder).into();
             let project = Project { folder, name };
             if let Some((owner, repository)) = owner.zip(repository) {
                 let name = format!("{owner}/{repository}").to_lowercase();

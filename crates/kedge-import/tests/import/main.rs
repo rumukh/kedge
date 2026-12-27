@@ -15,7 +15,8 @@ use std::{
 
 use kedge_core::{
     agent::{
-        Action, CallState, Delivery, Input, Item, Limits, ModelChoice, Prompt, Setup, Turn, TurnEnd,
+        Action, CallState, Delivery, Input, Item, Limits, ModelChoice, Prompt, Setup, Status, Turn,
+        TurnEnd,
     },
     id::{PromptId, SessionId},
     message::{AssistantMessage, AssistantPart, Author, Message, Part, StopReason, UserMessage},
@@ -210,8 +211,9 @@ fn everything_that_can_be_shown() {
         "  All tests pass.".into(),
         "= Completed after 5s".into(),
         "One more thing. [m-2 -]".into(),
-        format!("  > Do it | Unknown error: {unknown}"),
-        "= Failed: The agent wasn't done yet when this was imported.".into(),
+        "  > Do it | Unfinished error: This was still running in Copilot when Kedge looked.".into(),
+        "  Unfinished: Kedge: The agent was still working on this in Copilot when Kedge lo".into(),
+        "= Unfinished after 2s".into(),
     ];
     let shown = kedge.show(log.id);
     assert_eq!(shown, expected, "\n{}", shown.join("\n"));
@@ -306,6 +308,44 @@ fn everything_that_can_be_shown() {
         ..Totals::default()
     };
     assert_eq!(totals, expected);
+}
+
+/// Nothing has failed if Copilot is still at work, or if it was closed before the agent was done.
+#[test]
+fn an_unfinished_turn_isnt_a_failure() {
+    let copilot = Copilot::new();
+    let mut log = copilot.session(1);
+    log.prompt("Build it.");
+    let run = json!({ "command": "build", "description": "Build" });
+    log.call("1", "powershell", run);
+    let (kedge, id) = (Kedge::new(&copilot), log.id);
+    let import = || {
+        kedge.import(id).unwrap();
+        let status = kedge.store.read(id).unwrap().info().unwrap().status;
+        assert_eq!(status, Status::Idle);
+        kedge.show(id)[1..].to_vec()
+    };
+    let running = [
+        "  > Build | Unfinished error: This was still running in Copilot when Kedge looked.",
+        "  Unfinished: Kedge: The agent was still working on this in Copilot when Kedge lo",
+        "= Unfinished after 2s",
+    ];
+    assert_eq!(import(), running);
+
+    log.add("session.shutdown", json!({}));
+    let closed = [
+        "  > Build | Unknown error: Outcome unknown: Copilot has no result for this. It may have",
+        "  Unfinished: Kedge: Copilot was closed while the agent was working on this.",
+        "= Unfinished after 2s",
+    ];
+    assert_eq!(import(), closed);
+
+    log.add("session.resume", json!({}));
+    log.prompt("Go on.");
+    log.reply("It's built.");
+    let shown = import();
+    assert_eq!(shown[..3], closed);
+    assert_eq!(shown[4..], ["  It's built.", "= Completed after 1s"]);
 }
 
 /// All rows of all sessions and branches, except for what an import leaves for the next one in a
@@ -457,7 +497,7 @@ fn a_crash_between_the_files_does_no_harm() {
 /// for the next import when only a part of the log was there. **Never change these files.** If
 /// this fails, count up `VERSION` in `import.rs`, so that everything is imported again.
 ///
-/// When there's more to remember, add another pair:
+/// After that, or when there's more to remember, add another pair:
 ///
 /// ```sh
 /// KEDGE_WRITE_VERSION=2027-01-31 cargo test -p kedge-import --test import
@@ -488,13 +528,12 @@ fn what_earlier_versions_have_left_is_understood() {
         fs::write(folder.join(format!("{name}.json")), state).unwrap();
     }
 
-    let mut versions = 0;
+    let mut current = 0;
     for file in fs::read_dir(&folder).unwrap() {
         let file = file.unwrap().path();
         if file.extension().is_none_or(|end| end != "jsonl") {
             continue;
         }
-        versions += 1;
         println!("{}", file.display());
         let text = fs::read(&file).unwrap();
         let state = fs::read_to_string(file.with_extension("json")).unwrap();
@@ -509,8 +548,19 @@ fn what_earlier_versions_have_left_is_understood() {
         fs::write(log.file(), part).unwrap();
         let kedge = Kedge::new(&copilot);
         kedge.import(log.id).unwrap();
+        let session = left(&kedge, log.id);
+        let sql = "SELECT value FROM info WHERE key = 'import'";
+        let own: String = session.query_row(sql, [], |row| row.get(0)).unwrap();
+        let own: Value = serde_json::from_str(&own).unwrap();
+        let mut state: Value = serde_json::from_str(&state).unwrap();
+        let is_current = state["version"] == own["version"];
+        if !is_current {
+            // This version may have written more or fewer records.
+            state["last"] = own["last"].clone();
+        }
         let sql = "UPDATE info SET value = ?1 WHERE key = 'import'";
-        left(&kedge, log.id).execute(sql, [state]).unwrap();
+        session.execute(sql, [state.to_string()]).unwrap();
+        drop(session);
         fs::write(log.file(), &text).unwrap();
         let file = fs::File::options().write(true).open(log.file()).unwrap();
         file.set_modified(modified).unwrap();
@@ -520,10 +570,13 @@ fn what_earlier_versions_have_left_is_understood() {
             ControlFlow::Continue(())
         };
         kedge.importer.import(log.id, watch).unwrap();
-        assert_eq!(start, Some(part.len() as u64), "it doesn't start again");
+        // What another version of the converter has made of it is made again.
+        let expected = if is_current { part.len() as u64 } else { 0 };
+        assert_eq!(start, Some(expected));
         assert_same(&kedge, &at_once, "");
+        current += usize::from(is_current);
     }
-    assert!(versions > 0);
+    assert!(current > 0, "write down what this version leaves");
 }
 
 /// Another version may understand more of a log, or remember something else.
@@ -711,7 +764,7 @@ fn the_model_knows_what_has_happened() {
         "Kedge: What the tools of GitHub Copilot did next://- Finish the tas",
         "One more thing.",
         "Kedge: What the tools of GitHub Copilot did next://- Do it/`powersh",
-        "Kedge: Your work was interrupted here, because something went wrong",
+        "Kedge: The agent was still working on this in Copilot when Kedge lo",
         "Go on.",
     ];
     assert_eq!(history, expected, "\n{}", history.join("\n"));
@@ -1027,7 +1080,7 @@ fn a_crash_after_going_back_loses_nothing() {
         new.import(id).unwrap();
         // What was left says which version has imported it.
         let found = dump(new.folder.path()).into_iter();
-        let found = found.map(|line| line.replace("\"version\":0", "\"version\":1"));
+        let found = found.map(|line| line.replace("\"version\":0", "\"version\":2"));
         assert_same_rows(&found.collect::<Vec<_>>(), &expected, "");
     };
 
