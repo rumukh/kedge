@@ -417,9 +417,9 @@ export default extension({
         (question, title, client.end_of(&talk, &id).await)
     };
     let (asked, title, turn) = ask("Show me the news", false).await;
-    assert_eq!(asked.wants[0].title, "reach news.example");
+    assert_eq!(asked.wants[0].title, "reach `news.example`");
     assert_eq!(asked.wants[0].why, "Reads the news");
-    let means = "So it could send every file in the folders of your sessions to news.example.";
+    let means = "So it could send every file in the folders of your sessions to `news.example`.";
     let later = "Its later versions can do the same without asking again.";
     assert_eq!(asked.means, [means, later]);
     assert!(title.contains(means), "{title}");
@@ -467,7 +467,7 @@ export default extension({
     let PublishResult::Question(asked) = send(&|it| it.replaces = Some(newest)).await else {
         panic!("it wants more");
     };
-    assert_eq!(asked.wants[0].title, "reach every server of example");
+    assert_eq!(asked.wants[0].title, "reach every server of `example`");
     let approve = |it: &mut PublishExtension| it.approved = Some(asked.fingerprint.clone());
     let published = PublishResult::Published {
         extension: "news".into(),
@@ -535,7 +535,7 @@ async fn hooks_have_their_say_in_the_loop() {
         ToolCallState::PendingConfirmation(call) => call.confirmation_title.clone(),
         _ => None,
     });
-    let expected = "The extension hooks wants you to look at this: Are you sure?";
+    let expected = "The extension hooks wants you to look at this: \"Are you sure?\"";
     assert_eq!(reason.unwrap().as_text(), expected);
     client.answer(&talk, &asked, true, None).await.unwrap();
     let turn = client.end_of(&talk, &id).await;
@@ -552,7 +552,7 @@ async fn hooks_have_their_say_in_the_loop() {
     ];
     assert_eq!(said, expected);
     let results = results(&turn);
-    let denied = "Not run: the extension hooks doesn't allow it. It says: Not that one.";
+    let denied = "Not run: the extension hooks doesn't allow it. It says: \"Not that one.\"";
     assert_eq!(results[1], denied);
     let ledger = rig.ledger();
     assert_eq!(ledger.keys().collect::<Vec<_>>(), ["maybe", "yes"]);

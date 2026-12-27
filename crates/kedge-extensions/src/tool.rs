@@ -20,7 +20,7 @@ use kedge_core::{
     tool::{CallCheck, Tool, ToolContext, ToolOutcome, ToolSpec, Workplace},
 };
 use kedge_extension_messages::{
-    Author, HookName, Manifest, Outcome, Parameter, ToolSpec as ExtensionTool,
+    Author, HookName, Manifest, Outcome, Parameter, ToolSpec as ExtensionTool, in_one_line, quoted,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -344,7 +344,7 @@ impl Tool for Ext {
         let place = place(workplace);
         let wanted = self.read(arguments)?;
         let allowed = |title: &str, read_only| CallCheck {
-            title: in_one_line(title),
+            title: self::title(title),
             read_only,
             needs_approval: None,
             details: Value::Null,
@@ -374,18 +374,23 @@ impl Tool for Ext {
                     )),
                     false => Ok(None),
                 };
+                let mut reasons = Vec::new();
+                if !workplace.trusted && !tool.read_only {
+                    reasons.push(UNTRUSTED.to_owned());
+                }
                 match question {
-                    Ok(Some(question)) => asks(&title, question),
-                    Ok(None) if !workplace.trusted && !tool.read_only => {
-                        asks(&title, UNTRUSTED.into())
-                    }
-                    Ok(None) => allowed(&title, tool.read_only),
+                    Ok(Some(question)) => reasons.push(asked_by(&version.name, &question)),
+                    Ok(None) => {}
                     // Better ask than run something that nobody knows about.
-                    Err(trouble @ Trouble::Threw(_)) => asks(
-                        &title,
-                        format!("{name} couldn't say what this would do: {trouble}"),
-                    ),
+                    Err(Trouble::Threw(thrown)) => reasons.push(format!(
+                        "{name} couldn't say what this would do: {}",
+                        quoted(&thrown.message)
+                    )),
                     Err(trouble) => return Err(trouble.to_string()),
+                }
+                match reasons.is_empty() {
+                    true => allowed(&title, tool.read_only),
+                    false => asks(&title, reasons.join("\n")),
                 }
             }
             Wanted::Own(own, input) => {
@@ -459,19 +464,13 @@ impl Tool for Ext {
     }
 }
 
-/// Some characters break up a line or turn its order around, and then a call could look like
-/// another one to the person who approves it.
-fn in_one_line(text: &str) -> String {
-    let is_tricky = |char: char| {
-        char.is_control()
-            || matches!(
-                char,
-                '\u{61c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
-            )
-    };
-    let mut line = text
-        .replace(['\n', '\t'], " ")
-        .replace(is_tricky, "\u{fffd}");
+/// What a tool wants the user to know before it runs. They have to see that this isn't from Kedge.
+fn asked_by(extension: &str, question: &str) -> String {
+    format!("The extension {extension} asks: {}", quoted(question))
+}
+
+fn title(text: &str) -> String {
+    let mut line = in_one_line(text);
     if let Some((end, _)) = line.char_indices().nth(LONGEST_TITLE) {
         line.truncate(end);
         line.push_str("...");
@@ -497,7 +496,9 @@ impl Ext {
         if tool.confirms {
             let question = inner.question(name, tool_name, input.clone(), &place);
             match question.await {
-                Ok(Some(question)) if approved.is_some_and(|it| it.contains(&question)) => {
+                Ok(Some(question))
+                    if approved.is_some_and(|it| it.contains(&asked_by(name, &question))) =>
+                {
                     is_confirmed = true;
                 }
                 Ok(None) => {}
@@ -936,7 +937,7 @@ pub fn plain_title(arguments: &str) -> Option<String> {
     let (tool, _) = called_tool(&serde_json::from_str(arguments).ok()?)?;
     Some(match &*tool {
         "kedge.publish" => "Publish an extension".into(),
-        tool => in_one_line(&format!("Use {tool}")),
+        tool => title(&format!("Use {tool}")),
     })
 }
 

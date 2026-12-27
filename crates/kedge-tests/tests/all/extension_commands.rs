@@ -83,7 +83,9 @@ fn users_manage_extensions_from_the_command_line() {
     let asked = run(&["toolbox.wipe", &session]);
     assert_eq!((asked.code, &*asked.out), (3, ""));
     assert!(
-        asked.err.starts_with("This deletes everything.\n"),
+        asked
+            .err
+            .starts_with("toolbox asks: \"This deletes everything.\"\n"),
         "{asked:?}"
     );
     assert_eq!(run(&["toolbox.wipe", &session, "--yes"]).out, "Gone.\n");
@@ -104,7 +106,10 @@ fn users_manage_extensions_from_the_command_line() {
     assert!(panel(&["--click", "more"]).out.contains("1 clicks"));
     let asked = panel(&["--click", "reset"]);
     assert_eq!(asked.code, 3);
-    assert!(asked.err.starts_with("Really?\n"), "{asked:?}");
+    assert!(
+        asked.err.starts_with("toolbox asks: \"Really?\"\n"),
+        "{asked:?}"
+    );
     assert!(
         panel(&["--click", "reset", "--yes"])
             .out
@@ -177,10 +182,10 @@ export default extension({
     let question = fine(&rig, &["question", &session]);
     let expected = "  Needs your approval.
     The extension weather wants to:
-    - reach weather.example. Its author says: \"Asks for the weather\"
-    - use the secret WEATHER_KEY, which you enter, for weather.example. Its author says: \"The \
+    - reach `weather.example`. Its author says: \"Asks for the weather\"
+    - use the secret `WEATHER_KEY`, which you enter, for `weather.example`. Its author says: \"The \
 server wants one\"
-    So it could send every file in the folders of your sessions to weather.example.
+    So it could send every file in the folders of your sessions to `weather.example`.
     Its later versions can do the same without asking again.
     This is version 1 (";
     assert!(question.contains(expected), "{question}");
@@ -236,9 +241,9 @@ fn a_talk_uses_extensions() {
         "toolbox                1  on      Has one of everything.",
         "/toolbox.greet: Greet",
         "Hello, Ada!",
-        "This deletes everything. /yes goes on.\nGone.",
+        "toolbox asks: \"This deletes everything.\" /yes goes on.\nGone.",
         "1 clicks in project",
-        "Really? /yes goes on.\n--- Main (toolbox) ---\n0 clicks",
+        "toolbox asks: \"Really?\" /yes goes on.\n--- Main (toolbox) ---\n0 clicks",
         "! There's nothing to say yes to.",
         "! Nobody can shake something in a panel.",
         "> Please help",

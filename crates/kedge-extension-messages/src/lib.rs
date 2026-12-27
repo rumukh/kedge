@@ -19,6 +19,7 @@ mod listed;
 mod manifest;
 pub mod parts;
 mod question;
+mod words;
 
 pub use listed::{Author, Listed, ListedStatus, ListedVersion, PanelState, Setback};
 pub use manifest::{
@@ -26,6 +27,7 @@ pub use manifest::{
     ParameterType, SecretNeed, Theme, ToolSpec, is_name,
 };
 pub use question::{Privilege, PrivilegeKind, Question, other_reasons};
+pub use words::{in_one_line, quoted};
 
 /// No message is longer than this. That's checked before it's read, so an extension can't make the
 /// host allocate more.

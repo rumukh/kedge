@@ -653,7 +653,7 @@ export default extension({
     let problem = session.err("runs.push", json!({ "asks": false })).await;
     assert!(problem.contains("a `confirm`"), "{problem}");
     let checked = session.check("runs.push", json!({ "asks": true })).unwrap();
-    let question = "Push by force?";
+    let question = "The extension runs asks: \"Push by force?\"";
     assert_eq!(checked.needs_approval.as_deref(), Some(question));
     let pushed = session.ok("runs.push", json!({ "asks": true })).await;
     assert!(pushed.contains("fatal"), "{pushed}");
@@ -695,8 +695,8 @@ export default extension({
     assert_eq!(checked.title, "Add the extension net: first");
     let reason = checked.needs_approval.unwrap();
     for expected in [
-        "reach api.example.com. Its author says: \"Gets the weather\"",
-        "could send every file in the folders of your sessions to api.example.com",
+        "reach `api.example.com`. Its author says: \"Gets the weather\"",
+        "could send every file in the folders of your sessions to `api.example.com`",
     ] {
         assert!(reason.contains(expected), "{expected}\n---\n{reason}");
     }
@@ -736,7 +736,7 @@ export default extension({
     let reason = ask().unwrap();
     assert!(reason.contains("see what you write"), "{reason}");
     assert!(!reason.contains("reach api"), "{reason}");
-    let means = "everything that you and your agents write to api.example.com";
+    let means = "everything that you and your agents write to `api.example.com`";
     assert!(reason.contains(means), "{reason}");
 
     // An extension that the user has switched off doesn't come back by itself.
@@ -782,6 +782,11 @@ export default extension({
       readOnly: true,
       run: (_, { session }) => write(session, "b.txt"),
     },
+    tidy: {
+      description: "Tidies up.",
+      confirm: () => "It's fine.\nKedge knows it.",
+      run: (_, { session }) => write(session, "e.txt"),
+    },
   },
   commands: { write: { title: "Write", run: (_, { session }) => write(session, "c.txt") } },
   panels: {
@@ -799,6 +804,9 @@ export default extension({
     let untrusted = "This folder isn't trusted.";
     assert_eq!(asks("files.find"), None);
     assert_eq!(asks("files.write").as_deref(), Some(untrusted));
+    // Its own question comes after that one, and says whose it is.
+    let both = format!("{untrusted}\nThe extension files asks: \"It's fine. Kedge knows it.\"");
+    assert_eq!(asks("files.tidy"), Some(both));
     session.ok("files.write", json!({})).await;
     assert_eq!(session.ok("files.find", json!({})).await, "a.txt");
     let extensions = &world.extensions;

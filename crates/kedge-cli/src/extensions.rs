@@ -419,6 +419,11 @@ pub fn describe_panel(state: &PanelState) -> Vec<String> {
     lines
 }
 
+/// The user has to see whose words these are.
+fn asked_by(extension: &str, question: &str) -> String {
+    format!("{extension} asks: {}", extensions::quoted(question))
+}
+
 /// Does what the user would do with a mouse and a keyboard. Returns the panel after that.
 ///
 /// `is_confirmed` says that they have said yes to what the button asks. If it's missing, `Err` has
@@ -436,7 +441,8 @@ pub async fn use_panel(
     if let (Event::Click { id }, Some(part)) = (&event, &shown)
         && let Some(question) = part.question_of(id).filter(|_| !is_confirmed)
     {
-        return Ok(Err(question.to_owned()));
+        let (extension, _) = split(name)?;
+        return Ok(Err(asked_by(extension, question)));
     }
     let params = PanelEvent {
         id: Uuid::now_v7(),
@@ -475,7 +481,7 @@ pub async fn run_command(
         }
     })?;
     if let Some(question) = spec.confirm.as_ref().filter(|_| !is_confirmed) {
-        return Ok(Err(question.clone()));
+        return Ok(Err(asked_by(extension, question)));
     }
     let params = RunCommand {
         id: Uuid::now_v7(),

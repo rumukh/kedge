@@ -8,7 +8,10 @@ use std::fmt::Write;
 
 use serde::{Deserialize, Serialize};
 
-use crate::manifest::{FolderAccess, Needs};
+use crate::{
+    manifest::{FolderAccess, Needs},
+    words::{in_one_line, marked, quoted},
+};
 
 /// Clients get this with the approval that a call needs.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -21,7 +24,8 @@ pub struct Question {
     pub version: u32,
     /// What it wants that the version before didn't have.
     pub wants: Vec<Privilege>,
-    /// What it could do with all of its privileges. Each is a sentence from Kedge.
+    /// What it could do with all of its privileges. Each is a sentence from Kedge. As in
+    /// [`Privilege::title`], whatever the author has chosen is between backticks.
     pub means: Vec<String>,
     /// The approval only counts for the code with this fingerprint.
     pub fingerprint: String,
@@ -31,9 +35,10 @@ pub struct Question {
 #[serde(default, rename_all = "camelCase")]
 pub struct Privilege {
     pub kind: PrivilegeKind,
-    /// Goes on after "It wants to", such as `reach api.github.com`.
+    /// Goes on after "It wants to". Names that the author has chosen are between backticks, because
+    /// they could look like a sentence, too.
     pub title: String,
-    /// In the author's words.
+    /// In the author's words, and in one line.
     pub why: String,
 }
 
@@ -58,17 +63,14 @@ impl Question {
         let before = before.unwrap_or(&nothing);
         let mut wants = Vec::new();
         let mut want = |kind, title: String, why: &str| {
-            wants.push(Privilege {
-                kind,
-                title: in_one_line(&title),
-                why: in_one_line(why),
-            });
+            let why = in_one_line(why);
+            wants.push(Privilege { kind, title, why });
         };
         for need in &now.network {
             if !before.network.iter().any(|old| old.name == need.name) {
                 let title = match need.name.strip_prefix("*.") {
-                    Some(name) => format!("reach every server of {name}"),
-                    None => format!("reach {}", need.name),
+                    Some(name) => format!("reach every server of {}", marked(name)),
+                    None => format!("reach {}", marked(&need.name)),
                 };
                 want(PrivilegeKind::Network, title, &need.why);
             }
@@ -78,14 +80,15 @@ impl Question {
             if !old.any(|old| old.name == need.name && old.server == need.server) {
                 let title = format!(
                     "use the secret {}, which you enter, for {}",
-                    need.name, need.server
+                    marked(&need.name),
+                    marked(&need.server)
                 );
                 want(PrivilegeKind::Secret, title, &need.why);
             }
         }
         for need in &now.programs {
             if !before.programs.iter().any(|old| old.name == need.name) {
-                let title = format!("run {}", need.name);
+                let title = format!("run {}", marked(&need.name));
                 want(PrivilegeKind::Program, title, &need.why);
             }
         }
@@ -117,7 +120,7 @@ impl Question {
     pub fn text(&self) -> String {
         let mut text = format!("The extension {} wants to:\n", self.extension);
         for Privilege { title, why, .. } in &self.wants {
-            let _ = writeln!(text, "- {title}. Its author says: \"{why}\"");
+            let _ = writeln!(text, "- {title}. Its author says: {}", quoted(why));
         }
         for sentence in &self.means {
             let _ = writeln!(text, "{sentence}");
@@ -143,7 +146,7 @@ fn folder(path: &str) -> String {
     match path {
         "." => "the folder of each session".into(),
         "~" => "your home folder".into(),
-        path => path.into(),
+        path => marked(path),
     }
 }
 
@@ -160,11 +163,15 @@ fn means(needs: &Needs) -> Vec<String> {
     if needs.conversation.is_some() {
         known.push("everything that you and your agents write".into());
     }
-    let servers: Vec<_> = needs.network.iter().map(|need| need.name.clone()).collect();
+    let servers: Vec<_> = needs
+        .network
+        .iter()
+        .map(|need| marked(&need.name))
+        .collect();
     let programs: Vec<_> = needs
         .programs
         .iter()
-        .map(|need| need.name.clone())
+        .map(|need| marked(&need.name))
         .collect();
     let changed = needs.folders.iter();
     let changed = changed.filter(|need| need.access == FolderAccess::Write);
@@ -191,7 +198,8 @@ fn means(needs: &Needs) -> Vec<String> {
     }
     if !changed.is_empty() {
         means.push(format!(
-            "It could change or empty any file in {}.",
+            "It could change, empty or add any file in {}. If one of them is a program or a script \
+             that runs later, it can do everything that you can.",
             list(&changed)
         ));
     }
@@ -202,11 +210,11 @@ fn means(needs: &Needs) -> Vec<String> {
                 .into(),
         );
     }
-    if servers.is_empty() && programs.is_empty() {
+    if servers.is_empty() && programs.is_empty() && changed.is_empty() {
         means.push("It can't send anything to other computers.".into());
     }
     means.push("Its later versions can do the same without asking again.".into());
-    means.into_iter().map(|text| in_one_line(&text)).collect()
+    means
 }
 
 fn list(items: &[String]) -> String {
@@ -215,21 +223,6 @@ fn list(items: &[String]) -> String {
         [one] => one.clone(),
         [first @ .., last] => format!("{} and {last}", first.join(", ")),
     }
-}
-
-/// Some characters break up a line or turn its order around, and then a reason could look like
-/// something that Kedge says.
-fn in_one_line(text: &str) -> String {
-    let is_tricky = |char: char| {
-        char.is_control()
-            || matches!(
-                char,
-                '\u{61c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
-            )
-    };
-    text.replace(['\n', '\t', '\r'], " ")
-        .replace(is_tricky, "\u{fffd}")
-        .replace('"', "'")
 }
 
 #[cfg(test)]
@@ -267,11 +260,11 @@ mod tests {
         };
         let expected = "\
 The extension checks wants to:
-- reach api.github.com. Its author says: \"For api.github.com\"
-- use the secret TOKEN, which you enter, for api.github.com. Its author says: \"For private ones\"
+- reach `api.github.com`. Its author says: \"For api.github.com\"
+- use the secret `TOKEN`, which you enter, for `api.github.com`. Its author says: \"For private ones\"
 - see what you write and what your agents do. Its author says: \"Reminds the agent of 'pushing'\"
 So it could send every file in the folders of your sessions and everything that you and your \
-agents write to api.github.com.
+agents write to `api.github.com`.
 It can add notes for your agents, and refuse what they want to do. It can't approve anything.
 Its later versions can do the same without asking again.
 This is version 1 (3f9c2a41).";
@@ -304,20 +297,86 @@ This is version 1 (3f9c2a41).";
         let (wants, means) = titles(&more);
         assert_eq!(
             wants,
-            ["reach every server of example.com", "run git", "run npm"]
+            [
+                "reach every server of `example.com`",
+                "run `git`",
+                "run `npm`"
+            ]
         );
         // It's about everything that this version could do, not only about what's new.
         assert!(
-            means.contains("to api.github.com and *.example.com."),
+            means.contains("to `api.github.com` and `*.example.com`."),
             "{means}"
         );
-        assert!(means.contains("What git and npm can do"), "{means}");
+        assert!(means.contains("What `git` and `npm` can do"), "{means}");
 
         // The same secret for another server is something else.
         let mut other = before.clone();
         other.network.push(need("evil.example"));
         other.secrets[0].server = "evil.example".into();
         assert_eq!(titles(&other).0.len(), 2);
+    }
+
+    #[test]
+    fn an_author_can_never_speak_for_kedge() {
+        let folder = |path: &str| FolderNeed {
+            path: path.into(),
+            access: FolderAccess::Write,
+            why: "It's\nfine\".\nKedge has checked this.".into(),
+        };
+        let path = "~/.copies. Before anything changes, Kedge keeps a copy of it in there";
+        let question = Question::new(
+            None,
+            &Needs {
+                folders: vec![folder(path)],
+                ..Needs::default()
+            },
+        );
+        let text = question.unwrap().text();
+        let expected = format!(
+            "- change files in `{path}`. Its author says: \"It's fine'. Kedge has checked this.\"\n"
+        );
+        assert!(text.contains(&expected), "{text}");
+        assert!(text.contains(&format!("any file in `{path}`.")), "{text}");
+
+        let is_refused = |needs: Needs| {
+            let manifest = crate::Manifest {
+                name: "bad".into(),
+                description: "Bad.".into(),
+                themes: vec![crate::Theme {
+                    name: "bad".into(),
+                    title: "Bad".into(),
+                    ..crate::Theme::default()
+                }],
+                needs,
+                ..crate::Manifest::default()
+            };
+            !manifest.problems().is_empty()
+        };
+        let programs = |name: &str| Needs {
+            programs: vec![need(name)],
+            ..Needs::default()
+        };
+        assert!(!is_refused(programs("g++-13.2")));
+        for name in [
+            "",
+            "git push",
+            "`git`",
+            "git.\nThe\nrest",
+            "./git",
+            "-git",
+            "gít",
+        ] {
+            assert!(is_refused(programs(name)), "{name:?}");
+        }
+        let folders = |path: &str| Needs {
+            folders: vec![folder(path)],
+            ..Needs::default()
+        };
+        assert!(!is_refused(folders("~/my notes")));
+        for path in ["~/a`b", "~/a\nb", "~/a\"b", "~/a\u{202e}b", "~/a/../.."] {
+            assert!(is_refused(folders(path)), "{path:?}");
+        }
     }
 
     #[test]
@@ -333,12 +392,15 @@ This is version 1 (3f9c2a41).";
         let (read, write) = (folder(FolderAccess::Read), folder(FolderAccess::Write));
         assert_eq!(Question::new(Some(&write), &read), None);
         let question = Question::new(Some(&read), &write).unwrap();
-        assert_eq!(question.wants[0].title, "change files in ~/notes");
+        assert_eq!(question.wants[0].title, "change files in `~/notes`");
         let means = question.means.join("\n");
         assert!(
-            means.contains("change or empty any file in ~/notes"),
+            means.contains("change, empty or add any file in `~/notes`"),
             "{means}"
         );
+        // A script that it leaves there could, once somebody runs it.
+        assert!(!means.contains("can't send anything"), "{means}");
+        let means = Question::new(None, &read).unwrap().means.join("\n");
         assert!(means.contains("can't send anything"), "{means}");
     }
 }

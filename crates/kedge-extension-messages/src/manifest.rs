@@ -6,10 +6,13 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+use crate::words::is_tricky;
+
 /// In characters. The user reads these.
 const LONGEST_TITLE: usize = 80;
 const LONGEST_DESCRIPTION: usize = 300;
 const LONGEST_REASON: usize = 200;
+const LONGEST_FOLDER: usize = 200;
 /// Agents get this one each time they ask which tools there are.
 const LONGEST_TOOL_DESCRIPTION: usize = 2_000;
 
@@ -220,6 +223,15 @@ fn is_inner_name(name: &str) -> bool {
         && name.chars().all(is_fine)
 }
 
+/// `git`, but nothing that could look like a sentence.
+fn is_program(name: &str) -> bool {
+    let is_fine =
+        |char: char| char.is_ascii_alphanumeric() || matches!(char, '-' | '_' | '.' | '+');
+    name.starts_with(|char: char| char.is_ascii_alphanumeric())
+        && name.len() <= 60
+        && name.chars().all(is_fine)
+}
+
 /// `api.github.com`, `localhost:8080` or `*.example.com`.
 fn is_server(name: &str) -> bool {
     let name = name.strip_prefix("*.").unwrap_or(name);
@@ -369,6 +381,7 @@ impl Check {
             let is_fine =
                 |char: char| char.is_ascii_uppercase() || char.is_ascii_digit() || char == '_';
             let is_name = name.starts_with(|char: char| char.is_ascii_uppercase())
+                && name.len() <= 60
                 && name.chars().all(is_fine);
             self.that(is_name, || {
                 format!("The secret `{name}` needs a name such as `GITHUB_TOKEN`.")
@@ -379,8 +392,7 @@ impl Check {
             });
         }
         for Need { name, .. } in &needs.programs {
-            let is_name = !name.is_empty() && !name.contains(['/', '\\', ' ', ':']);
-            self.that(is_name, || {
+            self.that(is_program(name), || {
                 format!(
                     "`{name}` in `needs.programs` isn't the name of a program. Write only that, \
                      such as `git`, without a path and without arguments."
@@ -390,11 +402,15 @@ impl Check {
         for FolderNeed { path, .. } in &needs.folders {
             let is_absolute = path.starts_with('/')
                 || matches!(path.as_bytes(), [letter, b':', b'/' | b'\\', ..] if letter.is_ascii_alphabetic());
-            let is_fine = path == "."
+            let is_whole = path == "."
                 || path == "~"
                 || path.starts_with("~/")
                 || (is_absolute && path.len() > 3);
-            self.that(is_fine && !path.split(['/', '\\']).any(|part| part == ".."), || {
+            let is_fine = !path.contains(['`', '"'])
+                && !path.contains(is_tricky)
+                && path.chars().count() <= LONGEST_FOLDER
+                && !path.split(['/', '\\']).any(|part| part == "..");
+            self.that(is_whole && is_fine, || {
                 format!(
                     "`{path}` in `needs.folders` has to be `.` for the folder of the session, or a \
                      whole path such as `~/notes`."

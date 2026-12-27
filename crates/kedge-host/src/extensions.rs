@@ -629,7 +629,8 @@ pub fn guard(
     let said = host.work.block_on(hook);
     let find = |what: &'static str| {
         said.iter().filter_map(move |(extension, said)| {
-            let text = shorten(said.get(what)?.as_str()?);
+            // The next line would look like something that Kedge says.
+            let text = link::quoted(said.get(what)?.as_str()?);
             Some((extension, text))
         })
     };
