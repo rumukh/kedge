@@ -8,7 +8,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value};
 
 use super::{Body, Detail, LONGEST_REASON, Section, Status};
-use crate::{diff, rich::Rich, safe};
+use crate::{diff, rich::Rich, safe, sentence};
 
 /// The host adds this to the call as `question`, and it stays there after the answer.
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -84,45 +84,54 @@ impl Privileges {
     /// Why else the user is asked. The host says all reasons in one text, and for clients that don't
     /// know privileges, that has everything about them, too.
     pub fn other_reasons(&self, asked: &str) -> String {
-        // In that text, a quote has apostrophes instead of quotation marks.
-        let plain = |line: &str| line.trim_end().replace('"', "'");
         let mut known = HashSet::from([
             format!("The extension {} wants to:", self.extension),
             "What's different from the version before:".to_owned(),
             format!("This is version {} ({}).", self.version, self.fingerprint),
         ]);
         let wants = self.wants.iter();
-        known.extend(wants.map(|want| {
-            let line = format!("- {}. Its author says: \"{}\"", want.title, want.why);
-            plain(&line)
-        }));
-        let changes = self.changes.iter();
-        known.extend(changes.map(|change| plain(&format!("- {change}."))));
-        known.extend(self.means.iter().map(|sentence| plain(sentence)));
+        known.extend(
+            wants.map(|Want { title, why, .. }| {
+                format!("- {title}. Its author says: {}", quoted(why))
+            }),
+        );
+        known.extend(self.changes.iter().map(|change| format!("- {change}.")));
+        known.extend(self.means.iter().cloned());
         let lines = asked.lines().map(str::trim_end);
-        let others = lines.filter(|line| !line.is_empty() && !known.contains(&plain(line)));
+        let others = lines.filter(|line| !line.is_empty() && !known.contains(*line));
         others.collect::<Vec<_>>().join("\n")
     }
 
     /// What the author has chosen in there, such as names, which could look like others.
     pub fn texts(&self) -> impl Iterator<Item = &str> {
         let titles = self.wants.iter().map(|want| &want.title);
-        let texts = titles.chain(&self.changes).chain(&self.diff);
-        texts.map(String::as_str)
+        titles.chain(&self.changes).map(String::as_str)
+    }
+
+    /// The code of this version, as far as it's known: what's new in it, and the lines around that.
+    pub fn code(&self) -> String {
+        let lines = self.diff.iter().flat_map(|diff| diff::lines(diff));
+        // If one goes on after a lone carriage return, nobody knows what the rest is.
+        let is_gone = |line: &&str| line.starts_with('-') && !line.trim_end().contains('\r');
+        let lines = lines.filter(|line| !is_gone(line));
+        lines.collect::<Vec<_>>().join("\n")
     }
 
     /// `shows_code` says whether the user wants to see what's different in its code.
     pub(super) fn show(&self, status: Status, shows_code: bool, body: &mut Body) {
         let own = Section::Privileges;
         // The author has chosen the names in there, so they're between backticks.
-        let text = |text: &str| Rich::sentence(&safe::code_line(&safe::ends(text, LONGEST_REASON)));
+        let text = |text: &str| {
+            let text = sentence::with_clear_quotes(&safe::ends(text, LONGEST_REASON));
+            Rich::sentence(&safe::code_line(&text))
+        };
         // Who says it, for the first one.
         let mut author = "Its author says: ";
         let mut quote = |words: &str| {
-            let words = safe::line(&safe::ends(words, LONGEST_REASON));
+            let words = sentence::quote(&safe::ends(words, LONGEST_REASON));
             (!words.is_empty()).then(|| {
                 let who = std::mem::take(&mut author);
-                let words = without_quotation_marks(&words);
+
                 Detail::Quote(Rich::title(&format!("{who}“{words}”")))
             })
         };
@@ -153,8 +162,12 @@ impl Privileges {
         for change in &self.changes {
             body.add(own, Detail::Change(text(change)));
         }
-        if let Some(diff) = self.diff.as_ref().filter(|diff| !diff.is_empty()) {
-            show_code(diff, status, shows_code, body);
+        match &self.diff {
+            Some(diff) if !diff.is_empty() => show_code(diff, status, shows_code, body),
+            None if !self.changes.is_empty() => {
+                body.add(own, Detail::Means(text(CODE_IS_TOO_LONG)))
+            }
+            _ => {}
         }
         let means = self.means.iter().filter(|text| !text.trim().is_empty());
         for sentence in means {
@@ -169,6 +182,15 @@ impl Privileges {
     }
 }
 
+/// The host leaves it out then.
+const CODE_IS_TOO_LONG: &str = "What's different in its code is too long to show it here, and \
+                                Kedge hasn't checked it for characters that hide something.";
+
+/// The words of an author, as the host writes them in its text.
+fn quoted(words: &str) -> String {
+    format!("\"{}\"", safe::short(words.trim(), 1_000).replace('"', "'"))
+}
+
 /// Most people can't read code, so only those who want to see it do.
 fn show_code(diff: &str, status: Status, is_open: bool, body: &mut Body) {
     let text = match is_open {
@@ -181,35 +203,4 @@ fn show_code(diff: &str, status: Status, is_open: bool, body: &mut Body) {
         let language = (status != Status::Asks).then_some(Language::TypeScript);
         body.add_diff(Section::Code, diff::read(diff, language));
     }
-}
-/// With some of them in there, it would look as if the quote around it ended early. An apostrophe
-/// can stay, but two of them look like a quotation mark.
-fn without_quotation_marks(text: &str) -> String {
-    let mut plain = String::with_capacity(text.len());
-    let mut was_mark = false;
-    for char in text.chars() {
-        let is_apostrophe = matches!(
-            char,
-            '\'' | '`' | '´' | '\u{2018}'..='\u{201B}' | '′' | '＇'
-        );
-        let is_mark = is_apostrophe || is_quotation_mark(char);
-        if !is_mark {
-            plain.push(char);
-        } else if !was_mark {
-            plain.push(if is_apostrophe { char } else { '\'' });
-        }
-        was_mark = is_mark;
-    }
-    plain
-}
-
-fn is_quotation_mark(char: char) -> bool {
-    matches!(char,
-        '"' | '«' | '»' | '‹' | '›' | '＂'
-        | '\u{201C}'..='\u{201F}'
-        | '\u{2033}'..='\u{2037}'
-        | '\u{275B}'..='\u{275E}'
-        | '\u{276E}'..='\u{276F}'
-        | '\u{300C}'..='\u{300F}'
-        | '\u{301D}'..='\u{301F}')
 }

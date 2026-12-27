@@ -51,8 +51,9 @@ fn content(item: ClipboardItem) -> Content {
     text.or(blank.map(Content::Text)).unwrap_or_default()
 }
 
-/// If the user holds a key down, it repeats after this time at the latest.
-const FIRST_REPETITION: Duration = Duration::from_secs(2);
+/// If a key is held down, it repeats after this time at the latest. On a Mac, people can choose up to
+/// 1.8 seconds.
+pub const FIRST_REPETITION: Duration = Duration::from_secs(2);
 
 thread_local! {
     /// Enter or Escape, if that was the last key, and when it was pressed.

@@ -114,6 +114,10 @@ impl Handle {
     }
 }
 
+/// If a key is held down, it repeats after this time at the latest. People can choose up to a
+/// second.
+pub const FIRST_REPETITION: Duration = Duration::from_millis(1_200);
+
 /// Windows can be asked at any time.
 pub fn listen(_: &mut App) {}
 

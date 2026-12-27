@@ -14,11 +14,12 @@ use crate::{
     diff,
     link::Target,
     rich::Rich,
-    safe, words,
+    safe, sentence, words,
 };
 
 mod input;
 mod privileges;
+mod tricks;
 
 use input::Arguments;
 pub use privileges::Privilege;
@@ -246,7 +247,8 @@ impl Call {
             Some(privileges) => privileges.other_reasons(reason.as_text()),
             None => reason.as_text().trim().to_owned(),
         };
-        safe::text(&safe::ends(&reason, LONGEST_REASON)).into_owned()
+        let reason = sentence::with_clear_quotes(&safe::ends(&reason, LONGEST_REASON));
+        safe::text(&reason).into_owned()
     }
 
     fn find_title(&self) -> String {
@@ -427,37 +429,17 @@ impl Call {
         }
         self.show_input(&arguments, None, None, &mut body);
 
-        let mut warn = |warning: &str| {
-            body.add(Section::Rest, Detail::Problem(Rich::sentence(warning)));
-        };
         let mut texts = arguments.texts();
         texts.extend(self.privileges.iter().flat_map(Privileges::texts));
         let command = arguments.text("command");
         let command = command.filter(|_| self.tool == Tool::Command);
-        let has_hidden = texts.iter().any(|text| safe::has_hidden(text));
-        if has_hidden || command.is_some_and(|command| command.contains('\r')) {
-            warn(
-                "Some of this has characters that are usually invisible. They're shown as marks \
-                 such as `[U+200B]` or `␍`.",
-            );
+        let mut warnings = tricks::find(&texts, command, "this");
+        if let Some(privileges) = &self.privileges {
+            // Nobody sees that as long as it's closed.
+            warnings.extend(tricks::find(&[&privileges.code()], None, "its code"));
         }
-        if command.is_some_and(safe::has_signs) {
-            warn(
-                "Some quotation marks or dashes in this are special ones, and shown as marks such \
-                 as `[U+2019]`. PowerShell takes them for `'`, `\"` or `-`.",
-            );
-        }
-        if let Some(word) = texts.iter().find_map(|text| safe::look_alike(text)) {
-            warn(&format!(
-                "This isn't what it looks like, because some of its letters are from another \
-                 alphabet: `{word}`"
-            ));
-        }
-        if texts.iter().any(|text| safe::has_right_to_left(text)) {
-            warn(
-                "Some of this is written from right to left, so it may be shown in another order \
-                 than it has.",
-            );
+        for warning in warnings {
+            body.add(Section::Rest, Detail::Problem(Rich::sentence(&warning)));
         }
         let known = match arguments {
             Arguments::Named(_) | Arguments::Raw(_) => Known::All,

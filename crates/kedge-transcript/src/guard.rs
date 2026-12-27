@@ -191,11 +191,12 @@ pub struct Presses {
 }
 
 /// If a key is held down, the first repetition comes after this time at the latest. In Windows,
-/// people can choose up to a second.
-const FIRST_REPETITION: Duration = Duration::from_millis(1_200);
+/// people can choose up to a second, and on a Mac up to 1.8.
+const FIRST_REPETITION: Duration = Duration::from_millis(if cfg!(windows) { 1_200 } else { 2_000 });
 
-/// The same for each one after that.
-const NEXT_REPETITION: Duration = Duration::from_millis(500);
+/// The same for each one after that. On a Mac, the two slowest settings take longer. But with a
+/// larger limit, somebody who presses the key once per second would never get through.
+const NEXT_REPETITION: Duration = Duration::from_millis(if cfg!(windows) { 500 } else { 1_000 });
 
 impl Presses {
     /// The key has done something. Returns whether somebody has pressed it for that.
@@ -368,13 +369,19 @@ mod tests {
             times.iter().filter(is_new).copied().collect()
         };
         assert_eq!(new(&[0, 250, 283, 316, 349]), [0]);
-        assert_eq!(new(&[0, 1_000, 1_400, 1_800, 2_200]), [0]);
+        // The slowest that somebody can choose.
+        let (first, next) = if cfg!(windows) {
+            (1_000, 400)
+        } else {
+            (1_800, 900)
+        };
+        assert_eq!(new(&[0, first, first + next, first + 2 * next]), [0]);
+        let later = first + 2_100;
         assert_eq!(
-            new(&[0, 1_000, 1_033, 1_066, 1_700, 3_000]),
-            [0, 1_700, 3_000]
+            new(&[0, first, first + 33, first + 66, later, later + 2_100]),
+            [0, later, later + 2_100]
         );
         // Nobody can say whether the second one is a repetition, but the third one isn't.
-        assert_eq!(new(&[0, 700, 1_400]), [0, 1_400]);
-        assert_eq!(new(&[0, 1_500, 3_000]), [0, 1_500, 3_000]);
+        assert_eq!(new(&[0, 700, 2_800]), [0, 2_800]);
     }
 }

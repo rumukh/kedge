@@ -517,7 +517,8 @@ pub fn question_text(question: &Value) -> String {
         text(&question["extension"])
     )];
     for want in question["wants"].as_array().unwrap() {
-        let (title, why) = (text(&want["title"]), text(&want["why"]).replace('"', "'"));
+        let (title, why) = (text(&want["title"]), text(&want["why"]));
+        let why = why.trim().replace('"', "'");
         lines.push(format!("- {title}. Its author says: \"{why}\""));
     }
     if let Some(changes) = question["changes"].as_array() {

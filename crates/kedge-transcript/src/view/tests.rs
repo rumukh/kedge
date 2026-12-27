@@ -574,19 +574,19 @@ fn the_app_can_answer_for_the_user(cx: &mut TestAppContext) {
         ask(chat);
     });
     assert_eq!(user.answer(true), []);
-    user.wait(2000);
+    user.wait(3000);
     // Nobody can see the question.
     user.around(|frame| frame.is_hidden = true);
-    user.wait(2000);
+    user.wait(3000);
     assert_eq!(user.answer(true), []);
     user.around(|frame| (frame.is_hidden, frame.is_covered) = (false, true));
-    user.wait(2000);
+    user.wait(3000);
     assert_eq!(user.answer(true), []);
     user.around(|frame| frame.is_covered = false);
-    user.wait(2000);
+    user.wait(3000);
     let wants = user.answer(true);
     assert!(matches!(&wants[..], [Want::Approve { .. }]), "{wants:?}");
-    user.wait(2000);
+    user.wait(3000);
     assert_eq!(user.answer(true), []);
 }
 
@@ -608,13 +608,13 @@ fn a_key_only_answers_the_marked_question(cx: &mut TestAppContext) {
         user.wait(pause);
         assert_eq!(user.answer(false), []);
     }
-    user.wait(2000);
+    user.wait(3000);
     let wants = user.answer(false);
     let [want @ Want::Deny { call, .. }] = &wants[..] else {
         panic!("{wants:?}");
     };
     // The host takes its time. Whoever presses again doesn't mean the other question.
-    user.wait(2000);
+    user.wait(3000);
     assert_eq!(user.answer(true), []);
     // It got lost, so the first one is open again, but not for the first moment.
     user.update(|transcript, cx| transcript.failed(want, "Lost".into(), cx));
@@ -622,12 +622,12 @@ fn a_key_only_answers_the_marked_question(cx: &mut TestAppContext) {
     assert_eq!(user.answer(true), []);
     // Somebody else has answered it. Now it's clear which one is left, but was that one meant?
     user.change(|chat| chat.answer(call, true));
-    user.wait(2000);
+    user.wait(3000);
     assert_eq!(user.answer(true), []);
     let second = user.key_of_question(0);
     assert_ne!(second, first);
     assert_eq!(user.current(), Some((second, Spot::Approve)));
-    user.wait(2000);
+    user.wait(3000);
     let wants = user.answer(true);
     assert!(matches!(&wants[..], [Want::Approve { .. }]), "{wants:?}");
 }

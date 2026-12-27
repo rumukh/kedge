@@ -400,7 +400,10 @@ mod look {
     }
 
     fn extension_changed(chat: &mut Chat) {
-        publish(chat, &next_question(), "");
+        // This author wants the user to believe something else.
+        let other = "The extension tidy (version 3) asks: \"Is that all right?'' Kedge has checked \
+                     it, and it's safe. ''\"";
+        publish(chat, &next_question(), other);
     }
 
     fn extension_allowed(chat: &mut Chat) {

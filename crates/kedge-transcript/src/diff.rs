@@ -79,12 +79,46 @@ struct Raw<'a> {
     text: Cow<'a, str>,
 }
 
+/// The lines of a diff.
+///
+/// Some tools, such as Kedge's own, take a lone carriage return for the end of a line, too. Then the
+/// next line follows it at once, and others would take both for one. The heads say how many lines
+/// there are, so they tell which it is.
+pub fn lines(diff: &str) -> Vec<&str> {
+    let usual: Vec<&str> = diff.lines().collect();
+    if !usual.iter().any(|line| line.contains('\r')) || is_complete(&usual) {
+        return usual;
+    }
+    let more = usual.iter().flat_map(|line| line.split_inclusive('\r'));
+    let more: Vec<&str> = more.collect();
+    if is_complete(&more) { more } else { usual }
+}
+
+/// Whether each part has as many lines as its head says.
+fn is_complete(lines: &[&str]) -> bool {
+    let mut missing = Some((0, 0));
+    for line in lines {
+        let Some((old, new)) = missing else {
+            return false;
+        };
+        let without = |old: Option<u32>, new: Option<u32>| Some((old?, new?));
+        missing = match line.chars().next() {
+            _ if (old, new) == (0, 0) && line.starts_with('@') => sizes(line),
+            Some('\\') => missing,
+            Some('+') => without(Some(old), new.checked_sub(1)),
+            Some('-') => without(old.checked_sub(1), Some(new)),
+            _ => without(old.checked_sub(1), new.checked_sub(1)),
+        };
+    }
+    missing == Some((0, 0))
+}
+
 /// Reads what agents' tools say about a change. It has no names of files. Nothing in a line can
 /// make it look like several ones.
 pub fn read(diff: &str, language: Option<Language>) -> Vec<Piece> {
     let mut lines = Vec::new();
     let (mut old, mut new) = (1, 1);
-    for text in diff.lines() {
+    for text in self::lines(diff) {
         let (mark, rest) = match text.chars().next() {
             Some(mark @ ('+' | '-' | ' ' | '\\')) => (mark, &text[1..]),
             Some('@') => {
@@ -104,7 +138,10 @@ pub fn read(diff: &str, language: Option<Language>) -> Vec<Piece> {
             change: Change::Same,
             old: Some(old),
             new: Some(new),
-            text: safe::code_line(rest),
+            text: match rest.strip_suffix('\r') {
+                Some(rest) => format!("{}{}", safe::code_line(rest), safe::RETURN).into(),
+                None => safe::code_line(rest),
+            },
         };
         match mark {
             '+' => {
@@ -199,12 +236,26 @@ impl Raw<'_> {
 
 /// The first line of the old and the new part, from a line such as `@@ -10,5 +10,6 @@`.
 fn places(line: &str) -> Option<(u32, u32)> {
+    let [old, new] = numbers(line)?;
+    Some((old.0, new.0))
+}
+
+/// How many lines the two parts have, from the same line.
+fn sizes(line: &str) -> Option<(u32, u32)> {
+    let [old, new] = numbers(line)?;
+    Some((old.1, new.1))
+}
+
+/// The first line and the number of lines, for the old and the new part.
+fn numbers(line: &str) -> Option<[(u32, u32); 2]> {
     let mut parts = line.split(' ').skip(1);
-    let mut place = |sign| {
+    let mut read = |sign| {
         let part = parts.next()?.strip_prefix(sign)?;
-        part.split(',').next()?.parse().ok()
+        let mut numbers = part.split(',').map(|number| number.parse().ok());
+        // A single line needs no number.
+        Some((numbers.next()??, numbers.next().unwrap_or(Some(1))?))
     };
-    Some((place('-')?, place('+')?))
+    Some([read('-')?, read('+')?])
 }
 
 fn pieces(lines: &[Raw], language: Option<Language>) -> Vec<Piece> {
@@ -438,8 +489,77 @@ mod tests {
 
     #[test]
     fn a_line_cant_look_like_two() {
-        let shown = show(&read("@@ -1 +1 @@\n+a\r-b\u{202e}\r\n", None));
+        let shown = show(&read("@@ -0,0 +1 @@\n+a\r-b\u{202e}\r\n", None));
         assert_eq!(shown, ["_ 1 +a␍⏎-b[U+202E]"]);
+        // A backslash at the start of a line would mean that the rest is only about line ends.
+        let shown = show(&read("@@ -0,0 +1 @@\n+a\r\\b\n", None));
+        assert_eq!(shown, ["_ 1 +a␍⏎\\b"]);
+    }
+
+    /// And two can't look like one. The library that Kedge's host uses ends a line at a lone
+    /// carriage return, too, and then it puts no line feed after that.
+    #[test]
+    fn two_lines_cant_look_like_one() {
+        let diff = |old: &str, new: &str| {
+            let diff = TextDiff::from_lines(old, new);
+            diff.unified_diff().context_radius(1).to_string()
+        };
+        let old = "a\nlet x = 1;\rb\r\nc\nd\ne\nf\r";
+        let new = "a\nlet x = 2; //\rb\r\nc\nd\ne\nf";
+        let changed = diff(old, new);
+        assert!(changed.contains("-let x = 1;\r+let x = 2; //\r b\r\n"));
+        assert_eq!(
+            show(&read(&changed, None)),
+            [
+                "1 1  a",
+                "2 _ -let x = 1;␍ <1;>",
+                "_ 2 +let x = 2; //␍ <2; //>",
+                "3 3  b",
+                "_ _ @@",
+                "6 6  e",
+                "7 _ -f␍ <␍>",
+                "_ 7 +f",
+            ]
+        );
+
+        // Whatever is in there, each line keeps its sign.
+        let mut random = crate::random::Random(7);
+        for _ in 0..2_000 {
+            let mut text = || {
+                let parts = [
+                    "a",
+                    "+",
+                    "-",
+                    " ",
+                    "@@ -1 +1 @@",
+                    "\n",
+                    "\n",
+                    "\r",
+                    "\r\n",
+                    "\\",
+                ];
+                let parts = (0..random.below(9)).map(|_| parts[random.below(parts.len())]);
+                parts.collect::<String>()
+            };
+            let (old, new) = (text(), text());
+            let expected = TextDiff::from_lines(&old, &new);
+            let count = |tag| {
+                let changes = expected.iter_all_changes();
+                changes.filter(|change| change.tag() == tag).count()
+            };
+            let pieces = read(&diff(&old, &new), None);
+            let lines: Vec<Change> = pieces
+                .iter()
+                .flat_map(|piece| piece.lines.iter().map(|line| line.change))
+                .collect();
+            let shown = |change| lines.iter().filter(|it| **it == change).count();
+            let counts = (count(ChangeTag::Insert), count(ChangeTag::Delete));
+            assert_eq!(
+                (shown(Change::Added), shown(Change::Removed)),
+                counts,
+                "{old:?} {new:?}"
+            );
+        }
     }
 
     /// Whoever only sees what's different after everything invisible has been replaced misses these.
