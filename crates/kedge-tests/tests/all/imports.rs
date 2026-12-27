@@ -152,7 +152,7 @@ async fn all_sessions_are_in_the_list_before_they_are_imported() {
     let copilot = Copilot::new();
     let rig = Rig::with_copilot(copilot.home());
     rig.set(&json!({ ONLY_WHEN_OPENED: false }));
-    let mut logs = [1, 2, 3].map(|number| new_log(&copilot, &rig, number));
+    let mut logs = [1, 2, 3, 4].map(|number| new_log(&copilot, &rig, number));
     logs.iter_mut().for_each(|log| log.prompt("Hi"));
     let app = copilot.database();
     let sql = format!(
@@ -165,22 +165,38 @@ async fn all_sessions_are_in_the_list_before_they_are_imported() {
         "client_name: github/autopilot",
     )
     .unwrap();
+    let chat = copilot.home().join("chats/2026-01-01/a-chat");
+    fs::write(
+        logs[3].folder.join("workspace.yaml"),
+        format!("cwd: {}\nname: A chat", chat.display()),
+    )
+    .unwrap();
     rig.start_host();
     let mut client = rig.client().await;
     let own = client.new_session(&rig).await;
 
     let list = client.list().await;
     let find = |talk: &Talk| list.iter().find(|it| it.resource == talk.session).unwrap();
-    assert_eq!(list.len(), 4);
-    let [first, second, third] = logs.each_ref().map(|log| find(&talk_of(log)));
+    assert_eq!(list.len(), 5);
+    let [first, second, third, fourth] = logs.each_ref().map(|log| find(&talk_of(log)));
     assert_eq!(
-        [first, second, third].map(|it| it.title.as_str()),
-        ["Session 1", "From the app", "Session from Copilot"]
+        [first, second, third, fourth].map(|it| it.title.as_str()),
+        [
+            "Session 1",
+            "From the app",
+            "Session from Copilot",
+            "A chat"
+        ]
     );
     let folder = files::uri(&rig.project());
     assert_eq!(first.working_directories, Some(vec![folder.clone()]));
     assert_eq!(first.project.as_ref().unwrap().uri, folder);
     assert_eq!(third.working_directories, None);
+    // Each of these has a folder of its own, which doesn't say what it's about.
+    let is_chat = |it: &SessionSummary| {
+        it.project.is_none() && it.working_directories == Some(vec![files::uri(&chat)])
+    };
+    assert!(is_chat(fourth), "{fourth:?}");
     let has = |it: &SessionSummary, bit| SessionStatus(it.status).contains(bit);
     let is_archived = |it| has(it, SessionStatus::IsArchived);
     assert_eq!(
@@ -203,7 +219,7 @@ async fn all_sessions_are_in_the_list_before_they_are_imported() {
     assert_eq!(import_of(third), expected(ImportClient::Desktop));
     assert_eq!(extra(find(&own).meta.as_ref()).import, None);
     let root = client.mirror.root.as_ref().unwrap();
-    assert_eq!(root.active_sessions, Some(4));
+    assert_eq!(root.active_sessions, Some(5));
 
     // Only the one that somebody opens gets into Kedge.
     client.open_all(&talk_of(&logs[0])).await;
@@ -214,16 +230,20 @@ async fn all_sessions_are_in_the_list_before_they_are_imported() {
     };
     assert!(!import_of(find(&logs[0])).is_coming);
     assert!(import_of(find(&logs[1])).is_coming);
-    assert_eq!((list.len(), client.import(false).await.new), (4, 0));
+    assert_eq!((list.len(), client.import(false).await.new), (5, 0));
     let report = client.import(true).await;
-    assert_eq!((report.sessions, report.new, report.updated), (3, 2, 0));
+    assert_eq!((report.sessions, report.new, report.updated), (4, 3, 0));
     assert_eq!(report.problems, []);
     let list = client.list().await;
     let coming = list.iter().filter(|it| {
         let import = extra(it.meta.as_ref()).import;
         import.is_some_and(|import| import.is_coming)
     });
-    assert_eq!((list.len(), coming.count()), (4, 0));
+    assert_eq!((list.len(), coming.count()), (5, 0));
+    let chat = list
+        .iter()
+        .find(|it| it.resource == talk_of(&logs[3]).session);
+    assert!(is_chat(chat.unwrap()));
     let last = list
         .iter()
         .find(|it| it.resource == talk_of(&logs[2]).session);

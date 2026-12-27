@@ -457,6 +457,7 @@ mod tests {
             stamp: Stamp::default(),
             copy_of: None,
             project: None,
+            is_chat: false,
             is_uncertain: false,
         };
         let task = Task {

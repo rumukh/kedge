@@ -121,6 +121,9 @@ pub fn project_of(folder: &Path) -> Project {
 fn project(info: &SessionInfo, marks: &Marks, source: Option<&Source>) -> Option<ProjectInfo> {
     let imported = || source.and_then(|source| source.project.clone());
     let project = marks.project.clone().or_else(imported);
+    if project.is_none() && source.is_some_and(|source| source.is_chat) {
+        return None;
+    }
     let project = project.unwrap_or_else(|| project_of(&info.folder));
     // Nobody may know where another program has worked.
     let is_known = !project.folder.as_os_str().is_empty();
@@ -233,6 +236,7 @@ pub fn found(found: &Found, problem: Option<String>) -> SessionSummary {
         project: found.project.clone(),
         ..Marks::default()
     };
+    let listed = summary(&info, &marks, None, None);
     SessionSummary {
         meta: extension::to_meta(&SessionExtra {
             import: Some(ImportExtra {
@@ -245,7 +249,8 @@ pub fn found(found: &Found, problem: Option<String>) -> SessionSummary {
             ..SessionExtra::default()
         }),
         chats: None,
-        ..summary(&info, &marks, None, None)
+        project: listed.project.filter(|_| !found.is_chat),
+        ..listed
     }
 }
 

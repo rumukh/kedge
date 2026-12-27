@@ -21,6 +21,8 @@ use crate::{
 };
 
 const SESSIONS: &str = "session-state";
+/// Sessions that don't belong to a project have their folders in here.
+const CHATS: &str = "chats";
 const LOG: &str = "events.jsonl";
 
 /// Whoever has only just started a session may not have said anything yet. Logs up to this size
@@ -59,6 +61,7 @@ pub(crate) struct Listed {
     /// The session that this one started as a copy of.
     pub copy_of: Option<String>,
     pub project: Option<Project>,
+    pub is_chat: bool,
     /// Something couldn't be read this time, so the title and the folder may be wrong.
     pub is_uncertain: bool,
 }
@@ -78,6 +81,7 @@ impl Listed {
             stamp: Stamp::default(),
             copy_of: source.copy_of,
             project: source.project,
+            is_chat: source.is_chat,
             is_uncertain: source.is_uncertain,
         }
     }
@@ -160,7 +164,10 @@ pub(crate) fn list(home: &Path, scratch: &Path) -> io::Result<(Vec<Listed>, Vec<
         };
         let details = details.remove(&name).unwrap_or_default();
         let found = look_at(name, entry.path(), details, &projects, is_uncertain);
-        sessions.extend(found);
+        sessions.extend(found.map(|found| Listed {
+            is_chat: found.project.is_none() && found.folder.starts_with(home.join(CHATS)),
+            ..found
+        }));
     }
     if !is_uncertain {
         let count = sessions
@@ -228,6 +235,7 @@ fn look_at(
         },
         stamp,
         copy_of: details.copy_of,
+        is_chat: false,
         is_uncertain,
         name,
         place,
