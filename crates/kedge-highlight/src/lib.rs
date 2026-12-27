@@ -110,6 +110,13 @@ pub struct State {
     guest: Option<(Language, Place)>,
 }
 
+impl State {
+    /// Whether the next line is in a block of code in Markdown.
+    pub fn is_in_block(&self) -> bool {
+        matches!(self.place.inside, Inside::Fence { .. })
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 struct Place {
     inside: Inside,
