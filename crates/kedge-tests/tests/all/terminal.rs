@@ -150,6 +150,8 @@ impl Terminal {
 impl Drop for Terminal {
     fn drop(&mut self) {
         let _ = self.child.kill();
+        // Until then, Windows doesn't let anyone delete the folder that it's in.
+        let _ = self.child.wait();
     }
 }
 
