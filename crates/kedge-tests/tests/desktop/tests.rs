@@ -208,6 +208,12 @@ fn program() {
         window = windows::of(app.id());
         window.is_some()
     });
+    // A second one only shows the window of the first.
+    let second = Command::new(env!("CARGO_BIN_EXE_kedge-test-desktop"))
+        .status()
+        .unwrap();
+    assert!(second.success(), "{second}");
+    assert_eq!(app.try_wait().unwrap(), None, "the first one has ended");
     windows::close(window.unwrap());
     let end = app.wait().unwrap();
     assert!(end.success(), "{end}");
@@ -215,6 +221,7 @@ fn program() {
     assert!(state.contains("width"), "{state}");
     let log = std::fs::read_to_string(data().join("logs/desktop.log")).unwrap();
     assert!(!log.contains("ERROR") && !log.contains("WARN"), "{log}");
+    assert!(log.contains("the app was started again"), "{log}");
 }
 
 async fn a_whole_task(app: &mut Driver) {

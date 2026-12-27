@@ -111,6 +111,10 @@ impl Engine {
         Ok(Self { runtime })
     }
 
+    pub fn spawn(&self, work: impl Future<Output = ()> + Send + 'static) {
+        self.runtime.spawn(work);
+    }
+
     /// Ends all connections without waiting for anything.
     pub fn stop(self) {
         self.runtime.shutdown_background();

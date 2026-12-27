@@ -7,19 +7,21 @@
 use std::{io, path::PathBuf, thread, time::Duration};
 
 use gpui_kit::{
-    App, AppContext as _, AsyncApp, Bounds, Entity, QuitMode, Size, TitlebarOptions, WindowBounds,
-    WindowOptions, point, px, size,
+    App, AppContext as _, AsyncApp, Bounds, Entity, QuitMode, Size, TitlebarOptions, Window,
+    WindowBounds, WindowOptions, point, px, size,
 };
 use kedge_link::{
     client::{HostProgram, LONGEST_SILENCE, Options},
     place::Place,
 };
+use tokio::sync::mpsc::unbounded_channel;
 
 use super::{frame::Frame, hosts::Hosts, icon::Pictures, look::Fonts, system};
 use crate::{
     host::Host,
     key::HostId,
     link::Engine,
+    single,
     store::{self, Loaded, Store},
 };
 
@@ -36,7 +38,8 @@ pub struct Start {
     pub place: Place,
     /// `None` only waits for a host that somebody else starts.
     pub host: Option<HostProgram>,
-    /// Keeps it away from the clipboard and the screen of whoever is using the computer.
+    /// Keeps it away from whoever is using the computer in the meantime, see
+    /// [`IsTest`](super::IsTest).
     pub is_test: bool,
 }
 
@@ -57,6 +60,9 @@ pub fn run(start: Start, then: impl FnOnce(Running, &mut AsyncApp) + 'static) ->
         thread::spawn(move || (store::load(&folder), Fonts::find()))
     };
     let engine = Engine::start()?;
+    let (shown, mut started_again) = unbounded_channel();
+    let pipe = start.place.pipe.clone();
+    engine.spawn(async move { single::listen(&pipe, shown).await });
     let (link, updates) = engine.connect(Options {
         place: start.place,
         name: "kedge-desktop".into(),
@@ -79,6 +85,22 @@ pub fn run(start: Start, then: impl FnOnce(Running, &mut AsyncApp) + 'static) ->
         cx.set_global(store);
         let hosts = cx.new(|_| Hosts::new(Host::new(HostId::here(), link)));
         hosts.update(cx, |hosts, cx| hosts.follow(HostId::here(), updates, cx));
+        if !is_test {
+            cx.set_app_identity("Kedge.Desktop", "Kedge");
+        }
+        let then = move |running: Running, cx: &mut AsyncApp| {
+            let window = running.window;
+            cx.spawn(async move |cx| {
+                while started_again.recv().await.is_some() {
+                    let show = |_, window: &mut Window, _: &mut App| window.activate_window();
+                    if !is_test && window.update(cx, show).is_err() {
+                        return;
+                    }
+                }
+            })
+            .detach();
+            then(running, cx);
+        };
         open(hosts, loaded, then, cx);
     });
     // The window is gone, and everything is given to the store. Now it goes to the disk.
@@ -113,7 +135,7 @@ fn open(
             appears_transparent: true,
             traffic_light_position: None,
         }),
-        app_id: Some("Kedge".into()),
+        app_id: Some("Kedge.Desktop".into()),
         ..WindowOptions::default()
     };
     let known = hosts.clone();

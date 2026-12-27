@@ -27,6 +27,7 @@ use windows_sys::Win32::{
             SetThreadPriority, THREAD_PRIORITY_HIGHEST,
         },
     },
+    UI::WindowsAndMessaging::{MB_ICONERROR, MessageBoxW},
 };
 
 fn wide(text: impl AsRef<OsStr>) -> Vec<u16> {
@@ -48,6 +49,12 @@ pub fn is_registered(scheme: &str) -> bool {
         )
     };
     found == ERROR_SUCCESS
+}
+
+/// Tells the user why there's no window. Waits until the user has seen it.
+pub fn show_problem(problem: &str) {
+    let (text, title) = (wide(problem), wide("Kedge"));
+    unsafe { MessageBoxW(ptr::null_mut(), text.as_ptr(), title.as_ptr(), MB_ICONERROR) };
 }
 
 /// Lets this program run before others, such as compilers. Without it, typing stalls for up to

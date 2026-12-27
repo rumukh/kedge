@@ -5,7 +5,7 @@
 
 #[cfg(windows)]
 fn main() -> std::process::ExitCode {
-    kedge_desktop::program::main()
+    kedge_desktop::program::run(false)
 }
 
 #[cfg(not(windows))]

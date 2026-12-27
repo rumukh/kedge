@@ -9,20 +9,38 @@ use std::{
 use kedge_link::{client::HostProgram, place::Place};
 use tracing_subscriber::EnvFilter;
 
-use crate::view::app::{self, Start};
+use crate::{
+    single,
+    view::{
+        app::{self, Start},
+        system,
+    },
+};
 
 /// The log starts anew when it has this size.
 const LARGEST_LOG: u64 = 4 * 1024 * 1024;
 
-pub fn main() -> ExitCode {
+/// For `is_test`, see [`Start::is_test`].
+pub fn run(is_test: bool) -> ExitCode {
+    let fail = |problem: String| {
+        tracing::error!("{problem}");
+        eprintln!("{problem}");
+        // There's no terminal behind a window.
+        if !is_test {
+            system::show_problem(&problem);
+        }
+        ExitCode::FAILURE
+    };
     let place = match Place::from_env() {
         Ok(place) => place,
-        Err(error) => {
-            eprintln!("{error}");
-            return ExitCode::FAILURE;
-        }
+        Err(error) => return fail(format!("Kedge can't start: {error}")),
     };
     start_log(&place.logs());
+    let _lock = match single::enter(&app::folder(&place), &place.pipe) {
+        Ok(Some(lock)) => lock,
+        Ok(None) => return ExitCode::SUCCESS,
+        Err(error) => return fail(error.to_string()),
+    };
     let host = HostProgram {
         path: host_program(),
         arguments: Vec::new(),
@@ -30,15 +48,11 @@ pub fn main() -> ExitCode {
     let start = Start {
         place,
         host: Some(host),
-        is_test: false,
+        is_test,
     };
     match app::run(start, |_, _| {}) {
         Ok(()) => ExitCode::SUCCESS,
-        Err(error) => {
-            tracing::error!("the app can't start: {error}");
-            eprintln!("Kedge can't start: {error}");
-            ExitCode::FAILURE
-        }
+        Err(error) => fail(format!("Kedge can't start: {error}")),
     }
 }
 

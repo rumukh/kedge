@@ -18,6 +18,7 @@ pub mod note;
 pub mod program;
 pub mod sessions;
 pub mod settings;
+pub mod single;
 pub mod store;
 #[cfg(windows)]
 pub mod view;
