@@ -166,10 +166,10 @@ impl Lab {
             .find(|candidate| candidate.spec().name == tool)
             .ok_or("no such tool")?;
         let context = ToolContext {
-            session: SessionId::new(),
             execution: ExecutionId::new(),
             approved: None,
             place: Workplace {
+                session: SessionId::new(),
                 folder: self.folder.clone(),
                 trusted: true,
                 state: None,

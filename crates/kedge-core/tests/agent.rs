@@ -6,8 +6,8 @@ use std::{sync::Arc, time::Duration};
 use kedge_core::{
     agent::{
         Action, Agent, CallState, Decision, Delivery, Entry, Event, Failure, FailureKind, Input,
-        Item, KnownPrompt, Limits, Matter, ModelChoice, Moment, Output, Prompt, Record, Refusal,
-        Saved, Setup, Status, StretchReason, Taken, Turn, TurnEnd, Work,
+        Item, KnownPrompt, Limits, Matter, ModelChoice, Moment, NoteReason, Output, Prompt, Record,
+        Refusal, Saved, Setup, Status, StretchReason, Taken, Turn, TurnEnd, Work,
     },
     blob::BlobId,
     id::{ExecutionId, PromptId, RequestId, SessionId},
@@ -299,9 +299,12 @@ impl Rig {
     /// Answers it and returns what it was about.
     fn advise(&mut self, notes: &[&str]) -> Moment {
         let (request, moment) = self.consults();
-        let notes = notes.iter().map(|note| UserMessage {
-            author: Author::Kedge,
-            parts: vec![Part::Text((*note).into())],
+        let notes = notes.iter().map(|note| {
+            let message = UserMessage {
+                author: Author::Kedge,
+                parts: vec![Part::Text((*note).into())],
+            };
+            (NoteReason::Advice, message)
         });
         let notes = notes.collect();
         self.send(Input::Advised { request, notes }).unwrap();
@@ -615,9 +618,10 @@ fn an_approval_survives_a_restart_and_is_answered_once() {
         open[0].state,
         CallState::NeedsApproval {
             reason: "It deletes files.".into(),
-            details: json!({ "asks": true }),
         }
     );
+    let asked = Some(Box::new(json!({ "asks": true })));
+    assert_eq!(open[0].asked, asked);
     let approve = Input::Decide {
         call: question,
         decision: Decision::Approve,
@@ -639,6 +643,12 @@ fn an_approval_survives_a_restart_and_is_answered_once() {
     })
     .unwrap();
     assert!(rig.runs().is_empty());
+    // Whoever looks at it later sees what the question was.
+    for item in rig.turn(1).items {
+        if let Item::Call(call) = item {
+            assert_eq!(call.asked, asked);
+        }
+    }
     let sent = rig.reply(vec![text("ok")]);
     assert_eq!(sent[2], "Result: gone");
     assert!(sent[3].ends_with("the user didn't allow it. They say: Keep it."));

@@ -16,6 +16,7 @@ use super::{
     input::{Delivery, ModelChoice, Prompt},
     output::DoneCall,
     record::{CallEnd, CallEnded, Failure, FailureKind, NoteReason, Record, Stretch, TurnEnd},
+    turn::asked,
 };
 use crate::{
     id::{ExecutionId, PromptId},
@@ -209,6 +210,8 @@ pub(super) struct Refused {
 pub(super) struct PlannedCall {
     pub id: ExecutionId,
     pub call: ToolCall,
+    /// See [`Call::asked`](super::Call::asked).
+    pub asked: Option<Box<Value>>,
     pub phase: Phase,
 }
 
@@ -219,7 +222,6 @@ pub(super) enum Phase {
     Asked {
         about: About,
         reason: String,
-        details: Value,
     },
     Approved {
         about: About,
@@ -338,7 +340,8 @@ impl State {
                     self.carried.streak.hinted = true;
                 }
                 // Whatever it's about, the model gets it, so it goes on.
-                if std::mem::take(&mut self.fresh.is_ending) && *why == NoteReason::Advice {
+                let is_advice = matches!(why, NoteReason::Advice | NoteReason::News);
+                if std::mem::take(&mut self.fresh.is_ending) && is_advice {
                     self.carried.reminders += 1;
                 }
                 self.tell(Message::User(message.clone()));
@@ -381,16 +384,21 @@ impl State {
                 read_only,
                 reason,
                 details,
-            } => self.set_phase(*call, |_| Phase::Asked {
-                about: About {
-                    title: title.clone(),
-                    read_only: *read_only,
-                },
-                reason: reason.clone(),
-                details: details.clone(),
-            }),
+            } => {
+                let planned = self.calls.iter_mut().find(|planned| planned.id == *call);
+                if let Some(planned) = planned {
+                    planned.asked = asked(details);
+                }
+                self.set_phase(*call, |_| Phase::Asked {
+                    about: About {
+                        title: title.clone(),
+                        read_only: *read_only,
+                    },
+                    reason: reason.clone(),
+                });
+            }
             Record::Approved { call } => self.set_phase(*call, |phase| match phase {
-                Phase::Asked { about, reason, .. } => Phase::Approved { about, reason },
+                Phase::Asked { about, reason } => Phase::Approved { about, reason },
                 other => other,
             }),
             Record::CallStarted {
@@ -551,6 +559,7 @@ impl State {
             .map(|(call, id)| PlannedCall {
                 id: *id,
                 call: call.clone(),
+                asked: None,
                 phase: Phase::Planned,
             })
             .collect();

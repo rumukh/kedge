@@ -97,6 +97,9 @@ pub struct Call {
     /// One line for the user, such as `Edit src/main.rs`. `None` until the tool has checked the
     /// call.
     pub title: Option<String>,
+    /// What the user was asked about it, for their client, if there's more than the reason. See
+    /// [`CallCheck::details`](crate::tool::CallCheck::details).
+    pub asked: Option<Box<Value>>,
     pub state: CallState,
 }
 
@@ -109,8 +112,6 @@ pub enum CallState {
     /// Waits for the user, see [`Input::Decide`](super::Input::Decide).
     NeedsApproval {
         reason: String,
-        /// See [`CallCheck::details`](crate::tool::CallCheck::details).
-        details: Value,
     },
     /// The user has approved it. It starts when the calls before it have ended.
     Approved,
@@ -163,6 +164,7 @@ impl Call {
             tool: call.name.clone(),
             arguments: call.arguments.clone(),
             title: None,
+            asked: None,
             state: CallState::Planned,
         }
     }
@@ -284,7 +286,8 @@ impl Turn {
                 ..
             } => self.change(call, |call| {
                 call.title = Some(title);
-                call.state = CallState::NeedsApproval { reason, details };
+                call.asked = asked(&details);
+                call.state = CallState::NeedsApproval { reason };
             }),
             Record::Approved { call } => {
                 self.change(call, |call| call.state = CallState::Approved);
@@ -381,4 +384,9 @@ pub(super) fn reply_items(
             })
         })
         .collect()
+}
+
+/// See [`Call::asked`].
+pub(super) fn asked(details: &Value) -> Option<Box<Value>> {
+    (!details.is_null()).then(|| Box::new(details.clone()))
 }

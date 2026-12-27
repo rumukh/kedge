@@ -40,6 +40,7 @@ pub trait Tool: Send + Sync {
 /// Where a session works.
 #[derive(Clone, Debug)]
 pub struct Workplace {
+    pub session: SessionId,
     /// The session's folder. Relative paths start here, unless the tool's state says otherwise.
     pub folder: PathBuf,
     /// Whether the user trusts this folder. If not, everything but reading needs approval.
@@ -61,7 +62,6 @@ pub struct CallCheck {
 }
 
 pub struct ToolContext {
-    pub session: SessionId,
     pub execution: ExecutionId,
     /// What the user was asked before they approved this call, see [`CallCheck::needs_approval`].
     /// If the world can have changed since then, the tool has to make sure that it's still about

@@ -6,7 +6,10 @@
 //! While a new version proves itself, this keeps what each state was before the version first
 //! changed it. So [`Extensions::take_back`] can undo everything it has done.
 
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::{
+    path::Path,
+    sync::{Mutex, MutexGuard, PoisonError},
+};
 
 use kedge_core::{id::SessionId, time::Timestamp};
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
@@ -46,6 +49,8 @@ const SCHEMA: &str = "
         follows INTEGER,
         -- Why it can't be used.
         broken TEXT,
+        -- What it was checked with. After an update of Kedge, that's something else.
+        checked TEXT NOT NULL,
         PRIMARY KEY (name, number)
     );
     CREATE TABLE states (
@@ -77,7 +82,7 @@ const SCHEMA: &str = "
 pub struct Extensions {
     db: Mutex<Connection>,
     safety: Safety,
-    damage: Option<String>,
+    problem: Option<String>,
 }
 
 /// An extension and the version of it that counts.
@@ -97,6 +102,8 @@ pub struct Installed {
     /// What Kedge had to do about it, until somebody does something about that.
     pub trouble: Option<String>,
     pub manifest: String,
+    /// See [`NewVersion::checked`].
+    pub checked: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -127,6 +134,8 @@ pub struct NewVersion<'a> {
     pub change: &'a str,
     pub manifest: &'a str,
     pub code: &'a Code,
+    /// Names what it was checked with. With something else, it may not work any more.
+    pub checked: &'a str,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -148,28 +157,43 @@ pub enum Care {
 }
 
 impl Extensions {
-    pub(crate) fn open(path: &std::path::Path, safety: Safety) -> Result<Self, StoreError> {
-        let mut damage = None;
-        let db = match open_checked(path, safety) {
-            Err(StoreError::Damaged(problem)) => {
-                tracing::error!(problem, "the file with the extensions is damaged");
-                set_aside(path)?;
-                damage = Some(problem);
-                open_checked(path, safety)?
+    /// Everything else in Kedge works without extensions. So whatever is wrong with the file, this
+    /// only fails if nothing works any more.
+    pub(crate) fn open(path: &Path, safety: Safety) -> Result<Self, StoreError> {
+        let mut problem = None;
+        let file = path.display();
+        let opened = match open_checked(path, safety) {
+            Err(StoreError::Damaged(damage)) => {
+                tracing::error!(damage, "the file with the extensions is damaged");
+                problem = Some(format!(
+                    "{file} was damaged, so your extensions are gone. What's left of it is in \
+                     {file}.damaged."
+                ));
+                set_aside(path)
+                    .map_err(StoreError::from)
+                    .and_then(|()| open_checked(path, safety))
             }
-            result => result?,
+            opened => opened,
         };
+        let db = opened.or_else(|error| {
+            tracing::error!(%error, "the file with the extensions can't be used");
+            problem = Some(format!(
+                "Kedge runs without your extensions, because it can't use {file}: {error}"
+            ));
+            let db = Connection::open_in_memory()?;
+            db.execute_batch(SCHEMA)?;
+            Ok::<_, StoreError>(db)
+        });
         Ok(Self {
-            db: Mutex::new(db),
+            db: Mutex::new(db?),
             safety,
-            damage,
+            problem,
         })
     }
 
-    /// If the file was damaged, Kedge starts without extensions, and this says why. The old file is
-    /// still there, with `.damaged` at the end of its name.
-    pub fn damage(&self) -> Option<&str> {
-        self.damage.as_deref()
+    /// Why there are no extensions, although there were some. For the user.
+    pub fn problem(&self) -> Option<&str> {
+        self.problem.as_deref()
     }
 
     fn db(&self) -> MutexGuard<'_, Connection> {
@@ -273,8 +297,8 @@ impl Extensions {
             } = new.code;
             tx.execute(
                 "INSERT INTO versions (name, number, created, author, change, manifest, source,
-                                       javascript, map, follows)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                                       javascript, map, follows, checked)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
                 params![
                     new.name,
                     number,
@@ -286,6 +310,7 @@ impl Extensions {
                     javascript,
                     map,
                     before.map(|it| it.version),
+                    new.checked,
                 ],
             )?;
             tx.execute(
@@ -376,6 +401,17 @@ impl Extensions {
             }
             forget_before(tx, name)?;
             Ok(Some(lost))
+        })
+    }
+
+    /// A version still works after an update. See [`NewVersion::checked`].
+    pub fn set_checked(&self, name: &str, version: u32, checked: &str) -> Result<(), StoreError> {
+        self.change_with(Care::Quick, |tx| {
+            tx.execute(
+                "UPDATE versions SET checked = ?3 WHERE name = ?1 AND number = ?2",
+                params![name, version, checked],
+            )?;
+            Ok(())
         })
     }
 
@@ -503,7 +539,7 @@ impl Extensions {
 
 const INSTALLED: &str = "
     SELECT e.name, e.version, (SELECT max(number) FROM versions n WHERE n.name = e.name),
-           e.since, e.off, e.trouble, v.manifest, v.created, v.author
+           e.since, e.off, e.trouble, v.manifest, v.created, v.author, v.checked
     FROM extensions e JOIN versions v ON v.name = e.name AND v.number = e.version";
 
 fn installed(row: &Row) -> rusqlite::Result<Installed> {
@@ -517,6 +553,7 @@ fn installed(row: &Row) -> rusqlite::Result<Installed> {
         manifest: row.get(6)?,
         created: time(row, 7)?,
         author: row.get(8)?,
+        checked: row.get(9)?,
     })
 }
 
@@ -552,7 +589,7 @@ fn forget_before(tx: &Transaction, name: &str) -> Result<(), StoreError> {
     Ok(())
 }
 
-fn open_checked(path: &std::path::Path, safety: Safety) -> Result<Connection, StoreError> {
+fn open_checked(path: &Path, safety: Safety) -> Result<Connection, StoreError> {
     let mut db = open_database(path, true, safety)?;
     let version: i64 = db.query_row("PRAGMA user_version", [], |row| row.get(0))?;
     if version == 0 {

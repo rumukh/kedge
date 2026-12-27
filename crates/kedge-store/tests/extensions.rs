@@ -28,6 +28,7 @@ fn publish(extensions: &Extensions, known: Option<u32>) -> Option<u32> {
         author: "me",
         change: "something",
         manifest: "{}",
+        checked: "1",
         code: &code,
     };
     extensions
@@ -185,8 +186,24 @@ fn a_damaged_file_is_set_aside() {
     )
     .unwrap();
     let (_store, extensions) = open(&folder);
-    assert!(extensions.damage().is_some());
+    assert!(extensions.problem().is_some());
     assert_eq!(extensions.all().unwrap(), []);
     assert!(folder.path().join("extensions.db.damaged").exists());
+    assert_eq!(publish(&extensions, None), Some(1));
+}
+
+#[test]
+fn a_file_that_cant_be_used_keeps_nobody_from_starting() {
+    let folder = tempfile::tempdir().unwrap();
+    let store = Store::open(folder.path(), Duration::from_secs(5)).unwrap();
+    fs::create_dir(folder.path().join("extensions.db")).unwrap();
+    let extensions = store.extensions().unwrap();
+    let problem = extensions.problem().unwrap();
+    assert!(
+        problem.contains("runs without your extensions"),
+        "{problem}"
+    );
+    assert_eq!(extensions.all().unwrap(), []);
+    // Whatever somebody publishes now is there until the host ends.
     assert_eq!(publish(&extensions, None), Some(1));
 }

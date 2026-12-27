@@ -300,6 +300,8 @@ pub enum NoteReason {
     Stopped,
     /// Somebody who was [consulted](super::Action::Consult) had something to say.
     Advice,
+    /// The same, but it only tells the model what it can do. Users don't need to read it.
+    News,
     /// It came as a [note](super::Delivery::Note).
     // Also stands for anything a newer version may add, so it has to come last.
     #[serde(other)]

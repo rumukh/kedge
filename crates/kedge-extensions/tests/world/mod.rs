@@ -16,9 +16,7 @@ use kedge_core::{
     tool::{CallCheck, Tool, ToolContext, ToolOutcome, Workplace},
 };
 use kedge_extension_messages::{Author, Event, PanelState, parts};
-use kedge_extensions::{
-    Ext, Extensions, Host, PanelKey, Parts, Place, Published, Rows, Suggestion,
-};
+use kedge_extensions::{Ext, Extensions, Host, PanelKey, Parts, Place, Published, Suggestion};
 use kedge_store::Store;
 use kedge_tools::Tools;
 use serde_json::{Value, json};
@@ -96,6 +94,7 @@ impl World {
             host: host.clone(),
             runtime: tokio::runtime::Handle::current(),
             linger: LINGER,
+            are_off: false,
         });
         Self {
             extensions,
@@ -125,10 +124,21 @@ impl World {
 
     /// As if this many minutes had passed since the last version was published.
     pub async fn wait_minutes(self, minutes: i64) -> Self {
+        let change = "UPDATE versions SET created = created - ?1";
+        self.restart_with(change, [minutes * 60_000]).await
+    }
+
+    /// As if the last host had been an older one, in which this source was fine.
+    pub async fn update(self, version: u32, old_source: &str) -> Self {
+        let change = "UPDATE versions SET checked = 'old',
+                      source = CASE number WHEN ?1 THEN ?2 ELSE source END";
+        self.restart_with(change, (version, old_source)).await
+    }
+
+    async fn restart_with(self, change: &str, params: impl rusqlite::Params) -> Self {
         let folder = self.close().await;
         let db = rusqlite::Connection::open(folder.path().join("extensions.db")).unwrap();
-        let change = "UPDATE versions SET created = created - ?1";
-        db.execute(change, [minutes * 60_000]).unwrap();
+        db.execute(change, params).unwrap();
         drop(db);
         Self::open(folder)
     }
@@ -152,7 +162,7 @@ impl World {
     /// Publishes something as the user. Whatever it wants is fine.
     pub async fn publish(&self, source: &str) -> u32 {
         let prepared = self.extensions.prepare(source, "test.ts").await;
-        let prepared = prepared.unwrap_or_else(|problems| panic!("{}", problems.join("\n\n")));
+        let prepared = prepared.unwrap_or_else(|unfit| panic!("{}", unfit.problems.join("\n\n")));
         let all = self.extensions.list();
         let name = &prepared.manifest.name;
         let known = all.iter().find(|it| it.manifest.name == *name);
@@ -176,6 +186,7 @@ pub struct Session<'a> {
 impl Session<'_> {
     fn workplace(&self) -> Workplace {
         Workplace {
+            session: self.place.session,
             folder: self.place.folder.clone(),
             trusted: self.place.trusted,
             state: None,
@@ -184,7 +195,6 @@ impl Session<'_> {
 
     pub fn context(&self, approved: Option<String>, cancel: CancellationToken) -> ToolContext {
         ToolContext {
-            session: self.place.session,
             execution: ExecutionId::new(),
             approved,
             place: self.workplace(),
@@ -246,7 +256,7 @@ impl Session<'_> {
     pub fn show(&self, panel: &str) {
         let (key, place) = (self.key(panel), self.place.clone());
         let extensions = &self.world.extensions;
-        extensions.show(key, place, 1, Rows::new()).unwrap();
+        extensions.show(key, place, 1, |_| ()).unwrap();
     }
 
     pub async fn click(&self, panel: &str, id: &str) -> Result<(), String> {

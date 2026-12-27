@@ -131,6 +131,14 @@ impl Question {
     }
 }
 
+/// What a user is asked can have other reasons, too, such as a folder that they don't trust. This
+/// finds those in all of what they're asked, for clients that show the question in their own way.
+pub fn other_reasons<'a>(asked: &'a str, question: &Question) -> Vec<&'a str> {
+    let text = question.text();
+    let parts = asked.split(text.as_str()).flat_map(str::lines);
+    parts.filter(|line| !line.trim().is_empty()).collect()
+}
+
 fn folder(path: &str) -> String {
     match path {
         "." => "the folder of each session".into(),
@@ -265,6 +273,10 @@ agents write to api.github.com.
 It can add notes for your agents, and refuse what they want to do. It can't approve anything.
 If you allow it, that counts for this version only (3f9c2a41).";
         assert_eq!(question.text(), expected);
+
+        let asked = format!("This folder isn't trusted.\n{expected}\nOne more.");
+        let others = other_reasons(&asked, &question);
+        assert_eq!(others, ["This folder isn't trusted.", "One more."]);
     }
 
     #[test]

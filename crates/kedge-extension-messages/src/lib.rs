@@ -25,7 +25,7 @@ pub use manifest::{
     CommandSpec, FolderAccess, FolderNeed, HookName, Manifest, Need, Needs, PanelSpec, Parameter,
     ParameterType, SecretNeed, Theme, ToolSpec, is_name,
 };
-pub use question::{Privilege, PrivilegeKind, Question};
+pub use question::{Privilege, PrivilegeKind, Question, other_reasons};
 
 /// No message is longer than this. That's checked before it's read, so an extension can't make the
 /// host allocate more.

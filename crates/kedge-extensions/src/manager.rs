@@ -7,6 +7,7 @@
 
 use std::{
     collections::{BTreeMap, HashMap, VecDeque},
+    fmt::Write,
     fs, io,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard, PoisonError},
@@ -63,6 +64,22 @@ pub struct Programs {
     pub builder: PathBuf,
 }
 
+impl Programs {
+    /// Changes with every update of Kedge. This only looks at the size and the time of the files,
+    /// because the host does it at each start.
+    pub fn fingerprint(&self) -> io::Result<String> {
+        let mut fingerprint = String::new();
+        for program in [&self.engine, &self.builder] {
+            let about = fs::metadata(program)?;
+            let modified = about.modified()?.duration_since(SystemTime::UNIX_EPOCH);
+            let modified = modified.unwrap_or_default().as_millis();
+            let _ = write!(fingerprint, "{:x}-{modified:x} ", about.len());
+        }
+        fingerprint.truncate(fingerprint.trim_end().len());
+        Ok(fingerprint)
+    }
+}
+
 /// What [`Extensions`] are made of.
 pub struct Parts {
     pub store: Store,
@@ -74,17 +91,20 @@ pub struct Parts {
     pub runtime: Handle,
     /// How long the process of an extension stays around when nobody needs it.
     pub linger: Duration,
+    /// All of them start switched off. If somebody switches one on, that counts.
+    pub are_off: bool,
 }
 
 impl Parts {
     pub const LINGER: Duration = Duration::from_secs(60);
 }
 
-/// What extensions want from the host. None of this may take long, or call back.
+/// What extensions want from the host. None of this may take long.
 pub trait Host: Send + Sync {
     /// The [list](Extensions::list) has changed.
     fn changed(&self);
-    /// What the user sees of a panel has changed.
+    /// What the user sees of a panel has changed. Something is locked in the meantime, so this can't
+    /// call back.
     fn panel(&self, key: &PanelKey, state: &PanelState);
     /// The user has done something in an extension that sends a prompt.
     fn prompt(&self, session: SessionId, extension: &str, text: String);
@@ -149,6 +169,8 @@ struct Entry {
     off: Option<String>,
     setback: Option<Setback>,
     author: Author,
+    /// See [`Programs::fingerprint`].
+    checked: String,
     runner: Option<Runner>,
     /// The times of the last ones.
     failures: VecDeque<Instant>,
@@ -189,6 +211,7 @@ impl Extensions {
             host,
             runtime,
             linger,
+            are_off,
         } = parts;
         let installed = store.all().unwrap_or_else(|error| {
             tracing::error!(%error, "the list of extensions can't be read");
@@ -196,7 +219,13 @@ impl Extensions {
         });
         let entries = installed
             .into_iter()
-            .map(|installed| (installed.name.clone(), Entry::new(installed)))
+            .map(|installed| {
+                let mut entry = Entry::new(installed);
+                if are_off {
+                    entry.off.get_or_insert_default();
+                }
+                (entry.version.name.to_string(), entry)
+            })
             .collect();
         let secrets = Arc::new(Secrets::new(folder.join("extension-secrets.json")));
         Self(Arc::new(Inner {
@@ -218,6 +247,31 @@ impl Extensions {
             changing: tokio::sync::Mutex::default(),
             prepared: Mutex::default(),
         }))
+    }
+
+    /// Checks everything that's on once more if Kedge was updated since the last time. Whatever
+    /// doesn't work any more goes back to a version that does, or is off. That takes a while, and
+    /// the host doesn't have to wait for it.
+    pub async fn check_again(&self) {
+        if !self.are_there() {
+            return;
+        }
+        let fingerprint = match self.0.programs.fingerprint() {
+            Ok(fingerprint) => fingerprint,
+            Err(error) => {
+                tracing::error!(%error, "the programs for extensions are missing");
+                return;
+            }
+        };
+        for name in self.0.names() {
+            // Going back leads to another version that may have the same problem.
+            while self.0.check_one_again(&name, &fingerprint).await {}
+        }
+    }
+
+    /// Whether there are any, on or off. This is quick.
+    pub fn are_there(&self) -> bool {
+        !self.0.state().entries.is_empty()
     }
 
     /// By name.
@@ -242,7 +296,7 @@ impl Extensions {
                 author: read(&version.author),
                 change: version.change.clone(),
                 changes: describe_changes(before(version.follows), manifest),
-                broken: version.broken.clone(),
+                broken: version.broken.as_deref().map(|it| read::<Setback>(it).why),
             });
         Ok(listed.collect())
     }
@@ -307,27 +361,36 @@ impl Extensions {
         Ok(())
     }
 
-    /// The session has been deleted.
-    pub async fn forget_session(&self, session: SessionId) {
-        let inner = self.0.clone();
-        let forgotten = self.0.block(move || inner.store.forget_session(session));
-        if let Err(error) = forgotten.await {
+    /// The session has been deleted. Blocks for some milliseconds.
+    pub fn forget_session(&self, session: SessionId) {
+        self.0.close_panels(session);
+        if let Err(error) = self.0.store.forget_session(session) {
             tracing::warn!(%session, %error, "extensions couldn't forget a session");
         }
     }
 
+    /// Something that whoever repairs an extension should know. It goes into its log.
+    pub fn note(&self, name: &str, text: String) {
+        self.0.log(name, vec![text]);
+    }
+
     // --- What the user does
 
-    /// Shows a panel to a client from now on, or other rows of it. [`Host::panel`] gets everything
-    /// that comes after what this returns.
-    pub fn show(
+    /// Shows a panel to a client from now on. `with` gets what there is to see at the moment, and
+    /// [`Host::panel`] everything that comes later. Like that one, `with` can't call back.
+    pub fn show<T>(
         &self,
         key: PanelKey,
         place: Place,
         client: u64,
-        rows: Rows,
-    ) -> Result<PanelState, String> {
-        self.0.show(key, place, client, rows)
+        with: impl FnOnce(&PanelState) -> T,
+    ) -> Result<T, String> {
+        self.0.show(key, place, client, with)
+    }
+
+    /// The rows of long lists that a client needs. Until it says so, it gets the first ones.
+    pub fn show_rows(&self, key: &PanelKey, client: u64, rows: Rows) -> Result<(), String> {
+        self.0.show_rows(key, client, rows)
     }
 
     /// A client doesn't show a panel any more.
@@ -335,18 +398,52 @@ impl Extensions {
         self.0.hide(key, client);
     }
 
+    /// The same for all panels.
+    pub fn hide_all(&self, client: u64) {
+        let shown: Vec<PanelKey> = {
+            let state = self.0.state();
+            let panels = state.panels.iter();
+            let shown = panels.filter(|(_, watched)| watched.clients.contains_key(&client));
+            shown.map(|(key, _)| key.clone()).collect()
+        };
+        for key in shown {
+            self.hide(&key, client);
+        }
+    }
+
+    /// The session works somewhere else now.
+    pub fn moved(&self, to: &Place) {
+        self.0.moved(to);
+    }
+
+    /// The user trusts other folders now.
+    pub fn trust_changed(&self, is_trusted: impl Fn(&Path) -> bool) {
+        for watched in self.0.state().panels.values_mut() {
+            watched.place.trusted = is_trusted(&watched.place.folder);
+        }
+    }
+
     /// Something that the user has done in a panel. If they have to be asked first, `Err` says so,
-    /// unless `is_confirmed`.
-    pub async fn event(
+    /// unless `is_confirmed`. The extension gets all of these in the order of the calls, no matter
+    /// who waits for the results.
+    pub fn event(
         &self,
         key: &PanelKey,
         event: Event,
         is_confirmed: bool,
-    ) -> Result<(), String> {
+    ) -> impl Future<Output = Result<(), String>> + Send + use<> {
+        let begun = self.begin_event(key, event, is_confirmed);
+        async move {
+            let done = result(begun).await;
+            done.map(drop).map_err(|trouble| trouble.to_string())
+        }
+    }
+
+    fn begin_event(&self, key: &PanelKey, event: Event, is_confirmed: bool) -> Begun {
         let (place, confirm) = {
             let state = self.0.state();
             let watched = state.panels.get(key);
-            let watched = watched.ok_or("This panel isn't open.")?;
+            let watched = watched.ok_or_else(|| Trouble::Kedge("This panel isn't open.".into()))?;
             let confirm = match &event {
                 Event::Click { id } => watched.state.tree.as_deref().and_then(|tree| {
                     let part = Part::read(tree.get()).ok()?;
@@ -357,7 +454,7 @@ impl Extensions {
             (watched.place.clone(), confirm)
         };
         if let Some(question) = confirm.as_ref().filter(|_| !is_confirmed) {
-            return Err(format!("The user has to be asked first: {question}"));
+            return Err(ask_first(question));
         }
         let task = Task::Event {
             panel: key.panel.clone(),
@@ -370,7 +467,7 @@ impl Extensions {
         // What the user does in a folder that isn't trusted can still not change anything there.
         let may_change = place.trusted;
         let has_panel = |manifest: &Manifest| manifest.panels.iter().any(|it| it.name == key.panel);
-        let done = self.0.work(
+        self.0.begin(
             &key.extension,
             &place,
             task,
@@ -378,25 +475,41 @@ impl Extensions {
             may_change,
             &manner,
             has_panel,
-        );
-        done.await.map(drop).map_err(|trouble| trouble.to_string())
+        )
     }
 
-    /// Runs a command for the user. Returns what they see of it.
-    pub async fn run_command(
+    /// Runs a command for the user. Returns what they see of it. The same goes for the order as with
+    /// [`Extensions::event`].
+    pub fn run_command(
         &self,
         extension: &str,
         command: &str,
         text: &str,
         place: &Place,
         is_confirmed: bool,
-    ) -> Result<Option<String>, String> {
-        let version = self.0.current(extension)?;
+    ) -> impl Future<Output = Result<Option<String>, String>> + Send + use<> {
+        let begun = self.begin_command(extension, command, text, place, is_confirmed);
+        async move {
+            let done = result(begun).await.map_err(|trouble| trouble.to_string())?;
+            Ok(serde_json::from_str(done.get()).unwrap_or_default())
+        }
+    }
+
+    fn begin_command(
+        &self,
+        extension: &str,
+        command: &str,
+        text: &str,
+        place: &Place,
+        is_confirmed: bool,
+    ) -> Begun {
+        let version = self.0.current(extension).map_err(Trouble::Kedge)?;
         let mut commands = version.manifest.commands.iter();
         let spec = commands.find(|spec| spec.name == command);
-        let spec = spec.ok_or_else(|| format!("{extension} has no command {command}."))?;
+        let spec =
+            spec.ok_or_else(|| Trouble::Kedge(format!("{extension} has no command {command}.")))?;
         if let Some(question) = spec.confirm.as_ref().filter(|_| !is_confirmed) {
-            return Err(format!("The user has to be asked first: {question}"));
+            return Err(ask_first(question));
         }
         let manner = Manner {
             is_confirmed: spec.confirm.is_some(),
@@ -407,7 +520,7 @@ impl Extensions {
             text: text.to_owned(),
         };
         let is_there = |manifest: &Manifest| manifest.commands.iter().any(|it| it.name == command);
-        let done = self.0.work(
+        self.0.begin(
             extension,
             place,
             task,
@@ -415,9 +528,7 @@ impl Extensions {
             place.trusted,
             &manner,
             is_there,
-        );
-        let done = done.await.map_err(|trouble| trouble.to_string())?;
-        Ok(serde_json::from_str(done.get()).unwrap_or_default())
+        )
     }
 
     /// Draws a code block, if an extension can draw this language. The result is a
@@ -504,6 +615,18 @@ impl Extensions {
     }
 }
 
+/// Something that was given to an extension. This gets the result.
+type Begun = Result<oneshot::Receiver<Outcome>, Trouble>;
+
+async fn result(begun: Begun) -> Outcome {
+    let ended = || Err(Trouble::Kedge("Kedge ended while this was running.".into()));
+    begun?.await.unwrap_or_else(|_| ended())
+}
+
+fn ask_first(question: &str) -> Trouble {
+    Trouble::Kedge(format!("The user has to be asked first: {question}"))
+}
+
 /// What the user has to be asked before a click on this button.
 fn question_of(part: &Part, wanted: &str) -> Option<String> {
     let inside: Vec<&Part> = match part {
@@ -539,6 +662,7 @@ impl Entry {
             off: installed.off,
             setback: installed.trouble.as_deref().map(read),
             author: read(&installed.author),
+            checked: installed.checked,
             runner: None,
             failures: VecDeque::new(),
             log: VecDeque::new(),
@@ -713,6 +837,25 @@ impl Inner {
         manner: &Manner,
         is_there: impl Fn(&Manifest) -> bool,
     ) -> Outcome {
+        let begun = self.begin(name, place, task, limit, may_change, manner, is_there);
+        result(begun).await
+    }
+
+    /// The same without waiting.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "each says something else about the work"
+    )]
+    fn begin(
+        self: &Arc<Self>,
+        name: &str,
+        place: &Place,
+        task: Task,
+        limit: Duration,
+        may_change: bool,
+        manner: &Manner,
+        is_there: impl Fn(&Manifest) -> bool,
+    ) -> Begun {
         let (answer, result) = oneshot::channel();
         let sent = self.send(name, |version| {
             if !is_there(&version.manifest) {
@@ -732,8 +875,7 @@ impl Inner {
             })))
         });
         sent.map_err(Trouble::Kedge)?;
-        let ended = || Err(Trouble::Kedge("Kedge ended while this was running.".into()));
-        result.await.unwrap_or_else(|_| ended())
+        Ok(result)
     }
 
     /// Calls a tool. The result is an [`Outcome`](kedge_extension_messages::Outcome).
@@ -936,14 +1078,61 @@ impl Inner {
         }
     }
 
+    /// Returns whether another version counts now.
+    async fn check_one_again(self: &Arc<Self>, name: &str, fingerprint: &str) -> bool {
+        let version = {
+            let state = self.state();
+            let entry = state.entries.get(name);
+            let entry = entry.filter(|entry| entry.is_on() && entry.checked != fingerprint);
+            entry.map(|entry| entry.version.clone())
+        };
+        let Some(version) = version else {
+            return false;
+        };
+        let number = version.number;
+        let Ok(source) = self.source(name, number).await else {
+            return false;
+        };
+        let file = format!("{name}.ts");
+        let unfit = match self.prepare(&source, &file).await {
+            Ok(_) => {
+                let (inner, name) = (self.clone(), name.to_owned());
+                let checked = fingerprint.to_owned();
+                let saved = self.block(move || inner.store.set_checked(&name, number, &checked));
+                if let Err(error) = saved.await {
+                    tracing::warn!(%error, "couldn't note that an extension still works");
+                }
+                return false;
+            }
+            Err(unfit) if unfit.is_wrong => unfit,
+            Err(unfit) => {
+                let problems = unfit.problems;
+                tracing::warn!(name, ?problems, "couldn't check an extension again");
+                return false;
+            }
+        };
+        let why = format!(
+            "It doesn't work with the new version of Kedge:\n{}",
+            unfit.problems.join("\n")
+        );
+        tracing::warn!(name, number, why, "an extension is broken since an update");
+        // It has worked for a while, so nothing that it has done is wrong.
+        self.go_back(&version, &why, false).await;
+        self.current(name).is_ok_and(|now| now.number != number)
+    }
+
     /// Goes from a version that doesn't work to the last one that did. Returns what has happened, in
     /// words for whoever has used it.
     async fn take_back(self: &Arc<Self>, version: &Version, why: &str) -> String {
+        let undo = self.is_on_trial(version);
+        self.go_back(version, why, undo).await
+    }
+
+    async fn go_back(self: &Arc<Self>, version: &Version, why: &str, undo: bool) -> String {
         let _changing = self.changing.lock().await;
         let (name, broken) = (version.name.to_string(), version.number);
         let taken = {
             let (inner, name, why) = (self.clone(), name.clone(), why.to_owned());
-            let undo = self.is_on_trial(version);
             self.block(move || inner.take_back_on_disk(&name, broken, undo, why))
                 .await
         };
@@ -1122,13 +1311,13 @@ impl Inner {
 
     // --- Panels
 
-    fn show(
+    fn show<T>(
         self: &Arc<Self>,
         key: PanelKey,
         place: Place,
         client: u64,
-        rows: Rows,
-    ) -> Result<PanelState, String> {
+        with: impl FnOnce(&PanelState) -> T,
+    ) -> Result<T, String> {
         let mut state = self.state();
         let State { entries, panels } = &mut *state;
         let entry = entries
@@ -1153,14 +1342,46 @@ impl Inner {
             },
         });
         watched.place = place;
-        let before = watched.clients.insert(client, rows);
-        // Somebody else sees it already, and this one wants nothing special.
-        let is_known = watched.clients.len() > 1 && watched.clients[&client].is_empty();
-        if !is_known || before.is_some_and(|before| !before.is_empty()) {
+        let (is_new, before) = (watched.clients.is_empty(), watched.rows());
+        watched.clients.insert(client, Rows::new());
+        // If somebody else sees it already, there's nothing to do, unless this one needs other rows.
+        if is_new || watched.rows() != before {
             let command = show_command(&key, watched, &entry.version);
             self.runner(entry).send(command);
         }
-        Ok(watched.state.clone())
+        Ok(with(&watched.state))
+    }
+
+    fn show_rows(self: &Arc<Self>, key: &PanelKey, client: u64, rows: Rows) -> Result<(), String> {
+        let mut state = self.state();
+        let State { entries, panels } = &mut *state;
+        let watched = panels.get_mut(key);
+        let watched = watched.filter(|watched| watched.clients.contains_key(&client));
+        let watched = watched.ok_or("This panel isn't open.")?;
+        let before = watched.rows();
+        watched.clients.insert(client, rows);
+        let entry = entries.get_mut(&key.extension);
+        if let Some(entry) = entry.filter(|entry| entry.is_on())
+            && watched.rows() != before
+        {
+            let command = show_command(key, watched, &entry.version);
+            self.runner(entry).send(command);
+        }
+        Ok(())
+    }
+
+    fn moved(self: &Arc<Self>, to: &Place) {
+        let mut state = self.state();
+        let State { entries, panels } = &mut *state;
+        let is_here = |key: &PanelKey| key.session == to.session;
+        for (key, watched) in panels.iter_mut().filter(|(key, _)| is_here(key)) {
+            watched.place = to.clone();
+            let entry = entries.get_mut(&key.extension);
+            if let Some(entry) = entry.filter(|entry| entry.is_on()) {
+                let command = show_command(key, watched, &entry.version);
+                self.runner(entry).send(command);
+            }
+        }
     }
 
     fn hide(&self, key: &PanelKey, client: u64) {
@@ -1180,6 +1401,19 @@ impl Inner {
                 session: key.session,
                 panel: key.panel.clone(),
             });
+        }
+    }
+
+    /// Nobody sees the panels of this session any more.
+    fn close_panels(&self, session: SessionId) {
+        let mut state = self.state();
+        let State { entries, panels } = &mut *state;
+        for (key, _) in panels.extract_if(|key, _| key.session == session) {
+            let entry = entries.get(&key.extension);
+            if let Some(runner) = entry.and_then(|entry| entry.runner.as_ref()) {
+                let panel = key.panel;
+                runner.send(Command::Hide { session, panel });
+            }
         }
     }
 

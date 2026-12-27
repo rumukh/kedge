@@ -27,9 +27,11 @@ use ahp_types::{
     state::{ModelSelection, SessionActiveClient, Snapshot, SnapshotState},
 };
 use kedge_core::{
-    agent::Input,
-    id::{ExecutionId, SessionId},
+    agent::{Input, NoteReason, Prompt},
+    id::{ExecutionId, RequestId, SessionId},
+    message::UserMessage,
 };
+use kedge_extensions as extensions;
 use kedge_link::{extension::Dispatched, files};
 use kedge_store::{NewSession, StoreError};
 use serde_json::Value;
@@ -95,6 +97,13 @@ pub enum Job {
     MoveTo(PathBuf, Reply),
     /// Something that needs all of the session on the disk. It mustn't block.
     Then(Box<dyn FnOnce() + Send>),
+    /// The same for something that has to know where the session works.
+    Where(Box<dyn FnOnce(Result<extensions::Place, Fault>) + Send>),
+    /// The user has done something in an extension that sends this.
+    Prompt {
+        prompt: Prompt,
+        extension: String,
+    },
     /// A client that took part in the session has gone.
     Left {
         client: String,
@@ -102,6 +111,12 @@ pub enum Job {
     },
     /// From a model or a tool.
     Report(Input),
+    /// What extensions have to say. `news` is what the agent knows about them once it has got that.
+    Advised {
+        request: RequestId,
+        notes: Vec<(NoteReason, UserMessage)>,
+        news: Option<extensions::News>,
+    },
     /// A running call has printed something.
     Output(ExecutionId),
     /// The user trusts other folders now.
@@ -132,6 +147,8 @@ impl Job {
                 | Self::UseModel(..)
                 | Self::MoveTo(..)
                 | Self::Then(_)
+                | Self::Where(_)
+                | Self::Prompt { .. }
         )
     }
 }
@@ -457,6 +474,20 @@ impl Actor {
                 self.answer(Answer::Reply(reply), done);
             }
             Job::Then(work) => work(),
+            Job::Where(work) => {
+                let open = self.open();
+                work(open.map(|open| open.whereabouts()));
+            }
+            Job::Prompt { prompt, extension } => {
+                let taken = match self.open() {
+                    Ok(open) => open.take_prompt(prompt),
+                    Err(fault) => Err(fault.into()),
+                };
+                if let Err(Trouble::Refused(fault)) = taken {
+                    let problem = format!("A prompt wasn't sent: {}", fault.message);
+                    self.host.extensions.all.note(&extension, problem);
+                }
+            }
             Job::Outdated => {
                 if self.open.as_ref().is_some_and(Open::may_be_replaced) {
                     self.expect(0);
@@ -489,6 +520,15 @@ impl Actor {
             Job::Report(input) => {
                 if let Some(open) = &mut self.open {
                     open.report(input);
+                }
+            }
+            Job::Advised {
+                request,
+                notes,
+                news,
+            } => {
+                if let Some(open) = &mut self.open {
+                    open.take_advice(request, notes, news);
                 }
             }
             Job::Output(call) => {
@@ -695,6 +735,7 @@ impl Actor {
         }
         if deleted.is_ok() {
             self.tell_deleted(&name);
+            self.host.extensions.forget_session(&self.host.hub, &name);
         }
         for reply in replies {
             reply.send(deleted.clone().map(|()| Value::Null));

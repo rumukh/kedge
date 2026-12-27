@@ -298,9 +298,9 @@ fn describe_parameters(text: &mut String, path: &str, parameters: &[Parameter]) 
     }
 }
 
-fn place(session: SessionId, place: &Workplace) -> Place {
+fn place(place: &Workplace) -> Place {
     Place {
-        session,
+        session: place.session,
         folder: place.folder.clone(),
         trusted: place.trusted,
     }
@@ -341,8 +341,7 @@ impl Tool for Ext {
     /// and only they can tell what the user has to be asked.
     fn check(&self, arguments: &Value, workplace: &Workplace) -> Result<CallCheck, String> {
         let inner = self.inner();
-        // Nothing in here belongs to a session.
-        let place = place(SessionId(Default::default()), workplace);
+        let place = place(workplace);
         let wanted = self.read(arguments)?;
         let allowed = |title: &str, read_only| CallCheck {
             title: in_one_line(title),
@@ -444,7 +443,7 @@ impl Tool for Ext {
                     let versions = live.iter().map(|it| (it.name.to_string(), it.number));
                     known.tools.extend(versions);
                 };
-                self.inner().learn(context.session, learn).await;
+                self.inner().learn(context.place.session, learn).await;
                 done(self.list())
             }
             Ok(Wanted::Own(own, input)) => self.run_own(own, &input, &context).await,
@@ -488,7 +487,7 @@ impl Ext {
         context: &ToolContext,
     ) -> ToolOutcome {
         let inner = self.inner();
-        let place = place(context.session, &context.place);
+        let place = place(&context.place);
         let (name, tool_name) = (&*version.name, tool.name.as_str());
         let approved = context.approved.as_deref();
         let mut is_confirmed = false;
@@ -560,7 +559,7 @@ impl Ext {
                 .turn_off(extension)
                 .await
                 .map(|()| format!("{extension} is off.")),
-            Own::Show => self.show(extension, input, context.session),
+            Own::Show => self.show(extension, input, context.place.session),
         };
         result.map_or_else(failed, done)
     }
@@ -575,10 +574,10 @@ impl Ext {
         let source = read.map_err(|error| format!("{file}: {error}"))?;
         let name = path.file_name().unwrap_or_default().to_string_lossy();
         let prepared = self.inner().prepare(&source, &name).await;
-        prepared.map_err(|problems| {
+        prepared.map_err(|unfit| {
             format!(
                 "The extension wasn't published. Repair this and publish it again:\n\n{}",
-                problems.join("\n\n")
+                unfit.problems.join("\n\n")
             )
         })
     }
@@ -636,28 +635,30 @@ impl Ext {
         }
         let name = prepared.manifest.name.clone();
         let known = inner
-            .known(context.session)
+            .known(context.place.session)
             .await
             .sources
             .get(&name)
             .copied();
         let author = Author {
-            session: Some(context.session.to_string()),
-            title: inner.host.title(context.session),
+            session: Some(context.place.session.to_string()),
+            title: inner.host.title(context.place.session),
         };
         let change = text(input, "change");
         let published = inner.publish(&prepared, &author, change, known).await?;
         let version = match published {
             Published::Version(version) => version,
             Published::Conflict { newest } => {
-                return Err(self.conflict(&name, known, newest, context.session).await);
+                return Err(self
+                    .conflict(&name, known, newest, context.place.session)
+                    .await);
             }
         };
         let learn = |known: &mut Known| {
             known.sources.insert(name.clone(), version);
             known.tools.insert(name.clone(), version);
         };
-        inner.learn(context.session, learn).await;
+        inner.learn(context.place.session, learn).await;
         Ok(self.describe(&name, version, &prepared).await)
     }
 
@@ -783,7 +784,7 @@ impl Ext {
             let learn = |known: &mut Known| {
                 known.sources.insert(name.to_owned(), newest);
             };
-            inner.learn(context.session, learn).await;
+            inner.learn(context.place.session, learn).await;
         }
         let versions = self.extensions.versions(name).await?;
         let mut text = format!("Version {wanted} of {name} is in {}\n", file.display());
@@ -834,9 +835,8 @@ impl Ext {
             if !version.change.is_empty() {
                 let _ = write!(text, ": {}", version.change);
             }
-            if let Some(broken) = &version.broken {
-                let broken: kedge_extension_messages::Setback = read(broken);
-                let _ = write!(text, " (didn't work: {})", broken.why);
+            if let Some(why) = &version.broken {
+                let _ = write!(text, " (didn't work: {why})");
             }
             text.push('\n');
         }
@@ -927,8 +927,8 @@ fn shorten(text: String, context: &ToolContext) -> String {
     )
 }
 
-/// The tools of all extensions that are on, by the name that hooks and agents use.
-pub fn tool_name(arguments: &Value) -> Option<(String, Value)> {
+/// The tool that a call of `ext` is really about, such as `todo.add`, and its arguments.
+pub fn called_tool(arguments: &Value) -> Option<(String, Value)> {
     let Arguments { tool, arguments } = Arguments::deserialize(arguments).ok()?;
     let input = match arguments {
         Some(Value::String(text)) => serde_json::from_str(&text).ok()?,

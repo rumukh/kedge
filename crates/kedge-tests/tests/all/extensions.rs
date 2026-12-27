@@ -1,0 +1,779 @@
+//! Extensions through the real protocol and a real host: agents publish them, users see and use
+//! them, and whatever goes wrong stays in its place.
+
+use std::{fs, time::Duration};
+
+use ahp_types::state::{ResponsePart, ToolCallState, Turn, TurnState};
+use kedge_link::{
+    client::{Event, Failure},
+    extension::{self, CallExtra, MessageExtra, NoteExtra},
+    extensions::{
+        self as link, ChangeExtension, ChangedTo, CommandDone, Event as Done, ExtensionChange,
+        Listed, ListedStatus, Panel, PanelEvent, PublishExtension, PublishResult, Render, Rendered,
+        RunCommand, ShowRows, Suggested, other_reasons, parts,
+    },
+};
+use kedge_tests::script::{Step, call, prompt, say};
+use serde::{Serialize, de::DeserializeOwned};
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+use crate::rig::{Follower, Proxy, Rig, Talk, calls, is_complete};
+
+const TODO: &str = include_str!("../../../kedge-extensions/api/examples/todo.ts");
+const NIGHT: &str = include_str!("../../../kedge-extensions/api/examples/night.ts");
+
+/// A call of `ext` as a model writes it.
+fn ext(tool: &str, arguments: Value) -> Step {
+    call(
+        "ext",
+        json!({ "tool": tool, "arguments": arguments.to_string() }),
+    )
+}
+
+fn publish(file: &str) -> Step {
+    ext("kedge.publish", json!({ "file": file }))
+}
+
+/// What the calls of a turn have returned.
+fn results(turn: &Turn) -> Vec<String> {
+    let calls = calls(&turn.response_parts);
+    let results = calls.map(|call| {
+        let call = serde_json::to_value(call).unwrap();
+        let texts = call["content"].as_array().into_iter().flatten();
+        let texts = texts.filter_map(|part| part["text"].as_str());
+        texts.collect::<Vec<_>>().join("\n")
+    });
+    results.collect()
+}
+
+/// What Kedge or an extension has told the agent in this turn.
+fn notes(turn: &Turn, kind: &NoteExtra) -> Vec<String> {
+    let notes = turn.response_parts.iter().filter_map(|part| match part {
+        ResponsePart::SystemNotification(note) => {
+            let extra: NoteExtra = extension::from_meta(note.meta.as_ref())?;
+            let text = serde_json::to_value(&note.content).ok()?;
+            let text = text.as_str().or(text["markdown"].as_str())?.to_owned();
+            (extra == *kind).then_some(text)
+        }
+        _ => None,
+    });
+    notes.collect()
+}
+
+fn panel(talk: &Talk, name: &str) -> String {
+    let (extension, panel) = name.split_once('.').unwrap();
+    let session = talk.session.strip_prefix("ahp-session:/").unwrap();
+    let panel = Panel {
+        extension,
+        panel,
+        session,
+    };
+    panel.uri()
+}
+
+/// A host that can build and run extensions, a client, and a session in a folder that the user
+/// trusts.
+async fn start() -> (Rig, Follower, Talk) {
+    let rig = Rig::with_extensions();
+    rig.start_host();
+    let mut client = rig.client().await;
+    client.until("the host", |it| it.mirror.host.clone()).await;
+    client.follow_extensions().await;
+    let trust = json!({ "channel": extension::HOST, "folder": rig.project(), "trusted": true });
+    let trusted = client.ask_host::<Value>(extension::TRUST_FOLDER, trust);
+    trusted.await.unwrap();
+    let talk = client.new_session(&rig).await;
+    (rig, client, talk)
+}
+
+impl Follower {
+    async fn ask_host<R: DeserializeOwned>(
+        &self,
+        method: &str,
+        params: impl Serialize,
+    ) -> Result<R, Failure> {
+        self.client.request(method, params).await
+    }
+
+    async fn follow_extensions(&self) {
+        self.client.subscribe(link::EXTENSIONS, None).await.unwrap();
+    }
+
+    /// Waits until an extension is like this.
+    async fn extension(&mut self, name: &str, is_it: impl Fn(&Listed) -> bool) -> Listed {
+        let found = |it: &Self| {
+            let listed = it.mirror.extensions.as_ref()?.get(name)?;
+            is_it(listed).then(|| listed.clone())
+        };
+        self.until(&format!("the extension {name}"), found).await
+    }
+
+    async fn open_panel(&self, uri: &str) {
+        self.client.subscribe(uri, None).await.unwrap();
+    }
+
+    /// Waits until the user sees this in a panel.
+    async fn sees(&mut self, uri: &str, expected: &str) {
+        let what = format!("{expected:?} in {uri}");
+        let looks = |it: &Self| look(it, uri).contains(expected).then_some(());
+        self.until(&what, looks).await;
+    }
+
+    /// Does something in a panel. When this returns, everything that follows from it is there.
+    async fn does(&mut self, uri: &str, event: Done) -> Result<(), Failure> {
+        let done = self.ask_host::<Value>(link::PANEL_EVENT, event_in(uri, event));
+        let done = done.await.map(drop);
+        self.catch_up().await;
+        done
+    }
+
+    /// What has already arrived.
+    async fn catch_up(&mut self) {
+        // Whatever the host had sent before the answer to this comes before it.
+        self.list().await;
+        let count = self.events.len();
+        let _ = tokio::time::timeout(Duration::from_millis(50), async {
+            loop {
+                self.next().await;
+            }
+        })
+        .await;
+        let _ = count;
+    }
+}
+
+fn event_in(uri: &str, event: Done) -> PanelEvent {
+    PanelEvent {
+        id: Uuid::now_v7(),
+        channel: uri.into(),
+        event,
+        confirmed: false,
+    }
+}
+
+fn click(id: &str) -> Done {
+    Done::Click { id: id.into() }
+}
+
+/// What a client shows of a panel, as text.
+fn look(client: &Follower, uri: &str) -> String {
+    let Some(state) = client.mirror.panels.get(uri) else {
+        return String::new();
+    };
+    let tree = state.tree.as_ref().map(|tree| {
+        let part = parts::Part::read(tree.get()).unwrap();
+        parts::as_text(&part)
+    });
+    let problem = state.problem.clone().unwrap_or_default();
+    format!("{}\n{problem}", tree.unwrap_or_default())
+}
+
+/// Whether the client has this row of the list in `toolbox`. As text, a long list is cut.
+fn has_row(client: &Follower, uri: &str, number: u32) -> bool {
+    let tree = client.mirror.panels[uri].tree.as_ref();
+    tree.is_some_and(|tree| tree.get().contains(&format!("\"Row {number}\"")))
+}
+
+/// Counts, and shows its name in front, so that tests can tell versions apart.
+fn counter(version: &str) -> String {
+    r#"
+import { button, column, extension, text } from "kedge";
+
+export default extension({
+  name: "counter",
+  description: "Counts.",
+  sessionState: { count: 0 },
+  tools: {
+    add: {
+      description: "Adds one.",
+      run(_, { sessionState }) {
+        sessionState.count += 1;
+        return `VERSION: ${sessionState.count}`;
+      },
+    },
+  },
+  panels: {
+    main: {
+      title: "Count",
+      view: ({ sessionState }) =>
+        column([
+          text(`VERSION: ${sessionState.count}`),
+          button({
+            id: "more",
+            label: "More",
+            onClick() {
+              sessionState.count += 1;
+            },
+          }),
+        ]),
+    },
+  },
+});
+"#
+    .replace("VERSION", version)
+}
+
+fn change(source: &str, old: &str, new: &str) -> String {
+    assert!(source.contains(old), "{old}");
+    source.replace(old, new)
+}
+
+/// The owner's wish, word for word: "the app should be able to extend itself on the fly without
+/// restarts and reboots, including UI".
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_adds_a_tool_a_panel_and_a_theme_while_everything_keeps_running() {
+    let (rig, mut client, talk) = start().await;
+    let host = client.mirror.host.clone().unwrap().identity;
+
+    // Somebody else is busy the whole time.
+    let busy = client.new_session(&rig).await;
+    rig.hold("long");
+    let steps = [call("run", json!({ "id": "long" })), say("Done.")];
+    let busy_turn = Uuid::now_v7().to_string();
+    let long = prompt("Something long", &steps);
+    client.prompt(&busy, &busy_turn, &long).await.unwrap();
+    rig.command("long").await;
+
+    rig.file("todo.ts", TODO);
+    let steps = [
+        publish("todo.ts"),
+        // In the same turn, with the same list of tools.
+        ext("todo.add", json!({ "title": "Buy milk" })),
+        ext(
+            "kedge.show",
+            json!({ "extension": "todo", "panel": "todos" }),
+        ),
+        say("There it is."),
+    ];
+    let turn = client.ask(&talk, &prompt("Add a list", &steps)).await;
+    assert!(turn.state == TurnState::Complete, "{turn:?}");
+    let results = results(&turn);
+    assert!(
+        results[0].starts_with("Version 1 of todo is live."),
+        "{results:?}"
+    );
+    assert_eq!(results[1], "Added as number 1.");
+    let listed = client.extension("todo", |it| it.version == 1).await;
+    assert_eq!(listed.status, ListedStatus::On);
+    assert_eq!(listed.author.title.as_deref(), Some("Add a list"));
+    let suggested = |event: &Event| match event {
+        Event::Changed(change) => Suggested::from_action(&change.action),
+        _ => None,
+    };
+    let suggestion = client.events.iter().find_map(suggested).unwrap();
+    assert_eq!(suggestion.session, talk.session);
+    assert_eq!(suggestion.panel.as_deref(), Some("todos"));
+
+    // The user sees it and uses it.
+    let todos = panel(&talk, "todo.todos");
+    client.open_panel(&todos).await;
+    client.sees(&todos, "[ ] Buy milk").await;
+    let tick = Done::Change {
+        id: "todos/1/done".into(),
+        value: link::Changed::Checked(true),
+    };
+    client.does(&todos, tick).await.unwrap();
+    assert!(look(&client, &todos).contains("[x] Buy milk"));
+
+    // A theme, and somebody who only gets to know the tools because they're there now.
+    rig.file("night.ts", NIGHT);
+    let other = client.new_session(&rig).await;
+    let steps = [
+        publish("night.ts"),
+        ext(
+            "kedge.show",
+            json!({ "extension": "night", "theme": "night" }),
+        ),
+        ext("todo.add", json!({ "title": "Sleep" })),
+    ];
+    let id = Uuid::now_v7().to_string();
+    let dark = prompt("Make it dark", &steps);
+    client.prompt(&other, &id, &dark).await.unwrap();
+    // It also wants to see what agents do, so the user is asked.
+    let asked = client.question(&other).await;
+    client.answer(&other, &asked, true, None).await.unwrap();
+    let turn = client.end_of(&other, &id).await;
+    let news = notes(&turn, &NoteExtra::News);
+    assert_eq!(news.len(), 1, "{news:?}");
+    assert!(news[0].contains("- todo.add(title: string"), "{news:?}");
+    let night = client.extension("night", |it| it.version == 1).await;
+    assert!(night.manifest.themes[0].dark);
+    let suggestions = client.events.iter().filter_map(suggested);
+    let themes: Vec<_> = suggestions.filter_map(|it| it.theme).collect();
+    assert_eq!(themes, ["night"]);
+
+    // Each session has its own list, and nothing else has noticed any of this.
+    client.catch_up().await;
+    assert!(!look(&client, &todos).contains("Sleep"));
+    assert_eq!(client.mirror.host.clone().unwrap().identity, host);
+    rig.release("long");
+    assert!(is_complete(&client.end_of(&busy, &busy_turn).await));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bad_version_goes_back_on_its_own_and_its_author_hears_why() {
+    let (rig, mut client, talk) = start().await;
+    rig.file("counter.ts", &counter("v1"));
+    client
+        .ask(&talk, &prompt("Count", &[publish("counter.ts")]))
+        .await;
+    let count = panel(&talk, "counter.main");
+    client.open_panel(&count).await;
+    client.sees(&count, "v1: 0").await;
+    client.does(&count, click("more")).await.unwrap();
+    client.sees(&count, "v1: 1").await;
+
+    let bad = change(
+        &counter("v2"),
+        "onClick() {",
+        "onClick() {\n              while (true) {}",
+    );
+    rig.file("counter.ts", &bad);
+    client
+        .ask(&talk, &prompt("Improve it", &[publish("counter.ts")]))
+        .await;
+    client.sees(&count, "v2: 1").await;
+    let problem = client.does(&count, click("more")).await.unwrap_err();
+    assert!(
+        problem.to_string().contains("went back to version 1"),
+        "{problem}"
+    );
+    client.sees(&count, "v1: 1").await;
+    let listed = client.extension("counter", |it| it.setback.is_some()).await;
+    assert_eq!((listed.version, listed.newest), (1, 2));
+
+    let turn = client
+        .ask(&talk, &prompt("How is it?", &[say("Let me see.")]))
+        .await;
+    let news = notes(&turn, &NoteExtra::News);
+    assert!(news[0].contains("Version 2 of counter, which you've published, didn't work"));
+    assert!(news[0].contains("counter.ts:"), "{news:?}");
+
+    // The user undoes it with one step, too.
+    rig.file("counter.ts", &counter("v3"));
+    client
+        .ask(&talk, &prompt("Once more", &[publish("counter.ts")]))
+        .await;
+    client.sees(&count, "v3: 1").await;
+    let undo = ChangeExtension {
+        id: Uuid::now_v7(),
+        channel: link::EXTENSIONS.into(),
+        extension: "counter".into(),
+        change: ExtensionChange::Undo,
+    };
+    let undone: ChangedTo = client
+        .ask_host(link::CHANGE_EXTENSION, &undo)
+        .await
+        .unwrap();
+    assert_eq!(undone.version, Some(1));
+    client.sees(&count, "v1: 1").await;
+    // Whoever repeats this after a lost connection doesn't undo it twice.
+    let again: Result<ChangedTo, _> = client.ask_host(link::CHANGE_EXTENSION, &undo).await;
+    assert_eq!(again.unwrap().version, Some(1));
+}
+
+/// What the user is asked, and everything else that it says.
+fn question(client: &Follower, talk: &Talk) -> (link::Question, String) {
+    let turn = client.chat(talk).active_turn.as_ref().unwrap();
+    let pending = calls(&turn.response_parts).find_map(|call| match call {
+        ToolCallState::PendingConfirmation(call) => Some(call),
+        _ => None,
+    });
+    let pending = pending.unwrap();
+    let extra: CallExtra = extension::from_meta(pending.meta.as_ref()).unwrap();
+    let title = pending.confirmation_title.as_ref().unwrap().as_text();
+    (*extra.question.unwrap(), title.to_owned())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_user_is_asked_what_an_extension_may_do() {
+    let (rig, mut client, talk) = start().await;
+    let source = r#"
+import { extension } from "kedge";
+export default extension({
+  name: "news",
+  description: "Shows the news.",
+  needs: { network: { "news.example": "Reads the news" } },
+  commands: { read: { title: "Read the news", run: () => "Nothing new." } },
+});
+"#;
+    rig.file("news.ts", source);
+    let mut ask = async |title: &str, approved: bool| {
+        let id = Uuid::now_v7().to_string();
+        let text = prompt(title, &[publish("news.ts")]);
+        client.prompt(&talk, &id, &text).await.unwrap();
+        let asked = client.question(&talk).await;
+        let (question, title) = question(&client, &talk);
+        client.answer(&talk, &asked, approved, None).await.unwrap();
+        (question, title, client.end_of(&talk, &id).await)
+    };
+    let (asked, title, turn) = ask("Show me the news", false).await;
+    assert_eq!(asked.wants[0].title, "reach news.example");
+    assert_eq!(asked.wants[0].why, "Reads the news");
+    let means = "So it could send every file in the folders of your sessions to news.example.";
+    assert_eq!(asked.means, [means]);
+    assert!(title.contains(means), "{title}");
+    assert_eq!(other_reasons(&title, &asked), Vec::<&str>::new());
+    assert!(results(&turn)[0].is_empty());
+
+    // Whoever looks at it later sees what it was about.
+    let (_, _, turn) = ask("Please", true).await;
+    let call = calls(&turn.response_parts).next().unwrap();
+    let ToolCallState::Completed(call) = call else {
+        panic!("{call:?}");
+    };
+    let extra: CallExtra = extension::from_meta(call.meta.as_ref()).unwrap();
+    assert_eq!(extra.question.unwrap().fingerprint, asked.fingerprint);
+    let listed = client.extension("news", |it| it.version == 1).await;
+    assert_eq!(listed.manifest.needs.network[0].name, "news.example");
+
+    // The same privileges in the next version are no new question.
+    rig.file("news.ts", &change(source, "Shows the news.", "Shows it."));
+    let turn = client
+        .ask(&talk, &prompt("Say less", &[publish("news.ts")]))
+        .await;
+    assert!(results(&turn)[0].starts_with("Version 2 of news is live."));
+
+    // Somebody at the keyboard is asked the same.
+    let more = change(source, "news.example", "*.example");
+    let mut wanted = PublishExtension {
+        id: Uuid::now_v7(),
+        channel: link::EXTENSIONS.into(),
+        source: more,
+        file: Some("news.ts".into()),
+        change: "More news".into(),
+        replaces: None,
+        approved: None,
+    };
+    let mut send = async |change: &dyn Fn(&mut PublishExtension)| {
+        wanted.id = Uuid::now_v7();
+        change(&mut wanted);
+        let result = client.ask_host::<PublishResult>(link::PUBLISH_EXTENSION, &wanted);
+        result.await.unwrap()
+    };
+    let PublishResult::Conflict { newest, .. } = send(&|_| ()).await else {
+        panic!("they don't know that there's one already");
+    };
+    let PublishResult::Question(asked) = send(&|it| it.replaces = Some(newest)).await else {
+        panic!("it wants more");
+    };
+    assert_eq!(asked.wants[0].title, "reach every server of example");
+    let approve = |it: &mut PublishExtension| it.approved = Some(asked.fingerprint.clone());
+    let published = PublishResult::Published {
+        extension: "news".into(),
+        version: 3,
+    };
+    assert_eq!(send(&approve).await, published);
+    let broken = send(&|it| it.source = "import".into()).await;
+    let PublishResult::Problems { problems } = broken else {
+        panic!("{broken:?}");
+    };
+    assert!(problems[0].starts_with("news.ts:1:"), "{problems:?}");
+    let listed = client.extension("news", |it| it.version == 3).await;
+    assert_eq!(listed.author, link::Author::default());
+}
+
+const HOOKS: &str = r#"
+import { extension, sleep } from "kedge";
+export default extension({
+  name: "hooks",
+  description: "Has its say.",
+  needs: { conversation: "It's a test" },
+  hooks: {
+    beforePrompt({ prompt }) {
+      if (prompt.startsWith("Slow")) return sleep(60_000).then(() => "Too late");
+      return `The prompt has ${prompt.split("\n")[0].length} characters.`;
+    },
+    beforeCall({ tool, input }) {
+      if (tool === "run" && input.id === "no") return { deny: "Not that one." };
+      if (tool === "run" && input.id === "maybe") return { ask: "Are you sure?" };
+      if (tool === "crash") throw new Error("a mistake");
+    },
+    afterCall({ tool, input, output, failed }) {
+      if (tool === "run") return `${input.id} ${failed ? "failed" : "worked"}: ${output.length > 0}`;
+    },
+    beforeEnd: ({ notes }) => (notes === 0 ? "Have you looked at it once more?" : undefined),
+  },
+});
+"#;
+
+#[tokio::test(flavor = "multi_thread")]
+async fn hooks_have_their_say_in_the_loop() {
+    let (rig, mut client, talk) = start().await;
+    rig.file("hooks.ts", HOOKS);
+    let id = Uuid::now_v7().to_string();
+    let text = prompt("Watch me", &[publish("hooks.ts")]);
+    client.prompt(&talk, &id, &text).await.unwrap();
+    let asked = client.question(&talk).await;
+    client.answer(&talk, &asked, true, None).await.unwrap();
+    client.end_of(&talk, &id).await;
+
+    let run = |id: &str| ("run", json!({ "id": id }));
+    let steps = [
+        kedge_tests::script::calls([run("yes"), run("no"), run("maybe")]),
+        say("Done."),
+        say("Really done."),
+    ];
+    let id = Uuid::now_v7().to_string();
+    client
+        .prompt(&talk, &id, &prompt("Do it", &steps))
+        .await
+        .unwrap();
+    let asked = client.question(&talk).await;
+    let turn = client.chat(&talk).active_turn.clone().unwrap();
+    let reason = calls(&turn.response_parts).find_map(|call| match call {
+        ToolCallState::PendingConfirmation(call) => call.confirmation_title.clone(),
+        _ => None,
+    });
+    let expected = "The extension hooks wants you to look at this: Are you sure?";
+    assert_eq!(reason.unwrap().as_text(), expected);
+    client.answer(&talk, &asked, true, None).await.unwrap();
+    let turn = client.end_of(&talk, &id).await;
+    assert!(is_complete(&turn));
+    let said: Vec<_> = notes(&turn, &NoteExtra::Extension)
+        .into_iter()
+        .map(|note| note.replace("The extension hooks says:\n", ""))
+        .collect();
+    let expected = [
+        "The prompt has 5 characters.",
+        "yes worked: true",
+        "maybe worked: true",
+        "Have you looked at it once more?",
+    ];
+    assert_eq!(said, expected);
+    let results = results(&turn);
+    let denied = "Not run: the extension hooks doesn't allow it. It says: Not that one.";
+    assert_eq!(results[1], denied);
+    let ledger = rig.ledger();
+    assert_eq!(ledger.keys().collect::<Vec<_>>(), ["maybe", "yes"]);
+
+    // The user doesn't have to wait for a slow one, and sees why nothing happens.
+    let id = Uuid::now_v7().to_string();
+    client.prompt(&talk, &id, "Slow down").await.unwrap();
+    client
+        .until("what the agent waits for", |it| {
+            let activity = it.chat(&talk).activity.as_deref();
+            (activity == Some("Waiting for extensions")).then_some(())
+        })
+        .await;
+    client.stop(&talk, &id).await.unwrap();
+    let turn = client.end_of(&talk, &id).await;
+    assert_eq!(turn.state, TurnState::Cancelled);
+    assert_eq!(client.chat(&talk).activity, None);
+
+    // A hook that doesn't come to an end costs ten seconds once. Its version is too new for a
+    // second chance, so it's off after that.
+    let turn = client.ask(&talk, "Slow again").await;
+    assert!(is_complete(&turn));
+    assert_eq!(notes(&turn, &NoteExtra::Extension), Vec::<String>::new());
+    let broken = client.extension("hooks", |it| it.setback.is_some()).await;
+    assert_eq!(broken.status, ListedStatus::Broken);
+}
+
+const TOOLBOX: &str = r##"
+import { button, column, extension, list, markdown, text } from "kedge";
+
+const rows = Array.from({ length: 1000 }, (_, index) => `Row ${index}`);
+
+export default extension({
+  name: "toolbox",
+  description: "Has one of everything.",
+  sessionState: { clicks: 0, folder: "" },
+  commands: {
+    greet: {
+      title: "Greet",
+      run: (text) => `Hello, ${text || "you"}!`,
+    },
+    wipe: {
+      title: "Wipe it",
+      confirm: "This deletes everything.",
+      run: () => "Gone.",
+    },
+    send: {
+      title: "Send a prompt",
+      run: (text, { prompt }) => prompt(`Please ${text}`),
+    },
+  },
+  renderers: {
+    shout: (code) => text(code.toUpperCase()),
+  },
+  panels: {
+    main: {
+      title: "Main",
+      view: ({ session, sessionState }) =>
+        column([
+          text(`${sessionState.clicks} clicks in ${session.folder.split(/[\\/]/).pop()}`),
+          button({ id: "more", label: "More", onClick: () => void sessionState.clicks++ }),
+          button({
+            id: "reset",
+            label: "Reset",
+            confirm: "Really?",
+            onClick: () => void (sessionState.clicks = 0),
+          }),
+          list({ id: "rows", items: rows, key: (row) => row, row: (row) => text(row) }),
+        ]),
+    },
+  },
+});
+"##;
+
+/// What a client asks the host about a session.
+fn command(talk: &Talk, command: &str, text: &str) -> RunCommand {
+    RunCommand {
+        id: Uuid::now_v7(),
+        channel: talk.session.clone(),
+        extension: "toolbox".into(),
+        command: command.into(),
+        text: text.into(),
+        confirmed: false,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn users_run_commands_and_see_code_drawn() {
+    let (rig, mut client, talk) = start().await;
+    rig.file("toolbox.ts", TOOLBOX);
+    client
+        .ask(&talk, &prompt("Tools", &[publish("toolbox.ts")]))
+        .await;
+    let run = async |client: &Follower, command: RunCommand| {
+        client
+            .ask_host::<CommandDone>(link::RUN_COMMAND, command)
+            .await
+    };
+    let greeting = run(&client, command(&talk, "greet", "Ada")).await.unwrap();
+    assert_eq!(greeting.text.as_deref(), Some("Hello, Ada!"));
+    let problem = run(&client, command(&talk, "wipe", "")).await.unwrap_err();
+    assert!(
+        problem.to_string().contains("This deletes everything."),
+        "{problem}"
+    );
+    let sure = RunCommand {
+        confirmed: true,
+        ..command(&talk, "wipe", "")
+    };
+    assert_eq!(
+        run(&client, sure).await.unwrap().text.as_deref(),
+        Some("Gone.")
+    );
+    let problem = run(&client, command(&talk, "gone", "")).await.unwrap_err();
+    assert!(problem.to_string().contains("no command gone"), "{problem}");
+
+    // It's a prompt of the user, but everyone sees where it comes from.
+    run(&client, command(&talk, "send", "help me"))
+        .await
+        .unwrap();
+    let turn = client
+        .until("the turn", |it| {
+            let turn = it.chat(&talk).turns.last()?;
+            (turn.message.text == "Please help me").then(|| turn.clone())
+        })
+        .await;
+    let sender: MessageExtra = extension::from_meta(turn.message.meta.as_ref()).unwrap();
+    assert_eq!(sender.sender, "toolbox");
+    assert_eq!(
+        serde_json::to_value(&turn.message.origin.kind).unwrap(),
+        "tool"
+    );
+
+    let draw = |language: &str| Render {
+        channel: talk.chat.clone(),
+        language: language.into(),
+        code: "hey".into(),
+    };
+    let drawn = client.ask_host::<Rendered>(link::RENDER, draw("shout"));
+    let tree = drawn.await.unwrap().tree.unwrap();
+    assert_eq!(
+        parts::as_text(&parts::Part::read(tree.get()).unwrap()),
+        "HEY"
+    );
+    let drawn = client.ask_host::<Rendered>(link::RENDER, draw("whisper"));
+    assert!(drawn.await.unwrap().tree.is_none());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn panels_follow_every_client_that_shows_them() {
+    let (rig, mut client, talk) = start().await;
+    rig.file("toolbox.ts", TOOLBOX);
+    client
+        .ask(&talk, &prompt("Tools", &[publish("toolbox.ts")]))
+        .await;
+    let main = panel(&talk, "toolbox.main");
+    client.open_panel(&main).await;
+    client.sees(&main, "0 clicks in project").await;
+    assert!(has_row(&client, &main, 99) && !has_row(&client, &main, 100));
+
+    // Another device, behind a bad connection.
+    let proxy = Proxy::new(&rig).await;
+    let mut other = Follower::connect(proxy.options(&rig)).await;
+    other.open_panel(&main).await;
+    other.sees(&main, "0 clicks").await;
+    client.does(&main, click("more")).await.unwrap();
+    other.sees(&main, "1 clicks").await;
+
+    // Each of them sees another part of the list, and both get what they need.
+    let rows = ShowRows {
+        channel: main.clone(),
+        rows: [("rows".to_owned(), (500..520).collect())].into(),
+    };
+    other
+        .ask_host::<Value>(link::SHOW_ROWS, rows)
+        .await
+        .unwrap();
+    let both = |it: &Follower| (has_row(it, &main, 510) && has_row(it, &main, 99)).then_some(());
+    other.until("its rows", both).await;
+    client.until("all rows", both).await;
+
+    let problem = client.does(&main, click("reset")).await.unwrap_err();
+    assert!(problem.to_string().contains("Really?"), "{problem}");
+    let mut sure = event_in(&main, click("reset"));
+    sure.confirmed = true;
+    client
+        .ask_host::<Value>(link::PANEL_EVENT, sure)
+        .await
+        .unwrap();
+    client.sees(&main, "0 clicks").await;
+
+    // What happens while a client is away isn't lost, and what it repeats counts once.
+    let twice = event_in(&main, click("more"));
+    proxy.cut();
+    client
+        .ask_host::<Value>(link::PANEL_EVENT, &twice)
+        .await
+        .unwrap();
+    other
+        .ask_host::<Value>(link::PANEL_EVENT, &twice)
+        .await
+        .unwrap();
+    other.sees(&main, "1 clicks").await;
+    client.does(&main, click("more")).await.unwrap();
+    other.sees(&main, "2 clicks").await;
+    assert!(
+        other
+            .events
+            .iter()
+            .any(|event| matches!(event, Event::Lost))
+    );
+
+    // In another folder, the extension works there.
+    fs::create_dir(rig.project().join("below")).unwrap();
+    let folder = kedge_link::files::uri(&rig.project().join("below"));
+    let place = json!({ "channel": talk.session, "folder": folder });
+    client
+        .ask_host::<Value>(extension::MOVE_SESSION, place)
+        .await
+        .unwrap();
+    client.sees(&main, "2 clicks in below").await;
+
+    // The process of an extension that nobody needs ends, but the state stays.
+    client.client.unsubscribe(&main);
+    other.client.unsubscribe(&main);
+    let params = json!({ "channel": talk.session });
+    client
+        .ask_host::<Value>("disposeSession", params)
+        .await
+        .unwrap();
+    let gone = client.client.subscribe(&main, None).await;
+    assert_eq!(gone.unwrap_err().code(), Some(-32001));
+}

@@ -13,7 +13,7 @@ use ahp_types::state::{
 use kedge_core::{
     agent::{
         Action, Agent, CallState, Decision, Delivery, Entry, Event, Input, Item, Limits,
-        ModelChoice, Prompt, Record, Setup, Turn,
+        ModelChoice, NoteReason, Prompt, Record, Setup, Turn,
     },
     blob::BlobId,
     id::{ExecutionId, PromptId, RequestId, SessionId},
@@ -341,7 +341,10 @@ impl Conversation {
                     title: format!("Do {}", self.words(2)),
                     read_only: self.dice.one_in(2),
                     needs_approval: self.dice.one_in(3).then(|| "It's risky.".into()),
-                    details: Value::Null,
+                    details: match self.dice.one_in(3) {
+                        true => json!({ "question": { "extension": "todo", "version": 3 } }),
+                        false => Value::Null,
+                    },
                 }),
             };
             return self.give(Input::Checked { call, check });
@@ -354,9 +357,13 @@ impl Conversation {
         }
         if let Some(request) = self.consulting.take() {
             let has_note = self.dice.one_in(3);
-            let note = has_note.then(|| UserMessage {
-                author: Author::Kedge,
-                parts: vec![Part::Text(self.words(9))],
+            let note = has_note.then(|| {
+                let why = self.dice.pick(&[NoteReason::Advice, NoteReason::News]);
+                let message = UserMessage {
+                    author: Author::Kedge,
+                    parts: vec![Part::Text(self.words(9))],
+                };
+                (why, message)
             });
             let notes = note.into_iter().collect();
             return self.give(Input::Advised { request, notes });

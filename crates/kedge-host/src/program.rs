@@ -13,7 +13,7 @@ use kedge_models::{
 use kedge_store::Store;
 use kedge_tools::Tools;
 
-use crate::{Account, LINGER, Parts, SignedIn, User, start};
+use crate::{Account, LINGER, Parts, Programs, SignedIn, User, start};
 
 pub fn main() -> ExitCode {
     start::main_with(parts)
@@ -30,6 +30,9 @@ fn parts(place: &Place, store: &Store) -> Result<Parts, String> {
         "blobs",
         "branches",
         "copilot",
+        "extension-secrets.json",
+        "extension-states",
+        "extensions.db",
         "host.json",
         "import",
         "index.db",
@@ -42,6 +45,8 @@ fn parts(place: &Place, store: &Store) -> Result<Parts, String> {
     let user_folders = UserFolders::of_current_user(place.folder.clone());
     let tools = Arc::new(Tools::new(protected(user_folders.files()))?);
     Ok(Parts {
+        programs: programs(),
+        access: tools.access(),
         models: Arc::new(models.map_err(|error| error.message)?),
         account: Arc::new(CopilotAccount(copilot)),
         first_use: FIRST_USE,
@@ -56,6 +61,29 @@ fn parts(place: &Place, store: &Store) -> Result<Parts, String> {
         warm_up: Box::new(move || tools.warm_up()),
         linger: LINGER,
     })
+}
+
+/// The two programs for extensions are next to this one.
+fn programs() -> Programs {
+    let here = env::current_exe().unwrap_or_default();
+    let find = |variable: &str, name: &str| {
+        let program = here.with_file_name(format!("{name}{}", env::consts::EXE_SUFFIX));
+        env::var_os(variable).map_or(program, PathBuf::from)
+    };
+    let engine = find("KEDGE_ENGINE", "kedge-engine");
+    let mut builder = find("KEDGE_BUILDER", "kedge-builder");
+    // While somebody works on Kedge, it's in the folder of its own workspace.
+    if cfg!(debug_assertions)
+        && !builder.exists()
+        && let (Some(name), Some(target)) = (builder.file_name(), here.parent())
+        && let Some(root) = target.ancestors().nth(2)
+    {
+        let own = root.join("crates/kedge-builder/target/debug").join(name);
+        if own.exists() {
+            builder = own;
+        }
+    }
+    Programs { engine, builder }
 }
 
 const FIRST_USE: &str = "Getting the models. The first time, this downloads GitHub's Copilot \

@@ -509,6 +509,49 @@ async fn a_restart_keeps_everything() {
     assert_eq!(session.ok("counter.add", json!({})).await, "v1: 5");
 }
 
+/// The host doesn't wait for any of this, so nothing of it can keep it from starting.
+#[tokio::test(flavor = "multi_thread")]
+async fn after_an_update_only_what_still_works_stays_on() {
+    let world = World::new();
+    world.publish(&counter("v1")).await;
+    world.publish(&counter("v2")).await;
+    world.publish(&counter("v3")).await;
+    world
+        .publish(include_str!("../api/examples/night.ts"))
+        .await;
+    world.session().ok("counter.add", json!({})).await;
+    // The new Kedge doesn't have something any more that the last version needs.
+    let old = change(&counter("v3"), "sleep, text", "slumber, sleep, text");
+    let world = world.update(3, &old).await;
+    let id = SessionId::new();
+    world.session_with(id).ok("counter.add", json!({})).await;
+
+    world.extensions.check_again().await;
+    let listed = world.extensions.list();
+    let states: Vec<_> = listed.iter().map(|it| (it.version, it.status)).collect();
+    assert_eq!(states, [(2, ListedStatus::On), (1, ListedStatus::On)]);
+    let setback = listed[0].setback.as_ref().unwrap();
+    let expected = "It doesn't work with the new version of Kedge:\ncounter.ts:2:";
+    assert!(setback.why.starts_with(expected), "{}", setback.why);
+    assert!(setback.why.contains("slumber"), "{}", setback.why);
+    // The states stay, although the version is still new.
+    let session = world.session_with(id);
+    assert_eq!(session.ok("counter.add", json!({})).await, "v2: 2");
+    let versions = world.extensions.versions("counter").await.unwrap();
+    assert_eq!(versions[0].broken.as_ref(), Some(&setback.why));
+
+    // If there's nothing to go back to, it's off until somebody repairs it.
+    let world = world.update(1, "nonsense").await;
+    let old = change(&counter("v2"), "sleep, text", "slumber, sleep, text");
+    let world = world.update(2, &old).await;
+    world.extensions.check_again().await;
+    let listed = world.extensions.list();
+    assert_eq!(listed[0].status, ListedStatus::Broken);
+    world.publish(&counter("v4")).await;
+    let session = world.session_with(id);
+    assert_eq!(session.ok("counter.add", json!({})).await, "v4: 3");
+}
+
 const HOOKS: &str = r#"
 import { extension, sleep } from "kedge";
 export default extension({

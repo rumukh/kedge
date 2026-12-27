@@ -59,6 +59,24 @@ pub struct Prepared {
     pub warnings: Vec<String>,
 }
 
+/// Why a source can't be published.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Unfit {
+    /// For its author.
+    pub problems: Vec<String>,
+    /// It's the source. If not, Kedge couldn't check it, maybe because the computer is too busy.
+    pub is_wrong: bool,
+}
+
+impl Unfit {
+    fn wrong(problems: Vec<String>) -> Self {
+        Self {
+            problems,
+            is_wrong: true,
+        }
+    }
+}
+
 /// What came of a wish to publish something.
 #[derive(Debug)]
 pub enum Published {
@@ -69,8 +87,8 @@ pub enum Published {
 }
 
 impl Extensions {
-    /// Checks a source without changing anything. The errors are for its author.
-    pub async fn prepare(&self, source: &str, file: &str) -> Result<Arc<Prepared>, Vec<String>> {
+    /// Checks a source without changing anything. `file` is its name in messages.
+    pub async fn prepare(&self, source: &str, file: &str) -> Result<Arc<Prepared>, Unfit> {
         self.0.prepare(source, file).await
     }
 
@@ -108,20 +126,22 @@ impl Inner {
         self: &Arc<Self>,
         source: &str,
         file: &str,
-    ) -> Result<Arc<Prepared>, Vec<String>> {
+    ) -> Result<Arc<Prepared>, Unfit> {
         let source = source.replace("\r\n", "\n");
         if let Some(prepared) = self.recently_prepared(&source) {
             return Ok(prepared);
         }
         if source.len() > LARGEST_SOURCE {
             let most = LARGEST_SOURCE / 1000;
-            return Err(vec![format!("{file} has more than {most} kB.")]);
+            let problem = format!("{file} has more than {most} kB.");
+            return Err(Unfit::wrong(vec![problem]));
         }
-        let built = self.build(&source).await.map_err(|failure| {
-            vec![format!(
+        let built = self.build(&source).await.map_err(|failure| Unfit {
+            problems: vec![format!(
                 "{file} couldn't be checked: {} Simpler types help.",
                 failure.message
-            )]
+            )],
+            is_wrong: false,
         })?;
         let mut problems: Vec<String> = built
             .problems
@@ -129,7 +149,7 @@ impl Inner {
             .map(|problem| show(problem, &source, file))
             .collect();
         let Some(javascript) = built.javascript else {
-            return Err(problems);
+            return Err(Unfit::wrong(problems));
         };
         let code = Code {
             source,
@@ -138,31 +158,31 @@ impl Inner {
         };
 
         let positions = Positions::read(&code.map);
-        let explain = |failure: Failure| {
-            describe(&Failure {
+        let explain = |what: &str, failure: Failure| {
+            use FailureKind::{Died, NoReply, Stalled};
+            let is_wrong = !matches!(failure.kind, Died | NoReply | Stalled);
+            let why = describe(&Failure {
                 stack: positions.translate(&failure.stack, file),
                 ..failure
-            })
+            });
+            Unfit {
+                problems: vec![format!("{what}: {why}")],
+                is_wrong,
+            }
         };
         let manifest = match self.load(&code.javascript).await {
             Ok(manifest) => manifest,
             // Most likely it's because of the same mistake.
-            Err(_) if !problems.is_empty() => return Err(problems),
-            Err(failure) => {
-                return Err(vec![format!(
-                    "{file} can't be loaded: {}",
-                    explain(failure)
-                )]);
-            }
+            Err(_) if !problems.is_empty() => return Err(Unfit::wrong(problems)),
+            Err(failure) => return Err(explain(&format!("{file} can't be loaded"), failure)),
         };
         problems.extend(manifest.problems());
         if !problems.is_empty() {
-            return Err(problems);
+            return Err(Unfit::wrong(problems));
         }
 
         let tested = self.test(&code.javascript, &manifest.name).await;
-        let tested = tested
-            .map_err(|failure| vec![format!("Its tests can't be run: {}", explain(failure))])?;
+        let tested = tested.map_err(|failure| explain("Its tests can't be run", failure))?;
         for failed in tested.failed {
             let stack = positions.translate(&failed.thrown.stack, file);
             let what = match failed.name.starts_with("the panel") {
@@ -188,7 +208,7 @@ impl Inner {
             }
         }
         if !problems.is_empty() {
-            return Err(problems);
+            return Err(Unfit::wrong(problems));
         }
 
         let prepared = Arc::new(Prepared {
@@ -321,6 +341,7 @@ impl Inner {
         let name = prepared.manifest.name.clone();
         let (prepared, change) = (prepared.clone(), change.trim().to_owned());
         let author = serde_json::to_string(author).unwrap_or_default();
+        let checked = self.programs.fingerprint().unwrap_or_default();
         let published = self.change(&name, move |store| {
             let new = NewVersion {
                 name: &prepared.manifest.name,
@@ -328,6 +349,7 @@ impl Inner {
                 change: &change,
                 manifest: &prepared.manifest_json,
                 code: &prepared.code,
+                checked: &checked,
             };
             store.publish(&new, known, now())
         });

@@ -20,9 +20,9 @@ mod wishes;
 
 pub use manager::{Extensions, Host, Manner, PanelKey, Parts, Place, Programs, Suggestion};
 pub use news::News;
-pub use publish::{Prepared, Published};
+pub use publish::{Prepared, Published, Unfit};
 pub use runner::{Rows, Trouble};
-pub use tool::{Ext, tool_name};
+pub use tool::{Ext, called_tool};
 
 /// What an extension can import from `kedge`, for authors and for the type checker.
 pub const TYPES: &str = include_str!("../api/kedge.d.ts");

@@ -7,8 +7,8 @@ use std::{
 
 use kedge_core::{
     agent::{
-        Action, Agent, CallState, Decision, Delivery, Event, Input, Item, Limits, Output, Prompt,
-        Record, Refusal, Setup, Status, Taken, Turn, TurnEnd,
+        Action, Agent, CallState, Decision, Delivery, Event, Input, Item, Limits, NoteReason,
+        Output, Prompt, Record, Refusal, Setup, Status, Taken, Turn, TurnEnd,
     },
     id::{ExecutionId, PromptId, RequestId},
     message::{Author, Part, StopReason, UserMessage},
@@ -571,9 +571,12 @@ impl<D: Disk> World<D> {
                     false => self.rng.pick(&[0, 0, 0, 1, 2]),
                 };
                 let number = self.count;
-                let notes = (0..count).map(|note| UserMessage {
-                    author: Author::Kedge,
-                    parts: vec![Part::Text(format!("Advice {number}.{note}"))],
+                let notes = (0..count).map(|note| {
+                    let message = UserMessage {
+                        author: Author::Kedge,
+                        parts: vec![Part::Text(format!("Advice {number}.{note}"))],
+                    };
+                    (NoteReason::Advice, message)
                 });
                 let input = Input::Advised {
                     request: id,

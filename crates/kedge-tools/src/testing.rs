@@ -38,6 +38,7 @@ impl Session {
         std::fs::create_dir(&scratch).unwrap();
         Self {
             place: Workplace {
+                session: SessionId::new(),
                 folder,
                 trusted: true,
                 state: None,
@@ -75,7 +76,6 @@ impl Session {
 
     pub fn context(&self, tool: &dyn Tool) -> ToolContext {
         ToolContext {
-            session: SessionId::new(),
             execution: ExecutionId::new(),
             approved: None,
             place: self.place(tool),

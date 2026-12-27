@@ -40,7 +40,7 @@ struct Extra {
     /// The fields of the AHP message that aren't anywhere else.
     #[serde(skip_serializing_if = "Map::is_empty")]
     message: Map<String, Value>,
-    /// Only the [import](kedge_import) writes this.
+    /// Only extensions and the [import](kedge_import) have this.
     #[serde(skip_serializing_if = "Option::is_none")]
     from: Option<Sender>,
 }
@@ -48,7 +48,7 @@ struct Extra {
 /// Who has written a prompt, if it wasn't the user.
 #[derive(Serialize, Deserialize)]
 struct Sender {
-    /// For example `agent` or `automation`.
+    /// For example `agent`, `automation` or `extension`.
     kind: String,
     name: Option<String>,
 }
@@ -56,6 +56,27 @@ struct Sender {
 impl Extra {
     fn read(extra: &Value) -> Self {
         Self::deserialize(extra).unwrap_or_default()
+    }
+}
+
+/// The user has done something in an extension that sends this.
+pub fn from_extension(name: &str, text: String) -> Prompt {
+    let extra = Extra {
+        from: Some(Sender {
+            kind: "extension".into(),
+            name: Some(name.to_owned()),
+        }),
+        ..Extra::default()
+    };
+    Prompt {
+        id: PromptId::new(),
+        message: UserMessage {
+            author: Author::User,
+            parts: vec![Part::Text(text)],
+        },
+        delivery: Delivery::Queue,
+        model: None,
+        extra: json!(extra),
     }
 }
 
@@ -253,6 +274,7 @@ pub fn show(message: &UserMessage, extra: &Value, model: Option<ModelSelection>)
         (Author::Kedge, _) => "systemNotification",
         (Author::User, None) => "user",
         (Author::User, Some(from)) if from.kind == "automation" => "automation",
+        (Author::User, Some(from)) if from.kind == "extension" => "tool",
         (Author::User, Some(_)) => "agent",
     };
     let origin = json!({ "kind": origin });

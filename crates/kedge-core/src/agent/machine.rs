@@ -642,15 +642,15 @@ impl Agent {
         &mut self,
         fx: &mut Effects,
         request: RequestId,
-        notes: Vec<UserMessage>,
+        notes: Vec<(NoteReason, UserMessage)>,
     ) -> Taken {
         let is_ours = |consulting: &mut RequestId| *consulting == request;
         let consulting = self.live.consulting.take_if(is_ours);
         let (Some(turn), Some(_)) = (self.turn(), consulting) else {
             return Taken::TooLate;
         };
-        for note in notes {
-            self.tell(fx, turn, None, note, NoteReason::Advice);
+        for (why, note) in notes {
+            self.tell(fx, turn, None, note, why);
         }
         Taken::Done
     }
@@ -1297,15 +1297,12 @@ impl Agent {
 /// Only for calls that haven't ended.
 fn show(planned: &PlannedCall) -> Call {
     let mut call = Call::planned(planned.id, &planned.call);
+    call.asked.clone_from(&planned.asked);
     let (about, state) = match &planned.phase {
         Phase::Planned | Phase::Ended(_) => return call,
-        Phase::Asked {
-            about,
-            reason,
-            details,
-        } => {
-            let (reason, details) = (reason.clone(), details.clone());
-            (about, CallState::NeedsApproval { reason, details })
+        Phase::Asked { about, reason } => {
+            let reason = reason.clone();
+            (about, CallState::NeedsApproval { reason })
         }
         Phase::Approved { about, .. } => (about, CallState::Approved),
         Phase::Started {

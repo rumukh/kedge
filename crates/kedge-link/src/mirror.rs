@@ -12,6 +12,7 @@ use ahp_types::{
 use crate::{
     client::Event,
     extension::{self, HostState},
+    extensions::{self, EXTENSIONS, ExtensionsState, Panel, PanelState},
 };
 
 /// Every channel the client has subscribed to.
@@ -21,6 +22,8 @@ pub struct Mirror {
     pub host: Option<HostState>,
     pub sessions: HashMap<Uri, SessionState>,
     pub chats: HashMap<Uri, ChatState>,
+    pub extensions: Option<ExtensionsState>,
+    pub panels: HashMap<Uri, PanelState>,
 }
 
 impl Mirror {
@@ -40,6 +43,13 @@ impl Mirror {
                     SnapshotState::Unknown(state) if channel == extension::HOST => {
                         self.host = serde_json::from_value(state).ok();
                     }
+                    SnapshotState::Unknown(state) if channel == EXTENSIONS => {
+                        self.extensions = serde_json::from_value(state).ok();
+                    }
+                    SnapshotState::Unknown(state) if Panel::parse(&channel).is_some() => {
+                        self.panels
+                            .extend(extensions::read_panel(&state).map(|panel| (channel, panel)));
+                    }
                     _ => {}
                 }
             }
@@ -54,6 +64,13 @@ impl Mirror {
                     apply_action_to_session(session, action);
                 } else if channel == extension::HOST {
                     self.host = HostState::from_action(action).or(self.host.take());
+                } else if channel == EXTENSIONS {
+                    let new = ExtensionsState::from_action(action);
+                    self.extensions = new.or(self.extensions.take());
+                } else if let Some(panel) = self.panels.get_mut(channel) {
+                    if let Some(new) = extensions::panel_from_action(action) {
+                        *panel = new;
+                    }
                 } else if channel == ROOT_RESOURCE_URI
                     && let Some(root) = &mut self.root
                 {
@@ -63,6 +80,7 @@ impl Mirror {
             Event::Gone(channel) => {
                 self.sessions.remove(channel);
                 self.chats.remove(channel);
+                self.panels.remove(channel);
             }
             Event::SessionRemoved(session) => {
                 let session = self.sessions.remove(session);
