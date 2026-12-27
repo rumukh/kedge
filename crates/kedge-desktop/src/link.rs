@@ -311,7 +311,7 @@ impl Follower {
             Event::Connected { restarted, .. } => {
                 Update::Connection(Connection::Connected { restarted })
             }
-            Event::Lost => Update::Connection(Connection::Lost),
+            Event::Lost { .. } => Update::Connection(Connection::Lost),
             Event::NoHost(problem) => Update::Connection(Connection::NoHost(problem)),
             Event::State(snapshot) => return self.take_state(snapshot),
             // The one who has sent it hears about it.

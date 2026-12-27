@@ -2,11 +2,12 @@
 
 use std::{
     env,
-    path::{Path, PathBuf},
-    time::{Duration, Instant},
+    path::Path,
+    time::{Duration, Instant, SystemTime},
 };
 
 use ahp_types::{
+    commands::{ResourceResolveResult, ResourceType},
     common::ROOT_RESOURCE_URI,
     state::{
         ChatState, ChatSummary, Customization, CustomizationLoadState, DirectoryCustomization,
@@ -52,25 +53,38 @@ pub fn only_for_users() -> Result<()> {
 /// Finds a session by its ID, a unique part of the ID or the title, or `last`.
 pub async fn find_session(link: &mut Link, name: &str) -> Result<Talk> {
     let list = link.list().await?;
+    let program = link.program();
     if name.trim().is_empty() {
-        return Err("Which session? `kedge list` shows all.".into());
+        return Err(format!("Which session? `{program} list` shows all."));
     }
     if name == "last" {
-        let last = latest(&list).ok_or("There are no sessions yet. `kedge new` creates one.")?;
+        let last = latest(&list).ok_or_else(|| no_sessions(link))?;
         return Ok(Talk::new(&last.resource));
     }
     let found = fitting(&list, name);
     match found[..] {
         [summary] => Ok(Talk::new(&summary.resource)),
         [] => Err(format!(
-            "There's no session \"{name}\". `kedge list` shows all."
+            "There's no session \"{name}\"{}. `{program} list` shows all.",
+            on(link)
         )),
         _ => {
-            let names = found.iter().take(5).map(|it| describe_session(it));
+            let names = found.iter().take(5).map(|it| describe_session(link, it));
             let names = names.collect::<Vec<_>>().join("\n");
             Err(format!("\"{name}\" fits several sessions:\n{names}"))
         }
     }
+}
+
+fn no_sessions(link: &Link) -> String {
+    let (program, on) = (link.program(), on(link));
+    format!("There are no sessions{on} yet. `{program} new` creates one.")
+}
+
+/// For sentences about something that's on the other device, if it's another one.
+fn on(link: &Link) -> String {
+    let name = link.there();
+    name.map(|name| format!(" on {name}")).unwrap_or_default()
 }
 
 fn extra(summary: &SessionSummary) -> SessionExtra {
@@ -132,7 +146,7 @@ pub fn short_id(id: &str) -> &str {
     &id[start.map_or(0, |(start, _)| start)..]
 }
 
-pub fn describe_session(summary: &SessionSummary) -> String {
+pub fn describe_session(link: &Link, summary: &SessionSummary) -> String {
     let id = Talk::new(&summary.resource).id().to_owned();
     let short = short_id(&id);
     let status = SessionStatus(summary.status);
@@ -149,8 +163,7 @@ pub fn describe_session(summary: &SessionSummary) -> String {
         ""
     };
     let folder = summary.working_directories.iter().flatten().next();
-    let folder = folder.and_then(|uri| files::path(uri));
-    let folder = folder.map(|it| it.display().to_string());
+    let folder = folder.map(|uri| link.path(uri));
     let origin = extra.import.as_ref().map(|it| describe_origin(it).into());
     let archived = is_archived(summary).then(|| "archived".into());
     let about: Vec<String> = [folder, origin, archived].into_iter().flatten().collect();
@@ -170,14 +183,51 @@ fn describe_origin(import: &ImportExtra) -> &'static str {
     }
 }
 
+/// The URI of a folder that the user has named. On another device, it starts in the home folder
+/// there.
+pub async fn folder(link: &mut Link, folder: Option<&Path>) -> Result<String> {
+    if link.there().is_none() {
+        let folder = folder.unwrap_or(Path::new("."));
+        let missing = |_| format!("There's no folder {}.", folder.display());
+        return Ok(files::uri(&files::real_path(folder).map_err(missing)?));
+    }
+    let on = on(link);
+    let Some(folder) = folder else {
+        return Err(format!("Which folder{on}? For example `~/project`."));
+    };
+    for uri in folders_there(link, folder) {
+        let params = json!({ "channel": ROOT_RESOURCE_URI, "uri": uri });
+        let found = link.find::<ResourceResolveResult>("resourceResolve", params);
+        match found.await? {
+            Some(found) if found.r#type == ResourceType::Directory => return Ok(found.uri),
+            _ => {}
+        }
+    }
+    Err(format!("There's no folder {}{on}.", folder.display()))
+}
+
+/// What the user can mean with the name of a folder on another device. The first one is the most
+/// likely.
+fn folders_there(link: &Link, folder: &Path) -> Vec<String> {
+    let style = link.welcome().path_style.unwrap_or(files::STYLE);
+    let home = link.welcome().home.as_deref().unwrap_or("file:///");
+    let mut names = vec![folder.to_string_lossy().into_owned()];
+    // Many shells replace `~`, but with the home folder on this device.
+    let from_home =
+        env::home_dir().and_then(|home| Some(folder.strip_prefix(home).ok()?.to_owned()));
+    if let Some(rest) = from_home {
+        names.push(format!("~/{}", rest.to_string_lossy().replace('\\', "/")));
+    }
+    let uris = names.iter();
+    let uris = uris.filter_map(|name| files::uri_there(name, style, home));
+    uris.collect()
+}
+
 /// With an ID, this can be repeated and still creates only one session.
-pub async fn create(link: &mut Link, folder: &Path, id: Option<&str>) -> Result<Talk> {
-    let missing = |_| format!("There's no folder {}.", folder.display());
-    let folder = files::real_path(folder).map_err(missing)?;
+pub async fn create(link: &mut Link, folder: &str, id: Option<&str>) -> Result<Talk> {
     let id = id.map_or_else(|| Uuid::now_v7().to_string(), str::to_owned);
     let talk = Talk::new(&id);
-    let folder = files::uri(&folder);
-    if link.create(&talk, &folder).await? {
+    if link.create(&talk, folder).await? {
         return Ok(talk);
     }
     // The same command again is fine, but the agent mustn't work somewhere else than it says.
@@ -187,8 +237,7 @@ pub async fn create(link: &mut Link, folder: &Path, id: Option<&str>) -> Result<
     match known.filter(|known| **known != folder) {
         None => Ok(talk),
         Some(other) => {
-            let other = files::path(other).unwrap_or_default();
-            let other = other.display();
+            let other = link.path(other);
             Err(format!(
                 "The session {id} exists already, and it works in {other}."
             ))
@@ -207,18 +256,18 @@ pub async fn archive(link: &mut Link, talk: &Talk, is_archived: bool) -> Result<
 }
 
 /// Returns the folder without links.
-pub async fn move_to(link: &mut Link, talk: &Talk, folder: &Path) -> Result<PathBuf> {
+pub async fn move_to(link: &mut Link, talk: &Talk, folder: &Path) -> Result<String> {
     // The user may trust the new folder more than the old one.
     only_for_users()?;
-    let missing = |_| format!("There's no folder {}.", folder.display());
-    let folder = files::real_path(folder).map_err(missing)?;
+    let folder = self::folder(link, Some(folder)).await?;
+    let path = link.path(&folder);
     let params = MoveSession {
         channel: talk.session.clone(),
-        folder: files::uri(&folder),
+        folder,
     };
     link.request::<Value>(extension::MOVE_SESSION, params)
         .await?;
-    Ok(folder)
+    Ok(path)
 }
 
 /// The other chats of an open session. They can only be read.
@@ -613,18 +662,21 @@ pub async fn wait(
             }
         };
         if let Some(event) = news {
-            match event {
-                Some(Event::Connected {
-                    restarted: true, ..
-                }) => {
-                    progress.other_output_was_shown();
-                    screen.note("The host was restarted.");
-                }
+            let note = match event {
                 Some(Event::Unavailable { channel, problem }) if channel == talk.chat => {
-                    progress.other_output_was_shown();
-                    screen.note(&format!("! {problem}"));
+                    Some(format!("! {problem}"))
                 }
-                _ => {}
+                Some(event) => {
+                    // A script only has to know when it's over, and then this ends anyway.
+                    let is_soon_over = matches!(event, Event::Lost { .. } | Event::NoHost(_));
+                    let is_vague = link.there().is_none() && !link.is_patient && is_soon_over;
+                    link.describe_connection(&event).filter(|_| !is_vague)
+                }
+                None => None,
+            };
+            if let Some(note) = note {
+                progress.other_output_was_shown();
+                screen.note(&note);
             }
             continue;
         }
@@ -655,7 +707,10 @@ pub async fn wait_for_models(link: &mut Link, screen: &mut dyn Screen) -> Result
         link.until(is_over).await?;
     }
     match link.models().is_empty() {
-        true => Err("Kedge doesn't know any models yet. `kedge status` may say why.".into()),
+        true => Err(format!(
+            "Kedge doesn't know any models yet. `{} status` may say why.",
+            link.program()
+        )),
         false => Ok(()),
     }
 }
@@ -681,8 +736,9 @@ fn read_model(link: &Link, text: &str) -> Result<ModelSelection> {
     if let Some((model, level)) = split.and_then(|(name, level)| Some((find(name)?, level))) {
         return Ok(select_model(&model.id, Some(level)));
     }
+    let program = link.program();
     Err(format!(
-        "\"{text}\" fits no model, or several. `kedge model` shows all."
+        "\"{text}\" fits no model, or several. `{program} model` shows all."
     ))
 }
 
@@ -788,20 +844,37 @@ pub async fn output(link: &mut Link, talk: &Talk, name: Option<&str>) -> Result<
 
 // The host.
 
-pub async fn trust(link: &mut Link, folder: &Path, trusted: bool) -> Result<String> {
+/// The path of a folder that the user trusts or doesn't. It may be gone by now.
+pub async fn folder_to_trust(
+    link: &mut Link,
+    folder: Option<&Path>,
+    trusted: bool,
+) -> Result<String> {
+    if link.there().is_none() {
+        let folder = std::path::absolute(folder.unwrap_or(Path::new(".")));
+        let folder = folder.map_err(|error| error.to_string())?;
+        return Ok(folder.to_string_lossy().into_owned());
+    }
+    let found = self::folder(link, folder).await;
+    let guess = folder.map(|folder| folders_there(link, folder));
+    let uri = match (found, guess.unwrap_or_default().into_iter().next()) {
+        (Err(_), Some(guess)) if !trusted => guess,
+        (found, _) => found?,
+    };
+    Ok(link.path(&uri))
+}
+
+pub async fn trust(link: &mut Link, folder: &str, trusted: bool) -> Result<()> {
     if trusted {
         only_for_users()?;
     }
-    let folder = std::path::absolute(folder).map_err(|error| error.to_string())?;
-    let folder = folder.to_string_lossy().into_owned();
     let params = TrustFolder {
         channel: HOST.into(),
-        folder: folder.clone(),
+        folder: folder.to_owned(),
         trusted,
     };
-    link.request::<Value>(extension::TRUST_FOLDER, params)
-        .await?;
-    Ok(folder)
+    let done = link.request::<Value>(extension::TRUST_FOLDER, params);
+    done.await.map(drop)
 }
 
 /// What the user should know before the agent works in this folder. `None` if it's trusted.
@@ -892,7 +965,7 @@ pub async fn sign_in(
         let state = link.host().sign_in.clone();
         match &state {
             SignIn::SignedIn { .. } => {
-                screen.note(&describe_sign_in(&state));
+                screen.note(&describe_sign_in(link));
                 return Ok(true);
             }
             SignIn::SignedOut {
@@ -917,14 +990,15 @@ pub async fn sign_in(
 pub async fn sign_out(link: &mut Link) -> Result<String> {
     only_for_users()?;
     link.ask_host(extension::SIGN_OUT).await?;
-    Ok(describe_sign_in(&link.host().sign_in))
+    Ok(describe_sign_in(link))
 }
 
-pub fn describe_sign_in(state: &SignIn) -> String {
-    match state {
+pub fn describe_sign_in(link: &Link) -> String {
+    match &link.host().sign_in {
         SignIn::Unknown => "The host is still finding out whether you're signed in.".into(),
         SignIn::SignedOut { problem: None } => {
-            "You aren't signed in. `kedge sign-in` does it.".into()
+            let program = link.program();
+            format!("You aren't signed in. `{program} sign-in` does it.")
         }
         SignIn::SignedOut {
             problem: Some(problem),
@@ -942,6 +1016,20 @@ pub fn describe_sign_in(state: &SignIn) -> String {
     }
 }
 
+/// A moment, the way the clock on the wall shows it.
+pub fn clock(at: SystemTime) -> String {
+    let now = jiff::Zoned::now();
+    let Ok(at) = jiff::Timestamp::try_from(at) else {
+        return String::new();
+    };
+    let at = at.to_zoned(now.time_zone().clone());
+    let format = match at.date() == now.date() {
+        true => "%H:%M",
+        false => "%Y-%m-%d %H:%M",
+    };
+    at.strftime(format).to_string()
+}
+
 /// The same for a time in milliseconds since 1970.
 pub fn ago_since(millis: u64) -> String {
     let millis = i64::try_from(millis).unwrap_or(i64::MAX);
@@ -949,7 +1037,7 @@ pub fn ago_since(millis: u64) -> String {
     ago(&time.to_string())
 }
 
-fn ago(time: &str) -> String {
+pub fn ago(time: &str) -> String {
     ago_from(time, jiff::Timestamp::now())
 }
 

@@ -7,9 +7,21 @@ The host speaks [AHP](https://microsoft.github.io/agent-host-protocol/) 1.1, and
 | Connection | Who can use it |
 |---|---|
 | Named pipe (Windows) or Unix socket | Programs of the current user. Both sides check who the other one is. Every message is a line of JSON |
+| TLS, on port 7373 | The user's other devices, once they're paired. Off until then, see [Remote control](design.md#remote-control). The messages are the same lines of JSON |
 | WebSocket | Programs on this machine that have the key. Off by default |
 
-**To turn on the WebSocket,** put `{ "websocket_port": 4242 }` into `settings.json` in Kedge's folder and restart the host. The key is in `websocket-key` next to it. Clients send it as `Authorization: Bearer <key>`. The host only listens on 127.0.0.1 and refuses every request that comes from a web page.
+**To turn on the WebSocket,** put `{ "websocket_port": 4242 }` into `settings.json` in Kedge's folder and restart the host. The key is in `websocket-key` next to it. Clients send it as `Authorization: Bearer <key>`, or as `tkn` or `key` in the address: `ws://127.0.0.1:4242?tkn=<key>`. The host only listens on 127.0.0.1 and refuses every request that comes from a web page. VS Code's own window is one as well, but it comes from the installation, and no website can claim that.
+
+**VS Code** can work with Kedge's sessions in its Agents window (`code --agents`). It connects by itself with these settings:
+
+```json
+"chat.remoteAgentHosts": [
+    { "address": "127.0.0.1:4242", "name": "Kedge", "connectionToken": "<key>" }
+],
+"chat.agentHost.allowSignedOutWhenUsable": true
+```
+
+Without the last one, it insists on its own sign-in to GitHub. That was tried with VS Code 1.143. When its terminal panel is open, it asks every host for a terminal and shows an error, because Kedge has none. AHP can't say so in advance.
 
 The key stays the same until you delete its file. On a computer that several people use, keep the WebSocket off: while your host isn't running, someone else could listen on its port, and a client that connects then would tell them the key.
 
@@ -22,16 +34,22 @@ Everything has a name that starts with `x-kedge`, or is under `kedge` in a `_met
 | Addition | Why AHP isn't enough |
 |---|---|
 | Who the host is, in the results of `initialize` and `reconnect` | Nothing says that a host was restarted, and that the reply it was writing is gone |
+| What the client may do there, the user's home folder and how paths look, in the same place | AHP has no rights, and it says the rest only to new clients, not to one that comes back |
 | How many turns a client wants and which host it knew, in `reconnect` | A restarted host would send whole chats, with thousands of turns. And it can't know what the client has missed |
 | `x-kedge/dispatchAction` | `dispatchAction` has no answer, so after a lost connection nobody knows whether a prompt arrived. This one can be repeated until there is an answer, and still counts once |
 | `x-kedge/useModel` | AHP has a model for each message, but none for an agent that's already working |
 | `x-kedge/moveSession` | AHP only lets clients change folders if a session can have several. All clients then get its `session/workingDirectoryReplaced` |
 | `x-kedge/import` | Kedge looks for [sessions of GitHub Copilot](design.md#importing-copilot-sessions) by itself. With this, a client can ask for it, and hears what couldn't be read |
+| `x-kedge/findFiles` | The files for `@` in a prompt. AHP's `completions` can't say that there's more to come |
+| `x-kedge/addFile` | A file from the user's device for an agent on another one. With `resourceWrite`, a client would have to know a good place for it, and a large file would hold up everything else |
 | The channel `x-kedge-extensions://`, and one for each open panel that starts with `x-kedge-panel:/` | [Extensions](#extensions): which there are, what they show, and what the user does with them |
-| The channel `x-kedge-host://` | Signing in, trusted folders, the model for new sessions, and how many sessions are still being imported |
+| The channel `x-kedge-host://` | Signing in, trusted folders, the model for new sessions, how many sessions are still being imported, and restarting the host |
+| The channel `x-kedge-devices://`, with `x-kedge/pair`, `stopPairing`, `changeDevice` and `removeDevice` | Which other devices may connect, and what they may do |
+| `x-kedge/addressesChanged`, for other devices | Where the host can be reached from now on |
+| `x-kedge/listening`, from both sides between two devices | That a long message is still arriving, and so the other side hasn't gone |
 | Details of sessions, prompts, calls, notifications and costs | Whether a folder is trusted, where a session comes from and whether its model or folder is gone, whether a command was lost, what a notification is about, and what a turn costs |
 
-`crates/kedge-link/src/extension.rs` has the details, and `crates/kedge-link/src/client.rs` is a client that uses them.
+`crates/kedge-link/src/extension.rs`, `extensions.rs` and `devices.rs` have the details, and `crates/kedge-link/src/client.rs` is a client that uses them.
 
 ### Extensions
 
@@ -51,6 +69,7 @@ The code of [extensions](design.md#extensions) only runs in the host. Clients dr
 - **Requests that change something have an ID** and happen once, also if a client repeats them after a lost connection. That ends with the host: if it was restarted in the meantime, nobody knows, and the client has to say so instead of asking again.
 - **A question about privileges is a tool call like any other** that waits for approval. `question` in its details has each privilege with the author's reason, and what they add up to. For a new version of an extension, it also says what's different, with a diff of the code. Clients that don't know it show the same as text. Names that the author has chosen are between backticks there, because a folder could be called like a sentence of Kedge.
 - **Something needs a yes first?** Then the answer to `x-kedge/panelEvent` and `x-kedge/runCommand` is an error, and its `data` has the question and the version that asks it. Once the user has said yes, the client sends the same again with a new ID and that in `confirmed`. If there's another version or another question by then, the user is asked once more.
+- **A device that may only watch** gets the list, but no panels and no blocks of code that an extension draws. For those, the host would have to run its code.
 - **A prompt from an extension** has the origin `tool`, and its details say which one it was. Notes of extensions for the agent and news about extensions are system notifications of their own kinds.
 
 `crates/kedge-link/src/extensions.rs` has the types.
@@ -60,6 +79,7 @@ The code of [extensions](design.md#extensions) only runs in the host. Clients dr
 - **A turn has the ID of its prompt.** Sending the same prompt again with the same ID changes nothing, and another text with that ID is an error. Only `chat/pendingMessageSet` changes a waiting prompt.
 - **Everything arrives in the order in which it happened,** over all channels. So the number of the last action that a client has got is enough to continue after a lost connection.
 - **A prompt that can't be saved,** for example because the disk is full, isn't refused, because it runs as soon as it's saved. The answer comes then. If that takes more than ten seconds, the client gets an error that says so. Until it's saved, the session takes nothing new, except a wish to stop, and the activity of the chat says why.
+- **Requests can be repeated with the same ID** after a lost connection, if the client comes back with the same `clientId`. If the host has done it before, the answer is the old one. A host that was restarted only knows that for prompts, approvals and files, because they have IDs of their own. The rest says how something should be, so doing it again only matters if somebody else has changed it in between. If it gives somebody more rights, better ask the user again.
 - **If something crashes** while a client waits for its answer, the host closes the connection instead of guessing. The client comes back and asks again.
 - **`fetchTurns` wants the newest cursor** that the client has got. With an older one, there would be a hole, so it's a conflict.
 - **`customizations`** has the folders with instructions and skills. If one is disabled, the user doesn't trust it. If one is degraded, something in it can't be used, and the message says why.
@@ -69,17 +89,19 @@ The code of [extensions](design.md#extensions) only runs in the host. Clients dr
 - **Imported sessions can have more chats,** which can only be read. Their names have `/x-kedge-branch/` in them. Some sessions have hundreds, so the list of sessions leaves them out. The state of the session has them.
 - **An imported session may not be complete yet** when somebody opens it. Then `import.isComing` is set in its details, and the chat has its newest turns. Whatever a client wants gets its answer when the rest is there. Usually, nothing of what the client has changes then. If it does, for example because the last turn went on, the host sends `chat/truncated` and `chat/turnsLoaded`.
 - **A turn from another program can be unfinished,** mostly because that program is still at work on it. Nothing has failed, and nobody has stopped it, but AHP can only call it cancelled. So its last part is a system notification that says so, with the kind `unfinished`. A call that was still running then has the `end` `unfinished`.
+- **Files:** `resourceList`, `resourceResolve` and `resourceRead` work for everything that the user can open, except for Kedge's own folder. A device that may only watch gets nothing but the contents of sessions. Changing files is up to the agents. `x-kedge/addFile` only makes new ones, in the session's scratch folder.
 - **Large contents are left out** of the state: outputs of more than 2 KB, images and long arguments. Clients read them with `resourceRead` when somebody wants to see them.
-- **A client that asks for no limit** gets up to 64 MB of a chat, and the rest in pages.
+- **A client that asks for no limit** gets up to 64 MB of a chat, and the rest in pages. On another device, it only gets a page of at most 20 turns.
+- **Limits for other devices:** at most 500 channels for each connection, and 64 chats in one answer. Whatever is missing in it can be subscribed to one by one.
 - **A reply that broke off** disappears by sending `chat/turnStarted` again, followed by everything that's still true.
 
 ## Conformance
 
-[Microsoft's suite](https://github.com/microsoft/agent-host-protocol-samples/tree/main/tools/ahp-conformance) covers AHP 1.0. Of its 460 tests, 220 pass, 166 are skipped because they are about optional features, and 74 fail. All failures are on purpose:
+[Microsoft's suite](https://github.com/microsoft/agent-host-protocol-samples/tree/main/tools/ahp-conformance) covers AHP 1.0. Of its 460 tests, 231 pass, 162 are skipped because they are about optional features, and 67 fail. All failures are on purpose:
 
 | Failures | Tests | Why |
 |---|---|---|
-| 60 | `resources/*`, except reading | They change and watch files through the protocol. In Kedge, only agents do that, and clients read what agents have produced |
+| 53 | `resources/*`, except reading and listing | They change and watch files through the protocol. In Kedge, only agents do that, and clients read what agents have produced |
 | 4 | `chats/pending-message-*` with a steering message in an idle chat | It starts a turn, see above |
 | 4 | `tools/client-tools/*` | Agents only use the tools of the host. Extensions will add more |
 | 3 | `chats/truncated/*` | Kedge never removes a part of a conversation |

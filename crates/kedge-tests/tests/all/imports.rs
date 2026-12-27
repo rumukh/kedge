@@ -421,7 +421,7 @@ async fn a_client_that_was_away_learns_what_an_import_has_changed() {
     rig.start_host_with(&[(LINGER, "100")]);
     let client = rig.client().await;
     let proxy = Proxy::new(&rig).await;
-    let mut away = Follower::connect(proxy.options(&rig)).await;
+    let mut away = Follower::connect(proxy.options()).await;
     let talk = talk_of(&log);
     away.open_all(&talk).await;
     proxy.close();
@@ -455,7 +455,7 @@ async fn a_failed_import_can_work_later() {
     rig.start_host();
     let mut client = rig.client().await;
     let proxy = Proxy::new(&rig).await;
-    let mut away = Follower::connect(proxy.options(&rig)).await;
+    let mut away = Follower::connect(proxy.options()).await;
     let talk = talk_of(&log);
     // Nothing can be saved there.
     let obstacle = rig.file_of(&talk);

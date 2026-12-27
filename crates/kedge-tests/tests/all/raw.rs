@@ -24,7 +24,11 @@ pub struct Raw {
 impl Raw {
     pub async fn connect(rig: &Rig) -> Self {
         let connect = || async { pipe::connect(&rig.place.pipe).await.ok() };
-        let (read, write) = split(eventually("a connection", connect).await);
+        Self::over(eventually("a connection", connect).await)
+    }
+
+    pub fn over(stream: Stream) -> Self {
+        let (read, write) = split(stream);
         Self {
             lines: Lines::new(read, usize::MAX / 2),
             write,

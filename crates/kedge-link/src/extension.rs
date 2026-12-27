@@ -6,8 +6,12 @@
 //! | Addition | Why AHP isn't enough |
 //! |---|---|
 //! | [`Identity`] in the results of `initialize` and `reconnect` | Nothing says that a host was restarted, and that the reply it was writing is gone |
+//! | [`Welcome`], in the same place | What a client on another device may do, and where the device can be reached |
+//! | [`ADDRESSES_CHANGED`] and [`LISTENING`], for other devices | Where the host can be reached from now on, and that it's still receiving a long message |
 //! | [`Resume`] in the parameters of `reconnect` | A restarted host doesn't know how much of a chat its client wanted. It would send thousands of turns |
 //! | [`DISPATCH`] | `dispatchAction` has no answer. After a lost connection, nobody knows whether a prompt arrived |
+//! | [`FIND_FILES`] | The files for `@` in a prompt. AHP's `completions` can't say that there's more to come |
+//! | [`ADD_FILE`] | A file from the client's device for the agent. With AHP's `resourceWrite`, a client would have to know a good place for it |
 //! | [`USE_MODEL`] | AHP only has a model for each message, so a running agent can't be given another one |
 //! | [`MOVE_SESSION`] | AHP has an action for this, but only for agents that can work in several folders at once |
 //! | [`HOST`], a channel | Signing in through the host, and the folders the user trusts |
@@ -16,12 +20,14 @@
 //! | [`MessageExtra`] in messages | Which other agent has written one |
 //! | [`CallExtra`] in tool calls | How long a command has been running, whether it was cancelled or lost, and which privileges an extension wants |
 //! | [`UsageExtra`] in the usage of turns | What a turn costs |
+//! | Everything in [`devices`](crate::devices) | Pairing other devices, and what they may do |
 //! | Everything in [`extensions`](crate::extensions) | Programs that add tools, panels, commands and themes while Kedge runs |
 
 use std::collections::{BTreeMap, HashMap};
 
 use ahp_types::{
     actions::StateAction,
+    commands::PathStyle,
     common::Uri,
     state::{ContentRef, ModelSelection},
 };
@@ -29,7 +35,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Map, Value};
 use uuid::Uuid;
 
-use crate::extensions::Question;
+use crate::{devices::Rights, extensions::Question, remote::address::Address};
 
 /// The key in `_meta` objects.
 pub const META: &str = "kedge";
@@ -53,6 +59,70 @@ pub struct Identity {
     /// The number of its process.
     pub process: u32,
 }
+
+/// What a client should know before everything else. It's in the same place as [`Identity`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Welcome {
+    #[serde(flatten)]
+    pub identity: Identity,
+    /// What this client may do. The host refuses everything else.
+    #[serde(default = "all_rights")]
+    pub rights: Rights,
+    /// The home folder of the user there. It's a good place to start when somebody chooses a folder,
+    /// and `~` means this one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub home: Option<Uri>,
+    /// How paths look there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path_style: Option<PathStyle>,
+    /// Only for clients on other devices.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device: Option<AboutDevice>,
+}
+
+/// Hosts that don't say anything about rights don't know any devices either.
+fn all_rights() -> Rights {
+    Rights::Full
+}
+
+impl From<Identity> for Welcome {
+    fn from(identity: Identity) -> Self {
+        Self {
+            identity,
+            rights: all_rights(),
+            home: None,
+            path_style: None,
+            device: None,
+        }
+    }
+}
+
+/// The device that a host is on.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AboutDevice {
+    /// What it calls itself.
+    pub name: String,
+    /// Where it can be reached at the moment.
+    pub addresses: Vec<Address>,
+}
+
+/// A notification for everyone who follows [`HOST`], with [`AddressesChanged`]. The device can be
+/// reached at other addresses now. It's better to know them before the old ones stop working.
+pub const ADDRESSES_CHANGED: &str = "x-kedge/addressesChanged";
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AddressesChanged {
+    /// All of them.
+    pub addresses: Vec<Address>,
+}
+
+/// A notification without anything in it. While a long message arrives from another device, whoever
+/// gets it says this every now and then, on both sides. Otherwise, the other one would hear nothing
+/// for so long that it would take the connection for dead.
+pub const LISTENING: &str = "x-kedge/listening";
 
 /// What the host should know about a client that comes back.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -91,6 +161,75 @@ pub const USE_MODEL: &str = "x-kedge/useModel";
 pub struct UseModel {
     pub channel: Uri,
     pub model: ModelSelection,
+}
+
+/// A request to [`HOST`] with [`FindFiles`], answered with [`FoundFiles`]. It's for `@` in a prompt.
+///
+/// Reading a large project takes a while, so the answer has what's known after a moment. If that
+/// isn't complete, ask the same again. With another question, the last one gets an empty answer at
+/// once, because nobody needs it any more.
+pub const FIND_FILES: &str = "x-kedge/findFiles";
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FindFiles {
+    pub channel: Uri,
+    pub folder: Uri,
+    /// A part of a name or of a path, or some of its letters. Without it, it's what's at the top.
+    pub text: String,
+    /// How many to return.
+    pub most: u32,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FoundFiles {
+    /// The best ones first.
+    pub files: Vec<FoundFile>,
+    /// If not, they may be old, or there may be better ones.
+    pub is_complete: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FoundFile {
+    /// From the folder on, with `/`.
+    pub path: String,
+    pub is_folder: bool,
+}
+
+/// A request with [`AddFile`], answered with [`AddedFile`]. It gives the agent of a session a file
+/// that's only on the client's device, for example because the user has dropped it on the prompt.
+/// The host keeps it until the session is deleted. [`Client::add_file`](crate::client::Client::add_file)
+/// does all of this.
+pub const ADD_FILE: &str = "x-kedge/addFile";
+
+/// A piece of the file. They come one after the other, so that nothing else has to wait for a large
+/// one. Each can be repeated.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AddFile {
+    /// The session.
+    pub channel: Uri,
+    /// The client makes it up, and it's the same for all pieces.
+    pub id: Uuid,
+    /// The name of the file, without its folder.
+    pub name: String,
+    /// How long the whole file is, in bytes.
+    pub size: u64,
+    /// Where in the file this piece begins. If something before it is missing, the answer is AHP's
+    /// error for a conflict, and the client has to start again.
+    pub position: u64,
+    /// In Base64.
+    pub data: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AddedFile {
+    /// Where the agent finds it, once it's complete.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<Uri>,
 }
 
 /// A request with [`MoveSession`]. From then on, the agent works in another folder. Only while it
@@ -151,6 +290,16 @@ pub struct HostState {
 }
 
 impl HostState {
+    /// What a device gets that may only watch. With the code, it could sign the host in to an
+    /// account of its choice.
+    pub fn for_viewers(&self) -> Self {
+        let mut state = self.clone();
+        if let SignIn::Waiting { .. } = state.sign_in {
+            state.sign_in = SignIn::SignedOut { problem: None };
+        }
+        state
+    }
+
     pub fn changed(&self) -> StateAction {
         StateAction::Unknown(serde_json::json!({ "type": HOST_CHANGED, "host": self }))
     }
@@ -258,9 +407,19 @@ pub struct ImportProblem {
     pub problem: String,
 }
 
-/// A request to [`HOST`] without other parameters. The host ends as soon as it has answered.
-/// Commands that are running are stopped, and the agents go on when a host starts again.
+/// A request to [`HOST`] with [`StopHost`]. The host ends as soon as it has answered. Commands that
+/// are running are stopped, and the agents go on when a host starts again.
 pub const STOP_HOST: &str = "x-kedge/stopHost";
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StopHost {
+    pub channel: Uri,
+    /// The [instance](Identity::instance) that should end. If the answer gets lost, the client asks
+    /// again, and by then it may be the next host that hears it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance: Option<Uuid>,
+}
 
 /// Under [`META`] in the state of a session and in lists of sessions.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]

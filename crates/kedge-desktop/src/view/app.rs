@@ -11,7 +11,7 @@ use gpui_kit::{
     WindowBounds, WindowOptions, point, px, size,
 };
 use kedge_link::{
-    client::{HostProgram, LONGEST_SILENCE, Options},
+    client::{HostProgram, Options, Patience, Target},
     place::Place,
 };
 use tokio::sync::mpsc::unbounded_channel;
@@ -72,11 +72,13 @@ pub fn run(start: Start, then: impl FnOnce(Running, &mut AsyncApp) + 'static) ->
     let pipe = start.place.pipe.clone();
     engine.spawn(async move { single::listen(&pipe, shown).await });
     let (link, updates) = engine.connect(Options {
-        place: start.place,
+        to: Target::Here {
+            place: start.place,
+            host: start.host,
+        },
         name: "kedge-desktop".into(),
         version: env!("CARGO_PKG_VERSION").into(),
-        host: start.host,
-        longest_silence: LONGEST_SILENCE,
+        patience: Patience::HERE,
     });
     let application = gpui_kit::application()
         .with_assets(Pictures)

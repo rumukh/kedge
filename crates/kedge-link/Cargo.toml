@@ -11,11 +11,15 @@ publish.workspace = true
 [dependencies]
 ahp.workspace = true
 ahp-types.workspace = true
+aws-lc-rs.workspace = true
+base64.workspace = true
+rustls.workspace = true
 kedge-extension-messages.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "rt", "sync", "time"] }
+tokio-rustls.workspace = true
 tracing.workspace = true
 uuid.workspace = true
 
@@ -29,7 +33,7 @@ windows-sys = { workspace = true, features = [
 ] }
 
 [target.'cfg(unix)'.dependencies]
-rustix = { workspace = true, features = ["process"] }
+rustix = { workspace = true, features = ["process", "system"] }
 
 [dev-dependencies]
 tempfile.workspace = true

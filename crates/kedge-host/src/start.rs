@@ -22,10 +22,15 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
+#[cfg(unix)]
+use crate::service;
 use crate::{
-    Parts, connection,
+    Parts,
+    connection::{self, Who},
+    devices::Devices,
     host::Host,
     log::Log,
+    network,
     session::Job,
     settings::{Remembered, Settings},
     websocket,
@@ -58,7 +63,10 @@ impl From<StoreError> for Problem {
 const HELP: &str = "\
 The background part of Kedge. Clients such as `kedge` start it when they need it.
 
-Usage: kedge-host
+Usage: kedge-host [--service]
+
+  --service     for systems that start it with the computer, see `kedge service`: it gets the
+                environment of the user's shell, and starts again when it ends
 
 Environment:
   KEDGE_FOLDER  where everything is kept, instead of the usual folder
@@ -78,6 +86,14 @@ pub fn main_with(parts: impl FnOnce(&Place, &Store) -> Result<Parts, String>) ->
         Some("--help" | "-h") => {
             println!("{HELP}");
             return ExitCode::SUCCESS;
+        }
+        #[cfg(unix)]
+        Some("--service") => return service::run(),
+        #[cfg(unix)]
+        Some(service::PRINT_ENVIRONMENT) => {
+            let mark = std::env::args().nth(2).unwrap_or_default();
+            let printed = service::print_environment(&mark);
+            return printed.map_or(ExitCode::FAILURE, |()| ExitCode::SUCCESS);
         }
         Some(other) => {
             eprintln!("kedge-host doesn't know \"{other}\".\n\n{HELP}");
@@ -158,8 +174,12 @@ fn run(
     let parts = parts(place, &store).map_err(Problem::Other)?;
     let remembered = Remembered::open(&place.folder).map_err(Problem::Other)?;
     let stop = CancellationToken::new();
+    let devices = Devices::open(&place.folder, work.handle().clone(), stop.clone());
+    let devices = devices.map_err(Problem::Other)?;
+    let websocket_port = settings.websocket_port;
     let ends = (work.handle().clone(), stop.clone());
-    let host = Host::new(&place.folder, &settings, store, remembered, parts, ends)?;
+    let folder = &place.folder;
+    let host = Host::new(folder, settings, store, remembered, devices, parts, ends)?;
     let host = Arc::new(host);
     host.extensions.connect(&host);
     let listener = front.block_on(Listener::bind(&place.pipe));
@@ -178,7 +198,8 @@ fn run(
             time = ?start.elapsed(),
             "the host is ready"
         );
-        if let Some(port) = settings.websocket_port {
+        tokio::spawn(network::listen(host.clone()));
+        if let Some(port) = websocket_port {
             open_websocket(&host, &place.folder, port).await;
         }
         work.spawn(host.clone().follow_models());
@@ -249,7 +270,7 @@ async fn listen(host: Arc<Host>, mut listener: Listener) {
         match accepted {
             Ok(stream) => {
                 let ends = connection::over_pipe(stream);
-                tokio::spawn(connection::serve(host.clone(), ends));
+                tokio::spawn(connection::serve(host.clone(), ends, Who::Here));
             }
             Err(error) => {
                 tracing::warn!(%error, "couldn't accept a client");

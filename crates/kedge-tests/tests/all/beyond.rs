@@ -830,7 +830,7 @@ async fn a_message_can_be_too_large() {
     // The connection is still good.
     let events = client.events.len();
     client.ask(&talk, &prompt("Hi", &[say("hi")])).await;
-    let is_lost = |event: &Event| matches!(event, Event::Lost);
+    let is_lost = |event: &Event| matches!(event, Event::Lost { .. });
     assert!(!client.events[events..].iter().any(is_lost));
 
     // Other clients may not know the limit.

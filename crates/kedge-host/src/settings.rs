@@ -3,6 +3,7 @@
 use std::{
     fs, io,
     io::Write,
+    net::IpAddr,
     path::{Path, PathBuf},
     sync::{Mutex, MutexGuard, PoisonError},
     thread,
@@ -12,7 +13,7 @@ use std::{
 use kedge_core::{agent::ModelChoice, model::ModelInfo};
 #[cfg(test)]
 use kedge_link::files::real_path;
-use kedge_link::place::SETTINGS;
+use kedge_link::{place::SETTINGS, remote::address::Address};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 /// A virus scanner or a backup may keep a file busy for a moment.
@@ -24,6 +25,16 @@ const LONGEST_BUSY: Duration = Duration::from_secs(5);
 pub struct Settings {
     /// The port of the WebSocket for other AHP clients. Without it, there's none.
     pub websocket_port: Option<u16>,
+    /// The port for other devices, if it isn't the usual one.
+    pub network_port: Option<u16>,
+    /// The only address of this computer at which other devices can reach it. Without it, it's all
+    /// of them.
+    pub network_address: Option<IpAddr>,
+    /// Whether devices may also connect from outside of private networks.
+    pub network_public: bool,
+    /// Where other devices can reach this one, if Kedge can't find that out by itself. For example
+    /// because a router passes a port on.
+    pub network_announce: Vec<Address>,
     /// Whether the sessions of other programs are imported before anyone needs them. If not, they're
     /// still in the list, but Kedge only gets a copy of those that the user opens.
     pub import_in_background: bool,
@@ -37,6 +48,10 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             websocket_port: None,
+            network_port: None,
+            network_address: None,
+            network_public: false,
+            network_announce: Vec::new(),
             import_in_background: true,
             extensions: true,
         }
