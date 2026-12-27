@@ -7,6 +7,8 @@
 
 use std::borrow::Cow;
 
+use crate::words;
+
 /// More combining characters than this on a letter would run into other lines.
 const MOST_COMBINING: usize = 4;
 
@@ -35,6 +37,22 @@ pub fn code(raw: &str) -> Cow<'_, str> {
         return Cow::Borrowed(raw);
     }
     replace(raw, verdicts_for_code(raw))
+}
+
+/// How much is shown of what a host says, in characters. Sometimes, a whole web page comes instead
+/// of the message of an error.
+const LONGEST_MESSAGE: usize = 2_000;
+
+/// The same as [`text`] for what a host says, which is usually short.
+pub fn message(raw: &str) -> Cow<'_, str> {
+    let raw = raw.trim();
+    match raw.char_indices().nth(LONGEST_MESSAGE) {
+        Some((end, _)) => {
+            let rest = words::size((raw.len() - end) as u64);
+            Cow::Owned(format!("{}… ({rest} more)", text(&raw[..end])))
+        }
+        None => text(raw),
+    }
 }
 
 /// Whether [`code`] would replace some of it by marks.
@@ -396,6 +414,14 @@ mod tests {
         }
         let piled = format!("a{}", "\u{335}".repeat(6));
         assert!(text(&piled).ends_with("[U+0335][U+0335]"));
+    }
+
+    #[test]
+    fn messages_have_a_limit() {
+        assert_eq!(message(" It\nfailed.\n"), "It\nfailed.");
+        let page = message(&"<br>".repeat(2_000)).into_owned();
+        assert!(page.ends_with("<br>… (6 KB more)"), "{page}");
+        assert_eq!(page.len(), LONGEST_MESSAGE + "… (6 KB more)".len());
     }
 
     #[test]

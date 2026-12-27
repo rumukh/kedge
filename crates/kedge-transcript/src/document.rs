@@ -18,6 +18,7 @@ use crate::{
     call::{Detail, Section},
     contents::{Contents, Read},
     markdown::Kind,
+    safe,
 };
 
 mod item;
@@ -322,6 +323,7 @@ impl Document {
     /// Remembers what the user has decided about a call or a turn, until the host knows it. If
     /// there's a problem, the host won't, and the user can decide again.
     pub fn sent(&mut self, id: &str, wish: Wish, problem: Option<String>) -> Vec<Change> {
+        let problem = problem.map(|problem| safe::message(&problem).into_owned());
         self.renew(|turn| turn.sent(id, wish, problem.clone()))
     }
 
@@ -330,7 +332,10 @@ impl Document {
         let Some((_, state)) = &mut self.older else {
             return Vec::new();
         };
-        *state = older;
+        *state = match older {
+            Older::Failed(problem) => Older::Failed(safe::message(&problem).into_owned()),
+            older => older,
+        };
         let mut edit = Edit::default();
         edit.replace(1, self.older_rows());
         edit.finish(&mut self.rows)

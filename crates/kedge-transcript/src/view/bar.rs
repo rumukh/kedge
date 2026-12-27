@@ -75,3 +75,33 @@ impl ScrollbarHandle for Bar {
         self.0.borrow_mut().dragged = None;
     }
 }
+
+#[cfg(test)]
+mod tests {
+    // Not everything, because GPUI's own `test` would replace the usual one.
+    use gpui_kit::{Bounds, Point, component::scroll::ScrollbarHandle, point, px, size};
+
+    use super::Bar;
+
+    /// How high everything is becomes known while the user moves the bar.
+    #[test]
+    fn the_bar_stays_where_it_was_released() {
+        let bar = Bar::default();
+        let bounds = Bounds {
+            origin: Point::default(),
+            size: size(px(300.0), px(100.0)),
+        };
+        bar.update(bounds, 0.0, 1_100.0);
+        bar.start_drag();
+        bar.set_offset(point(px(0.0), px(-250.0)));
+        assert_eq!(bar.take_wanted(), Some(0.25));
+        bar.update(bounds, 500.0, 2_100.0);
+        assert_eq!(bar.offset().y, px(-250.0));
+        bar.set_offset(point(px(0.0), px(-500.0)));
+        bar.end_drag();
+        assert_eq!(bar.take_wanted(), Some(0.5));
+        assert_eq!(bar.take_wanted(), None);
+        assert_eq!(bar.offset().y, px(-500.0));
+        assert_eq!(bar.content_size().height, px(2_100.0));
+    }
+}

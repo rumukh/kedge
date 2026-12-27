@@ -30,6 +30,10 @@ const DEEPEST: usize = 16;
 /// How far to look beside a link for more of the same word, in bytes.
 const BESIDE: usize = 100;
 
+/// A text with more bytes than this has several blocks. Otherwise, all of it would have to be laid
+/// out again for every word that's added.
+const LONG_TEXT: usize = 6_000;
+
 #[derive(Debug, Default)]
 pub struct Built {
     pub blocks: Vec<Block>,
@@ -484,20 +488,34 @@ impl Builder<'_> {
         let end = end.unwrap_or(self.covered).min(self.real).max(leaf.start);
         let end = leaf.start + self.text[leaf.start..end].trim_end().len();
         let mut text = leaf.writer.finish(self.text, leaf.start..end);
-        let kind = match leaf.heading {
-            Some(level) if !text.is_empty() => Kind::Heading(level, text),
+        match leaf.heading {
+            Some(level) if !text.is_empty() => self.block(Kind::Heading(level, text), leaf.start),
             _ => {
                 if text.is_empty() {
                     // A heading without a text, for example.
                     text = Rich::literal(self.text[leaf.start..end].trim());
                 }
-                Kind::Text(text)
+                self.add_text(text, leaf.start);
             }
-        };
-        self.block(kind, leaf.start);
+        }
         self.built.last_text = Some(leaf.text);
     }
 
+    /// Adds a text, which is usually a single block.
+    fn add_text(&mut self, mut text: Rich, start: usize) {
+        let mut continues = false;
+        loop {
+            let rest = shorten(&mut text);
+            self.block(Kind::Text(text), start);
+            let block = self.built.blocks.last_mut().expect("it was added");
+            block.continues = continues;
+            block.is_tight |= continues;
+            let Some(rest) = rest else {
+                return;
+            };
+            (text, continues) = (rest, true);
+        }
+    }
     /// A list item or a quote ends.
     fn leave(&mut self) {
         self.nest.pop();
@@ -517,6 +535,7 @@ impl Builder<'_> {
             shared: shared.min(DEEPEST),
             markers: std::mem::take(&mut self.markers),
             is_tight,
+            continues: false,
         });
         self.built.last_text = None;
     }
@@ -666,6 +685,26 @@ impl Builder<'_> {
         }
         self.built.last_text = last_text;
     }
+}
+
+/// Takes away what's too much for one block, and returns it.
+fn shorten(text: &mut Rich) -> Option<Rich> {
+    let shown = text.text();
+    if shown.len() <= LONG_TEXT {
+        return None;
+    }
+    let near = &shown[..shown.floor_char_boundary(LONG_TEXT)];
+    // Where a line ends anyway, nobody notices it.
+    let mut ends = [near.rfind('\n'), near.rfind(' ')].into_iter().flatten();
+    let end = ends.find(|end| *end > LONG_TEXT / 2).map(|end| end + 1);
+    let rest = text.split_off(end.unwrap_or(near.len()));
+    if text.is_empty() {
+        // All of it stands for something else, so it can't be divided.
+        *text = rest;
+        return None;
+    }
+    text.cut(text.text().trim_suffix('\n').len());
+    Some(rest)
 }
 
 /// Which part of the source each part of some code comes from. The parser makes spaces of its line

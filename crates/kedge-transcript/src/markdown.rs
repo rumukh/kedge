@@ -38,6 +38,8 @@ pub struct Block {
     pub markers: Vec<Marker>,
     /// There's no empty line before it.
     pub is_tight: bool,
+    /// It's the next part of a text that's too long for one block.
+    pub continues: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -389,6 +391,7 @@ impl Markdown {
         for (index, cut) in cuts.into_iter().enumerate() {
             self.blocks.push(Arc::new(Block {
                 is_tight: *is_tight || !*is_first,
+                continues: false,
                 nest: Vec::new(),
                 shared: 0,
                 markers: Vec::new(),

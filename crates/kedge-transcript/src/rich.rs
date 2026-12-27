@@ -237,6 +237,12 @@ impl Rich {
         &self.source[..start]
     }
 
+    /// What comes after the text in the source, if this is a part of a longer one.
+    pub fn tail(&self) -> &str {
+        let end = self.pieces.last().map_or(0, |piece| piece.source.end);
+        &self.source[end..]
+    }
+
     /// What this part of the text is worth on its own: just its text, or Markdown if there's
     /// something in it that text can't express.
     pub fn copy(&self, range: Range<usize>) -> String {
@@ -520,8 +526,80 @@ impl Writer {
 }
 
 impl Rich {
+    /// Divides a text at about this place, and returns the second part. What's marked across it
+    /// keeps its style, but loses its marks.
+    pub fn split_off(&mut self, at: usize) -> Self {
+        let (at, source) = match self.pieces.get(self.first_piece(at)) {
+            Some(piece) if piece.is_same() && piece.shown.start < at => {
+                (at, piece.source.start + at - piece.shown.start)
+            }
+            // A character that stands for several others can't be divided.
+            Some(piece) => {
+                let at = piece.shown.start;
+                let marks = self.marks.iter().filter(|marks| marks.shown.start == at);
+                let start = marks.map(|marks| marks.before.start).min();
+                (
+                    at,
+                    start.map_or(piece.source.start, |start| start.min(piece.source.start)),
+                )
+            }
+            None => return Self::default(),
+        };
+        let divide = |range: &Range<usize>, at: usize| {
+            let before = range.start.min(at)..range.end.min(at);
+            (before, range.start.max(at) - at..range.end.max(at) - at)
+        };
+        let mut rest = Self {
+            text: self.text.split_off(at),
+            source: self.source.split_off(source),
+            ..Self::default()
+        };
+        for (range, style) in std::mem::take(&mut self.styles) {
+            let (before, after) = divide(&range, at);
+            self.styles
+                .extend((!before.is_empty()).then_some((before, style)));
+            rest.styles
+                .extend((!after.is_empty()).then_some((after, style)));
+        }
+        for link in std::mem::take(&mut self.links) {
+            let (before, after) = divide(&link.shown, at);
+            let part = |shown: Range<usize>| {
+                let target = link.target.clone();
+                let title = link.title.clone();
+                (!shown.is_empty()).then_some(Link {
+                    shown,
+                    target,
+                    title,
+                })
+            };
+            self.links.extend(part(before));
+            rest.links.extend(part(after));
+        }
+        for piece in std::mem::take(&mut self.pieces) {
+            let (before, after) = divide(&piece.shown, at);
+            let (from, to) = divide(&piece.source, source);
+            let part = |shown: Range<usize>, source| {
+                (!shown.is_empty()).then_some(Piece { shown, source })
+            };
+            self.pieces.extend(part(before, from));
+            rest.pieces.extend(part(after, to));
+        }
+        for marks in std::mem::take(&mut self.marks) {
+            if marks.shown.end <= at {
+                self.marks.push(marks);
+            } else if marks.shown.start >= at {
+                rest.marks.push(Marks {
+                    shown: divide(&marks.shown, at).1,
+                    before: divide(&marks.before, source).1,
+                    after: divide(&marks.after, source).1,
+                });
+            }
+        }
+        rest
+    }
+
     /// Shows nothing after this place.
-    fn cut(&mut self, end: usize) {
+    pub fn cut(&mut self, end: usize) {
         self.text.truncate(end);
         self.styles.retain_mut(|(range, _)| {
             range.end = range.end.min(end);
@@ -593,6 +671,41 @@ mod tests {
             "0c", "1b", "2bi", "34i", "5bi", "6b", "7bc", "8c", "9ic", "-c",
         ];
         assert_eq!(shown, expected);
+    }
+
+    /// What's cut in the middle keeps its look, and both sources together are the old one.
+    #[test]
+    fn a_text_can_be_divided_anywhere() {
+        let written = "See `code`, \tа https://a.b/c and `more code`.";
+        let whole = Rich::sentence(written);
+        for at in (0..=whole.text().len()).filter(|&at| whole.text().is_char_boundary(at)) {
+            let mut first = whole.clone();
+            let second = first.split_off(at);
+            assert_eq!(format!("{}{}", first.text(), second.text()), whole.text());
+            assert_eq!(format!("{}{}", first.source(), second.source()), written);
+            for (index, _) in whole.text().char_indices() {
+                let (part, index) = match index.checked_sub(first.text().len()) {
+                    Some(index) => (&second, index),
+                    None => (&first, index),
+                };
+                let place = index
+                    + if part == &second {
+                        first.text().len()
+                    } else {
+                        0
+                    };
+                assert_eq!(part.style_at(index), whole.style_at(place), "{at} {index}");
+                let target = |rich: &Rich, at| rich.link_at(at).map(|link| link.target.clone());
+                assert_eq!(target(part, index), target(&whole, place), "{at} {index}");
+            }
+            for part in [&first, &second] {
+                let all = 0..part.text().len();
+                let written = part.written(all.clone());
+                assert_eq!(written.replace('\t', " "), part.plain(all.clone()));
+                // Marks that are left are complete.
+                assert_eq!(part.markdown(all).matches('`').count() % 2, 0);
+            }
+        }
     }
 
     #[test]

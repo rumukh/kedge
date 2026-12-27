@@ -436,7 +436,7 @@ impl Item {
 impl Kind {
     fn new(part: &ResponsePart, can_grow: bool) -> Self {
         let note = |text: &str, tone| Note {
-            text: Rich::sentence(&safe::text(text)),
+            text: Rich::sentence(&safe::message(text)),
             tone,
         };
         let other = |text: &str| Self::Note(note(text, Tone::Quiet), NoteExtra::Other);
@@ -463,7 +463,7 @@ impl Kind {
                 Self::Note(note(part.content.as_text(), tone), about)
             }
             ResponsePart::Error(part) => Self::Failure {
-                text: Rich::literal(&safe::text(part.error.message.trim())),
+                text: Rich::literal(&safe::message(&part.error.message)),
                 needs_sign_in: part.error.error_type == "signInNeeded",
                 can_resume: part.resumable == Some(true),
             },
@@ -575,6 +575,7 @@ impl Call {
 
 fn block_gap(block: &markdown::Block) -> Gap {
     match &block.kind {
+        _ if block.continues => Gap::None,
         markdown::Kind::Code(code) if !code.is_first => Gap::None,
         markdown::Kind::Table(table) if !table.is_first => Gap::None,
         markdown::Kind::Heading(..) => Gap::Large,

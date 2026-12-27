@@ -233,6 +233,39 @@ mod tests {
         assert_eq!(contents.get("b", None), &Content::Text("all".into(), None));
     }
 
+    /// The host only counts bytes. If a part starts or ends within a letter, it isn't text for it.
+    #[test]
+    fn a_part_can_start_and_end_within_a_letter() {
+        let whole = "яж€𝄞".repeat(500_000);
+        let size = whole.len() as u64;
+        let part = |start: u64, end: u64| {
+            let bytes = &whole.as_bytes()[start as usize..end as usize];
+            Ok(ResourceReadResult {
+                data: BASE64_STANDARD.encode(bytes),
+                encoding: ContentEncoding::Base64,
+                content_type: Some("text/plain".into()),
+                size: Some(size as i64),
+            })
+        };
+        for cut in 0..4 {
+            let mut contents = Contents::default();
+            contents.get("a", Some(size as i64));
+            let first = contents.take_wanted().remove(0);
+            contents.loaded(&first, part(0, PART + cut));
+            let last = contents.take_wanted().remove(0);
+            let start = last.position.unwrap() + cut;
+            contents.loaded(&last, part(start, size));
+            let Content::Text(first, Some((missing, last))) = contents.get("a", None) else {
+                panic!("{cut}");
+            };
+            assert!(whole.starts_with(first.as_str()) && whole.ends_with(last.as_str()));
+            assert!(first.len() as u64 > PART + cut - 4);
+            assert!(last.len() as u64 > size - start - 4);
+            let all = first.len() as u64 + missing + last.len() as u64;
+            assert!(size - all < 8, "{cut}: {}", size - all);
+        }
+    }
+
     #[test]
     fn what_isnt_text_says_what_it_is() {
         let mut contents = Contents::default();

@@ -282,7 +282,7 @@ fn is_same_box(before: &Row, row: &Row) -> bool {
         (Content::Block { .. }, Content::Block { block, .. }) => match &block.kind {
             Kind::Code(code) => !code.is_first,
             Kind::Table(table) => !table.is_first,
-            _ => false,
+            _ => block.continues,
         },
         (Content::Detail(_), Content::Detail(detail)) => match detail {
             Detail::Code { is_first, .. } | Detail::Diff { is_first, .. } => !is_first,
@@ -306,7 +306,7 @@ fn is_close(before: &Content, content: &Content) -> bool {
 fn copy_alone(parts: &[Part]) -> String {
     let [(row, part)] = parts else {
         return match &*parts[0].0.content {
-            Content::Block { block, .. } if let Kind::Table(_) = &block.kind => copy_box(parts),
+            Content::Block { block, .. } if !matches!(block.kind, Kind::Code(_)) => copy_box(parts),
             _ => join_code(parts),
         };
     };
@@ -402,15 +402,27 @@ fn copy_box(parts: &[Part]) -> String {
 }
 
 fn copy_block(block: &Block, parts: &[Part]) -> String {
-    let part = &parts[0].1;
     match &block.kind {
         Kind::Rule => "---".to_owned(),
-        Kind::Text(text) | Kind::Heading(_, text) => {
-            if *part == (0..text.text().len()) {
-                return text.source().to_owned();
+        Kind::Text(_) | Kind::Heading(..) => {
+            let mut markdown = String::new();
+            for (row, part) in parts {
+                let Some(text) = row.content.text() else {
+                    continue;
+                };
+                if *part == (0..text.text().len()) {
+                    markdown.push_str(text.source());
+                    continue;
+                }
+                if part.start == 0 {
+                    markdown.push_str(text.lead());
+                }
+                markdown.push_str(&text.markdown(part.clone()));
+                if part.end == text.text().len() {
+                    markdown.push_str(text.tail());
+                }
             }
-            let marks = if part.start == 0 { text.lead() } else { "" };
-            format!("{marks}{}", text.markdown(part.clone()))
+            markdown
         }
         Kind::Code(code) => copy_code(code, parts),
         Kind::Table(table) => {

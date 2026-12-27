@@ -17,7 +17,7 @@ use super::{
     Transcript,
     icon::Icon,
     palette::{Class, Look, Palette},
-    passage::{Gutter, GutterLine, Passage, Texts},
+    passage::{Gutter, GutterLine, Passage, Texts, Wraps},
 };
 use crate::{
     call::{Detail, Known, Role, Status, Tool},
@@ -185,6 +185,22 @@ impl RowView {
         sized(&look).w_full().cursor_text().child(passage)
     }
 
+    /// `continues` says that its first line has started in the row before.
+    fn code(&self, text: &Rich, continues: bool) -> Div {
+        let look = self.look(Class::Code);
+        let wraps = self.wraps(self.palette().space(0.5), continues);
+        let passage = self.passage(text, 0, &look).with_wraps(wraps);
+        sized(&look).w_full().cursor_text().child(passage)
+    }
+
+    fn wraps(&self, distance: Pixels, continues: bool) -> Wraps {
+        Wraps {
+            color: self.palette().muted.opacity(0.7),
+            distance,
+            continues,
+        }
+    }
+
     fn label(&self, text: impl Into<SharedString>, class: Class) -> Div {
         sized(&self.look(class)).child(text.into())
     }
@@ -341,7 +357,8 @@ impl RowView {
             Kind::Text(text) | Kind::Heading(_, text) => self.text_with(text, look),
             Kind::Code(code) => {
                 let info = code.is_first.then_some(&*code.fence.info);
-                self.code_box(&code.text, info, code.is_first, code.is_last)
+                let text = self.code(&code.text, code.continues);
+                self.code_box(text, info, code.is_first, code.is_last)
             }
             Kind::Table(table) => self.table(table, block),
             Kind::Rule => div()
@@ -425,7 +442,7 @@ impl RowView {
     }
 
     /// The box around code. Long code is in several rows, each with a part of the box.
-    fn code_box(&self, text: &Rich, info: Option<&str>, is_first: bool, is_last: bool) -> Div {
+    fn code_box(&self, code: Div, info: Option<&str>, is_first: bool, is_last: bool) -> Div {
         let palette = self.palette();
         let info = info.filter(|info| !info.is_empty());
         let row = self.boxed(is_first, is_last).group("code");
@@ -433,7 +450,7 @@ impl RowView {
             let info = SharedString::from(info.to_owned());
             row.child(self.label(info, Class::Small).pb(palette.space(0.2)))
         })
-        .child(self.text(text, Class::Code))
+        .child(code)
         .when(is_first, |row| row.child(self.copy_button()))
     }
 
@@ -656,20 +673,17 @@ impl RowView {
             Detail::Code {
                 text,
                 role,
+                continues,
                 is_first,
                 is_last,
-                ..
-            } => match role {
-                Role::Command => self
-                    .boxed(*is_first, *is_last)
-                    .group("code")
-                    .bg(palette.background)
-                    .child(self.text(text, Class::Code))
-                    .when(*is_first, |row| row.child(self.copy_button())),
-                Role::Values | Role::Output | Role::File => {
-                    self.code_box(text, None, *is_first, *is_last)
+            } => {
+                let code = self.code(text, *continues);
+                let row = self.code_box(code, None, *is_first, *is_last);
+                match role {
+                    Role::Command => row.bg(palette.background),
+                    Role::Values | Role::Output | Role::File => row,
                 }
-            },
+            }
             Detail::Diff {
                 piece,
                 is_first,
@@ -696,17 +710,17 @@ impl RowView {
             .filter_map(|line| line.old.max(line.new))
             .max();
         let digits = largest.map_or(0, |number| number.to_string().len().max(3));
-        let lines = piece.lines.iter().map(|line| {
-            let number = line
-                .new
-                .or(line.old)
-                .map_or(String::new(), |number| number.to_string());
+        let lines = piece.lines.iter().enumerate().map(|(index, line)| {
+            let is_start = index > 0 || !piece.continues;
+            let number = line.new.or(line.old).filter(|_| is_start);
+            let number = number.map_or(String::new(), |number| number.to_string());
             let color = match line.change {
                 Change::Added => Some(palette.added),
                 Change::Removed => Some(palette.removed),
                 Change::Same | Change::Gap => None,
             };
             let sign = match line.change {
+                _ if !is_start => " ",
                 Change::Gap => "⋯",
                 change => change.sign(),
             };
@@ -724,10 +738,12 @@ impl RowView {
             padding: palette.space(0.8),
         };
         // A sign, and a space on both sides of it.
-        let width = look.size * 0.6 * (digits + 3) as f32;
+        let column = look.size * 0.6;
+        let width = column * (digits + 3) as f32;
         let mut passage = self
             .plain_passage(&piece.text, 0, &look)
-            .with_gutter(gutter, width);
+            .with_gutter(gutter, width)
+            .with_wraps(self.wraps(column * 2.0, piece.continues));
         for line in &piece.lines {
             let color = match line.change {
                 Change::Added => palette.added,
@@ -805,6 +821,9 @@ impl RowView {
             // It may come and go, but the height has to stay the same.
             .child(
                 self.label(hint, Class::Small)
+                    .when(!hint.is_empty(), |label| {
+                        label.debug_selector(|| "hint".into())
+                    })
                     .pl(palette.space(0.4))
                     .flex_1()
                     .min_w_0()

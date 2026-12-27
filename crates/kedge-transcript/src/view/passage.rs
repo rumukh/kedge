@@ -137,8 +137,20 @@ pub struct Passage {
     /// Code in a sentence, and the colour behind it.
     chips: (Vec<Range<usize>>, Hsla),
     gutter: Option<(Gutter, Pixels)>,
+    wraps: Option<Wraps>,
     /// If it's a single line that may be too long: how the end looks then.
     end: Option<Look>,
+}
+
+/// How it's visible that a line of code goes on in the next row of the screen. Otherwise, what's
+/// there could look like a line of its own, although it's the rest of a comment, for example.
+#[derive(Clone, Copy)]
+pub struct Wraps {
+    pub color: Hsla,
+    /// How far to the left of the text it is.
+    pub distance: Pixels,
+    /// The first line of the text has started in the text before.
+    pub continues: bool,
 }
 
 impl Passage {
@@ -158,6 +170,7 @@ impl Passage {
             marked: Vec::new(),
             chips: (Vec::new(), transparent_black()),
             gutter: None,
+            wraps: None,
             end: None,
         }
     }
@@ -171,6 +184,11 @@ impl Passage {
 
     pub fn with_chips(mut self, chips: Vec<Range<usize>>, color: Hsla) -> Self {
         self.chips = (chips, color);
+        self
+    }
+
+    pub fn with_wraps(mut self, wraps: Wraps) -> Self {
+        self.wraps = Some(wraps);
         self
     }
 
@@ -223,6 +241,30 @@ fn paint_end(
         cx,
     );
     Some(end)
+}
+
+/// Paints a small hook beside every row of the screen that isn't the start of a line.
+fn paint_wraps(wraps: Wraps, layout: &TextLayout, window: &mut Window) {
+    let (bounds, height) = (layout.bounds(), layout.line_height());
+    let left = window.pixel_snap(bounds.left() - wraps.distance);
+    let (size, thin) = (height * 0.25, px(1.0));
+    let mut top = bounds.top();
+    for (index, line) in layout.line_layouts().iter().enumerate() {
+        let is_start = index > 0 || !wraps.continues;
+        for row in usize::from(is_start)..=line.wrap_boundaries().len() {
+            let top = window.pixel_snap(top + height * (row as f32 + 0.3));
+            let mut paint = |top: Pixels, width: Pixels, height: Pixels| {
+                let area = Bounds {
+                    origin: point(left, top),
+                    size: gpui_kit::size(width, height),
+                };
+                window.paint_quad(fill(area, wraps.color));
+            };
+            paint(top, thin, size);
+            paint(top + size, size, thin);
+        }
+        top += line.size(height).height;
+    }
 }
 
 fn paint_gutter(
@@ -359,6 +401,9 @@ impl Element for Passage {
         let layout = self.text.layout();
         if let Some((gutter, width)) = &self.gutter {
             paint_gutter(gutter, *width, layout, window, cx);
+        }
+        if let Some(wraps) = self.wraps {
+            paint_wraps(wraps, layout, window);
         }
         let end = self.end.as_ref();
         let end = end.and_then(|look| paint_end(look, layout, window, cx));

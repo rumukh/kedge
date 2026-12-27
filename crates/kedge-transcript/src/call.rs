@@ -203,7 +203,9 @@ impl Call {
             ToolCallState::PendingConfirmation(call) => call.confirmation_title.as_ref(),
             _ => None,
         };
-        reason.map_or(String::new(), |reason| safe::line(reason.as_text()))
+        reason.map_or(String::new(), |reason| {
+            safe::line(&safe::message(reason.as_text()))
+        })
     }
 
     fn find_title(&self) -> String {
@@ -651,11 +653,11 @@ fn nth_line(text: &str, number: usize) -> usize {
 }
 
 fn note(text: &str) -> Detail {
-    Detail::Note(Rich::literal(&safe::text(text)))
+    Detail::Note(Rich::literal(&safe::message(text)))
 }
 
 fn problem(text: &str) -> Detail {
-    Detail::Problem(Rich::literal(&safe::text(text)))
+    Detail::Problem(Rich::literal(&safe::message(text)))
 }
 
 fn open_file(path: &str, line: Option<u32>) -> Rich {

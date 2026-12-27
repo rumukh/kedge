@@ -101,7 +101,9 @@ fn show_content(content: &Content) -> String {
         Content::Note(note) => format!("{:?} {text}", note.tone),
         Content::Failure(failure) => {
             let resuming = if failure.is_resuming { " resuming" } else { "" };
-            format!("failure {:?}{resuming} {text}", failure.way)
+            let problem = failure.problem.iter().map(|it| format!(" ({it})"));
+            let problem: String = problem.collect();
+            format!("failure {:?}{resuming}{problem} {text}", failure.way)
         }
         Content::Footer(footer) => format!("{:?} {}", footer.end, footer.parts.join(", ")),
         Content::Working(working) => {
@@ -416,6 +418,17 @@ fn a_question_stands_alone() {
     expected[4] = ":choice (No connection)";
     assert_eq!(show(&follower.document), expected);
 
+    // The host asks for something else now, so the last answer wasn't about this.
+    let changes = follower.document.sent(&id, Wish::Approve, None);
+    follower.apply(changes);
+    let mut state = serde_json::to_value(&chat.state).unwrap();
+    let input = json!({ "command": "git push" }).to_string();
+    state["activeTurn"]["responseParts"][3]["toolCall"]["toolInput"] = input.into();
+    chat.state = serde_json::from_value(state).unwrap();
+    follower.check(&chat);
+    (expected[3], expected[4]) = (",detail git push", ":choice");
+    assert_eq!(show(&follower.document), expected);
+
     chat.answer(&id, true);
     follower.check(&chat);
     let expected = [
@@ -426,6 +439,50 @@ fn a_question_stands_alone() {
     ];
     assert_eq!(show(&follower.document), expected);
     assert_eq!(follower.document.question(), None);
+    // Whoever was at its buttons is at the call now.
+    assert_eq!(follower.document.find(question), None);
+    assert_eq!(follower.document.nearest(question), Some(2));
+    let working = follower.document.rows()[3].key;
+    chat.stop(1_000);
+    follower.check(&chat);
+    let last = follower.document.rows().len() - 1;
+    assert_eq!(follower.document.nearest(working), Some(last));
+}
+
+/// Several calls can ask at the same time.
+#[test]
+fn every_question_gets_its_contents() {
+    let mut chat = Chat::default();
+    let mut follower = Follower::new();
+    chat.prompt("Go");
+    for uri in ["x:/1", "x:/2", "x:/1"] {
+        let id = chat.plan("shell");
+        chat.act(json!({
+            "type": "chat/toolCallReady",
+            "turnId": chat.turn(),
+            "toolCallId": id,
+            "invocationMessage": "Run it",
+            "toolInput": { "uri": uri, "sizeHint": 9_000 },
+            "confirmationTitle": "Why",
+        }));
+    }
+    follower.check(&chat);
+    let reads = follower.document.take_wanted();
+    assert_eq!(reads.len(), 2);
+    for (read, command) in reads.iter().zip(["one", "two"]).rev() {
+        let result = ResourceReadResult {
+            data: json!({ "command": command }).to_string(),
+            encoding: ContentEncoding::Utf8,
+            content_type: None,
+            size: None,
+        };
+        let changes = follower.document.loaded(read, Ok(result));
+        follower.apply(changes);
+    }
+    let shown = show(&follower.document);
+    let details: Vec<&String> = shown.iter().filter(|row| row.contains("detail")).collect();
+    assert_eq!(details, [",detail one", ",detail two", ",detail one"]);
+    assert_eq!(shown.iter().filter(|row| *row == ":choice").count(), 3);
 }
 
 #[test]
@@ -450,6 +507,27 @@ fn a_failure_can_be_resumed_while_it_is_the_last_thing() {
         ":failure Resume resuming The connection was lost."
     );
 
+    // If it fails again, that's another failure, and nobody has decided anything about it.
+    chat.resume();
+    follower.check(&chat);
+    chat.fail("connection", "Still no connection.");
+    follower.check(&chat);
+    let turn = chat.turn().to_owned();
+    for (problem, expected) in [
+        (None, ":failure Resume resuming Still no connection."),
+        (
+            Some("No host"),
+            ":failure Resume (No host) Still no connection.",
+        ),
+    ] {
+        let problem = problem.map(str::to_owned);
+        let changes = follower.document.sent(&turn, Wish::Resume, problem);
+        follower.apply(changes);
+        let rows = show(&follower.document);
+        assert_eq!(rows[2], ":failure Over The connection was lost.");
+        assert_eq!(rows[3], expected);
+    }
+
     chat.resume();
     follower.check(&chat);
     chat.say("Hello.");
@@ -459,6 +537,7 @@ fn a_failure_can_be_resumed_while_it_is_the_last_thing() {
         "=> Go",
         "#text Hel",
         ":failure Over The connection was lost.",
+        ":failure Over Still no connection.",
         ":text Hello.",
         ":Done claude-opus-5.6, 5 s",
     ];
@@ -467,13 +546,11 @@ fn a_failure_can_be_resumed_while_it_is_the_last_thing() {
     chat.prompt("More");
     chat.fail("signInNeeded", "Please sign in.");
     follower.check(&chat);
-    assert_eq!(
-        show(&follower.document)[6],
-        "#failure SignIn Please sign in."
-    );
+    let last = |follower: &Follower| show(&follower.document)[7].clone();
+    assert_eq!(last(&follower), "#failure SignIn Please sign in.");
     chat.prompt("Again");
     follower.check(&chat);
-    assert_eq!(show(&follower.document)[6], "#failure Over Please sign in.");
+    assert_eq!(last(&follower), "#failure Over Please sign in.");
 }
 
 #[test]
@@ -499,6 +576,45 @@ fn notes_say_what_happened() {
     chat.end(1_000);
     expected[4] = ":Steered claude-opus-5.6, 1 s";
     assert_eq!(show(&Document::new(&chat.state)), expected);
+}
+
+/// Parts without a name are counted. So the first one can be something else than before.
+#[test]
+fn a_note_can_come_again_as_another_one() {
+    let mut chat = Chat::default();
+    let mut follower = Follower::new();
+    chat.prompt("Go");
+    chat.note("It repeats itself.", json!({ "kind": "repeating" }));
+    follower.check(&chat);
+    chat.start_again(1);
+    chat.note("The model declined.", json!({ "kind": "refused" }));
+    follower.check(&chat);
+    assert_eq!(show(&follower.document)[1], "#Warning The model declined.");
+}
+
+/// A host can take turns back, for example if somebody goes on from an older prompt.
+#[test]
+fn turns_can_disappear_anywhere() {
+    let mut chat = Chat::default();
+    for index in 0..12 {
+        chat.prompt(&format!("Prompt {index}"));
+        chat.say("Reply");
+        chat.end(1_000);
+    }
+    let all = chat.state.turns.clone();
+    let mut random = Random(13);
+    let mut follower = Follower::new();
+    for _ in 0..300 {
+        let mut turns = all.clone();
+        turns.retain(|_| random.below(4) > 0);
+        if random.below(4) == 0 && turns.len() > 1 {
+            // That's not what a host should do, but it mustn't break anything.
+            let first = turns.remove(0);
+            turns.push(first);
+        }
+        chat.state.turns = turns;
+        follower.check(&chat);
+    }
 }
 
 #[test]
@@ -663,7 +779,13 @@ fn go_on(chat: &mut Chat, open: &mut Vec<(String, u8)>, random: &mut Random) {
             chat.plan(["shell", "edit", "read", "x"][random.below(4)]),
             2,
         )),
-        13 => chat.note("Something", json!({ "kind": "repeating" })),
+        13 => {
+            let kind = ["repeating", "refused"][random.below(2)];
+            chat.note(
+                ["Something", "Else"][random.below(2)],
+                json!({ "kind": kind }),
+            );
+        }
         14 => chat.usage(random.below(3) as u64 * 1_000_000_000),
         15 => chat.activity([None, Some("Busy")][random.below(2)]),
         16 => {

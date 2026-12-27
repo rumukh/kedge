@@ -6,10 +6,12 @@ use std::{cell::RefCell, rc::Rc, time::Duration};
 // Not everything, because GPUI's own `test` would replace the usual one.
 use ahp_types::commands::{ContentEncoding, ResourceReadResult};
 use gpui_kit::{
-    AppContext, Bounds, ClipboardItem, Context, Entity, Modifiers, MouseButton, MouseDownEvent,
-    MouseUpEvent, Pixels, Point, ScrollDelta, ScrollEvent, TestAppContext, VisualTestContext,
+    AppContext, Bounds, ClipboardItem, Context, Entity, FocusHandle, InteractiveElement,
+    IntoElement, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, ParentElement, Pixels,
+    PlatformInput, Point, Render, ScrollDelta, ScrollEvent, Styled, TestAppContext,
+    VisualTestContext, Window,
     component::{self, Root, Theme, ThemeMode},
-    point, px, size,
+    div, point, px, size,
 };
 use serde_json::json;
 
@@ -18,12 +20,43 @@ use crate::{
     document::{Document, Key},
     link::Target,
     sample::Chat,
+    spot::Spot,
     want::Want,
 };
+
+/// What an app has around the transcript.
+struct Frame {
+    transcript: Entity<Transcript>,
+    /// There's another view in its place.
+    is_hidden: bool,
+    /// Something like a dialog is above it.
+    is_covered: bool,
+    /// How wide something is to its left.
+    left: Pixels,
+    /// Something else that can have the focus.
+    other: FocusHandle,
+}
+
+impl Render for Frame {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let transcript = (!self.is_hidden).then(|| self.transcript.clone());
+        let left = div().w(self.left).h_full().flex_none();
+        let cover = self
+            .is_covered
+            .then(|| div().absolute().inset_0().occlude());
+        div()
+            .size_full()
+            .flex()
+            .child(left.track_focus(&self.other))
+            .child(div().flex_1().min_w_0().h_full().children(transcript))
+            .children(cover)
+    }
+}
 
 /// A window with a transcript, and somebody who uses it.
 struct User<'a> {
     chat: Rc<RefCell<Chat>>,
+    frame: Entity<Frame>,
     transcript: Entity<Transcript>,
     wants: Rc<RefCell<Vec<Want>>>,
     cx: &'a mut VisualTestContext,
@@ -49,10 +82,17 @@ impl<'a> User<'a> {
                 all.borrow_mut().push(want.clone());
             })
             .detach();
-            *shown.borrow_mut() = Some(transcript.clone());
-            Root::new(transcript, window, cx)
+            let frame = cx.new(|cx| Frame {
+                transcript: transcript.clone(),
+                is_hidden: false,
+                is_covered: false,
+                left: px(0.0),
+                other: cx.focus_handle(),
+            });
+            *shown.borrow_mut() = Some((transcript, frame.clone()));
+            Root::new(frame, window, cx)
         });
-        let transcript = shown.borrow_mut().take().unwrap();
+        let (transcript, frame) = shown.borrow_mut().take().unwrap();
         cx.update(|window, cx| {
             let focus = transcript.read(cx).focus.clone();
             window.focus(&focus, cx);
@@ -62,10 +102,20 @@ impl<'a> User<'a> {
         cx.run_until_parked();
         Self {
             chat,
+            frame,
             transcript,
             wants,
             cx,
         }
+    }
+
+    /// Something in the app changes, but not in the transcript.
+    fn around(&mut self, change: impl FnOnce(&mut Frame)) {
+        self.frame.update(self.cx, |frame, cx| {
+            change(frame);
+            cx.notify();
+        });
+        self.cx.run_until_parked();
     }
 
     /// The host says something new.
@@ -177,6 +227,32 @@ impl<'a> User<'a> {
     fn is_following(&mut self) -> bool {
         self.cx
             .update(|_, cx| self.transcript.read(cx).scroll.is_following())
+    }
+
+    /// What's selected, without using the clipboard.
+    fn selected(&mut self) -> Option<String> {
+        let transcript = self.transcript.clone();
+        self.cx.update(|_, cx| {
+            let transcript = transcript.read(cx);
+            let selected = transcript.selected?;
+            Some(selected.copy(&transcript.document))
+        })
+    }
+
+    fn current(&mut self) -> Option<(Key, Spot)> {
+        self.cx.update(|_, cx| self.transcript.read(cx).current)
+    }
+
+    /// Clicks on the button that allows a call, and returns whether it counts. If it does, the
+    /// answer gets lost on its way.
+    fn can_approve(&mut self) -> bool {
+        self.press("Approve");
+        let wants = self.wants();
+        for want in &wants {
+            assert!(matches!(want, Want::Approve { .. }), "{want:?}");
+            self.update(|transcript, cx| transcript.failed(want, "Lost".into(), cx));
+        }
+        !wants.is_empty()
     }
 
     /// The row that has this text.
@@ -338,6 +414,36 @@ fn buttons_that_move_wait_again(cx: &mut TestAppContext) {
     assert_eq!(user.wants(), []);
 }
 
+/// Whoever clicks right after something like this has wanted to click on something else.
+#[gpui::test]
+fn buttons_wait_again_after_anything_unexpected(cx: &mut TestAppContext) {
+    let mut user = User::new(cx, |chat| {
+        chat.prompt("Go");
+        ask(chat);
+    });
+    let expect_pause = |user: &mut User, what: &str| {
+        assert!(!user.can_approve(), "{what}");
+        user.wait(1000);
+        assert!(user.can_approve(), "{what}");
+        user.wait(1000);
+    };
+    expect_pause(&mut user, "It's new.");
+    user.around(|frame| frame.is_hidden = true);
+    user.wait(5000);
+    user.around(|frame| frame.is_hidden = false);
+    expect_pause(&mut user, "There was something else in its place.");
+    user.around(|frame| frame.is_covered = true);
+    user.wait(5000);
+    assert!(!user.can_approve());
+    user.around(|frame| frame.is_covered = false);
+    expect_pause(&mut user, "Something was above it.");
+    user.around(|frame| frame.left = px(30.0));
+    expect_pause(&mut user, "It has moved to the side.");
+    // Nothing of that has happened.
+    user.around(|_| {});
+    assert!(user.can_approve());
+}
+
 /// The first click may only be there to bring the window to the front.
 #[gpui::test]
 fn nothing_is_approved_in_the_background(cx: &mut TestAppContext) {
@@ -430,6 +536,260 @@ fn a_long_command_has_to_be_seen_first(cx: &mut TestAppContext) {
     user.wait(1000);
     user.press("Approve");
     assert_eq!(user.wants().len(), 1);
+}
+
+/// Seeing both ends isn't enough.
+#[gpui::test]
+fn the_middle_of_a_command_has_to_be_seen(cx: &mut TestAppContext) {
+    let mut user = User::new(cx, |chat| {
+        chat.prompt("Go");
+        let id = chat.plan("shell");
+        let lines: Vec<String> = (0..38).map(|index| format!("echo {index}")).collect();
+        let arguments = json!({ "command": lines.join("\n") });
+        chat.ask(&id, "Run echo 0 ...", arguments, "Why not");
+    });
+    user.cx.simulate_resize(size(px(800.0), px(300.0)));
+    user.wait(100);
+    user.keys("home");
+    assert!(user.find("echo 0").is_some());
+    user.keys("end");
+    user.wait(1000);
+    assert!(user.button("hint").is_some());
+    assert!(!user.can_approve());
+    for _ in 0..10 {
+        user.scroll(-100.0);
+    }
+    user.keys("end");
+    user.wait(1000);
+    assert_eq!(user.button("hint"), None);
+    assert!(user.can_approve());
+}
+
+/// Nothing is wrong with a question that can be seen as a whole, so nobody has to scroll.
+#[gpui::test]
+fn a_question_says_at_once_whats_missing(cx: &mut TestAppContext) {
+    let mut user = User::new(cx, |chat| chat.prompt("Go"));
+    user.wait(100);
+    ask(&mut user.chat.borrow_mut());
+    let transcript = user.transcript.clone();
+    // This is the first picture with the question.
+    transcript.update(user.cx, |transcript, cx| transcript.changed(cx));
+    assert!(user.button("Approve").is_some());
+    assert_eq!(user.button("hint"), None);
+}
+
+/// Events come between a change and the picture that shows it. They're about the old picture.
+#[gpui::test]
+fn events_are_about_what_the_user_sees(cx: &mut TestAppContext) {
+    let mut user = User::new(cx, |chat| {
+        chat.prompt("Go");
+        for index in 0..20 {
+            chat.command(&format!("test {index}"), "fine", 0, 5);
+            chat.say(&format!("Text {index} with [a link](https://a.b/{index})"));
+        }
+    });
+    let link = user.place("a link");
+    let (text, line) = (user.place("Text 18"), user.place("test 19"));
+    let target = {
+        user.cx.simulate_mouse_move(link, None, Modifiers::none());
+        let (_, link) = user.cx.update(|_, cx| {
+            let transcript = user.transcript.read(cx);
+            transcript.hovered.clone().unwrap()
+        });
+        link.target
+    };
+    let (button, modifiers) = (MouseButton::Left, Modifiers::none());
+    let click = |position: Point<Pixels>| {
+        let (click_count, first_mouse) = (1, false);
+        [
+            PlatformInput::MouseDown(MouseDownEvent {
+                position,
+                modifiers,
+                button,
+                click_count,
+                first_mouse,
+            }),
+            PlatformInput::MouseUp(MouseUpEvent {
+                position,
+                modifiers,
+                button,
+                click_count,
+            }),
+        ]
+    };
+    let events = [click(link), click(text), click(line)].concat();
+    // There are fewer rows now, and some have other texts.
+    let mut chat = user.chat.borrow_mut();
+    chat.start_again(3);
+    chat.say("Something that's completely different");
+    drop(chat);
+    let transcript = user.transcript.clone();
+    user.cx.executor().advance_clock(Duration::from_secs(1));
+    user.cx.update(|window, cx| {
+        transcript.update(cx, |transcript, cx| {
+            transcript.has_waited = true;
+            transcript.changed(cx);
+        });
+        for event in events {
+            window.dispatch_event(event, cx);
+        }
+    });
+    user.wait(100);
+    assert_eq!(user.wants(), [Want::Open(target)]);
+    assert!(user.find("completely different").is_some());
+}
+
+#[gpui::test]
+fn a_selection_stays_on_its_word_while_a_command_runs(cx: &mut TestAppContext) {
+    let mut user = User::new(cx, |chat| chat.prompt("Go"));
+    let mut id = String::new();
+    user.change(|chat| {
+        id = chat.plan("shell");
+        chat.run(&id, "Run all tests", json!({ "command": "make" }));
+        chat.print(&id, "✓ первый тест\n");
+    });
+    let line = user.place("all tests");
+    user.click(line);
+    let word = user.place("первый");
+    user.click_times(word, 2);
+    let mut output = "✓ первый тест\n".to_owned();
+    for index in 0..50 {
+        output.push_str(&format!("✓ ещё один тест, номер {index}\n"));
+        user.change(|chat| chat.print(&id, &output));
+        assert_eq!(user.selected().as_deref(), Some("первый"));
+    }
+    // What the other command prints is something else.
+    user.change(|chat| chat.print(&id, "Всё по-другому: ✓✓✓\n"));
+    assert_eq!(user.selected(), None);
+}
+
+#[gpui::test]
+fn the_link_below_the_mouse_is_known_without_moving_it(cx: &mut TestAppContext) {
+    let mut user = User::new(cx, |chat| {
+        chat.prompt("Go");
+        long(chat, "Before", 20);
+        chat.say("[a link](https://example.com/a)");
+        long(chat, "After", 20);
+        chat.end(10);
+    });
+    let place = user.place("After 10.");
+    user.cx.simulate_mouse_move(place, None, Modifiers::none());
+    assert_eq!(user.button("target"), None);
+    let link = {
+        let transcript = user.transcript.clone();
+        user.cx
+            .update(|_, cx| transcript.read(cx).shared.texts.find("a link"))
+    };
+    // It comes to the mouse, and not the other way around.
+    let distance = match link {
+        Some(link) => f32::from(link.y - place.y),
+        None => {
+            user.scroll(-300.0);
+            let link = user.place("a link");
+            f32::from(link.y - place.y)
+        }
+    };
+    user.scroll(distance);
+    let under = user.place("a link").y - place.y;
+    assert!(f32::from(under).abs() < 8.0, "{under:?}");
+    assert!(user.button("target").is_some());
+    user.scroll(-60.0);
+    assert_eq!(user.button("target"), None);
+}
+
+/// Somebody who works with the keyboard shouldn't have to start again after each answer.
+#[gpui::test]
+fn the_keyboard_keeps_its_place(cx: &mut TestAppContext) {
+    let mut user = User::new(cx, |chat| {
+        chat.prompt("Go");
+        chat.command("first", "fine", 0, 5);
+        chat.say("Text");
+    });
+    let mut id = String::new();
+    user.change(|chat| {
+        id = chat.plan("shell");
+        chat.ask(&id, "Run second", json!({ "command": COMMAND }), "Why not");
+    });
+    user.wait(1000);
+    user.keys("tab");
+    let place = user.current().unwrap();
+    assert_eq!(place.1, Spot::Deny);
+    // A second press isn't about whatever comes next.
+    user.keys("enter enter");
+    assert_eq!(user.wants().len(), 1);
+    assert_eq!(user.current(), Some(place));
+    user.change(|chat| {
+        chat.answer(&id, false);
+        chat.say("[a link](https://example.com/a)");
+    });
+    let call = user.key("Run second");
+    assert_eq!(user.current().map(|(key, _)| key), Some(call));
+    user.keys("tab");
+    let link = user.key("a link");
+    assert_eq!(user.current(), Some((link, Spot::Link(0))));
+
+    user.keys("tab");
+    assert_eq!(user.current().map(|(_, spot)| spot), Some(Spot::Stop));
+    user.keys("enter enter");
+    assert_eq!(user.wants().len(), 1);
+    // The turn has another last row now, and the link is above that.
+    user.change(|chat| chat.stop(10));
+    user.keys("shift-tab");
+    assert_eq!(user.current(), Some((link, Spot::Link(0))));
+
+    // Whoever comes back later starts with what's visible.
+    let other = user.cx.update(|_, cx| user.frame.read(cx).other.clone());
+    user.cx.update(|window, cx| window.focus(&other, cx));
+    user.cx.run_until_parked();
+    assert_eq!(user.current(), None);
+}
+
+#[gpui::test]
+fn trying_again_happens_once(cx: &mut TestAppContext) {
+    let mut user = User::new(cx, |chat| {
+        chat.prompt("Go");
+        chat.fail("connection", "The connection was lost.");
+    });
+    user.keys("tab enter enter");
+    let wants = user.wants();
+    assert!(matches!(&wants[..], [Want::Resume { .. }]), "{wants:?}");
+    user.update(|transcript, cx| transcript.failed(&wants[0], "Lost".into(), cx));
+    user.keys("enter");
+    assert_eq!(user.wants(), wants);
+}
+
+/// If it couldn't be loaded what a question is about, the user can try again.
+#[gpui::test]
+fn a_question_can_be_loaded_again(cx: &mut TestAppContext) {
+    let mut user = User::new(cx, |chat| {
+        chat.prompt("Go");
+        let id = chat.plan("shell");
+        chat.act(json!({
+            "type": "chat/toolCallReady",
+            "turnId": chat.turn(),
+            "toolCallId": id,
+            "invocationMessage": "Run it",
+            "toolInput": { "uri": "x:/1", "sizeHint": 9_000 },
+            "confirmationTitle": "Why not",
+        }));
+    });
+    let wants = user.wants();
+    let [want @ Want::Read(read)] = &wants[..] else {
+        panic!("{wants:?}");
+    };
+    user.update(|transcript, cx| transcript.failed(want, "No connection".into(), cx));
+    user.wait(1000);
+    user.press("Load");
+    assert_eq!(user.wants(), std::slice::from_ref(want));
+    assert_eq!(user.button("Load"), None);
+    let result = ResourceReadResult {
+        data: json!({ "command": COMMAND }).to_string(),
+        encoding: ContentEncoding::Utf8,
+        content_type: None,
+        size: None,
+    };
+    user.update(|transcript, cx| transcript.loaded(read, Ok(result), cx));
+    assert!(user.find(COMMAND).is_some());
 }
 
 #[gpui::test]
@@ -661,7 +1021,6 @@ fn a_reply_that_starts_again_doesnt_flicker(cx: &mut TestAppContext) {
     let line = user.place("cargo test");
     user.click(line);
     assert!(user.find("all fine").is_some());
-    let key = user.key("cargo test");
     user.change(|chat| chat.start_again(2));
     assert!(user.find("all fine").is_some());
     user.wait(100);
@@ -672,5 +1031,4 @@ fn a_reply_that_starts_again_doesnt_flicker(cx: &mut TestAppContext) {
         chat.say("A whole sentence.");
     });
     assert!(user.find("A whole sentence.").is_some());
-    let _ = key;
 }

@@ -347,6 +347,7 @@ impl Turn {
             }
         }
     }
+
     fn prompt_rows(&self, context: &Context) -> Vec<Row> {
         let text = safe::text(self.message.text.trim_end());
         let count = text.split('\n').count();
@@ -407,7 +408,7 @@ impl Turn {
         let (is_stopping, problem) = Sent::progress(&self.stop, Wish::Stop);
         Some(Content::Working(Working {
             turn: self.id.clone(),
-            activity: activity.map(safe::line),
+            activity: activity.map(safe::title),
             since: self.since,
             asks: self.question().is_some(),
             is_stopping,
@@ -429,7 +430,7 @@ impl Turn {
         let model = usage.and_then(|usage| usage.model.as_ref());
         let model = model.or(self.message.model.as_ref().map(|model| &model.id));
         let mut parts: Vec<String> = Vec::new();
-        parts.extend(model.map(|id| models.get(id).map_or_else(|| safe::line(id), String::clone)));
+        parts.extend(model.map(|id| safe::title(models.get(id).unwrap_or(id))));
         parts.extend(seen.took.map(words::duration));
         let extra: Option<UsageExtra> =
             usage.and_then(|usage| extension::from_meta(usage.meta.as_ref()));

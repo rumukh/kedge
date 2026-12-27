@@ -489,6 +489,27 @@ fn text_that_grows_is_as_if_it_was_new() {
     }
     let all = REPLIES.join("\n\n");
     grow(&all, &mut random);
+    // Some models repeat a word until somebody stops them.
+    for word in ["and `on` ", "and on\n", "on"] {
+        let text = format!("- It goes {}", word.repeat(16_000 / word.len()));
+        let start = text.floor_char_boundary(5_500);
+        let mut markdown = Markdown::new(&text[..start], false);
+        for end in (start..text.len()).step_by(97) {
+            markdown.update(&text[..end], false);
+            let new = Markdown::new(&text[..end], false);
+            assert_eq!(markdown.blocks(), new.blocks());
+        }
+        let blocks = markdown.blocks();
+        assert_eq!(blocks.len(), 3);
+        for (index, block) in blocks.iter().enumerate() {
+            assert_eq!((block.continues, block.is_tight), (index > 0, index > 0));
+            assert_eq!(
+                (block.nest.len(), block.markers.len()),
+                (1, usize::from(index == 0))
+            );
+            assert!(block.text().unwrap().text().len() <= 6_000);
+        }
+    }
 }
 
 /// Whatever is shown stays. Only the end of the last block may still change.

@@ -338,6 +338,52 @@ fn letters(text: &str) -> String {
 }
 
 #[test]
+fn a_character_that_is_no_mark_stays_one() {
+    let document = reply("One \\*not it\\* and `a`.\n\nTwo");
+    assert_eq!(
+        copy(&document, "*not", "Two"),
+        "\\*not it\\* and `a`.\n\nTwo"
+    );
+    assert_eq!(copy(&document, "not", "Two"), "not it\\* and `a`.\n\nTwo");
+}
+
+#[test]
+fn long_texts_and_lines_are_copied_as_they_were_written() {
+    // There's nowhere to divide it but between two words.
+    let words = "**some** words ".repeat(800);
+    let written = format!(
+        "> {}\n\n> {}\n\nend",
+        words.trim_end(),
+        "a line\n> ".repeat(1_000)
+    );
+    let document = reply(&written);
+    assert!(document.rows().len() > 5);
+    assert_eq!(
+        copy(&document, "some", "end"),
+        written.replace("line\n> \n", "line\n")
+    );
+    let part = copy(&document, "words", "end");
+    assert!(
+        written.replace("line\n> \n", "line\n").ends_with(&part),
+        "{part}"
+    );
+
+    let line = "x".repeat(5_000);
+    let mut chat = Chat::default();
+    chat.prompt("Go");
+    let id = chat.plan("edit");
+    let (old, new) = ("a\nb".to_owned(), format!("a\n{line}\nc"));
+    let arguments = json!({ "path": "a.rs", "old_text": old, "new_text": new });
+    chat.ask(&id, "Edit a.rs", arguments, "Why");
+    let document = Document::new(&chat.state);
+    let copied = copy(&document, "a.rs", "c");
+    assert!(
+        copied.ends_with(&format!("```diff\n a\n-b\n+{line}\n+c\n```")),
+        "{copied}"
+    );
+}
+
+#[test]
 fn everything_can_be_copied() {
     let mut chat = Chat::default();
     chat.prompt("Go");
