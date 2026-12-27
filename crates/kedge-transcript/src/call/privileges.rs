@@ -81,10 +81,7 @@ impl Privileges {
     pub fn other_reasons(&self, asked: &str) -> String {
         let mut known = HashSet::from([
             format!("The extension {} wants to:", self.extension),
-            format!(
-                "If you allow it, that counts for this version only ({}).",
-                self.fingerprint
-            ),
+            format!("This is version {} ({}).", self.version, self.fingerprint),
         ]);
         known.extend(
             self.wants
@@ -104,15 +101,15 @@ impl Privileges {
 
     pub(super) fn show(&self, status: Status, body: &mut Body) {
         let mut add = |detail| body.add(Section::Privileges, detail);
-        let text = |text: &str| Rich::title(&safe::code_line(&safe::ends(text, LONGEST_REASON)));
+        // The author has chosen the names in there, so they're between backticks.
+        let text = |text: &str| Rich::sentence(&safe::code_line(&safe::ends(text, LONGEST_REASON)));
         // Who says it, for the first one.
         let mut author = "Its author says: ";
         let mut quote = |words: &str| {
             let words = safe::line(&safe::ends(words, LONGEST_REASON));
             (!words.is_empty()).then(|| {
                 let who = std::mem::take(&mut author);
-                // With one of those in there, it would look as if the quote ended early.
-                let words = words.replace(is_quotation_mark, "'");
+                let words = without_quotation_marks(&words);
                 Detail::Quote(Rich::title(&format!("{who}“{words}”")))
             })
         };
@@ -139,22 +136,43 @@ impl Privileges {
         for sentence in means {
             add(Detail::Means(text(sentence)));
         }
-        let start = match status {
-            Status::Asks => "If you allow it, that counts",
-            _ => "That counts",
-        };
-        let limits = format!(
-            "{start} for version {} only ({}).",
+        let version = format!(
+            "This is version {} ({}).",
             self.version,
             safe::title(&self.fingerprint)
         );
-        add(Detail::Note(Rich::title(&limits)));
+        add(Detail::Note(Rich::title(&version)));
     }
 }
 
+/// With some of them in there, it would look as if the quote around it ended early. An apostrophe
+/// can stay, but two of them look like a quotation mark.
+fn without_quotation_marks(text: &str) -> String {
+    let mut plain = String::with_capacity(text.len());
+    let mut was_mark = false;
+    for char in text.chars() {
+        let is_apostrophe = matches!(
+            char,
+            '\'' | '`' | '´' | '\u{2018}'..='\u{201B}' | '′' | '＇'
+        );
+        let is_mark = is_apostrophe || is_quotation_mark(char);
+        if !is_mark {
+            plain.push(char);
+        } else if !was_mark {
+            plain.push(if is_apostrophe { char } else { '\'' });
+        }
+        was_mark = is_mark;
+    }
+    plain
+}
+
 fn is_quotation_mark(char: char) -> bool {
-    matches!(
-        char,
-        '"' | '«' | '»' | '\u{201C}'..='\u{201F}' | '\u{300C}'..='\u{300F}' | '\u{301D}'..='\u{301F}' | '\u{FF02}'
-    )
+    matches!(char,
+        '"' | '«' | '»' | '‹' | '›' | '＂'
+        | '\u{201C}'..='\u{201F}'
+        | '\u{2033}'..='\u{2037}'
+        | '\u{275B}'..='\u{275E}'
+        | '\u{276E}'..='\u{276F}'
+        | '\u{300C}'..='\u{300F}'
+        | '\u{301D}'..='\u{301F}')
 }

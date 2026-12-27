@@ -181,13 +181,29 @@ fn calls_and_prompts_can_be_told_apart() {
 }
 
 #[test]
+fn prompts_keep_their_empty_lines() {
+    let text = "```sh\na\n```\n\n```sh\nb\n```\n\n\nc";
+    let mut chat = Chat::default();
+    chat.prompt(text);
+    let document = Document::new(&chat.state);
+    assert_eq!(copy(&document, "```", "c"), text);
+    chat.say("Done.");
+    let document = Document::new(&chat.state);
+    let expected = text.replace('\n', "\n> ");
+    assert_eq!(
+        copy(&document, "```", "Done."),
+        format!("> {expected}\n\nDone.")
+    );
+}
+
+#[test]
 fn what_an_extension_wants_is_a_list() {
     let mut chat = Chat::default();
     chat.prompt("Go");
     let id = chat.plan("ext");
     chat.ask_extension(&id, &question(), "");
     let document = Document::new(&chat.state);
-    let expected = "wants to\n\n- reach api.github.com\n\n> “Reads";
+    let expected = "wants to\n\n- reach `api.github.com`\n\n> “Reads";
     assert_eq!(copy(&document, "wants to", "Reads"), expected);
 }
 
