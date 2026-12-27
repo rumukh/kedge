@@ -161,10 +161,11 @@ pub(super) fn adopted(
     summary: Option<&str>,
     is_cut: bool,
     has_prompts: bool,
+    files: &str,
 ) -> String {
     let mut text = format!(
         "This conversation began in {from}, and now it goes on in Kedge. You're the same agent, but \
-         your tools are different ones. Notes like this one say what the old tools did."
+         your tools are different ones. Notes like this one say what the old tools did.{files}"
     );
     if has_prompts {
         text += " The prompts before this message are older ones, in the user's own words.";
@@ -189,6 +190,14 @@ pub(super) fn adopted(
         (None, false) => {}
     }
     text
+}
+
+pub(super) fn adopted_files(from: &str, folder: &str, names: &[&str]) -> String {
+    format!(
+        " {from} still keeps files that belong to this conversation in the folder {folder}: {}. \
+         Read them if you need them, but don't change anything in there.",
+        names.join(", ")
+    )
 }
 
 pub(super) fn adopted_calls(from: &str, calls: &str) -> String {

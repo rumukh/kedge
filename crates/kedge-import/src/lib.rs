@@ -8,11 +8,12 @@
 //! 1. [`Importer::new`] when it starts, and [`Importer::set_models`] when it knows them.
 //! 2. [`Importer::list`] says at once which sessions there are. Those that Kedge already has are
 //!    in the [store](kedge_store::Store) as well, with the same ID.
-//! 3. [`Importer::start`] imports all of them in the background, the newest first. With
-//!    [`Background::look_again`], it gets what has been added since then.
-//! 4. If the user opens one that isn't there yet, [`Importer::recent`] has its end in less than a
-//!    second. [`Importer::import`] gets the whole session before all others.
-//! 5. [`Importer::leave_out`] before the user deletes an imported session. Otherwise it comes back.
+//! 3. [`Importer::start`] does the same in the background, and imports all of them, the newest
+//!    first. With [`Background::look_again`], it gets what has been added since then.
+//! 4. When the user opens one, [`Importer::look_at`] says whether something is missing. If so,
+//!    [`Importer::recent`] has the end of the session in less than a second, and
+//!    [`Importer::import`] gets all of it before all others.
+//! 5. [`Importer::leave_out`] before the user deletes one. Otherwise it comes back.
 //!
 //! All calls block. A session that's [open](kedge_store::Store::session) can't be imported again
 //! until it's closed.
@@ -26,7 +27,8 @@
 //! - If a prompt was written by another agent or an automation, its `extra` has something like
 //!   `{"from": {"kind": "agent", "name": "…"}}`. The name may be `null`.
 //! - When the user goes on with it, the model gets what
-//!   [`Adoption`](kedge_core::agent::Adoption) says.
+//!   [`Adoption`](kedge_core::agent::Adoption) says. That includes the folder in which Copilot has
+//!   more files about the session, such as its plan. They aren't imported.
 //!
 //! # What an import does
 //!
@@ -59,7 +61,7 @@ use serde::{Deserialize, Serialize};
 use self::copilot::{Listed, Stamp};
 pub use self::{
     background::{Background, News},
-    copilot::Client,
+    copilot::{Client, home},
     importer::Importer,
     recent::Recent,
 };
@@ -154,6 +156,9 @@ pub struct Source {
     /// The title that it had there. If it's another one now, the user has changed it in Kedge.
     #[serde(default)]
     pub title: String,
+    /// Whether it was archived in the desktop app.
+    #[serde(default)]
+    pub is_archived: bool,
     /// Zero, unless the user went on with a session in both programs. Then this is the number of
     /// the copy.
     #[serde(default)]
@@ -188,12 +193,13 @@ impl Source {
 
     /// Whether there's nothing new since then. A newer version of Kedge knew at least as much.
     fn is_up_to_date(&self, listed: &Listed) -> bool {
-        self.version >= import::VERSION && self.stamp == listed.stamp && self.has_same_title(listed)
+        self.version >= import::VERSION && self.stamp == listed.stamp && self.agrees_with(listed)
     }
 
-    /// As far as one can tell.
-    fn has_same_title(&self, listed: &Listed) -> bool {
-        listed.is_uncertain || (self.title == listed.title && !self.is_uncertain)
+    /// About everything that isn't in the log, as far as one can tell.
+    fn agrees_with(&self, listed: &Listed) -> bool {
+        let is_same = self.title == listed.title && self.is_archived == listed.is_archived;
+        listed.is_uncertain || (is_same && !self.is_uncertain)
     }
 }
 

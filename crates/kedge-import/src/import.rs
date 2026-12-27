@@ -34,7 +34,7 @@ use serde_json::{Value, json};
 use crate::{
     ImportError, Imported, Models, Progress, Source, What,
     convert::{About, Converter, Ending, Output, State},
-    copilot::Listed,
+    copilot::{self, Listed},
     journal::{Bookmark, Journal, JournalError, Line, Lines},
     names, words,
 };
@@ -238,9 +238,11 @@ impl Task<'_> {
             };
             // What's known is better than what couldn't be read this time.
             let listed = match Source::of(&before.info) {
-                Some(source) if self.listed.is_uncertain => {
-                    self.listed.with_known(source, &before.info)
-                }
+                Some(source) if self.listed.is_uncertain => Listed {
+                    changed: self.listed.changed,
+                    stamp: self.listed.stamp,
+                    ..Listed::known(self.listed.place.clone(), source, &before.info)
+                },
                 _ => self.listed.clone(),
             };
             let task = Task {
@@ -303,7 +305,7 @@ impl Task<'_> {
         let mut converter = self.converter(state);
         let mut writer = Writer::new(self.store, import, session);
         read_all(&mut lines, &mut converter, &mut writer, pace)?;
-        let is_same = known.is_some_and(|known| known.has_same_title(self.listed));
+        let is_same = known.is_some_and(|known| known.agrees_with(self.listed));
         // Without any news, only the stamp isn't the same. If it stayed as it is, somebody would
         // look into the log again and again.
         let what = match converter.state.events == events && is_same {
@@ -577,6 +579,7 @@ impl Task<'_> {
             name: self.listed.name.clone(),
             client: self.listed.client,
             title: self.listed.title.clone(),
+            is_archived: self.listed.is_archived,
             copy: target.copy,
             copy_of: self.listed.copy_of.clone(),
             changed: state.main.changed,
@@ -630,6 +633,10 @@ impl Task<'_> {
         let summary = summarised.as_ref().and_then(Stretch::summary_text);
         if let Some(summary) = summary {
             adoption = adoption.with_summary(summary);
+        }
+        let files = copilot::files_next_to(&self.listed.place);
+        if !files.is_empty() {
+            adoption = adoption.with_files(&self.listed.place.to_string_lossy(), &files);
         }
         let is_cleared = summary.is_some_and(|summary| summary.starts_with(words::CLEARED));
         // It's added later, because it has to be the last record of the turn.

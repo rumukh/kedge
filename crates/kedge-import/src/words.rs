@@ -47,12 +47,8 @@ pub(crate) fn sender(kind: &str, name: Option<&str>) -> String {
 pub(crate) const BEGINNING_MISSING: &str =
     "The beginning of this turn follows when the import is done.";
 
-pub(crate) fn rest_missing(bytes: usize) -> String {
-    format!(
-        "\n[… {} KB more follow when the import is done …]",
-        bytes.div_ceil(1000)
-    )
-}
+/// The same for its middle.
+pub(crate) const MIDDLE_MISSING: &str = "The middle of this turn follows when the import is done.";
 
 /// The name of a sub-agent that nobody has named.
 pub(crate) const AGENT: &str = "Sub-agent";

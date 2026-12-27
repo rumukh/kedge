@@ -63,18 +63,18 @@ pub(crate) struct Listed {
 }
 
 impl Listed {
-    /// The same, but with what's known from the last time.
-    pub fn with_known(&self, source: Source, info: &SessionInfo) -> Self {
+    /// What's known about an imported session without looking at it. Only the stamp is missing.
+    pub fn known(place: PathBuf, source: Source, info: &SessionInfo) -> Self {
         Self {
-            name: self.name.clone(),
-            place: self.place.clone(),
+            name: source.name,
+            place,
             title: source.title,
             folder: info.folder.clone(),
             created: info.created,
-            changed: self.changed,
-            is_archived: self.is_archived,
+            changed: info.changed,
+            is_archived: source.is_archived,
             client: source.client,
-            stamp: self.stamp,
+            stamp: Stamp::default(),
             copy_of: source.copy_of,
             is_uncertain: source.is_uncertain,
         }
@@ -99,14 +99,35 @@ impl Stamp {
     }
 }
 
-/// The folder of the user's Copilot programs.
-pub(crate) fn home() -> Option<PathBuf> {
+/// The folder of the user's Copilot programs, if there is one.
+pub fn home() -> Option<PathBuf> {
     let moved = std::env::var_os("COPILOT_HOME").filter(|home| !home.is_empty());
     let home = moved.map_or_else(
         || Some(std::env::home_dir()?.join(".copilot")),
         |it| Some(it.into()),
     );
     home.filter(|home| home.join(SESSIONS).is_dir())
+}
+
+/// Where everything about this session is.
+pub(crate) fn place(home: &Path, name: &str) -> PathBuf {
+    home.join(SESSIONS).join(name)
+}
+
+/// What Copilot keeps next to a log, as far as it could help an agent to go on. It isn't imported.
+pub(crate) fn files_next_to(place: &Path) -> Vec<&'static str> {
+    let has_entries = |name: &str, count: usize| {
+        let entries = fs::read_dir(place.join(name));
+        entries.is_ok_and(|entries| entries.take(count).count() == count)
+    };
+    let is_there = |name: &&str| match *name {
+        "plan.md" => fs::metadata(place.join(name)).is_ok_and(|plan| plan.len() > 0),
+        // Its table of contents is always there.
+        "checkpoints" => has_entries(name, 2),
+        _ => has_entries(name, 1),
+    };
+    let names = ["plan.md", "checkpoints", "files", "research"].into_iter();
+    names.filter(is_there).collect()
 }
 
 /// All sessions with a history, in no particular order. `scratch` is a folder for short-lived files.
