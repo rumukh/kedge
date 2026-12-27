@@ -4,8 +4,8 @@ use std::time::Instant;
 
 use gpui_kit::{
     AnyElement, App, Context, CursorStyle, Div, FontWeight, InteractiveElement as _, IntoElement,
-    MouseButton, MouseMoveEvent, ParentElement as _, Pixels, Render, StyleRefinement, Styled as _,
-    Window, WindowControlArea,
+    MouseButton, MouseMoveEvent, ParentElement as _, Pixels, Render, SharedString, StyleRefinement,
+    Styled as _, Window, WindowControlArea,
     component::{
         ActiveTheme as _, Sizable as _,
         button::{Button, ButtonVariants as _},
@@ -83,7 +83,27 @@ impl Frame {
                     .min_h_0()
                     .child(self.list.clone().cached(whole)),
             )
+            .children(self.importing(cx))
             .child(foot)
+    }
+
+    /// Sessions of other programs come in the background, so nobody has to wait for them.
+    fn importing(&self, cx: &App) -> Option<Div> {
+        let about = self.hosts.read(cx).here().about.as_ref()?;
+        let left = about.importing.filter(|left| *left > 0)?;
+        let text = match left {
+            1 => "Getting one more session from Copilot".to_owned(),
+            _ => format!("Getting {left} sessions from Copilot"),
+        };
+        Some(
+            div()
+                .flex_none()
+                .px(cx.space(1.1))
+                .py(cx.space(0.4))
+                .text_size(cx.smaller())
+                .text_color(cx.quiet())
+                .child(text),
+        )
     }
 
     fn list_menu(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -195,6 +215,7 @@ impl Frame {
                         .child(project)
                 }))
         });
+        let chats = self.chats_button(cx);
         let menu = self.pane().filter(|pane| !pane.read(cx).is_new()).map(|_| {
             let menu = Button::new("session-menu")
                 .ghost()
@@ -223,9 +244,43 @@ impl Frame {
                     .children(toggle)
                     .children(title)
                     .children(input)
-                    .children(menu),
+                    .children(menu)
+                    .children(chats),
             )
             .child(caption_buttons(window, cx))
+    }
+
+    /// The way to what sub-agents did, and back from there.
+    fn chats_button(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let count = self.count_chats(cx);
+        let title = self.chat_title(cx);
+        if count == 0 && title.is_none() {
+            return None;
+        }
+        let back = title.is_some().then(|| {
+            Button::new("main-chat")
+                .outline()
+                .xsmall()
+                .label("Back to your conversation")
+                .tooltip("Back  Esc")
+                .on_click(cx.listener(|this, _, window, cx| this.show_main_chat(window, cx)))
+        });
+        let label: SharedString = match (title, count) {
+            (Some(title), _) => title,
+            (None, 1) => "1 sub-agent".into(),
+            (None, _) => format!("{count} sub-agents").into(),
+        };
+        let button = Button::new("chats")
+            .ghost()
+            .xsmall()
+            .tab_stop(false)
+            .icon(Icon::Chats.in_button())
+            .label(label)
+            .dropdown_caret(true)
+            .tooltip(tip("See what sub-agents did", &commands::ShowChats))
+            .on_click(commands::run(commands::ShowChats));
+        let buttons = div().occlude().flex().items_center().gap(cx.space(0.4));
+        Some(buttons.child(button).children(back))
     }
 
     /// Between the list and the session.
@@ -372,6 +427,10 @@ impl Render for Frame {
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| this.end_drag(cx)),
             )
+            // Lists and the prompt have their own Escape. What's left is a chat of a sub-agent.
+            .on_action(cx.listener(|this, _: &commands::Leave, window, cx| {
+                this.show_main_chat(window, cx);
+            }))
             .children(side)
             .child(
                 div()
@@ -385,6 +444,6 @@ impl Render for Frame {
                     .child(div().flex_1().min_h_0().child(body)),
             )
             .children(handle)
-            .children(self.palette(cx))
+            .children(self.picker(cx))
     }
 }

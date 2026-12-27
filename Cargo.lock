@@ -4111,6 +4111,7 @@ dependencies = [
  "bytes",
  "futures-util",
  "gpui-kit",
+ "ignore",
  "image",
  "jiff 0.2.46",
  "kedge-core",

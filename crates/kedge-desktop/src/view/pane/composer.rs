@@ -247,7 +247,7 @@ impl Pane {
             })
     }
 
-    fn trust(&mut self, is_trusted: bool, cx: &mut Context<Self>) {
+    pub(super) fn trust(&mut self, is_trusted: bool, cx: &mut Context<Self>) {
         let Some(folder) = self.folder(cx) else {
             return;
         };

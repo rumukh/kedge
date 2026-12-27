@@ -18,15 +18,37 @@ pub mod list;
 pub mod look;
 pub mod notice;
 pub mod pane;
+pub mod preferences;
 pub mod start;
 pub mod system;
 
 impl gpui_kit::Global for Settings {}
 impl gpui_kit::Global for Store {}
 
-/// Call this once, when the app starts. `is_test` keeps it away from the clipboard of whoever is
-/// using the computer.
+/// Whether somebody may be using this computer for something else in the meantime. Then nothing
+/// touches the clipboard, there are no notifications, and no window comes to the front.
+pub struct IsTest(pub bool);
+
+impl gpui_kit::Global for IsTest {}
+
+/// Changes a setting, shows it at once, and saves it.
+pub fn change_settings(cx: &mut App, change: impl FnOnce(&mut Settings)) {
+    let mut settings = cx.global::<Settings>().clone();
+    change(&mut settings);
+    if settings == *cx.global::<Settings>() {
+        return;
+    }
+    look::apply(&settings, cx.window_appearance(), cx);
+    if let Some(store) = cx.try_global::<Store>() {
+        store.save_settings(&settings);
+    }
+    cx.set_global(settings);
+    cx.refresh_windows();
+}
+
+/// Call this once, when the app starts. For `is_test`, see [`IsTest`].
 pub fn init(settings: Settings, fonts: look::Fonts, is_test: bool, cx: &mut App) {
+    cx.set_global(IsTest(is_test));
     look::prepare(fonts, &settings, cx);
     gpui_kit::init(cx);
     let system = cx.window_appearance();

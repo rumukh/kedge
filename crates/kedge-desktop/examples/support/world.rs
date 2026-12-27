@@ -41,7 +41,7 @@ pub fn about(sign_in: Value) -> Update {
         "version": "0.1.0",
         "process": 1,
         "signIn": sign_in,
-        "trustedFolders": [r"C:\work\kedge"],
+        "trustedFolders": [r"C:\work\kedge", r"C:\work\recipes"],
         "model": { "id": "claude-opus-5.6", "config": { "thinkingLevel": "high" } },
     })))
 }
@@ -213,6 +213,30 @@ pub fn session(title: &str, details: Value) -> Update {
             "_meta": { "kedge": details },
         })),
     }
+}
+
+/// A session that comes from Copilot's own app, with what its sub-agents did.
+pub fn imported(title: &str, more: Value) -> Update {
+    let mut update = session(title, more);
+    let Update::Session { state, .. } = &mut update else {
+        return update;
+    };
+    let names = [
+        "Find out where drafts are saved",
+        "Look for other places with the same mistake",
+        "Review the change",
+    ];
+    for (index, name) in (2_u64..).zip(names) {
+        state.chats.push(from(json!({
+            "resource": format!("ahp-chat:/1/{index}"),
+            "title": name,
+            "status": if index == 4 { WORKS } else { IDLE },
+            "modifiedAt": ago(40 - 5 * index),
+            "origin": { "kind": "tool", "chat": CHAT, "toolCallId": index.to_string() },
+            "interactivity": "read-only",
+        })));
+    }
+    update
 }
 
 pub fn details(is_trusted: bool, used: u64) -> Value {

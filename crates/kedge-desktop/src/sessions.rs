@@ -10,13 +10,13 @@ use std::{
 };
 
 use ahp_types::{
-    common::Uri,
+    common::{JsonObject, Uri},
     notifications::PartialSessionSummary,
-    state::{SessionChatSummary, SessionStatus, SessionSummary},
+    state::{ProjectInfo, SessionChatSummary, SessionStatus, SessionSummary},
 };
 use jiff::{Timestamp, Zoned};
 use kedge_link::{
-    extension::{self, SessionExtra},
+    extension::{self, ImportExtra, SessionExtra},
     files,
 };
 
@@ -67,6 +67,10 @@ pub struct Entry {
     pub chats: Vec<SessionChatSummary>,
     /// Why the host can't open it.
     pub damage: Option<String>,
+    /// If another program has recorded it.
+    pub import: Option<ImportExtra>,
+    /// The bits of AHP that `state` and others come from.
+    status: u32,
     /// Everything that can be searched for, in lower case.
     words: String,
 }
@@ -111,17 +115,6 @@ pub struct Sessions {
 
 impl Entry {
     fn new(host: &HostId, summary: SessionSummary) -> Self {
-        let extra: Option<SessionExtra> = extension::from_meta(summary.meta.as_ref());
-        let damage = extra.and_then(|extra| extra.damaged);
-        let folder = summary.working_directories.iter().flatten().next();
-        let folder = folder.and_then(|uri| files::path(uri));
-        let project = match summary.project {
-            Some(project) => Project {
-                key: project.uri,
-                name: project.display_name,
-            },
-            None => Project::default(),
-        };
         let changed = time(&summary.modified_at);
         let mut entry = Self {
             key: SessionKey::new(host, &summary.resource),
@@ -129,22 +122,45 @@ impl Entry {
             state: State::Quiet,
             is_read: true,
             is_archived: false,
-            folder,
-            project,
+            folder: None,
+            project: Project::default(),
             activity: summary.activity,
             changed,
             started: changed,
             chats: summary.chats.unwrap_or_default(),
-            damage,
+            damage: None,
+            import: None,
+            status: summary.status,
             words: String::new(),
         };
-        entry.set_status(summary.status);
+        entry.set_place(summary.project, summary.working_directories);
+        entry.set_extra(summary.meta.as_ref());
+        entry.read_status();
         entry.collect_words();
         entry
     }
 
-    fn set_status(&mut self, status: u32) {
-        let status = SessionStatus(status);
+    fn set_place(&mut self, project: Option<ProjectInfo>, folders: Option<Vec<Uri>>) {
+        if let Some(project) = project {
+            self.project = Project {
+                key: project.uri,
+                name: project.display_name,
+            };
+        }
+        if let Some(folders) = folders {
+            let folder = folders.first();
+            self.folder = folder.and_then(|uri| files::path(uri));
+        }
+    }
+
+    fn set_extra(&mut self, meta: Option<&JsonObject>) {
+        let extra: SessionExtra = extension::from_meta(meta).unwrap_or_default();
+        self.damage = extra.damaged;
+        self.import = extra.import;
+    }
+
+    fn read_status(&mut self) {
+        let status = SessionStatus(self.status);
         self.is_read = status.contains(SessionStatus::IsRead);
         self.is_archived = status.contains(SessionStatus::IsArchived);
         self.state = if self.damage.is_some() {
@@ -241,13 +257,20 @@ impl Sessions {
         if let Some(chats) = changes.chats {
             entry.chats = chats;
         }
+        entry.set_place(changes.project, changes.working_directories);
+        if changes.meta.is_some() {
+            entry.set_extra(changes.meta.as_ref());
+        }
+        let last = entry.changed;
         if let Some(changed) = changes.modified_at {
             entry.changed = time(&changed);
         }
-        if let Some(status) = changes.status {
-            entry.set_status(status);
-        }
-        if entry.is_busy() && !was_busy {
+        entry.status = changes.status.unwrap_or(entry.status);
+        entry.read_status();
+        // Another program may have gone on with it. Nobody says when it starts a turn.
+        let is_from_elsewhere = entry.import.as_ref().is_some_and(|it| !it.continued);
+        let is_news = is_from_elsewhere && entry.changed > last;
+        if entry.is_busy() && !was_busy || is_news && !entry.is_busy() {
             entry.started = entry.changed;
         }
         entry.collect_words();
@@ -591,6 +614,52 @@ mod tests {
         };
         assert_eq!(rows(&sessions, &only), ["Third"]);
         assert_eq!(sessions.counts().asks, 1);
+    }
+
+    #[test]
+    fn a_session_can_get_another_folder() {
+        let mut sessions = Sessions::new(HostId::here());
+        sessions.add(summary("a", IDLE | READ, 1, "old"));
+        let folder = std::env::temp_dir();
+        let project = json!({ "uri": files::uri(&folder), "displayName": "new" });
+        let change = PartialSessionSummary {
+            project: serde_json::from_value(project).unwrap(),
+            working_directories: Some(vec![files::uri(&folder)]),
+            ..PartialSessionSummary::default()
+        };
+        sessions.change("ahp-session:/a", change);
+        let entry = sessions.get("ahp-session:/a").unwrap();
+        assert_eq!(entry.folder.as_deref(), Some(&*folder));
+        assert_eq!(entry.project.name, "new");
+        // It can be found by it, too.
+        assert_eq!(
+            rows(
+                &sessions,
+                &Wish {
+                    search: "new".into(),
+                    ..Wish::default()
+                }
+            ),
+            ["a"]
+        );
+    }
+
+    #[test]
+    fn a_session_moves_up_when_another_program_goes_on_with_it() {
+        let imported = |id: &str, is_continued: bool| {
+            let mut summary = summary(id, IDLE | READ, 1, "p");
+            let import = json!({ "from": "copilot", "client": "cli", "continued": is_continued });
+            summary.meta = extension::to_meta(&json!({ "import": import }));
+            summary
+        };
+        let mut sessions = Sessions::new(HostId::here());
+        let ours = summary("ours", IDLE | READ, 5, "p");
+        sessions.replace(vec![ours, imported("a", false), imported("b", true)]);
+        let change = |day| change(IDLE | READ, day);
+        assert_eq!(sessions.change("ahp-session:/a", change(6)), None);
+        // In these, Kedge would have said that a turn starts.
+        sessions.change("ahp-session:/b", change(7));
+        assert_eq!(rows(&sessions, &Wish::default())[1..], ["a", "ours", "b"]);
     }
 
     #[test]

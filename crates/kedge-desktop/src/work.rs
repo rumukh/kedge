@@ -18,7 +18,7 @@ use ahp_types::{
 use jiff::Timestamp;
 use kedge_link::{
     client::Failure,
-    extension::{self, HOST, StartSignIn, TrustFolder, UseModel},
+    extension::{self, HOST, ImportSessions, MoveSession, StartSignIn, TrustFolder, UseModel},
     files,
 };
 use serde::{Deserialize, Serialize};
@@ -103,6 +103,16 @@ impl Link {
     pub async fn mark_read(&self, session: &str, is_read: bool) -> Done {
         let change = json!({ "type": "session/isReadChanged", "isRead": is_read });
         self.dispatch(session, &action(change)).await.map(drop)
+    }
+
+    /// From now on, the agent works in this folder. Only while it isn't working.
+    pub async fn move_session(&self, session: &str, folder: &Path) -> Done {
+        let params = MoveSession {
+            channel: session.to_owned(),
+            folder: files::uri(folder),
+        };
+        let done = self.request::<Value>(extension::MOVE_SESSION, params).await;
+        done.map(drop)
     }
 
     /// Counts from the next question to the model on. For [`HOST`], it's the model of new
@@ -240,6 +250,17 @@ impl Link {
         self.request::<Value>(extension::SIGN_IN, params)
             .await
             .map(drop)
+    }
+
+    /// Looks whether other programs have recorded anything new. The list shows it as soon as it's
+    /// there. This returns when everything is imported, which can take minutes.
+    pub async fn look_for_sessions(&self) -> Done {
+        let params = ImportSessions {
+            channel: HOST.into(),
+            all: false,
+        };
+        let done = self.request::<Value>(extension::IMPORT, params).await;
+        done.map(drop)
     }
 
     pub async fn sign_out(&self) -> Done {

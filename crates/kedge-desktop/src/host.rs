@@ -14,8 +14,9 @@ use ahp_types::{
     actions::StateAction,
     common::Uri,
     state::{
-        ChatInteractivity, ChatState, ChildCustomization, Customization, CustomizationLoadState,
-        DirectoryCustomization, ModelSelection, SessionModelInfo, SessionState,
+        ChatInteractivity, ChatState, ChatSummary, ChildCustomization, Customization,
+        CustomizationLoadState, DirectoryCustomization, ModelSelection, SessionModelInfo,
+        SessionState,
     },
 };
 use kedge_link::extension::{self, HostState, SessionExtra, THINKING_LEVEL};
@@ -266,6 +267,12 @@ pub fn levels(model: &SessionModelInfo) -> Vec<&str> {
 /// The level in a choice, if there's one.
 pub fn level(choice: &ModelSelection) -> Option<&str> {
     choice.config.as_ref()?.get(THINKING_LEVEL)?.as_str()
+}
+
+/// The chats of a session that the user may see. The one with the user comes first.
+pub fn chats(session: &SessionState) -> impl Iterator<Item = &ChatSummary> {
+    let is_hidden = |chat: &&ChatSummary| chat.interactivity == Some(ChatInteractivity::Hidden);
+    session.chats.iter().filter(move |chat| !is_hidden(chat))
 }
 
 /// Whether the user can only read a chat, such as the one of a sub-agent.

@@ -14,7 +14,7 @@ use gpui_kit::{
 use super::Frame;
 use crate::{
     key::SessionKey,
-    view::{commands, look::Look as _},
+    view::{commands, look::Look as _, pane::Pane},
 };
 
 /// The title of the session on the screen, while the user changes it.
@@ -120,12 +120,13 @@ impl Frame {
     }
 
     fn remove(&mut self, key: &SessionKey, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(index) = self.panes.iter().position(|pane| pane.read(cx).key == *key) else {
-            return;
-        };
-        let pane = self.panes.remove(index);
-        pane.update(cx, |pane, cx| pane.delete(cx));
-        self.is_empty |= index == 0;
+        let is_shown = self.pane().is_some_and(|pane| pane.read(cx).key == *key);
+        let is_it = |pane: &mut Entity<Pane>| pane.read(cx).key == *key;
+        let gone: Vec<_> = self.panes.extract_if(.., is_it).collect();
+        for (index, pane) in gone.into_iter().enumerate() {
+            pane.update(cx, |pane, cx| pane.delete(index == 0, cx));
+        }
+        self.is_empty |= is_shown;
         self.list.update(cx, |list, cx| list.set_current(None, cx));
         self.tell_unsent(cx);
         self.save_soon(cx);

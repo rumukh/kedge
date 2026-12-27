@@ -194,6 +194,50 @@ const SCENES: &[Scene] = &[
         keys: &["f1", "d", "e", "l", "e", "t", "e", "enter"],
     },
     Scene {
+        name: "settings",
+        updates: finished,
+        then: open,
+        typed: "",
+        keys: &["ctrl-,"],
+    },
+    Scene {
+        name: "imported",
+        updates: || {
+            let import = json!({ "from": "copilot", "client": "desktop" });
+            let details = json!({
+                "trusted": false, "modelMissing": true, "import": import,
+                "model": { "id": "gpt-5" },
+            });
+            let title = "Drafts survive a crash";
+            with(
+                host(),
+                [
+                    world::imported(title, details),
+                    world::chat(&world::conversation()),
+                ],
+            )
+        },
+        then: open,
+        typed: "",
+        keys: &[],
+    },
+    Scene {
+        name: "sub-agents",
+        updates: || {
+            let title = "Drafts survive a crash";
+            with(
+                host(),
+                [
+                    world::imported(title, world::details(true, 82_400)),
+                    world::chat(&world::conversation()),
+                ],
+            )
+        },
+        then: open,
+        typed: "",
+        keys: &["f7", "down"],
+    },
+    Scene {
         name: "search",
         updates: host,
         then: |frame, window, cx| {

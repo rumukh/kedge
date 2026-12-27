@@ -31,6 +31,8 @@ actions!(
         /// To the conversation, or to what the agent asks, or back.
         SwitchPane,
         ShowWaiting,
+        /// What sub-agents did.
+        ShowChats,
         OpenSettings,
         LargerText,
         SmallerText,
@@ -65,6 +67,8 @@ pub const CHOICES: &str = "Choices";
 pub const MODELS: &str = "Models";
 /// The title of a session while the user changes it.
 pub const TITLE: &str = "Title";
+/// A chat in which nobody can write.
+pub const READ_ONLY: &str = "ReadOnly";
 
 /// A command that the user can find in the list of all commands.
 pub struct Command {
@@ -108,6 +112,7 @@ pub const COMMANDS: &[Command] = commands! {
         "Add files and images" AddFiles ["ctrl-o"],
         "Switch between prompt and conversation" SwitchPane ["f6"],
         "Go to the waiting prompts" ShowWaiting ["alt-up"],
+        "See what sub-agents did" ShowChats ["f7"],
         "Rename" Rename ["f2"],
         "Archive, or take back from there" Archive ["ctrl-shift-a"],
         "Mark as new" MarkUnread ["ctrl-shift-u"],
@@ -197,6 +202,7 @@ pub fn bind(cx: &mut App) {
         KeyBinding::new("tab", NextLevel, Some(MODELS)),
         KeyBinding::new("shift-tab", PreviousLevel, Some(MODELS)),
         KeyBinding::new("escape", Leave, Some(TITLE)),
+        KeyBinding::new("escape", Leave, Some(READ_ONLY)),
         KeyBinding::new("enter", Choose, Some(CHOICES)),
         KeyBinding::new("enter", Choose, Some(WAITING)),
         KeyBinding::new("alt-up", MoveUp, Some(WAITING)),

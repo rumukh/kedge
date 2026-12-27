@@ -16,8 +16,8 @@ use ahp_types::{
 use futures_util::future::select;
 use gpui_kit::{
     AnyElement, App, AppContext as _, Context, Div, Entity, EventEmitter, FocusHandle, Focusable,
-    IntoElement, ParentElement as _, Render, SharedString, Styled as _, Subscription, Task, Window,
-    component::ActiveTheme as _, div,
+    InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString, Styled as _,
+    Subscription, Task, Window, div, prelude::FluentBuilder as _,
 };
 use kedge_core::id::PromptId;
 use kedge_editor::{Editor, Outgoing};
@@ -30,14 +30,16 @@ use kedge_transcript::{
 use tokio::sync::mpsc::unbounded_channel;
 
 use super::{
+    commands,
     hosts::{Changed, Hosts},
     look::Look as _,
     start::{self, Start},
 };
 use crate::{
-    host::{self, Host, News},
+    host::{self, Host, News, Skill},
     key::SessionKey,
     message,
+    note::Note,
     settings::Settings,
     store::{self, Saved, Store},
     work::When,
@@ -45,6 +47,8 @@ use crate::{
 
 mod composer;
 mod models;
+mod notes;
+mod suggest;
 mod waiting;
 
 /// How many turns come at first. The transcript asks for older ones when the user gets there.
@@ -99,8 +103,16 @@ pub struct Pane {
     opened: Instant,
     /// Something that the user wanted didn't work.
     problem: Option<SharedString>,
+    /// Notes that the user doesn't want to see any more.
+    hidden: Vec<Note>,
     placeholder: &'static str,
     home: Option<PathBuf>,
+    /// Looks for files.
+    looking: Task<()>,
+    /// See [`Self::set_known_skills`].
+    known_skills: Vec<Skill>,
+    /// The skills that the editor knows.
+    commands: Vec<String>,
     /// The beginning of what the user is writing, as it was saved last.
     line: SharedString,
     saving: Option<Task<()>>,
@@ -203,8 +215,12 @@ impl Pane {
             trouble: None,
             opened: Instant::now(),
             problem: None,
+            hidden: Vec::new(),
             placeholder: "",
             home: std::env::home_dir(),
+            looking: Task::ready(()),
+            known_skills: Vec::new(),
+            commands: Vec::new(),
             line: SharedString::default(),
             saving: None,
             is_restoring: false,
@@ -298,7 +314,7 @@ impl Pane {
         entry.folder.clone()
     }
 
-    fn is_read_only(&self, cx: &App) -> bool {
+    pub fn is_read_only(&self, cx: &App) -> bool {
         let chat = self.state(cx);
         chat.is_some_and(|chat| host::is_read_only(chat.interactivity.as_ref()))
     }
@@ -358,7 +374,11 @@ impl Pane {
         match &changed.news {
             News::Opened(chat) if *chat == self.chat => self.chat_opened(cx),
             News::Chat(chat) if *chat == self.chat => self.chat_changed(cx),
-            News::Session(session) if *session == self.key.session => cx.notify(),
+            News::Session(session) if *session == self.key.session => {
+                self.look_for_obstacles(cx);
+                self.tell_skills(cx);
+                cx.notify();
+            }
             News::Gone(channel) if *channel == self.chat || *channel == self.key.session => {
                 self.trouble = Some("This session doesn't exist any more.".into());
                 self.transcript = None;
@@ -381,9 +401,9 @@ impl Pane {
         self.trouble = None;
         self.look_at_chat(cx);
         if self.start.take().is_some() {
-            self.look_for_obstacles(cx);
             cx.emit(Event::Started);
         }
+        self.look_for_obstacles(cx);
         cx.notify();
     }
 
@@ -469,8 +489,10 @@ impl Pane {
     }
 
     fn look_for_obstacles(&mut self, cx: &mut Context<Self>) {
-        let start = self.start.as_ref();
-        let obstacle = start.and_then(|start| start.read(cx).obstacle(cx));
+        let obstacle = match &self.start {
+            Some(start) => start.read(cx).obstacle(cx),
+            None => self.all_notes(cx).iter().find_map(Note::obstacle),
+        };
         self.editor
             .update(cx, |editor, cx| editor.set_obstacle(obstacle, cx));
         self.tell_what_enter_does(cx);
@@ -503,11 +525,7 @@ impl Pane {
         match event {
             kedge_editor::Event::Changed => self.save_soon(cx),
             kedge_editor::Event::Send(outgoing) => self.send(outgoing.clone(), cx),
-            kedge_editor::Event::Query(query) => {
-                let id = query.id;
-                self.editor
-                    .update(cx, |editor, cx| editor.answer(id, Vec::new(), true, cx));
-            }
+            kedge_editor::Event::Query(query) => self.look_for(query, cx),
             kedge_editor::Event::Kept(_) => {}
         }
         cx.notify();
@@ -720,14 +738,15 @@ impl Pane {
         self.try_to(async move { link.rename(&session, &title).await }, cx);
     }
 
-    /// Nobody can bring it back, so ask first.
-    pub fn delete(&mut self, cx: &mut Context<Self>) {
+    /// Nobody can bring it back, so ask first. If there are several chats, only one of them has to
+    /// tell the host.
+    pub fn delete(&mut self, tells_host: bool, cx: &mut Context<Self>) {
         // From now on, there's nothing to save.
         self.is_restoring = true;
         if let Some(store) = cx.try_global::<Store>() {
             store.remove_draft(&self.key, &self.chat);
         }
-        if self.start.is_none() {
+        if self.start.is_none() && tells_host {
             let (link, session) = (self.host(cx).link.clone(), self.key.session.clone());
             self.try_to(async move { link.delete(&session).await }, cx);
         }
@@ -912,22 +931,18 @@ impl Render for Pane {
                         .max_w(cx.space(WIDEST))
                         .flex()
                         .flex_col()
+                        .children(self.notes(cx))
                         .children(self.waiting_prompts(window, cx))
-                        .children(self.problem.clone().map(|problem| {
-                            div()
-                                .pb(cx.space(0.5))
-                                .text_size(cx.small())
-                                .text_color(cx.theme().danger)
-                                .child(problem)
-                        }))
                         .child(self.composer(window, cx))
                         .child(self.status_line(cx)),
                 )
         });
+        let is_read_only = self.start.is_none() && self.is_read_only(cx);
         div()
             .size_full()
             .flex()
             .flex_col()
+            .when(is_read_only, |pane| pane.key_context(commands::READ_ONLY))
             .child(div().flex_1().min_h_0().child(body))
             .children(below)
     }

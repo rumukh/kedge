@@ -1,31 +1,40 @@
 //! The window: the list of sessions on the left, and the one that the user works in.
 
-use std::{path::PathBuf, time::Duration};
+use std::{
+    path::PathBuf,
+    time::{Duration, Instant},
+};
 
 use ahp_types::common::Uri;
 use gpui_kit::{
     AppContext as _, Bounds, ClipboardItem, Context, Entity, FocusHandle, InteractiveElement,
-    Subscription, Task, Window, WindowBounds,
+    Subscription, Task, Window, WindowBounds, component::WindowExt as _,
 };
 
 use super::{
-    commands,
+    change_settings, commands,
     hosts::{Changed, Hosts},
     list::{List, Unsent, Wanted},
+    look::apply,
     notice,
     pane::{self, Pane},
+    preferences::Preferences,
     system::Painter,
 };
 use crate::{
     host::{self, News},
     key::{HostId, SessionKey},
+    settings::{Settings, TextSize},
     store::{self, Loaded, Saved, State, Store},
     words,
     work::When,
 };
 
+pub mod alerts;
+mod chats;
 mod look;
 mod palette;
+mod picker;
 mod session;
 
 const NARROWEST_LIST: f32 = 200.0;
@@ -36,6 +45,9 @@ const KEPT: usize = 12;
 
 /// How long to wait before saving what the window looks like. It may change again soon.
 const SAVE_AFTER: Duration = Duration::from_millis(500);
+
+/// Looking for new sessions of other programs isn't free, so not every click may do it.
+const LOOK_AGAIN: Duration = Duration::from_secs(10);
 
 pub struct Frame {
     hosts: Entity<Hosts>,
@@ -56,8 +68,11 @@ pub struct Frame {
     stays_new: Option<SessionKey>,
     /// The host is just marking this one as read.
     marking: Option<SessionKey>,
+    /// When the host was asked for new sessions of other programs.
+    looked: Instant,
     painter: Option<Painter>,
-    palette: Option<palette::Palette>,
+    alerts: Vec<alerts::Alert>,
+    picker: Option<picker::Picker>,
     renaming: Option<session::Renaming>,
     focus: FocusHandle,
     _subscriptions: Vec<Subscription>,
@@ -79,7 +94,16 @@ impl Frame {
             }),
             cx.observe_window_activation(window, |this, window, cx| {
                 this.mark_seen(window, cx);
+                if window.is_window_active() {
+                    this.look_elsewhere(cx);
+                    this.take_back(|_| true, cx);
+                }
                 cx.notify();
+            }),
+            // Windows may change between light and dark in the evening.
+            cx.observe_window_appearance(window, |_, window, cx| {
+                let settings = cx.global::<Settings>().clone();
+                apply(&settings, window.appearance(), cx);
             }),
             cx.observe_keystrokes(|this, _, _, _| this.paint_soon()),
             // What had it isn't there any more, and without it, no key would do anything.
@@ -96,13 +120,16 @@ impl Frame {
             is_dragging: false,
             stays_new: None,
             marking: None,
+            looked: Instant::now(),
             painter: Painter::of(window),
-            palette: None,
+            alerts: Vec::new(),
+            picker: None,
             renaming: None,
             focus: cx.focus_handle(),
             _subscriptions: subscriptions,
         };
         frame.look_again_later(cx);
+        Self::listen_to_alerts(window, cx);
         frame
     }
 
@@ -150,6 +177,10 @@ impl Frame {
             News::Session(session) => {
                 self.learn_skills(&changed.host, session, cx);
                 cx.notify();
+            }
+            News::Moment(session, moment) => {
+                let key = SessionKey::new(&changed.host, session);
+                self.heard_of(key, *moment, window, cx);
             }
             _ => {}
         }
@@ -206,6 +237,23 @@ impl Frame {
         cx.background_spawn(mark).detach();
     }
 
+    /// The user may have worked in another program in the meantime.
+    fn look_elsewhere(&mut self, cx: &mut Context<Self>) {
+        if self.looked.elapsed() < LOOK_AGAIN {
+            return;
+        }
+        self.looked = Instant::now();
+        for host in self.hosts.read(cx).iter() {
+            let link = host.link.clone();
+            let look = async move {
+                if let Err(problem) = link.look_for_sessions().await {
+                    tracing::warn!("can't look for sessions of other programs: {problem}");
+                }
+            };
+            cx.background_spawn(look).detach();
+        }
+    }
+
     fn carry_out(&mut self, wanted: &Wanted, window: &mut Window, cx: &mut Context<Self>) {
         match wanted {
             Wanted::Open(key) => self.open(key.clone(), window, cx),
@@ -225,13 +273,29 @@ impl Frame {
 
 /// Sessions come and go.
 impl Frame {
-    /// Shows a session, and gets it from its host if it isn't there yet.
+    /// Shows a session as the user has left it.
     pub fn open(&mut self, key: SessionKey, window: &mut Window, cx: &mut Context<Self>) {
-        let known = self.panes.iter().position(|pane| pane.read(cx).key == key);
+        let mut panes = self.panes.iter().map(|pane| pane.read(cx));
+        let known = panes.find(|pane| pane.key == key);
+        let chat = known.map_or_else(|| key.chat(), |pane| pane.chat.clone());
+        self.open_chat(key, chat, window, cx);
+    }
+
+    /// Shows a chat of a session, and gets it from its host if it isn't there yet.
+    pub fn open_chat(
+        &mut self,
+        key: SessionKey,
+        chat: Uri,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let known = self.panes.iter().position(|pane| {
+            let pane = pane.read(cx);
+            pane.key == key && pane.chat == chat
+        });
         let pane = match known {
             Some(index) => self.panes.remove(index),
             None => {
-                let chat = key.chat();
                 let saved = self.take_draft(&key, &chat);
                 self.make(key, chat, saved, window, cx)
             }
@@ -250,6 +314,7 @@ impl Frame {
         let hosts = self.hosts.clone();
         let pane = cx.new(|cx| Pane::start(hosts, key, folder, window, cx));
         self.follow(&pane, cx);
+        self.tell_known_skills(&pane, cx);
         self.show(pane, window, cx);
     }
 
@@ -274,6 +339,7 @@ impl Frame {
             pane
         });
         self.follow(&pane, cx);
+        self.tell_known_skills(&pane, cx);
         if let Some(saved) = saved {
             pane.update(cx, |pane, cx| pane.restore(saved, cx));
         }
@@ -291,7 +357,10 @@ impl Frame {
         cx.subscribe(pane, |this, pane, event, cx| {
             match event {
                 pane::Event::Scrolled => this.remember_place(&pane, cx),
-                pane::Event::Changed | pane::Event::Started => this.tell_unsent(cx),
+                pane::Event::Changed | pane::Event::Started => {
+                    this.tell_unsent(cx);
+                    this.tell_known_skills(&pane, cx);
+                }
             }
             this.save_soon(cx);
             cx.notify();
@@ -302,6 +371,15 @@ impl Frame {
             cx.notify();
         })
         .detach();
+    }
+
+    /// A session that doesn't exist yet can't know which skills it will have.
+    fn tell_known_skills(&self, pane: &Entity<Pane>, cx: &mut Context<Self>) {
+        let folder = pane.read(cx).folder(cx).filter(|_| pane.read(cx).is_new());
+        if let Some(folder) = folder {
+            let skills = self.state.skills_in(&folder).to_vec();
+            pane.update(cx, |pane, cx| pane.set_known_skills(skills, cx));
+        }
     }
 
     fn remember_place(&mut self, pane: &Entity<Pane>, cx: &Context<Self>) {
@@ -342,9 +420,11 @@ impl Frame {
                 let pane = pane.read(cx);
                 (pane.key.clone(), pane.chat.clone())
             };
+            let is_last = self.panes.iter().all(|pane| pane.read(cx).key != key);
             let states = self.hosts.update(cx, |hosts, _| {
                 let host = hosts.get_mut(&key.host);
-                [host.close(&chat), host.close(&key.session)]
+                let session = is_last.then(|| host.close(&key.session));
+                [host.close(&chat), session.flatten()]
             });
             // Taking a long chat apart takes a while.
             cx.background_spawn(async move { drop(states) }).detach();
@@ -392,7 +472,7 @@ impl Frame {
             self.panes.push(pane);
         }
         match self.state.shown.clone() {
-            Some((key, _)) => self.open(key, window, cx),
+            Some((key, chat)) => self.open_chat(key, chat, window, cx),
             None => {
                 window.focus(&self.focus, cx);
                 // The host may have been faster than the window.
@@ -477,7 +557,7 @@ impl Frame {
                 }),
             )
             .on_action(cx.listener(|this, _: &commands::LastSession, window, cx| {
-                let last = this.panes.get(1).map(|pane| pane.read(cx).key.clone());
+                let last = this.last_session(cx);
                 this.go_to(last, window, cx);
             }))
             .on_action(cx.listener(|this, _: &commands::NextUrgent, window, cx| {
@@ -511,6 +591,9 @@ impl Frame {
             .on_action(cx.listener(|this, _: &commands::ShowCommands, window, cx| {
                 this.show_commands(window, cx);
             }))
+            .on_action(cx.listener(|this, _: &commands::ShowChats, window, cx| {
+                this.show_chats(window, cx);
+            }))
             .on_action(cx.listener(|this, _: &commands::Rename, window, cx| {
                 this.rename(window, cx);
             }))
@@ -523,6 +606,24 @@ impl Frame {
             .on_action(cx.listener(|this, _: &commands::CopyId, _, cx| this.copy_id(cx)))
             .on_action(cx.listener(|_, _: &commands::FullScreen, window, _| {
                 window.toggle_fullscreen();
+            }))
+            .on_action(cx.listener(|this, _: &commands::OpenSettings, window, cx| {
+                if !window.has_active_dialog(cx) {
+                    Preferences::open(&this.hosts, window, cx);
+                }
+            }))
+            .on_action(cx.listener(|_, _: &commands::LargerText, _, cx| {
+                change_settings(cx, |settings| {
+                    settings.text = settings.text.larger().unwrap_or(settings.text);
+                });
+            }))
+            .on_action(cx.listener(|_, _: &commands::SmallerText, _, cx| {
+                change_settings(cx, |settings| {
+                    settings.text = settings.text.smaller().unwrap_or(settings.text);
+                });
+            }))
+            .on_action(cx.listener(|_, _: &commands::NormalText, _, cx| {
+                change_settings(cx, |settings| settings.text = TextSize::default());
             }))
             .on_action(cx.listener(|this, _: &commands::Quit, _, cx| {
                 this.save_all(cx);
@@ -541,6 +642,13 @@ impl Frame {
         self.list
             .update(cx, |list, cx| list.focus_search(window, cx));
         cx.notify();
+    }
+
+    /// The one that the user was looking at before this one.
+    fn last_session(&self, cx: &Context<Self>) -> Option<SessionKey> {
+        let current = self.pane().map(|pane| &pane.read(cx).key);
+        let mut keys = self.panes.iter().map(|pane| &pane.read(cx).key);
+        keys.find(|key| Some(*key) != current).cloned()
     }
 
     fn go_to(&mut self, key: Option<SessionKey>, window: &mut Window, cx: &mut Context<Self>) {

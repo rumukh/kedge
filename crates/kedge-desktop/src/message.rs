@@ -7,8 +7,8 @@
 use std::{collections::HashMap, ops::Range};
 
 use ahp_types::state::{
-    Message, MessageAttachment, MessageEmbeddedResourceAttachment, MessageKind, MessageOrigin,
-    MessageResourceAttachment, ModelSelection,
+    ChatState, Message, MessageAttachment, MessageEmbeddedResourceAttachment, MessageKind,
+    MessageOrigin, MessageResourceAttachment, ModelSelection, ResponsePart,
 };
 use base64::{Engine, prelude::BASE64_STANDARD};
 use kedge_core::blob::BlobId;
@@ -162,6 +162,17 @@ fn attach(image: &Image, label: String) -> MessageAttachment {
             extra: Map::new(),
         }),
     }
+}
+
+/// How the agent's last answer starts.
+pub fn last_words(chat: &ChatState) -> Option<String> {
+    let parts = &chat.turns.last()?.response_parts;
+    let answer = parts.iter().rev().find_map(|part| match part {
+        ResponsePart::Markdown(text) => Some(&text.content),
+        _ => None,
+    });
+    let line = words::first_line(answer?, LINE);
+    Some(line).filter(|line| !line.is_empty())
 }
 
 /// The same prompt for the editor. Images come without their content.

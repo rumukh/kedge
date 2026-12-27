@@ -38,7 +38,7 @@ pub enum TextSize {
 }
 
 impl TextSize {
-    const ALL: [Self; 5] = [
+    pub const ALL: [Self; 5] = [
         Self::Small,
         Self::Normal,
         Self::Medium,
