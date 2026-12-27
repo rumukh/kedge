@@ -14,7 +14,6 @@ publish = false
 
 [workspace.lints.rust]
 unsafe_code = "deny"
-unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kedge_look)"] }
 
 [workspace.dependencies]
 kedge-cli = { path = "crates/kedge-cli" }
@@ -45,7 +44,7 @@ flate2 = "1"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 # Later versions of the two have to be tried first, see docs/gates/typing-streaming.md.
 gpui = "=0.3.0"
-gpui-kit = { version = "=1.1.0", default-features = false, features = ["component", "gpui-pre"] }
+gpui-kit = { version = "=1.1.0", default-features = false, features = ["component", "gpui-pre", "x11"] }
 jiff = { version = "0.2", default-features = false, features = ["std", "tz-system", "tzdb-bundle-platform", "tzdb-zoneinfo"] }
 memchr = "2"
 portable-pty = "0.9"

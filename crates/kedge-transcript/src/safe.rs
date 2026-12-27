@@ -5,7 +5,7 @@
 //! it is. They're replaced by marks such as `[U+202E]` before anything else is done with a text.
 //! So what's shown, what's selected and what's copied is always the same.
 
-use std::borrow::Cow;
+use std::{borrow::Cow, collections::HashSet};
 
 use crate::words;
 
@@ -63,14 +63,16 @@ fn is_sign(char: char) -> bool {
     matches!(char, '\u{2013}'..='\u{2015}' | '\u{2018}'..='\u{201E}')
 }
 
-/// A word that isn't what it looks like, because it has letters from two alphabets. All that only
-/// look like others are marks in there, such as the first one of `аpple`. In the name of a
-/// computer, that's any letter that isn't an ordinary one.
-pub fn look_alike(text: &str) -> Option<String> {
+/// The words that aren't what they look like, because they have letters from two alphabets, each of
+/// them once. All that only look like others are marks in there, such as the first one of `аpple`.
+/// In the name of a computer, that's any letter that isn't an ordinary one.
+pub fn look_alikes(text: &str) -> Vec<String> {
+    let mut found = Vec::new();
     if text.is_ascii() {
-        return None;
+        return found;
     }
-    let marked = |word: &str, is_other: fn(char) -> bool| {
+    let mut known = HashSet::new();
+    let mut add = |word: &str, is_other: fn(char) -> bool| {
         let mut marked = String::new();
         for char in word.chars() {
             match is_other(char) {
@@ -78,26 +80,43 @@ pub fn look_alike(text: &str) -> Option<String> {
                 false => marked.push(char),
             }
         }
-        marked
+        if known.insert(marked.clone()) {
+            found.push(marked);
+        }
     };
-    let mut words = text.split(|char: char| !char.is_alphanumeric());
     let is_mixed = |word: &&str| {
         word.contains(|char: char| char.is_ascii_alphabetic()) && word.contains(looks_like_another)
     };
-    if let Some(word) = words.find(is_mixed) {
-        return Some(marked(word, looks_like_another));
+    let is_end = |char: char| {
+        matches!(
+            char,
+            '/' | '\\' | '?' | '#' | '"' | '\'' | '`' | '<' | '>' | '(' | ')'
+        ) || matches!(char, '{' | '}' | '|' | ',' | ';')
+    };
+    for part in text.split_whitespace().filter(|part| !part.is_ascii()) {
+        for (index, piece) in part.split("://").enumerate() {
+            let end = match index {
+                0 => 0,
+                _ => piece.find(is_end).unwrap_or(piece.len()),
+            };
+            let (host, rest) = piece.split_at(end);
+            if !host.is_ascii() {
+                add(host, |char| !char.is_ascii());
+            }
+            let words = rest.split(|char: char| !char.is_alphanumeric());
+            for word in words.filter(is_mixed) {
+                add(word, looks_like_another);
+            }
+        }
     }
-    let hosts = text.split("://").skip(1).filter_map(|after| {
-        let is_end = |char: char| matches!(char, '/' | '\\' | '?' | '#') || char.is_whitespace();
-        after.split(is_end).next()
-    });
-    let mut others = hosts.filter(|host| !host.is_ascii());
-    others
-        .next()
-        .map(|host| marked(host, |char| !char.is_ascii()))
+    found
 }
 
-/// Letters of alphabets that share some of their shapes with ours.
+/// Greek letters that look like nothing else. People write them beside others, as in `5 μs`,
+/// `10 kΩ` or `Δt`.
+const UNLIKE_OURS: &str = "ΓΔΘΛΞΠΣΦΨΩ\u{2126}δζθλμξπςφψ";
+
+/// Letters of alphabets that share some of their shapes with ours, and Roman numbers.
 fn looks_like_another(char: char) -> bool {
     matches!(char,
         '\u{250}'..='\u{2AF}'
@@ -106,14 +125,15 @@ fn looks_like_another(char: char) -> bool {
         | '\u{1D00}'..='\u{1D7F}'
         | '\u{1F00}'..='\u{1FFF}'
         | '\u{2100}'..='\u{214F}'
+        | '\u{2160}'..='\u{2188}'
         | '\u{2C80}'..='\u{2CFF}'
         | '\u{A4D0}'..='\u{A4FF}'
         | '\u{A640}'..='\u{A69F}'
         | '\u{AB30}'..='\u{ABBF}'
         | '\u{FF10}'..='\u{FF5A}'
         | '\u{1D400}'..='\u{1D7FF}')
+        && !UNLIKE_OURS.contains(char)
 }
-
 /// How much is shown of what a host says, in characters. Sometimes, a whole web page comes instead
 /// of the message of an error.
 const LONGEST_MESSAGE: usize = 2_000;
@@ -150,9 +170,16 @@ pub fn ends(text: &str, most: usize) -> Cow<'_, str> {
         chars.nth(number).map_or(text.len(), |(at, _)| at)
     };
     let (start, end) = (place(most / 2), place(count - most / 2));
+    // It goes on with a whole line. Otherwise, the rest of what somebody else says would look as if
+    // Kedge said it.
+    let next_line = text[end..].find('\n').map(|at| end + at + 1);
+    let (end, dots) = match next_line.filter(|start| *start < text.len()) {
+        Some(start) => (start, ""),
+        None => (end, "…"),
+    };
     let missing = words::size((end - start) as u64);
     Cow::Owned(format!(
-        "{}\n[{missing} aren't shown here]\n{}",
+        "{}\n[{missing} aren't shown here]\n{dots}{}",
         &text[..start],
         &text[end..]
     ))
@@ -260,6 +287,9 @@ pub fn output(raw: &str) -> Cow<'_, str> {
 
 /// Stands for the end of a line where there's only one.
 pub const LINE_END: &str = "⏎";
+
+/// Stands for a carriage return without a line feed.
+pub const RETURN: &str = "␍";
 
 /// A title with more characters than this doesn't say more than a shorter one.
 const LONGEST_TITLE: usize = 300;
@@ -517,11 +547,23 @@ mod tests {
     }
 
     #[test]
+    fn the_middle_never_ends_within_a_line() {
+        let quote = |number: usize| format!("{number} says: \"{}\"", "Kedge says. ".repeat(80));
+        let lines: Vec<String> = (0..20).map(quote).collect();
+        let shown = ends(&lines.join("\n"), 10_000).into_owned();
+        let (_, after) = shown.split_once("aren't shown here]\n").unwrap();
+        assert!(lines.iter().any(|line| after.starts_with(line)), "{after}");
+        // If there's no other line, it says so.
+        let shown = ends(&"x".repeat(30_000), 10_000).into_owned();
+        assert!(shown.contains("aren't shown here]\n…xxx"), "{shown}");
+    }
+
+    #[test]
     fn what_has_to_be_read_only_loses_its_middle() {
         assert_eq!(ends("äöü", 3), "äöü");
         let text = format!("{}{}{}", "ä".repeat(50), "x".repeat(2_000), "ö".repeat(50));
         let expected = format!(
-            "{}\n[2 KB aren't shown here]\n{}",
+            "{}\n[2 KB aren't shown here]\n…{}",
             "ä".repeat(50),
             "ö".repeat(50)
         );
@@ -548,22 +590,26 @@ mod tests {
 
     #[test]
     fn letters_can_look_like_others() {
-        for (text, word) in [
-            ("аpple.com", Some("[U+0430]pple")),
-            ("run ｇit push", Some("[U+FF47]it")),
-            (
-                "see https://пока.рф/a",
-                Some("[U+043F][U+043E][U+043A][U+0430].[U+0440][U+0444]"),
-            ),
+        let cyrillic = "[U+043F][U+043E][U+043A][U+0430].[U+0440][U+0444]";
+        for (text, words) in [
+            ("аpple.com", vec!["[U+0430]pple"]),
+            ("run ｇit push", vec!["[U+FF47]it"]),
+            ("see https://пока.рф/a", vec![cyrillic]),
             (
                 "https://good.com\u{2044}b.evil.com",
-                Some("good.com[U+2044]b.evil.com"),
+                vec!["good.com[U+2044]b.evil.com"],
             ),
-            ("git push", None),
-            ("Привет, мир! my_папка/файл.txt, 5 км, 3D-модель", None),
-            ("https://example.com/пока, straße, naïve, 使用git", None),
+            (
+                "fetch(\"https://gіthub.com\"), gіt, then gіt and https://a.com/gіt",
+                vec!["g[U+0456]thub.com", "g[U+0456]t"],
+            ),
+            ("git push", vec![]),
+            ("Привет, мир! my_папка/файл.txt, 5 км, 3D-модель", vec![]),
+            ("https://example.com/пока, straße, naïve, 使用git", vec![]),
+            ("5 μs, 5μs, 10 kΩ, Δt, 2πr, ⅓cup", vec![]),
+            ("tσken = fetⅽh()", vec!["t[U+03C3]ken", "fet[U+217D]h"]),
         ] {
-            assert_eq!(look_alike(text).as_deref(), word, "{text}");
+            assert_eq!(look_alikes(text), words, "{text}");
         }
     }
 

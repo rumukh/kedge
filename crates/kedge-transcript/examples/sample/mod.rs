@@ -11,6 +11,7 @@ use ahp_types::{
     state::{ChatState, Turn},
 };
 use jiff::Timestamp;
+use kedge_link::extensions::Question;
 use serde_json::{Value, json};
 
 pub struct Chat {
@@ -457,25 +458,60 @@ pub fn question() -> Value {
             "So it could send every file in the folders of your sessions to `api.github.com`.",
             "What `git` can do with your files and the internet, the extension can do, too: it \
              runs with all your rights.",
-            "Its later versions can do the same without asking again.",
+            "Because it uses a secret, you're asked again for each new version.",
         ],
         "fingerprint": "3f9c2a41",
     })
 }
 
-/// The same for all others.
-fn question_text(question: &Value) -> String {
-    let text = |value: &Value| value.as_str().unwrap().to_owned();
-    let mut lines = vec![format!(
-        "The extension {} wants to:",
-        text(&question["extension"])
-    )];
-    for want in question["wants"].as_array().unwrap() {
-        let (title, why) = (text(&want["title"]), text(&want["why"]));
-        lines.push(format!("- {title}. Its author says: \"{why}\""));
-    }
-    lines.extend(question["means"].as_array().unwrap().iter().map(text));
-    let (version, fingerprint) = (&question["version"], text(&question["fingerprint"]));
-    lines.push(format!("This is version {version} ({fingerprint})."));
-    lines.join("\n")
+/// The next version of that extension. It wants nothing new, but it uses a secret.
+pub fn next_question() -> Value {
+    let diff = r#"@@ -45,7 +45,7 @@
+   description: "Shows the state of the GitHub checks for the current commit.",
+   needs: {
+     programs: { git: "Finds out which repository and commit you work on" },
+-    network: { "api.github.com": "Reads the state of the checks" },
++    network: { "api.github.com": "Reads the state of the checks, and starts them again" },
+     secrets: {
+       GITHUB_TOKEN: { server: "api.github.com", why: "GitHub only shows the checks with it" },
+     },
+@@ -68,6 +68,17 @@
+     },
+   },
+ 
++  commands: {
++    rerun: {
++      title: "Run the failed checks again",
++      async run(_, { session }) {
++        const failed = (await load(session)).filter((check) => check.state === "failure");
++        for (const check of failed) await start(check);
++        return `Started ${failed.length} checks again.`;
++      },
++    },
++  },
++
+   panels: {
+     main: {
+       title: "Checks",
+"#;
+    let mut question = question();
+    question["version"] = 2.into();
+    question["wants"] = json!([{
+        "kind": "secret",
+        "title": "go on using the secret `GITHUB_TOKEN` for `api.github.com`",
+        "why": "GitHub only shows the checks with it",
+    }]);
+    question["changes"] = json!([
+        "Adds the command `rerun`",
+        "Adds 12 lines to its code and removes 1",
+    ]);
+    question["diff"] = diff.into();
+    question["fingerprint"] = "b81e07d5".into();
+    question
+}
+
+/// The same for all others, as Kedge's host says it.
+pub fn question_text(question: &Value) -> String {
+    let question: Question = serde_json::from_value(question.clone()).unwrap();
+    question.text()
 }

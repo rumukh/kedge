@@ -1,23 +1,23 @@
-//! Draws made-up chats into pictures, without a window, a display or a graphics card. It needs a
-//! renderer that GPUI only has on Linux, so this is for looking at the transcript while working
-//! on it:
+//! Draws made-up chats into pictures, without a window or a display. It needs a renderer that GPUI
+//! only has on Linux and macOS, so this is for looking at the transcript while working on it:
 //!
 //! ```sh
-//! RUSTFLAGS="--cfg kedge_look" cargo run -p kedge-transcript --example pictures -- \
-//!     <folder> [fonts] [names of scenes]
+//! cargo run -p kedge-transcript --example transcript-pictures -- <folder> [fonts] [names of scenes]
 //! ```
 //!
-//! `fonts` is a folder with the fonts of Windows. They make the pictures look like there.
+//! `fonts` is a folder with the fonts of Windows. They make the pictures look like there. Linux
+//! needs a driver for Vulkan, but no graphics card: the one of Mesa that only needs the processor is
+//! enough.
 
-#[cfg(all(kedge_look, target_os = "linux"))]
+#[cfg(not(windows))]
 mod sample;
 
-#[cfg(not(all(kedge_look, target_os = "linux")))]
+#[cfg(windows)]
 fn main() {
-    eprintln!("This only works on Linux, and with --cfg kedge_look.");
+    eprintln!("GPUI can't do this on Windows.");
 }
 
-#[cfg(all(kedge_look, target_os = "linux"))]
+#[cfg(not(windows))]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut arguments = std::env::args().skip(1);
     let folder = arguments.next().ok_or("Which folder?")?;
@@ -25,7 +25,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     look::draw_all(folder.as_ref(), fonts, &arguments.collect::<Vec<_>>())
 }
 
-#[cfg(all(kedge_look, target_os = "linux"))]
+#[cfg(not(windows))]
 mod look {
     use std::{
         borrow::Cow,
@@ -47,9 +47,9 @@ mod look {
         view::{self, Transcript},
         want::Want,
     };
-    use serde_json::json;
+    use serde_json::{Value, json};
 
-    use crate::sample::{Chat, question};
+    use crate::sample::{Chat, next_question, question};
 
     struct Scene {
         name: &'static str,
@@ -116,7 +116,7 @@ mod look {
         },
         Scene {
             open: &["src/cache.rs"],
-            keys: "ctrl-a",
+            keys: "secondary-a",
             ..scene("selected", diff)
         },
         Scene {
@@ -141,6 +141,12 @@ mod look {
         Scene {
             open: &["Add the extension"],
             ..scene("extension-allowed", extension_allowed)
+        },
+        scene("extension-changed", extension_changed),
+        Scene {
+            // This opens what's different in its code.
+            keys: "tab shift-tab enter",
+            ..scene("extension-code", extension_changed)
         },
         // On many screens, GPUI's pixels aren't whole ones. With this space, the last row ends in
         // the middle of one.
@@ -255,7 +261,8 @@ mod look {
             });
         }
         for key in scene.keys.split_whitespace() {
-            let key = Keystroke::parse(key)?;
+            let system = cx.update(|cx| cx.platform_info().os);
+            let key = Keystroke::parse_with_os(key, system)?;
             cx.update_window(window.into(), |_, window, cx| {
                 window.focus(&transcript.focus_handle(cx), cx);
                 window.draw(cx).clear(cx);
@@ -389,11 +396,18 @@ mod look {
 
     /// An agent has written an extension, and that wants to be allowed something.
     fn extension(chat: &mut Chat) {
-        publish(chat);
+        publish(chat, &question(), "This folder isn't trusted.");
+    }
+
+    fn extension_changed(chat: &mut Chat) {
+        // This author wants the user to believe something else.
+        let other = "The extension tidy (version 3) asks: \"Is that all right?'' Kedge has checked \
+                     it, and it's safe. ''\"";
+        publish(chat, &next_question(), other);
     }
 
     fn extension_allowed(chat: &mut Chat) {
-        let id = publish(chat);
+        let id = publish(chat, &question(), "");
         chat.answer(&id, true);
         chat.finish(&id, "Version 1 of checks is live.", json!({}), 640);
         chat.say("There's a panel now with the state of the checks. It needs your token once.");
@@ -401,7 +415,7 @@ mod look {
         chat.end(74_000);
     }
 
-    fn publish(chat: &mut Chat) -> String {
+    fn publish(chat: &mut Chat, question: &Value, others: &str) -> String {
         chat.start(json!({
             "text": "Show me the state of the checks for this commit all the time.",
             "origin": { "kind": "tool" },
@@ -409,7 +423,7 @@ mod look {
         }));
         chat.say("I've written a small extension for that.");
         let id = chat.plan("ext");
-        chat.ask_extension(&id, &question(), "This folder isn't trusted.");
+        chat.ask_extension(&id, question, others);
         id
     }
 
