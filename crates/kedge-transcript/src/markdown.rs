@@ -186,23 +186,24 @@ impl Markdown {
         &self.blocks
     }
 
-    /// Takes over the whole text, which has usually become longer. Returns whether anything is
-    /// different. Blocks that aren't different stay the same objects.
-    pub fn update(&mut self, text: &str, is_complete: bool) -> bool {
+    /// Takes over the whole text, which has usually become longer. Returns the first block that
+    /// may be different, or `None` if nothing is. Blocks that aren't different stay the same
+    /// objects.
+    pub fn update(&mut self, text: &str, is_complete: bool) -> Option<usize> {
         if text == self.raw && is_complete == self.is_complete {
-            return false;
+            return None;
         }
         if self.is_complete || !text.starts_with(&self.raw) {
             let old = std::mem::take(self);
             self.grow(text, is_complete);
             keep_same(&old.blocks, &mut self.blocks);
-            return true;
+            return Some(0);
         }
         let start = self.closed;
         let old = self.blocks.split_off(start);
         self.grow(text, is_complete);
         keep_same(&old, &mut self.blocks[start..]);
-        true
+        Some(start)
     }
 
     fn grow(&mut self, text: &str, is_complete: bool) {

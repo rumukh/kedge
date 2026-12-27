@@ -62,8 +62,10 @@ pub struct Item {
     id: Id,
     pub kind: Kind,
     rows: Vec<Row>,
-    /// The rows have to be made again.
-    pub is_stale: bool,
+    /// The rows have to be made again from this one on.
+    stale: Option<usize>,
+    /// Something is different since its turn was laid out.
+    pub has_changed: bool,
 }
 
 pub enum Kind {
@@ -128,16 +130,23 @@ fn name(part: &ResponsePart) -> Result<&str, u8> {
     }
 }
 
+/// What's different in the items of a turn.
+pub struct Difference {
+    pub has_changed: bool,
+    /// The items before this one are still at the same place.
+    pub moved: usize,
+}
+
 /// Brings the items of a turn up to date. `is_live` says whether the last one can still grow.
-/// Returns whether anything is different.
 pub fn update(
     items: &mut Vec<Item>,
     next_part: &mut u32,
     parts: &[ResponsePart],
     is_live: bool,
-) -> bool {
+) -> Difference {
     let mut counts = Counts::default();
     let mut has_changed = false;
+    let mut moved = usize::MAX;
     for (index, part) in parts.iter().enumerate() {
         let can_grow = is_live && index + 1 == parts.len();
         let count = counts.next(part);
@@ -147,12 +156,14 @@ pub fn update(
         match same {
             Some(gone) => {
                 // A reply that broke off starts again without some of its parts.
-                has_changed |= gone > 0;
-                items.drain(index..index + gone);
+                if gone > 0 {
+                    moved = moved.min(index);
+                    items.drain(index..index + gone);
+                }
                 has_changed |= items[index].update(part, can_grow);
             }
             None => {
-                has_changed = true;
+                moved = moved.min(index);
                 *next_part += 1;
                 let id = match name(part) {
                     Ok(name) => Id::Named(name.to_owned()),
@@ -162,10 +173,16 @@ pub fn update(
             }
         }
     }
-    has_changed |= items.len() > parts.len();
-    items.truncate(parts.len());
-    has_changed
+    if items.len() > parts.len() {
+        moved = moved.min(parts.len());
+        items.truncate(parts.len());
+    }
+    Difference {
+        has_changed: has_changed || moved < usize::MAX,
+        moved,
+    }
 }
+
 impl Item {
     fn new(part_number: u32, id: Id, part: &ResponsePart, can_grow: bool) -> Self {
         Self {
@@ -173,12 +190,24 @@ impl Item {
             id,
             kind: Kind::new(part, can_grow),
             rows: Vec::new(),
-            is_stale: true,
+            stale: Some(0),
+            has_changed: true,
         }
     }
 
+    /// Its rows have to be made again, because something else that they depend on has changed.
+    pub fn forget(&mut self) {
+        (self.stale, self.has_changed) = (Some(0), true);
+    }
+
+    /// Nobody can see it at the moment, so it needs no rows.
+    pub fn hide(&mut self) {
+        self.rows = Vec::new();
+        (self.stale, self.has_changed) = (Some(0), false);
+    }
+
     fn update(&mut self, part: &ResponsePart, can_grow: bool) -> bool {
-        let has_changed = match (&mut self.kind, part) {
+        let first = match (&mut self.kind, part) {
             (Kind::Text(text), ResponsePart::Markdown(part)) => {
                 text.update(&part.content, !can_grow)
             }
@@ -190,18 +219,19 @@ impl Item {
                 if !is_same {
                     **call = Call::new(&part.tool_call);
                 }
-                !is_same
+                (!is_same).then_some(0)
             }
             // These get an answer at some time.
             (kind, ResponsePart::InputRequest(_)) => {
                 *kind = Kind::new(part, can_grow);
-                true
+                Some(0)
             }
             // Nothing of the others changes.
-            _ => false,
+            _ => None,
         };
-        self.is_stale |= has_changed;
-        has_changed
+        self.stale = [self.stale, first].into_iter().flatten().min();
+        self.has_changed |= first.is_some();
+        first.is_some()
     }
 
     /// The one line that stands for it, if it has one.
@@ -241,14 +271,23 @@ impl Item {
         }
     }
 
-    /// The rows of this part. The gap above the first one isn't right yet.
-    pub fn rows(&mut self, context: &mut Context) -> &[Row] {
-        if std::mem::take(&mut self.is_stale) {
-            let mut rows = self.make_rows(context);
-            keep_same(&self.rows, &mut rows);
-            self.rows = rows;
-        }
-        &self.rows
+    /// The rows of this part, and how many of them at the start are the same as the last time.
+    /// The gap above the first one isn't right yet.
+    pub fn rows(&mut self, context: &mut Context) -> (&[Row], usize) {
+        self.has_changed = false;
+        let Some(first) = self.stale.take() else {
+            return (&self.rows, self.rows.len());
+        };
+        // In a long text, everything but its end stays as it is.
+        let first = first.min(self.rows.len());
+        let old = self.rows.split_off(first);
+        let mut new = match &self.kind {
+            Kind::Text(text) => self.text_rows(context.turn, text, first, false),
+            _ => self.make_rows(context),
+        };
+        keep_same(&old, &mut new);
+        self.rows.extend(new);
+        (&self.rows, first)
     }
 
     fn make_rows(&self, context: &mut Context) -> Vec<Row> {
@@ -262,12 +301,12 @@ impl Item {
         };
         let is_open = context.open.contains(&self.key(context.turn, Place::Line));
         match &self.kind {
-            Kind::Text(text) => self.text_rows(context.turn, text, false),
+            Kind::Text(text) => self.text_rows(context.turn, text, 0, false),
             Kind::Thought(thought) => {
                 let line = Content::Line(thought.line(is_open));
                 let mut rows = vec![row(Place::Line, Gap::Small, 0, line)];
                 if is_open {
-                    rows.extend(self.text_rows(context.turn, &thought.text, true));
+                    rows.extend(self.text_rows(context.turn, &thought.text, 0, true));
                     if let Some(first) = rows.get_mut(1) {
                         first.gap = Gap::Small;
                     }
@@ -360,8 +399,9 @@ impl Item {
         }
     }
 
-    fn text_rows(&self, turn: u32, text: &Markdown, is_thought: bool) -> Vec<Row> {
-        let blocks = text.blocks().iter().enumerate();
+    /// The rows of a text, from this block on.
+    fn text_rows(&self, turn: u32, text: &Markdown, first: usize, is_thought: bool) -> Vec<Row> {
+        let blocks = text.blocks().iter().enumerate().skip(first);
         blocks
             .map(|(index, block)| Row {
                 key: self.key(turn, Place::Block(index as u32)),
@@ -439,13 +479,15 @@ impl Kind {
 }
 
 impl Thought {
-    fn update(&mut self, part: &ReasoningResponsePart, can_grow: bool) -> bool {
+    /// Returns the first row that may be different.
+    fn update(&mut self, part: &ReasoningResponsePart, can_grow: bool) -> Option<usize> {
         let is_over = !can_grow || part.duration.is_some();
         let has_changed = is_over != self.is_over || part.duration != self.took;
         self.is_over = is_over;
         self.took = part.duration;
         self.since = part.started_at.as_ref().and_then(|at| at.parse().ok());
-        self.text.update(&part.content, is_over) || has_changed
+        let text = self.text.update(&part.content, is_over);
+        (has_changed || text.is_some()).then_some(0)
     }
 
     /// Some models don't say what they think.

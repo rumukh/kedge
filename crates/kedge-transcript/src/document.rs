@@ -29,7 +29,7 @@ pub use row::{
     Time, Tone, Way, What, Working,
 };
 
-use item::Context;
+use item::{Context, Item};
 use row::Place;
 use turn::{Turn, View};
 
@@ -212,8 +212,9 @@ impl Document {
             };
             let count = turn.count;
             if turn.update(&view, is_last) || turn.is_live() && is_active_elsewhere {
-                let rows = self.lay_out(&mut turn);
-                edit.replace(count, rows);
+                let (kept, rows) = self.lay_out(&mut turn);
+                edit.keep(kept);
+                edit.replace(count - kept, rows);
             } else {
                 edit.keep(count);
             }
@@ -271,9 +272,8 @@ impl Document {
         let Some(turn) = self.turns.last_mut() else {
             return Vec::new();
         };
-        for item in &mut turn.items {
-            item.is_stale |= item.can_be_answered();
-        }
+        let answered = turn.items.iter_mut().filter(|item| item.can_be_answered());
+        answered.for_each(Item::forget);
         let key = Key {
             turn: turn.number,
             part: 0,
@@ -316,8 +316,9 @@ impl Document {
         let mut turns = std::mem::take(&mut self.turns);
         for turn in &mut turns {
             let count = turn.count;
-            let rows = self.lay_out(turn);
-            edit.replace(count, rows);
+            let (kept, rows) = self.lay_out(turn);
+            edit.keep(kept);
+            edit.replace(count - kept, rows);
         }
         self.turns = turns;
         edit.finish(&mut self.rows)
@@ -350,7 +351,9 @@ impl Document {
             for key in keys {
                 turn.forget(*key);
             }
-            edit.replace(count, self.lay_out(turn));
+            let (kept, rows) = self.lay_out(turn);
+            edit.keep(kept);
+            edit.replace(count - kept, rows);
             // Not together with the next turn, because there's more that stays between them.
             edit.flush();
         }
@@ -358,7 +361,8 @@ impl Document {
         edit.finish(&mut self.rows)
     }
 
-    fn lay_out(&mut self, turn: &mut Turn) -> Vec<Row> {
+    /// Returns how many rows at the start of the turn are the same as before, and all others.
+    fn lay_out(&mut self, turn: &mut Turn) -> (usize, Vec<Row>) {
         let id = turn.id.clone();
         let mut context = Context {
             turn: turn.number,
@@ -368,9 +372,9 @@ impl Document {
             sent: &self.sent,
             has_failed: turn.has_failed(),
         };
-        let rows = turn.lay_out(&mut context, self.activity.as_deref(), &self.models);
-        turn.count = rows.len();
-        rows
+        let (kept, rows) = turn.lay_out(&mut context, self.activity.as_deref(), &self.models);
+        turn.count = kept + rows.len();
+        (kept, rows)
     }
 
     /// Forgets what the host knows by now.

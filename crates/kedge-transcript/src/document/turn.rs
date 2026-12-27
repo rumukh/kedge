@@ -1,6 +1,6 @@
 //! A turn as rows: what started it, what the agent did, and what it took.
 
-use std::{slice, sync::Arc};
+use std::{ops::Range, slice, sync::Arc};
 
 use ahp_types::state::{
     ActiveTurn, Message, MessageAttachment, MessageKind, ResponsePart, Turn as EndedTurn,
@@ -91,9 +91,24 @@ pub struct Turn {
     usage: Option<UsageInfo>,
     pub items: Vec<Item>,
     next_part: u32,
+    /// The parts before this one are at the same place as in the last layout.
+    moved: usize,
+    // What was made in the last layout.
     prompt: Vec<Row>,
-    /// Rows that belong to no single part, such as the lines of groups.
-    others: Vec<Row>,
+    chunks: Vec<Chunk>,
+    /// The footer, or what it does at the moment.
+    end: Option<Row>,
+}
+
+/// Rows that were made together: those of one part, or of several steps in a row.
+struct Chunk {
+    items: Range<usize>,
+    /// It's at the end of a turn that isn't over.
+    is_last: bool,
+    count: usize,
+    last: Option<Row>,
+    /// The line of a group.
+    head: Option<Row>,
 }
 
 impl Turn {
@@ -110,8 +125,10 @@ impl Turn {
             usage: None,
             items: Vec::new(),
             next_part: 0,
+            moved: 0,
             prompt: Vec::new(),
-            others: Vec::new(),
+            chunks: Vec::new(),
+            end: None,
         }
     }
 
@@ -144,13 +161,17 @@ impl Turn {
             self.usage = view.usage.cloned();
             has_changed = true;
         }
-        has_changed | item::update(&mut self.items, &mut self.next_part, view.parts, is_live)
+        let items = item::update(&mut self.items, &mut self.next_part, view.parts, is_live);
+        self.moved = self.moved.min(items.moved);
+        has_changed || items.has_changed
     }
 
     /// How it can go on after a failure depends on the turn.
     fn forget_failures(&mut self) {
         for item in &mut self.items {
-            item.is_stale |= matches!(item.kind, Kind::Failure { .. });
+            if let Kind::Failure { .. } = item.kind {
+                item.forget();
+            }
         }
     }
 
@@ -177,57 +198,80 @@ impl Turn {
         if let Place::Prompt(_) = key.place {
             self.prompt.clear();
         } else if let Some(item) = self.items.iter_mut().find(|item| item.part == key.part) {
-            item.is_stale = true;
+            item.forget();
         }
     }
 
-    /// Makes all rows. Those that are the same as before keep their contents.
+    /// Makes all rows, but skips those at the start that are the same as the last time. Returns
+    /// how many these are, and all others.
     pub fn lay_out(
         &mut self,
         context: &mut Context,
         activity: Option<&str>,
         models: &Models,
-    ) -> Vec<Row> {
-        let is_live = self.is_live();
-        if self.prompt.is_empty() {
-            self.prompt = self.prompt_rows(context);
-        }
+    ) -> (usize, Vec<Row>) {
+        let moved = std::mem::replace(&mut self.moved, usize::MAX);
+        let old = std::mem::take(&mut self.chunks);
         let mut rows = Rows::default();
-        rows.add(&self.prompt, 0);
+        // Whether everything so far is the same as the last time.
+        let mut is_same = !self.prompt.is_empty();
+        if is_same {
+            rows.keep(self.prompt.len(), self.prompt.last());
+        } else {
+            self.prompt = self.prompt_rows(context);
+            rows.add(&self.prompt, 0);
+        }
 
-        let mut others = Vec::new();
         let mut at = 0;
         while at < self.items.len() {
             let steps = self.items[at..].iter();
             let count = steps
                 .take_while(|item| item.is_step() || item.is_invisible())
                 .count();
-            if count == 0 {
-                rows.add(self.items[at].rows(context), 0);
-                at += 1;
-                continue;
-            }
-            let end = at + count;
-            let is_last = is_live && end == self.items.len();
-            let head = group(&self.items[at..end], is_last);
-            let place = self.items[at].key(self.number, Place::Group);
-            let is_open = head.is_none() || context.open.contains(&place);
-            let level = head.is_some().into();
-            if let Some(mut line) = head {
-                line.is_open = Some(is_open);
-                let row = self.other(place, Content::Line(line));
-                rows.add(slice::from_ref(&row), 0);
-                others.push(row);
-            }
-            let visible = match is_open {
-                true => vec![true; count],
-                false => outstanding(&self.items[at..end], self.number, context, is_last),
-            };
-            for (item, is_visible) in self.items[at..end].iter_mut().zip(visible) {
-                if is_visible && !item.is_invisible() {
-                    rows.add(item.rows(context), level);
+            let end = at + count.max(1);
+            let is_last = count > 0 && self.is_live() && end == self.items.len();
+            let before = old.get(self.chunks.len());
+            let before = before.filter(|chunk| is_same && chunk.items == (at..end) && end <= moved);
+            is_same = before.is_some_and(|chunk| {
+                let mut items = self.items[at..end].iter();
+                chunk.is_last == is_last && !items.any(|item| item.has_changed)
+            });
+            let start = rows.count();
+            let mut head = None;
+            if let Some(chunk) = before.filter(|_| is_same) {
+                rows.keep(chunk.count, chunk.last.as_ref());
+                head = chunk.head.clone();
+            } else if count > 0 {
+                let line = group(&self.items[at..end], is_last);
+                head = line.map(|line| {
+                    let key = self.items[at].key(self.number, Place::Group);
+                    let old = old.iter().filter_map(|chunk| chunk.head.as_ref());
+                    let is_open = context.open.contains(&key);
+                    let line = Content::Line(Line {
+                        is_open: Some(is_open),
+                        ..line
+                    });
+                    other(key, line, old)
+                });
+                self.lay_out_steps(at..end, head.as_ref(), is_last, context, &mut rows);
+            } else {
+                let (made, same) = self.items[at].rows(context);
+                match before {
+                    Some(_) if same > 0 => {
+                        rows.keep(same, made[..same].last());
+                        rows.go_on(&made[same..]);
+                    }
+                    _ => rows.add(made, 0),
                 }
             }
+            let count = rows.count() - start;
+            self.chunks.push(Chunk {
+                items: at..end,
+                is_last,
+                count,
+                last: rows.last().filter(|_| count > 0).cloned(),
+                head,
+            });
             at = end;
         }
 
@@ -235,33 +279,40 @@ impl Turn {
             None => (Place::Working, self.working(context, activity)),
             Some(seen) => (Place::Footer, self.footer(seen, models)),
         };
-        if let Some(content) = content {
-            let key = Key {
-                turn: self.number,
-                part: 0,
-                place,
-            };
-            let row = self.other(key, content);
-            rows.add(slice::from_ref(&row), 0);
-            others.push(row);
-        }
-        self.others = others;
-        rows.rows
+        let key = Key {
+            turn: self.number,
+            part: 0,
+            place,
+        };
+        self.end = content.map(|content| other(key, content, self.end.iter()));
+        rows.add(self.end.as_slice(), 0);
+        (rows.kept, rows.rows)
     }
 
-    /// A row that belongs to no single part. If it says the same as before, so does its content.
-    fn other(&self, key: Key, content: Content) -> Row {
-        let mut others = self.others.iter();
-        let same = others.find(|row| row.key == key && *row.content == content);
-        Row {
-            key,
-            gap: Gap::Medium,
-            level: 0,
-            is_asked: false,
-            content: same.map_or_else(|| Arc::new(content), |row| row.content.clone()),
+    /// The rows of several steps in a row. `head` is the line of their group, if they are one.
+    fn lay_out_steps(
+        &mut self,
+        items: Range<usize>,
+        head: Option<&Row>,
+        is_last: bool,
+        context: &mut Context,
+        rows: &mut Rows,
+    ) {
+        rows.add(head.map_or(&[], slice::from_ref), 0);
+        let is_open = head.is_none_or(|head| context.open.contains(&head.key));
+        let level = head.is_some().into();
+        let visible = match is_open {
+            true => vec![true; items.len()],
+            false => outstanding(&self.items[items.clone()], self.number, context, is_last),
+        };
+        for (item, is_visible) in self.items[items].iter_mut().zip(visible) {
+            if is_visible && !item.is_invisible() {
+                rows.add(item.rows(context).0, level);
+            } else {
+                item.hide();
+            }
         }
     }
-
     fn prompt_rows(&self, context: &Context) -> Vec<Row> {
         let text = safe::text(self.message.text.trim_end());
         let count = text.split('\n').count();
@@ -363,24 +414,59 @@ impl Turn {
     }
 }
 
+/// A row that belongs to no single part. If it says the same as an old one, so does its content.
+fn other<'a>(key: Key, content: Content, mut old: impl Iterator<Item = &'a Row>) -> Row {
+    let same = old.find(|row| row.key == key && *row.content == content);
+    Row {
+        key,
+        gap: Gap::Medium,
+        level: 0,
+        is_asked: false,
+        content: same.map_or_else(|| Arc::new(content), |row| row.content.clone()),
+    }
+}
+
 /// Puts rows below each other, and finds the right space between them.
 #[derive(Default)]
 struct Rows {
+    /// So many are the same as the last time. This is the last one of them.
+    kept: usize,
+    before: Option<Row>,
     rows: Vec<Row>,
 }
 
 impl Rows {
+    fn count(&self) -> usize {
+        self.kept + self.rows.len()
+    }
+
+    fn last(&self) -> Option<&Row> {
+        self.rows.last().or(self.before.as_ref())
+    }
+
+    /// Leaves out rows that are the same. Nothing may have been added before.
+    fn keep(&mut self, count: usize, last: Option<&Row>) {
+        debug_assert!(self.rows.is_empty());
+        self.kept += count;
+        self.before = last.or(self.before.as_ref()).cloned();
+    }
+
     fn add(&mut self, rows: &[Row], level: u8) {
         for (index, row) in rows.iter().enumerate() {
             let mut row = row.clone();
             row.level += level;
             if index == 0
-                && let Some(before) = self.rows.last()
+                && let Some(before) = self.last()
             {
                 row.gap = gap(before, &row);
             }
             self.rows.push(row);
         }
+    }
+
+    /// Adds the rest of a part.
+    fn go_on(&mut self, rows: &[Row]) {
+        self.rows.extend_from_slice(rows);
     }
 }
 

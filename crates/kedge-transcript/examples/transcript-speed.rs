@@ -36,14 +36,61 @@ mod speed {
 
     use crate::sample::Chat;
 
+    /// How often everything is done.
+    const RUNS: usize = 5;
+
     pub fn run() {
         let mut stage = Stage::new();
-        long_chats(&mut stage);
-        streaming(&mut stage);
-        many_calls(&mut stage);
-        moving(&mut stage);
+        let first = stage.open(chat(20, 10));
+        let fonts = time(|| stage.show(&first));
+        println!("The first picture, for which the fonts are loaded: {fonts:.0?}\n");
+        println!(
+            "{:<44} {:^31}   {:^15}",
+            "In milliseconds", "undisturbed", "as measured"
+        );
+        let columns = ["median", "p95", "p99", "most", "p99", "most"];
+        let columns = columns.map(|column| format!("{column:>7}")).join(" ");
+        println!("{:<44} {columns}", "");
+        repeat(&mut stage, "Opening and switching", long_chats);
+        repeat(
+            &mut stage,
+            "A reply of 200 KB, 60 characters every 16 ms",
+            streaming,
+        );
+        repeat(&mut stage, "A turn with 600 calls", many_calls);
+        repeat(&mut stage, "Moving in 3,000 turns", moving);
     }
 
+    /// The time of each step, in milliseconds.
+    type Times = Vec<(&'static str, Vec<f64>)>;
+
+    /// Other programs disturb every run, but not always the same steps. So the fastest time of
+    /// each step says how long it really takes.
+    fn repeat(stage: &mut Stage, title: &str, scenario: fn(&mut Stage) -> Times) {
+        println!("\n{title}");
+        let runs: Vec<Times> = (0..RUNS).map(|_| scenario(stage)).collect();
+        for (index, (name, steps)) in runs[0].iter().enumerate() {
+            let mut all: Vec<f64> = runs.iter().flat_map(|run| run[index].1.clone()).collect();
+            let fastest = |step: usize| {
+                let times = runs.iter().map(|run| run[index].1[step]);
+                times.fold(f64::MAX, f64::min)
+            };
+            let mut fastest: Vec<f64> = (0..steps.len()).map(fastest).collect();
+            fastest.sort_by(f64::total_cmp);
+            all.sort_by(f64::total_cmp);
+            let at = |times: &[f64], share: f64| {
+                let index = (times.len() - 1) as f64 * share;
+                format!("{:>7.2}", times[index.round() as usize])
+            };
+            let undisturbed = [0.5, 0.95, 0.99, 1.0].map(|share| at(&fastest, share));
+            let measured = [0.99, 1.0].map(|share| at(&all, share));
+            println!(
+                "{name:<44} {} {}",
+                undisturbed.join(" "),
+                measured.join(" ")
+            );
+        }
+    }
     /// A window that shows one of several transcripts, as the app does.
     struct Stage {
         cx: HeadlessAppContext,
@@ -130,17 +177,14 @@ mod speed {
         }
     }
 
-    fn measure(name: &str, count: usize, mut run: impl FnMut(usize) -> Duration) {
-        let mut times: Vec<f64> = (0..count).map(|at| run(at).as_secs_f64() * 1e3).collect();
-        times.sort_by(f64::total_cmp);
-        let at = |share: f64| times[((count - 1) as f64 * share).round() as usize];
-        println!(
-            "{name:<58} {:>7.2} {:>7.2} {:>7.2} {:>7.2}",
-            at(0.5),
-            at(0.95),
-            at(0.99),
-            at(1.0),
-        );
+    fn measure(
+        times: &mut Times,
+        name: &'static str,
+        count: usize,
+        mut run: impl FnMut(usize) -> Duration,
+    ) {
+        let steps = (0..count).map(|step| run(step).as_secs_f64() * 1e3);
+        times.push((name, steps.collect()));
     }
 
     fn time(run: impl FnOnce()) -> Duration {
@@ -148,14 +192,6 @@ mod speed {
         run();
         start.elapsed()
     }
-
-    fn title(text: &str) {
-        println!(
-            "\n{text:<58} {:>7} {:>7} {:>7} {:>7}",
-            "median", "p95", "p99", "most"
-        );
-    }
-
     const REPLY: &str = "I looked at `Cache::insert`, and it **never removes** anything. So the \
         map grows with each request, and after a day it has about two gigabytes. There are three \
         ways to change that, and the second one is the simplest:\n\n\
@@ -207,36 +243,48 @@ mod speed {
         chat
     }
 
-    fn long_chats(stage: &mut Stage) {
-        title("Opening and switching");
+    fn long_chats(stage: &mut Stage) -> Times {
+        let mut times = Times::new();
         let page = chat(20, 10);
-        measure("Prepare a page of 20 turns (any thread)", 20, |_| {
-            time(|| drop(Document::new(&page.state)))
-        });
+        measure(
+            &mut times,
+            "Prepare a page of 20 turns (any thread)",
+            20,
+            |_| time(|| drop(Document::new(&page.state))),
+        );
         let all = chat(3_000, 10);
-        measure("Prepare 3,000 turns (any thread)", 5, |_| {
+        measure(&mut times, "Prepare 3,000 turns (any thread)", 5, |_| {
             time(|| drop(Document::new(&all.state)))
         });
-        measure("Show a page of 20 turns for the first time", 20, |_| {
-            let open = stage.open(chat(20, 10));
-            time(|| stage.show(&open))
-        });
+        measure(
+            &mut times,
+            "Show a page of 20 turns for the first time",
+            20,
+            |_| {
+                let open = stage.open(chat(20, 10));
+                time(|| stage.show(&open))
+            },
+        );
         let (first, second) = (stage.open(all), stage.open(chat(3_000, 10)));
-        measure("Show 3,000 turns for the first time", 2, |at| {
+        measure(&mut times, "Show 3,000 turns for the first time", 2, |at| {
             let open = [&first, &second][at];
             time(|| stage.show(open))
         });
-        measure("Switch between two of them", 200, |at| {
+        measure(&mut times, "Switch between two of them", 200, |at| {
             let open = [&first, &second][at % 2];
             time(|| stage.show(open))
         });
-        measure("A key press in the editor beside it", 200, |_| {
-            time(|| stage.change(|_| {}))
-        });
+        measure(
+            &mut times,
+            "A key press in the editor beside it",
+            200,
+            |_| time(|| stage.change(|_| {})),
+        );
+        times
     }
 
-    fn streaming(stage: &mut Stage) {
-        title("A reply of 200 KB, 60 characters every 16 ms");
+    fn streaming(stage: &mut Stage) -> Times {
+        let mut times = Times::new();
         let mut chat = chat(300, 10);
         chat.prompt("Write a lot.");
         let part = chat.say("");
@@ -255,21 +303,25 @@ mod speed {
         };
         let third = pieces.len() / 3;
         for (name, pieces) in [
-            ("The first third, at the end of the view", &pieces[..third]),
+            ("The first third", &pieces[..third]),
+            ("The second third", &pieces[third..third * 2]),
             ("The last third", &pieces[third * 2..]),
         ] {
-            measure(name, pieces.len(), |at| part_of(stage, &pieces[at]));
+            measure(&mut times, name, pieces.len(), |at| {
+                part_of(stage, &pieces[at])
+            });
         }
         stage.update(&open, |transcript, cx| {
             transcript.scroll_by(px(-3_000.0), cx)
         });
-        measure("While reading something above", 500, |at| {
+        measure(&mut times, "While reading something above", 500, |at| {
             part_of(stage, &pieces[at % pieces.len()])
         });
+        times
     }
 
-    fn many_calls(stage: &mut Stage) {
-        title("A turn with 600 calls");
+    fn many_calls(stage: &mut Stage) -> Times {
+        let mut times = Times::new();
         let mut chat = chat(300, 10);
         chat.prompt("Do a lot.");
         for _ in 0..150 {
@@ -280,7 +332,7 @@ mod speed {
         }
         let open = stage.open(chat);
         stage.show(&open);
-        measure("One more call starts", 100, |_| {
+        measure(&mut times, "One more call starts", 100, |_| {
             let mut chat = open.chat.borrow_mut();
             let id = chat.plan("shell");
             let command = serde_json::json!({ "command": "cargo test" });
@@ -293,7 +345,7 @@ mod speed {
         let command = serde_json::json!({ "command": "cargo build" });
         open.chat.borrow_mut().run(&id, "Run cargo build", command);
         let mut printed = String::new();
-        measure("The running one prints a line", 300, |at| {
+        measure(&mut times, "The running one prints a line", 300, |at| {
             printed.push_str(&format!("   Compiling crate number {at}\n"));
             open.chat.borrow_mut().print(&id, &printed);
             stage.wait(16);
@@ -312,28 +364,30 @@ mod speed {
             key.expect("a group")
         };
         let key: Key = group(stage);
-        measure("Open and close the whole group", 20, |_| {
+        measure(&mut times, "Open and close the whole group", 20, |_| {
             time(|| stage.update(&open, |transcript, cx| transcript.toggle(key, cx)))
         });
+        times
     }
 
-    fn moving(stage: &mut Stage) {
-        title("Moving in 3,000 turns");
+    fn moving(stage: &mut Stage) -> Times {
+        let mut times = Times::new();
         let open = stage.open(chat(3_000, 10));
         stage.show(&open);
-        measure("The wheel, one notch", 1_000, |_| {
+        measure(&mut times, "The wheel, one notch", 1_000, |_| {
             time(|| stage.update(&open, |transcript, cx| transcript.scroll_by(px(-78.0), cx)))
         });
-        measure("One page", 200, |_| {
+        measure(&mut times, "One page", 200, |_| {
             time(|| {
                 stage.update(&open, |transcript, cx| {
                     transcript.scroll_by(px(-1_100.0), cx)
                 })
             })
         });
-        measure("Another width", 50, |at| {
+        measure(&mut times, "Another width", 50, |at| {
             let width = if at % 2 == 0 { 800.0 } else { 1200.0 };
             time(|| stage.change(|shown| shown.width = px(width)))
         });
+        times
     }
 }
