@@ -20,9 +20,9 @@
 //! An imported session is like any other, with a few additions:
 //!
 //! - [`Source::of`] says where it comes from and what's missing in it.
-//! - Its [branches](kedge_store::Reader::branches) are what its sub-agents did, and what was there
-//!   before the user went back in Copilot. [`Store::branch`](kedge_store::Store::branch) opens
-//!   them.
+//! - Its [branches](kedge_store::Reader::branches) are what its sub-agents did, and what Copilot
+//!   doesn't have any more, usually because the user went back there.
+//!   [`Store::branch`](kedge_store::Store::branch) opens them.
 //! - If a prompt was written by another agent or an automation, its `extra` has something like
 //!   `{"from": {"kind": "agent", "name": "…"}}`. The name may be `null`.
 //! - When the user goes on with it, the model gets what

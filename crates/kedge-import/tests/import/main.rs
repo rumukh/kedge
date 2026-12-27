@@ -788,6 +788,47 @@ fn going_on_in_both_programs_makes_two_sessions() {
     assert_eq!(kedge.store.list().unwrap().len(), 2);
 }
 
+/// There's one session from Kedge and one from Copilot, and the user only wants one of them.
+#[test]
+fn one_of_two_copies_can_be_deleted() {
+    for wants_the_copy in [true, false] {
+        let copilot = Copilot::new();
+        let mut log = copilot.session(1);
+        let id = log.id;
+        log.prompt("One");
+        let kedge = Kedge::new(&copilot);
+        kedge.import(id).unwrap();
+        kedge.prompt(id, "In Kedge");
+        log.prompt("Two");
+        let copy = kedge.import(id).unwrap().session;
+        let delete = |id| {
+            kedge.importer.leave_out(id, true).unwrap();
+            kedge.store.delete(id).unwrap();
+        };
+        let is_left_out = || kedge.importer.list().unwrap().sessions[0].is_left_out;
+        log.prompt("Three");
+
+        if wants_the_copy {
+            // It still gets what's new.
+            delete(id);
+            assert!(!is_left_out());
+            assert_eq!(kedge.import(id).unwrap().session, copy);
+            assert_eq!(kedge.prompts(copy), ["One", "Two", "Three"]);
+        }
+        delete(copy);
+        assert!(is_left_out());
+        assert!(matches!(kedge.import(id), Err(ImportError::Stopped)));
+        let left = kedge.store.list().unwrap().len();
+        assert_eq!(left, if wants_the_copy { 0 } else { 1 });
+
+        kedge.importer.leave_out(id, false).unwrap();
+        assert!(!is_left_out());
+        let back = kedge.import(id).unwrap().session;
+        assert_eq!(back, if wants_the_copy { id } else { copy });
+        assert_eq!(kedge.prompts(back), ["One", "Two", "Three"]);
+    }
+}
+
 #[test]
 fn going_back_in_copilot_loses_nothing() {
     let copilot = Copilot::new();
@@ -986,13 +1027,23 @@ fn a_crash_after_going_back_loses_nothing() {
 }
 
 /// The sub-agent has started before the place that the user goes back to, but it has only said
-/// something after that.
+/// something after that. A summary isn't something that it has said.
 #[test]
 fn a_sub_agent_can_start_once_more() {
+    for has_summary in [false, true] {
+        start_once_more(has_summary);
+    }
+}
+
+fn start_once_more(has_summary: bool) {
     let copilot = Copilot::new();
     let mut log = copilot.session(1);
     log.prompt("One");
     log.add_for("a", "subagent.started", json!({ "agentName": "explore" }));
+    if has_summary {
+        let summary = json!({ "success": true, "summaryContent": "Nothing so far." });
+        log.add_for("a", "session.compaction_complete", summary);
+    }
     let one = log.text();
     find(&mut log, "First");
     let kedge = Kedge::new(&copilot);
@@ -1304,6 +1355,20 @@ fn a_look_that_fails_halfway_changes_no_titles() {
     assert_eq!(list.sessions[0].state, FoundState::Outdated);
     other.import(log.id).unwrap();
     assert_eq!(info().folder, before.folder);
+}
+
+#[test]
+fn the_user_can_want_a_session_back_at_once() {
+    let copilot = Copilot::new();
+    let mut log = copilot.session(1);
+    log.prompt("Hi");
+    let importer = Kedge::new(&copilot).importer;
+    let imported = importer.import(log.id, |_| {
+        importer.leave_out(log.id, true).unwrap();
+        importer.leave_out(log.id, false).unwrap();
+        ControlFlow::Continue(())
+    });
+    assert_eq!(imported.unwrap().what, What::New);
 }
 
 /// The user deletes one of two while both are waiting for their turn, or in the middle of it. Then

@@ -1,7 +1,7 @@
 //! What the importer has to remember that isn't in any session.
 
 use std::{
-    collections::BTreeSet,
+    collections::BTreeMap,
     fs::{self, File},
     io::{self, Write},
     path::PathBuf,
@@ -10,11 +10,12 @@ use std::{
 use serde::{Deserialize, Serialize};
 
 /// This is stored, so it may only grow.
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 struct Content {
-    /// The sessions that the user doesn't want, by the IDs that they have in Copilot.
-    left_out: BTreeSet<String>,
+    /// The sessions that the user doesn't want, by the IDs that they have in Copilot. If Kedge has
+    /// several [copies](crate::Source::copy), this is the newest one that isn't wanted.
+    left_out: BTreeMap<String, u32>,
 }
 
 pub(crate) struct Memory {
@@ -35,19 +36,29 @@ impl Memory {
         Ok(Self { file, content })
     }
 
-    pub fn is_left_out(&self, session: &str) -> bool {
-        self.content.left_out.contains(session)
+    /// The newest copy of this session that the user doesn't want.
+    pub fn left_out(&self, session: &str) -> Option<u32> {
+        self.content.left_out.get(session).copied()
     }
 
-    pub fn leave_out(&mut self, session: &str, is_left_out: bool) -> io::Result<()> {
-        if self.is_left_out(session) == is_left_out {
+    pub fn leave_out(&mut self, session: &str, copy: u32) -> io::Result<()> {
+        let mut content = self.content.clone();
+        let newest = content.left_out.entry(session.to_owned()).or_default();
+        *newest = copy.max(*newest);
+        self.save(content)
+    }
+
+    /// The user wants all of it again.
+    pub fn bring_back(&mut self, session: &str) -> io::Result<()> {
+        let mut content = self.content.clone();
+        content.left_out.remove(session);
+        self.save(content)
+    }
+
+    fn save(&mut self, content: Content) -> io::Result<()> {
+        if content == self.content {
             return Ok(());
         }
-        let mut content = self.content.clone();
-        match is_left_out {
-            true => content.left_out.insert(session.to_owned()),
-            false => content.left_out.remove(session),
-        };
         // Replaced in one step, so that a crash leaves the old one or the new one.
         let new = self.file.with_extension("new");
         let mut file = File::create(&new)?;

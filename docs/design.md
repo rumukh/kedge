@@ -219,7 +219,7 @@ Kedge brings over the sessions of the Copilot desktop app and CLI. It makes a co
 - **All sessions are there at once,** with the titles from the app. They're converted in the background, the newest first.
 - **One that isn't converted yet** shows its most recent part in less than a second. Kedge reads the log backwards for that. Everything gets its ID from Copilot's IDs, so what's shown first is still the same when the whole session is there.
 - **Importing again adds what's new.** If the user has gone on with a session in both programs, there are two from then on. The one from Copilot gets what's new there.
-- **Branches:** what a sub-agent did, and what was there before the user went back to an earlier prompt in Copilot.
+- **Branches:** what a sub-agent did, and what Copilot doesn't have any more. Usually that's because the user went back to an earlier prompt there.
 - **Whatever can't be read** is counted, and the session says so. It never stops an import or affects other sessions.
 
 **How it works:**

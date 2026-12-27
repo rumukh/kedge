@@ -14,7 +14,7 @@
 //! The next import takes them back first.
 
 use std::{
-    collections::{BTreeMap, HashSet, btree_map::Entry as Slot},
+    collections::{BTreeMap, HashMap, HashSet, btree_map::Entry as Slot},
     ops::ControlFlow,
     sync::atomic::{AtomicBool, Ordering},
     thread,
@@ -181,8 +181,14 @@ pub(crate) struct Task<'a> {
 pub(crate) type Watch<'a> = &'a mut dyn FnMut(Progress) -> ControlFlow<()>;
 
 impl Task<'_> {
-    /// Somebody waits for it as soon as `is_urgent` is set.
-    pub fn run(&self, is_urgent: &AtomicBool, watch: Watch<'_>) -> Result<Imported, ImportError> {
+    /// `newest` is the newest copy of the session that's there. Somebody waits for the result as
+    /// soon as `is_urgent` is set.
+    pub fn run(
+        &self,
+        newest: u32,
+        is_urgent: &AtomicBool,
+        watch: Watch<'_>,
+    ) -> Result<Imported, ImportError> {
         const ATTEMPTS: usize = 3;
         let mut pace = Pace {
             watch,
@@ -191,7 +197,7 @@ impl Task<'_> {
             rested: Instant::now(),
         };
         for _ in 0..ATTEMPTS {
-            match self.try_to_run(&mut pace) {
+            match self.try_to_run(newest, &mut pace) {
                 // Copilot has changed something that was already read.
                 Err(ImportError::Changing) => {}
                 result => return result,
@@ -200,9 +206,9 @@ impl Task<'_> {
         Err(ImportError::Changing)
     }
 
-    fn try_to_run(&self, pace: &mut Pace<'_>) -> Result<Imported, ImportError> {
+    fn try_to_run(&self, newest: u32, pace: &mut Pace<'_>) -> Result<Imported, ImportError> {
         let journal = Journal::find(&self.listed.place)?;
-        for copy in 0.. {
+        for copy in newest.. {
             let id = SessionId(names::session_id(&self.listed.name, copy));
             let import = self.store.import(id)?;
             let target = Target { id, copy };
@@ -386,16 +392,18 @@ impl Task<'_> {
             let name = format!("{}\0left {name}\0{history}", self.listed.name);
             SessionId(names::session_id(&name, 0))
         };
-        let agents = state.agents.values().filter_map(|talk| talk.about.as_ref());
-        let agents: HashSet<SessionId> = agents.map(|about| about.id).collect();
+        // Those that are still in the log, and whether they have done anything yet.
+        let agents = state.agents.values();
+        let agents = agents.filter_map(|talk| Some((talk.about.as_ref()?.id, talk.turn.is_some())));
+        let agents: HashMap<SessionId, bool> = agents.collect();
         // The originals with what takes their place.
         let mut instead = Vec::new();
         for branch in &branches {
-            let new = writer.branches.get_mut(&branch.id);
-            if new.is_none() && !agents.contains(&branch.id) {
-                // It isn't in the log any more, so its file stays as it is.
+            let Some(has_begun) = agents.get(&branch.id) else {
+                // Its file stays as it is.
                 continue;
-            }
+            };
+            let new = writer.branches.get_mut(&branch.id);
             let is_there = |old: &Old| {
                 let Some(new) = new else {
                     return Ok(false);
@@ -414,8 +422,8 @@ impl Task<'_> {
                 }),
                 _ => None,
             };
-            if !writer.branches.contains_key(&branch.id) {
-                // It has only just started. As soon as it says something, it gets a new file.
+            if !has_begun {
+                // It gets a new file as soon as it does something.
                 writer.main.recording.forget_branch(branch.id)?;
             }
             if let Some(kept) = kept

@@ -123,7 +123,8 @@ impl Importer {
         let mut sessions = Vec::new();
         for listed in listed {
             let id = SessionId(session_id(&listed.name, 0));
-            let state = self.state(id, &listed, imported.get(&listed.name));
+            let newest = imported.get(&listed.name);
+            let state = self.state(id, &listed, newest);
             sessions.push(Found {
                 id,
                 title: listed.title.clone(),
@@ -133,7 +134,7 @@ impl Importer {
                 is_archived: listed.is_archived,
                 client: listed.client,
                 size: listed.stamp.size,
-                is_left_out: lock(&self.0.memory).is_left_out(&listed.name),
+                is_left_out: !self.is_wanted(&listed.name, newest),
                 state,
             });
             known.insert(id, Arc::new(listed));
@@ -170,6 +171,13 @@ impl Importer {
             }
         }
         Ok(sources)
+    }
+
+    /// Whether the user wants what's new in this session. `newest` is the newest copy of it in the
+    /// store. If only an older one was deleted, that one still gets it.
+    fn is_wanted(&self, name: &str, newest: Option<&Source>) -> bool {
+        let left_out = lock(&self.0.memory).left_out(name);
+        left_out.is_none_or(|left_out| newest.is_some_and(|newest| newest.copy > left_out))
     }
 
     /// What Copilot has with this ID. The ID of a copy is as good as the one of the original.
@@ -227,11 +235,12 @@ impl Importer {
         let listed = self.known(id)?;
         let id = SessionId(session_id(&listed.name, 0));
         let run = self.start_run(id, is_urgent, watch)?;
+        let newest = self.imported()?.remove(&listed.name);
         // The user may have deleted it while this had to wait.
-        if lock(&self.0.memory).is_left_out(&listed.name) {
+        if !self.is_wanted(&listed.name, newest.as_ref()) {
             return Ok(None);
         }
-        match self.import_now(id, &listed, &run.run, watch) {
+        match self.import_now(id, &listed, newest, &run.run, watch) {
             Err(ImportError::Stopped) if run.run.is_unwanted.load(Ordering::Relaxed) => Ok(None),
             result => result.map(Some),
         }
@@ -241,15 +250,16 @@ impl Importer {
         &self,
         id: SessionId,
         listed: &Listed,
+        newest: Option<Source>,
         run: &Run,
         watch: Watch<'_>,
     ) -> Result<Imported, ImportError> {
         let mut listed = listed.clone();
         // Before anything is read. If Copilot writes more in the meantime, there's more to do.
         listed.stamp = Stamp::of(&listed.place)?;
-        let source = self.imported()?.remove(&listed.name);
-        if self.state(id, &listed, source.as_ref()) == FoundState::Imported
-            && let Some(source) = source
+        let first = newest.as_ref().map_or(0, |newest| newest.copy);
+        if self.state(id, &listed, newest.as_ref()) == FoundState::Imported
+            && let Some(source) = newest
         {
             return Ok(Imported {
                 session: SessionId(session_id(&source.name, source.copy)),
@@ -259,7 +269,7 @@ impl Importer {
         }
         let models = lock(&self.0.models).clone();
         let task = self.task(&listed, &models);
-        let result = task.run(&run.is_urgent, &mut |progress| {
+        let result = task.run(first, &run.is_urgent, &mut |progress| {
             run.done.store(progress.done, Ordering::Relaxed);
             run.total.store(progress.total, Ordering::Relaxed);
             watch(progress)?;
@@ -319,7 +329,9 @@ impl Importer {
         }
     }
 
-    /// The user doesn't want this session in Kedge, or wants it back.
+    /// The user doesn't want this session in Kedge, or wants it back. If Kedge has several
+    /// [copies](Source::copy) of it, the newest one gets what's new for as long as the user wants
+    /// that one.
     ///
     /// Has to be called before a session is deleted from the store. Otherwise the next import would
     /// bring it back. If it's being imported right now, that stops, but it can be too late for
@@ -327,20 +339,24 @@ impl Importer {
     pub fn leave_out(&self, id: SessionId, is_left_out: bool) -> Result<(), ImportError> {
         /// An import stops within a fraction of a second, unless it's just being saved.
         const PATIENCE: Duration = Duration::from_secs(10);
-        let name = match self.source(id)? {
-            Some(source) => source.name,
-            None => self.known(id)?.name.clone(),
+        let (name, copy) = match self.source(id)? {
+            Some(source) => (source.name, source.copy),
+            None => (self.known(id)?.name.clone(), 0),
         };
         // Before anything else, so that no other import can start.
-        lock(&self.0.memory).leave_out(&name, is_left_out)?;
+        match is_left_out {
+            true => lock(&self.0.memory).leave_out(&name, copy)?,
+            false => lock(&self.0.memory).bring_back(&name)?,
+        }
+        let is_wanted = self.is_wanted(&name, self.imported()?.get(&name));
         let original = SessionId(session_id(&name, 0));
         let running = lock(&self.0.running);
-        let Some(run) = running.get(&original).filter(|_| is_left_out).cloned() else {
+        let Some(run) = running.get(&original).cloned() else {
             return Ok(());
         };
-        run.is_unwanted.store(true, Ordering::Relaxed);
+        run.is_unwanted.store(!is_wanted, Ordering::Relaxed);
         // Nobody can wait for himself. That's someone who is just being told about the progress.
-        if run.thread != thread::current().id() {
+        if !is_wanted && run.thread != thread::current().id() {
             let is_running = |running: &mut HashMap<SessionId, Arc<Run>>| {
                 running
                     .get(&original)
