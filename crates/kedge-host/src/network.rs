@@ -291,6 +291,9 @@ pub async fn addresses_of(host: &Arc<Host>, port: u16) -> Vec<Address> {
 
 /// The one that most likely works comes first, and names come last. Blocks for a moment.
 fn own_addresses(settings: &Settings, port: u16) -> Vec<Address> {
+    if !settings.network_announce.is_empty() {
+        return settings.network_announce.clone();
+    }
     if let Some(only) = settings.network_address.filter(|it| !it.is_unspecified()) {
         return vec![Address::new(only, port)];
     }

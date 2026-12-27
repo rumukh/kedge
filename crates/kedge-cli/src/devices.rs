@@ -1,0 +1,470 @@
+//! Other devices: how they get to know this one, and what they may do.
+
+use std::{
+    env,
+    time::{Duration, SystemTime},
+};
+
+use kedge_link::{
+    client::{Client, Event, Target},
+    devices::{
+        CHANGE_DEVICE, ChangeDevice, DEVICES, DevicesState, PAIR, PairedDevice, PairingCode,
+        REMOVE_DEVICE, RemoveDevice, Rights, STOP_PAIRING, StartPairing, StopPairing,
+    },
+    extension::Welcome,
+    place::Place,
+    remote::{
+        address::Address,
+        code::Code,
+        key::DeviceKey,
+        known::{Device, Known},
+        pairing::{own_name, pair},
+        reach::Way,
+    },
+};
+use serde_json::{Value, json};
+use tokio::{signal::ctrl_c, task::JoinSet, time::timeout};
+
+use crate::{
+    args::{DeviceRights, DevicesChange},
+    link::{self, Link, Result},
+    once::{DONE, INTERRUPTED, line, print_json},
+    screen::note,
+    work::{ago, clock, only_for_users},
+};
+
+/// Whoever wants to know which devices are there doesn't want to wait for those that aren't.
+const LONGEST_LOOK: Duration = Duration::from_secs(5);
+
+// Pairing.
+
+/// Shows a code, and waits until the other device has used it.
+pub async fn show_code(link: &mut Link, view_only: bool, json: bool) -> Result<u8> {
+    only_for_users()?;
+    let rights = match view_only {
+        true => Rights::ViewOnly,
+        false => Rights::Full,
+    };
+    // From here on, the mirror knows when somebody uses the code.
+    link.devices().await?;
+    let params = StartPairing {
+        channel: DEVICES.into(),
+        rights,
+    };
+    let mut code: PairingCode = link.request(PAIR, params).await?;
+    if link.there().is_none() {
+        put_first(&mut code.addresses, env::var("SSH_CONNECTION").ok());
+    }
+    if json {
+        print_json(&code);
+        return Ok(DONE);
+    }
+    explain(link, &code, rights);
+
+    tokio::select! {
+        biased;
+        Ok(()) = ctrl_c() => {
+            let params = StopPairing {
+                channel: DEVICES.into(),
+                id: code.id,
+            };
+            link.request::<Value>(STOP_PAIRING, params).await?;
+            note("The code isn't good any more.");
+            Ok(INTERRUPTED)
+        }
+        device = user_of(link, &code.id) => {
+            let device = device?;
+            line(&format!("{} is paired now.", device.name));
+            note(&format!("`{} devices` lists all devices.", link.program()));
+            Ok(DONE)
+        }
+    }
+}
+
+/// Whoever works over SSH has just found the address that works.
+fn put_first(addresses: &mut [String], ssh: Option<String>) {
+    let ssh = ssh.unwrap_or_default();
+    // Their address and port, and ours.
+    let ours = ssh.split_whitespace().nth(2).unwrap_or_default();
+    let is_it = |address: &String| {
+        let address = address.parse::<Address>();
+        address.is_ok_and(|address| address.host == ours)
+    };
+    if let Some(at) = addresses.iter().position(is_it) {
+        addresses[..=at].rotate_right(1);
+    }
+}
+
+fn explain(link: &Link, code: &PairingCode, rights: Rights) {
+    let (here, everything) = match link.there() {
+        Some(name) => (format!("on {name}"), "everything"),
+        None => ("here".into(), "everything that you can do"),
+    };
+    let (best, others) = match &code.addresses[..] {
+        [best, others @ ..] => (best.as_str(), others),
+        [] => ("ADDRESS", &[][..]),
+    };
+    line("Run this on the other device:\n");
+    line(&format!("  kedge pair {best} {}\n", code.code));
+    note(&match rights {
+        Rights::Full => format!("After that, it can do {everything} {here}."),
+        Rights::ViewOnly => format!("After that, it sees everything {here}, but can't change it."),
+    });
+    if !others.is_empty() {
+        let others = others.join(", ");
+        note(&format!("If it can't reach {best}, try {others}."));
+    }
+    note(&format!(
+        "The code is for one device, and it's good until {}. Ctrl+C takes it back.",
+        at(&code.expires_at)
+    ));
+}
+
+/// The time of the host, the way the clock here shows it.
+fn at(time: &str) -> String {
+    let time = time.parse::<jiff::Timestamp>();
+    time.map(|time| clock(time.into())).unwrap_or_default()
+}
+
+/// Waits for the device that uses this code.
+async fn user_of(link: &mut Link, code: &str) -> Result<PairedDevice> {
+    let used = link.until(|mirror| {
+        let state = mirror.devices.as_ref()?;
+        let Some(pairing) = state.pairing.as_ref().filter(|it| it.id == code) else {
+            return Some(None);
+        };
+        let id = pairing.used_by.as_ref()?;
+        let device = state.devices.iter().find(|it| it.id == *id);
+        device.cloned().map(Some)
+    });
+    let used = used.await?;
+    used.ok_or_else(|| "The code isn't good any more. Run this again for a new one.".into())
+}
+
+/// Uses a code that another device shows.
+pub async fn use_code(address: &str, code: &str, json: bool) -> Result<u8> {
+    only_for_users()?;
+    let address: Address = address.parse()?;
+    let code: Code = code.parse()?;
+    let place = Place::from_env().map_err(|error| error.to_string())?;
+    let device = pair(&place.folder, &[address], &code, &own_name()).await?;
+    let link = Link::connect(Some(device.id().as_str())).await;
+    let link = link.map_err(|problem| {
+        let name = &device.name;
+        format!("The two know each other now, but the first connection to {name} broke. {problem}")
+    })?;
+    if json {
+        print_json(&json!({
+            "device": device.id(),
+            "name": device.name,
+            "rights": link.welcome().rights,
+        }));
+        return Ok(DONE);
+    }
+    let (name, program) = (&device.name, link.program());
+    line(&match link.welcome().rights {
+        Rights::Full => format!("Paired with {name}. From here, you can do everything there."),
+        Rights::ViewOnly => format!("Paired with {name}. From here, you can only watch."),
+    });
+    note(&format!(
+        "`{program} list` shows its sessions, and `{program}` opens the latest one."
+    ));
+    Ok(DONE)
+}
+
+// The lists.
+
+/// A device that can be controlled from here.
+struct There {
+    device: Device,
+    /// Why there's no connection, if there's none.
+    welcome: Result<Box<Welcome>>,
+}
+
+pub async fn list(link: &mut Link, json: bool) -> Result<()> {
+    let there = match link.there() {
+        // Only the devices themselves know that.
+        Some(_) => Vec::new(),
+        None => look_for_all().await?,
+    };
+    let state = link.devices().await?;
+    if json {
+        let there = there.iter().map(|it| {
+            let welcome = it.welcome.as_ref();
+            json!({
+                "id": it.device.id(),
+                "name": it.device.name,
+                "rights": welcome.map_or(it.device.rights, |it| it.rights),
+                "addresses": it.device.addresses,
+                "isThere": it.welcome.is_ok(),
+                "problem": welcome.err(),
+            })
+        });
+        let there: Vec<Value> = there.collect();
+        print_json(&json!({ "canBeControlled": there, "canConnect": state }));
+        return Ok(());
+    }
+    if there.is_empty() && state.devices.is_empty() {
+        line(&format!(
+            "No device is paired with {}. `{} pair` pairs one.",
+            link.there().unwrap_or("this one"),
+            link.program()
+        ));
+    }
+    if !there.is_empty() {
+        line("From here, `kedge --on DEVICE` works with the sessions on:");
+        there.iter().for_each(|it| line(&describe_there(it)));
+    }
+    if !state.devices.is_empty() {
+        let here = link
+            .there()
+            .map_or("here".into(), |name| format!("on {name}"));
+        line(&format!("These can work with the sessions {here}:"));
+        state.devices.iter().for_each(|it| line(&describe(it)));
+    }
+    if let Some(problem) = &state.network.problem {
+        note(&format!("! {problem}"));
+    }
+    Ok(())
+}
+
+/// Asks all of them at the same time.
+async fn look_for_all() -> Result<Vec<There>> {
+    let place = Place::from_env().map_err(|error| error.to_string())?;
+    let devices = Known::new(&place.folder).list();
+    let devices = devices.map_err(|error| format!("Can't read the list of devices: {error}."))?;
+    let mut looking = JoinSet::new();
+    for (index, device) in devices.into_iter().enumerate() {
+        let way = Way {
+            folder: place.folder.clone(),
+            device: device.id(),
+        };
+        looking.spawn(async move {
+            let look = timeout(LONGEST_LOOK, look_for(way)).await;
+            let welcome = look.unwrap_or_else(|_| Err("It doesn't answer.".into()));
+            (index, There { device, welcome })
+        });
+    }
+    let mut found = looking.join_all().await;
+    found.sort_by_key(|(index, _)| *index);
+    Ok(found.into_iter().map(|(_, there)| there).collect())
+}
+
+async fn look_for(way: Way) -> Result<Box<Welcome>> {
+    let (_client, mut events) = Client::connect(link::options(Target::There(way))).await?;
+    match events.recv().await {
+        Some(Event::Connected { host, .. }) => Ok(host),
+        _ => Err("It has closed the connection.".into()),
+    }
+}
+
+fn describe_there(there: &There) -> String {
+    let device = &there.device;
+    let (rights, state) = match &there.welcome {
+        Ok(welcome) => {
+            let at = device.addresses.first().map(|it| format!(" ({it})"));
+            let state = format!("is there{}", at.unwrap_or_default());
+            (welcome.rights, state)
+        }
+        Err(problem) => {
+            let seen = device.last_seen.unwrap_or(SystemTime::UNIX_EPOCH);
+            let seen = jiff::Timestamp::try_from(seen).unwrap_or_default();
+            let seen = match device.last_seen {
+                Some(_) => format!("last seen {}. ", ago(&seen.to_string())),
+                None => String::new(),
+            };
+            (device.rights, format!("{seen}{problem}"))
+        }
+    };
+    row(&device.name, rights, &state)
+}
+
+fn describe(device: &PairedDevice) -> String {
+    let state = match (&device.connected_since, &device.last_seen) {
+        (Some(since), _) => format!("connected since {}", at(since)),
+        (None, Some(seen)) => format!("last seen {}", ago(seen)),
+        (None, None) => "hasn't connected yet".into(),
+    };
+    let from = device.address.as_ref().map(|it| format!(" ({it})"));
+    let state = format!("{state}{}", from.unwrap_or_default());
+    row(&device.name, device.rights, &state)
+}
+
+fn row(name: &str, rights: Rights, state: &str) -> String {
+    let rights = match rights {
+        Rights::Full => "full control",
+        Rights::ViewOnly => "only watches",
+    };
+    format!("  {name:<16}  {rights}  {state}")
+}
+
+// Changes.
+
+pub async fn change(link: &mut Link, change: DevicesChange, json: bool) -> Result<()> {
+    only_for_users()?;
+    let (text, device) = match change {
+        DevicesChange::Revoke { device } => {
+            let device = find(&link.devices().await?, &device);
+            let device = device.map_err(|problem| match link.there() {
+                Some(_) => problem,
+                None => format!(
+                    "{problem} If you mean one that you can work with from here, `kedge devices \
+                     forget` forgets it."
+                ),
+            })?;
+            revoke(link, &device).await?;
+            (format!("{} is locked out now.", device.name), device)
+        }
+        DevicesChange::Rights { device, rights } => {
+            let mut device = find(&link.devices().await?, &device)?;
+            device.rights = match rights {
+                DeviceRights::Full => Rights::Full,
+                DeviceRights::ViewOnly => Rights::ViewOnly,
+            };
+            let rights = Some(device.rights);
+            change_device(link, &device, None, rights).await?;
+            let text = match device.rights {
+                Rights::Full => format!("{} can do everything now.", device.name),
+                Rights::ViewOnly => format!("{} can only watch now.", device.name),
+            };
+            (text, device)
+        }
+        DevicesChange::Rename { device, name } => return rename(link, &device, &name, json).await,
+        DevicesChange::Forget { device } => {
+            if let Some(name) = link.there() {
+                let hint = format!("`kedge --on {name} devices revoke` locks a device out there.");
+                return Err(format!(
+                    "Only this device can be made to forget others. {hint}"
+                ));
+            }
+            let known = known()?;
+            let device = known.find(&device)?;
+            let forgotten = known.forget(&device.id());
+            forgotten.map_err(|error| format!("Can't change the list of devices: {error}."))?;
+            let name = &device.name;
+            if json {
+                print_json(&json!({ "device": device.id(), "name": name }));
+            } else {
+                line(&format!("Forgotten: {name}."));
+                note(&format!(
+                    "{name} still knows this one. `kedge devices revoke` there ends that."
+                ));
+            }
+            return Ok(());
+        }
+    };
+    match json {
+        true => print_json(&json!({
+            "device": device.id,
+            "name": device.name,
+            "rights": device.rights,
+        })),
+        false => line(&text),
+    }
+    Ok(())
+}
+
+fn known() -> Result<Known> {
+    let place = Place::from_env().map_err(|error| error.to_string())?;
+    Ok(Known::new(&place.folder))
+}
+
+async fn revoke(link: &mut Link, device: &PairedDevice) -> Result<()> {
+    let params = RemoveDevice {
+        channel: DEVICES.into(),
+        device: device.id.clone(),
+    };
+    let place = Place::from_env().map_err(|error| error.to_string())?;
+    let this = DeviceKey::load(&place.folder).map(|key| key.public().id());
+    if link.there().is_some() && this.is_ok_and(|id| id == device.id) {
+        return link.request_last(REMOVE_DEVICE, params).await;
+    }
+    let removed = link.request::<Value>(REMOVE_DEVICE, params);
+    removed.await.map(drop)
+}
+
+async fn change_device(
+    link: &mut Link,
+    device: &PairedDevice,
+    name: Option<&str>,
+    rights: Option<Rights>,
+) -> Result<()> {
+    let params = ChangeDevice {
+        channel: DEVICES.into(),
+        device: device.id.clone(),
+        name: name.map(str::to_owned),
+        rights,
+    };
+    let changed = link.request::<Value>(CHANGE_DEVICE, params);
+    changed.await.map(drop)
+}
+
+/// The two lists can have the same device, and then it gets the new name in both.
+async fn rename(link: &mut Link, device: &str, name: &str, json: bool) -> Result<()> {
+    if name.trim().is_empty() {
+        return Err("The new name can't be empty.".into());
+    }
+    let paired = find(&link.devices().await?, device);
+    let known = known()?;
+    let controlled = match link.there() {
+        Some(_) => Err(String::new()),
+        None => known.find(device),
+    };
+    if let (Err(problem), Err(_)) = (&paired, &controlled) {
+        return Err(problem.clone());
+    }
+    if let Ok(paired) = &paired {
+        change_device(link, paired, Some(name), None).await?;
+    }
+    if let Ok(controlled) = &controlled {
+        known.rename(&controlled.id(), name)?;
+    }
+    match json {
+        true => print_json(&json!({ "name": name })),
+        false => line(&format!("Its name is {name} now.")),
+    }
+    Ok(())
+}
+
+/// Finds a device by its name, the start of its name or its ID.
+fn find(state: &DevicesState, name: &str) -> Result<PairedDevice> {
+    let wanted = name.trim().to_lowercase();
+    let devices = &state.devices;
+    let is_it = |it: &&PairedDevice| it.name.to_lowercase() == wanted || it.id.as_str() == wanted;
+    if let Some(device) = devices.iter().find(is_it) {
+        return Ok(device.clone());
+    }
+    let starts = |it: &&PairedDevice| it.name.to_lowercase().starts_with(&wanted);
+    let fitting = devices.iter().filter(starts).collect::<Vec<_>>();
+    match fitting[..] {
+        [device] if !wanted.is_empty() => Ok(device.clone()),
+        [_, _, ..] if !wanted.is_empty() => Err(format!("Several devices start with {name}.")),
+        _ if devices.is_empty() => Err(format!("There's no device {name}, or any other.")),
+        _ => {
+            let names = devices.iter().map(|it| it.name.as_str());
+            let names = names.collect::<Vec<_>>().join(", ");
+            Err(format!("There's no device {name}. There's {names}."))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_address_that_ssh_uses_comes_first() {
+        let sorted = |ssh: Option<&str>| {
+            let mut addresses = ["10.0.0.5:7400", "100.64.0.9:7400", "server:7400"].map(Into::into);
+            put_first(&mut addresses, ssh.map(str::to_owned));
+            addresses.map(|it| it.split(':').next().unwrap_or_default().to_owned())
+        };
+        let usual = ["10.0.0.5", "100.64.0.9", "server"];
+        assert_eq!(sorted(None), usual);
+        assert_eq!(sorted(Some("100.64.0.2 50000 203.0.113.1 22")), usual);
+        assert_eq!(
+            sorted(Some("100.64.0.2 50000 100.64.0.9 22")),
+            ["100.64.0.9", "10.0.0.5", "server"]
+        );
+    }
+}

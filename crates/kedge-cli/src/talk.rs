@@ -6,13 +6,13 @@
 use std::{
     collections::HashMap,
     io::{self, BufRead, IsTerminal},
-    path::{Path, PathBuf},
+    path::Path,
     thread,
     time::{Duration, Instant},
 };
 
 use ahp_types::state::{SessionStatus, Turn};
-use kedge_link::{client::Event, place::Place};
+use kedge_link::{client::Event, devices::Rights, place::Place};
 use rustyline::{ColorMode, Config, Editor, error::ReadlineError, history::DefaultHistory};
 use tokio::sync::{
     mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel},
@@ -101,13 +101,16 @@ enum Flow {
     Quit,
 }
 
-/// Opens the latest session of this folder, or creates one.
-pub async fn latest_here(link: &mut Link) -> Result<Talk> {
-    let here = kedge_link::files::real_path(Path::new("."));
-    let here = here.map_err(|error| format!("Can't find the current folder: {error}."))?;
-    let uri = kedge_link::files::uri(&here);
+/// Opens the latest session of this folder, or creates one. On another device, there's no such
+/// folder, so it's the latest one of all.
+pub async fn latest(link: &mut Link) -> Result<Talk> {
     let list = link.list().await?;
-    let is_here = |folders: &Option<Vec<String>>| folders.iter().flatten().next() == Some(&uri);
+    if link.there().is_some() {
+        let latest = list.first().ok_or_else(|| work::no_sessions(link))?;
+        return Ok(Talk::new(&latest.resource));
+    }
+    let here = work::folder(link, None).await?;
+    let is_here = |folders: &Option<Vec<String>>| folders.iter().flatten().next() == Some(&here);
     match list.iter().find(|it| is_here(&it.working_directories)) {
         Some(session) => Ok(Talk::new(&session.resource)),
         None => work::create(link, &here, None).await,
@@ -121,8 +124,12 @@ pub fn has_terminal() -> bool {
 pub async fn run(mut link: Link, talk: Talk) -> Result<u8> {
     let is_terminal = has_terminal();
     link.is_patient = is_terminal;
+    let ask = match link.there() {
+        Some(name) => format!("{name}> "),
+        None => "> ".into(),
+    };
     let (mut input, above) = match is_terminal {
-        true => read_terminal().await?,
+        true => read_terminal(ask).await?,
         false => (read_pipe(), None),
     };
     let mut chatting = Chatting {
@@ -190,13 +197,15 @@ impl Chatting {
         }
         let session = self.link.session(&self.talk)?;
         let folder = session.working_directories.iter().flatten().next();
-        let folder = folder.and_then(|uri| kedge_link::files::path(uri));
-        let folder = folder
-            .map(|it| it.display().to_string())
-            .unwrap_or_default();
+        let folder = folder.map(|uri| self.link.path(uri)).unwrap_or_default();
+        let device = self.link.there().map(|name| format!(" on {name}"));
+        let device = device.unwrap_or_default();
         let model = work::current_model(&self.link, Some(&self.talk)).unwrap_or_default();
-        let head = format!("{} in {folder}, with {model}", session.title);
+        let head = format!("{} in {folder}{device}, with {model}", session.title);
         self.console.note(&head);
+        if self.link.welcome().rights == Rights::ViewOnly {
+            self.console.note("You can only watch.");
+        }
         if let Some(warning) = work::describe_trust(&self.link, &self.talk) {
             let hint = "/trust changes that, best before the first prompt.";
             self.console.note(&format!("{warning} {hint}"));
@@ -245,13 +254,10 @@ impl Chatting {
     }
 
     fn notice(&mut self, event: &Event) {
+        if let Some(text) = self.link.describe_connection(event) {
+            self.note(&text);
+        }
         match event {
-            Event::Lost => self.note("The connection to the host is lost."),
-            Event::NoHost(problem) => self.note(&format!("! {problem}")),
-            Event::Connected { restarted, .. } => self.note(match restarted {
-                true => "The host was restarted.",
-                false => "Connected again.",
-            }),
             Event::Gone(it) | Event::SessionRemoved(it)
                 if [&self.talk.chat, &self.talk.session].contains(&it) =>
             {
@@ -398,7 +404,8 @@ impl Chatting {
             }
             "sessions" => {
                 let list = link.list().await?;
-                let lines: Vec<String> = list.iter().map(work::describe_session).collect();
+                let lines = list.iter().map(|it| work::describe_session(link, it));
+                let lines: Vec<String> = lines.collect();
                 self.note_all(lines.iter().map(String::as_str));
             }
             "open" => {
@@ -407,14 +414,8 @@ impl Chatting {
             }
             "new" => {
                 let folder = match rest {
-                    "" => {
-                        let session = link.session(talk)?;
-                        let folder = session.working_directories.iter().flatten().next();
-                        folder
-                            .and_then(|uri| kedge_link::files::path(uri))
-                            .unwrap_or_default()
-                    }
-                    folder => PathBuf::from(folder),
+                    "" => session_folder(link, talk)?,
+                    folder => work::folder(link, Some(Path::new(folder))).await?,
                 };
                 let talk = work::create(link, &folder, None).await?;
                 self.open(talk).await?;
@@ -422,15 +423,12 @@ impl Chatting {
             "rename" if !rest.is_empty() => work::rename(link, talk, rest).await?,
             "delete" => {
                 link.delete(talk).await?;
-                let talk = latest_here(link).await?;
+                let talk = latest(link).await?;
                 self.open(talk).await?;
             }
             "trust" | "untrust" => {
-                let session = link.session(talk)?;
-                let folder = session.working_directories.iter().flatten().next();
-                let folder = folder.and_then(|uri| kedge_link::files::path(uri));
-                let folder = folder.ok_or("This session has no folder.")?;
-                let folder = work::trust(link, &folder, command == "trust").await?;
+                let folder = link.path(&session_folder(link, talk)?);
+                work::trust(link, &folder, command == "trust").await?;
                 self.console.note(&format!("Done: {folder}"));
             }
             "sign-in" => {
@@ -494,6 +492,13 @@ impl Chatting {
     }
 }
 
+/// Its URI.
+fn session_folder(link: &Link, talk: &Talk) -> Result<String> {
+    let folders = link.session(talk)?.working_directories.iter().flatten();
+    let folder = folders.into_iter().next();
+    folder.cloned().ok_or("This session has no folder.".into())
+}
+
 fn read_pipe() -> Input {
     let (lines, received) = unbounded_channel();
     let (next, wait) = std::sync::mpsc::channel();
@@ -548,7 +553,8 @@ fn read_whole(mut read: impl FnMut(bool) -> Option<String>) -> Option<String> {
     }
 }
 
-async fn read_terminal() -> Result<(Input, Option<Above>)> {
+/// `ask` is what's in front of the text that the user writes.
+async fn read_terminal(ask: String) -> Result<(Input, Option<Above>)> {
     let (lines, received) = unbounded_channel();
     let (next, wait) = std::sync::mpsc::channel();
     let (ready, above) = oneshot::channel();
@@ -581,7 +587,7 @@ async fn read_terminal() -> Result<(Input, Option<Above>)> {
             let _ = editor.load_history(history);
         }
         while wait.recv().is_ok() {
-            if !read_line(&mut editor, &lines) {
+            if !read_line(&mut editor, &ask, &lines) {
                 return;
             }
             if let Some(history) = &history {
@@ -600,11 +606,15 @@ async fn read_terminal() -> Result<(Input, Option<Above>)> {
 /// Returns false when there won't be another line.
 fn read_line(
     editor: &mut Editor<Above, DefaultHistory>,
+    ask: &str,
     lines: &UnboundedSender<(Line, Instant)>,
 ) -> bool {
     let mut end = Line::End;
     let text = read_whole(|is_first| {
-        let line = editor.readline(if is_first { "> " } else { "  " });
+        let line = match is_first {
+            true => editor.readline(ask),
+            false => editor.readline(&" ".repeat(ask.chars().count())),
+        };
         if let Some(above) = editor.helper() {
             above.end_line();
         }

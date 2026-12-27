@@ -4,6 +4,7 @@
 //! the user can do. [`once`] does one of these things and ends, [`talk`] stays.
 
 mod args;
+mod devices;
 mod link;
 mod once;
 mod screen;
@@ -44,6 +45,19 @@ pub fn main() -> ExitCode {
 }
 
 async fn run(arguments: Arguments) -> Result<u8> {
+    if let Some(Command::Pair {
+        address,
+        code,
+        view_only,
+    }) = &arguments.command
+    {
+        if let (Some(address), Some(code)) = (address, code) {
+            return devices::use_code(address, code, arguments.json).await;
+        }
+        let mut link = Link::connect(arguments.on.as_deref()).await?;
+        // There, Ctrl+C takes the code back.
+        return devices::show_code(&mut link, *view_only, arguments.json).await;
+    }
     match or_ctrl_c(start(arguments)).await? {
         None => Ok(once::INTERRUPTED),
         Some(Next::End(code)) => Ok(code),
@@ -62,12 +76,16 @@ enum Next {
 }
 
 async fn start(arguments: Arguments) -> Result<Next> {
-    if let Some(Command::StopHost) = arguments.command {
-        return once::stop_host().await.map(Next::End);
+    let on = arguments.on.as_deref();
+    if let (Some(Command::StopHost), None) = (&arguments.command, on) {
+        return once::stop_host_here().await.map(Next::End);
     }
-    let mut link = Link::connect().await?;
+    let mut link = Link::connect(on).await?;
     let talk = match arguments.command {
-        None => talk::latest_here(&mut link).await?,
+        None => talk::latest(&mut link).await?,
+        Some(Command::StopHost) => {
+            return once::stop_host_there(&mut link).await.map(Next::End);
+        }
         Some(Command::Open { session }) => work::find_session(&mut link, &session).await?,
         Some(command) => {
             let code = once::run(&mut link, command, arguments.json).await?;

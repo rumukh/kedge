@@ -6,7 +6,7 @@
 use std::{
     fs::{self, File, OpenOptions},
     io::{self, Write},
-    path::{Path, PathBuf},
+    path::Path,
     thread,
     time::Duration,
 };
@@ -25,9 +25,13 @@ pub fn lock(path: &Path) -> io::Result<Lock> {
     Ok(Lock(file))
 }
 
-/// Blocks until the disk has it.
+/// Only call this with the [`lock`], or if nobody else ever writes this file. Blocks until the disk
+/// has it.
 pub fn replace(path: &Path, content: &[u8]) -> io::Result<()> {
-    let new = write_next_to(path, content)?;
+    // Always the same name. So if a program ends here, the next one takes care of it.
+    let new = path.with_extension("new");
+    let mut options = OpenOptions::new();
+    write(&new, options.write(true).create(true).truncate(true), content)?;
     let mut tries = 0;
     loop {
         match fs::rename(&new, path) {
@@ -47,7 +51,9 @@ pub fn replace(path: &Path, content: &[u8]) -> io::Result<()> {
 
 /// Returns false if the file exists already. Then it stays as it is. Blocks until the disk has it.
 pub fn create(path: &Path, content: &[u8]) -> io::Result<bool> {
-    let new = write_next_to(path, content)?;
+    let new = path.with_extension(format!("{}.new", Uuid::now_v7().simple()));
+    let mut options = OpenOptions::new();
+    write(&new, options.write(true).create_new(true), content)?;
     // Unlike renaming, this never replaces anything, and nobody sees half a file.
     let created = match fs::hard_link(&new, path) {
         Ok(()) => Ok(true),
@@ -55,12 +61,7 @@ pub fn create(path: &Path, content: &[u8]) -> io::Result<bool> {
         // Not every disk can do that.
         Err(_) if !path.exists() => {
             let mut options = OpenOptions::new();
-            let file = only_for_user(options.write(true).create_new(true)).open(path);
-            file.and_then(|mut file| {
-                file.write_all(content)?;
-                file.sync_all()
-            })
-            .map(|()| true)
+            write(path, options.write(true).create_new(true), content).map(|()| true)
         }
         Err(_) => Ok(false),
     };
@@ -68,19 +69,14 @@ pub fn create(path: &Path, content: &[u8]) -> io::Result<bool> {
     created
 }
 
-fn write_next_to(path: &Path, content: &[u8]) -> io::Result<PathBuf> {
-    let new = path.with_extension(format!("{}.new", Uuid::now_v7().simple()));
-    let mut options = OpenOptions::new();
-    let mut file = only_for_user(options.write(true).create_new(true)).open(&new)?;
+fn write(path: &Path, options: &mut OpenOptions, content: &[u8]) -> io::Result<()> {
+    let mut file = only_for_user(options).open(path)?;
     let written = file.write_all(content).and_then(|()| file.sync_all());
     drop(file);
-    match written {
-        Ok(()) => Ok(new),
-        Err(error) => {
-            let _ = fs::remove_file(&new);
-            Err(error)
-        }
+    if written.is_err() {
+        let _ = fs::remove_file(path);
     }
+    written
 }
 
 /// On Windows, the rules of the folder count.

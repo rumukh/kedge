@@ -9,6 +9,7 @@
 use std::{
     borrow::Cow,
     collections::{HashMap, HashSet},
+    future::pending,
     io,
     path::PathBuf,
     sync::Arc,
@@ -244,8 +245,31 @@ pub async fn serve(host: Arc<Host>, (mut source, target): (Source, Target), who:
         Who::Here => host.stop.child_token(),
         Who::Device(visit) => visit.end.child_token(),
     };
+    let locked_out = match &who {
+        Who::Here => None,
+        Who::Device(visit) => Some(visit.end.clone()),
+    };
     let (outbox, outgoing) = outbox(end.clone());
-    let writer = tokio::spawn(write(outgoing, target, end.clone()));
+    let writer = write(outgoing, target, end.clone());
+    let writer = tokio::spawn({
+        let stop = host.stop.clone();
+        async move {
+            let is_locked_out = async {
+                match locked_out {
+                    Some(locked_out) => locked_out.cancelled().await,
+                    None => pending().await,
+                }
+                // If the host ends, everyone may hear the rest.
+                if stop.is_cancelled() {
+                    pending::<()>().await;
+                }
+            };
+            tokio::select! {
+                () = writer => {}
+                () = is_locked_out => {}
+            }
+        }
+    });
     let id = host.hub.connect(outbox.clone(), who.rights());
     let mut client = Client {
         host,
@@ -487,7 +511,9 @@ impl Client {
             }
             "resourceList" => {
                 let params: ResourceListParams = rpc::params(params)?;
-                answer_later(&self.host, reply, move || files::list(&params));
+                answer_later(&self.host, reply, move || {
+                    files::list(host.store.folder(), &params)
+                });
             }
             "resourceResolve" => {
                 let params: ResourceResolveParams = rpc::params(params)?;

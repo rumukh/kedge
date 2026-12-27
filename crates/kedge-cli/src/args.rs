@@ -20,6 +20,10 @@ const SESSION_HELP: &str = session_help!();
 /// What a command gets to name a waiting prompt.
 const WAITING_HELP: &str = "A waiting prompt: its number in the list, or a part of its ID that no other waiting prompt has.";
 
+/// What a command gets to name a device.
+const DEVICE_HELP: &str =
+    "A device: its name, or the start of its name if no other device has the same.";
+
 /// Works with Kedge's agents from a terminal. Without a command, it opens the latest session of
 /// this folder and lets you talk to its agent.
 ///
@@ -31,6 +35,10 @@ const WAITING_HELP: &str = "A waiting prompt: its number in the list, or a part 
 pub struct Arguments {
     #[command(subcommand)]
     pub command: Option<Command>,
+    /// Work with the sessions on another device. `kedge devices` lists the ones that you can
+    /// choose.
+    #[arg(long, global = true, value_name = "DEVICE")]
+    pub on: Option<String>,
     /// Print JSON for scripts instead of text.
     #[arg(long, global = true)]
     pub json: bool,
@@ -44,12 +52,22 @@ impl Arguments {
             arguments.command,
             None | Some(Command::Open { .. } | Command::SignIn { .. })
         );
-        if arguments.json && needs_person {
-            let problem = "`--json` is for scripts, and this command needs a person.";
-            let kind = clap::error::ErrorKind::ArgumentConflict;
-            Self::command().error(kind, problem).exit();
-        }
-        arguments
+        let uses_code = matches!(
+            arguments.command,
+            Some(Command::Pair {
+                address: Some(_),
+                ..
+            })
+        );
+        let problem = if arguments.json && needs_person {
+            "`--json` is for scripts, and this command needs a person."
+        } else if arguments.on.is_some() && uses_code {
+            "Enter the code on the device that should work with the other one, without `--on`."
+        } else {
+            return arguments;
+        };
+        let kind = clap::error::ErrorKind::ArgumentConflict;
+        Self::command().error(kind, problem).exit()
     }
 }
 
@@ -75,7 +93,8 @@ pub enum Command {
     },
     /// Create a session. Prints its ID, or the answer if you add a prompt.
     New {
-        /// Where the agent works. The current folder if you leave it out.
+        /// Where the agent works. The current folder if you leave it out. On another device, you
+        /// have to say it, and it starts in your home folder there.
         #[arg(short, long)]
         folder: Option<PathBuf>,
         #[command(flatten)]
@@ -208,13 +227,32 @@ pub enum Command {
     /// Let agents work in a folder and below it without asking, except for commands that can't be
     /// undone.
     Trust {
-        /// The current folder if you leave it out.
+        /// The current folder if you leave it out. On another device, you have to say it.
         folder: Option<PathBuf>,
     },
     /// Take that back.
     Untrust {
-        /// The current folder if you leave it out.
+        /// The current folder if you leave it out. On another device, you have to say it.
         folder: Option<PathBuf>,
+    },
+    /// Let another device work with the sessions here.
+    ///
+    /// Without an address, this shows a command with a code. Run that command on the other device,
+    /// and the two know each other from then on.
+    Pair {
+        /// Where the device is that shows the code.
+        #[arg(requires = "code")]
+        address: Option<String>,
+        /// The code that it shows.
+        code: Option<String>,
+        /// The other device sees everything here, but it can't change anything.
+        #[arg(long, conflicts_with = "address")]
+        view_only: bool,
+    },
+    /// List the devices that are paired with this one, or change what they may do.
+    Devices {
+        #[command(subcommand)]
+        change: Option<DevicesChange>,
     },
     /// Show how the host is doing.
     Status,
@@ -240,6 +278,41 @@ pub enum QueueChange {
         #[arg(required = true, help = WAITING_HELP)]
         prompts: Vec<String>,
     },
+}
+
+#[derive(Clone, Debug, Subcommand)]
+pub enum DevicesChange {
+    /// Lock a device out, for example a lost one. That counts at once. With `--on`, it's locked out
+    /// of another device.
+    Revoke {
+        #[arg(help = DEVICE_HELP)]
+        device: String,
+    },
+    /// Say what a device may do here.
+    Rights {
+        #[arg(help = DEVICE_HELP)]
+        device: String,
+        /// Everything that you can do here, or only see it.
+        rights: DeviceRights,
+    },
+    /// Give a device another name.
+    Rename {
+        #[arg(help = DEVICE_HELP)]
+        device: String,
+        /// The new name.
+        name: String,
+    },
+    /// Forget a device that you can work with from here.
+    Forget {
+        #[arg(help = DEVICE_HELP)]
+        device: String,
+    },
+}
+
+#[derive(Clone, Copy, Debug, clap::ValueEnum)]
+pub enum DeviceRights {
+    Full,
+    ViewOnly,
 }
 
 /// How to send a prompt.

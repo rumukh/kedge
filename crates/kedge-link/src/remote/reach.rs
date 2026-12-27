@@ -323,6 +323,7 @@ mod tests {
                 rights: Rights::Full,
                 addresses,
                 is_renamed: false,
+                last_seen: None,
             };
             let device = Known::new(&laptop).add(device).unwrap().id();
             let way = Way {

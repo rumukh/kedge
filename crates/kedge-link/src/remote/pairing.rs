@@ -4,7 +4,11 @@
 //! the keys that come from the code. Then each tells the other its real key, and from then on, they
 //! only use those.
 
-use std::{env, io, path::Path, time::Duration};
+use std::{
+    env, io,
+    path::Path,
+    time::{Duration, SystemTime},
+};
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tokio::{
@@ -139,6 +143,7 @@ pub async fn pair(
                 rights,
                 addresses: all,
                 is_renamed: false,
+                last_seen: Some(SystemTime::now()),
             }
         }
     };
@@ -264,7 +269,9 @@ mod tests {
         assert_eq!(known.list().unwrap(), std::slice::from_ref(&paired));
         // The connection may break off right at the end.
         let again = pair(laptop.path(), &addresses, &code, "laptop").await;
-        assert_eq!(again, Ok(paired));
+        let mut again = again.unwrap();
+        again.last_seen = paired.last_seen;
+        assert_eq!(again, paired);
     }
 
     #[tokio::test]

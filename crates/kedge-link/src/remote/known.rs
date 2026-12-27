@@ -6,7 +6,7 @@
 use std::{
     fs, io,
     path::{Path, PathBuf},
-    time::SystemTime,
+    time::{Duration, SystemTime},
 };
 
 use serde::{Deserialize, Serialize};
@@ -23,6 +23,9 @@ pub const KNOWN_FILE: &str = "remote-hosts.json";
 /// A device can have several networks, but nobody needs more than this.
 const MOST_ADDRESSES: usize = 12;
 
+/// Newer times than this aren't worth writing the file again.
+const MOMENT: Duration = Duration::from_secs(60);
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Device {
     /// Nobody else has the same one. The user can change it.
@@ -35,11 +38,23 @@ pub struct Device {
     /// The user has given it this name, so what it calls itself doesn't matter any more.
     #[serde(default)]
     pub is_renamed: bool,
+    /// When there was a connection for the last time. It's only right to the minute.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_seen: Option<SystemTime>,
 }
 
 impl Device {
     pub fn id(&self) -> DeviceId {
         self.key.id()
+    }
+
+    fn was_seen(&mut self, at: SystemTime) {
+        let is_later = |before| at.duration_since(before).is_ok_and(|later| later >= MOMENT);
+        // If it's in the future, the clock was wrong.
+        let before = self.last_seen.filter(|it| *it <= SystemTime::now());
+        if before.is_none_or(is_later) {
+            self.last_seen = Some(at);
+        }
     }
 }
 
@@ -142,6 +157,7 @@ impl Known {
                 return;
             };
             let mut device = list.remove(at);
+            device.was_seen(SystemTime::now());
             if let Some((name, rights, addresses)) = news {
                 if !device.is_renamed && !name.is_empty() {
                     device.name = free_name(&clean_name(name), list);
@@ -162,6 +178,15 @@ impl Known {
             });
             device.addresses.truncate(MOST_ADDRESSES);
             list.insert(at, device);
+        })
+    }
+
+    /// The device was still there at this time.
+    pub fn note_seen(&self, id: &DeviceId, at: SystemTime) -> io::Result<()> {
+        self.change(|list| {
+            if let Some(device) = list.iter_mut().find(|device| device.id() == *id) {
+                device.was_seen(at);
+            }
         })
     }
 
@@ -237,6 +262,7 @@ mod tests {
             rights: Rights::Full,
             addresses: addresses.iter().map(|it| it.parse().unwrap()).collect(),
             is_renamed: false,
+            last_seen: None,
         }
     }
 
@@ -320,6 +346,23 @@ mod tests {
             "attic",
             "the name that the user has given it stays"
         );
+    }
+
+    #[test]
+    fn it_remembers_when_a_device_was_there() {
+        let folder = tempfile::tempdir().unwrap();
+        let known = Known::new(folder.path());
+        let id = known.add(device("server", &[])).unwrap().id();
+        let saw = |ago: u64| {
+            let at = SystemTime::now() - Duration::from_secs(ago);
+            known.note_seen(&id, at).unwrap();
+            let seen = known.get(&id).unwrap().unwrap().last_seen;
+            seen == Some(at)
+        };
+        assert!(saw(3_600));
+        assert!(!saw(3_590), "that's too close");
+        assert!(!saw(7_200), "that's older");
+        assert!(saw(600));
     }
 
     #[test]

@@ -278,6 +278,7 @@ impl Client {
             last_request: 0,
             open: BTreeMap::new(),
             last_dispatch: 0,
+            last_word: SystemTime::now(),
             asked: None,
             slowest: Duration::ZERO,
             search: None,
@@ -365,6 +366,8 @@ struct Driver {
     /// Requests without an answer, in the order in which they were sent.
     open: BTreeMap<u64, Open>,
     last_dispatch: i64,
+    /// When something has arrived for the last time.
+    last_word: SystemTime,
     /// When we've asked whether the host is still there, if there's no answer yet.
     asked: Option<Instant>,
     /// How long that has taken at most, lately.
@@ -532,11 +535,10 @@ impl Driver {
                 Served::Done => return current.outgoing.finish().await,
                 Served::Lost => {}
                 Served::Better(stream) => {
-                    let last_word = current.arrivals.last();
                     drop(current);
                     connection = self.begin(stream).await.ok();
                     if connection.is_none() {
-                        self.tell_lost(last_word);
+                        self.tell_lost();
                     }
                 }
             }
@@ -584,11 +586,18 @@ impl Driver {
         }
     }
 
-    fn tell_lost(&self, last_word: Instant) {
-        let since = SystemTime::now().checked_sub(last_word.elapsed());
-        self.tell(Event::Lost {
-            since: since.unwrap_or(SystemTime::UNIX_EPOCH),
-        });
+    fn tell_lost(&self) {
+        let since = self.last_word;
+        self.tell(Event::Lost { since });
+        if let Target::There(way) = &self.options.to {
+            let way = way.clone();
+            spawn_blocking(move || {
+                let noted = Known::new(&way.folder).note_seen(&way.device, since);
+                if let Err(error) = noted {
+                    tracing::warn!(%error, "couldn't change the list of devices");
+                }
+            });
+        }
     }
 
     /// How long the host may take to say that it's still there. One that has needed longer lately
@@ -604,8 +613,17 @@ impl Driver {
         let mut doubts_since = Instant::now();
         // Whether the user knows about the doubts.
         let mut has_told = false;
+        let mut last_word = Instant::now();
+        self.last_word = SystemTime::now();
         loop {
-            let last_word = connection.arrivals.last();
+            let arrived = connection.arrivals.last();
+            if arrived > last_word {
+                last_word = arrived;
+                // Later, the computer may have slept, and not every clock counts that.
+                self.last_word = SystemTime::now()
+                    .checked_sub(arrived.elapsed())
+                    .unwrap_or(SystemTime::UNIX_EPOCH);
+            }
             let too_quiet = Alarm::at(match self.asked {
                 None => last_word + self.options.patience.silence,
                 // Half a message is a sign of life, too.
@@ -684,12 +702,12 @@ impl Driver {
                 () = sleep_until((doubts_since + LONGEST_DOUBT).into()),
                     if is_searching && !has_told => {
                     has_told = true;
-                    self.tell_lost(last_word);
+                    self.tell_lost();
                 }
             }
         }
         if !has_told {
-            self.tell_lost(connection.arrivals.last());
+            self.tell_lost();
         }
         Served::Lost
     }

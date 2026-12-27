@@ -141,7 +141,7 @@ pub fn read(
 ) -> Result<ResourceReadResult, Fault> {
     let Some(content) = Content::parse(&params.uri) else {
         if rights == Rights::Full {
-            return files::read(params);
+            return files::read(store.folder(), params);
         }
         let message = "This device may only see what belongs to a session.";
         return Err(Fault::new(code::PERMISSION_DENIED, message));

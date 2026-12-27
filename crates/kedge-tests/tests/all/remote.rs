@@ -1,0 +1,629 @@
+//! Working with the sessions on another device. The two are on this computer, with a network between
+//! them that breaks when a test wants it to.
+
+use std::{
+    io::{BufRead, BufReader, Read, Write},
+    net::TcpStream,
+    process::{Command, Stdio},
+    time::{Duration, Instant},
+};
+
+use ahp_types::errors::ahp_error_codes::PERMISSION_DENIED;
+use kedge_link::{
+    client::{Event, Failure},
+    devices::{CHANGE_DEVICE, DEVICES, PAIR, REMOVE_DEVICE, Rights, STOP_PAIRING},
+    extension::{self, HOST, SignIn},
+    files,
+    remote::{key::DeviceKey, known::Known, pairing::own_name, reach::knock, tls::Purpose},
+};
+use kedge_tests::script::{Step, call, prompt, say};
+use serde_json::{Value, json};
+
+use crate::{
+    cli::{Done, end, start},
+    pair::{self, Pair, Weather},
+    raw::Raw,
+    rig::{Follower, Rig, eventually, is_complete, text, turn_started},
+};
+
+fn run(command: &mut Command) -> Done {
+    end(start(command))
+}
+
+/// For everything that has to work.
+fn fine(command: &mut Command) -> String {
+    let done = run(command);
+    assert_eq!(done.code, 0, "{command:?}: {done:?}");
+    done.out
+}
+
+fn as_json(command: &mut Command) -> Value {
+    serde_json::from_str(&fine(command.arg("--json"))).unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn two_commands_pair_two_devices() {
+    let (server, line) = pair::server().await;
+    server.start_host();
+    let laptop = Rig::new();
+    let mut showing = start(&mut server.kedge(&["pair"]));
+    let out = BufReader::new(showing.stdout.take().unwrap()).lines();
+    let mut out = out.map(Result::unwrap);
+    let command = out.find(|line| line.trim_start().starts_with("kedge pair "));
+    let command = command.unwrap();
+    let words: Vec<&str> = command.split_whitespace().skip(1).collect();
+    let [_, address, code] = words[..] else {
+        panic!("{command}")
+    };
+    assert_eq!(address, line.address.to_string());
+
+    // Whoever makes a mistake hears it at once.
+    let typo = match code.strip_prefix('A') {
+        Some(rest) => format!("B{rest}"),
+        None => format!("A{}", &code[1..]),
+    };
+    let wrong = run(&mut laptop.kedge(&["pair", address, &typo]));
+    assert_eq!(wrong.code, 1, "{wrong:?}");
+    assert!(wrong.err.contains("typo"), "{wrong:?}");
+
+    // It doesn't matter how the code is written.
+    let spoken = code.to_lowercase().replace('-', " ");
+    let paired = fine(&mut laptop.kedge(&["pair", address, &spoken]));
+    let name = own_name();
+    assert!(paired.contains(&format!("Paired with {name}.")), "{paired}");
+    assert!(showing.wait().unwrap().success());
+    assert!(out.any(|line| line.contains("is paired now")));
+
+    let other = Rig::new();
+    let late = run(&mut other.kedge(&["pair", address, code]));
+    assert_eq!(late.code, 1, "{late:?}");
+    assert!(late.err.contains("already used this code"), "{late:?}");
+
+    let here = as_json(&mut laptop.kedge(&["devices"]));
+    let known = &here["canBeControlled"][0];
+    assert_eq!(known["name"], *name);
+    assert_eq!(known["isThere"], true, "{here}");
+    let there = as_json(&mut server.kedge(&["devices"]));
+    let known = &there["canConnect"]["devices"];
+    assert_eq!(known.as_array().unwrap().len(), 1);
+    assert_eq!(
+        (&known[0]["name"], &known[0]["rights"]),
+        (&json!(name), &json!("full"))
+    );
+
+    fine(&mut laptop.kedge(&["devices", "rename", &name, "server"]));
+    fine(&mut laptop.kedge(&["--on", "server", "list"]));
+    fine(&mut server.kedge(&["devices", "revoke", &name]));
+    let locked_out = run(&mut laptop.kedge(&["--on", "server", "list"]));
+    assert_eq!(locked_out.code, 1, "{locked_out:?}");
+}
+
+/// Whoever knows how to use `kedge` also knows how to use it for another device.
+#[tokio::test(flavor = "multi_thread")]
+async fn every_command_works_for_another_device() {
+    let (server, line) = pair::server().await;
+    let project = server.project();
+    let home = project.parent().unwrap().to_str().unwrap();
+    server.start_host_with(&[("HOME", home), ("USERPROFILE", home)]);
+    let pair = Pair::between(server, line, Rights::Full).await;
+    let kedge = |arguments: &[&str]| run(&mut pair.kedge(arguments));
+    let fine = |arguments: &[&str]| fine(&mut pair.kedge(arguments));
+    let json = |arguments: &[&str]| as_json(&mut pair.kedge(arguments));
+
+    // There's no current folder over there, and paths start in the home folder.
+    let unclear = kedge(&["new"]);
+    assert_eq!(unclear.code, 1);
+    assert!(
+        unclear.err.contains("Which folder on server?"),
+        "{unclear:?}"
+    );
+    let missing = kedge(&["new", "--folder", "~/nowhere"]);
+    assert!(
+        missing.err.contains("no folder ~/nowhere on server"),
+        "{missing:?}"
+    );
+    let nothing = kedge(&[]);
+    assert!(nothing.err.contains("no sessions on server"), "{nothing:?}");
+    let session = fine(&["new", "--folder", "~/project"]).trim().to_owned();
+    let second = fine(&["new", "--folder", "project", "Hello there"]);
+    assert_eq!(second, "Deterministic echo: Hello there\n\n");
+    let listed = fine(&["list"]);
+    let folder = files::real_path(&project).unwrap();
+    assert_eq!(listed.lines().count(), 2, "{listed}");
+    assert!(
+        listed.contains(&format!("({})", folder.display())),
+        "{listed}"
+    );
+    fine(&["delete", "Hello there"]);
+    fine(&["rename", &session, "The", "work"]);
+    assert_eq!(json(&["list"])[0]["title"], "The work");
+
+    // Somebody has to approve something, and the hint is something to copy.
+    let write = prompt(
+        "Write",
+        &[call("write", json!({ "path": "a.txt", "content": "new" }))],
+    );
+    let asked = kedge(&["prompt", "The work", &write]);
+    assert_eq!(asked.code, 3);
+    let call_id = json(&["question", "last"])["call"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let hint = format!("To allow it:  kedge --on server approve {session} --call {call_id}");
+    assert!(asked.err.contains(&hint), "{asked:?}");
+    fine(&["approve", &session, "--call", &call_id]);
+    fine(&["wait", &session]);
+    assert_eq!(
+        std::fs::read_to_string(project.join("a.txt")).unwrap(),
+        "new"
+    );
+    assert_eq!(kedge(&["prompt", &session, &write]).code, 3);
+    fine(&["deny", &session, "not", "again"]);
+    fine(&["wait", &session]);
+    let show = fine(&["show", &session, "--all"]);
+    assert!(show.contains("It wasn't allowed."), "{show}");
+
+    let trust = fine(&["trust", "~/project"]);
+    assert_eq!(trust, format!("Trusted: {}\n", folder.display()));
+    fine(&["prompt", &session, &write]);
+    fine(&["untrust", "project"]);
+    assert_eq!(json(&["status"])["host"]["trustedFolders"], json!([]));
+
+    // An agent that works for long, and prompts that wait for it.
+    let long = prompt(
+        "Long",
+        &[call("run", json!({ "id": "long", "ms": 60_000 }))],
+    );
+    fine(&["prompt", &session, "--no-wait", &long]);
+    pair.server.command("long").await;
+    for text in ["one", "two", "three"] {
+        fine(&["prompt", &session, "--no-wait", "--id", text, text]);
+    }
+    fine(&["queue", &session, "order", "three", "one"]);
+    fine(&["queue", &session, "remove", "two"]);
+    assert_eq!(fine(&["queue", &session]), "1. three\n2. one\n");
+    fine(&["stop", &session]);
+    fine(&["queue", &session, "start", "three"]);
+    fine(&["wait", &session]);
+    let shown = json(&["show", &session, "--turns", "2"]);
+    let texts = shown["turns"].as_array().unwrap().iter();
+    let texts: Vec<_> = texts.map(|turn| turn["message"]["text"].clone()).collect();
+    assert_eq!(texts, ["three", "one"]);
+
+    let fails = Step {
+        fail: 1,
+        error: Some(kedge_tests::script::Failure::Rejected(
+            "It's the test.".into(),
+        )),
+        ..say("Now it works.")
+    };
+    assert_eq!(
+        kedge(&["prompt", &session, &prompt("Fail", &[fails])]).code,
+        4
+    );
+    assert_eq!(fine(&["resume", &session]), "Now it works.\n\n");
+    let print = prompt("Print", &[call("print", json!({ "bytes": 200_000 }))]);
+    fine(&["prompt", &session, &print]);
+    assert!(fine(&["output", &session]).len() > 200_000);
+
+    let models = fine(&["model", "--session", &session, "scripted-small"]);
+    assert!(models.contains("* scripted-small"), "{models}");
+
+    // Without a command, it's the latest session of all.
+    let mut talk = pair.kedge(&[]);
+    let mut talk = start(talk.stdin(Stdio::piped()));
+    let lines = "Hi\n/wait\n/new\nAnother one\n";
+    talk.stdin
+        .take()
+        .unwrap()
+        .write_all(lines.as_bytes())
+        .unwrap();
+    let talk = end(talk);
+    assert_eq!(talk.code, 0, "{talk:?}");
+    let head = format!(
+        "The work in {} on server, with scripted-small",
+        folder.display()
+    );
+    assert!(talk.out.contains(&head), "{talk:?}");
+    assert!(
+        talk.out.contains("Deterministic echo: Another one"),
+        "{talk:?}"
+    );
+    assert_eq!(json(&["list"]).as_array().unwrap().len(), 2);
+
+    let status = fine(&["status"]);
+    assert!(
+        status.starts_with("The host on server is running"),
+        "{status}"
+    );
+    fine(&["sign-out"]);
+    fine(&["stop-host"]);
+    assert_eq!(pair.server.wait_for_end(), Some(0));
+    let gone = kedge(&["list"]);
+    assert_eq!(gone.code, 1);
+    assert!(gone.err.contains("Can't reach server"), "{gone:?}");
+}
+
+/// Everything that somebody can ask a host for, except for what those who only watch may do.
+const FORBIDDEN: [&str; 17] = [
+    "createSession",
+    "disposeSession",
+    "resolveSessionConfig",
+    "resourceList",
+    "resourceResolve",
+    extension::DISPATCH,
+    extension::FIND_FILES,
+    extension::SIGN_IN,
+    extension::SIGN_OUT,
+    extension::STOP_HOST,
+    extension::TRUST_FOLDER,
+    extension::USE_MODEL,
+    PAIR,
+    STOP_PAIRING,
+    CHANGE_DEVICE,
+    REMOVE_DEVICE,
+    // Whatever comes next isn't allowed either, unless somebody says so.
+    "x-kedge/somethingNew",
+];
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_device_that_only_watches_sees_everything_and_changes_nothing() {
+    let (server, line) = pair::server().await;
+    server.start_host_with(&[(kedge_tests::SIGN_IN_FIRST, "1")]);
+    let pair = Pair::between(server, line, Rights::ViewOnly).await;
+    let mut owner = pair.server.client().await;
+    let mut viewer = pair.client().await;
+    let first = viewer.events.first();
+    let rights = |event: &Event| match event {
+        Event::Connected { host, .. } => Some(host.rights),
+        _ => None,
+    };
+    assert_eq!(
+        first.and_then(rights).or(Some(Rights::ViewOnly)),
+        Some(Rights::ViewOnly)
+    );
+
+    // Whoever has the code could sign the host in to their own account.
+    let sign_in = |it: &Follower| Some(it.mirror.host.as_ref()?.sign_in.clone());
+    let signed_out = SignIn::SignedOut { problem: None };
+    let is_out = |it: &Follower| (sign_in(it)? == signed_out).then_some(());
+    owner.until("no sign-in", is_out).await;
+    let channel = json!({ "channel": HOST });
+    let begun = owner.client.request::<Value>(extension::SIGN_IN, &channel);
+    begun.await.unwrap();
+    let is_in = |it: &Follower| matches!(sign_in(it)?, SignIn::SignedIn { .. }).then_some(());
+    owner.until("the sign-in", is_in).await;
+    viewer.until("the sign-in", is_in).await;
+    assert!(!format!("{:?}", viewer.events).contains("https://"));
+    assert!(format!("{:?}", owner.events).contains("https://"));
+
+    let talk = owner.new_session(&pair.server).await;
+    viewer.open(&talk, None).await;
+    let write = call("write", json!({ "path": "a.txt", "content": "new" }));
+    let write = prompt("Write", &[write]);
+    owner.prompt(&talk, "a", &write).await.unwrap();
+    let question = viewer.question(&talk).await;
+
+    let is_denied = |answer: Result<Value, Failure>| {
+        let failure = answer.unwrap_err();
+        assert_eq!(failure.code(), Some(PERMISSION_DENIED), "{failure}");
+    };
+    for method in FORBIDDEN {
+        println!("{method}");
+        is_denied(viewer.client.request(method, &channel).await);
+    }
+    let approve = viewer.answer(&talk, &question, true, None).await;
+    assert_eq!(approve.unwrap_err().code(), Some(PERMISSION_DENIED));
+    let secret = files::uri(&pair.server.project().join("b.txt"));
+    std::fs::write(pair.server.project().join("b.txt"), "secret").unwrap();
+    let read = json!({ "channel": "ahp-root://", "uri": secret });
+    is_denied(viewer.client.request("resourceRead", &read).await);
+    owner
+        .client
+        .request::<Value>("resourceRead", &read)
+        .await
+        .unwrap();
+    let devices = viewer.client.subscribe(DEVICES, None).await;
+    assert_eq!(devices.unwrap_err().code(), Some(PERMISSION_DENIED));
+
+    // The same without an answer, the way other clients of AHP do it.
+    let me = DeviceKey::load(&pair.laptop.place.folder).unwrap();
+    let known = Known::new(&pair.laptop.place.folder).list().unwrap();
+    let stream = knock(&pair.line.address, &me, known[0].key, Purpose::Talk).await;
+    let mut raw = Raw::over(stream.unwrap());
+    raw.hello(&[&talk.chat]).await;
+    let action = json!(turn_started("b", "Do something"));
+    let params = json!({ "channel": talk.chat, "clientSeq": 1, "action": action });
+    raw.notify("dispatchAction", params).await;
+    let is_answer = |message: &Value| message["params"]["rejectionReason"].is_string();
+    raw.until("a rejection", is_answer).await;
+
+    assert_eq!(owner.list().await.len(), 1);
+    assert_eq!(viewer.list().await.len(), 1);
+    owner.answer(&talk, &question, true, None).await.unwrap();
+    let turn = viewer.end_of(&talk, "a").await;
+    assert!(is_complete(&turn));
+    assert_eq!(viewer.chat(&talk).turns.len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lost_device_is_out_at_once() {
+    let pair = Pair::new().await;
+    let mut lost = pair.client().await;
+    // Its owner has another one.
+    let phone = Rig::new();
+    let id = pair::introduce(&pair.server, &pair.line, &phone, Rights::Full).await;
+    assert_eq!(id, pair.way.device);
+    let talk = lost.new_session(&pair.server).await;
+    let slowly = Step {
+        pieces: 200,
+        pause: 20,
+        ..say(&"words ".repeat(400))
+    };
+    lost.prompt(&talk, "a", &prompt("Talk", &[slowly]))
+        .await
+        .unwrap();
+    lost.until("the reply", |it| it.chat(&talk).active_turn.clone())
+        .await;
+
+    let laptop = pair.laptop_id();
+    let limit = [
+        "--on",
+        "server",
+        "devices",
+        "rights",
+        laptop.as_str(),
+        "view-only",
+    ];
+    fine(&mut phone.kedge(&limit));
+    let is_limited = |it: &Follower| match it.events.last()? {
+        Event::Connected { .. } => None,
+        _ => it.events.iter().rev().find_map(|event| match event {
+            Event::Connected { host, .. } => (host.rights == Rights::ViewOnly).then_some(()),
+            _ => None,
+        }),
+    };
+    lost.until("fewer rights", is_limited).await;
+    assert!(lost.prompt(&talk, "b", "More").await.is_err());
+
+    let revoke = ["--on", "server", "devices", "revoke", laptop.as_str()];
+    fine(&mut phone.kedge(&revoke));
+    let start = Instant::now();
+    let is_out = |it: &Follower| match it.events.last()? {
+        Event::NoHost(problem) => Some(problem.clone()),
+        _ => None,
+    };
+    let problem = lost.until("the end", is_out).await;
+    assert!(
+        problem.contains("doesn't let this one in any more"),
+        "{problem}"
+    );
+    assert!(
+        start.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        start.elapsed()
+    );
+    let list = fine(&mut phone.kedge(&["--on", "server", "list"]));
+    assert_eq!(list.lines().count(), 1, "the other one still works");
+
+    // Whoever locks itself out hears about it, too.
+    let phone_id = DeviceKey::load(&phone.place.folder).unwrap().public().id();
+    fine(&mut phone.kedge(&["--on", "server", "devices", "revoke", phone_id.as_str()]));
+    assert_eq!(run(&mut phone.kedge(&["--on", "server", "list"])).code, 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn strangers_and_web_pages_get_nothing() {
+    let pair = Pair::new().await;
+    let port = {
+        let settings = std::fs::read_to_string(pair.server.place.folder.join("settings.json"));
+        let settings: Value = serde_json::from_str(&settings.unwrap()).unwrap();
+        u16::try_from(settings["network_port"].as_u64().unwrap()).unwrap()
+    };
+    // What a browser would send for a page that somebody has made for this. The number that it
+    // makes up is 16 zeros here, in Base64: a real one looks like a secret to the scan in the CI.
+    let number = format!("{}==", "A".repeat(22));
+    let page = format!(
+        "GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: https://example.com\r\n\
+         Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\n\
+         Sec-WebSocket-Key: {number}\r\n\r\n"
+    );
+    let hello = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#;
+    for bytes in [page.as_str(), hello] {
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        stream.write_all(bytes.as_bytes()).unwrap();
+        let mut answer = Vec::new();
+        // On some systems, the end of the connection is an error.
+        let _ = stream.read_to_end(&mut answer);
+        assert!(answer.len() <= 7, "only an alert of TLS: {answer:?}");
+    }
+
+    // Somebody who knows everything but has no key of their own that counts.
+    let stranger = Rig::new();
+    let known = Known::new(&pair.laptop.place.folder).list().unwrap();
+    Known::new(&stranger.place.folder)
+        .add(known[0].clone())
+        .unwrap();
+    let refused = run(&mut stranger.kedge(&["--on", "server", "list"]));
+    assert_eq!(refused.code, 1);
+    assert!(
+        refused.err.contains("doesn't let this one in"),
+        "{refused:?}"
+    );
+    // And somebody who pretends to be the server.
+    let me = DeviceKey::load(&pair.laptop.place.folder).unwrap();
+    let other = DeviceKey::load(&stranger.place.folder).unwrap().public();
+    let other = knock(&pair.line.address, &me, other, Purpose::Talk).await;
+    assert!(other.is_err());
+    fine(&mut pair.kedge(&["list"]));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_prompt_on_a_terrible_line_arrives_once() {
+    let pair = Pair::new().await;
+    let mut client = pair.client().await;
+    let talk = client.new_session(&pair.server).await;
+    let mut sent = Vec::new();
+    for number in 0..40 {
+        let id = format!("p{number}");
+        // Some of them take a while until they're through.
+        let text = format!("{}{}", prompt(&id, &[say(&id)]), " ".repeat(number * 3_000));
+        let action = turn_started(&id, &text);
+        let (sender, chat) = (client.client.clone(), talk.chat.clone());
+        sent.push(tokio::spawn(async move {
+            sender.dispatch(&chat, &action).await
+        }));
+        match number % 8 {
+            0 => pair.line.cut(),
+            2 => pair
+                .line
+                .set(Weather::Slow(Duration::from_millis(30), 400_000)),
+            3 => pair.line.garble(),
+            4 => pair.line.forget(),
+            5 => pair.line.set(Weather::Gone),
+            6 => pair.line.set(Weather::Fine),
+            _ => {}
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+    for answer in sent {
+        answer.await.unwrap().unwrap();
+    }
+    client
+        .until("the end of all", |it| {
+            (it.chat(&talk).turns.len() == 40).then_some(())
+        })
+        .await;
+    let mut turns: Vec<_> = client.chat(&talk).turns.iter().map(text).collect();
+    turns.sort_by_key(|text| text[1..].parse::<u32>().unwrap());
+    let expected: Vec<_> = (0..40).map(|number| format!("p{number}")).collect();
+    assert_eq!(turns, expected);
+    assert_eq!(pair.server.requests().len(), 40);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dead_connection_is_replaced_before_anybody_notices() {
+    let pair = Pair::new().await;
+    let mut client = pair.client().await;
+    let talk = client.new_session(&pair.server).await;
+    for number in 0..3 {
+        pair.line.forget();
+        let start = Instant::now();
+        let turn = client.ask(&talk, &format!("number {number}")).await;
+        assert!(is_complete(&turn));
+        // Without help, TCP would go on trying for a quarter of an hour.
+        assert!(
+            start.elapsed() < Duration::from_secs(20),
+            "{:?}",
+            start.elapsed()
+        );
+    }
+    assert_eq!(pair.server.requests().len(), 3);
+}
+
+/// Somebody watches a large output over a bad line. Everyone else mustn't notice.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_slow_device_holds_nobody_up() {
+    let pair = Pair::new().await;
+    let mut slow = pair.client().await;
+    let mut local = pair.server.client().await;
+    let talk = local.new_session(&pair.server).await;
+    slow.open(&talk, None).await;
+    pair.line
+        .set(Weather::Slow(Duration::from_millis(100), 20_000));
+    let chatty = Step {
+        pieces: 2_000,
+        ..say(&"many words ".repeat(20_000))
+    };
+    let start = Instant::now();
+    let turn = local.ask(&talk, &prompt("Talk", &[chatty])).await;
+    assert!(is_complete(&turn));
+    assert!(
+        start.elapsed() < Duration::from_secs(20),
+        "{:?}",
+        start.elapsed()
+    );
+    // Over there, it takes a while. But it all arrives.
+    let is_behind = |it: &Follower| Some(it.chat(&talk).turns.is_empty());
+    assert!(slow.until("the chat", is_behind).await);
+    pair.line.set(Weather::Fine);
+    let seen = slow.end_of(&talk, &turn.id).await;
+    assert_eq!(text(&seen), text(&turn));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_host_that_was_killed_comes_back_with_its_devices() {
+    let pair = Pair::new().await;
+    let mut client = pair.client().await;
+    let talk = client.new_session(&pair.server).await;
+    let slowly = Step {
+        pieces: 30,
+        pause: 20,
+        ..say("The quick brown fox jumps over the lazy dog.")
+    };
+    client
+        .prompt(&talk, "a", &prompt("Talk", &[slowly]))
+        .await
+        .unwrap();
+    client
+        .until("the reply", |it| it.chat(&talk).active_turn.clone())
+        .await;
+    pair.server.kill_host();
+    // This one waits on the laptop.
+    let action = turn_started("b", "Are you back?");
+    let (sender, chat) = (client.client.clone(), talk.chat.clone());
+    let waiting = tokio::spawn(async move { sender.dispatch(&chat, &action).await });
+    let is_gone = |it: &Follower| matches!(it.events.last()?, Event::NoHost(_)).then_some(());
+    client.until("the bad news", is_gone).await;
+    assert!(!waiting.is_finished());
+    pair.server.start_host();
+    assert!(!waiting.await.unwrap().unwrap().already);
+    for id in ["a", "b"] {
+        assert!(is_complete(&client.end_of(&talk, id).await));
+    }
+    let is_new = |event: &Event| {
+        matches!(
+            event,
+            Event::Connected {
+                restarted: true,
+                ..
+            }
+        )
+    };
+    assert_eq!(client.events.iter().filter(|it| is_new(it)).count(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn files_for_a_prompt_come_from_the_other_device() {
+    let pair = Pair::new().await;
+    let client = pair.client().await;
+    let project = pair.server.project();
+    std::fs::create_dir(project.join("src")).unwrap();
+    for file in ["src/look.rs", "src/overlook.rs", "readme.md"] {
+        std::fs::write(project.join(file), "").unwrap();
+    }
+    let folder = files::uri(&files::real_path(&project).unwrap());
+    let params = json!({ "channel": HOST, "folder": folder, "text": "look", "most": 5 });
+    let found = eventually("all files", || async {
+        let found = client
+            .client
+            .request::<Value>(extension::FIND_FILES, &params);
+        let found = found.await.unwrap();
+        (found["isComplete"] == true).then_some(found)
+    });
+    let found = found.await;
+    let paths: Vec<_> = found["files"].as_array().unwrap().iter().collect();
+    let expected = json!([
+        { "path": "src/look.rs", "isFolder": false },
+        { "path": "src/overlook.rs", "isFolder": false },
+    ]);
+    assert_eq!(json!(paths), expected);
+
+    let params = json!({ "channel": "ahp-root://", "uri": folder });
+    let list = client.client.request::<Value>("resourceList", &params);
+    let list = list.await.unwrap();
+    assert_eq!(
+        list["entries"][0],
+        json!({ "name": ".git", "type": "directory" })
+    );
+}

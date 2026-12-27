@@ -90,6 +90,11 @@ impl Store {
         })))
     }
 
+    /// Where everything is, also what other parts of Kedge keep there.
+    pub fn folder(&self) -> &Path {
+        &self.0.folder
+    }
+
     /// Keeps the folder locked until the process ends, even if the store is dropped before. So
     /// whoever gets the lock next knows that the process is gone and doesn't use its program
     /// file any more.

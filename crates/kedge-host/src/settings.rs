@@ -13,7 +13,7 @@ use std::{
 use kedge_core::{agent::ModelChoice, model::ModelInfo};
 #[cfg(test)]
 use kedge_link::files::real_path;
-use kedge_link::place::SETTINGS;
+use kedge_link::{place::SETTINGS, remote::address::Address};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 /// A virus scanner or a backup may keep a file busy for a moment.
@@ -32,6 +32,9 @@ pub struct Settings {
     pub network_address: Option<IpAddr>,
     /// Whether devices may also connect from outside of private networks.
     pub network_public: bool,
+    /// Where other devices can reach this one, if Kedge can't find that out by itself. For example
+    /// because a router passes a port on.
+    pub network_announce: Vec<Address>,
     // `administrator` is there as well, but `Place::check` reads it before there's a log.
 }
 

@@ -11,6 +11,7 @@ use ahp_types::{
 
 use crate::{
     client::Event,
+    devices::{DEVICES, DevicesState},
     extension::{self, HostState},
 };
 
@@ -19,6 +20,7 @@ use crate::{
 pub struct Mirror {
     pub root: Option<RootState>,
     pub host: Option<HostState>,
+    pub devices: Option<DevicesState>,
     pub sessions: HashMap<Uri, SessionState>,
     pub chats: HashMap<Uri, ChatState>,
 }
@@ -40,6 +42,9 @@ impl Mirror {
                     SnapshotState::Unknown(state) if channel == extension::HOST => {
                         self.host = serde_json::from_value(state).ok();
                     }
+                    SnapshotState::Unknown(state) if channel == DEVICES => {
+                        self.devices = serde_json::from_value(state).ok();
+                    }
                     _ => {}
                 }
             }
@@ -54,6 +59,8 @@ impl Mirror {
                     apply_action_to_session(session, action);
                 } else if channel == extension::HOST {
                     self.host = HostState::from_action(action).or(self.host.take());
+                } else if channel == DEVICES {
+                    self.devices = DevicesState::from_action(action).or(self.devices.take());
                 } else if channel == ROOT_RESOURCE_URI
                     && let Some(root) = &mut self.root
                 {

@@ -2,7 +2,7 @@
 //! to see a file that an agent has written about.
 //!
 //! These aren't for devices that may only watch. Everyone else can do all of this through an agent
-//! anyway.
+//! anyway, except for what's in [Kedge's own folder](keep_out).
 
 use std::{
     fs, io,
@@ -29,7 +29,7 @@ const MOST_ENTRIES: usize = 20_000;
 const LONGEST_FILE: u64 = 16 * 1024 * 1024;
 
 /// Answers AHP's `resourceList`, folders first. Blocks.
-pub fn list(params: &ResourceListParams) -> Result<ResourceListResult, Fault> {
+pub fn list(kedge: &Path, params: &ResourceListParams) -> Result<ResourceListResult, Fault> {
     #[cfg(windows)]
     if params.uri == "file:///" {
         let drives = files::drives().into_iter();
@@ -38,6 +38,7 @@ pub fn list(params: &ResourceListParams) -> Result<ResourceListResult, Fault> {
     }
     let path = path_of(&params.uri)?;
     let fault = |error| fault_of(&path, &error);
+    keep_out(kedge, &files::real_path(&path).map_err(fault)?)?;
     if !fs::metadata(&path).map_err(fault)?.is_dir() {
         return Err(Fault::invalid(format!(
             "{} isn't a folder.",
@@ -106,9 +107,10 @@ pub fn resolve(params: &ResourceResolveParams) -> Result<ResourceResolveResult, 
 }
 
 /// Answers AHP's `resourceRead` for a file. Blocks.
-pub fn read(params: &ResourceReadParams) -> Result<ResourceReadResult, Fault> {
+pub fn read(kedge: &Path, params: &ResourceReadParams) -> Result<ResourceReadResult, Fault> {
     let path = path_of(&params.uri)?;
     let fault = |error| fault_of(&path, &error);
+    keep_out(kedge, &files::real_path(&path).map_err(fault)?)?;
     // Reading from a pipe or a device could take forever.
     let info = fs::metadata(&path).map_err(fault)?;
     if !info.is_file() {
@@ -129,6 +131,18 @@ pub fn read(params: &ResourceReadParams) -> Result<ResourceReadResult, Fault> {
     file.take(length).read_to_end(&mut bytes).map_err(fault)?;
     let kind = content::image_type(&bytes).map(str::to_owned);
     Ok(content::answer(params, &bytes, info.len(), kind))
+}
+
+/// Whoever has read Kedge's keys can pass for this device, also after somebody has locked them out.
+/// Only the files that agents leave for their sessions are fine.
+fn keep_out(kedge: &Path, path: &Path) -> Result<(), Fault> {
+    match path.starts_with(kedge) && !path.starts_with(kedge.join("scratch")) {
+        true => Err(Fault::new(
+            ahp::PERMISSION_DENIED,
+            "Kedge's own files are nobody else's business.",
+        )),
+        false => Ok(()),
+    }
 }
 
 fn path_of(uri: &str) -> Result<PathBuf, Fault> {
@@ -172,7 +186,8 @@ mod tests {
             fs::create_dir(folder.path().join(name)).unwrap();
         }
         fs::write(folder.path().join("a.txt"), "text").unwrap();
-        let list = |path: &Path| list(&params(&files::uri(path), json!({})));
+        let kedge = Path::new("elsewhere");
+        let list = |path: &Path| list(kedge, &params(&files::uri(path), json!({})));
         let entries = list(folder.path()).unwrap().entries;
         let entries: Vec<_> = entries.iter().map(|it| (&*it.name, &*it.r#type)).collect();
         let expected = [
@@ -192,13 +207,11 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn above_everything_are_the_drives() {
-        let drives = list(&params(&"file:///".into(), json!({})))
-            .unwrap()
-            .entries;
+        let list = |uri: String| list(Path::new("elsewhere"), &params(&uri, json!({})));
+        let drives = list("file:///".into()).unwrap().entries;
         let system = std::env::var("SystemDrive").unwrap();
         assert!(drives.iter().any(|it| it.name == system), "{drives:?}");
-        let inside = list(&params(&format!("file:///{system}"), json!({})));
-        let inside = inside.unwrap().entries;
+        let inside = list(format!("file:///{system}")).unwrap().entries;
         assert!(inside.iter().any(|it| it.name == "Windows"), "{inside:?}");
     }
 
@@ -208,7 +221,8 @@ mod tests {
         let file = folder.path().join("file");
         fs::write(&file, "0123456789").unwrap();
         let uri = files::uri(&file);
-        let read = |more| read(&params(&uri, more));
+        let elsewhere = Path::new("elsewhere");
+        let read = |more| read(elsewhere, &params(&uri, more));
         assert_eq!(read(json!({})).unwrap().data, "0123456789");
         let part = read(json!({ "position": 3, "length": 4 })).unwrap();
         assert_eq!((&*part.data, part.size), ("3456", Some(10)));
@@ -225,7 +239,38 @@ mod tests {
             (resolved.r#type, resolved.size),
             (ResourceType::File, Some(4))
         );
-        assert!(super::read(&params(&files::uri(folder.path()), json!({}))).is_err());
+        let folder = files::uri(folder.path());
+        assert!(super::read(elsewhere, &params(&folder, json!({}))).is_err());
+    }
+
+    #[test]
+    fn nobody_gets_the_keys() {
+        let folder = tempfile::tempdir().unwrap();
+        let kedge = files::real_path(folder.path()).unwrap().join("kedge");
+        fs::create_dir_all(kedge.join("scratch/1")).unwrap();
+        let read = |path: PathBuf| {
+            fs::write(&path, "text").unwrap();
+            let read = read(&kedge, &params(&files::uri(&path), json!({})));
+            read.map(|it| it.data).map_err(|fault| fault.code)
+        };
+        let denied = Err(ahp::PERMISSION_DENIED);
+        assert_eq!(read(kedge.join("device-key")), denied);
+        assert_eq!(read(kedge.join("scratch/../device-key")), denied);
+        assert_eq!(read(kedge.join("scratch/1/a")), Ok("text".into()));
+        assert_eq!(read(kedge.with_file_name("kedge.txt")), Ok("text".into()));
+        #[cfg(unix)]
+        {
+            let link = kedge.with_file_name("link");
+            std::os::unix::fs::symlink(&kedge, &link).unwrap();
+            assert_eq!(read(link.join("device-key")), denied);
+        }
+        #[cfg(windows)]
+        assert_eq!(
+            read(kedge.with_file_name("KEDGE").join("DEVICE-KEY")),
+            denied
+        );
+        let list = list(&kedge, &params(&files::uri(&kedge), json!({})));
+        assert_eq!(list.unwrap_err().code, ahp::PERMISSION_DENIED);
     }
 
     #[cfg(unix)]
@@ -242,7 +287,8 @@ mod tests {
         assert_eq!(target.r#type, ResourceType::Directory);
         let itself = resolve(json!({ "followSymlinks": false }));
         assert_eq!(itself.r#type, ResourceType::Symlink);
-        let entries = list(&params(&files::uri(folder.path()), json!({}))).unwrap();
+        let folder = files::uri(folder.path());
+        let entries = list(Path::new("elsewhere"), &params(&folder, json!({}))).unwrap();
         assert!(entries.entries.iter().all(|it| it.r#type == "directory"));
     }
 }

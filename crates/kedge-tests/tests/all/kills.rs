@@ -21,13 +21,13 @@ use std::{
 
 use ahp_types::state::{ResponsePart, ToolCallState, Turn, TurnState};
 use kedge_link::{
-    client::{HostProgram, Options},
+    client::{HostProgram, Options, Target},
     extension::{self, CallEnding, CallExtra},
 };
 use kedge_tests::script::{Failure, Step, calls, prompt};
 use serde_json::{Value, json};
 
-use crate::rig::{Follower, HOST, Proxy, Rig, Talk};
+use crate::rig::{Follower, HOST, Proxy, Rig, Talk, options};
 
 const SESSIONS: usize = 3;
 const SCRIPTS: usize = 5;
@@ -413,16 +413,16 @@ async fn nothing_is_lost_and_nothing_runs_twice() {
     }
 
     // One client starts hosts like all others. The other one is behind a bad connection.
-    let direct = Options {
+    let direct = options(Target::Here {
+        place: world.rig.place.clone(),
         host: Some(HostProgram {
             path: HOST.into(),
             arguments: Vec::new(),
         }),
-        ..world.rig.options()
-    };
+    });
     let proxy = Proxy::new(&world.rig).await;
     let witnesses_are_done = Arc::new(AtomicBool::new(false));
-    let witnesses = [direct, proxy.options(&world.rig)]
+    let witnesses = [direct, proxy.options()]
         .map(|options| tokio::spawn(Witness::watch(options, witnesses_are_done.clone())));
 
     let mut work = Vec::new();

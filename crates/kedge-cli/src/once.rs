@@ -2,19 +2,23 @@
 
 use std::{
     io::{self, Read, Write},
-    path::{Path, PathBuf},
+    path::PathBuf,
     time::{Duration, Instant},
 };
 
 use ahp_types::state::{ResponsePart, Turn, TurnState};
-use kedge_link::{extension, place::Place};
+use kedge_link::{client::Event, devices::Rights, extension, place::Place};
 use serde::Serialize;
 use serde_json::{Value, json};
-use tokio::task::{JoinHandle, spawn_blocking};
+use tokio::{
+    task::{JoinHandle, spawn_blocking},
+    time::timeout,
+};
 use uuid::Uuid;
 
 use crate::{
     args::{Command, How, QueueChange},
+    devices,
     link::{Link, Result, Talk},
     screen::{self, Page, Script, Silent, has_user, print},
     transcript::{Input, Progress, Question, Screen, question, show_turn},
@@ -46,7 +50,8 @@ pub async fn run(link: &mut Link, command: Command, json: bool) -> Result<u8> {
             if json {
                 print_json(&list);
             } else {
-                list.iter().for_each(|it| line(&work::describe_session(it)));
+                list.iter()
+                    .for_each(|it| line(&work::describe_session(link, it)));
             }
         }
         Command::New {
@@ -54,7 +59,7 @@ pub async fn run(link: &mut Link, command: Command, json: bool) -> Result<u8> {
             how,
             prompt,
         } => {
-            let folder = folder.unwrap_or_else(|| PathBuf::from("."));
+            let folder = work::folder(link, folder.as_deref()).await?;
             let talk = work::create(link, &folder, how.id.as_deref()).await?;
             if prompt.is_empty() {
                 if let Some(model) = &how.model {
@@ -70,7 +75,14 @@ pub async fn run(link: &mut Link, command: Command, json: bool) -> Result<u8> {
                 Script.note(&format!("Session {}", talk.id()));
                 link.open(&talk, 1).await?;
                 if let Some(warning) = work::describe_trust(link, &talk) {
-                    Script.note(&format!("{warning} `kedge trust` changes that."));
+                    let program = link.program();
+                    let folder = match link.there() {
+                        Some(_) => format!(" \"{}\"", link.path(&folder)),
+                        None => String::new(),
+                    };
+                    Script.note(&format!(
+                        "{warning} `{program} trust{folder}` changes that."
+                    ));
                 }
                 let problems = work::describe_problems(link, &talk);
                 problems.iter().for_each(|line| Script.note(line));
@@ -124,7 +136,7 @@ pub async fn run(link: &mut Link, command: Command, json: bool) -> Result<u8> {
                 Some(question) => {
                     question.describe_all().iter().for_each(|it| line(it));
                     line(&format!("  Needs your approval. {}", question.reason));
-                    line(&how_to_answer(&talk, &question));
+                    line(&how_to_answer(link, &talk, &question));
                 }
                 None => return Err(NO_QUESTION.into()),
             }
@@ -218,15 +230,40 @@ pub async fn run(link: &mut Link, command: Command, json: bool) -> Result<u8> {
         }
         Command::Trust { folder } => trust(link, folder, true, json).await?,
         Command::Untrust { folder } => trust(link, folder, false, json).await?,
+        Command::Devices { change: None } => devices::list(link, json).await?,
+        Command::Devices {
+            change: Some(change),
+        } => devices::change(link, change, json).await?,
         Command::Status => status(link, json).await?,
-        // These two are handled before this.
-        Command::Open { .. } | Command::StopHost => {}
+        // These are handled before this.
+        Command::Open { .. } | Command::Pair { .. } | Command::StopHost => {}
     }
     Ok(DONE)
 }
 
-/// Returns when the host has really ended, so that its program can be replaced, for example.
-pub async fn stop_host() -> Result<u8> {
+/// Returns when the host on another device has ended. Maybe something there starts a new one.
+pub async fn stop_host_there(link: &mut Link) -> Result<u8> {
+    link.ask_host(extension::STOP_HOST).await?;
+    let start = Instant::now();
+    loop {
+        match timeout(LONGEST_END.saturating_sub(start.elapsed()), link.next()).await {
+            Err(_) => return Err("The host is still running.".into()),
+            Ok(Err(_)) => return Ok(DONE),
+            Ok(Ok(Some(Event::NoHost(_)))) => return Ok(DONE),
+            Ok(Ok(Some(Event::Connected {
+                restarted: true, ..
+            }))) => {
+                screen::note("The host has ended, and a new one has started.");
+                return Ok(DONE);
+            }
+            Ok(Ok(_)) => {}
+        }
+    }
+}
+
+/// Returns when the host on this device has really ended, so that its program can be replaced, for
+/// example.
+pub async fn stop_host_here() -> Result<u8> {
     let place = Place::from_env().map_err(|error| error.to_string())?;
     let is_unused = |patience| {
         let place = place.clone();
@@ -248,7 +285,7 @@ pub async fn stop_host() -> Result<u8> {
         has_seen_one = true;
         let ask = async {
             // This client mustn't start another one.
-            let mut link = Link::connect_to(place.clone(), None).await?;
+            let mut link = Link::connect_here(place.clone(), None).await?;
             link.ask_host(extension::STOP_HOST).await.map(|_| link)
         };
         match ask.await {
@@ -303,7 +340,15 @@ async fn prompt_and_wait(
         model: how.model,
         steers,
     };
-    let note = work::send(link, talk, &prompt).await?;
+    let note = work::send(link, talk, &prompt).await;
+    let note = note.map_err(|problem| match link.has_no_host() {
+        // The connection may have broken before or after the host has got it.
+        true => format!(
+            "{problem}\nNobody knows whether the prompt has arrived. If you send it again with \
+             --id {id}, it runs once in any case."
+        ),
+        false => problem,
+    })?;
     if how.no_wait {
         match json {
             true => print_json(&json!({ "session": talk.id(), "prompt": id })),
@@ -341,12 +386,15 @@ async fn follow(
                 {
                     continue;
                 }
-                screen.note(&how_to_answer(talk, question));
+                screen.note(&how_to_answer(link, talk, question));
                 (NEEDS_APPROVAL, json!({ "question": as_json(question) }))
             }
             End::Waiting => {
                 screen.note("The prompt is waiting, because the agent was stopped or has failed.");
-                screen.note("`kedge queue SESSION start PROMPT` starts it.");
+                let program = link.program();
+                screen.note(&format!(
+                    "`{program} queue SESSION start PROMPT` starts it."
+                ));
                 (WAITING, json!({ "waiting": turn }))
             }
             End::Idle => (DONE, json!({})),
@@ -396,11 +444,11 @@ fn as_json(question: &Question) -> Value {
     })
 }
 
-fn how_to_answer(talk: &Talk, question: &Question) -> String {
-    let (session, call) = (talk.id(), &question.call);
+fn how_to_answer(link: &Link, talk: &Talk, question: &Question) -> String {
+    let (program, session, call) = (link.program(), talk.id(), &question.call);
     format!(
-        "To allow it:  kedge approve {session} --call {call}\n\
-         To refuse it: kedge deny {session} --call {call} WHY"
+        "To allow it:  {program} approve {session} --call {call}\n\
+         To refuse it: {program} deny {session} --call {call} WHY"
     )
 }
 
@@ -546,7 +594,10 @@ async fn decide(
         }
         // Between looking and approving, the agent may have gone on to something else.
         None if answer.is_ok() => {
-            return Err("Say which call you mean, with --call. `kedge question` shows it.".into());
+            return Err(format!(
+                "Say which call you mean, with --call. `{} question` shows it.",
+                link.program()
+            ));
         }
         _ => {}
     }
@@ -595,8 +646,8 @@ fn show(link: &Link, talk: &Talk, most: usize, json: bool) -> Result<()> {
 }
 
 async fn trust(link: &mut Link, folder: Option<PathBuf>, trusted: bool, json: bool) -> Result<()> {
-    let folder = folder.unwrap_or_else(|| PathBuf::from("."));
-    let folder = work::trust(link, Path::new(&folder), trusted).await?;
+    let folder = work::folder_to_trust(link, folder.as_deref(), trusted).await?;
+    work::trust(link, &folder, trusted).await?;
     if json {
         print_json(&json!({ "folder": folder, "trusted": trusted }));
         return Ok(());
@@ -636,16 +687,24 @@ async fn status(link: &mut Link, json: bool) -> Result<()> {
     let host = link.host();
     if json {
         print_json(&json!({
+            "device": link.there(),
+            "rights": link.welcome().rights,
             "host": host,
             "sessions": { "all": list.len(), "working": working, "asking": asking },
         }));
         return Ok(());
     }
+    let whose = link.there().map(|name| format!(" on {name}"));
     line(&format!(
-        "The host is running, version {}, process {}.",
-        host.identity.version, host.identity.process
+        "The host{} is running, version {}, process {}.",
+        whose.unwrap_or_default(),
+        host.identity.version,
+        host.identity.process
     ));
-    line(&work::describe_sign_in(&host.sign_in));
+    if link.welcome().rights == Rights::ViewOnly {
+        line("From here, you can only watch.");
+    }
+    line(&work::describe_sign_in(link));
     line(&format!(
         "{} sessions. {working} are working, and {asking} of those ask for your approval.",
         list.len()
@@ -657,11 +716,11 @@ async fn status(link: &mut Link, json: bool) -> Result<()> {
     Ok(())
 }
 
-fn print_json(value: &impl Serialize) {
+pub fn print_json(value: &impl Serialize) {
     screen::print_json(&serde_json::to_string_pretty(value).unwrap_or_default());
 }
 
-fn line(text: &str) {
+pub fn line(text: &str) {
     print(&format!("{text}\n"));
 }
 

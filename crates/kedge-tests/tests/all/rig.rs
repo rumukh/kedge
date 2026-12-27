@@ -26,7 +26,7 @@ use ahp_types::{
 };
 use kedge_link::{
     AGENT_MARK,
-    client::{Client, Event, Failure, LONGEST_SILENCE, Options},
+    client::{Client, Event, Failure, Options, Patience, Target},
     extension::Dispatched,
     mirror::Mirror,
     pipe,
@@ -149,13 +149,10 @@ impl Rig {
     }
 
     pub fn options(&self) -> Options {
-        Options {
+        options(Target::Here {
             place: self.place.clone(),
-            name: "a test".into(),
-            version: "1".into(),
             host: None,
-            longest_silence: LONGEST_SILENCE,
-        }
+        })
     }
 
     pub async fn client(&self) -> Follower {
@@ -234,6 +231,19 @@ impl Drop for Rig {
             let last = &lines[lines.len().saturating_sub(40)..];
             println!("----- the end of the host's log -----\n{}", last.join("\n"));
         }
+    }
+}
+
+pub fn options(to: Target) -> Options {
+    let patience = match &to {
+        Target::Here { .. } => Patience::HERE,
+        Target::There(_) => Patience::THERE,
+    };
+    Options {
+        to,
+        name: "a test".into(),
+        version: "1".into(),
+        patience,
     }
 }
 
@@ -585,11 +595,11 @@ impl Proxy {
         self.held.released.notify_one();
     }
 
-    pub fn options(&self, rig: &Rig) -> Options {
-        Options {
+    pub fn options(&self) -> Options {
+        options(Target::Here {
             place: self.place.clone(),
-            ..rig.options()
-        }
+            host: None,
+        })
     }
 }
 
