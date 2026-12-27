@@ -16,9 +16,9 @@ use ahp::reducers::{apply_action_to_chat, apply_action_to_session};
 use ahp_types::{
     actions::{
         ChatActivityChangedAction, PartialChatSummary, SessionActivityChangedAction,
-        SessionChatUpdatedAction, StateAction,
+        SessionChatAddedAction, SessionChatUpdatedAction, SessionMetaChangedAction, StateAction,
     },
-    common::Uri,
+    common::{JsonObject, Uri},
     state::{ChatState, SessionState, SessionSummary, Snapshot, SnapshotState},
 };
 use kedge_core::{
@@ -26,6 +26,7 @@ use kedge_core::{
     id::SessionId,
 };
 use kedge_import::{ImportError, Progress, Recent, Source};
+use kedge_link::extension::{self, SessionExtra};
 use tokio_util::sync::CancellationToken;
 
 use super::{
@@ -148,6 +149,7 @@ impl Coming {
         if self.import.is_none() {
             // The last attempt has failed. But now somebody wants it again.
             self.show_activity(Some(importing(None)));
+            self.show_problem(None);
             self.look_at = self.view.is_none().then(|| Instant::now() + PATIENCE);
             self.start();
         }
@@ -214,6 +216,12 @@ impl Coming {
         }
     }
 
+    fn show_problem(&mut self, problem: Option<String>) {
+        if let Some(view) = &mut self.view {
+            view.show_problem(&self.host.hub, problem);
+        }
+    }
+
     /// Shows the end of the session to everyone who waits for that.
     pub fn show_recent(&mut self, recent: Option<Recent>) {
         if self.view.is_some() || self.import.is_none() {
@@ -239,7 +247,8 @@ impl Coming {
         self.import = None;
         self.look_at = None;
         let problem = format!("This session couldn't be imported. {}", fault.message);
-        self.show_activity(Some(problem.clone()));
+        self.show_activity(None);
+        self.show_problem(Some(problem.clone()));
         let fault = Fault {
             message: problem,
             ..fault.clone()
@@ -262,6 +271,16 @@ impl Drop for Coming {
         }
         self.host.imports.set_coming(self.id, false);
     }
+}
+
+/// The same as before, but some of the session isn't here.
+fn coming(meta: Option<&JsonObject>, problem: Option<String>) -> Option<JsonObject> {
+    let mut extra: SessionExtra = extension::from_meta(meta).unwrap_or_default();
+    if let Some(import) = &mut extra.import {
+        import.is_coming = true;
+        import.problem = problem;
+    }
+    extension::to_meta(&extra)
 }
 
 fn importing(progress: Option<Progress>) -> String {
@@ -312,6 +331,7 @@ impl View {
         chat.activity = Some(importing(None));
         let mut state = summary::state(&summary, vec![summary::chat_summary(&chat)]);
         state.activity.clone_from(&chat.activity);
+        state.meta = coming(state.meta.as_ref(), None);
         let view = Self {
             session: summary.resource.clone(),
             chat,
@@ -364,6 +384,17 @@ impl View {
         host.work.spawn_blocking(move || to.send(snapshot, place));
     }
 
+    /// Says why the rest isn't coming.
+    fn show_problem(&mut self, hub: &Hub, problem: Option<String>) {
+        let meta = coming(self.state.meta.as_ref(), problem);
+        if self.state.meta != meta {
+            let action = SessionMetaChangedAction { meta };
+            let action = StateAction::SessionMetaChanged(action);
+            apply_action_to_session(&mut self.state, &action);
+            hub.publish(&self.session, &action, None);
+        }
+    }
+
     fn show_activity(&mut self, hub: &Hub, activity: Option<String>) {
         if self.chat.activity == activity {
             return;
@@ -374,12 +405,21 @@ impl View {
         apply_action_to_chat(&mut self.chat, &action);
         hub.publish(&self.chat.resource, &action, None);
 
-        let changes = PartialChatSummary {
-            activity: activity.clone(),
-            ..PartialChatSummary::default()
+        let of_chat = match activity {
+            Some(_) => {
+                let changes = PartialChatSummary {
+                    activity: activity.clone(),
+                    ..PartialChatSummary::default()
+                };
+                let chat = self.chat.resource.clone();
+                StateAction::SessionChatUpdated(SessionChatUpdatedAction { chat, changes })
+            }
+            // A partial change can't clear it.
+            None => {
+                let summary = summary::chat_summary(&self.chat);
+                StateAction::SessionChatAdded(SessionChatAddedAction { summary })
+            }
         };
-        let chat = self.chat.resource.clone();
-        let of_chat = StateAction::SessionChatUpdated(SessionChatUpdatedAction { chat, changes });
         let action = SessionActivityChangedAction { activity };
         let of_session = StateAction::SessionActivityChanged(action);
         for action in [of_chat, of_session] {

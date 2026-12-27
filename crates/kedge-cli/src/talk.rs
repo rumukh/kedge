@@ -21,9 +21,9 @@ use tokio::sync::{
 use uuid::Uuid;
 
 use crate::{
-    link::{Link, Result, Talk},
+    link::{IMPORTING, Link, Result, Talk},
     once::{self, DONE, NEEDS_APPROVAL, NO_KEYRING, TOO_SOON, describe_answer, read_answer},
-    screen::{Above, Console},
+    screen::{self, Above, Console},
     transcript::{self, Progress, Screen, question, show_turn},
     work::{self, End, Prompt},
 };
@@ -42,11 +42,14 @@ Write a prompt and press Enter. If the agent is working, it gets the prompt at i
   /model [NAME]   show the models, or choose one: name or name:level
   /output         show everything that the last call has printed
   /more           show older turns
-  /sessions       list all sessions
+  /sessions       list the latest sessions
   /open SESSION   switch to another session
   /new [FOLDER]   start a new session
   /rename TITLE   give this session another title
   /delete         delete this session
+  /move FOLDER    let the agent work in another folder from now on
+  /agents         list the sub-agents of an imported session
+  /agent N        show what one of them did
   /trust, /untrust     let the agent work in this folder without asking, or not
   /sign-in, /sign-out  your GitHub Copilot account
   /wait           wait until the agent is done, for scripts
@@ -57,6 +60,9 @@ Ctrl+C stops the agent, or leaves if it isn't working.";
 
 /// How many of the latest turns are shown when a session is opened.
 const FIRST_TURNS: u32 = 3;
+
+/// How many sessions `/sessions` shows. If there are more, the latest ones would be out of sight.
+const LATEST_SESSIONS: usize = 20;
 
 /// A second Ctrl+C within this time means it.
 const REALLY: Duration = Duration::from_secs(3);
@@ -88,6 +94,8 @@ struct Chatting {
     asked: Option<(String, Instant)>,
     /// The oldest turn on the screen.
     oldest: Option<String>,
+    /// What [`Link::missing`] has said last.
+    missing: Option<Option<String>>,
     /// What other sessions were doing.
     others: HashMap<String, u32>,
     /// Something didn't work. For scripts.
@@ -101,17 +109,27 @@ enum Flow {
     Quit,
 }
 
-/// Opens the latest session of this folder, or creates one.
+/// Opens the session that the user has used last in this folder, or creates one.
 pub async fn latest_here(link: &mut Link) -> Result<Talk> {
     let here = kedge_link::files::real_path(Path::new("."));
     let here = here.map_err(|error| format!("Can't find the current folder: {error}."))?;
     let uri = kedge_link::files::uri(&here);
-    let list = link.list().await?;
-    let is_here = |folders: &Option<Vec<String>>| folders.iter().flatten().next() == Some(&uri);
-    match list.iter().find(|it| is_here(&it.working_directories)) {
-        Some(session) => Ok(Talk::new(&session.resource)),
-        None => work::create(link, &here, None).await,
+    let mut list = link.list().await?;
+    list.retain(|it| {
+        let folder = it.working_directories.iter().flatten().next();
+        folder == Some(&uri) && !work::is_archived(it)
+    });
+    if let Some(session) = list.iter().find(|it| work::was_used_here(it)) {
+        return Ok(Talk::new(&session.resource));
     }
+    if !list.is_empty() {
+        let count = list.len();
+        screen::note(&format!(
+            "This is a new session. Copilot has {count} in this folder. /sessions lists them, and \
+             /open goes on with one."
+        ));
+    }
+    work::create(link, &here, None).await
 }
 
 pub fn has_terminal() -> bool {
@@ -134,6 +152,7 @@ pub async fn run(mut link: Link, talk: Talk) -> Result<u8> {
         interrupted: None,
         asked: None,
         oldest: None,
+        missing: None,
         others: HashMap::new(),
         has_failed: false,
         is_gone: false,
@@ -183,6 +202,9 @@ pub async fn run(mut link: Link, talk: Talk) -> Result<u8> {
 impl Chatting {
     async fn open(&mut self, talk: Talk) -> Result<()> {
         self.link.open(&talk, FIRST_TURNS).await?;
+        if !self.is_terminal {
+            self.link.wait_for_import(&talk).await?;
+        }
         self.is_gone = false;
         if talk != self.talk {
             let old = std::mem::replace(&mut self.talk, talk);
@@ -191,18 +213,17 @@ impl Chatting {
         let session = self.link.session(&self.talk)?;
         let folder = session.working_directories.iter().flatten().next();
         let folder = folder.and_then(|uri| kedge_link::files::path(uri));
-        let folder = folder
-            .map(|it| it.display().to_string())
-            .unwrap_or_default();
-        let model = work::current_model(&self.link, Some(&self.talk)).unwrap_or_default();
-        let head = format!("{} in {folder}, with {model}", session.title);
-        self.console.note(&head);
-        if let Some(warning) = work::describe_trust(&self.link, &self.talk) {
-            let hint = "/trust changes that, best before the first prompt.";
-            self.console.note(&format!("{warning} {hint}"));
+        let folder = folder.map(|it| format!(" in {}", it.display()));
+        let model = work::current_model(&self.link, Some(&self.talk));
+        let model = model.map(|it| format!(", with {it}"));
+        let (folder, model) = (folder.unwrap_or_default(), model.unwrap_or_default());
+        self.console
+            .note(&format!("{}{folder}{model}", session.title));
+        if let Some(import) = work::describe_import(&self.link, &self.talk) {
+            self.console.note(&import);
         }
-        let problems = work::describe_problems(&self.link, &self.talk);
-        self.note_all(problems.iter().map(String::as_str));
+        self.describe_folder();
+        self.missing = self.link.missing(&self.talk)?;
 
         let chat = self.link.chat(&self.talk)?;
         if chat.turns_next_cursor.is_some() {
@@ -217,12 +238,51 @@ impl Chatting {
         if chat.active_turn.is_none() {
             self.progress.skip(chat);
         }
+        if self.missing == Some(None) {
+            self.console.note(IMPORTING);
+        }
         Ok(())
+    }
+
+    /// What the user should know before the agent works in the folder of this session.
+    fn describe_folder(&mut self) {
+        let (link, talk) = (&self.link, &self.talk);
+        let missing = work::describe_missing(link, talk, "/model", "/move");
+        let hint = "/trust changes that, best before the first prompt.";
+        let warning = work::describe_trust(link, talk).map(|it| format!("{it} {hint}"));
+        let problems = work::describe_problems(link, talk);
+        let lines = missing.iter().chain(&warning).chain(&problems);
+        lines.for_each(|line| self.console.note(line));
+    }
+
+    /// The import of this session is over, or it has just begun once more.
+    fn show_import(&mut self) {
+        match &self.missing {
+            Some(None) => self.console.note(IMPORTING),
+            Some(Some(problem)) => self.console.note(problem),
+            None => {
+                self.console.note("All of it is here now.");
+                if let Ok(chat) = self.link.chat(&self.talk) {
+                    self.progress.complete(chat);
+                }
+                // Until now, nobody knew what it needs.
+                self.describe_folder();
+            }
+        }
     }
 
     fn show_news(&mut self) {
         self.link.load_question(&self.talk);
-        let Ok(chat) = self.link.chat(&self.talk) else {
+        let Ok(missing) = self.link.missing(&self.talk) else {
+            return;
+        };
+        if self.missing != missing {
+            self.missing = missing;
+            self.show_import();
+        }
+        let chat = self.link.chat(&self.talk).ok();
+        // Until all of it is there, the chat still changes in places that are on the screen already.
+        let Some(chat) = chat.filter(|_| self.missing.is_none()) else {
             return;
         };
         self.progress.follow(chat, &mut self.console);
@@ -397,9 +457,38 @@ impl Chatting {
                 self.console.note("Up to here, that was older.");
             }
             "sessions" => {
-                let list = link.list().await?;
-                let lines: Vec<String> = list.iter().map(work::describe_session).collect();
+                let mut list = link.list().await?;
+                list.retain(|it| !work::is_archived(it));
+                let latest = list.iter().take(LATEST_SESSIONS);
+                let lines: Vec<String> = latest.map(work::describe_session).collect();
                 self.note_all(lines.iter().map(String::as_str));
+                if list.len() > lines.len() {
+                    self.console.note("`kedge list` shows all of them.");
+                }
+            }
+            "agents" => {
+                link.wait_for_import(talk).await?;
+                let agents = work::describe_agents(work::agents(link, talk)?);
+                if agents.is_empty() {
+                    self.console.note("This session has no sub-agents.");
+                }
+                self.note_all(agents.iter().map(String::as_str));
+            }
+            "agent" if !rest.is_empty() => {
+                link.wait_for_import(talk).await?;
+                let agent = work::find_agent(link, talk, rest)?;
+                link.open_chat(&agent, FIRST_TURNS).await?;
+                let chat = link.chat(&agent)?;
+                chat.turns
+                    .iter()
+                    .for_each(|turn| show_turn(turn, &mut self.console));
+                self.console
+                    .note(&format!("Up to here, that was \"{}\".", chat.title));
+                if chat.turns_next_cursor.is_some() {
+                    let hint = "There's more. `kedge show --agent N --all` shows all of it.";
+                    self.console.note(hint);
+                }
+                link.close_chat(&agent);
             }
             "open" => {
                 let talk = work::find_session(link, rest).await?;
@@ -420,6 +509,12 @@ impl Chatting {
                 self.open(talk).await?;
             }
             "rename" if !rest.is_empty() => work::rename(link, talk, rest).await?,
+            "move" if !rest.is_empty() => {
+                let folder = work::move_to(link, talk, Path::new(rest)).await?;
+                let now = format!("The agent works in {} now.", folder.display());
+                self.console.note(&now);
+                self.describe_folder();
+            }
             "delete" => {
                 link.delete(talk).await?;
                 let talk = latest_here(link).await?;
@@ -445,8 +540,10 @@ impl Chatting {
                 self.console.note(&state);
             }
             "wait" => {
+                link.wait_for_import(talk).await?;
+                self.show_news();
                 let (progress, console) = (&mut self.progress, &mut self.console);
-                work::wait(link, talk, None, false, progress, console).await?;
+                work::wait(&mut self.link, &self.talk, None, false, progress, console).await?;
             }
             "quit" | "exit" => return Ok(Flow::Quit),
             _ => {

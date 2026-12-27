@@ -66,12 +66,18 @@ Exit codes:
 
 #[derive(Debug, Subcommand)]
 pub enum Command {
-    /// List all sessions, the latest first.
+    /// List all sessions, the latest first. That includes those of GitHub Copilot.
     #[command(visible_alias = "ls")]
     List {
         /// How many to show.
         #[arg(short = 'n', long)]
         limit: Option<usize>,
+        /// Also show the archived ones.
+        #[arg(short, long)]
+        archived: bool,
+        /// Only show the sessions of this program.
+        #[arg(long, value_enum)]
+        from: Option<Origin>,
     },
     /// Create a session. Prints its ID, or the answer if you add a prompt.
     New {
@@ -122,6 +128,15 @@ pub enum Command {
         /// Show every turn.
         #[arg(short, long, conflicts_with = "turns")]
         all: bool,
+        /// Show what this sub-agent did: its number in `kedge agents`, or a part of its title.
+        #[arg(long)]
+        agent: Option<String>,
+    },
+    /// List what else is in an imported session: the chats of its sub-agents, and what you've left
+    /// behind by going back to an earlier prompt. `kedge show --agent` shows one of them.
+    Agents {
+        #[arg(help = SESSION_HELP)]
+        session: String,
     },
     /// Print everything a call has returned.
     Output {
@@ -188,6 +203,24 @@ pub enum Command {
         #[arg(required = true)]
         title: Vec<String>,
     },
+    /// Put a session away. `kedge list` only shows it with `--archived`.
+    Archive {
+        #[arg(help = SESSION_HELP)]
+        session: String,
+    },
+    /// Take a session back out of the archive.
+    Unarchive {
+        #[arg(help = SESSION_HELP)]
+        session: String,
+    },
+    /// Let the agent of a session work in another folder from now on. Sessions of GitHub Copilot
+    /// often need this, because their worktree is gone.
+    Move {
+        #[arg(help = SESSION_HELP)]
+        session: String,
+        /// The new folder. It has to exist.
+        folder: PathBuf,
+    },
     /// Delete sessions with everything in them.
     #[command(visible_alias = "rm")]
     Delete {
@@ -216,11 +249,25 @@ pub enum Command {
         /// The current folder if you leave it out.
         folder: Option<PathBuf>,
     },
+    /// Get all sessions of the GitHub Copilot app and the Copilot CLI into Kedge now. Usually that
+    /// happens by itself, and Copilot's own files always stay as they are.
+    ///
+    /// Kedge gets a copy of each session. If you don't want one of everything, write
+    /// `{ "import_in_background": false }` into `settings.json` in Kedge's folder. Then all sessions
+    /// are still in the list, but only those that you open are copied.
+    Import,
     /// Show how the host is doing.
     Status,
     /// End the host. Commands that are running are stopped, and the agents go on when it starts
     /// again.
     StopHost,
+}
+
+/// Where a session was started.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum Origin {
+    Kedge,
+    Copilot,
 }
 
 #[derive(Clone, Debug, Subcommand)]
