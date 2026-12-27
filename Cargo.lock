@@ -4102,6 +4102,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "kedge-editor"
+version = "0.0.0"
+dependencies = [
+ "bytes",
+ "futures-channel",
+ "gpui-kit",
+ "html5ever",
+ "image",
+ "kedge-core",
+ "kedge-highlight",
+ "markup5ever_rcdom",
+ "pulldown-cmark",
+ "raw-window-handle",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "unicode-bidi",
+ "unicode-linebreak",
+ "unicode-segmentation",
+ "uuid",
+ "windows-sys 0.101.0",
+]
+
+[[package]]
 name = "kedge-highlight"
 version = "0.0.0"
 

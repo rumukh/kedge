@@ -66,6 +66,7 @@ A native agent harness that can extend itself while it runs, including its own U
 | `kedge-link` | How host and clients find each other and talk, and what every client needs |
 | `kedge-host` | The host program: runs the loop and serves clients over AHP |
 | `kedge-cli` | `kedge`, a small command-line client |
+| `kedge-editor` | The prompt editor of the desktop app. Its view only exists on Windows so far |
 | `kedge-tests` | Tests of the whole with real processes, a scripted model and harmless tools |
 | `kedge-highlight` | Colours code, line by line. For the transcript and the prompt editor |
 | `kedge-transcript` | Everything that shows a conversation in the desktop app |
@@ -248,6 +249,21 @@ It gets the state of a chat and says what the user wants, such as an approval. I
 - **Extensions.** An open call consists of parts, such as a command, a diff or an output. What an extension draws will be one more kind of part.
 
 Highlighting is our own, too. It goes line by line and needs only a few bytes from the line before, so only what has changed is looked at again. It knows less about each language than a grammar would, but it takes about a microsecond per line, never stops at broken code, and has no dependencies.
+
+### Prompt editor
+
+`kedge-editor` is a component of its own. The description of the crate says how the app uses it.
+
+- **Markdown gets its looks while the user types, and stays Markdown.** The markup remains visible but quiet, so nothing jumps, and what's shown is what's sent. Characters that no editor shows are taken out of pasted text.
+- **Files, sessions, images and long pasted texts are chips.** The model gets them where the user has put them, and images in a size and format that every model can read.
+- **Nothing that was typed gets lost.** A sent prompt stays in the saved draft until the host has it. After a crash it's sent again with the same ID, which the host accepts only once. If it can't be sent, it goes back into the editor.
+- **Only what the user has seen is sent.** If something has joined the text by itself, such as a prompt that couldn't be sent, Enter asks first. If the agent gets a waiting prompt while the user is still changing it, the text stays apart from the draft and becomes a new prompt.
+- **The user never waits.** Lists, pasted content and images arrive in their place when they're ready, and typing goes on meanwhile. A prompt leaves when everything that belongs to it is there.
+- **Shortcuts work with every keyboard layout.** If a layout has other letters than Latin ones, the place of the key counts.
+- **Speed:** with 100,000 characters, it takes about 2 ms from a key press until the frame is ready for the GPU, p99 below 5 ms. In a single line of that length, it's about 4 ms, p99 below 8 ms. gpui-kit's own text area needs 31 to 41 ms, p99 up to 72 ms. While a reply streams, the editor adds about 1 ms to a frame, p99 about 2 ms. Those were release builds on a busy PC, see `examples/speed.rs`. How long it takes to the screen hasn't been measured yet on a PC with a graphics card.
+- **None of this needs the screen.** Pictures, measurements and tests with real keys use a desktop that Windows never shows.
+
+Still missing: moving selected text with the mouse, going through the text with a screen reader, and spell checking.
 
 ## Importing Copilot sessions
 
