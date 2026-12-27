@@ -36,6 +36,7 @@ unicode-segmentation = "1.14.0"
 [target.'cfg(windows)'.dependencies]
 futures-channel = "0.3.34"
 gpui-kit.workspace = true
+raw-window-handle = "0.6.2"
 windows-sys = { version = "0.101.0", features = [
     "Win32_Foundation",
     "Win32_System_DataExchange",
@@ -44,11 +45,11 @@ windows-sys = { version = "0.101.0", features = [
     "Win32_UI_Input_Ime",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
 ] }
 
 [target.'cfg(windows)'.dev-dependencies]
 gpui-kit = { workspace = true, features = ["test-support"] }
-raw-window-handle = "0.6.2"
 windows-sys = { version = "0.101.0", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",

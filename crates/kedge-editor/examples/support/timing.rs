@@ -14,6 +14,9 @@ use kedge_editor::{Editor, Event, Prompt};
 use crate::desktop;
 
 const KEYS: usize = 400;
+const HEAD: &str = "\
+| | Kedge, median | p99 | longest | gpui-kit, median | p99 | longest |
+|---|---|---|---|---|---|---|";
 
 /// Like a prompt that somebody has written.
 fn text(length: usize) -> String {
@@ -118,13 +121,19 @@ pub fn measure() {
         kedge_editor::init_for_tests(cx);
         cx.spawn(async move |cx| {
             println!("Milliseconds from a key press until the frame is ready, {KEYS} each:\n");
-            println!("| | Kedge, median | p99 | longest | gpui-kit, median | p99 | longest |");
-            println!("|---|---|---|---|---|---|---|");
+            println!("{HEAD}");
+            let mut frames = Vec::new();
             for case in cases() {
                 let kedge = typing(&case, true, cx).await;
                 let kit = typing(&case, false, cx).await;
-                println!("| {} | {kedge} | {kit} |", case.name);
+                println!("| {} | {} | {} |", case.name, kedge.keys, kit.keys);
+                let frame = format!("| {} | {} | {} |", case.name, kedge.frames, kit.frames);
+                frames.push(frame);
             }
+            println!(
+                "\nThe same for a frame in which the editor doesn't change, for example while"
+            );
+            println!("a reply streams:\n\n{HEAD}\n{}", frames.join("\n"));
             println!("\nMilliseconds until the frame after a paste of a megabyte is ready:\n");
             for is_kedge in [true, false] {
                 let name = if is_kedge { "Kedge" } else { "gpui-kit" };
@@ -206,7 +215,13 @@ impl Subject {
     }
 }
 
-async fn typing(case: &Case, is_kedge: bool, cx: &mut AsyncApp) -> String {
+/// Each with median, p99 and the longest one.
+struct Times {
+    keys: String,
+    frames: String,
+}
+
+async fn typing(case: &Case, is_kedge: bool, cx: &mut AsyncApp) -> Times {
     let (window, subject) = open(is_kedge, case.text.clone(), cx).await;
     // All characters are ASCII.
     let at = match case.at {
@@ -241,10 +256,29 @@ async fn typing(case: &Case, is_kedge: bool, cx: &mut AsyncApp) -> String {
         times.push(time.expect("the window is open"));
         pause(cx, 4).await;
     }
+    let mut frames = Vec::with_capacity(KEYS);
+    for _ in 0..KEYS {
+        let time = window.update(cx, |_, window, cx| {
+            let start = Instant::now();
+            window.refresh();
+            window.draw(cx).clear(cx);
+            start.elapsed()
+        });
+        frames.push(time.expect("the window is open"));
+        pause(cx, 4).await;
+    }
     let _ = window.update(cx, |_, window, _| window.remove_window());
+    Times {
+        keys: summary(times),
+        frames: summary(frames),
+    }
+}
+
+fn summary(mut times: Vec<Duration>) -> String {
     times.sort();
     let show = |time: Duration| format!("{:.2}", time.as_secs_f64() * 1e3);
-    let [median, p99, longest] = [KEYS / 2, KEYS * 99 / 100, KEYS - 1].map(|at| show(times[at]));
+    let last = times.len() - 1;
+    let [median, p99, longest] = [last / 2, last * 99 / 100, last].map(|at| show(times[at]));
     format!("{median} | {p99} | {longest}")
 }
 

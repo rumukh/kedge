@@ -14,8 +14,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows_sys::Win32::{
-    Foundation::{GlobalFree, HANDLE},
+    Foundation::{GlobalFree, HANDLE, HWND},
     System::{
         DataExchange::{
             CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable,
@@ -30,22 +31,47 @@ use windows_sys::Win32::{
             KeyboardAndMouse::GetFocus,
         },
         Shell::DragQueryFileW,
+        WindowsAndMessaging::IsWindow,
     },
 };
 
 use super::clipboard::{Content, Text};
 use crate::{html, images::Source};
 
+/// What Windows calls a window.
+#[derive(Clone, Copy)]
+pub struct Handle(isize);
+
+impl Handle {
+    pub fn of(window: &gpui_kit::Window) -> Self {
+        let handle = HasWindowHandle::window_handle(window).map(|handle| handle.as_raw());
+        Self(match handle {
+            Ok(RawWindowHandle::Win32(handle)) => handle.hwnd.get(),
+            _ => 0,
+        })
+    }
+
+    /// Nothing if the window was closed in the meantime.
+    fn get(self) -> HWND {
+        let window = self.0 as HWND;
+        if unsafe { IsWindow(window) } == 0 {
+            return ptr::null_mut();
+        }
+        window
+    }
+}
+
 /// Keeps the clipboard open, so nobody else can use it for as long.
 struct Clipboard;
 
 impl Clipboard {
-    /// Often some other program has it for a moment, for example one that keeps a history.
-    fn open() -> Option<Self> {
+    /// Often some other program has it for a moment, for example one that keeps a history. Windows
+    /// only keeps two of them apart if they say for which window it is.
+    fn open(window: Handle) -> Option<Self> {
         let start = Instant::now();
         let mut pause = Duration::from_millis(1);
         loop {
-            if unsafe { OpenClipboard(ptr::null_mut()) } != 0 {
+            if unsafe { OpenClipboard(window.get()) } != 0 {
                 return Some(Self);
             }
             if start.elapsed() > Duration::from_secs(1) {
@@ -149,8 +175,8 @@ fn ticket_format() -> u32 {
 }
 
 /// `None` if some other program doesn't let go of the clipboard.
-pub fn read_clipboard() -> Option<Content> {
-    let clipboard = Clipboard::open()?;
+pub fn read_clipboard(window: Handle) -> Option<Content> {
+    let clipboard = Clipboard::open(window)?;
     let files = clipboard.read_files();
     if !files.is_empty() {
         return Some(Content::Files(files));
@@ -187,8 +213,8 @@ pub fn read_clipboard() -> Option<Content> {
 }
 
 /// Returns false if some other program doesn't let go of the clipboard.
-pub fn write_clipboard(text: &str, ticket: &str) -> bool {
-    let Some(clipboard) = Clipboard::open() else {
+pub fn write_clipboard(text: &str, ticket: &str, window: Handle) -> bool {
+    let Some(clipboard) = Clipboard::open(window) else {
         return false;
     };
     unsafe { EmptyClipboard() };

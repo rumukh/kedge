@@ -444,13 +444,13 @@ fn copy_and_paste_keeps_chips() {
 struct Slow(Rc<RefCell<Vec<oneshot::Sender<Option<Content>>>>>);
 
 impl System for Slow {
-    fn read(&self) -> oneshot::Receiver<Option<Content>> {
+    fn read(&self, _: &Window) -> oneshot::Receiver<Option<Content>> {
         let (sender, receiver) = oneshot::channel();
         self.0.borrow_mut().push(sender);
         receiver
     }
 
-    fn write(&self, _: String, _: String) -> oneshot::Receiver<bool> {
+    fn write(&self, _: String, _: String, _: &Window) -> oneshot::Receiver<bool> {
         answered(false)
     }
 }

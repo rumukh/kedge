@@ -574,10 +574,10 @@ impl Render for Editor {
             .aria_placeholder(self.placeholder.clone())
             .when_some(text, |this, text| this.aria_value(text))
             .on_action(cx.listener(Self::run))
-            .on_action(cx.listener(|this, _: &Cut, _, cx| this.cut(cx)))
-            .on_action(cx.listener(|this, _: &Copy, _, cx| this.copy(cx)))
-            .on_action(cx.listener(|this, _: &Paste, _, cx| this.paste(false, cx)))
-            .on_action(cx.listener(|this, _: &PastePlain, _, cx| this.paste(true, cx)))
+            .on_action(cx.listener(|this, _: &Cut, window, cx| this.cut(window, cx)))
+            .on_action(cx.listener(|this, _: &Copy, window, cx| this.copy(window, cx)))
+            .on_action(cx.listener(|this, _: &Paste, window, cx| this.paste(false, window, cx)))
+            .on_action(cx.listener(|this, _: &PastePlain, window, cx| this.paste(true, window, cx)))
             .on_drag_move(cx.listener(|this, event, _, cx| this.files_moved(event, cx)))
             .on_file_drop_exit(cx.listener(|this, _, _, cx| {
                 this.dropping = None;

@@ -13,9 +13,9 @@ use std::{
 };
 
 use futures_channel::oneshot;
-use gpui_kit::{App, Context, FutureExt as _, Global};
+use gpui_kit::{App, Context, FutureExt as _, Global, Window};
 
-use super::Editor;
+use super::{Editor, windows::Handle};
 use crate::{
     document::Mark,
     field::Copied,
@@ -42,13 +42,13 @@ pub struct Text {
     pub ticket: Option<String>,
 }
 
-/// The clipboard of the system, or something else in tests.
+/// The clipboard of the system, or something else in tests. It wants to know who's asking.
 pub trait System: 'static {
     /// The answer is `None` if the clipboard can't be read.
-    fn read(&self) -> oneshot::Receiver<Option<Content>>;
+    fn read(&self, window: &Window) -> oneshot::Receiver<Option<Content>>;
 
     /// The answer says whether it worked.
-    fn write(&self, text: String, ticket: String) -> oneshot::Receiver<bool>;
+    fn write(&self, text: String, ticket: String, window: &Window) -> oneshot::Receiver<bool>;
 }
 
 /// All editors share it. Without it, they can't copy and paste.
@@ -76,7 +76,7 @@ impl Clipboard {
 pub struct Private(RefCell<Option<(String, String)>>);
 
 impl System for Private {
-    fn read(&self) -> oneshot::Receiver<Option<Content>> {
+    fn read(&self, _: &Window) -> oneshot::Receiver<Option<Content>> {
         let content = self.0.borrow().clone().map(|(plain, ticket)| {
             Content::Text(Text {
                 plain,
@@ -87,7 +87,7 @@ impl System for Private {
         answered(Some(content.unwrap_or_default()))
     }
 
-    fn write(&self, text: String, ticket: String) -> oneshot::Receiver<bool> {
+    fn write(&self, text: String, ticket: String, _: &Window) -> oneshot::Receiver<bool> {
         self.0.replace(Some((text, ticket)));
         answered(true)
     }
@@ -131,12 +131,14 @@ impl Windows {
 }
 
 impl System for Windows {
-    fn read(&self) -> oneshot::Receiver<Option<Content>> {
-        Self::run(super::windows::read_clipboard)
+    fn read(&self, window: &Window) -> oneshot::Receiver<Option<Content>> {
+        let window = Handle::of(window);
+        Self::run(move || super::windows::read_clipboard(window))
     }
 
-    fn write(&self, text: String, ticket: String) -> oneshot::Receiver<bool> {
-        Self::run(move || super::windows::write_clipboard(&text, &ticket))
+    fn write(&self, text: String, ticket: String, window: &Window) -> oneshot::Receiver<bool> {
+        let window = Handle::of(window);
+        Self::run(move || super::windows::write_clipboard(&text, &ticket, window))
     }
 }
 
@@ -148,7 +150,7 @@ const LONGEST: Duration = Duration::from_secs(10);
 const IN_USE: &str = "Another program is using the clipboard. Please try again.";
 
 impl Editor {
-    pub(super) fn copy(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn copy(&mut self, window: &Window, cx: &mut Context<Self>) {
         let document = self.field.document();
         if !document.has_selection() || !cx.has_global::<Clipboard>() {
             return;
@@ -161,7 +163,7 @@ impl Editor {
         clipboard.count += 1;
         let ticket = format!("{} {}", std::process::id(), clipboard.count);
         clipboard.last = Some((ticket.clone(), selected));
-        let done = clipboard.system.write(text, ticket);
+        let done = clipboard.system.write(text, ticket, window);
         cx.spawn(async move |this, cx| {
             if !done.await.unwrap_or(false) {
                 let _ = this.update(cx, |this, cx| {
@@ -173,22 +175,22 @@ impl Editor {
         .detach();
     }
 
-    pub(super) fn cut(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn cut(&mut self, window: &Window, cx: &mut Context<Self>) {
         if cx.has_global::<Clipboard>() {
-            self.copy(cx);
+            self.copy(window, cx);
             self.field.delete_selection();
             self.follow_up(cx);
         }
     }
 
-    pub(super) fn paste(&mut self, is_plain: bool, cx: &mut Context<Self>) {
+    pub(super) fn paste(&mut self, is_plain: bool, window: &Window, cx: &mut Context<Self>) {
         if !cx.has_global::<Clipboard>() {
             return;
         }
         self.end_composition(cx);
         let mark = self.field.start_paste();
         self.follow_up(cx);
-        let content = cx.global::<Clipboard>().system.read();
+        let content = cx.global::<Clipboard>().system.read(window);
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(PATIENCE).await;
             let _ = this.update(cx, |this, cx| {

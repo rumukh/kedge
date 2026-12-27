@@ -19,6 +19,8 @@ use kedge_editor::{
 use crate::desktop;
 
 const WIDTH: f32 = 760.;
+/// The editor takes a part of it at most. The pictures only show what's used.
+const WINDOW_HEIGHT: f32 = 1_000.;
 /// So that the pictures are also sharp on screens with small pixels.
 const SCALE: f32 = 2.;
 
@@ -123,9 +125,13 @@ fn picture() -> Image {
 
 fn scenes() -> Vec<Scene> {
     vec![
-        scene("light", TEXT),
+        Scene {
+            height: 470.,
+            ..scene("light", TEXT)
+        },
         Scene {
             mode: ThemeMode::Dark,
+            height: 470.,
             ..scene("dark", TEXT)
         },
         scene("chips", chips()),
@@ -153,6 +159,7 @@ fn scenes() -> Vec<Scene> {
                 "ctrl-shift-down",
                 "ctrl-shift-right",
             ],
+            height: 470.,
             ..scene("selection", TEXT)
         },
         Scene {
@@ -309,7 +316,7 @@ async fn prepare(
         });
         window.focus(&editor.focus_handle(cx), cx);
         // It only gets a size when it's shown, and that never happens.
-        window.resize(size(px(WIDTH * SCALE), px(scene.height.max(400.) * SCALE)));
+        window.resize(size(px(WIDTH * SCALE), px(WINDOW_HEIGHT * SCALE)));
         desktop::activate(window);
     });
     wait(cx).await;
