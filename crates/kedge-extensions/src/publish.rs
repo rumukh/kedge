@@ -625,9 +625,12 @@ fn keys_without_effect(manifest: &Manifest, live: &[Arc<Version>]) -> (Vec<Strin
         let ordered = keys::ordered(key);
         if keys::is_taken(key) {
             without.push(what.clone());
+            let why = match keys::types(key) {
+                true => "types a character on a Mac",
+                false => "does something else in Kedge's window",
+            };
             notes.push(format!(
-                "`{key}` does something else in Kedge's window, so {what} doesn't get it. Choose \
-                 another key."
+                "`{key}` {why}, so {what} doesn't get it. Choose another key."
             ));
         } else if let Some(other) = known.get(&ordered) {
             without.push(what.clone());

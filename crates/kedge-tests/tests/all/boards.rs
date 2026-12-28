@@ -158,10 +158,9 @@ async fn game(client: &mut Follower, rig: &Rig, talk: &Talk) -> String {
     let turn = client.ask(talk, &prompt("Make a game", &steps)).await;
     let (text, pictures) = contents(client, &turn).await.remove(0);
     // This computer doesn't have the app, and the agent hears that.
-    assert!(
-        pictures.is_empty() && text.contains("There are no pictures, because"),
-        "{text}"
-    );
+    let end =
+        "hides the panels.\n\nThere are no pictures, because Kedge's app isn't on this device.";
+    assert!(pictures.is_empty() && text.ends_with(end), "{text}");
     let uri = panel(talk, "game.main");
     client.open_panel(&uri).await;
     client.sees(&uri, "0 of 9").await;
