@@ -8,9 +8,10 @@ use std::{
 };
 
 use base64::{Engine, prelude::BASE64_STANDARD};
+#[cfg(feature = "view")]
 use gpui_kit::RenderImage;
 use image::{
-    DynamicImage, Frame, ImageDecoder, ImageFormat, ImageReader, imageops::FilterType,
+    DynamicImage, ImageDecoder, ImageFormat, ImageReader, imageops::FilterType,
     metadata::Orientation,
 };
 
@@ -28,7 +29,10 @@ pub struct Picture {
     /// How large it is if there's enough space.
     pub width: f32,
     pub height: f32,
+    #[cfg(feature = "view")]
     pub image: Arc<RenderImage>,
+    /// How many bytes its pixels need.
+    memory: usize,
     /// What it was made from.
     source: u64,
 }
@@ -76,11 +80,7 @@ impl Pictures {
 
     /// How many bytes their pixels need.
     pub fn memory(&self) -> usize {
-        let sizes = self.known.values().map(|picture| {
-            let pixels = picture.image.size(0);
-            (pixels.width.0.max(0) as usize) * (pixels.height.0.max(0) as usize) * 4
-        });
-        sizes.sum()
+        self.known.values().map(|picture| picture.memory).sum()
     }
 }
 
@@ -115,18 +115,25 @@ impl Picture {
             let (width, height) = (dense.0.ceil() as u32, dense.1.ceil() as u32);
             decoded = decoded.resize_exact(width, height, FilterType::Triangle);
         }
-        let mut pixels = decoded.into_rgba8();
-        // GPUI wants blue first.
-        for pixel in pixels.pixels_mut() {
-            pixel.0.swap(0, 2);
-        }
+        let pixels = decoded.into_rgba8();
         Ok(Self {
             width,
             height,
-            image: Arc::new(RenderImage::new(vec![Frame::new(pixels)])),
+            memory: pixels.len(),
+            #[cfg(feature = "view")]
+            image: for_gpui(pixels),
             source,
         })
     }
+}
+
+#[cfg(feature = "view")]
+fn for_gpui(mut pixels: image::RgbaImage) -> Arc<RenderImage> {
+    // GPUI wants blue first.
+    for pixel in pixels.pixels_mut() {
+        pixel.0.swap(0, 2);
+    }
+    Arc::new(RenderImage::new(vec![image::Frame::new(pixels)]))
 }
 
 #[cfg(test)]
@@ -142,9 +149,11 @@ mod tests {
         BASE64_STANDARD.encode(content.into_inner())
     }
 
-    fn size(picture: &Picture) -> (f32, f32, i32) {
-        let pixels = picture.image.size(0);
-        (picture.width, picture.height, pixels.width.0)
+    /// How large it is, and how many pixels there are from left to right.
+    fn size(picture: &Picture) -> (f32, f32, u32) {
+        let pixels = picture.memory as f32 / 4.0;
+        let dense = (pixels * picture.width / picture.height).sqrt();
+        (picture.width, picture.height, dense.round() as u32)
     }
 
     #[test]

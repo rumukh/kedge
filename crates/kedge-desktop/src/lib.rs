@@ -6,9 +6,13 @@
 //!
 //! Everything that decides something is plain Rust that needs no window. The window itself is in
 //! [`view`]. It's made for Windows, and only a preview on Linux and macOS.
+//!
+//! The Android app uses the rest of this without the feature `view`.
 
+#[cfg(feature = "view")]
 pub mod change;
 pub mod devices;
+#[cfg(feature = "view")]
 pub mod finder;
 pub mod folder;
 pub mod host;
@@ -17,13 +21,17 @@ pub mod link;
 pub mod memory;
 pub mod message;
 pub mod note;
+#[cfg(feature = "view")]
 pub mod program;
 pub mod sessions;
 pub mod settings;
+#[cfg(feature = "view")]
 pub mod single;
 pub mod store;
 pub mod theme;
+#[cfg(feature = "view")]
 pub mod update;
+#[cfg(feature = "view")]
 pub mod view;
 pub mod words;
 pub mod work;

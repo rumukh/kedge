@@ -10,7 +10,8 @@ use bytes::Bytes;
 use kedge_core::{blob::BlobId, id::PromptId};
 use serde::{Deserialize, Deserializer, Serialize, de::IgnoredAny};
 
-use crate::text::CHIP;
+/// Stands for a chip in the text of the editor. Nothing else in there has it.
+pub const CHIP: char = '\u{fffc}';
 
 /// What the user has written, from beginning to end.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]

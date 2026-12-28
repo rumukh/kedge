@@ -11,9 +11,8 @@ use kedge_link::{
     },
 };
 use kedge_transcript::drawings::{Painter, Painters};
-use serde::{Deserialize, Serialize};
 
-use crate::{door::Door, keys::Keyed, reader::Update};
+use crate::{door::Door, keys::Keyed, names::PanelName, reader::Update};
 
 pub struct Extensions {
     pub door: Door,
@@ -35,13 +34,6 @@ pub enum News {
     WentBack(String),
     /// This one is new, or it's a new version, and it needs a secret.
     NeedsSecret(String),
-}
-
-/// A panel, by the name of its extension and its own.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct PanelName {
-    pub extension: String,
-    pub panel: String,
 }
 
 impl EventEmitter<News> for Extensions {}

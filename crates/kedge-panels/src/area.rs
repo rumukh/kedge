@@ -19,14 +19,16 @@ use gpui_kit::{
 };
 use kedge_link::extensions::{self as link, Listed};
 use kedge_transcript::{link::Target, view::icon::Icon};
-use serde::{Deserialize, Serialize};
 
 use crate::{
-    extensions::{Extensions, News, PanelName},
+    extensions::{Extensions, News},
     look::Look as _,
+    names::PanelName,
     panel::{self, Panel},
     reader::Update,
 };
+
+pub use crate::names::{Tabs, Written};
 
 /// So many panels stay as they are, so that going back to a session takes no time.
 const KEPT: usize = 24;
@@ -43,23 +45,6 @@ actions!(panels, [Leave]);
 
 pub fn init(cx: &mut App) {
     cx.bind_keys([KeyBinding::new("escape", Leave, Some(CONTEXT))]);
-}
-
-/// What was open when the user left.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct Tabs {
-    pub open: Vec<PanelName>,
-    pub current: Option<PanelName>,
-}
-
-/// What the user has written into a field, as long as nobody else has it.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Written {
-    /// The panel in its session, see [`link::Panel`].
-    pub channel: Uri,
-    pub field: String,
-    pub text: String,
 }
 
 pub enum Event {

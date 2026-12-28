@@ -2,7 +2,8 @@
 //! chips for files, sessions, images and long texts.
 //!
 //! `Editor` is a GPUI view. What doesn't need a window is plain Rust. On Linux and macOS, it's only a
-//! preview: there's no formatted text from the clipboard, for example.
+//! preview: there's no formatted text from the clipboard, for example. Without the feature `view`, there
+//! are only [prompts](Prompt) and [drafts](Draft), for programs that have an editor of their own.
 //!
 //! # How the app uses it
 //!
@@ -33,28 +34,48 @@
 //! way around that, see `drop_files`. For files that are dropped next to its text, the app has to do
 //! the same if not `Editor::is_dropping`, and can then give them to `Editor::add_files`.
 
+#[cfg(feature = "view")]
 mod boundaries;
+#[cfg(feature = "view")]
 mod clean;
+#[cfg(feature = "view")]
 mod code;
 mod content;
+#[cfg(feature = "view")]
 mod desk;
+#[cfg(feature = "view")]
 mod device;
+#[cfg(feature = "view")]
 mod document;
+#[cfg(feature = "view")]
 mod field;
+#[cfg(feature = "view")]
 mod fragment;
+#[cfg(feature = "view")]
 mod history;
+#[cfg(feature = "view")]
 mod html;
+#[cfg(feature = "view")]
 mod images;
+#[cfg(feature = "view")]
 mod layout;
+#[cfg(feature = "view")]
 mod lists;
+#[cfg(feature = "view")]
 mod markdown;
+#[cfg(feature = "view")]
 mod suggest;
-#[cfg(test)]
+#[cfg(all(test, feature = "view"))]
 mod testing;
+#[cfg(feature = "view")]
 mod text;
+#[cfg(feature = "view")]
 mod view;
 
 pub use content::{Draft, File, Image, Outgoing, Part, Prompt, Session};
+#[cfg(feature = "view")]
 pub use field::Event;
+#[cfg(feature = "view")]
 pub use suggest::{Choice, Query, Suggestion, Trigger};
+#[cfg(feature = "view")]
 pub use view::{Editor, init, init_for_tests};

@@ -23,7 +23,7 @@ use ahp_types::{
 use bytes::Bytes;
 use kedge_core::{blob::BlobId, id::PromptId};
 use kedge_editor::{Draft, Image};
-use kedge_panels::area::{Tabs, Written};
+use kedge_panels::names::{Tabs, Written};
 use kedge_transcript::document::Position;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tokio::sync::{oneshot, watch};

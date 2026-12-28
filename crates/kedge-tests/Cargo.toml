@@ -44,7 +44,7 @@ async-trait.workspace = true
 futures-util.workspace = true
 kedge-cli.workspace = true
 kedge-core.workspace = true
-kedge-desktop.workspace = true
+kedge-desktop = { workspace = true, features = ["view"] }
 kedge-extensions.workspace = true
 kedge-host.workspace = true
 kedge-instructions.workspace = true
@@ -99,10 +99,10 @@ ahp-types.workspace = true
 base64.workspace = true
 flate2.workspace = true
 gpui-kit = { workspace = true, features = ["test-support"] }
-kedge-editor.workspace = true
+kedge-editor = { workspace = true, features = ["view"] }
 kedge-package.workspace = true
-kedge-panels.workspace = true
-kedge-transcript.workspace = true
+kedge-panels = { workspace = true, features = ["view"] }
+kedge-transcript = { workspace = true, features = ["view"] }
 portable-pty.workspace = true
 rusqlite.workspace = true
 sha2.workspace = true

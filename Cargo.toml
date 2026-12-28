@@ -20,13 +20,15 @@ build = ["run", "--quiet", "--package", "kedge-package", "--", "version"]
 [workspace.lints.rust]
 unsafe_code = "deny"
 
+# Whoever wants to draw with GPUI has to ask for the feature `view` of those crates that have one. The
+# Android app uses the rest of them.
 [workspace.dependencies]
 kedge-cli = { path = "crates/kedge-cli" }
 kedge-contain = { path = "crates/kedge-contain" }
 kedge-core = { path = "crates/kedge-core" }
-kedge-desktop = { path = "crates/kedge-desktop" }
+kedge-desktop = { path = "crates/kedge-desktop", default-features = false }
 kedge-easel = { path = "crates/kedge-easel" }
-kedge-editor = { path = "crates/kedge-editor" }
+kedge-editor = { path = "crates/kedge-editor", default-features = false }
 kedge-extension-messages = { path = "crates/kedge-extension-messages" }
 kedge-extensions = { path = "crates/kedge-extensions" }
 kedge-highlight = { path = "crates/kedge-highlight" }
@@ -36,12 +38,12 @@ kedge-instructions = { path = "crates/kedge-instructions" }
 kedge-link = { path = "crates/kedge-link" }
 kedge-models = { path = "crates/kedge-models" }
 kedge-package = { path = "crates/kedge-package" }
-kedge-panels = { path = "crates/kedge-panels" }
+kedge-panels = { path = "crates/kedge-panels", default-features = false }
 kedge-store = { path = "crates/kedge-store" }
 kedge-supervisor = { path = "crates/kedge-supervisor" }
 kedge-text = { path = "crates/kedge-text" }
 kedge-tools = { path = "crates/kedge-tools" }
-kedge-transcript = { path = "crates/kedge-transcript" }
+kedge-transcript = { path = "crates/kedge-transcript", default-features = false }
 
 ahp = "1.1"
 ahp-types = "1.1"
