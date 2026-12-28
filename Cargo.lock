@@ -4548,6 +4548,7 @@ dependencies = [
  "kedge-supervisor",
  "kedge-tools",
  "kedge-transcript",
+ "libc",
  "portable-pty",
  "raw-window-handle",
  "rusqlite",

@@ -21,10 +21,10 @@ use tokio::sync::mpsc::unbounded_channel;
 
 use crate::{
     desktop,
-    driver::{Driver, Part, play as play_with},
+    driver::{Driver, Part, Times, play as play_with},
     extensions::{CHARTS, rows, until_panel},
     rig::Rig,
-    speed::{Load, Times, host, print_head, sum_up, type_during, type_during_reply},
+    speed::{Load, host, print_head, sum_up, type_during, type_during_reply},
     tests::start,
     windows,
 };

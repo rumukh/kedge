@@ -643,6 +643,26 @@ Measured with release builds on a 60 Hz display.
 | Idle memory of UI, host and extension process | ≤ 250 MB, with Copilot runtime and GPU memory reported separately |
 | Accepted prompts lost or run twice | 0 in 10,000 runs with injected failures |
 
+## Hours of work
+
+Kedge has to be as good after hours as it was at the start. A test checks that every week, for almost five hours on each of the three systems. If you don't want to wait for it, start the workflow `endurance` on GitHub. See `kedge-tests/tests/desktop/endurance.rs`.
+
+- **Everything happens at once,** on two devices with a bad network in between. One has a supervisor, like the PC of a user, and on the other one, the host is alone. There are long conversations, large outputs, pictures, questions, stops, prompts that wait, failures of the model, extensions that break and are rolled back, sessions of Copilot that grow while they're imported, `kedge` in a terminal, and somebody who uses the window without a break. Only the model is scripted.
+- **It goes in rounds.** Each has the same work in another order. Then nobody does anything for a minute and a half, and the test looks at what every process needs, how long people wait, and what's on the disk. Sessions are deleted after two rounds, so all rounds should end with the same numbers.
+- **It fails if something grows.** The first 40% of the rounds don't count, because everything needs to warm up. After that, a trend has to be certain, large enough to matter, and more than a single step. And at the end, the app, its host and an extension may still need no more than the 250 MB from above. The summary of a run has a table with all numbers.
+- **It also fails if something is lost or done twice,** if a process ends that should stay, if a process or a temporary file is left behind, if there's an error in one of the logs, or if a session looks different after a restart.
+- **The test itself is tested, too:** it can make the hosts lose memory, handles, threads, processes, files or time on purpose, and has to find each of them. It did so after 75 minutes, and each time, only the lines about that were red.
+
+The first complete runs, after the warm-up and at the end:
+
+| | Linux | Windows | macOS |
+|---|---|---|---|
+| Time and prompts | 4 h 42 min, 8,502 | 4 h 43 min, 8,175 | 3 h 51 min, 6,431 |
+| Memory of the app, its host and an extension | 169 → 175 MB | 131 → 134 MB | 107 → 107 MB |
+| Open a session in the window | 34 → 32 ms | 24 → 24 ms | 29 → 34 ms |
+| Send a prompt | 1.4 → 1.3 ms | 3.7 → 3.8 ms | 3.2 → 4.2 ms |
+| The host's use of a processor at rest | 0.3 → 0.2% | 0.3 → 0.3% | 0.5 → 0.5% |
+
 ## Not in v1
 
 Other model providers, other import sources, OS sandbox, direct connections without a private network, MCP, sub-agents, mobile app, worktree management and signed installers.

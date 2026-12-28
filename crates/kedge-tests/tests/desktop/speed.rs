@@ -13,7 +13,7 @@
 //! does, so the load is printed, too.
 
 use std::{
-    cell::{Cell, RefCell},
+    cell::Cell,
     collections::VecDeque,
     env, fs,
     path::Path,
@@ -24,7 +24,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-use gpui_kit::Keystroke;
 use kedge_desktop::{
     host::News,
     sessions::By,
@@ -45,7 +44,7 @@ use tokio::{
 use crate::{
     copilot::{Copilot, Log},
     desktop,
-    driver::{Driver, Part, play},
+    driver::{Driver, Part, Times, play},
     pair::{Line, Weather, introduce, only_way_to},
     rig::{HOST, Rig},
     tests::is_called,
@@ -295,17 +294,6 @@ pub fn play_measure() {
     });
 }
 
-pub type Times = Rc<RefCell<Vec<Duration>>>;
-
-fn press_and_wait(app: &mut Driver, keys: &'static str, times: &Times) {
-    let times = times.clone();
-    app.window(|window, cx| {
-        let start = Instant::now();
-        window.dispatch_keystroke(Keystroke::parse(keys).unwrap(), cx);
-        after_paint(window, move || times.borrow_mut().push(start.elapsed()));
-    });
-}
-
 /// Opens one session after the other. Each comes from the host's disk.
 async fn opening(app: &mut Driver) {
     let (frames, chats) = (Times::default(), Times::default());
@@ -325,7 +313,7 @@ async fn opening(app: &mut Driver) {
     let open = async |app: &mut Driver, keys: &'static str| {
         let count = chats.borrow().len();
         start.set(Instant::now());
-        press_and_wait(app, keys, &frames);
+        app.time(keys, &frames);
         while chats.borrow().len() == count {
             assert!(start.get().elapsed() < Duration::from_secs(60), "no chat");
             app.wait(Duration::from_millis(2)).await;
@@ -362,7 +350,7 @@ async fn switching(app: &mut Driver) {
             } else {
                 "ctrl-pagedown"
             };
-            press_and_wait(app, keys, &times);
+            app.time(keys, &times);
             app.wait(Duration::from_millis(80)).await;
         }
     }
@@ -373,7 +361,7 @@ async fn switching(app: &mut Driver) {
     app.press("enter");
     app.wait(Duration::from_secs(1)).await;
     for _ in 0..60 {
-        press_and_wait(app, "ctrl-tab", &times);
+        app.time("ctrl-tab", &times);
         app.wait(Duration::from_millis(80)).await;
     }
     sum_up("switching between 800 MB and another one", times.take());

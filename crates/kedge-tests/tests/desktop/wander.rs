@@ -8,7 +8,7 @@
 //! never quite the same, because the hosts take different times.
 
 use std::{
-    env, fs,
+    fs,
     path::{Path, PathBuf},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -33,13 +33,16 @@ use kedge_link::{
     remote::known::Known,
 };
 use kedge_panels::PanelName;
-use kedge_tests::script::{Failure, Step, call, prompt, say};
+use kedge_tests::{
+    dice::Dice,
+    script::{Failure, Step, call, prompt, say},
+};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::{
     devices::{in_the_background, make_session, pair_of, start_server},
-    driver::{Driver, Part, SCALE, pictures},
+    driver::{Driver, Part, SCALE, number, pictures},
     extensions,
     pair::{Pair, Weather, introduce},
     rig::{Rig, Talk, message, text},
@@ -80,32 +83,6 @@ const PANELS: &[(&str, &str)] = &[
     ("gallery", "lists"),
     ("gallery", "drawings"),
 ];
-
-/// Random numbers that can come again.
-struct Dice(u64);
-
-impl Dice {
-    fn number(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        let mut it = self.0;
-        it = (it ^ (it >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        it = (it ^ (it >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        it ^ (it >> 31)
-    }
-
-    /// Below this.
-    fn roll(&mut self, sides: usize) -> usize {
-        (self.number() % sides as u64) as usize
-    }
-
-    fn pick<'a, T>(&mut self, all: &'a [T]) -> &'a T {
-        &all[self.roll(all.len())]
-    }
-}
-
-fn number(name: &str) -> Option<u64> {
-    env::var(name).ok()?.parse().ok()
-}
 
 /// After so many seconds at most, the hosts and the network are there again, and everything has to
 /// work.

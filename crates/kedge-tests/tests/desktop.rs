@@ -31,6 +31,8 @@ mod desktop;
 mod devices;
 #[path = "desktop/driver.rs"]
 mod driver;
+#[path = "desktop/endurance.rs"]
+mod endurance;
 #[path = "desktop/extensions.rs"]
 mod extensions;
 #[cfg(windows)]

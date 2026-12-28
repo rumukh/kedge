@@ -22,14 +22,16 @@ use kedge_link::{
         PublishExtension, PublishResult, RunCommand,
     },
 };
-use kedge_tests::script::{calls as step, prompt};
+use kedge_tests::{
+    dice::Dice,
+    script::{calls as step, prompt},
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::{
     extensions::{click, panel, start},
-    kills::Dice,
     rig::{Rig, Talk, calls, is_complete},
 };
 

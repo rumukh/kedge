@@ -50,7 +50,7 @@ pub struct Step {
     pub crash: bool,
     /// Say what the last tool has returned.
     pub repeat_result: bool,
-    /// How long the conversation is by the server's count. Zero means a thousand.
+    /// How long the conversation is by the server's count. Zero means a thousand, or see [`COUNTS`].
     pub tokens: u64,
 }
 
@@ -105,6 +105,9 @@ pub const LATE: &str = "late-models";
 /// there has to ask again at once.
 pub const SHORT_CACHE: &str = "short-cache";
 
+/// With this one, the model says how long a conversation really is.
+pub const COUNTS: &str = "model-counts";
+
 const START: &str = "```script\n";
 const END: &str = "\n```";
 
@@ -158,6 +161,15 @@ impl ScriptedModel {
             request.title == title && request.step == step
         });
         same.count() as u32
+    }
+
+    /// Roughly how many tokens a real model would count.
+    fn count(&self, history: &[Arc<Message>]) -> u64 {
+        if !self.log.with_file_name(COUNTS).exists() {
+            return 1_000;
+        }
+        let bytes: usize = history.iter().map(|message| text_of(message).len()).sum();
+        1_000 + bytes as u64 / 4
     }
 }
 
@@ -241,6 +253,9 @@ impl ModelProvider for ScriptedModel {
         if current.repeat_result {
             current.say = last_result(&request.history);
         }
+        if current.tokens == 0 {
+            current.tokens = self.count(&request.history);
+        }
         let fails = current.error.clone().unwrap_or(Failure::Connection);
         let breaks_off = current.fail > 0 && self.requests(&title, step) <= current.fail;
         if current.error.is_some() && (current.fail == 0 || breaks_off) {
@@ -255,7 +270,8 @@ impl ModelProvider for ScriptedModel {
             *count += 1;
             *count
         };
-        Ok(write(request.model, current, number, breaks_off))
+        let name = format!("call-{number}-{step}");
+        Ok(write(request.model, current, &name, breaks_off))
     }
 }
 
@@ -268,9 +284,9 @@ fn error(kind: ModelErrorKind, message: impl Into<String>) -> ModelError {
 }
 
 /// The reply, piece by piece. If it `breaks_off`, only the first half comes.
-fn write(model: String, step: Step, number: u64, breaks_off: bool) -> ReplyStream {
+fn write(model: String, step: Step, name: &str, breaks_off: bool) -> ReplyStream {
     let calls = step.calls.iter().zip(0..).map(|(call, index)| ToolCall {
-        id: format!("call-{number}-{index}"),
+        id: format!("{name}-{index}"),
         name: call.tool.clone(),
         arguments: call.arguments.to_string(),
     });
@@ -308,18 +324,14 @@ fn write(model: String, step: Step, number: u64, breaks_off: bool) -> ReplyStrea
             false => StopReason::ToolCalls,
         };
         parts.extend(calls.into_iter().map(AssistantPart::ToolCall));
-        let input = match step.tokens {
-            0 => 1_000,
-            tokens => tokens,
-        };
         end.push(Ok(ReplyEvent::Finished(Box::new(AssistantMessage {
             model,
             parts,
             native: None,
             stop,
             usage: Some(Usage {
-                input,
-                cache_read: input - 100,
+                input: step.tokens,
+                cache_read: step.tokens - 100,
                 output: 10,
                 cost: Some(Cost {
                     nanos: 20_000_000,
@@ -356,8 +368,13 @@ fn split(text: &str, pieces: usize) -> Vec<String> {
 fn find_script(history: &[Arc<Message>]) -> (String, Result<Vec<Step>, String>, usize) {
     let is_prompt = |message: &&Arc<Message>| matches!(&***message, Message::User(user) if user.author == Author::User);
     let before = history.iter().rev().take_while(|it| !is_prompt(it));
-    let replies = before.filter(|it| matches!(&***it, Message::Assistant(_)));
-    let step = replies.count();
+    let replies = before.filter_map(|it| match &**it {
+        Message::Assistant(reply) => Some(reply),
+        _ => None,
+    });
+    // A summary may have taken the place of some replies, so counting them isn't enough.
+    let last = replies.clone().next().and_then(step_of);
+    let step = last.map_or_else(|| replies.count(), |last| last + 1);
     let at = history.iter().rposition(|message| is_prompt(&message));
     let Some(at) = at else {
         return (String::new(), Ok(Vec::new()), step);
@@ -375,6 +392,15 @@ fn find_script(history: &[Arc<Message>]) -> (String, Result<Vec<Step>, String>, 
         },
     };
     (title, script, step)
+}
+
+/// Which step this was, if there were calls in it.
+fn step_of(reply: &AssistantMessage) -> Option<usize> {
+    let call = reply.parts.iter().find_map(|part| match part {
+        AssistantPart::ToolCall(call) => Some(call),
+        _ => None,
+    })?;
+    call.id.split('-').nth(2)?.parse().ok()
 }
 
 fn text_of(message: &Message) -> String {

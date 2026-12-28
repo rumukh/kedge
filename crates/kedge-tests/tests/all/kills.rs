@@ -32,6 +32,7 @@ use kedge_link::{
 use kedge_supervisor::{start::host_program, state::Version};
 use kedge_tests::{
     Flavour,
+    dice::Dice,
     script::{Failure, Step, calls, prompt},
 };
 use serde_json::{Value, json};
@@ -44,27 +45,6 @@ use crate::{
 
 const SESSIONS: usize = 3;
 const SCRIPTS: usize = 5;
-
-/// SplitMix64, so that a run can be repeated as far as that's possible with real processes.
-pub struct Dice(pub u64);
-
-impl Dice {
-    fn next(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        let mut value = self.0;
-        value = (value ^ (value >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        value = (value ^ (value >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        value ^ (value >> 31)
-    }
-
-    pub fn below(&mut self, limit: u64) -> u64 {
-        self.next() % limit
-    }
-
-    pub fn percent(&mut self, chance: u64) -> bool {
-        self.below(100) < chance
-    }
-}
 
 /// What a script wants from an agent.
 struct Task {

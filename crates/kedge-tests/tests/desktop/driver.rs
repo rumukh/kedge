@@ -1,7 +1,7 @@
 //! Hands and eyes for the desktop app.
 
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     env,
     ffi::OsStr,
     panic,
@@ -139,13 +139,12 @@ impl Part {
         assert!(end.success(), "a part of the test has failed: {end}");
     }
 
-    #[cfg(not(target_os = "macos"))]
+    /// The number of its process.
     pub fn id(&self) -> u32 {
         self.0.id()
     }
 
     /// Whether it has gone well, once it has come to its end.
-    #[cfg(not(target_os = "macos"))]
     pub fn end(&mut self) -> Option<bool> {
         let end = self.0.try_wait().unwrap();
         end.map(|end| end.success())
@@ -237,12 +236,20 @@ fn play_with(
     assert!(may_end.get(), "the app has ended before its part was over");
 }
 
+/// A number from the environment.
+pub fn number(name: &str) -> Option<u64> {
+    env::var(name).ok()?.parse().ok()
+}
+
 /// With `KEDGE_TEST_TRACE`, a test says what it's doing.
 pub fn trace(what: &str) {
     if env::var_os("KEDGE_TEST_TRACE").is_some() {
         eprintln!("- {what}");
     }
 }
+
+/// How long it took from a key until the window had painted.
+pub type Times = Rc<RefCell<Vec<Duration>>>;
 
 /// The first call for which the agent waits.
 fn question(pane: &Pane, cx: &App) -> Option<String> {
@@ -510,6 +517,17 @@ impl Driver {
                 window.key_down(keys, true, cx);
             }
             window.key_up(keys, cx);
+        });
+    }
+
+    /// Presses a key and notes when the window has painted what comes of it.
+    pub fn time(&mut self, keys: &'static str, times: &Times) {
+        let times = times.clone();
+        let keys = Keystroke::parse(keys).expect("a key");
+        self.window(|window, cx| {
+            let start = Instant::now();
+            window.dispatch_keystroke(keys, cx);
+            app::after_paint(window, move || times.borrow_mut().push(start.elapsed()));
         });
     }
 

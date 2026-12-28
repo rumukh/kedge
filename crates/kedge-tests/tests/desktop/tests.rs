@@ -34,7 +34,7 @@ use crate::{
     boards,
     copilot::Copilot,
     driver::{Driver, Part as Process, Test, play as play_with},
-    extensions, pictures,
+    endurance, extensions, pictures,
     rig::{Rig, calls},
 };
 #[cfg(windows)]
@@ -268,6 +268,7 @@ pub const ON_REQUEST: &[Test] = &[
     // On macOS, the window would be on the screen, and nobody can say who sees it.
     #[cfg(not(target_os = "macos"))]
     ("wander", wander::wander),
+    ("endurance", endurance::endurance),
     // For whoever wants to see their own sessions of Copilot in Kedge. `KEDGE_TEST_COPILOT` is
     // Copilot's folder. The pictures in `KEDGE_PICTURES` are as private as the sessions.
     ("look_at_copilot", || {
@@ -378,6 +379,7 @@ pub fn play(part: &str) {
         "on_screen" => screen::play(),
         #[cfg(not(target_os = "macos"))]
         "wander" => play_with(wander::walk),
+        "endurance" => play_with(endurance::person::live),
         "look" => play_with(look_at_copilot),
         "live/before" => play_with(live_before),
         "live/after" => play_with(live_after),
@@ -1012,7 +1014,7 @@ async fn ask_to_delete(app: &mut Driver) {
     app.picture("delete");
 }
 
-async fn delete(app: &mut Driver) {
+pub async fn delete(app: &mut Driver) {
     ask_to_delete(app).await;
     app.press("tab");
     app.press("enter");
