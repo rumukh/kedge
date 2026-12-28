@@ -12,11 +12,12 @@ use std::{
 };
 
 use ahp_types::state::{ChatState, ToolCallState, TurnState};
+#[cfg(not(target_os = "macos"))]
+use gpui_kit::px;
 use gpui_kit::{
     AnyWindowHandle, App, AsyncApp, ElementId, Entity, ExternalPaths, FileDropEvent,
     Focusable as _, Pixels, PlatformInput, Point, Window,
     component::WindowExt as _,
-    px,
     test::{TestEventExt as _, TestQueryExt as _, TestWindowExt as _},
 };
 use kedge_desktop::{
