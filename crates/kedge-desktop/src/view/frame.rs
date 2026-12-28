@@ -310,21 +310,7 @@ impl Frame {
         {
             return;
         }
-        let host = hosts.get(&key.host);
-        let (link, is_allowed) = (host.link.clone(), host.can_change());
-        let session = key.session.clone();
-        // The list doesn't wait for the host. Otherwise, what's on the screen would look new for a
-        // moment.
         self.hosts.update(cx, |hosts, cx| hosts.mark_read(&key, cx));
-        if !is_allowed {
-            return;
-        }
-        let mark = async move {
-            if let Err(problem) = link.mark_read(&session, true).await {
-                tracing::warn!("can't mark a session as read: {problem}");
-            }
-        };
-        cx.background_spawn(mark).detach();
     }
 
     /// The user may have worked in another program in the meantime.
