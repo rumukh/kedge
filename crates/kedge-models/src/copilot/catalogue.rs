@@ -223,14 +223,18 @@ impl Candidate {
             Api::Messages if !self.has_hour => Some(5),
             _ => api.cache_minutes(),
         };
+        let has_cache_options = has_cache_options(&self.info.id);
         Ok(Model {
             endpoint: Endpoint::new(api, &endpoint.base_url, headers, secrets)?,
             adaptive_thinking: adaptive_thinking.is_some_and(|support| support != "unsupported"),
             can_change_effort: can_change_effort(&self.info.id, adaptive_thinking),
-            has_cache_options: has_cache_options(&self.info.id),
+            has_cache_options,
             default_effort: self.default_effort,
             info: ModelInfo {
                 cache_minutes,
+                // That's what our requests ask for. It's a promise from the moment something is
+                // written. Reading it only prolongs it by the half an hour from above.
+                cache_minutes_from_start: has_cache_options.then_some(12 * 60),
                 // Reading costs a fortieth of writing. More often than once an hour, it wouldn't
                 // pay off any more.
                 cache_renews: api == Api::Messages && self.has_hour,

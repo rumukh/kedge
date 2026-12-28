@@ -151,6 +151,9 @@ async fn models_that_cannot_be_called_are_left_out() {
     // Haiku 4.5 has no price for an hour, and nobody knows it for Gemini.
     let minutes = models[1..].iter().map(|model| model.info.cache_minutes);
     assert_eq!(minutes.collect::<Vec<_>>(), [Some(5), Some(30), None]);
+    let promised = models[1..].iter();
+    let promised = promised.map(|model| model.info.cache_minutes_from_start);
+    assert_eq!(promised.collect::<Vec<_>>(), [None, Some(720), None]);
     assert!(models[1..].iter().all(|model| !model.info.cache_renews));
     let steps = models[1..].iter().map(|model| model.info.price_step);
     let gpt = PriceStep {
