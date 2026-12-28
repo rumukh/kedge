@@ -11,7 +11,7 @@ use kedge_core::{
     message::{
         AssistantMessage, AssistantPart, Author, Part, StopReason, ToolCall, Usage, UserMessage,
     },
-    model::{ModelRequest, ReplyEvent},
+    model::{ModelError, ModelErrorKind, ModelRequest, ReplyEvent},
     time::Timestamp,
     tool::{CallCheck, ToolOutcome, ToolSpec},
 };
@@ -378,6 +378,32 @@ fn a_session_can_move_to_another_folder() {
     session.handle(NOW, Input::Release).unwrap();
     let output = session.handle(NOW, prompt(2, "again")).unwrap();
     assert_eq!(the_request(&output).1.history.len(), 4, "the model knows");
+}
+
+#[test]
+fn only_going_on_with_a_turn_takes_its_end_back() {
+    let folder = temporary_folder();
+    let store = open(folder.path());
+    let mut session = create(&store, 1);
+    let ended = || {
+        let head = store.read(session_id(1)).unwrap().heads(None, 1).unwrap();
+        head[0].ended.clone().map(|ended| ended.end)
+    };
+    let output = session.handle(NOW, prompt(1, "go")).unwrap();
+    let (request, _) = the_request(&output);
+    let error = ModelError {
+        kind: ModelErrorKind::SignInNeeded,
+        message: "Sign in first.".into(),
+        retry_after: None,
+    };
+    let failed = Input::ReplyFailed { request, error };
+    session.handle(NOW, failed).unwrap();
+    // A fresh stretch starts, although no turn is running.
+    session.move_to(NOW, "/other".into(), setup()).unwrap();
+    assert!(matches!(ended(), Some(TurnEnd::Failed(_))));
+    let turn = prompt_id(1);
+    session.handle(NOW, Input::Resume { turn }).unwrap();
+    assert_eq!(ended(), None);
 }
 
 #[test]

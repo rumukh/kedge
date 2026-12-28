@@ -529,11 +529,15 @@ fn note_turn(
         })?),
         _ => None,
     };
+    // Nothing else starts it again. If the session moves, a fresh stretch comes after the end.
+    let goes_on = matches!(record, Record::TurnResumed { .. });
     db.prepare_cached(
-        "UPDATE turns SET last = :last, usage = :usage, ended = :ended WHERE number = :number",
+        "UPDATE turns SET last = :last, usage = :usage,
+             ended = iif(:goes_on, NULL, ifnull(:ended, ended)) WHERE number = :number",
     )?
     .execute(named_params! {
         ":last": seq,
+        ":goes_on": goes_on,
         ":usage": json(&turn.usage)?,
         ":ended": ended,
         ":number": turn.number,
