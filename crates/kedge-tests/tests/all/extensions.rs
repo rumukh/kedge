@@ -370,6 +370,7 @@ async fn a_bad_version_goes_back_on_its_own_and_its_author_hears_why() {
         channel: link::EXTENSIONS.into(),
         extension: "counter".into(),
         change: ExtensionChange::Undo,
+        seen: Some(3),
     };
     let undone: ChangedTo = client
         .ask_host(link::CHANGE_EXTENSION, &undo)
@@ -380,6 +381,14 @@ async fn a_bad_version_goes_back_on_its_own_and_its_author_hears_why() {
     // Whoever repeats this after a lost connection doesn't undo it twice.
     let again: Result<ChangedTo, _> = client.ask_host(link::CHANGE_EXTENSION, &undo).await;
     assert_eq!(again.unwrap().version, Some(1));
+    // Somebody else who still sees version 3 doesn't undo another one.
+    let late = ChangeExtension {
+        id: Uuid::now_v7(),
+        ..undo
+    };
+    let late: Result<ChangedTo, _> = client.ask_host(link::CHANGE_EXTENSION, &late).await;
+    let late = late.unwrap_err().to_string();
+    assert!(late.contains("By now, version 1 of counter"), "{late}");
 }
 
 /// What the user is asked, and everything else that it says.
@@ -946,6 +955,7 @@ async fn whatever_is_wrong_with_extensions_kedge_starts_and_works() {
         channel: link::EXTENSIONS.into(),
         extension: "counter".into(),
         change: ExtensionChange::TurnOn,
+        seen: None,
     };
     let on = client.ask_host::<ChangedTo>(link::CHANGE_EXTENSION, on);
     on.await.unwrap();

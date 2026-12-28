@@ -57,10 +57,22 @@ pub fn is_ours(channel: &str) -> bool {
 pub struct Reader {
     /// What each panel showed last, as long as anybody has it. So not everything has to be made
     /// again.
-    sheets: HashMap<Uri, Weak<Sheet>>,
+    sheets: HashMap<Uri, Last>,
+    connections: u64,
+}
+
+struct Last {
+    sheet: Weak<Sheet>,
+    /// The number of the connection that it came with.
+    connection: u64,
 }
 
 impl Reader {
+    /// There's a connection, for the first time or again.
+    pub fn connected(&mut self) {
+        self.connections += 1;
+    }
+
     /// The whole state of a channel, for whoever has subscribed to it.
     pub fn state(&mut self, channel: &str, state: Value) -> Option<Update> {
         if channel == EXTENSIONS {
@@ -68,12 +80,11 @@ impl Reader {
             let state = state.map_err(|error| tracing::warn!("strange extensions: {error}"));
             return Some(Update::Extensions(state.ok()?));
         }
-        let shown = self.panel(channel, read_panel(&state)?);
-        Some(Update::Panel {
-            channel: channel.to_owned(),
-            shown,
-            is_start: true,
-        })
+        let state = read_panel(&state)?;
+        self.sheets
+            .entry(channel.to_owned())
+            .and_modify(|last| last.connection = 0);
+        Some(self.panel(channel, state))
     }
 
     pub fn action(&mut self, channel: &str, action: &StateAction) -> Option<Update> {
@@ -81,17 +92,14 @@ impl Reader {
             let changed = ExtensionsState::from_action(action).map(Update::Extensions);
             return changed.or_else(|| Suggested::from_action(action).map(Update::Suggested));
         }
-        let shown = self.panel(channel, panel_from_action(action)?);
-        Some(Update::Panel {
-            channel: channel.to_owned(),
-            shown,
-            is_start: false,
-        })
+        Some(self.panel(channel, panel_from_action(action)?))
     }
 
-    fn panel(&mut self, channel: &str, state: PanelState) -> Arc<Shown> {
-        self.sheets.retain(|_, sheet| sheet.strong_count() > 0);
-        let old = self.sheets.get(channel).and_then(Weak::upgrade);
+    fn panel(&mut self, channel: &str, state: PanelState) -> Update {
+        self.sheets.retain(|_, last| last.sheet.strong_count() > 0);
+        let last = self.sheets.get(channel);
+        let is_start = last.is_none_or(|last| last.connection != self.connections);
+        let old = last.and_then(|last| last.sheet.upgrade());
         let mut problem = state.problem;
         let part = state.tree.map(|tree| Part::read(tree.get()));
         let sheet = match part {
@@ -103,15 +111,23 @@ impl Reader {
             None => None,
         };
         if let Some(sheet) = &sheet {
-            let sheet = Arc::downgrade(sheet);
-            self.sheets.insert(channel.to_owned(), sheet);
+            let last = Last {
+                sheet: Arc::downgrade(sheet),
+                connection: self.connections,
+            };
+            self.sheets.insert(channel.to_owned(), last);
         }
-        Arc::new(Shown {
+        let shown = Shown {
             title: state.title,
             version: state.version,
             sheet,
             problem,
-        })
+        };
+        Update::Panel {
+            channel: channel.to_owned(),
+            shown: Arc::new(shown),
+            is_start,
+        }
     }
 }
 
@@ -156,7 +172,31 @@ mod tests {
 
         // Nobody keeps what nobody shows.
         drop((first, next));
-        assert_eq!(reader.sheets[PANEL].strong_count(), 0);
+        assert_eq!(reader.sheets[PANEL].sheet.strong_count(), 0);
+    }
+
+    /// Whichever way the host tells what has happened in the meantime.
+    #[test]
+    fn a_new_connection_is_a_new_start() {
+        let mut reader = Reader::default();
+        reader.connected();
+        let row = || state(r#"{ "kind": "text", "value": "One" }"#);
+        let mut all = Vec::new();
+        let mut take = |update: Option<Update>| match update {
+            Some(Update::Panel {
+                shown, is_start, ..
+            }) => {
+                all.push(shown);
+                is_start
+            }
+            other => panic!("{other:?}"),
+        };
+        assert!(take(reader.state(PANEL, json!(row()))));
+        assert!(!take(reader.action(PANEL, &panel_changed(&row()))));
+        assert!(take(reader.state(PANEL, json!(row()))));
+        reader.connected();
+        assert!(take(reader.action(PANEL, &panel_changed(&row()))));
+        assert!(!take(reader.action(PANEL, &panel_changed(&row()))));
     }
 
     #[test]

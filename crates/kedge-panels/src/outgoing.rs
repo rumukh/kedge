@@ -71,6 +71,40 @@ impl Outgoing {
         }
     }
 
+    /// Nobody knows whether this has arrived, so it goes out again before everything else. Only for
+    /// what can happen twice, such as another text in a field.
+    pub fn again(&mut self, event: Event) {
+        let next = self.waiting.front().map(|next| &next.event);
+        // A newer text is on its way already.
+        let is_old = matches!((&event, next), (
+            Event::Change { id, .. },
+            Some(Event::Change { id: next, .. }),
+        ) if id == next);
+        if !is_old {
+            self.waiting.push_front(event.into());
+        }
+    }
+
+    /// The extension couldn't take the last text of this field. If a newer one is next, that's all
+    /// right. If not, a click that comes after it would work with something else than the user sees,
+    /// so nothing comes of it. `None` in the first case, and otherwise whether there was a click.
+    pub fn was_refused(&mut self, field: &str) -> Option<bool> {
+        let is_change = |sending: &Sending| matches!(sending.event, Event::Change { .. });
+        let is_newer =
+            |next: &Sending| matches!(&next.event, Event::Change { id, .. } if id == field);
+        if self.waiting.front().is_some_and(is_newer) {
+            return None;
+        }
+        let before = self.waiting.len();
+        self.waiting.retain(is_change);
+        Some(self.waiting.len() < before)
+    }
+
+    /// Whether something hasn't even gone out yet.
+    pub fn has_waiting(&self) -> bool {
+        !self.waiting.is_empty()
+    }
+
     /// The extension is done with it, or it never will be.
     pub fn arrived(&mut self, number: u64) -> Option<Event> {
         self.is_slow(number);
@@ -157,6 +191,55 @@ mod tests {
             outgoing.arrived(number);
         }
         assert_eq!(all, events);
+    }
+
+    #[test]
+    fn a_change_that_got_lost_goes_out_again_unless_there_is_a_newer_one() {
+        let mut outgoing = Outgoing::default();
+        outgoing.add(change("draft", "milk").into());
+        let (number, event) = next(&mut outgoing).unwrap();
+        outgoing.add(click("add").into());
+        outgoing.arrived(number);
+        outgoing.again(event.clone());
+        assert_eq!(next(&mut outgoing), Some((2, event.clone())));
+        assert_eq!(next(&mut outgoing), None);
+
+        let mut outgoing = Outgoing::default();
+        outgoing.add(event.clone().into());
+        let (number, event) = next(&mut outgoing).unwrap();
+        outgoing.add(change("draft", "milk and").into());
+        outgoing.arrived(number);
+        outgoing.again(event);
+        assert_eq!(next(&mut outgoing), Some((2, change("draft", "milk and"))));
+    }
+
+    #[test]
+    fn nothing_is_done_with_a_text_that_was_refused() {
+        let mut outgoing = Outgoing::default();
+        outgoing.add(change("draft", "m").into());
+        let (number, _) = next(&mut outgoing).unwrap();
+        let after = [
+            change("draft", "milk"),
+            click("add"),
+            change("other", "x"),
+            click("go"),
+        ];
+        for event in after {
+            outgoing.add(event.into());
+        }
+        outgoing.arrived(number);
+        // Maybe the extension takes the whole word.
+        assert_eq!(outgoing.was_refused("draft"), None);
+        let (number, event) = next(&mut outgoing).unwrap();
+        assert_eq!(event, change("draft", "milk"));
+        outgoing.arrived(number);
+        assert_eq!(outgoing.was_refused("draft"), Some(true));
+        // It still has to know the rest that the user sees.
+        let (number, event) = next(&mut outgoing).unwrap();
+        assert_eq!(event, change("other", "x"));
+        outgoing.arrived(number);
+        assert_eq!(outgoing.was_refused("other"), Some(false));
+        assert!(outgoing.is_empty());
     }
 
     #[test]

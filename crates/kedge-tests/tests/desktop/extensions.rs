@@ -51,6 +51,7 @@ export default extension({
 pub fn a_panel_comes_and_works() {
     let rig = Rig::with_extensions();
     rig.file("todo.ts", TODO);
+    rig.file("counter.ts", COUNTER);
     rig.start_host();
     Process::start(&rig, "extensions/panel").finish();
 }
@@ -353,6 +354,27 @@ async fn panel(app: &mut Driver) {
     })
     .await;
     app.picture("3-two");
+
+    // From the field to the panel, and from there to the prompt.
+    app.press("escape");
+    until_in_panel(app).await;
+    app.press("escape");
+    app.until_editor().await;
+    app.write(&prompt("Count", &[publish("counter.ts"), say("Done.")]));
+    app.press("enter");
+    until_panel(app, Some("0 so far")).await;
+    app.until_turns(2).await;
+    app.click_label("One more");
+    until_panel(app, Some("1 so far")).await;
+    app.picture("4-another-one");
+    // Whoever goes to another panel stays among them with the keys.
+    app.press("f9");
+    until_in_panel(app).await;
+    app.click_label("Todo");
+    until_panel(app, Some("2 open")).await;
+    app.wait(Duration::from_millis(200)).await;
+    until_in_panel(app).await;
+    app.picture("5-the-first-one");
 }
 
 async fn until_note(app: &mut Driver) {
@@ -408,7 +430,7 @@ async fn commands(app: &mut Driver) {
     app.until_it("more coffee", |frame, cx| says(frame, cx, "5 cups"))
         .await;
 
-    app.press("ctrl-shift-b");
+    app.hold("ctrl-shift-b");
     app.until_it("a cup by key", |frame, cx| says(frame, cx, "6 cups"))
         .await;
 
@@ -425,6 +447,8 @@ async fn commands(app: &mut Driver) {
     app.press("escape");
     app.until_editor().await;
     assert!(app.is_there("panel-menu"));
+    app.until_it("only one cup by key", |frame, cx| says(frame, cx, "6 cups"))
+        .await;
 
     // From the list, with a question.
     app.press("f1");

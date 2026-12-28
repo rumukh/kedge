@@ -190,8 +190,8 @@ export class Drawing {
   #rows(part, scope, draw) {
     if (!Array.isArray(part.items)) fail(`The items of "${part.id}" have to be an array.`);
     const items = new Map();
-    const select = part.onSelect && ((key) => items.has(key) && part.onSelect(items.get(key)));
-    const id = this.#register(part, scope, { select });
+    const select = part.onSelect && ((key) => part.onSelect(items.get(key)));
+    const id = this.#register(part, scope, { select, has: (key) => items.has(key) });
     const all = part.items.length;
     const wanted = this.#wanted?.(id) ?? Array.from({ length: all }, (_, index) => index);
     const rows = [];

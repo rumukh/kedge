@@ -6,6 +6,7 @@
 
 use ahp_types::common::Uri;
 use gpui_kit::{
+    base::TestSupportExt as _,
     component::{
         ActiveTheme as _, Sizable as _,
         button::{Button, ButtonVariants as _},
@@ -246,7 +247,11 @@ impl Area {
         };
         panel.update(cx, Panel::follow);
         self.kept.insert(0, panel);
-        self.kept.truncate(KEPT);
+        let mut count = 0;
+        self.kept.retain(|panel| {
+            count += 1;
+            count <= KEPT || panel.read(cx).is_needed(cx)
+        });
     }
 
     fn make(&self, channel: Uri, name: &PanelName, cx: &mut Context<Self>) -> Entity<Panel> {
@@ -300,6 +305,14 @@ impl Area {
         window.focus(&focus, cx);
     }
 
+    /// Whoever was working in one panel goes on in the next one, and not in the prompt.
+    fn pass_focus_on(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.has_focus(window, cx) {
+            // It's only there once it has been drawn.
+            cx.defer_in(window, |this, window, cx| this.focus(window, cx));
+        }
+    }
+
     pub fn has_focus(&self, window: &Window, cx: &App) -> bool {
         self.focus.contains_focused(window, cx)
     }
@@ -332,6 +345,7 @@ impl Area {
             .child(
                 div()
                     .id("tabs")
+                    .role(accesskit::Role::TabList)
                     .min_w_0()
                     .h_full()
                     .flex()
@@ -351,7 +365,7 @@ impl Area {
         title: SharedString,
         is_current: bool,
         cx: &mut Context<Self>,
-    ) -> Stateful<Div> {
+    ) -> impl IntoElement + use<> {
         let theme = cx.theme();
         let (color, line) = match is_current {
             true => (theme.foreground, theme.primary),
@@ -359,15 +373,17 @@ impl Area {
         };
         let choose = {
             let name = name.clone();
-            cx.listener(move |this, _, _, cx| {
+            cx.listener(move |this, _, window, cx| {
                 this.tabs.current = Some(name.clone());
                 this.tabs_changed(cx);
+                this.pass_focus_on(window, cx);
             })
         };
         let group = SharedString::from(format!("tab-{index}"));
-        let close = cx.listener(move |this, _, _, cx| {
+        let close = cx.listener(move |this, _, window, cx| {
             cx.stop_propagation();
             this.close(&name, cx);
+            this.pass_focus_on(window, cx);
         });
         let close = Button::new(("close-tab", index))
             .ghost()
@@ -386,6 +402,10 @@ impl Area {
             .child(close);
         div()
             .id(("tab", index))
+            .test_support()
+            .role(accesskit::Role::Tab)
+            .aria_label(title.clone())
+            .aria_selected(is_current)
             .group(group)
             .flex_none()
             .h_full()

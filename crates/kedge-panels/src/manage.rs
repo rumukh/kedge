@@ -31,6 +31,7 @@ use kedge_link::{
 use kedge_transcript::{
     parts::{Entry, Sheet},
     safe,
+    sentence::quote,
     view::{
         Transcript,
         icon::Icon,
@@ -41,6 +42,9 @@ use serde::{Serialize, de::DeserializeOwned};
 use uuid::Uuid;
 
 use crate::{extensions::Extensions, look::Look as _};
+
+#[cfg(test)]
+mod tests;
 
 /// So many versions are there at first.
 const FEW: usize = 5;
@@ -75,6 +79,8 @@ struct About {
 
 struct Secret {
     name: String,
+    /// The only one that gets it. For another one, the user has to enter it again.
+    server: String,
     field: Entity<InputState>,
     _heard: Subscription,
 }
@@ -82,8 +88,8 @@ struct Secret {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum What {
     Code(u32),
-    /// What this version has changed in the code of the one before.
-    Changes(u32),
+    /// What this version has changed in the code of another one, which is the first.
+    Changes(u32, u32),
     Log,
 }
 
@@ -183,12 +189,19 @@ impl Manage {
         let needs = listed
             .iter()
             .flat_map(|listed| &listed.manifest.needs.secrets);
-        let needs: Vec<String> = needs.map(|need| need.name.clone()).collect();
-        about.secrets.retain(|secret| needs.contains(&secret.name));
-        for name in needs {
-            if about.secrets.iter().any(|secret| secret.name == name) {
+        let needs = needs.map(|need| (need.name.clone(), need.server.clone()));
+        let needs: Vec<(String, String)> = needs.collect();
+        let is_it = |secret: &Secret, (name, server): &(String, String)| {
+            secret.name == *name && secret.server == *server
+        };
+        about
+            .secrets
+            .retain(|secret| needs.iter().any(|need| is_it(secret, need)));
+        for need in needs {
+            if about.secrets.iter().any(|secret| is_it(secret, &need)) {
                 continue;
             }
+            let (name, server) = need;
             let field = cx.new(|cx| InputState::new(window, cx).masked(true));
             let heard = {
                 let name = name.clone();
@@ -200,6 +213,7 @@ impl Manage {
             };
             about.secrets.push(Secret {
                 name,
+                server,
                 field,
                 _heard: heard,
             });
@@ -269,10 +283,12 @@ impl Manage {
         cx.notify();
     }
 
+    /// `seen` is the version that counts on the page, if that matters.
     fn change(
         &mut self,
         extension: &str,
         change: ExtensionChange,
+        seen: Option<u32>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -281,6 +297,7 @@ impl Manage {
             channel: EXTENSIONS.into(),
             extension: extension.to_owned(),
             change,
+            seen,
         };
         self.send::<ChangedTo>(CHANGE_EXTENSION, &params, |_, _, _| {}, window, cx);
     }
@@ -301,7 +318,7 @@ impl Manage {
                 .ok_variant(ButtonVariant::Danger)
                 .on_ok(move |_, window, cx| {
                     let _ = this.update(cx, |this, cx| {
-                        this.change(&extension, ExtensionChange::Remove, window, cx);
+                        this.change(&extension, ExtensionChange::Remove, None, window, cx);
                     });
                     true
                 })
@@ -320,6 +337,11 @@ impl Manage {
         let Some(name) = self.name().map(str::to_owned) else {
             return;
         };
+        let mut secrets = self.about.iter().flat_map(|about| &about.secrets);
+        let Some(known) = secrets.find(|known| known.name == secret) else {
+            return;
+        };
+        let (server, field) = (known.server.clone(), known.field.clone());
         if value.as_ref().is_some_and(|value| value.trim().is_empty()) {
             self.problem = Some(format!("Enter {secret} first.").into());
             return cx.notify();
@@ -329,13 +351,16 @@ impl Manage {
             channel: EXTENSIONS.into(),
             extension: name,
             secret: secret.to_owned(),
-            value: value.map(|value| value.trim().to_owned()),
+            server: Some(server),
+            value: value.as_ref().map(|value| value.trim().to_owned()),
         };
-        let secret = secret.to_owned();
-        let then = move |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
-            if let Some(field) = this.field_of(&secret) {
-                field.update(cx, |field, cx| field.set_value("", window, cx));
-            }
+        let then = move |_: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
+            field.update(cx, |field, cx| {
+                // In the meantime, the user may have entered another one.
+                if value.is_none_or(|value| *field.value() == *value) {
+                    field.set_value("", window, cx);
+                }
+            });
         };
         self.send::<serde::de::IgnoredAny>(SET_SECRET, &params, then, window, cx);
     }
@@ -372,8 +397,8 @@ impl Manage {
                     })
                 })
             }
-            What::Changes(version) => {
-                let (before, after) = (code(version.saturating_sub(1)), code(version));
+            What::Changes(before, after) => {
+                let (before, after) = (code(before), code(after));
                 Box::pin(async move {
                     Ok(Part::Diff {
                         before: before.await?.source,
@@ -545,7 +570,7 @@ impl Manage {
                     true => ExtensionChange::TurnOn,
                     false => ExtensionChange::TurnOff,
                 };
-                this.change(&name, change, window, cx);
+                this.change(&name, change, None, window, cx);
             }))
     }
 
@@ -668,8 +693,9 @@ impl Manage {
             )
             .child(self.switch(listed, cx));
         let why = listed.setback.as_ref().map(|setback| {
-            let why = setback.why.trim().lines().take(6).collect::<Vec<_>>();
-            quiet(safe::text(&why.join("\n")).into_owned(), cx).pl(cx.space(1.5))
+            let why = setback.why.trim().lines().take(6);
+            let why: Vec<String> = why.map(|line| quote(&safe::line(line))).collect();
+            quiet(format!("\"{}\"", why.join("\n")), cx).pl(cx.space(1.5))
         });
         let troubles = troubles(listed).into_iter();
         let troubles: Vec<Div> = troubles.map(|trouble| warning(trouble, cx)).collect();
@@ -858,8 +884,8 @@ impl Manage {
                 .xsmall()
                 .label(label)
         };
-        let changes = (number > 1).then(|| {
-            let what = What::Changes(number);
+        let changes = version.follows.map(|before| {
+            let what = What::Changes(before, number);
             let is_shown = about.reading.as_ref().is_some_and(|it| it.what == what);
             button("changes", "Changes")
                 .when(is_shown, |button| button.selected(true))
@@ -874,11 +900,12 @@ impl Manage {
             true => ("Undo", ExtensionChange::Undo),
             false => ("Use this one", ExtensionChange::Version(number)),
         };
+        let seen = listed.version;
         let takes = (!is_current || has_older).then(|| {
             button("use", label)
                 .disabled(self.is_busy)
                 .on_click(cx.listener(move |this, _, window, cx| {
-                    this.change(&name, change, window, cx);
+                    this.change(&name, change, Some(seen), window, cx);
                 }))
         });
         let head = format!("{}, {}", ago(version.created), author(&version.author));
@@ -896,7 +923,7 @@ impl Manage {
             let why = why.lines().next().unwrap_or_default();
             let text = match is_above {
                 true => "It didn't work.".to_owned(),
-                false => format!("It didn't work: {}", safe::line(why)),
+                false => format!("It didn't work: {}", quoted(&safe::line(why))),
             };
             warning(text, cx)
         });
@@ -941,6 +968,7 @@ impl Render for Manage {
             _ => self.all(cx),
         };
         let problem = self.problem.clone().map(|problem| {
+            let problem = safe::text(&problem).into_owned();
             div()
                 .py(cx.space(0.5))
                 .text_size(cx.small())
@@ -956,26 +984,5 @@ impl Render for Manage {
             .on_action(|_: &Enter, _, _| {})
             .children(problem)
             .child(page)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use kedge_link::extensions::{Manifest, PanelSpec, Theme, ToolSpec};
-
-    use super::describe_additions;
-
-    #[test]
-    fn what_an_extension_adds_is_one_sentence() {
-        let mut manifest = Manifest::default();
-        assert_eq!(describe_additions(&manifest), None);
-        manifest.panels = vec![PanelSpec::default()];
-        assert_eq!(describe_additions(&manifest).unwrap(), "It adds a panel.");
-        manifest.tools = vec![ToolSpec::default(); 2];
-        manifest.themes = vec![Theme::default()];
-        assert_eq!(
-            describe_additions(&manifest).unwrap(),
-            "It adds 2 tools, a panel and a theme."
-        );
     }
 }

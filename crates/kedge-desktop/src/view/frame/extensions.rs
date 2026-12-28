@@ -1,7 +1,10 @@
 //! What extensions add to the window. Everything about them is in `kedge-panels`, and this is only
 //! where it meets the rest of the window.
 
-use std::{path::Path, time::Duration};
+use std::{
+    path::Path,
+    time::{Duration, Instant},
+};
 
 use gpui_kit::{
     App, AppContext as _, Context, CursorStyle, Div, Entity, InteractiveElement as _, IntoElement,
@@ -15,7 +18,7 @@ use gpui_kit::{
 };
 use kedge_core::id::PromptId;
 use kedge_panels::{
-    Area, Extensions, News, PanelName,
+    Area, Extensions, Held, News, PanelName,
     area::{self, Event},
     commands::{Order, WhenOver},
     door::Door,
@@ -68,6 +71,8 @@ pub struct Extending {
     known: Entity<Extensions>,
     area: Entity<Area>,
     has_crashed: bool,
+    /// Whoever holds a key wants what it does only once.
+    key: Held<Pressed>,
     /// Removes the note about new colours after a while.
     pub(super) colours: Task<()>,
 }
@@ -104,6 +109,7 @@ impl Extending {
             known,
             area,
             has_crashed: false,
+            key: Held::default(),
             colours: Task::ready(()),
         }
     }
@@ -185,8 +191,11 @@ impl Frame {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let key = &mut self.extending.key;
+        let is_pressed = key.is_pressed(pressed.clone(), Instant::now());
         let known = self.extending.known.read(cx);
         match keys::find(known, pressed, cx) {
+            Some(_) if !is_pressed => {}
             Some(Keyed::Command(extension, command)) => {
                 let (extension, command) = (extension.to_owned(), command.to_owned());
                 self.run_command(&extension, &command, window, cx);
@@ -198,6 +207,10 @@ impl Frame {
             // The extension isn't there any more, so it's a key like any other.
             None => cx.propagate(),
         }
+    }
+
+    pub(super) fn released(&mut self) {
+        self.extending.key.release();
     }
 
     /// For the session on the screen.

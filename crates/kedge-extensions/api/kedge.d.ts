@@ -342,7 +342,7 @@ declare module "kedge" {
     id: string;
     label: string;
     value: Choice;
-    /** Or an object with a label for each. */
+    /** 200 at most. Or an object with a label for each. */
     choices: readonly Choice[] | Readonly<Record<Choice, string>>;
     disabled?: boolean;
     onChange: (value: Choice) => void | Promise<void>;
@@ -359,6 +359,7 @@ declare module "kedge" {
     placeholder?: string;
     multiline?: boolean;
     disabled?: boolean;
+    /** Keep the text in a state here, and it's still there when the user starts the app again. */
     onChange?: (value: string) => void | Promise<void>;
     /**
      * The user has pressed Enter, or Ctrl+Enter if it's `multiline`. If `onChange` doesn't know the

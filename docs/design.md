@@ -301,6 +301,7 @@ This protects against mistakes and bad code. It doesn't contain a malicious agen
 `kedge-panels` connects the desktop app with the extensions of its host. `kedge-transcript` draws what they describe, in panels as well as in the conversation.
 
 - **Panels** are next to the conversation. The same ones stay open for all sessions, and each session has its own content in them. If an agent makes one that somebody has asked for, it opens. Only the visible one is kept up to date.
+- **What the user does in a panel** arrives in this order, also if the host restarts in between or the user looks at something else by then. A text that an extension refuses stays in its field. What came after it doesn't happen, and the panel says so.
 - **What a tool has for the user** is below its call, for example a chart. An agent can call the same tool a hundred times in a turn, so only the newest one is open without a click.
 - **Blocks of code** that an extension can draw stay code until they're complete and the drawing is there. The code is one click away, and copying gives what the model has written.
 - **Commands** run from the prompt as `/todo.add Buy milk`, with a key, or from the list of all commands. A panel can have a key, too, which shows and hides it. Kedge's own keys and those that type a character can't be taken. An author who wants one of them hears that at once, or the agent would tell the user about a key that does something else.

@@ -10,6 +10,9 @@ use gpui_kit::{
 use kedge_link::extensions::parts::Choice;
 use kedge_transcript::safe;
 
+/// Of a label, in characters. More wouldn't fit on any screen.
+const LONGEST: usize = 200;
+
 pub struct Menu {
     /// The choice that it belongs to.
     pub id: String,
@@ -42,7 +45,8 @@ impl Menu {
                 .into_iter()
                 .fold(menu, |menu, (choice, is_current)| {
                     let chosen = chosen.clone();
-                    let item = PopupMenuItem::new(safe::line(&choice.label))
+                    let label: String = safe::line(&choice.label).chars().take(LONGEST).collect();
+                    let item = PopupMenuItem::new(label)
                         .checked(is_current)
                         .on_click(move |_, window, cx| chosen(&choice.value, window, cx));
                     menu.item(item)

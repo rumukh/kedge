@@ -202,6 +202,9 @@ function testPanel(name) {
     if (part.disabled) throw new Error(`"${id}" is disabled, so the user can't touch it.`);
     if (event === "change") typed.set(id, value);
     const isIgnored = event === "change" && part.kind === "input";
+    if (event === "select" && part.has && !part.has(value)) {
+      throw new Error(`"${id}" has no row with the key ${stringify(value)}.`);
+    }
     if (!part[event] && !isIgnored) {
       throw new Error(`"${id}" is a ${part.kind}, and nothing happens on "${event}".`);
     }

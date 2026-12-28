@@ -527,8 +527,14 @@ const tasks = {
       const [[name, { id, value, key }]] = Object.entries(event);
       const act = (name) => {
         const part = shown?.handlers.get(id);
-        // Whoever sends this may have an older panel, or no window at all.
-        const isFine = part && !part.disabled && (!part.fits || part.fits(value));
+        // Whoever sends this may have an older panel. A text that nobody needs any more is one
+        // thing, but nobody may believe that a click has done something if it hasn't.
+        const isThere = part && (name !== "select" || !part.has || part.has(key));
+        if (!isThere) {
+          if (name === "change" && typeof value === "string") return undefined;
+          throw new Error("That isn't there any more, so nothing has happened.");
+        }
+        const isFine = !part.disabled && (!part.fits || part.fits(value));
         if (isFine) return part[name]?.(value ?? key);
       };
       if (!shown || name !== "submit" || !isNews(shown, id, value)) {

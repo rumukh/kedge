@@ -8,7 +8,7 @@ use std::{
     ops::Range,
     rc::Rc,
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use ahp_types::common::Uri;
@@ -47,6 +47,7 @@ use crate::{
     ask::ask,
     door::Door,
     field::{Field, Heard},
+    held::Held,
     look::Look as _,
     menu::Menu,
     outgoing::{Outgoing, Sending},
@@ -86,6 +87,9 @@ pub struct Panel {
     door: Door,
     /// As long as somebody looks at it, the extension keeps it up to date.
     following: Option<Task<()>>,
+    /// Nobody looks at it any more, but the extension doesn't have everything yet that the user has
+    /// done here. It can only take that while the panel is open.
+    is_leaving: bool,
     shown: Arc<Shown>,
     sheet: Option<Arc<Sheet>>,
     rows: Entity<Transcript>,
@@ -102,10 +106,18 @@ pub struct Panel {
     pace: Pace,
     /// Why the host doesn't say anything about it.
     trouble: Option<SharedString>,
-    /// Why the last thing that the user wanted didn't work.
-    failed: Option<SharedString>,
+    failed: Option<Failed>,
+    /// The field in which the user has pressed Enter.
+    enter: Held<String>,
     is_late: bool,
     _heard: [Subscription; 2],
+}
+
+/// Why the last thing that the user wanted didn't work.
+struct Failed {
+    why: SharedString,
+    /// They have done more after that, and nothing has come of it.
+    had_more: bool,
 }
 
 /// Somebody who scrolls gets the rows at once. If that isn't the reason, more and more time passes
@@ -149,12 +161,13 @@ impl Panel {
             }),
             cx.subscribe(&rows, |this, _, _: &Scrolled, cx| this.look_for_rows(cx)),
         ];
-        cx.on_release(|this, _| this.leave()).detach();
+        cx.on_release(|this, _| this.unsubscribe()).detach();
         Self {
             channel,
             extension: extension.to_owned(),
             door,
             following: None,
+            is_leaving: false,
             shown: Arc::default(),
             sheet: None,
             rows,
@@ -168,6 +181,7 @@ impl Panel {
             pace: Pace::default(),
             trouble: None,
             failed: None,
+            enter: Held::default(),
             is_late: false,
             _heard: heard,
         }
@@ -196,7 +210,7 @@ impl Panel {
 
     /// Why the last thing that the user wanted didn't work.
     pub fn failed(&self) -> Option<&str> {
-        self.failed.as_deref()
+        Some(&self.failed.as_ref()?.why)
     }
 
     pub fn extension(&self) -> &str {
@@ -206,6 +220,15 @@ impl Panel {
     /// Whether the user has done something here that has no answer yet.
     pub fn is_waiting(&self) -> bool {
         !self.outgoing.is_empty()
+    }
+
+    /// Whether the user would lose something without it.
+    pub fn is_needed(&self, cx: &App) -> bool {
+        let has_text = |(id, field): (&String, &Field)| {
+            let listens = matches!(self.control(id), Some(Part::Input { listens: true, .. }));
+            field.given.is_only_here(&field.text(cx), listens)
+        };
+        self.is_waiting() || self.fields.iter().any(has_text)
     }
 
     pub fn shown(&self) -> &Shown {
@@ -219,6 +242,7 @@ impl Panel {
 
     /// Somebody looks at it from now on.
     pub fn follow(&mut self, cx: &mut Context<Self>) {
+        self.is_leaving = false;
         if self.following.is_some() {
             return;
         }
@@ -241,6 +265,17 @@ impl Panel {
 
     /// Nobody looks at it any more. It stays as it is until somebody comes back.
     pub fn leave(&mut self) {
+        self.is_leaving = true;
+        self.close_if_done();
+    }
+
+    fn close_if_done(&mut self) {
+        if self.is_leaving && !self.outgoing.has_waiting() {
+            self.unsubscribe();
+        }
+    }
+
+    fn unsubscribe(&mut self) {
         if self.following.take().is_some() {
             self.door.unsubscribe(&self.channel);
         }
@@ -320,15 +355,19 @@ impl Panel {
         (rows != self.wanted).then_some(rows)
     }
 
+    /// Only once everything has gone out that the user has done before. Otherwise, a click could reach
+    /// a row that isn't there any more.
     fn look_for_rows(&mut self, cx: &mut Context<Self>) {
-        if self.asking.is_some() || self.missing_rows(cx).is_none() {
+        let is_busy = self.asking.is_some() || self.outgoing.has_waiting();
+        if is_busy || self.missing_rows(cx).is_none() {
             return;
         }
         let pause = self.pace.pause(self.rows.read(cx).moves());
         self.asking = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(pause).await;
             let asked = this.update(cx, |this, cx| {
-                let rows = this.missing_rows(cx)?;
+                let rows = this.missing_rows(cx);
+                let rows = rows.filter(|_| !this.outgoing.has_waiting())?;
                 this.wanted.clone_from(&rows);
                 let request = ShowRows {
                     channel: this.channel.clone(),
@@ -353,6 +392,7 @@ impl Panel {
             });
         }));
     }
+
     // --- What the user does
 
     pub fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -365,11 +405,33 @@ impl Panel {
         if self.failed.take().is_some() {
             cx.notify();
         }
+        if !matches!(sending.event, Did::Change { .. } | Did::Refresh) {
+            self.tell_refused_texts(cx);
+        }
         self.outgoing.add(sending);
         self.send(window, cx);
     }
 
+    /// Whatever the user does now is about what they see. So the extension has to know that, although
+    /// it couldn't take it before.
+    fn tell_refused_texts(&mut self, cx: &App) {
+        let refused = self.fields.iter().filter(|(id, field)| {
+            let is_known = field.given.is_refused && self.outgoing.is_settled(id);
+            is_known && self.control(id).is_some()
+        });
+        let refused = refused.map(|(id, field)| (id.clone(), field.text(cx)));
+        for (id, text) in refused.collect::<BTreeMap<_, _>>() {
+            let value = Changed::Text(text);
+            self.outgoing.add(Did::Change { id, value }.into());
+        }
+    }
+
     fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.following.is_none() && self.outgoing.has_waiting() {
+            // Somebody has said yes to something after they had left.
+            self.follow(cx);
+            self.is_leaving = true;
+        }
         while let Some((number, sending)) = self.outgoing.next() {
             let request = PanelEvent {
                 id: Uuid::new_v4(),
@@ -396,6 +458,8 @@ impl Panel {
             })
             .detach();
         }
+        self.close_if_done();
+        self.look_for_rows(cx);
     }
 
     fn is_slow(&mut self, number: u64, event: Did, window: &mut Window, cx: &mut Context<Self>) {
@@ -428,19 +492,40 @@ impl Panel {
             self.slow_changed(&event, cx);
         }
         match answer {
-            Ok(()) => {
-                if let Did::Submit { id, value } = &event {
-                    self.submitted(id, value, window, cx);
-                }
+            Ok(()) => match &event {
+                Did::Submit { id, value } => self.submitted(id, value, window, cx),
+                Did::Change { id, .. } => self.was_refused(id, false),
+                _ => {}
+            },
+            // The host was restarted. The extension can hear the same text twice.
+            Err(Failure::Unclear) if matches!(event, Did::Change { .. }) => {
+                self.outgoing.again(event);
             }
             Err(problem) => match confirmation(&problem) {
                 Some(confirmation) => self.ask(event, confirmation, window, cx),
-                None => self.failed = Some(problem.to_string().into()),
+                None => {
+                    let had_more = match &event {
+                        Did::Change { id, .. } => {
+                            self.was_refused(id, true);
+                            self.outgoing.was_refused(id)
+                        }
+                        _ => Some(false),
+                    };
+                    let why = problem.to_string().into();
+                    self.failed = had_more.map(|had_more| Failed { why, had_more });
+                }
             },
         }
         self.sync(window, cx);
         self.send(window, cx);
         cx.notify();
+    }
+
+    /// Whether the extension couldn't take what the user has written there.
+    fn was_refused(&mut self, id: &str, is_refused: bool) {
+        if let Some(field) = self.fields.get_mut(id) {
+            field.given.is_refused = is_refused;
+        }
     }
 
     /// Something needs a yes first.
@@ -544,6 +629,8 @@ impl Panel {
         let (value, multiline) = (value.clone(), *multiline);
         let is_fitting = |field: &Field| field.has_lines() == multiline;
         if !self.fields.get(id).is_some_and(is_fitting) {
+            // Another version can want more lines, or only one.
+            let old = self.fields.remove(id);
             let this = cx.weak_entity();
             let heard = {
                 let (this, id) = (this.clone(), id.to_owned());
@@ -551,7 +638,10 @@ impl Panel {
                     let _ = this.update(cx, |this, cx| this.heard(&id, heard, window, cx));
                 }
             };
-            let field = Field::new(value, multiline, heard, window, cx);
+            let mut field = Field::new(value, multiline, heard, window, cx);
+            if let Some(old) = old {
+                field.take_over(old, window, cx);
+            }
             self.fields.insert(id.to_owned(), field);
         }
         self.fields.get_mut(id)
@@ -570,7 +660,11 @@ impl Panel {
                 self.act(Did::Change { id, value }.into(), window, cx);
             }
             Heard::Written(_) => {}
-            Heard::Sent(value) => self.act(Did::Submit { id, value }.into(), window, cx),
+            Heard::Sent(value) => {
+                if self.enter.is_pressed(id.clone(), Instant::now()) {
+                    self.act(Did::Submit { id, value }.into(), window, cx);
+                }
+            }
             Heard::Focus => {
                 // Whoever is fast may be somewhere else by now.
                 let field = self.fields.get(&id);
@@ -594,7 +688,7 @@ impl Panel {
         };
         // Otherwise, the user has written something else in the meantime.
         if !listens && field.text(cx) == text {
-            field.given.sent();
+            field.given.sent(text);
             if !has_value {
                 field.select_all(window, cx);
             }
@@ -644,8 +738,11 @@ impl Panel {
             .tab_stop(false)
             .icon(Icon::Cross.in_button())
             .on_click(close);
-        let failed = self.failed.clone();
-        let failed = failed.map(|text| self.note("failed", text, None, Some(close), cx));
+        let failed = self.failed.as_ref().map(|failed| {
+            let more = "What you did after that wasn't done either.";
+            let more = failed.had_more.then_some(more);
+            self.note("failed", failed.why.clone(), more, Some(close), cx)
+        });
         first.into_iter().chain(failed).collect()
     }
 
@@ -703,6 +800,7 @@ impl Render for Panel {
         });
         let rows = instead.is_none().then(|| self.rows.clone());
         div()
+            .on_key_up(cx.listener(|this, _, _, _| this.enter.release()))
             .size_full()
             .flex()
             .flex_col()

@@ -7,8 +7,11 @@ pub mod area;
 mod ask;
 pub mod commands;
 mod extensions;
+#[cfg(test)]
+mod fake;
 mod field;
 mod given;
+mod held;
 pub mod keys;
 mod look;
 pub mod manage;
@@ -21,3 +24,4 @@ pub mod reader;
 
 pub use area::Area;
 pub use extensions::{Extensions, News, PanelName};
+pub use held::Held;

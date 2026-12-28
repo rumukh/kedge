@@ -24,6 +24,8 @@ mod limits {
     pub const DEPTH: usize = 16;
     /// Of one code block or one side of a diff, in bytes. Only the visible lines are drawn.
     pub const CODE: usize = 200_000;
+    /// Of one `select`. Its menu has all of them, and nobody finds something in a longer one.
+    pub const CHOICES: usize = 200;
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -510,6 +512,14 @@ impl<'a> Check<'a> {
                     self.part(child, depth + 1, left)?;
                 }
             }
+            Part::Select { id, choices, .. } if choices.len() > limits::CHOICES => {
+                return Err(format!(
+                    "\"{id}\" has {} choices, and a `select` can have up to {}. For more, use an \
+                     `input` to search and a `list` to choose from.",
+                    choices.len(),
+                    limits::CHOICES
+                ));
+            }
             Part::Code { value, .. } => check_length(value)?,
             Part::Diff { before, after, .. } => {
                 check_length(before)?;
@@ -880,6 +890,20 @@ Docs <https://a.example>
         let code = |bytes| read(&json!({ "kind": "code", "value": "x".repeat(bytes) }));
         assert!(code(100_000).is_ok());
         assert!(code(300_000).unwrap_err().contains("300 kB"));
+    }
+
+    #[test]
+    fn nobody_looks_for_something_in_a_menu_with_thousands_of_choices() {
+        let select = |count: usize| {
+            let choices = (0..count).map(|it| json!({ "value": it.to_string(), "label": "x" }));
+            let choices: Vec<Value> = choices.collect();
+            read(
+                &json!({ "kind": "select", "id": "s", "label": "Size", "value": "1", "choices": choices }),
+            )
+        };
+        assert!(select(200).is_ok());
+        let problem = select(5_000).unwrap_err();
+        assert!(problem.contains("\"s\" has 5000 choices"), "{problem}");
     }
 
     #[test]

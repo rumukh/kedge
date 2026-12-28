@@ -632,7 +632,7 @@ impl Ext {
             Own::Status => self.status(extension).await,
             Own::GoBack => self
                 .extensions
-                .go_to(extension, version(input))
+                .go_to(extension, version(input), None)
                 .await
                 .map(|version| format!("Version {version} of {extension} counts from now on.")),
             Own::TurnOff => self

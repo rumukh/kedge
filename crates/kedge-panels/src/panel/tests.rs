@@ -1,12 +1,8 @@
 //! What the user does in a panel, without a real window or a host. The test decides when the
 //! extension answers.
 
-use std::{
-    sync::{Arc, Mutex},
-    time::Duration,
-};
+use std::{sync::Arc, time::Duration};
 
-use futures_util::future::BoxFuture;
 use gpui_kit::{
     AppContext as _, Context, Entity, Focusable as _, IntoElement, ParentElement as _, Render,
     Styled as _, TestAppContext, VisualTestContext, Window,
@@ -16,46 +12,19 @@ use gpui_kit::{
 };
 use kedge_link::{
     client::Failure,
-    extensions::{Event as Did, PANEL_EVENT, PanelEvent, SHOW_ROWS, ShowRows, parts::Part},
+    extensions::{
+        Changed, Event as Did, PANEL_EVENT, PanelEvent, SHOW_ROWS, ShowRows, parts::Part,
+    },
 };
 use kedge_transcript::parts::Sheet;
 use serde_json::{Value, json};
-use tokio::sync::oneshot;
 
 use super::Panel;
 use crate::{
-    door::{Door, Host},
+    door::Door,
+    fake::{Answer, Fake},
     reader::Shown,
 };
-
-type Answer = Result<Value, Failure>;
-
-struct Asked {
-    method: &'static str,
-    params: Value,
-    answer: oneshot::Sender<Answer>,
-}
-
-#[derive(Clone, Default)]
-struct Fake(Arc<Mutex<Vec<Asked>>>);
-
-impl Host for Fake {
-    fn request(&self, method: &'static str, params: Value) -> BoxFuture<'static, Answer> {
-        let (answer, answered) = oneshot::channel();
-        self.0.lock().unwrap().push(Asked {
-            method,
-            params,
-            answer,
-        });
-        Box::pin(async move { answered.await.unwrap_or(Err(Failure::Closed)) })
-    }
-
-    fn subscribe(&self, _: String) -> BoxFuture<'static, Result<(), Failure>> {
-        Box::pin(async { Ok(()) })
-    }
-
-    fn unsubscribe(&self, _: &str) {}
-}
 
 struct Frame(Entity<Panel>);
 
@@ -174,10 +143,9 @@ impl<'a> User<'a> {
 
     /// What's on its way to the extension.
     fn asked(&self) -> Vec<Did> {
-        let asked = self.host.0.lock().unwrap();
-        let events = asked.iter().filter(|asked| asked.method == PANEL_EVENT);
+        let events = self.host.asked(PANEL_EVENT).into_iter();
         let events = events.map(|asked| {
-            let event: PanelEvent = serde_json::from_value(asked.params.clone()).unwrap();
+            let event: PanelEvent = serde_json::from_value(asked).unwrap();
             event.event
         });
         events.collect()
@@ -185,23 +153,16 @@ impl<'a> User<'a> {
 
     /// The extension is done with the first of these.
     fn answer(&mut self, answer: Answer) -> Did {
-        let asked = {
-            let mut asked = self.host.0.lock().unwrap();
-            let place = asked.iter().position(|asked| asked.method == PANEL_EVENT);
-            asked.remove(place.expect("nobody has asked"))
-        };
-        let event: PanelEvent = serde_json::from_value(asked.params).unwrap();
-        let _ = asked.answer.send(answer);
+        let asked = self.host.answer(PANEL_EVENT, answer);
+        let event: PanelEvent = serde_json::from_value(asked).unwrap();
         self.cx.run_until_parked();
         event.event
     }
 
     /// The rows of lists that somebody wants to see.
     fn wanted_rows(&self) -> Option<Vec<u32>> {
-        let asked = self.host.0.lock().unwrap();
-        let mut rows = asked.iter().filter(|asked| asked.method == SHOW_ROWS);
-        let last = rows.next_back()?;
-        let wanted: ShowRows = serde_json::from_value(last.params.clone()).unwrap();
+        let last = self.host.asked(SHOW_ROWS).pop()?;
+        let wanted: ShowRows = serde_json::from_value(last).unwrap();
         wanted.rows.into_values().next()
     }
 }
@@ -261,6 +222,147 @@ fn the_extension_has_the_last_word(cx: &mut TestAppContext) {
     user.show(form("1"));
     user.answer(Ok(Value::Null));
     assert_eq!(user.field("Draft"), "1");
+}
+
+fn refused(why: &str) -> Answer {
+    let error = json!({ "code": -32000, "message": why });
+    Err(Failure::Refused(serde_json::from_value(error).unwrap()))
+}
+
+#[gpui_kit::test]
+fn a_text_that_was_refused_stays_and_nothing_is_done_without_it(cx: &mut TestAppContext) {
+    let mut user = User::new(cx, form(""));
+    let failed = |user: &mut User| {
+        let panel = &user.panel;
+        panel.read_with(user.cx, |panel, _| panel.failed().map(str::to_owned))
+    };
+    user.click("Draft");
+    user.write("milk");
+    user.click("Add");
+    user.answer(refused("Too short"));
+    // The whole word may be better.
+    assert_eq!(user.asked(), [change("draft", "milk")]);
+    assert_eq!(failed(&mut user), None);
+    user.answer(refused("No milk"));
+    assert_eq!(user.asked(), []);
+    assert_eq!(user.field("Draft"), "milk");
+    assert_eq!(failed(&mut user).as_deref(), Some("No milk"));
+
+    // The extension has to know what the user sees, also the next time.
+    user.click("Add");
+    assert_eq!(user.asked(), [change("draft", "milk")]);
+    user.show(form("milk"));
+    user.answer(Ok(Value::Null));
+    assert_eq!(user.asked(), [click("add")]);
+    user.show(form(""));
+    user.answer(Ok(Value::Null));
+    assert_eq!(user.field("Draft"), "");
+}
+
+#[gpui_kit::test]
+fn a_restart_of_the_host_loses_no_text(cx: &mut TestAppContext) {
+    let mut user = User::new(cx, form(""));
+    user.click("Draft");
+    user.write("m");
+    user.click("Add");
+    user.answer(Err(Failure::Unclear));
+    assert_eq!(user.asked(), [change("draft", "m")]);
+    user.show(form("m"));
+    user.answer(Ok(Value::Null));
+    // Nobody knows whether this one was done, so it's up to the user.
+    assert_eq!(user.answer(Err(Failure::Unclear)), click("add"));
+    assert_eq!(user.asked(), []);
+    assert_eq!(user.field("Draft"), "m");
+}
+
+#[gpui_kit::test]
+fn a_panel_stays_open_until_everything_has_gone_out(cx: &mut TestAppContext) {
+    let mut user = User::new(cx, form(""));
+    let panel = user.panel.clone();
+    panel.update(user.cx, |panel, cx| panel.follow(cx));
+    user.click("Draft");
+    user.write("mi");
+    user.click("Add");
+    panel.update(user.cx, |panel, _| panel.leave());
+    let order = |user: &User| user.host.happened();
+    assert_eq!(order(&user), ["open", PANEL_EVENT]);
+    user.answer(Ok(Value::Null));
+    user.answer(Ok(Value::Null));
+    let [change, click] = [PANEL_EVENT; 2];
+    assert_eq!(order(&user), ["open", change, change, click, "close"]);
+
+    // Whoever comes back in the meantime finds it open.
+    panel.update(user.cx, |panel, cx| panel.follow(cx));
+    user.write("lk");
+    panel.update(user.cx, |panel, cx| {
+        panel.leave();
+        panel.follow(cx);
+    });
+    while !user.asked().is_empty() {
+        user.answer(Ok(Value::Null));
+    }
+    let after = &order(&user)[5..];
+    assert_eq!(after, ["open", change, change]);
+}
+
+#[gpui_kit::test]
+fn a_panel_that_is_gone_is_not_open_any_more(cx: &mut TestAppContext) {
+    let user = User::new(cx, form(""));
+    let door = Door::new(user.host.clone());
+    let other = user.cx.update(|window, cx| {
+        let channel = "x-kedge-panel:/todo/other/1".to_owned();
+        let other = cx.new(|cx| Panel::new(channel, "todo", door, cx));
+        other.update(cx, |panel, cx| {
+            panel.follow(cx);
+            // The click waits until the extension knows the choice.
+            panel.choose("size", Changed::Text("large".into()), window, cx);
+            panel.click("go", window, cx);
+        });
+        other
+    });
+    user.cx.update(|_, _| drop(other));
+    user.cx.run_until_parked();
+    assert_eq!(user.host.happened(), ["open", PANEL_EVENT, "close"]);
+}
+
+#[gpui_kit::test]
+fn whoever_holds_enter_sends_once(cx: &mut TestAppContext) {
+    let field = json!({ "kind": "input", "id": "name", "label": "Name" });
+    let mut user = User::new(cx, field);
+    user.click("Name");
+    user.write("Me");
+    for is_held in [false, true, true, true] {
+        user.cx
+            .update(|window, cx| window.key_down("enter", is_held, cx));
+        user.cx.run_until_parked();
+        while !user.asked().is_empty() {
+            user.answer(Ok(Value::Null));
+        }
+    }
+    user.cx.update(|window, cx| window.key_up("enter", cx));
+    let count = |user: &User| {
+        let all = user.host.happened();
+        all.iter().filter(|method| **method == PANEL_EVENT).count()
+    };
+    assert_eq!(count(&user), 1);
+    user.keys("enter");
+    user.keys("enter");
+    assert_eq!(count(&user), 3);
+}
+
+#[gpui_kit::test]
+fn a_field_with_more_lines_keeps_what_was_written(cx: &mut TestAppContext) {
+    let field = |multiline: bool| json!({ "kind": "input", "id": "note", "label": "Note", "multiline": multiline });
+    let mut user = User::new(cx, field(false));
+    user.click("Note");
+    user.write("Buy mlk");
+    user.keys("left left");
+    user.show(field(true));
+    user.write("i");
+    assert_eq!(user.field("Note"), "Buy milk");
+    user.show(field(false));
+    user.write("l");
+    assert_eq!(user.field("Note"), "Buy millk");
 }
 
 #[gpui_kit::test]
@@ -359,11 +461,7 @@ fn a_question_is_asked_in_the_name_of_the_extension(cx: &mut TestAppContext) {
     user.answer(refused());
     user.wait(500);
     user.keys("tab enter");
-    let confirmed = {
-        let asked = user.host.0.lock().unwrap();
-        asked[0].params["confirmed"].clone()
-    };
-    assert_eq!(confirmed, question);
+    assert_eq!(user.host.asked(PANEL_EVENT)[0]["confirmed"], question);
 }
 
 #[gpui_kit::test]
@@ -429,8 +527,7 @@ fn rows_come_when_somebody_looks_at_them(cx: &mut TestAppContext) {
     assert_eq!(wanted.last(), Some(&4_999));
     assert!(wanted.len() < 250 && wanted[0] < 4_900, "{}", wanted[0]);
     let answer = |user: &mut User| {
-        let asked = user.host.0.lock().unwrap().remove(0);
-        asked.answer.send(Ok(Value::Null)).unwrap();
+        user.host.answer(SHOW_ROWS, Ok(Value::Null));
         user.cx.run_until_parked();
     };
     let visible = |user: &mut User| {

@@ -376,6 +376,7 @@ impl Follower {
     fn take(&mut self, event: Event) {
         let update = match event {
             Event::Connected { restarted, .. } => {
+                self.extensions.connected();
                 Update::Connection(Connection::Connected { restarted })
             }
             Event::Lost { .. } => Update::Connection(Connection::Lost),

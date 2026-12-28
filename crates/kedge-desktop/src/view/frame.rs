@@ -688,6 +688,7 @@ impl Frame {
                 this.toggle_panels(window, cx);
             }))
             .on_action(cx.listener(Self::pressed))
+            .on_key_up(cx.listener(|this, _, _, _| this.released()))
             .on_action(cx.listener(|this, _: &commands::FindSession, window, cx| {
                 this.find_session(window, cx);
             }))

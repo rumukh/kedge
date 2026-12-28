@@ -14,7 +14,7 @@ use gpui_kit::{
     AnyWindowHandle, App, AsyncApp, ElementId, Entity, ExternalPaths, FileDropEvent,
     Focusable as _, Pixels, PlatformInput, Point, Window,
     component::WindowExt as _,
-    test::{TestQueryExt as _, TestWindowExt as _},
+    test::{TestEventExt as _, TestQueryExt as _, TestWindowExt as _},
 };
 use kedge_desktop::{
     program,
@@ -320,6 +320,17 @@ impl Driver {
     pub fn press(&mut self, keys: &str) {
         trace(&format!("presses {keys}"));
         self.window(|window, cx| window.press(keys, cx));
+    }
+
+    /// Holds them down for so long that Windows repeats them five times.
+    pub fn hold(&mut self, keys: &str) {
+        self.window(|window, cx| {
+            window.key_down(keys, false, cx);
+            for _ in 0..5 {
+                window.key_down(keys, true, cx);
+            }
+            window.key_up(keys, cx);
+        });
     }
 
     /// All at once, as if it came from an input method.

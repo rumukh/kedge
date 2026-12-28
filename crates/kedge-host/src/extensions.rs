@@ -535,7 +535,9 @@ pub fn pass_on(
             let params: SetSecret = rpc::params(params)?;
             answer_once(host, reply, params.id, || {
                 let set = async move {
-                    let set = all.set_secret(&params.extension, &params.secret, params.value);
+                    let (name, secret) = (&params.extension, &params.secret);
+                    let server = params.server.as_deref();
+                    let set = all.set_secret(name, secret, server, params.value);
                     set.await.map_err(Fault::invalid)
                 };
                 set.boxed()
@@ -652,8 +654,11 @@ async fn publish(all: &All, params: PublishExtension) -> Result<PublishResult, F
 async fn change(all: &All, params: ChangeExtension) -> Result<ChangedTo, Fault> {
     let name = &params.extension;
     let done = match params.change {
-        ExtensionChange::Undo => all.go_to(name, None).await.map(drop),
-        ExtensionChange::Version(version) => all.go_to(name, Some(version)).await.map(drop),
+        ExtensionChange::Undo => all.go_to(name, None, params.seen).await.map(drop),
+        ExtensionChange::Version(version) => {
+            let done = all.go_to(name, Some(version), params.seen).await;
+            done.map(drop)
+        }
         ExtensionChange::TurnOff => all.turn_off(name).await,
         ExtensionChange::TurnOn => all.turn_on(name).await,
         ExtensionChange::Remove => all.remove(name).await,

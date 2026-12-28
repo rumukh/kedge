@@ -109,6 +109,22 @@ impl Field {
         }
     }
 
+    /// Goes on with what the user has written in another one.
+    pub fn take_over(&mut self, old: Self, window: &mut Window, cx: &mut App) {
+        let (text, cursor) = with!(&old.editor, |state| {
+            let state = state.read(cx);
+            (state.value().to_string(), state.cursor())
+        });
+        with!(&self.editor, |state| state.update(cx, |state, cx| {
+            state.set_value(text, window, cx);
+            state.set_selected_range(cursor..cursor, cx);
+        }));
+        if old.has_focus(window, cx) {
+            self.focus(window, cx);
+        }
+        self.given = old.given;
+    }
+
     pub fn has_lines(&self) -> bool {
         matches!(self.editor, Editor::Lines(_))
     }

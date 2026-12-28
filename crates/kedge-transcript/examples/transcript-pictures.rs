@@ -588,7 +588,7 @@ mod look {
         let lines = code.lines().skip(1).filter_map(|line| line.split_once(','));
         let mut shapes = Vec::new();
         for (index, (day, credits)) in lines.enumerate() {
-            let (x, height) = (8 + index * 64, 2.0 * credits.parse::<f64>().unwrap_or(0.0));
+            let (x, height) = (8 + index * 64, 1.6 * credits.parse::<f64>().unwrap_or(0.0));
             shapes.push(json!({
                 "kind": "rectangle", "x": x, "y": 90.0 - height, "width": 48, "height": height,
                 "radius": 3, "fill": "accent",

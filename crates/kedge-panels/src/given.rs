@@ -8,6 +8,11 @@
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Given {
     last: Option<String>,
+    /// The extension couldn't take what the user has written. That stays in the field, and only
+    /// something new from the extension replaces it.
+    pub is_refused: bool,
+    /// What the user has sent, if the extension doesn't listen before that.
+    sent: Option<String>,
 }
 
 impl Given {
@@ -29,12 +34,25 @@ impl Given {
         let is_new = self.last.as_deref() != given;
         self.last = given.map(str::to_owned);
         let given = given.filter(|given| *given != shown)?;
-        (is_new || listens).then(|| given.to_owned())
+        let counts = is_new || (listens && !self.is_refused);
+        counts.then(|| {
+            self.is_refused = false;
+            given.to_owned()
+        })
     }
 
     /// The user has sent what's in there. Now the extension knows it, so what it wants counts again.
-    pub fn sent(&mut self) {
+    pub fn sent(&mut self, text: &str) {
         self.last = None;
+        self.sent = Some(text.to_owned());
+    }
+
+    /// Whether this text is nowhere else than in the field.
+    pub fn is_only_here(&self, text: &str, listens: bool) -> bool {
+        let is_known = [&self.last, &self.sent]
+            .into_iter()
+            .any(|known| known.as_deref() == Some(text));
+        !text.is_empty() && !is_known && (!listens || self.is_refused)
     }
 }
 
@@ -76,11 +94,41 @@ mod tests {
         let mut given = Given::default();
         given.arrive(Some(""), "", false, true);
         assert_eq!(given.arrive(Some(""), "milk", false, true), None);
-        given.sent();
+        given.sent("milk");
         assert_eq!(given.arrive(Some(""), "milk", false, true), Some("".into()));
         // If it says nothing about it, the text stays.
-        given.sent();
+        given.sent("milk");
         assert_eq!(given.arrive(None, "milk", false, true), None);
+    }
+
+    #[test]
+    fn nobody_else_has_a_text_that_was_not_sent_yet() {
+        let mut given = Given::default();
+        given.arrive(Some("start"), "start", false, true);
+        assert!(!given.is_only_here("start", false) && !given.is_only_here("", false));
+        assert!(given.is_only_here("milk", false));
+        // The extension has heard every letter.
+        assert!(!given.is_only_here("milk", true));
+        given.is_refused = true;
+        assert!(given.is_only_here("milk", true));
+        given.sent("milk");
+        assert!(!given.is_only_here("milk", false));
+        assert!(given.is_only_here("milk and", false));
+    }
+
+    #[test]
+    fn a_text_that_was_refused_stays_until_the_extension_has_something_new() {
+        let mut given = Given::default();
+        given.arrive(Some("a"), "a", true, true);
+        assert_eq!(given.arrive(Some("a"), "a long text", true, false), None);
+        given.is_refused = true;
+        assert_eq!(given.arrive(Some("a"), "a long text", true, true), None);
+        assert_eq!(
+            given.arrive(Some(""), "a long text", true, true),
+            Some("".into())
+        );
+        // From then on, everything is as usual.
+        assert_eq!(given.arrive(Some(""), "x", true, true), Some("".into()));
     }
 
     #[test]

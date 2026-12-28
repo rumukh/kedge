@@ -313,6 +313,10 @@ pub struct ChangeExtension {
     pub channel: Uri,
     pub extension: String,
     pub change: ExtensionChange,
+    /// The version that counted when the user decided this. If it's another one by now, nothing
+    /// changes, and they can look at that one first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seen: Option<u32>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -348,6 +352,10 @@ pub struct SetSecret {
     pub channel: Uri,
     pub extension: String,
     pub secret: String,
+    /// The server that the user wants to give it to. If the extension uses it for another one by now,
+    /// the host doesn't take it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server: Option<String>,
     /// Without one, the host forgets it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub value: Option<String>,

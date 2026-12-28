@@ -153,11 +153,20 @@ fn a_tool_changes_the_state_and_what_the_user_sees() {
     assert_eq!(reply["states"][0]["state"]["items"][0]["done"], true);
     assert_eq!(reply["panels"].as_array().unwrap().len(), 1);
 
-    // It's gone by now, so there's nothing to do.
-    let reply = host.event("main", json!({ "click": { "id": "gone" } }));
-    assert_eq!(reply["states"], json!([]));
-    assert_eq!(reply["panels"], json!([]));
-    assert_eq!(reply["ended"][0]["result"], json!({ "done": null }));
+    // It's gone by now. Nobody needs a late text, but nobody may believe that a click has worked.
+    for (event, works) in [
+        (json!({ "click": { "id": "gone" } }), false),
+        (json!({ "change": { "id": "gone", "value": true } }), false),
+        (json!({ "change": { "id": "gone", "value": "Mil" } }), true),
+    ] {
+        let reply = host.event("main", event.clone());
+        assert_eq!(reply["states"], json!([]));
+        assert_eq!(reply["panels"], json!([]));
+        let result = &reply["ended"][0]["result"];
+        let threw = result["threw"]["message"].as_str().unwrap_or_default();
+        let is_right = threw.contains("isn't there any more") != works;
+        assert!(is_right, "{event}: {result}");
+    }
 
     host.order(json!({ "order": "hide", "session": "s", "panel": "main" }));
     let reply = host.call("add", json!({ "title": "Bread" }));
@@ -183,6 +192,12 @@ fn only_the_rows_that_somebody_sees_are_described() {
     assert_eq!(rows(&first), (0..100).collect::<Vec<_>>());
     let later = host.show("main", json!({ "items": [4000, 4001, 9000] }));
     assert_eq!(rows(&later), [4000, 4001]);
+    for (row, works) in [("4000", true), ("7", false)] {
+        let id = format!("items/{row}/done");
+        let reply = host.event("main", json!({ "change": { "id": id, "value": true } }));
+        let threw = !reply["ended"][0]["result"]["threw"].is_null();
+        assert_eq!(threw, !works, "{row}");
+    }
 }
 
 #[test]

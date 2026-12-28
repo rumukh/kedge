@@ -358,7 +358,7 @@ async fn whatever_is_done_between_two_versions_counts() {
         let users: Vec<_> = users.collect();
         for round in 0..100 {
             let version = Some(1 + round % 2);
-            let switched = world.extensions.go_to("counter", version).await;
+            let switched = world.extensions.go_to("counter", version, None).await;
             switched.unwrap();
             // Sometimes the next one comes while the last one is still starting.
             tokio::time::sleep(Duration::from_millis(u64::from(round * 37 % 90))).await;
@@ -612,11 +612,70 @@ async fn nobodys_work_gets_lost() {
     let changes = versions.iter().map(|it| (it.number, it.change.as_str()));
     let changes: Vec<_> = changes.collect();
     assert_eq!(changes, [(3, ""), (2, "says theirs"), (1, "")]);
-    assert_eq!(world.extensions.go_to("counter", None).await, Ok(2));
+    assert_eq!(world.extensions.go_to("counter", None, None).await, Ok(2));
     assert_eq!(mine.ok("counter.add", json!({})).await, "theirs: 1");
-    assert_eq!(world.extensions.go_to("counter", Some(3)).await, Ok(3));
+    assert_eq!(
+        world.extensions.go_to("counter", Some(3), None).await,
+        Ok(3)
+    );
     assert_eq!(mine.ok("counter.add", json!({})).await, "mine again: 2");
-    assert!(world.extensions.go_to("counter", Some(9)).await.is_err());
+    assert!(
+        world
+            .extensions
+            .go_to("counter", Some(9), None)
+            .await
+            .is_err()
+    );
+}
+
+/// While the user looks at something, an agent can change it.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_the_user_decides_is_about_what_they_have_seen() {
+    let world = World::new();
+    let extensions = &world.extensions;
+    world.publish(&counter("v1")).await;
+    world.publish(&counter("v2")).await;
+    assert_eq!(extensions.go_to("counter", None, Some(2)).await, Ok(1));
+    world.publish(&counter("v3")).await;
+    let versions = extensions.versions("counter").await.unwrap();
+    let follows: Vec<_> = versions.iter().map(|it| (it.number, it.follows)).collect();
+    assert_eq!(follows, [(3, Some(1)), (2, Some(1)), (1, None)]);
+
+    let refused = extensions.go_to("counter", None, Some(2)).await;
+    let refused = refused.unwrap_err();
+    let expected = "By now, version 3 of counter counts, and not version 2.";
+    assert!(refused.starts_with(expected), "{refused}");
+    assert_eq!(extensions.list()[0].version, 3);
+    assert_eq!(extensions.go_to("counter", None, Some(3)).await, Ok(1));
+
+    let vault = |server: &str| {
+        r#"
+import { extension } from "kedge";
+export default extension({
+  name: "vault",
+  description: "Has a secret.",
+  needs: {
+    network: { "SERVER": "Asks" },
+    secrets: { KEY: { server: "SERVER", why: "Asks" } },
+  },
+  tools: { a: { description: "A.", run: () => "a" } },
+});
+"#
+        .replace("SERVER", server)
+    };
+    world.publish(&vault("one.example")).await;
+    world.publish(&vault("two.example")).await;
+    let set = async |server| {
+        let value = Some("open sesame".to_owned());
+        extensions
+            .set_secret("vault", "KEY", Some(server), value)
+            .await
+    };
+    let refused = set("one.example").await.unwrap_err();
+    assert!(refused.contains("for two.example by now"), "{refused}");
+    assert_eq!(extensions.list()[1].missing_secrets, ["KEY"]);
+    set("two.example").await.unwrap();
+    assert!(extensions.list()[1].missing_secrets.is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1025,7 +1084,7 @@ export default extension({
 
     // The user has already seen both of these.
     assert_eq!(publish(&secret, "two").await.0, None);
-    assert_eq!(extensions.go_to("guarded", Some(1)).await, Ok(1));
+    assert_eq!(extensions.go_to("guarded", Some(1), None).await, Ok(1));
     assert_eq!(session.ok("guarded.a", json!({})).await, "one");
 
     // What sees everything the user writes is no different.
