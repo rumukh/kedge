@@ -43,8 +43,11 @@ jobs:
           workspaces: |
             .
             crates/kedge-builder
-          # GitHub has 10 GB for all branches together, and with GPUI, those of `main` need more than
-          # 4 of them. The other branches use these, too.
+          # Change this whenever a setting changes how everything is compiled. Otherwise, the files from
+          # before would stay in the caches for a week.
+          prefix-key: v1-rust
+          # GitHub has 10 GB for all branches together, and a few of them would fill that. So only
+          # those of `main` are saved. The other branches use them, too.
           save-if: ${{ github.ref == 'refs/heads/main' }}
       # It has a workspace of its own, see its Cargo.toml. The tests of extensions need it.
       - name: The builder of extensions, compared with Microsoft's compiler

@@ -949,9 +949,10 @@ async fn a_slow_device_holds_nobody_up() {
     slow.open(&talk, None).await;
     pair.line
         .set(Weather::Slow(Duration::from_millis(100), 20_000));
+    // The prompt has all of it as well, and with more, it would be too long for the model.
     let chatty = Step {
         pieces: 2_000,
-        ..say(&"many words ".repeat(5_000))
+        ..say(&"many words ".repeat(10_000))
     };
     let start = Instant::now();
     let turn = local.ask(&talk, &prompt("Talk", &[chatty])).await;
