@@ -5,6 +5,10 @@
 //!
 //! A device that may only watch gets what's in [`FOR_VIEWERS`] and in [`is_for_viewers`], and
 //! nothing else. So whatever somebody adds needs full control, unless it's put in there.
+//!
+//! If a device changes something and that doesn't happen right here, it has to say with which right:
+//! what a session does goes through [`Client::give`], and everything else looks at
+//! [`Devices::check`](crate::devices::Devices::check) when it begins.
 
 use std::{
     borrow::Cow,
@@ -32,7 +36,7 @@ use futures_util::{
     SinkExt, StreamExt,
     stream::{self, SplitSink, SplitStream},
 };
-use kedge_core::id::SessionId;
+use kedge_core::id::{GrantId, SessionId};
 use kedge_link::{
     devices::{self, ChangeDevice, RemoveDevice, Rights, StartPairing, StopPairing},
     extension::{
@@ -73,6 +77,7 @@ use crate::{
     once::Key,
     rpc::{self, Fault, Frame, Incoming, RequestId},
     session::{Answer, Job, Part, Subscriber},
+    take_back::take_back,
 };
 
 /// What a device can ask that may only watch.
@@ -167,8 +172,25 @@ impl Who {
         }
     }
 
-    /// Waits until this one has fewer requests under way than it may have. The error means that it's
-    /// locked out by now.
+    /// Goes with everything that this one wants to change, see [`Job::By`].
+    fn grant(&self) -> Option<GrantId> {
+        match self {
+            Self::Here => None,
+            Self::Device(visit) => Some(visit.grant),
+        }
+    }
+
+    /// The same with what fires when that ends. For things that can take a while.
+    fn device_that_acts(&self) -> Option<(GrantId, CancellationToken)> {
+        match self {
+            Self::Here => None,
+            Self::Device(visit) => Some((visit.grant, visit.revoked.clone())),
+        }
+    }
+
+    /// Waits until this one has fewer requests under way than it may have. Whatever has to wait for
+    /// a session needs one, also if it isn't a request. Otherwise, a device could fill up the
+    /// memory. The error means that it's locked out by now.
     async fn permit(&self) -> Result<Option<OwnedSemaphorePermit>, ()> {
         let Self::Device(visit) = self else {
             return Ok(None);
@@ -383,6 +405,7 @@ pub async fn serve(host: Arc<Host>, (mut source, target): (Source, Target), who:
         looking_for: None,
         outbox,
         name: None,
+        wanted: HashSet::new(),
         active_in: HashSet::new(),
     };
     if let Who::Device(visit) = &client.who {
@@ -506,6 +529,8 @@ struct Client {
     outbox: Outbox,
     /// What it calls itself. `None` until it has said hello.
     name: Option<String>,
+    /// The channels that it has asked for and hasn't given up since. Some may not exist.
+    wanted: HashSet<Uri>,
     /// The sessions it takes part in, see AHP's `session/activeClientSet`.
     active_in: HashSet<SessionId>,
 }
@@ -516,7 +541,9 @@ impl Client {
             Ok(Incoming::Request { id, method, params }) => {
                 self.request(id, &method, params).await;
             }
-            Ok(Incoming::Notification { method, params }) => self.notification(&method, params),
+            Ok(Incoming::Notification { method, params }) => {
+                self.notification(&method, params).await;
+            }
             Ok(Incoming::Answer) => {}
             Err(answer) => self.outbox.send(answer),
         }
@@ -593,11 +620,13 @@ impl Client {
     ) -> Result<(), Fault> {
         let host = self.host.clone();
         let connection = self.id;
+        let by = self.who.grant();
         match method {
             "subscribe" => {
                 let params: Subscribe = rpc::params(params)?;
                 let turns = params.view.and_then(|view| view.turns);
                 let turns = turns.map(|turns| usize::try_from(turns).unwrap_or(0));
+                self.want(&params.channel)?;
                 if let Some(reply) = reply.take() {
                     self.subscribe(&params.channel, turns, Subscriber::One(reply));
                 }
@@ -608,7 +637,7 @@ impl Client {
                 let name = session_name(&params.channel)?;
                 let (id, name) = (names::session_id(name), name.to_owned());
                 if let Some(reply) = reply.take() {
-                    host.sessions.send(&host, id, Job::Delete { name, reply });
+                    self.give(id, Job::Delete { name, reply });
                 }
             }
             // Clients ask this before they create a session. There's nothing to choose.
@@ -694,10 +723,11 @@ impl Client {
                     Some(Channel::Chat(name)) => {
                         if let Some(reply) = reply.take() {
                             let job = Job::UseModel(params.model, reply);
-                            host.sessions.send(&host, names::session_id(name), job);
+                            self.give(names::session_id(name), job);
                         }
                     }
                     Some(Channel::Host) => answer_later(&self.host, reply, move || {
+                        host.devices.check(by)?;
                         let memory = host.remembered.get();
                         let long_context = memory.long_context();
                         let choice = models::choose(&params.model, &memory.models, long_context)?;
@@ -711,8 +741,7 @@ impl Client {
                 let params: AddFile = rpc::params(params)?;
                 let session = names::session_id(session_name(&params.channel)?);
                 if let Some(reply) = reply.take() {
-                    let job = Job::AddFile(params, reply);
-                    host.sessions.send(&host, session, job);
+                    self.give(session, Job::AddFile(params, reply));
                 }
             }
             extension::MOVE_SESSION => {
@@ -720,30 +749,36 @@ impl Client {
                 let session = names::session_id(session_name(&params.channel)?);
                 let folder = folder(&params.folder)?;
                 if let Some(reply) = reply.take() {
-                    let job = Job::MoveTo(folder, reply);
-                    host.sessions.send(&host, session, job);
+                    self.give(session, Job::MoveTo(folder, reply));
                 }
             }
             extension::IMPORT => {
                 let params: ImportSessions = rpc::params(params)?;
                 answer_later(&self.host, reply, move || {
+                    host.devices.check(by)?;
                     host.imports.import_now(&host, params.all)
                 });
             }
             extension::SIGN_IN => {
                 let params: StartSignIn = rpc::params(params)?;
-                host.sign_in(params.plain_text);
+                host.sign_in(params.plain_text, by)?;
                 done(reply);
             }
             extension::SIGN_OUT => {
                 if let Some(reply) = reply.take() {
-                    let sign_out = async move { reply.send(host.sign_out().await) };
-                    self.host.work.spawn(sign_out);
+                    self.host.work.spawn(async move {
+                        let done = match host.devices.check(by) {
+                            Ok(()) => host.sign_out().await,
+                            Err(fault) => Err(fault),
+                        };
+                        reply.send(done);
+                    });
                 }
             }
             extension::TRUST_FOLDER => {
                 let params: TrustFolder = rpc::params(params)?;
                 answer_later(&self.host, reply, move || {
+                    host.devices.check(by)?;
                     host.trust(&params.folder, params.trusted)
                 });
             }
@@ -769,11 +804,12 @@ impl Client {
                     return Err(Fault::invalid(message));
                 }
                 // Right here, because other threads may have a lot to do.
-                if change.rights == Some(Rights::ViewOnly) {
-                    host.devices.limit(&host.hub, &change.device)?;
-                }
+                let lost = match change.rights {
+                    Some(Rights::ViewOnly) => host.devices.limit(&host.hub, &change.device)?,
+                    _ => None,
+                };
                 let (params, asker) = (change, self.who.asker());
-                answer_later(&self.host, reply, move || {
+                answer_with_losses(&self.host, reply, lost, move || {
                     let (id, name) = (&params.device, params.name.as_deref());
                     let devices = &host.devices;
                     devices.change(&host.hub, id, name, params.rights, &asker)
@@ -781,8 +817,9 @@ impl Client {
             }
             devices::REMOVE_DEVICE => {
                 let params: RemoveDevice = rpc::params(params)?;
-                host.devices.lock_out(&host.hub, &params.device);
-                answer_later(&self.host, reply, move || host.devices.save_lockout());
+                let lost = host.devices.lock_out(&host.hub, &params.device);
+                let save = move || host.devices.save_lockout();
+                answer_with_losses(&self.host, reply, lost, save);
             }
             extension::STOP_HOST => {
                 let params: StopHost = rpc::params(params)?;
@@ -794,7 +831,8 @@ impl Client {
                 }
             }
             _ => {
-                if !extensions::pass_on(&host, connection, method, params, reply)? {
+                let device = self.who.device_that_acts();
+                if !extensions::pass_on(&host, connection, device, method, params, reply)? {
                     let message = format!("Kedge doesn't have the method \"{method}\".");
                     return Err(Fault::new(code::METHOD_NOT_FOUND, message));
                 }
@@ -822,14 +860,14 @@ impl Client {
         });
     }
 
-    fn notification(&mut self, method: &str, params: &RawValue) {
+    async fn notification(&mut self, method: &str, params: &RawValue) {
         if self.name.is_none() {
             return;
         }
         match method {
             "unsubscribe" => {
                 if let Ok(params) = rpc::params::<UnsubscribeParams>(params) {
-                    self.unsubscribe(&params.channel);
+                    self.unsubscribe(&params.channel).await;
                 }
             }
             "dispatchAction" => {
@@ -844,11 +882,15 @@ impl Client {
                     let hub = &self.host.hub;
                     hub.reject(self.id, channel, action, &origin, &reason);
                 } else if let Some((part, name)) = part(&params.channel) {
+                    let Ok(permit) = self.who.permit().await else {
+                        return;
+                    };
                     let answer = Answer::Rejection {
                         connection: self.id,
                         channel: params.channel.clone(),
                         action: Box::new(params.action.clone()),
                         origin,
+                        _permit: permit,
                     };
                     self.act(part, name, &params, answer);
                 } else if Channel::parse(&params.channel).is_some() {
@@ -872,22 +914,63 @@ impl Client {
         !self.only_watches() || Channel::parse(channel).is_none_or(|it| is_for_viewers(&it))
     }
 
-    fn unsubscribe(&mut self, channel: &str) {
+    /// Remembers that the client wants to follow this channel. The error says why it can't.
+    fn want(&mut self, channel: &str) -> Result<(), Fault> {
+        if Channel::parse(channel).is_none() {
+            return Err(no_channel());
+        }
+        if !self.may_follow(channel) {
+            return Err(only_for_watching());
+        }
+        let is_new = !self.wanted.contains(channel);
+        if is_new && self.who.share().is_some() && self.wanted.len() >= MOST_CHANNELS {
+            // Some of them are gone, or have never been there. If one is only on its way, the client
+            // can't give it up any more, but nobody comes this far who means well.
+            let (hub, connection) = (&self.host.hub, self.id);
+            self.wanted.retain(|it| hub.is_following(connection, it));
+            if self.wanted.len() >= MOST_CHANNELS {
+                let message =
+                    format!("One connection can follow {MOST_CHANNELS} channels at most.");
+                return Err(Fault::invalid(message));
+            }
+        }
+        self.wanted.insert(channel.to_owned());
+        Ok(())
+    }
+
+    async fn unsubscribe(&mut self, channel: &str) {
+        // Anything else would only be work for others, and there's no end to the names that somebody
+        // can make up.
+        if self.wanted.remove(channel) {
+            self.give_up(channel).await;
+        }
+        if let Some(Channel::Session(name)) = Channel::parse(channel) {
+            let session = names::session_id(name);
+            if self.active_in.remove(&session) {
+                self.leave_session(session);
+            }
+        }
+    }
+
+    async fn give_up(&self, channel: &str) {
+        let connection = self.id;
         if let Some(Channel::Panel(panel)) = Channel::parse(channel) {
-            return extensions::unsubscribe(&self.host, self.id, panel);
+            return extensions::unsubscribe(&self.host, connection, panel);
         }
         let Some((part, name)) = part(channel) else {
-            return self.host.hub.detach(self.id, channel);
+            return self.host.hub.detach(connection, channel);
         };
-        let session = names::session_id(name);
-        let connection = self.id;
+        let Ok(permit) = self.who.permit().await else {
+            return;
+        };
         // The session may still have to do what this client wanted before.
-        let job = Job::Unsubscribe { connection, part };
-        if !self.host.sessions.tell(session, job) {
+        let job = Job::Unsubscribe {
+            connection,
+            part,
+            _permit: permit,
+        };
+        if !self.host.sessions.tell(names::session_id(name), job) {
             self.host.hub.detach(connection, channel);
-        }
-        if part == Part::Session && self.active_in.remove(&session) {
-            self.leave_session(session);
         }
     }
 
@@ -916,12 +999,12 @@ impl Client {
             "a client says hello"
         );
 
-        let host = &self.host;
         // The states may be a little newer. Then the client may get some of what's in them once
         // more if it has to reconnect at once, but it can't miss anything.
-        let server_seq = i64::try_from(host.hub.last_number()).unwrap_or(i64::MAX);
+        let server_seq = i64::try_from(self.host.hub.last_number()).unwrap_or(i64::MAX);
         let channels = params.initial_subscriptions.unwrap_or_default();
         let (snapshots, places) = self.snapshots(channels, |_| None, LONGEST_OPENING).await;
+        let host = &self.host;
         let home = std::env::home_dir();
         let result = InitializeResult {
             protocol_version: version,
@@ -997,6 +1080,7 @@ impl Client {
                 }))
             };
             self.deliver(reply, vec![place], answer).await;
+            self.wanted.extend(channels);
             for uri in &panels {
                 if let Some(Channel::Panel(panel)) = Channel::parse(uri) {
                     extensions::subscribe_again(&self.host, self.id, panel);
@@ -1048,7 +1132,7 @@ impl Client {
     /// Subscribes to these channels. Those that don't exist are missing in the result, and so
     /// are those that take too long.
     async fn snapshots(
-        &self,
+        &mut self,
         channels: Vec<Uri>,
         turns: impl Fn(&str) -> Option<usize>,
         patience: Duration,
@@ -1057,6 +1141,7 @@ impl Client {
         // in it.
         let first = self.host.hub.keep_place(self.id);
         let mut channels = unique(channels);
+        channels.retain(|channel| Channel::parse(channel).is_some() && self.may_follow(channel));
         let mut at_once = usize::MAX;
         if self.who.share().is_some() {
             let mut chats = 0;
@@ -1070,12 +1155,19 @@ impl Client {
             channels.truncate(MOST_CHANNELS);
             at_once = MOST_OPENING;
         }
+        self.wanted.extend(channels.iter().cloned());
         let until = Instant::now() + patience;
-        let turns = &turns;
+        let (this, turns) = (&*self, &turns);
         let open = async |channel: Uri| {
+            // If the session can't answer now, this still waits there when the client has gone, and
+            // maybe comes back soon to do the same again.
+            let permit = timeout_at(until, this.who.permit()).await.ok()?.ok()?;
             let (collector, snapshot) = oneshot::channel();
-            let turns = turns(&channel);
-            self.subscribe(&channel, turns, Subscriber::Several(collector));
+            let to = Subscriber::Several {
+                collector,
+                _permit: permit,
+            };
+            this.subscribe(&channel, turns(&channel), to);
             timeout_at(until, snapshot).await.ok()?.ok()
         };
         let arrived = stream::iter(channels.into_iter().map(open));
@@ -1104,18 +1196,11 @@ impl Client {
 
     // Everything else.
 
+    /// Somebody has to have looked before whether the client [may](Client::want) follow this.
     fn subscribe(&self, channel: &str, turns: Option<usize>, to: Subscriber) {
         let host = &self.host;
-        if !self.may_follow(channel) {
-            return to.refuse(only_for_watching());
-        }
         let mut turns = turns;
         if self.who.share().is_some() {
-            if host.hub.count_channels(self.id) >= MOST_CHANNELS {
-                let message =
-                    format!("One connection can follow {MOST_CHANNELS} channels at most.");
-                return to.refuse(Fault::invalid(message));
-            }
             // Otherwise, it would be everything.
             turns = turns.or(Some(Limit::PAGE.turns));
         }
@@ -1165,11 +1250,17 @@ impl Client {
             origin: self.origin(params.client_seq),
             answer,
         };
-        let sessions = &self.host.sessions;
-        sessions.send(&self.host, session, job);
+        self.give(session, job);
         if let StateAction::ChatTurnCancelled(stop) = &params.action {
+            let sessions = &self.host.sessions;
             sessions.brake(session, names::prompt_id(&stop.turn_id));
         }
+    }
+
+    /// For everything that changes something.
+    fn give(&self, session: SessionId, job: Job) {
+        let job = job.by(self.who.grant());
+        self.host.sessions.send(&self.host, session, job);
     }
 
     fn origin(&self, client_seq: i64) -> ActionOrigin {
@@ -1205,7 +1296,7 @@ impl Client {
                 client: params.active_client.map(|client| (client, self.id)),
                 reply,
             };
-            self.host.sessions.send(&self.host, session, job);
+            self.give(session, job);
         }
         Ok(())
     }
@@ -1263,6 +1354,27 @@ fn answer_later<R: Serialize>(
     if let Some(reply) = reply.take() {
         host.work.spawn_blocking(move || reply.send(answer()));
     }
+}
+
+/// Saves that a device can do less, and answers with what had to end because of that.
+fn answer_with_losses(
+    host: &Arc<Host>,
+    reply: &mut Option<Reply>,
+    lost: Option<GrantId>,
+    save: impl FnOnce() -> Result<(), Fault> + Send + 'static,
+) {
+    let (host, reply) = (host.clone(), reply.take());
+    let saving = host.work.spawn_blocking(save);
+    host.work.clone().spawn(async move {
+        // Whatever the disk does.
+        let taken = match lost {
+            Some(lost) => Some(take_back(&host, lost).await),
+            None => None,
+        };
+        if let (Ok(saved), Some(reply)) = (saving.await, reply) {
+            reply.send(saved.map(|()| taken));
+        }
+    });
 }
 
 /// The same for something that needs all of this session. If it's just being imported, that comes

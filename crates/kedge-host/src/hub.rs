@@ -449,11 +449,10 @@ impl Hub {
         }
     }
 
-    /// How many channels a connection follows.
-    pub fn count_channels(&self, id: ConnectionId) -> usize {
+    pub fn is_following(&self, id: ConnectionId, channel: &str) -> bool {
         let inner = self.lock();
         let connection = inner.connections.get(&id);
-        connection.map_or(0, |connection| connection.channels.len())
+        connection.is_some_and(|connection| connection.channels.contains(channel))
     }
 
     /// The channel doesn't exist any more.
@@ -1223,7 +1222,7 @@ mod tests {
         let (other, _other_outgoing) = connect(&hub, "b");
         hub.attach(id, "x");
         hub.withdraw(id, "x");
-        assert_eq!(hub.count_channels(id), 0);
+        assert!(!hub.is_following(id, "x"));
         assert!(hub.lock().channels.is_empty());
         // Unless somebody else has seen it.
         hub.attach(other, "x");

@@ -69,7 +69,7 @@ pub fn write_a_lot(log: &mut Log) {
     }
 }
 
-fn talk_of(log: &Log) -> Talk {
+pub fn talk_of(log: &Log) -> Talk {
     Talk::named(&log.id.to_string())
 }
 
@@ -438,7 +438,7 @@ async fn a_client_that_was_away_learns_what_an_import_has_changed() {
     away.assert_up_to_date(&rig, &talk).await;
 }
 
-async fn until_closed(rig: &Rig) {
+pub async fn until_closed(rig: &Rig) {
     let is_closed = async || rig.log().contains("closed a session").then_some(());
     eventually("the end of the session", is_closed).await;
 }

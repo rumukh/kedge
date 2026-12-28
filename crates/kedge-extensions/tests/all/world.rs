@@ -12,7 +12,7 @@ use bytes::Bytes;
 use futures_util::future::BoxFuture;
 use kedge_core::{
     blob::{BlobId, Blobs},
-    id::{ExecutionId, SessionId},
+    id::{ExecutionId, GrantId, SessionId},
     message::Part,
     tool::{CallCheck, Tool, ToolContext, ToolOutcome, Workplace},
 };
@@ -47,6 +47,7 @@ impl Host for Noted {
         _: SessionId,
         extension: &str,
         text: String,
+        _: Option<GrantId>,
     ) -> BoxFuture<'static, Result<(), String>> {
         if text == "Refuse this" {
             return Box::pin(async { Err("The prompt wasn't sent: There's no model.".into()) });

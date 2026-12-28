@@ -11,6 +11,7 @@
 //! - [`shared`]: the channels that belong to no session.
 //! - [`hub`]: who gets which message, in which order, and what a client has missed.
 //! - [`devices`]: the other devices that may connect, and [`network`]: how they get in.
+//!   [`take_back`]: what ends when one of them loses its rights.
 //!
 //! [`show`] and [`prompts`] translate between Kedge's agent and AHP.
 //!
@@ -48,6 +49,7 @@ mod shared;
 pub mod show;
 mod sign_in;
 mod start;
+mod take_back;
 mod websocket;
 
 use std::{path::PathBuf, sync::Arc, time::Duration};

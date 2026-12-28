@@ -556,6 +556,7 @@ impl Ext {
             is_confirmed,
             confirmed: None,
             version: Some(version.number),
+            by: None,
             cancel: context.cancel.clone(),
             progress: Some(Arc::new(move |text: &str| {
                 live_output(&format!("{text}\n"))

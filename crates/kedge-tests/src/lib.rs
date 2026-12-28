@@ -10,6 +10,7 @@ pub mod tools;
 
 use std::{
     env,
+    path::Path,
     sync::atomic::{AtomicBool, Ordering},
     time::Duration,
 };
@@ -31,6 +32,9 @@ pub const LINGER: &str = "KEDGE_TEST_LINGER";
 
 /// With this variable, there are no models before somebody has signed in.
 pub const SIGN_IN_FIRST: &str = "KEDGE_TEST_SIGN_IN_FIRST";
+
+/// Nobody enters the code that signs the host in as long as the file with this name exists.
+pub const CODE_WAITS: &str = "KEDGE_TEST_CODE_WAITS";
 
 static IS_SIGNED_IN: AtomicBool = AtomicBool::new(false);
 
@@ -88,6 +92,9 @@ impl Account for FakeAccount {
         let _busy = Busy::start(&self.is_busy)?;
         let address = "https://example.com/device".into();
         user.show(address, "ABCD-1234".into()).await;
+        while env::var_os(CODE_WAITS).is_some_and(|file| Path::new(&file).exists()) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
         tokio::time::sleep(Duration::from_millis(300)).await;
         if env::var_os(NO_KEYRING).is_some() && !user.allow_plain_text().await {
             return Err("There's no safe place for the token.".into());

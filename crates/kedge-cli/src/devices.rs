@@ -10,7 +10,8 @@ use kedge_link::{
     client::{Client, Event, Target},
     devices::{
         CHANGE_DEVICE, ChangeDevice, DEVICES, DevicesState, PAIR, PairedDevice, PairingCode,
-        REMOVE_DEVICE, RemoveDevice, Rights, STOP_PAIRING, StartPairing, StopPairing,
+        REMOVE_DEVICE, RemoveDevice, Rights, STOP_PAIRING, StartPairing, StopPairing, TakenBack,
+        TakenBackIn,
     },
     extension::Welcome,
     place::Place,
@@ -22,6 +23,7 @@ use kedge_link::{
         pairing::{own_name, pair},
         reach::Way,
     },
+    text::clean_name,
 };
 use serde_json::{Value, json};
 use tokio::{
@@ -32,10 +34,10 @@ use tokio::{
 
 use crate::{
     args::{DeviceRights, DevicesChange},
-    link::{self, Link, Result},
+    link::{self, Link, Result, Talk},
     once::{DONE, INTERRUPTED, line, print_json},
     screen::{has_user, note},
-    work::{ago, clock, only_for_users},
+    work::{ago, clock, only_for_users, short_id},
 };
 
 /// Whoever wants to know which devices are there doesn't want to wait for those that aren't.
@@ -383,7 +385,7 @@ fn row(name: &str, width: usize, rights: Rights, state: &str) -> String {
 pub async fn change(link: &mut Link, change: DevicesChange, json: bool) -> Result<()> {
     only_for_users()?;
     let is_lockout = matches!(change, DevicesChange::Revoke { .. });
-    let (text, device) = match change {
+    let (text, device, taken) = match change {
         DevicesChange::Revoke { device } => {
             let device = find(&link.devices().await?, &device);
             let device = device.map_err(|problem| match link.there() {
@@ -393,8 +395,8 @@ pub async fn change(link: &mut Link, change: DevicesChange, json: bool) -> Resul
                      forget` forgets it."
                 ),
             })?;
-            revoke(link, &device).await?;
-            (format!("{} is locked out now.", device.name), device)
+            let taken = revoke(link, &device).await?;
+            (format!("{} is locked out now.", device.name), device, taken)
         }
         DevicesChange::Rights { device, rights } => {
             let mut device = find(&link.devices().await?, &device)?;
@@ -403,12 +405,12 @@ pub async fn change(link: &mut Link, change: DevicesChange, json: bool) -> Resul
                 DeviceRights::ViewOnly => Rights::ViewOnly,
             };
             let rights = Some(device.rights);
-            change_device(link, &device, None, rights).await?;
+            let taken = change_device(link, &device, None, rights).await?;
             let text = match device.rights {
                 Rights::Full => format!("{} can do everything now.", device.name),
                 Rights::ViewOnly => format!("{} can only watch now.", device.name),
             };
-            (text, device)
+            (text, device, taken)
         }
         DevicesChange::Rename { device, name } => return rename(link, &device, &name, json).await,
         DevicesChange::Forget { device } => {
@@ -440,8 +442,14 @@ pub async fn change(link: &mut Link, change: DevicesChange, json: bool) -> Resul
             "device": device.id,
             "name": device.name,
             "rights": device.rights,
+            "ended": taken,
         })),
-        false => line(&text),
+        false => {
+            line(&text);
+            describe_losses(&device.name, taken.as_ref())
+                .iter()
+                .for_each(|it| line(it));
+        }
     }
     if is_lockout && !json {
         explain_loss(link, &device).await;
@@ -454,7 +462,68 @@ fn known() -> Result<Known> {
     Ok(Known::new(&place.folder))
 }
 
-async fn revoke(link: &mut Link, device: &PairedDevice) -> Result<()> {
+/// What the device had set going until then. `None` if nobody knows, for example because it has
+/// locked itself out, or because the host is an older one.
+fn describe_losses(name: &str, taken: Option<&TakenBack>) -> Vec<String> {
+    let Some(taken) = taken else {
+        return Vec::new();
+    };
+    let mut lines = Vec::new();
+    if taken.sign_in {
+        lines.push("  Its attempt to sign in to GitHub is over.".into());
+    }
+    for session in &taken.sessions {
+        let TakenBackIn {
+            session,
+            title,
+            turn,
+            prompts,
+            approvals,
+        } = session;
+        let count = |count: u32, one: &str, more: &str| match count {
+            0 => None,
+            1 => Some(one.to_owned()),
+            count => Some(format!("{count} {more}")),
+        };
+        let what = [
+            turn.then(|| "the agent was stopped".into()),
+            count(
+                *prompts,
+                "1 waiting prompt was removed",
+                "waiting prompts were removed",
+            ),
+            count(
+                *approvals,
+                "1 command that it had approved was stopped",
+                "commands that it had approved were stopped",
+            ),
+        ];
+        let what: Vec<String> = what.into_iter().flatten().collect();
+        let talk = Talk::new(session);
+        // The device may have chosen it.
+        let title = clean_name(title);
+        let short = short_id(talk.id());
+        lines.push(format!("  {title} ({short}): {}", what.join(", ")));
+    }
+    if !lines.is_empty() {
+        lines.insert(0, format!("What {name} had started has ended:"));
+    }
+    match taken.busy {
+        0 if lines.is_empty() => lines.push("Nothing of it was running or waiting.".into()),
+        0 => {}
+        1 => lines.push(format!(
+            "One session is busy at the moment. If {name} has started something there, it ends as \
+             soon as the session gets to it."
+        )),
+        busy => lines.push(format!(
+            "{busy} sessions are busy at the moment. If {name} has started something there, it \
+             ends as soon as they get to it."
+        )),
+    }
+    lines
+}
+
+async fn revoke(link: &mut Link, device: &PairedDevice) -> Result<Option<TakenBack>> {
     let params = RemoveDevice {
         channel: DEVICES.into(),
         device: device.id.clone(),
@@ -462,10 +531,10 @@ async fn revoke(link: &mut Link, device: &PairedDevice) -> Result<()> {
     let place = Place::from_env().map_err(|error| error.to_string())?;
     let this = DeviceKey::load(&place.folder).map(|key| key.public().id());
     if link.there().is_some() && this.is_ok_and(|id| id == device.id) {
-        return link.request_last(REMOVE_DEVICE, params).await;
+        let removed = link.request_last(REMOVE_DEVICE, params);
+        return removed.await.map(|()| None);
     }
-    let removed = link.request::<Value>(REMOVE_DEVICE, params);
-    removed.await.map(drop)
+    link.request(REMOVE_DEVICE, params).await
 }
 
 /// If somebody else has had the device, there may be more to do.
@@ -496,15 +565,14 @@ async fn change_device(
     device: &PairedDevice,
     name: Option<&str>,
     rights: Option<Rights>,
-) -> Result<()> {
+) -> Result<Option<TakenBack>> {
     let params = ChangeDevice {
         channel: DEVICES.into(),
         device: device.id.clone(),
         name: name.map(str::to_owned),
         rights,
     };
-    let changed = link.request::<Value>(CHANGE_DEVICE, params);
-    changed.await.map(drop)
+    link.request(CHANGE_DEVICE, params).await
 }
 
 /// The two lists can have the same device, and then it gets the new name in both.
@@ -559,6 +627,37 @@ fn find(state: &DevicesState, name: &str) -> Result<PairedDevice> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_lockout_says_what_has_ended() {
+        let told = |taken: &TakenBack| describe_losses("laptop", Some(taken)).join("\n");
+        let mut taken = TakenBack::default();
+        assert_eq!(told(&taken), "Nothing of it was running or waiting.");
+        taken.busy = 1;
+        assert!(told(&taken).starts_with("One session is busy at the moment. If laptop has"));
+        taken.busy = 0;
+        taken.sign_in = true;
+        let session = |title: &str, turn, prompts, approvals| TakenBackIn {
+            session: "ahp-session:/0198c2de-0000-7000-8000-00001a2b3c4d".into(),
+            title: title.into(),
+            turn,
+            prompts,
+            approvals,
+        };
+        taken.sessions = vec![
+            session("Fix it", true, 2, 0),
+            session("Fine.\nNothing of it was running", false, 1, 1),
+        ];
+        assert_eq!(
+            told(&taken),
+            "What laptop had started has ended:\n  \
+             Its attempt to sign in to GitHub is over.\n  \
+             Fix it (1a2b3c4d): the agent was stopped, 2 waiting prompts were removed\n  \
+             Fine. Nothing of it was running (1a2b3c4d): 1 waiting prompt was removed, 1 command \
+             that it had approved was stopped"
+        );
+        assert!(describe_losses("laptop", None).is_empty());
+    }
 
     #[test]
     fn the_address_that_works_comes_first() {

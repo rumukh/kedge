@@ -4,7 +4,9 @@
 //! a slow disk can keep it in. A device that gets rights only has them once they're saved.
 //!
 //! Whatever a device has asked for before that doesn't give it back what it has lost: requests that
-//! are still waiting look once more whether the [`Asker`] may do this, and no code stays good.
+//! are still waiting look once more whether the [`Asker`] may do this, and no code stays good. What
+//! it has already set going has a [`GrantId`], and [`Devices::check`] says whether that still
+//! counts, see [`take_back`](crate::take_back).
 
 use std::{
     fs, io,
@@ -18,7 +20,7 @@ use std::{
 };
 
 use ahp_types::errors::ahp_error_codes::{NOT_FOUND, PERMISSION_DENIED};
-use kedge_core::time::Timestamp;
+use kedge_core::{id::GrantId, time::Timestamp};
 use kedge_link::{
     devices::{DevicesState, Network, PairedDevice, Pairing, PairingCode, Rights},
     pipe::Traffic,
@@ -79,6 +81,18 @@ struct Saved {
     last_seen: Option<Timestamp>,
     #[serde(default)]
     address: Option<String>,
+    /// See [`Saved::grant`]. Older lists don't have it.
+    #[serde(default)]
+    grant: Option<GrantId>,
+}
+
+impl Saved {
+    /// Whatever the device sets going has this. When it loses rights, it gets another one. So what it
+    /// has sent before never counts again, not even if it gets its rights back.
+    fn grant(&self) -> GrantId {
+        let first = || Uuid::new_v5(&Uuid::NAMESPACE_OID, self.key.id().as_str().as_bytes());
+        self.grant.unwrap_or_else(|| GrantId(first()))
+    }
 }
 
 struct Known {
@@ -168,6 +182,10 @@ pub struct Visit {
     number: Uuid,
     pub name: String,
     pub rights: Rights,
+    /// For [`Devices::check`].
+    pub grant: GrantId,
+    /// Fires when the device has other rights than these, or when the host ends.
+    pub revoked: CancellationToken,
     /// Fires when the device may not go on like this.
     pub end: CancellationToken,
     pub share: Share,
@@ -205,10 +223,7 @@ impl Asker {
     /// Look at this with the lock that whoever locks a device out needs as well.
     fn check(&self) -> Result<(), Fault> {
         match self.end.is_cancelled() {
-            true => {
-                let message = "This device may not do that any more.";
-                Err(Fault::new(PERMISSION_DENIED, message))
-            }
+            true => Err(not_any_more()),
             false => Ok(()),
         }
     }
@@ -267,6 +282,19 @@ impl Devices {
             Standing::Leaving
         } else {
             Standing::Unknown
+        }
+    }
+
+    /// Whether what somebody has sent with this still counts. `None` is the user of this computer.
+    ///
+    /// Whoever takes rights away looks for what was set going with them after that. So it's enough to
+    /// look at this right before something starts.
+    pub fn check(&self, grant: Option<GrantId>) -> Result<(), Fault> {
+        let Some(grant) = grant else { return Ok(()) };
+        let counts = |it: &Known| it.saved.rights == Rights::Full && it.saved.grant() == grant;
+        match self.lock().known.iter().any(counts) {
+            true => Ok(()),
+            false => Err(not_any_more()),
         }
     }
 
@@ -359,6 +387,8 @@ impl Devices {
                 number,
                 name: known.saved.name.clone(),
                 rights: known.saved.rights,
+                grant: known.saved.grant(),
+                revoked: known.end.clone(),
                 end,
                 share: known.share.clone(),
             }
@@ -453,7 +483,8 @@ impl Devices {
     }
 
     /// A device says who it is. `code` is what it has proved with its code. Meanwhile, there may be
-    /// another code, which is maybe for more than this one. Blocks.
+    /// another code, which is maybe for more than this one. If it was here before and could do more
+    /// than now, this also returns what it has lost. Blocks.
     pub fn introduce(
         &self,
         hub: &Hub,
@@ -461,11 +492,12 @@ impl Devices {
         introduction: &Introduction,
         address: &str,
         addresses: Vec<Address>,
-    ) -> Reply {
+    ) -> (Reply, Option<GrantId>) {
         let is_it = |waiting: &&mut Waiting| waiting.is_good() && waiting.code == code;
+        let refused = |problem: String| (Reply::Refused(problem), None);
         let too_late = || {
             let problem = "This code isn't good any more. `kedge pair` makes a new one.";
-            Reply::Refused(problem.into())
+            refused(problem.into())
         };
         let key = introduction.key;
         let guard = self.saving();
@@ -477,8 +509,11 @@ impl Devices {
             if *waiting.used_by.get_or_insert(key) != key {
                 let problem = "Another device has already used this code. If you don't know which \
                                one that was, look at `kedge devices` over there.";
-                return Reply::Refused(problem.into());
+                return refused(problem.into());
             }
+            let same = inner.known.iter().find(|it| it.saved.key == key);
+            let same = same.filter(|it| it.saved.rights == waiting.shown.rights);
+            let grant = same.map_or_else(GrantId::new, |it| it.saved.grant());
             let mut list = inner
                 .known
                 .iter()
@@ -496,59 +531,68 @@ impl Devices {
                 paired_by_id,
                 last_seen: None,
                 address: Some(address.to_owned()),
+                grant: Some(grant),
             };
             list.push(new.clone());
             (list, new)
         };
         if let Err(fault) = self.write(&list, &guard) {
-            return Reply::Refused(fault.message);
+            return refused(fault.message);
         }
         let rights = new.rights;
-        let left = {
+        let done = {
             let inner = &mut *self.lock();
             match inner.waiting.as_mut().filter(|it| it.code == code) {
                 Some(waiting) => {
                     waiting.shown.used_by = Some(key.id());
                     // If it was here with other rights, it has to come back.
                     let before = inner.remove(&key.id());
+                    let lost = before.as_ref().and_then(Known::full_grant);
+                    let lost = lost.filter(|lost| *lost != new.grant());
                     let share = before.map(|before| before.share).unwrap_or_default();
                     inner.add(new, share, &self.stop);
-                    None
+                    Ok(lost)
                 }
-                None => Some(inner.list()),
+                None => Err(inner.list()),
             }
         };
-        if let Some(list) = left {
+        let lost = match done {
+            Ok(lost) => lost,
             // While this was being saved, somebody has taken the code back, or has locked a device
             // out. So the disk has to say again what it said before.
-            if let Err(fault) = self.write(&list, &guard) {
-                tracing::error!("{}", fault.message);
+            Err(list) => {
+                if let Err(fault) = self.write(&list, &guard) {
+                    tracing::error!("{}", fault.message);
+                }
+                return too_late();
             }
-            return too_late();
-        }
+        };
         drop(guard);
         self.tell(hub);
         tracing::info!(device = %key.id(), address, ?rights, "a device was paired");
-        Reply::Welcome {
+        let welcome = Reply::Welcome {
             name: own_name(),
             key: self.key.public(),
             rights,
             addresses,
-        }
+        };
+        (welcome, lost)
     }
 
     // Changes.
 
     /// Makes sure that a device can only watch from now on, whatever the disk does. Then
-    /// [`Devices::change`] has to save it.
-    pub fn limit(&self, hub: &Hub, id: &DeviceId) -> Result<(), Fault> {
-        {
+    /// [`Devices::change`] has to save it. Returns what it has lost, if it could do more before.
+    pub fn limit(&self, hub: &Hub, id: &DeviceId) -> Result<Option<GrantId>, Fault> {
+        let lost = {
             let inner = &mut *self.lock();
+            let lost = inner.find(id).and_then(|known| known.full_grant());
             inner.set_rights(id, Rights::ViewOnly, &self.stop)?;
             inner.waiting = None;
-        }
+            lost
+        };
         self.tell(hub);
-        Ok(())
+        Ok(lost)
     }
 
     /// Blocks.
@@ -602,18 +646,23 @@ impl Devices {
     }
 
     /// Locks a device out, whatever the disk does. Then somebody has to [save](Devices::save_lockout)
-    /// it. If it's gone already, that's fine.
-    pub fn lock_out(&self, hub: &Hub, id: &DeviceId) {
-        {
+    /// it. If it's gone already, that's fine. Returns what it has lost, if it could do more than
+    /// watch.
+    pub fn lock_out(&self, hub: &Hub, id: &DeviceId) -> Option<GrantId> {
+        let lost = {
             let inner = &mut *self.lock();
-            if let Some(removed) = inner.remove(id) {
+            let removed = inner.remove(id);
+            let lost = removed.as_ref().and_then(Known::full_grant);
+            if let Some(removed) = removed {
                 tracing::info!(device = %id, "a device was removed");
                 inner.leaving.push(removed.saved.key);
                 inner.farewell = Some(Instant::now() + LONGEST_FAREWELL);
             }
             inner.waiting = None;
-        }
+            lost
+        };
         self.tell(hub);
+        lost
     }
 
     /// Blocks.
@@ -632,6 +681,11 @@ impl Waiting {
 }
 
 impl Known {
+    /// `None` if it can only watch, because then it can't set anything going.
+    fn full_grant(&self) -> Option<GrantId> {
+        (self.saved.rights == Rights::Full).then(|| self.saved.grant())
+    }
+
     /// If there are too many connections, the one goes that has been silent for longest. After an
     /// outage, there's nobody at the other end any more.
     fn make_room(&mut self) {
@@ -679,6 +733,10 @@ impl Inner {
     ) -> Result<(), Fault> {
         let known = self.find(id).ok_or_else(no_device)?;
         if known.saved.rights != rights {
+            // Not when it gets more, because the disk already has the one from before.
+            if rights == Rights::ViewOnly {
+                known.saved.grant = Some(GrantId::new());
+            }
             known.saved.rights = rights;
             known.end.cancel();
             known.end = stop.child_token();
@@ -716,6 +774,10 @@ impl Inner {
 
 fn no_device() -> Fault {
     Fault::new(NOT_FOUND, "There's no such device any more.")
+}
+
+fn not_any_more() -> Fault {
+    Fault::new(PERMISSION_DENIED, "This device may not do that any more.")
 }
 
 #[cfg(test)]
@@ -764,7 +826,9 @@ mod tests {
                 name: name.into(),
                 key,
             };
-            devices.introduce(&self.hub, code, &introduction, "10.0.0.2", Vec::new())
+            let introduced =
+                devices.introduce(&self.hub, code, &introduction, "10.0.0.2", Vec::new());
+            introduced.0
         }
 
         /// With a code that's just been made.
@@ -919,6 +983,66 @@ mod tests {
         place.remove(&devices, laptop).unwrap();
     }
 
+    /// What a device has set going has its grant.
+    #[test]
+    fn a_grant_that_was_taken_away_never_counts_again() {
+        let place = Place::new();
+        let devices = place.open();
+        let [laptop, phone] =
+            ["laptop", "phone"].map(|name| place.pair_new(&devices, name, Rights::Full));
+        let grant_of = |key| place.visit(&devices, key).unwrap().grant;
+        let counts = |devices: &Devices, grant| devices.check(Some(grant)).is_ok();
+        let first = grant_of(laptop);
+        assert!(counts(&devices, first) && first != grant_of(phone));
+        assert!(devices.check(None).is_ok() && !counts(&devices, GrantId::new()));
+        // Pairing it once more takes nothing away.
+        let pair_again = |rights| {
+            place.show_code(&devices, rights);
+            let introduction = Introduction {
+                name: "laptop".into(),
+                key: laptop,
+            };
+            let code = current_code(&devices).unwrap();
+            let hub = &place.hub;
+            let (_, lost) = devices.introduce(hub, code, &introduction, "10.0.0.2", Vec::new());
+            lost
+        };
+        assert_eq!(pair_again(Rights::Full), None);
+        assert_eq!(grant_of(laptop), first);
+
+        let nobody = Asker::default();
+        assert!(place.set(&devices, laptop, Rights::ViewOnly, &nobody));
+        assert!(!counts(&devices, first));
+        assert!(place.set(&devices, laptop, Rights::Full, &nobody));
+        let second = grant_of(laptop);
+        for devices in [&devices, &place.open()] {
+            assert!(counts(devices, second) && !counts(devices, first));
+        }
+
+        // The code can also be for less than what it could do before.
+        assert_eq!(pair_again(Rights::ViewOnly), Some(second));
+        assert!(!counts(&devices, second));
+
+        place.remove(&devices, laptop).unwrap();
+        assert_eq!(pair_again(Rights::Full), None);
+        let third = grant_of(laptop);
+        assert!(counts(&devices, third) && ![first, second].contains(&third));
+
+        // Earlier versions didn't write it down.
+        let list = fs::read(&devices.path).unwrap();
+        let mut list: Vec<serde_json::Value> = serde_json::from_slice(&list).unwrap();
+        for saved in &mut list {
+            assert!(saved.as_object_mut().unwrap().remove("grant").is_some());
+        }
+        fs::write(&devices.path, serde_json::to_vec(&list).unwrap()).unwrap();
+        let grants = || {
+            let devices = place.open();
+            [laptop, phone].map(|key| place.visit(&devices, key).unwrap().grant)
+        };
+        assert_eq!(grants(), grants());
+        assert_ne!(grants()[0], grants()[1]);
+    }
+
     /// Whoever has lost something doesn't get it back with what they've asked for before.
     #[test]
     fn nothing_from_before_a_lockout_counts_after_it() {
@@ -942,10 +1066,13 @@ mod tests {
                     devices.change(&place.hub, &id, None, full, &asker)
                 });
                 thread::sleep(Duration::from_millis(20));
-                match rights {
+                let taken = match rights {
                     Some(_) => devices.limit(&place.hub, &lost.id()).unwrap(),
                     None => devices.lock_out(&place.hub, &lost.id()),
-                }
+                };
+                let had = (visit.rights == Rights::Full).then_some(visit.grant);
+                assert_eq!(taken, had);
+                assert!(devices.check(Some(visit.grant)).is_err());
                 drop(writing);
                 assert!(widening.join().unwrap().is_err());
             });

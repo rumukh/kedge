@@ -14,7 +14,7 @@ use ahp_types::{
         SessionState, SessionStatus, SessionSummary,
     },
 };
-use kedge_core::agent::Status;
+use kedge_core::{agent::Status, id::GrantId};
 use kedge_import::{COPILOT, Client, Found, Project, Source};
 use kedge_link::{
     extension::{self, ImportClient, ImportExtra, SessionExtra},
@@ -50,6 +50,10 @@ pub struct Marks {
     /// See [`project_of`]. `None` if that's the same as what the import says.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub project: Option<Project>,
+    /// Of the prompts that wait in here for the user, although nothing is running. When a device is
+    /// lost, that's how the host finds them without opening every session.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub grants: Vec<GrantId>,
 }
 
 impl Marks {
