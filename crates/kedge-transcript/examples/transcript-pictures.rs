@@ -63,6 +63,9 @@ mod look {
         scale: f32,
         /// How much space there is below the transcript.
         below: f32,
+        /// The name of the device where the agent works, if that's another one.
+        device: Option<&'static str>,
+        is_view_only: bool,
     }
 
     /// What's around the transcript.
@@ -87,6 +90,8 @@ mod look {
             width: 1000.0,
             scale: 2.0,
             below: 0.0,
+            device: None,
+            is_view_only: false,
         }
     }
 
@@ -102,6 +107,15 @@ mod look {
             ..scene("diff", diff)
         },
         scene("approval", approval),
+        Scene {
+            device: Some("server"),
+            ..scene("approval-elsewhere", approval)
+        },
+        Scene {
+            device: Some("server"),
+            is_view_only: true,
+            ..scene("approval-view-only", approval)
+        },
         scene("failure", failure),
         Scene {
             open: &["Thought"],
@@ -132,6 +146,29 @@ mod look {
             ..scene("tricks", tricks)
         },
         scene("offline", offline),
+        Scene {
+            width: 420.0,
+            device: Some("The old computer below the desk in the kitchen"),
+            ..scene("elsewhere-narrow", approval)
+        },
+        Scene {
+            width: 560.0,
+            device: Some("The old computer below the desk"),
+            ..scene("elsewhere-unseen", long_approval)
+        },
+        Scene {
+            device: Some("server"),
+            is_view_only: true,
+            ..scene("offline-view-only", offline)
+        },
+        Scene {
+            is_view_only: true,
+            ..scene("failure-view-only", failure)
+        },
+        Scene {
+            device: Some("server"),
+            ..scene("extension-elsewhere", extension)
+        },
         scene("extension", extension),
         Scene {
             width: 500.0,
@@ -231,7 +268,12 @@ mod look {
                 let document = Document::new(&chat.borrow().state);
                 let source = chat.clone();
                 let source: view::Source = Rc::new(move |_, see| see(&source.borrow().state));
-                let transcript = cx.new(|cx| Transcript::new(document, source, cx));
+                let transcript = cx.new(|cx| {
+                    let mut transcript = Transcript::new(document, source, cx);
+                    transcript.set_device(scene.device.map(Into::into), cx);
+                    transcript.set_view_only(scene.is_view_only, cx);
+                    transcript
+                });
                 // There's no host that could send a large content.
                 let answer = |transcript: Entity<Transcript>, want: &Want, cx: &mut App| {
                     if let Want::Read(_) = want {
@@ -390,6 +432,20 @@ mod look {
         chat.ask(
             &id,
             "Run cargo publish --package cache ...",
+            json!({ "command": command }),
+            reason,
+        );
+    }
+
+    fn long_approval(chat: &mut Chat) {
+        chat.prompt("Clean up.");
+        let id = chat.plan("shell");
+        let lines = (1..=40).map(|number| format!("rm -rf build/{number}"));
+        let command = lines.collect::<Vec<_>>().join("\n");
+        let reason = "`rm` deletes files that Kedge can't bring back.";
+        chat.ask(
+            &id,
+            "Run rm -rf build/1 ...",
             json!({ "command": command }),
             reason,
         );

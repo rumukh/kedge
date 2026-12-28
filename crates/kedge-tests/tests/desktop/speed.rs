@@ -4,6 +4,9 @@
 //! cargo test --release -p kedge-tests --test desktop -- measure
 //! ```
 //!
+//! With `KEDGE_DEVICE=gone` or `KEDGE_DEVICE=slow`, there's another device with as many sessions, and
+//! that's what the network to it is like. Then the numbers should be the same.
+//!
 //! They end when the window has painted. On the hidden desktop, nobody can see when Windows'
 //! compositor shows that. On a screen, it's one or two refreshes later, see
 //! `docs/gates/typing-streaming.md`. How long something takes depends on what else the computer
@@ -27,18 +30,24 @@ use kedge_desktop::{
     sessions::By,
     view::{app::after_paint, hosts::Changed},
 };
+use kedge_link::devices::Rights;
 use kedge_tests::{
     hosts,
     script::{Step, prompt},
 };
 use serde_json::json;
-use tokio::sync::mpsc::unbounded_channel;
+use tokio::{
+    runtime::{self, Runtime},
+    sync::mpsc::unbounded_channel,
+    time::sleep,
+};
 
 use crate::{
     copilot::{Copilot, Log},
     desktop,
     driver::{Driver, Part, play},
-    rig::Rig,
+    pair::{Line, Weather, introduce, only_way_to},
+    rig::{HOST, Rig},
     tests::is_called,
     windows,
 };
@@ -70,10 +79,63 @@ pub fn write_sessions() -> (Rig, Copilot) {
 pub fn measure() {
     let (rig, _copilot) = write_sessions();
     rig.start_host();
+    let _server = env::var("KEDGE_DEVICE").map(|network| Server::new(&rig, &network));
     let load = Load::new();
-    Part::start(&rig, "measure").finish();
+    // The app has to start another host when one was killed.
+    let host = [("KEDGE_HOST", HOST.as_ref())];
+    Part::start_with(&rig, "measure", &host).finish_within(Duration::from_secs(3_600));
     starting(&rig);
     println!("{}", load.said());
+}
+
+/// Another device that the app knows, with a bad network on the way there.
+struct Server {
+    _rig: Rig,
+    _copilot: Copilot,
+    _line: Line,
+    _runtime: Runtime,
+}
+
+impl Server {
+    fn new(laptop: &Rig, network: &str) -> Self {
+        let copilot = Copilot::new();
+        let rig = Rig::with_copilot(copilot.home());
+        for number in 1..=COUNT {
+            // They're older than the ones here. So whoever goes down the list from the top doesn't
+            // come to one that nobody can open.
+            let mut log = new_log(&copilot, &rig, number, &format!("Elsewhere {number}"));
+            write_turns(&mut log, 2, 1, "a line");
+        }
+        let runtime = runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let line = runtime.block_on(async {
+            let line = only_way_to(&rig, json!({})).await;
+            rig.start_host();
+            introduce(&rig, &line.address, laptop, Rights::Full).await;
+            let client = rig.client().await;
+            while client.list().await.len() as u128 != COUNT {
+                sleep(Duration::from_millis(100)).await;
+            }
+            line
+        });
+        // Once, everything was fine, so the app remembers the sessions.
+        Part::start(laptop, "devices/remember").finish();
+        line.set(match network {
+            "gone" => Weather::Gone,
+            "slow" => Weather::Slow(Duration::from_millis(300), 100_000),
+            _ => panic!("KEDGE_DEVICE is `gone` or `slow`"),
+        });
+        println!("there's another device, and it's {network}");
+        Self {
+            _rig: rig,
+            _copilot: copilot,
+            _line: line,
+            _runtime: runtime,
+        }
+    }
 }
 
 /// How much of all cores was in use.
@@ -128,11 +190,12 @@ fn starting(rig: &Rig) {
     }
 }
 
-fn write_session(copilot: &Copilot, rig: &Rig, number: u128) {
+/// The higher the number, the later the session was started.
+fn new_log(copilot: &Copilot, rig: &Rig, number: u128, name: &str) -> Log {
     let mut log = copilot.session(number);
     log.model = "scripted-large";
     let about = format!(
-        "id: {}\ncwd: {}\nclient_name: github/cli\nname: Session {number}\n",
+        "id: {}\ncwd: {}\nclient_name: github/cli\nname: {name}\n",
         log.id,
         rig.project().display()
     );
@@ -141,6 +204,11 @@ fn write_session(copilot: &Copilot, rig: &Rig, number: u128) {
         "session.model_change",
         json!({ "newModel": "scripted-large" }),
     );
+    log
+}
+
+fn write_session(copilot: &Copilot, rig: &Rig, number: u128) {
+    let mut log = new_log(copilot, rig, 1_000 + number, &format!("Session {number}"));
     let line = "crates/kedge-desktop/src/view/pane.rs:42: let position = self.position(cx);\n";
     match number {
         // It's the newest, so it's at the top of the list.

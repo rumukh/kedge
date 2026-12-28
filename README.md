@@ -2,7 +2,7 @@
 
 A native, open-source agent harness that can extend itself while it runs.
 
-> **Status: pre-alpha.** The desktop app works on Windows and the command line everywhere, but there is no installer yet.
+> **Status: pre-alpha.** The desktop app works on Windows, with previews for Linux and macOS, and the command line works everywhere. There is no installer yet.
 
 A kedge is a small anchor a boat uses to pull itself forward.
 
@@ -22,7 +22,7 @@ Kedge is an independent project. It isn't affiliated with or endorsed by GitHub 
 
 ## Building
 
-You need [rustup](https://rustup.rs), which installs the right Rust version by itself. On Windows you also need the Visual Studio C++ build tools with a Windows SDK.
+You need [rustup](https://rustup.rs), which installs the right Rust version by itself. On Windows you also need the Visual Studio C++ build tools with a Windows SDK. On Debian and Ubuntu, the desktop app needs `libfontconfig-dev` and `libxkbcommon-x11-dev`, and a driver for Vulkan to run.
 
 ```sh
 cargo build
@@ -33,7 +33,7 @@ The program that checks and compiles extensions has a workspace of its own. `car
 
 ## The desktop app
 
-So far, it only runs on Windows.
+It's made for Windows. On Linux and macOS, it's a preview that nobody has worked with yet.
 
 ```sh
 cargo build --release
@@ -44,6 +44,7 @@ Keep `kedge-desktop`, `kedge-host` and `kedge-engine` in the same folder, and pu
 
 - **Your Copilot sessions are already in the list,** and you can go on with them. Kedge makes a copy in the background and never changes Copilot's files.
 - **Ctrl+N** starts a session, **Ctrl+K** finds one, and **F1** shows all commands and their keys.
+- **Your other devices:** **Ctrl+Shift+D** pairs them with this one. Then their sessions are in the same list, and **Ctrl+Shift+N** starts one there.
 - **While an agent works,** Enter gives it your prompt at its next step, and Alt+Enter after it's done. Escape, twice, stops it.
 - **Trust:** Kedge asks for each new folder whether the agent may work there without asking. Even then, it asks before things that can't be undone.
 - **Closing it is safe.** Drafts, sessions and your place in them are there again the next time.

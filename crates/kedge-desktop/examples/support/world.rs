@@ -177,6 +177,59 @@ pub fn sessions(status: u32) -> Update {
     ])))
 }
 
+/// The devices that get in somewhere.
+pub fn guests() -> Update {
+    Update::Guests(from(json!({
+        "devices": [
+            {
+                "id": "a1", "name": "laptop", "rights": "full", "pairedAt": ago(60 * 24 * 12),
+                "connectedSince": ago(95), "lastSeen": ago(0),
+            },
+            {
+                "id": "b2", "name": "living room", "rights": "viewOnly",
+                "pairedAt": ago(60 * 24 * 3), "pairedBy": "laptop", "lastSeen": ago(60 * 26),
+            },
+        ],
+        "network": { "port": 7373 },
+    })))
+}
+
+/// The sessions on another device, which has other paths. The user is looking at the first one.
+pub fn sessions_there(status: u32) -> Update {
+    let day = 24 * 60;
+    let summary = |id: &str, title: &str, status: u32, minutes: u64, project: &str| {
+        let mut summary = summary(id, title, status, minutes, project);
+        let uri = json!(format!("file:///home/ada/{project}"));
+        summary["workingDirectories"] = json!([uri]);
+        summary["project"]["uri"] = uri;
+        summary
+    };
+    Update::Sessions(from(json!([
+        summary("1", "Drafts survive a crash", status, 5, "kedge"),
+        summary("2", "Why is the nightly build so slow?", IDLE, 40, "kedge"),
+        summary("3", "Renew the certificate", IDLE | READ, 100, "gateway"),
+        summary("4", "Backups to the new disk", IDLE | READ, day, "gateway"),
+    ])))
+}
+
+/// `rights` is `full` or `viewOnly`.
+pub fn welcome(rights: &str) -> Update {
+    Update::Welcome(from(json!({
+        "instance": "018f0000-0000-7000-8000-000000000001",
+        "version": "0.1.0",
+        "process": 1,
+        "rights": rights,
+        "home": "file:///home/ada",
+        "pathStyle": "posix",
+    })))
+}
+
+pub fn away() -> Update {
+    let problem = "Can't reach server. It doesn't answer. Maybe it's off, or one of the two isn't \
+                   in the network.";
+    Update::Connection(Connection::NoHost(problem.into()))
+}
+
 /// So many quiet sessions in a few projects.
 pub fn many_sessions(count: usize) -> Update {
     let projects = [

@@ -42,6 +42,14 @@ impl Witness {
         let mut buttons = HashMap::new();
         for (question, rows) in transcript.document.questions() {
             let last = rows.end - 1;
+            let has_buttons = !transcript.document.is_view_only();
+            let choice = &transcript.document.rows()[last].content;
+            if matches!(&**choice, Content::Choice(choice) if choice.answer.is_some()) {
+                // What counts is what the user had seen before that.
+                let before = self.buttons.get(&question);
+                buttons.extend(before.map(|before| (question, *before)));
+                continue;
+            }
             for index in rows.filter(|_| is_visible) {
                 let row = &transcript.document.rows()[index];
                 let Some(placed) = transcript.scroll.find(index) else {
@@ -55,7 +63,7 @@ impl Witness {
                 } else {
                     self.seen.insert(row.key, new);
                 }
-                if index == last && placed.top >= 0.0 && placed.bottom() <= height {
+                if index == last && has_buttons && placed.top >= 0.0 && placed.bottom() <= height {
                     let place = (left, f32::from(bounds.top()) + placed.top);
                     let same = self.buttons.get(&question).filter(|(before, _)| {
                         (before.0 - place.0).abs() < 2.0 && (before.1 - place.1).abs() < 2.0
@@ -113,7 +121,7 @@ fn act(user: &mut User, talk: &mut Talk, random: &mut Random) -> u64 {
             size_now.height * (random.below(100) as f32 / 100.0),
         )
     };
-    match random.below(40) {
+    match random.below(43) {
         0..12 => {
             let before = user.current();
             user.change(|chat| talk.go_on(chat, random));
@@ -214,6 +222,14 @@ fn act(user: &mut User, talk: &mut Talk, random: &mut Random) -> u64 {
                 .update(|window, cx| Theme::change(mode, Some(window), cx));
             user.cx.simulate_scale_factor_change(scale);
         }
+        39 | 40 => {
+            let device = [None, Some("server"), Some("laptop")][random.below(3)];
+            user.update(|transcript, cx| transcript.set_device(device.map(Into::into), cx));
+        }
+        41 => {
+            let is_view_only = random.below(2) == 0;
+            user.update(|transcript, cx| transcript.set_view_only(is_view_only, cx));
+        }
         _ => {
             let focus = user.cx.update(|_, cx| user.transcript.focus_handle(cx));
             user.cx.update(|window, cx| window.focus(&focus, cx));
@@ -266,7 +282,12 @@ fn follow(
     witness: &RefCell<Witness>,
 ) -> usize {
     let mut answers = 0;
+    let is_view_only = user
+        .cx
+        .update(|_, cx| user.transcript.read(cx).document.is_view_only());
     for want in user.wants() {
+        let is_reading = matches!(want, Want::Read(_) | Want::LoadOlder { .. } | Want::Open(_));
+        assert!(is_reading || !is_view_only, "{want:?}");
         if let Want::Approve { call, .. } | Want::Deny { call, .. } = &want {
             assert!(witness.borrow().agrees(user, call), "{want:?}");
             answers += 1;

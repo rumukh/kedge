@@ -1,14 +1,14 @@
 //! The lists that open after `@` and `/` in a prompt.
 
-use std::path::PathBuf;
-
-use gpui_kit::{App, Context, Global};
+use gpui_kit::{App, AppContext as _, Context, Global};
 use kedge_editor::{Choice, File, Query, Session, Suggestion, Trigger};
+use kedge_link::extension::FoundFiles;
 use tokio::sync::mpsc::unbounded_channel;
 
 use super::Pane;
 use crate::{
     finder::{Finder, Found},
+    folder::Folder,
     host::{self, Skill},
     sessions::Entry,
 };
@@ -48,13 +48,15 @@ impl Pane {
         let Some(folder) = self.folder(cx) else {
             return self.answer_query(id, sessions, true, cx);
         };
+        let Some(path) = folder.here(&self.key.host).map(ToOwned::to_owned) else {
+            return self.look_for_files_there(query, folder, sessions, cx);
+        };
         let finder = cx.default_global::<Finder>().clone();
         let (answers, mut answered) = unbounded_channel();
         let text = query.text.clone();
-        let root = folder.clone();
         // It can be waiting for a slow disk for a while, so it shouldn't hold up other work.
         let search = move || {
-            finder.find(&folder, &text, MOST_FILES, |found, is_last| {
+            finder.find(&path, &text, MOST_FILES, |found, is_last| {
                 answers.send((found, is_last)).is_ok()
             });
         };
@@ -68,9 +70,59 @@ impl Pane {
         // The next query takes its place. Then nobody listens to this one any more, so it ends.
         self.looking = cx.spawn(async move |this, cx| {
             while let Some((found, is_last)) = answered.recv().await {
-                let files = found.iter().map(|found| suggest_file(&root, found));
+                let files = found.iter().map(|found| suggest_file(&folder, found));
                 let found: Vec<_> = files.chain(sessions.iter().cloned()).collect();
                 let _ = this.update(cx, |this, cx| this.answer_query(id, found, is_last, cx));
+            }
+        });
+    }
+
+    /// The host looks for them. After a moment, it says what it has found so far, and then it wants
+    /// to be asked again.
+    fn look_for_files_there(
+        &mut self,
+        query: &Query,
+        folder: Folder,
+        sessions: Vec<Suggestion>,
+        cx: &mut Context<Self>,
+    ) {
+        let (id, text) = (query.id, query.text.clone());
+        let host = self.host(cx);
+        let Some(uri) = host.paths.uri(&folder) else {
+            return self.answer_query(id, sessions, true, cx);
+        };
+        let link = host.link.clone();
+        // These are known already, however far away the device is.
+        self.answer_query(id, sessions.clone(), false, cx);
+        self.looking = cx.spawn(async move |this, cx| {
+            loop {
+                let ask = {
+                    let (link, uri, text) = (link.clone(), uri.clone(), text.clone());
+                    async move { link.find_files(&uri, &text, MOST_FILES as u32).await }
+                };
+                let answer = cx.background_spawn(ask).await;
+                let answer = answer.unwrap_or_else(|problem| {
+                    tracing::warn!("can't look for files on another device: {problem}");
+                    FoundFiles {
+                        files: Vec::new(),
+                        is_complete: true,
+                    }
+                });
+                let is_last = answer.is_complete;
+                let files = answer.files.into_iter().map(|file| {
+                    let found = Found {
+                        path: file.path.into(),
+                        is_folder: file.is_folder,
+                    };
+                    suggest_file(&folder, &found)
+                });
+                let found: Vec<_> = files.chain(sessions.iter().cloned()).collect();
+                let told = this.update(cx, |this, cx| {
+                    this.answer_query(id, found, is_last, cx);
+                });
+                if is_last || told.is_err() {
+                    return;
+                }
             }
         });
     }
@@ -149,9 +201,7 @@ impl Pane {
     }
 }
 
-fn suggest_file(root: &std::path::Path, found: &Found) -> Suggestion {
-    let mut path: PathBuf = root.to_owned();
-    path.extend(found.path.split('/'));
+fn suggest_file(root: &Folder, found: &Found) -> Suggestion {
     let label = match found.is_folder {
         true => format!("{}/", found.name()),
         false => found.name().to_owned(),
@@ -160,8 +210,9 @@ fn suggest_file(root: &std::path::Path, found: &Found) -> Suggestion {
         label: label.clone(),
         detail: found.parent().to_owned(),
         choice: Choice::File(File {
-            path: path.to_string_lossy().into_owned(),
+            path: root.join(&found.path),
             label,
+            is_here: false,
         }),
     }
 }

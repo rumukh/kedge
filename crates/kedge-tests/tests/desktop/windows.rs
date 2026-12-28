@@ -5,9 +5,13 @@
 #![allow(unsafe_code)]
 
 use std::{
+    arch::x86_64::_rdtsc,
     ffi::c_void,
     mem, ptr,
-    sync::atomic::{AtomicU32, Ordering},
+    sync::{
+        OnceLock,
+        atomic::{AtomicU32, Ordering},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -28,9 +32,10 @@ use windows_sys::{
             },
             SystemServices::GUID_CONSOLE_DISPLAY_STATE,
             Threading::{
-                GetProcessTimes, GetSystemTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
-                PROCESS_TERMINATE, TerminateProcess,
+                GetSystemTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
+                TerminateProcess,
             },
+            WindowsProgramming::QueryProcessCycleTime,
         },
         UI::{
             Input::KeyboardAndMouse::{MOUSEEVENTF_MOVE, mouse_event},
@@ -88,13 +93,18 @@ pub fn press(window: isize, key: u8) {
 
 /// What a process has needed so far.
 pub struct Used {
+    /// How long it had a core.
+    ///
+    /// Windows' usual times aren't good for this. They grow in steps of 15.6 ms, and whoever runs at
+    /// that moment gets the whole step. Something short that a timer starts runs exactly then, so it
+    /// looks much more expensive than it is.
     pub time: Duration,
     /// What only this process has in memory, in bytes.
     pub memory: usize,
 }
 
 pub fn used(process: u32) -> Used {
-    let mut times = [FILETIME::default(); 4];
+    let mut cycles = 0;
     let mut memory = PROCESS_MEMORY_COUNTERS_EX2 {
         cb: mem::size_of::<PROCESS_MEMORY_COUNTERS_EX2>() as u32,
         ..Default::default()
@@ -102,16 +112,26 @@ pub fn used(process: u32) -> Used {
     unsafe {
         let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, process);
         assert!(!process.is_null(), "there's no such process");
-        let [created, ended, kernel, user] = &mut times;
-        assert!(GetProcessTimes(process, created, ended, kernel, user) != 0);
+        assert!(QueryProcessCycleTime(process, &raw mut cycles) != 0);
         let size = memory.cb;
         assert!(K32GetProcessMemoryInfo(process, (&raw mut memory).cast(), size) != 0);
         CloseHandle(process);
     }
     Used {
-        time: duration(times[2]) + duration(times[3]),
+        time: Duration::from_secs_f64(cycles as f64 / cycles_in_a_second()),
         memory: memory.PrivateWorkingSetSize,
     }
+}
+
+/// They're always the same, however fast the processor runs at the moment.
+fn cycles_in_a_second() -> f64 {
+    static CYCLES: OnceLock<f64> = OnceLock::new();
+    *CYCLES.get_or_init(|| {
+        let now = || unsafe { _rdtsc() };
+        let (start, before) = (Instant::now(), now());
+        thread::sleep(Duration::from_millis(100));
+        (now() - before) as f64 / start.elapsed().as_secs_f64()
+    })
 }
 
 fn duration(time: FILETIME) -> Duration {

@@ -3,13 +3,17 @@
 use std::sync::Arc;
 
 use ahp_types::common::Uri;
-use serde::{Deserialize, Serialize};
+use kedge_link::remote::key::DeviceId;
+use serde::{
+    Deserialize, Serialize,
+    de::{IntoDeserializer, value::Error},
+};
 use uuid::Uuid;
 
-/// A host. So far, there's only the one on this computer.
+/// A host: the one on this computer, or one on another device.
 ///
 /// It's saved together with drafts and everything else that belongs to a session, so the name of a
-/// host must stay the same.
+/// host must stay the same. For another device, that's its ID, and not what the user calls it.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct HostId(Arc<str>);
@@ -20,12 +24,36 @@ impl HostId {
         Self("here".into())
     }
 
+    /// The one on another device.
+    pub fn of(device: &DeviceId) -> Self {
+        Self(device.as_str().into())
+    }
+
+    /// For whoever asks for a host that doesn't exist. No device has this ID.
+    pub fn nobody() -> Self {
+        Self("".into())
+    }
+
     pub fn is_here(&self) -> bool {
         self.name() == "here"
     }
 
+    /// `None` for this computer.
+    pub fn device(&self) -> Option<DeviceId> {
+        if self.is_here() {
+            return None;
+        }
+        let name = IntoDeserializer::<Error>::into_deserializer(self.name());
+        DeviceId::deserialize(name).ok()
+    }
+
     pub fn name(&self) -> &str {
         &self.0
+    }
+
+    /// For what's saved about it.
+    pub fn file_name(&self) -> String {
+        plain(&self.0)
     }
 }
 
@@ -60,20 +88,21 @@ impl SessionKey {
         format!("ahp-chat:/{}", self.id())
     }
 
-    /// For what's saved about it. Whatever a host calls its sessions, nothing in here means
-    /// anything to a file system.
+    /// For what's saved about it.
     pub fn file_name(&self) -> String {
-        let plain = |text: &str| -> String {
-            let bytes = text.bytes();
-            bytes
-                .map(|byte| match byte {
-                    b'a'..=b'z' | b'0'..=b'9' | b'-' => char::from(byte).to_string(),
-                    other => format!("_{other:02x}"),
-                })
-                .collect()
-        };
-        format!("{}.{}", plain(&self.host.0), plain(self.id()))
+        format!("{}.{}", self.host.file_name(), plain(self.id()))
     }
+}
+
+/// Whatever a host calls its sessions, nothing in here means anything to a file system.
+fn plain(text: &str) -> String {
+    let bytes = text.bytes();
+    bytes
+        .map(|byte| match byte {
+            b'a'..=b'z' | b'0'..=b'9' | b'-' => char::from(byte).to_string(),
+            other => format!("_{other:02x}"),
+        })
+        .collect()
 }
 
 /// The name in the URI of a session or a chat.
@@ -95,5 +124,13 @@ mod tests {
         let odd = SessionKey::new(&here, r"ahp-session:/..\A/b:é");
         assert_eq!(odd.file_name(), "here._2e_2e_5c_41_2fb_3a_c3_a9");
         assert_ne!(SessionKey::fresh(&here), SessionKey::fresh(&here));
+    }
+
+    #[test]
+    fn another_device_keeps_its_id() {
+        let there: HostId = serde_json::from_str("\"7yk3-ab\"").unwrap();
+        assert!(!there.is_here());
+        assert_eq!(HostId::of(&there.device().unwrap()), there);
+        assert_eq!(HostId::here().device(), None);
     }
 }

@@ -5,7 +5,9 @@
 //! with one colour, no pure black or white behind long texts, and colour only where it means
 //! something.
 
-use std::{path::Path, rc::Rc};
+#[cfg(windows)]
+use std::path::Path;
+use std::rc::Rc;
 
 use gpui_kit::{
     App, Hsla, Pixels, SharedString, WindowAppearance,
@@ -17,11 +19,19 @@ use serde_json::{Value, json};
 use super::system;
 use crate::settings::{Appearance, Settings};
 
+/// The font of the system, and the one for code that all of them have.
+#[cfg(target_os = "macos")]
+const FONTS: (&str, &str) = (".SystemUIFont", "Menlo");
+#[cfg(not(any(windows, target_os = "macos")))]
+const FONTS: (&str, &str) = (".SystemUIFont", "DejaVu Sans Mono");
+
 /// Windows 11 has the first one of each.
+#[cfg(windows)]
 const TEXT_FONTS: [(&str, &str); 2] = [
     ("SegUIVar.ttf", "Segoe UI Variable Text"),
     ("segoeui.ttf", "Segoe UI"),
 ];
+#[cfg(windows)]
 const CODE_FONTS: [(&str, &str); 2] = [
     ("CascadiaMono.ttf", "Cascadia Mono"),
     ("consola.ttf", "Consolas"),
@@ -35,8 +45,18 @@ pub struct Fonts {
 }
 
 impl Fonts {
+    #[cfg(not(windows))]
+    pub fn find() -> Self {
+        let (text, code) = FONTS;
+        Self {
+            text: text.into(),
+            code: code.into(),
+        }
+    }
+
     /// Looks at the disk. That's much faster than asking Windows for all fonts, which gpui-kit does
     /// if nobody tells it.
+    #[cfg(windows)]
     pub fn find() -> Self {
         let root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
         let folder = Path::new(&root).join("Fonts");
