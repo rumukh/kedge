@@ -408,10 +408,10 @@ fn a_small_request_doesnt_show_how_a_model_counts() {
     };
     let mut rig = Rig::at_work(small.clone());
     let mut asked = rig.asked();
-    asked.size /= 2;
+    asked.size /= 5;
     rig.reply_to(&asked, vec![call("shell", "{}")]);
-    rig.runs_with(outcome("ok", false));
     rig.send(Input::UseModel(gpt(None))).unwrap();
+    rig.runs_with(outcome("ok", false));
     // For Claude, that's half as many again.
     rig.fill(100_000, &"x".repeat(9_000));
     let (asked, _) = rig.go_on_with(&small, 136_000);
@@ -654,8 +654,17 @@ fn some_servers_count_from_the_start_of_a_conversation() {
 
     // Another model's server has never seen it.
     let mut rig = at_leisure();
-    rig.send(Input::UseModel(other)).unwrap();
+    rig.send(Input::UseModel(other.clone())).unwrap();
     assert!(is_smaller(&mut rig, 2, 70));
+
+    // Neither has the first one if a fresh stretch has started since its last reply.
+    let mut rig = at_leisure();
+    rig.setup.tools = rig.setup.tools[..2].iter().cloned().collect();
+    rig.agent.set_setup(rig.setup.clone());
+    rig.send(Input::UseModel(other)).unwrap();
+    assert!(!is_smaller(&mut rig, 2, 10));
+    rig.send(Input::UseModel(choice.clone())).unwrap();
+    assert!(is_smaller(&mut rig, 3, 70));
 }
 
 /// What others have said before the model could see it goes into the next stretch, however old it is.
