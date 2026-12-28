@@ -154,6 +154,11 @@ declare module "kedge" {
     model: string;
     /** AI credits of GitHub Copilot. */
     credits: number;
+    /**
+     * What came on top of `credits` afterwards: while the user was away, Kedge has kept the
+     * conversation in the model's cache, so that it costs less to go on. Mostly 0.
+     */
+    cacheCredits: number;
     /** The folder of the project. */
     project: string;
     /** The ID of the session. */
@@ -489,8 +494,8 @@ declare module "kedge" {
       ): void;
       /** What a command such as `git status --short` returns. */
       run(command: string, result: { exitCode?: number; stdout?: string; stderr?: string }): void;
-      /** What `costs` has to choose from. */
-      costs?: Cost[];
+      /** What `costs` has to choose from. Without `cacheCredits`, that's 0. */
+      costs?: (Omit<Cost, "cacheCredits"> & { cacheCredits?: number })[];
       /** What the extension has sent with `prompt`. */
       readonly prompts: readonly string[];
     };

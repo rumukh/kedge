@@ -12,23 +12,29 @@ use gpui_kit::{
     test::TestWindowExt as _,
 };
 use kedge_desktop::view::{frame::Frame, pane::Pane};
+use kedge_link::{
+    devices::Rights,
+    extension::{HOST, TRUST_FOLDER},
+};
 use kedge_panels::PanelName;
 use kedge_tests::script::{Step, call, prompt, say};
 use kedge_transcript::document::Content;
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::{
+    devices::{find, in_the_background, make_session},
     driver::{Driver, Part as Process, play as play_with},
+    pair::{self, Pair, Weather},
     rig::Rig,
     tests::{draft, project, real_host, start, tell_the_rig},
 };
 
 const TODO: &str = include_str!("../../../kedge-extensions/api/examples/todo.ts");
-const GALLERY: &str = include_str!("gallery.ts");
-const KITCHEN: &str = include_str!("kitchen.ts");
-const COLOURS: &str = include_str!("colours.ts");
-const COUNTER: &str = include_str!("counter.ts");
-const CHARTS: &str = include_str!("charts.ts");
+pub const GALLERY: &str = include_str!("gallery.ts");
+pub const KITCHEN: &str = include_str!("kitchen.ts");
+pub const COLOURS: &str = include_str!("colours.ts");
+pub const COUNTER: &str = include_str!("counter.ts");
+pub const CHARTS: &str = include_str!("charts.ts");
 const VAULT: &str = r#"
 import { extension, secret } from "kedge";
 
@@ -135,6 +141,33 @@ pub fn users_manage_extensions() {
     Process::start(&rig, "extensions/manage").finish();
 }
 
+/// A session has the extensions of its device, and not those of the computer with the window.
+pub fn each_device_has_its_own() {
+    in_the_background(async || {
+        let server = Rig::with_extensions();
+        let line = pair::only_way_to(&server, json!({})).await;
+        server.file("kitchen.ts", KITCHEN);
+        server.file("counter.ts", COUNTER);
+        server.file("colours.ts", COLOURS);
+        server.start_host();
+        let mut owner = server.client().await;
+        let trust = json!({ "channel": HOST, "folder": server.project(), "trusted": true });
+        let trusted = owner.client.request::<Value>(TRUST_FOLDER, trust);
+        trusted.await.unwrap();
+        make_session(&mut owner, &server, "Made there").await;
+        let laptop = Rig::with_extensions();
+        laptop.file("counter.ts", COUNTER);
+        let pair = Pair::with_laptop(laptop, server, line, Rights::Full).await;
+        pair.laptop.start_host();
+        let part = Process::start(&pair.laptop, "extensions/there");
+        pair.laptop.wait_for_file("cut");
+        pair.line.set(Weather::Gone);
+        pair.laptop.wait_for_file("clicked");
+        pair.line.set(Weather::Fine);
+        part.finish();
+    });
+}
+
 /// An extension could be the reason, so the next one shows nothing of them.
 pub fn an_app_that_crashes_gets_safe() {
     let rig = Rig::with_extensions();
@@ -171,6 +204,7 @@ pub fn play(part: &str) {
         "extensions/drawn" => play_with(drawn),
         "extensions/drawn after a restart" => play_with(drawn_again),
         "extensions/panel" => play_with(panel),
+        "extensions/there" => play_with(there),
         "extensions/gallery" => play_with(gallery),
         _ => panic!("nobody knows the part {part}"),
     }
@@ -378,6 +412,99 @@ async fn panel(app: &mut Driver) {
     app.wait(Duration::from_millis(200)).await;
     until_in_panel(app).await;
     app.picture("5-the-first-one");
+}
+
+async fn there(app: &mut Driver) {
+    start(app).await;
+    app.write(&prompt("Count", &[publish("counter.ts"), say("Done.")]));
+    app.press("enter");
+    until_panel(app, Some("0 so far")).await;
+    app.until_turns(1).await;
+
+    // There are none over there yet.
+    find(app, "server", "Made there").await;
+    app.until_turns(1).await;
+    until_panel(app, None).await;
+    app.wait(Duration::from_millis(300)).await;
+    app.picture("1-none-yet");
+    let script = [publish("kitchen.ts"), say("There it is.")];
+    app.write(&prompt("Make a kitchen", &script));
+    app.press("enter");
+    app.until_it("panel", |frame, cx| says(frame, cx, "0 cups"))
+        .await;
+    app.until_turns(2).await;
+    app.until_editor().await;
+    app.type_in("/kitchen.brew 3");
+    app.press("enter");
+    app.until_it("coffee", |frame, cx| says(frame, cx, "3 cups"))
+        .await;
+    app.press("ctrl-shift-b");
+    app.until_it("a cup by key", |frame, cx| says(frame, cx, "4 cups"))
+        .await;
+    app.picture("2-kitchen");
+    app.press("ctrl-shift-e");
+    app.until_dialog(true).await;
+    assert!(app.is_there("about-kitchen") && !app.is_there("about-counter"));
+    app.picture("3-page");
+    app.press("escape");
+    app.until_dialog(false).await;
+
+    // The same extension has other numbers there, and clicks wait for the device.
+    app.until_editor().await;
+    app.write(&prompt(
+        "Count there",
+        &[publish("counter.ts"), say("Done.")],
+    ));
+    app.press("enter");
+    until_panel(app, Some("0 so far")).await;
+    app.until_turns(3).await;
+    app.click_label("One more");
+    until_panel(app, Some("1 so far")).await;
+    tell_the_rig("cut");
+    app.until_it("lost connection", |frame, cx| {
+        let mut hosts = frame.hosts().read(cx).iter();
+        !hosts.any(|it| it.device.is_some() && it.is_there(Instant::now()))
+    })
+    .await;
+    app.click_label("One more");
+    app.wait(Duration::from_millis(1500)).await;
+    app.picture("4-away");
+    assert!(app.frame_now(|frame, cx| says(frame, cx, "1 so far")));
+    tell_the_rig("clicked");
+    until_panel(app, Some("2 so far")).await;
+
+    // Back on this computer, nobody has a kitchen.
+    find(app, "Count", "Count").await;
+    until_panel(app, Some("0 so far")).await;
+    app.click_label("One more");
+    until_panel(app, Some("1 so far")).await;
+    app.until_editor().await;
+    app.press("ctrl-shift-b");
+    app.type_in("/kit");
+    app.wait(Duration::from_millis(300)).await;
+    app.picture("5-here");
+    assert!(app.look(|pane, cx| pane.editor.read(cx).suggested().is_empty()));
+    app.press("ctrl-shift-e");
+    app.until_dialog(true).await;
+    assert!(app.is_there("about-counter") && !app.is_there("about-kitchen"));
+    app.press("escape");
+    app.until_dialog(false).await;
+
+    // Whoever asks for other colours wants them here, wherever the agent is.
+    find(app, "server", "Made there").await;
+    app.until_editor().await;
+    app.press("ctrl-a");
+    let script = [publish("colours.ts"), show_ink(), say("Like this?")];
+    app.write(&prompt("Make the window dark blue", &script));
+    app.press("enter");
+    until_background(app, INK).await;
+    app.until_turns(4).await;
+    find(app, "Count", "Count").await;
+    app.press("ctrl-,");
+    app.until_dialog(true).await;
+    app.picture("6-colours");
+    app.click(("dark-theme", 0_usize));
+    until_background(app, DARK).await;
 }
 
 async fn until_note(app: &mut Driver) {
@@ -680,6 +807,12 @@ async fn commands_again(app: &mut Driver) {
         .await;
 }
 
+/// The agent switches to one of the themes in `colours.ts`.
+fn show_ink() -> Step {
+    let ink = json!({ "extension": "colours", "theme": "ink" }).to_string();
+    call("ext", json!({ "tool": "kedge.show", "arguments": ink }))
+}
+
 fn background(app: &mut Driver) -> String {
     let color = app.window(|_, cx| cx.theme().background.to_rgb());
     let byte = |part: f32| (part * 255.0).round() as u8;
@@ -716,9 +849,11 @@ const DARK: &str = "#1c1e21";
 async fn themes(app: &mut Driver) {
     start(app).await;
     assert_eq!(background(app), OWN);
-    let show = json!({ "extension": "colours", "theme": "ink" }).to_string();
-    let show = call("ext", json!({ "tool": "kedge.show", "arguments": show }));
-    let script = [publish("colours.ts"), show, say("How do you like it?")];
+    let script = [
+        publish("colours.ts"),
+        show_ink(),
+        say("How do you like it?"),
+    ];
     app.write(&prompt("Make the window dark blue", &script));
     app.press("enter");
     until_background(app, INK).await;

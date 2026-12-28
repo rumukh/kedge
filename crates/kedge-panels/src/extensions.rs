@@ -70,12 +70,13 @@ impl Extensions {
                 let before = std::mem::replace(&mut self.state, state.clone());
                 let is_first = !std::mem::replace(&mut self.has_arrived, true);
                 cx.emit(News::Changed);
-                let mut new = self.panels();
-                new.retain(|panel| !old.contains(panel));
-                if !new.is_empty() {
-                    cx.emit(News::Panels(new));
-                }
+                // Otherwise, all of it was there before the app has asked.
                 if !is_first {
+                    let mut new = self.panels();
+                    new.retain(|panel| !old.contains(panel));
+                    if !new.is_empty() {
+                        cx.emit(News::Panels(new));
+                    }
                     self.tell_troubles(&before, cx);
                 }
                 cx.notify();
@@ -123,6 +124,11 @@ impl Extensions {
 
     pub fn get(&self, name: &str) -> Option<&Listed> {
         self.state.get(name)
+    }
+
+    /// Whether the host has said anything about them yet.
+    pub fn has_arrived(&self) -> bool {
+        self.has_arrived
     }
 
     /// Whether an extension that isn't in here is really gone.
@@ -233,5 +239,51 @@ impl Extensions {
         let drawn = self.door.ask::<Rendered>(RENDER, &render);
         let drawn = drawn.map(|drawn| Ok(drawn?.tree.map(|tree| tree.get().to_owned())));
         drawn.boxed()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{cell::RefCell, rc::Rc};
+
+    use gpui_kit::{AppContext as _, TestAppContext};
+    use serde_json::json;
+
+    use super::{Extensions, News};
+    use crate::{door::Door, fake::Fake, reader::Update};
+
+    /// Otherwise, a panel that the user has closed would open again whenever the app starts.
+    #[gpui_kit::test]
+    fn what_was_there_before_isnt_new(cx: &mut TestAppContext) {
+        let extensions = cx.new(|cx| Extensions::new(Door::new(Fake::default()), false, cx));
+        let new = Rc::new(RefCell::new(Vec::new()));
+        let heard = new.clone();
+        cx.update(|cx| {
+            let hear = move |_, news: &News, _: &mut _| {
+                if let News::Panels(panels) = news {
+                    heard
+                        .borrow_mut()
+                        .extend(panels.iter().map(|it| it.extension.clone()));
+                }
+            };
+            cx.subscribe(&extensions, hear).detach();
+        });
+        let mut are_there = |names: &[&str]| {
+            let all = names.iter().map(|name| {
+                json!({
+                    "manifest": { "name": name, "panels": [{ "name": "main", "title": "Main" }] },
+                    "version": 1,
+                    "newest": 1,
+                    "status": "on",
+                })
+            });
+            let state = json!({ "extensions": all.collect::<Vec<_>>() });
+            let update = Update::Extensions(serde_json::from_value(state).unwrap());
+            extensions.update(cx, |extensions, cx| extensions.take(&update, cx));
+            new.take()
+        };
+        assert_eq!(are_there(&["old"]), [] as [&str; 0]);
+        assert_eq!(are_there(&["new", "old"]), ["new"]);
+        assert_eq!(are_there(&["old"]), [] as [&str; 0]);
     }
 }

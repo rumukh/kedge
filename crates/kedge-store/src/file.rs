@@ -7,7 +7,7 @@
 //! for one.
 
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     ops::ControlFlow,
     path::Path,
     time::Duration,
@@ -19,7 +19,7 @@ use kedge_core::{
         TurnHead,
     },
     id::{ExecutionId, GrantId, PromptId, SessionId},
-    message::{Part, Usage},
+    message::{Cost, Part, Usage},
     time::Timestamp,
 };
 use rusqlite::{Connection, OptionalExtension, Row, named_params, params};
@@ -698,6 +698,23 @@ pub(crate) fn read_cost(db: &Connection) -> Result<Option<Spent>, StoreError> {
             kept: cost(kept).filter(|_| kept > 0),
         })
     }))
+}
+
+/// What came after turns only to keep the conversation in the server's cache.
+pub(crate) fn read_kept(db: &Connection) -> Result<HashMap<PromptId, Cost>, StoreError> {
+    let mut statement = db.prepare_cached(
+        "SELECT id, usage -> '$.kept.cost' FROM turns
+         WHERE usage ->> '$.kept.cost.unit' IS NOT NULL",
+    )?;
+    let mut rows = statement.query([])?;
+    let mut kept = HashMap::new();
+    while let Some(row) = rows.next()? {
+        // Only a newer version knows other units.
+        if let Ok(cost) = serde_json::from_str(text(row, 1)?) {
+            kept.insert(PromptId(id(row, 0)?), cost);
+        }
+    }
+    Ok(kept)
 }
 
 pub(crate) fn read_heads(
