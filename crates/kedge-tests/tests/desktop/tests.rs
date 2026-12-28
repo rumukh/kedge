@@ -1331,9 +1331,11 @@ async fn see_everything(app: &mut Driver, size: &str) {
     app.until_there(("found", 0_usize)).await;
     app.picture(&format!("{scale}-new"));
     app.assert_not_cut("browse");
-    // A click fails if it's not on the screen.
-    app.click(("found", 0_usize));
+    // It's in the same line as the field.
+    app.assert_visible("browse");
+    app.press("enter");
     app.until_editor().await;
+    app.assert_visible("change");
     app.click("change");
     app.until_there(("found", 0_usize)).await;
     // Nobody trusts this one yet.
@@ -1341,6 +1343,8 @@ async fn see_everything(app: &mut Driver, size: &str) {
     app.press("enter");
     app.until_there("ask").await;
     app.picture(&format!("{scale}-trust"));
+    app.assert_visible("trust");
+    app.assert_visible("ask");
     app.click("ask");
     app.until_editor().await;
 }

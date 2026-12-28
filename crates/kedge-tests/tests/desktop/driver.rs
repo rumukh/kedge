@@ -274,6 +274,17 @@ impl Driver {
         });
     }
 
+    /// Fails if somebody would have to scroll to see it.
+    #[cfg(not(target_os = "macos"))]
+    pub fn assert_visible(&mut self, id: impl Into<ElementId>) {
+        let id = id.into();
+        self.window(|window, cx| {
+            window.render_frame(cx);
+            let is_visible = window.find(id.clone()).visible();
+            assert!(is_visible, "{id} isn't on the screen");
+        });
+    }
+
     #[cfg(not(target_os = "macos"))]
     pub fn is_open(&mut self) -> bool {
         let window = self.running.window;

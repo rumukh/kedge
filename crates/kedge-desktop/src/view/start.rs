@@ -439,10 +439,9 @@ impl Render for Start {
         if self.step.replace(step) != Some(step) {
             // In a low window, only a part of it is on the screen.
             match step {
-                Step::Folder => self.scroll.scroll_to_item(parts.len() - 1),
+                Step::Folder | Step::Prompt => self.scroll.scroll_to_item(parts.len() - 1),
                 // The buttons are at the end.
                 Step::Trust => self.scroll.scroll_to_bottom(),
-                Step::Prompt => {}
             }
         }
         let parts = parts
