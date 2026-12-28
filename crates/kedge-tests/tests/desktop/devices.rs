@@ -667,13 +667,13 @@ async fn choose_another_folder(app: &mut Driver) {
     app.picture("dialog");
     app.press("escape");
     app.until_gone(("found", 0_usize)).await;
-    // Next to it, there are `data` and `other`.
+    // Next to it, there are `clients`, `data` and `other`.
     app.click(("folder", 0_usize));
-    app.until_there(("found", 2_usize)).await;
-    app.press("down");
-    app.press("down");
-    app.press("enter");
-    app.until_gone(("found", 2_usize)).await;
+    app.until_there(("found", 3_usize)).await;
+    for keys in ["down", "down", "down", "enter"] {
+        app.press(keys);
+    }
+    app.until_gone(("found", 3_usize)).await;
     app.wait(Duration::from_millis(500)).await;
     app.picture("inside");
     app.write("moved");
