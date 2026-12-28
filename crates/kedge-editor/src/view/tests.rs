@@ -22,6 +22,7 @@ use kedge_core::blob::BlobId;
 
 use crate::{
     content::{Image, Outgoing, Part},
+    field::Command,
     fragment::{Chip, Picture},
     layout::{Face, Shaper as _},
     suggest::{Choice, Query},
@@ -222,6 +223,7 @@ fn suggestion(name: &str) -> Suggestion {
         choice: Choice::File(File {
             path: format!("src/{name}"),
             label: name.into(),
+            is_here: false,
         }),
     }
 }
@@ -490,6 +492,7 @@ fn copy_and_paste_keeps_chips() {
             vec![File {
                 path: "src/a.rs".into(),
                 label: "a.rs".into(),
+                is_here: false,
             }],
             cx,
         );
@@ -745,6 +748,137 @@ fn dropped_images_are_read_and_other_files_stay_files() {
     assert_eq!(parts, ["image good.png", "file bad.png", "file notes.txt"]);
 }
 
+/// Otherwise the agent would get a path that means nothing on its device, or that of another file.
+#[test]
+fn files_from_here_are_marked_if_the_agent_is_elsewhere() {
+    let folder = tempfile::tempdir().unwrap();
+    let (good, bad) = (
+        folder.path().join("good.png"),
+        folder.path().join("bad.png"),
+    );
+    std::fs::write(&good, png()).unwrap();
+    std::fs::write(&bad, "text").unwrap();
+
+    let (mut test, slow) = open_with_slow_clipboard("");
+    let add = |test: &mut Test, path: &str| {
+        let files = vec![file(Path::new(path))];
+        test.update(|editor, _, cx| editor.add_files(files, cx));
+    };
+    add(&mut test, "/a/before.rs");
+    test.update(|editor, _, _| editor.set_is_elsewhere(true));
+    add(&mut test, "/a/added.rs");
+    test.keys("ctrl-v");
+    slow.answer(&mut test, Content::Files(vec!["/a/pasted.rs".into()]));
+    let position = test.point_at(0);
+    let paths = ExternalPaths([good, bad].into_iter().collect());
+    test.cx
+        .simulate_event(FileDropEvent::Entered { position, paths });
+    test.cx.simulate_event(FileDropEvent::Submit { position });
+    // This one is already there.
+    test.keys("@");
+    let id = test.query().id;
+    test.update(|editor, _, cx| editor.answer(id, vec![suggestion("there.rs")], true, cx));
+    test.keys("enter enter");
+
+    let prompt = test.sent().remove(0).prompt;
+    let files = prompt.parts.iter().filter_map(|part| match part {
+        Part::File(file) => Some((file.label.as_str(), file.is_here)),
+        _ => None,
+    });
+    let mut files: Vec<_> = files.collect();
+    files.sort_unstable();
+    let expected = [
+        ("added.rs", true),
+        ("bad.png", true),
+        ("before.rs", false),
+        ("pasted.rs", true),
+        ("there.rs", false),
+    ];
+    assert_eq!(files, expected);
+    assert_eq!(prompt.images().count(), 1);
+}
+
+/// Another session in the same app.
+fn session(test: &mut Test, is_elsewhere: bool, parts: Vec<Part>) -> Entity<Editor> {
+    test.cx.update(|window, cx| {
+        let editor = cx.new(|cx| Editor::new(window, cx));
+        editor.update(cx, |editor, cx| {
+            editor.set_is_elsewhere(is_elsewhere);
+            editor.restore(Prompt { parts }.into(), cx);
+        });
+        editor
+    })
+}
+
+/// Copies everything from one session, and puts it in the place of everything in another one.
+fn carry(test: &mut Test, from: &Entity<Editor>, to: &Entity<Editor>) -> Vec<Part> {
+    test.cx.update(|window, cx| {
+        from.update(cx, |editor, cx| {
+            editor.field.run(Command::SelectAll);
+            editor.copy(window, cx);
+        });
+        to.update(cx, |editor, cx| {
+            editor.field.run(Command::SelectAll);
+            editor.paste(false, window, cx);
+        });
+    });
+    test.cx.run_until_parked();
+    to.read_with(&test.cx, |editor, _| editor.draft().prompt().parts.clone())
+}
+
+#[test]
+fn a_copied_chip_never_stands_for_another_file() {
+    let mut test = open("");
+    let (here, elsewhere) = (false, true);
+    let file = |is_here| {
+        Part::File(File {
+            path: "/a/b".into(),
+            label: "b".into(),
+            is_here,
+        })
+    };
+    let path = || Part::Text("/a/b".into());
+    for (from, to, copied, pasted) in [
+        (here, here, file(false), file(false)),
+        (here, elsewhere, file(false), file(true)),
+        (elsewhere, here, file(true), file(false)),
+        (elsewhere, here, file(false), path()),
+        (elsewhere, elsewhere, file(true), file(true)),
+        // Their agents may be on different devices.
+        (elsewhere, elsewhere, file(false), path()),
+    ] {
+        let case = format!("{copied:?}, from elsewhere: {from}, to elsewhere: {to}");
+        let from = session(&mut test, from, vec![copied.clone()]);
+        let to = session(&mut test, to, vec![]);
+        assert_eq!(carry(&mut test, &from, &to), [pasted], "{case}");
+        // In its own session, it stays as it is.
+        assert_eq!(carry(&mut test, &from, &from), [copied], "{case}");
+    }
+}
+
+/// Until it's there, and if it can't be read, an image is a file as well.
+#[test]
+fn a_copied_image_is_the_right_file_until_it_arrives() {
+    let mut test = open("");
+    let from = session(&mut test, false, vec![]);
+    let to = session(&mut test, true, vec![]);
+    let picture = Arc::new(Picture::loading(Some(file(Path::new("/a/b.png")))));
+    let chips = vec![Chip::Image(picture.clone())];
+    test.cx
+        .update(|_, cx| from.update(cx, |editor, _| editor.field.insert_chips(chips)));
+    let pasted = carry(&mut test, &from, &to);
+    assert!(matches!(&pasted[..], [Part::File(file), ..] if file.is_here));
+
+    picture.arrived(Some(image()));
+    for editor in [from, to] {
+        let is_known =
+            |editor: &mut Editor, _: &mut Context<_>| editor.field.picture_arrived(&picture);
+        assert!(test.cx.update(|_, cx| editor.update(cx, is_known)));
+        let draft = editor.read_with(&test.cx, |editor, _| editor.draft());
+        assert_eq!(draft.prompt().images().count(), 1);
+    }
+}
+
 #[test]
 fn a_list_can_be_used_with_the_mouse() {
     let mut test = open("");
@@ -893,6 +1027,7 @@ fn everything_can_be_drawn_in_any_order() {
                     let file = File {
                         path: "a/b.rs".into(),
                         label: "b.rs".into(),
+                        is_here: false,
                     };
                     test.update(|editor, _, cx| editor.add_files(vec![file], cx));
                 }

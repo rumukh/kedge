@@ -62,6 +62,7 @@ fn file(name: &str) -> Suggestion {
         choice: Choice::File(File {
             path: name.into(),
             label: name.into(),
+            is_here: false,
         }),
     }
 }

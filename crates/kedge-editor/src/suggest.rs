@@ -292,6 +292,7 @@ mod tests {
             choice: Choice::File(File {
                 path: format!("src/{name}"),
                 label: name.into(),
+                is_here: false,
             }),
         }
     }
