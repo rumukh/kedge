@@ -108,6 +108,43 @@ async fn a_session_says_how_full_it_is_and_what_it_has_cost() {
     assert_eq!(used(&late), used(&client));
 }
 
+/// It costs something if the server then has to read everything again, although it wouldn't have to
+/// otherwise.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_says_what_another_level_costs() {
+    let rig = Rig::with_host();
+    let mut client = rig.client().await;
+    let talk = client.new_session(&rig).await;
+    let large = |level: &str| {
+        let config = json!({ "thinkingLevel": level, "contextTier": "long_context" });
+        json!({ "id": "scripted-large", "config": config })
+    };
+    let of_each_token = |it: &Follower| {
+        let extra = it.extra(&talk);
+        Some(extra.cost_of_new_level?.nanos / extra.context?.used)
+    };
+    client.use_model(&talk.chat, large("low")).await.unwrap();
+    assert_eq!(of_each_token(&client), None);
+    for (tokens, price) in [(60_000, 1_000), (120_000, 2_000)] {
+        let step = Step {
+            tokens,
+            ..say("Yes.")
+        };
+        client.ask(&talk, &prompt("Is it?", &[step])).await;
+        let is_it = |it: &Follower| (of_each_token(it)? == price).then_some(());
+        client.until("the price", is_it).await;
+    }
+    for (model, price) in [
+        (large("high"), None),
+        (large("low"), Some(2_000)),
+        (json!({ "id": "scripted-small" }), None),
+    ] {
+        client.use_model(&talk.chat, model).await.unwrap();
+        let is_it = |it: &Follower| (of_each_token(it) == price).then_some(());
+        client.until("the price after a choice", is_it).await;
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_long_conversation_stays_in_the_cache_while_nobody_asks() {
     let rig = Rig::new();

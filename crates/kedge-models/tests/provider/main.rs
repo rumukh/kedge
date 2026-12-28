@@ -100,6 +100,7 @@ impl Access for TestAccess {
                     cache_minutes: None,
                     cache_minutes_from_start: None,
                     cache_renews: false,
+                    new_effort_price: None,
                 },
                 endpoint: Endpoint::new(api, &self.url, headers, vec![token.into()]).unwrap(),
                 adaptive_thinking: true,

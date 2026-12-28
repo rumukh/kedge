@@ -187,6 +187,10 @@ impl ModelProvider for ScriptedModel {
             cache_minutes: Some(if forgets { 3 } else { 60 }),
             cache_minutes_from_start: None,
             cache_renews: true,
+            new_effort_price: (!efforts.is_empty()).then_some(Cost {
+                nanos: 1_000,
+                unit: CostUnit::CopilotAiCredit,
+            }),
         };
         let mut models = vec![
             model(
