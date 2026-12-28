@@ -15,7 +15,7 @@ use std::{
         net::{SocketAddr, UnixDatagram},
     },
     path::{Path, PathBuf},
-    process::Stdio,
+    process::{ExitCode, Stdio},
     time::Duration,
 };
 
@@ -24,7 +24,7 @@ use rustix::process::{Pid, Signal, kill_process_group};
 use tokio::{process::Command, time::timeout};
 use uuid::Uuid;
 
-use super::hosts::Variables;
+use super::{hosts::Variables, succession::SUCCESSOR};
 
 /// Tells a supervisor that systemd has started it, or the one before it.
 pub const SERVICE: &str = "--service";
@@ -92,15 +92,39 @@ pub fn tell(words: &str) {
     }
 }
 
+/// Tells a supervisor to start another one with the arguments that come after this, see [`detach`].
+pub const DETACH: &str = "--detach";
+
 /// The start of the supervisor that takes over from this one. It gets everything that this one has
 /// got from systemd, and the environment for hosts.
 pub fn successor(program: &Path, variables: &Variables) -> std::process::Command {
     let ours = env::vars_os();
     let from_system = ours.filter(|(name, _)| FROM_SYSTEM.iter().any(|it| name == *it));
     let mut command = std::process::Command::new(program);
-    command.arg(SERVICE).env_clear();
+    command.args([DETACH, SERVICE, SUCCESSOR]).env_clear();
     command.envs(variables.iter().cloned()).envs(from_system);
     command
+}
+
+/// Starts this program once more, prints the number of that process, and ends. So that one has no
+/// parent any more, and systemd becomes it. If it had another one when it becomes the main process
+/// of the service, systemd wouldn't wait for its end, but kill it at once.
+pub fn detach(arguments: impl Iterator<Item = String>) -> ExitCode {
+    let start = || {
+        let mut command = std::process::Command::new(env::current_exe()?);
+        command.args(arguments).stdin(Stdio::null());
+        command.stdout(Stdio::null()).spawn()
+    };
+    match start() {
+        Ok(child) => {
+            println!("{}", child.id());
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("Can't start the next supervisor: {error}.");
+            ExitCode::FAILURE
+        }
+    }
 }
 
 /// The variables for hosts. If this one takes over from another supervisor, it has got them from

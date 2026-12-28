@@ -99,11 +99,7 @@ async fn last_process(place: &Place) -> Option<Process> {
 
 /// Starts the supervisor of another version. When that one is ready, it ends this one. So this only
 /// returns if something has gone wrong.
-pub async fn start(
-    place: Place,
-    mut command: std::process::Command,
-    is_service: bool,
-) -> Result<(), String> {
+pub async fn start(place: Place, mut command: std::process::Command) -> Result<(), String> {
     command
         .arg(SUCCESSOR)
         .env("KEDGE_FOLDER", &place.folder)
@@ -111,11 +107,7 @@ pub async fn start(
         .current_dir(&place.folder)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(match is_service {
-            // It goes into the system's log.
-            true => Stdio::inherit(),
-            false => Stdio::null(),
-        });
+        .stderr(Stdio::null());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -133,6 +125,37 @@ pub async fn start(
             Err("it doesn't get ready".into())
         }
     }
+}
+
+/// The same for a service. `detach` prints the number of the successor, which isn't our child then,
+/// see [`super::service::detach`].
+#[cfg(unix)]
+pub async fn start_detached(place: Place, detach: std::process::Command) -> Result<(), String> {
+    let mut detach = Command::from(detach);
+    detach
+        .env("KEDGE_FOLDER", &place.folder)
+        .env("KEDGE_PIPE", &place.pipe)
+        .current_dir(&place.folder)
+        .stdin(Stdio::null())
+        // It goes into the system's log.
+        .stderr(Stdio::inherit());
+    let output = timeout(LONGEST_START, detach.output()).await;
+    let output = output.map_err(|_| "it doesn't start")?;
+    let output = output.map_err(|error| error.to_string())?;
+    let number = String::from_utf8_lossy(&output.stdout).trim().parse();
+    let number = number.map_err(|_| format!("it has ended with {}", output.status))?;
+    let Ok(process) = platform::identify(number) else {
+        return Err("it has ended at once".into());
+    };
+    let start = Instant::now();
+    while platform::lives(&process) {
+        if start.elapsed() > LONGEST_START {
+            platform::kill(&process);
+            return Err("it doesn't get ready".into());
+        }
+        sleep(Duration::from_millis(100)).await;
+    }
+    Err("it has ended".into())
 }
 
 /// Watches the one that has taken over. Returns whether this one can go.

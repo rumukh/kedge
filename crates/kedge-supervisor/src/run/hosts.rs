@@ -6,7 +6,10 @@ use std::{
     fs, io,
     path::{Path, PathBuf},
     process::{ExitStatus, Stdio},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -40,8 +43,16 @@ pub struct Hosts {
     /// The environment for hosts.
     pub variables: Arc<Variables>,
     pub inbox: UnboundedSender<Event>,
-    /// Wakes up whoever watches this host, to kill it.
-    watched: HashMap<Uuid, Arc<Notify>>,
+    watched: HashMap<Uuid, Arc<Watched>>,
+}
+
+/// What the one has to know that watches a host.
+#[derive(Default)]
+struct Watched {
+    /// Wakes it up, to kill the host.
+    kill: Notify,
+    /// The host was told to end. So if it does, that's in order.
+    may_end: AtomicBool,
 }
 
 impl Hosts {
@@ -64,8 +75,8 @@ impl Hosts {
     }
 
     pub fn start(&mut self, instance: Uuid, version: &Version, is_new: bool) {
-        let kill = Arc::new(Notify::new());
-        self.watched.insert(instance, kill.clone());
+        let watched = Arc::<Watched>::default();
+        self.watched.insert(instance, watched.clone());
         let start = Start {
             program: self.versions.program(version, program::HOST),
             place: self.place.clone(),
@@ -93,7 +104,7 @@ impl Hosts {
             let _ = inbox.send(Event::Input(Input::Started(instance, process)));
             let end = tokio::select! {
                 end = child.wait() => end,
-                () = kill.notified() => {
+                () = watched.kill.notified() => {
                     let _ = child.start_kill();
                     child.wait().await
                 }
@@ -111,28 +122,43 @@ impl Hosts {
         if self.watched.contains_key(&instance) {
             return;
         }
-        let kill = Arc::new(Notify::new());
-        self.watched.insert(instance, kill.clone());
+        let watched = Arc::<Watched>::default();
+        self.watched.insert(instance, watched.clone());
         let (inbox, groups) = (self.inbox.clone(), self.groups.clone());
         tokio::spawn(async move {
+            let mut is_killed = false;
             while spawn_blocking(move || platform::lives(&process))
                 .await
                 .unwrap_or(true)
             {
                 tokio::select! {
                     () = sleep(LOOK_EVERY) => {}
-                    () = kill.notified() => platform::kill(&process),
+                    () = watched.kill.notified() => {
+                        is_killed = true;
+                        platform::kill(&process);
+                    }
                 }
             }
-            let end = End::Crashed("It's gone, and nobody saw why.".into());
+            // Only its parent gets to know its exit code.
+            let end = match watched.may_end.load(Ordering::Relaxed) && !is_killed {
+                true => End::Fine,
+                false => End::Crashed("It's gone, and nobody saw why.".into()),
+            };
             gone(instance, end, groups, &inbox).await;
         });
     }
 
+    /// From now on, it's in order if this host ends.
+    pub fn may_end(&self, instance: Uuid) {
+        if let Some(watched) = self.watched.get(&instance) {
+            watched.may_end.store(true, Ordering::Relaxed);
+        }
+    }
+
     /// Ends it at once. If it's just being started, as soon as that's done.
     pub fn kill(&self, instance: Uuid) {
-        if let Some(kill) = self.watched.get(&instance) {
-            kill.notify_one();
+        if let Some(watched) = self.watched.get(&instance) {
+            watched.kill.notify_one();
         }
     }
 

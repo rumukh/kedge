@@ -362,10 +362,17 @@ async fn a_service_with_a_real_systemd() {
     client.until("the host", |it| it.mirror.host.clone()).await;
     let talk = client.new_session(&rig).await;
     let whole = systemctl(&["show", "-P", "ControlGroup", "kedge-host.service"]);
-    let check = |client: &Follower| {
-        let supervisor = rig.state().process.unwrap().number;
-        assert_eq!(main_process(), supervisor.to_string());
-        assert_eq!(group_of(supervisor), whole);
+    // One supervisor watches the next one for a moment, and only then systemd hears of that.
+    let systemd_knows = |version: &str| {
+        wait_until("systemd knows the supervisor", || {
+            let state = rig.state();
+            let process = state.process.map(|it| it.number.to_string());
+            state.supervisor.is_some_and(|it| it.name == version) && process == Some(main_process())
+        });
+    };
+    let check = |client: &Follower, version: &str| {
+        systemd_knows(version);
+        assert_eq!(group_of(main_process().parse().unwrap()), whole);
         // The host has a scope of its own, and moves itself further down in there. So nothing keeps
         // it from giving limits to the extensions that it starts next to that.
         let group = group_of(process(client));
@@ -383,7 +390,7 @@ async fn a_service_with_a_real_systemd() {
         );
         scope.to_owned()
     };
-    check(&client);
+    check(&client, "first");
 
     // Without the supervisor, the host and its commands go on, and the next one finds them.
     rig.hold("long");
@@ -400,35 +407,27 @@ async fn a_service_with_a_real_systemd() {
     ]);
     wait_until("the next supervisor", || {
         let process = rig.state().process.map(|it| it.number.to_string());
-        process == Some(main_process()) && main_process() != supervisor
+        process != Some(supervisor.clone())
     });
     rig.release("long");
     let turn = client.end_of(&talk, "long").await;
     assert!(is_complete(&turn));
     assert_eq!(rig.ledger()["long"], (1, 1));
     assert_eq!(process(&client), host);
-    check(&client);
+    check(&client, "first");
 
     // Another version, with its own supervisor.
     rig.add_version("second", Flavour::Good);
     client.want("second", None).await;
     client.settles("second").await;
-    let old = main_process();
-    wait_until("systemd knows the next supervisor", || {
-        let state = rig.state();
-        state.supervisor.is_some_and(|it| it.name == "second") && main_process() != old
-    });
-    wait_until("the last supervisor is gone", || {
-        !Path::new(&format!("/proc/{old}")).exists()
-    });
-    check(&client);
+    check(&client, "second");
 
     // It also starts again, with the version that counts.
     systemctl(&["restart", "kedge-host.service"]);
     let turn = client.ask(&talk, "Are you there?").await;
     assert!(is_complete(&turn));
     client.settles("second").await;
-    let scope = check(&client);
+    let scope = check(&client, "second");
 
     kedge(&["service", "remove"]);
     assert!(!rig.is_running());

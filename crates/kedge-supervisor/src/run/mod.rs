@@ -9,7 +9,7 @@ use std::{
     ffi::OsStr,
     fs, io,
     path::PathBuf,
-    process::ExitCode,
+    process::{Command, ExitCode},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -34,7 +34,7 @@ use self::hosts::{Hosts, Variables};
 use crate::{
     launch,
     machine::{Action, Found, Input, Limits, Machine},
-    message::{self, ToClient, ToHost, ToSupervisor},
+    message::{self, Order, ToClient, ToHost, ToSupervisor},
     platform,
     state::{Known, Process, StateFile, Version, now},
     version::{Versions, program},
@@ -154,6 +154,8 @@ pub fn main_with(options: Options) -> ExitCode {
                 return ExitCode::SUCCESS;
             }
             CHECK => return check::own(),
+            #[cfg(unix)]
+            service::DETACH => return service::detach(env::args().skip(2)),
             #[cfg(unix)]
             service::PRINT_ENVIRONMENT => {
                 let mark = env::args().next_back().unwrap_or_default();
@@ -584,14 +586,18 @@ impl Supervisor {
         self.is_succeeding = true;
         let program = self.versions.program(&version, program::SUPERVISOR);
         let (place, post) = (self.hosts.place.clone(), self.post.clone());
-        let is_service = self.reason.is_service;
-        let command = match is_service {
-            #[cfg(unix)]
-            true => service::successor(&program, &self.hosts.variables),
-            _ => std::process::Command::new(program),
-        };
+        #[cfg(unix)]
+        let service =
+            (self.reason.is_service).then(|| service::successor(&program, &self.hosts.variables));
         tokio::spawn(async move {
-            if let Err(problem) = succession::start(place, command, is_service).await {
+            #[cfg(unix)]
+            let end = match service {
+                Some(service) => succession::start_detached(place, service).await,
+                None => succession::start(place, Command::new(program)).await,
+            };
+            #[cfg(windows)]
+            let end = succession::start(place, Command::new(program)).await;
+            if let Err(problem) = end {
                 tracing::error!("the next supervisor doesn't start: {problem}");
                 let _ = post.send(Event::Unfit(version));
             }
@@ -777,7 +783,12 @@ impl Supervisor {
                 is_new,
             } => self.hosts.start(instance, &version, is_new),
             Action::Kill(instance) => self.hosts.kill(instance),
-            Action::Tell(instance, order) => self.tell(instance, ToHost::Do { order }),
+            Action::Tell(instance, order) => {
+                if order == Order::End {
+                    self.hosts.may_end(instance);
+                }
+                self.tell(instance, ToHost::Do { order });
+            }
             Action::Ping(instance, number) => self.tell(instance, ToHost::Ping { number }),
             Action::Report(instance, outcome) => self.tell(instance, ToHost::Ended { outcome }),
             Action::Trust(instance) => self.tell(instance, ToHost::Trusted),
