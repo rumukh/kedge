@@ -39,6 +39,9 @@ pub const WANTED_BACK: &str = "Somebody wanted the old version back.";
 /// The same for one that never got its turn.
 pub const TOO_LATE: &str = "Somebody went back to an earlier version before it was its turn.";
 
+/// The same for one that was on its way when Kedge didn't work any more.
+const REPLACED: &str = "Kedge didn't run any more, and then somebody brought in another version.";
+
 /// Everything that's remembered. It's stored, so it may only grow. An older version keeps what it
 /// doesn't know.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -243,6 +246,31 @@ impl State {
         }
         (self.active, self.candidate) = (None, None);
         Ok(current)
+    }
+
+    /// Makes any version count while nothing is running at all.
+    pub fn put(&mut self, version: &Version, at: u64) {
+        let from = self.current.clone().unwrap_or_else(|| version.clone());
+        let change = self.change.take();
+        let change = change.map(|it| (it.from, it.request, it.has_worked));
+        let waiting = std::mem::take(&mut self.waiting).into_iter();
+        let waiting = waiting.map(|request| (from.clone(), request, false));
+        for (from, request, has_worked) in change.into_iter().chain(waiting) {
+            self.remember(Outcome {
+                id: request.id,
+                from,
+                to: request.to,
+                problem: Some(REPLACED.into()),
+                was_fine: false,
+                has_worked,
+                at,
+            });
+        }
+        if self.current.as_ref() != Some(version) {
+            self.count(version, at);
+        }
+        (self.active, self.candidate) = (None, None);
+        self.supervisor = None;
     }
 
     pub fn remember(&mut self, outcome: Outcome) {

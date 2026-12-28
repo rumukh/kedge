@@ -90,10 +90,10 @@ vt100 = "0.18"
 windows-sys = "0.101"
 
 # For versions that `kedge handover` builds. They're for every day, but after a change, they have to
-# be there again in a minute or two.
+# be there again in a minute or two. There are several of them side by side, so they have no debug
+# information: on Linux, it would make each of them four times as large.
 [profile.handover]
 inherits = "release"
-debug = "line-tables-only"
 incremental = true
 codegen-units = 256
 

@@ -22,7 +22,7 @@ use crate::{
     files::{replace_program, with_suffix},
     platform,
     state::{self, Stage, Version},
-    version::{LAUNCHERS, Manifest, Versions, program},
+    version::{LAUNCHERS, Versions, program},
 };
 
 /// Tells a launcher to end at once with 0, and nothing else.
@@ -146,21 +146,33 @@ fn fail(problem: &str) -> ExitCode {
 /// Puts the launchers of this version into their place, if they're different and work. One that's
 /// just running stays until the next time. Blocks.
 pub fn update(kedge: &Path, versions: &Versions, version: &Version) {
-    let Some(Manifest { files, .. }) = versions.manifest(version) else {
-        return;
-    };
-    let prefix = format!("{LAUNCHERS}/");
-    let launchers = files.iter();
-    let launchers = launchers.filter_map(|(name, hash)| Some((name.strip_prefix(&prefix)?, hash)));
-    for (name, hash) in launchers {
-        let from = versions.folder(version).join(LAUNCHERS).join(name);
-        let to = kedge.join(LAUNCHERS).join(name);
-        match put(&from, &to, hash) {
+    for (name, hash) in launchers(versions, version) {
+        let from = versions.folder(version).join(LAUNCHERS).join(&name);
+        let to = kedge.join(LAUNCHERS).join(&name);
+        match put(&from, &to, &hash) {
             Ok(true) => tracing::info!("the launcher {name} is new"),
             Ok(false) => {}
             Err(error) => tracing::info!(%error, "the launcher {name} stays as it is for now"),
         }
     }
+}
+
+/// Whether each launcher of this version has one in its place, this one or an earlier one. Blocks.
+pub fn are_there(kedge: &Path, versions: &Versions, version: &Version) -> bool {
+    let mut launchers = launchers(versions, version).into_iter();
+    launchers.all(|(name, _)| kedge.join(LAUNCHERS).join(name).is_file())
+}
+
+/// Their names and what's in them.
+fn launchers(versions: &Versions, version: &Version) -> Vec<(String, String)> {
+    let manifest = versions.manifest(version).unwrap_or_default();
+    let prefix = format!("{LAUNCHERS}/");
+    let files = manifest.files.into_iter();
+    let launchers = files.filter_map(|(name, hash)| {
+        let name = name.strip_prefix(&prefix)?;
+        Some((name.to_owned(), hash))
+    });
+    launchers.collect()
 }
 
 /// Returns whether there's a new one.

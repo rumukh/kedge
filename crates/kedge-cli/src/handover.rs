@@ -6,6 +6,8 @@
 use std::{
     collections::BTreeMap,
     env,
+    fs::{self, File},
+    io::{Read, Seek, Write},
     path::{Path, PathBuf},
     process::Stdio,
 };
@@ -16,8 +18,9 @@ use kedge_supervisor::{
     client,
     message::{ToClient, ToSupervisor},
     platform,
+    run::own_folder,
     start::host_program,
-    state::{Version, now},
+    state::{self, Version, now},
     version::{Manifest, Source, Versions, program},
 };
 use serde::Deserialize;
@@ -49,10 +52,11 @@ pub async fn run(wish: Handover, json: bool) -> Result<()> {
         None => env::current_dir().map_err(|error| format!("There's no folder: {error}."))?,
     };
     let code = Code::find(&folder).await?;
-    let running = running(&place).await;
+    let running = running(&place, &versions).await;
     if let Running::Host(running) = &running {
         code.check_history(running, wish.anyway).await?;
     }
+    let built = code.reserve_folder().await?;
     let sources = code
         .build(running.has_desktop(&versions) || wish.desktop)
         .await?;
@@ -68,15 +72,18 @@ pub async fn run(wish: Handover, json: bool) -> Result<()> {
         let versions = versions.clone();
         spawn_blocking(move || versions.add(manifest, &sources)).await
     };
+    drop(built);
     let version = added
         .map_err(|error| error.to_string())?
         .map_err(|error| format!("The new version can't be saved: {error}."))?;
     note(&format!("This is the version {}.", version.name));
 
     let Running::Host(running) = running else {
-        // Nobody has to change anything. It just starts.
+        // There's nobody who could hand over to it.
+        by_hand::put(&place, &version).await?;
         let host = host_program(&place, &versions.folder(&version));
-        Link::connect_here(place, Some(host)).await?;
+        Link::connect_here(place.clone(), Some(host)).await?;
+        by_hand::until_launchers(&place, &version).await;
         return say(&version, "works", json, "Kedge runs now.");
     };
     if running.name == version.name {
@@ -145,17 +152,32 @@ async fn follow(place: &Place, id: Uuid, version: &Version, json: bool) -> Resul
 
 /// What runs at the moment.
 enum Running {
+    /// There's no version yet, or none that starts.
     Nothing,
     Host(RunningVersion),
 }
 
-async fn running(place: &Place) -> Running {
-    let link = match Link::connect_here(place.clone(), None).await {
-        Ok(link) => link,
-        Err(_) => return Running::Nothing,
+async fn running(place: &Place, versions: &Versions) -> Running {
+    let state = state::read(&versions.state()).ok().flatten();
+    let is_there = state.is_some_and(|state| state.current.is_some());
+    // If it's only not running at the moment, it still has to hand over. Then nothing that this
+    // version can do gets lost, and there's one to go back to.
+    let host = match own_folder() {
+        Ok(own) if is_there => Some(host_program(place, &own)),
+        _ => None,
     };
-    // Without a supervisor, the host itself says that it can't change.
-    Running::Host(link.host().running.clone().unwrap_or_default())
+    match Link::connect_here(place.clone(), host).await {
+        // Without a supervisor, the host itself says that it can't change.
+        Ok(link) => Running::Host(link.host().running.clone().unwrap_or_default()),
+        Err(problem) => {
+            if is_there {
+                note(&format!(
+                    "! The last version doesn't start any more. {problem}"
+                ));
+            }
+            Running::Nothing
+        }
+    }
 }
 
 impl Running {
@@ -263,6 +285,8 @@ fn copy_of(versions: &Versions, folder: &Path, since: u64) -> std::io::Result<Ve
 /// Kedge's source code in a folder.
 struct Code {
     root: PathBuf,
+    /// Where Cargo puts what it makes.
+    built: PathBuf,
     /// How to build it: the arguments for Cargo. Then that prints where all files are.
     build: Vec<String>,
     /// The number of the version.
@@ -277,6 +301,7 @@ struct Code {
 #[derive(Deserialize)]
 struct Metadata {
     workspace_root: PathBuf,
+    target_directory: PathBuf,
     metadata: Option<Value>,
     packages: Vec<Package>,
 }
@@ -308,6 +333,7 @@ impl Code {
             let git = |arguments: &'static [&'static str]| git(&root, arguments);
             let changes = git(&["status", "--porcelain"]).await;
             return Ok(Self {
+                built: metadata.target_directory,
                 build,
                 number: own.map(|own| own.version).unwrap_or_default(),
                 branch: git(&["branch", "--show-current"]).await,
@@ -351,6 +377,63 @@ impl Code {
             source.unwrap_or_default(),
             about.unwrap_or_default(),
         ))
+    }
+
+    /// Others can build in the same folder, also from another copy of the code. Then what's in there
+    /// is theirs a moment later. So this waits until they're done, and keeps them out until the
+    /// result is dropped.
+    async fn reserve_folder(&self) -> Result<File> {
+        let path = self.built.join(".kedge-handover");
+        let problem = |error: std::io::Error| format!("Can't use {}: {error}.", path.display());
+        fs::create_dir_all(&self.built).map_err(problem)?;
+        let mut options = File::options();
+        options.read(true).write(true).create(true).truncate(false);
+        let file = options.open(&path).map_err(problem)?;
+        let mut file = match file.try_lock() {
+            Ok(()) => file,
+            Err(_) => {
+                note("Another version is being built in the same folder. This one comes next.");
+                let locked = spawn_blocking(move || file.lock().map(|()| file)).await;
+                locked
+                    .map_err(|error| error.to_string())?
+                    .map_err(problem)?
+            }
+        };
+
+        // This program may be one of those that are built now. On Windows, nobody can replace it as
+        // long as it runs, but it can get another name.
+        let own = env::current_exe().map_err(problem)?;
+        if cfg!(windows) && own.starts_with(&self.built) {
+            fs::rename(&own, own.with_extension("old.exe")).map_err(problem)?;
+        }
+
+        // Cargo only looks whether files have changed since the last build. So it doesn't see that
+        // the program that builds everything comes from another copy. That program takes care of the
+        // rest.
+        let root = self.root.to_string_lossy();
+        let mut last = String::new();
+        let is_ours = self.built.starts_with(&self.root)
+            || file.read_to_string(&mut last).is_ok() && last == root;
+        let mut arguments = self.build.iter();
+        let builder = arguments
+            .find(|it| *it == "--package")
+            .and_then(|_| arguments.next());
+        if let Some(builder) = builder.filter(|_| !is_ours) {
+            let mut command = Command::new("cargo");
+            command.args(["clean", "--quiet", "--package", builder]);
+            command.current_dir(&self.root).stdin(Stdio::null());
+            let status = command.status().await.map_err(problem)?;
+            if !status.success() {
+                return Err("Cargo can't forget what another copy of the code has built.".into());
+            }
+            let write = |file: &mut File| {
+                file.set_len(0)?;
+                file.rewind()?;
+                file.write_all(root.as_bytes())
+            };
+            write(&mut file).map_err(problem)?;
+        }
+        Ok(file)
     }
 
     /// Builds everything. What Cargo says goes to the terminal.

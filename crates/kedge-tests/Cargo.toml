@@ -18,6 +18,9 @@ name = "kedge-test-desktop"
 name = "kedge-test-host"
 
 [[bin]]
+name = "kedge-test-launcher"
+
+[[bin]]
 name = "kedge-test-probe"
 
 [[bin]]

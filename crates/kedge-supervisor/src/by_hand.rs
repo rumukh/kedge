@@ -17,7 +17,7 @@ use tokio::{runtime::Builder, task::spawn_blocking, time::sleep};
 use uuid::Uuid;
 
 use crate::{
-    client,
+    client, launch,
     message::{Phase, ToClient, ToSupervisor},
     run::end_stuck,
     state::{self, Outcome, Stage, State, StateFile, Version, now},
@@ -184,11 +184,9 @@ pub async fn go_back(place: &Place, to: Option<&str>, at_once: bool) -> Result<G
             }
             Err(error) => error.to_string(),
         };
-        let choose = {
-            let (place, to) = (place.clone(), to.map(str::to_owned));
-            spawn_blocking(move || choose(&place, to.as_deref()))
-        };
-        if let Some(version) = choose.await.map_err(|error| error.to_string())?? {
+        let to = to.map(str::to_owned);
+        let choose = change_state(place, move |state| state.go_back(to.as_deref(), now()));
+        if let Some(version) = choose.await? {
             return Ok(Gone::Done(version));
         }
         if start.elapsed() > LONGEST_ABSENCE {
@@ -198,22 +196,69 @@ pub async fn go_back(place: &Place, to: Option<&str>, at_once: bool) -> Result<G
     }
 }
 
-/// Changes the state without a supervisor. `None` if one is there, or if a host is, which starts one
-/// in a moment. Blocks.
-fn choose(place: &Place, to: Option<&str>) -> Result<Option<Version>, String> {
-    let no_state = |error: io::Error| format!("Can't change which version counts: {error}.");
-    let Some(_lock) = place.become_service().map_err(no_state)? else {
-        return Ok(None);
-    };
-    if !place.wait_until_unused(Duration::ZERO).map_err(no_state)? {
-        return Ok(None);
+/// Makes a version count that nobody can hand over to, because Kedge isn't there yet, or doesn't
+/// start any more. The error is for the user.
+pub async fn put(place: &Place, version: &Version) -> Result<(), String> {
+    let start = Instant::now();
+    loop {
+        // There may be one that tries again and again to start a broken version.
+        let ended = client::ask(&place.pipe, &ToSupervisor::Stop, PATIENCE).await;
+        if ended.is_err_and(|error| error.kind() == io::ErrorKind::TimedOut) {
+            end_stuck(place).await;
+        }
+        let version = version.clone();
+        let put = change_state(place, move |state| {
+            state.put(&version, now());
+            Ok(())
+        });
+        if put.await?.is_some() {
+            return Ok(());
+        }
+        if start.elapsed() > LONGEST_ABSENCE * 2 {
+            return Err("Something of Kedge is still running, and doesn't end.".into());
+        }
+        sleep(PAUSE).await;
     }
-    let versions = Versions::of(&place.folder);
-    let (mut file, state) = StateFile::open(&versions.state()).map_err(no_state)?;
-    let mut state = state.unwrap_or_default();
-    let version = state.go_back(to, now())?;
-    file.save(&state).map_err(no_state)?;
-    Ok(Some(version))
+}
+
+/// Waits until the launchers of a version that has just started for the first time are in their
+/// place. Whoever has asked for it may need them next.
+pub async fn until_launchers(place: &Place, version: &Version) {
+    let start = Instant::now();
+    // If they don't come at all, the log says why.
+    while start.elapsed() < LONGEST_ABSENCE * 2 {
+        let (folder, version) = (place.folder.clone(), version.clone());
+        let look = move || launch::are_there(&folder, &Versions::of(&folder), &version);
+        if spawn_blocking(look).await.unwrap_or(true) {
+            return;
+        }
+        sleep(PAUSE).await;
+    }
+}
+
+/// Changes the state without a supervisor. `None` if one is there, or if a host is, which starts one
+/// in a moment.
+async fn change_state<T: Send + 'static>(
+    place: &Place,
+    change: impl FnOnce(&mut State) -> Result<T, String> + Send + 'static,
+) -> Result<Option<T>, String> {
+    let place = place.clone();
+    let changed = spawn_blocking(move || {
+        let no_state = |error: io::Error| format!("Can't change which version counts: {error}.");
+        let Some(_lock) = place.become_service().map_err(no_state)? else {
+            return Ok(None);
+        };
+        if !place.wait_until_unused(Duration::ZERO).map_err(no_state)? {
+            return Ok(None);
+        }
+        let versions = Versions::of(&place.folder);
+        let (mut file, state) = StateFile::open(&versions.state()).map_err(no_state)?;
+        let mut state = state.unwrap_or_default();
+        let result = change(&mut state)?;
+        file.save(&state).map_err(no_state)?;
+        Ok(Some(result))
+    });
+    changed.await.map_err(|error| error.to_string())?
 }
 
 /// What's going on while a change is on its way.

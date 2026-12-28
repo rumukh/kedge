@@ -4,7 +4,7 @@
 
 use std::{
     collections::BTreeMap,
-    env,
+    env, fs,
     path::{Path, PathBuf},
     process::{Command, Stdio},
 };
@@ -59,9 +59,12 @@ impl Build<'_> {
         let mut packages = PROGRAMS.map(|(package, _)| package).to_vec();
         packages.push(LAUNCHERS);
         packages.extend(self.has_desktop.then_some(DESKTOP));
-        let built = self.cargo(&root.join("Cargo.toml"), &packages)?;
+        let kedge = root.join("Cargo.toml");
         let builder = root.join("crates/kedge-builder/Cargo.toml");
-        let builder = self.cargo(&builder, &[BUILDER])?;
+        self.forget_other_copies("kedge", &kedge)?;
+        self.forget_other_copies("kedge-builder", &builder)?;
+        let built = self.build(&kedge, &packages)?;
+        let builder = self.build(&builder, &[BUILDER])?;
 
         let mut files = Files::new();
         let mut add = |name: String, from: &BTreeMap<String, PathBuf>, program: &str| {
@@ -96,29 +99,60 @@ impl Build<'_> {
         Ok(files)
     }
 
+    /// Several copies of the code can share a build folder, so that they don't build all the crates
+    /// of others again. But Cargo doesn't see when another copy was the last one that has built
+    /// there: what it finds counts if it's newer than the files here. So everything that comes from
+    /// Kedge's own code has to go then.
+    fn forget_other_copies(&self, workspace: &str, manifest: &Path) -> Result<(), String> {
+        #[derive(Deserialize)]
+        struct Metadata {
+            packages: Vec<Package>,
+            target_directory: PathBuf,
+        }
+        #[derive(Deserialize)]
+        struct Package {
+            name: String,
+        }
+        let about = ["metadata", "--no-deps", "--format-version", "1"];
+        let about = cargo(&about, manifest)?;
+        let about: Metadata =
+            serde_json::from_slice(&about).map_err(|problem| problem.to_string())?;
+        if about.target_directory.starts_with(root()) {
+            return Ok(());
+        }
+        let folder = about.target_directory.join(self.target.unwrap_or_default());
+        let last = folder.join(format!(".{workspace}-{}", self.profile));
+        let now = manifest.to_string_lossy();
+        if fs::read_to_string(&last).is_ok_and(|last| last == now) {
+            return Ok(());
+        }
+        let mut arguments = vec!["clean", "--quiet", "--profile", self.profile];
+        for package in &about.packages {
+            arguments.extend(["--package", &package.name]);
+        }
+        if let Some(target) = self.target {
+            arguments.extend(["--target", target]);
+        }
+        cargo(&arguments, manifest)?;
+        fs::create_dir_all(&folder)
+            .and_then(|()| fs::write(&last, now.as_bytes()))
+            .map_err(|problem| format!("{}: {problem}", last.display()))
+    }
+
     /// Returns the programs by their names.
-    fn cargo(
+    fn build(
         &self,
         manifest: &Path,
         packages: &[&str],
     ) -> Result<BTreeMap<String, PathBuf>, String> {
-        let cargo = env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
-        let mut command = Command::new(cargo);
-        command.args(["build", "--profile", self.profile, "--manifest-path"]);
-        command.arg(manifest);
-        command.arg("--message-format=json-render-diagnostics");
+        let mut arguments = vec!["build", "--profile", self.profile];
+        arguments.push("--message-format=json-render-diagnostics");
         for package in packages {
-            command.args(["--package", package]);
+            arguments.extend(["--package", package]);
         }
-        command.args(self.is_locked.then_some("--locked"));
+        arguments.extend(self.is_locked.then_some("--locked"));
         if let Some(target) = self.target {
-            command.args(["--target", target]);
-        }
-        command.stdin(Stdio::null()).stderr(Stdio::inherit());
-        let output = command.output();
-        let output = output.map_err(|problem| format!("Cargo doesn't start: {problem}"))?;
-        if !output.status.success() {
-            return Err(format!("{} can't be built.", packages.join(", ")));
+            arguments.extend(["--target", target]);
         }
         #[derive(Deserialize)]
         struct Message {
@@ -129,15 +163,36 @@ impl Build<'_> {
         struct Target {
             name: String,
         }
-        let messages = output.stdout.split(|byte| *byte == b'\n');
+        let messages = cargo(&arguments, manifest)?;
+        let messages = messages.split(|byte| *byte == b'\n');
         let messages = messages.filter_map(|line| serde_json::from_slice::<Message>(line).ok());
         let programs = messages.filter_map(|it| Some((it.target?.name, it.executable?)));
         Ok(programs.collect())
     }
 }
 
+/// Returns what Cargo has printed. What it says about its work goes to the standard error output.
+fn cargo(arguments: &[&str], manifest: &Path) -> Result<Vec<u8>, String> {
+    let cargo = env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let mut command = Command::new(cargo);
+    command.args(arguments).arg("--manifest-path").arg(manifest);
+    command.stdin(Stdio::null()).stderr(Stdio::inherit());
+    let output = command.output();
+    let output = output.map_err(|problem| format!("Cargo doesn't start: {problem}"))?;
+    match output.status.success() {
+        true => Ok(output.stdout),
+        false => Err(format!("`cargo {}` has failed.", arguments[0])),
+    }
+}
+
 /// The folder with all of Kedge's code.
 fn root() -> PathBuf {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(2);
+    // This program may come from another copy of the code that shares the build folder. Cargo says
+    // which copy it's about when it starts it.
+    let now = env::var_os("CARGO_MANIFEST_DIR").map(PathBuf::from);
+    let is_own = |folder: &PathBuf| folder.ends_with("crates/kedge-package");
+    let own = now.filter(is_own);
+    let own = own.unwrap_or_else(|| env!("CARGO_MANIFEST_DIR").into());
+    let root = own.ancestors().nth(2);
     root.unwrap_or(Path::new(".")).to_owned()
 }

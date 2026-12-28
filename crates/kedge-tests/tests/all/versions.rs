@@ -11,7 +11,7 @@ use std::{
 
 use ahp_types::state::Turn;
 use kedge_link::{AGENT_MARK, SESSION_MARK, extension::NoteExtra, versions::Decision};
-use kedge_supervisor::version::program;
+use kedge_supervisor::{state::Version, version::program};
 use kedge_tests::{
     Flavour, PATIENCE,
     script::{Step, call, prompt, say},
@@ -22,8 +22,8 @@ use uuid::Uuid;
 use crate::{
     extensions::notes,
     rig::{
-        CLI, Follower, HOST as HOST_PROGRAM, PROBE, Rig, SUPERVISOR, Talk, eventually, is_complete,
-        text,
+        CLI, Follower, HOST as HOST_PROGRAM, LAUNCHER, PROBE, Rig, SUPERVISOR, Talk, eventually,
+        is_complete, text,
     },
 };
 
@@ -335,7 +335,12 @@ struct Code {
 
 impl Code {
     fn new(rig: &Rig) -> Self {
-        let folder = rig.project().join("kedge");
+        Self::copy(rig, "kedge")
+    }
+
+    /// A copy of the code in another folder.
+    fn copy(rig: &Rig, folder: &str) -> Self {
+        let folder = rig.project().join(folder);
         fs::create_dir_all(folder.join("src")).unwrap();
         let manifest = r#"
             [package]
@@ -344,10 +349,15 @@ impl Code {
             edition = "2024"
             [workspace]
             [workspace.metadata.kedge]
-            build = ["run", "--quiet", "--"]
+            build = ["run", "--quiet", "--package", "kedge-cli", "--"]
         "#;
         fs::write(folder.join("Cargo.toml"), manifest).unwrap();
-        let program = r#"fn main() { println!("{}", std::env::var("TEST_FILES").unwrap()); }"#;
+        let program = r#"
+            fn main() {
+                let code = env!("CARGO_MANIFEST_DIR").replace('\\', "/");
+                println!("{}", std::env::var("TEST_FILES").unwrap().replace("CODE", &code));
+            }
+        "#;
         fs::write(folder.join("src/main.rs"), program).unwrap();
         fs::write(folder.join(".gitignore"), "target\nCargo.lock\n").unwrap();
         let programs = [
@@ -359,9 +369,10 @@ impl Code {
         let files = programs.map(|(name, path)| (program::file_name(name), path));
         let mut files: BTreeMap<String, String> =
             files.map(|(name, path)| (name, path.to_owned())).into();
-        // So that each version is a new one.
-        let news = folder.join("news.txt");
-        files.insert("news.txt".into(), news.to_str().unwrap().into());
+        // So that each version is a new one. It comes from where the program was built.
+        files.insert("news.txt".into(), "CODE/news.txt".into());
+        let launcher = format!("bin/{}", program::file_name(program::CLI));
+        files.insert(launcher, LAUNCHER.into());
         let code = Self {
             folder,
             files: json!({ "files": files }).to_string(),
@@ -388,7 +399,17 @@ impl Code {
 
     /// `kedge handover` in the folder of the code.
     fn handover(&self, rig: &Rig, arguments: &[&str]) -> Command {
-        let mut kedge = rig.kedge(&[&["handover"], arguments].concat());
+        self.set_up(rig.kedge(&[&["handover"], arguments].concat()))
+    }
+
+    /// The same for a `kedge` that was only built, and never installed.
+    fn install(&self, rig: &Rig) -> Command {
+        let mut kedge = rig.command_for(CLI);
+        kedge.arg("handover");
+        self.set_up(kedge)
+    }
+
+    fn set_up(&self, mut kedge: Command) -> Command {
         kedge.current_dir(self.folder.join("src"));
         kedge.env("TEST_FILES", &self.files);
         kedge.env("CARGO_TARGET_DIR", self.folder.join("target"));
@@ -471,4 +492,81 @@ async fn kedge_handover_builds_the_next_version() {
     let turn = client.ask(&talk, "Still there?").await;
     assert!(is_complete(&turn));
     client.runs("A calendar").await;
+}
+
+/// Cargo mixes up what two copies of the same code build in the same folder.
+#[tokio::test(flavor = "multi_thread")]
+async fn copies_of_the_code_can_share_a_build_folder() {
+    let rig = Rig::supervised();
+    let mut client = start(&rig).await;
+    let copies = ["one", "other"].map(|name| Code::copy(&rig, name));
+    let shared = rig.project().join("shared");
+    for (number, code) in [0, 1, 1, 0].map(|copy| &copies[copy]).iter().enumerate() {
+        let news = format!("News {number} in {}", code.folder.display());
+        code.commit(&news);
+        let mut handover = code.handover(&rig, &["--anyway"]);
+        let output = handover.env("CARGO_TARGET_DIR", &shared).output().unwrap();
+        assert!(output.status.success(), "{}", words(&output));
+        let running = client.runs(&news).await;
+        let folder = rig.versions().folder(&Version::named(&*running.name));
+        assert_eq!(fs::read_to_string(folder.join("news.txt")).unwrap(), news);
+        client.settles(&running.name).await;
+    }
+}
+
+/// Kedge doesn't always run when somebody brings in a version. Maybe it isn't even there yet, or it
+/// doesn't start any more.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_version_also_comes_in_if_nothing_runs() {
+    let rig = Rig::without_versions();
+    let code = Code::new(&rig);
+    // This path stays the same for ever.
+    let kedge = |arguments: &[&str]| {
+        let bin = rig.place.folder.join("bin");
+        let mut kedge = rig.command_for(program::path(&bin, program::CLI));
+        let output = kedge.args(arguments).output().unwrap();
+        assert!(output.status.success(), "{arguments:?}: {}", words(&output));
+        words(&output)
+    };
+    let about = |version: &Version| rig.versions().manifest(version).unwrap().about.unwrap();
+    let counts = || about(&rig.state().current.unwrap());
+
+    code.commit("The first one");
+    let output = code.install(&rig).output().unwrap();
+    assert!(output.status.success(), "{}", words(&output));
+    assert_eq!(counts(), "The first one");
+    kedge(&["stop-host"]);
+    assert!(!rig.is_running());
+    let listed = kedge(&["versions"]);
+    assert!(listed.contains("The first one"), "{listed}");
+    assert!(!rig.is_running(), "it only looks");
+
+    // The last one starts, and then it's a change like any other.
+    code.commit("A clock");
+    let output = code.install(&rig).output().unwrap();
+    assert!(output.status.success(), "{}", words(&output));
+    assert!(words(&output).contains("Kedge is the new version now"));
+    let mut client = rig.client().await;
+    let running = client.runs("A clock").await;
+    client.settles(&running.name).await;
+    drop(client);
+    assert_eq!(counts(), "A clock");
+    let before: Vec<_> = rig.state().before.iter().map(about).collect();
+    assert_eq!(before, ["The first one"]);
+
+    // A virus scanner has taken something away, for example.
+    kedge(&["stop-host"]);
+    for version in rig.versions().all() {
+        let version = Version::named(version.name);
+        fs::remove_file(rig.versions().program(&version, program::HOST)).unwrap();
+    }
+    code.commit("Another clock");
+    let output = code.install(&rig).output().unwrap();
+    assert!(output.status.success(), "{}", words(&output));
+    assert!(words(&output).contains("doesn't start any more"));
+    assert_eq!(counts(), "Another clock");
+    kedge(&["list"]);
+    let mut client = start(&rig).await;
+    let talk = client.new_session(&rig).await;
+    assert!(is_complete(&client.ask(&talk, "Are you there?").await));
 }

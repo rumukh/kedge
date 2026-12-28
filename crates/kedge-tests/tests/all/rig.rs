@@ -55,6 +55,7 @@ use crate::programs;
 
 pub const CLI: &str = env!("CARGO_BIN_EXE_kedge-test-cli");
 pub const HOST: &str = env!("CARGO_BIN_EXE_kedge-test-host");
+pub const LAUNCHER: &str = env!("CARGO_BIN_EXE_kedge-test-launcher");
 pub const PROBE: &str = env!("CARGO_BIN_EXE_kedge-test-probe");
 pub const SUPERVISOR: &str = env!("CARGO_BIN_EXE_kedge-test-supervisor");
 
