@@ -348,7 +348,7 @@ The typing test showed what GPUI needs on Windows to stay fast:
 `kedge-editor` is a component of its own. The description of the crate says how the app uses it.
 
 - **Markdown gets its looks while the user types, and stays Markdown.** The markup remains visible but quiet, so nothing jumps, and what's shown is what's sent. Characters that no editor shows are taken out of pasted text.
-- **Files, sessions, images and long pasted texts are chips.** The model gets them where the user has put them, and images in a size and format that every model can read.
+- **Files, sessions, images and long pasted texts are chips.** The model gets them where the user has put them, and images in a size and format that every model can read. If the agent is on another device, the files from this one are marked, so that the app can bring them there first.
 - **Nothing that was typed gets lost.** A sent prompt stays in the saved draft until the host has it. After a crash it's sent again with the same ID, which the host accepts only once. If it can't be sent, it goes back into the editor.
 - **Only what the user has seen is sent.** If something has joined the text by itself, such as a prompt that couldn't be sent, Enter asks first. If the agent gets a waiting prompt while the user is still changing it, the text stays apart from the draft and becomes a new prompt.
 - **The user never waits.** Lists, pasted content and images arrive in their place when they're ready, and typing goes on meanwhile. A prompt leaves when everything that belongs to it is there.

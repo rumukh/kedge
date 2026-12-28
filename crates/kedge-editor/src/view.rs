@@ -139,6 +139,8 @@ pub struct Editor {
     dragging: Task<()>,
     /// Files that the user holds over the editor, and where.
     dropping: Option<(ExternalPaths, Point<Pixels>)>,
+    /// Whether the agent is on another device than the user.
+    is_elsewhere: bool,
     improving: Task<()>,
     /// Whether the app takes long to find something.
     waits_long: bool,
@@ -203,6 +205,7 @@ impl Editor {
             is_dragging: false,
             dragging: Task::ready(()),
             dropping: None,
+            is_elsewhere: false,
             improving: Task::ready(()),
             waits_long: false,
             waiting: Task::ready(()),
@@ -224,6 +227,15 @@ impl Editor {
     /// way round. Ctrl+Enter always sends.
     pub fn set_enter_sends(&mut self, enter_sends: bool) {
         self.field.set_enter_sends(enter_sends);
+    }
+
+    /// Whether the agent is on another device than the user. From then on, the editor [marks the
+    /// files](File::is_here) that the user drops, pastes or adds. Those from suggestions are where the
+    /// agent is, so they stay as they are.
+    ///
+    /// This doesn't change what's already in the prompt, so call it right after [`Self::new`].
+    pub fn set_is_elsewhere(&mut self, is_elsewhere: bool) {
+        self.is_elsewhere = is_elsewhere;
     }
 
     /// Say here why nothing can be sent at the moment, or `None` if it can. The user sees it when
@@ -346,7 +358,7 @@ impl Editor {
         self.follow_up(cx);
     }
 
-    /// Puts files into the prompt where the cursor is. Images become images.
+    /// Puts files of the user's device into the prompt where the cursor is. Images become images.
     pub fn add_files(&mut self, files: Vec<File>, cx: &mut Context<Self>) {
         let chips = files.into_iter().map(|file| self.chip_for(file, cx));
         let chips = chips.collect();
@@ -586,6 +598,7 @@ fn file(path: &Path) -> File {
     File {
         path: path.to_string_lossy().into_owned(),
         label: name.to_string_lossy().into_owned(),
+        is_here: false,
     }
 }
 

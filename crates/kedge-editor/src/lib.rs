@@ -16,6 +16,9 @@
 //! - **Send** what comes with [`Event::Send`], but save the draft first. The prompt stays in it until
 //!   the app says that it has arrived. So whatever happens in between, it's still there: the editor
 //!   that gets the draft sends the prompt again with the same ID, and the host accepts it once.
+//! - **If the agent is on another device,** say so with `Editor::set_is_elsewhere`. The files that
+//!   the user adds from this one [are marked](File::is_here) then. Bring them there before sending
+//!   the prompt.
 //! - **At the start,** look at the drafts of all sessions. One that has [something on its
 //!   way](Draft::sent) needs its editor right away, not only when the user opens the session.
 //! - **A waiting prompt** can be changed with `Editor::change`. What the user sends then says

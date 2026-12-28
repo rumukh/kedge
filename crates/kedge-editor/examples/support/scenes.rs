@@ -75,6 +75,7 @@ fn chips() -> Prompt {
         Part::File(File {
             path: path.into(),
             label: label.into(),
+            is_here: false,
         })
     };
     let log: String = (1..=312)
@@ -375,6 +376,7 @@ fn suggestions(trigger: Trigger) -> Vec<Suggestion> {
             choice: Choice::File(File {
                 path: path.into(),
                 label: name.into(),
+                is_here: false,
             }),
         }
     };
