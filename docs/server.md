@@ -6,7 +6,20 @@ Do all of this as the user whose projects the agents should work on, not as root
 
 ## Install it
 
-There are no packages yet, so the server builds Kedge itself. That needs about 5 GB of disk space and 3 GB of memory, and takes a quarter of an hour with four cores. On Debian and Ubuntu:
+```sh
+curl -fsSLO https://github.com/rumukh/kedge/releases/latest/download/kedge-linux-x86_64.tar.gz
+tar -xzf kedge-linux-x86_64.tar.gz
+./kedge-linux-x86_64/kedge install
+rm -r kedge-linux-x86_64 kedge-linux-x86_64.tar.gz
+```
+
+Kedge is now in `~/.local/share/kedge`, and `kedge` in `~/.local/bin`. Log in again if `kedge --version` isn't found: many systems only look into that folder if it exists at the login.
+
+This works on x86-64 with glibc 2.28 or later. Debian 10, Ubuntu 20.04 and Red Hat Enterprise Linux 8 have that, and everything after them. For other systems, build it:
+
+### From the code
+
+This needs about 5 GB of disk space and 3 GB of memory, and takes a quarter of an hour with four cores. On Debian and Ubuntu:
 
 ```sh
 sudo apt update && sudo apt install -y build-essential curl git
@@ -20,7 +33,7 @@ mkdir -p ~/.local/bin
 ln -sf ~/.local/share/kedge/bin/kedge ~/.local/bin/kedge
 ```
 
-This builds everything, and makes the first version of Kedge from it, in `~/.local/share/kedge`. Log in again if `kedge --version` isn't found: many systems only look into `~/.local/bin` if it exists at the login.
+This builds everything and makes the first version of Kedge from it, in the same places as above.
 
 ## Set it up
 
@@ -99,24 +112,16 @@ That's all if the device could only watch, or if nobody else can have used it, f
 ## Update it
 
 ```sh
-cd ~/kedge && git pull && kedge handover
+kedge update                                   # to the latest release
+cd ~/kedge && git pull && kedge handover       # or from the code
 ```
 
-This builds the new version, tries it, and changes to it. Commands of agents have a minute to come to their end before that. If they need longer, Kedge asks you about them. The agents go on in the new version. If something is wrong with it, the last one comes back by itself.
+Kedge tries the new version, and then changes to it. Commands of agents have a minute to come to their end before that. If they need longer, Kedge asks you about them. The agents go on in the new version. If something is wrong with it, the last one comes back by itself.
 
 ## Remove it
 
 1. On the PC: `kedge devices forget server`.
-2. On the server:
-
-   ```sh
-   kedge sign-out
-   kedge service remove
-   kedge stop-host
-   rm ~/.local/bin/kedge
-   rm -r ~/.local/share/kedge      # all versions, sessions, keys and settings
-   rm -rf ~/kedge
-   ```
+2. On the server: `kedge uninstall --with-data`. This ends all agents and deletes everything: all versions, sessions, keys and settings, the service and Kedge's own sign-in. Without `--with-data`, everything stays that you'd miss if you installed Kedge again. If you've built it yourself, delete `~/kedge`, too.
 
 3. If nothing else of your user should run while you aren't logged in: `sudo loginctl disable-linger $USER`.
 4. If you've let it through the firewall: `sudo ufw delete allow from 192.168.0.0/16 to any port 7373 proto tcp`.

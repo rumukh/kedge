@@ -346,6 +346,18 @@ versions/
 
 **On Linux with systemd,** the supervisor and each host have a control group of their own. So the limits for extensions work, and systemd can start the supervisor again without touching the host. Only somebody who stops the service stops both.
 
+### Getting Kedge onto a computer
+
+A release is an archive with all programs of a version, for Windows and for Linux without a screen. Everything goes into Kedge's folder and belongs to one user, so nobody needs an administrator.
+
+- **One command does it.** `kedge install` runs from the unpacked folder. It checks every file, puts the version next to the others, and lets it take over like any other, also while agents work. So a first installation, an update and a repair are the same thing.
+- **The installer for Windows** is Inno Setup around that. It only adds what belongs to Windows: the Start menu, the PATH and the list of apps. It isn't signed in the first version.
+- **`kedge update`** downloads the latest release and calls its `kedge install`. The settings of the window have a button for it. Kedge never looks for updates by itself.
+- **Nothing takes the place of something better by accident.** A release doesn't replace a later one, or a version that was built on this computer. The user can still say that they want that.
+- **`kedge uninstall`** ends everything first, and only deletes what Kedge itself has put into its folder. What the user has done stays, unless they want it to go.
+- **Releases are built by CI from a tag,** and tried out there: on computers that have never seen Kedge, somebody who isn't an administrator installs it, changes to a later version and back while the window is open, and removes it. After that, nothing of it may be left. Each file has an attestation from GitHub that says which code it comes from.
+- **Licences:** each version has the licences of everything that's built into it, in `licences.txt`. A test fails if a new dependency has none.
+
 ## Desktop app
 
 `kedge-desktop` is the window in which the user works all day: the list of sessions, the conversation and the prompt. It's a client like `kedge`. What it shows comes from a host. It only keeps what the window looked like, the settings and the drafts.

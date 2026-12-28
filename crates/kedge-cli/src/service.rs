@@ -109,9 +109,7 @@ async fn remove(json: bool) -> Result<()> {
     if !file.exists() {
         return Err("The host isn't a service.".into());
     }
-    systemctl(&["disable", "--now", UNIT]).await?;
-    fs::remove_file(&file).map_err(|error| format!("Can't delete {}: {error}.", file.display()))?;
-    systemctl(&["daemon-reload"]).await?;
+    remove_unit(&file).await?;
     match json {
         true => print_json(&json!({ "removed": file })),
         false => {
@@ -127,11 +125,18 @@ pub async fn remove_from(place: &Place) -> Result<()> {
     if !cfg!(target_os = "linux") {
         return Ok(());
     }
-    let unit = fs::read_to_string(unit_file()?).unwrap_or_default();
+    let file = unit_file()?;
+    let unit = fs::read_to_string(&file).unwrap_or_default();
     match unit.contains(&*place.folder.to_string_lossy()) {
-        true => remove(false).await,
+        true => remove_unit(&file).await,
         false => Ok(()),
     }
+}
+
+async fn remove_unit(file: &Path) -> Result<()> {
+    systemctl(&["disable", "--now", UNIT]).await?;
+    fs::remove_file(file).map_err(|error| format!("Can't delete {}: {error}.", file.display()))?;
+    systemctl(&["daemon-reload"]).await.map(drop)
 }
 
 async fn status(json: bool) -> Result<()> {
