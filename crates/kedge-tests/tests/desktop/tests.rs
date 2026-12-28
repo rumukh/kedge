@@ -608,6 +608,11 @@ async fn waiting(app: &mut Driver) {
     let has = |text: &'static str, kind: PendingMessageKind| {
         move |pane: &Pane, cx: &App| waiting_prompts(pane, cx).contains(&(text.to_owned(), kind))
     };
+    // Until the host has answered, the buttons of a changed prompt don't work.
+    app.until_pane("nothing on its way", |pane, cx| {
+        pane.saved(cx).is_some_and(|saved| saved.outbox.is_empty())
+    })
+    .await;
     app.click(("when", 2_usize));
     app.until_pane("one for now", has("Two and a half", now))
         .await;
@@ -1369,11 +1374,16 @@ async fn change_settings(app: &mut Driver) {
     });
     app.press("ctrl-,");
     app.wait(Duration::from_millis(500)).await;
-    // It says why that doesn't work, and nothing else happens.
-    app.click("update");
-    app.wait(Duration::from_millis(500)).await;
-    app.picture("no-update");
-    app.click("update");
+    if cfg!(windows) {
+        // It says why that doesn't work, and nothing else happens.
+        app.click("update");
+        app.wait(Duration::from_millis(500)).await;
+        app.picture("no-update");
+        app.click("update");
+    } else {
+        // For other systems, releases don't have the app.
+        app.until_gone("update").await;
+    }
     app.click(("appearance", 2_usize));
     app.click(("text", 3_usize));
     app.click(("enter", 1_usize));

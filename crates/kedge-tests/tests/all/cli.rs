@@ -6,7 +6,7 @@ use std::{
     process::{Child, ChildStdin, Command, Stdio},
     sync::{
         Arc, Mutex,
-        mpsc::{RecvTimeoutError, channel},
+        mpsc::{TryRecvError, channel},
     },
     thread,
     time::Duration,
@@ -804,14 +804,16 @@ fn a_list_says_if_something_is_missing() {
     let mut file = fs::OpenOptions::new().write(true).open(file).unwrap();
     let (is_busy, end_of_that) = channel::<()>();
     let app = thread::spawn(move || {
-        const MOMENT: Duration = Duration::from_millis(1);
         for number in 0_u64.. {
             // SQLite doesn't care about this part.
             file.seek(SeekFrom::Start(72)).unwrap();
             file.write_all(&number.to_le_bytes()).unwrap();
-            if end_of_that.recv_timeout(MOMENT) == Err(RecvTimeoutError::Disconnected) {
+            if end_of_that.try_recv() == Err(TryRecvError::Disconnected) {
                 return;
             }
+            // Waiting for the channel instead would take up to 16 ms on Windows. That's enough for
+            // a whole copy.
+            thread::sleep(Duration::from_millis(1));
         }
     });
 
