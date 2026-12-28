@@ -46,7 +46,12 @@ jobs:
       - id: number
         run: |
           number=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "kedge-cli").version')
-          if [[ "$GITHUB_REF" == refs/tags/* && "$GITHUB_REF_NAME" != "v$number" ]]; then
+          IFS=. read -r major minor patch <<< "${number%%-*}"
+          next="$major.$minor.$((patch + 1))"
+          if [[ "$GITHUB_REF" != refs/tags/* ]]; then
+            # This comes before the real one. So whoever has installed it can still update to that.
+            number="$number-ci.$GITHUB_RUN_NUMBER"
+          elif [[ "$GITHUB_REF_NAME" != "v$number" ]]; then
             echo "::error::The tag is $GITHUB_REF_NAME, but Cargo.toml says $number."
             exit 1
           fi
@@ -56,10 +61,9 @@ jobs:
             git fetch --quiet --force origin "$GITHUB_REF:$GITHUB_REF"
             about=$(git for-each-ref --format='%(contents:subject)' "$GITHUB_REF")
           fi
-          IFS=. read -r major minor patch <<< "${number%%-*}"
           {
             echo "number=$number"
-            echo "next=$major.$minor.$((patch + 1))"
+            echo "next=$next"
             echo "about=$about"
           } | tee -a "$GITHUB_OUTPUT"
 
