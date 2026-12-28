@@ -21,7 +21,7 @@ use super::{
 use kedge_core::blob::BlobId;
 
 use crate::{
-    content::{Image, Outgoing, Part},
+    content::{Image, Outgoing, Part, Session},
     field::Command,
     fragment::{Chip, Picture},
     layout::{Face, Shaper as _},
@@ -853,6 +853,61 @@ fn a_copied_chip_never_stands_for_another_file() {
         assert_eq!(carry(&mut test, &from, &to), [pasted], "{case}");
         // In its own session, it stays as it is.
         assert_eq!(carry(&mut test, &from, &from), [copied], "{case}");
+    }
+}
+
+#[test]
+fn a_prompt_takes_its_chips_to_another_device() {
+    let mut test = open("");
+    let file = |is_here| {
+        Part::File(File {
+            path: "/a/b".into(),
+            label: "b".into(),
+            is_here,
+        })
+    };
+    let session = Part::Session(Session {
+        id: "7".into(),
+        title: "Fix it".into(),
+    });
+    let text = |text: &str| Part::Text(text.into());
+    let prompt = Prompt {
+        parts: vec![text("see "), file(false), text(" and "), session],
+    };
+    let parts = |test: &mut Test| test.update(|it, _, _| it.draft().prompt().parts.clone());
+    test.update(|editor, _, cx| editor.restore(prompt.into(), cx));
+    test.keys("ctrl-a ctrl-c ctrl-end");
+    test.events.take();
+
+    test.update(|editor, _, cx| editor.move_to(true, cx));
+    assert_eq!(test.events.take(), [Event::Changed]);
+    let on_server = [text("see "), file(true), text(" and Fix it")];
+    assert_eq!(parts(&mut test), on_server);
+    // The same for what was copied before.
+    test.keys("ctrl-a ctrl-v");
+    assert_eq!(parts(&mut test), on_server);
+    let there = |test: &mut Test| {
+        let id = test.query().id;
+        test.update(|editor, _, cx| editor.answer(id, vec![suggestion("there.rs")], true, cx));
+        test.keys("enter ctrl-a ctrl-c");
+    };
+    test.keys("space @");
+    there(&mut test);
+
+    // From there to a third one, which has neither the file nor what was copied.
+    test.update(|editor, _, cx| editor.move_to(true, cx));
+    let on_laptop = [text("see "), file(true), text(" and Fix it src/there.rs ")];
+    assert_eq!(parts(&mut test), on_laptop);
+    test.keys("ctrl-a ctrl-v");
+    assert_eq!(parts(&mut test), on_laptop);
+    for _ in 0..9 {
+        test.keys("ctrl-z");
+        let parts = parts(&mut test);
+        let is_known = |part: &Part| match part {
+            Part::File(file) => file.is_here,
+            part => !matches!(part, Part::Session(_)),
+        };
+        assert!(parts.iter().all(is_known), "{parts:?}");
     }
 }
 

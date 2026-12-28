@@ -6,10 +6,11 @@
 use std::{cell::RefCell, path::PathBuf, rc::Rc, sync::Arc, time::Duration};
 
 use futures_channel::oneshot;
-use gpui_kit::{App, Context, EntityId, FutureExt as _, Global, Window};
+use gpui_kit::{App, Context, FutureExt as _, Global, Window};
 
 use super::Editor;
 use crate::{
+    device::Device,
     document::Mark,
     field::Copied,
     fragment::{Chip, Fragment, Picture},
@@ -64,26 +65,8 @@ pub struct Clipboard {
 struct Last {
     ticket: String,
     content: Fragment,
-    editor: EntityId,
-    /// Whether the agent of that editor is on another device than the user.
-    was_elsewhere: bool,
-}
-
-impl Last {
-    /// The same for the prompt in an editor, maybe another one. A path only means something on the
-    /// device where the file is.
-    fn for_editor(&self, editor: EntityId, is_elsewhere: bool) -> Fragment {
-        self.content.with_files(|file| {
-            let is_on_users_device = file.is_here || !self.was_elsewhere;
-            if is_on_users_device {
-                let mut file = file.clone();
-                file.is_here = is_elsewhere;
-                return Some(file);
-            }
-            // Two agents elsewhere can be on different devices, and nobody says so here.
-            (self.editor == editor).then(|| file.clone())
-        })
-    }
+    /// The one that the prompt was for.
+    device: Device,
 }
 
 impl Global for Clipboard {}
@@ -143,15 +126,13 @@ impl Editor {
         let document = self.field.document();
         let selected = document.fragment(document.selected());
         let text = selected.to_plain_text();
-        let editor = cx.entity_id();
         let clipboard = cx.global_mut::<Clipboard>();
         clipboard.count += 1;
         let ticket = format!("{} {}", std::process::id(), clipboard.count);
         clipboard.last = Some(Last {
             ticket: ticket.clone(),
             content: selected,
-            editor,
-            was_elsewhere: self.is_elsewhere,
+            device: self.device,
         });
         let system = clipboard.system.clone();
         let done = system.write(text, ticket, window, cx);
@@ -224,8 +205,12 @@ impl Editor {
             Some((Content::Text(text), markdown)) => {
                 let last = cx.global::<Clipboard>().last.as_ref();
                 let last = last.filter(|last| text.ticket.as_ref() == Some(&last.ticket));
+                let original = last.map(|last| {
+                    let bring = |chip: &Chip| last.device.bring(chip, self.device);
+                    last.content.with_chips(bring)
+                });
                 Some(Copied {
-                    original: last.map(|last| last.for_editor(cx.entity_id(), self.is_elsewhere)),
+                    original,
                     plain: text.plain,
                     markdown,
                 })

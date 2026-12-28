@@ -9,7 +9,7 @@ use kedge_core::id::PromptId;
 use crate::{
     content::{Draft, Outgoing, Prompt, Selection, Waiting},
     document::{Document, DocumentId, Mark},
-    fragment::{Fragment, Picture},
+    fragment::{Chip, Fragment, Picture},
 };
 
 /// Nobody leaves more changes of waiting prompts unfinished. The oldest go to the draft then.
@@ -533,6 +533,21 @@ impl Desk {
         }
     }
 
+    /// See [`Document::change_chips`]. This is for everything that the app doesn't have yet, and for
+    /// what the user can bring back.
+    pub fn change_chips(&mut self, change: impl Fn(&Chip) -> Option<Chip>) {
+        for document in self.documents_mut() {
+            document.change_chips(&change);
+        }
+        for leaving in &mut self.leaving {
+            leaving.content = leaving.content.with_chips(&change);
+        }
+        for prompt in &mut self.earlier {
+            let content = Fragment::from_prompt(prompt);
+            *prompt = content.with_chips(&change).to_prompt();
+        }
+    }
+
     /// Whether an image is part of anything here, or of its copies.
     pub fn has_picture(&self, picture: &Picture) -> bool {
         let leaving = self.leaving.iter().map(|leaving| &leaving.content);
@@ -974,7 +989,7 @@ mod tests {
                     words[words.len() - 1].clone()
                 };
                 let key = random.one_of(&["1", "2", "3"]).to_owned();
-                match random.below(16) {
+                match random.below(17) {
                     0..=3 => desk.document_mut().type_text(&word()),
                     4 => {
                         let end = desk.document().text().len();
@@ -1021,6 +1036,10 @@ mod tests {
                         let all = everything(&desk);
                         words.retain(|word| all.matches(word.as_str()).count() == 1);
                     }
+                    16 => {
+                        let is_known = random.below(2) == 0;
+                        desk.change_chips(|chip| is_known.then(|| chip.clone()));
+                    }
                     _ => {}
                 }
                 if random.below(4) == 0 && !desk.document().has_marks() {
@@ -1046,6 +1065,27 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn a_prompt_that_waits_for_its_image_moves_to_another_device_as_well() {
+        let mut desk = Desk::default();
+        let picture = Arc::new(Picture::loading(None));
+        for chip in [Chip::file("old"), Chip::Image(picture.clone())] {
+            desk.document_mut().insert(Fragment::from_chip(chip));
+        }
+        assert_eq!(desk.send(), []);
+        desk.change_chips(|chip| match chip {
+            Chip::File(_) => Some(Chip::file("new")),
+            _ => Some(chip.clone()),
+        });
+        picture.arrived(Some(image()));
+        let prompt = desk.ready().remove(0).prompt;
+        let [Part::File(file), Part::Image(_)] = &prompt.parts[..] else {
+            panic!("{prompt:?}");
+        };
+        assert_eq!(file.path, "new");
+    }
+
     #[test]
     fn what_the_agent_already_has_isnt_kept() {
         let mut desk = typed("draft");
