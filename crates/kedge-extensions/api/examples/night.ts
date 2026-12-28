@@ -30,7 +30,7 @@ export default extension({
   commands: {
     protect: {
       title: "Ask before a push to main, or stop asking",
-      key: "alt-shift-m",
+      key: "ctrl-shift-b",
       run(_, { sharedState }) {
         sharedState.protects = !sharedState.protects;
         return sharedState.protects ? "Kedge asks again." : "Kedge doesn't ask any more.";

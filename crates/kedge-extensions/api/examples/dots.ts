@@ -20,7 +20,7 @@ export default extension({
   panels: {
     picture: {
       title: "Dots",
-      key: "alt-d",
+      key: "ctrl-shift-o",
       view: ({ projectState: picture }) =>
         column([
           board({

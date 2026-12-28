@@ -45,6 +45,8 @@ const TAKEN_ON_MAC: &str = "\
     ctrl-left ctrl-shift-left alt-left alt-shift-left ctrl-right ctrl-shift-right alt-right \
     alt-shift-right f1 f2 f6 f7 f8 f9 shift-f10 f11";
 
+const IS_MAC: bool = cfg!(target_os = "macos");
+
 /// With neither `ctrl` nor `alt`, it would be in the way when somebody types. With both, too: on
 /// many keyboards, that's the key for further characters.
 pub(crate) fn is_key(key: &str) -> bool {
@@ -82,14 +84,15 @@ pub fn ordered(key: &str) -> String {
 /// Whether something else happens with it in Kedge's window, so that no extension gets it.
 pub fn is_taken(key: &str) -> bool {
     let key = ordered(key);
-    let is_mac = cfg!(target_os = "macos");
-    let mut taken = if is_mac { TAKEN_ON_MAC } else { TAKEN }.split(' ');
-    taken.any(|taken| taken == key) || (is_mac && types_on_mac(&key))
+    let mut taken = if IS_MAC { TAKEN_ON_MAC } else { TAKEN }.split(' ');
+    taken.any(|taken| taken == key) || types(&key)
 }
 
-/// Such as `alt-t`, which types a `†`.
-fn types_on_mac(key: &str) -> bool {
-    key.strip_prefix("alt-").is_some_and(|key| {
+/// Whether it types something on this system. On a Mac, `alt-t` is a `†`.
+pub fn types(key: &str) -> bool {
+    let key = ordered(key);
+    let with_alt = key.strip_prefix("alt-").filter(|_| IS_MAC);
+    with_alt.is_some_and(|key| {
         let key = key.strip_prefix("shift-").unwrap_or(key);
         key.chars().count() == 1 || key == "space"
     })
