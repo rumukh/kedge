@@ -220,7 +220,11 @@ async fn every_command_works_for_another_device() {
         std::fs::read_to_string(project.join("a.txt")).unwrap(),
         "new"
     );
-    assert_eq!(kedge(&["prompt", &session, &write]).code, 3);
+    let more = json!({ "path": "a.txt", "content": "Another line.\n".repeat(100) });
+    let asked = kedge(&["prompt", &session, &prompt("More", &[call("write", more)])]);
+    assert_eq!(asked.code, 3);
+    let hint = "`kedge --on server question` shows the rest.";
+    assert!(asked.err.contains(hint), "{asked:?}");
     fine(&["deny", &session, "not", "again"]);
     fine(&["wait", &session]);
     let show = fine(&["show", &session, "--all"]);

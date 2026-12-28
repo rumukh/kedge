@@ -183,8 +183,8 @@ impl Screen for Console {
         }
     }
 
-    fn whole_question(&self) -> &'static str {
-        "/question"
+    fn whole_question(&self) -> String {
+        "/question".into()
     }
 }
 
