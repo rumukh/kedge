@@ -397,6 +397,26 @@ fn text_that_counts_more_does_so_for_every_model() {
     assert!(is_summarised);
 }
 
+/// Nobody knows how a server counts the system prompt and the tools, and there's hardly more in the
+/// first request.
+#[test]
+fn a_small_request_doesnt_show_how_a_model_counts() {
+    let small = ModelChoice {
+        max_input_tokens: 136_000,
+        ..ModelChoice::unknown("claude-haiku-4.5")
+    };
+    let mut rig = Rig::at_work(small.clone());
+    let mut asked = rig.asked();
+    asked.size /= 2;
+    rig.reply_to(&asked, vec![call("shell", "{}")]);
+    rig.runs_with(outcome("ok", false));
+    rig.send(Input::UseModel(gpt(None))).unwrap();
+    // For Claude, that's half as many again.
+    rig.fill(100_000, &"x".repeat(9_000));
+    let (asked, _) = rig.go_on_with(&small, 136_000);
+    assert!(asked.size < 80_000, "{}", asked.size);
+}
+
 /// Whatever was small enough for one model may be too much for the next one, also if there's nothing
 /// else that's new.
 #[test]

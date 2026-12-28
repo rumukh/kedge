@@ -408,7 +408,11 @@ fn ratio(state: &State) -> f64 {
         (counted.tokens as f64 / counted.estimate.max(1) as f64).clamp(0.6, 8.0)
     };
     let counted = &state.carried.counted;
-    match counted.get(family(&state.carried.model.model)) {
+    let this = counted.get(family(&state.carried.model.model));
+    // Most of a small request is the system prompt and the tools. That says little about a long
+    // conversation.
+    let least = estimate(state, state.history.len()) / 4;
+    match this.filter(|counted| counted.estimate >= least) {
         Some(counted) => ratio(counted),
         // Maybe this is the model that counts the most.
         None => counted.values().map(ratio).fold(1.0, f64::max),
