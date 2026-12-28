@@ -630,20 +630,21 @@ impl Link {
     /// Loads older turns of an open chat. Returns false if there are none. If the host was
     /// restarted, there may be fewer turns than before.
     pub async fn load_more(&mut self, talk: &Talk) -> Result<bool> {
-        loop {
-            let Some(cursor) = self.chat(talk)?.turns_next_cursor.clone() else {
-                return Ok(false);
-            };
-            let params = json!({ "channel": talk.chat, "cursor": cursor });
-            let client = self.client.clone();
-            let loaded = client.request::<Value>("fetchTurns", params);
-            let Err(failure) = self.hear(loaded).await? else {
-                return Ok(true);
-            };
-            let is_old = self.chat(talk)?.turns_next_cursor.as_ref() != Some(&cursor);
-            if failure.code() != Some(CONFLICT) || !is_old {
-                return Err(failure.to_string());
-            }
+        let Some(cursor) = self.chat(talk)?.turns_next_cursor.clone() else {
+            return Ok(false);
+        };
+        let params = json!({ "channel": talk.chat, "cursor": cursor });
+        let client = self.client.clone();
+        let loaded = client.request::<Value>("fetchTurns", params);
+        let Err(failure) = self.hear(loaded).await? else {
+            return Ok(true);
+        };
+        // The connection broke, and the next one has brought other turns. They may already be the
+        // ones that this has asked for.
+        let has_others = self.chat(talk)?.turns_next_cursor.as_ref() != Some(&cursor);
+        match failure.code() {
+            Some(CONFLICT) if has_others => Ok(true),
+            _ => Err(failure.to_string()),
         }
     }
 

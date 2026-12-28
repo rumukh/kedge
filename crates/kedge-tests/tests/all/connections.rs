@@ -201,6 +201,31 @@ async fn nobody_draws_a_conclusion_from_half_the_truth() {
     }
 }
 
+/// The host has sent them, but then the connection breaks. The next one brings them along, and the
+/// same request a second time doesn't fit any more.
+#[tokio::test(flavor = "multi_thread")]
+async fn older_turns_count_however_they_arrive() {
+    let rig = Rig::with_host();
+    let mut client = rig.client().await;
+    let talk = client.new_session(&rig).await;
+    client.prompt(&talk, "first", "One").await.unwrap();
+    client.end_of(&talk, "first").await;
+    client.ask(&talk, "Two").await;
+
+    let proxy = Proxy::holding(&rig, "chat/turnsLoaded").await;
+    let mut again = rig.kedge(&["prompt", talk.name(), "--id", "first", "One"]);
+    let again = cli::start(again.env("KEDGE_PIPE", &proxy.place.pipe));
+    in_time("older turns", proxy.caught()).await;
+    proxy.close();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    proxy.release();
+    proxy.open();
+    let again = tokio::task::spawn_blocking(|| cli::end(again));
+    let again = again.await.unwrap();
+    assert_eq!(again.code, 0, "{again:?}");
+    assert_eq!(again.out, "Deterministic echo: One\n\n");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_client_doesnt_wait_for_ever_for_a_host_that_hangs() {
     let rig = Rig::with_host();
