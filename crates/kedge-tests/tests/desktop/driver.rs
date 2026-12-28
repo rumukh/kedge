@@ -205,6 +205,7 @@ impl Driver {
         self.frame.read_with(&self.cx, |frame, cx| look(frame, cx))
     }
 
+    #[cfg_attr(not(windows), allow(dead_code, reason = "only for measuring"))]
     pub fn list(&self) -> Entity<List> {
         self.frame_now(|frame, _| frame.list().clone())
     }
@@ -338,6 +339,7 @@ impl Driver {
     }
 
     /// Sends a prompt that nobody has written. Writing a long script would take minutes.
+    #[cfg_attr(not(windows), allow(dead_code, reason = "only for measuring"))]
     pub async fn send(&mut self, prompt: &str) {
         let hosts = self.hosts();
         let link = self.window(|_, cx| hosts.read(cx).here().link.clone());
@@ -410,13 +412,18 @@ impl Driver {
         let Some(folder) = env::var_os("KEDGE_PICTURES").map(PathBuf::from) else {
             return;
         };
-        let picture = self.window(|window, cx| {
-            window.draw(cx).clear(cx);
-            window.render_to_image()
-        });
         let part = env::var(PART).unwrap().replace(['/', ':'], "-");
         std::fs::create_dir_all(&folder).unwrap();
         let path = folder.join(format!("{part}-{name}.png"));
-        picture.unwrap().save(path).unwrap();
+        #[cfg(not(windows))]
+        desktop::picture(&path);
+        #[cfg(windows)]
+        {
+            let picture = self.window(|window, cx| {
+                window.draw(cx).clear(cx);
+                window.render_to_image()
+            });
+            picture.unwrap().save(path).unwrap();
+        }
     }
 }

@@ -796,6 +796,31 @@ async fn delete(app: &mut Driver) {
     app.press("enter");
 }
 
+/// A picture that takes a moment to read. No other format is as easy to write.
+fn bitmap(width: u32, height: u32) -> Vec<u8> {
+    let (head, size) = (54, width * height * 4);
+    let mut file = b"BM".to_vec();
+    let mut add = |numbers: &[u32]| file.extend(numbers.iter().flat_map(|it| it.to_le_bytes()));
+    let planes_and_bits = 1 | 32 << 16;
+    add(&[
+        head + size,
+        0,
+        head,
+        40,
+        width,
+        height,
+        planes_and_bits,
+        0,
+        size,
+        0,
+        0,
+        0,
+        0,
+    ]);
+    file.extend((0..size).map(|index| (index / 977) as u8));
+    file
+}
+
 async fn drops(app: &mut Driver) {
     let project = PathBuf::from(project());
     let files = ["one.rs", "two.rs", "three.rs", "four.rs"].map(|name| project.join(name));
@@ -843,12 +868,8 @@ async fn drops(app: &mut Driver) {
     assert_eq!(dropped, ["four.rs", "one.rs", "three.rs", "two.rs"]);
 
     // The prompt waits until an image is read. It isn't lost if the user goes on somewhere else.
-    let picture = project.join("picture.png");
-    let window = app.window(|window, cx| {
-        window.draw(cx).clear(cx);
-        window.render_to_image()
-    });
-    window.unwrap().save(&picture).unwrap();
+    let picture = project.join("picture.bmp");
+    std::fs::write(&picture, bitmap(1_280, 860)).unwrap();
     app.drop_files(&[picture], beside_the_text);
     app.press("enter");
     app.press("ctrl-n");

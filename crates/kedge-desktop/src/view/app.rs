@@ -8,7 +8,7 @@ use std::{cell::Cell, io, path::PathBuf, sync::Arc, thread, time::Duration};
 
 use gpui_kit::{
     App, AppContext as _, AsyncApp, Bounds, Entity, QuitMode, Size, TitlebarOptions, Window,
-    WindowBounds, WindowOptions, point, px, size,
+    WindowBounds, WindowDecorations, WindowOptions, point, px, size,
 };
 use kedge_link::{
     client::{HostProgram, LONGEST_SILENCE, Options},
@@ -175,6 +175,8 @@ fn open(
             traffic_light_position: None,
         }),
         app_id: Some("Kedge.Desktop".into()),
+        // Only Linux asks for this. The title bar has everything that a frame would have.
+        window_decorations: Some(WindowDecorations::Client),
         ..WindowOptions::default()
     };
     let known = hosts.clone();

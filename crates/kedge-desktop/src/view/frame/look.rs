@@ -3,10 +3,10 @@
 use std::time::Instant;
 
 use gpui_kit::{
-    Action as _, AnyElement, App, Context, CursorStyle, Div, FontWeight, InteractiveElement as _,
-    IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement as _,
-    Pixels, Render, SharedString, StatefulInteractiveElement as _, StyleRefinement, Styled as _,
-    Window, WindowControlArea,
+    Action as _, AnyElement, App, Context, CursorStyle, Decorations, Div, FontWeight,
+    InteractiveElement as _, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, ParentElement as _, Pixels, Render, SharedString,
+    StatefulInteractiveElement as _, StyleRefinement, Styled as _, Window, WindowControlArea,
     component::{
         ActiveTheme as _, Sizable as _,
         button::{Button, ButtonVariants as _},
@@ -311,7 +311,7 @@ impl Frame {
                     .children(menu)
                     .children(chats),
             )
-            .when(!cfg!(target_os = "macos"), |strip| {
+            .when(has_own_buttons(window), |strip| {
                 strip.child(caption_buttons(window, cx))
             })
     }
@@ -406,6 +406,12 @@ fn session_menu(menu: PopupMenu, _: &mut Window, _: &mut Context<PopupMenu>) -> 
         .menu("Copy the ID", Box::new(commands::CopyId))
         .separator()
         .menu("Delete…", Box::new(commands::Delete))
+}
+
+/// On macOS, the system draws them. On Linux, some window managers do, whatever the app asks for.
+fn has_own_buttons(window: &Window) -> bool {
+    let is_own_frame = matches!(window.window_decorations(), Decorations::Client { .. });
+    cfg!(windows) || is_own_frame
 }
 
 /// As Windows draws them. It also does what they stand for, but Linux doesn't.
