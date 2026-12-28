@@ -32,6 +32,19 @@ const TAKEN: &str = "\
     ctrl-shift-right alt-shift-right ctrl-home ctrl-shift-home ctrl-end ctrl-shift-end \
     ctrl-pageup ctrl-pagedown f1 f2 alt-f4 alt-shift-f4 f6 f7 f8 f9 shift-f10 f11";
 
+/// The same on a Mac. Text fields need other keys there, and the system does. `alt` with a character
+/// is missing here, because that always types something.
+const TAKEN_ON_MAC: &str = "\
+    ctrl-a ctrl-shift-a ctrl-b ctrl-c ctrl-shift-d ctrl-e ctrl-shift-e ctrl-f ctrl-shift-f ctrl-h \
+    ctrl-shift-h ctrl-i ctrl-j ctrl-k ctrl-shift-l ctrl-m ctrl-shift-m ctrl-n ctrl-shift-n ctrl-o \
+    ctrl-shift-p ctrl-q ctrl-shift-u ctrl-v ctrl-shift-v ctrl-w ctrl-shift-w ctrl-x ctrl-shift-x \
+    ctrl-z ctrl-shift-z ctrl-0 ctrl-shift-3 ctrl-shift-4 ctrl-shift-5 ctrl-= ctrl-[ ctrl-] ctrl-, \
+    ctrl-. ctrl-` ctrl-shift-` ctrl-enter alt-enter ctrl-space ctrl-shift-space ctrl-tab \
+    ctrl-shift-tab ctrl-backspace ctrl-shift-backspace alt-backspace ctrl-delete alt-delete \
+    ctrl-up ctrl-shift-up alt-up alt-shift-up ctrl-down ctrl-shift-down alt-down alt-shift-down \
+    ctrl-left ctrl-shift-left alt-left alt-shift-left ctrl-right ctrl-shift-right alt-right \
+    alt-shift-right f1 f2 f6 f7 f8 f9 shift-f10 f11";
+
 /// With neither `ctrl` nor `alt`, it would be in the way when somebody types. With both, too: on
 /// many keyboards, that's the key for further characters.
 pub(crate) fn is_key(key: &str) -> bool {
@@ -69,7 +82,17 @@ pub fn ordered(key: &str) -> String {
 /// Whether something else happens with it in Kedge's window, so that no extension gets it.
 pub fn is_taken(key: &str) -> bool {
     let key = ordered(key);
-    TAKEN.split(' ').any(|taken| taken == key)
+    let is_mac = cfg!(target_os = "macos");
+    let mut taken = if is_mac { TAKEN_ON_MAC } else { TAKEN }.split(' ');
+    taken.any(|taken| taken == key) || (is_mac && types_on_mac(&key))
+}
+
+/// Such as `alt-t`, which types a `†`.
+fn types_on_mac(key: &str) -> bool {
+    key.strip_prefix("alt-").is_some_and(|key| {
+        let key = key.strip_prefix("shift-").unwrap_or(key);
+        key.chars().count() == 1 || key == "space"
+    })
 }
 
 /// All that an extension can have, on an American keyboard.

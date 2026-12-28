@@ -5,7 +5,7 @@
 //! ```
 //!
 //! The panel has nearly as much as Kedge accepts. At first it's only there, and then everything in it
-//! changes 60 times per second.
+//! changes 60 times per second. `among_drawings` does the same in a conversation that's full of them.
 
 use std::{
     thread,
@@ -21,9 +21,9 @@ use tokio::sync::mpsc::unbounded_channel;
 use crate::{
     desktop,
     driver::{Driver, Part, play as play_with},
-    extensions::{rows, until_panel},
+    extensions::{CHARTS, rows, until_panel},
     rig::Rig,
-    speed::{Load, Times, host, print_head, sum_up, type_during_reply},
+    speed::{Load, Times, host, print_head, sum_up, type_during, type_during_reply},
     tests::start,
     windows,
 };
@@ -85,6 +85,49 @@ pub fn play() {
         type_during_reply(app, "typing, while the panel changes").await;
         app.picture("2-changed");
         rest(app).await;
+    });
+}
+
+/// The same for a conversation in which an extension draws something every few lines.
+pub fn measure_among_drawings() {
+    let rig = Rig::with_extensions();
+    rig.file("charts.ts", CHARTS);
+    rig.start_host();
+    let load = Load::new();
+    Part::start(&rig, "heavy/drawings").finish();
+    println!("{}", load.said());
+}
+
+pub fn play_among_drawings() {
+    play_with(async |app: &mut Driver| {
+        app.patience = Duration::from_secs(300);
+        start(app).await;
+        let words = "Some words that take more than one line, with `code` and **more** of it. ";
+        let days = "Mon,12\nTue,30\nWed,21\nThu,44\nFri,17\nSat,0\nSun,3";
+        let part = format!(
+            "{}\n\n```csv\nday,credits\n{days}\n```\n\n",
+            words.repeat(4)
+        );
+        app.write(&prompt("Start", &[say("Here I am.")]));
+        app.press("enter");
+        app.until_turns(1).await;
+        app.send(&prompt("Write a lot", &[say(&part.repeat(150))]))
+            .await;
+        app.until_turns(2).await;
+        print_head();
+        scroll(app, "as code", Place::Conversation).await;
+        type_during(app, "typing, as code", part.repeat(60)).await;
+
+        let arguments = json!({ "path": "charts.ts" }).to_string();
+        let publish = json!({ "tool": "kedge.publish", "arguments": arguments });
+        app.send(&prompt("Draw it", &[call("ext", publish), say("Done.")]))
+            .await;
+        app.until_turns(4).await;
+        app.wait(Duration::from_secs(2)).await;
+        scroll(app, "drawn", Place::Conversation).await;
+        app.picture("1-drawn");
+        type_during(app, "typing, drawn", part.repeat(60)).await;
+        idle(app, "with drawings").await;
     });
 }
 
