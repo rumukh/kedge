@@ -113,6 +113,16 @@ impl Part {
         assert!(end.success(), "a part of the test has failed: {end}");
     }
 
+    /// Whether it has come to its end.
+    #[cfg(target_os = "linux")]
+    pub fn has_ended(&mut self) -> bool {
+        let end = self.0.try_wait().unwrap();
+        if let Some(end) = end {
+            assert!(end.success(), "a part of the test has failed: {end}");
+        }
+        end.is_some()
+    }
+
     /// Ends it without a warning, like a crash.
     pub fn kill(mut self) {
         self.0.kill().unwrap();
@@ -184,7 +194,7 @@ fn play_with(
 }
 
 /// With `KEDGE_TEST_TRACE`, a test says what it's doing.
-fn trace(what: &str) {
+pub fn trace(what: &str) {
     if env::var_os("KEDGE_TEST_TRACE").is_some() {
         eprintln!("- {what}");
     }
@@ -211,6 +221,12 @@ impl Driver {
         let window: AnyWindowHandle = self.running.window;
         let done = window.update(&mut self.cx, |_, window, cx| work(window, cx));
         done.expect("the window is open")
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn is_open(&mut self) -> bool {
+        let window = self.running.window;
+        window.update(&mut self.cx, |_, _, _| ()).is_ok()
     }
 
     /// Looks at the session on the screen.

@@ -221,7 +221,7 @@ pub fn play(part: &str) {
 }
 
 /// The network between the devices goes on while the test waits for something.
-fn in_the_background(work: impl AsyncFnOnce()) {
+pub fn in_the_background(work: impl AsyncFnOnce()) {
     let runtime = runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -238,20 +238,26 @@ fn with_server(rights: Rights, work: impl AsyncFnOnce(&Pair)) {
 }
 
 /// In their home folder on the server, people see `infra`, `notes` and `work/website`.
-async fn pair_with_home() -> Pair {
+pub async fn pair_with_home() -> Pair {
     let (server, line) = pair::server().await;
     let home = server.project().with_file_name("home");
     for folder in [".config", "infra", "notes", "work/website"] {
         fs::create_dir_all(home.join(folder)).unwrap();
     }
-    let home = home.to_str().unwrap();
-    server.start_host_with(&[("USERPROFILE", home), ("HOME", home)]);
+    start_server(&server);
     let pair = Pair::between(server, line, Rights::Full).await;
     pair.laptop.start_host();
     pair
 }
 
-async fn make_session(owner: &mut Follower, rig: &Rig, title: &str) {
+/// Starts the host of [`pair_with_home`].
+pub fn start_server(server: &Rig) {
+    let home = server.project().with_file_name("home");
+    let home = home.to_str().unwrap();
+    server.start_host_with(&[("USERPROFILE", home), ("HOME", home)]);
+}
+
+pub async fn make_session(owner: &mut Follower, rig: &Rig, title: &str) {
     let talk = owner.new_session(rig).await;
     owner.ask(&talk, &prompt(title, &[say("Hello")])).await;
     let is_there = |session: &SessionSummary| session.title == title;
@@ -544,6 +550,8 @@ async fn take_along(app: &mut Driver) {
         .await;
     app.press("ctrl-,");
     app.until_there(("forget", 0_usize)).await;
+    // The page still moves for a moment.
+    app.wait(Duration::from_millis(500)).await;
     app.picture("settings");
     app.click(("forget", 0_usize));
     app.until_pane("no trust", |pane, cx| is_trusted(pane, cx) == Some(false))

@@ -7,7 +7,8 @@
 //! cargo test -p kedge-tests --test desktop -- a_part_of_a_name
 //! ```
 //!
-//! With a folder in `KEDGE_PICTURES`, the tests leave pictures there of what they see.
+//! With a folder in `KEDGE_PICTURES`, the tests leave pictures there of what they see. With
+//! `KEDGE_TEST_TRACE`, they say what they're doing.
 //!
 //! On Linux and macOS, nothing can hide the window. So there, the tests only run if `KEDGE_WINDOWS`
 //! says that nobody minds, such as in CI.
@@ -45,6 +46,9 @@ mod screen;
 mod speed;
 #[path = "desktop/tests.rs"]
 mod tests;
+#[cfg(target_os = "linux")]
+#[path = "desktop/wander.rs"]
+mod wander;
 #[cfg(windows)]
 #[path = "desktop/windows.rs"]
 mod windows;

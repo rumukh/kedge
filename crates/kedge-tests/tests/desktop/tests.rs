@@ -25,6 +25,8 @@ use kedge_link::extension;
 use kedge_tests::script::{Step, call, prompt, say};
 use serde_json::json;
 
+#[cfg(target_os = "linux")]
+use crate::wander;
 use crate::{
     copilot::Copilot,
     driver::{Driver, Part as Process, Test, play as play_with},
@@ -136,6 +138,8 @@ pub const ON_REQUEST: &[Test] = &[
     ("measure", speed::measure),
     #[cfg(windows)]
     ("on_screen", screen::on_screen),
+    #[cfg(target_os = "linux")]
+    ("wander", wander::wander),
     // For whoever wants to see their own sessions of Copilot in Kedge. `KEDGE_TEST_COPILOT` is
     // Copilot's folder. The pictures in `KEDGE_PICTURES` are as private as the sessions.
     ("look_at_copilot", || {
@@ -219,6 +223,8 @@ pub fn play(part: &str) {
         "measure" => speed::play_measure(),
         #[cfg(windows)]
         "on_screen" => screen::play(),
+        #[cfg(target_os = "linux")]
+        "wander" => play_with(wander::walk),
         "look" => play_with(look_at_copilot),
         "live/before" => play_with(live_before),
         "live/after" => play_with(live_after),

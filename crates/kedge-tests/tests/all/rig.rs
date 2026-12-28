@@ -204,6 +204,14 @@ impl Rig {
         host.wait().unwrap();
     }
 
+    /// Whether its host still runs.
+    #[allow(dead_code, reason = "only the desktop app needs it")]
+    pub fn has_host(&self) -> bool {
+        let mut host = self.host();
+        host.take_if(|host| host.try_wait().unwrap().is_some());
+        host.is_some()
+    }
+
     /// Waits until the host has ended by itself. Returns its exit code.
     pub fn wait_for_end(&self) -> Option<i32> {
         let mut host = self.host().take().expect("a host");
