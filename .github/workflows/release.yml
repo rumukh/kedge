@@ -309,11 +309,11 @@ jobs:
         run: |
           try() {
             docker run --rm --volume /srv:/srv:ro "$1" sh -c "
-              ($2) > /dev/null 2>&1
+              ($2) > /tmp/setup.txt 2>&1 || { tail -n 20 /tmp/setup.txt; exit 1; }
               useradd --create-home --shell /bin/bash somebody
               su - somebody -c 'CI=true bash /srv/test.sh /srv/both $FIRST $NEXT'"
           }
-          try debian:11 'apt-get update && apt-get install -y python3 procps'
+          try debian:12 'apt-get update && apt-get install -y python3 procps ca-certificates'
           try almalinux:8 'dnf install -y python3 procps-ng util-linux'
           try fedora:latest 'dnf install -y python3 procps-ng util-linux'
 

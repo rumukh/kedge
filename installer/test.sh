@@ -86,8 +86,10 @@ if [ -n "$service" ]; then
 fi
 
 say "== The next one"
-python3 -m http.server 8123 --bind 127.0.0.1 --directory "$folder/next" > /dev/null 2>&1 &
+cd "$folder/next"
+python3 -m http.server 8123 --bind 127.0.0.1 > /dev/null 2>&1 &
 server=$!
+cd
 export KEDGE_RELEASES=http://127.0.0.1:8123
 until_it "it finds the next one" says "Kedge $next is there" kedge update --check
 kedge update
