@@ -459,10 +459,24 @@ pub fn a_real_agent_changes_kedge_and_goes_on() {
     let limit: u64 = given("KEDGE_LIVE_CREDITS").parse().unwrap();
     desktop::assert_hidden();
     let rig = Rig::without_versions();
-    // Nothing from the user's own sessions and instructions should get to the model.
-    let copilot = rig.place.folder.with_file_name("copilot");
+    // Nothing from the user's own sessions and instructions should get to the model, and whatever
+    // the agent does, the Kedge of the user stays as it is.
+    let real = env::home_dir().unwrap();
+    let or = |name: &str, usual: &str| {
+        let path = env::var_os(name).map_or_else(|| real.join(usual), PathBuf::from);
+        (name.to_owned(), path)
+    };
+    let home = rig.place.folder.with_file_name("home");
+    fs::create_dir(&home).unwrap();
+    let environment = [
+        or("CARGO_HOME", ".cargo"),
+        or("RUSTUP_HOME", ".rustup"),
+        or("GIT_CONFIG_GLOBAL", ".gitconfig"),
+        ("USERPROFILE".to_owned(), home.clone()),
+        ("LOCALAPPDATA".to_owned(), home),
+    ];
     let finish = |mut command: Command| {
-        command.env("COPILOT_HOME", &copilot).current_dir(&code);
+        command.envs(environment.clone()).current_dir(&code);
         let output = command.stderr(Stdio::inherit()).output().unwrap();
         assert!(output.status.success(), "{command:?}: {output:?}");
         String::from_utf8_lossy(&output.stdout).trim().to_owned()
@@ -496,7 +510,7 @@ pub fn a_real_agent_changes_kedge_and_goes_on() {
         });
         drop(store);
         let mut app = rig.command_for(program::path(&bin, program::DESKTOP));
-        let mut app = app.env("COPILOT_HOME", &copilot).spawn().unwrap();
+        let mut app = app.envs(environment.clone()).spawn().unwrap();
         let _apps = Apps(&rig);
         let shown = || windows::of_programs_in(&rig.place.folder).first().copied();
         wait_until("a window that works", || {
@@ -525,8 +539,8 @@ pub fn a_real_agent_changes_kedge_and_goes_on() {
                 client.stop(&talk, &turn).await.unwrap();
             }
         };
-        println!("{:?}", client.extra(&talk).cost);
-        assert_eq!(end.state, TurnState::Complete, "{}", text(&end));
+        println!("{:?}\n{}", client.extra(&talk).cost, text(&end));
+        assert_eq!(end.state, TurnState::Complete);
         assert!(follow.wait().unwrap().success());
 
         println!("{}", kedge(&["versions"]));
