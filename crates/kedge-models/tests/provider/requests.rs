@@ -644,6 +644,7 @@ async fn an_older_model_gets_nothing_that_it_does_not_know() {
         assert_eq!(sent.header("anthropic-beta"), None);
         let body = body.to_string();
         assert!(!body.contains("prompt_cache_breakpoint"), "{api:?}");
+        assert!(!body.contains("prompt_cache_options"), "{api:?}");
     }
 }
 
@@ -764,13 +765,19 @@ async fn a_server_that_knows_less_than_expected_gets_a_plain_request() {
     };
     let is_plain = |request: &server::Request| {
         let body = request.json().to_string();
-        let news = [r#""role":"system""#, "configuration_update"];
+        let news = [
+            r#""role":"system""#,
+            "configuration_update",
+            "prompt_cache_options",
+        ];
         !news.iter().any(|new| body.contains(new))
     };
     let new_effort = |api| talk_with_new_efforts(api).remove(1);
     for (api, request) in [
         (Api::Messages, new_effort(Api::Messages)),
         (Api::Responses, new_effort(Api::Responses)),
+        // Every request to a GPT says how to use the cache.
+        (Api::Responses, hello(Api::Responses)),
     ] {
         let reply = || Answer::stream(stream(EXAMPLES[api as usize]));
 

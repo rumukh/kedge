@@ -31,12 +31,24 @@ struct Body<'a> {
     include: [&'static str; 1],
     prompt_cache_key: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
+    prompt_cache_options: Option<CacheOptions>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     max_output_tokens: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     reasoning: Option<Reasoning<'a>>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     tools: Vec<Tool<'a>>,
     input: Vec<Item<'a>>,
+}
+
+#[derive(Serialize)]
+struct CacheOptions {
+    /// The server decides what's worth keeping. That's the default, but it has to be there.
+    mode: &'static str,
+    /// Without it, the server may forget the conversation after half an hour. People often need
+    /// longer for their next prompt. OpenAI takes twice as much for writing then, but Copilot
+    /// doesn't, and reading costs the same.
+    ttl: &'static str,
 }
 
 #[derive(Serialize)]
@@ -231,6 +243,10 @@ pub(super) fn body(input: &Input, efforts: Efforts) -> serde_json::Result<Vec<u8
         store: false,
         include: ["reasoning.encrypted_content"],
         prompt_cache_key: &request.cache_key,
+        prompt_cache_options: input.has_cache_options().then_some(CacheOptions {
+            mode: "implicit",
+            ttl: "12h",
+        }),
         max_output_tokens: request.max_output_tokens,
         reasoning: (!input.model.info.efforts.is_empty()).then_some(Reasoning {
             effort: efforts.whole,
