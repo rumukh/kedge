@@ -819,10 +819,11 @@ fn bitmap(width: u32, height: u32) -> Vec<u8> {
     file
 }
 
-/// Places where people drop files.
+/// Places where people drop files. In CI, the window is small, so this has to be below everything
+/// that may be above the session.
 pub fn beside_the_text(window: &Window) -> Point<Pixels> {
     let size = window.viewport_size();
-    point(size.width * 0.6, size.height * 0.2)
+    point(size.width * 0.6, size.height * 0.35)
 }
 
 pub fn into_the_text(window: &Window) -> Point<Pixels> {
