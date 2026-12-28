@@ -271,10 +271,13 @@ impl Rig {
 
     /// What the model was asked.
     pub fn requests(&self) -> Vec<Request> {
-        let log = fs::read_to_string(self.place.folder.join("requests.jsonl"));
-        let log = log.unwrap_or_default();
-        let lines = log.lines().map(|line| serde_json::from_str(line).unwrap());
-        lines.collect()
+        let log = fs::read(self.place.folder.join("requests.jsonl")).unwrap_or_default();
+        // The host may be in the middle of the last one.
+        let lines = log.split_inclusive(|byte| *byte == b'\n');
+        let whole = lines.filter(|line| line.ends_with(b"\n"));
+        whole
+            .map(|line| serde_json::from_slice(line).unwrap())
+            .collect()
     }
 
     /// The file in which this session is saved.
