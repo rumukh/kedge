@@ -3,7 +3,7 @@
 //! Everything in here runs on the UI thread, so nothing in here waits for a file, a process or a
 //! host, and nothing takes longer because a chat is long.
 
-use gpui_kit::App;
+use gpui_kit::{App, Window};
 
 use crate::{settings::Settings, store::Store};
 
@@ -39,6 +39,14 @@ impl gpui_kit::Global for Store {}
 pub struct IsTest(pub bool);
 
 impl gpui_kit::Global for IsTest {}
+
+/// Takes the user to the window. On macOS, that needs the whole app to come to the front.
+pub fn come_to_front(window: &Window, cx: &App) {
+    if cfg!(target_os = "macos") {
+        cx.activate(true);
+    }
+    window.activate_window();
+}
 
 /// Changes a setting, shows it at once, and saves it.
 pub fn change_settings(cx: &mut App, change: impl FnOnce(&mut Settings)) {

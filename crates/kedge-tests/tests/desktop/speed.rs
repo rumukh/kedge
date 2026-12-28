@@ -68,7 +68,7 @@ pub fn measure() {
     let (rig, _copilot) = write_sessions();
     rig.start_host();
     let load = Load::new();
-    Part::start(&rig, "measure").finish();
+    Part::start(&rig, "measure").finish_within(Duration::from_secs(3_600));
     starting(&rig);
     println!("{}", load.said());
 }

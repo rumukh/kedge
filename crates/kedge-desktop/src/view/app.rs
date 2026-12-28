@@ -112,13 +112,18 @@ pub fn run(start: Start, then: impl FnOnce(Running, &mut AsyncApp) + 'static) ->
         }
         let then = move |running: Running, cx: &mut AsyncApp| {
             let window = running.window;
+            if cfg!(target_os = "macos") && !is_test {
+                // Another program may have started it, and then macOS leaves it in the background.
+                let show = |_, window: &mut Window, cx: &mut App| super::come_to_front(window, cx);
+                let _ = window.update(cx, show);
+            }
             let (starts, mut started_again) = unbounded_channel::<single::Again>();
             let _ = shown.set(starts);
             cx.spawn(async move |cx| {
                 while let Some(again) = started_again.recv().await {
-                    let show = |_, window: &mut Window, _: &mut App| {
+                    let show = |_, window: &mut Window, cx: &mut App| {
                         if !is_test {
-                            window.activate_window();
+                            super::come_to_front(window, cx);
                         }
                     };
                     if window.update(cx, show).is_ok() {

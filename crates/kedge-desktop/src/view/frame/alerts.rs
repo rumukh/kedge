@@ -10,7 +10,7 @@ use crate::{
     key::SessionKey,
     message,
     sessions::{Moment, State},
-    view::IsTest,
+    view::{IsTest, come_to_front},
 };
 
 /// Only what's still so after this time is worth a notification. The next prompt may have been
@@ -44,7 +44,7 @@ impl Frame {
         let (this, window) = (cx.weak_entity(), window.window_handle());
         cx.on_system_notification_response(move |response, cx| {
             let _ = window.update(cx, |_, window, cx| {
-                window.activate_window();
+                come_to_front(window, cx);
                 let _ = this.update(cx, |this, cx| {
                     let mut alerts = this.alerts.iter();
                     let alert = alerts.find(|alert| alert.tag() == *response.tag);
