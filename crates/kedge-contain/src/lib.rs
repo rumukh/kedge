@@ -57,6 +57,17 @@ pub struct Usage {
     pub resident: u64,
 }
 
+/// Call this before anybody hears of a failure or finds it on the disk. If somebody is ending this
+/// process right now, it doesn't return.
+///
+/// Windows lets a process go on for some milliseconds then, but gives it no new threads and doesn't
+/// let it start programs. What fails because of that says nothing about what was asked for, and the
+/// next process can do it.
+pub fn be_silent_if_ending() {
+    #[cfg(windows)]
+    platform::be_silent_if_ending();
+}
+
 impl Contained {
     pub fn spawn(program: &Path, limits: Limits) -> io::Result<Self> {
         let mut command = Command::new(program);
