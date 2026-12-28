@@ -278,19 +278,11 @@ impl Running {
     /// A program of this version that isn't among the new ones.
     fn missing(&self, versions: &Versions, new: &[Source]) -> Option<&'static str> {
         let folder = self.folder(versions)?;
-        let all = [
-            program::CLI,
-            program::DESKTOP,
-            program::HOST,
-            program::SUPERVISOR,
-            program::ENGINE,
-            program::BUILDER,
-        ];
         let is_missing = |program: &&str| {
             let name = program::file_name(program);
             folder.join(&name).is_file() && !new.iter().any(|source| source.name == name)
         };
-        all.into_iter().find(is_missing)
+        program::ALL.into_iter().find(is_missing)
     }
 }
 
@@ -323,15 +315,7 @@ async fn keep(place: &Place, versions: &Versions, running: &RunningVersion) {
 }
 
 fn copy_of(versions: &Versions, folder: &Path, since: u64) -> std::io::Result<Version> {
-    let names = [
-        program::CLI,
-        program::DESKTOP,
-        program::HOST,
-        program::SUPERVISOR,
-        program::ENGINE,
-        program::BUILDER,
-    ];
-    let names = names.map(program::file_name).into_iter();
+    let names = program::ALL.map(program::file_name).into_iter();
     let names = names.chain(["tools/ripgrep-licences.txt".into()]);
     let names = names.chain([format!("tools/{}", program::file_name("rg"))]);
     let sources = names.map(|name| Source {

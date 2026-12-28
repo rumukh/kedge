@@ -145,11 +145,12 @@ fn remove(place: &Place, with_data: bool, locks: [fs::File; 2]) -> Removed {
 
     // Kedge has a folder for itself. But a user can choose another one, and then nobody knows whose
     // `import` that is, for example.
-    let is_shared = !place.is_usual() && has_others(folder);
+    let is_chosen = !place.is_usual();
+    let is_shared = is_chosen && has_others(folder);
     let mut paths = Vec::new();
     for thing in DATA.iter().filter(|_| with_data).chain(&PROGRAMS) {
         match thing {
-            // See below.
+            // Everybody has folders with these names, see below.
             Own::Folder("bin" | VERSIONS) => {}
             // It's in another one that goes, too.
             Own::Folder("copilot/runtime") if with_data => {}
@@ -160,10 +161,13 @@ fn remove(place: &Place, with_data: bool, locks: [fs::File; 2]) -> Removed {
             thing => paths.extend(all_of(thing, folder)),
         }
     }
-    // If somebody kills this on the way, `kedge` can still do the rest. In these two, only what
-    // Kedge knows is its own.
-    paths.extend(versions.own_files());
-    paths.extend(launch::own_files(folder, &versions));
+    // If somebody kills this on the way, `kedge` can still do the rest.
+    if is_chosen {
+        paths.extend(versions.own_files());
+        paths.extend(launch::own_files(folder, &versions));
+    } else {
+        paths.extend([VERSIONS, LAUNCHERS].map(|name| folder.join(name)));
+    }
 
     let programs = platform::programs_in(folder).unwrap_or_default();
     let (own, _) = split(programs);
@@ -367,7 +371,9 @@ mod tests {
                 fs::write(path(name), "").unwrap();
             }
         };
-        let launcher = format!("bin/{}", program::file_name(program::CLI));
+        let kedge = program::file_name(program::CLI);
+        let [launcher, unfinished] =
+            ["bin", "versions/0.2.0.new"].map(|it| format!("{it}/{kedge}"));
         let ours = [
             &*launcher,
             "bin/new/other",
@@ -377,7 +383,7 @@ mod tests {
             "settings.json",
             "versions/0.1.0/version.json",
             "versions/0.1.0/tools/rg",
-            "versions/0.2.0.new/kedge",
+            &*unfinished,
             "versions/state",
         ];
         let folders = [
@@ -390,7 +396,7 @@ mod tests {
             "index.html",
             "notes.txt",
             "settings.xml",
-            "versions/of my book/first.txt",
+            "versions/my book.old/first.txt",
         ];
         for with_data in [false, true] {
             write(&ours);
@@ -426,7 +432,7 @@ mod tests {
         let removed = remove(&place, true, place.occupy().unwrap().unwrap());
         assert!(removed.unclear.is_empty());
         assert!(folders.iter().all(|name| !path(name).exists()));
-        assert!(path("bin/their-own").exists() && path("versions/of my book").exists());
+        assert!(path("bin/their-own").exists() && path("versions/my book.old").exists());
     }
 
     #[test]
