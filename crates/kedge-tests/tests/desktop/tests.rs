@@ -731,12 +731,38 @@ async fn models(app: &mut Driver) {
     app.press("ctrl-m");
     app.press("alt-c");
     app.press("enter");
-    send(app, "Long", &[say("Hi")]).await;
+    let long = Step {
+        tokens: 60_000,
+        ..say("Hi")
+    };
+    send(app, "Long", &[long]).await;
     app.until_turns(1).await;
     app.until_pane("a long context from the start", |pane, cx| {
         !pane.is_new() && limit(pane, cx) > Some(normal)
     })
     .await;
+
+    // Another level isn't free with this model.
+    let price = "price-of-level";
+    let place =
+        |app: &mut Driver| app.window(|window, _| window.find(("choice", 0_usize)).bounds());
+    app.press("ctrl-m");
+    app.until_there(price).await;
+    app.picture("price");
+    assert!(app.label(price).contains(" about 0.06 credits, "));
+    let before = place(app);
+    app.press("down");
+    assert!(app.label(price).starts_with("This model "));
+    assert_eq!(place(app), before);
+    app.press("up");
+    app.press("tab");
+    app.press("enter");
+    app.until_pane("another level", |pane, cx| {
+        pane.extra(cx).cost_of_new_level.is_none()
+    })
+    .await;
+    app.press("ctrl-m");
+    assert!(!app.is_there(price));
 }
 
 async fn sessions(app: &mut Driver) {

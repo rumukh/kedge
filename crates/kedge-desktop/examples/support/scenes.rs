@@ -19,7 +19,7 @@ use kedge_link::{
     devices::Rights,
     remote::{key::DeviceKey, known},
 };
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::{desktop, world};
 
@@ -80,11 +80,15 @@ fn with(mut updates: Vec<Update>, more: impl IntoIterator<Item = Update>) -> Vec
 }
 
 fn finished() -> Vec<Update> {
+    finished_with(world::details(true, 82_400))
+}
+
+fn finished_with(details: Value) -> Vec<Update> {
     let title = "Drafts survive a crash";
     with(
         host(),
         [
-            world::session(title, world::details(true, 82_400)),
+            world::session(title, details),
             world::chat(&world::conversation()),
         ],
     )
@@ -222,6 +226,22 @@ const SCENES: &[Scene] = &[
         then: open,
         typed: "",
         keys: &["ctrl-m", "down", "tab"],
+    },
+    Scene {
+        name: "level-with-price",
+        updates: || finished_with(world::details_with_price()),
+        there: nothing,
+        then: open,
+        typed: "",
+        keys: &["ctrl-m"],
+    },
+    Scene {
+        name: "level-with-price-elsewhere",
+        updates: || finished_with(world::details_with_price()),
+        there: nothing,
+        then: open,
+        typed: "",
+        keys: &["ctrl-m", "up"],
     },
     Scene {
         name: "commands",

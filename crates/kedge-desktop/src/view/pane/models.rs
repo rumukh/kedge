@@ -5,12 +5,13 @@ use std::time::{Duration, Instant};
 use ahp_types::state::SessionModelInfo;
 use gpui_kit::{
     Anchor, AnyElement, App, AppContext as _, ClickEvent, Context, Div, ElementId, Entity,
-    InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
+    InteractiveElement as _, IntoElement, ParentElement as _, Role, SharedString,
     StatefulInteractiveElement, Styled as _, Subscription, Window, anchored,
     base::TestSupportExt as _, component::ActiveTheme as _, deferred, div,
     prelude::FluentBuilder as _,
 };
 use kedge_link::extension::{select_model, with_context};
+use kedge_transcript::words::cost;
 
 use super::Pane;
 use crate::{
@@ -25,6 +26,12 @@ use crate::{
 
 /// A click on the button closes the menu before the button gets it. It shouldn't open it again.
 const SAME_CLICK: Duration = Duration::from_millis(400);
+
+/// In billionths. Less than this isn't worth a word.
+const LITTLE: u64 = 10_000_000;
+
+/// The buttons below the models, as a multiple of the font's size.
+const BUTTON: f32 = 1.8;
 
 #[derive(Default)]
 pub struct Models {
@@ -187,6 +194,27 @@ impl Pane {
         line("Thinking", buttons, "tab", cx)
     }
 
+    /// What another level costs, if the model then has to read everything again. While the user is
+    /// looking at other models, the line keeps its place, so that the list above stays where it is.
+    fn price_line(&self, menu: &Menu, cx: &App) -> Option<impl IntoElement + use<>> {
+        let price = self.extra(cx).cost_of_new_level?;
+        let price = Some(price).filter(|price| price.nanos >= LITTLE)?;
+        let current = self.model(cx)?;
+        let text: SharedString = match self.looks_at(menu, cx) {
+            Some(model) if model.id == current.id => format!(
+                "Another level costs about {}, because the model reads everything again.",
+                cost(&price),
+            )
+            .into(),
+            // Nobody should think that this is free.
+            Some(_) => "This model would have to read everything first, too.".into(),
+            None => SharedString::default(),
+        };
+        let line = note(1, cx).id("price-of-level").test_support();
+        let line = line.role(Role::Label).aria_label(text.clone());
+        Some(line.child(text))
+    }
+
     /// How long the conversation can get. With some models, a long one costs more, and the user
     /// sees how much before choosing it. The others have the same lines, so that the list above
     /// stays where it is.
@@ -233,25 +261,21 @@ impl Pane {
             button.on_hover(explain).on_click(take).into_any_element()
         });
         let line = line("Context", buttons.collect(), "alt-c", cx);
-        let about = div()
-            .h(cx.space(3.0))
-            .px(cx.space(0.7))
-            .text_size(cx.smaller())
-            .text_color(cx.quiet())
-            .child(about);
-        Some(div().child(line).child(about))
+        Some(div().child(line).child(note(2, cx).child(about)))
     }
 
     /// Above the button.
     pub(super) fn model_menu(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let menu = self.models.menu.as_ref()?;
         let thinking = self.thinking_line(menu, cx);
+        let price = self.price_line(menu, cx);
         let context = self.context_lines(menu, cx);
         let theme = cx.theme();
         let foot = div()
             .border_t_1()
             .border_color(theme.border)
             .child(thinking)
+            .children(price)
             .children(context);
         let menu = div()
             .w(cx.space(32.0))
@@ -304,10 +328,11 @@ fn line(name: &'static str, buttons: Vec<AnyElement>, keys: &'static str, cx: &A
         true => String::new(),
         false => commands::describe(keys),
     };
+    let above = cx.space(0.4);
     div()
         .px(cx.space(0.7))
-        .py(cx.space(0.4))
-        .min_h(cx.space(2.6))
+        .py(above)
+        .min_h(cx.space(BUTTON) + above * 2.0)
         .flex()
         .items_center()
         .gap(cx.space(0.1))
@@ -337,6 +362,15 @@ fn line(name: &'static str, buttons: Vec<AnyElement>, keys: &'static str, cx: &A
         )
 }
 
+/// Has room for so many lines of explanation, whether it needs them or not.
+fn note(lines: u8, cx: &App) -> Div {
+    div()
+        .h(cx.space(1.5) * f32::from(lines))
+        .px(cx.space(0.7))
+        .text_size(cx.smaller())
+        .text_color(cx.quiet())
+}
+
 /// One of several buttons, of which one is always on.
 fn option<I: Into<ElementId>, L: Into<SharedString>>(
     id: I,
@@ -349,7 +383,7 @@ fn option<I: Into<ElementId>, L: Into<SharedString>>(
         .id(id)
         .test_support()
         .px(cx.space(0.5))
-        .h(cx.space(1.8))
+        .h(cx.space(BUTTON))
         .flex()
         .items_center()
         .rounded(theme.radius)
