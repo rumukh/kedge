@@ -23,7 +23,9 @@ use windows_sys::{
                 DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS, HPOWERNOTIFY, POWERBROADCAST_SETTING,
                 PowerSettingRegisterNotification, PowerSettingUnregisterNotification,
             },
-            ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX2},
+            ProcessStatus::{
+                K32EnumProcesses, K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX2,
+            },
             StationsAndDesktops::{
                 CloseDesktop, DESKTOP_READOBJECTS, GetUserObjectInformationW, OpenInputDesktop,
                 UOI_NAME,
@@ -31,8 +33,8 @@ use windows_sys::{
             SystemServices::GUID_CONSOLE_DISPLAY_STATE,
             Threading::{
                 GetProcessTimes, GetSystemTimes, OpenProcess, PROCESS_NAME_WIN32,
-                PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE, QueryFullProcessImageNameW,
-                TerminateProcess,
+                PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
+                QueryFullProcessImageNameW, TerminateProcess, WaitForSingleObject,
             },
         },
         UI::{
@@ -102,6 +104,35 @@ pub fn of_programs_in(folder: &Path) -> Vec<Shown> {
     unsafe { EnumWindows(Some(collect), &raw mut all as LPARAM) };
     all.retain(|it: &Shown| program_of(it.process).is_some_and(|it| it.starts_with(folder)));
     all
+}
+
+/// The processes that run this program.
+pub fn processes_of(program: &Path) -> Vec<u32> {
+    let mut all = vec![0_u32; 16 * 1024];
+    let mut size = 0;
+    let room = mem::size_of_val(&all[..]) as u32;
+    let is_known = unsafe { K32EnumProcesses(all.as_mut_ptr(), room, &mut size) };
+    assert!(is_known != 0 && size < room);
+    all.truncate(size as usize / mem::size_of::<u32>());
+    all.retain(|process| program_of(*process).as_deref() == Some(program));
+    all
+}
+
+/// What the taskbar starts if the user pins this window.
+pub fn starts_with(window: isize) -> String {
+    use windows::Win32::{
+        Foundation::HWND,
+        Storage::EnhancedStorage::PKEY_AppUserModel_RelaunchCommand,
+        System::Com::CoIncrementMTAUsage,
+        UI::Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow},
+    };
+    let window = HWND(window as _);
+    let command = unsafe {
+        CoIncrementMTAUsage().unwrap();
+        let store: IPropertyStore = SHGetPropertyStoreForWindow(window).unwrap();
+        store.GetValue(&PKEY_AppUserModel_RelaunchCommand)
+    };
+    command.unwrap().to_string()
 }
 
 fn program_of(process: u32) -> Option<PathBuf> {
@@ -235,11 +266,20 @@ pub fn cores() -> Cores {
 
 /// Ends a process without a warning, like a crash.
 pub fn kill(process: u32) {
+    assert!(try_to_kill(process), "there's no such process");
+}
+
+/// The same for one that may be gone by now. After this, it has no window any more.
+pub fn try_to_kill(process: u32) -> bool {
     unsafe {
-        let process = OpenProcess(PROCESS_TERMINATE, 0, process);
-        assert!(!process.is_null(), "there's no such process");
-        assert!(TerminateProcess(process, 1) != 0);
+        let process = OpenProcess(PROCESS_TERMINATE | PROCESS_SYNCHRONIZE, 0, process);
+        if process.is_null() {
+            return false;
+        }
+        let is_killed = TerminateProcess(process, 1) != 0;
+        WaitForSingleObject(process, 60_000);
         CloseHandle(process);
+        is_killed
     }
 }
 

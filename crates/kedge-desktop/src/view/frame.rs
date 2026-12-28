@@ -620,7 +620,8 @@ impl Frame {
         }
         self.tell_unsent(cx);
         self.is_coming = false;
-        self.tell_versions(window, cx);
+        // The window may just be opening, and can't show anything above the rest yet.
+        cx.defer_in(window, |this, window, cx| this.tell_versions(window, cx));
     }
 
     fn save_soon(&mut self, cx: &mut Context<Self>) {

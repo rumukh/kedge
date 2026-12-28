@@ -4507,6 +4507,7 @@ dependencies = [
  "tracing-subscriber",
  "uuid",
  "vt100",
+ "windows 0.62.2",
  "windows-sys 0.101.0",
 ]
 

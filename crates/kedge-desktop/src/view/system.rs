@@ -8,6 +8,7 @@ use std::{
     io::{self, Write as _},
     iter,
     os::windows::ffi::OsStrExt as _,
+    path::Path,
     ptr,
     sync::{
         Arc,
@@ -29,9 +30,18 @@ use windows::Win32::{
         },
         DirectManipulation::{DirectManipulationManager, IDirectManipulationManager},
     },
-    System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoIncrementMTAUsage},
-    UI::Accessibility::{
-        AutomationIdentifierType_Property, ControlType_Property_GUID, UiaLookupId,
+    Storage::EnhancedStorage::{
+        PKEY_AppUserModel_ID, PKEY_AppUserModel_RelaunchCommand,
+        PKEY_AppUserModel_RelaunchDisplayNameResource, PKEY_AppUserModel_RelaunchIconResource,
+    },
+    System::Com::{
+        CLSCTX_INPROC_SERVER, CoCreateInstance, CoIncrementMTAUsage, StructuredStorage::PROPVARIANT,
+    },
+    UI::{
+        Accessibility::{
+            AutomationIdentifierType_Property, ControlType_Property_GUID, UiaLookupId,
+        },
+        Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow},
     },
 };
 use windows_sys::Win32::{
@@ -212,6 +222,32 @@ pub fn number(window: &Window) -> Option<isize> {
     match handle.as_raw() {
         RawWindowHandle::Win32(handle) => Some(handle.hwnd.get()),
         _ => None,
+    }
+}
+
+/// Says which program starts this window again. Windows remembers that for years if the user pins
+/// the window to the taskbar, but the program of this version will be gone after some others.
+pub fn set_program(window: isize, app: &str, program: &Path) -> windows::core::Result<()> {
+    let program = program.display();
+    let window = windows::Win32::Foundation::HWND(window as _);
+    unsafe {
+        let store: IPropertyStore = SHGetPropertyStoreForWindow(window)?;
+        // The ID comes last, because Windows looks at the others when it changes.
+        for (key, value) in [
+            (PKEY_AppUserModel_RelaunchCommand, format!("\"{program}\"")),
+            (
+                PKEY_AppUserModel_RelaunchDisplayNameResource,
+                "Kedge".into(),
+            ),
+            (
+                PKEY_AppUserModel_RelaunchIconResource,
+                format!("{program},0"),
+            ),
+            (PKEY_AppUserModel_ID, app.to_owned()),
+        ] {
+            store.SetValue(&key, &PROPVARIANT::from(&*value))?;
+        }
+        store.Commit()
     }
 }
 

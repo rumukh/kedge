@@ -121,6 +121,10 @@ pub const ALL: &[Test] = &[
         versions::nothing_that_the_user_writes_gets_lost,
     ),
     (
+        "windows_can_die_at_any_moment_of_a_change",
+        versions::windows_can_die_at_any_moment_of_a_change,
+    ),
+    (
         "a_window_that_doesnt_work_leads_back",
         versions::a_window_that_doesnt_work_leads_back,
     ),

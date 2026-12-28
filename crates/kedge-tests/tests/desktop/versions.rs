@@ -2,6 +2,8 @@
 //! every version has its own.
 
 use std::{
+    env, fs,
+    path::PathBuf,
     process::{Child, Stdio},
     thread::sleep,
     time::{Duration, Instant},
@@ -12,12 +14,13 @@ use kedge_desktop::{
     store::{self, Saved, State, Store},
 };
 use kedge_editor::{Draft, Part, Prompt};
-use kedge_supervisor::version::program;
+use kedge_supervisor::{launch::Launcher, state::Version, version::program};
 use kedge_tests::{
     Flavour,
     script::{prompt, say},
 };
 use tokio::runtime::Runtime;
+use uuid::Uuid;
 use windows_sys::Win32::UI::{
     Input::KeyboardAndMouse::VK_F11,
     WindowsAndMessaging::{SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE},
@@ -47,6 +50,10 @@ impl Test {
     async fn new() -> Self {
         desktop::assert_hidden();
         let rig = Rig::supervised_with(Some(env!("CARGO_BIN_EXE_kedge-test-desktop")));
+        // Nobody starts it here, but windows say that it's what starts them.
+        let launcher = launcher(&rig);
+        fs::create_dir_all(launcher.parent().unwrap()).unwrap();
+        fs::write(launcher, "").unwrap();
         let listed = rig.kedge(&["list"]).output().unwrap();
         assert!(listed.status.success(), "{listed:?}");
         let mut client = rig.client().await;
@@ -70,7 +77,7 @@ impl Test {
             start: None,
         });
         drop(store);
-        let app = start(&rig);
+        let app = start_app(&rig);
         let test = Self {
             rig,
             client,
@@ -86,10 +93,17 @@ impl Test {
         windows::of_programs_in(&self.rig.place.folder)
     }
 
+    /// The processes of the app of this version, with or without a window.
+    fn apps_of(&self, version: &str) -> Vec<u32> {
+        let version = Version::named(version);
+        let app = self.rig.versions().program(&version, program::DESKTOP);
+        windows::processes_of(&app)
+    }
+
     /// Waits until only the app of this version has a window, and the session is in there.
     fn window_of(&self, version: &str) -> Shown {
         let folder = self.rig.versions();
-        let folder = folder.folder(&kedge_supervisor::state::Version::named(version));
+        let folder = folder.folder(&Version::named(version));
         let mut window = None;
         wait_until(&format!("the window of {version}"), || {
             window = windows::of_programs_in(&folder).first().copied();
@@ -152,10 +166,17 @@ impl Test {
     }
 }
 
-fn start(rig: &Rig) -> Child {
-    let version = rig.state().current.unwrap();
-    let app = rig.versions().program(&version, program::DESKTOP);
-    let mut app = rig.command_for(app);
+fn launcher(rig: &Rig) -> PathBuf {
+    program::path(&rig.place.folder.join("bin"), program::DESKTOP)
+}
+
+/// Starts the same one as the launcher.
+fn start_app(rig: &Rig) -> Child {
+    let launcher = Launcher {
+        folder: rig.place.folder.clone(),
+        program: program::DESKTOP.into(),
+    };
+    let mut app = rig.command_for(&launcher.programs()[0]);
     app.stdout(Stdio::null()).spawn().unwrap()
 }
 
@@ -166,10 +187,11 @@ fn run(test: impl Future<Output = ()>) {
 impl Drop for Test {
     /// Without this, windows would stay behind when something is wrong.
     fn drop(&mut self) {
-        for shown in self.windows() {
-            windows::kill(shown.process);
+        for version in self.rig.versions().all() {
+            for process in self.apps_of(&version.name) {
+                windows::try_to_kill(process);
+            }
         }
-        let _ = self.app.kill();
         if std::thread::panicking() {
             println!("----- the app's log -----\n{}", self.log());
         }
@@ -192,6 +214,8 @@ pub fn a_window_changes_with_the_host() {
         assert_ne!(second.process, first.process);
         assert_eq!(windows::place(second.window), before);
         test.until_draft("Half a sent");
+        let launcher = format!("\"{}\"", launcher(&test.rig).display());
+        assert_eq!(windows::starts_with(second.window), launcher);
 
         windows::show(second.window, SW_MAXIMIZE);
         windows::press(second.window, b'E');
@@ -276,6 +300,76 @@ pub fn nothing_that_the_user_writes_gets_lost() {
             written = draft;
         }
         test.close(window);
+    });
+}
+
+/// Whoever dies in the middle of a change, the user has a window in the end, or gets one with the
+/// next start. It's of the version that counts, and has everything that was written. With
+/// `KEDGE_KILLS`, this goes on for longer.
+pub fn windows_can_die_at_any_moment_of_a_change() {
+    let kills = env::var("KEDGE_KILLS").map_or(4, |kills| kills.parse().unwrap());
+    let random = |limit: u64| (Uuid::new_v4().as_u128() % u128::from(limit)) as u64;
+    run(async {
+        let mut test = Test::new().await;
+        let mut current = "first".to_owned();
+        let mut written = DRAFT.to_owned();
+        let mut back = 0;
+        for number in 0..kills {
+            let window = test.window_of(&current);
+            windows::press(window.window, b'T');
+            written.push('t');
+            test.until_draft(&written);
+            let next = format!("v{number}");
+            test.rig.add_version(&next, Flavour::Good);
+            let id = test.client.want(&next, None).await;
+            // It isn't the one of the check, because that's over when the host changes.
+            let start = test.client.until("the next host", |it| {
+                let host = it.mirror.host.as_ref()?;
+                (host.running.as_ref()?.name == next).then_some(())
+            });
+            start.await;
+            let (whose, delay) = (random(3), Duration::from_millis(random(4_000)));
+            tokio::time::sleep(delay).await;
+            let old = test.apps_of(&current);
+            let new = test.apps_of(&next);
+            let victims = match whose {
+                0 => old,
+                1 => new,
+                _ => [old, new].concat(),
+            };
+            let killed = victims.iter().filter(|it| windows::try_to_kill(**it));
+            println!(
+                "after {delay:?}: {} of {} are killed",
+                killed.count(),
+                whose
+            );
+
+            let quiet = Instant::now();
+            while test.windows().is_empty() && quiet.elapsed() < Duration::from_secs(15) {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            if test.windows().is_empty() {
+                println!("the user has to start it again");
+                test.app = start_app(&test.rig);
+            }
+            let end = test.client.end_or(id, || false).await.unwrap();
+            back += u32::from(end.problem.is_some());
+            // The window may still have a word to say about the version.
+            wait_until("the window of the version that counts", || {
+                let state = test.rig.state();
+                current = state.current.unwrap().name;
+                let app = test.apps_of(&current);
+                let windows = test.windows();
+                let is_it = |it: &Shown| app.contains(&it.process);
+                windows.len() == 1 && windows.iter().all(is_it) && state.change.is_none()
+            });
+            test.client.settles(&current).await;
+            assert_eq!(test.draft(), written);
+        }
+        println!("{back} of {kills} versions had to go");
+        let window = test.window_of(&current);
+        windows::press(window.window, b'T');
+        test.until_draft(&format!("{written}t"));
     });
 }
 

@@ -40,6 +40,9 @@ use crate::{
     store::{self, Loaded, Store},
 };
 
+/// What Windows calls the app. All versions are the same one.
+const APP_ID: &str = "Kedge.Desktop";
+
 /// The size of the window when the app is started for the first time.
 const FIRST_SIZE: (f32, f32) = (1_280.0, 860.0);
 const SMALLEST_SIZE: (f32, f32) = (560.0, 400.0);
@@ -129,9 +132,12 @@ pub fn run(start: Start, then: impl FnOnce(Running, &mut AsyncApp) + 'static) ->
         let hosts = cx.new(|_| Hosts::new(Host::new(HostId::here(), link)));
         hosts.update(cx, |hosts, cx| hosts.follow(HostId::here(), updates, cx));
         if !is_test {
-            cx.set_app_identity("Kedge.Desktop", "Kedge");
+            cx.set_app_identity(APP_ID, "Kedge");
         }
         let then = async move |running: Running, cx: &mut AsyncApp| {
+            if let Some(changer) = &changer {
+                say_what_starts_it(changer, &running, cx).await;
+            }
             if let (Some(changer), Some(last)) = (&changer, last) {
                 let taken = changer.take_over(&last, &running, &mut starts, cx).await;
                 if let Err(problem) = taken {
@@ -167,6 +173,21 @@ pub fn run(start: Start, then: impl FnOnce(Running, &mut AsyncApp) + 'static) ->
     }
     engine.stop();
     Ok(())
+}
+
+/// For whoever pins the window to the taskbar.
+async fn say_what_starts_it(changer: &Changer, running: &Running, cx: &mut AsyncApp) {
+    let versioned = changer.versioned.clone();
+    let launcher = cx.background_spawn(async move { versioned.launcher() });
+    let launcher = launcher.await;
+    let number = running
+        .window
+        .update(cx, |_, window, _| system::number(window));
+    if let Ok(Some(number)) = number
+        && let Err(error) = system::set_program(number, APP_ID, &launcher)
+    {
+        tracing::warn!("can't say what starts this window: {error}");
+    }
 }
 
 /// Shows the window when the user starts the app once more.
@@ -246,7 +267,7 @@ fn open(
             appears_transparent: true,
             traffic_light_position: None,
         }),
-        app_id: Some("Kedge.Desktop".into()),
+        app_id: Some(APP_ID.into()),
         ..WindowOptions::default()
     };
     let known = hosts.clone();

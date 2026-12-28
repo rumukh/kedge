@@ -27,7 +27,7 @@ use kedge_supervisor::{
     client,
     launch::{LAUNCHED, PROBLEM},
     message::{ToClient, ToSupervisor},
-    platform,
+    platform, start,
     state::Version,
     version::{Versions, program},
 };
@@ -127,6 +127,12 @@ impl Versioned {
         let own = fs::canonicalize(own).ok();
         let canonical = fs::canonicalize(&app).ok()?;
         (own != Some(canonical)).then_some(app)
+    }
+
+    /// The program that starts whichever version of the app counts. Blocks.
+    pub fn launcher(&self) -> PathBuf {
+        let own = self.versions.folder(&self.own);
+        start::lasting(&self.place, &own, program::DESKTOP)
     }
 
     /// Tells the supervisor that the window of a version doesn't work, until it has heard it.
