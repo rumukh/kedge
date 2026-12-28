@@ -23,7 +23,7 @@ use crate::{
     irreversible::{Found, Language, Situation, may_change},
     paths,
     text::{self, Encoding},
-    trust::{CurrentSettings, MOVED_AWAY, OWN, OwnSettings, UNTRUSTED, away},
+    trust::{CurrentSettings, MOVED_AWAY, OWN, OwnSettings, UNTRUSTED, away, quote},
 };
 
 pub struct Edit {
@@ -255,8 +255,10 @@ fn why_ask(target: &Path, place: &Workplace, own_settings: &OwnSettings) -> Opti
         return Some(UNTRUSTED.into());
     }
     let project = paths::real(&place.folder).unwrap_or_else(|_| place.folder.clone());
+    let scratch = paths::scratch(&place.scratch);
     let situation = Situation {
         project: &project,
+        scratch: scratch.as_deref(),
         variable: &|name| env::var(name).ok(),
         own_settings,
         look: &Found::at,
@@ -264,8 +266,10 @@ fn why_ask(target: &Path, place: &Workplace, own_settings: &OwnSettings) -> Opti
         language: Language::Bash,
         folder: &project,
     };
-    (!may_change(target, &situation))
-        .then(|| format!("{} is outside the project.", target.display()))
+    (!may_change(target, &situation)).then(|| {
+        let target = quote(&target.display().to_string());
+        format!("{target} is outside the project.")
+    })
 }
 
 /// The file that a path leads to.
@@ -781,6 +785,25 @@ mod tests {
         assert_eq!(reason.contains("outside the project"), is_old, "{reason}");
         let own = |place: &Workplace| ask("settings/trust.json", place).unwrap();
         assert!(own(&place).contains("Kedge's own"));
+        // Only there can a test make a file look old.
+        #[cfg(windows)]
+        {
+            use std::{fs::FileTimes, os::windows::fs::FileTimesExt, time::SystemTime};
+
+            let near = env::current_exe().unwrap();
+            let scratch = tempfile::tempdir_in(near.parent().unwrap()).unwrap();
+            let file = scratch.path().join("a");
+            let long_ago = SystemTime::now() - std::time::Duration::from_secs(3 * 24 * 60 * 60);
+            let times = FileTimes::new().set_created(long_ago);
+            fs::File::create(&file).unwrap().set_times(times).unwrap();
+            let file = file.to_str().unwrap();
+            assert!(ask(file, &place).unwrap().contains("outside the project"));
+            let place = Workplace {
+                scratch: scratch.path().into(),
+                ..place.clone()
+            };
+            assert_eq!(ask(file, &place), None);
+        }
 
         place.trusted = false;
         for path in safe {
@@ -810,7 +833,7 @@ mod tests {
                 assert_eq!(check.title, format!("{action} {path}"));
                 let reason = check.needs_approval.unwrap();
                 assert!(
-                    reason.contains("another computer (kedge.invalid)"),
+                    reason.contains("another computer (`kedge.invalid`)"),
                     "{reason}"
                 );
                 assert_eq!(reason.starts_with(UNTRUSTED), !is_trusted, "{reason}");

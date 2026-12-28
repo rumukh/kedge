@@ -987,7 +987,7 @@ impl<'a> Walker<'a> {
         };
         if !is_only_a_test && let Some((culprit, does)) = rules::look_up(&name, &line, &around) {
             let culprit = format!("{shown} {culprit}");
-            return Err(format!("`{}` {does}.", culprit.trim()));
+            return Err(format!("{} {does}.", trust::quote(culprit.trim())));
         }
         if let Some(written) = self.starts_others(&name, &line, blocks, input)? {
             return Ok(written);

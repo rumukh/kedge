@@ -9,7 +9,7 @@ Do all of this as the user whose projects the agents should work on, not as root
 There are no packages yet, so the server builds Kedge itself. That needs about 5 GB of disk space and 3 GB of memory, and takes a quarter of an hour with four cores. On Debian and Ubuntu:
 
 ```sh
-sudo apt update && sudo apt install -y build-essential curl git
+sudo apt update && sudo apt install -y build-essential curl git ripgrep
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
 . ~/.cargo/env
 
@@ -22,7 +22,7 @@ install target/release/kedge target/release/kedge-host target/release/kedge-engi
   crates/kedge-builder/target/release/kedge-builder ~/.local/bin/
 ```
 
-Log in again if `kedge --version` isn't found: many systems only look into `~/.local/bin` if it exists at the login.
+Log in again if `kedge --version` isn't found: many systems only look into `~/.local/bin` if it exists at the login. Building doesn't need `ripgrep`, but agents like to search with it.
 
 ## Set it up
 
@@ -125,4 +125,4 @@ The service starts the new version at once. Running commands of agents are stopp
 3. If nothing else of your user should run while you aren't logged in: `sudo loginctl disable-linger $USER`.
 4. If you've let it through the firewall: `sudo ufw delete allow from 192.168.0.0/16 to any port 7373 proto tcp`.
 5. If you've signed in with `kedge sign-in`: GitHub accepts the token until you revoke it in [your settings](https://github.com/settings/applications), under "GitHub Copilot CLI".
-6. If you only needed Rust for this: `rustup self uninstall`.
+6. If you only needed Rust and ripgrep for this: `rustup self uninstall` and `sudo apt remove ripgrep`.

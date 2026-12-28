@@ -23,7 +23,7 @@ use crate::{
     irreversible::{Found, Language, Situation, why_ask},
     paths,
     process::{End, Launch, Running, Stop, Variables, no_error_dialogs},
-    shell::variables,
+    shell::{OwnPrograms, variables},
     text::Encoding,
     trust::CurrentSettings,
 };
@@ -37,6 +37,8 @@ const LONGEST_SEARCH: Duration = Duration::from_secs(10);
 #[derive(Clone)]
 pub struct Access {
     own_settings: Arc<CurrentSettings>,
+    /// Those that programs start with.
+    variables: Arc<Variables>,
 }
 
 /// The folders that an extension may use.
@@ -67,9 +69,12 @@ pub struct Ended {
 }
 
 impl Access {
-    pub(crate) fn new(own_settings: Arc<CurrentSettings>) -> Self {
+    pub(crate) fn new(own_settings: Arc<CurrentSettings>, own_programs: &OwnPrograms) -> Self {
         no_error_dialogs();
-        Self { own_settings }
+        Self {
+            own_settings,
+            variables: Arc::new(variables(own_programs)),
+        }
     }
 
     /// Fails if it isn't text.
@@ -230,11 +235,12 @@ impl Access {
         let _guard = FireOnDrop(stop.clone());
         let (sender, mut result) = oneshot::channel();
         let theirs = stop.clone();
+        let variables = self.variables.clone();
         // As for commands of the shell, a thread of its own keeps the time limit in any case.
         thread::Builder::new()
             .name("program".into())
             .spawn(move || {
-                let _ = sender.send(run(&program, &theirs));
+                let _ = sender.send(run(&program, &variables, &theirs));
             })
             .map_err(failed)?;
         let result = tokio::select! {
@@ -255,7 +261,6 @@ impl Access {
             command.push(' ');
             command.push_str(&quote(argument));
         }
-        let variables = variables();
         let project = paths::real(folder).unwrap_or_else(|_| folder.into());
         why_ask(
             &command,
@@ -263,8 +268,9 @@ impl Access {
                 // It's only about the words, and bash has the simplest way to write them.
                 language: Language::Bash,
                 project: &project,
+                scratch: None,
                 folder: &project,
-                variable: &|name| variables.get(name)?.to_str().map(Into::into),
+                variable: &|name| self.variables.get(name)?.to_str().map(Into::into),
                 own_settings: &self.own_settings.get(),
                 look: &Found::at,
             },
@@ -273,7 +279,7 @@ impl Access {
 
     /// Whether there's a program with this name.
     pub fn has_program(&self, name: &str) -> bool {
-        find_program(name, &variables()).is_some()
+        find_program(name, &self.variables).is_some()
     }
 }
 
@@ -289,10 +295,9 @@ fn quote(word: &str) -> String {
     format!("'{}'", word.replace('\'', r"'\''"))
 }
 
-fn run(program: &Program, stop: &Stop) -> Result<Ended, String> {
+fn run(program: &Program, variables: &Variables, stop: &Stop) -> Result<Ended, String> {
     let name = &program.name;
-    let variables = variables();
-    let path = find_program(name, &variables)
+    let path = find_program(name, variables)
         .ok_or_else(|| format!("There's no program called {name} on this computer."))?;
     let mut output = Vec::new();
     let mut is_too_long = false;
@@ -301,7 +306,7 @@ fn run(program: &Program, stop: &Stop) -> Result<Ended, String> {
         program: path.as_os_str(),
         arguments: &|_| program.arguments.iter().map(Into::into).collect(),
         folder: &program.folder,
-        variables: &variables,
+        variables,
     });
     let take = |bytes: Option<&[u8]>| {
         let bytes = bytes.unwrap_or_default();
@@ -413,7 +418,7 @@ mod tests {
             let own = own_settings.iter().map(|name| folder.path().join(name));
             let own = Arc::new(CurrentSettings::new(own.collect()));
             Self {
-                access: Access::new(own),
+                access: Access::new(own, &OwnPrograms::default()),
                 folder,
                 cancel: CancellationToken::new(),
             }
@@ -652,6 +657,19 @@ mod tests {
         assert!(it.access.has_program(name));
     }
 
+    /// Someone who has seen it work in a command would expect that.
+    #[tokio::test]
+    async fn what_kedge_brings_along_is_there_too() {
+        let mut it = Folder::new(&[]);
+        let own = it.folder.path().join("own");
+        crate::testing::write_program(&own, "kedge-own", "echo own");
+        assert!(!it.access.has_program("kedge-own"));
+        it.access = Access::new(Arc::default(), &OwnPrograms::new(Some(&own)));
+        assert!(it.access.has_program("kedge-own"));
+        let ended = it.run("kedge-own", &[], "").await.unwrap();
+        assert_eq!(ended.output.trim(), "own");
+    }
+
     #[tokio::test]
     async fn a_program_ends_when_it_has_to() {
         let it = Folder::new(&[]);
@@ -698,7 +716,7 @@ mod tests {
         let it = Folder::new(&[]);
         it.write("with space/hello.cmd", "@echo [%1] [%2]\r\n");
         let variables = {
-            let mut variables = variables();
+            let mut variables = variables(&OwnPrograms::default());
             variables.set("PATH", it.folder.path().join("with space").as_os_str());
             variables
         };

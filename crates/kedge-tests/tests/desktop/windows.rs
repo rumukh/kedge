@@ -36,8 +36,8 @@ use windows_sys::{
             Input::KeyboardAndMouse::{MOUSEEVENTF_MOVE, mouse_event},
             WindowsAndMessaging::{
                 DEVICE_NOTIFY_CALLBACK, EnumWindows, GA_ROOT, GetAncestor, GetClientRect,
-                GetForegroundWindow, GetWindowThreadProcessId, IsWindowVisible, PostMessageW,
-                WM_CLOSE, WM_KEYDOWN, WM_KEYUP, WindowFromPoint,
+                GetForegroundWindow, GetWindowTextLengthW, GetWindowThreadProcessId,
+                IsWindowVisible, PostMessageW, WM_CLOSE, WM_KEYDOWN, WM_KEYUP, WindowFromPoint,
             },
         },
     },
@@ -49,7 +49,8 @@ struct Search {
     found: HWND,
 }
 
-/// The first visible window of this process.
+/// The visible window of this process that has a title. Windows sometimes puts one without into it,
+/// such as its display of the keyboard's language.
 pub fn of(process: u32) -> Option<HWND> {
     let mut search = Search {
         process,
@@ -63,7 +64,8 @@ unsafe extern "system" fn look(window: HWND, search: LPARAM) -> BOOL {
     let search = unsafe { &mut *(search as *mut Search) };
     let mut process = 0;
     unsafe { GetWindowThreadProcessId(window, &mut process) };
-    let is_it = process == search.process && unsafe { IsWindowVisible(window) } != 0;
+    let is_it = process == search.process
+        && unsafe { IsWindowVisible(window) != 0 && GetWindowTextLengthW(window) != 0 };
     if is_it {
         search.found = window;
     }

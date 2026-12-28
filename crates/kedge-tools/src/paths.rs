@@ -68,6 +68,13 @@ pub fn target(path: &Path) -> io::Result<PathBuf> {
     Ok(target)
 }
 
+/// The real name of a session's scratch folder, whether it exists or not. If there's a link in its
+/// place, this isn't where the link leads. Otherwise that would be the agent's to delete, too.
+pub fn scratch(path: &Path) -> Option<PathBuf> {
+    let parent = target(path.parent()?).ok()?;
+    Some(parent.join(path.file_name()?))
+}
+
 /// The other computer that a path leads to, by itself or through a link. Those that `known` paths are
 /// on don't count. A device and a circle of links count as one without a name.
 ///
