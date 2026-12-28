@@ -396,7 +396,10 @@ declare module "kedge" {
 
   /** For everything else, such as charts. Nothing in there can be clicked. */
   export function drawing(options: {
-    /** In pixels. It gets smaller if there's less space. */
+    /**
+     * In pixels. A panel usually has about 350, and what a tool shows about 700. If there's less
+     * space than this, everything in it gets smaller, also the text.
+     */
     width: number;
     height: number;
     /** For people who can't see it. */

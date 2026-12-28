@@ -14,7 +14,8 @@ use std::{
 use kedge_core::id::SessionId;
 use kedge_extension_messages::{
     Author, Build, Built, Failure, FailureKind, Manifest, Order, Problem, Question, Reply, Saved,
-    Session, keys, parts, parts::Part,
+    Session, keys, parts,
+    parts::{Form, Part, TEXT_SIZE},
 };
 use kedge_store::extensions::{Code, NewVersion, SavedState};
 use serde_json::value::RawValue;
@@ -30,6 +31,12 @@ use crate::{
 };
 
 const LARGEST_SOURCE: usize = 500_000;
+
+/// How wide a panel is inside if the user hasn't changed that, in pixels.
+const PANEL: f64 = 350.0;
+
+/// Nobody can read a smaller text.
+const READABLE: f64 = 8.0;
 
 /// Some types that are fine for TypeScript need gigabytes.
 const TO_BUILD_MEMORY: u64 = 1 << 30;
@@ -209,10 +216,14 @@ impl Inner {
             }
             problems.push(text);
         }
+        let mut warnings = self.warnings(&manifest);
         let mut panels = BTreeMap::new();
         for (panel, tree) in tested.panels {
             match Part::read(tree.get()) {
-                Ok(part) => drop(panels.insert(panel, parts::as_text(&part))),
+                Ok(part) => {
+                    warnings.extend(too_wide(&panel, &part));
+                    panels.insert(panel, parts::as_text(&part));
+                }
                 Err(problem) => problems.push(format!("The panel `{panel}`: {problem}")),
             }
         }
@@ -224,7 +235,7 @@ impl Inner {
             fingerprint: fingerprint(&code.source),
             code,
             manifest_json: serde_json::to_string(&manifest).unwrap_or_default(),
-            warnings: self.warnings(&manifest),
+            warnings,
             manifest,
             panels,
             tests: tested.passed,
@@ -426,6 +437,30 @@ impl Inner {
             }
         }
     }
+}
+
+/// A drawing gets smaller if it's wider than its place, together with everything in it.
+fn too_wide(panel: &str, part: &Part) -> Option<String> {
+    let mut worst: Option<(f64, f64)> = None;
+    part.each(&mut |part| {
+        let Part::Drawing { width, shapes, .. } = part else {
+            return;
+        };
+        let sizes = shapes.iter().filter_map(|shape| match &shape.form {
+            Form::Text { size, .. } => Some(size.unwrap_or(TEXT_SIZE)),
+            _ => None,
+        });
+        let smallest = sizes.fold(f64::INFINITY, f64::min) * (PANEL / width).min(1.0);
+        if smallest < READABLE && worst.is_none_or(|(_, size)| smallest < size) {
+            worst = Some((*width, smallest));
+        }
+    });
+    let (width, size) = worst?;
+    Some(format!(
+        "The panel `{panel}` has a drawing with a width of {width:.0}, but a panel usually has \
+         about {PANEL}. Everything in it gets smaller then, and its text would only have a size of \
+         {size:.0}. Draw it narrower, with fewer labels if they'd touch each other."
+    ))
 }
 
 /// Keys that something else has already. The author would tell the user about them for nothing.
