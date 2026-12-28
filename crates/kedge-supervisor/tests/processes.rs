@@ -275,11 +275,14 @@ impl Drop for Rig {
             let state = state::read(&self.versions.state()).ok().flatten();
             let state = state.unwrap_or_default();
             let hosts = state.active.iter().chain(&state.candidate);
-            let processes = hosts.filter_map(|host| host.process).chain(state.process);
-            processes.for_each(|process| platform::kill(&process));
-            let hosts = self.events().into_iter().filter(|it| it.words == "works");
-            let mut hosts = hosts.filter_map(|host| platform::identify(host.process).ok());
-            hosts.next_back().iter().for_each(platform::kill);
+            let known = hosts.filter_map(|host| host.process).chain(state.process);
+            // The state may not have all of them. Their numbers are in the events, but Windows soon
+            // gives those to other programs, also to ones that have nothing to do with this.
+            let programs = platform::programs_in(&self.place.folder).unwrap_or_default();
+            let programs = programs.into_iter().map(|program| program.process);
+            known
+                .chain(programs)
+                .for_each(|process| platform::kill(&process));
             sleep(Duration::from_millis(50));
         }
     }
@@ -455,6 +458,31 @@ fn a_program_that_isnt_one_is_no_problem() {
     let problem = rig.outcome(rig.want(&version)).problem.unwrap();
     assert!(problem.contains("doesn't start"), "{problem}");
     assert_eq!(rig.settle(&rig.first), host);
+}
+
+/// For example because a virus scanner wants to look at it first.
+#[test]
+fn a_program_can_be_in_use_for_a_moment() {
+    let rig = Rig::new();
+    let _supervisor = rig.start();
+    rig.settle(&rig.first);
+    let second = rig.version("second", "good");
+    let use_it = |program: &str| {
+        let path = rig.versions.program(&second, program);
+        // All versions here share their files, and the other tests don't have to wait for this.
+        fs::remove_file(&path).unwrap();
+        fs::copy(env!("CARGO_BIN_EXE_kedge-supervisor-actor"), &path).unwrap();
+        fs::OpenOptions::new().write(true).open(path).unwrap()
+    };
+    let [supervisor, host] = [program::SUPERVISOR, program::HOST].map(use_it);
+    let id = rig.want(&second);
+    for (file, step) in [(supervisor, "Check("), (host, "is_new: true")] {
+        until(step, || rig.log().contains(step));
+        sleep(Duration::from_secs(2));
+        drop(file);
+    }
+    assert_eq!(rig.outcome(id).problem, None);
+    rig.settle(&second);
 }
 
 #[test]
