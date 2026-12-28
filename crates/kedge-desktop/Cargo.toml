@@ -18,6 +18,7 @@ gpui-kit.workspace = true
 ignore = "0.4.35"
 jiff.workspace = true
 kedge-core.workspace = true
+kedge-easel.workspace = true
 kedge-editor.workspace = true
 kedge-link.workspace = true
 kedge-panels.workspace = true

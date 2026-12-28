@@ -29,6 +29,7 @@ use kedge_tests::script::{Step, call, prompt, say};
 use serde_json::json;
 
 use crate::{
+    boards,
     copilot::Copilot,
     driver::{Driver, Part as Process, Test, play as play_with},
     extensions,
@@ -144,6 +145,10 @@ pub const ALL: &[Test] = &[
         extensions::a_panel_can_have_all_kinds_of_parts,
     ),
     (
+        "a_board_is_played_with_the_mouse_and_the_keyboard",
+        boards::a_board_is_played_with_the_mouse_and_the_keyboard,
+    ),
+    (
         "what_extensions_draw_is_in_the_conversation",
         extensions::results_and_code_are_drawn,
     ),
@@ -230,6 +235,8 @@ pub const ON_REQUEST: &[Test] = &[
     ("measure", speed::measure),
     #[cfg(windows)]
     ("measure_beside_a_heavy_panel", heavy::measure),
+    #[cfg(windows)]
+    ("measure_beside_boards", heavy::measure_beside_boards),
     #[cfg(windows)]
     ("measure_among_drawings", heavy::measure_among_drawings),
     #[cfg(windows)]
@@ -344,6 +351,7 @@ pub fn play(part: &str) {
         "look" => play_with(look_at_copilot),
         "live/before" => play_with(live_before),
         "live/after" => play_with(live_after),
+        part if part.starts_with("boards/") => boards::play(part),
         part => extensions::play(part),
     }
 }

@@ -624,9 +624,15 @@ pub enum ExtensionCommand {
 #[derive(Clone, Debug, Default, clap::Args)]
 #[group(multiple = false)]
 pub struct PanelAction {
-    /// Click on the button with this ID.
+    /// Click on the button with this ID, or on a cell of a board, such as `grid/3/4`.
     #[arg(long, value_name = "ID")]
     pub click: Option<String>,
+    /// Click on a cell with the right button.
+    #[arg(long, value_name = "ID")]
+    pub right_click: Option<String>,
+    /// Press a key. It has the same name as in a browser, for example `5`, `Enter` or `ArrowLeft`.
+    #[arg(long, value_name = "KEY")]
+    pub key: Option<String>,
     /// Tick the checkbox with this ID.
     #[arg(long, value_name = "ID")]
     pub check: Option<String>,

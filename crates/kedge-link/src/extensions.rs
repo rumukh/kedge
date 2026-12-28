@@ -21,9 +21,15 @@ use std::collections::BTreeMap;
 use ahp_types::{actions::StateAction, common::Uri};
 pub use kedge_extension_messages::{
     Author, Changed, CommandSpec, Confirmation, Event, HookName, Listed, ListedStatus,
-    ListedVersion, Manifest, PanelSpec, PanelState, Privilege, PrivilegeKind, Question, Setback,
-    Theme, ToolSpec, is_name, keys, other_reasons, parts, quoted,
+    ListedVersion, Manifest, PanelSpec, PanelState, Place, Privilege, PrivilegeKind, Question,
+    Setback, Theme, ToolSpec, is_name, keys, other_reasons, parts, quoted,
 };
+
+/// What the host asks the app for, see [`DRAW`](pictures::DRAW).
+pub mod pictures {
+    pub use kedge_extension_messages::{DRAW, Draw, Drawn, read, write};
+}
+
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json, value::RawValue};
 use uuid::Uuid;

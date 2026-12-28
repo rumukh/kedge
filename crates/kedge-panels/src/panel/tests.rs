@@ -13,7 +13,7 @@ use gpui_kit::{
 use kedge_link::{
     client::Failure,
     extensions::{
-        Changed, Event as Did, PANEL_EVENT, PanelEvent, SHOW_ROWS, ShowRows, parts::Part,
+        Changed, Event as Did, PANEL_EVENT, PanelEvent, Place, SHOW_ROWS, ShowRows, parts::Part,
     },
 };
 use kedge_transcript::parts::Sheet;
@@ -38,6 +38,8 @@ struct User<'a> {
     host: Fake,
     panel: Entity<Panel>,
     last: Option<Arc<Sheet>>,
+    /// The extension wants to hear keys.
+    has_keys: bool,
     cx: &'a mut VisualTestContext,
 }
 
@@ -68,6 +70,7 @@ impl<'a> User<'a> {
             host,
             panel,
             last: None,
+            has_keys: false,
             cx,
         };
         user.show(tree);
@@ -81,6 +84,7 @@ impl<'a> User<'a> {
         self.last = Some(sheet.clone());
         let shown = Arc::new(Shown {
             sheet: Some(sheet),
+            keys: self.has_keys,
             ..Shown::default()
         });
         self.panel.update_in(self.cx, |panel, window, cx| {
@@ -549,6 +553,108 @@ fn the_keyboard_reaches_everything(cx: &mut TestAppContext) {
     user.answer(Ok(Value::Null));
     user.keys("shift-tab space");
     assert_eq!(user.asked(), [change("on", true)]);
+}
+
+#[gpui_kit::test]
+fn the_arrows_move_the_cursor_unless_only_the_extension_does(cx: &mut TestAppContext) {
+    let board = |more: Value| {
+        let mut board = json!({
+            "kind": "board", "id": "grid", "label": "Grid", "rows": 2, "columns": 2,
+            "kinds": [{}], "cells": [0, 0, 0, 0], "clicks": true, "selected": [0, 0],
+        });
+        board
+            .as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
+        board
+    };
+    let key = |name: &str| {
+        let event = json!({ "key": { "key": name, "at": ["grid", [0, 0]] } });
+        serde_json::from_value::<Did>(event).unwrap()
+    };
+    let mut user = User::new(cx, board(json!({ "selects": true })));
+    user.keys("right");
+    assert_eq!(user.answer(Ok(Value::Null)), change("grid", json!([0, 1])));
+
+    // The keys stay with the game after a click on a row of digits.
+    let digits = json!({
+        "kind": "board", "id": "digits", "label": "Digits", "rows": 1, "columns": 9,
+        "kinds": [{}], "cells": [0, 0, 0, 0, 0, 0, 0, 0, 0], "clicks": true,
+    });
+    user.has_keys = true;
+    let own = change("grid", json!([1, 0]));
+    for (game, told) in [("selects", own), ("fixed", key("ArrowDown"))] {
+        let game = board(json!({ game: true }));
+        user.show(json!({ "kind": "column", "children": [digits, game] }));
+        let five = user.cx.update(|window, cx| {
+            window.render_frame(cx);
+            let panel = user.panel.read(cx);
+            panel.place_of_cell("digits", Place(0, 4), cx).unwrap()
+        });
+        user.cx.update(|window, cx| window.drag(five, five, cx));
+        user.keys("down");
+        let clicked = json!({ "cell": { "id": "digits", "cell": [0, 4] } });
+        assert_eq!(
+            serde_json::to_value(user.answer(Ok(Value::Null))).unwrap(),
+            clicked
+        );
+        assert_eq!(user.answer(Ok(Value::Null)), told);
+    }
+
+    user.show(board(json!({ "fixed": true })));
+    user.keys("right 5 enter");
+    assert_eq!(user.answer(Ok(Value::Null)), key("ArrowRight"));
+    assert_eq!(user.answer(Ok(Value::Null)), key("5"));
+    let clicked = json!({ "cell": { "id": "grid", "cell": [0, 0] } });
+    assert_eq!(
+        serde_json::to_value(user.answer(Ok(Value::Null))).unwrap(),
+        clicked
+    );
+}
+
+#[gpui_kit::test]
+fn a_board_and_a_list_dont_get_in_each_others_way(cx: &mut TestAppContext) {
+    let board = |id: &str, more: Value| {
+        let mut board = json!({
+            "kind": "board", "id": id, "label": "Days", "rows": 1, "columns": 7,
+            "kinds": [{}], "cells": [0, 0, 0, 0, 0, 0, 0], "clicks": true,
+        });
+        board
+            .as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
+        board
+    };
+    let list = |id: &str, content: Value| {
+        let row = json!({ "index": 0, "key": "run", "content": content });
+        json!({ "kind": "list", "id": id, "total": 1, "rows": [row], "selectable": true })
+    };
+    let habits = list("habits", board("habits/run/days", json!({})));
+    let mut user = User::new(cx, habits);
+    // Whoever ticks a day doesn't want to open the habit.
+    let day = user.cx.update(|window, cx| {
+        window.render_frame(cx);
+        let panel = user.panel.read(cx);
+        panel
+            .place_of_cell("habits/run/days", Place(0, 2), cx)
+            .unwrap()
+    });
+    user.cx.update(|window, cx| window.drag(day, day, cx));
+    user.cx.run_until_parked();
+    let clicked = json!({ "cell": { "id": "habits/run/days", "cell": [0, 2] } });
+    let asked = |user: &User| serde_json::to_value(user.asked()).unwrap();
+    assert_eq!(asked(&user), json!([clicked]));
+    user.answer(Ok(Value::Null));
+    assert_eq!(asked(&user), json!([]));
+
+    // In a game with a list below, all arrows are for the game.
+    let game = board("game", json!({ "fixed": true, "selected": [0, 3] }));
+    let scores = list("scores", json!({ "kind": "text", "value": "12" }));
+    user.has_keys = true;
+    user.show(json!({ "kind": "column", "children": [game, scores] }));
+    user.keys("down");
+    let down = json!({ "key": { "key": "ArrowDown", "at": ["game", [0, 3]] } });
+    assert_eq!(asked(&user), json!([down]));
 }
 
 #[gpui_kit::test]

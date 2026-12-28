@@ -11,6 +11,7 @@ use crate::{
 };
 
 pub mod app;
+pub mod artist;
 pub mod choices;
 pub mod commands;
 pub mod devices;

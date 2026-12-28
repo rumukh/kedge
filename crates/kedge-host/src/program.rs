@@ -77,7 +77,7 @@ fn own_programs() -> Vec<PathBuf> {
     own.map_or_else(|_| Vec::new(), |own| vec![own.join("tools"), own])
 }
 
-/// The two programs for extensions are in the folder of this version, too.
+/// The programs for extensions are in the folder of this version, too.
 fn programs() -> Programs {
     let here = own_folder().unwrap_or_default();
     let find = |variable: &str, name: &str| {
@@ -97,7 +97,12 @@ fn programs() -> Programs {
             builder = own;
         }
     }
-    Programs { engine, builder }
+    let app = Some(find("KEDGE_APP", "kedge-desktop"));
+    Programs {
+        engine,
+        builder,
+        app,
+    }
 }
 
 const FIRST_USE: &str = "Getting the models. The first time, this downloads GitHub's Copilot \

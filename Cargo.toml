@@ -25,6 +25,7 @@ kedge-cli = { path = "crates/kedge-cli" }
 kedge-contain = { path = "crates/kedge-contain" }
 kedge-core = { path = "crates/kedge-core" }
 kedge-desktop = { path = "crates/kedge-desktop" }
+kedge-easel = { path = "crates/kedge-easel" }
 kedge-editor = { path = "crates/kedge-editor" }
 kedge-extension-messages = { path = "crates/kedge-extension-messages" }
 kedge-extensions = { path = "crates/kedge-extensions" }
@@ -111,6 +112,10 @@ opt-level = 2
 
 # The same goes for the engine that runs extensions.
 [profile.dev.package.rquickjs-sys]
+opt-level = 3
+
+# It paints pixel by pixel.
+[profile.dev.package.kedge-easel]
 opt-level = 3
 
 # Each new version is hashed several times, and that's a hundred times slower without this.

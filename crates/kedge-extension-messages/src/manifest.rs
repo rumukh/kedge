@@ -6,7 +6,7 @@
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Map, Value};
 
-use crate::{keys::is_key, words::is_hidden};
+use crate::{is_false, keys::is_key, words::is_hidden};
 
 /// In characters. The user reads these.
 const LONGEST_TITLE: usize = 80;
@@ -19,8 +19,8 @@ const LONGEST_TOOL_DESCRIPTION: usize = 2_000;
 const MOST_OF_A_KIND: usize = 50;
 const DEEPEST_PARAMETER: usize = 5;
 
-/// Faster than this, nobody would notice the difference, but the computer would.
-const SHORTEST_REFRESH: f64 = 2.0;
+/// It's enough for a clock. The computer has to work each time, as long as somebody sees the panel.
+const SHORTEST_REFRESH: f64 = 1.0;
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -143,10 +143,6 @@ pub struct Parameter {
     pub properties: Vec<Parameter>,
 }
 
-fn is_false(value: &bool) -> bool {
-    !value
-}
-
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum ParameterType {
@@ -182,6 +178,9 @@ pub struct PanelSpec {
     /// How often it gets new data, in seconds.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub refresh: Option<f64>,
+    /// It wants to know which keys the user presses in it.
+    #[serde(skip_serializing_if = "is_false")]
+    pub keys: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -490,10 +489,7 @@ impl Manifest {
             check.text(&what, &panel.title, LONGEST_TITLE);
             let is_fine = |seconds: f64| seconds >= SHORTEST_REFRESH;
             check.that(panel.refresh.is_none_or(is_fine), || {
-                format!(
-                    "The panel `{name}` gets new data too often. At least {SHORTEST_REFRESH} \
-                     seconds have to be in between."
-                )
+                format!("The panel `{name}` gets new data too often. Once a second is the most.")
             });
         }
         for (what, key) in self.keys() {

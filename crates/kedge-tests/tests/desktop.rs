@@ -13,6 +13,8 @@
 //! On Linux and macOS, nothing can hide the window. So there, the tests only run if `KEDGE_WINDOWS`
 //! says that nobody minds, such as in CI.
 
+#[path = "desktop/boards.rs"]
+mod boards;
 #[allow(dead_code)]
 #[path = "all/changes.rs"]
 mod changes;

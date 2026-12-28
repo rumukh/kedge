@@ -163,6 +163,17 @@ function fakeWorld() {
 
 const session = { id: "test", folder: "/project", project: "project:test" };
 
+/** Always the same numbers, so that a test which has passed once passes again. */
+function useSameRandom() {
+  let state = 0x9e3779b9;
+  Math.random = () => {
+    state = (state + 0x6d2b79f5) | 0;
+    let mixed = Math.imul(state ^ (state >>> 15), state | 1);
+    mixed ^= mixed + Math.imul(mixed ^ (mixed >>> 7), mixed | 61);
+    return ((mixed ^ (mixed >>> 14)) >>> 0) / 2 ** 32;
+  };
+}
+
 /** Runs a handler with the same limit as live. */
 async function handle(run) {
   takeBreak();
@@ -179,9 +190,32 @@ const find = (kind, record, name) => {
   throw new Error(`There's no ${kind} "${name}". There is: ${names}.`);
 };
 
-function testPanel(name) {
+/** The panels that a test has seen, by their names: the last tree, and the one with the most in it. */
+const seen = new Map();
+
+export function seenPanels() {
+  const all = [];
+  for (const [panel, { last, largest }] of seen) {
+    all.push({ panel, tree: last, isLast: true });
+    if (largest !== last) all.push({ panel, tree: largest, isLast: false });
+  }
+  return `[${all.map(({ panel, tree, isLast }) => `{"panel":${stringify(panel)},"tree":${tree},"isLast":${isLast}}`)}]`;
+}
+
+/** Where a key takes the cursor of a board. */
+const MOVES = { ArrowUp: [-1, 0], ArrowDown: [1, 0], ArrowLeft: [0, -1], ArrowRight: [0, 1] };
+/** With these, the user gets around in the window. */
+const NEVER_HEARD = /^(Escape|Esc|Tab|Home|End|PageUp|PageDown|F\d+|.*(Ctrl|Control|Alt|Meta|Cmd)\b.*)$/i;
+/** Lists have these for themselves. */
+const IN_LISTS = ["ArrowUp", "ArrowDown", "Enter", " "];
+
+function testPanel(name, fake) {
   const panel = find("panel", definition.panels, name);
   const typed = new Map();
+  /** Where the cursors of boards are, as far as the extension doesn't say that itself. */
+  const cursors = new Map();
+  /** The board that the user has touched last. */
+  let active;
   const look = () => {
     const before = stringify(contextOf(session));
     const drawn = draw({ session, panel: name });
@@ -191,7 +225,79 @@ function testPanel(name) {
           `do that in a handler such as \`onClick\`.`,
       );
     }
+    const tree = stringify(drawn.tree);
+    const largest = seen.get(name)?.largest ?? "";
+    seen.set(name, { last: tree, largest: tree.length > largest.length ? tree : largest });
     return drawn;
+  };
+  /** Does to a cell what the window does. `events` are the names of the handlers that hear of it. */
+  const touch = async (board, place, events) => {
+    active = board;
+    cursors.set(board, place);
+    for (const event of events) {
+      const part = look().handlers.get(board);
+      if (part?.[event]) await handle(() => part[event](place));
+    }
+    look();
+  };
+  /** The board and the cell that an ID such as `grid/3/4` means. */
+  const cellOf = (id, handlers) => {
+    const [, board, row, column] = /^(.+)\/(\d+)\/(\d+)$/.exec(id) ?? [];
+    const part = handlers.get(board);
+    return part?.size && { board, part, place: [Number(row), Number(column)] };
+  };
+  const click = async (id, event) => {
+    const { handlers } = look();
+    const cell = cellOf(id, handlers);
+    if (!cell) {
+      const part = handlers.get(id);
+      if (part?.size) throw new Error(`"${id}" is a board. Say which cell, such as "${id}/0/0".`);
+      if (part?.kind === "checkbox" && event === "click") return act(id, "change", !part.checked);
+      return act(id, event);
+    }
+    const { board, part, place } = cell;
+    if (!part.fits(place)) {
+      const [rows, columns] = part.size;
+      throw new Error(`"${board}" has ${rows} × ${columns} cells, so there's no "${id}".`);
+    }
+    if (!part[event] && !(event === "click" && part.change)) {
+      throw new Error(`Nothing happens on a ${event} on "${board}", because it has no handler for it.`);
+    }
+    await touch(board, place, event === "click" ? ["change", "click"] : ["change", event]);
+  };
+  const press = async (key) => {
+    if (NEVER_HEARD.test(key)) {
+      throw new Error(`No panel hears "${key}", because Kedge's window has that key for itself.`);
+    }
+    const { handlers } = look();
+    // The keys stay with a game when the user clicks on something like a row of digits.
+    const claim = ([, part]) => (part.change ? 2 : Number(part.fixed));
+    const all = [...handlers].filter(([, part]) => part.hasCursor);
+    const most = Math.max(...all.map(claim));
+    const boards = all.filter((board) => claim(board) === most);
+    const [board, part] = boards.find(([id]) => id === active) ?? boards[0] ?? [];
+    const place = part && (part.selected ?? (part.fixed ? undefined : cursors.get(board)));
+    const move = MOVES[key];
+    if (part && move && !part.fixed) {
+      const next = place ? place.map((at, axis) => at + move[axis]) : [0, 0];
+      if (part.fits(next) && next.every((at) => at >= 0)) await touch(board, next, ["change"]);
+      return;
+    }
+    if (part?.click && place && (key === "Enter" || key === " ")) {
+      return touch(board, place, ["click"]);
+    }
+    const [list] = [...handlers].find(([, part]) => part.select) ?? [];
+    if (!part && list !== undefined && IN_LISTS.includes(key)) {
+      throw new Error(`"${key}" is for the list "${list}". Use select("${list}", ...) instead.`);
+    }
+    if (!panel.onKey) {
+      const why = move && part ? ` The board "${board}" has \`selected\` without \`onSelect\`.` : "";
+      throw new Error(`The panel "${name}" has no \`onKey\`, so nothing happens on "${key}".${why}`);
+    }
+    const cell = place && { board, row: place[0], column: place[1] };
+    const prompt = (text) => void fake.prompts.push(text);
+    await handle(() => panel.onKey(key, contextOf(session, { prompt, typed: key, cell })));
+    look();
   };
   const act = async (id, event, value) => {
     const { handlers } = look();
@@ -211,7 +317,10 @@ function testPanel(name) {
     }
     const given = event === "submit" ? (typed.get(id) ?? part.value ?? "") : value;
     if (part.fits && !part.fits(given)) {
-      throw new Error(`The user can't make ${stringify(given)} of "${id}", because it's a ${part.kind}.`);
+      const why = part.values
+        ? `because its choices are ${part.values.map((value) => stringify(value)).join(", ")}`
+        : `because it's a ${part.kind}`;
+      throw new Error(`The user can't make ${stringify(given)} of "${id}", ${why}.`);
     }
     await handle(() => part[event]?.(given));
     look();
@@ -221,10 +330,18 @@ function testPanel(name) {
     get text() {
       return visibleText(look().tree);
     },
-    click: (id) => act(id, "click"),
+    click: (id) => click(id, "click"),
+    rightClick: (id) => click(id, "rightClick"),
+    key: press,
     change: (id, value) => act(id, "change", value),
-    submit: (id) => act(id, "submit"),
-    select: (id, key) => act(id, "select", clean(key)),
+    submit: async (id, value) => {
+      if (value !== undefined) await act(id, "change", value);
+      await act(id, "submit");
+    },
+    select: (id, key) => {
+      const isChoice = look().handlers.get(id)?.kind === "select";
+      return act(id, isChoice ? "change" : "select", clean(key));
+    },
     refresh: async () => {
       if (!panel.refresh) throw new Error(`The panel "${name}" has no \`refresh\`.`);
       await handle(() => panel.refresh.run(contextOf(session)));
@@ -260,7 +377,7 @@ function testContext(fake) {
       const result = await handle(() => command.run(text, contextOf(session, more)));
       return result ?? undefined;
     },
-    panel: testPanel,
+    panel: (name) => testPanel(name, fake),
     hooks: {
       beforePrompt: hook("beforePrompt"),
       beforeCall: hook("beforeCall"),
@@ -288,6 +405,7 @@ export const testNames = () => stringify(Object.keys(definition.tests ?? {}));
 
 /** Returns undefined if it's fine, and otherwise the error as JSON. */
 export async function runTest(name) {
+  useSameRandom();
   openStates(fresh);
   const { fake, answer } = fakeWorld();
   useWorld(answer);

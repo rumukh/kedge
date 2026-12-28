@@ -31,6 +31,9 @@ const STACK: usize = 512 << 20;
 /// More than this doesn't help anyone. Most of them come from the first ones.
 const MOST_PROBLEMS: usize = 30;
 
+/// "This comparison appears to be unintentional because the types have no overlap."
+const NO_OVERLAP: i32 = 2367;
+
 /// Checks one file and turns it into JavaScript.
 pub fn build(source: &str) -> Built {
     thread::scope(|scope| {
@@ -74,11 +77,19 @@ fn build_here(source: &str) -> Built {
         &mut |ctx, file| program.get_bind_diagnostics(ctx, file),
         &mut |ctx, file| program.get_semantic_diagnostics(ctx, file),
     );
+    let file = program.get_source_file(SOURCE_PATH);
+    // TypeScript goes on believing what an `assert` has found out. So after a click, it takes the next
+    // one about the same state for a mistake. If it is one, the test finds it.
+    let is_no_mistake = |diagnostic: &P<Diagnostic>| {
+        diagnostic.code() == NO_OVERLAP
+            && file.is_some_and(|file| is_in_assert(file, diagnostic.pos().unwrap_or(0)))
+    };
     let mut problems: Vec<Problem> = diagnostics
         .into_iter()
+        .filter(|diagnostic| !is_no_mistake(diagnostic))
         .map(|diagnostic| describe(source, diagnostic))
         .collect();
-    if let Some(file) = program.get_source_file(SOURCE_PATH) {
+    if let Some(file) = file {
         find_missing(source, file, &mut problems);
     }
     problems.sort_by_key(|problem| (problem.line, problem.column));
@@ -150,6 +161,28 @@ fn describe(source: &str, diagnostic: P<Diagnostic>) -> Problem {
         message,
         hint: hint.map(Into::into),
     }
+}
+
+/// Whether this place is within `assert(...)`.
+fn is_in_assert(file: P<SourceFile>, place: u32) -> bool {
+    let mut nodes = vec![file.as_node()];
+    while let Some(node) = nodes.pop() {
+        if node.kind() == Kind::CallExpression
+            && let Some(called) = node.expression()
+            && is_identifier(called)
+            && called.text() == "assert"
+        {
+            return true;
+        }
+        node.for_each_child(&mut |child| {
+            let (start, end) = (child.pos().source_offset(), child.end().source_offset());
+            if start.unwrap_or(0) <= place && place < end.unwrap_or(0) {
+                nodes.push(child);
+            }
+            false
+        });
+    }
+    false
 }
 
 /// Finds what ECMAScript's library has and the engine doesn't. For the type checker, that's fine.

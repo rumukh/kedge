@@ -65,6 +65,7 @@ fn main() -> ExitCode {
             programs: Programs {
                 engine: find("KEDGE_ENGINE", "kedge-engine"),
                 builder: find("KEDGE_BUILDER", "kedge-builder"),
+                app: std::env::var_os("KEDGE_APP").map(Into::into),
             },
             access: Tools::new(Vec::new())?.access(),
             models: Arc::new(models),

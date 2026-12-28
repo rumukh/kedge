@@ -47,6 +47,7 @@ use crate::{
 };
 
 mod bar;
+mod board;
 pub mod icon;
 mod keys;
 mod layout;
@@ -60,6 +61,7 @@ mod row;
 mod tests;
 
 use bar::Bar;
+use board::Pointed;
 use layout::{estimate, widest};
 use list::List;
 use mouse::{PressedMouse, link_at};
@@ -80,6 +82,9 @@ const SHARE: u32 = 4;
 const RESTART: Duration = Duration::from_millis(60);
 
 const CONTEXT: &str = "Transcript";
+
+/// The same for a panel where the arrows and other keys can mean something else.
+const WITH_KEYS: &str = "Transcript keys";
 
 actions!(
     transcript,
@@ -108,6 +113,7 @@ actions!(
 /// Call this once, when the app starts.
 pub fn init(cx: &mut App) {
     let context = Some(CONTEXT);
+    let without_keys = Some("Transcript && !keys");
     let (copy, all) = match cfg!(target_os = "macos") {
         true => ("cmd-c", "cmd-a"),
         false => ("ctrl-c", "ctrl-a"),
@@ -116,8 +122,8 @@ pub fn init(cx: &mut App) {
         KeyBinding::new(copy, Copy, context),
         KeyBinding::new(all, SelectAll, context),
         KeyBinding::new("escape", Leave, context),
-        KeyBinding::new("up", LineUp, context),
-        KeyBinding::new("down", LineDown, context),
+        KeyBinding::new("up", LineUp, without_keys),
+        KeyBinding::new("down", LineDown, without_keys),
         KeyBinding::new("pageup", PageUp, context),
         KeyBinding::new("pagedown", PageDown, context),
         KeyBinding::new("home", Start, context),
@@ -126,8 +132,8 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("alt-down", NextPrompt, context),
         KeyBinding::new("tab", NextSpot, context),
         KeyBinding::new("shift-tab", PreviousSpot, context),
-        KeyBinding::new("enter", Press, context),
-        KeyBinding::new("space", Press, context),
+        KeyBinding::new("enter", Press, without_keys),
+        KeyBinding::new("space", Press, without_keys),
     ]);
 }
 
@@ -149,6 +155,12 @@ pub struct Transcript {
     mouse: Option<Point<Pixels>>,
     /// The link below the mouse.
     hovered: Option<(Key, Link)>,
+    /// The cell of a board below the mouse, and the one where a click has started.
+    pointed: Option<Pointed>,
+    pressed_cell: Option<Pointed>,
+    /// The place of the mouse, once it has rested on the cell for a moment.
+    rests: Option<Point<Pixels>>,
+    resting: Option<Task<()>>,
     /// What the keyboard has reached.
     current: Option<(Key, Spot)>,
     /// One for each question that waits for an answer.
@@ -247,6 +259,10 @@ impl Transcript {
             press: None,
             mouse: None,
             hovered: None,
+            pointed: None,
+            pressed_cell: None,
+            rests: None,
+            resting: None,
             current: None,
             guards: HashMap::new(),
             bar: Bar::default(),
@@ -341,6 +357,11 @@ impl Transcript {
                 Some(Spot::Control(view.controls.iter().position(is_it)?))
             }
         }
+    }
+
+    /// How high all rows are together. Those that were never visible are only a guess.
+    pub fn height(&self) -> Pixels {
+        px(self.scroll.total() as f32)
     }
 
     /// Where a text is on the screen, for tests. It's the middle of its first letter.
@@ -754,6 +775,10 @@ impl Transcript {
         if self.press.as_ref().is_some_and(|press| press.is_selecting) {
             return;
         }
+        // Whoever clicks on a cell means that, and not the row of a list that it's in.
+        if self.pressed_cell.is_some() && matches!(spot, Spot::Entry(_)) {
+            return;
+        }
         match spot {
             Spot::Entry(_) | Spot::Control(_) => self.touch(key, spot, window, cx),
             _ => self.act(key, spot, cx),
@@ -874,9 +899,12 @@ impl Render for Transcript {
             });
             self.window = Some([blur, activation]);
         }
+        let controls = self.shared.controls.as_ref();
+        let has_keys = controls.is_some_and(|controls| controls.hears_keys(cx));
         div()
             .id("transcript")
-            .key_context(CONTEXT)
+            .key_context(if has_keys { WITH_KEYS } else { CONTEXT })
+            .on_key_down(cx.listener(Self::key_down))
             .track_focus(&self.focus)
             .size_full()
             .relative()
@@ -909,6 +937,7 @@ impl Render for Transcript {
             .on_action(cx.listener(Self::press))
             .on_key_up(cx.listener(|this, _, _, _| this.is_down = false))
             .child(List::new(cx.entity()))
+            .children(self.title(cx))
             .child(
                 div()
                     .absolute()

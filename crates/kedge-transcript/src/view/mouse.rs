@@ -4,21 +4,30 @@
 use std::time::Duration;
 
 use gpui_kit::{
-    component::menu::{PopupMenu, PopupMenuItem},
+    component::{
+        ActiveTheme as _,
+        menu::{PopupMenu, PopupMenuItem},
+    },
     *,
 };
+use kedge_link::extensions::Place;
 
-use super::{Copy, SelectAll, Transcript};
+use super::{Copy, SelectAll, Transcript, board::Pointed};
 use crate::{
     document::{Content, Key},
     link::Link,
     markdown::Kind,
+    parts::Part,
     select::{Selected, Selection, Unit, length, whole_code},
+    spot::Spot,
     want::Want,
 };
 
 /// How far the mouse has to move before a click becomes a selection.
 const DRAG: f32 = 4.0;
+
+/// How long the mouse has to rest on a cell before it says what it's about.
+const REST: Duration = Duration::from_millis(500);
 
 /// How often the view moves while the user selects beyond its end.
 const AUTO_SCROLL: Duration = Duration::from_millis(16);
@@ -34,13 +43,21 @@ pub struct PressedMouse {
 impl Transcript {
     /// A button of the mouse was pressed anywhere in the window, and nothing has reacted yet.
     /// `is_here` says whether the mouse is above the list, and nothing covers it there.
-    pub(super) fn pressed(&mut self, event: &MouseDownEvent, is_here: bool) {
+    pub(super) fn pressed(
+        &mut self,
+        event: &MouseDownEvent,
+        is_here: bool,
+        cx: &mut Context<Self>,
+    ) {
         // The last one may have been released where nobody has heard of it.
         self.press = None;
         self.auto_scroll = None;
+        self.pressed_cell = None;
         // A menu that opens now is about this place.
         self.mouse = is_here.then_some(event.position);
-        self.look_for_link();
+        self.look_below(cx);
+        // Whoever clicks has read it.
+        (self.rests, self.resting) = (None, None);
     }
 
     pub(super) fn mouse_down(
@@ -84,7 +101,7 @@ impl Transcript {
     ) {
         self.mouse = is_here.then_some(event.position);
         let Some(press) = &mut self.press else {
-            if self.look_for_link() {
+            if self.look_below(cx) {
                 cx.notify();
             }
             return;
@@ -104,8 +121,20 @@ impl Transcript {
         }
     }
 
-    pub(super) fn mouse_up(&mut self, event: &MouseUpEvent, cx: &mut Context<Self>) {
+    pub(super) fn mouse_up(
+        &mut self,
+        event: &MouseUpEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.auto_scroll = None;
+        if let Some(pressed) = self.pressed_cell.take() {
+            // Whoever goes away with the mouse has thought better of it.
+            if self.shared.boards.at(event.position) == Some(pressed) {
+                self.click_cell(pressed, false, window, cx);
+            }
+            return;
+        }
         let Some(press) = self.press.take().filter(|press| !press.is_selecting) else {
             return;
         };
@@ -120,8 +149,152 @@ impl Transcript {
         }
     }
 
+    /// Whoever clicks on a cell goes there. Returns whether it was about one.
+    pub(super) fn press_cell(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let is_right = match event.button {
+            MouseButton::Left => false,
+            MouseButton::Right => true,
+            _ => return false,
+        };
+        let Some(pointed) = self.shared.boards.at(event.position) else {
+            return false;
+        };
+        let Some((id, hears_right)) = self.board_of(pointed) else {
+            return false;
+        };
+        if is_right && !hears_right {
+            return false;
+        }
+        self.take_keys(window, cx);
+        if let Some(controls) = self.shared.controls.clone() {
+            if controls.leads(&id, cx) {
+                self.current = pointed.control.map(|it| (pointed.row, Spot::Control(it)));
+            }
+            let cell = pointed.cell;
+            window.defer(cx, move |window, cx| controls.go_to(&id, cell, window, cx));
+        }
+        match is_right {
+            true => self.click_cell(pointed, true, window, cx),
+            false => self.pressed_cell = Some(pointed),
+        }
+        cx.notify();
+        true
+    }
+
+    /// The ID of the board that a cell belongs to, if the user can do something there, and whether
+    /// somebody hears about clicks with the right button.
+    fn board_of(&self, pointed: Pointed) -> Option<(String, bool)> {
+        let control = self.view_at(pointed.row)?.controls.get(pointed.control?)?;
+        match control {
+            Part::Board(board) => Some((board.id.clone(), board.right_clicks)),
+            _ => None,
+        }
+    }
+
+    fn click_cell(
+        &self,
+        pointed: Pointed,
+        is_right: bool,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let (Some((id, _)), Some(controls)) =
+            (self.board_of(pointed), self.shared.controls.clone())
+        {
+            let cell = pointed.cell;
+            window.defer(cx, move |window, cx| {
+                controls.click(&id, cell, is_right, window, cx);
+            });
+        }
+    }
+
+    /// Keys come here from now on.
+    pub(super) fn take_keys(&self, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.focus, cx);
+        base::GlobalState::suppress_text_selection(cx);
+    }
+
+    /// Where a cell of a board is on the screen, for tests.
+    pub fn place_of_cell(&self, board: &str, cell: Place) -> Option<Point<Pixels>> {
+        let place = self.shared.boards.place(board, cell)?.center();
+        self.bounds.contains(&place).then_some(place)
+    }
+
+    /// What an extension has to say about the cell below the mouse. A tooltip of GPUI could be above
+    /// anything in the window. This one stays within what the extension has drawn, so nobody takes it for
+    /// something that Kedge says.
+    pub(super) fn title(&self, cx: &App) -> Option<Div> {
+        /// Below the picture of the mouse.
+        const BELOW: Pixels = px(20.0);
+        const MARGIN: Pixels = px(4.0);
+        let (mouse, pointed) = self.rests.zip(self.pointed)?;
+        let (title, board) = self.shared.boards.title(pointed)?;
+        let place = match self.is_panel() {
+            true => self.bounds,
+            false => board.intersect(&self.bounds),
+        };
+        let theme = cx.theme();
+        let title = div()
+            .absolute()
+            .overflow_hidden()
+            .px_2()
+            .py_1()
+            .rounded(theme.radius)
+            .border_1()
+            .border_color(theme.border)
+            .bg(theme.popover)
+            .text_color(theme.popover_foreground)
+            .shadow_md()
+            .text_sm()
+            .child(title);
+        // It goes where there's more space.
+        let (left, right) = (mouse.x - place.left(), place.right() - mouse.x);
+        let title = match right >= left {
+            true => title.left(mouse.x - self.bounds.left()).max_w(right),
+            false => title.right(self.bounds.right() - mouse.x).max_w(left),
+        };
+        let (above, below) = (mouse.y - place.top(), place.bottom() - mouse.y - BELOW);
+        Some(match below >= above {
+            true => title.top(mouse.y - self.bounds.top() + BELOW).max_h(below),
+            false => title
+                .bottom(self.bounds.bottom() - mouse.y + MARGIN)
+                .max_h(above - MARGIN),
+        })
+    }
+
+    /// Finds out what's below the mouse. Returns whether it's something else than before.
+    pub(super) fn look_below(&mut self, cx: &mut Context<Self>) -> bool {
+        let is_other_link = self.look_for_link();
+        // While the mouse is pressed, nothing else is meant.
+        if self.press.is_some() || self.pressed_cell.is_some() {
+            return is_other_link;
+        }
+        let pointed = self.mouse.and_then(|mouse| self.shared.boards.at(mouse));
+        let is_other_cell = pointed != self.pointed;
+        if is_other_cell {
+            self.pointed = pointed;
+            self.rests = None;
+            let title = pointed.and_then(|pointed| self.shared.boards.title(pointed));
+            self.resting = title.map(|_| {
+                cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(REST).await;
+                    let _ = this.update(cx, |this, cx| {
+                        this.rests = this.mouse;
+                        cx.notify();
+                    });
+                })
+            });
+        }
+        is_other_link || is_other_cell
+    }
+
     /// Finds out which link is below the mouse. Returns whether it's another one than before.
-    pub(super) fn look_for_link(&mut self) -> bool {
+    fn look_for_link(&mut self) -> bool {
         // It's about something else while the mouse is pressed.
         if self.press.is_some() {
             return false;

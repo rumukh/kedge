@@ -16,7 +16,8 @@ use ahp_types::state::{ChatState, ToolCallState, TurnState};
 use gpui_kit::px;
 use gpui_kit::{
     AnyWindowHandle, App, AsyncApp, ElementId, Entity, ExternalPaths, FileDropEvent,
-    Focusable as _, Keystroke, Pixels, PlatformInput, Point, Window,
+    Focusable as _, Keystroke, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, Pixels, PlatformInput, Point, Window,
     component::WindowExt as _,
     test::{TestEventExt as _, TestQueryExt as _, TestWindowExt as _},
 };
@@ -555,6 +556,43 @@ impl Driver {
         self.window(|window, cx| {
             let place = window.find_by_label(label).bounds().center();
             window.drag(place, place, cx);
+        });
+    }
+
+    pub fn move_to(&mut self, position: Point<Pixels>) {
+        let moved = MouseMoveEvent {
+            position,
+            pressed_button: None,
+            modifiers: Modifiers::default(),
+        };
+        self.window(|window, cx| {
+            window.render_frame(cx);
+            window.dispatch_event(PlatformInput::MouseMove(moved), cx);
+        });
+    }
+
+    pub fn click_at(&mut self, position: Point<Pixels>, button: MouseButton, count: usize) {
+        self.move_to(position);
+        let modifiers = Modifiers::default();
+        self.window(|window, cx| {
+            for click_count in 1..=count {
+                let down = MouseDownEvent {
+                    button,
+                    position,
+                    modifiers,
+                    click_count,
+                    first_mouse: false,
+                };
+                window.dispatch_event(PlatformInput::MouseDown(down), cx);
+                window.render_frame(cx);
+                let up = MouseUpEvent {
+                    button,
+                    position,
+                    modifiers,
+                    click_count,
+                };
+                window.dispatch_event(PlatformInput::MouseUp(up), cx);
+            }
         });
     }
 

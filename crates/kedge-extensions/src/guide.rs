@@ -7,9 +7,10 @@ use crate::TYPES;
 
 const GUIDE: &str = include_str!("../api/guide.md");
 
-/// The first one is in the guide itself.
-const EXAMPLES: [(&str, &str); 3] = [
+/// The first ones are in the guide itself.
+const EXAMPLES: [(&str, &str); 4] = [
     ("todo", include_str!("../api/examples/todo.ts")),
+    ("dots", include_str!("../api/examples/dots.ts")),
     ("checks", include_str!("../api/examples/checks.ts")),
     ("night", include_str!("../api/examples/night.ts")),
 ];
@@ -23,12 +24,21 @@ pub fn text(scratch: &Path) -> String {
     let file = folder(scratch).join("todo.ts");
     let guide = GUIDE.replace("\r\n", "\n");
     let guide = guide.replace("{folder}", &file.display().to_string());
-    let (name, example) = EXAMPLES[0];
+    let examples = EXAMPLES[..2].iter().map(|(name, example)| {
+        let example = example.replace("\r\n", "\n");
+        format!(
+            "\n\n## An example: {name}\n\n```ts\n{}\n```",
+            example.trim_end()
+        )
+    });
+    // What comes last has the most weight. Some models would think for minutes now, because the user has
+    // chosen that for other tasks, and because the examples look as if everything had to be right at once.
     format!(
-        "{}\n\n## The types\n\n```ts\n{}\n```\n\n## An example: {name}\n\n```ts\n{}\n```",
+        "{}\n\n## The types\n\n```ts\n{}\n```{}\n\nNow write the smallest version that does what the user has asked for \
+         straight into the file, and publish it. Don't think it through first.",
         guide.trim_end(),
         TYPES.replace("\r\n", "\n").trim_end(),
-        example.replace("\r\n", "\n").trim_end()
+        examples.collect::<String>()
     )
 }
 

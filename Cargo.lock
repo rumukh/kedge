@@ -4224,6 +4224,7 @@ dependencies = [
  "image",
  "jiff 0.2.46",
  "kedge-core",
+ "kedge-easel",
  "kedge-editor",
  "kedge-link",
  "kedge-panels",
@@ -4239,6 +4240,18 @@ dependencies = [
  "uuid",
  "windows 0.62.2",
  "windows-sys 0.101.0",
+]
+
+[[package]]
+name = "kedge-easel"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "futures-channel",
+ "gpui-kit",
+ "image",
+ "raw-window-handle",
+ "windows 0.62.2",
 ]
 
 [[package]]

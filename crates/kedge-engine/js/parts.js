@@ -1,8 +1,8 @@
 // What panels are made of: the functions that make parts, and the plain data that becomes of them.
 
-const { stringify } = JSON;
+const { parse, stringify } = JSON;
 
-/** The most levels that parts can have. */
+/** The most levels that parts can have. The host says what's wrong with more. */
 const DEEPEST = 16;
 
 // A `kind` in the options would win otherwise.
@@ -24,6 +24,7 @@ export const input = part("input");
 export const list = part("list");
 export const table = part("table");
 export const drawing = part("drawing");
+export const board = part("board");
 
 /** A text that was cut in the middle of an emoji isn't valid. This replaces the broken half. */
 export const clean = (text) => String(text).toWellFormed();
@@ -40,6 +41,11 @@ export function show(value) {
     return String(value);
   }
 }
+
+/** The most cells of a board. The host says what's wrong with more, and nobody has to make them first. */
+const MOST_CELLS = 2_500;
+/** The host can't read a larger one. */
+const LARGEST_COUNT = 2 ** 32 - 1;
 
 /** Something's wrong with a part, so the author has to know which one. */
 const fail = (message) => {
@@ -68,7 +74,7 @@ export class Drawing {
     if (typeof part === "string" || typeof part === "number") {
       return { kind: "text", value: clean(part) };
     }
-    if (depth === DEEPEST) fail(`The parts are nested more than ${DEEPEST} levels deep.`);
+    if (depth === DEEPEST) return { kind: "column", children: [] };
     const draw = this[`_${part.kind}`];
     if (typeof draw !== "function") {
       fail(
@@ -92,8 +98,9 @@ export class Drawing {
     }
     const id = clean(scope + part.id);
     if (!this.#handlers) {
-      // A list is fine as long as there's nothing to select.
+      // A list is fine as long as there's nothing to select, and so is a board without a cursor.
       if ("select" in handlers && !handlers.select) return id;
+      if (handlers.hasCursor === false) return id;
       fail(
         `A ${part.kind} that does something can't be in here, because nothing can be clicked in ` +
           `what a tool or a renderer shows. Use a panel for that.`,
@@ -149,8 +156,8 @@ export class Drawing {
 
   _checkbox(part, scope) {
     const fits = (value) => typeof value === "boolean";
-    const id = this.#register(part, scope, { change: part.onChange, fits });
     const { checked, disabled } = part;
+    const id = this.#register(part, scope, { change: part.onChange, fits, checked });
     return {
       kind: "checkbox",
       id,
@@ -164,8 +171,9 @@ export class Drawing {
     const choices = Array.isArray(part.choices)
       ? part.choices.map((value) => ({ value: clean(value), label: clean(value) }))
       : Object.entries(part.choices).map(([value, label]) => ({ value, label: clean(label) }));
-    const fits = (value) => choices.some((choice) => choice.value === value);
-    const id = this.#register(part, scope, { change: part.onChange, fits });
+    const values = choices.map(({ value }) => value);
+    const fits = (value) => values.includes(value);
+    const id = this.#register(part, scope, { change: part.onChange, fits, values });
     const { disabled } = part;
     return { kind: "select", id, label: clean(part.label), value: clean(part.value), choices, disabled };
   }
@@ -220,6 +228,63 @@ export class Drawing {
     return { kind: "table", columns: heads, ...this.#rows(part, scope, draw) };
   }
 
+  _board(part, scope) {
+    const { rows, columns, cell, onSelect: moved, onClick: click, onRightClick: rightClick } = part;
+    for (const count of [rows, columns]) {
+      if (!Number.isInteger(count) || count < 0) {
+        fail(`The board "${part.id}" needs whole numbers of rows and columns, not ${show(count)}.`);
+      }
+    }
+    // Like a list without items.
+    if (rows * columns === 0) return undefined;
+    const isTooLarge = rows * columns > MOST_CELLS;
+    const at = (act) => act && (([row, column]) => act(row, column));
+    const fits = (value) => Array.isArray(value) && value[0] < rows && value[1] < columns;
+    // Then only the extension moves the cursor.
+    const fixed = "selected" in part && !moved;
+    const hasCursor = Boolean(moved || click || rightClick || fixed);
+    const id = this.#register(part, scope, {
+      change: at(moved),
+      click: at(click),
+      rightClick: at(rightClick),
+      fits,
+      selected: part.selected,
+      size: [rows, columns],
+      hasCursor,
+      fixed,
+    });
+    // Most boards have only a few kinds of cells.
+    const kinds = new Map();
+    const cells = [];
+    for (let row = 0; row < rows && !isTooLarge; row++) {
+      for (let column = 0; column < columns; column++) {
+        const json = stringify(cellOf(cell(row, column)));
+        if (!kinds.has(json)) kinds.set(json, kinds.size);
+        cells.push(kinds.get(json));
+      }
+    }
+    const texts = (labels) => labels?.map((label) => clean(label ?? ""));
+    return {
+      kind: "board",
+      id,
+      label: clean(part.label ?? ""),
+      rows: Math.min(rows, LARGEST_COUNT),
+      columns: Math.min(columns, LARGEST_COUNT),
+      kinds: [...kinds.keys()].map((json) => parse(json)),
+      cells,
+      lines: part.lines,
+      groups: part.groups,
+      rowLabels: texts(part.rowLabels),
+      columnLabels: texts(part.columnLabels),
+      height: part.height,
+      selected: part.selected ?? undefined,
+      fixed: fixed || undefined,
+      selects: Boolean(moved) || undefined,
+      clicks: Boolean(click) || undefined,
+      rightClicks: Boolean(rightClick) || undefined,
+    };
+  }
+
   _drawing({ width, height, label, shapes }) {
     const drawn = shapes.map((shape) => {
       const text = shape.kind === "text" ? { text: clean(shape.text) } : undefined;
@@ -227,6 +292,25 @@ export class Drawing {
     });
     return { kind: "drawing", width, height, label: clean(label), shapes: drawn };
   }
+}
+
+/** A cell of a board as data. A text or a number is short for one that has nothing else. */
+function cellOf(cell) {
+  if (cell === undefined || cell === null || typeof cell === "boolean") return {};
+  if (typeof cell !== "object") return { text: clean(cell) };
+  const { text, bold, color, fill, strength, notes, corner, title } = cell;
+  if (cell.kind) fail(`A cell of a board is a text or an object such as { text: "5" }, and no part.`);
+  if (notes?.length > 9) fail(`A cell of a board can have nine notes, and this one has ${notes.length}.`);
+  return {
+    text: maybe(text),
+    bold: bold || undefined,
+    color,
+    fill,
+    strength,
+    notes: notes?.map((note) => clean(note ?? "")),
+    corner: maybe(corner),
+    title: maybe(title),
+  };
 }
 
 /** Everything that can be read in a tree, with a line for each text, label and value. */
@@ -244,6 +328,17 @@ export function visibleText(tree) {
     if (part.kind === "diff") lines.push(part.before, part.after);
     if (part.kind === "drawing") {
       lines.push(...part.shapes.filter(({ kind }) => kind === "text").map(({ text }) => text));
+    }
+    if (part.kind === "board") {
+      const words = part.kinds.map(({ text, corner }) => text || corner || ".");
+      const cells = part.cells.map((kind) => words[kind].replaceAll("\n", " "));
+      if (part.columnLabels) lines.push(part.columnLabels.join(" "));
+      for (let row = 0; row < cells.length / part.columns; row++) {
+        const line = cells.slice(row * part.columns, (row + 1) * part.columns).join(" ");
+        const label = part.rowLabels?.[row];
+        lines.push(label ? `${label} ${line}` : line);
+      }
+      return;
     }
     if (part.total === 0 && part.empty) lines.push(part.empty);
     for (const { title } of part.columns ?? []) lines.push(title);

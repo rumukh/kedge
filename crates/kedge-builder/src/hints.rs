@@ -45,7 +45,10 @@ fn of_type(message: &str) -> Option<&'static str> {
          string[]`."
     } else if is_of("", "Tone") {
         "The tones are normal, muted, accent, good, warning and bad."
-    } else if is_of("", "`#${string}`") || is_of("", "Color") {
+    } else if is_of("", "Color") {
+        "A colour is one of the tones normal, muted, accent, good, warning and bad, or it's written \
+         like `#ff8800`."
+    } else if is_of("", "`#${string}`") {
         "Colours are written like `#ff8800`."
     } else {
         return None;

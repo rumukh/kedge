@@ -14,6 +14,7 @@ use gpui_kit::{
 
 use super::{
     Scrolled, Transcript,
+    board::Pointed,
     icon::Icon,
     mouse::link_at,
     palette::{Class, Palette},
@@ -82,6 +83,7 @@ impl Transcript {
         let (above, free) = self.cover(window, cx);
         let ready = self.guard(point(left, bounds.top()), &free, window, cx);
 
+        let marks = self.marks(window);
         let document_rows = self.document.rows();
         let mut rows = Vec::with_capacity(self.scroll.placed().len());
         // Heights have whole pixels of the screen. So if the first row starts with one, all do.
@@ -98,7 +100,8 @@ impl Transcript {
                 continue;
             }
             let ready = ready.get(&row.key).copied();
-            let state = state(placed.index, row, self.selected, self.current, ready);
+            let marks = Marks { ready, ..marks };
+            let state = state(placed.index, row, marks);
             let is_same = match self.views.get(&row.key) {
                 Some(view) => view.update(cx, |view, _| view.show(state)) && !is_choice,
                 None => {
@@ -132,13 +135,14 @@ impl Transcript {
     /// Finds out which rows are visible. Some of them have to be laid out for that, and these are
     /// their elements.
     fn measure(&mut self, window: &mut Window, cx: &mut App) -> HashMap<usize, AnyElement> {
+        let marks = self.marks(window);
         let rows = self.document.rows();
         let (views, shared, width) = (&mut self.views, &self.shared, self.width);
-        let (selected, current, scale) = (self.selected, self.current, self.scale);
+        let scale = self.scale;
         let mut measured = HashMap::new();
         self.scroll.lay_out(|index| {
             let row = &rows[index];
-            let state = state(index, row, selected, current, None);
+            let state = state(index, row, marks);
             let view = match views.get(&row.key) {
                 Some(view) => {
                     view.update(cx, |view, _| view.update(row, state, width));
@@ -326,8 +330,8 @@ impl Transcript {
         let is_near = first < ROWS_LEFT || self.is_going();
         let needs_older = is_near && self.document.wants_older().is_some();
         // Something else may be below the mouse now.
-        let is_other_link = self.look_for_link();
-        if needs_older || is_other_link {
+        let is_other = self.look_below(cx);
+        if needs_older || is_other {
             // Nothing may change while it's being drawn.
             cx.defer_in(window, move |this, _, cx| {
                 if needs_older && this.document.wants_older().is_some() {
@@ -450,18 +454,39 @@ pub fn estimate(row: &Row, width: Pixels, palette: &Palette) -> f32 {
     lines * line + line * 0.4
 }
 
-/// What a row shows besides its content.
-fn state(
-    index: usize,
-    row: &Row,
+/// What the user does at the moment.
+#[derive(Clone, Copy)]
+struct Marks {
     selected: Option<Selected>,
     current: Option<(Key, Spot)>,
+    has_keys: bool,
+    pointed: Option<Pointed>,
     ready: Option<Ready>,
-) -> State {
-    let current = current.filter(|(key, _)| *key == row.key);
+}
+
+impl Transcript {
+    fn marks(&self, window: &Window) -> Marks {
+        Marks {
+            selected: self.selected,
+            current: self.current,
+            has_keys: self.is_panel() && self.focus.is_focused(window),
+            pointed: self.pointed,
+            ready: None,
+        }
+    }
+}
+
+/// What a row shows besides its content.
+fn state(index: usize, row: &Row, marks: Marks) -> State {
+    let current = marks.current.filter(|(key, _)| *key == row.key);
+    let has_board = matches!(&*row.content, Content::View(view) if !view.boards.is_empty());
+    let pointed = marks.pointed.filter(|pointed| pointed.row == row.key);
+    let selected = marks.selected;
     State {
         selected: selected.and_then(|selected| selected.part(index, &row.content)),
         current: current.map(|(_, spot)| spot),
-        ready: ready.unwrap_or_default(),
+        ready: marks.ready.unwrap_or_default(),
+        has_keys: marks.has_keys && has_board,
+        pointed: pointed.map(|pointed| (pointed.board, pointed.cell)),
     }
 }

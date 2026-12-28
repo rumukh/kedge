@@ -41,6 +41,8 @@ pub enum Update {
 pub struct Shown {
     pub title: String,
     pub version: u32,
+    /// The extension wants to know which keys the user presses in it.
+    pub keys: bool,
     /// Missing until the extension has drawn it for the first time.
     pub sheet: Option<Arc<Sheet>>,
     /// Why there's nothing new to see. The sheet is from before that.
@@ -105,7 +107,7 @@ impl Reader {
         let sheet = match part {
             Some(Ok(part)) => Some(Arc::new(Sheet::live(part, old.as_deref()))),
             Some(Err(why)) => {
-                problem.get_or_insert(why);
+                problem.get_or_insert(why.into());
                 old
             }
             None => None,
@@ -120,6 +122,7 @@ impl Reader {
         let shown = Shown {
             title: state.title,
             version: state.version,
+            keys: state.keys,
             sheet,
             problem,
         };

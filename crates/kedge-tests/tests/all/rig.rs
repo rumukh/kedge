@@ -61,6 +61,7 @@ use uuid::Uuid;
 
 use crate::programs;
 
+pub const APP: &str = env!("CARGO_BIN_EXE_kedge-test-desktop");
 pub const CLI: &str = env!("CARGO_BIN_EXE_kedge-test-cli");
 pub const HOST: &str = env!("CARGO_BIN_EXE_kedge-test-host");
 pub const LAUNCHER: &str = env!("CARGO_BIN_EXE_kedge-test-launcher");
@@ -81,7 +82,7 @@ pub struct Rig {
     /// The folder of GitHub Copilot's own programs, if there are any.
     copilot: Option<PathBuf>,
     /// For hosts that can build and run extensions.
-    programs: Option<Programs>,
+    pub programs: Option<Programs>,
     host: Mutex<Option<Child>>,
     /// Those that clients have started.
     started: Mutex<Hosts>,
@@ -241,9 +242,11 @@ impl Rig {
         }
         let copilot = self.copilot.iter();
         variables.extend(copilot.map(|home| (COPILOT, home.as_os_str())));
-        if let Some(Programs { engine, builder }) = &self.programs {
-            variables.push(("KEDGE_ENGINE", engine.as_os_str()));
-            variables.push(("KEDGE_BUILDER", builder.as_os_str()));
+        if let Some(programs) = &self.programs {
+            variables.push(("KEDGE_ENGINE", programs.engine.as_os_str()));
+            variables.push(("KEDGE_BUILDER", programs.builder.as_os_str()));
+            let app = programs.app.iter();
+            variables.extend(app.map(|app| ("KEDGE_APP", app.as_os_str())));
         }
         variables
     }

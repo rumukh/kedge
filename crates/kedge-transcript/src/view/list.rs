@@ -107,7 +107,10 @@ impl List {
             let is_here = area.is_hovered(window);
             transcript.update(cx, |transcript, cx| {
                 if phase.capture() {
-                    transcript.pressed(event, is_here);
+                    transcript.pressed(event, is_here, cx);
+                } else if is_here && transcript.press_cell(event, window, cx) {
+                    // Nothing else is meant, such as a menu.
+                    cx.stop_propagation();
                 } else if is_here && event.button == MouseButton::Left {
                     transcript.mouse_down(event, window, cx);
                 }
@@ -123,9 +126,9 @@ impl List {
             }
         });
         let transcript = self.transcript.clone();
-        window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
+        window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
             if phase.bubble() && event.button == MouseButton::Left {
-                transcript.update(cx, |transcript, cx| transcript.mouse_up(event, cx));
+                transcript.update(cx, |transcript, cx| transcript.mouse_up(event, window, cx));
             }
         });
         let (transcript, area) = (self.transcript.clone(), hitbox.clone());

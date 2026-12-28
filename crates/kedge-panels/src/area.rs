@@ -34,6 +34,9 @@ const KEPT: usize = 24;
 /// So many texts of the user are saved. Nobody writes in this many fields.
 const MOST_TEXTS: usize = 50;
 
+/// So many sessions can have a panel for the user while something else is on the screen.
+const MOST_LATER: usize = 50;
+
 const CONTEXT: &str = "Panels";
 
 actions!(panels, [Leave]);
@@ -94,6 +97,8 @@ pub struct Area {
     kept: Vec<Entity<Panel>>,
     /// What the user has written in an earlier window, until its panel is here.
     texts: Vec<Written>,
+    /// Panels that open once their session is on the screen. The latest are at the end.
+    later: Vec<(String, PanelName)>,
     focus: FocusHandle,
     _heard: Subscription,
 }
@@ -115,6 +120,7 @@ impl Area {
             tabs: Tabs::default(),
             kept: Vec::new(),
             texts: Vec::new(),
+            later: Vec::new(),
             focus: cx.focus_handle(),
             _heard: heard,
         }
@@ -203,36 +209,65 @@ impl Area {
                 self.follow_current(cx);
                 cx.notify();
             }
+            _ => self.look_for_new(&self.extensions.clone(), news, cx),
+        }
+    }
+
+    /// The same for those of a device whose session isn't on the screen. Something in there can be for the
+    /// user once they go there.
+    pub fn hear_of_others(
+        &mut self,
+        extensions: &Entity<Extensions>,
+        news: &News,
+        cx: &mut Context<Self>,
+    ) {
+        if self.extensions != *extensions {
+            self.look_for_new(extensions, news, cx);
+        }
+    }
+
+    fn look_for_new(
+        &mut self,
+        extensions: &Entity<Extensions>,
+        news: &News,
+        cx: &mut Context<Self>,
+    ) {
+        match news {
             News::Suggested(suggested) => {
-                if let Some(panel) = &suggested.panel
-                    && self.is_here(&suggested.session)
-                {
-                    let name = PanelName {
-                        extension: suggested.extension.clone(),
-                        panel: panel.clone(),
-                    };
-                    self.open(name, cx);
+                let session = suggested.session.strip_prefix("ahp-session:/");
+                if let Some((session, panel)) = session.zip(suggested.panel.clone()) {
+                    let extension = suggested.extension.clone();
+                    self.open_in(session, PanelName { extension, panel }, cx);
                 }
             }
             // Whoever has asked an agent for a panel wants to see it.
             News::Panels(new) => {
-                let extensions = self.extensions.read(cx);
-                let is_from_here = |name: &&PanelName| {
+                let mut first: BTreeMap<String, PanelName> = BTreeMap::new();
+                let extensions = extensions.read(cx);
+                for name in new {
                     let extension = extensions.get(&name.extension);
-                    let author = extension.and_then(|it| it.author.session.as_deref());
-                    author.is_some() && author == self.session.as_deref()
-                };
-                if let Some(name) = new.iter().find(is_from_here).cloned() {
-                    self.open(name, cx);
+                    if let Some(author) = extension.and_then(|it| it.author.session.clone()) {
+                        first.entry(author).or_insert_with(|| name.clone());
+                    }
+                }
+                for (session, name) in first {
+                    self.open_in(&session, name, cx);
                 }
             }
-            News::WentBack(_) | News::NeedsSecret(_) => {}
+            News::Changed | News::WentBack(_) | News::NeedsSecret(_) => {}
         }
     }
 
-    fn is_here(&self, session: &Uri) -> bool {
-        let session = session.strip_prefix("ahp-session:/");
-        session.is_some() && session == self.session.as_deref()
+    /// Opens a panel that's about this session, or as soon as the user goes there. While an agent
+    /// makes something, they often do something else.
+    fn open_in(&mut self, session: &str, name: PanelName, cx: &mut Context<Self>) {
+        if self.session.as_deref() == Some(session) {
+            return self.open(name, cx);
+        }
+        self.later.retain(|(it, _)| it != session);
+        self.later.push((session.to_owned(), name));
+        let surplus = self.later.len().saturating_sub(MOST_LATER);
+        self.later.drain(..surplus);
     }
 
     // --- What's visible
@@ -257,6 +292,12 @@ impl Area {
         }
         self.session = session.map(str::to_owned);
         self.obstacle = obstacle;
+        let mut due = self.later.extract_if(.., |(it, _)| Some(&**it) == session);
+        if let Some((_, name)) = due.next() {
+            drop(due);
+            return self.open(name, cx);
+        }
+        drop(due);
         self.follow_current(cx);
         cx.notify();
     }
@@ -691,3 +732,6 @@ impl Render for Area {
             .children(extension)
     }
 }
+
+#[cfg(test)]
+mod tests;

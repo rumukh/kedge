@@ -6,6 +6,7 @@
 use std::sync::Arc;
 
 use gpui_kit::{prelude::*, *};
+use kedge_link::extensions::Place as Cell;
 
 use super::{
     palette::{Class, Look, Palette},
@@ -31,6 +32,44 @@ pub trait Controls {
 
     /// The user chooses a row of a list.
     fn choose(&self, entry: &Entry, window: &mut Window, cx: &mut App);
+
+    /// The cell of a board with the cursor.
+    fn cursor(&self, _board: &str, _: &App) -> Option<Cell> {
+        None
+    }
+
+    /// Whether the keys go to this board after a click on it.
+    fn leads(&self, _board: &str, _: &App) -> bool {
+        true
+    }
+
+    /// The user goes to a cell with the mouse.
+    fn go_to(&self, _board: &str, _: Cell, _: &mut Window, _: &mut App) {}
+
+    /// The user has clicked on it, maybe with the right button.
+    fn click(&self, _board: &str, _: Cell, _is_right: bool, _: &mut Window, _: &mut App) {}
+
+    /// Whether keys can do more in here than going from one of these to the next.
+    fn hears_keys(&self, _: &App) -> bool {
+        false
+    }
+
+    /// What a key would do. `board` is the one that the keyboard has reached.
+    fn meaning(&self, _: &Keystroke, _board: Option<&str>, _: &App) -> Meaning {
+        Meaning::Nothing
+    }
+
+    /// Does it.
+    fn key(&self, _: &KeyDownEvent, _board: Option<&str>, _: &mut Window, _: &mut App) {}
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Meaning {
+    /// It's about a cell of a board.
+    Board,
+    /// The extension wants to know about it.
+    Extension,
+    Nothing,
 }
 
 /// A button, a checkbox, a choice or a field.
@@ -104,6 +143,11 @@ impl RowView {
                 show_picture(picture, label, place.width).into_any_element()
             }
             Node::Drawing(drawing) => self.drawing(drawing, place.width).into_any_element(),
+            Node::Board(number) => {
+                let board = &place.view.boards[*number];
+                self.board(board, *number, place.width, window, cx)
+                    .into_any_element()
+            }
             Node::Control(control) => {
                 let Some(controls) = &self.shared().controls else {
                     return div().into_any_element();
@@ -114,10 +158,19 @@ impl RowView {
                     is_current: self.is_at(Spot::Control(*control)),
                     is_beside: place.is_beside,
                 };
+                let takes_keys =
+                    controls.hears_keys(cx) && !matches!(control.part, Part::Input { .. });
                 let control = controls.show(control, window, cx);
+                let transcript = self.shared().transcript.clone();
                 div()
-                    // Otherwise, a selection would start here.
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                        if takes_keys {
+                            // Whoever clicks in here goes on with a key in here.
+                            let _ = transcript.update(cx, |it, cx| it.take_keys(window, cx));
+                        }
+                        // Otherwise, a selection would start here.
+                        cx.stop_propagation();
+                    })
                     .child(control)
                     .into_any_element()
             }
@@ -301,6 +354,7 @@ fn is_large(node: &Node) -> bool {
         | Node::Code { .. }
         | Node::Diff { .. }
         | Node::Picture { .. }
+        | Node::Board(_)
         | Node::Drawing(_) => true,
         Node::Entry { inside, .. } => is_large(inside),
         _ => false,

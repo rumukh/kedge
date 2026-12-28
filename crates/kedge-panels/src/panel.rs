@@ -27,8 +27,8 @@ use gpui_kit::{
 use kedge_link::{
     client::Failure,
     extensions::{
-        Changed, Confirmation, Event as Did, PANEL_EVENT, PanelEvent, SHOW_ROWS, ShowRows,
-        confirmation, parts::Part,
+        Changed, Confirmation, Event as Did, PANEL_EVENT, PanelEvent, Place as Cell, SHOW_ROWS,
+        ShowRows, confirmation, parts::Part,
     },
 };
 use kedge_transcript::{
@@ -39,7 +39,7 @@ use kedge_transcript::{
     view::{
         Scrolled, Transcript,
         icon::Icon,
-        parts::{Control, Controls},
+        parts::{Control, Controls, Meaning},
     },
     want::Want,
 };
@@ -58,6 +58,7 @@ use crate::{
     reader::Shown,
 };
 
+mod board;
 mod controls;
 #[cfg(test)]
 mod tests;
@@ -107,6 +108,10 @@ pub struct Panel {
     texts: BTreeMap<String, String>,
     /// What the user has chosen, until the extension knows it.
     chosen: HashMap<String, Changed>,
+    /// Where the cursors of boards are, as far as the extension doesn't say it.
+    cursors: HashMap<String, Cell>,
+    /// The board that the user has touched last.
+    active: Option<String>,
     menu: Option<Menu>,
     outgoing: Outgoing,
     /// What takes long, by the numbers from [`Outgoing`].
@@ -198,6 +203,8 @@ impl Panel {
             fields: HashMap::new(),
             texts,
             chosen: HashMap::new(),
+            cursors: HashMap::new(),
+            active: None,
             menu: None,
             outgoing: Outgoing::default(),
             slow: HashMap::new(),
@@ -223,9 +230,19 @@ impl Panel {
             .map_or_else(Vec::new, |sheet| sheet.rows())
     }
 
+    /// How high all of it is.
+    pub fn height(&self, cx: &App) -> Pixels {
+        self.rows.read(cx).height()
+    }
+
     /// Where a text is on the screen, for tests.
     pub fn place_of(&self, text: &str, cx: &App) -> Option<Point<Pixels>> {
         self.rows.read(cx).place_of(text)
+    }
+
+    /// The same for the cell of a board.
+    pub fn place_of_cell(&self, board: &str, cell: Cell, cx: &App) -> Option<Point<Pixels>> {
+        self.rows.read(cx).place_of_cell(board, cell)
     }
 
     /// The numbers of the ones on the screen.
@@ -963,5 +980,44 @@ impl Controls for Hands {
         let _ = self
             .0
             .update(cx, |panel, cx| panel.choose_entry(entry, window, cx));
+    }
+
+    fn cursor(&self, board: &str, cx: &App) -> Option<Cell> {
+        self.0.upgrade()?.read(cx).cursor(board)
+    }
+
+    fn leads(&self, board: &str, cx: &App) -> bool {
+        let panel = self.0.upgrade();
+        panel.is_some_and(|panel| panel.read(cx).leads(board))
+    }
+
+    fn go_to(&self, board: &str, cell: Cell, window: &mut Window, cx: &mut App) {
+        let _ = self.0.update(cx, |panel, cx| {
+            if panel.leads(board) {
+                panel.go_to(board, cell, window, cx);
+            }
+        });
+    }
+
+    fn click(&self, board: &str, cell: Cell, is_right: bool, window: &mut Window, cx: &mut App) {
+        let _ = self.0.update(cx, |panel, cx| {
+            panel.click_cell(board, cell, is_right, window, cx);
+        });
+    }
+
+    fn hears_keys(&self, cx: &App) -> bool {
+        let panel = self.0.upgrade();
+        panel.is_some_and(|panel| panel.read(cx).hears_keys())
+    }
+
+    fn meaning(&self, key: &Keystroke, board: Option<&str>, cx: &App) -> Meaning {
+        let panel = self.0.upgrade();
+        panel.map_or(Meaning::Nothing, |panel| panel.read(cx).meaning(key, board))
+    }
+
+    fn key(&self, key: &KeyDownEvent, board: Option<&str>, window: &mut Window, cx: &mut App) {
+        let _ = self
+            .0
+            .update(cx, |panel, cx| panel.press_key(key, board, window, cx));
     }
 }

@@ -143,6 +143,43 @@ fn hints_say_what_to_do_instead() {
     }
 }
 
+/// It's how most tests are written, and TypeScript would complain about the second `assert`.
+#[test]
+fn a_test_can_look_at_the_same_state_twice() {
+    let source = |second: &str| {
+        format!(
+            r#"
+import {{ assert, button, extension }} from "kedge";
+export default extension({{
+  name: "example",
+  description: "An example.",
+  sessionState: {{ light: "off" as "on" | "off" }},
+  panels: {{
+    main: {{
+      title: "Light",
+      view: ({{ sessionState }}) =>
+        button({{ id: "on", label: "On", onClick: () => (sessionState.light = "on") }}),
+    }},
+  }},
+  tests: {{
+    async "goes on"({{ panel, sessionState }}) {{
+      assert(sessionState.light === "off");
+      await panel("main").click("on");
+      {second}
+    }},
+  }},
+}});
+"#
+        )
+    };
+    let codes = |second| {
+        let problems = build(&source(second)).problems;
+        problems.iter().map(|it| it.code).collect::<Vec<_>>()
+    };
+    assert!(codes(r#"assert(sessionState.light === "on");"#).is_empty());
+    assert_eq!(codes(r#"if (sessionState.light === "on") return;"#), [2367]);
+}
+
 #[test]
 fn the_examples_are_fine() {
     for file in sources("../kedge-extensions/api/examples") {
