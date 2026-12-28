@@ -18,7 +18,10 @@ use std::{
 use uuid::Uuid;
 use windows_sys::{
     Win32::{
-        Foundation::{FILETIME, HWND, INVALID_HANDLE_VALUE, LPARAM, WAIT_TIMEOUT},
+        Foundation::{
+            ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, FILETIME, HWND, INVALID_HANDLE_VALUE, LPARAM,
+            WAIT_TIMEOUT,
+        },
         Storage::FileSystem::GetDiskFreeSpaceExW,
         System::{
             Console::SetConsoleCtrlHandler,
@@ -36,6 +39,10 @@ use windows_sys::{
                 AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
                 JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
                 JobObjectExtendedLimitInformation, SetInformationJobObject,
+            },
+            Registry::{
+                HKEY_CURRENT_USER, KEY_SET_VALUE, REG_SZ, RegCloseKey, RegOpenKeyExW,
+                RegSetValueExW,
             },
             Threading::{
                 GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -225,6 +232,40 @@ pub fn no_error_dialogs() {
     let mode = SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX;
     // SAFETY: Only sets a flag of this process.
     unsafe { SetErrorMode(mode) };
+}
+
+pub fn set_listed_version(number: &str) -> io::Result<()> {
+    // Inno Setup names it after the ID in `installer/kedge.iss`.
+    const ENTRY: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Kedge_is1";
+    let wide = |text: &str| -> Vec<u16> { text.encode_utf16().chain([0]).collect() };
+    let done = |error: u32| match error {
+        ERROR_SUCCESS => Ok(()),
+        error => Err(io::Error::from_raw_os_error(error as i32)),
+    };
+    let (entry, name, number) = (wide(ENTRY), wide("DisplayVersion"), wide(number));
+    let mut key = null_mut();
+    // SAFETY: The name ends in a zero, and the place to write to is valid.
+    let opened = unsafe {
+        RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            entry.as_ptr(),
+            0,
+            KEY_SET_VALUE,
+            &mut key,
+        )
+    };
+    if opened == ERROR_FILE_NOT_FOUND {
+        return Ok(());
+    }
+    done(opened)?;
+    // SAFETY: The key is open. Both texts end in a zero, and the size is that of the number.
+    let set = unsafe {
+        let size = size_of_val(&number[..]) as u32;
+        let set = RegSetValueExW(key, name.as_ptr(), 0, REG_SZ, number.as_ptr().cast(), size);
+        RegCloseKey(key);
+        set
+    };
+    done(set)
 }
 
 pub fn free_space(folder: &Path) -> io::Result<u64> {

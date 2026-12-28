@@ -117,6 +117,13 @@ pub fn hide_window(command: &mut Command) {
     let _ = command;
 }
 
+/// Writes the number of a version into the list of apps in the settings of Windows. If the installer
+/// hasn't put Kedge there, nothing happens.
+#[cfg(windows)]
+pub fn set_listed_version(number: &str) -> io::Result<()> {
+    system::set_listed_version(number)
+}
+
 /// How many bytes this user can still write there.
 pub fn free_space(folder: &Path) -> io::Result<u64> {
     system::free_space(folder)

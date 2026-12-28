@@ -4,7 +4,7 @@
 //! somewhere and calls this, and so does an earlier version that has downloaded a later one. So the
 //! arguments of this command may only grow.
 
-use std::path::Path;
+use std::{env, path::Path};
 
 use kedge_link::{place::Place, versions::RunningVersion};
 use kedge_supervisor::{
@@ -64,9 +64,24 @@ pub async fn run(wish: Install, json: bool) -> Result<()> {
     };
     let compare = async |other: &RunningVersion| compare(other);
     bring_in(place.clone(), running, &version, how, compare).await?;
-    #[cfg(unix)]
-    link_into_path(&place);
+    if is_usual(&place) {
+        #[cfg(unix)]
+        link_into_path(&place);
+        #[cfg(windows)]
+        if let Err(error) = kedge_supervisor::platform::set_listed_version(&number) {
+            crate::screen::note(&format!(
+                "! The list of apps in the settings of Windows still has the last version: {error}."
+            ));
+        }
+    }
     Ok(())
+}
+
+/// Another folder is for tests, or for somebody who knows what they're doing. Whatever else there is
+/// on this computer has nothing to do with it.
+fn is_usual(place: &Place) -> bool {
+    let usual = |name: &str| env::var_os(name).filter(|_| name != "KEDGE_FOLDER");
+    Place::from_variables(usual).is_ok_and(|usual| usual.folder == place.folder)
 }
 
 /// A release doesn't take the place of a later one, or of something that only this computer has,
@@ -106,14 +121,11 @@ pub fn is_later(first: &str, second: &str) -> bool {
 /// Lets a shell find `kedge`. If somebody has another program with this name, that one stays.
 #[cfg(unix)]
 fn link_into_path(place: &Place) {
-    use std::{env, fs, os::unix::fs::symlink};
+    use std::{fs, os::unix::fs::symlink};
 
     use kedge_supervisor::version::{LAUNCHERS, program};
 
-    // Another folder is for tests, or for somebody who knows what they're doing.
-    let usual = |name: &str| env::var_os(name).filter(|_| name != "KEDGE_FOLDER");
-    let is_usual = Place::from_variables(usual).is_ok_and(|usual| usual.folder == place.folder);
-    let Some(home) = env::home_dir().filter(|_| is_usual) else {
+    let Some(home) = env::home_dir() else {
         return;
     };
     let launcher = place.folder.join(LAUNCHERS).join(program::CLI);
