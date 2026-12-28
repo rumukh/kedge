@@ -28,7 +28,7 @@ impl Listener {
     }
 }
 
-/// Fails with `NotFound` or `ConnectionRefused` if there's no host.
+/// Fails with `NotFound` or `ConnectionRefused` if there's no host, also if it dies in this moment.
 pub async fn connect(pipe: &Path) -> io::Result<Stream> {
     system::connect(pipe).await
 }
@@ -284,9 +284,17 @@ mod system {
 mod system {
     use std::{fs, io, os::unix::fs::PermissionsExt, path::Path};
 
-    use tokio::net::{UnixListener, UnixStream};
+    use tokio::{
+        net::{UnixListener, UnixStream},
+        time::{Duration, timeout},
+    };
 
     use super::Stream;
+
+    /// A connection is ready at once, because the host doesn't have to do anything for it. But if
+    /// the host dies in this moment, macOS sometimes leaves one behind that never gets ready and
+    /// never ends either.
+    const LONGEST_CONNECT: Duration = Duration::from_secs(1);
 
     pub struct Listener(UnixListener);
 
@@ -312,16 +320,31 @@ mod system {
         }
 
         pub async fn accept(&mut self) -> io::Result<Stream> {
-            let (stream, _) = self.0.accept().await?;
-            check(&stream, "a client")?;
-            Ok(Stream::new(stream))
+            loop {
+                let (stream, _) = self.0.accept().await?;
+                match check(&stream, "a client") {
+                    // It has gone already. On macOS, nobody can say any more who it was.
+                    Err(error) if error.kind() == io::ErrorKind::NotConnected => {}
+                    checked => return checked.map(|()| Stream::new(stream)),
+                }
+            }
         }
     }
 
     pub async fn connect(path: &Path) -> io::Result<Stream> {
-        let stream = UnixStream::connect(path).await?;
-        check(&stream, "the Kedge host")?;
-        Ok(Stream::new(stream))
+        let connected = timeout(LONGEST_CONNECT, UnixStream::connect(path)).await;
+        let connected = connected.unwrap_or_else(|_| Err(io::ErrorKind::ConnectionReset.into()));
+        let checked = connected.and_then(|stream| {
+            check(&stream, "the Kedge host")?;
+            Ok(Stream::new(stream))
+        });
+        checked.map_err(|error| match error.kind() {
+            // It was there, and now it's gone.
+            io::ErrorKind::ConnectionReset | io::ErrorKind::NotConnected => {
+                io::Error::new(io::ErrorKind::ConnectionRefused, error)
+            }
+            _ => error,
+        })
     }
 
     /// The system says who's on the other side, whatever the access rights of the file are.
@@ -337,6 +360,8 @@ mod system {
 
     #[cfg(test)]
     mod tests {
+        use tokio::time::Instant;
+
         use super::*;
 
         #[tokio::test]
@@ -349,8 +374,42 @@ mod system {
             let mut listener = Listener::bind(&path).await.unwrap();
             let mode = fs::metadata(&path).unwrap().permissions().mode();
             assert_eq!(mode & 0o777, 0o600);
+            // One that has gone again before anybody could look at it doesn't disturb the next one.
+            drop(connect(&path).await.unwrap());
             let (accepted, connected) = tokio::join!(listener.accept(), connect(&path));
             assert!(accepted.is_ok() && connected.is_ok());
+        }
+
+        /// Without [`LONGEST_CONNECT`], somebody hangs within milliseconds on macOS.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn nobody_waits_forever_for_a_host_that_dies_at_the_door() {
+            let folder = tempfile::tempdir().unwrap();
+            let path = folder.path().join("host.sock");
+            let clients = [(); 4].map(|()| {
+                let path = path.clone();
+                tokio::spawn(async move {
+                    let start = Instant::now();
+                    while start.elapsed() < Duration::from_millis(300) {
+                        let connected = timeout(LONGEST_CONNECT * 10, connect(&path)).await;
+                        let Err(error) = connected.expect("it waits forever") else {
+                            continue;
+                        };
+                        assert!(
+                            matches!(
+                                error.kind(),
+                                io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+                            ),
+                            "{error:?}"
+                        );
+                    }
+                })
+            });
+            while !clients.iter().all(|client| client.is_finished()) {
+                drop(Listener::bind(&path).await.unwrap());
+            }
+            for client in clients {
+                client.await.unwrap();
+            }
         }
     }
 }
