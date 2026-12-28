@@ -30,11 +30,11 @@ use crate::{
 };
 
 const TODO: &str = include_str!("../../../kedge-extensions/api/examples/todo.ts");
-const GALLERY: &str = include_str!("gallery.ts");
-const KITCHEN: &str = include_str!("kitchen.ts");
-const COLOURS: &str = include_str!("colours.ts");
-const COUNTER: &str = include_str!("counter.ts");
-const CHARTS: &str = include_str!("charts.ts");
+pub const GALLERY: &str = include_str!("gallery.ts");
+pub const KITCHEN: &str = include_str!("kitchen.ts");
+pub const COLOURS: &str = include_str!("colours.ts");
+pub const COUNTER: &str = include_str!("counter.ts");
+pub const CHARTS: &str = include_str!("charts.ts");
 const VAULT: &str = r#"
 import { extension, secret } from "kedge";
 

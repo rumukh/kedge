@@ -239,13 +239,17 @@ fn with_server(rights: Rights, work: impl AsyncFnOnce(&Pair)) {
 
 /// In their home folder on the server, people see `infra`, `notes` and `work/website`.
 pub async fn pair_with_home() -> Pair {
-    let (server, line) = pair::server().await;
+    pair_of(Rig::new(), Rig::new()).await
+}
+
+pub async fn pair_of(server: Rig, laptop: Rig) -> Pair {
+    let line = pair::only_way_to(&server, json!({})).await;
     let home = server.project().with_file_name("home");
     for folder in [".config", "infra", "notes", "work/website"] {
         fs::create_dir_all(home.join(folder)).unwrap();
     }
     start_server(&server);
-    let pair = Pair::between(server, line, Rights::Full).await;
+    let pair = Pair::with_laptop(laptop, server, line, Rights::Full).await;
     // If the user lets somebody in here, too, that's still only for this computer. Otherwise, Windows
     // would ask whoever works here about the network.
     pair::only_way_to(&pair.laptop, json!({})).await;

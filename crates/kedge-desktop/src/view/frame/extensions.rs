@@ -143,6 +143,11 @@ fn follow(
 
 impl Frame {
     /// Where the panels are.
+    /// Those of each host that the window has asked for them.
+    pub fn known_extensions(&self) -> &[(HostId, Entity<Extensions>)] {
+        &self.extending.known
+    }
+
     pub fn area(&self) -> &Entity<Area> {
         &self.extending.area
     }
