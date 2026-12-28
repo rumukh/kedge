@@ -439,6 +439,8 @@ The user works with the sessions on another device as if they were here: in the 
 
 If the laptop sleeps for 5 to 100 seconds, the first request after that takes 0.02 to 0.22 s, even if the network has forgotten the connection. Here, sleeping means that its process is stopped. While a long chat needs two minutes for a line with 64 kbit/s, a client on the server itself gets its answers after 2 ms, 2.5 ms at p95.
 
+Without a network in between, on a Windows PC and with release builds, connecting takes 15 ms, 23 ms at p95. A prompt is on its way to the model after 3 ms, 7 ms at p95. When a host starts again, it takes 0.55 s until its first answer is there, 0.83 s at p95. See `kedge-tests/tests/all/speed.rs`.
+
 What an attacker in the same network can still do: see that two devices talk to each other, when and how much. Cut the connection. Keep strangers' places at the door busy, so that a new device has to wait. Whoever holds an unlocked device with full control can do everything on the other one, until somebody revokes it. The keys are files that only the user can read.
 
 ## Speed budgets
