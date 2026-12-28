@@ -218,6 +218,10 @@ impl Versions {
     /// Copies files, and makes a version of them. It gets a name if the manifest has none. If
     /// there's one with the same content already, that's the answer. Blocks.
     pub fn add(&self, manifest: Manifest, sources: &[Source]) -> io::Result<Version> {
+        if let Some(kedge) = self.folder.parent() {
+            // Somebody may just have removed it, and it isn't a folder like any other.
+            place::create(kedge)?;
+        }
         fs::create_dir_all(&self.folder)?;
         let looks = sources.iter().map(|source| look(&source.path));
         let looks = looks.collect::<io::Result<Vec<_>>>()?;
@@ -603,6 +607,13 @@ mod tests {
         assert_eq!(read.number, "0.1.0");
         let folder = rig.versions.folder(&version);
         assert_eq!(rig.versions.at(&folder), version);
+        // Kedge's folder is new, and no host would start in one that others can open.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let kedge = fs::metadata(rig.folder.path().join("kedge")).unwrap();
+            assert_eq!(kedge.permissions().mode() & 0o777, 0o700);
+        }
         let copied = fs::metadata(folder.join("tools/rg")).unwrap();
         let built = fs::metadata(&sources[3].path).unwrap();
         assert_eq!(copied.modified().unwrap(), built.modified().unwrap());

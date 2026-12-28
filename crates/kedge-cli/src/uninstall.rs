@@ -135,7 +135,7 @@ struct Removed {
 }
 
 /// Deletes everything. Whoever starts Kedge in the meantime has to wait for the `locks`, and finds
-/// nothing then. Blocks.
+/// nothing then. From that moment on, nothing more is deleted. Blocks.
 fn remove(place: &Place, with_data: bool, locks: [fs::File; 2]) -> Removed {
     let folder = &place.folder;
     let versions = Versions::of(folder);
@@ -168,6 +168,8 @@ fn remove(place: &Place, with_data: bool, locks: [fs::File; 2]) -> Removed {
     } else {
         paths.extend([VERSIONS, LAUNCHERS].map(|name| folder.join(name)));
     }
+    let last = place.locks();
+    paths.retain(|path| !last.contains(path));
 
     let programs = platform::programs_in(folder).unwrap_or_default();
     let (own, _) = split(programs);
@@ -176,28 +178,34 @@ fn remove(place: &Place, with_data: bool, locks: [fs::File; 2]) -> Removed {
         cfg!(windows) && own.iter().any(is_it)
     };
     let start = Instant::now();
-    loop {
-        let mut failed = Vec::new();
-        paths.iter().for_each(|path| delete(path, &mut failed));
-        let (own, others): (Vec<_>, Vec<_>) =
-            failed.into_iter().partition(|(path, _)| is_own(path));
-        if others.is_empty() || start.elapsed() > LONGEST_DELETE {
-            removed.own = own.iter().map(|(path, _)| name(path)).collect();
-            let others = others.iter();
-            let others = others.map(|(path, error)| format!("{}: {error}", name(path)));
-            removed.in_use = others.collect();
-            break;
+    let mut delete_all = |paths: &[PathBuf]| {
+        loop {
+            let mut failed = Vec::new();
+            paths.iter().for_each(|path| delete(path, &mut failed));
+            let (own, others): (Vec<_>, Vec<_>) =
+                failed.into_iter().partition(|(path, _)| is_own(path));
+            if others.is_empty() || start.elapsed() > LONGEST_DELETE {
+                removed.own.extend(own.iter().map(|(path, _)| name(path)));
+                let others = others.iter();
+                let others = others.map(|(path, error)| format!("{}: {error}", name(path)));
+                removed.in_use.extend(others);
+                break;
+            }
+            thread::sleep(Duration::from_millis(200));
         }
-        thread::sleep(Duration::from_millis(200));
-    }
-    drop(locks);
-
+    };
+    delete_all(&paths);
     // Only if nothing is in there any more.
     let bin = folder.join(LAUNCHERS);
     let copilot = folder.join("copilot");
     for path in [bin.join("new"), bin, folder.join(VERSIONS), copilot] {
         let _ = fs::remove_dir(path);
     }
+    for lock in last {
+        delete_all(&[lock]);
+    }
+    drop(locks);
+
     removed.is_all = fs::remove_dir(folder).is_ok();
     if removed.is_all {
         // The next installation couldn't make a folder there.
@@ -433,6 +441,47 @@ mod tests {
         assert!(removed.unclear.is_empty());
         assert!(folders.iter().all(|name| !path(name).exists()));
         assert!(path("bin/their-own").exists() && path("versions/my book.old").exists());
+    }
+
+    /// Somebody else may start Kedge at any moment. That has to wait, and what it writes then stays.
+    #[test]
+    fn whoever_comes_next_loses_nothing() {
+        let base = tempfile::tempdir().unwrap();
+        for round in 0..20 {
+            let with_data = round % 2 == 0;
+            let place = Place::new(&base.path().join("kedge")).unwrap();
+            let state = place.folder.join("versions/state");
+            for name in 0..50 {
+                let version = place.folder.join(format!("versions/{name}"));
+                fs::create_dir_all(&version).unwrap();
+                fs::write(version.join("version.json"), "").unwrap();
+            }
+            fs::write(place.folder.join("settings.json"), "").unwrap();
+            let locks = place.occupy().unwrap().unwrap();
+            thread::scope(|scope| {
+                let next = scope.spawn(|| {
+                    loop {
+                        match place.become_service() {
+                            Ok(Some(lock)) => {
+                                fs::create_dir_all(state.parent().unwrap()).unwrap();
+                                fs::write(&state, "").unwrap();
+                                return Some(lock);
+                            }
+                            Ok(None) => {}
+                            Err(problem) => {
+                                // All of it is gone, and the folder, too.
+                                assert_eq!(problem.kind(), io::ErrorKind::NotFound);
+                                return None;
+                            }
+                        }
+                    }
+                });
+                remove(&place, with_data, locks);
+                let is_there = next.join().unwrap().is_some();
+                assert_eq!(is_there, state.exists(), "round {round}");
+                assert!(is_there || with_data);
+            });
+        }
     }
 
     #[test]
