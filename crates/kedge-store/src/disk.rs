@@ -71,7 +71,10 @@ pub(crate) fn open_database(
     let start = Instant::now();
     loop {
         match try_open(path, flags, safety) {
-            Err(StoreError::Disk(_)) if start.elapsed() < PATIENCE => thread::sleep(PAUSE),
+            // If somebody has deleted it in the meantime, waiting doesn't help.
+            Err(StoreError::Disk(_)) if start.elapsed() < PATIENCE && (create || path.exists()) => {
+                thread::sleep(PAUSE);
+            }
             result => return result,
         }
     }
@@ -174,8 +177,10 @@ fn replace(unfinished: &Path, mut old: Connection) -> Result<(), StoreError> {
 pub(crate) fn remove_database(path: &Path) -> io::Result<()> {
     for suffix in ["-wal", "-shm", ""] {
         let file = with_suffix(path, suffix);
-        if file.exists() {
-            retry(|| fs::remove_file(&file))?;
+        match retry(|| fs::remove_file(&file)) {
+            // Whoever has read it and closes it at this moment deletes the first two as well.
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            result => result?,
         }
     }
     Ok(())

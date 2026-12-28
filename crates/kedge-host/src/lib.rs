@@ -92,10 +92,13 @@ pub struct Parts {
     pub warm_up: WarmUp,
     /// A session that nobody watches is closed after this long without work.
     pub linger: Duration,
+    /// How long images and the like stay on the disk after the last session that had them.
+    pub keep_content: Duration,
 }
 
 /// What users get.
 pub const LINGER: Duration = Duration::from_secs(60);
+pub const KEEP_CONTENT: Duration = Duration::from_secs(24 * 3600);
 
 pub type Protect = Box<dyn Fn(Vec<PathBuf>) + Send>;
 pub type WarmUp = Box<dyn Fn() + Send + Sync>;

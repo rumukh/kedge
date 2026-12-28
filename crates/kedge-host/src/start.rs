@@ -15,7 +15,7 @@ use kedge_link::{
     pipe::{self, Listener},
     place::Place,
 };
-use kedge_store::{Store, StoreError};
+use kedge_store::{Store, StoreError, Swept};
 use tokio::{
     runtime::{Builder, Runtime},
     time::{interval, sleep, timeout},
@@ -41,6 +41,9 @@ const LONGEST_WAIT: Duration = Duration::from_secs(30);
 
 /// How long everything that runs may take to stop. Sessions give up a little earlier.
 const LONGEST_END: Duration = Duration::from_secs(28);
+
+/// Right after the start, everything else needs the disk.
+const FIRST_SWEEP: Duration = Duration::from_secs(600);
 
 /// Why a host doesn't run.
 #[derive(Debug, thiserror::Error)]
@@ -211,6 +214,7 @@ fn run(
             let extensions = host.extensions.all.clone();
             async move { extensions.check_again().await }
         });
+        work.spawn(sweep(host.clone()));
         let watch = tokio::spawn(watch(host.clone()));
 
         tokio::select! {
@@ -315,6 +319,30 @@ fn go_on(host: &Arc<Host>) {
     tracing::info!(count = sessions.len(), "going on with unfinished sessions");
     for session in sessions {
         host.sessions.send(host, session, Job::GoOn { failures: 0 });
+    }
+}
+
+/// Now and then, deletes what sessions have left behind that are gone.
+async fn sweep(host: Arc<Host>) {
+    let often = host.keep_content / 4;
+    let mut pause = often.min(FIRST_SWEEP);
+    loop {
+        sleep(pause).await;
+        pause = often;
+        let host = host.clone();
+        let swept = tokio::task::spawn_blocking(move || {
+            let is_needed = host.store.needs_sweep();
+            is_needed.then(|| host.store.sweep(host.keep_content))
+        });
+        match swept.await {
+            Ok(Some(Ok(Swept { files, bytes, left }))) => {
+                tracing::info!(files, bytes, left, "deleted images that no session has");
+            }
+            Ok(Some(Err(error))) => {
+                tracing::warn!(%error, "couldn't look for images that no session has");
+            }
+            Ok(None) | Err(_) => {}
+        }
     }
 }
 

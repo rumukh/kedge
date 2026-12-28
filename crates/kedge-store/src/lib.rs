@@ -28,6 +28,7 @@ mod reader;
 mod row;
 mod session;
 mod store;
+mod sweep;
 
 use std::{collections::BTreeMap, path::PathBuf};
 
@@ -45,6 +46,7 @@ pub use self::{
     reader::Reader,
     session::Session,
     store::Store,
+    sweep::Swept,
 };
 
 #[derive(Clone, Debug)]

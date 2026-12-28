@@ -38,11 +38,13 @@ const UNFINISHED: &str = "unfinished";
 ///
 /// Cheap to clone.
 #[derive(Clone)]
-pub struct Store(Arc<Inner>);
+pub struct Store(pub(crate) Arc<Inner>);
 
-struct Inner {
+pub(crate) struct Inner {
     folder: PathBuf,
-    blobs: Arc<BlobFiles>,
+    pub blobs: Arc<BlobFiles>,
+    /// How often a session has left content behind, see [`Store::sweep`].
+    pub left_behind: AtomicU64,
     index: Mutex<Index>,
     /// Two agents for one session would do everything twice.
     open: Mutex<HashSet<SessionId>>,
@@ -83,6 +85,7 @@ impl Store {
         Ok(Store(Arc::new(Inner {
             folder: folder.to_owned(),
             blobs: Arc::new(blobs),
+            left_behind: AtomicU64::new(0),
             index: Mutex::new(index),
             open: Mutex::default(),
             seed: AtomicU64::new(0),
@@ -203,13 +206,15 @@ impl Store {
         Ok(marked.map(|listing| listing.id).collect())
     }
 
-    /// Deletes a session and its files. It must not be open.
+    /// Deletes a session and its files. It must not be open. What it may share with others stays until
+    /// the next [`Store::sweep`].
     pub fn delete(&self, id: SessionId) -> Result<(), StoreError> {
         let _ticket = self.reserve(id)?;
         let path = self.path(id);
         if !path.exists() {
             return Err(StoreError::NotFound);
         }
+        self.leave_content_behind();
         remove_folder(&self.scratch_path(id))?;
         remove_folder(&self.branches_folder(id))?;
         remove_database(&path)?;
@@ -226,8 +231,8 @@ impl Store {
         self.0.blobs.clone()
     }
 
-    /// Whether there's content with this hash and size. Unlike [`Blobs::read`], it doesn't look
-    /// into it.
+    /// Whether there's content with this hash and size. If so, it stays for long enough to save it in
+    /// a session. Unlike [`Blobs::read`], this doesn't look into it.
     pub fn has_blob(&self, id: &BlobId, size: u64) -> bool {
         self.0.blobs.has(id, size)
     }
