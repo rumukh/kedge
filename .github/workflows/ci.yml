@@ -2,6 +2,8 @@ name: ci
 
 on:
   push:
+    # The commit of a tag has had its run on `main`.
+    branches: ["**"]
   pull_request:
 
 permissions:
