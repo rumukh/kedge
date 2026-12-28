@@ -4,13 +4,15 @@
 use std::{path::PathBuf, time::Instant};
 
 use gpui_kit::{
-    AnyElement, App, AppContext as _, Context, Div, Entity, EventEmitter, FontWeight, IntoElement,
-    ParentElement as _, Render, SharedString, Styled as _, Subscription, Window,
+    AnyElement, App, AppContext as _, Context, Div, Entity, EventEmitter, FontWeight,
+    InteractiveElement as _, IntoElement, ParentElement as _, Render, ScrollHandle, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Window,
     component::{
         ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _,
         button::{Button, ButtonVariants as _},
+        scroll::Scrollbar,
     },
-    div,
+    div, px, relative,
 };
 
 use super::{
@@ -20,6 +22,7 @@ use super::{
     icon::Icon,
     list::place,
     look::Look as _,
+    pane::WIDEST,
 };
 use crate::{
     folder::Folder,
@@ -37,6 +40,14 @@ pub enum Event {
     Moved(HostId),
 }
 
+/// What the user does on the page now.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Step {
+    Folder,
+    Trust,
+    Prompt,
+}
+
 pub struct Start {
     hosts: Entity<Hosts>,
     host: HostId,
@@ -50,6 +61,9 @@ pub struct Start {
     is_locked: bool,
     /// Why the host doesn't trust it.
     problem: Option<SharedString>,
+    scroll: ScrollHandle,
+    /// The step that's on the screen.
+    step: Option<Step>,
     _subscriptions: [Subscription; 2],
 }
 
@@ -91,6 +105,8 @@ impl Start {
             has_trusted: false,
             is_locked: false,
             problem: None,
+            scroll: ScrollHandle::new(),
+            step: None,
             _subscriptions: subscriptions,
         }
     }
@@ -371,6 +387,7 @@ impl Start {
                 div()
                     .pt(cx.space(0.2))
                     .flex()
+                    .flex_wrap()
                     .gap(cx.space(0.5))
                     .child(
                         Button::new("trust")
@@ -398,23 +415,56 @@ impl Render for Start {
             None => "Where should the agent work?",
             Some(_) => "New session",
         };
+        let title = div()
+            .pb(cx.space(0.9))
+            .text_size(cx.space(1.45))
+            .font_weight(FontWeight::SEMIBOLD)
+            .child(title);
         let devices = self.devices(cx).filter(|_| self.folder.is_none());
-        let body = match self.folder.clone() {
-            None => self.picker.clone().into_any_element(),
-            Some(folder) => self.chosen(&folder, cx),
+        let devices = devices.map(|devices| devices.pb(cx.space(0.9)));
+        let (step, body) = match self.folder.clone() {
+            None => (Step::Folder, self.picker.clone().into_any_element()),
+            Some(folder) => {
+                let step = match self.is_asking(cx) {
+                    true => Step::Trust,
+                    false => Step::Prompt,
+                };
+                (step, self.chosen(&folder, cx))
+            }
         };
-        div()
-            .w_full()
+        // It gets longer and shorter while the user types, so it isn't in the middle.
+        let above = div().h(relative(0.14));
+        let parts = [Some(above), Some(title), devices, Some(div().child(body))];
+        let parts: Vec<_> = parts.into_iter().flatten().collect();
+        if self.step.replace(step) != Some(step) {
+            // In a low window, only a part of it is on the screen.
+            match step {
+                Step::Folder => self.scroll.scroll_to_item(parts.len() - 1),
+                // The buttons are at the end.
+                Step::Trust => self.scroll.scroll_to_bottom(),
+                Step::Prompt => {}
+            }
+        }
+        let parts = parts
+            .into_iter()
+            .map(|part| part.flex_none().w_full().max_w(cx.space(WIDEST)));
+        let page = div()
+            .id("start")
+            .size_full()
+            .overflow_y_scroll()
+            .track_scroll(&self.scroll)
             .flex()
             .flex_col()
-            .gap(cx.space(0.9))
-            .child(
-                div()
-                    .text_size(cx.space(1.45))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(title),
-            )
-            .children(devices)
-            .child(body)
+            .items_center()
+            .px(cx.space(1.5))
+            .pb(cx.space(1.0))
+            .children(parts);
+        let bar = div()
+            .absolute()
+            .inset_0()
+            .left_auto()
+            .w(px(12.0))
+            .child(Scrollbar::vertical(&self.scroll));
+        div().relative().size_full().child(page).child(bar)
     }
 }

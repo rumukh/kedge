@@ -532,9 +532,10 @@ impl FolderPicker {
             .test_support()
             .h(cx.space(ROW))
             .w_full()
-            .px(cx.space(0.9))
+            .px(cx.space(0.5))
             .flex()
             .items_center()
+            .rounded(theme.radius)
             .map(|it| match index == self.selected {
                 true => it.bg(theme.list_active),
                 false => it.hover(|it| it.bg(theme.list_hover)),
@@ -604,11 +605,16 @@ impl Render for FolderPicker {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let count = self.rows.len();
         let height = cx.space(ROW) * count.min(SHOWN) as f32;
+        let margin = cx.space(0.4);
         let rows = uniform_list(
             "folders",
             count,
-            cx.processor(|this, range: std::ops::Range<usize>, _, cx| {
-                range.map(|index| this.row(index, cx)).collect()
+            cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
+                let rows = range.map(|index| {
+                    let row = this.row(index, cx);
+                    div().w_full().px(margin).child(row)
+                });
+                rows.collect()
             }),
         );
         let bar = div()
@@ -651,6 +657,7 @@ impl Render for FolderPicker {
             .children((count > 0).then(|| {
                 div()
                     .relative()
+                    .my(margin)
                     .h(height)
                     .child(rows.size_full().track_scroll(&self.scroll))
                     .when(count > SHOWN, |list| list.child(bar))

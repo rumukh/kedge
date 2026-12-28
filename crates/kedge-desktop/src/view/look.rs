@@ -323,6 +323,9 @@ fn code(
     })
 }
 
+/// For `flex_shrink`: what gets shorter before anything else in the line does.
+pub const FIRST: f32 = 1_000.0;
+
 /// For [`tooltip`](gpui_kit::StatefulInteractiveElement::tooltip): what's shown when the mouse rests
 /// on something. If it's long, it takes several lines.
 pub fn explain(text: impl Into<SharedString>) -> impl Fn(&mut Window, &mut App) -> AnyView {

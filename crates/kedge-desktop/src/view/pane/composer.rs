@@ -23,16 +23,13 @@ use crate::{
         commands::{self, tip},
         files::choose,
         icon::Icon,
-        look::{Look as _, explain},
+        look::{FIRST, Look as _, explain},
     },
     words,
 };
 
 /// So that there's room for the rest of the line. A tooltip has all of it.
 const LONGEST_PATH: usize = 48;
-
-/// What gets shorter before anything else does.
-const FIRST: f32 = 1_000.0;
 
 impl Pane {
     /// What Enter does now. An empty editor says it.

@@ -1331,6 +1331,18 @@ async fn see_everything(app: &mut Driver, size: &str) {
     app.until_there(("found", 0_usize)).await;
     app.picture(&format!("{scale}-new"));
     app.assert_not_cut("browse");
+    // A click fails if it's not on the screen.
+    app.click(("found", 0_usize));
+    app.until_editor().await;
+    app.click("change");
+    app.until_there(("found", 0_usize)).await;
+    // Nobody trusts this one yet.
+    app.write(data().to_str().unwrap());
+    app.press("enter");
+    app.until_there("ask").await;
+    app.picture(&format!("{scale}-trust"));
+    app.click("ask");
+    app.until_editor().await;
 }
 
 /// As the Copilot CLI would have recorded it in the folder of the project, with a model that
