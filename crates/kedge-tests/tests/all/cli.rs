@@ -460,7 +460,11 @@ fn exit_codes_say_how_it_ended() {
     assert_eq!(rig.ledger()["long"], (1, 0));
     assert_eq!(fine(&rig, &["queue", &session, "start", "next"]), "");
     let waited = fine(&rig, &["wait", &session, "next"]);
-    assert!(waited.contains("Deterministic echo: Next") || waited.is_empty());
+    // The agent may have been faster, and then only the rest is new.
+    assert!(
+        "Deterministic echo: Next\n".ends_with(&waited),
+        "{waited:?}"
+    );
     assert_eq!(kedge(&rig, &["stop", &session]).code, 1, "nothing to stop");
 
     // Failed, and it goes on.

@@ -1,0 +1,128 @@
+# Kedge on a server
+
+Agents run on a computer without a screen, and you work with them from your PC or laptop as if they were there. This is for Linux with systemd.
+
+Do all of this as the user whose projects the agents should work on, not as root. The agents can do everything that this user can do.
+
+## Install it
+
+There are no packages yet, so the server builds Kedge itself. That needs about 5 GB of disk space and 3 GB of memory, and takes a quarter of an hour with four cores. On Debian and Ubuntu:
+
+```sh
+sudo apt update && sudo apt install -y build-essential curl git ripgrep
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
+. ~/.cargo/env
+
+git clone https://github.com/rumukh/kedge ~/kedge
+cd ~/kedge
+cargo build --release --locked -p kedge-cli -p kedge-host -p kedge-engine
+(cd crates/kedge-builder && cargo build --release --locked)
+mkdir -p ~/.local/bin
+install target/release/kedge target/release/kedge-host target/release/kedge-engine \
+  crates/kedge-builder/target/release/kedge-builder ~/.local/bin/
+```
+
+Log in again if `kedge --version` isn't found: many systems only look into `~/.local/bin` if it exists at the login. Building doesn't need `ripgrep`, but agents like to search with it.
+
+## Set it up
+
+1. **Start it with the computer:**
+
+   ```sh
+   kedge service install
+   ```
+
+   This makes a service of your user, so you don't have to be root. It should also run while you aren't logged in. Many systems only allow that with `sudo`, and then `kedge` says which command does it.
+
+2. **Sign in to GitHub Copilot.** The first time, the host downloads GitHub's Copilot runtime, about 160 MB.
+
+   ```sh
+   kedge sign-in
+   ```
+
+   Open the address on any device and enter the code. If the server has no keyring, `kedge` asks whether it may save the token as plain text, in a file that only you can read. If you use the Copilot CLI or the GitHub CLI there, you don't need this.
+
+3. **Let your PC in:**
+
+   ```sh
+   kedge pair
+   ```
+
+   This shows a command and a code. Within ten minutes, run the command on your PC, and enter the code there. From then on, the two know each other. With `kedge pair --view-only`, the other device can only watch.
+
+If the server has a firewall, it has to let your devices reach TCP port 7373. For example with `ufw`, for a home network:
+
+```sh
+sudo ufw allow from 192.168.0.0/16 to any port 7373 proto tcp
+```
+
+With [Tailscale](https://tailscale.com) on both, your PC also finds the server when it's somewhere else. There's nothing to set for that. Never open the port to the internet: Kedge doesn't answer addresses from there anyway.
+
+## Use it
+
+On the PC, with the name that `kedge pair` has shown:
+
+```sh
+kedge --on server                                        # talk to the agent of the latest session
+kedge --on server new --folder ~/project "Fix the tests"
+kedge --on server list
+kedge --on server trust ~/project
+kedge devices                                            # who's paired, and who's there
+```
+
+Paths start in your home folder on the server. The agents go on when you close the lid, and whatever you've sent before the connection broke runs once.
+
+## A lost device
+
+1. **Lock it out** with `kedge devices revoke NAME` on the server, or with `kedge --on server devices revoke NAME` on another paired device. That counts at once, and codes from `kedge pair` that nobody has used yet aren't good any more.
+2. **See who else is in.** `kedge` then lists all devices that still get in, and since when. Lock out those that aren't yours.
+
+That's all if the device could only watch, or if nobody else can have used it, for example because it was locked and its disk is encrypted.
+
+**Otherwise, somebody has had full control.** They could do everything on the server that your user can do, and a lockout doesn't undo that. They may have read files, left programs behind, or copied the key with which the server proves who it is. So treat it like any computer that somebody has broken into, and change the passwords and keys that were on it. For a new key of Kedge:
+
+1. On the server: `rm ~/.local/share/kedge/device-key && kedge stop-host`. Then the host starts again and makes one.
+2. On each device that works with the server: `kedge devices forget server`, and then pair it again.
+3. On each device that the server itself can work with: `kedge devices revoke server`, and then pair it again. The old key would still open them.
+
+## When something is wrong
+
+| | |
+|---|---|
+| `kedge service` | Whether the service runs, and whether it starts with the computer |
+| `journalctl --user -u kedge-host.service` | What systemd says about it |
+| `~/.local/share/kedge/logs/host.log` | What the host does |
+| `kedge devices` on the PC | Why a device can't be reached |
+| `kedge stop-host` on the server | Starts the host again, for example after you've changed `.profile` or `settings.json` |
+
+## Update it
+
+```sh
+cd ~/kedge && git pull
+cargo build --release --locked -p kedge-cli -p kedge-host -p kedge-engine
+(cd crates/kedge-builder && cargo build --release --locked)
+install target/release/kedge target/release/kedge-host target/release/kedge-engine \
+  crates/kedge-builder/target/release/kedge-builder ~/.local/bin/
+kedge stop-host
+```
+
+The service starts the new version at once. Running commands of agents are stopped before that, and the agents go on.
+
+## Remove it
+
+1. On the PC: `kedge devices forget server`.
+2. On the server:
+
+   ```sh
+   kedge sign-out
+   kedge service remove
+   kedge stop-host
+   rm ~/.local/bin/kedge ~/.local/bin/kedge-host ~/.local/bin/kedge-engine ~/.local/bin/kedge-builder
+   rm -r ~/.local/share/kedge      # all sessions, keys and settings
+   rm -r ~/kedge
+   ```
+
+3. If nothing else of your user should run while you aren't logged in: `sudo loginctl disable-linger $USER`.
+4. If you've let it through the firewall: `sudo ufw delete allow from 192.168.0.0/16 to any port 7373 proto tcp`.
+5. If you've signed in with `kedge sign-in`: GitHub accepts the token until you revoke it in [your settings](https://github.com/settings/applications), under "GitHub Copilot CLI".
+6. If you only needed Rust and ripgrep for this: `rustup self uninstall` and `sudo apt remove ripgrep`.

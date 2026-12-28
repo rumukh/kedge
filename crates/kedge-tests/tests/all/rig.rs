@@ -30,7 +30,7 @@ use ahp_types::{
 use kedge_host::Programs;
 use kedge_link::{
     AGENT_MARK,
-    client::{Client, Event, Failure, LONGEST_SILENCE, Options},
+    client::{Client, Event, Failure, Options, Patience, Target},
     extension::{self, Dispatched, SessionExtra},
     mirror::Mirror,
     pipe,
@@ -160,6 +160,14 @@ impl Rig {
         command
     }
 
+    /// The program that starts hosts for as long as it runs.
+    #[cfg(unix)]
+    pub fn service(&self) -> Command {
+        let mut command = self.command_for(HOST);
+        command.arg("--service");
+        command
+    }
+
     /// Kills all hosts that clients have started. Returns how many there were.
     pub fn kill_started_hosts(&self) -> usize {
         let mut hosts = self.started.lock().unwrap_or_else(PoisonError::into_inner);
@@ -173,6 +181,17 @@ impl Rig {
     pub fn start_host_with(&self, variables: &[(&str, &str)]) {
         let mut command = self.command_for(HOST);
         command.envs(variables.iter().copied());
+        command.stdout(Stdio::null()).stderr(Stdio::inherit());
+        let before = self.host().replace(command.spawn().unwrap());
+        assert!(before.is_none(), "there's already a host");
+    }
+
+    /// The same on another computer, which is a network namespace.
+    #[cfg(target_os = "linux")]
+    pub fn start_host_in(&self, namespace: &str) {
+        let mut command = self.command_for("ip");
+        // `ip` becomes the host, so it's still the same process.
+        command.args(["netns", "exec", namespace, HOST]);
         command.stdout(Stdio::null()).stderr(Stdio::inherit());
         let before = self.host().replace(command.spawn().unwrap());
         assert!(before.is_none(), "there's already a host");
@@ -197,13 +216,10 @@ impl Rig {
     }
 
     pub fn options(&self) -> Options {
-        Options {
+        options(Target::Here {
             place: self.place.clone(),
-            name: "a test".into(),
-            version: "1".into(),
             host: None,
-            longest_silence: LONGEST_SILENCE,
-        }
+        })
     }
 
     pub async fn client(&self) -> Follower {
@@ -274,7 +290,12 @@ impl Drop for Rig {
                 .name()
                 .unwrap_or("test")
                 .replace("::", "-");
-            fs::write(Path::new(&folder).join(format!("{test}.log")), self.log()).unwrap();
+            // A test with two devices has two of them, but often only one has a host.
+            let name = self.folder.path().file_name().unwrap().to_string_lossy();
+            let file = format!("{test}{name}.log");
+            if !self.log().is_empty() {
+                fs::write(Path::new(&folder).join(file), self.log()).unwrap();
+            }
         }
         if thread::panicking() {
             let log = self.log();
@@ -282,6 +303,19 @@ impl Drop for Rig {
             let last = &lines[lines.len().saturating_sub(40)..];
             println!("----- the end of the host's log -----\n{}", last.join("\n"));
         }
+    }
+}
+
+pub fn options(to: Target) -> Options {
+    let patience = match &to {
+        Target::Here { .. } => Patience::HERE,
+        Target::There(_) => Patience::THERE,
+    };
+    Options {
+        to,
+        name: "a test".into(),
+        version: "1".into(),
+        patience,
     }
 }
 
@@ -665,11 +699,11 @@ impl Proxy {
         self.held.released.notify_one();
     }
 
-    pub fn options(&self, rig: &Rig) -> Options {
-        Options {
+    pub fn options(&self) -> Options {
+        options(Target::Here {
             place: self.place.clone(),
-            ..rig.options()
-        }
+            host: None,
+        })
     }
 }
 
