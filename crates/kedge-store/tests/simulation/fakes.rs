@@ -64,11 +64,14 @@ pub struct Kinds {
 impl Kinds {
     /// The host's own limit is `context`.
     pub fn unknown(rng: &mut Rng, context: u64) -> Self {
+        // Often a bit less than the host thinks it is.
+        let limit = context * rng.pick(&[70, 100, 150, 1_000]) / 100;
+        let bytes_for_ten_tokens = rng.pick(&[12, 30, 30, 50]);
         let kind = Kind {
             name: String::new(),
-            // Often a bit less than the host thinks it is.
-            limit: context * rng.pick(&[70, 100, 150, 1_000]) / 100,
-            bytes_for_ten_tokens: rng.pick(&[12, 30, 30, 50]),
+            // What the model hasn't seen yet never goes out, so some messages have to fit.
+            limit: limit.max(25_000 / bytes_for_ten_tokens),
+            bytes_for_ten_tokens,
             price_step: None,
         };
         let kind = |number| Kind {
@@ -196,13 +199,22 @@ impl Model {
         }
     }
 
-    /// `choice` is the one that the request is for.
-    pub fn answer(&mut self, request: &ModelRequest, choice: &ModelChoice) -> Stream {
+    fn kind_of(&self, request: &ModelRequest) -> &Kind {
         let mut kinds = self.kinds.kinds.iter();
         let kind = kinds.find(|kind| kind.name == request.model);
-        self.kind = kind.expect("a model that doesn't exist").clone();
+        kind.expect("a model that doesn't exist")
+    }
+
+    /// As its server counts them.
+    pub fn tokens(&self, request: &ModelRequest) -> u64 {
+        size(request) * 10 / self.kind_of(request).bytes_for_ten_tokens
+    }
+
+    /// `choice` is the one that the request is for.
+    pub fn answer(&mut self, request: &ModelRequest, choice: &ModelChoice) -> Stream {
+        self.kind = self.kind_of(request).clone();
         self.refuses_again = false;
-        let size = size(request) * 10 / self.kind.bytes_for_ten_tokens;
+        let size = self.tokens(request);
         if size > self.kind.limit {
             let about = format!("{size} of {} tokens", self.kind.limit);
             assert!(!self.kinds.are_known, "the host sends too much: {about}");

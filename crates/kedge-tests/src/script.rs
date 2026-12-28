@@ -175,6 +175,7 @@ impl ModelProvider for ScriptedModel {
             efforts: efforts.iter().map(ToString::to_string).collect(),
             accepts_images: true,
             price_step,
+            cache_minutes: Some(60),
         };
         let mut models = vec![
             model(

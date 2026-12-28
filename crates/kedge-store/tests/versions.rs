@@ -297,6 +297,17 @@ fn write_everything(folder: &Path) -> Vec<String> {
         ..ModelChoice::unknown("gpt-6-luna")
     }));
 
+    // The user moves the session, and comes back when no server has it in its cache any more. Here,
+    // it's already long enough for a fresh stretch because of that.
+    let (from, to) = ("somewhere".into(), "elsewhere".into());
+    player.send(Input::Moved { from, to });
+    player.now.0 += 2 * 60 * 60 * 1_000;
+    let limits = Limits {
+        after_break: 1_000,
+        ..Limits::default()
+    };
+    player.session.set_setup(Setup { limits, ..setup() });
+
     // In the middle of a command, the host dies.
     player.session.consults(true);
     player.prompt(5, vec![text("Prompt 5")], Delivery::Steer);
@@ -304,10 +315,10 @@ fn write_everything(folder: &Path) -> Vec<String> {
         (NoteReason::News, "There are new tools."),
         (NoteReason::Advice, "An extension says: Hello."),
     ]);
-    // The server doesn't take all of it, so it starts over with less. The model may have forgotten
-    // what extensions have said, so they're asked once more.
+    player.session.set_setup(setup());
+    // The server doesn't take all of it, so it starts over with less. Extensions aren't asked again,
+    // because the model hasn't seen yet what they've said, so it still gets that.
     player.fail(ModelErrorKind::InputTooLong);
-    player.advise(&[]);
     let (request, sent) = player.ask();
     player.actions.push(Action::Ask {
         id: request,
@@ -569,6 +580,11 @@ fn the_written_session_has_everything_in_it() {
     let stretches: Vec<_> = stretches
         .map(|it: &Stretch| (it.why, it.cleared, it.cleared_images))
         .collect();
-    let expected = [(StretchReason::First, 0, 0), (StretchReason::TooLong, 2, 2)];
+    let expected = [
+        (StretchReason::First, 0, 0),
+        (StretchReason::NewTools, 0, 0),
+        (StretchReason::Break, 0, 0),
+        (StretchReason::TooLong, 2, 2),
+    ];
     assert_eq!(stretches, expected);
 }

@@ -373,6 +373,10 @@ pub enum StretchReason {
     /// The model couldn't have taken it any more. Either its server has said so, or the model is a
     /// smaller one than before.
     TooLong,
+    /// After a long break, the server's cache had nothing of the conversation any more. All of it
+    /// would have cost the full price again, so it was a good moment to make it smaller. Earlier
+    /// versions read this as [`Full`](Self::Full).
+    Break,
     /// The conversation had reached its [limit](super::ModelChoice::context_limit). That's normal
     /// upkeep, and the model could have taken more.
     // Also stands for anything a newer version may add, so it has to come last.

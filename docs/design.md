@@ -181,8 +181,11 @@ In other folders, everything except reading needs approval.
 | 400,000 | 22,500 | 19 times |
 | 600,000 | 25,100 | 10 times |
 | 800,000 | 29,700 | 6 times |
+| **800,000, but 200,000 after a long break** | **22,700** | **16 times** |
 
-If the agent has to read half of what was cleared again, 800,000 still cost 50% more than 200,000. With GPT-6.2 Sol, a long context would have cost 2.7 times as much as the normal one.
+**That's why a fresh stretch comes earlier after a long break:** already from 200,000 tokens on. A long break is at least an hour, and longer than the server's cache lasts. All of the conversation costs the full price then anyway, so there's no cheaper moment to clear something. While the user works, nothing is cleared before the limit.
+
+With GPT-6.2 Sol, a long context would have cost 1.8 times as much as the normal one.
 
 Within a stretch, requests only grow, so nearly all of each one comes from the server's cache. When one would get too long, Kedge starts a fresh stretch in one go:
 
@@ -194,7 +197,7 @@ Within a stretch, requests only grow, so nearly all of each one comes from the s
 
 - **Another model can take over at any time,** also one that accepts much less. It has nothing in its cache yet, so sending it the whole conversation would be expensive, even if it fits. If it has to write a summary, it's only told what has happened: what was said, each call, and the start and the end of its output, which get shorter the less room there is. So already its first request fits.
 - **Tokens are only estimated** until a server has counted them. For the same text, Claude Opus 5.6 counts 1.5 times as many as GPT-6. The estimate assumes the most, unless this conversation has already shown how that family of models counts.
-- **A note says what was cleared,** without any alarm, because it's normal upkeep.
+- **A note says what was cleared and why,** without any alarm, because it's normal upkeep.
 - **If the server says that a request is too long,** the next one has half of its size at most, and so on, up to four times in a row.
 - **If the server rejects a request** and the user resumes the turn, the next stretch goes without images and without the original form of the replies, because either could be the reason.
 - **If the model refuses to go on,** the turn ends. The model still gets everything with the next prompt, because the user may want to talk about it. But Claude then refuses everything else, too. So if a model refuses again, Kedge takes out what it had refused before and asks once more.

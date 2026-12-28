@@ -129,6 +129,9 @@ pub struct Limits {
     /// The most tokens a request may have, if the model's own
     /// [limit](ModelChoice::context_limit) isn't lower.
     pub context: u64,
+    /// The same after a break of at least an hour, if the server doesn't have the conversation in
+    /// its [cache](ModelChoice::cache_minutes) any more.
+    pub after_break: u64,
     /// How many read-only calls may run side by side.
     pub parallel_calls: usize,
     /// How often a failed request is sent again before the turn fails.
@@ -149,6 +152,7 @@ impl Default for Limits {
     fn default() -> Self {
         Self {
             context: u64::MAX,
+            after_break: 200_000,
             parallel_calls: 8,
             retries: 8,
             first_wait: Duration::from_secs(1),

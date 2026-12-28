@@ -214,6 +214,7 @@ mod tests {
                 input: 2.0,
                 output: 1.5,
             }),
+            cache_minutes: None,
         }
     }
 

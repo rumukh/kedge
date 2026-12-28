@@ -100,16 +100,18 @@ impl Prices {
     }
 }
 
-fn price_step(model: &str, billing: Value) -> Option<PriceStep> {
+fn prices(model: &str, billing: Value) -> Option<Prices> {
     let billing = Option::<Billing>::deserialize(billing)
         .inspect_err(|reason| tracing::warn!(model, %reason, "a model has unreadable prices"));
-    billing.ok()??.token_prices?.step()
+    billing.ok()??.token_prices
 }
 
 /// A model that may be usable, if there's an endpoint for it.
 pub(super) struct Candidate {
     pub info: ModelInfo,
     adaptive_thinking: bool,
+    /// Whether Claude's cache can last for an hour. Without a price for that, it can't.
+    has_hour: bool,
 }
 
 /// Reads the list and leaves out what an agent can't use: models that are turned off, that can't
@@ -139,9 +141,13 @@ pub(super) fn candidates(mut list: Value) -> Result<Vec<Candidate>, ModelError> 
             let window = limits.max_context_window_tokens?;
             Some(window.saturating_sub(max_output_tokens))
         })?;
+        let prices = prices(&entry.id, entry.billing).unwrap_or_default();
         Some(Candidate {
+            has_hour: prices.cache_write_1h_price.is_some(),
             info: ModelInfo {
-                price_step: price_step(&entry.id, entry.billing),
+                price_step: prices.step(),
+                // That depends on the API.
+                cache_minutes: None,
                 id: entry.id,
                 name: entry.name,
                 vendor: entry.vendor.unwrap_or_default(),
@@ -190,9 +196,16 @@ impl Candidate {
             headers.push((token.header, token.token.clone()));
             secrets.push(token.token);
         }
+        let cache_minutes = match api {
+            Api::Messages if !self.has_hour => Some(5),
+            _ => api.cache_minutes(),
+        };
         Ok(Model {
             endpoint: Endpoint::new(api, &endpoint.base_url, headers, secrets)?,
-            info: self.info,
+            info: ModelInfo {
+                cache_minutes,
+                ..self.info
+            },
             adaptive_thinking: self.adaptive_thinking,
         })
     }

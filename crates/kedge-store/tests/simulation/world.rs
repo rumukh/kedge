@@ -24,7 +24,7 @@ use crate::{
 };
 
 /// In milliseconds since the start.
-type Time = u64;
+pub type Time = u64;
 
 const START: u64 = 1_800_000_000_000;
 /// More than any run needs, so something goes round in circles.
@@ -33,6 +33,9 @@ const MOST_HAPPENINGS: u64 = 50_000;
 pub struct World<D: Disk> {
     rng: Rng,
     now: Time,
+    /// How long the breaks have been. They aren't in `now`, so everything that had to happen then
+    /// comes late, as if the PC had slept.
+    slept: Time,
     /// How far the wall clock is off.
     clock: i64,
     clock_was_set: bool,
@@ -69,7 +72,8 @@ pub struct World<D: Disk> {
 struct Host<S> {
     session: S,
     held: bool,
-    /// Requests that failed: when the next one may leave at the earliest.
+    /// Requests that failed: when the next one may leave at the earliest, in [real
+    /// time](World::real_time).
     not_before: Option<Time>,
     aborted: HashSet<RequestId>,
     works: HashMap<ExecutionId, fakes::Pending>,
@@ -90,6 +94,8 @@ enum Happening {
         step: Handover,
     },
     ClockIsSet,
+    /// Nobody does anything for a long time.
+    Break,
     /// No more trouble from here on.
     CalmsDown,
     /// Someone looks after the session until everything is done.
@@ -141,8 +147,14 @@ impl<D: Disk> World<D> {
             }
         };
         let first_model = kinds.choose(&mut rng);
+        // Long conversations are shorter here, too.
+        let after_break = match kinds.are_known {
+            true => rng.pick(&[3_000, 6_000]),
+            false => context / 2,
+        };
         let limits = Limits {
             context,
+            after_break,
             retries: rng.pick(&[1, 3, 8]),
             parallel_calls: rng.pick(&[1, 2, 8]),
             ..Limits::default()
@@ -150,9 +162,11 @@ impl<D: Disk> World<D> {
         let model = Model::new(Rng(rng.next()), kinds);
         let mut checks = Checks::default();
         checks.parallel_calls = limits.parallel_calls;
+        checks.after_break = model.kinds.are_known.then_some(after_break);
         let mut world = Self {
             rng,
             now: 0,
+            slept: 0,
             clock: 0,
             clock_was_set: false,
             future: BinaryHeap::new(),
@@ -222,6 +236,10 @@ impl<D: Disk> World<D> {
             let time = self.rng.below(end);
             self.schedule(time, Happening::ClockIsSet);
         }
+        for _ in 0..self.rng.below(4) {
+            let time = self.rng.below(end);
+            self.schedule(time, Happening::Break);
+        }
         self.schedule(end + 30_000, Happening::CalmsDown);
     }
 
@@ -247,9 +265,13 @@ impl<D: Disk> World<D> {
         }
     }
 
+    fn real_time(&self) -> Time {
+        self.now + self.slept
+    }
+
     /// What the host reads from its clock.
     fn wall_clock(&self) -> Timestamp {
-        Timestamp((START + self.now).saturating_add_signed(self.clock))
+        Timestamp((START + self.real_time()).saturating_add_signed(self.clock))
     }
 
     fn setup(&self) -> Setup {
@@ -312,7 +334,13 @@ impl<D: Disk> World<D> {
             Happening::ClockIsSet => {
                 self.clock += self.rng.pick(&[-86_400_000, -5_000, 5_000, 86_400_000]);
                 self.clock_was_set = true;
+                self.checks.clock_was_set = true;
                 self.note(|| "the clock is set".into());
+            }
+            Happening::Break => {
+                let minutes = self.rng.pick(&[50, 61, 300]);
+                self.slept += minutes * 60_000;
+                self.note(|| format!("nothing happens for {minutes} minutes"));
             }
             Happening::CalmsDown => {
                 self.note(|| "it calms down".into());
@@ -465,7 +493,7 @@ impl<D: Disk> World<D> {
                 self.model.refusal_arrived(&reply.model);
             }
         }
-        self.checks.saved(&entries);
+        self.checks.saved(&entries, self.real_time());
     }
 
     fn carry_out(&mut self, output: Output) -> Result<Taken, Refusal> {
@@ -488,13 +516,13 @@ impl<D: Disk> World<D> {
     }
 
     fn after(&mut self, event: &Event) {
-        let clock = self.wall_clock();
+        let (clock, now) = (self.wall_clock(), self.real_time());
         match event {
             Event::Retrying { at, .. } => {
                 let wait = at.since(clock).as_millis() as u64;
                 assert!(wait > 0);
                 if let Some(host) = &mut self.host {
-                    host.not_before = Some(self.now + wait);
+                    host.not_before = Some(now + wait);
                 }
             }
             Event::ModelChosen(_) | Event::TurnResumed { .. } => {
@@ -529,7 +557,7 @@ impl<D: Disk> World<D> {
     }
 
     fn act(&mut self, action: Action) {
-        let life = self.life;
+        let (life, now) = (self.life, self.real_time());
         let Some(host) = &mut self.host else { return };
         let starts_something = matches!(
             action,
@@ -544,9 +572,10 @@ impl<D: Disk> World<D> {
                 if let Some(time) = host.not_before.take()
                     && !self.clock_was_set
                 {
-                    assert!(self.now >= time, "it doesn't wait long enough");
+                    assert!(now >= time, "it doesn't wait long enough");
                 }
-                self.checks.request(&request);
+                let tokens = self.model.tokens(&request);
+                self.checks.request(id, &request, now, tokens);
                 let is_told = request.history.len() == 1 && fakes::is_summary(&request);
                 if is_told && self.model.kinds.are_known {
                     self.checks.counts.told += 1;

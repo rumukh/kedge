@@ -156,6 +156,9 @@ pub struct ModelChoice {
     /// said so yet, and then it may not. It only matters for models with a price step.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub long_context: Option<bool>,
+    /// See [`ModelInfo::cache_minutes`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_minutes: Option<u32>,
 }
 
 impl ModelChoice {
@@ -167,6 +170,7 @@ impl ModelChoice {
             accepts_images: info.accepts_images,
             price_step: info.price_step.map(|step| step.tokens),
             long_context,
+            cache_minutes: info.cache_minutes,
         }
     }
 
@@ -179,6 +183,7 @@ impl ModelChoice {
             accepts_images: true,
             price_step: None,
             long_context: None,
+            cache_minutes: None,
         }
     }
 }

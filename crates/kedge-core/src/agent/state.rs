@@ -14,6 +14,7 @@ use serde_json::Value;
 
 use super::{
     context,
+    ids::time_of,
     input::{Delivery, ModelChoice, Prompt},
     output::DoneCall,
     record::{
@@ -23,7 +24,7 @@ use super::{
     turn::asked,
 };
 use crate::{
-    id::{ExecutionId, PromptId},
+    id::{ExecutionId, PromptId, RequestId},
     message::{
         AssistantMessage, AssistantPart, Message, StopReason, ToolCall, ToolResult, Usage,
         UserMessage,
@@ -73,6 +74,11 @@ pub struct Carried {
     /// The last request to each [family](context::family) of models.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(super) counted: BTreeMap<String, Counted>,
+    /// When the last request was sent that a model has answered. From then on, its server had the
+    /// conversation in its cache. `None` if there was none yet, if a stretch has made it small since
+    /// then, or if an earlier version has saved this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) asked: Option<Timestamp>,
 }
 
 /// The size of a request in tokens: as its server has counted it, and as we have estimated it.
@@ -280,6 +286,7 @@ impl Carried {
             reminders: 0,
             since: None,
             counted: BTreeMap::new(),
+            asked: None,
         }
     }
 }
@@ -377,8 +384,17 @@ impl State {
             }
             Record::StretchStarted(stretch) => self.start_stretch(at, stretch),
 
-            Record::Replied { reply, calls, .. } => self.take_reply(reply, calls),
-            Record::CutShort { reply, .. } => {
+            Record::Replied {
+                request,
+                reply,
+                calls,
+                ..
+            } => {
+                self.carried.asked = Some(sent_at(*request, at));
+                self.take_reply(reply, calls);
+            }
+            Record::CutShort { request, reply, .. } => {
+                self.carried.asked = Some(sent_at(*request, at));
                 if has_content(reply) {
                     self.tell(Message::Assistant(reply.clone()));
                 }
@@ -738,6 +754,12 @@ impl State {
             "known": known.iter().map(|known| format!("{known:?}")).collect::<Vec<_>>(),
         })
     }
+}
+
+/// When a request was sent that was over at `end`. If somebody has set the clock back since then,
+/// that's all we know.
+fn sent_at(request: RequestId, end: Timestamp) -> Timestamp {
+    time_of(request).map_or(end, |sent| sent.min(end))
 }
 
 impl Streak {

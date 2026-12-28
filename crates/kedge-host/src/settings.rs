@@ -276,6 +276,8 @@ mod models {
         accepts_images: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         price_step: Option<PriceStep>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cache_minutes: Option<u32>,
     }
 
     #[derive(Serialize, Deserialize)]
@@ -313,6 +315,7 @@ mod tests {
                 input: 2.0,
                 output: 1.5,
             }),
+            cache_minutes: Some(60),
         };
         let remembered = Remembered::open(folder.path()).unwrap();
         assert!(!remembered.is_trusted(&trusted));
@@ -348,6 +351,7 @@ mod tests {
             efforts: vec!["low".into()],
             accepts_images: true,
             price_step,
+            cache_minutes: Some(30),
         };
         let step = PriceStep {
             tokens: 272_000,
@@ -372,8 +376,8 @@ mod tests {
             memory.copilot_long_context = copilot;
             let next = memory.next_model().unwrap();
             assert_eq!(
-                (next.long_context, next.price_step),
-                (expected, Some(272_000))
+                (next.long_context, next.price_step, next.cache_minutes),
+                (expected, Some(272_000), Some(30))
             );
             assert_eq!(next.effort.as_deref(), Some("low"));
             assert_eq!(memory.choose_again(&before), Some(next));

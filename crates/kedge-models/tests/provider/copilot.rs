@@ -142,8 +142,12 @@ async fn models_that_cannot_be_called_are_left_out() {
             accepts_images: true,
             // Long requests cost the same.
             price_step: None,
+            cache_minutes: Some(60),
         }
     );
+    // Haiku 4.5 has no price for an hour, and nobody knows it for Gemini.
+    let minutes = models[1..].iter().map(|model| model.info.cache_minutes);
+    assert_eq!(minutes.collect::<Vec<_>>(), [Some(5), Some(30), None]);
     let steps = models[1..].iter().map(|model| model.info.price_step);
     let gpt = PriceStep {
         tokens: 272_000,

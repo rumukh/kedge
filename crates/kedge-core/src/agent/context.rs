@@ -6,7 +6,9 @@
 //! summary of the older part. The shares follow <https://arxiv.org/abs/2609.20804>.
 //!
 //! A fresh stretch is the expensive moment, because nothing of it is in the cache. So it comes as
-//! late as the model allows, and then it's [small](LARGEST_WHOLE).
+//! late as the model allows, and then it's [small](LARGEST_WHOLE). But after a [long
+//! break](is_after_break), nothing is in the cache anyway, so that's a good moment for one. Then it
+//! comes [earlier](Limits::after_break).
 //!
 //! # How much is a token?
 //!
@@ -14,7 +16,7 @@
 //! So our own estimate is what Claude would count. It's only for what no server has counted yet, and
 //! it's corrected by [what they have counted before](ratio).
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use super::{
     ContextUse, Limits, Setup,
@@ -26,6 +28,7 @@ use super::{
 };
 use crate::{
     message::{AssistantMessage, AssistantPart, Author, Message, Part, Usage, UserMessage},
+    time::Timestamp,
     tool::ToolSpec,
 };
 
@@ -35,6 +38,9 @@ const UNKNOWN: u64 = 200_000;
 /// Everything in there costs the full price once more, or even twice that for the cache, and every
 /// step after it reads it again.
 pub(super) const LARGEST_WHOLE: u64 = 400_000;
+/// How long the server keeps a conversation in its cache if nobody knows, in minutes. A shorter break
+/// than this is never a long one, even if the cache is gone, because people take those all the time.
+const HOUR: u32 = 60;
 /// Roughly what an image costs, in tokens.
 const IMAGE: u64 = 1_600;
 /// Old tool output of more bytes than this is cleared.
@@ -103,7 +109,7 @@ pub(super) enum Plan {
     Summarise(Vec<Arc<Message>>),
 }
 
-pub(super) fn plan(state: &State, setup: &Setup) -> Plan {
+pub(super) fn plan(state: &State, setup: &Setup, now: Timestamp) -> Plan {
     let start = |why, material| {
         let stretch = stretch(state, setup, why, material, None);
         Plan::Start(Box::new(stretch))
@@ -123,9 +129,9 @@ pub(super) fn plan(state: &State, setup: &Setup) -> Plan {
     // server disagrees, of course.
     let is_fine = state.history.len() == head.messages
         && head.made_for.as_ref() == Some(&state.carried.model);
-    let is_full = !is_fine && used(state, setup) > limit(state, setup);
+    let is_full = !is_fine && used(state, setup) > limit_at(state, setup, now);
     if is_full || trouble.too_long > head.too_long {
-        return shrink(state, setup);
+        return shrink(state, setup, now);
     }
     // The stretch of an adopted conversation has nothing but its history.
     let is_adopted = head.system.is_empty() && !setup.system.is_empty();
@@ -208,10 +214,10 @@ fn compact(state: &State) -> Material {
     material
 }
 
-fn shrink(state: &State, setup: &Setup) -> Plan {
+fn shrink(state: &State, setup: &Setup, now: Timestamp) -> Plan {
     let sizes = Sizes::new(state, setup);
     if state.carried.trouble.too_long >= DESPERATE {
-        return Plan::Start(Box::new(summarised(state, setup, None, None)));
+        return Plan::Start(Box::new(summarised(state, setup, now, None, None)));
     }
     let mut material = compact(state);
     let history = &material.history;
@@ -221,24 +227,27 @@ fn shrink(state: &State, setup: &Setup) -> Plan {
     let is_enough = sizes.fixed + old_size + tokens(recent) <= sizes.target();
     // Without anything old, a summary would only repeat what's there anyway.
     if !is_enough && old_size > sizes.whole / 20 {
-        return Plan::Summarise(to_summarise(state, &sizes, &material));
+        return Plan::Summarise(to_summarise(state, now, &sizes, &material));
     }
     // Every message is still in its place, and so is an older summary.
     material.history = cut([&cleared, recent].concat(), sizes.room());
     material.cleared += count;
     material.images += images;
-    let stretch = stretch(state, setup, full(state, setup), material, None);
+    let stretch = stretch(state, setup, full(state, setup, now), material, None);
     Plan::Start(Box::new(stretch))
 }
 
 /// Why it has to get smaller.
-fn full(state: &State, setup: &Setup) -> StretchReason {
+fn full(state: &State, setup: &Setup, now: Timestamp) -> StretchReason {
     let known = state.stretch.as_ref().map_or(0, |head| head.too_long);
     let is_rejected = state.carried.trouble.too_long > known;
     let max = state.carried.model.max_input_tokens;
-    match is_rejected || (max > 0 && used(state, setup) > max) {
-        true => StretchReason::TooLong,
-        false => StretchReason::Full,
+    if is_rejected || (max > 0 && used(state, setup) > max) {
+        StretchReason::TooLong
+    } else if is_after_break(state, now) {
+        StretchReason::Break
+    } else {
+        StretchReason::Full
     }
 }
 
@@ -247,6 +256,7 @@ fn full(state: &State, setup: &Setup) -> StretchReason {
 pub(super) fn summarised(
     state: &State,
     setup: &Setup,
+    now: Timestamp,
     summary: Option<&str>,
     usage: Option<Usage>,
 ) -> Stretch {
@@ -271,7 +281,7 @@ pub(super) fn summarised(
         history.extend(recent.iter().map(without));
     }
     material.history = cut(history, sizes.room());
-    stretch(state, setup, full(state, setup), material, usage)
+    stretch(state, setup, full(state, setup, now), material, usage)
 }
 
 /// Says in a summary that nothing is known about what came after it.
@@ -295,6 +305,10 @@ fn stretch(
     let mut carried = state.carried.clone();
     carried.trouble.repair = false;
     carried.since = state.unseen_since();
+    if let StretchReason::Full | StretchReason::TooLong | StretchReason::Break = why {
+        // It has just been made small, so the last break doesn't matter any more.
+        carried.asked = None;
+    }
     Stretch {
         why,
         system: setup.system.clone(),
@@ -420,6 +434,30 @@ pub(super) fn limit(state: &State, setup: &Setup) -> u64 {
     let limit = model_limit(&state.carried.model, &setup.limits);
     let limit = limit.min(trouble.rejected.unwrap_or(u64::MAX));
     (limit >> trouble.too_long.min(16)).max(1)
+}
+
+/// The same for a request that is sent now. After a long break, all of it costs the full price, just
+/// like a fresh stretch. So that's the cheapest moment to start one.
+fn limit_at(state: &State, setup: &Setup, now: Timestamp) -> u64 {
+    let limit = limit(state, setup);
+    match is_after_break(state, now) {
+        true => limit.min(setup.limits.after_break),
+        false => limit,
+    }
+}
+
+/// Whether the last request was so long ago that the server doesn't have the conversation in its
+/// cache any more. One that has just been made small doesn't count, and neither does an adopted one,
+/// which is small from the start.
+fn is_after_break(state: &State, now: Timestamp) -> bool {
+    let minutes = state.carried.model.cache_minutes.unwrap_or(HOUR);
+    is_older(state, now, minutes.max(HOUR))
+}
+
+/// Whether the last request was sent this many minutes ago, or earlier.
+fn is_older(state: &State, now: Timestamp, minutes: u32) -> bool {
+    let age = state.carried.asked.map(|asked| now.since(asked));
+    age.is_some_and(|age| age >= Duration::from_secs(60 * u64::from(minutes)))
 }
 
 /// The most tokens a request to this model may have if nothing goes wrong.
@@ -555,10 +593,17 @@ fn clear(history: &[Arc<Message>]) -> (Vec<Arc<Message>>, u32, u32) {
 }
 
 /// What the model gets to write a summary of it.
-fn to_summarise(state: &State, sizes: &Sizes, material: &Material) -> Vec<Arc<Message>> {
+fn to_summarise(
+    state: &State,
+    now: Timestamp,
+    sizes: &Sizes,
+    material: &Material,
+) -> Vec<Arc<Message>> {
     let model = &state.carried.model;
     let is_accepted = state.carried.trouble.too_long == 0 && state.refused.is_none();
-    let last = state.measured.as_ref().filter(|_| is_accepted);
+    let is_cached = !is_older(state, now, model.cache_minutes.unwrap_or(HOUR));
+    let last = state.measured.as_ref();
+    let last = last.filter(|_| is_accepted && is_cached);
     if let Some(last) = last.filter(|last| model.can_repeat(last)) {
         let mut history = state.history[..last.sent].to_vec();
         history.push(Arc::new(Message::User(words::note(words::SUMMARISE))));

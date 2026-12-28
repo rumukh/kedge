@@ -94,6 +94,7 @@ impl Access for TestAccess {
                     efforts: vec!["low".into(), "high".into()],
                     accepts_images: true,
                     price_step: None,
+                    cache_minutes: None,
                 },
                 endpoint: Endpoint::new(api, &self.url, headers, vec![token.into()]).unwrap(),
                 adaptive_thinking: true,

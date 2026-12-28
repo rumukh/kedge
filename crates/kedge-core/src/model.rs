@@ -62,6 +62,9 @@ pub struct ModelInfo {
     pub accepts_images: bool,
     /// `None` if a token costs the same in a long request.
     pub price_step: Option<PriceStep>,
+    /// How long the server keeps a conversation in its cache, from the start of the last request
+    /// that had it. What's in there costs a fraction of the normal price. `None` if nobody knows.
+    pub cache_minutes: Option<u32>,
 }
 
 /// With more input than this, every token of a request costs more, not only those above it.

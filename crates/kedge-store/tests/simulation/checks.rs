@@ -9,9 +9,9 @@ use std::{
 use kedge_core::{
     agent::{
         Call, CallEnd, CallState, Delivery, Ended, Entry, Event, FailureKind, Item, MOST_REMINDERS,
-        Matter, Moment, NoteReason, Prompt, Record, Turn, TurnEnd, TurnHead, Work,
+        Matter, Moment, NoteReason, Prompt, Record, StretchReason, Turn, TurnEnd, TurnHead, Work,
     },
-    id::{ExecutionId, PromptId},
+    id::{ExecutionId, PromptId, RequestId},
     message::{AssistantPart, Message, Part, StopReason, Usage},
     model::ModelRequest,
 };
@@ -20,7 +20,11 @@ use serde_json::Value;
 use crate::{
     disk::text_of,
     fakes::{HALF_A_SUMMARY, flag, is_summary, words_of},
+    world::Time,
 };
+
+/// How long a server has a conversation in its cache.
+const HOUR: Time = 60 * 60_000;
 
 #[derive(Default)]
 pub struct Checks {
@@ -29,6 +33,10 @@ pub struct Checks {
     /// Questions that a client has answered with yes. Maybe the answer never arrived.
     pub approved_by_clients: HashSet<ExecutionId>,
     pub parallel_calls: usize,
+    /// `None` if the host doesn't know its models. Then nobody can say how large a request is.
+    pub after_break: Option<u64>,
+    /// Then the host can't know how long a break was.
+    pub clock_was_set: bool,
 
     accepted: HashMap<PromptId, Prompt>,
     removed: HashSet<PromptId>,
@@ -45,6 +53,10 @@ pub struct Checks {
     tool_states: HashMap<String, Value>,
     stretches: usize,
     last_request: Option<(usize, Vec<String>)>,
+    /// When each request was sent, and in which stretch.
+    sent: HashMap<RequestId, (Time, usize)>,
+    /// The last one with an answer.
+    answered: Option<(Time, usize)>,
     /// What the next request has to contain.
     expected: Vec<String>,
     /// Others were asked about these.
@@ -74,6 +86,8 @@ pub struct Counts {
     /// had happened.
     pub told: usize,
     pub stretches: usize,
+    /// Conversations that got smaller because of a long break.
+    pub breaks: usize,
     pub failed_requests: usize,
     pub stopped: usize,
     pub failed_turns: usize,
@@ -105,6 +119,7 @@ impl Counts {
         self.summaries += more.summaries;
         self.told += more.told;
         self.stretches += more.stretches;
+        self.breaks += more.breaks;
         self.failed_requests += more.failed_requests;
         self.stopped += more.stopped;
         self.failed_turns += more.failed_turns;
@@ -121,9 +136,9 @@ impl Counts {
 
 impl Checks {
     /// Everything that was saved since the last time.
-    pub fn saved(&mut self, entries: &[Entry]) {
+    pub fn saved(&mut self, entries: &[Entry], now: Time) {
         for entry in entries {
-            self.record(&entry.record);
+            self.record(&entry.record, now);
         }
         for prompt in &self.acknowledged {
             assert!(
@@ -133,7 +148,7 @@ impl Checks {
         }
     }
 
-    fn record(&mut self, record: &Record) {
+    fn record(&mut self, record: &Record, now: Time) {
         match record {
             Record::PromptAccepted(prompt) => {
                 assert!(
@@ -202,6 +217,11 @@ impl Checks {
                 self.stretches += 1;
                 self.counts.stretches += 1;
                 self.counts.summaries += usize::from(stretch.summary.is_some());
+                if stretch.why == StretchReason::Break {
+                    let is_real = self.clock_was_set || self.is_after_break(now);
+                    assert!(is_real, "there was no long break");
+                    self.counts.breaks += 1;
+                }
                 if self.turn.is_none() {
                     // The session has moved, so the tools start over.
                     self.tool_states.clear();
@@ -212,7 +232,13 @@ impl Checks {
                 self.all_calls_have_ended();
                 self.asked += 1;
             }
-            Record::Replied { reply, calls, .. } => {
+            Record::Replied {
+                request,
+                reply,
+                calls,
+                ..
+            } => {
+                self.answered = self.sent.get(request).copied();
                 self.all_calls_have_ended();
                 self.is_ending = calls.is_empty();
                 self.refused = reply.stop == StopReason::Refusal;
@@ -278,11 +304,14 @@ impl Checks {
                     self.expected.push(text.chars().take(60).collect());
                 }
             }
-            Record::ModelChosen(_)
-            | Record::PromptsOrdered { .. }
-            | Record::StopWanted { .. }
-            | Record::CutShort { .. } => {}
+            Record::CutShort { request, .. } => self.answered = self.sent.get(request).copied(),
+            Record::ModelChosen(_) | Record::PromptsOrdered { .. } | Record::StopWanted { .. } => {}
         }
+    }
+
+    /// Whether the server has forgotten everything.
+    fn is_after_break(&self, now: Time) -> bool {
+        self.answered.is_some_and(|(sent, _)| now - sent >= HOUR)
     }
 
     pub fn has_moved(&self, folder: &Path) -> bool {
@@ -309,12 +338,25 @@ impl Checks {
         assert!(open.is_none(), "{open:?} hasn't ended");
     }
 
-    pub fn request(&mut self, request: &ModelRequest) {
+    /// `tokens` is how large it is.
+    pub fn request(&mut self, id: RequestId, request: &ModelRequest, now: Time, tokens: u64) {
         assert!(self.turn.is_some(), "a request without a turn");
         self.all_calls_have_ended();
         accepted_by_server(request);
+        self.sent.insert(id, (now, self.stretches));
+        let is_expensive = self.is_after_break(now) && !self.clock_was_set;
         if is_summary(request) {
+            let is_told = request.history.len() == 1;
+            assert!(is_told || !is_expensive, "everything again for a summary");
             return;
+        }
+        if let (Some((_, stretch)), Some(after_break)) = (self.answered, self.after_break)
+            && stretch == self.stretches
+            && is_expensive
+        {
+            // The newest part is only an estimate.
+            let most = after_break * 3 / 2;
+            assert!(tokens <= most, "{tokens} tokens at the full price");
         }
         let mut lines = vec![
             request.system.to_string(),

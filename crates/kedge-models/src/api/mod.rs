@@ -40,6 +40,16 @@ impl Api {
         }
     }
 
+    /// See [`ModelInfo::cache_minutes`](kedge_core::model::ModelInfo::cache_minutes).
+    pub(crate) fn cache_minutes(self) -> Option<u32> {
+        match self {
+            // That's what our requests ask for.
+            Self::Messages => Some(60),
+            Self::Responses => Some(30),
+            Self::ChatCompletions => None,
+        }
+    }
+
     pub(crate) fn path(self) -> &'static str {
         match self {
             Self::Messages => "/v1/messages",

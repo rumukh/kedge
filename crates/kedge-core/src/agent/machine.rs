@@ -717,7 +717,7 @@ impl Agent {
         let is_summary = !text.is_empty() && reply.stop != StopReason::Refusal;
         let text = is_summary.then_some(text.as_str());
         let usage = Some(reply.usage.unwrap_or_default());
-        let stretch = context::summarised(&self.state, &self.setup, text, usage);
+        let stretch = context::summarised(&self.state, &self.setup, fx.now, text, usage);
         self.start_stretch(fx, turn, stretch);
         self.show_usage(fx, turn);
     }
@@ -1142,7 +1142,7 @@ impl Agent {
     }
 
     fn ask(&mut self, fx: &mut Effects, turn: PromptId) -> Next {
-        let (purpose, history) = match context::plan(&self.state, &self.setup) {
+        let (purpose, history) = match context::plan(&self.state, &self.setup, fx.now) {
             Plan::Ask => (Purpose::Reply, self.state.history.clone()),
             Plan::Summarise(history) => {
                 fx.events.push(Event::Summarising { turn });

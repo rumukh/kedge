@@ -619,6 +619,9 @@ pub enum StretchReason {
     Repair,
     /// The model couldn't have taken the conversation any more.
     TooLong,
+    /// After a long break, the server doesn't have the conversation in its cache any more, so all of
+    /// it has to be paid for again. That was a good moment to make it smaller.
+    Break,
     /// The conversation had reached its limit. That's normal upkeep, and nothing that the user has
     /// to care about.
     // Also stands for anything a newer version may add, so it has to come last.
