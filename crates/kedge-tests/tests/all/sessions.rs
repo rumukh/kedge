@@ -113,7 +113,7 @@ async fn a_long_conversation_stays_in_the_cache_while_nobody_asks() {
     let rig = Rig::new();
     rig.set(&json!({}));
     fs::write(rig.place.folder.join(SHORT_CACHE), "").unwrap();
-    rig.start_host();
+    rig.start_host_with(&[(LINGER, "100")]);
     let mut client = rig.client().await;
     let long = |title: &str, tokens| {
         let step = Step {
@@ -159,6 +159,10 @@ async fn a_long_conversation_stays_in_the_cache_while_nobody_asks() {
     };
     let more = client.events[before..].iter().find(is_in_chat);
     assert!(more.is_none(), "nobody has said anything: {more:?}");
+    // After the last time, the session has nothing more to do.
+    drop(client);
+    let is_closed = async || (times_closed(&rig, &talk) == 1).then_some(());
+    eventually("the end of the session", is_closed).await;
 
     // The user doesn't want that.
     rig.kill_host();
@@ -192,17 +196,19 @@ async fn a_long_conversation_keeps_its_session_open() {
     client.ask(&small, &prompt("Small", &[say("Yes.")])).await;
     drop(client);
 
-    let closed = |talk: &Talk| {
-        let (log, id) = (rig.log(), talk.session.strip_prefix("ahp-session:/"));
-        let ends = log.lines().filter(|line| line.contains("closed a session"));
-        ends.filter(|line| line.contains(id.unwrap())).count()
-    };
     for times in 1..=2 {
-        let is_closed = async || (closed(&small) == times).then_some(());
+        let is_closed = async || (times_closed(&rig, &small) == times).then_some(());
         eventually("the end of the small one", is_closed).await;
         rig.client().await.open(&small, None).await;
     }
-    assert_eq!(closed(&long), 0);
+    assert_eq!(times_closed(&rig, &long), 0);
+}
+
+/// How often this session was closed because nobody needed it any more.
+fn times_closed(rig: &Rig, talk: &Talk) -> usize {
+    let (log, id) = (rig.log(), talk.session.strip_prefix("ahp-session:/"));
+    let ends = log.lines().filter(|line| line.contains("closed a session"));
+    ends.filter(|line| line.contains(id.unwrap())).count()
 }
 
 /// A script that waits for the end of a turn may ask for the list right after it.
