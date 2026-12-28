@@ -7,6 +7,7 @@ use std::{
     mem,
     path::PathBuf,
     pin::pin,
+    sync::OnceLock,
     time::{Duration, Instant},
 };
 
@@ -125,6 +126,21 @@ pub fn is_word(text: &str) -> bool {
 pub fn is_quotable(path: &str) -> bool {
     let is_fine = |c: char| c.is_alphanumeric() || r" -_.,+=@()/\:~".contains(c);
     path.chars().all(is_fine) && !path.ends_with('\\')
+}
+
+/// How the user has called this program, for hints that they can copy. Without `--on`, they would
+/// stop or change something on the wrong device.
+static PROGRAM: OnceLock<String> = OnceLock::new();
+
+/// The same as [`Link::program`] where there's no link.
+pub fn program() -> &'static str {
+    PROGRAM.get().map_or("kedge", String::as_str)
+}
+
+/// The user has named this device.
+pub fn work_on(device: &str) {
+    let device = if is_word(device) { device } else { "DEVICE" };
+    let _ = PROGRAM.set(format!("kedge --on {device}"));
 }
 
 /// How this program introduces itself.

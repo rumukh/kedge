@@ -1,6 +1,6 @@
 # Kedge on a server
 
-Agents run on a computer without a screen, and you work with them from your PC or laptop as if they were there. This is for Linux with systemd.
+Agents run on a computer without a screen, and you work with them from your PC or laptop as if they were there. This is for Linux with systemd. Your PC needs Kedge as well, see the [README](../README.md#building).
 
 Do all of this as the user whose projects the agents should work on, not as root. The agents can do everything that this user can do.
 

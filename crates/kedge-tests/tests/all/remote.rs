@@ -180,11 +180,15 @@ async fn every_command_works_for_another_device() {
         unclear.err.contains("Which folder on server?"),
         "{unclear:?}"
     );
-    let missing = kedge(&["new", "--folder", "~/nowhere"]);
-    assert!(
-        missing.err.contains("no folder ~/nowhere on server"),
-        "{missing:?}"
-    );
+    // Many shells replace `~` by the home folder of this device.
+    let replaced = std::env::home_dir().unwrap().join("nowhere");
+    for folder in ["~/nowhere", replaced.to_str().unwrap()] {
+        let missing = kedge(&["new", "--folder", folder]);
+        assert!(
+            missing.err.contains("no folder ~/nowhere on server"),
+            "{missing:?}"
+        );
+    }
     let nothing = kedge(&[]);
     assert!(nothing.err.contains("no sessions on server"), "{nothing:?}");
     let session = fine(&["new", "--folder", "~/project"]).trim().to_owned();
@@ -220,7 +224,11 @@ async fn every_command_works_for_another_device() {
         std::fs::read_to_string(project.join("a.txt")).unwrap(),
         "new"
     );
-    assert_eq!(kedge(&["prompt", &session, &write]).code, 3);
+    let more = json!({ "path": "a.txt", "content": "Another line.\n".repeat(100) });
+    let asked = kedge(&["prompt", &session, &prompt("More", &[call("write", more)])]);
+    assert_eq!(asked.code, 3);
+    let hint = "`kedge --on server question` shows the rest.";
+    assert!(asked.err.contains(hint), "{asked:?}");
     fine(&["deny", &session, "not", "again"]);
     fine(&["wait", &session]);
     let show = fine(&["show", &session, "--all"]);
@@ -230,6 +238,13 @@ async fn every_command_works_for_another_device() {
     assert_eq!(trust, format!("Trusted: {}\n", folder.display()));
     fine(&["prompt", &session, &write]);
     fine(&["untrust", "project"]);
+    assert_eq!(json(&["status"])["host"]["trustedFolders"], json!([]));
+    // A folder that's gone could come back with something else in it.
+    let gone = project.parent().unwrap().join("gone");
+    std::fs::create_dir(&gone).unwrap();
+    fine(&["trust", "~/gone"]);
+    std::fs::remove_dir(&gone).unwrap();
+    fine(&["untrust", replaced.with_file_name("gone").to_str().unwrap()]);
     assert_eq!(json(&["status"])["host"]["trustedFolders"], json!([]));
 
     // An agent that works for long, and prompts that wait for it.
