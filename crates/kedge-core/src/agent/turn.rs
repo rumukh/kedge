@@ -287,7 +287,7 @@ impl Turn {
                 call.asked = asked(&details);
                 call.state = CallState::NeedsApproval { reason };
             }),
-            Record::Approved { call } => {
+            Record::Approved { call, .. } => {
                 self.change(call, |call| call.state = CallState::Approved);
             }
             Record::CallStarted { call, title, .. } => self.change(call, |call| {

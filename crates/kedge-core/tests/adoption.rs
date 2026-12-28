@@ -116,6 +116,7 @@ impl Recording {
                 parts,
                 details: Value::Null,
                 state: None,
+                by: None,
                 left_out: LeftOut::default(),
             }));
         }
@@ -295,6 +296,7 @@ fn go_on_with(
         delivery: Delivery::Queue,
         model,
         extra: Value::Null,
+        by: None,
     };
     let step = agent.handle(now, Input::Prompt(prompt));
     let requests = step

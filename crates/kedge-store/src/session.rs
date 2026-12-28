@@ -6,6 +6,7 @@ use kedge_core::{
     agent::{
         Action, Agent, Entry, Event, Input, Output, Record, Refusal, Setup, Step, Taken, Turn,
     },
+    id::GrantId,
     time::Timestamp,
 };
 use serde_json::Value;
@@ -71,7 +72,17 @@ impl Session {
     /// If saving fails, for example because the disk is full, the input isn't lost: call
     /// [`Session::save_again`] later. Until then, tell the sender that it didn't work.
     pub fn handle(&mut self, now: Timestamp, input: Input) -> Result<Output, StoreError> {
-        let step = self.agent.handle(now, input);
+        self.handle_for(None, now, input)
+    }
+
+    /// See [`Agent::handle_for`].
+    pub fn handle_for(
+        &mut self,
+        by: Option<GrantId>,
+        now: Timestamp,
+        input: Input,
+    ) -> Result<Output, StoreError> {
+        let step = self.agent.handle_for(by, now, input);
         self.save(step)
     }
 
@@ -118,6 +129,7 @@ impl Session {
             let mut changes = self.held_back.records.iter().filter(is_change);
             info.changed = changes.next_back().map_or(info.changed, |last| last.at);
             info.status = self.agent.status();
+            info.grants = self.agent.grants();
             // In this order: a crash in between may leave a mark without a reason, but no reason
             // without a mark.
             self.mark()?;

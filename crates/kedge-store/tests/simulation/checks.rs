@@ -11,7 +11,7 @@ use kedge_core::{
         Call, CallEnd, CallState, Delivery, Ended, Entry, Event, FailureKind, Item, MOST_REMINDERS,
         Matter, Moment, NoteReason, Prompt, Record, StretchReason, Turn, TurnEnd, TurnHead, Work,
     },
-    id::{ExecutionId, PromptId, RequestId},
+    id::{ExecutionId, GrantId, PromptId, RequestId},
     message::{AssistantMessage, AssistantPart, Message, Part, StopReason, Usage},
     model::{Asked, ModelRequest},
 };
@@ -32,6 +32,10 @@ pub struct Checks {
     pub acknowledged: HashSet<PromptId>,
     /// Questions that a client has answered with yes. Maybe the answer never arrived.
     pub approved_by_clients: HashSet<ExecutionId>,
+    /// Prompts that a client has taken back. Maybe that never arrived.
+    pub removed_by_clients: HashSet<PromptId>,
+    /// From now on, nothing starts any more that came with this right.
+    pub lost: Option<GrantId>,
     pub parallel_calls: usize,
     /// `None` if the host doesn't know its models. Then nobody can say how large a request is.
     pub after_break: Option<u64>,
@@ -46,6 +50,8 @@ pub struct Checks {
     removed: HashSet<PromptId>,
     started: HashSet<PromptId>,
     turn: Option<PromptId>,
+    /// With which right somebody has started or resumed it.
+    turn_by: Vec<GrantId>,
     calls: HashMap<ExecutionId, Planned>,
     /// Of the last reply.
     step: Vec<ExecutionId>,
@@ -120,6 +126,7 @@ pub struct Counts {
     pub consulted: usize,
     pub advised: usize,
     pub reminded: usize,
+    pub taken_back: usize,
 }
 
 #[derive(Clone)]
@@ -139,6 +146,7 @@ struct Planned {
     tool: String,
     asked: bool,
     approved: bool,
+    approved_by: Option<GrantId>,
     started: bool,
     end: Option<CallEnd>,
 }
@@ -167,6 +175,7 @@ impl Counts {
         self.consulted += more.consulted;
         self.advised += more.advised;
         self.reminded += more.reminded;
+        self.taken_back += more.taken_back;
     }
 }
 
@@ -203,6 +212,10 @@ impl Checks {
             Record::PromptRemoved { id } => {
                 assert!(self.accepted.contains_key(id) && !self.started.contains(id));
                 assert!(self.removed.insert(*id));
+                assert!(
+                    self.removed_by_clients.contains(id) || self.is_lost(self.accepted[id].by),
+                    "nobody has taken it back"
+                );
             }
             Record::TurnStarted { turn, message, .. } => {
                 assert!(self.turn.is_none(), "two turns at once");
@@ -210,17 +223,21 @@ impl Checks {
                 assert_eq!(message, &self.accepted[turn].message);
                 self.expected.push(text_of(message));
                 self.turn = Some(*turn);
+                self.turn_by = self.accepted[turn].by.into_iter().collect();
+                assert!(!self.has_lost_turn(), "a lost device goes on");
                 self.reminders = 0;
                 self.is_ending = false;
                 self.counts.prompts += 1;
             }
-            Record::TurnResumed { turn } => {
+            Record::TurnResumed { turn, by } => {
                 assert!(self.turn.is_none() && self.started.contains(turn));
                 self.turn = Some(*turn);
+                self.turn_by = by.iter().copied().collect();
             }
             Record::TurnEnded { turn, end } => {
                 assert_eq!(self.turn.take(), Some(*turn));
                 self.all_calls_have_ended();
+                assert!(*end == TurnEnd::Stopped || !self.has_lost_turn());
                 match end {
                     TurnEnd::Stopped => self.counts.stopped += 1,
                     TurnEnd::Failed(_) => self.counts.failed_turns += 1,
@@ -293,6 +310,7 @@ impl Checks {
                         tool: call.name.clone(),
                         asked: false,
                         approved: false,
+                        approved_by: None,
                         started: false,
                         end: None,
                     };
@@ -310,11 +328,12 @@ impl Checks {
                 assert!(!call.asked && !call.started);
                 call.asked = true;
             }
-            Record::Approved { call } => {
+            Record::Approved { call, by } => {
                 assert!(self.approved_by_clients.contains(call), "nobody said yes");
                 let call = self.open_call(*call);
                 assert!(call.asked && !call.started);
                 call.approved = true;
+                call.approved_by = *by;
                 self.counts.approvals += 1;
             }
             Record::CallStarted { call, .. } => {
@@ -322,6 +341,9 @@ impl Checks {
                 assert!(!call.started, "started twice");
                 assert!(call.approved || !call.asked, "started without approval");
                 call.started = true;
+                let by = call.approved_by;
+                assert!(!self.is_lost(by), "a lost device has approved it");
+                assert!(!self.has_lost_turn(), "the agent works for a lost device");
             }
             Record::CallEnded(ended) => {
                 let call = self.open_call(ended.call);
@@ -336,6 +358,7 @@ impl Checks {
                     self.tool_states.insert(tool, state.clone());
                 }
                 self.running.remove(&ended.call);
+                self.turn_by.extend(ended.by);
                 self.counts.lost_calls += usize::from(ended.end == CallEnd::Unknown);
                 assert!(!ended.parts.is_empty());
                 // What a model refuses may go out, together with its answer.
@@ -362,6 +385,15 @@ impl Checks {
             Record::Asked { .. } => assert!(self.turn.is_some()),
             Record::PromptsOrdered { .. } | Record::StopWanted { .. } => {}
         }
+    }
+
+    fn is_lost(&self, by: Option<GrantId>) -> bool {
+        by.is_some() && by == self.lost
+    }
+
+    /// Whether the agent does what a lost device wants.
+    fn has_lost_turn(&self) -> bool {
+        self.lost.is_some_and(|lost| self.turn_by.contains(&lost))
     }
 
     fn has_answered(&mut self, request: RequestId, reply: &AssistantMessage) {
@@ -434,6 +466,7 @@ impl Checks {
     /// `tokens` is how large it is.
     pub fn request(&mut self, id: RequestId, request: &ModelRequest, now: Time, tokens: u64) {
         assert!(self.turn.is_some(), "a request without a turn");
+        assert!(!self.has_lost_turn(), "the agent works for a lost device");
         self.all_calls_have_ended();
         accepted_by_server(request);
         let lines = lines_of(request);
