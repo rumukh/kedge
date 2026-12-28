@@ -354,7 +354,7 @@ mod tests {
         assert_eq!(ask(&away, &place), None);
         place.trusted = false;
         let reason = ask(&away, &place).unwrap();
-        let expected = "This folder isn't trusted. This is on another computer (kedge.invalid)";
+        let expected = "This folder isn't trusted. This is on another computer (`kedge.invalid`)";
         assert!(reason.starts_with(expected), "{reason}");
         assert_eq!(ask(&json!({ "path": "a.txt" }), &place), None);
 

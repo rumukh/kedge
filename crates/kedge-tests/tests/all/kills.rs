@@ -448,7 +448,8 @@ async fn nothing_is_lost_and_nothing_runs_twice() {
         assert!(created.unwrap().status.success());
     }
 
-    let device = pair::introduce(&world.rig, &world.line, &world.laptop, Rights::Full).await;
+    let device =
+        pair::introduce(&world.rig, &world.line.address, &world.laptop, Rights::Full).await;
     let remote = options(Target::There(Way {
         folder: world.laptop.place.folder.clone(),
         device,

@@ -59,8 +59,15 @@ pub async fn show_code(link: &mut Link, view_only: bool, json: bool) -> Result<u
         rights,
     };
     let mut code: PairingCode = link.request(PAIR, params).await?;
-    if link.there().is_none() {
-        put_first(&mut code.addresses, env::var("SSH_CONNECTION").ok());
+    let works = match link.there() {
+        None => env::var("SSH_CONNECTION").ok().and_then(ours_of_ssh),
+        Some(name) => {
+            let device = known()?.find(name).ok();
+            device.and_then(|it| Some(it.addresses.first()?.host.clone()))
+        }
+    };
+    if let Some(works) = works {
+        put_first(&mut code.addresses, &works);
     }
     if json {
         print_json(&code);
@@ -88,14 +95,16 @@ pub async fn show_code(link: &mut Link, view_only: bool, json: bool) -> Result<u
     }
 }
 
-/// Whoever works over SSH has just found the address that works.
-fn put_first(addresses: &mut [String], ssh: Option<String>) {
-    let ssh = ssh.unwrap_or_default();
-    // Their address and port, and ours.
-    let ours = ssh.split_whitespace().nth(2).unwrap_or_default();
+/// SSH says their address and port, and then ours.
+fn ours_of_ssh(connection: String) -> Option<String> {
+    connection.split_whitespace().nth(2).map(str::to_owned)
+}
+
+/// Whoever works from another device has just found the address that works.
+fn put_first(addresses: &mut [String], works: &str) {
     let is_it = |address: &String| {
         let address = address.parse::<Address>();
-        address.is_ok_and(|address| address.host == ours)
+        address.is_ok_and(|address| address.host == works)
     };
     if let Some(at) = addresses.iter().position(is_it) {
         addresses[..=at].rotate_right(1);
@@ -252,16 +261,21 @@ pub async fn list(link: &mut Link, json: bool) -> Result<()> {
             link.program()
         ));
     }
+    let names = there.iter().map(|it| &it.device.name);
+    let width = widest(names.chain(state.devices.iter().map(|it| &it.name)));
     if !there.is_empty() {
         line("From here, `kedge --on DEVICE` works with the sessions on:");
-        there.iter().for_each(|it| line(&describe_there(it)));
+        there.iter().for_each(|it| line(&describe_there(it, width)));
     }
     if !state.devices.is_empty() {
         let here = link
             .there()
             .map_or("here".into(), |name| format!("on {name}"));
         line(&format!("These can work with the sessions {here}:"));
-        state.devices.iter().for_each(|it| line(&describe(it)));
+        state
+            .devices
+            .iter()
+            .for_each(|it| line(&describe(it, width)));
     }
     if let Some(pairing) = state.pairing.filter(|it| it.used_by.is_none()) {
         let rights = match pairing.rights {
@@ -311,7 +325,7 @@ async fn look_for(way: Way) -> Result<Box<Welcome>> {
     }
 }
 
-fn describe_there(there: &There) -> String {
+fn describe_there(there: &There, width: usize) -> String {
     let device = &there.device;
     let (rights, state) = match &there.welcome {
         Ok(welcome) => {
@@ -329,10 +343,10 @@ fn describe_there(there: &There) -> String {
             (device.rights, format!("{seen}{problem}"))
         }
     };
-    row(&device.name, rights, &state)
+    row(&device.name, width, rights, &state)
 }
 
-fn describe(device: &PairedDevice) -> String {
+fn describe(device: &PairedDevice, width: usize) -> String {
     let state = match (&device.connected_since, &device.last_seen) {
         (Some(since), _) => format!("connected since {}", at(since)),
         (None, Some(seen)) => format!("last seen {}", ago(seen)),
@@ -347,15 +361,21 @@ fn describe(device: &PairedDevice) -> String {
         ago(&device.paired_at),
         by.unwrap_or_default()
     );
-    row(&device.name, device.rights, &state)
+    row(&device.name, width, device.rights, &state)
 }
 
-fn row(name: &str, rights: Rights, state: &str) -> String {
+/// How much space the names in a list need.
+fn widest<'a>(names: impl Iterator<Item = &'a String>) -> usize {
+    let longest = names.map(|name| name.chars().count()).max();
+    longest.unwrap_or_default().clamp(16, 40)
+}
+
+fn row(name: &str, width: usize, rights: Rights, state: &str) -> String {
     let rights = match rights {
         Rights::Full => "full control",
         Rights::ViewOnly => "only watches",
     };
-    format!("  {name:<16}  {rights}  {state}")
+    format!("  {name:<width$}  {rights}  {state}")
 }
 
 // Changes.
@@ -459,7 +479,11 @@ async fn explain_loss(link: &mut Link, lost: &PairedDevice) {
     };
     if !state.devices.is_empty() {
         note("These still get in. Lock out those that aren't yours:");
-        state.devices.iter().for_each(|it| note(&describe(it)));
+        let width = widest(state.devices.iter().map(|it| &it.name));
+        state
+            .devices
+            .iter()
+            .for_each(|it| note(&describe(it, width)));
     }
     note(&format!(
         "If somebody else has used {}, there's more to do: {LOST_DEVICE}",
@@ -537,18 +561,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_address_that_ssh_uses_comes_first() {
-        let sorted = |ssh: Option<&str>| {
+    fn the_address_that_works_comes_first() {
+        let sorted = |works: &str| {
             let mut addresses = ["10.0.0.5:7400", "100.64.0.9:7400", "server:7400"].map(Into::into);
-            put_first(&mut addresses, ssh.map(str::to_owned));
+            put_first(&mut addresses, works);
             addresses.map(|it| it.split(':').next().unwrap_or_default().to_owned())
         };
-        let usual = ["10.0.0.5", "100.64.0.9", "server"];
-        assert_eq!(sorted(None), usual);
-        assert_eq!(sorted(Some("100.64.0.2 50000 203.0.113.1 22")), usual);
-        assert_eq!(
-            sorted(Some("100.64.0.2 50000 100.64.0.9 22")),
-            ["100.64.0.9", "10.0.0.5", "server"]
-        );
+        assert_eq!(sorted("203.0.113.1"), ["10.0.0.5", "100.64.0.9", "server"]);
+        assert_eq!(sorted("server"), ["server", "10.0.0.5", "100.64.0.9"]);
+        let ours = ours_of_ssh("100.64.0.2 50000 100.64.0.9 22".into()).unwrap();
+        assert_eq!(sorted(&ours), ["100.64.0.9", "10.0.0.5", "server"]);
+        assert_eq!(ours_of_ssh(String::new()), None);
     }
 }

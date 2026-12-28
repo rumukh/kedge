@@ -8,6 +8,7 @@ use std::{
     sync::{
         Arc,
         atomic::{AtomicU32, Ordering},
+        mpsc::channel,
     },
     time::{Duration, Instant},
 };
@@ -23,6 +24,7 @@ use kedge_link::{
     extensions::{self, EXTENSIONS, Panel},
     files,
     remote::{
+        address::Address,
         key::DeviceKey,
         known::Known,
         pairing::{self, own_name},
@@ -117,6 +119,46 @@ async fn two_commands_pair_two_devices() {
     fine(&mut server.kedge(&["devices", "revoke", &name]));
     let locked_out = run(&mut laptop.kedge(&["--on", "server", "list"]));
     assert_eq!(locked_out.code, 1, "{locked_out:?}");
+}
+
+/// A command ends as soon as it has printed everything. The next one still has to know where the
+/// server is now.
+#[tokio::test(flavor = "multi_thread")]
+async fn even_a_short_command_remembers_new_addresses() {
+    let pair = Pair::new().await;
+    let known = || {
+        let known = Known::new(&pair.laptop.place.folder).get(&pair.way.device);
+        known.unwrap().unwrap().addresses
+    };
+    let (old, new) = (pair.line.address.clone(), Address::new("server.example", 1));
+    assert_eq!(known(), std::slice::from_ref(&old));
+    let mut settings = pair::settings_of(&pair.server);
+    settings["network_announce"] = json!([new, old]);
+    pair.server.kill_host();
+    pair.server.set(&settings);
+    pair.server.start_host();
+    // Another program is changing the list until this command has printed something. So it can't
+    // save anything before that.
+    let list = Known::new(&pair.laptop.place.folder);
+    let (tell, is_busy) = channel();
+    let (end_it, may_end) = channel::<()>();
+    let other = std::thread::spawn(move || {
+        list.change(|_| {
+            tell.send(()).unwrap();
+            let _ = may_end.recv();
+        })
+    });
+    is_busy.recv().unwrap();
+    let mut command = start(&mut pair.kedge(&["devices"]));
+    let mut out = BufReader::new(command.stdout.take().unwrap()).lines();
+    assert!(out.next().unwrap().unwrap().starts_with("These can work"));
+    sleep(Duration::from_millis(200)).await;
+    drop(end_it);
+    other.join().unwrap().unwrap();
+    out.for_each(drop);
+    assert!(command.wait().unwrap().success());
+    // The one that has worked stays the first one.
+    assert_eq!(known(), [old, new]);
 }
 
 /// Whoever knows how to use `kedge` also knows how to use it for another device.
@@ -453,7 +495,7 @@ async fn a_lost_device_is_out_at_once() {
     let mut lost = pair.client().await;
     // Its owner has another one.
     let phone = Rig::new();
-    let id = pair::introduce(&pair.server, &pair.line, &phone, Rights::Full).await;
+    let id = pair::introduce(&pair.server, &pair.line.address, &phone, Rights::Full).await;
     assert_eq!(id, pair.way.device);
     let talk = lost.new_session(&pair.server).await;
     let slowly = Step {
@@ -648,7 +690,7 @@ async fn nobody_hears_that_theyre_out_if_they_arent() {
     let pair = Pair::new().await;
     let laptop = pair.laptop_id();
     // The host waits for this one, so it's always there to say no to the other one.
-    pair::introduce(&pair.server, &pair.line, &Rig::new(), Rights::Full).await;
+    pair::introduce(&pair.server, &pair.line.address, &Rig::new(), Rights::Full).await;
     for round in 0..5 {
         let revoking = start(&mut pair.kedge(&["devices", "revoke", laptop.as_str()]));
         sleep(Duration::from_millis(70 * round)).await;
@@ -660,7 +702,7 @@ async fn nobody_hears_that_theyre_out_if_they_arent() {
         println!("round {round}: {}, out: {is_out}", done.code);
         assert_eq!(done.code == 0, is_out, "{done:?}");
         if is_out {
-            pair::introduce(&pair.server, &pair.line, &pair.laptop, Rights::Full).await;
+            pair::introduce(&pair.server, &pair.line.address, &pair.laptop, Rights::Full).await;
         }
     }
 }
@@ -699,11 +741,8 @@ async fn the_guests_of_a_lost_device_are_named() {
 #[tokio::test(flavor = "multi_thread")]
 async fn strangers_and_web_pages_get_nothing() {
     let pair = Pair::new().await;
-    let port = {
-        let settings = std::fs::read_to_string(pair.server.place.folder.join("settings.json"));
-        let settings: Value = serde_json::from_str(&settings.unwrap()).unwrap();
-        u16::try_from(settings["network_port"].as_u64().unwrap()).unwrap()
-    };
+    let port = pair::settings_of(&pair.server)["network_port"].as_u64();
+    let port = u16::try_from(port.unwrap()).unwrap();
     // What a browser would send for a page that somebody has made for this. The number that it
     // makes up is 16 zeros here, in Base64: a real one looks like a secret to the scan in the CI.
     let number = format!("{}==", "A".repeat(22));

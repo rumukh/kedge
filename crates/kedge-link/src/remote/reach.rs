@@ -176,7 +176,7 @@ async fn search(way: Way, mut tell: impl FnMut(String)) -> Stream {
                 Ok(stream) => {
                     let known = Known::new(&way.folder);
                     // The next time, it's the first one. If that can't be saved, it's only slower.
-                    spawn_blocking(move || known.update(&way.device, Some(&address), None));
+                    known.later(move |known| known.update(&way.device, Some(&address), None));
                     return stream;
                 }
                 Err(miss) => {

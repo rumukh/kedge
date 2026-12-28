@@ -31,8 +31,11 @@ use crate::{
     trust::{CurrentSettings, UNTRUSTED},
 };
 
+mod meaning;
 mod output;
+mod own_programs;
 use output::Output;
+pub use own_programs::OwnPrograms;
 
 #[cfg_attr(windows, path = "shell/powershell.rs")]
 #[cfg_attr(unix, path = "shell/bash.rs")]
@@ -52,6 +55,7 @@ const LONGEST_STOP: Duration = Duration::from_secs(20);
 pub struct Shell {
     spec: ToolSpec,
     interpreter: Arc<Interpreter>,
+    own_programs: OwnPrograms,
     own_settings: Arc<CurrentSettings>,
 }
 
@@ -94,6 +98,9 @@ impl From<io::Error> for Trouble {
 
 struct Ran {
     end: End,
+    /// Whether the exit code is about something that the shell itself couldn't do, such as finding a
+    /// program. Bash isn't that exact.
+    is_from_shell: bool,
     survivors: bool,
     /// `None` if the command didn't get to report them.
     changes: Option<Changes>,
@@ -111,11 +118,19 @@ struct Snapshot {
 
 impl Shell {
     /// Uses PowerShell on Windows and bash everywhere else.
-    pub fn new(own_settings: Arc<CurrentSettings>) -> Result<Self, String> {
-        Ok(Self::with(Interpreter::find(variables())?, own_settings))
+    pub fn new(
+        own_programs: OwnPrograms,
+        own_settings: Arc<CurrentSettings>,
+    ) -> Result<Self, String> {
+        let interpreter = Interpreter::find(variables(&own_programs))?;
+        Ok(Self::with(interpreter, own_programs, own_settings))
     }
 
-    fn with(interpreter: Interpreter, own_settings: Arc<CurrentSettings>) -> Self {
+    fn with(
+        interpreter: Interpreter,
+        own_programs: OwnPrograms,
+        own_settings: Arc<CurrentSettings>,
+    ) -> Self {
         process::no_error_dialogs();
         let description = format!(
             "Runs a command in {} and returns its output, including errors, and its exit code. \
@@ -146,6 +161,7 @@ impl Shell {
                 }),
             },
             interpreter: Arc::new(interpreter),
+            own_programs,
             own_settings,
         }
     }
@@ -160,11 +176,13 @@ impl Shell {
         }
         let mut variables = self.interpreter.variables().clone();
         variables.change(&call.state.variables);
+        let scratch = paths::scratch(&place.scratch);
         why_ask(
             &call.command,
             &Situation {
                 language: LANGUAGE,
                 project: &paths::real(&place.folder).unwrap_or_else(|_| place.folder.clone()),
+                scratch: scratch.as_deref(),
                 folder: call.folder(),
                 variable: &|name| variables.get(name)?.to_str().map(Into::into),
                 own_settings: &self.own_settings.get(),
@@ -180,8 +198,9 @@ impl Shell {
 }
 
 /// Those that commands start with.
-pub fn variables() -> Variables {
+pub fn variables(own_programs: &OwnPrograms) -> Variables {
     let mut variables = Variables::own();
+    own_programs.add_to(&mut variables);
     // Git would wait for a password that nobody can type.
     if variables.get("GIT_TERMINAL_PROMPT").is_none() {
         variables.set("GIT_TERMINAL_PROMPT", "0");
@@ -222,15 +241,17 @@ impl Tool for Shell {
         // If nobody waits for the result any more, the command has to end as well.
         let _guard = FireOnDrop(Arc::clone(&stop));
         let (sender, mut result) = oneshot::channel();
-        let interpreter = Arc::clone(&self.interpreter);
         let started = {
+            let interpreter = Arc::clone(&self.interpreter);
+            let own_programs = self.own_programs.clone();
             let stop = Arc::clone(&stop);
             let file = output::file(&context.scratch, context.execution);
             let show = Arc::clone(&context.live_output);
             // A thread of its own can wait for the process, its output and its time limit all at
             // once, and it keeps the time limit even if everything else is busy.
             thread::Builder::new().name("shell".into()).spawn(move || {
-                let _ = sender.send(call.run(&interpreter, &stop, Output::new(file, &*show)));
+                let output = Output::new(file, &*show);
+                let _ = sender.send(call.run(&interpreter, &own_programs, &stop, output));
             })
         };
         if let Err(problem) = started {
@@ -297,15 +318,23 @@ impl Call {
         self.state.folder.as_ref().unwrap_or(&self.session_folder)
     }
 
-    fn run(self, interpreter: &Interpreter, stop: &Stop, mut output: Output) -> ToolOutcome {
+    fn run(
+        self,
+        interpreter: &Interpreter,
+        own_programs: &OwnPrograms,
+        stop: &Stop,
+        mut output: Output,
+    ) -> ToolOutcome {
         let mut notes = String::new();
         let folder = self.folder();
+        let mut variables = self.state.variables.clone();
+        own_programs.add_to_changes(&mut variables);
         let begun = Instant::now();
         let ran = interpreter.run(
             &Command {
                 text: &self.command,
                 folder,
-                variables: &self.state.variables,
+                variables: &variables,
             },
             self.limit,
             stop,
@@ -349,7 +378,8 @@ impl Call {
         };
 
         let mut state = self.state.clone();
-        let changed = ran.changes.is_some_and(|changes| {
+        let changed = ran.changes.is_some_and(|mut changes| {
+            own_programs.remove_from_changes(&mut changes.variables);
             let moved = changes.folder != folder;
             if moved {
                 let _ = writeln!(notes, "Folder: {}", changes.folder.display());
@@ -373,11 +403,20 @@ impl Call {
             state.variables.extend(changes.variables);
             state != self.state
         });
+        let meaning = match ran.end {
+            End::Exited(1) if !ran.is_from_shell => {
+                meaning::of_one(&self.command, LANGUAGE, &collected.text)
+            }
+            _ => None,
+        };
         let _ = match ran.end {
             End::Exited(code) if code < -0xffff => {
                 write!(notes, "Exit code: {code} (0x{:08X})", code.cast_unsigned())
             }
-            End::Exited(code) => write!(notes, "Exit code: {code}"),
+            End::Exited(code) => match meaning {
+                Some(meaning) => write!(notes, "Exit code: {code} ({meaning})"),
+                None => write!(notes, "Exit code: {code}"),
+            },
             End::TimedOut => {
                 let limit = self.limit.as_secs_f64();
                 write!(
@@ -396,7 +435,7 @@ impl Call {
         });
         ToolOutcome {
             parts: vec![Part::Text(with_line_end(collected.text) + &notes)],
-            is_error: ran.end != End::Exited(0),
+            is_error: ran.end != End::Exited(0) && meaning.is_none(),
             details: json!({
                 "ended": match ran.end {
                     End::Exited(_) => "exited",
@@ -407,6 +446,8 @@ impl Call {
                     End::Exited(code) => Some(code),
                     _ => None,
                 },
+                // Only there if it isn't 0 and still no failure, such as `nothing found`.
+                "exit_code_means": meaning,
                 "seconds": seconds,
                 "folder": state.folder.as_ref().unwrap_or(&self.session_folder).to_string_lossy(),
                 "full_output": collected.file.as_ref().map(|file| file.to_string_lossy()),
@@ -420,6 +461,7 @@ impl Ran {
     fn unchanged(finished: Finished) -> Self {
         Self {
             end: finished.end,
+            is_from_shell: false,
             survivors: finished.survivors,
             changes: None,
         }

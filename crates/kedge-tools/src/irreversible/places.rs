@@ -126,7 +126,8 @@ impl<'a> Places<'a> {
         if cfg!(windows) && !path.starts_with('/') {
             path = path.replace('/', "\\");
         }
-        Err(format!("`{program}` {does} {path}{place}."))
+        let (program, path) = (trust::quote(program), trust::quote(&path));
+        Err(format!("{program} {does} {path}{place}."))
     }
 
     /// Whether a file may be changed or replaced without asking.
@@ -162,14 +163,18 @@ impl<'a> Places<'a> {
             return Ok(None);
         }
         let project = self.situation.project;
-        if path.starts_with(project) {
+        // An agent may do there what it wants, too. Otherwise it would have to ask before it can clean
+        // up after itself.
+        let scratch = self.situation.scratch;
+        let is_scratch = scratch.is_some_and(|scratch| path.starts_with(scratch));
+        if is_scratch || path.starts_with(project) {
             if harm != Harm::Deletes || extent == Extent::Something {
                 return Ok(None);
             }
             if own.are_in(path) {
                 return Err(trust::OWN.into());
             }
-            return Ok(if path == project {
+            return Ok(if project.starts_with(path) {
                 Some(", which is the whole project")
             } else if path == project.join(".git") {
                 Some(", and with it the project's history")

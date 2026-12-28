@@ -283,6 +283,16 @@ impl Sessions {
         }
     }
 
+    /// The user has seen it. The host gets to know that, too, but its answer takes a moment.
+    pub fn mark_read(&mut self, session: &str) -> Option<Moment> {
+        let status = self.get(session)?.status | SessionStatus::IsRead.bits();
+        let changes = PartialSessionSummary {
+            status: Some(status),
+            ..PartialSessionSummary::default()
+        };
+        self.change(session, changes)
+    }
+
     /// Archived sessions only count if something is going on in them.
     pub fn counts(&self) -> Counts {
         let mut counts = Counts::default();
@@ -557,10 +567,10 @@ mod tests {
         assert_eq!(sessions.change(b, change(IDLE, 14)), Some(Moment::Done));
         assert_eq!(order(&sessions), "a b");
         assert_eq!(sessions.get(b).unwrap().state, State::New);
-        assert_eq!(
-            sessions.change(b, change(IDLE | READ, 14)),
-            Some(Moment::Over)
-        );
+        // The user looks at it, and a moment later the host has heard of that.
+        assert_eq!(sessions.mark_read(b), Some(Moment::Over));
+        assert_eq!(sessions.get(b).unwrap().state, State::Quiet);
+        assert_eq!(sessions.change(b, change(IDLE | READ, 14)), None);
         // Neither does a new connection.
         sessions.replace(vec![
             summary("a", WORKS, 14, "p"),

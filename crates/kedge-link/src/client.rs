@@ -612,7 +612,10 @@ impl Driver {
                 },
             };
             match self.serve(&mut current).await {
-                Served::Done => return current.outgoing.finish().await,
+                Served::Done => {
+                    self.note_seen();
+                    return current.outgoing.finish().await;
+                }
                 Served::Lost => {}
                 Served::Better(better) => connection = Some(better),
             }
@@ -682,16 +685,17 @@ impl Driver {
             return;
         }
         self.is_lost = true;
-        let since = self.last_word.1;
-        self.tell(Event::Lost { since });
+        self.tell(Event::Lost {
+            since: self.last_word.1,
+        });
+        self.note_seen();
+    }
+
+    /// Later, the user may want to know when the other device was there for the last time.
+    fn note_seen(&self) {
         if let Target::There(way) = &self.options.to {
-            let way = way.clone();
-            spawn_blocking(move || {
-                let noted = Known::new(&way.folder).note_seen(&way.device, since);
-                if let Err(error) = noted {
-                    tracing::warn!(%error, "couldn't change the list of devices");
-                }
-            });
+            let (device, at) = (way.device.clone(), self.last_word.1);
+            Known::new(&way.folder).later(move |known| known.note_seen(&device, at));
         }
     }
 
@@ -1263,13 +1267,10 @@ impl Driver {
     /// What another device says about itself helps to find it when something has changed.
     fn remember(&self, host: Welcome) {
         if let (Target::There(way), Some(device)) = (&self.options.to, host.device) {
-            let way = way.clone();
-            spawn_blocking(move || {
+            let id = way.device.clone();
+            Known::new(&way.folder).later(move |known| {
                 let news = (host.rights, &device.addresses[..]);
-                let known = Known::new(&way.folder);
-                if let Err(error) = known.update(&way.device, None, Some(news)) {
-                    tracing::warn!(%error, "couldn't change the list of devices");
-                }
+                known.update(&id, None, Some(news))
             });
         }
     }

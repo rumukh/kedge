@@ -228,6 +228,7 @@ impl Interpreter {
                 _ => None,
             };
             return Ok(Ran {
+                is_from_shell: reports.is_from_shell,
                 changes,
                 ..Ran::unchanged(finished)
             });
@@ -387,6 +388,8 @@ struct Reports {
     no_folder: bool,
     /// Only there if PowerShell has nothing left to do.
     exit_code: Option<i32>,
+    /// Whether that's about PowerShell itself, and not about a program.
+    is_from_shell: bool,
     after: Option<Snapshot>,
 }
 
@@ -400,7 +403,9 @@ impl Reports {
         reports.started = strings.get(4) == Some(&"started");
         reports.no_folder = strings.get(4) == Some(&"folder");
         if let Some([code, after @ ..]) = strings.get(5..9) {
-            reports.exit_code = code.parse().ok();
+            let own = code.strip_suffix('!');
+            reports.is_from_shell = own.is_some();
+            reports.exit_code = own.unwrap_or(code).parse().ok();
             reports.after = snapshot(after);
         }
         reports

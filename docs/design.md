@@ -76,6 +76,7 @@ A native agent harness that can extend itself while it runs, including its own U
 | `kedge-highlight` | Colours code, line by line. For the transcript and the prompt editor |
 | `kedge-transcript` | Everything that shows a conversation in the desktop app |
 | `kedge-tests` | Tests of the whole with real processes, a scripted model and harmless tools |
+| `kedge-package` | Puts together what Kedge ships, such as ripgrep and the licences of everything in it. It isn't shipped itself |
 
 The supervisor gets a crate of its own later.
 
@@ -150,10 +151,12 @@ Each stretch begins with a system prompt: how to work, where the agent is, the i
 - `shell` runs each command in a new process: PowerShell on Windows, bash everywhere else. The folder and the environment variables carry over to the next command. The model gets a limited part of the output, and a file gets all of it.
 - When a command ends or is stopped, so is everything it started, even if Kedge itself is killed. Windows uses Job Objects for this, and Linux a small guardian process. Windows needs a moment to close the files of a process that has ended, so the next command waits for that. Out of reach is what other services start on request, such as scheduled tasks, containers and WSL. On macOS, a process that leaves the group of its command gets away, too.
 - Programs from the Microsoft Store leave a Job Object, and PowerShell and Python often come from there. Kedge looks for them every second and when a command ends, recognises them by their parents, and puts them into jobs of their own. One that was started less than two seconds before Kedge itself is killed may stay. To see whether Windows is done with starting one, and whether a process that has lost its parent is one of them, Kedge reads a little of that process's memory. Virus scanners watch for that. Defender with everything switched on didn't mind in half a day of test runs, and it finds nothing in the programs. Other scanners weren't tested. If one forbids it, the two seconds become ten, and a program whose parent was gone within a second may stay, too.
+- **`rg` works everywhere.** Models try it before anything else, but Windows has nothing like it. So Kedge brings ripgrep along, in the folder `tools` next to its programs. That comes last in `PATH`, so a user's own one is used first. Sessions don't remember the folder, because the next version of Kedge has another one.
+- **Nothing found isn't a failure.** `rg`, `grep`, `git grep` and `findstr` end with 1 then, and `diff` does if there are differences. The result says so, for the model and the user. This only goes for a single command, and only if there can't be another reason. In PowerShell, what a search finds may still be cut or sorted, as in `rg x | Select-Object -First 20`. Everything else that doesn't end with 0 has failed.
 - PowerShell takes about half a second to start, and several seconds on a busy PC. So two of them are kept ready while an agent works, and they go ahead of other programs until their command runs. Each still runs only one command.
 - Kedge also loads `AGENTS.md`, user instructions and skills. Skill contents are read only when needed.
 
-**Irreversible commands.** In a trusted folder everything runs without asking, except for what can't be undone: force-pushes, deletes outside the project, publishing and deploying, deleting things on servers, and changes to Kedge's own permissions or to the user's instructions and skills. The check takes a command apart like its shell would, and follows it with its folder and variables through pipes, loops, functions and nested shells, also on other computers. If a script is too long for that, it leads to a question. What only running the command would tell doesn't lead to a question. Neither do temporary folders, nor replacing a file outside the project that's less than a day old, because that's mostly the agent's own work. `edit` and `write` follow the same rule: outside the project, they only ask before they change a file that's older. Of 25,647 commands that agents had really run, 1.4% would have led to a question.
+**Irreversible commands.** In a trusted folder everything runs without asking, except for what can't be undone: force-pushes, deletes outside the project, publishing and deploying, deleting things on servers, and changes to Kedge's own permissions or to the user's instructions and skills. The check takes a command apart like its shell would, and follows it with its folder and variables through pipes, loops, functions and nested shells, also on other computers. If a script is too long for that, it leads to a question. What only running the command would tell doesn't lead to a question. Neither do temporary folders, nor the scratch folder of the session, which counts like the project, nor replacing a file outside the project that's less than a day old, because that's mostly the agent's own work. `edit` and `write` follow the same rule: outside the project, they only ask before they change a file that's older. Of 25,647 commands that agents had really run, 1.4% would have led to a question. In a question, everything that comes from the command is between backticks, so the name of a file can't go on like something that Kedge says.
 
 In other folders, everything except reading needs approval.
 
@@ -422,6 +425,21 @@ The user works with the sessions on another device as if they were here: in the 
 - **Silence is noticed.** With each request, and after two seconds without a word, the client asks for a sign of life. If there's none after a second, or if the computer has slept, it looks for another connection, but it keeps the old one until the new one works.
 - **Slow isn't dead.** A line that always answers late gets more time, and an outage doesn't count for that. A long message holds up everything behind it, so whoever gets one says now and then that it's still coming. Each byte is a sign of life.
 - **A slow device holds nobody up.** It has a queue of its own, like every client.
+
+**How long it takes,** measured with real packets between two network namespaces of Linux and with debug builds, on a PC that other programs kept 100% busy. See `kedge-tests/tests/all/network.rs`. 20 times each:
+
+| | Median | 95% | Longest |
+|---|---|---|---|
+| The server's cable was out for 1 to 10 s: from then on until the controls work | 0.25 s | 0.83 s | 0.99 s |
+| The same with the laptop's Wi-Fi | 0.15 s | 0.33 s | 0.45 s |
+| The host was killed: from the start of the next one until the controls work | 0.34 s | 0.99 s | 1.01 s |
+| The laptop suddenly has another address | 1.02 s | 1.03 s | 1.07 s |
+| A prompt and its answer if 5% of all packets get lost | 0.32 s | 0.53 s | 0.78 s |
+| The same with 15%, and some of the others damaged | 0.82 s | 2.21 s | 2.88 s |
+
+If the laptop sleeps for 5 to 100 seconds, the first request after that takes 0.02 to 0.22 s, even if the network has forgotten the connection. Here, sleeping means that its process is stopped. While a long chat needs two minutes for a line with 64 kbit/s, a client on the server itself gets its answers after 2 ms, 2.5 ms at p95.
+
+Without a network in between, on a Windows PC and with release builds, connecting takes 15 ms, 23 ms at p95. A prompt is on its way to the model after 3 ms, 7 ms at p95. When a host starts again, it takes 0.55 s until its first answer is there, 0.83 s at p95. See `kedge-tests/tests/all/speed.rs`.
 
 What an attacker in the same network can still do: see that two devices talk to each other, when and how much. Cut the connection. Keep strangers' places at the door busy, so that a new device has to wait. Whoever holds an unlocked device with full control can do everything on the other one, until somebody revokes it. The keys are files that only the user can read.
 
