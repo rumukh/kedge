@@ -63,6 +63,9 @@ pub mod program {
     pub const DESKTOP: &str = "kedge-desktop";
     pub const HOST: &str = "kedge-host";
     pub const SUPERVISOR: &str = "kedge-supervisor";
+    /// These two are for extensions.
+    pub const ENGINE: &str = "kedge-engine";
+    pub const BUILDER: &str = "kedge-builder";
 
     /// No version can do without these. A server has no window, for example.
     pub const NEEDED: [&str; 3] = [CLI, HOST, SUPERVISOR];
@@ -439,7 +442,8 @@ pub(crate) fn copy(from: &Path, to: &Path) -> io::Result<String> {
     Ok(hash)
 }
 
-pub(crate) fn hash(path: &Path) -> io::Result<String> {
+/// The SHA-256 of a file, as it's in a [`Manifest`].
+pub fn hash(path: &Path) -> io::Result<String> {
     hash_all(&mut retry(|| File::open(path))?, &mut io::sink())
 }
 

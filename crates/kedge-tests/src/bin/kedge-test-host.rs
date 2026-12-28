@@ -1,10 +1,19 @@
 //! A host with a scripted model and harmless tools. Everything else is the real one.
 
-use std::{fs, process::ExitCode, sync::Arc, time::Duration};
+use std::{
+    fs,
+    process::{self, ExitCode},
+    sync::Arc,
+    thread,
+    time::Duration,
+};
 
 use kedge_host::{Parts, Programs};
 use kedge_instructions::UserFolders;
-use kedge_tests::{COPILOT, FakeAccount, LINGER, PATIENCE, hosts, script::ScriptedModel, tools};
+use kedge_link::place::Place;
+use kedge_tests::{
+    COPILOT, FakeAccount, Flavour, LINGER, PATIENCE, hosts, script::ScriptedModel, tools,
+};
 use kedge_tools::Tools;
 
 /// In milliseconds, from the environment.
@@ -13,9 +22,35 @@ fn duration(name: &str) -> Option<Duration> {
     Some(Duration::from_millis(millis.parse().expect("a number")))
 }
 
+fn check(_: &Place) -> Result<(), String> {
+    match Flavour::own() {
+        Flavour::FailsItsCheck => Err("This version doesn't like this computer.".into()),
+        _ => Ok(()),
+    }
+}
+
+/// Does what's wrong with this version, except for what others have to do.
+fn misbehave(flavour: Flavour) {
+    match flavour {
+        Flavour::CrashesAtTheStart => process::abort(),
+        Flavour::HangsAtTheStart => thread::sleep(Duration::MAX),
+        Flavour::CrashesLater => {
+            thread::spawn(|| {
+                thread::sleep(Duration::from_secs(1));
+                process::abort()
+            });
+        }
+        Flavour::Good | Flavour::FailsItsCheck | Flavour::CantTalkToModels => {}
+    }
+}
+
 fn main() -> ExitCode {
-    kedge_host::main_with(|place, _| {
+    kedge_host::main_with_check(check, |place, _| {
         hosts::write_down(&place.folder).map_err(|error| error.to_string())?;
+        let flavour = Flavour::own();
+        misbehave(flavour);
+        let mut models = ScriptedModel::new(place.folder.join("requests.jsonl"));
+        models.is_misunderstood = flavour == Flavour::CantTalkToModels;
         let program = std::env::current_exe().map_err(|error| error.to_string())?;
         let probe =
             program.with_file_name(format!("kedge-test-probe{}", std::env::consts::EXE_SUFFIX));
@@ -32,7 +67,7 @@ fn main() -> ExitCode {
                 builder: find("KEDGE_BUILDER", "kedge-builder"),
             },
             access: Tools::new(Vec::new())?.access(),
-            models: Arc::new(ScriptedModel::new(place.folder.join("requests.jsonl"))),
+            models: Arc::new(models),
             account: Arc::new(FakeAccount::default()),
             first_use: "Making up some models.",
             tools: tools::all(place.folder.join("ledger.txt"), probe),

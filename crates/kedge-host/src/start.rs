@@ -18,7 +18,7 @@ use kedge_link::{
 use kedge_store::{Store, StoreError};
 use kedge_supervisor::{
     link::{self, Link},
-    message::{self, CANT_RUN_HERE, NEW, Order, Phase, ToHost},
+    message::{self, CANT_RUN_HERE, INSTANCE, NEW, Order, Phase, ToHost},
     run::own_folder,
 };
 use tokio::{
@@ -117,6 +117,7 @@ pub fn main_with_check(
             return ExitCode::from(2);
         }
     }
+    let instance = link::instance();
     mark_children();
     // So that the host stays when the terminal of whoever has started it goes. It fails if that
     // has already happened.
@@ -144,7 +145,6 @@ pub fn main_with_check(
     if let Err(error) = &log {
         eprintln!("Can't write a log: {error}");
     }
-    let instance = link::instance();
     let ran = || {
         let supervised = instance.map(|instance| Supervised::start(&place, instance));
         let supervised = supervised
@@ -510,11 +510,15 @@ async fn wanted_by_system() {
     }
 }
 
-/// Everything that the host starts gets this from it, and so do the commands of agents.
+/// Everything that the host starts gets the mark from it, and so do the commands of agents. If one of
+/// them starts another host, for example for a test, our supervisor has nothing to do with that one.
 #[allow(unsafe_code)]
 fn mark_children() {
     // SAFETY: Nobody reads the environment at the same time, because there's no other thread yet.
-    unsafe { std::env::set_var(AGENT_MARK, "1") };
+    unsafe {
+        std::env::set_var(AGENT_MARK, "1");
+        std::env::remove_var(INSTANCE);
+    }
 }
 
 /// Agents run builds that keep the whole computer busy. People still want an answer at once. The

@@ -17,7 +17,7 @@ use ahp_types::{
     },
 };
 use kedge_link::{
-    AGENT_MARK,
+    AGENT_MARK, SESSION_MARK,
     client::Event,
     extension::{
         self, CONTEXT_TIER, DEFAULT_CONTEXT, HOST, ImportClient, ImportExtra, ImportReport,
@@ -47,6 +47,12 @@ pub fn only_for_users() -> Result<()> {
         Some(_) => Err("An agent can't do this. The user has to.".into()),
         None => Ok(()),
     }
+}
+
+/// The session of the agent that has started this program, if it was one.
+pub fn own_session() -> Option<String> {
+    let id = env::var(SESSION_MARK).ok().filter(|id| !id.is_empty())?;
+    Some(Talk::new(&format!("ahp-session:/{id}")).session)
 }
 
 // Sessions.

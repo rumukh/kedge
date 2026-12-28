@@ -25,3 +25,4 @@ mod service;
 mod sessions;
 mod speed;
 mod terminal;
+mod versions;

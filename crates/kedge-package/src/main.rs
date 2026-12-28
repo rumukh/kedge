@@ -7,7 +7,8 @@ use std::{
 };
 
 use clap::{Parser, Subcommand};
-use kedge_package::{fill_tools, licences_of_ripgrep, this_computer};
+use kedge_package::{Build, FOR_THIS_COMPUTER, fill_tools, licences_of_ripgrep, this_computer};
+use serde_json::json;
 
 /// Puts together what Kedge ships.
 #[derive(Parser)]
@@ -32,6 +33,16 @@ enum Step {
     },
     /// Write `ripgrep-licences.txt` in this crate anew, after a change of its version.
     RipgrepLicences,
+    /// Build everything that belongs to a version of Kedge on this computer, for `kedge handover`.
+    /// The last line says where each file is, as JSON.
+    Version {
+        /// Also build the desktop app.
+        #[arg(long)]
+        desktop: bool,
+        /// The profile of Cargo.
+        #[arg(long, default_value = FOR_THIS_COMPUTER)]
+        profile: String,
+    },
 }
 
 fn main() -> ExitCode {
@@ -60,6 +71,15 @@ fn run(step: Step) -> Result<String, String> {
             };
             fill_tools(target, &folder)?;
             Ok(format!("{} has everything.", folder.display()))
+        }
+        Step::Version { desktop, profile } => {
+            let build = Build {
+                target: None,
+                profile: &profile,
+                has_desktop: desktop,
+                is_locked: false,
+            };
+            Ok(json!({ "files": build.run()? }).to_string())
         }
         Step::RipgrepLicences => {
             let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("ripgrep-licences.txt");

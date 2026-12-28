@@ -600,6 +600,7 @@ fn everything_ends_when_the_user_wants_that() {
     rig.settle(&version);
 }
 
+#[cfg(unix)]
 #[test]
 fn a_service_takes_over_from_whoever_is_there() {
     let rig = Rig::new();

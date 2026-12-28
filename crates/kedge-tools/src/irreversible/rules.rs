@@ -384,10 +384,28 @@ const GROUPS: &[Group] = &[
         )],
     },
     Group {
+        // Changing to another version isn't here. It can be undone, and Kedge does that by itself if
+        // the version has trouble.
         does: "stops what all agents are doing",
         is_remote: false,
         is_guess: false,
-        rules: &[("kedge", "stop-host | service remove")],
+        rules: &[
+            ("kedge", "stop-host | service remove | handover --now"),
+            (
+                "kedge",
+                "versions interrupt | version interrupt | versions back --now | version back --now \
+                 | versions undo --now | version undo --now",
+            ),
+        ],
+    },
+    Group {
+        does: "decides for you how a new version of Kedge goes on",
+        is_remote: false,
+        is_guess: false,
+        rules: &[(
+            "kedge",
+            "versions wait | version wait | versions cancel | version cancel",
+        )],
     },
     Group {
         does: "sends mail",

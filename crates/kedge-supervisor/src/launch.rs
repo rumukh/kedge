@@ -15,18 +15,24 @@ use std::{
     time::{Duration, Instant},
 };
 
-use kedge_link::place::Place;
+use kedge_link::{SESSION_MARK, place::Place};
 
 use crate::{
     by_hand,
     files::{replace_program, with_suffix},
     platform,
-    state::{self, Version},
+    state::{self, Stage, Version},
     version::{LAUNCHERS, Manifest, Versions, program},
 };
 
 /// Tells a launcher to end at once with 0, and nothing else.
 pub const CHECK: &str = "--check-launcher";
+
+/// Set for an app whose launcher watches it. On its standard output, it says [`WINDOW_IS_THERE`] or
+/// [`PROBLEM`] with the reason.
+pub const LAUNCHED: &str = "KEDGE_LAUNCHED";
+pub const WINDOW_IS_THERE: &str = "the window is there";
+pub const PROBLEM: &str = "problem: ";
 
 /// How long one may take for that. A virus scanner may want to look at it first.
 const LONGEST_CHECK: Duration = Duration::from_secs(30);
@@ -64,12 +70,25 @@ impl Launcher {
         }
     }
 
-    /// The program in all versions that have it, the best one first.
+    /// The folder in which this one starts Kedge. That's its own, unless `KEDGE_FOLDER` says
+    /// something else.
+    pub fn place(&self) -> io::Result<Place> {
+        match env::var_os("KEDGE_FOLDER").is_some_and(|it| !it.is_empty()) {
+            true => Place::from_env(),
+            false => Place::new(&self.folder),
+        }
+    }
+
+    /// The program in all versions that have it, the best one first. If a new version is already at
+    /// work and only on probation, that's the one.
     pub fn programs(&self) -> Vec<PathBuf> {
         let versions = Versions::of(&self.folder);
         let state = state::read(&versions.state()).ok().flatten();
         let state = state.unwrap_or_default();
-        let known = state.current.into_iter().chain(state.before);
+        let change = state.change.into_iter();
+        let new = change.filter(|change| change.stage == Stage::Probation);
+        let known = new.map(|change| change.request.to);
+        let known = known.chain(state.current).chain(state.before);
         let others = versions.all().into_iter();
         let others = others.map(|other| Version::named(other.name));
         let mut programs = Vec::new();
@@ -94,14 +113,11 @@ pub fn main() -> ExitCode {
         Err(problem) => return fail(&problem),
     };
     if launcher.program == program::CLI
+        // The host has to know if an agent does this, and only the real program can tell it.
+        && env::var_os(SESSION_MARK).is_none()
         && let Some(wish) = by_hand::Wish::read(&arguments)
     {
-        // Without `KEDGE_FOLDER`, it's about the folder that this is in.
-        let place = match env::var_os("KEDGE_FOLDER").is_some_and(|it| !it.is_empty()) {
-            true => Place::from_env(),
-            false => Place::new(&launcher.folder),
-        };
-        return match place {
+        return match launcher.place() {
             Ok(place) => by_hand::main(&place, &wish),
             Err(error) => fail(&error.to_string()),
         };

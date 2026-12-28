@@ -1,10 +1,7 @@
 //! What an agent can do: run commands, and read and change files. What extensions add has a tool of
 //! its own, see `kedge-extensions`.
 
-use std::{
-    path::{Path, PathBuf},
-    sync::Arc,
-};
+use std::{path::PathBuf, sync::Arc};
 
 use kedge_core::{
     message::Part,
@@ -51,17 +48,14 @@ impl Tools {
     ///
     /// Fails if there's no shell.
     pub fn new(own_settings: Vec<PathBuf>) -> Result<Self, String> {
-        Self::with_programs(own_settings, None)
+        Self::with_programs(own_settings, &[])
     }
 
-    /// The same, but commands also find the programs in a folder. It comes last in `PATH`, so they're
-    /// only for computers that don't have them. If the folder isn't there, everything else works.
-    pub fn with_programs(
-        own_settings: Vec<PathBuf>,
-        folder: Option<&Path>,
-    ) -> Result<Self, String> {
+    /// The same, but commands also find the programs in these folders. They come last in `PATH`, so
+    /// they're only for computers that don't have them. If one isn't there, everything else works.
+    pub fn with_programs(own_settings: Vec<PathBuf>, folders: &[PathBuf]) -> Result<Self, String> {
         let own_settings = Arc::new(CurrentSettings::new(own_settings));
-        let own_programs = OwnPrograms::new(folder);
+        let own_programs = OwnPrograms::new(folders);
         let shell = Shell::new(own_programs.clone(), own_settings.clone())?;
         let shell = Arc::new(shell);
         let all: [Arc<dyn Tool>; 4] = [
@@ -97,6 +91,12 @@ impl Tools {
         self.shell.name()
     }
 
+    /// Finds out whether commands work here at all, with one that changes nothing. The error is for
+    /// the user. Blocks.
+    pub fn try_out(&self) -> Result<(), String> {
+        self.shell.try_out()
+    }
+
     /// Always the same ones in the same order.
     pub fn all(&self) -> &Arc<[Arc<dyn Tool>]> {
         &self.all
@@ -108,6 +108,9 @@ impl Tools {
         self.shell.warm_up();
     }
 }
+
+/// The ID of the session whose agent runs this command. The same in `kedge-link`.
+pub const SESSION_MARK: &str = "KEDGE_SESSION";
 
 /// What a call would do, and why the user has to approve it. Each of them is one line.
 fn call_check(title: &str, read_only: bool, needs_approval: Option<&str>) -> CallCheck {

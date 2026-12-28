@@ -664,7 +664,7 @@ mod tests {
         let own = it.folder.path().join("own");
         crate::testing::write_program(&own, "kedge-own", "echo own");
         assert!(!it.access.has_program("kedge-own"));
-        it.access = Access::new(Arc::default(), &OwnPrograms::new(Some(&own)));
+        it.access = Access::new(Arc::default(), &OwnPrograms::new([&own]));
         assert!(it.access.has_program("kedge-own"));
         let ended = it.run("kedge-own", &[], "").await.unwrap();
         assert_eq!(ended.output.trim(), "own");

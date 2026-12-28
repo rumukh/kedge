@@ -1325,6 +1325,11 @@ fn deciding_for_the_user() {
         kedge rm old older                                      ## deletes sessions
         kedge stop-host                                         ## stops what all agents are doing
         kedge service remove                                    ## stops what all agents are doing
+        kedge handover --now --note "a clock"                   ## stops what all agents are doing
+        kedge versions interrupt                                ## `kedge versions interrupt` stops
+        kedge versions back 0.1.0 --now                         ## stops what all agents are doing
+        kedge version cancel                                    ## `kedge version cancel` decides for you
+        kedge --on server versions wait                         ## decides for you how a new version
         kedge pair                                              ## `kedge pair` changes which other devices can use the agents.
         kedge pair --view-only                                  ## changes which other devices
         kedge pair 192.168.1.20 K7QF-3M9T-XW2B-8HNC             ## changes which other devices
@@ -1357,6 +1362,8 @@ fn deciding_for_the_user() {
         kedge devices; kedge --on server list; kedge --on pair status; kedge --on server devices --json
         kedge extension; kedge extensions; kedge extension show news; kedge extension diff news
         kedge extension back news; kedge extension off news; kedge extension panel news.main
+        kedge handover; kedge handover ~/code/kedge --note "Fix the clock, now"; kedge handover --help
+        kedge versions; kedge versions back; kedge version undo 0.1.0; kedge --json versions
     "#;
     for language in [Language::Bash, Language::PowerShell] {
         must_ask(language, commands);

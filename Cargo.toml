@@ -12,6 +12,11 @@ license = "MIT OR Apache-2.0"
 repository = "https://github.com/rumukh/kedge"
 publish = false
 
+# How `kedge handover` builds a version from this code: with these arguments for Cargo. The last line
+# of the output says where each file is.
+[workspace.metadata.kedge]
+build = ["run", "--quiet", "--package", "kedge-package", "--", "version"]
+
 [workspace.lints.rust]
 unsafe_code = "deny"
 
@@ -83,6 +88,14 @@ url = "2"
 uuid = { version = "1", features = ["serde", "v7"] }
 vt100 = "0.18"
 windows-sys = "0.101"
+
+# For versions that `kedge handover` builds. They're for every day, but after a change, they have to
+# be there again in a minute or two.
+[profile.handover]
+inherits = "release"
+debug = "line-tables-only"
+incremental = true
+codegen-units = 256
 
 # It runs on every line of code that's shown, so debug builds would feel slow without this.
 [profile.dev.package.kedge-highlight]

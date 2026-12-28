@@ -22,7 +22,12 @@ use kedge_tools::Tools;
 use crate::{Account, LINGER, PATIENCE, Parts, Programs, SignedIn, User, start};
 
 pub fn main() -> ExitCode {
-    start::main_with(parts)
+    start::main_with_check(check, parts)
+}
+
+/// Whatever else is broken, an agent can repair it if it can run commands and change files.
+fn check(_: &Place) -> Result<(), String> {
+    Tools::with_programs(Vec::new(), &own_programs())?.try_out()
 }
 
 fn parts(place: &Place, store: &Store) -> Result<Parts, String> {
@@ -34,12 +39,7 @@ fn parts(place: &Place, store: &Store) -> Result<Parts, String> {
     let own = own_files(&place.folder);
     let protected = move |files: Vec<PathBuf>| own.iter().cloned().chain(files).collect();
     let user_folders = UserFolders::of_current_user(place.folder.clone());
-    // Next to this program, like those for extensions.
-    let own_programs = env::current_exe().map(|here| here.with_file_name("tools"));
-    let tools = Tools::with_programs(
-        protected(user_folders.files()),
-        own_programs.ok().as_deref(),
-    )?;
+    let tools = Tools::with_programs(protected(user_folders.files()), &own_programs())?;
     let tools = Arc::new(tools);
     Ok(Parts {
         programs: programs(),
@@ -66,6 +66,7 @@ fn parts(place: &Place, store: &Store) -> Result<Parts, String> {
 fn own_files(folder: &Path) -> Vec<PathBuf> {
     // A database keeps what's new in files next to it, and others are written to a new file first.
     let names = [
+        "bin",
         "blobs",
         "branches",
         "copilot",
@@ -87,10 +88,18 @@ fn own_files(folder: &Path) -> Vec<PathBuf> {
         "service.lock",
         "sessions",
         "settings.json",
+        "versions",
         "websocket-key",
     ];
     let names = names.into_iter().chain(SECRET_FILES);
     names.map(|name| folder.join(name)).collect()
+}
+
+/// The folders of programs for agents: `rg`, and `kedge` in the same version as this host.
+fn own_programs() -> Vec<PathBuf> {
+    let own = env::current_exe().ok();
+    let own = own.as_deref().and_then(Path::parent);
+    own.map_or_else(Vec::new, |own| vec![own.join("tools"), own.to_owned()])
 }
 
 /// The two programs for extensions are next to this one.

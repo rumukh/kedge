@@ -23,6 +23,9 @@ name = "kedge-test-probe"
 [[bin]]
 name = "kedge-test-real-host"
 
+[[bin]]
+name = "kedge-test-supervisor"
+
 # Stands in for the Copilot runtime. The models have their own tests with it.
 [[bin]]
 name = "kedge-test-runtime"
@@ -42,6 +45,7 @@ kedge-extensions.workspace = true
 kedge-host.workspace = true
 kedge-instructions.workspace = true
 kedge-link.workspace = true
+kedge-supervisor.workspace = true
 kedge-tools.workspace = true
 serde.workspace = true
 serde_json.workspace = true

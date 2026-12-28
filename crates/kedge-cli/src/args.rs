@@ -59,7 +59,10 @@ impl Arguments {
                 ..
             })
         );
-        let is_only_here = matches!(arguments.command, Some(Command::Service { .. }));
+        let is_only_here = matches!(
+            arguments.command,
+            Some(Command::Service { .. } | Command::Handover(_))
+        );
         let problem = if arguments.on.is_some() && is_only_here {
             "Run this on the other device itself."
         } else if arguments.json && needs_person {
@@ -313,11 +316,67 @@ pub enum Command {
     /// `{ "import_in_background": false }` into `settings.json` in Kedge's folder. Then all sessions
     /// are still in the list, but only those that you open are copied.
     Import,
+    /// Change Kedge itself: build the version whose code is in a folder, and go on in it. No restart
+    /// is needed, and every conversation goes on.
+    ///
+    /// First, it finds out whether the new version works. Then all agents finish what they're doing,
+    /// and go on in the new version. If that one has trouble in the first minutes, the last one
+    /// comes back by itself. `kedge versions back` does the same later.
+    ///
+    /// If an agent runs this, it only starts the change. The agent hears how it went when it goes on.
+    Handover(Handover),
+    /// List the versions of Kedge on this computer, or go back to an earlier one.
+    #[command(visible_alias = "version")]
+    Versions {
+        #[command(subcommand)]
+        change: Option<VersionsChange>,
+    },
     /// Show how the host is doing.
     Status,
     /// End the host. Commands that are running are stopped, and the agents go on when it starts
     /// again.
     StopHost,
+}
+
+#[derive(Clone, Debug, clap::Args)]
+pub struct Handover {
+    /// Where the code of Kedge is. The current folder if you leave it out.
+    pub folder: Option<PathBuf>,
+    /// What's new, in a few words. The user sees it. Without it, it's the title of the last commit.
+    #[arg(short, long, value_name = "TEXT")]
+    pub note: Option<String>,
+    /// Stop commands that are running, instead of waiting for them.
+    #[arg(long)]
+    pub now: bool,
+    /// Also if the code doesn't have everything that's in the version that runs.
+    #[arg(long)]
+    pub anyway: bool,
+    /// Build the desktop app, too. That's only necessary if the version that runs doesn't have it.
+    #[arg(long)]
+    pub desktop: bool,
+    /// Return as soon as the change is on its way.
+    #[arg(long)]
+    pub no_wait: bool,
+}
+
+#[derive(Clone, Debug, Subcommand)]
+pub enum VersionsChange {
+    /// Go back to an earlier version. That also works if Kedge doesn't start any more.
+    #[command(visible_alias = "undo")]
+    Back {
+        /// The name of the version. The last one if you leave it out.
+        #[arg(value_name = "VERSION")]
+        name: Option<String>,
+        /// Stop commands that are running, instead of waiting for them.
+        #[arg(long)]
+        now: bool,
+    },
+    /// A new version waits for commands that are running. Give them the time they need.
+    Wait,
+    /// Stop these commands. Their agents hear that, and go on in the new version.
+    Interrupt,
+    /// Keep the version that runs now.
+    Cancel,
 }
 
 /// Where a session was started.

@@ -9,7 +9,8 @@ pub mod script;
 pub mod tools;
 
 use std::{
-    env,
+    env, fs, io,
+    path::Path,
     sync::atomic::{AtomicBool, Ordering},
     time::Duration,
 };
@@ -31,6 +32,51 @@ pub const LINGER: &str = "KEDGE_TEST_LINGER";
 
 /// How many milliseconds commands get before Kedge changes to another version.
 pub const PATIENCE: &str = "KEDGE_TEST_PATIENCE";
+
+/// A file next to a host that says what's wrong with its version, see [`Flavour`].
+pub const FLAVOUR: &str = "flavour.txt";
+
+/// What a version of Kedge is like.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Flavour {
+    Good,
+    /// It finds out by itself that it doesn't work.
+    FailsItsCheck,
+    /// It opens the sessions and crashes.
+    CrashesAtTheStart,
+    /// It never gets that far.
+    HangsAtTheStart,
+    /// It works for a moment, and then it crashes again and again.
+    CrashesLater,
+    /// No model understands it.
+    CantTalkToModels,
+}
+
+const FLAVOURS: [(Flavour, &str); 6] = [
+    (Flavour::Good, "good"),
+    (Flavour::FailsItsCheck, "fails its check"),
+    (Flavour::CrashesAtTheStart, "crashes at the start"),
+    (Flavour::HangsAtTheStart, "hangs at the start"),
+    (Flavour::CrashesLater, "crashes later"),
+    (Flavour::CantTalkToModels, "can't talk to models"),
+];
+
+impl Flavour {
+    pub fn write(self, folder: &Path) -> io::Result<()> {
+        let mut all = FLAVOURS.iter();
+        let (_, words) = all.find(|(flavour, _)| *flavour == self).unwrap();
+        fs::write(folder.join(FLAVOUR), words)
+    }
+
+    /// The one of this program.
+    pub fn own() -> Self {
+        let own = env::current_exe().map(|own| own.with_file_name(FLAVOUR));
+        let words = own.and_then(fs::read_to_string).unwrap_or_default();
+        let mut all = FLAVOURS.iter();
+        let own = all.find(|(_, it)| *it == words);
+        own.map_or(Self::Good, |(flavour, _)| *flavour)
+    }
+}
 
 /// With this variable, there are no models before somebody has signed in.
 pub const SIGN_IN_FIRST: &str = "KEDGE_TEST_SIGN_IN_FIRST";

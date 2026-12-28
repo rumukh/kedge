@@ -30,6 +30,7 @@ use crate::{
     link::{Link, Result, Talk, is_quotable, is_word},
     screen::{self, Page, Script, Silent, has_user, print},
     transcript::{Input, Progress, Question, Screen, question, show_turn},
+    versions::{describe_end, describe_running},
     work::{self, Answer, End, Prompt},
 };
 
@@ -312,6 +313,8 @@ pub async fn run(link: &mut Link, command: Command, json: bool) -> Result<u8> {
         Command::Open { .. }
         | Command::Pair { .. }
         | Command::Service { .. }
+        | Command::Handover(_)
+        | Command::Versions { .. }
         | Command::StopHost => {}
     }
     Ok(DONE)
@@ -1049,6 +1052,18 @@ async fn status(link: &mut Link, json: bool) -> Result<()> {
         host.identity.version,
         host.identity.process
     ));
+    describe_running(host.running.as_ref())
+        .iter()
+        .for_each(|it| line(it));
+    if let Some(change) = &host.change {
+        line(&format!(
+            "It's about to change to the version {}.",
+            change.to
+        ));
+    }
+    if let Some(end) = host.last_change.as_ref().and_then(describe_end) {
+        line(&end);
+    }
     if link.welcome().rights == Rights::ViewOnly {
         line("From here, you can only watch.");
     }

@@ -384,7 +384,9 @@ impl World {
             return;
         };
         // Whatever isn't on the disk can be forgotten.
-        let state = supervisor.machine.saved().unwrap();
+        let Some(state) = supervisor.machine.saved() else {
+            return;
+        };
         let has_heard = |id: Uuid| self.heard.iter().any(|outcome| outcome.id == id);
         self.asks.retain(|request| !has_heard(request.id));
         let is_there = |version: &Version| {

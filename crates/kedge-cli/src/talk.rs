@@ -17,6 +17,7 @@ use kedge_link::{
     devices::Rights,
     extensions::{Changed, Confirmation, Event as InPanel, ExtensionChange, ExtensionsState},
     place::Place,
+    versions::Decision,
 };
 use rustyline::{ColorMode, Config, Editor, error::ReadlineError, history::DefaultHistory};
 use tokio::sync::{
@@ -31,6 +32,7 @@ use crate::{
     once::{self, DONE, NEEDS_APPROVAL, NO_KEYRING, TOO_SOON, describe_answer, read_answer},
     screen::{self, Above, Console},
     transcript::{self, Progress, Screen, question, show_turn},
+    versions,
     work::{self, End, Prompt},
 };
 
@@ -62,6 +64,8 @@ Write a prompt and press Enter. If the agent is working, it gets the prompt at i
   /back NAME [VERSION] go back to an older version of an extension
   /trust, /untrust     let the agent work in this folder without asking, or not
   /sign-in, /sign-out  your GitHub Copilot account
+  /version        show which version of Kedge runs. If a new one waits for commands, you can say
+                  /version wait, /version interrupt or /version cancel
   /wait           wait until the agent is done, for scripts
   /quit           leave. The agent goes on without you.
 
@@ -110,6 +114,8 @@ struct Chatting {
     others: HashMap<String, u32>,
     /// The extensions that the user has heard of.
     extensions: ExtensionsState,
+    /// The same for versions of Kedge.
+    versions: versions::Heard,
     /// What the user has to say yes to first.
     unsure: Option<(Unsure, Confirmation)>,
     /// Something didn't work. For scripts.
@@ -170,6 +176,7 @@ pub async fn run(mut link: Link, talk: Talk) -> Result<u8> {
         false => (read_pipe(), None),
     };
     let mut chatting = Chatting {
+        versions: versions::Heard::now(link.host()),
         link,
         talk: talk.clone(),
         progress: Progress::default(),
@@ -344,6 +351,9 @@ impl Chatting {
         for line in extensions::news(&self.extensions, event, &self.talk) {
             self.note(&line);
         }
+        for line in self.versions.news(self.link.host()) {
+            self.note(&line);
+        }
         if let Some(all) = &self.link.mirror().extensions {
             self.extensions.clone_from(all);
         }
@@ -441,6 +451,21 @@ impl Chatting {
                 self.note_all(lines.iter().map(String::as_str));
             }
             "stop" => work::stop(link, talk).await?,
+            "version" | "versions" => {
+                let decision = match rest {
+                    "wait" => Decision::Wait,
+                    "interrupt" => Decision::Interrupt,
+                    "cancel" => Decision::CallOff,
+                    _ => {
+                        let running = link.host().running.as_ref();
+                        let lines = versions::describe_running(running);
+                        self.note_all(lines.iter().map(String::as_str));
+                        return Ok(Flow::GoOn);
+                    }
+                };
+                let done = versions::decide(link, decision).await?;
+                self.console.note(&done);
+            }
             "resume" => drop(work::resume(link, talk).await?),
             "waiting" | "queue" => {
                 let waiting = work::describe_waiting(link.chat(talk)?);

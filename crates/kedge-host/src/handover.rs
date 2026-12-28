@@ -51,9 +51,6 @@ use crate::{
     settings::Memory,
 };
 
-/// How long the question about commands stays open before the other agents go on.
-const LONGEST_QUESTION: Duration = Duration::from_secs(60);
-
 /// How long commands get at most, if nobody answers. It doubles each time.
 const LONGEST_PATIENCE: Duration = Duration::from_secs(30 * 60);
 
@@ -101,7 +98,8 @@ pub struct Handover {
     link: Option<Link>,
     versions: Versions,
     own: Version,
-    /// How long commands may go on before the user is asked about them.
+    /// How long commands may go on before the user is asked about them. If there's no answer for as
+    /// long again, the other agents go on.
     patience: Duration,
     inner: Mutex<Inner>,
     /// Counts how often the agents were told to look whether they may go on. Zero while nobody
@@ -700,7 +698,7 @@ async fn come_to_rest(host: &Arc<Host>, patience: Duration) -> HashSet<Execution
         });
         let commands: Vec<_> = commands.collect();
         let asks = is_late && !commands.is_empty() && !handover.has_decision();
-        let gives_up = asks && start.elapsed() > patience + LONGEST_QUESTION;
+        let gives_up = asks && start.elapsed() > patience + handover.patience;
         handover.show(host, Some(Waiting { commands, asks }));
         if !handover.is_pausing() || gives_up {
             let calls = business.iter().flat_map(|it| &it.calls);

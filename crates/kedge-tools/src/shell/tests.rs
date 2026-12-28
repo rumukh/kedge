@@ -306,7 +306,7 @@ async fn own_programs_come_last() {
         true => format!("$env:PATH = '{};' + $env:PATH", place.display()),
         false => format!("export PATH=\"{}:$PATH\"", place.display()),
     };
-    for shell in shells_with(&OwnPrograms::new(Some(&own))) {
+    for shell in shells_with(&OwnPrograms::new([&own])) {
         let mut session = Session::new();
         let outcome = run(&mut session, &shell, "kedge-program").await;
         assert_eq!(text(&outcome), "own\nExit code: 0");
@@ -414,6 +414,23 @@ async fn folder_and_variables_carry_over() {
             state["variables"].as_object().unwrap().len(),
             if cfg!(windows) { 2 } else { 3 }
         );
+    }
+}
+
+#[tokio::test]
+async fn a_command_knows_its_session_and_nothing_can_change_that() {
+    let _turn = turn().await;
+    for shell in shells() {
+        let mut session = Session::new();
+        let id = session.place(&shell).session.to_string();
+        for _ in 0..2 {
+            let command = on(
+                "$env:KEDGE_SESSION; $env:KEDGE_SESSION = 'x'",
+                "echo $KEDGE_SESSION; export KEDGE_SESSION=x",
+            );
+            let outcome = run(&mut session, &shell, command).await;
+            assert_eq!(text(&outcome), format!("{id}\nExit code: 0"));
+        }
     }
 }
 

@@ -4370,6 +4370,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "kedge-launcher"
+version = "0.0.0"
+dependencies = [
+ "embed-resource",
+ "kedge-link",
+ "kedge-supervisor",
+ "windows-sys 0.101.0",
+]
+
+[[package]]
 name = "kedge-link"
 version = "0.0.0"
 dependencies = [
@@ -4482,6 +4492,7 @@ dependencies = [
  "kedge-instructions",
  "kedge-link",
  "kedge-package",
+ "kedge-supervisor",
  "kedge-tools",
  "portable-pty",
  "raw-window-handle",
