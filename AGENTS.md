@@ -10,6 +10,7 @@ Read [docs/design.md](docs/design.md) first. [docs/gates.md](docs/gates.md) list
 - Licences and advisories: `cargo deny --target <target> check`, once for each target in `deny.toml`
 - Debugger: set `CARGO_PROFILE_DEV_DEBUG=full` to see the values of variables. Otherwise builds don't have them, because their folders would be twice as large.
 - `crates/kedge-builder` is a workspace of its own. After a change to it or to `crates/kedge-extensions/api`, run all of these there, too.
+- Use it: `kedge handover`. The Kedge that you may be running in changes to this code. Read the skill `change-kedge` before that.
 
 If `cargo` isn't found on Windows, prepend `$env:USERPROFILE\.cargo\bin` to `PATH` in the same command.
 

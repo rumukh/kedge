@@ -91,6 +91,7 @@ pub async fn run(place: &Place, wish: &Wish) -> Result<(), String> {
             true => hint("There's no version yet."),
             false => say(describe(&state, &listed).trim_end()),
         }
+        hint(&format!("The logs are in {}.", place.logs().display()));
         return Ok(());
     };
     if let Gone::Done(version) = go_back(place, to.as_deref(), *at_once).await? {
