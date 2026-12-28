@@ -4,8 +4,16 @@ use std::{fs, process::ExitCode, sync::Arc, time::Duration};
 
 use kedge_host::{Parts, Programs};
 use kedge_instructions::UserFolders;
-use kedge_tests::{COPILOT, FakeAccount, LINGER, hosts, script::ScriptedModel, tools};
+use kedge_tests::{
+    COPILOT, FakeAccount, KEEP_CONTENT, LINGER, hosts, script::ScriptedModel, tools,
+};
 use kedge_tools::Tools;
+
+/// In milliseconds.
+fn duration(variable: &str) -> Option<Duration> {
+    let ms = std::env::var(variable).ok()?;
+    Some(Duration::from_millis(ms.parse().expect("a number")))
+}
 
 fn main() -> ExitCode {
     kedge_host::main_with(|place, _| {
@@ -44,9 +52,8 @@ fn main() -> ExitCode {
                 let is_wanted = fs::remove_file(&crash).is_ok();
                 assert!(!is_wanted, "the test wants a session to crash");
             }),
-            linger: std::env::var(LINGER).map_or(kedge_host::LINGER, |ms| {
-                Duration::from_millis(ms.parse().expect("a number"))
-            }),
+            linger: duration(LINGER).unwrap_or(kedge_host::LINGER),
+            keep_content: duration(KEEP_CONTENT).unwrap_or(kedge_host::KEEP_CONTENT),
         })
     })
 }

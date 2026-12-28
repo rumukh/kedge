@@ -239,7 +239,7 @@ Extension hooks can add to a request but never rewrite what was already sent.
 - **The format only grows.** An older version skips what it doesn't know. A new kind of record must therefore never change what the model gets, what's waiting or what's running.
 - **If saving fails,** for example because the disk is full, nothing is confirmed, shown or run until it works again.
 - **A session can have branches.** Each is a conversation of its own, in a file of the same kind, and can only be read. So far, only [imported sessions](#importing-copilot-sessions) have them.
-- **Images of deleted sessions stay** for now. Each session lists the ones it needs, so a clean-up can be added later.
+- **Images go a day after the last session that had them.** Sessions share them, so the host asks every session which ones it has. If one of them can't be read, all images stay.
 
 ## Host
 

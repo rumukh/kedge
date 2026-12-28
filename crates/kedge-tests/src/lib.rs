@@ -29,6 +29,9 @@ pub const COPILOT: &str = "KEDGE_TEST_COPILOT";
 /// After how many milliseconds the host closes a session that nobody needs.
 pub const LINGER: &str = "KEDGE_TEST_LINGER";
 
+/// How many milliseconds images stay on the disk after the last session that had them.
+pub const KEEP_CONTENT: &str = "KEDGE_TEST_KEEP_CONTENT";
+
 /// A folder in which every client writes down what it does, for tests that wait for it in vain.
 pub const CLIENT_LOGS: &str = "KEDGE_TEST_CLIENT_LOGS";
 

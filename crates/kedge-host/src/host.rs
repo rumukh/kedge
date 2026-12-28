@@ -79,6 +79,8 @@ pub struct Host {
     pub sessions: Sessions,
     /// See [`Parts::linger`].
     pub linger: Duration,
+    /// See [`Parts::keep_content`].
+    pub keep_content: Duration,
     /// The clients that are connected.
     pub connections: TaskTracker,
     /// Where models, tools and other slow things run. A tool that blocks its thread mustn't keep
@@ -176,6 +178,7 @@ impl Host {
             warm_up: parts.warm_up,
             sessions: Sessions::default(),
             linger: parts.linger,
+            keep_content: parts.keep_content,
             connections: TaskTracker::new(),
             work,
             stop,
