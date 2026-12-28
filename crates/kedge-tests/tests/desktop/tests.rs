@@ -1083,6 +1083,7 @@ async fn see_settings(app: &mut Driver) {
         appearance: Appearance::Dark,
         text: TextSize::Huge,
         enter_is_new_line: true,
+        ..Settings::default()
     };
     assert_eq!(settings, expected);
     app.picture("after");

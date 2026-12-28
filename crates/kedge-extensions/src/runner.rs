@@ -14,12 +14,12 @@ use std::{
     time::{Duration, Instant},
 };
 
-use kedge_core::id::SessionId;
+use kedge_core::{id::SessionId, time::Timestamp};
 use kedge_extension_messages::{
     Answer, Confirmation, Ended, Event, Failure, FailureKind, Finish, Late, Manifest, NewPanel,
     NewState, Order, Reply, Saved, Session, Task, Thrown, Want, Wish, WishId, WorkId, parts::Part,
 };
-use kedge_store::extensions::Care;
+use kedge_store::extensions::{Care, Change, Term};
 use serde_json::value::RawValue;
 use tokio::sync::{
     Semaphore,
@@ -111,10 +111,26 @@ pub type Progress = Arc<dyn Fn(&str) + Send + Sync>;
 pub struct Version {
     pub name: Arc<str>,
     pub number: u32,
+    /// Since when it counts. If it counts once more later, that's another [`Version`].
+    pub since: Timestamp,
     pub manifest: Arc<Manifest>,
     /// Whether the extension was removed. All of its versions share this. If somebody adds another
     /// one with the same name later, that has its own.
     pub is_removed: Arc<AtomicBool>,
+}
+
+impl Version {
+    fn term(&self) -> Term {
+        Term {
+            version: self.number,
+            since: self.since,
+        }
+    }
+
+    pub fn has_panel(&self, key: &PanelKey) -> bool {
+        let mut panels = self.manifest.panels.iter();
+        *self.name == *key.extension && panels.any(|panel| panel.name == key.panel)
+    }
 }
 
 /// Something for it to do.
@@ -153,8 +169,9 @@ pub enum Command {
         late: Vec<LateState>,
         is_foreign: bool,
         care: Care,
-        /// Once that's saved.
-        done: oneshot::Sender<()>,
+        /// Once that's saved. If this version has changed the same thing, it's an error with the
+        /// name of that, and nothing was saved.
+        done: oneshot::Sender<Result<(), String>>,
     },
     /// Another one has taken over. This one still ends what it has begun.
     Retire,
@@ -478,9 +495,12 @@ impl Actor {
                 }
                 let late = all;
                 let order = Order::Merge { late, is_foreign };
-                self.order_with(&order, care).await?;
+                self.forget_stopped(care).await?;
+                let mut reply = self.ask(&order).await?;
+                let refused = reply.refused.take();
+                let not_saved = self.take_reply(reply, care).await?;
                 // Whoever waits for this may be gone.
-                let _ = done.send(());
+                let _ = done.send(refused.or(not_saved).map_or(Ok(()), Err));
                 Ok(())
             }
             Command::Retire => {
@@ -510,6 +530,17 @@ impl Actor {
         } = start;
         if cancel.is_cancelled() {
             answer_all(answers, &Err(Trouble::Stopped));
+            return Ok(());
+        }
+        // Its code couldn't know what the user has clicked on. So nothing would happen, and nobody
+        // may believe that something has.
+        if let Task::Event { panel, .. } = &task
+            && !self.shown.contains_key(&(session, panel.clone()))
+        {
+            answer_all(
+                answers,
+                &Err(Trouble::Kedge("This panel isn't open.".into())),
+            );
             return Ok(());
         }
         let id = self.next_work;
@@ -557,7 +588,7 @@ impl Actor {
             session: about,
             task: Box::new(task),
         };
-        self.order(&order).await?;
+        self.order_for(id, &order).await?;
         self.close_old_states().await
     }
 
@@ -595,7 +626,8 @@ impl Actor {
                 if let Some(work) = self.works.get_mut(&work) {
                     work.open -= 1;
                 }
-                self.order(&Order::Answer { wish, answer }).await?;
+                self.order_for(work, &Order::Answer { wish, answer })
+                    .await?;
                 self.settle(work);
                 Ok(())
             }
@@ -830,59 +862,63 @@ impl Actor {
         Ok(())
     }
 
-    async fn save(&mut self, states: Vec<NewState>, care: Care) -> Result<(), End> {
-        let mut new = Vec::new();
+    /// If another version has taken over and has changed the same thing, this returns why nothing was
+    /// saved.
+    async fn save(&mut self, states: Vec<NewState>, care: Care) -> Result<Option<String>, End> {
+        let mut late = Vec::new();
         for NewState { owner, state } in states {
             let owner = Owner::read(&owner);
             let owner = owner.ok_or_else(|| End::Kedge("It has an unknown state.".into()))?;
-            new.push((owner, String::from(Box::<str>::from(state))));
-        }
-        let new = Arc::new(new);
-        let mut late = Vec::new();
-        for (owner, json) in new.iter() {
+            let after = String::from(Box::<str>::from(state));
             let opened = Opened {
-                json: Some(json.clone()),
+                json: Some(after.clone()),
                 used: Instant::now(),
             };
             let before = self.states.insert(owner.clone(), opened);
             late.push(LateState {
-                owner: owner.clone(),
+                owner,
                 before: before.and_then(|before| before.json),
-                after: json.clone(),
+                after,
             });
         }
         // Whoever has taken over knows the states better than the disk does. But that one can fail
         // in the meantime, and then somebody else has taken over.
+        let mut is_replaced = self.is_retired;
         for _ in 0..3 {
             if self.version.is_removed.load(Ordering::Relaxed) {
                 return Err(End::Kedge("The extension was removed.".into()));
             }
-            if self.is_retired && self.owner.is_replaced(&self.version) {
-                if self.owner.merge(&self.version, late.clone(), care).await {
-                    return Ok(());
+            if is_replaced && self.owner.is_replaced(&self.version) {
+                match self.owner.merge(&self.version, late.clone(), care).await {
+                    Some(merged) => return Ok(merged.err()),
+                    None => continue,
                 }
-                continue;
             }
-            let (owner, version, new) = (self.owner.clone(), self.version.clone(), new.clone());
+            let (owner, version, late) = (self.owner.clone(), self.version.clone(), late.clone());
             let is_saved = self.owner.block(move || {
-                let names: Vec<_> = new.iter().map(|(owner, _)| owner.name()).collect();
-                let new = names.iter().zip(new.iter());
-                let new: Vec<_> = new.map(|(name, (_, json))| (&**name, &**json)).collect();
+                let names: Vec<_> = late.iter().map(|late| late.owner.name()).collect();
+                let changes = names.iter().zip(late.iter()).map(|(owner, late)| Change {
+                    owner,
+                    before: late.before.as_deref(),
+                    after: &late.after,
+                });
+                let changes: Vec<_> = changes.collect();
                 let undoable = owner.is_on_trial(&version);
-                let (name, number) = (&version.name, version.number);
+                let (name, term) = (&version.name, version.term());
                 owner
                     .store
-                    .save_states(name, number, &new, undoable, care, now())
+                    .save_states(name, term, &changes, undoable, care, now())
             });
             let is_saved = is_saved
                 .await
                 .map_err(|error| End::Kedge(format!("Its state couldn't be saved: {error}")))?;
             if is_saved {
-                return Ok(());
+                return Ok(None);
             }
-            // Another version is taking over just now.
+            // Another version is taking over just now. What this one was given before that still has
+            // to be done, so it only ends when it's told to.
             self.owner.is_settled().await;
-            self.is_retired = true;
+            is_replaced = true;
         }
         // Whoever has asked for it must not hear that all is well.
         Err(End::Kedge(format!(
@@ -896,25 +932,50 @@ impl Actor {
 
     /// Sends an order and deals with everything that follows from it.
     async fn order(&mut self, order: &Order) -> Result<(), End> {
-        self.order_with(order, Care::Quick).await
+        self.forget_stopped(Care::Quick).await?;
+        let reply = self.ask(order).await?;
+        // Only a new version has changed something here, to make an old state fit. If yet another one
+        // has taken over, that one does this for itself.
+        self.take_reply(reply, Care::Quick).await.map(drop)
     }
 
-    /// With at least this much care for the states.
-    async fn order_with(&mut self, order: &Order, care: Care) -> Result<(), End> {
-        if !self.stopped.is_empty() {
-            let works = std::mem::take(&mut self.stopped);
-            self.order_one(&Order::Forget { works }, care).await?;
+    /// The same if it lets the code of some work go on.
+    async fn order_for(&mut self, work: WorkId, order: &Order) -> Result<(), End> {
+        self.forget_stopped(Care::Quick).await?;
+        let reply = self.ask(order).await?;
+        let ended: Vec<WorkId> = reply.ended.iter().map(|ended| ended.work).collect();
+        if let Some(why) = self.take_reply(reply, Care::Quick).await? {
+            // Nobody who may have changed it hears that all is well, now or later.
+            for work in ended.into_iter().chain([work]) {
+                self.stop(work, Trouble::Kedge(why.clone()));
+            }
         }
-        self.order_one(order, care).await
+        Ok(())
     }
 
-    async fn order_one(&mut self, order: &Order, care: Care) -> Result<(), End> {
+    async fn forget_stopped(&mut self, care: Care) -> Result<(), End> {
+        if self.stopped.is_empty() {
+            return Ok(());
+        }
+        let works = std::mem::take(&mut self.stopped);
+        let reply = self.ask(&Order::Forget { works }).await?;
+        self.take_reply(reply, care).await.map(drop)
+    }
+
+    async fn ask(&mut self, order: &Order) -> Result<Reply, End> {
         let asked = self.process.ask(order, TO_ANSWER).await;
-        let reply: Reply = asked.map_err(End::Failed)?;
-        self.log(reply.log);
-        if let Some(failure) = reply.failure {
-            return Err(End::Failed(self.explain_failure(failure)));
+        let mut reply: Reply = asked.map_err(End::Failed)?;
+        self.log(std::mem::take(&mut reply.log));
+        match reply.failure {
+            Some(failure) => Err(End::Failed(self.explain_failure(failure))),
+            None => Ok(reply),
         }
+    }
+
+    /// Deals with everything in a reply, with at least this much care for the states. If they
+    /// couldn't be saved because of another version, this returns the reason, and what follows from
+    /// them doesn't happen.
+    async fn take_reply(&mut self, reply: Reply, care: Care) -> Result<Option<String>, End> {
         if !reply.states.is_empty() {
             // An agent goes on with what it's told, so that has to be true after a power cut, too.
             // It may only hear about this change later.
@@ -923,7 +984,9 @@ impl Actor {
                 true => Care::Sync,
                 false => care,
             };
-            self.save(reply.states, care).await?;
+            if let Some(why) = self.save(reply.states, care).await? {
+                return Ok(Some(why));
+            }
         }
         for panel in reply.panels {
             self.take_panel(panel)?;
@@ -944,7 +1007,7 @@ impl Actor {
                 Finish::Threw(thrown) => self.stop(work, Trouble::Threw(self.explain(thrown))),
             }
         }
-        Ok(())
+        Ok(None)
     }
 
     fn take_wish(&mut self, wish: Wish) {

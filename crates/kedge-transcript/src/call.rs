@@ -289,9 +289,16 @@ impl Call {
                     size => format!("{} so far", words::size(size as u64)),
                 }
             }
-            Status::Failed => match self.exit_code() {
-                Some(code) => format!("Exit code {code}"),
+            Status::Failed => match self.exit() {
+                Some((code, None)) => format!("Exit code {code}"),
+                Some((code, Some(meaning))) => format!("Exit code {code}: {meaning}"),
                 None => self.problem().unwrap_or_else(|| "Failed".into()),
+            },
+            // Some codes don't stand for a failure. `rg` says with one that it has found nothing.
+            Status::Done => match self.exit() {
+                Some((_, Some(meaning))) => capitalised(&meaning),
+                None | Some((0, None)) => String::new(),
+                Some((code, None)) => format!("Exit code {code}"),
             },
             Status::Cancelled => "Cancelled".into(),
             Status::Lost => "Lost, so nobody knows what it has done".into(),
@@ -304,7 +311,7 @@ impl Call {
             Status::Skipped => "Skipped".into(),
             Status::NeedsSignIn => "Needs you to sign in".into(),
             Status::Unknown => "This version of Kedge doesn't know what this means".into(),
-            Status::Asks | Status::Running(_) | Status::Done => String::new(),
+            Status::Asks | Status::Running(_) => String::new(),
         }
     }
 
@@ -336,11 +343,16 @@ impl Call {
         }
     }
 
-    fn exit_code(&self) -> Option<i64> {
+    /// The exit code of a command, and what it means if the host knows that.
+    fn exit(&self) -> Option<(i64, Option<String>)> {
         let ToolCallState::Completed(call) = &self.state else {
             return None;
         };
-        call.structured_content.as_ref()?.get("exit_code")?.as_i64()
+        let details = call.structured_content.as_ref()?;
+        let code = details.get("exit_code")?.as_i64()?;
+        let meaning = details.get("exit_code_means").and_then(Value::as_str);
+        let meaning = meaning.map(|meaning| safe::joined(meaning, LONGEST_PROBLEM));
+        Some((code, meaning.filter(|meaning| !meaning.is_empty())))
     }
 
     fn input(&self) -> Option<&ToolInput> {
@@ -578,8 +590,12 @@ impl Call {
             }
         }
         // The line of the call says it already.
-        if let Some(code) = self.exit_code()
-            && let Some(before) = text.trim_end().strip_suffix(&format!("Exit code: {code}"))
+        let last = self.exit().map(|(code, meaning)| match meaning {
+            Some(meaning) => format!("Exit code: {code} ({meaning})"),
+            None => format!("Exit code: {code}"),
+        });
+        if let Some(last) = last
+            && let Some(before) = text.trim_end().strip_suffix(&last)
             && (before.is_empty() || before.ends_with('\n'))
         {
             text.truncate(before.len());
@@ -761,6 +777,13 @@ pub(crate) fn open_file(path: &str, line: Option<u32>) -> Rich {
         Some(target) => Rich::linked(&target.describe(), target),
         None => Rich::title(&safe::code_line(path)),
     }
+}
+
+/// Starts with a capital letter, as the other notes do.
+fn capitalised(text: &str) -> String {
+    let mut chars = text.chars();
+    let first = chars.next().into_iter().flat_map(char::to_uppercase);
+    first.chain(chars).collect()
 }
 
 /// Says something about a content that isn't text.

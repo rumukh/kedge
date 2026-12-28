@@ -40,6 +40,9 @@ let current;
 let world;
 let isDrawing = false;
 
+/** What both versions have changed, so that the last order couldn't put them together. */
+let refused;
+
 let ended = [];
 let wishes = [];
 let log = [];
@@ -141,16 +144,94 @@ function open({ owner, state: saved, isForeign }) {
   states.set(owner, { value, json: json ?? stringify(value) });
 }
 
-/** Another version was still busy with something, and that has changed states in the meantime. */
+/**
+ * Another version was still busy with something, and that has changed states in the meantime. If this
+ * one has changed the same thing, nothing happens except that the reply says so: somebody was already
+ * told that it's saved.
+ */
 function merge({ late, isForeign }) {
-  for (const { owner, before, after } of late) {
-    const state = states.get(owner)?.value;
-    if (!state) continue;
-    const old = read(owner, before, isForeign);
-    for (const [key, value] of Object.entries(read(owner, after, isForeign))) {
-      if (stringify(value) !== stringify(old[key])) state[key] = value;
+  try {
+    const joined = late.map(({ owner, before, after }) => {
+      const { value } = states.get(owner);
+      const [old, fresh] = [before, after].map((saved) => read(owner, saved, isForeign));
+      return [value, join(value, old, fresh, nameOf(owner))];
+    });
+    for (const [value, fresh] of joined) become(value, fresh);
+  } catch (error) {
+    if (!(error instanceof Clash)) throw error;
+    refused = error.message;
+  }
+}
+
+class Clash extends Error {}
+
+const isSame = (one, other) => stringify(one) === stringify(other);
+const isObject = (value) => value !== null && typeof value === "object";
+const isPlain = (value) => isObject(value) && !Array.isArray(value);
+const idOf = (item) => item?.id ?? item?.key;
+
+/**
+ * Two versions have started with `before`. One has made `after` of it, and the other one `now`.
+ * Returns what has both changes, or throws if they get in each other's way.
+ */
+function join(now, before, after, path) {
+  if (isSame(before, after)) return now;
+  if (isSame(before, now)) return after;
+  const all = [now, before, after];
+  if (all.every(isPlain)) {
+    const keys = new Set(all.flatMap((it) => Object.keys(it)));
+    const pairs = [...keys].map((key) => [
+      key,
+      join(now[key], before[key], after[key], `${path}.${key}`),
+    ]);
+    return Object.fromEntries(pairs.filter(([, value]) => value !== undefined));
+  }
+  if (all.every(Array.isArray)) {
+    // It's enough if one of them has only added something at the start or at the end.
+    for (const [longer, other] of [[after, now], [now, after]]) {
+      const count = longer.length - before.length;
+      const [first, last] = [longer.slice(0, count), longer.slice(before.length)];
+      if (count <= 0) continue;
+      const isAtEnd = isSame(longer.slice(0, before.length), before);
+      if (!isAtEnd && !isSame(longer.slice(count), before)) continue;
+      const ids = new Set(other.map(idOf).filter((id) => id !== undefined));
+      if ((isAtEnd ? last : first).some((item) => ids.has(idOf(item)))) break;
+      return isAtEnd ? [...other, ...last] : [...first, ...other];
     }
   }
+  // Both have chosen the same, such as `isLoading = false`. But with numbers, both may have counted.
+  if (now === after && typeof now !== "number") return now;
+  throw new Clash(path);
+}
+
+/**
+ * Makes an object or a list look like another one. Whoever still has a part of it in a variable, such
+ * as a handler that waits for something, goes on with the right one.
+ */
+function become(old, fresh) {
+  const adopt = (known, value) => {
+    const isKnown = known !== value && isObject(known) && isObject(value);
+    return isKnown && isPlain(known) === isPlain(value) ? become(known, value) : value;
+  };
+  if (isPlain(old)) {
+    for (const key of Object.keys(old)) if (!(key in fresh)) delete old[key];
+    for (const [key, value] of Object.entries(fresh)) old[key] = adopt(old[key], value);
+    return old;
+  }
+  const nameOfItem = (item) => idOf(item) ?? stringify(item);
+  const [own, kept] = [new Set(old), new Set(fresh)];
+  const known = new Map(old.filter((it) => !kept.has(it)).map((it) => [nameOfItem(it), it]));
+  const items = fresh.map((item) => {
+    if (own.has(item)) return item;
+    const name = nameOfItem(item);
+    const before = known.get(name);
+    // No two items may be the same object.
+    known.delete(name);
+    return adopt(before, item);
+  });
+  old.length = 0;
+  for (const item of items) old.push(item);
+  return old;
 }
 
 /** The states that have changed, as pairs of an owner and JSON. */
@@ -523,8 +604,10 @@ export function finish() {
   const changed = changedStates(problems);
   for (const problem of problems) {
     write(problem);
-    // Whoever waits for it would think that it's saved.
-    for (const work of ended) work.result = { threw: describe(problem) };
+    // Whoever waits for it would think that it's saved, also if it only ends later.
+    const works = new Set(ended.map(({ work }) => work));
+    if (current !== undefined) works.add(current);
+    ended = [...works].map((work) => ({ work, result: { threw: describe(problem) } }));
   }
   const drawn = changedPanels(changed);
   if (fatal) throw fatal.error;
@@ -535,9 +618,11 @@ export function finish() {
     `"wishes":${stringify(wishes)}`,
     `"log":${stringify(log)}`,
   ];
+  if (refused !== undefined) fields.push(`"refused":${stringify(refused)}`);
   ended = [];
   wishes = [];
   log = [];
+  refused = undefined;
   return `{${fields.join(",")}}`;
 }
 

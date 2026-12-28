@@ -174,8 +174,10 @@ pub struct Inner {
 #[derive(Default)]
 struct State {
     entries: BTreeMap<String, Entry>,
-    panels: HashMap<PanelKey, Watched>,
+    panels: Panels,
 }
+
+type Panels = HashMap<PanelKey, Watched>;
 
 struct Entry {
     version: Arc<Version>,
@@ -683,6 +685,7 @@ impl Entry {
             version: Arc::new(Version {
                 name: installed.name.as_str().into(),
                 number: installed.version,
+                since: installed.since,
                 manifest: Arc::new(read_manifest(&installed.manifest)),
                 is_removed,
             }),
@@ -984,22 +987,48 @@ impl Inner {
         make: impl FnOnce(&Arc<Version>) -> Result<Command, E>,
     ) -> Result<Arc<Version>, E> {
         let mut state = self.state();
-        let Some(entry) = state.entries.get_mut(name) else {
+        let State { entries, panels } = &mut *state;
+        let Some(entry) = entries.get_mut(name) else {
             return Err(format!("There's no extension called {name}.").into());
         };
         if let Some(why) = entry.why_off() {
             return Err(why.into());
         }
         let command = make(&entry.version)?;
-        self.runner(entry).send(command);
+        self.runner(entry, panels).send(command);
         Ok(entry.version.clone())
     }
 
-    fn runner<'a>(self: &Arc<Self>, entry: &'a mut Entry) -> &'a Runner {
+    /// The process of the version that counts. A new one first hears about all panels that somebody
+    /// sees. The next thing that comes may be a click, and without the panel, that would do nothing.
+    fn runner<'a>(self: &Arc<Self>, entry: &'a mut Entry, panels: &Panels) -> &'a Runner {
         let version = &entry.version;
-        entry
-            .runner
-            .get_or_insert_with(|| Runner::start(self, version.clone()))
+        entry.runner.get_or_insert_with(|| {
+            let runner = Runner::start(self, version.clone());
+            for (key, watched) in panels.iter().filter(|(key, _)| version.has_panel(key)) {
+                runner.send(show_command(key, watched, version));
+            }
+            runner
+        })
+    }
+
+    /// Lets the version that counts draw some of its panels.
+    fn draw<'a>(
+        self: &Arc<Self>,
+        entry: &mut Entry,
+        panels: &Panels,
+        keys: impl IntoIterator<Item = &'a PanelKey>,
+    ) {
+        let Some(runner) = &entry.runner else {
+            // It starts with all of them.
+            self.runner(entry, panels);
+            return;
+        };
+        for key in keys {
+            if let Some(watched) = panels.get(key) {
+                runner.send(show_command(key, watched, &entry.version));
+            }
+        }
     }
 
     /// Whether a runner that has nothing to do may end. From then on, nobody can send it anything,
@@ -1028,8 +1057,15 @@ impl Inner {
     }
 
     /// Gives the version that counts what an earlier one has changed at the end of its last work.
-    /// Returns whether that's saved. An agent may hear about it right after this, so it has to be.
-    pub async fn merge(self: &Arc<Self>, from: &Version, late: Vec<LateState>, care: Care) -> bool {
+    /// Returns once that's saved, because an agent may hear about it right after this. If that one
+    /// has changed the same thing, the result says so, and nothing is saved. `None` if nobody could
+    /// take it.
+    pub async fn merge(
+        self: &Arc<Self>,
+        from: &Version,
+        late: Vec<LateState>,
+        care: Care,
+    ) -> Option<Result<(), String>> {
         let (done, is_done) = oneshot::channel();
         let sent = self.send(&from.name, |version| {
             if std::ptr::eq(&raw const **version, from) {
@@ -1045,7 +1081,16 @@ impl Inner {
                 done,
             })
         });
-        sent.is_ok() && is_done.await.is_ok()
+        let version = sent.ok()?;
+        let done = is_done.await.ok()?;
+        Some(done.map_err(|what| {
+            format!(
+                "The last thing that this has changed wasn't saved. {} was started anew in the \
+                 meantime, with version {}, and that one has changed `{what}`, too. Look at what's \
+                 there now before you try it again.",
+                version.name, version.number
+            )
+        }))
     }
 
     // --- Failures
@@ -1365,7 +1410,7 @@ impl Inner {
             is_removed.store(installed.is_none(), Ordering::Relaxed);
             let mut entry = installed.map(|installed| Entry::new(installed, is_removed));
             if let (Some(before), Some(entry)) = (&mut before, &mut entry) {
-                let is_same = before.version.number == entry.version.number;
+                let is_same = before.version.since == entry.version.since;
                 if is_same && entry.is_on() {
                     entry.runner = before.runner.take();
                     if let Some(runner) = &entry.runner {
@@ -1381,8 +1426,8 @@ impl Inner {
                 .entries
                 .extend(entry.map(|entry| (name.to_owned(), entry)));
         }
-        self.show_all(name);
         self.host.changed();
+        self.show_all(name);
     }
 
     // --- Panels
@@ -1396,7 +1441,7 @@ impl Inner {
     ) -> T {
         let mut state = self.state();
         let State { entries, panels } = &mut *state;
-        let entry = entries.get_mut(&key.extension);
+        let mut entry = entries.get_mut(&key.extension);
         let watched = panels.entry(key.clone()).or_insert_with(|| Watched {
             place: place.clone(),
             clients: BTreeMap::new(),
@@ -1411,37 +1456,14 @@ impl Inner {
         let (is_new, before) = (watched.clients.is_empty(), watched.rows());
         watched.clients.insert(client, Rows::new());
         // If somebody else sees it already, there's nothing to do, unless this one needs other rows.
-        if is_new || watched.rows() != before {
-            self.draw(entry, &key, watched);
+        let is_different = is_new || watched.rows() != before;
+        if is_different
+            && watched.announce(entry.as_deref(), &key)
+            && let Some(entry) = &mut entry
+        {
+            self.draw(entry, panels, [&key]);
         }
-        with(&watched.state)
-    }
-
-    /// Lets the version that counts draw a panel. If that's impossible, the state says why.
-    /// Returns whether it's possible.
-    fn draw(
-        self: &Arc<Self>,
-        entry: Option<&mut Entry>,
-        key: &PanelKey,
-        watched: &mut Watched,
-    ) -> bool {
-        let name = &key.extension;
-        let why = match entry {
-            None => format!("There's no extension called {name} any more."),
-            Some(entry) => match (entry.why_off(), entry.panel(&key.panel)) {
-                (Some(why), _) => why,
-                (None, None) => format!("{name} doesn't have this panel any more."),
-                (None, Some(panel)) => {
-                    watched.state.title.clone_from(&panel.title);
-                    let command = show_command(key, watched, &entry.version);
-                    self.runner(entry).send(command);
-                    return true;
-                }
-            },
-        };
-        watched.state.tree = None;
-        watched.state.problem = Some(why);
-        false
+        with(&panels[&key].state)
     }
 
     fn show_rows(self: &Arc<Self>, key: &PanelKey, client: u64, rows: Rows) -> Result<(), String> {
@@ -1452,12 +1474,10 @@ impl Inner {
         let watched = watched.ok_or("This panel isn't open.")?;
         let before = watched.rows();
         watched.clients.insert(client, rows);
+        let is_different = watched.rows() != before;
         let entry = entries.get_mut(&key.extension);
-        if let Some(entry) = entry.filter(|entry| entry.is_on())
-            && watched.rows() != before
-        {
-            let command = show_command(key, watched, &entry.version);
-            self.runner(entry).send(command);
+        if let Some(entry) = entry.filter(|entry| is_different && entry.can_draw(key)) {
+            self.draw(entry, panels, [key]);
         }
         Ok(())
     }
@@ -1466,12 +1486,13 @@ impl Inner {
         let mut state = self.state();
         let State { entries, panels } = &mut *state;
         let is_here = |key: &PanelKey| key.session == to.session;
-        for (key, watched) in panels.iter_mut().filter(|(key, _)| is_here(key)) {
+        for (_, watched) in panels.iter_mut().filter(|(key, _)| is_here(key)) {
             watched.place = to.clone();
+        }
+        for key in panels.keys().filter(|key| is_here(key)) {
             let entry = entries.get_mut(&key.extension);
-            if let Some(entry) = entry.filter(|entry| entry.is_on()) {
-                let command = show_command(key, watched, &entry.version);
-                self.runner(entry).send(command);
+            if let Some(entry) = entry.filter(|entry| entry.can_draw(key)) {
+                self.draw(entry, panels, [key]);
             }
         }
     }
@@ -1513,11 +1534,16 @@ impl Inner {
     fn show_all(self: &Arc<Self>, name: &str) {
         let mut state = self.state();
         let State { entries, panels } = &mut *state;
-        let mut entry = entries.get_mut(name);
+        let entry = entries.get_mut(name);
         for (key, watched) in panels.iter_mut().filter(|(key, _)| key.extension == name) {
-            if !self.draw(entry.as_deref_mut(), key, watched) {
+            if !watched.announce(entry.as_deref(), key) {
                 self.host.panel(key, &watched.state);
             }
+        }
+        let Some(entry) = entry else { return };
+        let keys: Vec<_> = panels.keys().filter(|key| entry.can_draw(key)).collect();
+        if !keys.is_empty() {
+            self.draw(entry, panels, keys);
         }
     }
 
@@ -1539,9 +1565,9 @@ impl Inner {
     ) {
         let mut state = self.state();
         let State { entries, panels } = &mut *state;
-        // It could be the last word of a version that doesn't count any more.
+        // It could be the last word of a process that doesn't count any more.
         let entry = entries.get(&*version.name);
-        let counts = entry.is_some_and(|it| it.version.number == version.number);
+        let counts = entry.is_some_and(|it| it.version.since == version.since);
         let Some(watched) = panels.get_mut(key).filter(|_| counts) else {
             return;
         };
@@ -1558,7 +1584,32 @@ impl Inner {
     }
 }
 
+impl Watched {
+    /// Says what there is to say before a version draws this panel. Returns whether one can do that.
+    fn announce(&mut self, entry: Option<&Entry>, key: &PanelKey) -> bool {
+        let name = &key.extension;
+        let why = match entry {
+            None => format!("There's no extension called {name} any more."),
+            Some(entry) => match (entry.why_off(), entry.panel(&key.panel)) {
+                (Some(why), _) => why,
+                (None, None) => format!("{name} doesn't have this panel any more."),
+                (None, Some(panel)) => {
+                    self.state.title.clone_from(&panel.title);
+                    return true;
+                }
+            },
+        };
+        self.state.tree = None;
+        self.state.problem = Some(why);
+        false
+    }
+}
+
 impl Entry {
+    fn can_draw(&self, key: &PanelKey) -> bool {
+        self.is_on() && self.version.has_panel(key)
+    }
+
     /// Returns whether it was the one that's running for the version that counts.
     fn forget_runner(&mut self, id: RunnerId) -> bool {
         self.runner.take_if(|runner| runner.id == id).is_some()

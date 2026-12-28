@@ -395,6 +395,139 @@ fn what_is_submitted_was_heard_before() {
     );
 }
 
+/// One version has made `after` of `before`, and the other one `now`. Both were told that it's saved.
+#[test]
+fn two_versions_never_undo_what_the_other_one_has_changed() {
+    let item = |id: u32, title: &str| json!({ "id": id, "title": title });
+    let (a, b) = (item(1, "a"), item(2, "b"));
+    for (before, after, now, expected) in [
+        (
+            json!({ "a": 1, "b": { "c": 1, "d": 1 } }),
+            json!({ "a": 2, "b": { "c": 2, "d": 1 } }),
+            json!({ "a": 1, "b": { "c": 1, "d": 2 }, "e": 1 }),
+            Ok(json!({ "a": 2, "b": { "c": 2, "d": 2 }, "e": 1 })),
+        ),
+        (
+            json!([1]),
+            json!([1, 2]),
+            json!([1, 3]),
+            Ok(json!([1, 3, 2])),
+        ),
+        (
+            json!([1]),
+            json!([0, 1]),
+            json!([1, 3]),
+            Ok(json!([0, 1, 3])),
+        ),
+        (
+            json!([1, 2]),
+            json!([2]),
+            json!([1, 2, 3]),
+            Ok(json!([2, 3])),
+        ),
+        (
+            json!([a]),
+            json!([a, b]),
+            json!([item(1, "changed")]),
+            Ok(json!([item(1, "changed"), b])),
+        ),
+        (
+            json!({ "a": 1, "b": 1 }),
+            json!({ "b": 1 }),
+            json!({ "a": 1, "b": 2 }),
+            Ok(json!({ "b": 2 })),
+        ),
+        (json!("x"), json!(true), json!(true), Ok(json!(true))),
+        // Both have counted, so it would have to be 7.
+        (json!(5), json!(6), json!(6), Err("sessionState.it")),
+        (
+            json!({ "a": "x" }),
+            json!({ "a": "y" }),
+            json!({ "a": "z" }),
+            Err("sessionState.it.a"),
+        ),
+        (
+            json!({ "a": 1 }),
+            json!({}),
+            json!({ "a": 2 }),
+            Err("sessionState.it.a"),
+        ),
+        // Both have given the same ID to something else.
+        (
+            json!([]),
+            json!([a]),
+            json!([item(1, "z")]),
+            Err("sessionState.it"),
+        ),
+        (
+            json!([a, b]),
+            json!([item(1, "y"), b]),
+            json!([item(1, "z"), b]),
+            Err("sessionState.it"),
+        ),
+    ] {
+        let mut host = Host::load(
+            r#"
+            sessionState: { it: null, other: 0 },
+            tools: { set: {
+              description: "A.",
+              parameters: { it: { type: "string" } },
+              run({ it }, { sessionState }) { sessionState.it = JSON.parse(it); return "Set."; },
+            } },"#,
+        );
+        let state = |it: &Value, other: u32| json!({ "it": it, "other": other });
+        host.open("s", Some(state(&before, 0)), false);
+        host.call("set", json!({ "it": now.to_string() }));
+        let late =
+            json!([{ "owner": "s", "before": state(&before, 0), "after": state(&after, 1) }]);
+        let reply = host.order(json!({ "order": "merge", "late": late, "isForeign": true }));
+        let about = format!("{before} became {after} and {now}");
+        match expected {
+            Ok(both) => {
+                let states = json!([{ "owner": "s", "state": state(&both, 1) }]);
+                assert_eq!(reply["states"], states, "{about}");
+                assert!(reply["refused"].is_null(), "{about}");
+            }
+            Err(what) => {
+                assert_eq!(reply["refused"], what, "{about}");
+                // Not even the part that would have been possible.
+                assert_eq!(reply["states"], json!([]), "{about}");
+            }
+        }
+        let reply = host.order(json!({ "order": "forget", "works": [] }));
+        assert!(reply["refused"].is_null(), "{about}");
+    }
+}
+
+/// It got a part of the state before it had to wait for something.
+#[test]
+fn a_handler_goes_on_with_the_right_item_after_a_merge() {
+    let mut host = Host::load(
+        r#"
+        sessionState: { items: [] },
+        tools: { finish: { description: "A.", async run(_, { session, sessionState }) {
+          const { items } = sessionState;
+          const item = items[0];
+          await session.readFile("a");
+          item.done = true;
+          items.push({ id: 9 });
+          return "Done.";
+        } } },"#,
+    );
+    let items = |items: Value| json!({ "items": items });
+    let before = items(json!([{ "id": 1 }, { "id": 2 }]));
+    host.open("s", Some(before.clone()), false);
+    host.call("finish", json!({}));
+    let after = items(json!([{ "id": 0 }, { "id": 1, "title": "a" }]));
+    let late = json!([{ "owner": "s", "before": before, "after": after }]);
+    host.order(json!({ "order": "merge", "late": late, "isForeign": true }));
+    let reply = host.order(json!({ "order": "answer", "wish": 1, "answer": { "done": "x" } }));
+    let expected = items(json!([
+        { "id": 0 }, { "id": 1, "title": "a", "done": true }, { "id": 9 },
+    ]));
+    assert_eq!(reply["states"][0]["state"], expected);
+}
+
 #[test]
 fn a_state_that_cannot_be_saved_changes_nothing() {
     let mut host = Host::load(
@@ -403,10 +536,20 @@ fn a_state_that_cannot_be_saved_changes_nothing() {
         tools: {
           circle: { description: "A.", run(_, { sessionState }) { sessionState.items.push(sessionState); return "Done."; } },
           huge: { description: "A.", run(_, { sessionState }) { sessionState.items.push("x".repeat(2e6)); return "Done."; } },
+          later: { description: "A.", async run(_, { session, sessionState }) {
+            sessionState.items.push("x".repeat(2e6));
+            await session.readFile("a");
+            return "Done.";
+          } },
           get: { description: "A.", run: (_, { sessionState }) => JSON.stringify(sessionState.items) },
         },"#,
     );
-    for (tool, expected) in [("circle", "circular"), ("huge", "1000000 is the limit")] {
+    // The last one isn't done yet, but it already can't keep its word.
+    for (tool, expected) in [
+        ("circle", "circular"),
+        ("huge", "1000000 is the limit"),
+        ("later", "1000000 is the limit"),
+    ] {
         let reply = host.call(tool, json!({}));
         assert_eq!(reply["states"], json!([]));
         let message = reply["ended"][0]["result"]["threw"]["message"]

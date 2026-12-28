@@ -6,7 +6,8 @@ use crate::sample;
 
 /// A call that has ended.
 fn done(tool: &str, title: &str, arguments: Value, output: &str, details: Value) -> Call {
-    let failed = details.get("exit_code").is_some_and(|code| code != 0);
+    let failed = details.get("exit_code").is_some_and(|code| code != 0)
+        && details["exit_code_means"].is_null();
     let state = json!({
         "status": "completed",
         "toolCallId": "1",
@@ -112,6 +113,71 @@ fn a_command_shows_what_it_printed() {
     let expected = ["Input 0 Command[]: a", "Rest 0 note: It printed nothing."];
     assert_eq!(body(&call), expected);
     assert_eq!((call.status, call.note.as_str()), (Status::Done, ""));
+}
+
+/// Such as a search that finds nothing.
+#[test]
+fn some_exit_codes_are_no_failure() {
+    let show = |output: &str, details: Value| {
+        let call = done("shell", "Run a", json!({ "command": "a" }), output, details);
+        (call.status, call.note.clone(), body(&call)[1].clone())
+    };
+    let found = |status, note: &str, output: &str| (status, note.to_owned(), output.to_owned());
+    let nothing = "Rest 0 note: It printed nothing.";
+    let meaning = json!({ "exit_code": 1, "exit_code_means": "nothing found" });
+    assert_eq!(
+        show("Exit code: 1 (nothing found)", meaning),
+        found(Status::Done, "Nothing found", nothing)
+    );
+    let meaning = json!({ "exit_code": 1, "exit_code_means": "differences found" });
+    assert_eq!(
+        show("-a\n+b\nExit code: 1 (differences found)", meaning),
+        found(
+            Status::Done,
+            "Differences found",
+            "Start 0 Output[]: -a\n+b"
+        )
+    );
+    // Only the last line, and only if it's the one that the host has added.
+    let meaning = json!({ "exit_code": 1, "exit_code_means": "a\u{202e}\nb" });
+    let output = "Exit code: 1 (nothing found)\nand more";
+    assert_eq!(
+        show(output, meaning),
+        found(
+            Status::Done,
+            "A[U+202E] b",
+            &format!("Start 0 Output[]: {output}")
+        )
+    );
+    let nothing_special = json!({ "exit_code": 2, "exit_code_means": null });
+    assert_eq!(
+        show("Exit code: 2", nothing_special),
+        found(Status::Failed, "Exit code 2", nothing)
+    );
+}
+
+/// Other hosts can say things that Kedge's own doesn't.
+#[test]
+fn an_exit_code_is_never_kept_back() {
+    let note = |success: bool, details: Value| {
+        let end = json!({ "success": success, "structuredContent": details });
+        let call = call("completed", end);
+        (call.status, call.note)
+    };
+    let expected = |status, note: &str| (status, note.to_owned());
+    assert_eq!(
+        note(true, json!({ "exit_code": 1 })),
+        expected(Status::Done, "Exit code 1")
+    );
+    let unknown = json!({ "exit_code": 127, "exit_code_means": "there's no such command" });
+    assert_eq!(
+        note(false, unknown),
+        expected(Status::Failed, "Exit code 127: there's no such command")
+    );
+    assert_eq!(
+        note(true, json!({ "exit_code": 0, "exit_code_means": "" })),
+        expected(Status::Done, "")
+    );
 }
 
 #[test]
