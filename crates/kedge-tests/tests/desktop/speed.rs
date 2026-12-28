@@ -27,7 +27,10 @@ use kedge_desktop::{
     sessions::By,
     view::{app::after_paint, hosts::Changed},
 };
-use kedge_tests::script::{Step, prompt};
+use kedge_tests::{
+    hosts,
+    script::{Step, prompt},
+};
 use serde_json::json;
 use tokio::sync::mpsc::unbounded_channel;
 
@@ -381,11 +384,9 @@ async fn typing(app: &mut Driver) {
         .await;
 }
 
-/// Each host of a test writes its number into a file.
 fn host() -> u32 {
     let folder = env::var_os("KEDGE_FOLDER").unwrap();
-    let hosts = fs::read_to_string(Path::new(&folder).join("hosts.txt")).unwrap();
-    hosts.lines().last().unwrap().parse().unwrap()
+    hosts::newest(Path::new(&folder)).unwrap()
 }
 
 /// Ends the host as if it had crashed. The app starts another one.

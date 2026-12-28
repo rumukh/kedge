@@ -33,18 +33,27 @@ impl Hosts {
     /// Kills all of them without a warning, like a crash or a power failure. Returns how many
     /// were still alive.
     pub fn kill_all(&mut self, folder: &Path, program: &Path) -> usize {
-        let hosts = fs::read_to_string(folder.join(NUMBERS)).unwrap_or_default();
-        let hosts = hosts.lines().filter_map(|line| {
-            let (number, start) = line.split_once(' ')?;
-            Some((number.parse().ok()?, start.parse().ok()?))
-        });
-        let hosts: Vec<(u32, u64)> = hosts.collect();
+        let hosts = read(folder);
         let new = hosts[self.dead.min(hosts.len())..].iter();
         let alive = new.filter(|(number, start)| start_of(*number) == Some(*start));
         let killed = alive.filter(|(number, _)| kill(*number, program)).count();
         self.dead = hosts.len();
         killed
     }
+}
+
+/// The number of the one that was started last.
+pub fn newest(folder: &Path) -> Option<u32> {
+    read(folder).last().map(|(number, _)| *number)
+}
+
+fn read(folder: &Path) -> Vec<(u32, u64)> {
+    let hosts = fs::read_to_string(folder.join(NUMBERS)).unwrap_or_default();
+    let hosts = hosts.lines().filter_map(|line| {
+        let (number, start) = line.split_once(' ')?;
+        Some((number.parse().ok()?, start.parse().ok()?))
+    });
+    hosts.collect()
 }
 
 /// When the process with this number was started. `None` if there's none.
