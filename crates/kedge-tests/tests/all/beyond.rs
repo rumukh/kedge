@@ -466,16 +466,18 @@ async fn a_long_chat_comes_in_pages() {
     let mut client = rig.client().await;
     let talk = client.new_session(&rig).await;
     // Each page has at most 20 turns or 1 MB, whatever comes first.
-    let mut last = String::new();
-    for number in 0..50 {
+    let ids: Vec<_> = (0..50).map(|number| format!("t{number}")).collect();
+    for (number, id) in ids.iter().enumerate() {
         // The first ones have half a megabyte each.
         let (count, bytes) = if number < 5 { (150, 1_900) } else { (1, 10) };
         let prints = (0..count).map(|_| ("print", json!({ "bytes": bytes })));
-        last = format!("t{number}");
-        let script = prompt(&last, &[calls(prints), say(&last)]);
-        client.prompt(&talk, &last, &script).await.unwrap();
+        let script = prompt(id, &[calls(prints), say(id)]);
+        client.prompt(&talk, id, &script).await.unwrap();
     }
-    client.end_of(&talk, &last).await;
+    // A slow computer may need more time for all of them than this waits for each.
+    for id in &ids {
+        client.end_of(&talk, id).await;
+    }
 
     let mut late = rig.client().await;
     late.open(&talk, Some(5)).await;
@@ -510,12 +512,7 @@ async fn a_long_chat_comes_in_pages() {
         .iter()
         .map(|it| it.id.clone())
         .collect();
-    assert_eq!(
-        all,
-        (0..50)
-            .map(|number| format!("t{number}"))
-            .collect::<Vec<_>>()
-    );
+    assert_eq!(all, ids);
 
     // Those who don't say how much they want get everything.
     let mut greedy = rig.client().await;

@@ -159,11 +159,28 @@ fn a_host_that_cant_start_says_why() {
     assert!(broken.err.starts_with("kedge: "), "{broken:?}");
 }
 
+/// Runs a command that needs the models. They're only there once it has said that it waits for them.
+fn before_the_models(rig: &Rig, arguments: &[&str]) -> Done {
+    let late = rig.place.folder.join(script::LATE);
+    std::fs::write(&late, "").unwrap();
+    let said = rig.place.folder.join("said.txt");
+    let mut command = rig.kedge(arguments);
+    command.stderr(std::fs::File::create(&said).unwrap());
+    let child = command.stdout(Stdio::piped()).spawn().unwrap();
+    let said = || std::fs::read_to_string(&said).unwrap();
+    wait_until("the note about the models", || !said().is_empty());
+    std::fs::remove_file(late).unwrap();
+    let done = end(child);
+    Done {
+        err: said().replace("\r\n", "\n"),
+        ..done
+    }
+}
+
 #[test]
 fn the_first_list_of_models_waits_until_there_are_some() {
     let rig = Rig::new();
-    let mut first = rig.kedge(&["model"]);
-    let done = end(start(first.env(script::DELAY, "1500")));
+    let done = before_the_models(&rig, &["model"]);
     assert_eq!(done.code, 0, "{done:?}");
     assert!(done.out.contains("* scripted-large"), "{done:?}");
     assert_eq!(done.err, "Making up some models.\n");
@@ -178,8 +195,7 @@ fn the_first_list_of_models_waits_until_there_are_some() {
 #[test]
 fn the_first_session_waits_for_the_models() {
     let rig = Rig::new();
-    let mut first = rig.kedge(&["new", "Hello"]);
-    let done = end(start(first.env(script::DELAY, "1500")));
+    let done = before_the_models(&rig, &["new", "Hello"]);
     assert_eq!(done.code, 0, "{done:?}");
     assert_eq!(done.out, "Deterministic echo: Hello\n\n");
     assert!(done.err.starts_with("Making up some models.\n"), "{done:?}");
