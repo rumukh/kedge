@@ -337,23 +337,42 @@ async fn a_copy_of_kedge_removes_everything() {
 }
 
 /// Somebody has two windows open. In the end, Kedge is there and works, or it's gone, and everybody
-/// has said the right thing about it.
+/// has said the right thing about it. With `KEDGE_ROUNDS`, there are so many rounds.
 #[tokio::test(flavor = "multi_thread")]
 async fn kedge_can_come_and_go_at_the_same_time() {
     let rig = Rig::without_versions();
     let release = unpacked(&rig, "0.1.0");
     let linked = Linked::new(&rig);
-    for pause in [0, 300, 900, 1800] {
+    let mut rounds = vec![
+        (0, false),
+        (0, true),
+        (300, true),
+        (900, false),
+        (1800, true),
+    ];
+    if let Ok(count) = std::env::var("KEDGE_ROUNDS") {
+        let count: u64 = count.parse().unwrap();
+        rounds = (0..count)
+            .map(|it| (it * 137 % 2000, it % 2 == 0))
+            .collect();
+    }
+    for (pause, with_data) in rounds {
         works(&install(&rig, &release, &[]));
+        if !linked.link.exists() {
+            // It has gone with everything else.
+            link_folder(&rig.place.folder, &linked.link);
+        }
+        let mut remove = vec!["uninstall", "--yes"];
+        remove.extend(with_data.then_some("--with-data"));
         thread::scope(|scope| {
             let again = scope.spawn(|| {
                 thread::sleep(Duration::from_millis(pause));
                 install(&rig, &release, &[])
             });
-            let removed = linked.run(&rig, Path::new(CLI), &["uninstall", "--yes"]);
+            let removed = linked.run(&rig, Path::new(CLI), &remove);
             let again = again.join().unwrap();
             let versions = rig.versions().all().len();
-            println!("{pause}: {versions} versions, {again:?}, {removed:?}");
+            println!("{pause} {with_data}: {versions} versions, {again:?}, {removed:?}");
             if rig.is_running() {
                 works(&again);
                 works(&kedge(&rig, &["list"]));

@@ -4398,6 +4398,7 @@ dependencies = [
  "kedge-extension-messages",
  "rustix",
  "rustls",
+ "same-file",
  "serde",
  "serde_json",
  "tempfile",

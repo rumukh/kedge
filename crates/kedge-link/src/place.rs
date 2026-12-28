@@ -10,6 +10,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use same_file::Handle;
 use serde_json::Value;
 
 /// What the user can set, in the folder of the host.
@@ -237,12 +238,7 @@ impl Place {
     /// For the program that starts hosts whenever there's none. It holds on to the result for as
     /// long as it does that. `None` if there's one already.
     pub fn become_service(&self) -> io::Result<Option<fs::File>> {
-        let file = fs::File::create(self.folder.join(SERVICE))?;
-        match file.try_lock() {
-            Ok(()) => Ok(Some(file)),
-            Err(TryLockError::WouldBlock) => Ok(None),
-            Err(TryLockError::Error(error)) => Err(error),
-        }
+        lock(&self.folder.join(SERVICE))
     }
 
     /// Keeps all supervisors and hosts away for as long as the result lives. `None` if there's one.
@@ -250,12 +246,14 @@ impl Place {
         let Some(service) = self.become_service()? else {
             return Ok(None);
         };
-        let host = fs::File::create(self.folder.join(LOCK))?;
-        match host.try_lock() {
-            Ok(()) => Ok(Some([service, host])),
-            Err(TryLockError::WouldBlock) => Ok(None),
-            Err(TryLockError::Error(error)) => Err(error),
-        }
+        let host = lock(&self.folder.join(LOCK))?;
+        Ok(host.map(|host| [service, host]))
+    }
+
+    /// The files that keep others away. If they go, they have to go last and in this order: as soon
+    /// as the second one is gone, somebody else can start.
+    pub fn locks(&self) -> [PathBuf; 2] {
+        [LOCK, SERVICE].map(|name| self.folder.join(name))
     }
 
     /// Whether somebody starts hosts whenever there's none.
@@ -284,6 +282,46 @@ impl Place {
                 Err(TryLockError::WouldBlock) => thread::sleep(Duration::from_millis(10)),
             }
         }
+    }
+}
+
+/// `None` if somebody else has locked it.
+fn lock(path: &Path) -> io::Result<Option<fs::File>> {
+    let (mut locked, mut denied) = (0, 0);
+    loop {
+        let file = match fs::File::create(path) {
+            // Windows says that about a file that's just being deleted.
+            Err(error) if is_denied(&error) && cfg!(windows) && denied < 50 => {
+                denied += 1;
+                thread::sleep(Duration::from_millis(10));
+                continue;
+            }
+            file => file?,
+        };
+        match file.try_lock() {
+            Ok(()) => locked += 1,
+            Err(TryLockError::WouldBlock) => return Ok(None),
+            Err(TryLockError::Error(error)) => return Err(error),
+        }
+        // Whoever removes Kedge deletes the file and lets go of it then. Others would make a new one,
+        // and not see this lock. A strange file system may always say no, so this has an end.
+        if locked == 3 || is_at(&file, path) {
+            return Ok(Some(file));
+        }
+    }
+}
+
+fn is_denied(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::PermissionDenied
+}
+
+/// Whether this file is still the one with this path.
+fn is_at(file: &fs::File, path: &Path) -> bool {
+    let own = file.try_clone().and_then(Handle::from_file);
+    match (own, Handle::from_path(path)) {
+        (Ok(own), Ok(there)) => own == there,
+        (_, Err(error)) => error.kind() != io::ErrorKind::NotFound && !is_denied(&error),
+        _ => true,
     }
 }
 
@@ -331,16 +369,17 @@ fn usual_folder(set: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
     }
 }
 
-/// Other users have no business in there.
+/// Makes Kedge's folder if there's none. Other users have no business in there.
 #[cfg(unix)]
-fn create(folder: &Path) -> io::Result<()> {
+pub fn create(folder: &Path) -> io::Result<()> {
     use std::os::unix::fs::DirBuilderExt;
     let mut builder = fs::DirBuilder::new();
     builder.recursive(true).mode(0o700).create(folder)
 }
 
+/// Makes Kedge's folder if there's none. Other users have no business in there.
 #[cfg(windows)]
-fn create(folder: &Path) -> io::Result<()> {
+pub fn create(folder: &Path) -> io::Result<()> {
     if folder.is_dir() {
         return Ok(());
     }
@@ -518,6 +557,22 @@ mod tests {
         host.lock().unwrap();
         assert!(place.occupy().unwrap().is_none());
         assert!(!place.has_service(), "it lets go again");
+    }
+
+    /// Somebody has removed Kedge between the two steps.
+    #[test]
+    fn a_lock_on_a_deleted_file_isnt_one() {
+        let base = tempfile::tempdir().unwrap();
+        let place = Place::new(base.path()).unwrap();
+        let [_, path] = place.locks();
+        let file = fs::File::create(&path).unwrap();
+        file.try_lock().unwrap();
+        assert!(is_at(&file, &path));
+        fs::remove_file(&path).unwrap();
+        assert!(!is_at(&file, &path));
+        let next = place.become_service().unwrap().unwrap();
+        assert!(!is_at(&file, &path) && is_at(&next, &path));
+        assert!(place.become_service().unwrap().is_none());
     }
 
     #[test]
