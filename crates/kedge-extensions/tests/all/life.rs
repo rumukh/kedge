@@ -1845,6 +1845,68 @@ export default extension({
     assert!(refresh("watcher.main").await.is_err());
 }
 
+/// Otherwise, it would only see that the panel is still loading, and look again and again.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_sees_a_panel_with_its_data() {
+    let world = World::new();
+    let session = world.session();
+    let source = r#"
+import { extension, sleep, text } from "kedge";
+export default extension({
+  name: "watcher",
+  description: "Watches a file.",
+  sessionState: { seen: "nothing", problem: "" },
+  panels: {
+    main: {
+      title: "File",
+      refresh: {
+        seconds: 60,
+        async run({ session, sessionState }) {
+          const seen = await session.readFile("watched.txt");
+          if (seen === "broken") throw new Error("Nobody can read that.");
+          while (seen === "endless") {}
+          try {
+            await sleep(300);
+            sessionState.seen = seen;
+          } catch (error) {
+            sessionState.problem = `${error}`;
+          }
+        },
+      },
+      view: ({ sessionState }) => text(`${sessionState.seen}. ${sessionState.problem}`),
+    },
+  },
+});
+"#;
+    session.file("watcher.ts", source);
+    session.file("watched.txt", "Good news");
+    let publish = json!({ "path": "watcher.ts" });
+    let published = session.ok("kedge.publish", publish.clone()).await;
+    let now = "That's how it looks now, with IDs in parentheses:\nGood news.";
+    assert!(published.contains(now), "{published}");
+
+    session.file("watcher.ts", &source.replace("60", "61"));
+    session.file("watched.txt", "broken");
+    let published = session.ok("kedge.publish", publish.clone()).await;
+    let expected = "Its `refresh` has failed: Nobody can read that.";
+    assert!(published.contains(expected), "{published}");
+
+    session.file("watcher.ts", &source.replace("60", "62"));
+    session.file("watched.txt", "endless");
+    let problem = session.err("kedge.publish", publish.clone()).await;
+    let expected = "Version 3 of watcher was live, but it doesn't work, so version 2 is back: ";
+    assert!(problem.starts_with(expected), "{problem}");
+
+    // Whoever closes a panel while it's loading finds no error in there later.
+    session.file("watched.txt", "More news");
+    session.show("watcher.main");
+    world.extensions.hide(&session.key("watcher.main"), 1);
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    session.show("watcher.main");
+    session.sees("watcher.main", "More news").await;
+    assert_eq!(session.look("watcher.main").trim(), "More news.");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_late_change_is_saved_or_the_agent_hears_that_it_is_not() {
     let world = World::new();

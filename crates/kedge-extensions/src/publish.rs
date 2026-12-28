@@ -79,10 +79,12 @@ pub struct Look {
     pub about: String,
     /// The parts, as JSON.
     pub tree: String,
+    /// The panel, if this is how it looks at the beginning.
+    pub start_of: Option<String>,
 }
 
 /// Each picture costs the agent about as much as a page of text.
-const MOST_LOOKS: usize = 4;
+pub const MOST_LOOKS: usize = 4;
 
 /// Why a source can't be published.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -523,19 +525,22 @@ fn looks(tested: &Tested) -> Vec<Look> {
             let how = if wanted { ", which has failed" } else { "" };
             let (panel, test) = (&view.panel, &view.test);
             let about = format!("The panel `{panel}` after the test \"{test}\"{how}");
-            (about, view.tree.get())
+            (about, view.tree.get(), None)
         })
     };
     let first = tested.panels.iter().map(|(panel, tree)| {
         let about = format!("The panel `{panel}` at the beginning");
-        (about, tree.get())
+        (about, tree.get(), Some(panel.clone()))
     });
     let mut looks: Vec<Look> = Vec::new();
-    for (about, tree) in after(true).chain(first).chain(after(false)) {
+    for (about, tree, start_of) in after(true).chain(first).chain(after(false)) {
         let is_new = looks.iter().all(|look| look.tree != tree);
         if is_new && looks.len() < MOST_LOOKS && Part::read(tree).is_ok() {
-            let tree = tree.to_owned();
-            looks.push(Look { about, tree });
+            looks.push(Look {
+                about,
+                tree: tree.to_owned(),
+                start_of,
+            });
         }
     }
     looks

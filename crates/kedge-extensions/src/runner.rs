@@ -476,7 +476,8 @@ impl Actor {
                 let key = (session, panel);
                 self.shown.remove(&key);
                 self.questions.remove(&key);
-                self.stop_refreshes(|panel| *panel == key);
+                // A `refresh` that's running may finish. If it was stopped, an extension could take
+                // that for an error and keep it in its state.
                 self.order(&order).await
             }
             Command::Merge {
@@ -520,7 +521,7 @@ impl Actor {
     fn retire(&mut self) {
         self.is_retired = true;
         self.shown.clear();
-        self.stop_refreshes(|_| true);
+        self.stop_refreshes();
     }
 
     async fn begin(&mut self, start: Start, refreshes: Option<PanelOf>) -> Result<(), End> {
@@ -666,9 +667,9 @@ impl Actor {
         }
     }
 
-    fn stop_refreshes(&mut self, is_meant: impl Fn(&PanelOf) -> bool) {
-        let is_meant = |work: &Work| work.refreshes.as_ref().is_some_and(&is_meant);
-        let works = self.works.iter().filter(|(_, work)| is_meant(work));
+    fn stop_refreshes(&mut self) {
+        let works = self.works.iter();
+        let works = works.filter(|(_, work)| work.refreshes.is_some());
         let works: Vec<_> = works.map(|(id, _)| *id).collect();
         for work in works {
             self.stop(work, Trouble::Stopped);

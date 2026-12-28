@@ -3,12 +3,12 @@
 An extension is one TypeScript file. It can add tools for you, and for the user commands, panels next to a session, hooks, ways to draw code blocks, and themes. It goes live while everything keeps running.
 
 1. Write the smallest version that the user can already do something with, for example to `{folder}`, and call `kedge.publish` with its path. They're waiting for it, so don't plan the rest yet. For a game, that's one level that can be played. Other levels, notes, undo and hints come in the second step.
-2. Look at the pictures in the answer, add what's missing, and publish it again, as often as you like. The user has each version on the screen at once, and goes on where they were. A new panel opens by itself.
+2. Look at the pictures in the answer, add what's missing, and publish it again. The second or third version is usually good, and the user can still ask for more. They have each version on the screen at once, and go on where they were. A new panel opens by itself.
 3. For an extension that you don't have as a file, `kedge.source` gets it.
 
-`kedge.publish` takes about a second. It checks the types, runs the tests in the real engine and draws the panels, and only what's fine goes live. The answer has everything that's wrong, pictures of the panels, and how long your code has computed. With `check: true`, nothing goes live. So try everything out with it, in a test. You need no Node, no other type checker and no picture of the screen for that.
+`kedge.publish` takes about a second. It checks the types, runs the tests in the real engine and draws the panels, and only what's fine goes live. The answer has everything that's wrong, pictures of the panels, and how long your code has computed. Once a panel is live, its picture has the real data of `refresh`. With `check: true`, nothing goes live. So try everything out with it, in a test. You need no Node, no other type checker and no picture of the screen for that.
 
-What isn't declared below doesn't exist: no DOM, no Node, no packages, no timers, no sounds. There's nothing else to read either, such as an `AGENTS.md` for extensions.
+What isn't declared below doesn't exist: no DOM, no Node, no packages, no timers, no sounds. TypeScript checks the types with `strict` and no stricter option. There's nothing else to read, such as an `AGENTS.md` for extensions.
 
 ## What to know beyond the types
 

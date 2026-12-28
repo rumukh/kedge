@@ -11,19 +11,25 @@ use std::{
     fmt::Write,
     fs,
     path::{Path, PathBuf},
-    sync::{Arc, LazyLock},
+    sync::{
+        Arc, LazyLock,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
 
 use async_trait::async_trait;
+use futures_util::future::join_all;
 use kedge_core::{
     id::SessionId,
     message::Part,
     tool::{CallCheck, Tool, ToolContext, ToolOutcome, ToolSpec, Workplace},
 };
 use kedge_extension_messages::{
-    Author, HookName, Manifest, Outcome, Parameter, Question, ToolSpec as ExtensionTool,
-    in_one_line, parts, quoted,
+    Author, Event, HookName, Manifest, Outcome, Parameter, Question, ToolSpec as ExtensionTool,
+    in_one_line,
+    parts::{self, Part as PanelPart},
+    quoted,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -35,7 +41,7 @@ use crate::{
     manager::{Extensions, Inner, Manner, PanelKey, Place, Suggestion, read},
     news::{Known, in_short},
     pictures,
-    publish::{Look, Prepared, Published, Unfit},
+    publish::{Look, MOST_LOOKS, Prepared, Published, Unfit},
     runner::{Trouble, Version},
 };
 
@@ -49,6 +55,9 @@ const LONGEST_TITLE: usize = 120;
 
 /// What the user sees of a call is saved with the session. A picture needs the most space.
 const LARGEST_VIEW: usize = 5_000_000;
+
+/// So long, an agent waits until a panel has its data.
+const LOADING: Duration = Duration::from_secs(10);
 
 pub struct Ext {
     spec: ToolSpec,
@@ -84,6 +93,14 @@ enum Own {
     GoBack,
     TurnOff,
     Show,
+}
+
+/// A panel as it is in a session, with the data that it has loaded.
+#[derive(Default)]
+struct Seen {
+    look: Option<Look>,
+    /// Why the data isn't in there.
+    problem: Option<String>,
 }
 
 /// Kedge's own entries, described like the tools of extensions.
@@ -785,25 +802,62 @@ impl Ext {
                 return self.with_pictures(outcome, &unfit.looks, context).await;
             }
         };
-        let text = match is_check(input) {
-            true => Ok(self.describe(None, &prepared, None).await),
-            false => self.publish_prepared(&prepared, input, context).await,
-        };
-        match text {
-            Ok(text) => {
-                let looks = &prepared.looks;
-                self.with_pictures(done(text), looks, context).await
-            }
-            Err(problem) => failed(problem),
+        if is_check(input) {
+            let nothing = BTreeMap::new();
+            let text = self.describe(None, &prepared, None, &nothing).await;
+            return self
+                .with_pictures(done(text), &prepared.looks, context)
+                .await;
         }
+        let published = self.publish_prepared(&prepared, input, context).await;
+        let (version, opens) = match published {
+            Ok(published) => published,
+            Err(problem) => return failed(problem),
+        };
+        // Only now it's clear what a panel really gets, and whether that works.
+        let name = &prepared.manifest.name;
+        let panels = prepared.manifest.panels.iter();
+        let loading = panels.filter(|panel| panel.refresh.is_some());
+        let loading = loading.take(MOST_LOOKS).map(async |panel| {
+            let key = PanelKey {
+                session: context.place.session,
+                extension: name.clone(),
+                panel: panel.name.clone(),
+            };
+            let seen = self.look(key, place(&context.place)).await;
+            (panel.name.clone(), seen)
+        });
+        let seen: BTreeMap<_, _> = join_all(loading).await.into_iter().collect();
+        let setback = self.inner().setback(name);
+        if let Some(setback) = setback.filter(|it| it.version == version) {
+            let now = match setback.now {
+                Some(now) => format!("version {now} is back"),
+                None => "the extension is off".into(),
+            };
+            let why = setback.why;
+            let text = format!(
+                "Version {version} of {name} was live, but it doesn't work, so {now}: {why}\n\n\
+                 Repair that and publish it again."
+            );
+            let looks = &prepared.looks;
+            return self.with_pictures(failed(text), looks, context).await;
+        }
+        let text = self.describe(Some(version), &prepared, opens, &seen).await;
+        let is_seen = |panel: &String| seen.get(panel).is_some_and(|it| it.look.is_some());
+        let others = prepared.looks.iter();
+        let others = others.filter(|look| !look.start_of.as_ref().is_some_and(is_seen));
+        let now = seen.values().filter_map(|it| it.look.as_ref());
+        let looks: Vec<Look> = now.chain(others).take(MOST_LOOKS).cloned().collect();
+        self.with_pictures(done(text), &looks, context).await
     }
 
+    /// Returns the version, and the panel that a window opens by itself now.
     async fn publish_prepared(
         &self,
         prepared: &Arc<Prepared>,
         input: &Value,
         context: &ToolContext,
-    ) -> Result<String, String> {
+    ) -> Result<(u32, Option<String>), String> {
         let inner = self.inner();
         // The file can have changed since the user was asked.
         let reasons = self.reasons(prepared, context.place.trusted).await;
@@ -858,7 +912,7 @@ impl Ext {
             known.tools.insert(name.clone(), version);
         };
         inner.learn(context.place.session, learn).await;
-        Ok(self.describe(Some(version), prepared, opens).await)
+        Ok((version, opens))
     }
 
     /// Somebody else has published something in the meantime. Nothing of theirs gets lost.
@@ -906,12 +960,13 @@ impl Ext {
     }
 
     /// What an agent should know about a version that it has just published, or only checked. `opens`
-    /// is the panel that the user sees now.
+    /// is the panel that the user sees now, and `seen` has those that load something.
     async fn describe(
         &self,
         version: Option<u32>,
         prepared: &Prepared,
         opens: Option<String>,
+        seen: &BTreeMap<String, Seen>,
     ) -> String {
         let Prepared {
             manifest,
@@ -963,12 +1018,17 @@ impl Ext {
             );
         }
         for panel in &manifest.panels {
-            let (name, Some(content)) = (&panel.name, panels.get(&panel.name)) else {
+            let name = &panel.name;
+            let seen = seen.get(name);
+            let now = seen.and_then(|it| PanelPart::read(&it.look.as_ref()?.tree).ok());
+            let now = now.map(|part| parts::as_text(&part));
+            let Some(content) = now.as_ref().or(panels.get(name)) else {
                 continue;
             };
-            let when = match panel.refresh.is_some() {
-                true => "before it has loaded its data, which it does as soon as it opens",
-                false => "at the beginning",
+            let when = match (now.is_some(), panel.refresh.is_some()) {
+                (true, _) => "now",
+                (false, true) => "before it has loaded its data, which it does as soon as it opens",
+                (false, false) => "at the beginning",
             };
             let what = format!("the panel `{name}`");
             if opens.as_ref() == Some(name) {
@@ -982,6 +1042,9 @@ impl Ext {
             } else {
                 let with = with(what);
                 let _ = write!(text, "\n\nThe user can open the panel {name}{with}.");
+            }
+            if let Some(problem) = seen.and_then(|it| it.problem.as_ref()) {
+                let _ = write!(text, " {problem}");
             }
             let _ = write!(
                 text,
@@ -1102,45 +1165,57 @@ impl Ext {
         if let Err(problem) = self.suggest(name, input, session) {
             return failed(problem);
         }
-        let shown = done("The user sees it now, if they have a window open.");
+        let mut shown = String::from("The user sees it now, if they have a window open.");
         let panel = text(input, "panel");
         if panel.is_empty() {
-            return shown;
+            return done(shown);
         }
         let key = PanelKey {
             session,
             extension: name.to_owned(),
             panel: panel.to_owned(),
         };
-        let look = self.look(key, place(&context.place)).await;
-        self.with_pictures(shown, look.as_slice(), context).await
+        let Seen { look, problem } = self.look(key, place(&context.place)).await;
+        if let Some(problem) = problem {
+            let _ = write!(shown, " {problem}");
+        }
+        self.with_pictures(done(shown), look.as_slice(), context)
+            .await
     }
 
-    /// What's in a panel at the moment. `None` if there's nothing to draw.
-    async fn look(&self, key: PanelKey, place: Place) -> Option<Look> {
-        /// No other client has this number.
-        const NOBODY: u64 = u64::MAX;
-        const TRIES: usize = 100;
-        let mut tree = None;
+    /// What's in a panel at the moment, after it has loaded its data.
+    async fn look(&self, key: PanelKey, place: Place) -> Seen {
+        /// No other client has these numbers.
+        static NOBODY: AtomicU64 = AtomicU64::new(u64::MAX);
+        const TRIES: usize = 250;
+        let client = NOBODY.fetch_sub(1, Ordering::Relaxed);
+        let show = || {
+            let (key, place) = (key.clone(), place.clone());
+            self.extensions.show(key, place, client, Clone::clone)
+        };
         for _ in 0..TRIES {
-            let state = self
-                .extensions
-                .show(key.clone(), place.clone(), NOBODY, Clone::clone);
-            match state {
+            match show() {
                 Ok(state) if state.tree.is_none() && state.problem.is_none() => {}
-                Ok(state) => {
-                    tree = state.tree;
-                    break;
-                }
-                Err(_) => break,
+                _ => break,
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        self.extensions.hide(&key, NOBODY);
-        Some(Look {
+        // That has begun when it was opened, and this only waits for it. Without a `refresh`, it's
+        // done at once.
+        let loaded = self.extensions.event(&key, Event::Refresh, None);
+        let problem = match tokio::time::timeout(LOADING, loaded).await {
+            Ok(Ok(())) => None,
+            Ok(Err(trouble)) => Some(format!("Its `refresh` has failed: {trouble}")),
+            Err(_) => Some(format!("It's still loading after {} s.", LOADING.as_secs())),
+        };
+        let tree = show().ok().and_then(|state| state.tree);
+        self.extensions.hide(&key, client);
+        let look = tree.map(|tree| Look {
             about: format!("The panel `{}` as it is now", key.panel),
-            tree: tree?.get().to_owned(),
-        })
+            tree: tree.get().to_owned(),
+            start_of: None,
+        });
+        Seen { look, problem }
     }
 
     fn suggest(&self, name: &str, input: &Value, session: SessionId) -> Result<(), String> {

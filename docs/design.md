@@ -281,7 +281,7 @@ Extensions can add agent tools, loop hooks, commands with keys, panels, ways to 
 
 - **The guide wants a small version first,** and the rest while the user already has that on the screen. A new panel opens by itself in the session of its author.
 - **One round has everything.** The tests run even if the types are wrong already. Each problem comes with the line of code. The answer also says how long the code has computed. `check: true` only does this and changes nothing.
-- **Pictures** show the panels at the beginning and as each test has left them, and `kedge.show` has one of a panel as it is now. `kedge-desktop --draw-panels` makes them with the code that draws the window, in the user's theme and width, but without a window or a graphics card. So they never have anything in them but the panel. If the app isn't there, the answer says why there are no pictures.
+- **Pictures** show the panels at the beginning and as each test has left them. Once a version is live, and with `kedge.show`, they have the real data of the panel, so the agent hears at once if loading it fails. `kedge-desktop --draw-panels` makes them with the code that draws the window, in the user's theme and width, but without a window or a graphics card. So they never have anything in them but the panel. If the app isn't there, the answer says why there are no pictures.
 - **Limits have numbers,** in the guide and in each error.
 
 **Privileges.**
