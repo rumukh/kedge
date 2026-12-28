@@ -3,6 +3,7 @@
 //! script in the prompt says.
 
 use std::{
+    ffi::OsString,
     fs,
     io::{Read, Write},
     net::{TcpListener, TcpStream},
@@ -12,10 +13,16 @@ use std::{
     thread,
 };
 
-use kedge_tests::script::{Step, call, prompt, say};
+use kedge_tests::{
+    Flavour,
+    script::{Step, call, prompt, say},
+};
 use serde_json::{Value, json};
 
-use crate::rig::{Rig, wait_until};
+use crate::{
+    rig::{Rig, wait_until},
+    versions::Code,
+};
 
 const REAL_HOST: &str = env!("CARGO_BIN_EXE_kedge-test-real-host");
 const RUNTIME: &str = env!("CARGO_BIN_EXE_kedge-test-runtime");
@@ -150,17 +157,23 @@ struct Real {
     rig: Rig,
     runtime: PathBuf,
     requests: Requests,
+    /// More of them for hosts, and so for the commands of agents.
+    variables: Vec<(&'static str, OsString)>,
 }
 
 impl Real {
     fn new() -> Self {
-        let rig = Rig::new();
+        Self::with(Rig::new(), vec![("KEDGE_HOST", REAL_HOST.into())])
+    }
+
+    fn with(rig: Rig, variables: Vec<(&'static str, OsString)>) -> Self {
         let (url, requests) = start_model();
         let runtime = runtime(&rig.project().with_file_name("runtime"), &url);
         Self {
             rig,
             runtime,
             requests,
+            variables,
         }
     }
 
@@ -172,7 +185,7 @@ impl Real {
     fn kedge(&self, arguments: &[&str]) -> (i32, String, String) {
         let mut command = self.rig.kedge(arguments);
         command
-            .env("KEDGE_HOST", REAL_HOST)
+            .envs(self.variables.iter().cloned())
             .env("KEDGE_COPILOT_RUNTIME", &self.runtime)
             // Not the instructions of whoever runs the tests.
             .env("COPILOT_HOME", self.user_folder())
@@ -188,6 +201,18 @@ impl Real {
         let (code, out, err) = self.kedge(arguments);
         assert_eq!(code, 0, "{arguments:?}: {out}{err}\n{}", self.rig.log());
         out
+    }
+
+    /// What the calls have returned that are in the last request.
+    fn results(&self) -> Vec<String> {
+        let requests = self.requests.lock().unwrap().clone();
+        let messages = requests.last().unwrap()["messages"].as_array().unwrap();
+        let results = messages.iter().filter(|it| it["role"] == "tool");
+        let results = results.map(|it| match &it["content"] {
+            Value::String(text) => text.replace("\r\n", "\n"),
+            parts => parts[0]["text"].as_str().unwrap().to_owned(),
+        });
+        results.collect()
     }
 }
 
@@ -326,14 +351,7 @@ fn an_agent_can_search_with_ripgrep() {
     let (code, answer, notes) = real.kedge(&["new", "--id", "search", &text]);
     assert_eq!((code, &*answer), (0, "It's in a.txt.\n\n"), "{notes}");
 
-    let requests = real.requests.lock().unwrap().clone();
-    let messages = requests.last().unwrap()["messages"].as_array().unwrap();
-    let results = messages.iter().filter(|it| it["role"] == "tool");
-    let results = results.map(|it| match &it["content"] {
-        Value::String(text) => text.replace("\r\n", "\n"),
-        parts => parts[0]["text"].as_str().unwrap().to_owned(),
-    });
-    let results: Vec<_> = results.collect();
+    let results = real.results();
     let program = own.canonicalize().unwrap().join(match cfg!(windows) {
         true => "rg.exe",
         false => "rg",
@@ -344,6 +362,35 @@ fn an_agent_can_search_with_ripgrep() {
     // The user doesn't see a failure either.
     assert_eq!(results[2], "Exit code: 1 (nothing found)");
     assert!(!notes.contains("failed"), "{notes}");
+}
+
+/// This is what Kedge is for: an agent changes Kedge's code, brings that in with a command, and goes
+/// on in what it has made. In a trusted folder, nobody has to agree to it.
+#[test]
+fn an_agent_goes_on_in_its_own_version_of_kedge() {
+    let mut rig = Rig::without_versions();
+    rig.host_program = REAL_HOST;
+    rig.add_version("first", Flavour::Good);
+    let code = Code::new(&rig);
+    code.commit("A clock");
+    let real = Real::with(rig, code.variables().into());
+    real.fine(&["trust"]);
+    let commands = ["cd kedge; kedge handover", "kedge versions"];
+    let calls = commands.map(|command| call("shell", json!({ "command": command })));
+    let steps = [&calls[..], &[say("There's a clock now.")]].concat();
+    let text = prompt("Add a clock", &steps);
+    let answer = real.fine(&["new", "--id", "clock", &text]);
+    assert_eq!(answer, "There's a clock now.\n\n");
+    let results = real.results();
+    assert!(results[0].contains("just end this step"), "{results:?}");
+    let runs = results[1].lines().find(|line| line.starts_with('*'));
+    assert!(
+        runs.is_some_and(|line| line.contains("A clock")),
+        "{results:?}"
+    );
+    let requests = real.requests.lock().unwrap().clone();
+    let last = requests.last().unwrap()["messages"].to_string();
+    assert_eq!(last.matches("changed to the version").count(), 1, "{last}");
 }
 
 /// Otherwise one agent that was misled could give orders to all later ones.

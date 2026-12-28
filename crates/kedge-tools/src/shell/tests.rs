@@ -86,6 +86,15 @@ async fn output_errors_and_exit_code_come_back() {
     }
 }
 
+/// A new version of Kedge does this before it takes over. If it fails, that version is never used.
+#[tokio::test]
+async fn a_shell_that_works_passes_its_try() {
+    let _turn = turn().await;
+    for shell in shells() {
+        assert_eq!(shell.try_out(), Ok(()));
+    }
+}
+
 /// What has to be asked is in the tables of the check. This is about real files, and about what
 /// earlier calls have changed.
 #[test]

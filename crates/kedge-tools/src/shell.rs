@@ -205,8 +205,9 @@ impl Shell {
     pub fn try_out(&self) -> Result<(), String> {
         let problem = |problem: String| format!("Commands don't work: {problem}");
         let stop = Stop::new().map_err(|error| problem(error.to_string()))?;
+        // Only one word. PowerShell would write each one on a line of its own.
         let command = Command {
-            text: "echo it works",
+            text: "echo works",
             folder: &env::temp_dir(),
             variables: &BTreeMap::new(),
         };
@@ -216,7 +217,7 @@ impl Shell {
         });
         let output = String::from_utf8_lossy(&output);
         match ran {
-            Ok(ran) if ran.end == End::Exited(0) && output.contains("it works") => Ok(()),
+            Ok(ran) if ran.end == End::Exited(0) && output.trim() == "works" => Ok(()),
             Ok(ran) => Err(problem(format!("{:?}. {}", ran.end, output.trim()))),
             Err(Trouble::Folder) => Err(problem("there's no folder for them.".into())),
             Err(Trouble::Shell(error)) => Err(problem(format!("{error}."))),

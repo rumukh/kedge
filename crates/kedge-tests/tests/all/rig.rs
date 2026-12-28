@@ -72,6 +72,8 @@ pub struct Rig {
     pub place: Place,
     /// Hosts have a supervisor, and there are several versions of everything.
     is_supervised: bool,
+    /// The host of versions.
+    pub host_program: &'static str,
     /// The desktop app for versions, if they have one.
     pub desktop: Option<&'static str>,
     /// The folder of GitHub Copilot's own programs, if there are any.
@@ -100,6 +102,7 @@ impl Rig {
         Self {
             place: Place::new(&folder.path().join("data")).unwrap(),
             is_supervised: false,
+            host_program: HOST,
             desktop: None,
             copilot: None,
             programs: None,
@@ -147,7 +150,7 @@ impl Rig {
         let desktop = self.desktop.map(|desktop| (program::DESKTOP, desktop));
         let programs = [
             (program::CLI, CLI),
-            (program::HOST, HOST),
+            (program::HOST, self.host_program),
             (program::SUPERVISOR, SUPERVISOR),
         ];
         for (program, from) in programs.into_iter().chain(desktop) {

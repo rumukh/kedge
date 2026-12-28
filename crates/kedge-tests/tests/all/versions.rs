@@ -3,6 +3,7 @@
 
 use std::{
     collections::BTreeMap,
+    ffi::OsString,
     fs,
     path::PathBuf,
     process::{Command, Output, Stdio},
@@ -22,10 +23,7 @@ use uuid::Uuid;
 
 use crate::{
     extensions::notes,
-    rig::{
-        CLI, Follower, HOST as HOST_PROGRAM, LAUNCHER, PROBE, Rig, SUPERVISOR, Talk, eventually,
-        is_complete, text,
-    },
+    rig::{CLI, Follower, LAUNCHER, PROBE, Rig, SUPERVISOR, Talk, eventually, is_complete, text},
 };
 
 /// Starts Kedge the way a user of the command line does. The client that's returned never starts
@@ -384,14 +382,15 @@ async fn a_stopped_host_stays_that_way() {
 }
 
 /// Code that's built like Kedge's, but in a moment: all programs are there already.
-struct Code {
+pub struct Code {
     folder: PathBuf,
     /// Where each file of a version comes from.
     files: BTreeMap<String, String>,
 }
 
 impl Code {
-    fn new(rig: &Rig) -> Self {
+    /// In the folder `kedge` of the project.
+    pub fn new(rig: &Rig) -> Self {
         Self::copy(rig, "kedge")
     }
 
@@ -419,7 +418,7 @@ impl Code {
         fs::write(folder.join(".gitignore"), "target\nCargo.lock\n").unwrap();
         let programs = [
             (program::CLI, CLI),
-            (program::HOST, HOST_PROGRAM),
+            (program::HOST, rig.host_program),
             (program::SUPERVISOR, SUPERVISOR),
             ("kedge-test-probe", PROBE),
         ];
@@ -443,7 +442,7 @@ impl Code {
         String::from_utf8_lossy(&output.stdout).trim().to_owned()
     }
 
-    fn commit(&self, news: &str) -> String {
+    pub fn commit(&self, news: &str) -> String {
         fs::write(self.folder.join("news.txt"), news).unwrap();
         self.git(&["add", "."]);
         self.git(&["commit", "--message", news]);
@@ -464,10 +463,18 @@ impl Code {
 
     fn set_up(&self, mut kedge: Command) -> Command {
         kedge.current_dir(self.folder.join("src"));
-        let files = json!({ "files": self.files }).to_string();
-        kedge.env("TEST_FILES", files);
-        kedge.env("CARGO_TARGET_DIR", self.folder.join("target"));
+        kedge.envs(self.variables());
         kedge
+    }
+
+    /// What `kedge handover` needs to build it.
+    pub fn variables(&self) -> [(&'static str, OsString); 2] {
+        let files = json!({ "files": self.files }).to_string();
+        let target = self.folder.join("target");
+        [
+            ("TEST_FILES", files.into()),
+            ("CARGO_TARGET_DIR", target.into()),
+        ]
     }
 }
 
