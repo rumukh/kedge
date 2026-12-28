@@ -57,6 +57,7 @@ The code of [extensions](design.md#extensions) only runs in the host. Clients dr
 
 ## What works differently
 
+- **A model has up to two settings** in its `configSchema`: `thinkingLevel`, and `contextTier` if it costs more in a long conversation. The state of a session always has the current values. A choice that says nothing about `contextTier` leaves it as it is, also with another model.
 - **A turn has the ID of its prompt.** Sending the same prompt again with the same ID changes nothing, and another text with that ID is an error. Only `chat/pendingMessageSet` changes a waiting prompt.
 - **Everything arrives in the order in which it happened,** over all channels. So the number of the last action that a client has got is enough to continue after a lost connection.
 - **A prompt that can't be saved,** for example because the disk is full, isn't refused, because it runs as soon as it's saved. The answer comes then. If that takes more than ten seconds, the client gets an error that says so. Until it's saved, the session takes nothing new, except a wish to stop, and the activity of the chat says why.

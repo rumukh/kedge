@@ -608,6 +608,120 @@ fn an_import_of_another_version_is_replaced_or_left_alone() {
     assert_eq!(kedge.show(log.id), shown);
 }
 
+fn long_context(kedge: &Kedge, id: SessionId) -> Option<bool> {
+    kedge.open(id).agent().model().long_context
+}
+
+#[test]
+fn a_session_keeps_the_context_that_it_had_in_copilot() {
+    let copilot = Copilot::new();
+    let mut log = copilot.session(1);
+    let kedge = Kedge::new(&copilot);
+    let mut import = |kind: &str, data: Value| {
+        log.add(kind, data);
+        log.prompt("Go on");
+        log.reply("OK");
+        kedge.import(log.id).unwrap();
+        long_context(&kedge, log.id)
+    };
+    let change = |tier: Value| json!({ "newModel": "m-1", "contextTier": tier });
+    let resume = |tier: Value| json!({ "selectedModel": "m-1", "contextTier": tier });
+
+    assert_eq!(import("hook.start", json!({})), None);
+    let long = import("session.model_change", change("long_context".into()));
+    assert_eq!(long, Some(true));
+    // Without a model, it doesn't say anything about it.
+    let same = json!({ "contextTier": "default" });
+    assert_eq!(import("session.resume", same), Some(true));
+    let normal = import("session.resume", resume("default".into()));
+    assert_eq!(normal, Some(false));
+    // Nobody has chosen anything here.
+    assert_eq!(import("session.resume", resume(Value::Null)), None);
+    let new = import("session.model_change", change("something new".into()));
+    assert_eq!(new, None);
+}
+
+/// Earlier versions didn't look at this. Nothing else changes, and what the user has gone on with
+/// stays as it is.
+#[test]
+fn sessions_from_earlier_versions_get_their_context() {
+    let copilot = Copilot::new();
+    let mut log = copilot.session(1);
+    let resume = json!({ "selectedModel": "m-1", "contextTier": "long_context" });
+    log.add("session.resume", resume);
+    log.prompt("One");
+    log.reply("OK");
+    let id = log.id;
+    let at_once = Kedge::new(&copilot);
+    at_once.import(id).unwrap();
+    let as_before = || {
+        let kedge = Kedge::new(&copilot);
+        kedge.import(id).unwrap();
+        kedge.restart(&copilot, |folder| {
+            let db = Connection::open(folder.join(format!("sessions/{id}.db"))).unwrap();
+            // The rest of the log stays as it is, so there's no point in changing it here.
+            for sql in [
+                "UPDATE log SET body = replace(body, ',\"long_context\":true', ''),
+                    bulk = replace(bulk, ',\"long_context\":true', '')
+                    WHERE kind = 'stretch_started'",
+                "UPDATE info SET value = json_remove(value, '$.state.main.long_context')
+                    WHERE key = 'import'",
+                "UPDATE info SET value = json_replace(value, '$.version', 2)
+                    WHERE key = 'extra:import'",
+            ] {
+                assert!(db.execute(sql, []).unwrap() > 0, "{sql}");
+            }
+        })
+    };
+    let state = |kedge: &Kedge| kedge.importer.list().unwrap().sessions[0].state.clone();
+
+    let kedge = as_before();
+    assert_eq!(long_context(&kedge, id), None);
+    assert_eq!(state(&kedge), FoundState::Outdated);
+    assert_eq!(kedge.import(id).unwrap().what, What::Unchanged);
+    assert_same(&kedge, &at_once, "");
+    assert_eq!(state(&kedge), FoundState::Imported);
+
+    let kedge = as_before();
+    kedge.prompt(id, "In Kedge");
+    assert_eq!(state(&kedge), FoundState::Imported);
+    log.add("session.shutdown", json!({}));
+    assert_eq!(state(&kedge), FoundState::Outdated);
+    let imported = kedge.import(id).unwrap();
+    assert_eq!((imported.session, imported.what), (id, What::Unchanged));
+    assert_eq!(kedge.store.list().unwrap().len(), 1);
+}
+
+#[test]
+fn the_newest_choice_in_copilot_counts_for_new_sessions() {
+    let copilot = Copilot::new();
+    let choices = [json!("default"), json!("long_context"), Value::Null];
+    for (number, tier) in (1..).zip(choices) {
+        let mut log = copilot.session(number);
+        let change = json!({ "newModel": "m-1", "contextTier": tier });
+        log.add("session.model_change", change);
+        log.prompt("Hi");
+        let time = UNIX_EPOCH + Duration::from_secs(1_700_000_000 + number as u64);
+        let file = fs::File::options().append(true).open(log.file()).unwrap();
+        file.set_modified(time).unwrap();
+    }
+    let kedge = Kedge::new(&copilot);
+    let (sender, news) = mpsc::channel();
+    let background = kedge
+        .importer
+        .start(false, move |news| sender.send(news).unwrap());
+    let mut found = Vec::new();
+    loop {
+        match news.recv_timeout(Duration::from_secs(60)).unwrap() {
+            News::LongContext(is_wanted) => found.push(is_wanted),
+            News::Finished { .. } => break,
+            _ => {}
+        }
+    }
+    drop(background);
+    assert_eq!(found, [true]);
+}
+
 /// Everything before the first sub-agent has said what it found.
 fn first_part(text: &[u8]) -> &[u8] {
     let is_it = |line: &&[u8]| line.windows(9).any(|part| part == b"No bugs.\"");
@@ -792,12 +906,7 @@ fn going_on_in_both_programs_makes_two_sessions() {
     kedge.import(id).unwrap();
 
     // Only choosing another model isn't going on.
-    let model = ModelChoice {
-        model: "k".into(),
-        effort: None,
-        max_input_tokens: 0,
-        accepts_images: true,
-    };
+    let model = ModelChoice::unknown("k");
     kedge
         .open(id)
         .handle(NOW, Input::UseModel(model.clone()))
@@ -1080,7 +1189,13 @@ fn a_crash_after_going_back_loses_nothing() {
         new.import(id).unwrap();
         // What was left says which version has imported it.
         let found = dump(new.folder.path()).into_iter();
-        let found = found.map(|line| line.replace("\"version\":0", "\"version\":2"));
+        let found = found.map(|line| {
+            let version = match line.starts_with("info extra:") {
+                true => "\"version\":3",
+                false => "\"version\":2",
+            };
+            line.replace("\"version\":0", version)
+        });
         assert_same_rows(&found.collect::<Vec<_>>(), &expected, "");
     };
 
@@ -1651,6 +1766,7 @@ fn a_bad_session_never_affects_the_others() {
             match news.recv_timeout(Duration::from_secs(60)).unwrap() {
                 News::Found { list, .. } => assert_eq!(list.sessions.len(), 4),
                 News::Progress { progress, .. } => assert!(progress.done <= progress.total),
+                News::LongContext(_) => panic!("nobody has chosen anything"),
                 News::Imported { session, imported } => results.push((session, Ok(imported.what))),
                 News::Failed { session, problem } => results.push((session.unwrap(), Err(problem))),
                 News::Skipped(session) => results.push((session, Err("skipped".into()))),

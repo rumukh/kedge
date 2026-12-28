@@ -94,7 +94,8 @@ async fn the_model_can_change_at_any_time() {
     // New sessions start with the last choice.
     let next = client.new_session(&rig).await;
     let model = client.session(&next).meta.as_ref().unwrap()["kedge"]["model"].clone();
-    assert_eq!(model, high);
+    let config = json!({ "thinkingLevel": "high", "contextTier": "default" });
+    assert_eq!(model, json!({ "id": "scripted-large", "config": config }));
     for wrong in [
         json!({ "id": "gone" }),
         json!({ "id": "scripted-small", "config": { "thinkingLevel": "high" } }),
@@ -104,6 +105,84 @@ async fn the_model_can_change_at_any_time() {
             .request::<Value>(extension::USE_MODEL, use_model(&next.chat, wrong));
         assert_eq!(refused.await.unwrap_err().code(), Some(-32602));
     }
+}
+
+/// Only for models that cost more when a conversation gets long.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_user_decides_how_long_a_conversation_may_get() {
+    let rig = Rig::with_host();
+    let mut client = rig.client().await;
+    let mut other = rig.client().await;
+    let setting = |it: &Follower, model: &str| -> Option<Value> {
+        let models = &it.mirror.root.as_ref()?.agents[0].models;
+        let model = models.iter().find(|it| it.id == model)?;
+        let schema = model.config_schema.as_ref()?;
+        schema.properties.get("contextTier").map(|it| json!(it))
+    };
+    let of_large = |it: &Follower| setting(it, "scripted-large");
+    let about = client.until("the models", of_large).await;
+    assert_eq!(about["enum"], json!(["default", "long_context"]));
+    assert_eq!(about["enumLabels"], json!(["Normal", "Long"]));
+    let long = "Up to 160,000 tokens. Above 100,000, every token costs 2 times as much.";
+    assert_eq!(about["enumDescriptions"][1], long);
+    assert_eq!(about["default"], "default");
+    assert_eq!(setting(&client, "scripted-small"), None);
+
+    let talk = client.new_session(&rig).await;
+    other.open(&talk, None).await;
+    client.ask(&talk, &prompt("First", &[say("1")])).await;
+    let is = async |client: &mut Follower, tier: Option<&str>, limit: u64| {
+        let look = |it: &Follower| {
+            let extra = it.extra(&talk);
+            let is_it = it.context(&talk).as_deref() == tier && extra.context?.limit == limit;
+            is_it.then_some(())
+        };
+        client.until("the context", look).await;
+    };
+    let large = |config: Value| json!({ "id": "scripted-large", "config": config });
+    is(&mut client, Some("default"), 90_000).await;
+    let long = large(json!({ "contextTier": "long_context" }));
+    client.use_model(&talk.chat, long.clone()).await.unwrap();
+    is(&mut client, Some("long_context"), 160_000).await;
+    is(&mut other, Some("long_context"), 160_000).await;
+
+    // Whoever says nothing about it changes nothing, not even with another model.
+    let high = large(json!({ "thinkingLevel": "high" }));
+    let small = json!({ "id": "scripted-small" });
+    for (model, tier) in [
+        (high, Some("long_context")),
+        (small, None),
+        (json!({ "id": "scripted-large" }), Some("long_context")),
+    ] {
+        client.use_model(&talk.chat, model).await.unwrap();
+        is(&mut client, tier, 160_000).await;
+    }
+    let wrong = large(json!({ "contextTier": "endless" }));
+    let refused = client.use_model(&talk.chat, wrong).await.unwrap_err();
+    assert_eq!(refused.code(), Some(-32602));
+
+    // The last choice counts for new sessions, also after a restart.
+    rig.kill_host();
+    rig.start_host();
+    let mut client = rig.client().await;
+    let new = client.new_session(&rig).await;
+    assert_eq!(client.context(&new).as_deref(), Some("long_context"));
+    let about = client.until("the models", of_large).await;
+    assert_eq!(about["default"], "long_context");
+    let next = |it: &Follower| it.mirror.host.as_ref()?.model.clone();
+    let next = client.until("the model for new sessions", next).await;
+    assert_eq!(json!(next), long);
+
+    // It can come with a prompt, too. That's how AHP does it.
+    let mut action = json!(turn_started("b", "Second"));
+    action["message"]["model"] = large(json!({ "contextTier": "default" }));
+    let action = serde_json::from_value(action).unwrap();
+    client.client.dispatch(&new.chat, &action).await.unwrap();
+    client.end_of(&new, "b").await;
+    let is_normal = |it: &Follower| (it.context(&new)? == "default").then_some(());
+    client.until("the choice of the prompt", is_normal).await;
+    let new = client.new_session(&rig).await;
+    assert_eq!(client.context(&new).as_deref(), Some("default"));
 }
 
 #[tokio::test(flavor = "multi_thread")]

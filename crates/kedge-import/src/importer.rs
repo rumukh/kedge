@@ -19,8 +19,10 @@ use kedge_store::Store;
 use crate::{
     Background, Found, FoundState, ImportError, Imported, List, Models, News, Progress, Project,
     Recent, Source, What, background,
+    choice::Choice,
     copilot::{self, Listed, Stamp},
     import::{Task, Watch},
+    journal::Journal,
     memory::Memory,
     names::session_id,
     recent,
@@ -270,6 +272,19 @@ impl Importer {
         let (listed, _) = self.known(id)?;
         let models = lock(&self.0.models).clone();
         recent::recent(&self.task(&listed, &models))
+    }
+
+    /// Whether these conversations may get so [long](kedge_core::agent::ModelChoice::long_context)
+    /// that they cost more. It's what the user has chosen in the first one where somebody has chosen
+    /// anything. Takes some milliseconds for each.
+    pub(crate) fn long_context(&self, sessions: &[SessionId]) -> Option<bool> {
+        const PATIENCE: Duration = Duration::from_millis(100);
+        sessions.iter().find_map(|session| {
+            let (listed, _) = self.known(*session).ok()?;
+            let journal = Journal::find(&listed.place).ok()?;
+            let choice = Choice::last_of(&journal, PATIENCE).ok()?;
+            choice?.long_context
+        })
     }
 
     /// Imports a session, or adds what's new since the last time. If someone else is already doing

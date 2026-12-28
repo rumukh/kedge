@@ -23,10 +23,8 @@ const NOW: Timestamp = Timestamp(1_000_000);
 
 fn model(max_input_tokens: u64) -> ModelChoice {
     ModelChoice {
-        model: "m".into(),
-        effort: None,
         max_input_tokens,
-        accepts_images: true,
+        ..ModelChoice::unknown("m")
     }
 }
 
@@ -267,6 +265,10 @@ fn the_model_knows_what_is_unfinished() {
 
 /// The first request of an agent that has adopted this.
 fn go_on(stretch: Stretch, setup: &Setup) -> ModelRequest {
+    go_on_with(stretch, setup, None)
+}
+
+fn go_on_with(stretch: Stretch, setup: &Setup, model: Option<ModelChoice>) -> ModelRequest {
     let saved = Saved {
         prompts: Vec::new(),
         entries: vec![Entry {
@@ -281,7 +283,7 @@ fn go_on(stretch: Stretch, setup: &Setup) -> ModelRequest {
         id: PromptId(Uuid::from_u128(100)),
         message: user("Go on."),
         delivery: Delivery::Queue,
-        model: None,
+        model,
         extra: Value::Null,
     };
     let step = agent.handle(NOW, Input::Prompt(prompt));
@@ -313,10 +315,11 @@ fn everything_fits_in_the_budget() {
         }
         let limits = Limits::default();
         let model = model(max_input_tokens);
+        // A large model could take more, but all of it has to be paid for once more.
+        let most = (model.context_limit() / 10 * 9).min(240_000);
         let stretch = recording.adopt(Adoption::new("Theirs", model, &limits, &small_images));
-        let limit = limits.context.min(max_input_tokens);
-        let share = stretch.size() * 100 / limit;
-        assert!((30..=90).contains(&share), "{share}% of {limit}");
+        let share = stretch.size() * 100 / most;
+        assert!((33..=100).contains(&share), "{share}% of {most}");
 
         let sent = readable(&stretch.history);
         let images = |line: &str| line.matches(" +").count();
@@ -339,6 +342,34 @@ fn everything_fits_in_the_budget() {
     }
 }
 
+/// It was put together for a model that takes much more. Even its first request has to fit.
+#[test]
+fn a_smaller_model_can_go_on_with_it() {
+    let mut recording = Recording::default();
+    for number in 0..100 {
+        let turn = recording.turn(user(&format!("Prompt {number}")));
+        for _ in 0..5 {
+            recording.reply(&"words ".repeat(300), vec![output(&"line\n".repeat(900))]);
+        }
+        recording.end(turn, TurnEnd::Completed);
+    }
+    let limits = Limits::default();
+    let large = Adoption::new("Theirs", model(1_000_000), &limits, &small_images);
+    let stretch = recording.adopt(large);
+    assert!(stretch.size() > 136_000);
+
+    let setup = Setup {
+        system: "You are Kedge.".into(),
+        tools: Arc::from([]),
+        limits,
+    };
+    let request = go_on_with(stretch, &setup, Some(model(136_000)));
+    let bytes: usize = readable(&request.history).iter().map(String::len).sum();
+    // Claude has a token for every 2.3 bytes.
+    assert!(bytes * 10 / 23 < 136_000, "{bytes} bytes");
+    assert!(bytes > 100_000, "{bytes} bytes");
+}
+
 #[test]
 fn a_summary_stands_for_what_is_older() {
     let mut recording = Recording::default();
@@ -355,7 +386,7 @@ fn a_summary_stands_for_what_is_older() {
     // However long it is, there's room for the rest.
     let long = "word ".repeat(2_000_000);
     let stretch = recording.adopt(adoption().with_summary(&long));
-    assert!(stretch.size() <= limits.context / 10 * 9);
+    assert!(stretch.size() <= model(0).context_limit() / 10 * 9);
     let sent = readable(&stretch.history);
     assert_eq!(sent[1..], ["User: Now the tests.", "Assistant: Done."]);
 }

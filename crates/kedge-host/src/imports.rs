@@ -207,6 +207,7 @@ impl Imports {
                 state.imports = imports;
             }
             News::Progress { .. } => return,
+            News::LongContext(is_wanted) => return host.follow_copilot(is_wanted),
             News::Imported { session, imported } => {
                 self.has_imported(host, session, imported.session, imported.what);
                 self.one_less();

@@ -46,7 +46,7 @@ use std::time::Duration;
 
 use crate::{
     content::{Content, Talk},
-    models, names, prompts,
+    names, prompts,
 };
 
 /// Inputs of more bytes than this are only referenced.
@@ -156,8 +156,9 @@ fn part(item: &Item) -> Option<ResponsePart> {
         Item::FreshStretch {
             why,
             cleared,
+            images,
             summarised,
-        } => fresh_stretch(*why, *cleared, *summarised),
+        } => fresh_stretch(*why, (*cleared, *images), *summarised),
         Item::Failed(failure) => ResponsePart::Error(error(failure)),
         Item::Call(_) => return None,
     })
@@ -187,19 +188,19 @@ fn texts(parts: &[Part]) -> String {
     texts.collect::<Vec<_>>().join("\n")
 }
 
-fn fresh_stretch(why: StretchReason, cleared: u32, summarised: bool) -> ResponsePart {
+fn fresh_stretch(
+    why: StretchReason,
+    (cleared, images): (u32, u32),
+    summarised: bool,
+) -> ResponsePart {
     use kedge_link::extension::StretchReason as Shown;
     let (why, text) = match why {
-        StretchReason::Full if summarised => (
-            Shown::Full,
-            "The conversation became too long for the model, so its older part was summarised."
-                .into(),
-        ),
-        StretchReason::Full => (
-            Shown::Full,
+        StretchReason::Full => (Shown::Full, made_room(cleared, images, summarised)),
+        StretchReason::TooLong => (
+            Shown::TooLong,
             format!(
-                "The conversation became too long for the model, so {cleared} old outputs and \
-                 images were cleared. The model doesn't see them any more."
+                "The conversation was too long for the model. {}",
+                made_room(cleared, images, summarised)
             ),
         ),
         StretchReason::NewTools => (
@@ -219,9 +220,39 @@ fn fresh_stretch(why: StretchReason, cleared: u32, summarised: bool) -> Response
     let about = NoteExtra::FreshStretch {
         why,
         cleared,
+        images,
         summarised,
     };
     notification(text, about)
+}
+
+/// This is normal upkeep, so it shouldn't alarm anyone.
+fn made_room(outputs: u32, images: u32, summarised: bool) -> String {
+    let count = |count: u32, what: &str| match count {
+        0 => None,
+        1 => Some(format!("1 {what}")),
+        more => Some(format!("{more} {what}s")),
+    };
+    let cleared = [count(outputs, "old output"), count(images, "image")];
+    let cleared: Vec<String> = cleared.into_iter().flatten().collect();
+    let (were, them) = match outputs.saturating_add(images) {
+        // Without old outputs, only long texts can get shorter.
+        _ if summarised || cleared.is_empty() => {
+            let what = if summarised {
+                "summarised"
+            } else {
+                "shortened"
+            };
+            return format!(
+                "The older part of the conversation was {what} to make room. You still see all of \
+                 it here."
+            );
+        }
+        1 => ("was", "it"),
+        _ => ("were", "them"),
+    };
+    let cleared = cleared.join(" and ");
+    format!("{cleared} {were} cleared to make room. The agent can read {them} again.")
 }
 
 fn turn_state(end: &TurnEnd) -> TurnState {
@@ -623,7 +654,7 @@ impl Show<'_> {
                 action.into_iter().collect()
             }
             Event::Summarising { .. } => {
-                let doing = "Summarising the conversation, because it's too long for the model";
+                let doing = "Summarising the older part of the conversation, to make room";
                 return vec![activity(Some(doing.into()))];
             }
             Event::Retrying { failure, at, .. } => {
@@ -945,7 +976,8 @@ fn turn_started(
     waited: bool,
 ) -> StateAction {
     let turn_id = prompts::name(turn, extra);
-    let model = models::selection(model);
+    // The same as in a turn that comes from the disk.
+    let model = select_model(&model.model, model.effort.as_deref());
     StateAction::ChatTurnStarted(ChatTurnStartedAction {
         started_at: names::time(at),
         message: prompts::show(message, extra, Some(model)),
@@ -1014,4 +1046,68 @@ fn arguments(turn_id: String, call: ExecutionId, json: String) -> StateAction {
 
 fn activity(activity: Option<String>) -> StateAction {
     StateAction::ChatActivityChanged(ChatActivityChangedAction { activity })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn notes_say_what_was_cleared() {
+        let note = |why, cleared, summarised| {
+            let part = fresh_stretch(why, cleared, summarised);
+            let ResponsePart::SystemNotification(note) = part else {
+                panic!("{part:?}");
+            };
+            match note.content {
+                StringOrMarkdown::Plain(text) => text,
+                other => panic!("{other:?}"),
+            }
+        };
+        use StretchReason::{Full, TooLong};
+        for (why, cleared, summarised, expected) in [
+            (
+                Full,
+                (25, 0),
+                false,
+                "25 old outputs were cleared to make room. The agent can read them again.",
+            ),
+            (
+                Full,
+                (1, 0),
+                false,
+                "1 old output was cleared to make room. The agent can read it again.",
+            ),
+            (
+                Full,
+                (3, 2),
+                false,
+                "3 old outputs and 2 images were cleared to make room. The agent can read them \
+                 again.",
+            ),
+            (
+                TooLong,
+                (1, 1),
+                false,
+                "The conversation was too long for the model. 1 old output and 1 image were \
+                 cleared to make room. The agent can read them again.",
+            ),
+            (
+                Full,
+                (0, 0),
+                false,
+                "The older part of the conversation was shortened to make room. You still see all \
+                 of it here.",
+            ),
+            (
+                Full,
+                (2, 0),
+                true,
+                "The older part of the conversation was summarised to make room. You still see all \
+                 of it here.",
+            ),
+        ] {
+            assert_eq!(note(why, cleared, summarised), expected);
+        }
+    }
 }

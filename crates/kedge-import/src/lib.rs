@@ -37,6 +37,7 @@
 
 mod background;
 mod calls;
+mod choice;
 mod convert;
 mod copilot;
 mod database;
@@ -58,12 +59,16 @@ use kedge_core::{agent::ModelChoice, id::SessionId, model::ModelInfo, time::Time
 use kedge_store::{SessionInfo, StoreError};
 use serde::{Deserialize, Serialize};
 
-use self::copilot::{Listed, Stamp};
 pub use self::{
     background::{Background, News},
     copilot::{Client, home},
     importer::Importer,
     recent::Recent,
+};
+use self::{
+    choice::Choice,
+    copilot::{Listed, Stamp},
+    journal::JournalError,
 };
 
 /// The value of [`Source::from`].
@@ -192,7 +197,7 @@ pub struct Source {
     pub changed: Timestamp,
     #[serde(default)]
     pub totals: Totals,
-    /// The log as it was, and the [version](import::VERSION) of the converter.
+    /// The log as it was, and the [revision](import::REVISION) of the import.
     #[serde(default)]
     stamp: Stamp,
     #[serde(default)]
@@ -200,6 +205,9 @@ pub struct Source {
     /// See [`Listed::is_uncertain`].
     #[serde(default)]
     is_uncertain: bool,
+    /// The user has gone on with it in Kedge, so no import changes it any more. Never saved.
+    #[serde(skip)]
+    has_gone_on: bool,
 }
 
 impl Source {
@@ -208,12 +216,20 @@ impl Source {
 
     /// `None` if the session wasn't imported.
     pub fn of(info: &SessionInfo) -> Option<Self> {
-        Self::deserialize(info.extra.get(Self::KEY)?).ok()
+        let source = Self::deserialize(info.extra.get(Self::KEY)?).ok()?;
+        Some(Self {
+            has_gone_on: info.changed > source.changed,
+            ..source
+        })
     }
 
     /// Whether there's nothing new since then. A newer version of Kedge knew at least as much.
     fn is_up_to_date(&self, listed: &Listed) -> bool {
-        self.version >= import::VERSION && self.stamp == listed.stamp && self.agrees_with(listed)
+        let needed = match self.has_gone_on {
+            true => import::VERSION,
+            false => import::REVISION,
+        };
+        self.version >= needed && self.stamp == listed.stamp && self.agrees_with(listed)
     }
 
     /// About everything that isn't in the log, as far as one can tell.
@@ -272,17 +288,17 @@ pub(crate) struct Models(Vec<ModelInfo>);
 
 impl Models {
     /// If it isn't one of them, the user has to choose another one before going on.
-    fn choose(&self, model: &str, effort: Option<&str>) -> ModelChoice {
-        match self.0.iter().find(|info| info.id == model) {
+    fn choose(&self, choice: &Choice) -> ModelChoice {
+        let effort = choice.effort.clone();
+        match self.0.iter().find(|info| info.id == choice.model) {
             Some(info) => {
-                let is_known = |effort: &&str| info.efforts.iter().any(|it| it == effort);
-                ModelChoice::new(info, effort.filter(is_known).map(str::to_owned))
+                let effort = effort.filter(|effort| info.efforts.contains(effort));
+                ModelChoice::new(info, effort, choice.long_context)
             }
             None => ModelChoice {
-                model: model.to_owned(),
-                effort: effort.map(str::to_owned),
-                max_input_tokens: 0,
-                accepts_images: true,
+                effort,
+                long_context: choice.long_context,
+                ..ModelChoice::unknown(&choice.model)
             },
         }
     }
@@ -325,6 +341,15 @@ impl From<io::Error> for ImportError {
         match error.kind() {
             io::ErrorKind::NotFound => Self::NotFound,
             _ => Self::Read(error),
+        }
+    }
+}
+
+impl From<JournalError> for ImportError {
+    fn from(error: JournalError) -> Self {
+        match error {
+            JournalError::Changed => Self::Changing,
+            JournalError::Disk(error) => error.into(),
         }
     }
 }

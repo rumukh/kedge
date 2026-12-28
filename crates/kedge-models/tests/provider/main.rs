@@ -27,7 +27,8 @@ use kedge_core::{
     blob::{BlobId, Blobs},
     message::{AssistantMessage, Author, Message, Part, UserMessage},
     model::{
-        ModelError, ModelErrorKind, ModelInfo, ModelProvider, ModelRequest, ReplyEvent, ReplyStream,
+        ModelError, ModelErrorKind, ModelInfo, ModelProvider, ModelRequest, PriceStep, ReplyEvent,
+        ReplyStream,
     },
     tool::ToolSpec,
 };
@@ -92,6 +93,7 @@ impl Access for TestAccess {
                     max_output_tokens: 64_000,
                     efforts: vec!["low".into(), "high".into()],
                     accepts_images: true,
+                    price_step: None,
                 },
                 endpoint: Endpoint::new(api, &self.url, headers, vec![token.into()]).unwrap(),
                 adaptive_thinking: true,

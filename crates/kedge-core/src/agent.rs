@@ -92,6 +92,7 @@ mod machine;
 mod output;
 mod record;
 mod reply;
+mod retell;
 mod state;
 mod turn;
 mod words;
@@ -125,7 +126,8 @@ pub struct Setup {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Limits {
-    /// The most tokens a request may have. The model's own limit counts too.
+    /// The most tokens a request may have, if the model's own
+    /// [limit](ModelChoice::context_limit) isn't lower.
     pub context: u64,
     /// How many read-only calls may run side by side.
     pub parallel_calls: usize,
@@ -146,7 +148,7 @@ pub struct Limits {
 impl Default for Limits {
     fn default() -> Self {
         Self {
-            context: 200_000,
+            context: u64::MAX,
             parallel_calls: 8,
             retries: 8,
             first_wait: Duration::from_secs(1),

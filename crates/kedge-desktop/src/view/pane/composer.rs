@@ -4,16 +4,18 @@ use std::path::PathBuf;
 
 use ahp_types::state::ModelSelection;
 use gpui_kit::{
-    App, Context, Div, Focusable as _, IntoElement, ParentElement as _, PathPromptOptions,
-    SharedString, Styled as _, Window,
+    App, Context, Div, Focusable as _, InteractiveElement as _, IntoElement, ParentElement as _,
+    PathPromptOptions, SharedString, StatefulInteractiveElement as _, Styled as _, Window,
     component::{
         ActiveTheme as _, Disableable as _, Sizable as _,
         button::{Button, ButtonVariants as _},
         menu::{DropdownMenu as _, PopupMenuItem},
+        tooltip::Tooltip,
     },
     div, px, relative,
 };
 use kedge_editor::File;
+use kedge_link::extension::DEFAULT_CONTEXT;
 
 use super::{Pane, When};
 use crate::{
@@ -28,9 +30,6 @@ use crate::{
 
 /// So that there's room for the rest of the line. A tooltip has all of it.
 const LONGEST_PATH: usize = 48;
-
-/// From here on, it's worth knowing that the context gets full.
-const NEARLY_FULL: f32 = 0.8;
 
 impl Pane {
     /// What Enter does now. An empty editor says it.
@@ -236,7 +235,11 @@ impl Pane {
         let context = extra.context.map(|context| {
             let share = context.used as f32 / context.limit.max(1) as f32;
             let (used, limit) = (words::tokens(context.used), words::tokens(context.limit));
+            let explain =
+                "When it's full, Kedge clears old outputs. The agent can read them again.";
             div()
+                .id("context")
+                .tooltip(move |window, cx| Tooltip::new(explain).build(window, cx))
                 .flex()
                 .items_center()
                 .gap(cx.space(0.45))
@@ -298,28 +301,31 @@ impl Pane {
     }
 }
 
-/// A model and how hard it thinks, in words.
+/// A model, how hard it thinks, and whether it may take long conversations, in words.
 pub fn describe(choice: &ModelSelection, host: &host::Host) -> String {
     let model = host.model(&choice.id);
     let name = model.map_or(&choice.id, |model| &model.name);
-    match host::level(choice) {
-        Some(level) => format!("{name} · {level}"),
-        None => name.clone(),
-    }
+    let contexts = model.map(host::contexts).unwrap_or_default();
+    let context = host::context(choice, &contexts);
+    // Only one that may cost more is worth a word.
+    let context = context.filter(|context| context.tier != DEFAULT_CONTEXT);
+    let context = context.map(|context| context.label.to_lowercase());
+    let words = [
+        Some(name.clone()),
+        host::level(choice).map(str::to_owned),
+        context,
+    ];
+    words.into_iter().flatten().collect::<Vec<_>>().join(" · ")
 }
 
-/// How full something is.
+/// How full something is. That's never a reason to worry, so it has no colour.
 fn meter(share: f32, cx: &App) -> Div {
     let theme = cx.theme();
-    let color = match share >= NEARLY_FULL {
-        true => theme.warning,
-        false => theme.muted_foreground,
-    };
     let full = div()
         .h_full()
         .w(relative(share.clamp(0.0, 1.0)))
         .rounded_full()
-        .bg(color);
+        .bg(theme.muted_foreground);
     div()
         .w(cx.space(2.6))
         .h(px(4.0))

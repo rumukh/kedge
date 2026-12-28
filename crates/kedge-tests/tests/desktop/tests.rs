@@ -18,6 +18,7 @@ use kedge_desktop::{
     view::{frame::Frame, pane::Pane},
 };
 use kedge_editor::Part;
+use kedge_link::extension;
 use kedge_tests::script::{Step, call, prompt, say};
 use serde_json::json;
 
@@ -642,6 +643,52 @@ async fn models(app: &mut Driver) {
     app.press("enter");
     app.until_pane("the first model again", |pane, cx| {
         name(pane, cx) == Some(before.clone())
+    })
+    .await;
+
+    // With this one, a long conversation costs more. So that's up to the user.
+    let context = |pane: &Pane, cx: &App| {
+        let choice = pane.model(cx)?;
+        extension::context_of(&choice).map(str::to_owned)
+    };
+    let limit = |pane: &Pane, cx: &App| pane.extra(cx).context.map(|context| context.limit);
+    let normal = app
+        .until("the normal size", |frame, cx| {
+            let pane = frame.pane()?.read(cx);
+            let is_normal = context(pane, cx)? == extension::DEFAULT_CONTEXT;
+            limit(pane, cx).filter(|_| is_normal)
+        })
+        .await;
+    app.press("ctrl-m");
+    app.press("alt-c");
+    app.picture("long-context");
+    app.press("enter");
+    app.until_pane("a long context", |pane, cx| {
+        context(pane, cx).as_deref() == Some(extension::LONG_CONTEXT)
+            && limit(pane, cx) > Some(normal)
+    })
+    .await;
+    app.picture("long");
+    app.press("ctrl-m");
+    app.click(("context", 0_usize));
+    app.until_pane("the normal size again", |pane, cx| {
+        limit(pane, cx) == Some(normal)
+    })
+    .await;
+
+    // A new session can start with it.
+    app.press("ctrl-n");
+    app.until_pane("page for a new session", |pane, _| pane.is_new())
+        .await;
+    app.press("enter");
+    app.until_editor().await;
+    app.press("ctrl-m");
+    app.press("alt-c");
+    app.press("enter");
+    send(app, "Long", &[say("Hi")]).await;
+    app.until_turns(1).await;
+    app.until_pane("a long context from the start", |pane, cx| {
+        !pane.is_new() && limit(pane, cx) > Some(normal)
     })
     .await;
 }
