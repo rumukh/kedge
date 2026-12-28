@@ -1034,8 +1034,11 @@ mod tests {
         for saved in &mut list {
             assert!(saved.as_object_mut().unwrap().remove("grant").is_some());
         }
-        fs::write(&devices.path, serde_json::to_vec(&list).unwrap()).unwrap();
+        let list = serde_json::to_vec(&list).unwrap();
         let grants = || {
+            // In the old place, this list could still be replaced in the background.
+            let place = Place::new();
+            fs::write(place.folder.path().join(FILE), &list).unwrap();
             let devices = place.open();
             [laptop, phone].map(|key| place.visit(&devices, key).unwrap().grant)
         };
