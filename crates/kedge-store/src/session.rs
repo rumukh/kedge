@@ -4,6 +4,7 @@ use std::{path::PathBuf, time::Duration};
 
 use kedge_core::{
     agent::{Action, Agent, Entry, Event, Input, Output, Refusal, Setup, Step, Taken, Turn},
+    id::GrantId,
     time::Timestamp,
 };
 use serde_json::Value;
@@ -69,7 +70,17 @@ impl Session {
     /// If saving fails, for example because the disk is full, the input isn't lost: call
     /// [`Session::save_again`] later. Until then, tell the sender that it didn't work.
     pub fn handle(&mut self, now: Timestamp, input: Input) -> Result<Output, StoreError> {
-        let step = self.agent.handle(now, input);
+        self.handle_for(None, now, input)
+    }
+
+    /// See [`Agent::handle_for`].
+    pub fn handle_for(
+        &mut self,
+        by: Option<GrantId>,
+        now: Timestamp,
+        input: Input,
+    ) -> Result<Output, StoreError> {
+        let step = self.agent.handle_for(by, now, input);
         self.save(step)
     }
 

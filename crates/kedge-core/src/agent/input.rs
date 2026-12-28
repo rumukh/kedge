@@ -7,7 +7,7 @@ use serde_json::Value;
 
 use super::record::NoteReason;
 use crate::{
-    id::{ExecutionId, PromptId, RequestId},
+    id::{ExecutionId, GrantId, PromptId, RequestId},
     message::UserMessage,
     model::{ModelError, ModelInfo, ReplyEvent},
     tool::{CallCheck, ToolOutcome},
@@ -56,6 +56,11 @@ pub enum Input {
         from: PathBuf,
         to: PathBuf,
     },
+    /// Nobody has these rights any more. So everything ends that was set going with them, see
+    /// [`Agent::handle_for`](super::Agent::handle_for): waiting prompts are removed, the turn is
+    /// stopped, and calls that were approved don't run. What others have sent stays, and goes on as
+    /// if the rest had never been there.
+    TakeBack(Vec<GrantId>),
 
     // From the model.
     Reply {
@@ -112,6 +117,10 @@ pub struct Prompt {
     /// For the host. The agent never looks at it and gives it back when the turn starts.
     #[serde(default, skip_serializing_if = "Value::is_null")]
     pub extra: Value,
+    /// With which right it was sent. The agent fills this in, see
+    /// [`Agent::handle_for`](super::Agent::handle_for).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by: Option<GrantId>,
 }
 
 /// When a prompt gets to the model.

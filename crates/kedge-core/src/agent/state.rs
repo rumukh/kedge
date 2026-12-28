@@ -23,7 +23,7 @@ use super::{
     turn::asked,
 };
 use crate::{
-    id::{ExecutionId, PromptId},
+    id::{ExecutionId, GrantId, PromptId},
     message::{
         AssistantMessage, AssistantPart, Message, StopReason, ToolCall, ToolResult, Usage,
         UserMessage,
@@ -89,6 +89,9 @@ pub(super) struct RunningTurn {
     /// When the user wanted it to stop.
     #[serde(default)]
     pub stop: Option<Timestamp>,
+    /// With which right somebody has started or resumed it, see [`Prompt::by`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by: Option<GrantId>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -248,11 +251,15 @@ pub(super) enum Phase {
         about: About,
         /// What the user was asked.
         reason: String,
+        /// See [`Prompt::by`].
+        by: Option<GrantId>,
     },
     Started {
         about: About,
         since: Timestamp,
         approved: bool,
+        /// The same as in `Approved`.
+        by: Option<GrantId>,
     },
     Ended(CallEnded),
 }
@@ -324,12 +331,16 @@ impl State {
             }
 
             Record::TurnStarted { turn, message, .. } => {
+                let mut waiting = self.carried.waiting.iter();
+                let prompt = waiting.find(|prompt| prompt.id == *turn);
+                let by = prompt.and_then(|prompt| prompt.by);
                 self.stop_waiting(*turn);
                 self.carried.paused = false;
                 self.carried.turn = Some(RunningTurn {
                     id: *turn,
                     started: at,
                     stop: None,
+                    by,
                 });
                 self.carried.failed = None;
                 self.carried.streak = Streak::default();
@@ -342,7 +353,7 @@ impl State {
                 };
                 self.tell(Message::User(message.clone()));
             }
-            Record::TurnResumed { turn } => self.resume(*turn, at),
+            Record::TurnResumed { turn, by } => self.resume(*turn, *by, at),
             Record::StopWanted { .. } => {
                 if let Some(turn) = &mut self.carried.turn {
                     turn.stop = Some(at);
@@ -423,8 +434,12 @@ impl State {
                     reason: reason.clone(),
                 });
             }
-            Record::Approved { call } => self.set_phase(*call, |phase| match phase {
-                Phase::Asked { about, reason } => Phase::Approved { about, reason },
+            Record::Approved { call, by } => self.set_phase(*call, |phase| match phase {
+                Phase::Asked { about, reason } => Phase::Approved {
+                    about,
+                    reason,
+                    by: *by,
+                },
                 other => other,
             }),
             Record::CallStarted {
@@ -438,6 +453,10 @@ impl State {
                 },
                 since: at,
                 approved: matches!(phase, Phase::Approved { .. }),
+                by: match phase {
+                    Phase::Approved { by, .. } => by,
+                    _ => None,
+                },
             }),
             Record::CallEnded(ended) => {
                 self.set_phase(ended.call, |_| Phase::Ended(ended.clone()));
@@ -490,7 +509,7 @@ impl State {
         }
     }
 
-    fn resume(&mut self, turn: PromptId, at: Timestamp) {
+    fn resume(&mut self, turn: PromptId, by: Option<GrantId>, at: Timestamp) {
         self.fresh = Fresh::default();
         let failed = self
             .carried
@@ -516,6 +535,7 @@ impl State {
             id: turn,
             started: failed.map_or(at, |failed| failed.started),
             stop: None,
+            by,
         });
     }
 
@@ -693,6 +713,15 @@ impl State {
 
     fn tell(&mut self, message: Message) {
         self.history.push(Arc::new(message));
+    }
+
+    /// Whether the next prompt starts by itself when nothing is running any more.
+    pub fn goes_on(&self) -> bool {
+        match &self.carried.turn {
+            Some(turn) if turn.stop.is_some() => self.carried.next.is_some(),
+            Some(_) => true,
+            None => !self.carried.paused,
+        }
     }
 
     /// The next prompt that gets a turn of its own.

@@ -24,7 +24,7 @@ use kedge_core::{
         Work,
     },
     blob::BlobId,
-    id::{ExecutionId, PromptId, RequestId, SessionId},
+    id::{ExecutionId, GrantId, PromptId, RequestId, SessionId},
     message::{
         AssistantMessage, AssistantPart, Author, Cost, CostUnit, NativeReply, Part, StopReason,
         ToolCall, Usage, UserMessage,
@@ -65,6 +65,8 @@ fn id(number: u128) -> PromptId {
 struct Player {
     session: Session,
     now: Timestamp,
+    /// With which right everything is sent.
+    by: Option<GrantId>,
     events: Vec<Event>,
     actions: Vec<Action>,
 }
@@ -76,7 +78,7 @@ impl Player {
             answer,
             events,
             actions,
-        } = self.session.handle(self.now, input).unwrap();
+        } = self.session.handle_for(self.by, self.now, input).unwrap();
         answer.unwrap();
         self.events.extend(events);
         self.actions.extend(actions);
@@ -95,6 +97,7 @@ impl Player {
             delivery,
             model: None,
             extra: json!({"turn": format!("turn-{number}")}),
+            by: None,
         }));
     }
 
@@ -249,6 +252,7 @@ fn write_everything(folder: &Path) -> Vec<String> {
     let mut player = Player {
         session,
         now,
+        by: None,
         events: Vec::new(),
         actions: Vec::new(),
     };
@@ -269,6 +273,8 @@ fn write_everything(folder: &Path) -> Vec<String> {
     player.ran(read, "long ".repeat(2_000));
     let call = player.check(false, Some("It deletes files."));
     let decision = Decision::Approve;
+    // From another device.
+    player.by = Some(GrantId(Uuid::from_u128(0xde1)));
     player.send(Input::Decide { call, decision });
     player.ran(call, "gone".into());
     player.fail(ModelErrorKind::Connection);
@@ -285,6 +291,7 @@ fn write_everything(folder: &Path) -> Vec<String> {
     // The next turn fails and goes on.
     player.fail(ModelErrorKind::SignInNeeded);
     player.send(Input::Resume { turn: id(3) });
+    player.by = None;
     let (request, _) = player.ask();
     let pieces = [
         ReplyEvent::Thinking("Well".into()),
@@ -397,6 +404,7 @@ fn go_on(folder: &Path) -> (Player, Vec<String>) {
     let mut player = Player {
         session,
         now,
+        by: None,
         events: Vec::new(),
         actions: Vec::new(),
     };

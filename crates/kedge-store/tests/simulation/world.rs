@@ -10,7 +10,7 @@ use kedge_core::{
         Action, Agent, CallState, Decision, Delivery, Event, Input, Item, Limits, ModelChoice,
         NoteReason, Output, Prompt, Record, Refusal, Setup, Status, Taken, Turn, TurnEnd,
     },
-    id::{ExecutionId, PromptId, RequestId},
+    id::{ExecutionId, GrantId, PromptId, RequestId},
     message::{Author, Part, StopReason, UserMessage},
     time::Timestamp,
 };
@@ -27,6 +27,11 @@ use crate::{
 type Time = u64;
 
 const START: u64 = 1_800_000_000_000;
+/// Another device, which may get lost one day.
+const DEVICE: GrantId = GrantId(Uuid::from_u128(7));
+/// One that never does.
+const OTHER_DEVICE: GrantId = GrantId(Uuid::from_u128(8));
+
 /// More than any run needs, so something goes round in circles.
 const MOST_HAPPENINGS: u64 = 50_000;
 
@@ -76,6 +81,7 @@ struct Host<S> {
 }
 
 #[derive(Debug)]
+#[expect(clippy::large_enum_variant, reason = "there are only a few of them")]
 enum Happening {
     HostStarts,
     HostDies,
@@ -90,6 +96,8 @@ enum Happening {
         step: Handover,
     },
     ClockIsSet,
+    /// Nobody may do anything any more from [`DEVICE`].
+    DeviceIsLost,
     /// No more trouble from here on.
     CalmsDown,
     /// Someone looks after the session until everything is done.
@@ -109,6 +117,8 @@ struct Wish {
     /// Decided when it's sent for the first time, and the same each time after that.
     input: Option<Input>,
     is_answered: bool,
+    /// From which device it comes. `None` is the user at this computer.
+    by: Option<GrantId>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -222,17 +232,29 @@ impl<D: Disk> World<D> {
             let time = self.rng.below(end);
             self.schedule(time, Happening::ClockIsSet);
         }
+        // Without its prompts, a conversation doesn't get long enough.
+        if !is_long && self.rng.percent(70) {
+            let time = self.rng.below(end);
+            self.schedule(time, Happening::DeviceIsLost);
+        }
         self.schedule(end + 30_000, Happening::CalmsDown);
     }
 
     fn wish(&mut self, end: Time, kind: WishKind) {
+        let by = self.somebody();
         self.wishes.push(Wish {
             kind,
             input: None,
             is_answered: false,
+            by,
         });
         let time = self.rng.below(end);
         self.schedule(time, Happening::Wish(self.wishes.len() - 1));
+    }
+
+    fn somebody(&mut self) -> Option<GrantId> {
+        self.rng
+            .pick(&[None, None, Some(DEVICE), Some(DEVICE), Some(OTHER_DEVICE)])
     }
 
     fn schedule(&mut self, after: Time, happening: Happening) {
@@ -314,6 +336,11 @@ impl<D: Disk> World<D> {
                 self.clock_was_set = true;
                 self.note(|| "the clock is set".into());
             }
+            Happening::DeviceIsLost => {
+                self.note(|| "a device is lost".into());
+                self.checks.lost = Some(DEVICE);
+                self.take_back();
+            }
             Happening::CalmsDown => {
                 self.note(|| "it calms down".into());
                 self.calm = true;
@@ -363,13 +390,24 @@ impl<D: Disk> World<D> {
         if self.is_unlucky(5) {
             return self.kill_host();
         }
-        if self.release().is_none() {
+        self.take_back();
+        if self.host.is_none() || self.release().is_none() {
             return;
         }
         if !self.calm && self.rng.percent(20) {
             let time = self.rng.below(20_000);
             let step = Handover::Asked;
             self.schedule(time, Happening::Handover { life, step });
+        }
+    }
+
+    /// Ends what's left of a lost device, as soon as there's a host.
+    fn take_back(&mut self) {
+        let Some(host) = &self.host else { return };
+        let grants = host.session.agent().grants();
+        if let Some(lost) = self.checks.lost.filter(|lost| grants.contains(lost)) {
+            self.checks.counts.taken_back += 1;
+            self.deliver(Input::TakeBack(vec![lost]));
         }
     }
 
@@ -431,6 +469,10 @@ impl<D: Disk> World<D> {
 
     /// `None` if the host died before anyone got the answer.
     fn deliver(&mut self, input: Input) -> Option<Result<Taken, Refusal>> {
+        self.deliver_for(None, input)
+    }
+
+    fn deliver_for(&mut self, by: Option<GrantId>, input: Input) -> Option<Result<Taken, Refusal>> {
         if self.is_unlucky(1) {
             self.note(|| format!("dies before it saves {}", brief(&input)));
             self.kill_host();
@@ -439,7 +481,7 @@ impl<D: Disk> World<D> {
         let now = self.wall_clock();
         let host = self.host.as_mut()?;
         let name = self.trace.is_some().then(|| brief(&input));
-        let output = host.session.handle(now, input);
+        let output = host.session.handle(by, now, input);
         if let Some(name) = name {
             let answer = &output.answer;
             let actions: Vec<_> = output.actions.iter().map(brief_action).collect();
@@ -479,8 +521,13 @@ impl<D: Disk> World<D> {
         if let Some(host) = &self.host {
             let waiting = host.session.agent().waiting().iter();
             let waiting = waiting.filter(|prompt| prompt.delivery != Delivery::Note);
+            // Clients don't see who has sent it.
+            let shown = |prompt: &Prompt| Prompt {
+                by: None,
+                ..prompt.clone()
+            };
             assert!(
-                waiting.eq(&self.client.waiting),
+                waiting.map(shown).eq(self.client.waiting.iter().map(shown)),
                 "clients see another queue"
             );
         }
@@ -686,10 +733,12 @@ impl<D: Disk> World<D> {
             self.checks.approved_by_clients.insert(call);
         }
         let input = Input::Decide { call, decision };
+        let by = self.somebody();
         self.wishes.push(Wish {
             kind: WishKind::SendAgain,
             input: Some(input),
             is_answered: false,
+            by,
         });
         let time = self.rng.below(3_000);
         self.schedule(time, Happening::Wish(self.wishes.len() - 1));
@@ -698,6 +747,11 @@ impl<D: Disk> World<D> {
     fn grant(&mut self, number: usize) {
         if self.host.is_none() {
             return self.schedule(200, Happening::Wish(number));
+        }
+        let by = self.wishes[number].by;
+        if by.is_some() && by == self.checks.lost {
+            self.wishes[number].is_answered = true;
+            return;
         }
         if self.wishes[number].input.is_none() {
             match self.decide(self.wishes[number].kind, number) {
@@ -711,6 +765,10 @@ impl<D: Disk> World<D> {
         let input = self.wishes[number].input.clone().unwrap();
         let prompt = match &input {
             Input::Prompt(prompt) => Some(prompt.id),
+            Input::RemovePrompt(prompt) => {
+                self.checks.removed_by_clients.insert(*prompt);
+                None
+            }
             // The host sees that the session is there already.
             Input::Moved { to, .. } if self.checks.has_moved(to) => {
                 self.wishes[number].is_answered = true;
@@ -718,7 +776,7 @@ impl<D: Disk> World<D> {
             }
             _ => None,
         };
-        let answer = self.deliver(input);
+        let answer = self.deliver_for(by, input);
         // On its way back, an answer can get lost, too.
         let arrives = !self.is_unlucky(15);
         if let (Some(answer), true) = (answer, arrives) {
@@ -760,6 +818,7 @@ impl<D: Disk> World<D> {
                         false => None,
                     },
                     extra: json!({ "number": number }),
+                    by: None,
                 })
             }
             WishKind::ChangePrompt => {

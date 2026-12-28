@@ -80,6 +80,7 @@ fn prompt(number: u128, text: &str) -> Input {
         delivery: Delivery::Queue,
         model: None,
         extra: json!({"client": "a"}),
+        by: None,
     })
 }
 

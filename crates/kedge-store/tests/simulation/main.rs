@@ -1,6 +1,6 @@
 //! Random runs of a session with everything around it going wrong: hosts that die before and after
 //! each save, failed and slow replies, lost acknowledgements, prompts that are sent twice, clocks
-//! that jump, handovers in the middle of a step.
+//! that jump, handovers in the middle of a step, a device that gets lost.
 //!
 //! Each run follows from its number alone. To see what happens in one of them:
 //!
@@ -132,6 +132,7 @@ fn nothing_is_lost_and_nothing_runs_twice() {
             consulted,
             advised,
             reminded,
+            taken_back,
         } = counts;
         let least = [
             crashes,
@@ -153,6 +154,7 @@ fn nothing_is_lost_and_nothing_runs_twice() {
             consulted,
             advised,
             reminded,
+            taken_back,
         ];
         assert!(least.iter().all(|count| *count > 100), "{least:?}");
     }
@@ -176,6 +178,7 @@ fn the_checks_notice_broken_hosts() {
         Sabotage::LosesResults,
         Sabotage::RewritesHistory,
         Sabotage::ActsFirst,
+        Sabotage::TrustsForever,
     ] {
         let result = run_many(500, false, || Memory::new(sabotage));
         let (seed, problem) = result.expect_err("nobody noticed");

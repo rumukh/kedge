@@ -901,6 +901,7 @@ impl Open {
                     delivery: prompts::delivery(asked.kind),
                     model,
                     extra: extra.clone(),
+                    by: None,
                 };
                 events.insert(index, Event::PromptWaiting(waiting));
             }

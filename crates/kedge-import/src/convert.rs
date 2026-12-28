@@ -752,6 +752,7 @@ impl<O: Output> Speaker<'_, O> {
                 delivery,
                 model: None,
                 extra: extra.clone(),
+                by: None,
             }),
         )?;
         self.add(
@@ -835,7 +836,7 @@ impl<O: Output> Speaker<'_, O> {
                 turn.end = None;
                 let (turn, at) = (turn.id, turn.changed);
                 self.add(at, Record::TurnEnded { turn, end })?;
-                self.add(self.at, Record::TurnResumed { turn })
+                self.add(self.at, Record::TurnResumed { turn, by: None })
             }
             Some(_) => self.start_turn(note(text), Delivery::Queue, Value::Null),
         }

@@ -27,7 +27,7 @@ use super::{
     words,
 };
 use crate::{
-    id::{ExecutionId, PromptId, RequestId, SessionId},
+    id::{ExecutionId, GrantId, PromptId, RequestId, SessionId},
     message::{AssistantMessage, AssistantPart, Part, StopReason, ToolCall, Usage, UserMessage},
     model::{ModelError, ModelErrorKind, ModelRequest, ReplyEvent},
     time::Timestamp,
@@ -108,9 +108,22 @@ pub struct Saved {
 #[error("the session has no beginning")]
 pub struct NoBeginning;
 
+/// What somebody has set going with one right, as far as it isn't over.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct UnderWay {
+    /// Prompts that are still waiting.
+    pub prompts: Vec<PromptId>,
+    /// The running turn, unless it's about to end anyway.
+    pub turn: Option<PromptId>,
+    /// Calls that they have approved, whether they run by now or not.
+    pub calls: Vec<ExecutionId>,
+}
+
 /// Collects what follows from an input.
 struct Effects {
     now: Timestamp,
+    /// See [`Agent::handle_for`].
+    by: Option<GrantId>,
     records: Vec<Entry>,
     events: Vec<Event>,
     actions: Vec<Action>,
@@ -122,6 +135,7 @@ impl Effects {
     fn new(now: Timestamp) -> Self {
         Self {
             now,
+            by: None,
             records: Vec::new(),
             events: Vec::new(),
             actions: Vec::new(),
@@ -205,7 +219,14 @@ impl Agent {
     }
 
     pub fn handle(&mut self, now: Timestamp, input: Input) -> Step {
+        self.handle_for(None, now, input)
+    }
+
+    /// The same for somebody who may lose the right to do this one day. Prompts, approvals and turns
+    /// that they set going remember it, and end with it, see [`Input::TakeBack`].
+    pub fn handle_for(&mut self, by: Option<GrantId>, now: Timestamp, input: Input) -> Step {
         let mut fx = Effects::new(now);
+        fx.by = by;
         let answer = self.take(&mut fx, input);
         self.advance(&mut fx);
         // A prompt that started at once was never seen waiting.
@@ -277,6 +298,51 @@ impl Agent {
         &self.state.carried.waiting
     }
 
+    /// All rights with which somebody has set something going here that isn't over.
+    pub fn grants(&self) -> Vec<GrantId> {
+        let carried = &self.state.carried;
+        let waiting = carried.waiting.iter().filter_map(|prompt| prompt.by);
+        let turn = carried.turn.iter().filter(|turn| turn.stop.is_none());
+        let turn = turn.filter_map(|turn| turn.by);
+        let calls = self.calls_by_others().map(|(_, by)| by);
+        let mut grants: Vec<GrantId> = waiting.chain(turn).chain(calls).collect();
+        grants.sort();
+        grants.dedup();
+        grants
+    }
+
+    /// What was set going with this right and isn't over.
+    pub fn under_way(&self, grant: GrantId) -> UnderWay {
+        let carried = &self.state.carried;
+        let waiting = carried.waiting.iter();
+        let turn = carried.turn.as_ref().filter(|turn| turn.stop.is_none());
+        let calls = self.calls_by_others().filter(|(_, by)| *by == grant);
+        UnderWay {
+            prompts: waiting
+                .filter(|prompt| prompt.by == Some(grant))
+                .map(|prompt| prompt.id)
+                .collect(),
+            turn: turn.filter(|turn| turn.by == Some(grant)).map(|it| it.id),
+            calls: calls.map(|(id, _)| id).collect(),
+        }
+    }
+
+    /// The calls that were approved with some right and haven't ended or been cancelled since.
+    fn calls_by_others(&self) -> impl Iterator<Item = (ExecutionId, GrantId)> {
+        let is_cancelled = |id| {
+            let work = self.live.work.get(id);
+            matches!(work, Some(Progress::Running { cancelled: Some(_) }))
+        };
+        self.state
+            .calls
+            .iter()
+            .filter_map(move |call| match call.phase {
+                Phase::Approved { by, .. } => Some((call.id, by?)),
+                Phase::Started { by, .. } if !is_cancelled(&call.id) => Some((call.id, by?)),
+                _ => None,
+            })
+    }
+
     /// The calls that need the user's approval.
     pub fn questions(&self) -> Vec<Call> {
         let calls = self.state.calls.iter();
@@ -324,7 +390,7 @@ impl Agent {
             },
             Input::Resume { turn } => match &self.state.carried.failed {
                 Some(failed) if failed.id == turn => {
-                    self.save(fx, Record::TurnResumed { turn });
+                    self.save(fx, Record::TurnResumed { turn, by: fx.by });
                     fx.events.push(Event::TurnResumed { turn });
                     Ok(Taken::Done)
                 }
@@ -332,6 +398,7 @@ impl Agent {
             },
             Input::UseModel(model) => Ok(self.use_model(fx, model)),
             Input::Moved { from, to } => self.move_to(fx, &from, &to),
+            Input::TakeBack(grants) => Ok(self.take_back(fx, &grants)),
 
             Input::Reply { request, event } => Ok(self.take_reply(fx, request, event)),
             Input::ReplyFailed { request, error } => Ok(self.take_failure(fx, request, error)),
@@ -381,6 +448,7 @@ impl Agent {
                 delivery: Delivery::Note,
                 model: None,
                 extra: Value::Null,
+                by: None,
             };
             self.save(fx, Record::PromptAccepted(note));
         }
@@ -393,6 +461,10 @@ impl Agent {
     }
 
     fn take_prompt(&mut self, fx: &mut Effects, prompt: Prompt) -> Result<Taken, Refusal> {
+        let prompt = Prompt {
+            by: fx.by,
+            ..prompt
+        };
         let says_something = |part: &Part| match part {
             Part::Text(text) => !text.trim().is_empty(),
             Part::Image { .. } => true,
@@ -446,9 +518,12 @@ impl Agent {
             Some(turn) if turn.stop.is_none() => Err(Refusal::Busy),
             // On hold. It will start by itself, so it only has to be the first one.
             None if !carried.paused => Ok(self.order_prompts(fx, &[id])),
-            _ => {
+            turn => {
+                // Whoever starts it now also answers for it.
+                let starter = fx.by.filter(|_| turn.is_none());
+                let by = starter.or(prompt.by);
                 // Saved once more, this counts like a new one that arrives after the stop.
-                self.save(fx, Record::PromptAccepted(prompt));
+                self.save(fx, Record::PromptAccepted(Prompt { by, ..prompt }));
                 Ok(Taken::Done)
             }
         }
@@ -468,6 +543,48 @@ impl Agent {
             Some(_) => Err(Refusal::AlreadyStarted),
             None => Err(Refusal::UnknownPrompt),
         }
+    }
+
+    fn take_back(&mut self, fx: &mut Effects, grants: &[GrantId]) -> Taken {
+        let goes_on = self.state.goes_on();
+        let grants = grants.iter().map(|grant| self.under_way(*grant));
+        let lost: Vec<UnderWay> = grants.filter(|it| *it != UnderWay::default()).collect();
+        if lost.is_empty() {
+            return Taken::Already;
+        }
+        for UnderWay {
+            prompts,
+            turn,
+            calls,
+        } in lost
+        {
+            for id in prompts {
+                let _ = self.remove_prompt(fx, id);
+            }
+            for id in calls {
+                let phase = self.find_call(id).map(|call| &call.phase);
+                if let Some(Phase::Approved { .. }) = phase {
+                    let text = words::APPROVAL_IS_GONE.to_owned();
+                    self.end_unrun_call(fx, id, CallEnd::NotRun, text);
+                } else {
+                    self.cancel_call(fx, id, Cancelled::ByUser);
+                }
+            }
+            if let Some(turn) = turn {
+                self.save(fx, Record::StopWanted { turn });
+            }
+        }
+        // After a stop, prompts stay where they are, because the user may want to change them. But
+        // this wasn't their stop, and they may not even be here.
+        let turn = self.state.carried.turn.as_ref();
+        if goes_on
+            && turn.is_some_and(|turn| turn.stop.is_some())
+            && self.state.carried.next.is_none()
+            && let Some(prompt) = self.state.next_prompt().cloned()
+        {
+            self.save(fx, Record::PromptAccepted(prompt));
+        }
+        Taken::Done
     }
 
     fn order_prompts(&mut self, fx: &mut Effects, wanted: &[PromptId]) -> Taken {
@@ -508,7 +625,8 @@ impl Agent {
         }
         match decision {
             Decision::Approve => {
-                self.save(fx, Record::Approved { call: id });
+                let by = fx.by;
+                self.save(fx, Record::Approved { call: id, by });
                 self.show_call(fx, id);
             }
             Decision::Deny { message } => {
@@ -837,13 +955,18 @@ impl Agent {
 
     fn cancel_calls(&mut self, fx: &mut Effects, why: Cancelled) {
         // In the order of the calls, because the order of a map isn't repeatable.
-        for planned in &self.state.calls {
-            if let Some(Progress::Running { cancelled }) = self.live.work.get_mut(&planned.id)
-                && cancelled.is_none()
-            {
-                *cancelled = Some(why);
-                fx.actions.push(Action::Cancel { call: planned.id });
-            }
+        let calls: Vec<ExecutionId> = self.state.calls.iter().map(|call| call.id).collect();
+        for call in calls {
+            self.cancel_call(fx, call, why);
+        }
+    }
+
+    fn cancel_call(&mut self, fx: &mut Effects, call: ExecutionId, why: Cancelled) {
+        if let Some(Progress::Running { cancelled }) = self.live.work.get_mut(&call)
+            && cancelled.is_none()
+        {
+            *cancelled = Some(why);
+            fx.actions.push(Action::Cancel { call });
         }
     }
 
@@ -1012,7 +1135,7 @@ impl Agent {
                     continue;
                 }
                 Phase::Started { .. } | Phase::Asked { .. } => return wait,
-                Phase::Approved { about, reason } => (about, Some(reason)),
+                Phase::Approved { about, reason, .. } => (about, Some(reason)),
                 Phase::Planned => {
                     if self.live.held {
                         return wait;
@@ -1309,6 +1432,7 @@ fn show(planned: &PlannedCall) -> Call {
             about,
             since,
             approved,
+            ..
         } => {
             let (since, approved) = (*since, *approved);
             (about, CallState::Running { since, approved })

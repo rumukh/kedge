@@ -285,6 +285,7 @@ fn go_on_with(stretch: Stretch, setup: &Setup, model: Option<ModelChoice>) -> Mo
         delivery: Delivery::Queue,
         model,
         extra: Value::Null,
+        by: None,
     };
     let step = agent.handle(NOW, Input::Prompt(prompt));
     let requests = step

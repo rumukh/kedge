@@ -11,7 +11,7 @@ use kedge_core::{
         Call, CallEnd, CallState, Delivery, Ended, Entry, Event, FailureKind, Item, MOST_REMINDERS,
         Matter, Moment, NoteReason, Prompt, Record, Turn, TurnEnd, TurnHead, Work,
     },
-    id::{ExecutionId, PromptId},
+    id::{ExecutionId, GrantId, PromptId},
     message::{AssistantPart, Message, Part, StopReason, Usage},
     model::ModelRequest,
 };
@@ -28,12 +28,18 @@ pub struct Checks {
     pub acknowledged: HashSet<PromptId>,
     /// Questions that a client has answered with yes. Maybe the answer never arrived.
     pub approved_by_clients: HashSet<ExecutionId>,
+    /// Prompts that a client has taken back. Maybe that never arrived.
+    pub removed_by_clients: HashSet<PromptId>,
+    /// From now on, nothing starts any more that came with this right.
+    pub lost: Option<GrantId>,
     pub parallel_calls: usize,
 
     accepted: HashMap<PromptId, Prompt>,
     removed: HashSet<PromptId>,
     started: HashSet<PromptId>,
     turn: Option<PromptId>,
+    /// With which right somebody has started or resumed it.
+    turn_by: Option<GrantId>,
     calls: HashMap<ExecutionId, Planned>,
     /// Of the last reply.
     step: Vec<ExecutionId>,
@@ -85,12 +91,14 @@ pub struct Counts {
     pub consulted: usize,
     pub advised: usize,
     pub reminded: usize,
+    pub taken_back: usize,
 }
 
 struct Planned {
     tool: String,
     asked: bool,
     approved: bool,
+    approved_by: Option<GrantId>,
     started: bool,
     end: Option<CallEnd>,
 }
@@ -116,6 +124,7 @@ impl Counts {
         self.consulted += more.consulted;
         self.advised += more.advised;
         self.reminded += more.reminded;
+        self.taken_back += more.taken_back;
     }
 }
 
@@ -152,6 +161,10 @@ impl Checks {
             Record::PromptRemoved { id } => {
                 assert!(self.accepted.contains_key(id) && !self.started.contains(id));
                 assert!(self.removed.insert(*id));
+                assert!(
+                    self.removed_by_clients.contains(id) || self.is_lost(self.accepted[id].by),
+                    "nobody has taken it back"
+                );
             }
             Record::TurnStarted { turn, message, .. } => {
                 assert!(self.turn.is_none(), "two turns at once");
@@ -159,17 +172,21 @@ impl Checks {
                 assert_eq!(message, &self.accepted[turn].message);
                 self.expected.push(text_of(message));
                 self.turn = Some(*turn);
+                self.turn_by = self.accepted[turn].by;
+                assert!(!self.is_lost(self.turn_by), "a lost device goes on");
                 self.reminders = 0;
                 self.is_ending = false;
                 self.counts.prompts += 1;
             }
-            Record::TurnResumed { turn } => {
+            Record::TurnResumed { turn, by } => {
                 assert!(self.turn.is_none() && self.started.contains(turn));
                 self.turn = Some(*turn);
+                self.turn_by = *by;
             }
             Record::TurnEnded { turn, end } => {
                 assert_eq!(self.turn.take(), Some(*turn));
                 self.all_calls_have_ended();
+                assert!(*end == TurnEnd::Stopped || !self.is_lost(self.turn_by));
                 match end {
                     TurnEnd::Stopped => self.counts.stopped += 1,
                     TurnEnd::Failed(_) => self.counts.failed_turns += 1,
@@ -227,6 +244,7 @@ impl Checks {
                         tool: call.name.clone(),
                         asked: false,
                         approved: false,
+                        approved_by: None,
                         started: false,
                         end: None,
                     };
@@ -244,11 +262,12 @@ impl Checks {
                 assert!(!call.asked && !call.started);
                 call.asked = true;
             }
-            Record::Approved { call } => {
+            Record::Approved { call, by } => {
                 assert!(self.approved_by_clients.contains(call), "nobody said yes");
                 let call = self.open_call(*call);
                 assert!(call.asked && !call.started);
                 call.approved = true;
+                call.approved_by = *by;
                 self.counts.approvals += 1;
             }
             Record::CallStarted { call, .. } => {
@@ -256,6 +275,8 @@ impl Checks {
                 assert!(!call.started, "started twice");
                 assert!(call.approved || !call.asked, "started without approval");
                 call.started = true;
+                let by = call.approved_by;
+                assert!(!self.is_lost(by), "a lost device has approved it");
             }
             Record::CallEnded(ended) => {
                 let call = self.open_call(ended.call);
@@ -283,6 +304,10 @@ impl Checks {
             | Record::StopWanted { .. }
             | Record::CutShort { .. } => {}
         }
+    }
+
+    fn is_lost(&self, by: Option<GrantId>) -> bool {
+        by.is_some() && by == self.lost
     }
 
     pub fn has_moved(&self, folder: &Path) -> bool {

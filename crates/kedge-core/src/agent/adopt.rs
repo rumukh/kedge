@@ -213,6 +213,7 @@ impl<'a> Adoption<'a> {
             id,
             started,
             stop: None,
+            by: None,
         });
         Stretch {
             // Clients don't show this one. The next request starts another one, which has the

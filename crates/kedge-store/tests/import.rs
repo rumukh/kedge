@@ -266,6 +266,7 @@ fn an_import_knows_what_an_agent_has_added() {
         delivery: Delivery::Queue,
         model: None,
         extra: Value::Null,
+        by: None,
     };
     session.handle(NOW, Input::Prompt(prompt)).unwrap();
     drop(session);

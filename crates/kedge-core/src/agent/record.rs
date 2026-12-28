@@ -10,7 +10,7 @@ use super::{
     state::Carried,
 };
 use crate::{
-    id::{ExecutionId, PromptId, RequestId},
+    id::{ExecutionId, GrantId, PromptId, RequestId},
     message::{AssistantMessage, Message, Part, Usage, UserMessage},
     model::{ModelError, ModelErrorKind},
     time::Timestamp,
@@ -61,6 +61,9 @@ pub enum Record {
     },
     TurnResumed {
         turn: PromptId,
+        /// With which right, see [`Prompt::by`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        by: Option<GrantId>,
     },
     /// The user wants the turn to end. Saved at once, so that a restart doesn't bring it back.
     StopWanted {
@@ -117,6 +120,9 @@ pub enum Record {
     },
     Approved {
         call: ExecutionId,
+        /// With which right, see [`Prompt::by`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        by: Option<GrantId>,
     },
     /// Saved before the call runs. From here on it's never run again.
     CallStarted {

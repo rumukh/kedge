@@ -107,6 +107,7 @@ pub fn from_extension(name: &str, text: &str) -> Prompt {
         delivery: Delivery::Queue,
         model: None,
         extra: json!(extra),
+        by: None,
     }
 }
 
@@ -164,6 +165,7 @@ pub fn read(
         delivery,
         model,
         extra,
+        by: None,
     })
 }
 

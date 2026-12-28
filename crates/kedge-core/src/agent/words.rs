@@ -44,6 +44,10 @@ pub(super) const DECLINED: &str = "Not run, because you declined to go on.";
 
 pub(super) const TOOL_IS_GONE: &str = "Not run: this tool isn't available any more.";
 
+pub(super) const APPROVAL_IS_GONE: &str = "Not run: this was approved from a device that isn't \
+     allowed to do that any more. If you still need it, make the same call again, so that the user \
+     can decide.";
+
 pub(super) fn denied(message: Option<&str>) -> String {
     match message {
         Some(message) => format!("Not run: the user didn't allow it. They say: {message}"),
