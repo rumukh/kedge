@@ -44,7 +44,7 @@ use windows_sys::{
                 GetForegroundWindow, GetWindowPlacement, GetWindowRect, GetWindowTextLengthW,
                 GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible, PostMessageW,
                 SHOW_WINDOW_CMD, SW_SHOWMAXIMIZED, SW_SHOWMINIMIZED, SWP_NOACTIVATE, SWP_NOZORDER,
-                SetWindowPos, ShowWindow, WINDOWPLACEMENT, WM_CLOSE, WM_KEYDOWN, WM_KEYUP,
+                SetWindowPos, ShowWindow, WINDOWPLACEMENT, WM_CHAR, WM_CLOSE, WM_KEYDOWN, WM_KEYUP,
                 WindowFromPoint,
             },
         },
@@ -211,6 +211,13 @@ pub fn press(window: isize, key: u8) {
             WPARAM::from(key),
             0xc000_0001_u32 as LPARAM,
         );
+    }
+}
+
+/// The user writes this.
+pub fn write(window: isize, text: &str) {
+    for unit in text.encode_utf16() {
+        unsafe { PostMessageW(window as HWND, WM_CHAR, WPARAM::from(unit), 1) };
     }
 }
 

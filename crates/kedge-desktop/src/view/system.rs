@@ -52,10 +52,12 @@ use windows_sys::Win32::{
     },
     System::{
         Registry::{HKEY_CLASSES_ROOT, RRF_RT_ANY, RegGetValueW},
+        StationsAndDesktops::{GetThreadDesktop, GetUserObjectInformationW, UOI_NAME},
         SystemInformation::{GetSystemTimePreciseAsFileTime, GetTickCount},
         Threading::{
-            ABOVE_NORMAL_PRIORITY_CLASS, GetCurrentProcess, GetCurrentThread, GetProcessTimes,
-            INFINITE, SetPriorityClass, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
+            ABOVE_NORMAL_PRIORITY_CLASS, GetCurrentProcess, GetCurrentThread, GetCurrentThreadId,
+            GetProcessTimes, INFINITE, SetPriorityClass, SetThreadPriority,
+            THREAD_PRIORITY_HIGHEST,
         },
     },
     UI::{
@@ -76,6 +78,20 @@ use windows_sys::Win32::{
 
 fn wide(text: impl AsRef<OsStr>) -> Vec<u16> {
     text.as_ref().encode_wide().chain(iter::once(0)).collect()
+}
+
+/// Whether the windows of this program are on a desktop that no user sees. An agent that works on
+/// Kedge starts it there, for example.
+pub fn is_hidden() -> bool {
+    let mut name = [0_u16; 256];
+    let size = size_of_val(&name) as u32;
+    let is_known = unsafe {
+        let desktop = GetThreadDesktop(GetCurrentThreadId());
+        let buffer = name.as_mut_ptr().cast();
+        GetUserObjectInformationW(desktop.cast(), UOI_NAME, buffer, size, ptr::null_mut())
+    };
+    let name = String::from_utf16_lossy(&name);
+    is_known != 0 && name.trim_end_matches('\0') != "Default"
 }
 
 /// Whether a program has registered itself for links that start with this.

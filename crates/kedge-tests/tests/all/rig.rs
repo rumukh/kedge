@@ -106,10 +106,16 @@ impl Rig {
     }
 
     pub fn supervised_with(desktop: Option<&'static str>) -> Self {
-        let mut rig = Self::new();
-        rig.is_supervised = true;
+        let mut rig = Self::without_versions();
         rig.desktop = desktop;
         rig.add_version("first", Flavour::Good);
+        rig
+    }
+
+    /// With a supervisor, but without any version yet.
+    pub fn without_versions() -> Self {
+        let mut rig = Self::new();
+        rig.is_supervised = true;
         rig
     }
 

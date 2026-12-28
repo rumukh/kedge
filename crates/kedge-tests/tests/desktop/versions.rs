@@ -4,11 +4,12 @@
 use std::{
     env, fs,
     path::PathBuf,
-    process::{Child, Stdio},
+    process::{Child, Command, Stdio},
     thread::sleep,
     time::{Duration, Instant},
 };
 
+use ahp_types::state::TurnState;
 use kedge_desktop::{
     key::{HostId, SessionKey},
     store::{self, Saved, State, Store},
@@ -19,16 +20,16 @@ use kedge_tests::{
     Flavour,
     script::{prompt, say},
 };
-use tokio::runtime::Runtime;
+use tokio::{runtime::Runtime, time::timeout};
 use uuid::Uuid;
 use windows_sys::Win32::UI::{
-    Input::KeyboardAndMouse::VK_F11,
+    Input::KeyboardAndMouse::{VK_F11, VK_RETURN},
     WindowsAndMessaging::{SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE},
 };
 
 use crate::{
     desktop,
-    rig::{Follower, Rig, Talk, wait_until},
+    rig::{Follower, Rig, Talk, text, wait_until},
     windows::{self, Shown},
 };
 
@@ -93,11 +94,8 @@ impl Test {
         windows::of_programs_in(&self.rig.place.folder)
     }
 
-    /// The processes of the app of this version, with or without a window.
     fn apps_of(&self, version: &str) -> Vec<u32> {
-        let version = Version::named(version);
-        let app = self.rig.versions().program(&version, program::DESKTOP);
-        windows::processes_of(&app)
+        apps_of(&self.rig, version)
     }
 
     /// Waits until only the app of this version has a window, and the session is in there.
@@ -140,11 +138,6 @@ impl Test {
         }
     }
 
-    fn log(&self) -> String {
-        let log = self.rig.place.logs().join("desktop.log");
-        std::fs::read_to_string(log).unwrap_or_default()
-    }
-
     /// Waits until the host has heard that the window works. A new version only needs one if there
     /// was one before.
     fn until_window_works(&self, version: &str) {
@@ -184,18 +177,36 @@ fn run(test: impl Future<Output = ()>) {
     Runtime::new().unwrap().block_on(test);
 }
 
-impl Drop for Test {
-    /// Without this, windows would stay behind when something is wrong.
+/// Ends all apps with this. Otherwise windows would stay behind when something is wrong.
+struct Apps<'a>(&'a Rig);
+
+impl Drop for Apps<'_> {
     fn drop(&mut self) {
-        for version in self.rig.versions().all() {
-            for process in self.apps_of(&version.name) {
+        for version in self.0.versions().all() {
+            for process in apps_of(self.0, &version.name) {
                 windows::try_to_kill(process);
             }
         }
         if std::thread::panicking() {
-            println!("----- the app's log -----\n{}", self.log());
+            println!("----- the app's log -----\n{}", log_of_app(self.0));
         }
     }
+}
+
+impl Drop for Test {
+    fn drop(&mut self) {
+        drop(Apps(&self.rig));
+    }
+}
+
+/// The processes of the app of this version, with or without a window.
+fn apps_of(rig: &Rig, version: &str) -> Vec<u32> {
+    let version = Version::named(version);
+    windows::processes_of(&rig.versions().program(&version, program::DESKTOP))
+}
+
+fn log_of_app(rig: &Rig) -> String {
+    fs::read_to_string(rig.place.logs().join("desktop.log")).unwrap_or_default()
 }
 
 /// Whatever the window looks like, the next one looks the same, and what the user was writing is in
@@ -252,7 +263,7 @@ pub fn a_window_changes_with_the_host() {
         windows::press(fifth.window, b'N');
         test.until_draft("Half a senten");
 
-        let log = test.log();
+        let log = log_of_app(&test.rig);
         // GPUI has some of its own, because it can't find the mouse on this desktop.
         let is_ours = |line: &&str| line.contains("ERROR kedge") || line.contains("WARN kedge");
         let ours: Vec<_> = log.lines().filter(is_ours).collect();
@@ -404,5 +415,104 @@ pub fn a_window_that_doesnt_work_leads_back() {
         let window = test.window_of("first");
         windows::close(window.window as _);
         wait_until("no window", || test.windows().is_empty());
+    });
+}
+
+/// What none of the other tests can show: Kedge gets installed from its code, an agent changes that
+/// code in there, and the conversation goes on in what the agent has made. This takes an hour or
+/// more, needs the sign-in of this computer, and costs money.
+///
+/// - `KEDGE_LIVE_CODE`: a copy of this repository. The agent commits to it.
+/// - `KEDGE_LIVE_MODEL`: the model, such as `claude-haiku-5.5:high`.
+/// - `KEDGE_LIVE_TASK`: what the agent should change.
+/// - `KEDGE_LIVE_CREDITS`: if it costs more than this, the agent has to stop.
+pub fn a_real_agent_changes_kedge_and_goes_on() {
+    let given = |name: &str| env::var(name).unwrap_or_else(|_| panic!("{name} is missing"));
+    let code = PathBuf::from(given("KEDGE_LIVE_CODE"));
+    let limit: u64 = given("KEDGE_LIVE_CREDITS").parse().unwrap();
+    desktop::assert_hidden();
+    let rig = Rig::without_versions();
+    // Nothing from the user's own sessions and instructions should get to the model.
+    let copilot = rig.place.folder.with_file_name("copilot");
+    let finish = |mut command: Command| {
+        command.env("COPILOT_HOME", &copilot).current_dir(&code);
+        let output = command.stderr(Stdio::inherit()).output().unwrap();
+        assert!(output.status.success(), "{command:?}: {output:?}");
+        String::from_utf8_lossy(&output.stdout).trim().to_owned()
+    };
+    let bin = rig.place.folder.join("bin");
+    let kedge = |arguments: &[&str]| {
+        let mut command = rig.command_for(program::path(&bin, program::CLI));
+        command.args(arguments);
+        finish(command)
+    };
+
+    let mut install = rig.command_for("cargo");
+    install.args(["run", "--profile", "handover", "--locked", "-p"]);
+    install.args(["kedge-cli", "--", "handover", "--desktop"]);
+    println!("{}", finish(install));
+    println!("{}", kedge(&["versions"]));
+    let first = rig.state().current.unwrap();
+    kedge(&["trust"]);
+    kedge(&["model", &given("KEDGE_LIVE_MODEL")]);
+    let id = kedge(&["new"]);
+
+    run(async {
+        let talk = Talk::named(&id);
+        let mut client = rig.client().await;
+        client.open(&talk, Some(20)).await;
+        let session = SessionKey::new(&HostId::here(), &talk.session);
+        let store = Store::new(rig.place.folder.join("desktop")).unwrap();
+        store.save_state(State {
+            shown: Some((session, talk.chat.clone())),
+            ..State::default()
+        });
+        drop(store);
+        let mut app = rig.command_for(program::path(&bin, program::DESKTOP));
+        let mut app = app.env("COPILOT_HOME", &copilot).spawn().unwrap();
+        let _apps = Apps(&rig);
+        let shown = || windows::of_programs_in(&rig.place.folder).first().copied();
+        wait_until("a window that works", || {
+            shown().is_some() && rig.log().contains("a window works")
+        });
+        let before = shown().unwrap();
+        let place = windows::place(before.window);
+
+        windows::write(before.window, &given("KEDGE_LIVE_TASK"));
+        windows::press(before.window, VK_RETURN as u8);
+        let started = |it: &Follower| it.chat(&talk).active_turn.as_ref().map(|it| it.id.clone());
+        let turn = client.until("the prompt", started).await;
+        windows::write(before.window, DRAFT);
+
+        // A terminal that follows the agent goes on, too.
+        let mut follow = rig.command_for(program::path(&bin, program::CLI));
+        let mut follow = follow.args(["wait", &id]).spawn().unwrap();
+        let end = loop {
+            let _ = timeout(Duration::from_secs(1), client.next()).await;
+            let mut turns = client.chat(&talk).turns.iter();
+            if let Some(end) = turns.find(|it| it.id == turn) {
+                break end.clone();
+            }
+            let cost = client.extra(&talk).cost;
+            if cost.is_some_and(|it| it.nanos / 1_000_000_000 >= limit) {
+                client.stop(&talk, &turn).await.unwrap();
+            }
+        };
+        println!("{:?}", client.extra(&talk).cost);
+        assert_eq!(end.state, TurnState::Complete, "{}", text(&end));
+        assert!(follow.wait().unwrap().success());
+
+        println!("{}", kedge(&["versions"]));
+        let last = rig.state().current.unwrap();
+        assert_ne!(last, first);
+        let windows = windows::of_programs_in(&rig.versions().folder(&last));
+        assert_eq!(windows.len(), 1);
+        assert_eq!(windows::place(windows[0].window), place);
+        let drafts = store::look(&rig.place.folder.join("desktop")).drafts;
+        let draft = drafts.iter().find(|saved| saved.chat == talk.chat).unwrap();
+        assert_eq!(draft.draft.prompt().plain_text(), DRAFT);
+        windows::close(windows[0].window as _);
+        wait_until("no window", || shown().is_none());
+        assert!(app.wait().unwrap().success());
     });
 }

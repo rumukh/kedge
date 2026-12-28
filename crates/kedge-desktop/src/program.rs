@@ -72,6 +72,8 @@ pub fn run_with(
     if arguments.is_check {
         return check();
     }
+    // Then nobody should hear anything from it either.
+    let is_test = is_test || system::is_hidden();
     system::warm_up();
     let fail = |problem: String| {
         tracing::error!("{problem}");

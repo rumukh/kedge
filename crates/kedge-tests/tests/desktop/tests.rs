@@ -178,6 +178,10 @@ pub const ON_REQUEST: &[Test] = &[
         let end = rig.kedge(&["stop-host"]).status().unwrap();
         assert!(end.success());
     }),
+    (
+        "live_change",
+        versions::a_real_agent_changes_kedge_and_goes_on,
+    ),
 ];
 
 fn one_part(name: &str) {
