@@ -91,7 +91,7 @@ impl Settings {
 impl Frame {
     pub(super) fn follow_themes(&self, cx: &mut Context<Self>) {
         let mut settings = cx.global::<Settings>().clone();
-        follow(&mut settings, self.known_extensions().read(cx));
+        follow(&mut settings, self.own_extensions().read(cx));
         change_settings(cx, |old| *old = settings);
     }
 
@@ -101,7 +101,7 @@ impl Frame {
         let Some((extension, name)) = theme else {
             return change_settings(cx, |settings| *settings.theme_mut(is_dark) = None);
         };
-        let known = self.known_extensions().read(cx);
+        let known = self.own_extensions().read(cx);
         if let Some(theme) = known.theme(extension, name).cloned() {
             change_settings(cx, |settings| choose(settings, extension, &theme, is_dark));
         }
@@ -115,7 +115,7 @@ impl Frame {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let known = self.known_extensions().read(cx);
+        let known = self.own_extensions().read(cx);
         let extension = suggested.extension.clone();
         let name = suggested.theme.as_deref().unwrap_or_default();
         let Some(theme) = known.theme(&extension, name).cloned() else {

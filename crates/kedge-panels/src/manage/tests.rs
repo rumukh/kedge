@@ -74,7 +74,7 @@ impl<'a> User<'a> {
         };
         user.change(server, version);
         user.cx.update(|window, cx| {
-            open(&user.extensions, Some("vault"), window, cx);
+            open(&user.extensions, Some("vault"), None, window, cx);
         });
         user.cx.run_until_parked();
         user
@@ -175,6 +175,31 @@ fn a_secret_only_goes_where_the_user_has_seen_it_going(cx: &mut TestAppContext) 
     );
     user.enter();
     assert_eq!(user.host.asked(SET_SECRET)[0]["value"], "onetwo");
+}
+
+/// The changes are below the versions, so the page goes there.
+#[gpui_kit::test]
+fn the_way_back_is_always_in_sight(cx: &mut TestAppContext) {
+    let mut user = User::new(cx, "vault.example", 2);
+    user.cx.simulate_resize(size(px(900.0), px(420.0)));
+    let versions = json!({ "versions": [{ "number": 2, "follows": 1 }, { "number": 1 }] });
+    user.answer(EXTENSION_VERSIONS, Ok(versions));
+    user.press("changes-2");
+    for source in ["one\n", "two\n"] {
+        let code = json!({ "source": source, "path": "vault.ts" });
+        user.answer(EXTENSION_SOURCE, Ok(code));
+    }
+    let is_in_sight = |user: &mut User, button: &'static str| {
+        user.cx.update(|window, cx| {
+            window.render_frame(cx);
+            window.find(button).visible()
+        })
+    };
+    assert!(!is_in_sight(&mut user, "changes-2"));
+    assert!(is_in_sight(&mut user, "all-extensions"));
+    assert!(is_in_sight(&mut user, "switch-vault"));
+    user.press("all-extensions");
+    assert!(is_in_sight(&mut user, "about-vault"));
 }
 
 #[gpui_kit::test]

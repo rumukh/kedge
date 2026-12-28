@@ -291,7 +291,7 @@ fn place(pane: &Pane, cx: &App) -> Option<String> {
 }
 
 /// Opens the first session that fits to this.
-async fn find(app: &mut Driver, words: &str, title: &str) {
+pub async fn find(app: &mut Driver, words: &str, title: &str) {
     app.press("ctrl-k");
     app.write(words);
     app.press("enter");
@@ -705,6 +705,11 @@ async fn only_watch(app: &mut Driver) {
     .await;
     assert!(app.look(|pane, cx| !pane.can_write(cx)));
     assert!(!app.is_there("send"));
+    // The code of an extension would have to run for a panel.
+    app.press("f9");
+    app.wait(Duration::from_millis(100)).await;
+    app.picture("no-panels");
+    app.press("f9");
     app.write("Nobody gets this");
     app.press("enter");
     for keys in ["ctrl-shift-a", "ctrl-shift-u", "f2"] {

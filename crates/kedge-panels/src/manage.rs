@@ -115,13 +115,19 @@ impl Controls for Still {
     fn choose(&self, _: &Entry, _: &mut Window, _: &mut App) {}
 }
 
-/// Shows the page. With a name, it's about this extension.
+/// Shows the page. With a name, it's about this extension. `place` is the name of the device that they
+/// are on, if that's another one.
 pub fn open(
     extensions: &Entity<Extensions>,
     name: Option<&str>,
+    place: Option<&str>,
     window: &mut Window,
     cx: &mut App,
 ) {
+    let title: SharedString = match place {
+        Some(place) => format!("Extensions on {place}").into(),
+        None => "Extensions".into(),
+    };
     let page = cx.new(|cx| {
         let heard = cx.observe_in(extensions, window, |this: &mut Manage, _, window, cx| {
             this.extensions_changed(window, cx);
@@ -139,15 +145,11 @@ pub fn open(
         }
         page
     });
-    window.open_dialog(cx, move |dialog, window, cx| {
-        let most = window.viewport_size().height * 0.72;
-        let page = div()
-            .id("extensions")
-            .max_h(most)
-            .overflow_y_scroll()
-            .track_scroll(&page.read(cx).scroll)
-            .child(page.clone());
-        dialog.title("Extensions").width(cx.space(50.0)).child(page)
+    window.open_dialog(cx, move |dialog, _, cx| {
+        dialog
+            .title(title.clone())
+            .width(cx.space(50.0))
+            .child(page.clone())
     });
 }
 
@@ -159,6 +161,7 @@ impl Manage {
 
     fn look_at(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.problem = None;
+        self.scroll.set_offset(Point::default());
         self.about = Some(About {
             name: name.to_owned(),
             known: None,
@@ -666,8 +669,8 @@ impl Manage {
             .child(self.switch(listed, cx))
     }
 
-    fn one(&self, about: &About, listed: &Listed, cx: &mut Context<Self>) -> Div {
-        let name = listed.manifest.name.clone();
+    /// Which one it is. This stays where it is while the rest scrolls.
+    fn head(&self, listed: &Listed, cx: &mut Context<Self>) -> Div {
         let back = Button::new("all-extensions")
             .ghost()
             .small()
@@ -676,10 +679,12 @@ impl Manage {
             .on_click(cx.listener(|this, _, _, cx| {
                 this.about = None;
                 this.problem = None;
+                this.scroll.set_offset(Point::default());
                 cx.notify();
             }));
-        let head = div()
+        div()
             .w_full()
+            .pb(cx.space(0.7))
             .flex()
             .items_center()
             .gap(cx.space(0.5))
@@ -690,9 +695,13 @@ impl Manage {
                     .min_w_0()
                     .text_size(cx.space(1.15))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .child(name.clone()),
+                    .child(listed.manifest.name.clone()),
             )
-            .child(self.switch(listed, cx));
+            .child(self.switch(listed, cx))
+    }
+
+    fn one(&self, about: &About, listed: &Listed, cx: &mut Context<Self>) -> Div {
+        let name = listed.manifest.name.clone();
         let why = listed.setback.as_ref().map(|setback| {
             let why = setback.why.trim().lines().take(6);
             let why: Vec<String> = why.map(|line| quote(&safe::line(line))).collect();
@@ -760,7 +769,6 @@ impl Manage {
             .flex()
             .flex_col()
             .gap(cx.space(0.7))
-            .child(head)
             .child(quiet(
                 safe::text(&listed.manifest.description).into_owned(),
                 cx,
@@ -966,10 +974,15 @@ impl Manage {
 }
 
 impl Render for Manage {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let page = match (&self.about, self.listed(cx)) {
-            (Some(about), Some(listed)) => self.one(about, &listed, cx),
-            _ => self.all(cx),
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let most = window.viewport_size().height * 0.72;
+        let (head, page, most) = match (&self.about, self.listed(cx)) {
+            (Some(about), Some(listed)) => (
+                Some(self.head(&listed, cx)),
+                self.one(about, &listed, cx),
+                most - cx.space(2.5),
+            ),
+            _ => (None, self.all(cx), most),
         };
         let problem = self.problem.clone().map(|problem| {
             let problem = safe::text(&problem).into_owned();
@@ -986,7 +999,16 @@ impl Render for Manage {
             .text_size(cx.theme().font_size)
             // It saves a secret, and doesn't close the page.
             .on_action(|_: &Enter, _, _| {})
+            .children(head)
             .children(problem)
-            .child(page)
+            .child(
+                div()
+                    .id("extensions")
+                    .w_full()
+                    .max_h(most)
+                    .overflow_y_scroll()
+                    .track_scroll(&self.scroll)
+                    .child(page),
+            )
     }
 }

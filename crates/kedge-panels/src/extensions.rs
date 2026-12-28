@@ -125,6 +125,11 @@ impl Extensions {
         self.state.get(name)
     }
 
+    /// Whether the host has said anything about them yet.
+    pub fn has_arrived(&self) -> bool {
+        self.has_arrived
+    }
+
     /// Whether an extension that isn't in here is really gone.
     pub fn is_known(&self) -> bool {
         self.has_arrived && self.state.problem.is_none()

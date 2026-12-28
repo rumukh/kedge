@@ -42,10 +42,10 @@ impl Frame {
             group: hint.group.into(),
             ..Choice::default()
         });
-        let (added, theirs): (Vec<Added>, Vec<Choice>) =
-            added(self.known_extensions().read(cx), cx)
-                .into_iter()
-                .unzip();
+        let shown = self.shown_extensions(cx).map(|known| known.read(cx));
+        let theirs = shown.map_or_else(Vec::new, |known| added(known, cx));
+        let themes = themes(self.own_extensions().read(cx), cx);
+        let (added, theirs): (Vec<Added>, Vec<Choice>) = theirs.into_iter().chain(themes).unzip();
         let all = commands.chain(theirs).chain(hints).collect();
         let run =
             move |this: &mut Self, index: usize, window: &mut Window, cx: &mut Context<Self>| {
@@ -102,7 +102,6 @@ fn added(extensions: &Extensions, cx: &App) -> Vec<(Added, Choice)> {
     }
     // Those of one extension belong together, but nothing else changes its place.
     all.sort_by(|(_, one), (_, other)| one.group.cmp(&other.group));
-    all.extend(themes(extensions, cx));
     all
 }
 

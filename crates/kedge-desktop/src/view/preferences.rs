@@ -264,7 +264,7 @@ impl Preferences {
             .small()
             .on_click(move |_, window, cx| {
                 window.close_dialog(cx);
-                manage::open(&extensions, None, window, cx);
+                manage::open(&extensions, None, None, window, cx);
             });
         row("Extensions", Some(text.into()), show, cx)
     }
