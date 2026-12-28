@@ -89,8 +89,32 @@ pub fn users_manage_extensions() {
     Process::start(&rig, "extensions/manage").finish();
 }
 
+/// An extension could be the reason, so the next one shows nothing of them.
+pub fn an_app_that_crashes_gets_safe() {
+    let rig = Rig::with_extensions();
+    rig.file("counter.ts", COUNTER);
+    rig.start_host();
+    Process::start(&rig, "extensions/first").finish();
+    let is_ready = rig.project().join("ready");
+    for _ in 0..2 {
+        let app = Process::start(&rig, "extensions/crash");
+        let start = Instant::now();
+        while std::fs::remove_file(&is_ready).is_err() {
+            assert!(start.elapsed() < Duration::from_secs(60), "it isn't ready");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        app.kill();
+    }
+    Process::start(&rig, "extensions/after two crashes").finish();
+    Process::start(&rig, "extensions/after that").finish();
+}
+
 pub fn play(part: &str) {
     match part {
+        "extensions/first" => play_with(first),
+        "extensions/crash" => play_with(crash),
+        "extensions/after two crashes" => play_with(after_two_crashes),
+        "extensions/after that" => play_with(after_that),
         "extensions/manage" => play_with(manage),
         "extensions/themes" => play_with(themes),
         "extensions/themes after a restart" => play_with(themes_again),
@@ -302,8 +326,10 @@ async fn manage(app: &mut Driver) {
     app.picture("4-all");
     app.click_label("Switch counter on or off");
     until_panel(app, None).await;
+    app.wait(Duration::from_millis(300)).await;
     app.click_label("Switch counter on or off");
     until_panel(app, Some("1 so far")).await;
+    app.wait(Duration::from_millis(300)).await;
     app.click_label("Safe mode");
     until_panel(app, None).await;
     app.picture("5-safe");
@@ -342,6 +368,38 @@ async fn manage(app: &mut Driver) {
     app.wait(Duration::from_millis(300)).await;
     assert!(!app.is_there("about-vault"));
     app.picture("10-gone");
+}
+
+async fn first(app: &mut Driver) {
+    start(app).await;
+    app.write(&prompt("Count", &[publish("counter.ts"), say("Done.")]));
+    app.press("enter");
+    until_panel(app, Some("0 so far")).await;
+    app.until_turns(1).await;
+    // The window saves what it looks like a moment later.
+    app.wait(Duration::from_millis(700)).await;
+}
+
+async fn crash(app: &mut Driver) {
+    until_panel(app, Some("0 so far")).await;
+    std::fs::write(Path::new(&project()).join("ready"), "").unwrap();
+    app.wait(Duration::from_secs(60)).await;
+}
+
+async fn after_two_crashes(app: &mut Driver) {
+    app.until_turns(1).await;
+    app.wait(Duration::from_millis(500)).await;
+    until_panel(app, None).await;
+    app.picture("1-safe");
+    app.click_label("Show them again");
+    until_panel(app, Some("0 so far")).await;
+    app.picture("2-back");
+    app.wait(Duration::from_millis(100)).await;
+}
+
+/// It has ended well, so everything is as always.
+async fn after_that(app: &mut Driver) {
+    until_panel(app, Some("0 so far")).await;
 }
 
 /// The background of the window, such as `#fdfdfd`.

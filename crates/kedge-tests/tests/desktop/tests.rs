@@ -133,6 +133,10 @@ pub const ALL: &[Test] = &[
         "users_manage_extensions_in_the_window",
         extensions::users_manage_extensions,
     ),
+    (
+        "an_app_that_crashes_shows_nothing_of_extensions",
+        extensions::an_app_that_crashes_gets_safe,
+    ),
     ("the_host_can_be_restarted", || {
         let rig = Rig::with_host();
         let part = Process::start(&rig, "host");

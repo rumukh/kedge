@@ -444,6 +444,7 @@ impl Render for Frame {
         let notices = [
             self.not_saved.clone().map(Notice::NotSaved),
             Notice::of(host, Instant::now()),
+            self.safe_notice(cx),
         ];
         let notices = notices.map(|notice| notice.map(|notice| notice.show(host, cx)));
         let side = self.state.list.is_open.then(|| self.side(cx));

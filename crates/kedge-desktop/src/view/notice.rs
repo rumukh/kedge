@@ -4,7 +4,7 @@
 use std::time::{Duration, Instant};
 
 use gpui_kit::{
-    App, AppContext as _, ClipboardItem, Div, FontWeight, Hsla, InteractiveElement as _,
+    App, AppContext as _, ClipboardItem, Div, Entity, FontWeight, Hsla, InteractiveElement as _,
     ParentElement as _, SharedString, Styled as _, Window,
     component::{
         ActiveTheme as _, Sizable as _,
@@ -13,6 +13,7 @@ use gpui_kit::{
     div,
 };
 use kedge_link::extension::SignIn;
+use kedge_panels::Extensions;
 
 use super::{icon::Icon, look::Look as _};
 use crate::{host::Host, link::Connection};
@@ -39,6 +40,11 @@ pub enum Notice {
     Preparing(String),
     /// It's about this computer and not about a host. What the user writes could get lost.
     NotSaved(String),
+    /// The window shows nothing of extensions. The user wants that, or the app has crashed.
+    Safe {
+        extensions: Entity<Extensions>,
+        has_crashed: bool,
+    },
 }
 
 impl Notice {
@@ -94,6 +100,14 @@ impl Notice {
                 "Kedge can save it in a file that only you can read, but as plain text.".into(),
             ),
             Self::Preparing(what) => ("Almost ready", what.clone().into()),
+            Self::Safe { has_crashed: false, .. } => (
+                "Safe mode is on",
+                "This window shows nothing of extensions.".into(),
+            ),
+            Self::Safe { has_crashed: true, .. } => (
+                "This window shows nothing of extensions",
+                "Kedge has ended several times without a reason, and one of them may be it.".into(),
+            ),
             Self::NotSaved(problem) => (
                 "Kedge can't save what you write",
                 format!("{problem} Your drafts are safe only as long as Kedge is open. It goes on trying.")
@@ -106,7 +120,12 @@ impl Notice {
         match self {
             Self::NoHost(_) | Self::NotSaved(_) => cx.theme().danger,
             Self::SignedOut(_) | Self::EnterCode { .. } | Self::NoKeyring => cx.theme().warning,
-            Self::Connecting { .. } | Self::Preparing(_) => cx.theme().muted_foreground,
+            Self::Connecting { .. }
+            | Self::Preparing(_)
+            | Self::Safe {
+                has_crashed: false, ..
+            } => cx.theme().muted_foreground,
+            Self::Safe { .. } => cx.theme().warning,
         }
     }
 
@@ -117,6 +136,7 @@ impl Notice {
         let icon = match self {
             Self::Connecting { .. } | Self::Preparing(_) => Icon::Clock,
             Self::NoHost(_) | Self::NotSaved(_) => Icon::Warning,
+            Self::Safe { .. } => Icon::Shield,
             _ => Icon::Person,
         };
         let code = match self {
@@ -226,6 +246,16 @@ impl Notice {
                     .outline()
                     .on_click(sign_in(Some(true))),
             ],
+            Self::Safe { extensions, .. } => {
+                let extensions = extensions.clone();
+                vec![
+                    button("show-extensions", "Show them again")
+                        .outline()
+                        .on_click(move |_, _, cx| {
+                            extensions.update(cx, |extensions, cx| extensions.set_safe(false, cx));
+                        }),
+                ]
+            }
             Self::Connecting { .. } | Self::Preparing(_) | Self::NotSaved(_) => Vec::new(),
         }
     }

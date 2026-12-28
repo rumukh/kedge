@@ -1,7 +1,7 @@
 //! What extensions add to the window. Everything about them is in `kedge-panels`, and this is only
 //! where it meets the rest of the window.
 
-use std::path::Path;
+use std::{path::Path, time::Duration};
 
 use gpui_kit::{
     App, AppContext as _, Context, CursorStyle, Div, Entity, InteractiveElement as _, IntoElement,
@@ -24,11 +24,17 @@ use kedge_panels::{
 use kedge_transcript::{link::Target, view::icon::Icon};
 
 use super::{Drag, Frame, WIDEST_LIST};
-use crate::view::{
-    commands::{self, WINDOW, tip},
-    files,
-    hosts::{Extended, Hosts},
-    pane::Pane,
+use crate::{
+    settings::Settings,
+    store::{self, Store},
+    view::{
+        change_settings,
+        commands::{self, WINDOW, tip},
+        files,
+        hosts::{Extended, Hosts},
+        notice::Notice,
+        pane::Pane,
+    },
 };
 
 const NARROWEST: f32 = 240.0;
@@ -39,17 +45,25 @@ const LEAST_FOR_SESSION: f32 = 380.0;
 /// Between the session and the panels.
 const HANDLE: f32 = 6.0;
 
+/// After so many crashes soon after the start, the window shows nothing of extensions.
+const MOST_CRASHES: usize = 2;
+
+/// Once the app has been there for so long, a crash has nothing to do with its start.
+const PROBATION: Duration = Duration::from_secs(60);
+
 /// Everything that the frame has for extensions.
 pub struct Extending {
     known: Entity<Extensions>,
     area: Entity<Area>,
+    has_crashed: bool,
 }
 
 impl Extending {
     pub fn new(hosts: &Entity<Hosts>, window: &mut Window, cx: &mut Context<Frame>) -> Self {
         area::init(cx);
         let door = Door::new(hosts.read(cx).here().link.clone());
-        let known = cx.new(|cx| Extensions::new(door, false, cx));
+        let is_safe = cx.global::<Settings>().safe_mode;
+        let known = cx.new(|cx| Extensions::new(door, is_safe, cx));
         let area = cx.new(|cx| Area::new(known.clone(), window, cx));
         cx.subscribe_in(hosts, window, |this, _, extended, window, cx| {
             this.take_extended(extended, window, cx);
@@ -57,6 +71,8 @@ impl Extending {
         .detach();
         cx.observe(&known, |this, known, cx| {
             keys::bind(&known, WINDOW, cx);
+            let is_safe = known.read(cx).is_safe();
+            change_settings(cx, |settings| settings.safe_mode = is_safe);
             this.follow_themes(cx);
             cx.notify();
         })
@@ -70,7 +86,11 @@ impl Extending {
         })
         .detach();
         cx.observe(&area, |this, _, _| this.paint_soon()).detach();
-        Self { known, area }
+        Self {
+            known,
+            area,
+            has_crashed: false,
+        }
     }
 }
 
@@ -78,6 +98,41 @@ impl Frame {
     /// Where the panels are.
     pub fn area(&self) -> &Entity<Area> {
         &self.extending.area
+    }
+
+    /// The app has just been started. If it has crashed each time lately, an extension may be the
+    /// reason.
+    pub(super) fn begin_probation(&mut self, crashes: usize, cx: &mut Context<Self>) {
+        if crashes >= MOST_CRASHES {
+            tracing::warn!("the app has crashed {crashes} times, so it leaves out extensions");
+            self.extending.has_crashed = true;
+            let known = self.extending.known.clone();
+            known.update(cx, |known, cx| known.set_safe(true, cx));
+        }
+        let Some(store) = cx.try_global::<Store>() else {
+            return;
+        };
+        let folder = store.folder().to_owned();
+        let ends = folder.clone();
+        cx.on_app_quit(move |_, _| {
+            store::started_well(&ends);
+            async {}
+        })
+        .detach();
+        let probation = cx.background_executor().timer(PROBATION);
+        cx.background_spawn(async move {
+            probation.await;
+            store::started_well(&folder);
+        })
+        .detach();
+    }
+
+    pub(super) fn safe_notice(&self, cx: &App) -> Option<Notice> {
+        let extensions = &self.extending.known;
+        extensions.read(cx).is_safe().then(|| Notice::Safe {
+            extensions: extensions.clone(),
+            has_crashed: self.extending.has_crashed,
+        })
     }
 
     pub(super) fn known_extensions(&self) -> &Entity<Extensions> {
@@ -134,7 +189,7 @@ impl Frame {
             return;
         }
         self.paint_soon();
-        let Extending { known, area } = &self.extending;
+        let Extending { known, area, .. } = &self.extending;
         known.update(cx, |known, cx| known.take(&extended.update, cx));
         area.update(cx, |area, cx| area.take(&extended.update, window, cx));
     }
@@ -294,13 +349,16 @@ impl Frame {
     }
 
     /// How wide the panels are, if there's enough space for them.
-    fn width_of_panels(&self, window: &Window) -> Option<f32> {
+    fn width_of_panels(&self, window: &Window, cx: &App) -> Option<f32> {
         let list = match self.state.list.is_open {
             true => self.state.list.width,
             false => 0.0,
         };
         let most = f32::from(window.viewport_size().width) - list - LEAST_FOR_SESSION;
-        let is_there = self.state.panels.is_open && self.pane().is_some() && most >= NARROWEST;
+        let is_there = self.state.panels.is_open
+            && self.pane().is_some()
+            && most >= NARROWEST
+            && !self.extending.known.read(cx).is_safe();
         is_there.then(|| self.state.panels.width.clamp(NARROWEST, most))
     }
 
@@ -312,7 +370,7 @@ impl Frame {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
-        let width = self.width_of_panels(window);
+        let width = self.width_of_panels(window, cx);
         let (area, is_visible) = (self.extending.area.clone(), width.is_some());
         cx.defer(move |cx| area.update(cx, |area, cx| area.set_visible(is_visible, cx)));
         let panels = width.map(|width| {
@@ -361,7 +419,7 @@ impl Frame {
 
     /// Without any panel, there's no button either.
     pub(super) fn panels_button(&self, window: &Window, cx: &mut Context<Self>) -> Option<Div> {
-        let is_open = self.width_of_panels(window).is_some();
+        let is_open = self.width_of_panels(window, cx).is_some();
         let has_panels = !self.extending.known.read(cx).panels().is_empty();
         if !is_open && !has_panels {
             return None;

@@ -10,7 +10,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError},
     thread::{self, JoinHandle},
-    time::Duration,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use ahp_types::{common::Uri, state::ModelSelection};
@@ -198,6 +198,38 @@ pub struct Loaded {
     pub state: State,
     /// Without the content of their images, see [`load_images`].
     pub drafts: Vec<Saved>,
+    /// How often the app has ended lately without a reason, soon after its start.
+    pub crashes: usize,
+}
+
+/// When the app was started, in milliseconds since 1970, as long as nobody knows whether that went
+/// well.
+const STARTS: &str = "starts.json";
+
+/// Starts from longer ago have nothing to do with this one.
+const FORGET_STARTS: Duration = Duration::from_secs(600);
+
+/// Notes down that the app starts, and returns how many of the last starts have ended badly. This
+/// doesn't wait for the [`Store`], because the next crash may come at once.
+fn note_start(folder: &Path) -> usize {
+    let path = folder.join(STARTS);
+    let now = SystemTime::now().duration_since(UNIX_EPOCH);
+    let now = now.unwrap_or_default().as_millis() as u64;
+    let mut starts: Vec<u64> = read(&path).unwrap_or_default();
+    let oldest = now.saturating_sub(FORGET_STARTS.as_millis() as u64);
+    starts.retain(|start| (oldest..=now).contains(start));
+    let crashes = starts.len();
+    starts.push(now);
+    let json = serde_json::to_vec(&starts).unwrap_or_default();
+    if let Err(error) = fs::write(&path, json) {
+        tracing::warn!("can't write {}: {error}", path.display());
+    }
+    crashes
+}
+
+/// The app works, or it ends as it should.
+pub fn started_well(folder: &Path) {
+    let _ = fs::remove_file(folder.join(STARTS));
 }
 
 /// Reads everything. Blocks.
@@ -221,6 +253,7 @@ pub fn load(folder: &Path) -> Loaded {
         settings: read(&folder.join(SETTINGS)).unwrap_or_default(),
         state: read(&folder.join(STATE)).unwrap_or_default(),
         drafts,
+        crashes: note_start(folder),
     }
 }
 
@@ -534,6 +567,20 @@ mod tests {
             name: None,
             content: Some(Bytes::from_static(b"png")),
         })
+    }
+
+    #[test]
+    fn starts_that_end_badly_are_counted() {
+        let folder = tempfile::tempdir().unwrap();
+        let start = || load(folder.path()).crashes;
+        assert_eq!([start(), start(), start()], [0, 1, 2]);
+        started_well(folder.path());
+        assert_eq!([start(), start()], [0, 1]);
+        // Longer ago, or before somebody has changed the clock.
+        fs::write(folder.path().join(STARTS), format!("[1, {}]", u64::MAX)).unwrap();
+        assert_eq!([start(), start()], [0, 1]);
+        fs::write(folder.path().join(STARTS), "?").unwrap();
+        assert_eq!(start(), 0);
     }
 
     #[test]

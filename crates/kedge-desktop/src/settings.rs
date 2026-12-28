@@ -18,6 +18,9 @@ pub struct Settings {
     pub light_theme: Option<ChosenTheme>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dark_theme: Option<ChosenTheme>,
+    /// The window shows nothing of extensions.
+    #[serde(skip_serializing_if = "is_false")]
+    pub safe_mode: bool,
 }
 
 /// Its colours are here, too. Otherwise, the window would have others until the host is there.

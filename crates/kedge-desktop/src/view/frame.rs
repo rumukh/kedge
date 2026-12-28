@@ -561,6 +561,7 @@ impl Frame {
     /// Shows everything as it was before.
     pub fn restore(&mut self, loaded: Loaded, window: &mut Window, cx: &mut Context<Self>) {
         self.state = loaded.state;
+        self.begin_probation(loaded.crashes, cx);
         let tabs = self.state.panels.tabs.clone();
         self.area().update(cx, |area, cx| area.restore(tabs, cx));
         let list = self.state.list.clone();
