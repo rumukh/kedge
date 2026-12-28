@@ -896,12 +896,15 @@ impl Manage {
         let has_older = versions
             .filter(|it| it.number < number)
             .any(|it| it.broken.is_none());
-        let (label, change) = match is_current {
-            true => ("Undo", ExtensionChange::Undo),
-            false => ("Use this one", ExtensionChange::Version(number)),
+        let (is_useful, label, change) = match is_current {
+            true => (has_older, "Undo", ExtensionChange::Undo),
+            false => {
+                let change = ExtensionChange::Version(number);
+                (version.broken.is_none(), "Use this one", change)
+            }
         };
         let seen = listed.version;
-        let takes = (!is_current || has_older).then(|| {
+        let takes = is_useful.then(|| {
             button("use", label)
                 .disabled(self.is_busy)
                 .on_click(cx.listener(move |this, _, window, cx| {

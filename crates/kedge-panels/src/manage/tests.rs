@@ -186,8 +186,9 @@ fn going_back_is_about_what_the_page_shows(cx: &mut TestAppContext) {
         { "number": 1 },
     ] });
     user.answer(EXTENSION_VERSIONS, Ok(versions));
-    // Nothing was there before the first one.
+    // Nothing was there before the first one, and the second one doesn't work.
     assert_eq!(user.count("Changes"), 2);
+    assert_eq!(user.count("Use this one"), 1);
     user.press("changes-3");
     let sources = user.host.asked(EXTENSION_SOURCE);
     let sources: Vec<&Value> = sources.iter().map(|asked| &asked["version"]).collect();
