@@ -137,6 +137,11 @@ impl Extensions {
         self.shown.attach(hub, connection)
     }
 
+    /// See [`Costs::grow`].
+    pub fn costs_grow(&self, session: SessionId) {
+        self.outlet.costs.grow(session);
+    }
+
     /// The session doesn't exist any more. Blocks for some milliseconds.
     pub fn forget_session(&self, hub: &Hub, name: &str) {
         let session = names::session_id(name);
