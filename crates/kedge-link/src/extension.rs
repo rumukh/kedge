@@ -121,6 +121,31 @@ pub fn select_model(id: &str, level: Option<&str>) -> ModelSelection {
     }
 }
 
+/// How long a conversation may get. An ordinary setting, too, with the name and the values that the
+/// Copilot SDK has for it. Only models have it for which every token costs more in a long request.
+///
+/// If a choice says nothing about it, a session keeps what it has.
+pub const CONTEXT_TIER: &str = "contextTier";
+
+/// A value of [`CONTEXT_TIER`]: the conversation stays so short that everything costs the normal
+/// price.
+pub const DEFAULT_CONTEXT: &str = "default";
+
+/// A value of [`CONTEXT_TIER`]: the conversation can get as long as the model allows.
+pub const LONG_CONTEXT: &str = "long_context";
+
+/// The same choice with this value for [`CONTEXT_TIER`].
+pub fn with_context(mut selection: ModelSelection, tier: &str) -> ModelSelection {
+    let config = selection.config.get_or_insert_default();
+    config.insert(CONTEXT_TIER.to_owned(), tier.into());
+    selection
+}
+
+/// What a choice says about [`CONTEXT_TIER`]. For models that have it, the host always says so.
+pub fn context_of(selection: &ModelSelection) -> Option<&str> {
+    selection.config.as_ref()?.get(CONTEXT_TIER)?.as_str()
+}
+
 /// The channel for everything about the host itself. Its state is [`HostState`], and the only
 /// action is [`HOST_CHANGED`].
 pub const HOST: &str = "x-kedge-host://";
@@ -392,8 +417,11 @@ pub enum NoteExtra {
     /// From here on, the model doesn't see everything any more that came before.
     FreshStretch {
         why: StretchReason,
-        /// How many old outputs and images were taken out.
+        /// How many old outputs were taken out.
         cleared: u32,
+        /// How many images were in them. Missing if there were none, or if nobody has counted them.
+        #[serde(default, skip_serializing_if = "is_zero")]
+        images: u32,
         /// Whether a summary has replaced the oldest part.
         summarised: bool,
     },
@@ -418,6 +446,10 @@ pub enum NoteExtra {
     Other,
 }
 
+fn is_zero(count: &u32) -> bool {
+    *count == 0
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum StretchReason {
@@ -426,7 +458,10 @@ pub enum StretchReason {
     /// The server had rejected the conversation, or the model had kept refusing to go on. So
     /// whatever could be the reason was taken out.
     Repair,
-    /// The conversation had become too long for the model.
+    /// The model couldn't have taken the conversation any more.
+    TooLong,
+    /// The conversation had reached its limit. That's normal upkeep, and nothing that the user has
+    /// to care about.
     // Also stands for anything a newer version may add, so it has to come last.
     #[serde(other)]
     Full,
@@ -491,6 +526,7 @@ mod tests {
             let expected = NoteExtra::FreshStretch {
                 why: expected,
                 cleared: 3,
+                images: 0,
                 summarised: false,
             };
             assert_eq!(read(note), expected);

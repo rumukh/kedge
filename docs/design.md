@@ -76,6 +76,7 @@ A native agent harness that can extend itself while it runs, including its own U
 | `kedge-highlight` | Colours code, line by line. For the transcript and the prompt editor |
 | `kedge-transcript` | Everything that shows a conversation in the desktop app |
 | `kedge-tests` | Tests of the whole with real processes, a scripted model and harmless tools |
+| `kedge-package` | Puts together what Kedge ships, such as ripgrep and the licences of everything in it. It isn't shipped itself |
 
 The supervisor gets a crate of its own later.
 
@@ -150,10 +151,12 @@ Each stretch begins with a system prompt: how to work, where the agent is, the i
 - `shell` runs each command in a new process: PowerShell on Windows, bash everywhere else. The folder and the environment variables carry over to the next command. The model gets a limited part of the output, and a file gets all of it.
 - When a command ends or is stopped, so is everything it started, even if Kedge itself is killed. Windows uses Job Objects for this, and Linux a small guardian process. Windows needs a moment to close the files of a process that has ended, so the next command waits for that. Out of reach is what other services start on request, such as scheduled tasks, containers and WSL. On macOS, a process that leaves the group of its command gets away, too.
 - Programs from the Microsoft Store leave a Job Object, and PowerShell and Python often come from there. Kedge looks for them every second and when a command ends, recognises them by their parents, and puts them into jobs of their own. One that was started less than two seconds before Kedge itself is killed may stay. To see whether Windows is done with starting one, and whether a process that has lost its parent is one of them, Kedge reads a little of that process's memory. Virus scanners watch for that. Defender with everything switched on didn't mind in half a day of test runs, and it finds nothing in the programs. Other scanners weren't tested. If one forbids it, the two seconds become ten, and a program whose parent was gone within a second may stay, too.
+- **`rg` works everywhere.** Models try it before anything else, but Windows has nothing like it. So Kedge brings ripgrep along, in the folder `tools` next to its programs. That comes last in `PATH`, so a user's own one is used first. Sessions don't remember the folder, because the next version of Kedge has another one.
+- **Nothing found isn't a failure.** `rg`, `grep`, `git grep` and `findstr` end with 1 then, and `diff` does if there are differences. The result says so, for the model and the user. This only goes for a single command, and only if there can't be another reason. In PowerShell, what a search finds may still be cut or sorted, as in `rg x | Select-Object -First 20`. Everything else that doesn't end with 0 has failed.
 - PowerShell takes about half a second to start, and several seconds on a busy PC. So two of them are kept ready while an agent works, and they go ahead of other programs until their command runs. Each still runs only one command.
 - Kedge also loads `AGENTS.md`, user instructions and skills. Skill contents are read only when needed.
 
-**Irreversible commands.** In a trusted folder everything runs without asking, except for what can't be undone: force-pushes, deletes outside the project, publishing and deploying, deleting things on servers, and changes to Kedge's own permissions or to the user's instructions and skills. The check takes a command apart like its shell would, and follows it with its folder and variables through pipes, loops, functions and nested shells, also on other computers. If a script is too long for that, it leads to a question. What only running the command would tell doesn't lead to a question. Neither do temporary folders, nor replacing a file outside the project that's less than a day old, because that's mostly the agent's own work. `edit` and `write` follow the same rule: outside the project, they only ask before they change a file that's older. Of 25,647 commands that agents had really run, 1.4% would have led to a question.
+**Irreversible commands.** In a trusted folder everything runs without asking, except for what can't be undone: force-pushes, deletes outside the project, publishing and deploying, deleting things on servers, and changes to Kedge's own permissions or to the user's instructions and skills. The check takes a command apart like its shell would, and follows it with its folder and variables through pipes, loops, functions and nested shells, also on other computers. If a script is too long for that, it leads to a question. What only running the command would tell doesn't lead to a question. Neither do temporary folders, nor the scratch folder of the session, which counts like the project, nor replacing a file outside the project that's less than a day old, because that's mostly the agent's own work. `edit` and `write` follow the same rule: outside the project, they only ask before they change a file that's older. Of 25,647 commands that agents had really run, 1.4% would have led to a question. In a question, everything that comes from the command is between backticks, so the name of a file can't go on like something that Kedge says.
 
 In other folders, everything except reading needs approval.
 
@@ -161,13 +164,27 @@ In other folders, everything except reading needs approval.
 
 ## Context
 
-The budget is 200k tokens, or 95% of what the model accepts if that's less. Within a stretch, requests only grow. When one would exceed the budget, Kedge starts a fresh stretch in one go:
+**How long a conversation gets depends on the model.** It's 80% of what the model accepts. The rest is for what a single step can add, and for mistakes in the estimate. But with many models, every token of a request costs more once the request has a certain size. There, the conversation stays 10% below that size, unless the user chooses a **long context** for the session. Like how hard the model thinks, that's a part of the choice of the model.
 
-1. The most recent part stays as it is: up to 30% of the budget, but at least two steps.
-2. Older tool outputs are cleared if they have more than 1 KB or an image.
-3. If that still leaves more than 60% in use, the model writes a summary of the older part. If that fails, the previous summary stays. The user's own prompts stay word for word, up to 10% of the budget.
+| For example | Accepts | A long request costs | Normal | Long |
+|---|---|---|---|---|
+| Claude Opus 5.6 | 1,000,000 tokens | the same | 800,000 | |
+| GPT-6.2 Sol | 872,000 | twice as much above 272,000 | 245,000 | 698,000 |
+| Claude Haiku 5.5 | 936,000 | five times as much above 100,000 | 90,000 | 749,000 |
+| Claude Haiku 4.5 | 136,000 | the same | 109,000 | |
 
-- **If the server says that a request is too long,** Kedge halves the budget, up to four times in a row.
+Within a stretch, requests only grow, so nearly all of each one comes from the server's cache. When one would get too long, Kedge starts a fresh stretch in one go:
+
+1. The most recent part stays as it is: up to 30%, but at least two steps.
+2. Older tool outputs are cleared if they have more than 1 KB or an image. Older thinking goes out, too.
+3. If that still leaves more than 60%, the model writes a summary of the older part. If that fails, the previous summary stays. The user's own prompts stay word for word, up to 10%.
+
+**A fresh stretch starts small,** however much the model accepts, because nothing of it is in the cache. So these shares are of 400,000 tokens at most, and never of a long context. That way, it has up to 240,000 tokens and always starts at the normal price. In a replay of 1,158 steps of real work with Claude's prices, twice as much would have cost 14% more, and half as much only 5% less.
+
+- **Another model can take over at any time,** also one that accepts much less. It has nothing in its cache yet, so sending it the whole conversation would be expensive, even if it fits. If it has to write a summary, it's only told what has happened: what was said, each call, and the start and the end of its output, which get shorter the less room there is. So already its first request fits.
+- **Tokens are only estimated** until a server has counted them. For the same text, Claude Opus 5.6 counts 1.5 times as many as GPT-6. The estimate assumes the most.
+- **A note says what was cleared,** without any alarm, because it's normal upkeep.
+- **If the server says that a request is too long,** the next one has half of its size at most, and so on, up to four times in a row.
 - **If the server rejects a request** and the user resumes the turn, the next stretch goes without images and without the original form of the replies, because either could be the reason.
 - **If the model refuses to go on,** the turn ends. The model still gets everything with the next prompt, because the user may want to talk about it. But Claude then refuses everything else, too. So if a model refuses again, Kedge takes out what it had refused before and asks once more.
 - **Other tools,** for example after an update, or another folder also start a fresh stretch. A new system prompt waits for the next one.
@@ -286,6 +303,7 @@ This protects against mistakes and bad code. It doesn't contain a malicious agen
 
 - **The list says who needs something:** who waits for an answer, who has failed, who works and what's new. It's grouped by project or by time, and chats without a project have a group of their own. Rows only change places when a turn starts, so they don't jump while somebody reads.
 - **Now or later.** While the agent works, there are two buttons. With "Send now", it gets the prompt at its next step, and with "After this turn", it finishes first. What waits is above the prompt. There the user can change, move, start and remove it.
+- **What costs more is a choice.** With some models, every token costs more once a conversation is long. For those, the picker for the model also has a normal and a long context, and says what each one costs. The button below the prompt says so as long as it's the long one.
 - **A new session starts with its folder,** and then with the question whether the agent may work there without asking. The session only comes into being with its first prompt.
 - **One list has all commands and their keys.** Everything works without a mouse. A key that stops or allows something can't do it by accident: Escape has to come twice, and a question only takes an answer once the user has seen all of it.
 - **A problem is a sentence and says what to do,** mostly with a button for it: no connection, a host that doesn't start, nobody signed in, the download before the first use, a model or a folder that's gone, a full disk.
@@ -364,6 +382,7 @@ Kedge brings over the sessions of the Copilot desktop app and CLI. It makes a co
 - **They're converted in the background,** the newest first. Kedge starts with that by itself, and looks for something new when a client connects or asks. With `{ "import_in_background": false }` in `settings.json`, only sessions that somebody opens are copied. The others are still in the list.
 - **One that isn't converted yet** shows its most recent part in less than a second. Kedge reads the log backwards for that. Everything gets its ID from Copilot's IDs, so what's shown first is still the same when the whole session is there. What the user does in the meantime waits, and then happens in the same order.
 - **The user can go on with every session.** Often its model or its folder is gone. Kedge says so, and the user chooses another one.
+- **A session keeps its model,** how hard that thinks, and whether it has a [long context](#context). Until somebody chooses in Kedge how long a conversation may get, new sessions get what was last chosen in Copilot.
 - **Importing again adds what's new.** If the user has gone on with a session in both programs, there are two from then on. The one from Copilot gets what's new there.
 - **Other chats of a session** show what its sub-agents did, and what Copilot doesn't have any more. Usually that's because the user went back to an earlier prompt there. They can only be read.
 - **A deleted session stays deleted,** even though Copilot still has it.
@@ -378,9 +397,9 @@ Kedge brings over the sessions of the Copilot desktop app and CLI. It makes a co
 - **A session has the same ID before and after its import.** So the list, the clients and the user never have to know where it is at the moment.
 - **An open session is imported, too.** Its thread closes the file for a moment and then tells clients what's different. It never waits for the import itself, so the user can still delete the session or go away.
 - **Nobody notices it.** An import works for 10 ms and then rests for as long, unless somebody waits for it. A thread with a low priority would never get on while the computer is busy.
-- **Copilot changes.** Unknown events and fields are normal. If a later version of Kedge understands more, it imports everything once more.
+- **Copilot changes.** Unknown events and fields are normal. If a later version of Kedge understands more, it imports everything once more. If that only matters for how the agent goes on, it just brings the end up to date.
 
-**When the user goes on with a session,** the model gets no calls of Copilot's tools, because it would try to make more of them. Notes say what they did. The most recent part has all outputs, up to 30% of the budget. Older steps are one line per call, as far as they fit. What's older still is replaced by Copilot's last summary, if there's one, and by the user's own prompts. This takes no model call. If the result is large, the agent soon writes a summary, as in any conversation that got too long. Files next to the session, such as its plan, aren't imported. But the model gets to know Copilot's folder with them, and can read them there.
+**When the user goes on with a session,** the model gets no calls of Copilot's tools, because it would try to make more of them. Notes say what they did. The most recent part has all outputs, with the same share as in any [fresh stretch](#context). Older steps are one line per call, as far as they fit. What's older still is replaced by Copilot's last summary, if there's one, and by the user's own prompts. This takes no model call. If the result is large, the agent soon writes a summary, as in any conversation that got too long. Files next to the session, such as its plan, aren't imported. But the model gets to know Copilot's folder with them, and can read them there.
 
 **What gets lost:** encrypted thinking, which only its own server can read, Copilot's system prompts and hooks, and who approved what.
 

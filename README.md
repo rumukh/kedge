@@ -29,7 +29,7 @@ cargo build
 cargo test
 ```
 
-The program that checks and compiles extensions has a workspace of its own. `cargo test` builds it when it needs it. To build it yourself, run `cargo build` in `crates/kedge-builder`.
+The program that checks and compiles extensions has a workspace of its own. `cargo test` builds it when it needs it. To build it yourself, run `cargo build` in `crates/kedge-builder`. The tests also download [ripgrep](https://github.com/BurntSushi/ripgrep) once, which Kedge ships.
 
 ## The desktop app
 
@@ -40,7 +40,7 @@ cargo build --release
 target\release\kedge-desktop
 ```
 
-Keep `kedge-desktop`, `kedge-host` and `kedge-engine` in the same folder, and put `kedge-builder` from `crates/kedge-builder/target/release` there, too. The app starts the host by itself, and the host goes on when you close the window, so your agents do, too.
+Keep `kedge-desktop`, `kedge-host` and `kedge-engine` in the same folder, and put `kedge-builder` from `crates/kedge-builder/target/release` there, too. `cargo run --release -p kedge-package -- tools` adds ripgrep, because agents like to search with it. The app starts the host by itself, and the host goes on when you close the window, so your agents do, too.
 
 - **Your Copilot sessions are already in the list,** and you can go on with them. Kedge makes a copy in the background and never changes Copilot's files.
 - **Ctrl+N** starts a session, **Ctrl+K** finds one, and **F1** shows all commands and their keys.

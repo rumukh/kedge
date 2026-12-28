@@ -19,8 +19,9 @@ use kedge_link::{
     AGENT_MARK,
     client::Event,
     extension::{
-        self, HOST, ImportClient, ImportExtra, ImportReport, ImportSessions, MoveSession,
-        SessionExtra, SignIn, StartSignIn, THINKING_LEVEL, TrustFolder, UseModel, select_model,
+        self, CONTEXT_TIER, DEFAULT_CONTEXT, HOST, ImportClient, ImportExtra, ImportReport,
+        ImportSessions, LONG_CONTEXT, MoveSession, SessionExtra, SignIn, StartSignIn,
+        THINKING_LEVEL, TrustFolder, UseModel, select_model, with_context,
     },
     files,
     mirror::Mirror,
@@ -323,7 +324,7 @@ pub fn describe_report(report: &ImportReport, list: &[SessionSummary]) -> Vec<St
 pub struct Prompt {
     pub id: String,
     pub text: String,
-    /// `name` or `name:level`.
+    /// See [`read_model`].
     pub model: Option<String>,
     /// Before the queued ones, at the next step of the running turn.
     pub steers: bool,
@@ -666,8 +667,11 @@ pub async fn wait_for_models(link: &mut Link, screen: &mut dyn Screen) -> Result
     }
 }
 
-/// Finds a model by its name or a unique part of it. The part after the last colon is how hard it
-/// thinks.
+/// How people call the two values of [`CONTEXT_TIER`].
+const CONTEXTS: [(&str, &str); 2] = [("normal", DEFAULT_CONTEXT), ("long", LONG_CONTEXT)];
+
+/// Finds a model by its name or a unique part of it. What comes after a colon is how hard it thinks,
+/// or how long the conversation may get.
 fn read_model(link: &Link, text: &str) -> Result<ModelSelection> {
     let models = link.models();
     let find = |name: &str| {
@@ -680,12 +684,24 @@ fn read_model(link: &Link, text: &str) -> Result<ModelSelection> {
         let only = found.next().filter(|_| found.next().is_none());
         exact.or(only)
     };
-    if let Some(model) = find(text) {
-        return Ok(select_model(&model.id, None));
-    }
-    let split = text.rsplit_once(':');
-    if let Some((model, level)) = split.and_then(|(name, level)| Some((find(name)?, level))) {
-        return Ok(select_model(&model.id, Some(level)));
+    let (mut name, mut level, mut context) = (text, None, None);
+    loop {
+        if let Some(model) = find(name) {
+            let model = select_model(&model.id, level);
+            return Ok(match context {
+                Some(context) => with_context(model, context),
+                None => model,
+            });
+        }
+        let Some((rest, setting)) = name.rsplit_once(':') else {
+            break;
+        };
+        name = rest;
+        match CONTEXTS.iter().find(|(name, _)| *name == setting) {
+            Some((_, value)) => context = Some(*value),
+            None if level.is_none() => level = Some(setting),
+            None => break,
+        }
     }
     Err(format!(
         "\"{text}\" fits no model, or several. `kedge model` shows all."
@@ -702,36 +718,39 @@ pub async fn use_model(link: &mut Link, talk: Option<&Talk>, text: &str) -> Resu
     used.map(drop)
 }
 
-pub fn describe_models(link: &Link, current: Option<&str>) -> Vec<String> {
+/// A star marks what's chosen.
+pub fn describe_models(link: &Link, current: Option<&ModelSelection>) -> Vec<String> {
     let models = link.models().iter();
     models
         .map(|model| {
-            let mark = if current == Some(&model.id) { '*' } else { ' ' };
-            let levels = model.config_schema.as_ref();
-            let levels = levels.and_then(|schema| schema.properties.get(THINKING_LEVEL));
-            let levels = levels.and_then(|level| level.r#enum.as_ref());
-            let levels = levels.map(|levels| {
-                let levels = levels.iter().filter_map(Value::as_str).collect::<Vec<_>>();
-                format!("  ({})", levels.join(", "))
+            let current = current.filter(|current| current.id == model.id);
+            let settings = [THINKING_LEVEL, CONTEXT_TIER].map(|setting| {
+                let schema = model.config_schema.as_ref()?;
+                let values = schema.properties.get(setting)?.r#enum.as_ref()?;
+                let chosen = current.and_then(|current| current.config.as_ref()?.get(setting));
+                let values = values.iter().filter_map(|value| {
+                    let mark = if chosen == Some(value) { "*" } else { "" };
+                    let value = value.as_str()?;
+                    let name = CONTEXTS.iter().find(|(_, known)| *known == value);
+                    let name = name.map_or(value, |(name, _)| *name);
+                    Some(format!("{mark}{name}"))
+                });
+                Some(format!("  ({})", values.collect::<Vec<_>>().join(", ")))
             });
-            format!(
-                "{mark} {:<28} {}{}",
-                model.id,
-                model.name,
-                levels.unwrap_or_default()
-            )
+            let mark = if current.is_some() { '*' } else { ' ' };
+            let settings: String = settings.into_iter().flatten().collect();
+            format!("{mark} {:<28} {}{settings}", model.id, model.name)
         })
         .collect()
 }
 
 /// Without a session, it's the one for new sessions.
-pub fn current_model(link: &Link, talk: Option<&Talk>) -> Option<String> {
+pub fn current_model(link: &Link, talk: Option<&Talk>) -> Option<ModelSelection> {
     let Some(talk) = talk else {
-        return Some(link.host().model.as_ref()?.id.clone());
+        return link.host().model.clone();
     };
     let meta = link.session(talk).ok()?.meta.as_ref();
-    let extra = extension::from_meta::<SessionExtra>(meta)?;
-    extra.model.map(|model| model.id)
+    extension::from_meta::<SessionExtra>(meta)?.model
 }
 
 // Content.

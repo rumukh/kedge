@@ -3,7 +3,7 @@
 use std::{
     collections::HashMap,
     io,
-    path::{Path, PathBuf},
+    path::Path,
     sync::{Arc, Mutex},
 };
 
@@ -20,7 +20,6 @@ use tempfile::TempDir;
 pub struct Session {
     place: Workplace,
     states: HashMap<String, Value>,
-    scratch: PathBuf,
     pub blobs: Arc<Memory>,
     pub live_output: Arc<dyn Fn(&str) + Send + Sync>,
     _temporary: TempDir,
@@ -40,11 +39,11 @@ impl Session {
             place: Workplace {
                 session: SessionId::new(),
                 folder,
+                scratch,
                 trusted: true,
                 state: None,
             },
             states: HashMap::new(),
-            scratch,
             blobs: Arc::default(),
             live_output: Arc::new(|_| {}),
             _temporary: temporary,
@@ -60,7 +59,7 @@ impl Session {
     }
 
     pub fn scratch(&self) -> &Path {
-        &self.scratch
+        &self.place.scratch
     }
 
     pub fn state(&self, tool: &dyn Tool) -> Option<&Value> {
@@ -79,7 +78,7 @@ impl Session {
             execution: ExecutionId::new(),
             approved: None,
             place: self.place(tool),
-            scratch: self.scratch.clone(),
+            scratch: self.place.scratch.clone(),
             blobs: self.blobs.clone(),
             cancel: Default::default(),
             live_output: Arc::clone(&self.live_output),
@@ -113,6 +112,25 @@ pub fn text(outcome: &ToolOutcome) -> String {
         }
     }
     text
+}
+
+/// Makes a program that does what this line of `cmd` or `sh` says.
+pub fn write_program(folder: &Path, name: &str, line: &str) {
+    std::fs::create_dir_all(folder).unwrap();
+    #[cfg(windows)]
+    std::fs::write(folder.join(format!("{name}.cmd")), format!("@{line}\r\n")).unwrap();
+    #[cfg(unix)]
+    {
+        // If we wrote it ourselves, a process that another test starts at this moment would have it
+        // open for writing, too, and until that ends, nobody could run it.
+        let script = r#"printf '#!/bin/sh\n%s\n' "$1" > "$0" && chmod +x "$0""#;
+        let made = std::process::Command::new("sh")
+            .args(["-c", script])
+            .arg(folder.join(name))
+            .arg(line)
+            .status();
+        assert!(made.unwrap().success());
+    }
 }
 
 /// Makes `link` lead to a folder.

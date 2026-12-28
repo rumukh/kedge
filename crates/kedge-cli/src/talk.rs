@@ -44,7 +44,7 @@ Write a prompt and press Enter. If the agent is working, it gets the prompt at i
   /waiting        list the waiting prompts
   /start N        start one of them now
   /remove N       take one of them back
-  /model [NAME]   show the models, or choose one: name or name:level
+  /model [NAME]   show the models, or choose one: name, name:high or name:high:long
   /output         show everything that the last call has printed
   /more           show older turns
   /sessions       list the latest sessions
@@ -238,7 +238,7 @@ impl Chatting {
         let folder = folder.and_then(|uri| kedge_link::files::path(uri));
         let folder = folder.map(|it| format!(" in {}", it.display()));
         let model = work::current_model(&self.link, Some(&self.talk));
-        let model = model.map(|it| format!(", with {it}"));
+        let model = model.map(|it| format!(", with {}", it.id));
         let (folder, model) = (folder.unwrap_or_default(), model.unwrap_or_default());
         self.console
             .note(&format!("{}{folder}{model}", session.title));
@@ -453,7 +453,7 @@ impl Chatting {
                     work::use_model(link, Some(talk), rest).await?;
                 }
                 let current = work::current_model(link, Some(talk));
-                let models = work::describe_models(link, current.as_deref());
+                let models = work::describe_models(link, current.as_ref());
                 let is_shown = |it: &&String| rest.is_empty() || it.starts_with('*');
                 self.note_all(models.iter().filter(is_shown).map(String::as_str));
             }

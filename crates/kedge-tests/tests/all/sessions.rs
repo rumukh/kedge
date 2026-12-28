@@ -1,8 +1,11 @@
 //! Everything a user does with sessions, through the real protocol and a real host.
 
 use ahp_types::{
-    actions::{ChatPendingMessageRemovedAction, ChatQueuedMessagesReorderedAction, StateAction},
-    state::{PendingMessageKind, ToolCallState, Turn, TurnState},
+    actions::{
+        ChatPendingMessageRemovedAction, ChatQueuedMessagesReorderedAction,
+        SessionIsReadChangedAction, StateAction,
+    },
+    state::{PendingMessageKind, SessionStatus, ToolCallState, Turn, TurnState},
 };
 use kedge_link::{
     client::Event,
@@ -110,6 +113,33 @@ async fn the_list_is_never_behind_what_a_client_has_heard() {
         client.ask(&talk, &prompt("Again", &[say("Done")])).await;
         assert_eq!(client.list().await[0].status, 1, "after {turn} turns");
     }
+}
+
+/// Whoever looks at a session may say so a moment late, when its next turn is already running.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_end_of_a_turn_is_news_again() {
+    let rig = Rig::with_host();
+    let mut client = rig.client().await;
+    let talk = client.new_session(&rig).await;
+    let is_read =
+        |it: &Follower| SessionStatus(it.session(&talk).status).contains(SessionStatus::IsRead);
+    let script = [call("run", json!({ "id": "a", "ask": true })), say("done")];
+    let slow = prompt("Slow", &script);
+    client.prompt(&talk, "slow", &slow).await.unwrap();
+    let question = client.question(&talk).await;
+    let seen = StateAction::SessionIsReadChanged(SessionIsReadChangedAction { is_read: true });
+    client.client.dispatch(&talk.session, &seen).await.unwrap();
+    client
+        .until("the mark", |it| is_read(it).then_some(()))
+        .await;
+
+    client.answer(&talk, &question, true, None).await.unwrap();
+    client.end_of(&talk, "slow").await;
+    assert!(!is_read(&client));
+    client.client.dispatch(&talk.session, &seen).await.unwrap();
+    client
+        .until("the mark at the end", |it| is_read(it).then_some(()))
+        .await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

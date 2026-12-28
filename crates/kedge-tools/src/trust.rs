@@ -61,6 +61,12 @@ impl OwnSettings {
     }
 }
 
+/// Words that a model has chosen, in a question that Kedge asks. The user has to see where they begin
+/// and end. Otherwise the name of a file could go on like something that Kedge says.
+pub fn quote(words: &str) -> String {
+    format!("`{}`", words.replace('`', "'"))
+}
+
 /// Why the user has to agree before anyone looks at a path on another computer. `name` is what it's
 /// called, if it has a name.
 pub fn away(name: &str, is_trusted: bool) -> String {
@@ -70,7 +76,7 @@ pub fn away(name: &str, is_trusted: bool) -> String {
     };
     let name = match name {
         "" => String::new(),
-        name => format!(" ({name})"),
+        name => format!(" ({})", quote(name)),
     };
     format!(
         "{untrusted}This is on another computer{name}, and Windows may sign in there with your \

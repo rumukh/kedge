@@ -134,6 +134,8 @@ fn read_stretch(json: &str) -> Result<Stretch> {
         history: Vec<&'a RawValue>,
         #[serde(default)]
         cleared: u32,
+        #[serde(default)]
+        cleared_images: u32,
         #[serde(borrow, default)]
         summary: Option<&'a RawValue>,
         #[serde(default)]
@@ -152,6 +154,7 @@ fn read_stretch(json: &str) -> Result<Stretch> {
         tools: raw.tools,
         history: history.collect::<Result<_>>()?,
         cleared: raw.cleared,
+        cleared_images: raw.cleared_images,
         summary: match raw.summary {
             Some(usage) => strict_or_soft::<Option<Usage>>(usage.get())?,
             None => None,

@@ -43,6 +43,9 @@ pub struct Workplace {
     pub session: SessionId,
     /// The session's folder. Relative paths start here, unless the tool's state says otherwise.
     pub folder: PathBuf,
+    /// Another one that only this session has, for files that nobody needs after it, such as the full
+    /// output of a command. It may not exist yet.
+    pub scratch: PathBuf,
     /// Whether the user trusts this folder. If not, everything but reading needs approval.
     pub trusted: bool,
     /// What this tool returned as [`ToolOutcome::state`] last time in this session.
@@ -68,7 +71,7 @@ pub struct ToolContext {
     /// the same.
     pub approved: Option<String>,
     pub place: Workplace,
-    /// A folder for files such as the full output of a command. It lives as long as the session.
+    /// The same as [`Workplace::scratch`], but by now it exists.
     pub scratch: PathBuf,
     pub blobs: Arc<dyn Blobs>,
     /// When this fires, stop everything the call has started, then return what there is.

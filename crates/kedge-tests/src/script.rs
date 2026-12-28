@@ -21,7 +21,8 @@ use kedge_core::{
         ToolCall, Usage,
     },
     model::{
-        ModelError, ModelErrorKind, ModelInfo, ModelProvider, ModelRequest, ReplyEvent, ReplyStream,
+        ModelError, ModelErrorKind, ModelInfo, ModelProvider, ModelRequest, PriceStep, ReplyEvent,
+        ReplyStream,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -159,7 +160,13 @@ impl ModelProvider for ScriptedModel {
         }
         let once = fs::remove_file(self.log.with_file_name(CRASH));
         assert!(once.is_err(), "the test wants the list of models to crash");
-        let model = |id: &str, name: &str, efforts: &[&str]| ModelInfo {
+        // Every token costs twice as much then.
+        let step = PriceStep {
+            tokens: 100_000,
+            input: 2.0,
+            output: 2.0,
+        };
+        let model = |id: &str, name: &str, efforts: &[&str], price_step| ModelInfo {
             id: id.into(),
             name: name.into(),
             vendor: "Kedge's tests".into(),
@@ -167,10 +174,16 @@ impl ModelProvider for ScriptedModel {
             max_output_tokens: 20_000,
             efforts: efforts.iter().map(ToString::to_string).collect(),
             accepts_images: true,
+            price_step,
         };
         let mut models = vec![
-            model("scripted-large", "Scripted large", &["low", "high"]),
-            model("scripted-small", "Scripted small", &[]),
+            model(
+                "scripted-large",
+                "Scripted large",
+                &["low", "high"],
+                Some(step),
+            ),
+            model("scripted-small", "Scripted small", &[], None),
         ];
         if self.log.with_file_name(FEWER).exists() {
             models.truncate(1);

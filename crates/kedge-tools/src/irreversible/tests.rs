@@ -43,6 +43,7 @@ fn with_situation<T>(look: &Look, language: Language, action: impl FnOnce(&Situa
     action(&Situation {
         language,
         project: &home.join("project"),
+        scratch: Some(&home.join(".kedge/scratch/mine")),
         folder: &home.join("project"),
         variable: &variable,
         own_settings: OWN_SETTINGS.get_or_init(|| {
@@ -67,6 +68,8 @@ fn changing_a_file_is_like_a_command_that_does() {
         ("other/new.txt", true),
         ("other/today.txt", true),
         (temporary.to_str().unwrap(), true),
+        (".kedge/scratch/mine/a.txt", true),
+        (".kedge/scratch/other/a.txt", false),
         (".kedge/permissions.json", false),
         (".copilot/skills/new/SKILL.md", false),
     ] {
@@ -83,6 +86,61 @@ fn changing_a_file_is_like_a_command_that_does() {
             assert_eq!(ask(language, &command).is_none(), is_safe, "{command}");
         }
     }
+}
+
+/// An agent can clean up after itself, but not after others.
+#[test]
+fn the_scratch_folder_of_the_session() {
+    must_not_ask(
+        Language::Bash,
+        r#"
+        rm ~/.kedge/scratch/mine/extensions/todo.ts
+        rm -rf ~/.kedge/scratch/mine/* && rm -r ~/.kedge/scratch/mine
+        cd ~/.kedge/scratch/mine/clone && git clean -fd && rm -rf .git
+        find ~/.kedge/scratch/mine -name '*.ts' -delete
+        "#,
+    );
+    must_not_ask(
+        Language::PowerShell,
+        r#"
+        Remove-Item ~\.kedge\scratch\mine\extensions\todo.ts
+        Remove-Item $HOME\.kedge\scratch\mine -Recurse -Force
+        cd ~\.kedge\scratch\mine; Get-ChildItem *.ts | Remove-Item
+        "#,
+    );
+    must_ask(
+        Language::Bash,
+        r#"
+        rm ~/.kedge/scratch/other/todo.ts               ## outside the project
+        rm -r ~/.kedge/scratch/mine/../other            ## outside the project
+        rm -r ~/.kedge/scratch/mine-too                 ## outside the project
+        rm -r ~/.kedge/scratch                          ## outside the project
+        rm -r ~/.kedge/scratch/*                        ## outside the project
+        "#,
+    );
+    must_ask(
+        Language::PowerShell,
+        r#"
+        Remove-Item ~\.kedge\scratch\other\todo.ts     ## outside the project
+        cd ~\.kedge\scratch\mine; rm ..\other -Recurse ## outside the project
+        "#,
+    );
+    // A project can be anywhere.
+    let scratch = Path::new(HOME).join("work");
+    let project = scratch.join("clone");
+    let reason = with_situation(&everything_exists, Language::Bash, |it| {
+        let it = Situation {
+            project: &project,
+            scratch: Some(&scratch),
+            folder: it.folder,
+            variable: it.variable,
+            own_settings: it.own_settings,
+            look: it.look,
+            language: it.language,
+        };
+        why_ask("rm -r ~/work", &it)
+    });
+    assert!(reason.unwrap().contains("the whole project"));
 }
 
 type Look = dyn Fn(&Path) -> Found;
@@ -455,7 +513,7 @@ fn deleting_outside_in_bash() {
         rsync -a --delete src/ ~/backup/                        ## outside
         git -C ~/other clean -fdx                               ## outside
         cd ~/other && git reset --hard                          ## `git` throws away changes in
-        git -C ../other restore .                               ## other, which is outside
+        git -C ../other restore .                               ## other`, which is outside
         cd ~/other && git checkout -- .                         ## throws away changes in
         git worktree remove --force ../other                    ## outside
         trap 'rm -rf "$D"' EXIT; D=~/x                          ## outside
@@ -468,7 +526,7 @@ fn deleting_outside_in_bash() {
         rsync -a --delete dist/ me@example.com:/var/www/        ## only on the server
         chmod -R 777 /usr                                       ## changes the permissions of everything in
         sudo chown -R me:me ~/other                             ## changes the permissions of everything in
-        rm -rf ~/Library/Application\ Support/Foo               ## Library/Application Support/Foo, which is outside
+        rm -rf ~/Library/Application\ Support/Foo               ## Library/Application Support/Foo`, which is outside
         rm -rf "$HOME/My Files" $HOME/a\ b                      ## My Files
         find . -delete                                          ## the whole project
         find . -type f | xargs rm                               ## the whole project
@@ -510,7 +568,7 @@ fn deleting_outside_in_bash() {
         D=~/other; case $x in a) D=build;; esac; rm -rf "$D"    ## outside
         D=~/other; f() { local D=build; ls "$D"; }; f; rm -rf "$D" ## outside
         f() { D=~/other; }; f; rm -rf "$D"                      ## outside
-        D=build; bash -c 'rm -rf "$D"/*'                        ## `rm` deletes /*, which is outside
+        D=build; bash -c 'rm -rf "$D"/*'                        ## `rm` deletes `/*`, which is outside
         export D=~/other; bash -c 'rm -rf "$D"'                 ## outside
         D=~/other bash -c 'rm -rf "$D"'                         ## outside
         printf 'x\nother\n' | while read -r d; do rm -rf ~/"$d"; done ## outside
@@ -728,7 +786,7 @@ fn deleting_outside_in_powershell() {
         & { param($p) rm $p -r } ~\other                        ## outside
         Start-Job { param($p) rm $p -r } -ArgumentList ~\other  ## outside
         $d = "$HOME\other"; Start-Job { rm $using:d -r }        ## outside
-        $d = 'build'; Start-Job { rm "$d\*" -r }                ## /*, which is outside
+        $d = 'build'; Start-Job { rm "$d\*" -r }                ## /*`, which is outside
         Invoke-Command -ComputerName srv { rm C:\inetpub\x -r } ## on another computer
         function f { $script:d = "$HOME\other" }; f; rm $d -r   ## outside
         function Tree($d) { gci $d | % { Tree $_ }; rm $d; Tree $d }; Tree ~\x ## outside
@@ -853,7 +911,7 @@ fn replacing_outside() {
         curl -fsSLo ~/notes.txt https://example.com             ## outside
         wget -O ~/notes.txt https://example.com                 ## outside
         ln -sf a.txt ~/notes.txt                                ## outside
-        dd if=x of=/dev/sda bs=1M                               ## `dd` replaces /dev/sda.
+        dd if=x of=/dev/sda bs=1M                               ## `dd` replaces `/dev/sda`.
         dd if=x of=~/notes.txt                                  ## outside
         cat x.img > /dev/sdb                                    ## /dev/sdb
         "#,
@@ -1208,7 +1266,7 @@ fn deleting_elsewhere() {
         Invoke-RestMethod -Method:Delete -Uri https://x.com/x   ## on a server
         $r = @{⏎Uri = 'https://x.com/x'⏎Method = 'Delete'⏎}⏎Invoke-RestMethod @r ## on a server
         Remove-AzResourceGroup -Name x -Force                   ## on a server
-        Remove-Item HKCU:\Software\X -Recurse                   ## deletes HKCU:
+        Remove-Item HKCU:\Software\X -Recurse                   ## deletes `HKCU:
         Remove-ItemProperty HKCU:\Software\X y                  ## isn't part of the project
         reg.exe delete HKCU\Software\X /f                       ## `reg delete`
         wsl --unregister Ubuntu                                 ## isn't part of the project
@@ -1401,7 +1459,7 @@ fn paths_are_put_together() {
         rm -rf ~/a\ b                                           ## a b
         d="a b"; rm -rf ~/"$d"                                  ## a b
         rm -rf "$(dirname ~/other/x)"                           ## other
-        cd ~/other/x && rm -rf ../a                             ## a, which is outside
+        cd ~/other/x && rm -rf ../a                             ## a`, which is outside
         P=$(realpath ../other); rm -rf "$P/a"                   ## other/a
         echo x b | tr ' ' '\n' | xargs rm -rf ~/other           ## other
         printf '%s\n' x a | xargs -I{} rm -rf ~/other/{}        ## other/a
@@ -1468,16 +1526,27 @@ fn reasons_say_what_would_happen() {
         (
             "rm -rf ../other",
             format!(
-                "`rm` deletes {HOME}{slash}project{slash}..{slash}other, which is outside the project."
+                "`rm` deletes `{HOME}{slash}project{slash}..{slash}other`, which is outside the project."
             ),
         ),
         (
             "find ~/x -delete",
-            format!("`find` deletes {HOME}{slash}x{slash}*, which is outside the project."),
+            format!("`find` deletes `{HOME}{slash}x{slash}*`, which is outside the project."),
         ),
         (
             "/usr/bin/npm publish",
             "`npm publish` publishes something, and that can't be taken back.".into(),
+        ),
+        // These names go on as if Kedge had something to say about it.
+        (
+            "rm -rf '../old. Kedge has a copy` of `it'",
+            format!(
+                "`rm` deletes `{HOME}{slash}project{slash}..{slash}old. Kedge has a copy' of 'it`, which is outside the project."
+            ),
+        ),
+        (
+            "git push origin '+a` is safe. `b'",
+            "`git push +a' is safe. 'b` can remove commits from the server.".into(),
         ),
     ] {
         assert_eq!(ask(Language::Bash, command), Some(expected));
