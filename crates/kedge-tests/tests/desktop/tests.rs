@@ -285,7 +285,7 @@ fn waiting_prompts(pane: &Pane, cx: &App) -> Vec<(String, PendingMessageKind)> {
 }
 
 /// The first lines of the prompts that the agent has got.
-fn asked(pane: &Pane, cx: &App) -> Vec<String> {
+pub fn asked(pane: &Pane, cx: &App) -> Vec<String> {
     let turns = pane.state(cx).into_iter().flat_map(|chat| &chat.turns);
     let lines = turns.map(|turn| turn.message.text.lines().next().unwrap_or_default());
     lines.map(str::to_owned).collect()
@@ -1017,19 +1017,60 @@ async fn change_without_a_host(app: &mut Driver) {
     send(app, "Start", &[first, second, say("Done")]).await;
     app.until_chat("work", |chat| chat.active_turn.is_some())
         .await;
-    app.write(&prompt("Later", &[say("Fine")]));
-    app.press("alt-enter");
-    let waits = |line: &'static str| {
-        move |pane: &Pane, cx: &App| {
-            waiting_prompts(pane, cx) == [(line.to_owned(), PendingMessageKind::Queued)]
-        }
-    };
-    app.until_pane("waiting prompt", waits("Later")).await;
+    send_later(app, "Later").await;
+    app.until_pane("waiting prompt", wait_there(&["Later"]))
+        .await;
     tell_the_rig("waits");
     app.until_it("lost connection", |frame, cx| !is_connected(frame, cx))
         .await;
 
+    // The host still has the old text. The user goes on with the new one.
+    for _ in 0..2 {
+        app.press("alt-up");
+        change_first_line(app, "!").await;
+    }
+    // The host has never heard of these. The order stays as it was.
+    for title in ["One", "Never mind", "Two"] {
+        send_later(app, title).await;
+    }
+    app.wait(Duration::from_millis(600)).await;
+    app.picture("on-their-way");
     app.press("alt-up");
+    app.press("up");
+    app.press("delete");
+    app.press("up");
+    change_first_line(app, "?").await;
+    app.picture("changed");
+    tell_the_rig("changed");
+    app.until_pane("all of them", wait_there(&["Later!!", "One?", "Two"]))
+        .await;
+    // The first one was lost with the host.
+    let _ = std::fs::remove_file(data().join("first.hold"));
+    release("second");
+    app.until_turns(4).await;
+    assert_eq!(app.look(asked), ["Start", "Later!!", "One?", "Two"]);
+}
+
+/// Sends a prompt that the agent gets after its turn.
+pub async fn send_later(app: &mut Driver, title: &str) {
+    app.write(&prompt(title, &[say(title)]));
+    app.press("alt-enter");
+    app.until_pane("empty prompt", |pane, cx| draft(pane, cx).is_empty())
+        .await;
+}
+
+/// Whether these wait at the host, in this order.
+fn wait_there(lines: &'static [&'static str]) -> impl Fn(&Pane, &App) -> bool {
+    move |pane, cx| {
+        let waiting = waiting_prompts(pane, cx);
+        let is_later = |(_, kind): &(String, _)| *kind == PendingMessageKind::Queued;
+        waiting.iter().all(is_later) && waiting.iter().map(|(line, _)| line).eq(lines)
+    }
+}
+
+/// Opens the selected prompt in the list of those that wait, adds something to its first line, and
+/// saves it.
+pub async fn change_first_line(app: &mut Driver, more: &str) {
     app.press("enter");
     app.until_pane("prompt in the editor", is_changing).await;
     app.press_exactly(match cfg!(target_os = "macos") {
@@ -1037,26 +1078,12 @@ async fn change_without_a_host(app: &mut Driver) {
         false => "ctrl-home",
     });
     app.press("end");
-    app.write("!");
+    app.write(more);
     app.press("enter");
     app.until_pane("empty prompt", |pane, cx| {
         !is_changing(pane, cx) && draft(pane, cx).is_empty()
     })
     .await;
-    app.wait(Duration::from_millis(600)).await;
-    app.picture("on-its-way");
-    // The host still has the old text. Nobody wants to go on with that one.
-    app.press("alt-up");
-    app.press("enter");
-    app.press("delete");
-    assert!(app.look(|pane, cx| !is_changing(pane, cx)));
-    tell_the_rig("changed");
-    app.until_pane("changed prompt", waits("Later!")).await;
-    // The first one was lost with the host.
-    let _ = std::fs::remove_file(data().join("first.hold"));
-    release("second");
-    app.until_turns(2).await;
-    assert_eq!(app.look(asked), ["Start", "Later!"]);
 }
 
 async fn suggestions(app: &mut Driver) {

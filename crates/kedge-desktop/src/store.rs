@@ -13,7 +13,10 @@ use std::{
     time::Duration,
 };
 
-use ahp_types::{common::Uri, state::ModelSelection};
+use ahp_types::{
+    common::Uri,
+    state::{MessageAttachment, ModelSelection},
+};
 use bytes::Bytes;
 use kedge_core::{blob::BlobId, id::PromptId};
 use kedge_editor::{Draft, Image};
@@ -28,6 +31,7 @@ use crate::{
     sessions::By,
     settings::Settings,
     words,
+    work::When,
 };
 
 const SETTINGS: &str = "settings.json";
@@ -141,12 +145,41 @@ pub struct Saved {
     pub chat: Uri,
     #[serde(default)]
     pub draft: Draft,
-    /// Prompts on their way to the host that the agent should get when it's done, not at once.
+    /// Prompts on their way to the host that the agent should get when it's done, not at once. An
+    /// older version of Kedge only knows this about them, and not [`Self::outbox`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub later: Vec<PromptId>,
+    /// All prompts on their way to the host, in this order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub outbox: Vec<OnItsWay>,
     /// The session doesn't exist before its first prompt.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub start: Option<Start>,
+}
+
+/// A prompt on its way to the host. What it says is in the draft, unless the user has taken it back.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct OnItsWay {
+    pub id: PromptId,
+    /// What the host calls it. A prompt that the user changes on its way keeps this name.
+    pub name: String,
+    pub what: What,
+    pub when: When,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<ModelSelection>,
+    /// Attachments that the editor doesn't know.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub kept: Vec<MessageAttachment>,
+}
+
+/// What a prompt does with those that wait at the host.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum What {
+    New,
+    /// Also makes a new one of it if the host doesn't have it.
+    Change,
+    Remove,
 }
 
 /// What the user has chosen for a new session.
@@ -164,7 +197,7 @@ pub struct Start {
 impl Saved {
     /// Whether nothing would be lost without it.
     pub fn is_empty(&self) -> bool {
-        self.draft.is_empty()
+        self.draft.is_empty() && self.outbox.is_empty()
     }
 
     fn file(&self) -> String {
@@ -512,6 +545,7 @@ mod tests {
             session,
             draft: Draft::from(prompt.into()),
             later: Vec::new(),
+            outbox: Vec::new(),
             start: None,
         }
     }

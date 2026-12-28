@@ -606,7 +606,8 @@ impl Frame {
         });
         for saved in loaded.drafts {
             // A session that doesn't exist yet is only here, and prompts have to go out.
-            let is_urgent = saved.start.is_some() || !saved.draft.sent().is_empty();
+            let has_prompts = !saved.draft.sent().is_empty() || !saved.outbox.is_empty();
+            let is_urgent = saved.start.is_some() || has_prompts;
             if !is_urgent {
                 self.drafts.push(saved);
                 continue;

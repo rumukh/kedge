@@ -18,7 +18,7 @@ use crate::{
     driver::{Driver, Part, Test, play as play_with},
     pair::{self, Pair, Weather, introduce},
     rig::{Follower, Rig, calls},
-    tests::{draft, is_called, send, start, state_of, tell_the_rig},
+    tests::{asked, change_first_line, draft, is_called, send, start, state_of, tell_the_rig},
 };
 
 pub const ALL: &[Test] = &[
@@ -41,6 +41,23 @@ pub const ALL: &[Test] = &[
             pair.line.set(Weather::Gone);
             let part = Part::start(&pair.laptop, "devices/away");
             pair.laptop.wait_for_file("alone");
+            pair.line.set(Weather::Fine);
+            part.finish();
+        });
+    }),
+    ("prompts_wait_for_a_device", || {
+        with_server(Rights::Full, async |pair| {
+            let mut owner = pair.server.client().await;
+            make_session(&mut owner, &pair.server, "Made there").await;
+            let part = Part::start(&pair.laptop, "devices/write");
+            pair.laptop.wait_for_file("open");
+            pair.line.set(Weather::Gone);
+            pair.laptop.wait_for_file("written");
+            // It takes this long at most until a draft is safe.
+            std::thread::sleep(Duration::from_secs(1));
+            part.kill();
+            let part = Part::start(&pair.laptop, "devices/arrive");
+            pair.laptop.wait_for_file("shown");
             pair.line.set(Weather::Fine);
             part.finish();
         });
@@ -84,6 +101,8 @@ pub fn play(part: &str) {
     match part {
         "devices/there" => play_with(work_there),
         "devices/away" => play_with(start_without_it),
+        "devices/write" => play_with(write_without_it),
+        "devices/arrive" => play_with(see_them_arrive),
         "devices/watch" => play_with(only_watch),
         "devices/new" => play_with(pair_and_forget),
         _ => panic!("nobody knows the part {part}"),
@@ -243,6 +262,50 @@ async fn start_without_it(app: &mut Driver) {
     app.until_turns(3).await;
     assert_eq!(app.look(draft), "Half a sen");
     app.picture("back");
+}
+
+async fn write_without_it(app: &mut Driver) {
+    app.until_it("the session of the server", |frame, cx| {
+        state_of(frame, "Made there", cx).is_some()
+    })
+    .await;
+    find(app, "server", "Made there").await;
+    app.until_turns(1).await;
+    tell_the_rig("open");
+    app.until_it("lost connection", |frame, cx| !is_there(frame, cx))
+        .await;
+    for title in ["One", "Never mind", "Two"] {
+        send(app, title, &[say(title)]).await;
+    }
+    app.until_pane("empty prompt", |pane, cx| draft(pane, cx).is_empty())
+        .await;
+    app.wait(Duration::from_millis(600)).await;
+    app.press("alt-up");
+    app.press("up");
+    app.press("delete");
+    app.press("up");
+    change_first_line(app, "?").await;
+    app.write("And then");
+    app.picture("written");
+    tell_the_rig("written");
+    app.wait(Duration::from_secs(60)).await;
+}
+
+/// The app has crashed, and the server still isn't there.
+async fn see_them_arrive(app: &mut Driver) {
+    app.until_pane("the draft", |pane, cx| draft(pane, cx) == "And then")
+        .await;
+    app.wait(Duration::from_millis(800)).await;
+    app.picture("shown");
+    assert!(app.is_there(("remove", 1_usize)) && !app.is_there(("remove", 2_usize)));
+    tell_the_rig("shown");
+    app.until_turns(3).await;
+    assert_eq!(app.look(asked), ["Made there", "One?", "Two"]);
+    assert_eq!(app.look(draft), "And then");
+    // Nothing comes twice.
+    app.wait(Duration::from_secs(1)).await;
+    app.until_turns(3).await;
+    app.picture("arrived");
 }
 
 async fn only_watch(app: &mut Driver) {
