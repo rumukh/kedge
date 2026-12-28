@@ -47,8 +47,6 @@ jobs:
       - id: number
         run: |
           number=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "kedge-cli").version')
-          IFS=. read -r major minor patch <<< "${number%%-*}"
-          next="$major.$minor.$((patch + 1))"
           if [[ "$GITHUB_REF" != refs/tags/* ]]; then
             # This comes before the real one. So whoever has installed it can still update to that.
             number="$number-ci.$GITHUB_RUN_NUMBER"
@@ -56,6 +54,12 @@ jobs:
             echo "::error::The tag is $GITHUB_REF_NAME, but Cargo.toml says $number."
             exit 1
           fi
+          # The same goes for the other one: every real version that comes later is later than this.
+          IFS=. read -r major minor patch <<< "${number%%-*}"
+          case "$number" in
+            *-*) next="$number.1" ;;
+            *) next="$major.$minor.$((patch + 1))-test" ;;
+          esac
           # What somebody has written about it: `git tag --annotate v0.1.0`.
           about=""
           if [[ "$GITHUB_REF" == refs/tags/* ]]; then
@@ -107,7 +111,7 @@ jobs:
           retention-days: 7
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: next-windows
+          name: only-for-tests-windows
           path: next/kedge-*.*
           if-no-files-found: error
           compression-level: 0
@@ -153,7 +157,7 @@ jobs:
           retention-days: 7
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: next-linux
+          name: only-for-tests-linux
           path: next/kedge-*.*
           if-no-files-found: error
           compression-level: 0
@@ -177,7 +181,7 @@ jobs:
           merge-multiple: true
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: next-*
+          pattern: only-for-tests-*
           path: next
           merge-multiple: true
       # What people have so far. There's nothing before the first release.
@@ -212,7 +216,7 @@ jobs:
           retention-days: 7
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: next
+          name: only-for-tests
           path: next/*
           compression-level: 0
           retention-days: 1
@@ -242,7 +246,7 @@ jobs:
           path: both/first
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: next
+          name: only-for-tests
           path: both/next
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -286,7 +290,7 @@ jobs:
           path: both/first
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: next
+          name: only-for-tests
           path: both/next
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
