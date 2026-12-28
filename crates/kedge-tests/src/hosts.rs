@@ -41,7 +41,7 @@ impl Hosts {
 /// Kills a process and waits until it's gone, but only if it runs this program.
 #[cfg(windows)]
 #[allow(unsafe_code)]
-fn kill(process: u32, program: &Path) -> bool {
+pub fn kill(process: u32, program: &Path) -> bool {
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
     use windows_sys::Win32::System::Threading::{
         OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
@@ -76,7 +76,7 @@ fn kill(process: u32, program: &Path) -> bool {
 }
 
 #[cfg(unix)]
-fn kill(process: u32, program: &Path) -> bool {
+pub fn kill(process: u32, program: &Path) -> bool {
     use rustix::{
         io::Errno,
         process::{Pid, Signal, kill_process},

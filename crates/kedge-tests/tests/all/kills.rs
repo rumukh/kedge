@@ -5,12 +5,14 @@
 //! and two clients watch everything. At the end, three independent records have to agree: what
 //! the sessions say, what the commands have written into their ledger, and what the clients saw.
 //!
+//! Nobody may wait in vain either. If somebody does, the test says for what.
+//!
 //! `KEDGE_KILLS` says how many hosts have to die.
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     env, fs,
-    process::{Child, Stdio},
+    process::{Child, Output, Stdio},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -27,7 +29,7 @@ use kedge_link::{
 use kedge_tests::script::{Failure, Step, calls, prompt};
 use serde_json::{Value, json};
 
-use crate::rig::{Follower, HOST, Proxy, Rig, Talk};
+use crate::rig::{Follower, HOST, PATIENCE, Proxy, Rig, Talk, output_within};
 
 const SESSIONS: usize = 3;
 const SCRIPTS: usize = 5;
@@ -123,6 +125,8 @@ struct World {
     next: AtomicU64,
     tasks: Mutex<Vec<Task>>,
     killed_clients: AtomicU64,
+    /// The processes of the commands that run at the moment.
+    running: Mutex<HashSet<u32>>,
 }
 
 /// Ends everything when it's dropped, also because of a panic.
@@ -134,8 +138,10 @@ impl Drop for End {
     }
 }
 
-/// How a run of `kedge` ended. `None` if it was killed.
+/// How a run of `kedge` ended.
 struct Outcome {
+    process: u32,
+    /// `None` if it was killed.
     code: Option<i32>,
     text: String,
 }
@@ -150,6 +156,7 @@ impl World {
         let mut command = self.rig.kedge(arguments);
         let command = command.stdout(Stdio::piped()).stderr(Stdio::piped());
         let mut child = command.spawn().unwrap();
+        let process = child.id();
         if dice.percent(30) {
             let life = Duration::from_millis(dice.below(600));
             if !ends_within(&mut child, life) {
@@ -157,16 +164,56 @@ impl World {
                 child.wait().unwrap();
                 self.killed_clients.fetch_add(1, Ordering::Relaxed);
                 return Outcome {
+                    process,
                     code: None,
                     text: String::new(),
                 };
             }
         }
-        let output = child.wait_with_output().unwrap();
+        self.running.lock().unwrap().insert(process);
+        let output = self.output_of(child, arguments);
+        self.running.lock().unwrap().remove(&process);
         let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
         Outcome {
+            process,
             code: output.status.code(),
             text: format!("{}{}", text(&output.stdout), text(&output.stderr)),
+        }
+    }
+
+    /// Waits until a command has ended. If that never happens, this fails and says what it was
+    /// waiting for.
+    fn output_of(&self, client: Child, arguments: &[&str]) -> Output {
+        let process = client.id();
+        output_within(PATIENCE, client).unwrap_or_else(|problem| {
+            // Without the script for the model.
+            let titles = arguments.iter().filter_map(|it| it.lines().next());
+            let titles: Vec<&str> = titles.collect();
+            let log = self.rig.log_of(process);
+            let mut report = format!("{titles:?} takes too long, {problem}. Its log:\n{log}");
+            // What others get to see at this moment.
+            for talk in talks() {
+                let mut show = self.rig.kedge(&["show", talk.name()]);
+                let show = show.stdout(Stdio::piped()).stderr(Stdio::piped());
+                let shown = output_within(Duration::from_secs(20), show.spawn().unwrap());
+                let shown = match &shown {
+                    Ok(shown) => String::from_utf8_lossy(&shown.stdout),
+                    Err(problem) => (*problem).into(),
+                };
+                report += &format!("----- kedge show {} -----\n{shown}\n", talk.name());
+            }
+            panic!("{report}")
+        })
+    }
+
+    /// Returns when all commands that run now have ended. Until then, no host should die, or that
+    /// would help the ones that wait in vain.
+    fn let_all_finish(&self) {
+        let running = self.running.lock().unwrap().clone();
+        while !self.is_over.load(Ordering::Relaxed)
+            && !self.running.lock().unwrap().is_disjoint(&running)
+        {
+            thread::sleep(Duration::from_millis(5));
         }
     }
 
@@ -223,7 +270,11 @@ impl World {
                     }
                 }
                 Some(6) => &["queue", session, "start", &task.prompt],
-                code => panic!("{arguments:?} ended with {code:?}: {}", outcome.text),
+                code => panic!(
+                    "{arguments:?} ended with {code:?}: {}\nIts log:\n{}",
+                    outcome.text,
+                    self.rig.log_of(outcome.process)
+                ),
             };
             // Somebody else may be faster, so it doesn't matter whether this works.
             self.kedge(dice, then);
@@ -292,6 +343,9 @@ impl Witness {
                 witness.look(&follower);
             }
         }
+        // It has found its way back every time.
+        let is_there = |it: &Follower| it.is_connected.then_some(());
+        follower.until("a connection at the end", is_there).await;
         witness
     }
 
@@ -403,6 +457,7 @@ async fn nothing_is_lost_and_nothing_runs_twice() {
         next: AtomicU64::new(0),
         tasks: Mutex::default(),
         killed_clients: AtomicU64::new(0),
+        running: Mutex::default(),
     });
     for number in 0..SESSIONS {
         let created = world
@@ -420,7 +475,7 @@ async fn nothing_is_lost_and_nothing_runs_twice() {
         }),
         ..world.rig.options()
     };
-    let proxy = Proxy::new(&world.rig).await;
+    let proxy = Arc::new(Proxy::new(&world.rig).await);
     let witnesses_are_done = Arc::new(AtomicBool::new(false));
     let witnesses = [direct, proxy.options(&world.rig)]
         .map(|options| tokio::spawn(Witness::watch(options, witnesses_are_done.clone())));
@@ -431,7 +486,7 @@ async fn nothing_is_lost_and_nothing_runs_twice() {
         // If one of them fails, all others stop, too.
         work.push(tokio::task::spawn_blocking(move || end.0.work(script)));
     }
-    let end = End(world.clone());
+    let (end, connection) = (End(world.clone()), proxy.clone());
     work.push(tokio::task::spawn_blocking(move || {
         let world = &end.0;
         let mut dice = world.dice(1);
@@ -440,7 +495,10 @@ async fn nothing_is_lost_and_nothing_runs_twice() {
             world.wait_for_a_moment(&mut dice);
             killed += world.rig.kill_started_hosts();
             if dice.percent(50) {
-                proxy.cut();
+                connection.cut();
+            }
+            if dice.percent(10) {
+                world.let_all_finish();
             }
         }
     }));
@@ -464,21 +522,18 @@ fn check(world: World, seen: &[Witness]) {
     let mut sessions: Vec<Vec<Turn>> = Vec::new();
     for number in 0..SESSIONS {
         let session = format!("kills-{number}");
+        let kedge = |arguments: &[&str]| {
+            let mut command = world.rig.kedge(arguments);
+            let command = command.stdout(Stdio::piped()).stderr(Stdio::piped());
+            world.output_of(command.spawn().unwrap(), arguments)
+        };
         // Prompts of others may still be there after somebody has stopped the agent.
-        let waited = world
-            .rig
-            .kedge(&["wait", &session, "--yes"])
-            .output()
-            .unwrap();
+        let waited = kedge(&["wait", &session, "--yes"]);
         assert!(
             matches!(waited.status.code(), Some(0 | 4 | 5)),
             "{waited:?}"
         );
-        let shown = world
-            .rig
-            .kedge(&["show", &session, "--all", "--json"])
-            .output()
-            .unwrap();
+        let shown = kedge(&["show", &session, "--all", "--json"]);
         let mut shown: Value = serde_json::from_slice(&shown.stdout).unwrap();
         assert_eq!(shown["waiting"], json!([]), "prompts still wait");
         assert_eq!(shown["activeTurn"], Value::Null);

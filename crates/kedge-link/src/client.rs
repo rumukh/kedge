@@ -369,6 +369,7 @@ impl Driver {
             if !self.serve(&mut connection).await {
                 return;
             }
+            tracing::debug!("the connection is lost");
             self.tell(Event::Lost);
             let mut told = None;
             connection = loop {
@@ -507,6 +508,7 @@ impl Driver {
     /// Returns false if the connection is broken.
     async fn ask(&mut self, connection: &mut Connection, open: Open) -> bool {
         self.last_request += 1;
+        tracing::debug!(request = self.last_request, open.method, "asking");
         let message = open.message(self.last_request);
         if message.len() > LONGEST_REQUEST {
             if let Some(answer) = open.answer {
@@ -581,6 +583,7 @@ impl Driver {
         let Some(open) = message.id.and_then(|id| self.open.remove(&id)) else {
             return Ok(());
         };
+        tracing::debug!(request = message.id, "answered");
         let result = match (message.error, message.result) {
             (Some(error), _) => Err(Failure::Refused(error)),
             (None, Some(result)) => Ok(result.to_owned()),
@@ -640,7 +643,9 @@ impl Driver {
     }
 
     async fn try_connect(&mut self) -> Result<Connection, Problem> {
+        tracing::debug!("connecting");
         let (stream, started) = reach(&self.options).await?;
+        tracing::debug!("waiting for the first word of the host");
         let (read, write) = tokio::io::split(stream);
         let mut connection = Connection {
             lines: Lines::new(read, LONGEST_MESSAGE),
@@ -735,6 +740,7 @@ impl Driver {
         });
         let before = self.host.replace(host.clone());
         let restarted = before.is_some_and(|before| before.instance != host.instance);
+        tracing::debug!(host = host.process, restarted, "connected");
         self.tell(Event::Connected { host, restarted });
         if restarted {
             let is_unclear = |open: &Open| ONLY_ONCE.contains(&open.method.as_str());
