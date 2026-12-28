@@ -357,6 +357,13 @@ pub fn tell_the_rig(name: &str) {
     std::fs::write(data().join(name), "").unwrap();
 }
 
+/// Waits until the rig has left this file.
+pub async fn until_told(app: &mut Driver, name: &str) {
+    while !data().join(name).exists() {
+        app.wait(Duration::from_millis(5)).await;
+    }
+}
+
 /// This command won't end before [`release`].
 fn hold(id: &str) {
     tell_the_rig(&format!("{id}.hold"));
@@ -1108,9 +1115,7 @@ async fn while_it_is_locked(app: &mut Driver) {
     app.wait(Duration::from_millis(100)).await;
     app.until_there("again").await;
     tell_the_rig("seen");
-    while !data().join("unlocked").exists() {
-        app.wait(Duration::from_millis(5)).await;
-    }
+    until_told(app, "unlocked").await;
     app.click("again");
     app.until_turns(1).await;
     app.until_editor().await;
