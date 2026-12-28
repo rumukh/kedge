@@ -295,6 +295,8 @@ jobs:
           FIRST: ${{ needs.number.outputs.number }}
           NEXT: ${{ needs.number.outputs.next }}
         run: |
+          # These are for all users, but they only fit for the one that runs the jobs.
+          sudo sed -i '/^XDG_/d' /etc/environment
           sudo useradd --create-home --shell /bin/bash somebody
           sudo loginctl enable-linger somebody
           sudo cp -r both installer/test.sh /srv && sudo chmod -R a+rX /srv
