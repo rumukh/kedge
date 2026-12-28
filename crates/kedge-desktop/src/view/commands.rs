@@ -3,7 +3,10 @@
 //! GPUI takes letters from where they are on an American keyboard if the layout has other ones. So
 //! Ctrl+N also works where that key types т or ν.
 
-use gpui_kit::{Action, App, KeyBinding, SharedString, Window, actions, component::kbd::Kbd};
+use gpui_kit::{
+    Action, App, KeyBinding, Keystroke, OperatingSystem, SharedString, Window, actions,
+    component::kbd::Kbd,
+};
 
 actions!(
     kedge,
@@ -136,6 +139,26 @@ pub const COMMANDS: &[Command] = commands! {
     ],
 };
 
+/// A Mac has Cmd where others have Ctrl. A few of those belong to macOS itself.
+pub fn on_this_system(keys: &str) -> String {
+    match keys {
+        _ if !cfg!(target_os = "macos") => keys.to_owned(),
+        "ctrl-tab" | "ctrl-pagedown" | "ctrl-pageup" => keys.to_owned(),
+        "ctrl-m" => "cmd-shift-m".to_owned(),
+        // In a text, this goes up by a paragraph.
+        "alt-up" => "cmd-j".to_owned(),
+        _ => keys.replace("ctrl-", "cmd-"),
+    }
+}
+
+/// GPUI wants keys that stay as long as the app.
+fn lasting(keys: &'static str) -> &'static str {
+    match cfg!(target_os = "macos") {
+        true => Box::leak(on_this_system(keys).into_boxed_str()),
+        false => keys,
+    }
+}
+
 /// Something that works in one place, so it's not a command.
 pub struct Hint {
     pub name: &'static str,
@@ -194,7 +217,7 @@ pub fn bind(cx: &mut App) {
             command
                 .keys
                 .iter()
-                .map(|keys: &&'static str| (command.bind)(keys)),
+                .map(|keys| (command.bind)(lasting(keys))),
         );
     }
     for list in [LIST, CHOICES, WAITING, START] {
@@ -226,9 +249,18 @@ pub fn keys(action: &dyn Action) -> String {
     keys.map_or(String::new(), |keys| describe(keys))
 }
 
+/// The keys of a [`Hint`] on this system.
+pub fn describe_hint(hint: &Hint) -> String {
+    match cfg!(target_os = "macos") {
+        true => hint.keys.replace("Ctrl+", "Cmd+"),
+        false => hint.keys.to_owned(),
+    }
+}
+
 /// `Ctrl+Shift+P` instead of `ctrl-shift-p`.
-pub fn describe(keys: &'static str) -> String {
-    match gpui_kit::Keystroke::parse(keys) {
+pub fn describe(keys: &str) -> String {
+    // The system only matters for an alias that nothing in here uses.
+    match Keystroke::parse_with_os(&on_this_system(keys), OperatingSystem::Unknown) {
         Ok(stroke) => Kbd::format(&stroke),
         Err(_) => String::new(),
     }

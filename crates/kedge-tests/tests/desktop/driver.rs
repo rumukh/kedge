@@ -18,6 +18,7 @@ use kedge_desktop::{
     program,
     view::{
         app::{self, Running, Start},
+        commands::on_this_system,
         frame::Frame,
         hosts::Hosts,
         list::List,
@@ -115,6 +116,7 @@ pub fn play(part: impl AsyncFnOnce(&mut Driver) + 'static) {
 }
 
 /// The same where everybody can see it. The window takes the focus.
+#[cfg(windows)]
 pub fn play_on_screen(part: impl AsyncFnOnce(&mut Driver) + 'static) {
     play_with(|window, _| window.activate_window(), part);
 }
@@ -301,6 +303,7 @@ impl Driver {
     }
 
     /// The user goes to another window. Returns when this one knows it.
+    #[cfg(windows)]
     pub async fn leave(&mut self) {
         self.window(|window, _| desktop::deactivate(window));
         while self.window(|window, _| window.is_window_active()) {
@@ -308,6 +311,7 @@ impl Driver {
         }
     }
 
+    #[cfg(windows)]
     pub async fn come_back(&mut self) {
         self.window(|window, _| desktop::activate(window));
         while !self.window(|window, _| window.is_window_active()) {
@@ -317,7 +321,8 @@ impl Driver {
 
     pub fn press(&mut self, keys: &str) {
         trace(&format!("presses {keys}"));
-        self.window(|window, cx| window.press(keys, cx));
+        let keys = on_this_system(keys);
+        self.window(|window, cx| window.press(&keys, cx));
     }
 
     /// All at once, as if it came from an input method.

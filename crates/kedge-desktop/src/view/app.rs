@@ -83,7 +83,7 @@ pub fn run(start: Start, then: impl FnOnce(Running, &mut AsyncApp) + 'static) ->
         .with_quit_mode(QuitMode::LastWindowClosed);
     system::mark_start("GPUI's platform");
     let store = Store::new(folder)?;
-    let writer = store.clone();
+    let (writer, last) = (store.clone(), store.clone());
     let is_test = start.is_test;
     application.run(move |cx| {
         system::mark_start("GPUI");
@@ -93,6 +93,15 @@ pub fn run(start: Start, then: impl FnOnce(Running, &mut AsyncApp) + 'static) ->
         });
         super::init(loaded.settings.clone(), fonts, is_test, cx);
         system::mark_start("gpui-kit");
+        if cfg!(target_os = "macos") {
+            // There, the end of the app is the end of the process, so nothing comes after `run`.
+            // GPUI only gives what this returns a moment. So it waits right here.
+            cx.on_app_quit(move |_| {
+                finish(&last);
+                async {}
+            })
+            .detach();
+        }
         cx.set_global(store);
         let hosts = cx.new(|_| Hosts::new(Host::new(HostId::here(), link)));
         hosts.update(cx, |hosts, cx| hosts.follow(HostId::here(), updates, cx));
@@ -120,17 +129,22 @@ pub fn run(start: Start, then: impl FnOnce(Running, &mut AsyncApp) + 'static) ->
         };
         open(hosts, loaded, then, cx);
     });
-    // The window is gone, and everything is given to the store. Now it goes to the disk.
-    let written = writer.written();
+    finish(&writer);
+    engine.stop();
+    Ok(())
+}
+
+/// The window is gone, and everything is given to the store. Now it goes to the disk.
+fn finish(store: &Store) {
+    let written = store.written();
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_time()
-        .build()?;
+        .build();
+    let Ok(runtime) = runtime else { return };
     let end = runtime.block_on(async { tokio::time::timeout(LONGEST_END, written).await });
     if end.is_err() {
         tracing::error!("not everything could be saved at the end");
     }
-    engine.stop();
-    Ok(())
 }
 
 /// Where the app keeps what only it knows.

@@ -3,9 +3,10 @@
 use std::time::Instant;
 
 use gpui_kit::{
-    AnyElement, App, Context, CursorStyle, Div, FontWeight, InteractiveElement as _, IntoElement,
-    MouseButton, MouseMoveEvent, ParentElement as _, Pixels, Render, SharedString, StyleRefinement,
-    Styled as _, Window, WindowControlArea,
+    Action as _, AnyElement, App, Context, CursorStyle, Div, FontWeight, InteractiveElement as _,
+    IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement as _,
+    Pixels, Render, SharedString, StatefulInteractiveElement as _, StyleRefinement, Styled as _,
+    Window, WindowControlArea,
     component::{
         ActiveTheme as _, Sizable as _,
         button::{Button, ButtonVariants as _},
@@ -21,7 +22,7 @@ use super::Frame;
 use crate::{
     sessions::{By, State},
     view::{
-        commands::{self, tip},
+        commands::{self, Quit, tip},
         icon::Icon,
         look::Look as _,
         notice::Notice,
@@ -31,6 +32,10 @@ use crate::{
 
 /// Where the user can take the window. It's as high as in other programs of Windows 11.
 const STRIP: Pixels = px(40.0);
+
+/// macOS draws its own buttons there, at the left end.
+const LIGHTS: Pixels = px(72.0);
+
 const CAPTION_BUTTON: Pixels = px(46.0);
 
 impl Frame {
@@ -52,6 +57,7 @@ impl Frame {
         let toggle = self.list_button(cx).into_any_element();
         let menu = self.list_menu(cx).into_any_element();
         let foot = self.foot(cx);
+        let head = self.handle_of_window(cx);
         let theme = cx.theme();
         let whole = StyleRefinement::default().size_full();
         div()
@@ -64,14 +70,13 @@ impl Frame {
             .border_r_1()
             .border_color(theme.sidebar_border)
             .child(
-                div()
-                    .h(STRIP)
+                head.h(STRIP)
                     .flex_none()
                     .px(cx.space(0.8))
+                    .when(cfg!(target_os = "macos"), |head| head.pl(LIGHTS))
                     .flex()
                     .items_center()
                     .gap(cx.space(0.4))
-                    .window_control_area(WindowControlArea::Drag)
                     .child(Icon::Anchor.show(cx.space(1.3), theme.primary))
                     .child(div().font_weight(FontWeight::SEMIBOLD).child("Kedge"))
                     .child(div().flex_1())
@@ -86,6 +91,32 @@ impl Frame {
             )
             .children(self.importing(cx))
             .child(foot)
+    }
+
+    /// With this, the user can move the window and make it as large as the screen. On Windows and
+    /// macOS, the system does the work.
+    fn handle_of_window(&self, cx: &mut Context<Self>) -> Div {
+        let handle = div().window_control_area(WindowControlArea::Drag);
+        if !cfg!(target_os = "linux") {
+            return handle;
+        }
+        let take = cx.listener(|this, event: &MouseDownEvent, window, _| {
+            this.is_taken = event.click_count == 1;
+            if event.click_count == 2 {
+                window.zoom_window();
+            }
+        });
+        let let_go = cx.listener(|this, _: &MouseUpEvent, _, _| this.is_taken = false);
+        let go = cx.listener(|this, event: &MouseMoveEvent, window, _| {
+            let is_held = event.pressed_button == Some(MouseButton::Left);
+            if std::mem::take(&mut this.is_taken) && is_held {
+                window.start_window_move();
+            }
+        });
+        handle
+            .on_mouse_down(MouseButton::Left, take)
+            .on_mouse_up(MouseButton::Left, let_go)
+            .on_mouse_move(go)
     }
 
     /// Sessions of other programs come in the background, so nobody has to wait for them.
@@ -258,18 +289,19 @@ impl Frame {
                 .dropdown_menu(session_menu);
             div().occlude().child(menu)
         });
-        div()
+        let has_lights = cfg!(target_os = "macos") && !self.state.list.is_open;
+        self.handle_of_window(cx)
             .h(STRIP)
             .flex_none()
             .w_full()
             .flex()
             .items_center()
-            .window_control_area(WindowControlArea::Drag)
             .child(
                 div()
                     .flex_1()
                     .min_w_0()
                     .px(cx.space(1.1))
+                    .when(has_lights, |strip| strip.pl(LIGHTS))
                     .flex()
                     .items_center()
                     .gap(cx.space(0.5))
@@ -279,7 +311,9 @@ impl Frame {
                     .children(menu)
                     .children(chats),
             )
-            .child(caption_buttons(window, cx))
+            .when(!cfg!(target_os = "macos"), |strip| {
+                strip.child(caption_buttons(window, cx))
+            })
     }
 
     /// The way to what sub-agents did, and back from there.
@@ -374,7 +408,7 @@ fn session_menu(menu: PopupMenu, _: &mut Window, _: &mut Context<PopupMenu>) -> 
         .menu("Delete…", Box::new(commands::Delete))
 }
 
-/// As Windows draws them. It also does what they stand for.
+/// As Windows draws them. It also does what they stand for, but Linux doesn't.
 fn caption_buttons(window: &Window, cx: &App) -> Div {
     let theme = cx.theme();
     let color = match window.is_window_active() {
@@ -393,6 +427,13 @@ fn caption_buttons(window: &Window, cx: &App) -> Div {
             .justify_center()
             .occlude()
             .window_control_area(area)
+            .when(cfg!(target_os = "linux"), |button| {
+                button.on_click(move |_, window, cx| match area {
+                    WindowControlArea::Min => window.minimize_window(),
+                    WindowControlArea::Close => window.dispatch_action(Quit.boxed_clone(), cx),
+                    _ => window.zoom_window(),
+                })
+            })
             .hover(|button| match is_close {
                 true => button.bg(gpui_kit::rgb(0x00c4_2b1c)),
                 false => button.bg(theme.list_hover),

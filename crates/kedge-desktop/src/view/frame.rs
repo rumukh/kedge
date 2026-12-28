@@ -67,6 +67,9 @@ pub struct Frame {
     saving: Option<Task<()>>,
     /// The user is changing the width of the list.
     is_dragging: bool,
+    /// The user has got hold of the window, so the next move is one of the window. Windows and
+    /// macOS see to that themselves.
+    is_taken: bool,
     /// The user wants to see this one as new again, so it stays like that until another one is on
     /// the screen.
     stays_new: Option<SessionKey>,
@@ -127,6 +130,7 @@ impl Frame {
             state: State::default(),
             saving: None,
             is_dragging: false,
+            is_taken: false,
             stays_new: None,
             looked: Instant::now(),
             painter: Painter::of(window),
