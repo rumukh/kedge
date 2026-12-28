@@ -12,6 +12,7 @@
 //! - [`start`]: starts a supervisor if there's none.
 //! - [`launch`]: the programs with a path that never changes.
 //! - [`by_hand`]: the way back that always works.
+//! - [`update`]: the way to the latest release.
 
 pub mod by_hand;
 pub mod client;
@@ -24,4 +25,5 @@ pub mod platform;
 pub mod run;
 pub mod start;
 pub mod state;
+pub mod update;
 pub mod version;

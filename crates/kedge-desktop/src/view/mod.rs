@@ -20,6 +20,7 @@ pub mod folder_picker;
 pub mod frame;
 pub mod hosts;
 pub mod icon;
+pub mod latest;
 pub mod list;
 pub mod look;
 pub mod next;

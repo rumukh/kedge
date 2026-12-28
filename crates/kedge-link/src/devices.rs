@@ -183,6 +183,9 @@ pub struct TakenBack {
     /// It wanted another version of Kedge, this one. The change is called off.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub change: Option<String>,
+    /// It wanted the latest release of Kedge, and that wasn't there yet.
+    #[serde(default)]
+    pub update: bool,
     /// So many sessions can't say anything at the moment, for example because of a slow disk. If the
     /// device has set something going there, it ends as soon as they get on.
     #[serde(default)]

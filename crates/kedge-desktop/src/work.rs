@@ -32,7 +32,10 @@ use kedge_link::{
     },
     files,
     remote::key::DeviceId,
-    versions::{DECIDE_CHANGE, DecideChange, Decision, WINDOW_WORKS, WindowWorks},
+    versions::{
+        DECIDE_CHANGE, DecideChange, Decision, LOOK_FOR_UPDATE, LatestRelease, UPDATE, UpdateKedge,
+        Updated, WINDOW_WORKS, WindowWorks,
+    },
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -393,6 +396,27 @@ impl Link {
             decision,
         };
         self.request::<Value>(DECIDE_CHANGE, params).await.map(drop)
+    }
+
+    /// Whether there's a later release of Kedge for that device.
+    pub async fn look_for_update(&self) -> Result<LatestRelease, Failure> {
+        let channel: Uri = HOST.into();
+        let params = json!({ "channel": channel });
+        self.request(LOOK_FOR_UPDATE, params).await
+    }
+
+    /// Lets the device change to the latest release. Returns when it has, and when the window knows
+    /// that.
+    pub async fn update_kedge(&self) -> Result<Updated, Failure> {
+        let params = UpdateKedge {
+            channel: HOST.into(),
+            id: Uuid::now_v7(),
+            anyway: false,
+            at_once: false,
+        };
+        let updated = self.request(UPDATE, params).await;
+        self.arrived().await;
+        updated
     }
 
     /// The window of this version shows a chat.

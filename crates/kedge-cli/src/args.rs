@@ -66,7 +66,6 @@ impl Arguments {
                     | Command::Handover(_)
                     | Command::Install(_)
                     | Command::Uninstall(_)
-                    | Command::Update(_)
             )
         );
         let problem = if arguments.on.is_some() && is_only_here {
@@ -335,6 +334,8 @@ pub enum Command {
     ///
     /// It goes the same way as `kedge handover`. If the new version has trouble in the first
     /// minutes, the last one comes back by itself. `kedge versions back` does the same later.
+    ///
+    /// With `--on`, the other device does all of this itself.
     ///
     /// Releases come from <https://github.com/rumukh/kedge/releases>. Kedge only looks there if you
     /// ask for it.

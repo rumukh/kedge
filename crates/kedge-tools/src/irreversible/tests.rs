@@ -1332,6 +1332,7 @@ fn deciding_for_the_user() {
         kedge versions back 0.1.0 --now                         ## stops what all agents are doing
         kedge version cancel                                    ## `kedge version cancel` decides for you
         kedge --on server versions wait                         ## decides for you how a new version
+        kedge --on server update --now                          ## stops what all agents are doing
         kedge pair                                              ## `kedge pair` changes which other devices can use the agents.
         kedge pair --view-only                                  ## changes which other devices
         kedge pair 192.168.1.20 K7QF-3M9T-XW2B-8HNC             ## changes which other devices
@@ -1366,7 +1367,7 @@ fn deciding_for_the_user() {
         kedge extension back news; kedge extension off news; kedge extension panel news.main
         kedge handover; kedge handover ~/code/kedge --note "Fix the clock, now"; kedge handover --help
         kedge versions; kedge versions back; kedge version undo 0.1.0; kedge --json versions
-        kedge update; kedge update --check --json; ./kedge install
+        kedge update; kedge update --check --json; kedge --on server update; ./kedge install
     "#;
     for language in [Language::Bash, Language::PowerShell] {
         must_ask(language, commands);

@@ -96,13 +96,13 @@ pub async fn bring_in(
         Link::connect_here(place.clone(), Some(host)).await?;
         // The supervisor does that, too. But whoever has asked for it needs them next.
         by_hand::put_launchers(&place).await?;
-        return say(version, "works", how.json, "Kedge runs now.");
+        return say(&version.name, "works", how.json, "Kedge runs now.");
     };
     // Whoever installs Kedge once more may do it because these are gone.
     by_hand::put_launchers(&place).await?;
     if running.name == version.name {
         let words = "This version is running already, so nothing has changed.";
-        return say(version, "works", how.json, words);
+        return say(&version.name, "works", how.json, words);
     }
     keep(&place, &versions, &running).await;
 
@@ -146,14 +146,15 @@ pub async fn bring_in(
             }
             false => "Kedge changes to it now.",
         };
-        return say(version, "requested", how.json, words);
+        return say(&version.name, "requested", how.json, words);
     }
     follow(&place, id, version, how.json).await
 }
 
-fn say(version: &Version, state: &str, json: bool, words: &str) -> Result<()> {
+/// How far this version is, for a person or for a script.
+pub fn say(version: &str, state: &str, json: bool, words: &str) -> Result<()> {
     match json {
-        true => print_json(&json!({ "version": version.name, "state": state })),
+        true => print_json(&json!({ "version": version, "state": state })),
         false => line(words),
     }
     Ok(())
@@ -183,7 +184,7 @@ async fn follow(place: &Place, id: Uuid, version: &Version, json: bool) -> Resul
         }
         false => "Kedge is the new version now.",
     };
-    say(version, "works", json, words)
+    say(&version.name, "works", json, words)
 }
 
 /// What runs at the moment.

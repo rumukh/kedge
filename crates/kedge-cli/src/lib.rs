@@ -96,11 +96,11 @@ async fn run(arguments: Arguments) -> Result<u8> {
         let done = versions::run(arguments.on.as_deref(), change, arguments.json);
         return done.await.map(|()| once::DONE);
     }
-    let json = arguments.json;
+    let (on, json) = (arguments.on.as_deref(), arguments.json);
     match arguments.command {
         Some(Command::Handover(wish)) => return change(handover::run(wish, json)).await,
         Some(Command::Install(wish)) => return change(install::run(wish, json)).await,
-        Some(Command::Update(wish)) => return change(update::run(wish, json)).await,
+        Some(Command::Update(wish)) => return change(update::run(on, wish, json)).await,
         Some(Command::Uninstall(wish)) => return uninstall::run(wish).await.map(|()| once::DONE),
         _ => {}
     }
@@ -125,10 +125,11 @@ async fn change(work: impl Future<Output = Result<()>>) -> Result<u8> {
     tokio::select! {
         biased;
         Ok(()) = tokio::signal::ctrl_c() => {
-            screen::note(
-                "If the change has begun already, it goes on. `kedge versions` shows which version \
+            screen::note(&format!(
+                "If the change has begun already, it goes on. `{} versions` shows which version \
                  counts.",
-            );
+                link::program()
+            ));
             Ok(once::INTERRUPTED)
         }
         done = work => done.map(|()| once::DONE),

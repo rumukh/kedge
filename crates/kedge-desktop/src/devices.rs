@@ -106,9 +106,11 @@ impl From<&TakenBack> for Ended {
             what: what_has_ended(it),
         });
         let sessions: Vec<_> = sessions.collect();
-        let has_others = taken.sign_in || taken.change.is_some() || taken.busy > 0;
+        let has_change = taken.change.is_some() || taken.update;
+        let has_others = taken.sign_in || has_change || taken.busy > 0;
         let nothing = sessions.is_empty() && !has_others;
         let sign_in = "Its attempt to sign in to GitHub is over.";
+        let update = "Kedge doesn't get its latest release any more.";
         let change = taken.change.as_deref().map(|version| {
             let version = safe::line(version);
             format!("Kedge doesn't change to the version {version} any more.")
@@ -129,6 +131,7 @@ impl From<&TakenBack> for Ended {
             nothing.then(|| "Nothing of it was running or waiting.".to_owned()),
             taken.sign_in.then(|| sign_in.to_owned()),
             change,
+            taken.update.then(|| update.to_owned()),
             late,
         ];
         Self {
@@ -221,6 +224,12 @@ mod tests {
             "Kedge doesn't change to the version 0.2.0 any more."
         );
         taken.change = None;
+        taken.update = true;
+        assert_eq!(
+            others(&taken),
+            "Kedge doesn't get its latest release any more."
+        );
+        taken.update = false;
         let session = |title: &str, turn, prompts, approvals| TakenBackIn {
             session: "ahp-session:/a".into(),
             title: title.into(),

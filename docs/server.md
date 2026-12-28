@@ -118,6 +118,8 @@ cd ~/kedge && git pull && kedge handover       # or from the code
 
 Kedge tries the new version, and then changes to it. Commands of agents have a minute to come to their end before that. If they need longer, Kedge asks you about them. The agents go on in the new version. If something is wrong with it, the last one comes back by itself.
 
+**From your PC,** it's `kedge --on server update`, or the button next to the server under "Other devices" in the desktop app. The server gets the release itself, and the rest is the same. A server with Kedge 0.3.0 or older can't do that yet, so run `kedge update` there once.
+
 ## Remove it
 
 1. On the PC: `kedge devices forget server`.

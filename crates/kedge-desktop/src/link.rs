@@ -263,7 +263,7 @@ impl Link {
 
     /// Waits until the window has everything that the host has said so far. An answer takes another
     /// way than what's different because of it, so it can overtake that.
-    async fn arrived(&self) {
+    pub async fn arrived(&self) {
         let (sender, arrived) = oneshot::channel();
         let there = self.0.as_ref();
         if there.is_some_and(|there| there.answered.send(sender).is_ok()) {

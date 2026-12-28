@@ -3,79 +3,26 @@
 
 use std::{
     fs,
-    io::Write,
     path::{Path, PathBuf},
     process::{Command, Output},
-    sync::{
-        Arc, LazyLock,
-        atomic::{AtomicUsize, Ordering},
-    },
     thread,
     time::Duration,
 };
 
-use kedge_package::release::{self, Release};
 use kedge_supervisor::{
     state::Version,
     version::{hash, program},
 };
 use kedge_tests::{
-    FLAVOUR, Flavour,
+    Flavour,
     script::{call, prompt, say},
 };
 use serde_json::{Value, json};
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    net::TcpListener,
+
+use crate::{
+    published::{LAUNCHER_NAME, PLACE, Releases, system, unpacked},
+    rig::{CLI, Rig, is_complete, wait_until},
 };
-
-use crate::rig::{CLI, HOST, LAUNCHER, PROBE, Rig, SUPERVISOR, is_complete, wait_until};
-
-/// What somebody has who has unpacked this release.
-fn unpacked(rig: &Rig, number: &str) -> PathBuf {
-    unpacked_with(rig, number, Flavour::Good)
-}
-
-fn unpacked_with(rig: &Rig, number: &str, flavour: Flavour) -> PathBuf {
-    // So that no two of them are the same.
-    let own = rig.project().join(format!("own-{number}"));
-    fs::create_dir_all(&own).unwrap();
-    let licences = own.join("licences.txt");
-    fs::write(&licences, format!("The licences of Kedge {number}")).unwrap();
-    let launcher = own.join("launcher");
-    fs::copy(LAUNCHER, &launcher).unwrap();
-    // Nobody reads what comes after the end of a program, except for a Mac.
-    if cfg!(not(target_os = "macos")) {
-        let mut launcher = fs::File::options().append(true).open(&launcher).unwrap();
-        launcher.write_all(number.as_bytes()).unwrap();
-    }
-    flavour.write(&own).unwrap();
-    let own = |name: &str| own.join(name).to_str().unwrap().to_owned();
-    let files = [
-        (program::file_name(program::CLI), CLI.to_owned()),
-        (program::file_name(program::HOST), HOST.to_owned()),
-        (
-            program::file_name(program::SUPERVISOR),
-            SUPERVISOR.to_owned(),
-        ),
-        (program::file_name("kedge-test-probe"), PROBE.to_owned()),
-        (LAUNCHER_NAME.clone(), own("launcher")),
-        (FLAVOUR.into(), own(FLAVOUR)),
-        ("licences.txt".into(), own("licences.txt")),
-    ];
-    let release = Release {
-        number,
-        about: Some(&format!("What's new in {number}.")),
-        commit: None,
-        system: &system(),
-        files: &files.map(|(name, path)| (name, path.into())).into(),
-    };
-    release.write(&rig.project().join(number)).unwrap()
-}
-
-fn system() -> String {
-    format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH)
-}
 
 fn run(rig: &Rig, program: &Path, arguments: &[&str]) -> Output {
     let mut command = rig.command_for(program);
@@ -113,10 +60,6 @@ fn words(output: &Output) -> String {
 fn counts(rig: &Rig) -> String {
     rig.state().current.unwrap().name
 }
-
-/// In the folder of a version, and in the one of Kedge.
-static LAUNCHER_NAME: LazyLock<String> =
-    LazyLock::new(|| format!("bin/{}", program::file_name(program::CLI)));
 
 /// The one in its place comes with this version.
 fn launcher_is_from(rig: &Rig, version: &str) -> bool {
@@ -384,71 +327,7 @@ async fn kedge_can_come_and_go_at_the_same_time() {
     }
 }
 
-/// Where the latest release is, for a test.
-struct Releases {
-    folder: PathBuf,
-    address: String,
-    /// So many of the next downloads end too early.
-    bad: Arc<AtomicUsize>,
-}
-
 impl Releases {
-    async fn new(rig: &Rig) -> Self {
-        let folder = rig.project().join("releases");
-        fs::create_dir(&folder).unwrap();
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = format!("http://{}", listener.local_addr().unwrap());
-        let bad = Arc::new(AtomicUsize::new(0));
-        let (files, is_bad) = (folder.clone(), bad.clone());
-        tokio::spawn(async move {
-            loop {
-                let (mut visitor, _) = listener.accept().await.unwrap();
-                let mut request = [0; 4096];
-                let size = visitor.read(&mut request).await.unwrap();
-                let request = String::from_utf8_lossy(&request[..size]).into_owned();
-                let name = request.split_whitespace().nth(1).unwrap_or_default();
-                let (code, mut content) = match fs::read(files.join(name.trim_start_matches('/'))) {
-                    Ok(content) => ("200 OK", content),
-                    Err(_) => ("404 Not Found", Vec::new()),
-                };
-                let length = content.len();
-                let is_archive = name.ends_with(".tar.gz");
-                if is_archive && is_bad.load(Ordering::SeqCst) > 0 {
-                    is_bad.fetch_sub(1, Ordering::SeqCst);
-                    content.truncate(length / 2);
-                }
-                let head = format!(
-                    "HTTP/1.1 {code}\r\ncontent-length: {length}\r\nconnection: close\r\n\r\n"
-                );
-                let answer = [head.as_bytes(), &content].concat();
-                let _ = visitor.write_all(&answer).await;
-            }
-        });
-        Self {
-            folder,
-            address,
-            bad,
-        }
-    }
-
-    /// From now on, this is the latest one.
-    fn publish(&self, rig: &Rig, number: &str) {
-        self.publish_with(rig, number, Flavour::Good);
-    }
-
-    fn publish_with(&self, rig: &Rig, number: &str, flavour: Flavour) {
-        let release = unpacked_with(rig, number, flavour);
-        let archive = release::pack(&release, flate2::Compression::none()).unwrap();
-        let name = archive.file_name().unwrap();
-        fs::rename(&archive, self.folder.join(name)).unwrap();
-        release::list(
-            &self.folder,
-            number,
-            Some(&format!("What's new in {number}.")),
-        )
-        .unwrap();
-    }
-
     fn update(&self, rig: &Rig, arguments: &[&str]) -> Output {
         let mut command = self.command(rig);
         command.args(arguments).output().unwrap()
@@ -457,7 +336,7 @@ impl Releases {
     fn command(&self, rig: &Rig) -> Command {
         let bin = rig.place.folder.join("bin");
         let mut command = rig.command_for(program::path(&bin, program::CLI));
-        command.env("KEDGE_RELEASES", &self.address).arg("update");
+        command.env(PLACE, &self.address).arg("update");
         command
     }
 }
@@ -506,7 +385,7 @@ async fn kedge_changes_to_the_latest_release() {
     fs::write(&list, whole).unwrap();
 
     // The connection breaks once. And nobody says where Kedge is, because it knows that itself.
-    releases.bad.store(1, Ordering::SeqCst);
+    releases.break_next();
     let mut update = releases.command(&rig);
     let elsewhere = rig.project().join("elsewhere");
     for variable in ["LOCALAPPDATA", "XDG_DATA_HOME"] {

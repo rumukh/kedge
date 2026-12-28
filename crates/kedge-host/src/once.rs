@@ -21,13 +21,14 @@ use kedge_link::{
         DISPATCH, IMPORT, MOVE_SESSION, SIGN_IN, SIGN_OUT, STOP_HOST, TRUST_FOLDER, USE_MODEL,
     },
     remote::key::DeviceId,
+    versions::UPDATE,
 };
 use serde_json::value::RawValue;
 
 use crate::{hub::Reply, rpc::Fault};
 
 /// Only Kedge's own clients send these, and they never use the ID of a request for another one.
-const ONCE: [&str; 10] = [
+const ONCE: [&str; 11] = [
     CHANGE_DEVICE,
     DISPATCH,
     IMPORT,
@@ -37,6 +38,7 @@ const ONCE: [&str; 10] = [
     SIGN_OUT,
     STOP_HOST,
     TRUST_FOLDER,
+    UPDATE,
     USE_MODEL,
 ];
 

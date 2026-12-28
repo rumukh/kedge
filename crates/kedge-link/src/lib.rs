@@ -39,3 +39,6 @@ pub const AGENT_MARK: &str = "KEDGE_AGENT";
 
 /// The ID of the session whose agent runs this command. The same in `kedge-tools`.
 pub const SESSION_MARK: &str = "KEDGE_SESSION";
+
+/// Set for `kedge update` if the host runs it for another device, see [`versions::Asked`].
+pub const UPDATE_MARK: &str = "KEDGE_UPDATE";

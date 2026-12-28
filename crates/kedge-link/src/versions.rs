@@ -6,9 +6,13 @@
 //!
 //! The host itself is gone for a moment in between. Clients connect again as they always do.
 
-use ahp_types::common::Uri;
+use std::env;
+
+use ahp_types::{common::Uri, errors::json_rpc_error_codes::METHOD_NOT_FOUND};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
+
+use crate::{UPDATE_MARK, client::Failure};
 
 /// A request to [`HOST`](crate::extension::HOST) with [`ChangeVersion`]. It's answered as soon as
 /// that's saved. [`VersionChange`] shows how it goes on, and [`ChangeEnd`] how it has ended.
@@ -32,6 +36,10 @@ pub struct ChangeVersion {
     /// one runs by the time of the change, nothing happens, see [`ChangeWanted::overtaken_by`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub after: Option<String>,
+    /// The right of the other device that wants this, if a program on this computer asks for it, see
+    /// [`Asked`]. The change is called off when the device loses that.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by: Option<Uuid>,
 }
 
 /// The answer to [`ChangeVersion`].
@@ -78,6 +86,88 @@ pub struct WindowWorks {
     pub channel: Uri,
     /// The name of the version of the app. It can be another one than that of the host.
     pub version: String,
+}
+
+/// A request to [`HOST`](crate::extension::HOST): whether there's a later release of Kedge. The
+/// answer is a [`LatestRelease`]. The host has to look on the internet for that, so clients only ask
+/// if the user wants to know.
+pub const LOOK_FOR_UPDATE: &str = "x-kedge/lookForUpdate";
+
+/// `kedge update --check --json` says the same.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LatestRelease {
+    /// The version that counts there. Missing if there's none yet.
+    #[serde(default)]
+    pub current: Option<String>,
+    #[serde(rename = "latest")]
+    pub number: String,
+    /// What's new in it, in the words of whoever has made it.
+    #[serde(default)]
+    pub about: Option<String>,
+    /// Whether it's later than the version that counts.
+    pub is_new: bool,
+}
+
+/// A request to [`HOST`](crate::extension::HOST) with [`UpdateKedge`]: the host gets the latest
+/// release and changes to it. The answer is [`Updated`].
+///
+/// It only comes when all of that is over. In the meantime, [`VersionChange`] shows how it goes on,
+/// and the user may have to decide something. If the change works, the host that was asked is gone
+/// by then. So the client asks the next one, as always, and that one knows what has become of it.
+pub const UPDATE: &str = "x-kedge/update";
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateKedge {
+    pub channel: Uri,
+    /// Made up by the client. The [change](VersionChange::id) gets the same one.
+    pub id: Uuid,
+    /// Also if the release isn't later than the version that counts, or if that one was built from
+    /// code.
+    #[serde(default)]
+    pub anyway: bool,
+    /// Stops commands that are running, instead of waiting for them.
+    #[serde(default)]
+    pub at_once: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Updated {
+    /// The name of the version that works now.
+    pub version: String,
+}
+
+/// Why a device doesn't look for a later release or change to it, for the user.
+pub fn no_update(failure: &Failure, device: &str) -> String {
+    match failure.code() {
+        Some(METHOD_NOT_FOUND) => format!(
+            "The Kedge on {device} is too old for that. Run `kedge update` on {device} itself this \
+             time. After that, it also works from here."
+        ),
+        _ => failure.to_string(),
+    }
+}
+
+/// For whom the host runs `kedge update`. That finds it as JSON in [`UPDATE_MARK`], and so does the
+/// `kedge install` of the release, which asks for the change.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Asked {
+    /// The one of [`UpdateKedge`].
+    pub id: Uuid,
+    /// The one for [`ChangeVersion`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by: Option<Uuid>,
+}
+
+impl Asked {
+    /// `None` if whoever has started this program wants it for themselves.
+    pub fn from_env() -> Option<Self> {
+        let text = env::var(UPDATE_MARK).ok()?;
+        serde_json::from_str(&text).ok()
+    }
 }
 
 /// The version that's running.
@@ -162,4 +252,25 @@ pub struct ChangeEnd {
     pub is_wanted: bool,
     /// In milliseconds since 1970.
     pub at: u64,
+}
+
+#[cfg(test)]
+mod tests {
+    use ahp_types::{errors::json_rpc_error_codes::INTERNAL_ERROR, messages::JsonRpcError};
+
+    use super::*;
+
+    #[test]
+    fn a_kedge_that_is_too_old_says_what_helps() {
+        let told = |code| {
+            let error = JsonRpcError {
+                code,
+                message: "The disk is full.".into(),
+                data: None,
+            };
+            no_update(&Failure::Refused(error), "server")
+        };
+        assert!(told(METHOD_NOT_FOUND).contains("Run `kedge update` on server itself"));
+        assert_eq!(told(INTERNAL_ERROR), "The disk is full.");
+    }
 }
