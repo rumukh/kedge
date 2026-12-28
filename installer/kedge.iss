@@ -29,6 +29,8 @@ AppSupportURL=https://github.com/rumukh/kedge/issues
 VersionInfoVersion={#Plain}
 OutputBaseFilename=kedge-windows-x86_64-setup
 SetupIconFile=..\crates\kedge-desktop\assets\kedge.ico
+; The largest picture in there.
+WizardSmallImageFile=kedge.png
 PrivilegesRequired=lowest
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible

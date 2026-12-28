@@ -246,6 +246,9 @@ jobs:
       - name: Leave out what nobody has
         shell: bash
         run: "[ ! -f both/before/none.txt ] || rm -r both/before"
+      - name: Change it while the window is on another virtual desktop
+        shell: pwsh
+        run: installer\test-desktops.ps1 -Folder both -Results C:\Test\results
       - name: Install, change, go back and remove it
         shell: pwsh
         env:
