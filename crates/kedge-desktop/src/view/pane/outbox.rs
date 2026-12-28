@@ -406,15 +406,15 @@ impl Pane {
         let work = cx.background_spawn(async move {
             // It's gone with the last step, also if nobody wants the result any more.
             let _running = running;
+            // The device may be away for hours, and the user is still here.
+            if let Some(obstacle) = obstacle_in(&prompt) {
+                return Err(NotSent::Refused(obstacle));
+            }
             if let Some(before) = before {
                 let _ = before.await;
             }
             if let Some(written) = written {
                 select(written, patience).await;
-            }
-            // The device may be away for hours, and the user is still here.
-            if let Some(obstacle) = obstacle_in(&prompt) {
-                return Err(NotSent::Refused(obstacle));
             }
             if let Some((folder, uri, is_trusted)) = start {
                 if is_trusted {

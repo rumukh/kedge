@@ -214,9 +214,11 @@ async fn work_there(app: &mut Driver) {
     std::fs::write(project.join("note.txt"), "From the laptop").unwrap();
     app.drop_files(std::slice::from_ref(&project), beside_the_text);
     app.press("enter");
-    app.wait(Duration::from_millis(500)).await;
+    app.until_pane("folder that comes back", |pane, cx| {
+        draft(pane, cx).trim() == "project"
+    })
+    .await;
     app.picture("a-folder");
-    assert_eq!(app.look(draft).trim(), "project");
     app.press("backspace");
     app.press("backspace");
     app.until_pane("empty prompt", |pane, cx| draft(pane, cx).is_empty())
