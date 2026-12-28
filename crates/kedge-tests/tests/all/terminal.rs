@@ -15,6 +15,7 @@ use serde_json::json;
 use vt100::Parser;
 
 use crate::{
+    cli,
     copilot::Copilot,
     imports::{ONLY_WHEN_OPENED, new_log, write_a_lot},
     rig::{CLI, PATIENCE, Proxy, Rig, wait_until},
@@ -317,6 +318,28 @@ fn a_single_command_asks_the_user_in_a_terminal() {
     assert_eq!(terminal.wait_for_end(), 0);
     let exists = |name| rig.project().join(name).exists();
     assert_eq!(["a.txt", "b.txt"].map(exists), [true, false]);
+}
+
+/// It would come at the same moment as the first words, but through another pipe. Whoever joins the
+/// two could get it in the middle of a sentence.
+#[test]
+fn only_somebody_who_watches_learns_how_long_the_model_has_thought() {
+    let rig = Rig::new();
+    let session = cli::new_session(&rig);
+    let thoughtful = Step {
+        think: "Hm.".into(),
+        say: "That's it.".into(),
+        pause: 2_050,
+        ..Step::default()
+    };
+    let text = prompt("Think", &[thoughtful]);
+    let unwatched = cli::start(&mut rig.kedge(&["prompt", &session, &text]));
+
+    let mut terminal = Terminal::start(&rig, &["new", &text]);
+    terminal.ends_with(&["Thought for 2 s.", "That's it."]);
+    assert_eq!(terminal.wait_for_end(), 0);
+    let unwatched = cli::end(unwatched);
+    assert_eq!((&*unwatched.out, &*unwatched.err), ("That's it.\n\n", ""));
 }
 
 #[test]
