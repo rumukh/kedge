@@ -471,13 +471,14 @@ impl Transcript {
         self.shared.palette.look(Class::Body).line
     }
 
-    /// Stops the agent, if it's working.
+    /// Stops the agent, if it's working and the user may do that.
     pub fn stop(&mut self, cx: &mut Context<Self>) {
         // It may have started since the last look.
         self.look(cx);
         let last = self.document.rows().last().map(|row| row.content.clone());
         if let Some(Content::Working(working)) = last.as_deref()
             && !working.is_stopping
+            && !working.is_view_only
         {
             let turn = working.turn.clone();
             self.decide(Want::Stop { turn }, cx);
@@ -488,6 +489,26 @@ impl Transcript {
     /// somewhere else can leave it out.
     pub fn set_shows_stop(&mut self, shows_stop: bool, cx: &mut Context<Self>) {
         let changes = self.document.set_shows_stop(shows_stop);
+        self.apply(&changes, cx);
+    }
+
+    /// The name of the device where the agent works, if that's another one. Every question says it,
+    /// at its start and on the button that allows it, so nobody allows something in the wrong
+    /// place. Call this right after [`Self::new`], and whenever the name changes. Then an open
+    /// question waits again before its buttons count.
+    pub fn set_device(&mut self, name: Option<SharedString>, cx: &mut Context<Self>) {
+        let changes = self
+            .document
+            .set_device(name.as_ref().map(|name| name.as_ref()));
+        self.apply(&changes, cx);
+    }
+
+    /// Whether the user may only watch. Then nothing here allows or denies a call, stops the agent,
+    /// goes on after a failure or signs in, whether with the mouse, with a key or through
+    /// [`Self::approve`], [`Self::deny`] and [`Self::stop`]. Everything can still be opened, loaded
+    /// and copied. This can change at any time.
+    pub fn set_view_only(&mut self, is_view_only: bool, cx: &mut Context<Self>) {
+        let changes = self.document.set_view_only(is_view_only);
         self.apply(&changes, cx);
     }
 
@@ -504,7 +525,8 @@ impl Transcript {
     }
 
     fn answer(&mut self, spot: Spot, window: &Window, cx: &mut Context<Self>) {
-        if !self.answers.is_new(cx.background_executor().now()) {
+        let is_new = self.answers.is_new(cx.background_executor().now());
+        if !is_new || self.document.is_view_only() {
             return;
         }
         // Also those that can't be answered at the moment, because the user could mean them.

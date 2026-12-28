@@ -165,6 +165,8 @@ pub enum Time {
 pub struct Question {
     /// What the agent wants to do, in general.
     pub title: String,
+    /// The device where that would happen, if it's another one.
+    pub device: Option<String>,
     /// Why it isn't just done.
     pub reason: Rich,
 }
@@ -173,6 +175,10 @@ pub struct Question {
 pub struct Choice {
     pub turn: String,
     pub call: String,
+    /// The same as in [`Question`]. That can be far above this, and here it's always visible.
+    pub device: Option<String>,
+    /// Somebody else has to answer.
+    pub is_view_only: bool,
     pub known: Known,
     /// The answer that's on its way to the host.
     pub answer: Option<bool>,
@@ -183,7 +189,12 @@ pub struct Choice {
 impl Choice {
     /// Whether the user can answer: everything is there, and no answer is on its way.
     pub fn is_open(&self) -> bool {
-        self.answer.is_none() && self.known != Known::Coming
+        self.answer.is_none() && self.known != Known::Coming && !self.is_view_only
+    }
+
+    /// Whether it's worth trying once more to load what this is about.
+    pub fn can_load(&self) -> bool {
+        self.answer.is_none() && self.known == Known::Failed
     }
 }
 
@@ -218,6 +229,8 @@ pub enum Way {
     Over,
     /// Only with another prompt.
     Prompt,
+    /// Only with full control, and the user may only watch.
+    Elsewhere,
     Resume,
     SignIn,
 }
@@ -250,6 +263,8 @@ pub struct Working {
     pub since: Option<Timestamp>,
     /// It waits for an answer from the user.
     pub asks: bool,
+    /// The same, but somebody else has to answer.
+    pub is_view_only: bool,
     /// The user wants it to stop, and it hasn't stopped yet.
     pub is_stopping: bool,
     /// Whether there's a button for that. The app may have one somewhere else.

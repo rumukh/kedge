@@ -332,10 +332,13 @@ impl Transcript {
             return None;
         }
         let palette = &self.shared.palette;
-        let label = match self.document.question() {
-            Some(_) => "The agent needs your answer",
-            None if self.document.live_turn().is_some() => "Follow",
-            None => "To the end",
+        let has_question = self.document.question().is_some();
+        let is_view_only = self.document.is_view_only();
+        let label = match has_question {
+            true if is_view_only => "The agent needs an answer",
+            true => "The agent needs your answer",
+            false if self.document.live_turn().is_some() => "Follow",
+            false => "To the end",
         };
         let button = Button::new("end")
             .label(label)
@@ -343,9 +346,9 @@ impl Transcript {
             .small()
             .tab_stop(false)
             .on_click(cx.listener(|this, _, _, cx| this.go_to_end(cx)));
-        let button = match self.document.question() {
-            Some(_) => button.primary(),
-            None => button.outline(),
+        let button = match has_question && !is_view_only {
+            true => button.primary(),
+            false => button.outline(),
         };
         let button = div()
             .debug_selector(|| "end".into())
