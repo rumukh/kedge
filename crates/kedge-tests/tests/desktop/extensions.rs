@@ -789,13 +789,13 @@ async fn gallery(app: &mut Driver) {
     app.picture("7-changed");
 
     show(app, "lists").await;
-    app.until_it("start", |frame, cx| visible(frame, cx).start == 0)
-        .await;
+    let find = |frame: &Frame, cx: &App| {
+        let panel = frame.area().read(cx).panel(cx)?;
+        let place = panel.read(cx).place_of("Tue", cx)?;
+        (visible(frame, cx).start == 0).then_some(place)
+    };
+    let tuesday = app.until("the start of the list", find).await;
     app.picture("8-lists");
-    let tuesday = app.frame_now(|frame, cx| {
-        let panel = frame.area().read(cx).panel(cx).unwrap();
-        panel.read(cx).place_of("Tue", cx).unwrap()
-    });
     app.window(|window, cx| window.drag(tuesday, tuesday, cx));
     app.until_it("choice", |frame, cx| says(frame, cx, "Chosen: Tue"))
         .await;
