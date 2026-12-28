@@ -281,6 +281,7 @@ impl Driver {
     }
 
     /// Fails if something is cut off at the sides of the window. If it's too long, people can scroll.
+    #[cfg(not(target_os = "macos"))]
     pub fn assert_not_cut(&mut self, id: impl Into<ElementId>) {
         let id = id.into();
         self.window(|window, cx| {

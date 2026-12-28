@@ -13,7 +13,9 @@ use std::{
 };
 
 use ahp_types::state::{ChatState, PendingMessageKind, ToolCallState, TurnState};
-use gpui_kit::{App, Pixels, Point, Window, point, px, size, test::TestWindowExt as _};
+#[cfg(not(target_os = "macos"))]
+use gpui_kit::size;
+use gpui_kit::{App, Pixels, Point, Window, point, px, test::TestWindowExt as _};
 use kedge_desktop::{
     folder::Folder,
     sessions::State,
@@ -25,16 +27,16 @@ use kedge_link::extension;
 use kedge_tests::script::{Step, call, prompt, say};
 use serde_json::json;
 
-#[cfg(not(target_os = "macos"))]
-use crate::wander;
 use crate::{
     copilot::Copilot,
-    driver::{Driver, Part as Process, SCALE, Test, play as play_with},
+    driver::{Driver, Part as Process, Test, play as play_with},
     extensions,
     rig::{Rig, calls},
 };
 #[cfg(windows)]
 use crate::{desktop, heavy, screen, speed, windows};
+#[cfg(not(target_os = "macos"))]
+use crate::{driver::SCALE, wander};
 
 pub const ALL: &[Test] = &[
     #[cfg(windows)]
