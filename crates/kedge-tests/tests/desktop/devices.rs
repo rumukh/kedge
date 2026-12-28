@@ -67,15 +67,7 @@ pub const ALL: &[Test] = &[
     }),
     ("new_sessions_start_on_another_device", || {
         in_the_background(async || {
-            let (server, line) = pair::server().await;
-            let home = server.project().with_file_name("home");
-            for folder in [".config", "infra", "notes", "work/website"] {
-                fs::create_dir_all(home.join(folder)).unwrap();
-            }
-            let home = home.to_str().unwrap();
-            server.start_host_with(&[("USERPROFILE", home), ("HOME", home)]);
-            let pair = Pair::between(server, line, Rights::Full).await;
-            pair.laptop.start_host();
+            let pair = pair_with_home().await;
             let part = Part::start(&pair.laptop, "devices/begin");
             pair.laptop.wait_for_file("done");
             assert!(pair.server.ledger().contains_key("mark"));
@@ -90,6 +82,12 @@ pub const ALL: &[Test] = &[
             part.finish();
             assert_eq!(pair.server.ledger()["later"], (1, 1));
             assert!(pair.laptop.ledger().is_empty());
+        });
+    }),
+    ("a_prompt_takes_its_file_along", || {
+        in_the_background(async || {
+            let pair = pair_with_home().await;
+            Part::start(&pair.laptop, "devices/along").finish();
         });
     }),
     ("a_session_there_gets_another_folder", || {
@@ -152,6 +150,7 @@ pub fn play(part: &str) {
         "devices/write" => play_with(write_without_it),
         "devices/arrive" => play_with(see_them_arrive),
         "devices/begin" => play_with(begin_there),
+        "devices/along" => play_with(take_along),
         "devices/begun" => play_with(see_it_begin),
         "devices/move" => play_with(choose_another_folder),
         "devices/watch" => play_with(only_watch),
@@ -176,6 +175,20 @@ fn with_server(rights: Rights, work: impl AsyncFnOnce(&Pair)) {
         pair.laptop.start_host();
         work(&pair).await;
     });
+}
+
+/// In their home folder on the server, people see `infra`, `notes` and `work/website`.
+async fn pair_with_home() -> Pair {
+    let (server, line) = pair::server().await;
+    let home = server.project().with_file_name("home");
+    for folder in [".config", "infra", "notes", "work/website"] {
+        fs::create_dir_all(home.join(folder)).unwrap();
+    }
+    let home = home.to_str().unwrap();
+    server.start_host_with(&[("USERPROFILE", home), ("HOME", home)]);
+    let pair = Pair::between(server, line, Rights::Full).await;
+    pair.laptop.start_host();
+    pair
 }
 
 async fn make_session(owner: &mut Follower, rig: &Rig, title: &str) {
@@ -390,22 +403,9 @@ fn is_on(name: &str) -> impl Fn(&Pane, &App) -> bool {
     move |pane, cx| place(pane, cx).as_deref() == Some(name)
 }
 
-/// In its home folder, the server has `infra`, `notes` and `work/website`.
-async fn begin_there(app: &mut Driver) {
-    app.until_pane("page for the first session", |pane, _| pane.is_new())
-        .await;
-    app.until_it("the server", is_there).await;
-    assert!(!app.is_there("device"));
-    app.picture("here");
-    // What the user has written goes along.
-    app.press("f6");
-    app.until_editor().await;
-    let mark = call("run", json!({ "id": "mark" }));
-    app.write(&prompt("Begun from here", &[mark, say("Done")]));
-    app.press("ctrl-shift-n");
-    app.until_pane("page for the server", is_on("server")).await;
+/// Goes there from the home folder.
+async fn choose_website(app: &mut Driver) {
     app.until_there(("found", 2_usize)).await;
-    app.picture("home");
     app.press("down");
     app.press("down");
     app.press("enter");
@@ -424,6 +424,62 @@ async fn begin_there(app: &mut Driver) {
     app.picture("trust");
     app.press("alt-y");
     app.until_editor().await;
+}
+
+/// The user drops a file, and only then chooses the device.
+async fn take_along(app: &mut Driver) {
+    let is_from_here = |pane: &Pane, cx: &App| {
+        let draft = pane.editor.read(cx).draft();
+        let mut parts = draft.prompt().parts.iter();
+        parts.any(|part| matches!(part, kedge_editor::Part::File(file) if file.is_here))
+    };
+    app.until_pane("page for the first session", |pane, _| pane.is_new())
+        .await;
+    app.until_it("the server", is_there).await;
+    app.press("f6");
+    app.until_editor().await;
+    let note = PathBuf::from(project()).join("note.txt");
+    fs::write(&note, "From the laptop").unwrap();
+    app.drop_files(std::slice::from_ref(&note), into_the_text);
+    app.write(&prompt("Look at it", &[say("Done")]));
+    for next in [Some("server"), None, Some("server")] {
+        app.press("ctrl-shift-n");
+        app.until_pane("page for the next device", |pane, cx| {
+            place(pane, cx).as_deref() == next
+        })
+        .await;
+        assert_eq!(app.look(is_from_here), next.is_some(), "{next:?}");
+    }
+    app.picture("moved");
+    choose_website(app).await;
+    app.press("enter");
+    app.until_turns(1).await;
+    app.picture("sent");
+    let text = app.look(|pane, cx| {
+        let chat = pane.state(cx).unwrap();
+        chat.turns.last().unwrap().message.text.clone()
+    });
+    let there = text.split('`').nth(1).unwrap();
+    assert!(!there.starts_with(&project()), "{text}");
+    assert_eq!(fs::read_to_string(there).unwrap(), "From the laptop");
+}
+
+async fn begin_there(app: &mut Driver) {
+    app.until_pane("page for the first session", |pane, _| pane.is_new())
+        .await;
+    app.until_it("the server", is_there).await;
+    assert!(!app.is_there("device"));
+    app.picture("here");
+    // What the user has written goes along.
+    app.press("f6");
+    app.until_editor().await;
+    let mark = call("run", json!({ "id": "mark" }));
+    app.write(&prompt("Begun from here", &[mark, say("Done")]));
+    app.press("ctrl-shift-n");
+    app.until_pane("page for the server", is_on("server")).await;
+    app.until_there(("found", 2_usize)).await;
+    app.picture("home");
+    choose_website(app).await;
     app.press("enter");
     app.until_turns(1).await;
     assert_eq!(app.look(asked), ["Begun from here"]);

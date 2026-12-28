@@ -311,7 +311,7 @@ impl Pane {
         start.update(cx, |start, cx| start.set_host(host.clone(), window, cx));
         let is_elsewhere = !host.is_here();
         self.editor
-            .update(cx, |editor, _| editor.set_is_elsewhere(is_elsewhere));
+            .update(cx, |editor, cx| editor.move_to(is_elsewhere, cx));
         // Each device has its own models.
         let model = self.model.take();
         self.model = model.filter(|model| self.host(cx).model(&model.id).is_some());
