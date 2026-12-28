@@ -25,6 +25,7 @@ pub enum Icon {
     Done,
     Network,
     Secret,
+    Costs,
     Folder,
     Conversation,
     Extension,
@@ -65,6 +66,7 @@ impl Icon {
             Self::Secret => {
                 "<circle cx='5.6' cy='10.4' r='2.6'/><path d='M7.5 8.5L13 3M10.8 5.2l1.9 1.9'/>"
             }
+            Self::Costs => "<path d='M2.5 13h11M4.8 10.4V8M8 10.4V3.6M11.2 10.4V6'/>",
             Self::Folder => "<path d='M2.5 12.5v-9h4L8 5.2h5.5v7.3z'/>",
             Self::Conversation => "<path d='M3 3.5h10v7H7.6L4.8 13v-2.5H3z'/>",
             Self::Extension => {

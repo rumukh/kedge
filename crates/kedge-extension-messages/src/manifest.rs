@@ -60,6 +60,9 @@ pub struct Needs {
     /// Why it wants to see what the user writes and what agents do.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub conversation: Option<String>,
+    /// Why it wants to know what agents have cost.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub costs: Option<String>,
 }
 
 /// A server or a program.
@@ -356,6 +359,12 @@ impl Check {
                     .conversation
                     .iter()
                     .map(|why| ("needs.conversation".to_owned(), why)),
+            )
+            .chain(
+                needs
+                    .costs
+                    .iter()
+                    .map(|why| ("needs.costs".to_owned(), why)),
             );
         for (place, why) in reasons {
             self.text(&format!("The reason in `{place}`"), why, LONGEST_REASON);

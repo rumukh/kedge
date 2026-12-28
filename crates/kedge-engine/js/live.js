@@ -283,7 +283,7 @@ const isIn = (path, [folder, { access }], isWrite) => {
  * that's when the author should hear about it.
  */
 function checkNeeds(want) {
-  const { network = {}, secrets = {}, programs = {}, folders = {} } = definition?.needs ?? {};
+  const { network = {}, secrets = {}, programs = {}, folders = {}, costs } = definition?.needs ?? {};
   const fail = (what, example) => {
     throw new Error(`${what} Add ${example}, with a reason that the user reads.`);
   };
@@ -318,6 +318,8 @@ function checkNeeds(want) {
       const example = `{ "~/notes": { access: "read", why: "..." } } with the right folder`;
       fail(`${where} isn't in the folder of the session, and not in \`needs.folders\`.`, example);
     }
+  } else if (want.want === "costs" && !costs) {
+    fail("`costs` is a privilege.", "`costs` to `needs`");
   }
 }
 
@@ -370,6 +372,13 @@ function answer({ wish, answer }) {
 
 export const sleep = async (milliseconds) => {
   await wish({ want: "sleep", ms: Math.max(0, Math.round(Number(milliseconds) || 0)) });
+};
+export const costs = async ({ days } = {}) => {
+  const wanted = Number(days);
+  if (!(wanted > 0 && wanted <= 366)) {
+    throw new RangeError(`\`days\` can be anything up to 366, but not ${asText(days)}.`);
+  }
+  return wish({ want: "costs", days: wanted });
 };
 /** The host recognises this and puts in the real one. */
 export const secret = (name) => `{{secret:${name}}}`;

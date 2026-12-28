@@ -136,6 +136,17 @@ function fakeWorld() {
       const matcher = matcherOf(pathOf(pattern));
       return Object.keys(fake.files).filter((path) => matcher.test(path)).sort();
     },
+    costs({ days }) {
+      if (fake.costs === undefined) {
+        throw new Error(
+          "Tests know no costs. Say what there is: fake.costs = [{ time: Date.now(), model: " +
+            '"gpt-6-sol", credits: 2.5, project: "/project", session: "test" }]',
+        );
+      }
+      const start = Date.now() - days * 86_400_000;
+      const costs = parse(stringify(fake.costs)).filter(({ time }) => time >= start);
+      return costs.sort((a, b) => b.time - a.time);
+    },
     prompt: ({ text }) => void prompts.push(text),
     progress: () => undefined,
   };

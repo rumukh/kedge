@@ -487,6 +487,73 @@ export default extension({
     assert_eq!(listed.author, link::Author::default());
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn an_extension_knows_what_agents_have_cost() {
+    let (rig, mut client, talk) = start().await;
+    let source = r#"
+import { costs, extension } from "kedge";
+export default extension({
+  name: "costs",
+  description: "Shows the costs.",
+  needs: { costs: "Shows them" },
+  commands: {
+    all: { title: "All", run: async () => JSON.stringify(await costs({ days: 1 })) },
+  },
+});
+"#;
+    let mut wanted = PublishExtension {
+        id: Uuid::now_v7(),
+        channel: link::EXTENSIONS.into(),
+        source: source.into(),
+        file: None,
+        change: String::new(),
+        replaces: None,
+        approved: None,
+    };
+    let result = client.ask_host::<PublishResult>(link::PUBLISH_EXTENSION, &wanted);
+    let PublishResult::Question(question) = result.await.unwrap() else {
+        panic!("nobody was asked");
+    };
+    wanted.id = Uuid::now_v7();
+    wanted.approved = Some(question.fingerprint);
+    let result = client.ask_host::<PublishResult>(link::PUBLISH_EXTENSION, &wanted);
+    assert!(matches!(
+        result.await.unwrap(),
+        PublishResult::Published { .. }
+    ));
+
+    let look = async |client: &Follower| {
+        let command = RunCommand {
+            extension: "costs".into(),
+            ..command(&talk, "all", "")
+        };
+        let done = client.ask_host::<CommandDone>(link::RUN_COMMAND, command);
+        let costs = done.await.unwrap().text.unwrap();
+        serde_json::from_str::<Vec<Value>>(&costs).unwrap()
+    };
+    assert_eq!(look(&client).await, Vec::<Value>::new());
+    client.ask(&talk, &prompt("One", &[say("One.")])).await;
+    let first = look(&client).await;
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0]["credits"], 0.02);
+    let project = rig.project();
+    assert_eq!(first[0]["project"], json!(project.to_str().unwrap()));
+    let id = talk.session.strip_prefix("ahp-session:/").unwrap();
+    assert_eq!(first[0]["session"], id);
+
+    // The newest one is the first, whichever session it's from.
+    let other = client.new_session(&rig).await;
+    client.ask(&other, &prompt("Two", &[say("Two.")])).await;
+    client.ask(&talk, &prompt("Three", &[say("Three.")])).await;
+    let all = look(&client).await;
+    let sessions: Vec<_> = all.iter().map(|cost| cost["session"].clone()).collect();
+    let second = other.session.strip_prefix("ahp-session:/").unwrap();
+    assert_eq!(sessions, [id, second, id]);
+    assert_eq!(all[2], first[0]);
+    let sum: f64 = all.iter().filter_map(|cost| cost["credits"].as_f64()).sum();
+    assert!((sum - 0.06).abs() < 1e-9, "{sum}");
+}
+
 const HOOKS: &str = r#"
 import { extension, sleep } from "kedge";
 export default extension({

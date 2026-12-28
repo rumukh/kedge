@@ -365,6 +365,11 @@ pub enum Want {
         input: Option<String>,
         seconds: Option<f64>,
     },
+    /// What agents have cost in the last days. The answer is a list with `time`, `model`, `credits`,
+    /// `project` and `session`, the newest first.
+    Costs {
+        days: f64,
+    },
     /// Nobody waits for an answer to this one and the next.
     Progress {
         text: String,

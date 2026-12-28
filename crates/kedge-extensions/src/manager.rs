@@ -18,15 +18,16 @@ use std::{
 };
 
 use futures_util::future::{BoxFuture, join_all};
+use kedge_contain::be_silent_if_ending;
 use kedge_core::{id::SessionId, time::Timestamp};
 use kedge_extension_messages::{
-    Author, Confirmation, Event, Failure, FailureKind, HookName, Listed, ListedStatus,
+    Answer, Author, Confirmation, Event, Failure, FailureKind, HookName, Listed, ListedStatus,
     ListedVersion, Manifest, Needs, PanelSpec, PanelState, Setback, Task, parts::Part,
 };
 use kedge_store::extensions::{Care, Extensions as Store, Installed, SavedState, VersionInfo};
 use kedge_tools::Access;
-use serde::de::DeserializeOwned;
-use serde_json::{Value, value::RawValue};
+use serde::{Serialize, de::DeserializeOwned};
+use serde_json::{Value, json, value::RawValue};
 use tokio::{runtime::Handle, sync::oneshot};
 use tokio_util::sync::CancellationToken;
 
@@ -56,6 +57,8 @@ const QUESTION: Duration = Duration::from_secs(10);
 const DRAWING: Duration = Duration::from_secs(5);
 
 const LOG: usize = 200;
+/// How far back an extension can see what agents have cost.
+const MOST_DAYS: f64 = 366.0;
 /// How many rows a list has if nobody has asked for others.
 const FIRST_ROWS: u32 = 100;
 /// How many rows of a list can be described at once.
@@ -126,6 +129,21 @@ pub trait Host: Send + Sync {
     /// The folder of the project that a session belongs to. All sessions of a project have the same
     /// one here, wherever they work. This may ask the disk.
     fn project(&self, session: SessionId) -> Option<PathBuf>;
+    /// What agents have cost since then, the newest first. This asks the disk.
+    fn costs(&self, since: Timestamp) -> Result<Vec<Cost>, String>;
+}
+
+/// What a prompt has cost, as extensions get it.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Cost {
+    /// When the agent began, in milliseconds since 1970.
+    pub time: u64,
+    pub model: String,
+    /// In AI credits.
+    pub credits: f64,
+    /// Its folder.
+    pub project: String,
+    pub session: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -855,6 +873,23 @@ impl Inner {
         let code = code.map_err(|error| error.to_string())?;
         code.map(|code| code.source)
             .ok_or_else(|| format!("{name} has no version {version}."))
+    }
+
+    /// What agents have cost, for an extension with these privileges.
+    pub async fn costs(&self, days: f64, needs: &Needs) -> Answer {
+        if needs.costs.is_none() {
+            return Answer::Failed("`costs` is a privilege. Add `costs` to `needs`.".into());
+        }
+        let ago = days.clamp(0.0, MOST_DAYS) * 86_400_000.0;
+        let since = Timestamp(now().0.saturating_sub(ago as u64));
+        let host = self.host.clone();
+        match self.block(move || host.costs(since)).await {
+            Ok(costs) => Answer::Done(json!(costs)),
+            Err(problem) => {
+                be_silent_if_ending();
+                Answer::Failed(problem)
+            }
+        }
     }
 
     pub fn log(&self, name: &str, lines: Vec<String>) {

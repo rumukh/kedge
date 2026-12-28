@@ -768,6 +768,7 @@ impl RowView {
                     PrivilegeKind::Program => Icon::Command,
                     PrivilegeKind::Folder => Icon::Folder,
                     PrivilegeKind::Conversation => Icon::Conversation,
+                    PrivilegeKind::Costs => Icon::Costs,
                     PrivilegeKind::Other => Icon::Other,
                 };
                 self.remark(icon, palette.text, text, Class::Body)

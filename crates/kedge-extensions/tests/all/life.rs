@@ -6,12 +6,12 @@ use std::{
         Arc,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 use kedge_core::{id::SessionId, tool::Tool};
 use kedge_extension_messages::{Changed, Confirmation, Event, HookName, ListedStatus};
-use kedge_extensions::{Suggestion, Trouble};
+use kedge_extensions::{Cost, Suggestion, Trouble};
 use serde_json::json;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -884,6 +884,81 @@ export default extension({
     );
     world.extensions.turn_on("net").await.unwrap();
     assert_eq!(session.ok("net.a", json!({})).await, "two");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_agents_have_cost_is_for_those_who_may_see_it() {
+    let world = World::new();
+    let session = world.session();
+    let source = |needs: &str| {
+        let source = r#"
+import { assertEqual, costs, extension } from "kedge";
+export default extension({
+  name: "costs",
+  description: "Adds up the costs.",
+  needs: { NEEDS },
+  tools: {
+    sum: {
+      description: "Adds them up.",
+      parameters: { days: { type: "number", description: "How many" } },
+      async run({ days }) {
+        const all = await costs({ days });
+        return all.map(({ model, credits, project }) => `${model} ${credits} ${project}`).join(", ");
+      },
+    },
+  },
+  tests: {
+    async "adds up"({ call, fake }) {
+      const cost = { model: "m", credits: 2, project: "/shop", session: "s" };
+      const day = 86_400_000;
+      fake.costs = [{ ...cost, time: Date.now() - 2 * day }, { ...cost, time: Date.now(), model: "n" }];
+      assertEqual(await call("sum", { days: 1 }), "n 2 /shop");
+      assertEqual(await call("sum", { days: 3 }), "n 2 /shop, m 2 /shop");
+    },
+  },
+});
+"#;
+        source.replace("NEEDS", needs)
+    };
+    let publish = json!({ "path": "costs.ts" });
+    session.file("costs.ts", &source(""));
+    let problem = session.err("kedge.publish", publish.clone()).await;
+    let expected =
+        "`costs` is a privilege. Add `costs` to `needs`, with a reason that the user reads.";
+    assert!(problem.contains(expected), "{problem}");
+
+    let wants_them = source(r#"costs: "Draws them""#);
+    session.file("costs.ts", &wants_them);
+    let checked = session.check("kedge.publish", publish).unwrap();
+    let reason = checked.needs_approval.unwrap();
+    let expected = "see when your agents have worked, in which projects, and what that has cost: \
+                    \"Draws them\"";
+    assert!(reason.contains(expected), "{reason}");
+
+    world.publish(&wants_them).await;
+    let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
+    let now = now.unwrap().as_millis() as u64;
+    let cost = |days: u64, credits: f64| Cost {
+        time: now - days * 24 * 60 * 60 * 1_000,
+        model: "large".into(),
+        credits,
+        project: "C:/shop".into(),
+        session: "1".into(),
+    };
+    *world.host.costs.lock().unwrap() = vec![cost(1, 0.25), cost(5, 3.0), cost(300, 7.0)];
+    let mut sums = Vec::new();
+    for days in [7, 366] {
+        sums.push(session.ok("costs.sum", json!({ "days": days })).await);
+    }
+    let week = "large 0.25 C:/shop, large 3 C:/shop";
+    assert_eq!(sums, [week, &format!("{week}, large 7 C:/shop")]);
+    for days in [0, -1, 367] {
+        let problem = session.err("costs.sum", json!({ "days": days })).await;
+        assert!(
+            problem.contains("`days` can be anything up to 366"),
+            "{problem}"
+        );
+    }
 }
 
 /// An agent that somebody has misled must not get at the user's secrets by changing an extension that

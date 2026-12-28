@@ -133,6 +133,8 @@ declare module "kedge" {
      * say reaches the agents there.
      */
     conversation?: string;
+    /** For `costs`. */
+    costs?: string;
   }
 
   /**
@@ -140,6 +142,23 @@ declare module "kedge" {
    * puts in the real one when the request leaves. The extension never gets to see it.
    */
   export function secret(name: string): string;
+
+  /**
+   * What the user's agents have cost, in all sessions of the last `days`, 366 at most. One entry for
+   * each prompt that is done, the newest first. If there are more than 10,000, the oldest are missing.
+   */
+  export function costs(options: { days: number }): Promise<Cost[]>;
+  export interface Cost {
+    /** When the agent began, as in `new Date(time)`. */
+    time: number;
+    model: string;
+    /** AI credits of GitHub Copilot. */
+    credits: number;
+    /** The folder of the project. */
+    project: string;
+    /** The ID of the session. */
+    session: string;
+  }
 
   // --- Tools
 
@@ -469,6 +488,8 @@ declare module "kedge" {
       ): void;
       /** What a command such as `git status --short` returns. */
       run(command: string, result: { exitCode?: number; stdout?: string; stderr?: string }): void;
+      /** What `costs` has to choose from. */
+      costs?: Cost[];
       /** What the extension has sent with `prompt`. */
       readonly prompts: readonly string[];
     };

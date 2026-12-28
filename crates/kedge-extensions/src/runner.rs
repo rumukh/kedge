@@ -1056,7 +1056,10 @@ impl Actor {
                 let report = self.report.clone();
                 let fulfilled = tokio::spawn(async move {
                     let _turn = wishes.acquire_owned().await;
-                    owner.outside.fulfil(want, &asking, &cancel).await
+                    match want {
+                        Want::Costs { days } => owner.costs(days, &asking.needs).await,
+                        want => owner.outside.fulfil(want, &asking, &cancel).await,
+                    }
                 });
                 tokio::spawn(async move {
                     let crashed = |_| Answer::Failed("Kedge failed while it did this.".into());

@@ -62,6 +62,7 @@ pub enum PrivilegeKind {
     Program,
     Folder,
     Conversation,
+    Costs,
     /// Something that a newer version of Kedge has.
     #[default]
     #[serde(other)]
@@ -122,6 +123,11 @@ impl Question {
             };
             want(PrivilegeKind::Conversation, title.into(), why);
         }
+        if let (None, Some(why)) = (&before.costs, &now.costs) {
+            let title =
+                "see when your agents have worked, in which projects, and what that has cost";
+            want(PrivilegeKind::Costs, title.into(), why);
+        }
         (!wants.is_empty()).then(|| Self {
             wants,
             means: means(now, code),
@@ -179,6 +185,9 @@ fn means(needs: &Needs, code: &str) -> Vec<String> {
     );
     if needs.conversation.is_some() {
         known.push("everything that you and your agents write".into());
+    }
+    if needs.costs.is_some() {
+        known.push("what your agents have cost in each project".into());
     }
     let servers: Vec<_> = needs
         .network
@@ -334,6 +343,28 @@ Version 1 (3f9c2a41)";
             "{means}"
         );
         assert!(means.ends_with("Later versions can do the same without asking again."));
+    }
+
+    #[test]
+    fn costs_are_a_privilege() {
+        let costs = Needs {
+            costs: Some("Draws them".into()),
+            ..Needs::default()
+        };
+        let question = Question::new(None, &costs, "").unwrap();
+        assert_eq!(question.wants[0].kind, PrivilegeKind::Costs);
+        let first = "It can't send anything to other computers.";
+        assert_eq!(question.means[0], first);
+        // With somewhere to send them, it's another thing.
+        let more = Needs {
+            network: vec![need("example.org")],
+            ..costs.clone()
+        };
+        let question = Question::new(Some(&costs), &more, "").unwrap();
+        assert_eq!(question.wants.len(), 1);
+        let first = "It could send every file in the folders of your sessions and what your agents \
+                     have cost in each project to `example.org`.";
+        assert_eq!(question.means[0], first);
     }
 
     #[test]

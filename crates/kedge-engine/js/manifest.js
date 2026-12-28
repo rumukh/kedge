@@ -22,7 +22,7 @@ const parametersOf = (parameters) =>
 
 const HOOKS = ["beforePrompt", "beforeCall", "afterCall", "beforeEnd"];
 
-function needsOf({ network, secrets, programs, folders, conversation } = {}) {
+function needsOf({ network, secrets, programs, folders, conversation, costs } = {}) {
   const reasons = (record) => entries(record).map(([name, why]) => ({ name, why }));
   return {
     network: reasons(network),
@@ -30,6 +30,7 @@ function needsOf({ network, secrets, programs, folders, conversation } = {}) {
     programs: reasons(programs),
     folders: entries(folders).map(([path, { access, why }]) => ({ path, access, why })),
     conversation,
+    costs,
   };
 }
 

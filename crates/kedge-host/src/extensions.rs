@@ -20,10 +20,12 @@ use kedge_core::{
     agent::{DoneCall, Matter, Moment, NoteReason, Work},
     id::SessionId,
     message::{Author as By, Part, UserMessage},
+    time::Timestamp,
     tool::{CallCheck, Workplace},
 };
 use kedge_extensions::{
-    Extensions as All, News, PanelKey, Place, Programs, Published, Suggestion, Trouble, called_tool,
+    Cost, Extensions as All, News, PanelKey, Place, Programs, Published, Suggestion, Trouble,
+    called_tool,
 };
 use kedge_link::{
     extensions::{
@@ -43,6 +45,7 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::{
+    costs::Costs,
     host::Host,
     hub::{ConnectionId, Hub, Place as Seat, Reply},
     names::{self, Channel},
@@ -93,6 +96,7 @@ impl Extensions {
             hub,
             host: OnceLock::new(),
             names: Mutex::default(),
+            costs: Costs::default(),
         });
         let all = All::new(kedge_extensions::Parts {
             store,
@@ -153,6 +157,7 @@ struct Outlet {
     host: OnceLock<Weak<Host>>,
     /// The names of sessions with panels that somebody has seen. Their channels have these names.
     names: Mutex<HashMap<SessionId, String>>,
+    costs: Costs,
 }
 
 impl Outlet {
@@ -233,6 +238,12 @@ impl kedge_extensions::Host for Outlet {
         let open = host.sessions.summary(session);
         let summary = open.or_else(|| summary::of_closed(&host.store, session));
         files::path(&summary?.project?.uri)
+    }
+
+    fn costs(&self, since: Timestamp) -> Result<Vec<Cost>, String> {
+        let host = self.host().ok_or("The host is about to end.")?;
+        let costs = self.costs.since(&host.store, since);
+        costs.map_err(|error| format!("Kedge can't find out what agents have cost: {error}"))
     }
 }
 
