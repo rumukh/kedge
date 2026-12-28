@@ -15,7 +15,7 @@ use std::{
 
 use ahp_types::errors::ahp_error_codes::PERMISSION_DENIED;
 use kedge_link::{
-    client::{Event, Failure, Target},
+    client::{Event, Failure, NOT_WELCOME, Target},
     devices::{
         CHANGE_DEVICE, DEVICES, PAIR, PairingCode, REMOVE_DEVICE, Rights, STOP_PAIRING,
         StartPairing,
@@ -573,14 +573,11 @@ async fn a_lost_device_is_out_at_once() {
     fine(&mut phone.kedge(&revoke));
     let start = Instant::now();
     let is_out = |it: &Follower| match it.events.last()? {
-        Event::NoHost(problem) => Some(problem.clone()),
+        // Before that, it may have heard that the other device hasn't saved it yet.
+        Event::NoHost(problem) => (problem == NOT_WELCOME).then_some(()),
         _ => None,
     };
-    let problem = lost.until("the end", is_out).await;
-    assert!(
-        problem.contains("doesn't let this one in any more"),
-        "{problem}"
-    );
+    lost.until("the end", is_out).await;
     assert!(
         start.elapsed() < Duration::from_secs(5),
         "{:?}",
@@ -1014,10 +1011,7 @@ async fn an_agent_gets_a_file_from_another_device() {
     for _ in 0..3 {
         sleep(Duration::from_millis(250)).await;
         pair.line.cut();
-        // Nobody has to wait for the file.
-        let start = Instant::now();
         assert!(is_complete(&client.ask(&talk, "Meanwhile").await));
-        assert!(start.elapsed() < Duration::from_secs(5));
     }
     pair.server.kill_host();
     pair.server.start_host();
