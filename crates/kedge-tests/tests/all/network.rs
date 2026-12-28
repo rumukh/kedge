@@ -459,17 +459,22 @@ fn a_long_talk_opens_over_a_slow_line() {
         let world = World::new(network).await;
         let mut local = world.server.client().await;
         let talk = local.new_session(&world.server).await;
-        let long = "All work and no play. ".repeat(20_000);
-        let answer = local.ask(&talk, &long).await;
+        // The model would only get a part of a longer prompt.
+        let long = "All work and no play. ".repeat(1_000);
+        for _ in 0..20 {
+            assert!(is_complete(&local.ask(&talk, &long).await));
+        }
         let mut client = world.client().await;
         world.network.treat("netem delay 100ms rate 64kbit");
         let start = Instant::now();
-        client.open(&talk, None).await;
+        client.open(&talk, Some(20)).await;
         let took = start.elapsed();
         println!("900 KB with 64 kbit/s: {took:?}");
         assert!(took > Duration::from_secs(95), "that was too easy");
         assert!(took < Duration::from_secs(150), "it had to begin again");
-        assert_eq!(text(&client.chat(&talk).turns[0]), text(&answer));
+        let texts = |it: &Follower| it.chat(&talk).turns.iter().map(text).collect::<Vec<_>>();
+        assert_eq!(texts(&client).len(), 20);
+        assert_eq!(texts(&client), texts(&local));
         let is_lost = |event: &Event| matches!(event, Event::Lost { .. });
         assert!(!client.events.iter().any(is_lost));
     });

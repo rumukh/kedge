@@ -951,7 +951,7 @@ async fn a_slow_device_holds_nobody_up() {
         .set(Weather::Slow(Duration::from_millis(100), 20_000));
     let chatty = Step {
         pieces: 2_000,
-        ..say(&"many words ".repeat(20_000))
+        ..say(&"many words ".repeat(5_000))
     };
     let start = Instant::now();
     let turn = local.ask(&talk, &prompt("Talk", &[chatty])).await;
