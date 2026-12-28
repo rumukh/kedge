@@ -13,7 +13,7 @@ pub fn is_wanted() -> bool {
 
 pub fn assert_hidden() {}
 
-pub fn activate(window: &Window, cx: &App) {
+pub fn activate(window: &Window, cx: &mut App) {
     come_to_front(window, cx);
 }
 
