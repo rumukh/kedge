@@ -321,16 +321,16 @@ end;
 function RunCopyOfKedge(const Arguments: String; var Output: TExecOutput; var Problem: String): Boolean;
 var
   Kedges: TArrayOfString;
-  Copy: String;
+  Kedge: String;
   I: Integer;
 begin
   Result := False;
-  Copy := ExpandConstant('{tmp}\kedge.exe');
+  Kedge := ExpandConstant('{tmp}\kedge.exe');
   Kedges := FindKedges;
   for I := 0 to GetArrayLength(Kedges) - 1 do
   begin
-    if CopyFile(Kedges[I], Copy, False) then
-      Result := RunKedge(Copy, Arguments, Output, Problem)
+    if CopyFile(Kedges[I], Kedge, False) then
+      Result := RunKedge(Kedge, Arguments, Output, Problem)
     else
       Log(Kedges[I] + ' can''t be copied.');
     if Result then

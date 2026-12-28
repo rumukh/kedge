@@ -287,9 +287,8 @@ try {
     Wait-Window $First
     Wait-Settled $First
     Assert-Listed $First
-    $apps = (New-Object -ComObject Shell.Application).NameSpace('shell:AppsFolder').Items()
-    $app = $apps | Where-Object Name -eq 'Kedge'
-    Assert ($null -ne $app -and $app.Path -eq 'Kedge.Desktop') "it's in the Start menu, and Windows knows which window belongs to it"
+    $link = (New-Object -ComObject Shell.Application).NameSpace((Split-Path $shortcut)).ParseName((Split-Path $shortcut -Leaf))
+    Assert ($link.ExtendedProperty('System.AppUserModel.ID') -eq 'Kedge.Desktop') "it's in the Start menu, and Windows knows which window belongs to it"
     foreach ($program in Get-Programs) {
         Assert (-not [Native]::HasRedirectionGuard($program.Id)) "$($program.Name) can follow junctions"
     }
