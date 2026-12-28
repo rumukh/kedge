@@ -144,18 +144,13 @@ impl Frame {
                 apply(&settings, window.appearance(), cx);
             }),
             cx.observe_keystrokes(|this, _, _, _| this.paint_soon()),
-            // What had it isn't there any more, and without it, no key would do anything. Dialogs see
-            // to that themselves.
-            cx.on_focus_lost(window, |this, window, cx| {
-                if !window.has_active_dialog(cx) {
-                    this.focus_pane(window, cx);
-                }
-            }),
+            // What had it isn't there any more.
+            cx.on_focus_lost(window, |this, window, cx| this.find_focus(window, cx)),
             // The kit draws its short notices outside of this. They go away by themselves, so the
             // Tab key shouldn't lead there. None of the window's keys would work from there.
             cx.on_focus_out(&focus, window, |this, _, window, cx| {
-                if !this.focus.contains_focused(window, cx) && !window.has_active_dialog(cx) {
-                    this.focus_pane(window, cx);
+                if !this.focus.contains_focused(window, cx) {
+                    this.find_focus(window, cx);
                 }
             }),
         ];

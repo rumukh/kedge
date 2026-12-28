@@ -604,7 +604,7 @@ fn steps(dice: &mut Dice, most: usize, is_typed: bool) -> Vec<Step> {
 }
 
 impl Driver {
-    fn click_at(&mut self, position: Point<Pixels>, button: MouseButton, count: usize) {
+    pub fn click_at(&mut self, position: Point<Pixels>, button: MouseButton, count: usize) {
         let modifiers = Modifiers::default();
         let is_down = |pressed: Option<MouseButton>| MouseMoveEvent {
             position,
@@ -766,11 +766,26 @@ impl Driver {
         });
     }
 
-    fn has_focus(&mut self) -> bool {
-        self.window(|window, cx| {
-            window.render_frame(cx);
-            window.focused(cx).is_some()
-        })
+    /// Without it, no key does anything. It may be gone for a moment, for example while a dialog
+    /// closes.
+    async fn until_focus(&mut self, what: &str) {
+        let start = Instant::now();
+        loop {
+            // What has it may not be on the screen any more.
+            let has_focus = self.window(|window, cx| {
+                window.render_frame(cx);
+                !window.context_stack().is_empty()
+            });
+            if has_focus {
+                break;
+            }
+            if start.elapsed() > LONGEST_GAP {
+                self.picture("no-focus");
+                panic!("no key does anything after {what}");
+            }
+            self.wait(Duration::from_millis(10)).await;
+            self.stay_until_the_end().await;
+        }
     }
 }
 
@@ -781,22 +796,18 @@ pub async fn walk(app: &mut Driver) {
     let longest = longest_walk();
     let seconds = longest / 8 + dice.number() % (longest * 7 / 8);
     let end = Instant::now() + Duration::from_secs(seconds);
-    let mut last_focus = Instant::now();
     let mut steps = 0;
     while Instant::now() < end {
         let start = Instant::now();
         let what = app.do_something(&mut dice);
         crate::driver::trace(&format!("{what} ({:?})", start.elapsed()));
         app.stay_until_the_end().await;
-        if app.has_focus() {
-            last_focus = Instant::now();
-        }
         let took = start.elapsed();
         assert!(took < LONGEST_STEP, "it took {took:?}: {what}");
-        assert!(
-            last_focus.elapsed() < LONGEST_GAP,
-            "no key does anything since {what}"
-        );
+        // Some people go on at once.
+        if dice.roll(2) == 0 {
+            app.until_focus(&what).await;
+        }
         steps += 1;
         let pause = *dice.pick(&[0, 1, 5, 20, 100]);
         app.wait(Duration::from_millis(pause)).await;

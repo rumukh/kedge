@@ -523,6 +523,10 @@ impl Render for Frame {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // This is asked for every picture, also if only a small part of it is new.
         rest::wake();
+        let focused = window.focused(cx);
+        cx.defer_in(window, |this, window, cx| {
+            this.look_after_focus(focused, window, cx)
+        });
         self.tell_title(window, cx);
         let (here, now) = (self.hosts.read(cx).here(), Instant::now());
         let not_saved = self.not_saved.clone().map(Notice::NotSaved);

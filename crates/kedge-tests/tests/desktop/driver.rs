@@ -16,7 +16,7 @@ use ahp_types::state::{ChatState, ToolCallState, TurnState};
 use gpui_kit::px;
 use gpui_kit::{
     AnyWindowHandle, App, AsyncApp, ElementId, Entity, ExternalPaths, FileDropEvent,
-    Focusable as _, Pixels, PlatformInput, Point, Window,
+    Focusable as _, Keystroke, Pixels, PlatformInput, Point, Window,
     component::WindowExt as _,
     test::{TestEventExt as _, TestQueryExt as _, TestWindowExt as _},
 };
@@ -486,6 +486,17 @@ impl Driver {
         for letter in text.chars() {
             self.write(&letter.to_string());
         }
+    }
+
+    /// The same, but the test doesn't paint anything before it. The app has to see to that itself.
+    pub fn type_at_once(&mut self, text: &str) {
+        self.window(|window, cx| {
+            let os = cx.platform_info().os;
+            for letter in text.chars() {
+                let key = Keystroke::parse_with_os(&letter.to_string(), os);
+                window.dispatch_keystroke(key.unwrap(), cx);
+            }
+        });
     }
 
     /// Sends a prompt that nobody has written. Writing a long script would take minutes.
