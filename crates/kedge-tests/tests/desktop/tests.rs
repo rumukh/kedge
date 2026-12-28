@@ -476,7 +476,7 @@ async fn waiting(app: &mut Driver) {
     // The last one goes up, and the one below it is changed. The draft stays.
     app.write("A draft");
     app.press("alt-up");
-    app.press("alt-up");
+    app.press_exactly("alt-up");
     app.until_pane("new order", is(&["One", "Three", "Two"]))
         .await;
     app.press("down");
@@ -1038,7 +1038,10 @@ async fn change_without_a_host(app: &mut Driver) {
     app.press("alt-up");
     app.press("enter");
     app.until_pane("prompt in the editor", is_changing).await;
-    app.press("ctrl-home");
+    app.press_exactly(match cfg!(target_os = "macos") {
+        true => "cmd-up",
+        false => "ctrl-home",
+    });
     app.press("end");
     app.write("!");
     app.press("enter");

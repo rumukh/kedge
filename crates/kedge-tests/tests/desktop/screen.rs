@@ -59,7 +59,7 @@ pub fn on_screen() {
         panic!("nothing can be measured, because {problem}");
     }
     println!("the window comes now and stays for about {seconds} seconds");
-    Part::start(&rig, "on_screen").finish();
+    Part::start(&rig, "on_screen").finish_within(Duration::from_secs(3_600));
 }
 
 /// Says which picture this is.

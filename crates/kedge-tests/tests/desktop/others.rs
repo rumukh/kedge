@@ -3,7 +3,8 @@
 
 use std::{path::Path, process::Command};
 
-use gpui_kit::Window;
+use gpui_kit::{App, Window};
+use kedge_desktop::view::come_to_front;
 
 /// Whether the tests may run.
 pub fn is_wanted() -> bool {
@@ -12,8 +13,8 @@ pub fn is_wanted() -> bool {
 
 pub fn assert_hidden() {}
 
-pub fn activate(window: &Window) {
-    window.activate_window();
+pub fn activate(window: &Window, cx: &App) {
+    come_to_front(window, cx);
 }
 
 /// The whole screen, because GPUI can't draw into a picture here. Linux needs ImageMagick for it.

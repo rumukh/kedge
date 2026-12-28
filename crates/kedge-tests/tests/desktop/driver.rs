@@ -39,6 +39,9 @@ pub const PART: &str = "KEDGE_TEST_PART";
 /// Nothing takes this long, unless something is broken or the computer is very busy.
 const PATIENCE: Duration = Duration::from_secs(60);
 
+/// The same for a whole part.
+const LONGEST_PART: Duration = Duration::from_secs(300);
+
 pub type Test = (&'static str, fn());
 
 /// Runs all tests with one of the words in their names that it was started with, one after the
@@ -91,8 +94,20 @@ impl Part {
     }
 
     /// Waits for its end.
-    pub fn finish(mut self) {
-        let end = self.0.wait().unwrap();
+    pub fn finish(self) {
+        self.finish_within(LONGEST_PART);
+    }
+
+    pub fn finish_within(mut self, longest: Duration) {
+        let start = Instant::now();
+        let end = loop {
+            if let Some(end) = self.0.try_wait().unwrap() {
+                break end;
+            }
+            let has_time = start.elapsed() < longest;
+            assert!(has_time, "a part of the test doesn't come to its end");
+            std::thread::sleep(Duration::from_millis(10));
+        };
         assert!(end.success(), "a part of the test has failed: {end}");
     }
 
@@ -112,7 +127,10 @@ impl Drop for Part {
 /// Runs the app in this process while somebody does something with it.
 pub fn play(part: impl AsyncFnOnce(&mut Driver) + 'static) {
     desktop::assert_hidden();
+    #[cfg(windows)]
     play_with(|window, _| desktop::activate(window), part);
+    #[cfg(not(windows))]
+    play_with(|window, cx| desktop::activate(window, cx), part);
 }
 
 /// The same where everybody can see it. The window takes the focus.
@@ -320,10 +338,15 @@ impl Driver {
         }
     }
 
+    /// Presses the keys of a command.
     pub fn press(&mut self, keys: &str) {
+        self.press_exactly(&on_this_system(keys));
+    }
+
+    /// Presses keys that are the same on all systems.
+    pub fn press_exactly(&mut self, keys: &str) {
         trace(&format!("presses {keys}"));
-        let keys = on_this_system(keys);
-        self.window(|window, cx| window.press(&keys, cx));
+        self.window(|window, cx| window.press(keys, cx));
     }
 
     /// All at once, as if it came from an input method.
@@ -354,7 +377,10 @@ impl Driver {
     pub async fn answer(&mut self, is_allowed: bool) {
         let question = self.look(question);
         assert!(question.is_some(), "the agent doesn't ask anything");
+        let start = Instant::now();
         loop {
+            let has_time = start.elapsed() < self.patience;
+            assert!(has_time, "the agent doesn't get the answer");
             // The keys don't count at once, so that nobody presses them by mistake. And if one of
             // them comes again too soon, it could have been held down.
             self.wait(Duration::from_millis(1_300)).await;

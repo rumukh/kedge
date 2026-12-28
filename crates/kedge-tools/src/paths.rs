@@ -24,9 +24,15 @@ pub fn real(path: &Path) -> io::Result<PathBuf> {
 
 /// Where a path leads if links are followed, even if the last parts of it don't exist yet.
 pub fn target(path: &Path) -> io::Result<PathBuf> {
+    find_target(path, &real)
+}
+
+fn find_target(path: &Path, real: &dyn Fn(&Path) -> io::Result<PathBuf>) -> io::Result<PathBuf> {
     // The parts that don't exist, starting with the last one.
     let mut missing = Vec::new();
     let mut start = path;
+    // How often to look again at something that has just been created.
+    let mut looks = 3;
     let mut target = loop {
         let problem = match real(start) {
             Ok(real) => break real,
@@ -35,16 +41,25 @@ pub fn target(path: &Path) -> io::Result<PathBuf> {
         let mut parts = start.components();
         let last = parts.next_back();
         let parent = parts.as_path();
-        let is_link =
-            matches!(last, Some(Component::Normal(_))) && fs::symlink_metadata(start).is_ok();
         // Nothing is above a drive, and there may be no such drive.
         let is_top = matches!(last, Some(Component::RootDir | Component::Prefix(_)) | None);
         // macOS refuses long names without having looked.
         let is_missing =
             [io::ErrorKind::NotFound, io::ErrorKind::InvalidFilename].contains(&problem.kind());
-        // A link to something that doesn't exist leads nowhere.
-        if !is_missing || is_top || parent.as_os_str().is_empty() || is_link {
+        if !is_missing || is_top || parent.as_os_str().is_empty() {
             return Err(problem);
+        }
+        if let Some(Component::Normal(_)) = last
+            && let Ok(found) = fs::symlink_metadata(start)
+        {
+            // A link to something that doesn't exist leads nowhere. Everything else has only been
+            // there for a moment: another call may be writing into the same new folder. But this
+            // can't go on forever, because some drives never tell the real name of a file.
+            if found.is_symlink() || looks == 0 {
+                return Err(problem);
+            }
+            looks -= 1;
+            continue;
         }
         missing.extend(last);
         start = parent;
@@ -312,6 +327,43 @@ mod tests {
         // However many parts there are.
         let deep = root.join("a/".repeat(5_000));
         assert!(target(&deep).is_ok_and(|target| target.starts_with(root.join("a"))));
+    }
+
+    #[test]
+    fn a_folder_can_appear_at_any_moment() {
+        let folder = tempfile::tempdir().unwrap();
+        let root = real(folder.path()).unwrap();
+        let new = root.join("new");
+        let file = new.join("a").join("b");
+        // Another call creates it, just after this one has seen that it's missing.
+        let find = |path: &Path| {
+            let found = real(path);
+            if path == new && found.is_err() {
+                fs::create_dir(&new).unwrap();
+            }
+            found
+        };
+        assert_eq!(find_target(&file, &find).unwrap(), file);
+
+        // It's there, but nobody can say where. That must come to an end.
+        let find = |path: &Path| match path == new {
+            true => Err(io::ErrorKind::NotFound.into()),
+            false => real(path),
+        };
+        assert!(find_target(&file, &find).is_err());
+    }
+
+    #[test]
+    fn a_link_can_lead_nowhere() {
+        let folder = tempfile::tempdir().unwrap();
+        let root = real(folder.path()).unwrap();
+        let gone = root.join("gone");
+        fs::create_dir(&gone).unwrap();
+        crate::testing::link_folder(&gone, &root.join("link"));
+        fs::remove_dir(&gone).unwrap();
+        for path in ["link", "link/new"] {
+            assert!(target(&root.join(path)).is_err(), "{path}");
+        }
     }
 
     #[test]

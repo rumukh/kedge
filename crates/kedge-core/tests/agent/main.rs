@@ -1032,7 +1032,8 @@ fn a_request_that_the_server_finds_too_long_gets_shorter() {
     };
     assert!(matches!(end, TurnEnd::Failed(failure) if failure.kind == FailureKind::InputTooLong));
     assert_eq!(sizes.len(), 5);
-    assert!(sizes.is_sorted_by(|a, b| a > b), "{sizes:?}");
+    // Half of it each time, and a few words about what's missing.
+    assert!(sizes.is_sorted_by(|a, b| a * 6 / 10 >= *b), "{sizes:?}");
 }
 
 #[test]
