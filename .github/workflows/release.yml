@@ -246,6 +246,9 @@ jobs:
       - name: Leave out what nobody has
         shell: bash
         run: "[ ! -f both/before/none.txt ] || rm -r both/before"
+      - name: Change it while the window is on another virtual desktop
+        shell: pwsh
+        run: installer\test-desktops.ps1 -Folder both -Results C:\Test\results
       - name: Install, change, go back and remove it
         shell: pwsh
         env:
@@ -292,6 +295,8 @@ jobs:
           FIRST: ${{ needs.number.outputs.number }}
           NEXT: ${{ needs.number.outputs.next }}
         run: |
+          # These are for all users, but they only fit for the one that runs the jobs.
+          sudo sed -i '/^XDG_/d' /etc/environment
           sudo useradd --create-home --shell /bin/bash somebody
           sudo loginctl enable-linger somebody
           sudo cp -r both installer/test.sh /srv && sudo chmod -R a+rX /srv
@@ -304,11 +309,11 @@ jobs:
         run: |
           try() {
             docker run --rm --volume /srv:/srv:ro "$1" sh -c "
-              ($2) > /dev/null 2>&1
+              ($2) > /tmp/setup.txt 2>&1 || { tail -n 20 /tmp/setup.txt; exit 1; }
               useradd --create-home --shell /bin/bash somebody
               su - somebody -c 'CI=true bash /srv/test.sh /srv/both $FIRST $NEXT'"
           }
-          try debian:11 'apt-get update && apt-get install -y python3 procps'
+          try debian:12 'apt-get update && apt-get install -y python3 procps ca-certificates'
           try almalinux:8 'dnf install -y python3 procps-ng util-linux'
           try fedora:latest 'dnf install -y python3 procps-ng util-linux'
 

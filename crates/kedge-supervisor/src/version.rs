@@ -69,6 +69,8 @@ pub mod program {
     pub const ENGINE: &str = "kedge-engine";
     pub const BUILDER: &str = "kedge-builder";
 
+    pub const ALL: [&str; 6] = [CLI, DESKTOP, HOST, SUPERVISOR, ENGINE, BUILDER];
+
     /// No version can do without these. A server has no window, for example.
     pub const NEEDED: [&str; 3] = [CLI, HOST, SUPERVISOR];
 
@@ -187,8 +189,12 @@ impl Versions {
     /// Everything that Kedge itself has put into this folder. Somebody else may use it, too.
     pub fn own_files(&self) -> Vec<PathBuf> {
         let is_ours = |name: &String| {
+            let folder = self.folder.join(name);
+            // A part of it may be missing.
             let is_unfinished = name.ends_with(NEW) || name.ends_with(OLD);
-            is_unfinished || self.folder.join(name).join(MANIFEST).is_file()
+            let mut programs = program::ALL.iter();
+            folder.join(MANIFEST).is_file()
+                || is_unfinished && programs.any(|it| program::path(&folder, it).is_file())
         };
         let folders = self.names().into_iter().filter(is_ours);
         let files = [

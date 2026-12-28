@@ -180,7 +180,7 @@ public static class Native {
     [DllImport("kernel32")] static extern IntPtr OpenProcess(uint access, bool inherit, int process);
     [DllImport("kernel32")] static extern bool CloseHandle(IntPtr handle);
     [DllImport("kernel32")] static extern bool GetProcessMitigationPolicy(IntPtr process, int policy, out uint flags, IntPtr size);
-    [DllImport("user32")] static extern void keybd_event(byte key, byte scan, uint flags, UIntPtr extra);
+
     [DllImport("user32")] static extern bool EnumWindows(Look look, IntPtr extra);
     [DllImport("user32")] static extern bool EnumChildWindows(IntPtr window, Look look, IntPtr extra);
     [DllImport("user32", CharSet = CharSet.Unicode)] static extern int GetWindowText(IntPtr window, StringBuilder text, int length);
@@ -233,26 +233,6 @@ public static class Native {
         } finally { CloseHandle(handle); }
     }
 
-    public static void Press(params byte[] keys) {
-        foreach (byte key in keys) keybd_event(key, 0, 0, UIntPtr.Zero);
-        Array.Reverse(keys);
-        foreach (byte key in keys) keybd_event(key, 0, 2, UIntPtr.Zero);
-    }
-}
-
-[ComImport, Guid("a5cd92ff-29be-454c-8d04-d82879fb3f1b"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-interface IVirtualDesktopManager {
-    [PreserveSig] int IsWindowOnCurrentVirtualDesktop(IntPtr window, out bool isThere);
-    [PreserveSig] int GetWindowDesktopId(IntPtr window, out Guid desktop);
-}
-
-public static class Desktops {
-    public static bool? IsHere(IntPtr window) {
-        var type = Type.GetTypeFromCLSID(new Guid("aa509086-5ca9-4c25-8f95-589d3c07b48a"));
-        var manager = (IVirtualDesktopManager) Activator.CreateInstance(type);
-        bool isHere;
-        return manager.IsWindowOnCurrentVirtualDesktop(window, out isHere) == 0 ? isHere : (bool?) null;
-    }
 }
 "@
 
@@ -341,24 +321,12 @@ try {
     Wait-Settled $Next
     Assert-Listed $Next
 
-    Say '== The window is on another virtual desktop'
-    [Native]::Press(0x5B, 0x11, 0x44) # Win+Ctrl+D
-    Start-Sleep 2
-    $window = { (Get-Programs | Where-Object { $_.Name -eq 'kedge-desktop' -and $_.MainWindowHandle -ne 0 }).MainWindowHandle }
-    if ([Desktops]::IsHere((& $window)) -eq $false) {
-        Invoke-Kedge @('versions', 'back') | Write-Host
-        Wait-Window $First
-        Assert ([Desktops]::IsHere((& $window)) -eq $false) 'the next one is there, too'
-        Wait-Settled $First
-    } else {
-        Say '- this computer has only one'
-    }
 
     Say '== It goes, and what the user has done stays'
     $code = Invoke-Setup "$setupFolder\unins000.exe" -then {
         Push-Button 'Kedge Uninstall' 'Yes'
-        Wait-Until 'it asks about the sessions' { [Native]::Says('Kedge Uninstall', 'Your sessions') }
-        Push-Button 'Kedge Uninstall' 'No'
+        Wait-Until 'it asks about the sessions' { [Native]::Says('Uninstall', 'Your sessions') }
+        Push-Button 'Uninstall' 'No'
         Push-Button 'Kedge Uninstall' 'OK' 120
     }
     Assert ($code -eq 0) "it's removed"
@@ -377,7 +345,11 @@ try {
     Remove-Item "$bin\kedge.exe"
     Assert ((Invoke-Setup "$setupFolder\unins000.exe" @('/WITHDATA')) -eq 0) "it's removed"
     Wait-Until 'the uninstaller is gone' { -not (Test-Path $setupFolder) }
-    $after = Get-Traces
+    # Kedge asks the GitHub CLI for a sign-in, and that makes its own folder. The other one belongs to
+    # Windows, for the programs of this user.
+    $others = "$env:LOCALAPPDATA\GitHub CLI", "$env:LOCALAPPDATA\Programs"
+    $after = Get-Traces | Where-Object { $_ -notin $others }
+    $before = $before | Where-Object { $_ -notin $others }
     $traces = @(Compare-Object $before $after | ForEach-Object { "$($_.SideIndicator) $($_.InputObject)" })
     $traces | ForEach-Object { Say "trace: $_" }
     Assert ($traces.Count -eq 0) 'nothing of it is left'

@@ -11,8 +11,7 @@
 # `before`, that's the last one that people have, and this starts with it.
 set -euo pipefail
 [ -n "${CI:-}" ] || { echo "This installs and removes Kedge for real. Only CI should do that."; exit 1; }
-# The computers of GitHub set these for all users, but they only fit for one.
-unset XDG_CONFIG_HOME XDG_DATA_HOME
+
 folder=$(realpath "$1") first=$2 next=$3 service=${4:-}
 data=$HOME/.local/share/kedge
 export PATH=$HOME/.local/bin:$PATH
@@ -30,6 +29,11 @@ until_it() {
 runs() { kedge versions | grep -Eq "^\* $1( |\$)" && ! kedge versions | grep -q probation; }
 says() { grep -q "$1" <<< "$("${@:2}" 2>&1)"; }
 fails() { ! "$@"; }
+has_group() {
+    local host
+    host=$(kedge status --json | sed -n 's/^ *"process": \([0-9]*\).*/\1/p' | head -n 1)
+    grep -q '/kedge-.*\.scope' "/proc/$host/cgroup"
+}
 # Nobody is signed in here, so there's no model that could answer. But most people come with sessions
 # of Copilot. This one is made up.
 session=0a1b2c3d-0000-4000-8000-000000000001
@@ -82,13 +86,16 @@ if [ -n "$service" ]; then
 fi
 
 say "== The next one"
-python3 -m http.server 8123 --bind 127.0.0.1 --directory "$folder/next" > /dev/null 2>&1 &
+cd "$folder/next"
+python3 -m http.server 8123 --bind 127.0.0.1 > /dev/null 2>&1 &
 server=$!
+cd
 export KEDGE_RELEASES=http://127.0.0.1:8123
 until_it "it finds the next one" says "Kedge $next is there" kedge update --check
 kedge update
 kill $server
 until_it "$next runs" runs "$next"
+[ -z "$service" ] || is "its host has a control group of its own" has_group
 is "it isn't replaced by an earlier one" fails "$(unpacked first)"/kedge install
 rm -r ~/download
 kedge versions back

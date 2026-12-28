@@ -7,9 +7,10 @@
 use std::{
     env,
     ffi::OsString,
-    fs, io,
+    fs,
+    io::{self, Read},
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, Stdio},
     thread,
     time::{Duration, Instant},
 };
@@ -22,6 +23,9 @@ use crate::state::Process;
 
 /// How long processes may take to end that can't do anything against it.
 const LONGEST_END: Duration = Duration::from_secs(10);
+
+/// How long systemd may take to make a control group. Usually it's some milliseconds.
+const LONGEST_TRY: Duration = Duration::from_secs(10);
 
 pub fn identify(number: u32) -> io::Result<Process> {
     let started = started(number)?;
@@ -193,6 +197,42 @@ impl Groups {
         command.args(scopes.has_policy.then_some("--property=OOMPolicy=continue"));
         command.arg("--").arg(program);
         command
+    }
+
+    /// Whether systemd makes a group at the moment. The user's shell may say something wrong about
+    /// where it is, for example, or it's too busy. The error is for the log. Blocks.
+    pub fn try_out(&self, prepare: impl Fn(&mut Command)) -> Result<(), String> {
+        if self.0.is_none() {
+            return Ok(());
+        }
+        let mut command = self.command(Path::new("true"), Uuid::new_v4());
+        prepare(&mut command);
+        command.stdout(Stdio::null()).stderr(Stdio::piped());
+        let mut child = command.spawn().map_err(|error| error.to_string())?;
+        let start = Instant::now();
+        let status = loop {
+            match child.try_wait().map_err(|error| error.to_string())? {
+                Some(status) => break status,
+                None if start.elapsed() > LONGEST_TRY => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err("systemd doesn't answer.".into());
+                }
+                None => thread::sleep(Duration::from_millis(2)),
+            }
+        };
+        if status.success() {
+            return Ok(());
+        }
+        let mut words = String::new();
+        let _ = child
+            .stderr
+            .take()
+            .map(|mut it| it.read_to_string(&mut words));
+        Err(format!(
+            "systemd-run has ended with {status}: {}",
+            words.trim()
+        ))
     }
 
     /// What [`Self::command`] needs in its environment, besides what the host gets.

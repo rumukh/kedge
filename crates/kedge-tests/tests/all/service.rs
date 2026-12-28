@@ -438,9 +438,17 @@ async fn a_service_with_a_real_systemd() {
     client.settles("second").await;
     check(&client, "second");
 
-    // It also starts again, with the version that counts.
+    // It also starts again, with the version that counts. Here, everything of this user looks for
+    // systemd in the wrong place. Then the host has no group of its own, but it works.
+    systemctl(&["set-environment", "XDG_RUNTIME_DIR=/nowhere"]);
     systemctl(&["restart", "kedge-host.service"]);
     let turn = client.ask(&talk, "Are you there?").await;
+    assert!(is_complete(&turn));
+    client.settles("second").await;
+    assert!(group_of(process(&client)).starts_with(&whole));
+    systemctl(&["unset-environment", "XDG_RUNTIME_DIR"]);
+    systemctl(&["restart", "kedge-host.service"]);
+    let turn = client.ask(&talk, "And now?").await;
     assert!(is_complete(&turn));
     client.settles("second").await;
     let scope = check(&client, "second");

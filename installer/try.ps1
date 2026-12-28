@@ -13,7 +13,7 @@ param(
 $ErrorActionPreference = 'Stop'
 if (-not $env:CI) { throw 'This makes a new user on this computer. Only CI should do that.' }
 
-New-Item -ItemType Directory $Place, "$Place\results" | Out-Null
+New-Item -ItemType Directory "$Place\results" -Force | Out-Null
 Move-Item $Folder "$Place\both"
 Copy-Item "$PSScriptRoot\test.ps1" $Place
 icacls $Place /grant 'Users:(OI)(CI)M' /T /Q
