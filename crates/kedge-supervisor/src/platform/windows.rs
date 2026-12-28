@@ -4,7 +4,7 @@
 
 use std::{
     ffi::{OsStr, OsString},
-    io,
+    fs, io,
     mem::zeroed,
     os::windows::{
         ffi::{OsStrExt, OsStringExt},
@@ -18,10 +18,7 @@ use std::{
 use uuid::Uuid;
 use windows_sys::{
     Win32::{
-        Foundation::{
-            ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, FILETIME, HWND, INVALID_HANDLE_VALUE, LPARAM,
-            WAIT_TIMEOUT,
-        },
+        Foundation::{ERROR_SUCCESS, FILETIME, HWND, INVALID_HANDLE_VALUE, LPARAM, WAIT_TIMEOUT},
         Storage::FileSystem::GetDiskFreeSpaceExW,
         System::{
             Console::SetConsoleCtrlHandler,
@@ -41,8 +38,8 @@ use windows_sys::{
                 JobObjectExtendedLimitInformation, SetInformationJobObject,
             },
             Registry::{
-                HKEY_CURRENT_USER, KEY_SET_VALUE, REG_SZ, RegCloseKey, RegOpenKeyExW,
-                RegSetValueExW,
+                HKEY_CURRENT_USER, KEY_SET_VALUE, REG_SZ, RRF_RT_REG_SZ, RegCloseKey, RegGetValueW,
+                RegOpenKeyExW, RegSetValueExW,
             },
             Threading::{
                 GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -234,7 +231,7 @@ pub fn no_error_dialogs() {
     unsafe { SetErrorMode(mode) };
 }
 
-pub fn set_listed_version(number: &str) -> io::Result<()> {
+pub fn set_listed_version(kedge: &Path, number: &str) -> io::Result<()> {
     // Inno Setup names it after the ID in `installer/kedge.iss`.
     const ENTRY: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Kedge_is1";
     let wide = |text: &str| -> Vec<u16> { text.encode_utf16().chain([0]).collect() };
@@ -243,6 +240,34 @@ pub fn set_listed_version(number: &str) -> io::Result<()> {
         error => Err(io::Error::from_raw_os_error(error as i32)),
     };
     let (entry, name, number) = (wide(ENTRY), wide("DisplayVersion"), wide(number));
+
+    // There can be another Kedge on this computer, and the entry only belongs to one.
+    let icon_name = wide("DisplayIcon");
+    let mut icon = vec![0_u16; 32 * 1024];
+    let mut size = size_of_val(&icon[..]) as u32;
+    // SAFETY: Both names end in a zero, and the place to write to is as large as it says. Whatever
+    // is written there ends in a zero, too.
+    let found = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            entry.as_ptr(),
+            icon_name.as_ptr(),
+            RRF_RT_REG_SZ,
+            null_mut(),
+            icon.as_mut_ptr().cast(),
+            &mut size,
+        )
+    };
+    let length = icon.iter().position(|unit| *unit == 0).unwrap_or(0);
+    let icon = fs::canonicalize(OsString::from_wide(&icon[..length]));
+    let is_ours = icon.is_ok_and(|icon| {
+        let kedge = fs::canonicalize(kedge);
+        kedge.is_ok_and(|kedge| icon.starts_with(kedge))
+    });
+    if found != ERROR_SUCCESS || !is_ours {
+        return Ok(());
+    }
+
     let mut key = null_mut();
     // SAFETY: The name ends in a zero, and the place to write to is valid.
     let opened = unsafe {
@@ -254,9 +279,6 @@ pub fn set_listed_version(number: &str) -> io::Result<()> {
             &mut key,
         )
     };
-    if opened == ERROR_FILE_NOT_FOUND {
-        return Ok(());
-    }
     done(opened)?;
     // SAFETY: The key is open. Both texts end in a zero, and the size is that of the number.
     let set = unsafe {

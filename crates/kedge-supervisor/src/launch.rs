@@ -8,7 +8,10 @@
 //! So a broken one never keeps the user from Kedge.
 
 use std::{
-    env, fs, io,
+    collections::HashSet,
+    env,
+    fs::{self, File},
+    io,
     path::{Path, PathBuf},
     process::{Command, ExitCode, Stdio},
     thread::sleep,
@@ -34,7 +37,10 @@ pub const CHECK: &str = "--version";
 const TRIAL: &str = "new";
 
 /// Where the number of starts is that haven't led to a supervisor that works.
-const STARTS: &str = "starts";
+pub(crate) const STARTS: &str = "starts";
+
+/// Locked by whoever changes the launchers.
+pub(crate) const LOCK: &str = "launchers.lock";
 
 /// So often, the best supervisor is tried before the next one gets its turn.
 const TRIES: usize = 2;
@@ -197,17 +203,31 @@ fn fail(problem: &str) -> ExitCode {
     ExitCode::FAILURE
 }
 
-/// Puts the launchers of this version into their place, if they're different and work. One that's
-/// just running stays until the next time. Blocks.
-pub fn update(kedge: &Path, versions: &Versions, version: &Version) {
-    for (name, hash) in launchers(versions, version) {
+/// Puts the launchers of this version into their place, if they're different and work. Fails if one
+/// of them can't have its place, for example because it's just running. Then it stays as it is. The
+/// error is for the user. Blocks.
+pub fn update(kedge: &Path, versions: &Versions, version: &Version) -> Result<(), String> {
+    let launchers = launchers(versions, version);
+    if launchers.is_empty() {
+        return Ok(());
+    }
+    // One supervisor follows another one, and `kedge install` does this as well.
+    let lock = File::create(kedge.join(version::FOLDER).join(LOCK));
+    let locked = lock.and_then(|lock| lock.lock().map(|()| lock));
+    let _lock = locked.map_err(|error| format!("Can't write to {}: {error}.", kedge.display()))?;
+    let mut problems = Vec::new();
+    for (name, hash) in launchers {
         let from = versions.folder(version).join(LAUNCHERS).join(&name);
         let to = kedge.join(LAUNCHERS).join(&name);
         match put(&from, &to, &hash) {
             Ok(true) => tracing::info!("the launcher {name} is new"),
             Ok(false) => {}
-            Err(error) => tracing::info!(%error, "the launcher {name} stays as it is for now"),
+            Err(error) => problems.push(format!("{}: {error}.", to.display())),
         }
+    }
+    match problems.is_empty() {
+        true => Ok(()),
+        false => Err(problems.join(" ")),
     }
 }
 
@@ -215,6 +235,23 @@ pub fn update(kedge: &Path, versions: &Versions, version: &Version) {
 pub fn are_there(kedge: &Path, versions: &Versions, version: &Version) -> bool {
     let mut launchers = launchers(versions, version).into_iter();
     launchers.all(|(name, _)| kedge.join(LAUNCHERS).join(name).is_file())
+}
+
+/// All launchers that Kedge has ever put into its folder. Somebody else may have programs in `bin`,
+/// too. Blocks.
+pub fn own_files(kedge: &Path, versions: &Versions) -> Vec<PathBuf> {
+    let usual = [program::CLI, program::DESKTOP, program::SUPERVISOR];
+    let mut names = HashSet::from(usual.map(program::file_name));
+    for version in versions.all() {
+        let launchers = launchers(versions, &Version::named(version.name));
+        names.extend(launchers.into_iter().map(|(name, _)| name));
+    }
+    let bin = kedge.join(LAUNCHERS);
+    let mut files = Vec::new();
+    for place in [bin.join(TRIAL), bin] {
+        files.extend(names.iter().map(|name| place.join(name)));
+    }
+    files
 }
 
 /// Their names and what's in them.

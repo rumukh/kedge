@@ -30,6 +30,7 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     files::{remove_folder, replace, retry, sync_folder, with_suffix},
+    launch,
     platform::free_space,
     state::{State, Version, now},
 };
@@ -181,6 +182,24 @@ impl Versions {
         let mut versions: Vec<_> = versions.collect();
         versions.sort_by_key(|version| std::cmp::Reverse(version.added));
         versions
+    }
+
+    /// Everything that Kedge itself has put into this folder. Somebody else may use it, too.
+    pub fn own_files(&self) -> Vec<PathBuf> {
+        let is_ours = |name: &String| {
+            let is_unfinished = name.ends_with(NEW) || name.ends_with(OLD);
+            is_unfinished || self.folder.join(name).join(MANIFEST).is_file()
+        };
+        let folders = self.names().into_iter().filter(is_ours);
+        let files = [
+            "state",
+            "state.new",
+            "state.damaged",
+            launch::STARTS,
+            launch::LOCK,
+        ];
+        let names = folders.chain(files.map(Into::into));
+        names.map(|name| self.folder.join(name)).collect()
     }
 
     fn names(&self) -> Vec<String> {

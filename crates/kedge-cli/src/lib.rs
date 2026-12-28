@@ -51,7 +51,10 @@ pub fn main() -> ExitCode {
     let code = match result {
         Ok(code) => ExitCode::from(code),
         Err(problem) => {
-            screen::note(&format!("kedge: {problem}"));
+            // Without one, somebody else has said it already.
+            if !problem.is_empty() {
+                screen::note(&format!("kedge: {problem}"));
+            }
             ExitCode::FAILURE
         }
     };

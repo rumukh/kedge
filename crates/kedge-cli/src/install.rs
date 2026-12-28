@@ -9,7 +9,7 @@ use std::path::Path;
 use kedge_link::{place::Place, versions::RunningVersion};
 use kedge_supervisor::{
     run::own_folder,
-    state::Version,
+    state::{self, Version},
     version::{Manifest, Versions, unpacked},
 };
 use semver::Version as Number;
@@ -30,6 +30,8 @@ pub async fn run(wish: Install, json: bool) -> Result<()> {
         only_for_users()?;
     }
     let place = Place::from_env().map_err(|error| error.to_string())?;
+    // Before anything changes. Nothing would start afterwards.
+    place.check()?;
     let versions = Versions::of(&place.folder);
     let own = own_folder().map_err(|error| error.to_string())?;
     if versions.at(&own).folder.is_none() {
@@ -40,14 +42,22 @@ pub async fn run(wish: Install, json: bool) -> Result<()> {
     let read = spawn_blocking(move || unpacked(&own)).await;
     let (manifest, sources) = read.map_err(|error| error.to_string())??;
     let number = manifest.number.clone();
-    let compare = |other: &RunningVersion| {
-        let about = versions.manifest(&Version::named(&*other.name));
+    let compare = |other: &str| {
+        let about = versions.manifest(&Version::named(other));
         allow(&number, &about.unwrap_or_default())
     };
 
     let running = running(&place, &versions).await?;
-    if let (Running::Host(running), false) = (&running, wish.anyway)
-        && let Err(reason) = compare(running)
+    let current = match &running {
+        Running::Host(running) => Some(running.name.clone()),
+        // It doesn't start any more, but it's still what the user wants to have.
+        Running::Nothing => {
+            let state = state::read(&versions.state()).ok().flatten();
+            state.and_then(|state| state.current).map(|it| it.name)
+        }
+    };
+    if let (Some(current), false) = (current, wish.anyway)
+        && let Err(reason) = compare(&current)
     {
         if json {
             // The installer for Windows asks the user then.
@@ -62,18 +72,18 @@ pub async fn run(wish: Install, json: bool) -> Result<()> {
         is_compared: !wish.anyway,
         json,
     };
-    let compare = async |other: &RunningVersion| compare(other);
+    let compare = async |other: &RunningVersion| compare(&other.name);
     bring_in(place.clone(), running, &version, how, compare).await?;
-    // Whatever else is on this computer has nothing to do with another folder.
+    #[cfg(unix)]
+    // Another folder is for a test, or for somebody who knows what they're doing.
     if place.is_usual() {
-        #[cfg(unix)]
         link_into_path(&place);
-        #[cfg(windows)]
-        if let Err(error) = kedge_supervisor::platform::set_listed_version(&number) {
-            crate::screen::note(&format!(
-                "! The list of apps in the settings of Windows still has the last version: {error}."
-            ));
-        }
+    }
+    #[cfg(windows)]
+    if let Err(error) = kedge_supervisor::platform::set_listed_version(&place.folder, &number) {
+        crate::screen::note(&format!(
+            "! The list of apps in the settings of Windows still has the last version: {error}."
+        ));
     }
     Ok(())
 }

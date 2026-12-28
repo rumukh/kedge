@@ -72,7 +72,7 @@ pub async fn run(wish: Update, json: bool) -> Result<()> {
     let source = Source::new()?;
     let release = source.latest().await?;
     let number = &release.number;
-    let current = current(place).await?;
+    let current = current(place.clone()).await?;
     let has_it = |current: &Manifest| current.is_release && !is_later(number, &current.number);
     let is_new = !current.as_ref().is_some_and(has_it);
     if wish.check {
@@ -108,6 +108,7 @@ pub async fn run(wish: Update, json: bool) -> Result<()> {
         allow(number, &current.unwrap_or_default())
             .map_err(|reason| format!("{reason} `--anyway` installs it all the same."))?;
     }
+    place.check()?;
 
     let system = format!("{}-{}", env::consts::OS, env::consts::ARCH);
     let archive = release.archives.get(&system);
@@ -122,7 +123,9 @@ pub async fn run(wish: Update, json: bool) -> Result<()> {
     let unpacked = source.get(number, archive, folder.path()).await?;
 
     let mut install = Command::new(program::path(&unpacked, program::CLI));
-    install.arg("install");
+    // It isn't in Kedge's folder, so it doesn't know which one that is.
+    install.env("KEDGE_FOLDER", &place.folder);
+    install.env("KEDGE_PIPE", &place.pipe).arg("install");
     for (is_wanted, argument) in [
         (wish.anyway, "--anyway"),
         (wish.now, "--now"),
@@ -133,10 +136,13 @@ pub async fn run(wish: Update, json: bool) -> Result<()> {
     }
     let status = install.status().await;
     let status = status.map_err(|error| format!("Kedge {number} doesn't start: {error}."))?;
-    match status.success() {
-        true => Ok(()),
+    match status.code() {
+        Some(0) => Ok(()),
         // It has said why.
-        false => Err(format!("Kedge {number} isn't installed.")),
+        Some(1) => Err(String::new()),
+        _ => Err(format!(
+            "Kedge {number} isn't installed. It has ended with {status}."
+        )),
     }
 }
 

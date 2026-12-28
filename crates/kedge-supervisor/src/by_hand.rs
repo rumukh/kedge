@@ -21,7 +21,7 @@ use crate::{
     message::{Phase, ToClient, ToSupervisor},
     run::end_stuck,
     state::{self, Stage, State, StateFile, Version, now},
-    version::{Manifest, Versions},
+    version::{LAUNCHERS, Manifest, Versions},
 };
 
 /// How long a supervisor may take to answer.
@@ -235,19 +235,31 @@ pub async fn put(place: &Place, version: &Version) -> Result<(), String> {
     }
 }
 
-/// Waits until the launchers of a version that has just started for the first time are in their
-/// place. Whoever has asked for it may need them next.
-pub async fn until_launchers(place: &Place, version: &Version) {
-    let start = Instant::now();
-    // If they don't come at all, the log says why.
-    while start.elapsed() < LONGEST_ABSENCE * 2 {
-        let (folder, version) = (place.folder.clone(), version.clone());
-        let look = move || launch::are_there(&folder, &Versions::of(&folder), &version);
-        if spawn_blocking(look).await.unwrap_or(true) {
-            return;
+/// Makes sure that the launchers of the version that counts are in their place. Without them, nobody
+/// finds Kedge. The error is for the user.
+pub async fn put_launchers(place: &Place) -> Result<(), String> {
+    let folder = place.folder.clone();
+    let put = spawn_blocking(move || {
+        let versions = Versions::of(&folder);
+        let state = state::read(&versions.state()).ok().flatten();
+        let Some(current) = state.and_then(|state| state.current) else {
+            return Ok(());
+        };
+        // Also if there's one that somebody has damaged. An earlier one is good enough, for example
+        // because it's just running.
+        let put = launch::update(&folder, &versions, &current);
+        match launch::are_there(&folder, &versions, &current) {
+            true => Ok(()),
+            false => put,
         }
-        sleep(PAUSE).await;
-    }
+    });
+    put.await
+        .map_err(|error| error.to_string())?
+        .map_err(|problem| {
+            let place = place.folder.join(LAUNCHERS);
+            let place = place.display();
+            format!("The programs that start Kedge can't be put into {place}. {problem}")
+        })
 }
 
 /// Changes the state without a supervisor. `None` if one is there, or if a host is, which starts one

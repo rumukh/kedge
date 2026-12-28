@@ -94,9 +94,12 @@ pub async fn bring_in(
         by_hand::put(&place, version).await?;
         let host = host_program(&place, &versions.folder(version));
         Link::connect_here(place.clone(), Some(host)).await?;
-        by_hand::until_launchers(&place, version).await;
+        // The supervisor does that, too. But whoever has asked for it needs them next.
+        by_hand::put_launchers(&place).await?;
         return say(version, "works", how.json, "Kedge runs now.");
     };
+    // Whoever installs Kedge once more may do it because these are gone.
+    by_hand::put_launchers(&place).await?;
     if running.name == version.name {
         let words = "This version is running already, so nothing has changed.";
         return say(version, "works", how.json, words);

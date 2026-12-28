@@ -135,6 +135,8 @@ pub(crate) enum Event {
     },
     /// The supervisor of this version couldn't take over.
     Unfit(Version),
+    /// A launcher couldn't get its place.
+    NoLaunchers,
 }
 
 pub fn main() -> ExitCode {
@@ -403,8 +405,37 @@ struct Supervisor {
     unfit: Unfit,
     guard: Duration,
     has_to_tidy_up: bool,
+    launchers: Launchers,
     has_ended: bool,
     shown_problem: Option<String>,
+}
+
+/// How far the launchers in `bin` are.
+#[derive(Default)]
+struct Launchers {
+    /// They're the ones of this version, or somebody is just taking care of it.
+    of: Option<Version>,
+    /// Since they have been, and when the next try is.
+    failures: u32,
+    not_before: Option<Instant>,
+}
+
+impl Launchers {
+    const FIRST_PAUSE: Duration = Duration::from_secs(10);
+
+    /// Whether it's time to do something about it.
+    fn need(&self, version: &Version) -> bool {
+        let is_time = self.not_before.is_none_or(|time| Instant::now() >= time);
+        self.of.as_ref() != Some(version) && is_time
+    }
+
+    fn fail(&mut self) {
+        // One that's running stays as it is, and so does one that a virus scanner looks at.
+        let pause = Self::FIRST_PAUSE * 2_u32.pow(self.failures.min(8));
+        self.failures += 1;
+        self.of = None;
+        self.not_before = Some(Instant::now() + pause);
+    }
 }
 
 impl Drop for Supervisor {
@@ -506,6 +537,7 @@ impl Supervisor {
             unfit,
             guard: options.guard,
             has_to_tidy_up: true,
+            launchers: Launchers::default(),
             has_ended: false,
             shown_problem: None,
         })
@@ -583,6 +615,7 @@ impl Supervisor {
         }
         if self.machine.is_quiet() && self.is_saved() {
             self.tidy_up();
+            self.put_launchers();
             self.succeed();
         }
     }
@@ -615,12 +648,30 @@ impl Supervisor {
         let kedge = self.hosts.place.folder.clone();
         spawn_blocking(move || {
             launch::has_started(&kedge);
-            if let Some(current) = &state.current {
-                launch::update(&kedge, &versions, current);
-            }
-            // That can take a while, and in the meantime somebody may have wanted another one.
+            // In the meantime, somebody may have wanted another one.
             let now = state::read(&versions.state()).ok().flatten();
             versions.tidy_up([Some(state), now].iter().flatten());
+        });
+    }
+
+    /// The launchers should be from the version that counts, too. Its own supervisor takes care of
+    /// that, unless it doesn't work.
+    fn put_launchers(&mut self) {
+        let Some(version) = self.machine.state().current.clone() else {
+            return;
+        };
+        let is_ours = version == self.own || self.unfit.0.contains_key(&version);
+        if !is_ours || !self.launchers.need(&version) {
+            return;
+        }
+        self.launchers.of = Some(version.clone());
+        let (versions, post) = (self.versions.clone(), self.post.clone());
+        let kedge = self.hosts.place.folder.clone();
+        spawn_blocking(move || {
+            if let Err(problem) = launch::update(&kedge, &versions, &version) {
+                tracing::warn!("a launcher stays as it is for now. {problem}");
+                let _ = post.send(Event::NoLaunchers);
+            }
         });
     }
 
@@ -694,6 +745,7 @@ impl Supervisor {
                 self.unfit.note(version, self.guard);
                 self.succeeding = None;
             }
+            Event::NoLaunchers => self.launchers.fail(),
         }
     }
 

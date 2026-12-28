@@ -9,9 +9,8 @@ use std::{
 
 use async_trait::async_trait;
 use kedge_core::model::ModelErrorKind;
-use kedge_extensions::SECRET_FILES;
 use kedge_instructions::UserFolders;
-use kedge_link::place::Place;
+use kedge_link::place::{DATA, Own, PROGRAMS, Place};
 use kedge_models::{
     Provider,
     copilot::{self, Copilot, DeviceCode, Options, SignInSource},
@@ -61,38 +60,13 @@ fn parts(place: &Place, store: &Store) -> Result<Parts, String> {
     })
 }
 
-/// Everything in the folder with something in it, except the logs and `scratch`, where agents may
-/// write.
+/// Everything in the folder, except the logs and `scratch`, where agents may write.
 fn own_files(folder: &Path) -> Vec<PathBuf> {
-    // A database keeps what's new in files next to it, and others are written to a new file first.
-    let names = [
-        "bin",
-        "blobs",
-        "branches",
-        "copilot",
-        "device-key",
-        "devices.json",
-        "devices.new",
-        "extension-states",
-        "extensions.db",
-        "extensions.db-shm",
-        "extensions.db-wal",
-        "host.json",
-        "host.new",
-        "import",
-        "index.db",
-        "index.db-shm",
-        "index.db-wal",
-        "remote-hosts.json",
-        "remote-hosts.new",
-        "service.lock",
-        "sessions",
-        "settings.json",
-        "versions",
-        "websocket-key",
-    ];
-    let names = names.into_iter().chain(SECRET_FILES);
-    names.map(|name| folder.join(name)).collect()
+    let all = PROGRAMS.iter().chain(&DATA);
+    let all = all.filter(|own| !matches!(own, Own::Folder("logs" | "scratch")));
+    all.flat_map(Own::names)
+        .map(|name| folder.join(name))
+        .collect()
 }
 
 /// The folders of programs for agents: `rg`, and `kedge` in the same version as this host.
@@ -179,7 +153,7 @@ impl copilot::SignIn for Person<'_> {
 mod tests {
     use std::{fs, time::Duration};
 
-    use kedge_link::place::{DATA, PROGRAMS};
+    use kedge_extensions::SECRET_FILES;
 
     use super::*;
 
@@ -192,25 +166,14 @@ mod tests {
         let own = own_files(folder.path());
         let files = fs::read_dir(folder.path()).unwrap();
         let files: Vec<_> = files.map(|entry| entry.unwrap().path()).collect();
-        // There's nothing in `lock`.
-        let is_open = |path: &PathBuf| {
-            !own.contains(path) && !["lock", "scratch"].iter().any(|name| path.ends_with(name))
-        };
+        let is_open = |path: &PathBuf| !own.contains(path) && !path.ends_with("scratch");
         let open: Vec<_> = files.iter().filter(|path| is_open(path)).collect();
         assert!(open.is_empty(), "{open:?}");
         for database in ["extensions.db-wal", "index.db-wal"] {
             assert!(files.contains(&folder.path().join(database)), "{database}");
         }
-    }
-
-    /// Otherwise something would stay behind when Kedge is removed.
-    #[test]
-    fn everything_in_the_folder_has_a_name_that_is_known() {
-        for file in own_files(Path::new("kedge")) {
-            let name = file.file_name().unwrap().to_str().unwrap();
-            let name = name.split('.').next().unwrap();
-            let is_known = PROGRAMS.contains(&name) || DATA.contains(&name);
-            assert!(is_known, "{name}");
+        for name in SECRET_FILES {
+            assert!(own.contains(&folder.path().join(name)), "{name}");
         }
     }
 }

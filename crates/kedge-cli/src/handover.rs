@@ -33,6 +33,8 @@ pub async fn run(wish: Handover, json: bool) -> Result<()> {
         only_for_users()?;
     }
     let place = Place::from_env().map_err(|error| error.to_string())?;
+    // Before it takes an hour to build something that can't start.
+    place.check()?;
     let versions = Versions::of(&place.folder);
     let folder = match &wish.folder {
         Some(folder) => folder.clone(),
