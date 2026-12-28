@@ -25,7 +25,7 @@ Without the last one, it insists on its own sign-in to GitHub. That was tried wi
 
 The key stays the same until you delete its file. On a computer that several people use, keep the WebSocket off: while your host isn't running, someone else could listen on its port, and a client that connects then would tell them the key.
 
-Kedge's folder is `%LOCALAPPDATA%\Kedge` on Windows, `~/.local/share/kedge` on Linux and `~/Library/Application Support/Kedge` on macOS. `KEDGE_FOLDER` and `KEDGE_PIPE` move it, for example for tests. Kedge creates its folder so that only you can open it. If you choose one that exists already, make sure that this is true for it, too. On Linux and macOS, the host doesn't start otherwise.
+Kedge's folder is `%LOCALAPPDATA%\Kedge` on Windows, `~/.local/share/kedge` on Linux and `~/Library/Application Support/Kedge` on macOS. `KEDGE_FOLDER` and `KEDGE_PIPE` move it, for example for tests. A Kedge that's installed somewhere else finds its folder by itself. Kedge creates its folder so that only you can open it. If you choose one that exists already, make sure that this is true for it, too. On Linux and macOS, the host doesn't start otherwise.
 
 ## What Kedge adds
 

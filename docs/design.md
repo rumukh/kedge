@@ -319,6 +319,7 @@ versions/
 ```
 
 - **A version never changes.** It only gets its name when all of it is on the disk. The last two that counted stay, and so does the last release. All others are deleted when nobody uses them any more.
+- **A program of a version knows its folder** from where it is, unless `KEDGE_FOLDER` says something else. If the host that answers belongs to another folder, `kedge handover` stops, because the new version would end up where nobody looks for it.
 - **`bin` is for everything that remembers a path for years:** start menus, pinned windows, services and shells. A new version brings its own launchers. They only get there when it has proven itself, and each of them has to start it once before that.
 - **The first version comes the same way.** If nothing runs, `kedge handover` puts the new version in its place and starts it. So the command that installs Kedge from its code also repairs it.
 
