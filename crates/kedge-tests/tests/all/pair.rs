@@ -155,7 +155,7 @@ fn listen(server: &Rig, port: u16, address: &Address, mut settings: Value) {
 
 /// The host opens it a moment later, and once more after each restart. So it mustn't be one that the
 /// system gives to somebody else meanwhile, and those are all above 32,000.
-fn free_port() -> u16 {
+pub fn free_port() -> u16 {
     static COUNT: AtomicU16 = AtomicU16::new(0);
     let start = (std::process::id() * 61 % 9_000) as u16;
     loop {
