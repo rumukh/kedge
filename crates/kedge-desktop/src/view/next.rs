@@ -297,12 +297,16 @@ impl Changer {
                 .await;
         }
         cx.update(|cx| {
-            cx.global::<Store>().hold(false);
+            let store = cx.global::<Store>().clone();
+            store.hold(false);
             save_settings(cx);
             running.frame.update(cx, |frame, cx| {
                 frame.set_leaving(false, cx);
                 frame.save_all(cx);
             });
+            // The next app may have noted down a start that nobody else is to blame for.
+            cx.background_spawn(async move { store.started_well() })
+                .detach();
         });
         starts.listen();
         true

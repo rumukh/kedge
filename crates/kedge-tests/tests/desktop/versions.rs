@@ -502,6 +502,12 @@ pub fn a_window_that_doesnt_work_leads_back() {
             test.client.settles("first").await;
             test.window_of("first");
             test.until_draft(&format!("{DRAFT}{}", "t".repeat(number + 1)));
+            // Otherwise, this one would soon leave out extensions, because it seems to crash.
+            wait_until("only its own start", || {
+                let starts = test.rig.place.folder.join("desktop/starts.json");
+                let starts = fs::read_to_string(starts).unwrap_or_default();
+                !starts.contains(',')
+            });
         }
         // It may be another one than at the start.
         let window = test.window_of("first");
