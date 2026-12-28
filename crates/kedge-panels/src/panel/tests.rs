@@ -38,6 +38,8 @@ struct User<'a> {
     host: Fake,
     panel: Entity<Panel>,
     last: Option<Arc<Sheet>>,
+    /// The extension wants to hear keys.
+    has_keys: bool,
     cx: &'a mut VisualTestContext,
 }
 
@@ -68,6 +70,7 @@ impl<'a> User<'a> {
             host,
             panel,
             last: None,
+            has_keys: false,
             cx,
         };
         user.show(tree);
@@ -81,6 +84,7 @@ impl<'a> User<'a> {
         self.last = Some(sheet.clone());
         let shown = Arc::new(Shown {
             sheet: Some(sheet),
+            keys: self.has_keys,
             ..Shown::default()
         });
         self.panel.update_in(self.cx, |panel, window, cx| {
@@ -549,6 +553,39 @@ fn the_keyboard_reaches_everything(cx: &mut TestAppContext) {
     user.answer(Ok(Value::Null));
     user.keys("shift-tab space");
     assert_eq!(user.asked(), [change("on", true)]);
+}
+
+#[gpui_kit::test]
+fn the_arrows_move_the_cursor_unless_only_the_extension_does(cx: &mut TestAppContext) {
+    let board = |more: Value| {
+        let mut board = json!({
+            "kind": "board", "id": "grid", "label": "Grid", "rows": 2, "columns": 2,
+            "kinds": [{}], "cells": [0, 0, 0, 0], "clicks": true, "selected": [0, 0],
+        });
+        board
+            .as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
+        board
+    };
+    let key = |name: &str| {
+        let event = json!({ "key": { "key": name, "at": ["grid", [0, 0]] } });
+        serde_json::from_value::<Did>(event).unwrap()
+    };
+    let mut user = User::new(cx, board(json!({ "selects": true })));
+    user.keys("right");
+    assert_eq!(user.answer(Ok(Value::Null)), change("grid", json!([0, 1])));
+
+    user.has_keys = true;
+    user.show(board(json!({ "fixed": true })));
+    user.keys("right 5 enter");
+    assert_eq!(user.answer(Ok(Value::Null)), key("ArrowRight"));
+    assert_eq!(user.answer(Ok(Value::Null)), key("5"));
+    let clicked = json!({ "cell": { "id": "grid", "cell": [0, 0] } });
+    assert_eq!(
+        serde_json::to_value(user.answer(Ok(Value::Null))).unwrap(),
+        clicked
+    );
 }
 
 #[gpui_kit::test]

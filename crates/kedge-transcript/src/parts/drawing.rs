@@ -140,7 +140,7 @@ impl Shape {
 
 impl Paint {
     /// Whatever isn't a tone or a colour looks like text.
-    fn read(name: &str) -> Self {
+    pub fn read(name: &str) -> Self {
         if let Some(color) = name.strip_prefix('#').and_then(color) {
             return Self::Color(color);
         }

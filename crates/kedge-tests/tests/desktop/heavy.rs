@@ -5,7 +5,8 @@
 //! ```
 //!
 //! The panel has nearly as much as Kedge accepts. At first it's only there, and then everything in it
-//! changes 60 times per second. `among_drawings` does the same in a conversation that's full of them.
+//! changes 60 times per second. `beside_boards` has a panel full of boards instead, and
+//! `among_drawings` a conversation that's full of drawings.
 
 use std::{
     thread,
@@ -29,8 +30,17 @@ use crate::{
 };
 
 pub fn measure() {
+    measure_beside(include_str!("heavy.ts"));
+}
+
+/// The same for a panel with more boards than anybody would want at once.
+pub fn measure_beside_boards() {
+    measure_beside(include_str!("heavy-boards.ts"));
+}
+
+fn measure_beside(source: &str) {
     let rig = Rig::with_extensions();
-    rig.file("heavy.ts", include_str!("heavy.ts"));
+    rig.file("heavy.ts", source);
     rig.start_host();
     let load = Load::new();
     Part::start(&rig, "heavy").finish();

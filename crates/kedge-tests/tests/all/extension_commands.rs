@@ -189,6 +189,46 @@ fn a_panel_can_be_used_without_a_window() {
     assert_eq!(added, "Version 2 of todo is live.\n");
 }
 
+/// A game can be played there, too.
+#[test]
+fn a_board_can_be_used_without_a_window() {
+    let rig = Rig::with_extensions();
+    let dots = include_str!("../../../kedge-extensions/api/examples/dots.ts");
+    rig.file("dots.ts", dots);
+    let script = [publish("dots.ts"), say("There it is.")];
+    fine(&rig, &["new", "--yes", &prompt("Let me paint", &script)]);
+    let panel = |arguments: &[&str]| {
+        let panel = ["extension", "panel", "dots.picture", "last"];
+        fine(&rig, &[&panel, arguments].concat())
+    };
+    let clicked = panel(&["--click", "dots/1/2"]);
+    assert!(clicked.contains("\n· · █ ·"), "{clicked}");
+    assert!(
+        clicked.contains("The cursor is at (#dots/1/2)."),
+        "{clicked}"
+    );
+    panel(&["--key", "ArrowRight"]);
+    let painted = panel(&["--key", "3"]);
+    assert!(painted.contains("\n· · █ █ ·"), "{painted}");
+    let removed = panel(&["--key", "Backspace"]);
+    assert!(removed.contains("\n· · █ ·"), "{removed}");
+    let refused = kedge(
+        &rig,
+        &[
+            "extension",
+            "panel",
+            "dots.picture",
+            "last",
+            "--click",
+            "dots/12/0",
+        ],
+    );
+    assert!(
+        refused.err.contains("from dots/0/0 to dots/11/11"),
+        "{refused:?}"
+    );
+}
+
 #[test]
 fn a_question_about_privileges_can_be_read_in_a_terminal() {
     let rig = Rig::with_extensions();

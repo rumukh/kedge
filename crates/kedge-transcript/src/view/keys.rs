@@ -1,11 +1,13 @@
 //! What the keyboard does.
 
 use gpui_kit::*;
+use kedge_link::extensions::Place;
 
-use super::{Copy, Leave, SelectAll, Transcript};
+use super::{Copy, Leave, Press, SelectAll, Transcript, parts::Meaning};
 use crate::{
     document::Key,
     guard::Presses,
+    parts::Part,
     select::Selection,
     spot::{Spot, spots},
 };
@@ -24,7 +26,11 @@ impl Transcript {
     }
 
     pub(super) fn leave(&mut self, _: &Leave, window: &mut Window, cx: &mut Context<Self>) {
-        if self.current.is_some() {
+        if self.current_board().is_some() {
+            // Whoever has clicked on a cell wants to get back to the prompt with one key.
+            self.set_current(None, cx);
+            cx.propagate();
+        } else if self.current.is_some() {
             self.set_current(None, cx);
             // It can be in a field.
             window.focus(&self.focus, cx);
@@ -33,6 +39,89 @@ impl Transcript {
             self.selection_changed(cx);
         } else {
             cx.propagate();
+        }
+    }
+
+    /// The ID of the board that the keyboard has reached.
+    fn current_board(&self) -> Option<&str> {
+        let (key, Spot::Control(control)) = self.current? else {
+            return None;
+        };
+        match self.view_at(key)?.controls.get(control)? {
+            Part::Board(board) => Some(&board.id),
+            _ => None,
+        }
+    }
+
+    /// A key in a panel that has more to do with them than going from one thing to the next.
+    pub(super) fn key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(controls) = self.shared.controls.clone() else {
+            return;
+        };
+        // In a field, they write something.
+        if !self.focus.is_focused(window) || !controls.hears_keys(cx) {
+            return;
+        }
+        let key = &event.keystroke;
+        let modifiers = key.modifiers;
+        let is_plain = !modifiers.modified() && !modifiers.function;
+        let board = self.current_board().map(ToOwned::to_owned);
+        let meaning = controls.meaning(key, board.as_deref(), cx);
+        let is_elsewhere = self.current.is_some() && board.is_none();
+        match (key.key.as_str(), meaning) {
+            ("enter" | "space", _) if is_plain && is_elsewhere => {
+                self.press(&Press, window, cx);
+            }
+            ("up" | "down", _) if is_plain && meaning != Meaning::Board => {
+                let is_next = key.key == "down";
+                if meaning == Meaning::Nothing || self.next_entry(is_next).is_some() {
+                    self.step(is_next, window, cx);
+                } else {
+                    self.give_key(event, None, window, cx);
+                }
+            }
+            (_, Meaning::Nothing) => return,
+            _ => self.give_key(event, board, window, cx),
+        }
+        cx.stop_propagation();
+    }
+
+    fn give_key(
+        &self,
+        event: &KeyDownEvent,
+        board: Option<String>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(controls) = self.shared.controls.clone() {
+            let event = event.clone();
+            window.defer(cx, move |window, cx| {
+                controls.key(&event, board.as_deref(), window, cx);
+            });
+        }
+    }
+
+    /// The keyboard has gone to a cell of a board, so that has to be visible.
+    pub fn reached_cell(&mut self, key: Key, board: &str, cell: Place, cx: &mut Context<Self>) {
+        self.reached(key, board, cx);
+        let Some(place) = self.shared.boards.place(board, cell) else {
+            self.scroll.reveal(key);
+            cx.notify();
+            return;
+        };
+        // A bit of the neighbours, too.
+        let margin = self.line();
+        let above = self.bounds.top() + margin - place.top();
+        let below = place.bottom() + margin - self.bounds.bottom();
+        if above > Pixels::ZERO {
+            self.scroll_by(-above, cx);
+        } else if below > Pixels::ZERO {
+            self.scroll_by(below, cx);
         }
     }
 
@@ -90,12 +179,17 @@ impl Transcript {
 
     /// In a list of an extension, the arrows go from row to row. Everywhere else, they scroll.
     pub(super) fn step(&mut self, is_next: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let is_entry = |spot: &Spot| matches!(spot, Spot::Entry(_));
-        let entry = self.is_panel().then(|| self.neighbour(is_next, is_entry));
-        match entry.flatten() {
+        match self.next_entry(is_next) {
             Some(entry) => self.reach(entry, window, cx),
             None => self.scroll_by(self.line() * if is_next { 2.0 } else { -2.0 }, cx),
         }
+    }
+
+    /// The row of a list where an arrow leads.
+    fn next_entry(&self, is_next: bool) -> Option<(Key, Spot)> {
+        let is_entry = |spot: &Spot| matches!(spot, Spot::Entry(_));
+        let entry = self.is_panel().then(|| self.neighbour(is_next, is_entry));
+        entry.flatten()
     }
 
     /// The keyboard is here now. If that's a field, keys go there, and otherwise they come here.

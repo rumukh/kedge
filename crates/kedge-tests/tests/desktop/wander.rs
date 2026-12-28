@@ -17,8 +17,8 @@ use std::{fs::File, os::windows::fs::OpenOptionsExt as _};
 
 use ahp_types::state::ChatState;
 use gpui_kit::{
-    App, AppContext as _, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    Pixels, PlatformInput, Point, ScrollDelta, ScrollEvent, point, px, test::TestWindowExt as _,
+    App, AppContext as _, MouseButton, Pixels, PlatformInput, Point, ScrollDelta, ScrollEvent,
+    point, px, test::TestWindowExt as _,
 };
 use kedge_desktop::{
     host::Host,
@@ -604,37 +604,6 @@ fn steps(dice: &mut Dice, most: usize, is_typed: bool) -> Vec<Step> {
 }
 
 impl Driver {
-    pub fn click_at(&mut self, position: Point<Pixels>, button: MouseButton, count: usize) {
-        let modifiers = Modifiers::default();
-        let is_down = |pressed: Option<MouseButton>| MouseMoveEvent {
-            position,
-            pressed_button: pressed,
-            modifiers,
-        };
-        self.window(|window, cx| {
-            window.render_frame(cx);
-            window.dispatch_event(PlatformInput::MouseMove(is_down(None)), cx);
-            for click_count in 1..=count {
-                let down = MouseDownEvent {
-                    button,
-                    position,
-                    modifiers,
-                    click_count,
-                    first_mouse: false,
-                };
-                window.dispatch_event(PlatformInput::MouseDown(down), cx);
-                window.render_frame(cx);
-                let up = MouseUpEvent {
-                    button,
-                    position,
-                    modifiers,
-                    click_count,
-                };
-                window.dispatch_event(PlatformInput::MouseUp(up), cx);
-            }
-        });
-    }
-
     fn somewhere(&mut self, dice: &mut Dice) -> Point<Pixels> {
         let size = self.window(|window, _| window.viewport_size());
         let part = |dice: &mut Dice, all: Pixels| all * (dice.roll(1_000) as f32 / 1_000.0);

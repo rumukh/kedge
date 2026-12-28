@@ -12,10 +12,11 @@ use gpui_kit::{
     *,
 };
 use jiff::{Timestamp, tz::TimeZone};
-use kedge_link::extensions::PrivilegeKind;
+use kedge_link::extensions::{Place as Cell, PrivilegeKind};
 
 use super::{
     Transcript,
+    board::Boards,
     icon::Icon,
     palette::{Class, Look, Palette},
     parts::Controls,
@@ -42,6 +43,7 @@ pub struct Shared {
     /// See [`Palette::breadth`]. Measuring takes a moment.
     pub breadth: f32,
     pub texts: Texts,
+    pub boards: Boards,
     /// Where the rows of questions are.
     places: RefCell<HashMap<Key, Hitbox>>,
     pub transcript: WeakEntity<Transcript>,
@@ -57,6 +59,7 @@ impl Shared {
             breadth: palette.breadth(cx),
             palette,
             texts: Texts::default(),
+            boards: Boards::default(),
             places: RefCell::default(),
             transcript: cx.weak_entity(),
             controls,
@@ -67,6 +70,7 @@ impl Shared {
     /// Only these rows are still on the screen.
     pub fn keep(&self, is_there: impl Fn(Key) -> bool) {
         self.texts.keep(&is_there);
+        self.boards.keep(&is_there);
         self.places.borrow_mut().retain(|key, _| is_there(*key));
     }
 
@@ -130,6 +134,12 @@ pub struct State {
     pub current: Option<Spot>,
     /// Whether the buttons of a question count.
     pub ready: Ready,
+    /// Only for boards: whether keys come here.
+    pub has_keys: bool,
+    /// The number of a board, and its cell below the mouse.
+    pub pointed: Option<(usize, Cell)>,
+    /// Where the mouse is, if it rests there.
+    pub rests: Option<Point<Pixels>>,
 }
 
 pub struct RowView {
@@ -265,6 +275,20 @@ impl RowView {
 
     fn icon(&self, icon: Icon, color: Hsla) -> Svg {
         icon.show(self.palette().space(1.0), color)
+    }
+
+    pub(super) fn has_keys(&self) -> bool {
+        self.state.has_keys
+    }
+
+    /// The cell of this board that's below the mouse.
+    pub(super) fn pointed(&self, board: usize) -> Option<Cell> {
+        let (it, cell) = self.state.pointed?;
+        (it == board).then_some(cell)
+    }
+
+    pub(super) fn rests(&self) -> Option<Point<Pixels>> {
+        self.state.rests
     }
 
     /// Whether the keyboard is at this spot.
@@ -1203,6 +1227,7 @@ impl RowView {
 impl Render for RowView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.shared.texts.forget(self.row.key);
+        self.shared.boards.forget(self.row.key);
         let palette = self.palette();
         let content = self.content(window, cx);
         let space = match &*self.row.content {

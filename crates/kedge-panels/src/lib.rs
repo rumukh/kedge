@@ -18,9 +18,11 @@ pub mod manage;
 mod menu;
 mod outgoing;
 mod panel;
+mod pressed;
 
 pub mod door;
 pub mod reader;
+pub mod still;
 
 pub use area::Area;
 pub use extensions::{Extensions, News, PanelName};

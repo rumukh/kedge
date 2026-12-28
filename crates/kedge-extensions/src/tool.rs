@@ -7,10 +7,12 @@
 //! asks for them.
 
 use std::{
+    collections::BTreeMap,
     fmt::Write,
     fs,
     path::{Path, PathBuf},
     sync::{Arc, LazyLock},
+    time::Duration,
 };
 
 use async_trait::async_trait;
@@ -30,9 +32,10 @@ use similar::TextDiff;
 use crate::{
     guide,
     input::{self, signature},
-    manager::{Extensions, Inner, Manner, Place, Suggestion, read},
+    manager::{Extensions, Inner, Manner, PanelKey, Place, Suggestion, read},
     news::{Known, in_short},
-    publish::{Prepared, Published},
+    pictures,
+    publish::{Look, Prepared, Published, Unfit},
     runner::{Trouble, Version},
 };
 
@@ -113,11 +116,14 @@ static OWN_TOOLS: LazyLock<Vec<(Own, ExtensionTool)>> = LazyLock::new(|| {
             "publish",
             false,
             "Checks an extension, runs its tests and puts it live. Returns everything that's wrong \
-             with it, or what the user sees now.",
+             with it, or what the user sees now. Pictures show the panels, also as the tests have \
+             left them.",
             json!([
                 { "name": "path", "type": "string", "description": "The TypeScript file" },
                 { "name": "change", "type": "string", "optional": true,
                   "description": "What's new in this version, in a few words for the user" },
+                { "name": "check", "type": "boolean", "optional": true,
+                  "description": "Only do that, without putting it live" },
             ]),
         ),
         tool(
@@ -153,7 +159,8 @@ static OWN_TOOLS: LazyLock<Vec<(Own, ExtensionTool)>> = LazyLock::new(|| {
             Own::Show,
             "show",
             true,
-            "Opens a panel for the user, switches to a theme, or both. They can undo that.",
+            "Opens a panel for the user, switches to a theme, or both. They can undo that. Returns \
+             a picture of the panel.",
             json!([
                 extension,
                 { "name": "panel", "type": "string", "optional": true },
@@ -334,6 +341,11 @@ fn text<'a>(input: &'a Value, name: &str) -> &'a str {
     input[name].as_str().unwrap_or_default()
 }
 
+/// The agent only wants to know whether something is wrong with an extension.
+fn is_check(input: &Value) -> bool {
+    input["check"] == true
+}
+
 fn version(input: &Value) -> Option<u32> {
     input["version"].as_u64()?.try_into().ok()
 }
@@ -484,7 +496,11 @@ impl Ext {
                     }
                     Own::Publish => {
                         let prepare = self.prepare(&input, &workplace.folder);
-                        let prepared = inner.runtime.block_on(prepare)?;
+                        let prepared = match inner.runtime.block_on(prepare) {
+                            Ok(prepared) if !is_check(&input) => prepared,
+                            // Nothing changes, and `run` says what's wrong.
+                            Ok(_) | Err(_) => return Ok(allowed("Check an extension", true)),
+                        };
                         let name = &prepared.manifest.name;
                         let title = match inner.newest(name) {
                             Some(_) => format!("Publish a new version of the extension {name}"),
@@ -624,11 +640,12 @@ impl Ext {
     async fn run_own(&self, own: Own, input: &Value, context: &ToolContext) -> ToolOutcome {
         let extension = text(input, "extension");
         let result = match own {
+            Own::Publish => return self.publish(input, context).await,
+            Own::Show => return self.show(extension, input, context).await,
             Own::Guide => {
                 let example = guide::example(text(input, "example"));
                 Ok(example.unwrap_or_else(|| guide::text(&context.scratch)))
             }
-            Own::Publish => self.publish(input, context).await,
             Own::Source => self.source(extension, version(input), context).await,
             Own::Status => self.status(extension).await,
             Own::GoBack => self
@@ -641,27 +658,70 @@ impl Ext {
                 .turn_off(extension)
                 .await
                 .map(|()| format!("{extension} is off.")),
-            Own::Show => self.show(extension, input, context.place.session),
         };
         result.map_or_else(failed, done)
     }
 
-    async fn prepare(&self, input: &Value, folder: &Path) -> Result<Arc<Prepared>, String> {
+    async fn prepare(&self, input: &Value, folder: &Path) -> Result<Arc<Prepared>, Unfit> {
         let file = text(input, "path");
         let path = folder.join(file);
         let read = {
             let path = path.clone();
             self.inner().block(move || fs::read_to_string(&path)).await
         };
-        let source = read.map_err(|error| format!("{file}: {error}"))?;
+        let source = read.map_err(|error| Unfit {
+            problems: vec![format!("{file}: {error}")],
+            is_wrong: false,
+            looks: Vec::new(),
+        })?;
         let name = path.file_name().unwrap_or_default().to_string_lossy();
-        let prepared = self.inner().prepare(&source, &name).await;
-        prepared.map_err(|unfit| {
-            format!(
-                "The extension wasn't published. Repair this and publish it again:\n\n{}",
-                unfit.problems.join("\n\n")
-            )
-        })
+        self.inner().prepare(&source, &name).await
+    }
+
+    /// Adds pictures of these panels to what the agent gets.
+    async fn with_pictures(
+        &self,
+        outcome: ToolOutcome,
+        looks: &[Look],
+        context: &ToolContext,
+    ) -> ToolOutcome {
+        if looks.is_empty() {
+            return outcome;
+        }
+        let inner = self.inner();
+        let trees = looks.iter().map(|look| &*look.tree);
+        let drawn = pictures::draw(inner.programs.app.as_deref(), &inner.folder, trees).await;
+        let blobs = context.blobs.clone();
+        let written = match drawn {
+            Ok(pictures) => {
+                let write = move || {
+                    pictures
+                        .iter()
+                        .map(|picture| blobs.write(picture))
+                        .collect()
+                };
+                let written: Result<Vec<_>, _> = inner.block(write).await;
+                written.map_err(|error| format!("There are no pictures: {error}"))
+            }
+            Err(problem) => Err(problem),
+        };
+        let mut parts = outcome.parts;
+        match written {
+            Ok(blobs) => {
+                let abouts = looks.iter().map(|look| format!("- {}", look.about));
+                let abouts: Vec<String> = abouts.collect();
+                parts.push(Part::Text(format!(
+                    "Pictures, about as the user would see them, in this order:\n{}",
+                    abouts.join("\n")
+                )));
+                parts.extend(blobs.into_iter().map(|blob| Part::Image {
+                    blob,
+                    media_type: "image/png".into(),
+                }));
+            }
+            Err(problem) => parts.push(Part::Text(problem)),
+        }
+        ToolOutcome { parts, ..outcome }
     }
 
     /// Why the user has to be asked before this version goes live, and what it wants if it's about
@@ -710,11 +770,43 @@ impl Ext {
         Some((reasons.join("\n"), question))
     }
 
-    async fn publish(&self, input: &Value, context: &ToolContext) -> Result<String, String> {
+    async fn publish(&self, input: &Value, context: &ToolContext) -> ToolOutcome {
+        let prepared = match self.prepare(input, &context.place.folder).await {
+            Ok(prepared) => prepared,
+            Err(unfit) => {
+                let what = match (unfit.is_wrong, is_check(input)) {
+                    (false, _) => "",
+                    (true, true) => "Repair this:\n\n",
+                    (true, false) => {
+                        "The extension wasn't published. Repair this and publish it again:\n\n"
+                    }
+                };
+                let outcome = failed(format!("{what}{}", unfit.problems.join("\n\n")));
+                return self.with_pictures(outcome, &unfit.looks, context).await;
+            }
+        };
+        let text = match is_check(input) {
+            true => Ok(self.describe(None, &prepared, None).await),
+            false => self.publish_prepared(&prepared, input, context).await,
+        };
+        match text {
+            Ok(text) => {
+                let looks = &prepared.looks;
+                self.with_pictures(done(text), looks, context).await
+            }
+            Err(problem) => failed(problem),
+        }
+    }
+
+    async fn publish_prepared(
+        &self,
+        prepared: &Arc<Prepared>,
+        input: &Value,
+        context: &ToolContext,
+    ) -> Result<String, String> {
         let inner = self.inner();
-        let prepared = self.prepare(input, &context.place.folder).await?;
         // The file can have changed since the user was asked.
-        let reasons = self.reasons(&prepared, context.place.trusted).await;
+        let reasons = self.reasons(prepared, context.place.trusted).await;
         if let Some((reasons, _)) = reasons
             && !context
                 .approved
@@ -741,7 +833,18 @@ impl Ext {
             title: inner.host.title(context.place.session),
         };
         let change = text(input, "change");
-        let published = inner.publish(&prepared, &author, change, known).await?;
+        // A window opens the first panel that's new.
+        let opens = {
+            let live = inner.live();
+            let before = live.iter().find(|it| *it.name == *name);
+            let is_new = |panel: &str| {
+                let mut there = before.iter().flat_map(|it| &it.manifest.panels);
+                there.all(|it| it.name != panel)
+            };
+            let mut panels = prepared.manifest.panels.iter().map(|it| &it.name);
+            panels.find(|panel| is_new(panel)).cloned()
+        };
+        let published = inner.publish(prepared, &author, change, known).await?;
         let version = match published {
             Published::Version(version) => version,
             Published::Conflict { newest } => {
@@ -755,7 +858,7 @@ impl Ext {
             known.tools.insert(name.clone(), version);
         };
         inner.learn(context.place.session, learn).await;
-        Ok(self.describe(&name, version, &prepared).await)
+        Ok(self.describe(Some(version), prepared, opens).await)
     }
 
     /// Somebody else has published something in the meantime. Nothing of theirs gets lost.
@@ -802,22 +905,33 @@ impl Ext {
         )
     }
 
-    /// What an agent should know about a version that it has just published.
-    async fn describe(&self, name: &str, version: u32, prepared: &Prepared) -> String {
+    /// What an agent should know about a version that it has just published, or only checked. `opens`
+    /// is the panel that the user sees now.
+    async fn describe(
+        &self,
+        version: Option<u32>,
+        prepared: &Prepared,
+        opens: Option<String>,
+    ) -> String {
         let Prepared {
             manifest,
             panels,
             tests,
             warnings,
+            without_key,
             ..
         } = prepared;
-        let mut text = format!("Version {version} of {name} is live.");
+        let name = &manifest.name;
+        let mut text = match version {
+            Some(version) => format!("Version {version} of {name} is live."),
+            None => format!("Nothing is wrong with {name}. It's not live, so nothing has changed."),
+        };
         if *tests > 0 {
             let _ = write!(text, " All its tests have passed ({tests}).");
         }
         let versions = self.extensions.versions(name).await.unwrap_or_default();
         if let Some(changes) = versions.first().map(|it| &it.changes)
-            && version > 1
+            && version.is_some_and(|version| version > 1)
             && !changes.is_empty()
         {
             let _ = write!(text, "\nWhat's different: {}.", changes.join("; "));
@@ -831,8 +945,12 @@ impl Ext {
                 let _ = write!(text, "\n- {}", in_short(name, tool));
             }
         }
-        let with = |key: &Option<String>| {
-            let key = key.as_ref();
+        let keys: BTreeMap<String, &str> = manifest
+            .keys()
+            .filter(|(what, _)| !without_key.contains(what))
+            .collect();
+        let with = |what: String| {
+            let key = keys.get(&what);
             key.map_or(String::new(), |key| format!(", also with `{key}`"))
         };
         for command in &manifest.commands {
@@ -841,21 +959,33 @@ impl Ext {
                 "\n\nThe user can run the command /{name}.{} ({}){}.",
                 command.name,
                 command.title,
-                with(&command.key)
+                with(format!("the command `{}`", command.name))
             );
         }
-        for (panel, content) in panels {
-            let mut specs = manifest.panels.iter();
-            let spec = specs.find(|spec| spec.name == *panel);
-            let when = match spec.is_some_and(|spec| spec.refresh.is_some()) {
+        for panel in &manifest.panels {
+            let (name, Some(content)) = (&panel.name, panels.get(&panel.name)) else {
+                continue;
+            };
+            let when = match panel.refresh.is_some() {
                 true => "before it has loaded its data, which it does as soon as it opens",
                 false => "at the beginning",
             };
+            let what = format!("the panel `{name}`");
+            if opens.as_ref() == Some(name) {
+                let _ = write!(
+                    text,
+                    "\n\nThe panel {name} opens next to this session now, if the user has a window."
+                );
+                if let Some(key) = keys.get(&what) {
+                    let _ = write!(text, " `{key}` shows and hides it.");
+                }
+            } else {
+                let with = with(what);
+                let _ = write!(text, "\n\nThe user can open the panel {name}{with}.");
+            }
             let _ = write!(
                 text,
-                "\n\nThe user can open the panel {panel}{}. That's how it looks {when}, with IDs \
-                 in parentheses:\n{content}",
-                with(&spec.and_then(|spec| spec.key.clone()))
+                " That's how it looks {when}, with IDs in parentheses:\n{content}"
             );
         }
         for theme in &manifest.themes {
@@ -967,7 +1097,53 @@ impl Ext {
         Ok(text)
     }
 
-    fn show(&self, name: &str, input: &Value, session: SessionId) -> Result<String, String> {
+    async fn show(&self, name: &str, input: &Value, context: &ToolContext) -> ToolOutcome {
+        let session = context.place.session;
+        if let Err(problem) = self.suggest(name, input, session) {
+            return failed(problem);
+        }
+        let shown = done("The user sees it now, if they have a window open.");
+        let panel = text(input, "panel");
+        if panel.is_empty() {
+            return shown;
+        }
+        let key = PanelKey {
+            session,
+            extension: name.to_owned(),
+            panel: panel.to_owned(),
+        };
+        let look = self.look(key, place(&context.place)).await;
+        self.with_pictures(shown, look.as_slice(), context).await
+    }
+
+    /// What's in a panel at the moment. `None` if there's nothing to draw.
+    async fn look(&self, key: PanelKey, place: Place) -> Option<Look> {
+        /// No other client has this number.
+        const NOBODY: u64 = u64::MAX;
+        const TRIES: usize = 100;
+        let mut tree = None;
+        for _ in 0..TRIES {
+            let state = self
+                .extensions
+                .show(key.clone(), place.clone(), NOBODY, Clone::clone);
+            match state {
+                Ok(state) if state.tree.is_none() && state.problem.is_none() => {}
+                Ok(state) => {
+                    tree = state.tree;
+                    break;
+                }
+                Err(_) => break,
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        self.extensions.hide(&key, NOBODY);
+        Some(Look {
+            about: format!("The panel `{}` as it is now", key.panel),
+            tree: tree?.get().to_owned(),
+        })
+    }
+
+    fn suggest(&self, name: &str, input: &Value, session: SessionId) -> Result<(), String> {
         let version = self.inner().current(name)?;
         let manifest = &version.manifest;
         let (panel, theme) = (text(input, "panel"), text(input, "theme"));
@@ -995,9 +1171,10 @@ impl Ext {
             let (extension, theme) = (extension(), theme.to_owned());
             host.suggest(session, Suggestion::Theme { extension, theme });
         }
-        Ok("The user sees it now, if they have a window open.".into())
+        Ok(())
     }
 }
+
 /// Puts a source where the agent can change it. If there's another file with this name, somebody may
 /// still be working on that.
 fn write_source(folder: &Path, name: &str, version: u32, source: &str) -> Result<PathBuf, String> {

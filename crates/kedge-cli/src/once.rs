@@ -431,7 +431,7 @@ async fn extension_command(
         } => {
             let talk = work::find_session(link, &session).await?;
             let mut state = extensions::open_panel(link, &talk, &panel).await?;
-            if let Some(event) = extensions::event_of(&action)? {
+            for event in extensions::events_of(&action, &state)? {
                 let mut confirmed = None;
                 state = loop {
                     let event = event.clone();

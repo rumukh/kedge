@@ -10,6 +10,7 @@
 use std::{
     collections::BTreeMap,
     io::{self, Read, Write},
+    time::Duration,
 };
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -30,9 +31,31 @@ pub use manifest::{
 pub use question::{Privilege, PrivilegeKind, Question, other_reasons};
 pub use words::{in_one_line, marked, quoted};
 
+/// How long an extension may compute without a break, for everything that follows from one order. Only
+/// its own panel has to wait for that. The engine is an interpreter, so it's enough for something
+/// that takes a real browser 50 ms, such as making a puzzle.
+pub const TURN_TIME: Duration = Duration::from_secs(2);
+
 /// No message is longer than this. That's checked before it's read, so an extension can't make the
 /// host allocate more.
 pub const LONGEST: usize = 32 << 20;
+
+/// Kedge's app with this argument reads one [`Draw`], answers with one [`Drawn`] and ends. It never
+/// shows a window then.
+pub const DRAW: &str = "--draw-panels";
+
+/// Panels that somebody wants a picture of.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Draw {
+    /// Each is a [`Part`](parts::Part).
+    pub trees: Vec<Box<RawValue>>,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub struct Drawn {
+    /// Each is a PNG in Base64, in the order of the trees.
+    pub pictures: Vec<String>,
+}
 
 /// To the builder: one TypeScript file.
 #[derive(Debug, Serialize, Deserialize)]
@@ -224,6 +247,14 @@ pub enum Event {
     Click {
         id: String,
     },
+    /// The same for a cell of a board.
+    Cell {
+        id: String,
+        cell: Place,
+        /// With the right button.
+        #[serde(default, skip_serializing_if = "is_false")]
+        right: bool,
+    },
     Change {
         id: String,
         value: Changed,
@@ -236,17 +267,37 @@ pub enum Event {
         id: String,
         key: String,
     },
-    /// Not about a part of it: the user wants to see what's new. If the panel can't load anything,
-    /// nothing happens.
+    /// Not about a part of it: the user has pressed a key, and nothing in the panel needs that itself.
+    Key {
+        /// As in a browser, such as `5`, `Enter` or `ArrowLeft`.
+        key: String,
+        /// What it writes with the user's keyboard, if that's something else.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        typed: Option<String>,
+        /// The board and the cell where the cursor is.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        at: Option<(String, Place)>,
+    },
+    /// Not about a part of it either: the user wants to see what's new. If the panel can't load
+    /// anything, nothing happens.
     Refresh,
 }
 
-/// The new value of a field or a checkbox.
+/// A cell of a board: its row and its column, from 0.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Place(pub u32, pub u32);
+
+pub(crate) fn is_false(value: &bool) -> bool {
+    !value
+}
+
+/// The new value of a field or a checkbox, or where the cursor of a board is now.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum Changed {
     Checked(bool),
     Text(String),
+    Cell(Place),
 }
 
 /// What came of a [`Want`].
@@ -399,6 +450,28 @@ pub struct Tested {
     pub failed: Vec<FailedTest>,
     /// What the panels look like with a fresh state.
     pub panels: BTreeMap<String, Box<RawValue>>,
+    /// What they looked like in tests: the last time, and when there was most to see.
+    pub views: Vec<TestedView>,
+    pub times: Vec<TestTime>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TestedView {
+    pub test: String,
+    pub panel: String,
+    pub tree: Box<RawValue>,
+    /// It's how the test has left it.
+    pub is_last: bool,
+}
+
+/// How long a test has computed, in milliseconds.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TestTime {
+    pub test: String,
+    /// Without a break.
+    pub longest: u64,
+    pub all: u64,
 }
 
 #[derive(Debug, Serialize, Deserialize)]

@@ -3,7 +3,7 @@
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, value::RawValue};
 
-use crate::manifest::Manifest;
+use crate::{is_false, manifest::Manifest};
 
 /// An extension, with the version that counts.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -111,6 +111,9 @@ pub struct PanelState {
     pub title: String,
     /// The version that has drawn this.
     pub version: u32,
+    /// It wants to know which keys the user presses in it, see [Event::Key](crate::Event::Key).
+    #[serde(skip_serializing_if = "is_false")]
+    pub keys: bool,
     /// A [`Part`](crate::parts::Part). Missing until it's drawn for the first time.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tree: Option<Box<RawValue>>,

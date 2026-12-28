@@ -139,6 +139,10 @@ impl Outgoing {
         self.all().next().is_none()
     }
 
+    pub fn count(&self, is_meant: impl Fn(&Event) -> bool) -> usize {
+        self.all().filter(|event| is_meant(event)).count()
+    }
+
     pub fn has(&self, event: &Event) -> bool {
         self.all().any(|it| it == event)
     }

@@ -16,6 +16,7 @@ pub fn programs() -> Programs {
     static PROGRAMS: LazyLock<Programs> = LazyLock::new(|| Programs {
         engine: find("KEDGE_ENGINE", "kedge-engine"),
         builder: find("KEDGE_BUILDER", "kedge-builder"),
+        app: None,
     });
     PROGRAMS.clone()
 }

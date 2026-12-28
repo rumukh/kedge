@@ -517,15 +517,31 @@ pub async fn run_command(
     Ok(done.map(|CommandDone { text }| text))
 }
 
-/// What the user wants to do in a panel. `None` if they only want to look at it.
-pub fn event_of(action: &PanelAction) -> Result<Option<Event>> {
+/// What the user wants to do in a panel, one after the other. Nothing if they only want to look at
+/// it. `shown` is what's in there.
+pub fn events_of(action: &PanelAction, shown: &PanelState) -> Result<Vec<Event>> {
+    let shown = read_part(shown).unwrap_or(Part::Spacer);
+    if let Some(id) = &action.click {
+        return Ok(shown.click(id, false));
+    }
+    if let Some(id) = &action.right_click {
+        return Ok(shown.click(id, true));
+    }
+    if let Some(key) = &action.key {
+        return Ok(shown.press(key));
+    }
+    Ok(change_of(action)?.into_iter().collect())
+}
+
+/// The same for fields and lists.
+fn change_of(action: &PanelAction) -> Result<Option<Event>> {
     let PanelAction {
-        click,
         check,
         uncheck,
         set,
         submit,
         select,
+        ..
     } = action;
     let pair = |text: &str| {
         let (id, value) = text
@@ -537,9 +553,7 @@ pub fn event_of(action: &PanelAction) -> Result<Option<Event>> {
         id: id.clone(),
         value: Changed::Checked(value),
     };
-    Ok(if let Some(id) = click {
-        Some(Event::Click { id: id.clone() })
-    } else if let Some(id) = check {
+    Ok(if let Some(id) = check {
         Some(tick(id, true))
     } else if let Some(id) = uncheck {
         Some(tick(id, false))

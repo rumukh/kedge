@@ -13,8 +13,8 @@ use std::{
 
 use kedge_contain::inside;
 use kedge_extension_messages::{
-    FailedTest, Failure, FailureKind, Finish, Reply, Saved, Session, Tested, Thrown, read_json,
-    write, write_json,
+    FailedTest, Failure, FailureKind, Finish, Reply, Saved, Session, TestTime, Tested, TestedView,
+    Thrown, read_json, write, write_json,
 };
 use serde::Deserialize;
 
@@ -96,7 +96,7 @@ pub fn answer(engine: &mut Option<Engine>, json: &str) -> Result<String, Failure
 }
 
 /// After this, no other test begins.
-const ALL_TESTS_TIME: Duration = Duration::from_secs(10);
+const ALL_TESTS_TIME: Duration = Duration::from_secs(20);
 
 fn test(order: &Order) -> Result<Tested, Failure> {
     let Order {
@@ -127,6 +127,20 @@ fn test(order: &Order) -> Result<Tested, Failure> {
                 stack: failure.stack,
             })
         });
+        let (longest, all) = engine.times();
+        tested.times.push(TestTime {
+            test: name.clone(),
+            longest: longest.as_millis() as u64,
+            all: all.as_millis() as u64,
+        });
+        // An engine that was stopped can't say anything any more.
+        let seen = engine.seen().unwrap_or_default().into_iter();
+        tested.views.extend(seen.map(|seen| TestedView {
+            test: name.clone(),
+            panel: seen.panel,
+            tree: seen.tree,
+            is_last: seen.is_last,
+        }));
         match result {
             None => tested.passed += 1,
             Some(thrown) => tested.failed.push(FailedTest { name, thrown }),

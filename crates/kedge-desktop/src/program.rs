@@ -10,7 +10,7 @@ use std::{
     sync::Arc,
 };
 
-use kedge_link::place::Place;
+use kedge_link::{extensions::pictures::DRAW, place::Place};
 use kedge_supervisor::{
     launch::{self, IN_THE_WAY, LAUNCHED, PROBLEM},
     platform::no_error_dialogs,
@@ -24,6 +24,7 @@ use crate::{
     single::{self, Lock},
     view::{
         app::{self, Running, Start},
+        artist,
         next::Changer,
         system,
     },
@@ -38,6 +39,8 @@ struct Arguments {
     is_check: bool,
     /// Asks only for the version of this program.
     is_question: bool,
+    /// Draws panels for an agent, see [`DRAW`].
+    draws: bool,
     last: Option<PathBuf>,
     without: Option<String>,
 }
@@ -49,6 +52,7 @@ impl Arguments {
             match argument.to_str() {
                 Some(CHECK) => read.is_check = true,
                 Some(launch::CHECK) => read.is_question = true,
+                Some(DRAW) => read.draws = true,
                 Some(NEXT) => read.last = arguments.next().map(Into::into),
                 Some(WITHOUT) => {
                     let version = arguments.next();
@@ -80,6 +84,9 @@ pub fn run_with(
     }
     if arguments.is_check {
         return check();
+    }
+    if arguments.draws {
+        return draw();
     }
     // Then nobody should hear anything from it either.
     let is_test = is_test || system::is_hidden();
@@ -139,6 +146,17 @@ pub fn tell_launcher(words: &str) -> bool {
 /// For whoever wants to change to this version, see [`CHECK`].
 fn check() -> ExitCode {
     match app::check() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(problem) => {
+            eprintln!("{problem}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// For the host, see [`DRAW`].
+fn draw() -> ExitCode {
+    match Place::from_env().and_then(|place| artist::run(&place)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(problem) => {
             eprintln!("{problem}");

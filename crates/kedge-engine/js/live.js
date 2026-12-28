@@ -524,7 +524,16 @@ const tasks = {
   event: {
     run({ panel, event }, session) {
       const shown = panels.get(keyOf(session.id, panel));
-      const [[name, { id, value, key }]] = Object.entries(event);
+      const [[kind, { id, key, typed, at, cell, right, ...more }]] = Object.entries(event);
+      if (kind === "key") {
+        const place = at && { board: at[0], row: at[1][0], column: at[1][1] };
+        return definition.panels[panel].onKey?.(
+          key,
+          contextOf(session, { prompt, typed: typed ?? key, cell: place }),
+        );
+      }
+      const name = kind === "cell" ? (right ? "rightClick" : "click") : kind;
+      const value = more.value ?? cell;
       const act = (name) => {
         const part = shown?.handlers.get(id);
         // Whoever sends this may have an older panel. A text that nobody needs any more is one
@@ -533,6 +542,9 @@ const tasks = {
         if (!isThere) {
           if (name === "change" && typeof value === "string") return undefined;
           throw new Error("That isn't there any more, so nothing has happened.");
+        }
+        if (part.size && !part.fits(value)) {
+          throw new Error(`"${id}" has no cell ${value}, so nothing has happened.`);
         }
         const isFine = !part.disabled && (!part.fits || part.fits(value));
         if (isFine) return part[name]?.(value ?? key);

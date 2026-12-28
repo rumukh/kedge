@@ -4,12 +4,12 @@
 use std::{
     cell::{Cell, RefCell},
     rc::Rc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use base64::{Engine as _, prelude::BASE64_STANDARD};
 use kedge_contain::thread_cpu_time;
-use kedge_extension_messages::{Failure, FailureKind, Finish, Saved, Session, Thrown};
+use kedge_extension_messages::{Failure, FailureKind, Finish, Saved, Session, TURN_TIME, Thrown};
 use rquickjs::{
     CaughtError, Context, Ctx, Error, Function, Module, Object, Persistent, Promise, Runtime,
     Value,
@@ -26,13 +26,9 @@ const STACK: usize = 512 << 10;
 /// For loading the module.
 const LOAD_TIME: Duration = Duration::from_secs(1);
 
-/// For everything that follows from one order. That's much for a computer, but a user who clicks
-/// would notice it.
-const TURN_TIME: Duration = Duration::from_millis(250);
-
 /// For one test with everything that it calls. Each handler in there has [`TURN_TIME`], as it would
 /// have live.
-pub const TEST_TIME: Duration = Duration::from_secs(5);
+pub const TEST_TIME: Duration = Duration::from_secs(10);
 
 /// What QuickJS calls it.
 const OUT_OF_MEMORY: &str = "out of memory";
@@ -47,6 +43,38 @@ struct Clock {
     total: Limit,
     /// Which of them is over.
     stopped_by: Cell<Option<Over>>,
+    watch: Watch,
+}
+
+/// How long something has computed, for the author. The time of a thread is only exact to a sixtieth
+/// of a second on Windows, and the one on the wall has everything that others have done, too. Each is
+/// too long, so the shorter one counts.
+#[derive(Default)]
+struct Watch {
+    since: Cell<Option<(Instant, Duration)>>,
+    longest: Cell<Duration>,
+    all: Cell<Duration>,
+}
+
+impl Watch {
+    const INEXACT: Duration = Duration::from_millis(16);
+
+    fn begin(&self) {
+        self.longest.set(Duration::ZERO);
+        self.all.set(Duration::ZERO);
+        self.since.set(Some((Instant::now(), thread_cpu_time())));
+    }
+
+    /// Something else begins now.
+    fn note(&self) {
+        let now = (Instant::now(), thread_cpu_time());
+        if let Some((wall, cpu)) = self.since.replace(Some(now)) {
+            let cpu = now.1.saturating_sub(cpu) + Self::INEXACT;
+            let took = now.0.duration_since(wall).min(cpu);
+            self.longest.set(self.longest.get().max(took));
+            self.all.set(self.all.get() + took);
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -80,6 +108,7 @@ impl Clock {
     }
 
     fn take_break(&self) {
+        self.watch.note();
         self.stretch.begin(self.stretch.time.get());
     }
 
@@ -93,6 +122,15 @@ impl Clock {
         self.stopped_by.set(self.stopped_by.get().or(Some(over)));
         true
     }
+}
+
+/// A panel in a test.
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Seen {
+    pub panel: String,
+    pub tree: Box<serde_json::value::RawValue>,
+    pub is_last: bool,
 }
 
 /// A rejected promise and its error, for as long as no code has handled it.
@@ -209,9 +247,23 @@ impl Engine {
         Ok(serde_json::from_str(&names).unwrap_or_default())
     }
 
+    /// How long the last test has computed: without a break, and altogether.
+    pub fn times(&self) -> (Duration, Duration) {
+        let watch = &self.clock.watch;
+        watch.note();
+        (watch.longest.get(), watch.all.get())
+    }
+
+    /// The panels that it has seen, as JSON with `panel`, `tree` and `isLast`.
+    pub fn seen(&self) -> Result<Vec<Seen>, Failure> {
+        let seen: String = self.call_tests("seenPanels", ())?;
+        Ok(serde_json::from_str(&seen).unwrap_or_default())
+    }
+
     /// Runs one test. `None` if it's fine. Each needs an engine that hasn't done anything else.
     pub fn run_test(&self, name: &str) -> Result<Option<Thrown>, Failure> {
         self.clock.allow(TURN_TIME, TEST_TIME);
+        self.clock.watch.begin();
         let thrown: Option<String> = self.enter(|ctx| {
             let run: Function = import(ctx, "kedge:tests")?.get("runTest")?;
             let promise: Promise = run.call((name,))?;

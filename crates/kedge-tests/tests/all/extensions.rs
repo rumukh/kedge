@@ -78,7 +78,7 @@ pub async fn start() -> (Rig, Follower, Talk) {
     start_on(Rig::with_extensions()).await
 }
 
-async fn start_on(rig: Rig) -> (Rig, Follower, Talk) {
+pub async fn start_on(rig: Rig) -> (Rig, Follower, Talk) {
     rig.start_host();
     let mut client = rig.client().await;
     client.until("the host", |it| it.mirror.host.clone()).await;

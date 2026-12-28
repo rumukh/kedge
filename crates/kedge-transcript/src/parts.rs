@@ -16,7 +16,7 @@ use std::{
 
 use kedge_highlight::Language;
 use kedge_link::extensions::parts::{self, Column as Head};
-pub use kedge_link::extensions::parts::{Align, Part, Style, Tone};
+pub use kedge_link::extensions::parts::{Align, Lines, Part, Style, Tone};
 
 use crate::{
     call::{Detail, Role, open_file},
@@ -30,9 +30,11 @@ use crate::{
     words,
 };
 
+mod board;
 mod drawing;
 mod picture;
 
+pub use board::{Board, Cell};
 pub use drawing::{Drawing, Form, Paint, Shape};
 pub use picture::Picture;
 use picture::Pictures;
@@ -51,8 +53,11 @@ pub struct View {
     texts: Vec<Text>,
     /// The rows of lists that the user can choose, by the numbers in [`Node::Entry`].
     pub entries: Vec<Entry>,
-    /// Buttons, checkboxes, choices and fields, by the numbers in [`Node::Control`].
+    /// Buttons, checkboxes, choices and fields, by the numbers in [`Node::Control`]. A board is here,
+    /// too, if the user can do something with it.
     pub controls: Vec<Part>,
+    /// By the numbers in [`Node::Board`].
+    pub boards: Vec<Arc<Board>>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -90,6 +95,8 @@ pub enum Node {
         label: String,
     },
     Drawing(Arc<Drawing>),
+    /// By its number in the view.
+    Board(usize),
     /// By its number in the view.
     Control(usize),
     /// A row of a table.
@@ -133,6 +140,8 @@ pub struct Sheet {
     /// Everything that the user can do something with, by its ID: the row that it's in, and its
     /// number in there.
     controls: HashMap<String, (usize, usize)>,
+    /// The boards where the user can go from cell to cell, by their IDs, from the first to the last.
+    boards: Vec<String>,
     /// How many rows of lists aren't here yet.
     missing: usize,
     pictures: Pictures,
@@ -223,6 +232,11 @@ impl Sheet {
         Some((key, view.controls.get(*number)?))
     }
 
+    /// The IDs of the boards where the user can go from cell to cell, from the first to the last.
+    pub fn boards(&self) -> &[String] {
+        &self.boards
+    }
+
     /// Whether all rows of all lists are here.
     pub fn is_complete(&self) -> bool {
         self.missing == 0
@@ -262,6 +276,7 @@ pub(crate) static MISSING: LazyLock<Arc<Content>> = LazyLock::new(|| {
         texts: Vec::new(),
         entries: Vec::new(),
         controls: Vec::new(),
+        boards: Vec::new(),
     };
     Arc::new(Content::View(view))
 });
@@ -358,6 +373,9 @@ impl Divider<'_> {
             for (number, control) in view.controls.iter().enumerate() {
                 if let Some(id) = control.id() {
                     self.sheet.controls.insert(id.to_owned(), (row, number));
+                    if let Part::Board(_) = control {
+                        self.sheet.boards.push(id.to_owned());
+                    }
                 }
             }
         }
@@ -374,6 +392,7 @@ impl Divider<'_> {
             texts: Vec::new(),
             entries: Vec::new(),
             controls: Vec::new(),
+            boards: Vec::new(),
             separator: "",
             pictures: &mut self.sheet.pictures,
             old: self.old.map(|old| &old.pictures),
@@ -561,6 +580,7 @@ struct Builder<'a> {
     texts: Vec<Text>,
     entries: Vec<Entry>,
     controls: Vec<Part>,
+    boards: Vec<Arc<Board>>,
     /// What separates the next text from the last one.
     separator: &'static str,
     pictures: &'a mut Pictures,
@@ -575,6 +595,7 @@ impl Builder<'_> {
             texts: self.texts,
             entries: self.entries,
             controls: self.controls,
+            boards: self.boards,
         }
     }
 
@@ -672,6 +693,15 @@ impl Builder<'_> {
                 label,
                 shapes,
             } => Node::Drawing(Arc::new(Drawing::new(width, height, &label, &shapes))),
+            Part::Board(part) => {
+                let is_live = self.is_live && part.has_cursor();
+                let control = is_live.then_some(self.controls.len());
+                self.boards.push(Arc::new(Board::new(&part, control)));
+                if is_live {
+                    self.controls.push(Part::Board(part));
+                }
+                Node::Board(self.boards.len() - 1)
+            }
             Part::Button { ref label, .. }
             | Part::Checkbox { ref label, .. }
             | Part::Select { ref label, .. }
@@ -859,6 +889,10 @@ impl Builder<'_> {
             Node::Code { .. } | Node::Diff { .. } => (12.0, 40.0),
             Node::Picture { picture, .. } => (2.0, picture.width / 14.0),
             Node::Drawing(drawing) => (2.0, drawing.width / 14.0),
+            Node::Board(board) => {
+                let columns = self.boards[*board].columns as f32;
+                (columns.min(12.0), columns * 2.0)
+            }
             Node::Control(control) => match &self.controls[*control] {
                 Part::Button { label, .. } => {
                     let (_, most) = words(label);
@@ -1009,6 +1043,7 @@ impl View {
             Node::Diff { piece, .. } => piece.text.text().to_owned(),
             Node::Picture { label, .. } => label.clone(),
             Node::Drawing(drawing) => drawing.label.clone(),
+            Node::Board(board) => self.boards[*board].label.clone(),
             Node::Column { children, .. } | Node::Row { children, .. } => all(&mut children.iter()),
             Node::Cells { cells, .. } => all(&mut cells.iter().flatten()),
             Node::Entry { inside, .. } => self.name(inside),
@@ -1056,6 +1091,10 @@ impl View {
             Node::Control(control) if !is_disabled(&self.controls[*control]) => {
                 spots.push(Spot::Control(*control));
             }
+            Node::Board(board) => {
+                let control = self.boards[*board].control;
+                spots.extend(control.map(Spot::Control));
+            }
             Node::Column { children, .. } | Node::Row { children, .. } => {
                 for child in children {
                     self.collect_spots(child, spots);
@@ -1096,7 +1135,7 @@ impl View {
 
     /// About how high it is, in lines.
     pub fn lines(&self) -> f32 {
-        self.root.lines(&self.texts)
+        self.root.lines(self)
     }
 }
 
@@ -1111,7 +1150,7 @@ pub fn is_disabled(control: &Part) -> bool {
 }
 
 impl Node {
-    fn lines(&self, texts: &[Text]) -> f32 {
+    fn lines(&self, view: &View) -> f32 {
         // About as many letters fit into a panel.
         let of = |text: &str| {
             let lines = text.split('\n').map(|line| line.len() as f32 / 50.0);
@@ -1120,23 +1159,28 @@ impl Node {
         match self {
             Self::Spacer => 0.0,
             Self::Missing | Self::Control(_) => 1.4,
-            Self::Text { text, .. } | Self::Code { text } => of(texts[*text].rich.text()),
+            Self::Text { text, .. } | Self::Code { text } => of(view.texts[*text].rich.text()),
             Self::Block { block, .. } => block.text().map_or(4.0, |text| of(text.text())),
             Self::Diff { piece, .. } => piece.lines.len() as f32,
             Self::Picture { picture, .. } => picture.height / 20.0,
             Self::Drawing(drawing) => drawing.height / 20.0,
+            Self::Board(board) => {
+                let board = &view.boards[*board];
+                let cell = (325.0 / board.columns as f32).min(60.0) * board.height;
+                board.rows as f32 * cell / 20.0
+            }
             Self::Column { children, .. } => {
-                children.iter().map(|child| child.lines(texts)).sum::<f32>()
+                children.iter().map(|child| child.lines(view)).sum::<f32>()
             }
             Self::Row { children, .. } => {
-                let children = children.iter().map(|child| child.lines(texts));
+                let children = children.iter().map(|child| child.lines(view));
                 children.fold(1.0, f32::max)
             }
             Self::Cells { cells, .. } => {
-                let cells = cells.iter().flatten().map(|cell| cell.lines(texts));
+                let cells = cells.iter().flatten().map(|cell| cell.lines(view));
                 cells.fold(1.0, f32::max) + 0.4
             }
-            Self::Entry { inside, .. } => inside.lines(texts) + 0.3,
+            Self::Entry { inside, .. } => inside.lines(view) + 0.3,
         }
     }
 }

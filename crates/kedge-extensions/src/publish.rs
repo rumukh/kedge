@@ -5,7 +5,7 @@
 //! Whatever is wrong comes back at once, because each round costs an agent time.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fmt::Write,
     sync::{Arc, PoisonError},
     time::Duration,
@@ -14,7 +14,7 @@ use std::{
 use kedge_core::id::SessionId;
 use kedge_extension_messages::{
     Author, Build, Built, Failure, FailureKind, Manifest, Order, Problem, Question, Reply, Saved,
-    Session, keys, parts,
+    Session, TURN_TIME, TestTime, Tested, keys, parts,
     parts::{Form, Part, TEXT_SIZE},
 };
 use kedge_store::extensions::{Code, NewVersion, SavedState};
@@ -44,10 +44,10 @@ const TO_BUILD: Patience = Patience {
     cpu: Duration::from_secs(20),
     total: Duration::from_secs(180),
 };
-/// The engine gives each test five seconds, and after ten seconds, no other one begins.
+/// The engine gives each test ten seconds, and after twenty seconds, no other one begins.
 const TO_TEST: Patience = Patience {
-    cpu: Duration::from_secs(25),
-    total: Duration::from_secs(180),
+    cpu: Duration::from_secs(45),
+    total: Duration::from_secs(240),
 };
 
 /// The one that all sessions share, and the last ones of sessions and projects.
@@ -67,7 +67,22 @@ pub struct Prepared {
     pub tests: usize,
     /// What the author should know, although it doesn't keep it from being published.
     pub warnings: Vec<String>,
+    /// What doesn't get its key, such as "the panel `todos`".
+    pub without_key: Vec<String>,
+    pub looks: Vec<Look>,
 }
+
+/// A panel as somebody would see it who isn't there.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Look {
+    /// Such as "The panel `todos` at the beginning".
+    pub about: String,
+    /// The parts, as JSON.
+    pub tree: String,
+}
+
+/// Each picture costs the agent about as much as a page of text.
+const MOST_LOOKS: usize = 4;
 
 /// Why a source can't be published.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -76,6 +91,7 @@ pub struct Unfit {
     pub problems: Vec<String>,
     /// It's the source. If not, Kedge couldn't check it, maybe because the computer is too busy.
     pub is_wrong: bool,
+    pub looks: Vec<Look>,
 }
 
 impl Unfit {
@@ -83,6 +99,7 @@ impl Unfit {
         Self {
             problems,
             is_wrong: true,
+            looks: Vec::new(),
         }
     }
 }
@@ -147,6 +164,23 @@ impl Inner {
         if let Some(prepared) = self.recently_prepared(&source) {
             return Ok(prepared);
         }
+        // A call is looked at before it runs, and nobody wants to wait twice for the same answer.
+        let unfit = || self.unfit.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((_, known)) = unfit().take_if(|(known, _)| *known == source) {
+            return Err(known);
+        }
+        let prepared = self.prepare_new(source.clone(), file).await;
+        if let Err(problem) = &prepared {
+            *unfit() = Some((source, problem.clone()));
+        }
+        prepared
+    }
+
+    async fn prepare_new(
+        self: &Arc<Self>,
+        source: String,
+        file: &str,
+    ) -> Result<Arc<Prepared>, Unfit> {
         if source.len() > LARGEST_SOURCE {
             let most = LARGEST_SOURCE / 1000;
             let problem = format!("{file} has more than {most} kB.");
@@ -158,6 +192,7 @@ impl Inner {
                 failure.message
             )],
             is_wrong: false,
+            looks: Vec::new(),
         })?;
         let mut problems: Vec<String> = built
             .problems
@@ -177,13 +212,15 @@ impl Inner {
         let explain = |what: &str, failure: Failure| {
             use FailureKind::{Died, NoReply, Stalled};
             let is_wrong = !matches!(failure.kind, Died | NoReply | Stalled);
+            let stack = positions.translate(&failure.stack, file);
             let why = describe(&Failure {
-                stack: positions.translate(&failure.stack, file),
+                stack: with_code(&stack, &code.source, file),
                 ..failure
             });
             Unfit {
                 problems: vec![format!("{what}: {why}")],
                 is_wrong,
+                looks: Vec::new(),
             }
         };
         let manifest = match self.load(&code.javascript).await {
@@ -193,20 +230,23 @@ impl Inner {
             Err(failure) => return Err(explain(&format!("{file} can't be loaded"), failure)),
         };
         problems.extend(manifest.problems());
-        if !problems.is_empty() {
-            return Err(Unfit::wrong(problems));
-        }
 
-        let tested = self.test(&code.javascript, &manifest.name).await;
-        let tested = tested.map_err(|failure| explain("Its tests can't be run", failure))?;
-        for failed in tested.failed {
+        // The tests run also if something is wrong already. That way, an author has all of it at once.
+        let tested = match self.test(&code.javascript, &manifest.name).await {
+            Ok(tested) => tested,
+            Err(_) if !problems.is_empty() => return Err(Unfit::wrong(problems)),
+            Err(failure) => return Err(explain("Its tests can't be run", failure)),
+        };
+        let looks = looks(&tested);
+        let known = problems.len();
+        for failed in &tested.failed {
             let stack = positions.translate(&failed.thrown.stack, file);
             let what = match failed.name.starts_with("the panel") {
                 true => format!("Drawing {}", failed.name),
                 false => format!("The test \"{}\"", failed.name),
             };
             let mut text = format!("{what} failed: {}", failed.thrown.message);
-            for line in stack.lines() {
+            for line in with_code(&stack, &code.source, file).lines() {
                 let _ = write!(text, "\n  {line}");
             }
             if failed.name.ends_with("that's there now") {
@@ -217,18 +257,50 @@ impl Inner {
             problems.push(text);
         }
         let mut warnings = self.warnings(&manifest);
+        let (without_key, notes) = keys_without_effect(&manifest, &self.live());
+        warnings.extend(notes);
         let mut panels = BTreeMap::new();
         for (panel, tree) in tested.panels {
             match Part::read(tree.get()) {
                 Ok(part) => {
                     warnings.extend(too_wide(&panel, &part));
+                    warnings.extend(without_arrows(&manifest, &panel, &part));
                     panels.insert(panel, parts::as_text(&part));
                 }
                 Err(problem) => problems.push(format!("The panel `{panel}`: {problem}")),
             }
         }
+        // At the beginning, there's often little in a panel. So a test can find out what would only
+        // go wrong once the user has done something.
+        let mut told = BTreeSet::new();
+        for view in &tested.views {
+            let panel = &view.panel;
+            let problem = match Part::read(view.tree.get()) {
+                Ok(part) => {
+                    let note = without_arrows(&manifest, panel, &part);
+                    warnings.extend(note.filter(|note| !warnings.contains(note)));
+                    continue;
+                }
+                Err(problem) => problem,
+            };
+            if told.insert((panel, problem.why.clone())) {
+                let test = &view.test;
+                problems.push(format!(
+                    "The panel `{panel}` in the test \"{test}\": {problem}"
+                ));
+            }
+        }
+        warnings.extend(longest_time(&tested.times));
         if !problems.is_empty() {
-            return Err(Unfit::wrong(problems));
+            if known > 0 && problems.len() > known {
+                let note = "The tests have run anyway. What they've found can come from that:";
+                problems.insert(known, note.into());
+            }
+            problems.extend(longest_time(&tested.times));
+            return Err(Unfit {
+                looks,
+                ..Unfit::wrong(problems)
+            });
         }
 
         let prepared = Arc::new(Prepared {
@@ -236,9 +308,11 @@ impl Inner {
             code,
             manifest_json: serde_json::to_string(&manifest).unwrap_or_default(),
             warnings,
+            without_key,
             manifest,
             panels,
             tests: tested.passed,
+            looks,
         });
         let known = self.prepared.lock();
         let mut known = known.unwrap_or_else(PoisonError::into_inner);
@@ -359,7 +433,6 @@ impl Inner {
                 ));
             }
         }
-        warnings.extend(keys_without_effect(manifest, &self.live()));
         if manifest.tests == 0 {
             warnings.push("It has no tests, so nobody knows yet whether it works.".into());
         }
@@ -439,6 +512,54 @@ impl Inner {
     }
 }
 
+/// The panels that an author wants to see: how a test has left them that has failed, then how they
+/// look at the beginning, and then how all other tests have left them.
+fn looks(tested: &Tested) -> Vec<Look> {
+    let has_failed = |test: &str| tested.failed.iter().any(|failed| failed.name == test);
+    let after = |wanted: bool| {
+        let views = tested.views.iter().filter(move |view| view.is_last);
+        let views = views.filter(move |view| has_failed(&view.test) == wanted);
+        views.map(move |view| {
+            let how = if wanted { ", which has failed" } else { "" };
+            let (panel, test) = (&view.panel, &view.test);
+            let about = format!("The panel `{panel}` after the test \"{test}\"{how}");
+            (about, view.tree.get())
+        })
+    };
+    let first = tested.panels.iter().map(|(panel, tree)| {
+        let about = format!("The panel `{panel}` at the beginning");
+        (about, tree.get())
+    });
+    let mut looks: Vec<Look> = Vec::new();
+    for (about, tree) in after(true).chain(first).chain(after(false)) {
+        let is_new = looks.iter().all(|look| look.tree != tree);
+        if is_new && looks.len() < MOST_LOOKS && Part::read(tree).is_ok() {
+            let tree = tree.to_owned();
+            looks.push(Look { about, tree });
+        }
+    }
+    looks
+}
+
+/// How near the tests have come to the limit for computing. Whoever writes something that computes
+/// would have to find that out otherwise.
+fn longest_time(times: &[TestTime]) -> Option<String> {
+    /// Nobody has to think about less.
+    const WORTH_IT: u64 = 25;
+    let longest = times.iter().max_by_key(|time| time.longest);
+    let TestTime { test, longest, all } = longest.filter(|it| it.longest >= WORTH_IT)?;
+    let most = TURN_TIME.as_millis();
+    let more = match all > longest {
+        true => format!(", and {all} ms altogether"),
+        false => String::new(),
+    };
+    Some(format!(
+        "The longest that your code has computed without a break is {longest} ms, in the test \
+         \"{test}\"{more}. {most} ms are possible, but from about 300 ms on, a user notices that \
+         nothing happens."
+    ))
+}
+
 /// A drawing gets smaller if it's wider than its place, together with everything in it.
 fn too_wide(panel: &str, part: &Part) -> Option<String> {
     let mut worst: Option<(f64, f64)> = None;
@@ -463,34 +584,81 @@ fn too_wide(panel: &str, part: &Part) -> Option<String> {
     ))
 }
 
-/// Keys that something else has already. The author would tell the user about them for nothing.
-fn keys_without_effect(manifest: &Manifest, live: &[Arc<Version>]) -> Vec<String> {
+/// Whoever uses the keyboard can't get to another cell of a board then, unless `onKey` does that.
+fn without_arrows(manifest: &Manifest, panel: &str, part: &Part) -> Option<String> {
+    let mut fixed = None;
+    part.each(&mut |part| match part {
+        Part::Board(board) if board.fixed => fixed = Some(&board.id),
+        _ => {}
+    });
+    let board = fixed?;
+    let why = format!("because the board `{board}` has `selected` without `onSelect`");
+    let mut panels = manifest.panels.iter();
+    let has_keys = panels.any(|it| it.name == panel && it.keys);
+    Some(match has_keys {
+        true => format!("In the panel `{panel}`, the arrows go to `onKey`, {why}."),
+        false => format!("In the panel `{panel}`, the arrows do nothing, {why}."),
+    })
+}
+
+/// Keys that something else has already. The author would tell the user about them for nothing. Says
+/// who doesn't get one, and why.
+fn keys_without_effect(manifest: &Manifest, live: &[Arc<Version>]) -> (Vec<String>, Vec<String>) {
     let others = live.iter().filter(|other| *other.name != *manifest.name);
     let others = others.flat_map(|other| {
         let keys = other.manifest.keys();
         keys.map(|(_, key)| (keys::ordered(key), format!("the extension {}", other.name)))
     });
     let mut known: BTreeMap<String, String> = others.collect();
-    let mut notes = Vec::new();
+    let (mut without, mut notes) = (Vec::new(), Vec::new());
     for (what, key) in manifest.keys() {
         let ordered = keys::ordered(key);
         if keys::is_taken(key) {
+            without.push(what.clone());
             notes.push(format!(
                 "`{key}` does something else in Kedge's window, so {what} doesn't get it. Choose \
                  another key."
             ));
         } else if let Some(other) = known.get(&ordered) {
+            without.push(what.clone());
             notes.push(format!(
                 "Only one of these gets the key `{key}`: {other} or {what}. Choose another one."
             ));
         }
         known.insert(ordered, what);
     }
-    notes
+    (without, notes)
 }
 
 fn cannot_start(problem: String) -> Failure {
     Failure::new(FailureKind::Died, problem)
+}
+
+/// Adds to a stack what's written in the first places of it that are in this file.
+fn with_code(stack: &str, source: &str, file: &str) -> String {
+    /// The place itself, and who has called that.
+    const MOST: usize = 2;
+    let mut left = MOST;
+    let start = format!("{file}:");
+    let lines = stack.lines().map(|line| {
+        let place = line.split_once(&start).map(|(_, place)| place);
+        let number = place.and_then(|place| place.split(':').next()?.parse().ok());
+        match number.and_then(|number| code_in(source, number)) {
+            Some(code) if left > 0 => {
+                left -= 1;
+                format!("{line}\n  > {code}")
+            }
+            _ => line.to_owned(),
+        }
+    });
+    lines.collect::<Vec<_>>().join("\n")
+}
+
+/// What's in this line, counted from 1.
+fn code_in(source: &str, line: usize) -> Option<String> {
+    let code = source.lines().nth(line.saturating_sub(1))?.trim();
+    let short: String = code.chars().take(160).collect();
+    Some(short).filter(|code| !code.is_empty())
 }
 
 /// A mistake with its place and the line that it's in.
@@ -503,10 +671,8 @@ fn show(problem: &Problem, source: &str, file: &str) -> String {
         ..
     } = problem;
     let mut text = format!("{file}:{line}:{column}: {message}");
-    let code = source.lines().nth(line.saturating_sub(1));
-    if let Some(code) = code.map(str::trim).filter(|code| !code.is_empty()) {
-        let short: String = code.chars().take(160).collect();
-        let _ = write!(text, "\n  > {short}");
+    if let Some(code) = code_in(source, *line) {
+        let _ = write!(text, "\n  > {code}");
     }
     if let Some(hint) = hint {
         let _ = write!(text, "\n  {hint}");

@@ -13,7 +13,7 @@ struct Host {
 fn source(fields: &str) -> String {
     format!(
         "import * as kedge from \"kedge\";\n\
-         const {{ button, checkbox, column, image, input, link, list, row, select, table, text }} = kedge;\n\
+         const {{ board, button, checkbox, column, image, input, link, list, row, select, table, text }} = kedge;\n\
          export default kedge.extension({{ name: \"example\", description: \"An example.\",\n\
          {fields}\n}});\n"
     )
@@ -747,9 +747,12 @@ fn a_test_has_the_limits_that_count_live() {
     );
     assert_eq!(passed, 2, "{failed:?}");
     assert_eq!(failed.len(), 2, "{failed:?}");
-    assert!(failed[0].1.contains("250 ms without a break"), "{failed:?}");
     assert!(
-        failed[1].1.contains("5 s of computing altogether"),
+        failed[0].1.contains("2000 ms without a break"),
+        "{failed:?}"
+    );
+    assert!(
+        failed[1].1.contains("10 s of computing altogether"),
         "{failed:?}"
     );
 }
@@ -874,6 +877,242 @@ fn panels_are_drawn_before_the_user_sees_them() {
     }
 }
 
+const GAME: &str = r#"
+    sessionState: { cells: { "0/1": 5 }, at: null, heard: [] },
+    panels: {
+      game: {
+        title: "Game",
+        view: ({ sessionState: game }) => board({
+          id: "grid", label: "Game", rows: 9, columns: 9, groups: [3, 3],
+          cell: (row, column) => game.cells[`${row}/${column}`] ?? { notes: [1, null, 3] },
+          selected: game.at,
+          onSelect: (row, column) => { game.at = [row, column]; },
+          onRightClick: (row, column) => { game.heard.push(`right ${row}/${column}`); },
+        }),
+        onKey(key, { sessionState: game, cell, typed, prompt }) {
+          game.heard.push(`${key} ${typed} ${cell && [cell.board, cell.row, cell.column]}`);
+          if (cell && key >= "1" && key <= "9") game.cells[`${cell.row}/${cell.column}`] = Number(key);
+          if (key === "p") prompt("Hello");
+        },
+      },
+      buttons: {
+        title: "Buttons",
+        view: () => board({ id: "b", label: "B", rows: 1, columns: 2, cell: () => "x", onClick(row, column) {
+          throw new Error(`clicked ${row}/${column}`);
+        } }),
+      },
+    },
+"#;
+
+#[test]
+fn a_board_is_small_and_hears_the_mouse_and_the_keyboard() {
+    let mut host = Host::load(GAME);
+    assert_eq!(host.manifest["panels"][0]["keys"], true);
+    assert_eq!(host.manifest["panels"][1]["keys"], Value::Null);
+    let tree = host.show("game", json!({}))["panels"][0]["tree"]["done"].take();
+    assert_eq!(tree["cells"].as_array().unwrap().len(), 81);
+    assert_eq!(
+        tree["kinds"],
+        json!([{ "notes": ["1", "", "3"] }, { "text": "5" }])
+    );
+    assert_eq!(tree["cells"][1], 1);
+    assert_eq!(tree["selects"], true);
+    assert_eq!(tree["clicks"], Value::Null);
+
+    host.event(
+        "game",
+        json!({ "change": { "id": "grid", "value": [4, 2] } }),
+    );
+    let reply = host.event(
+        "game",
+        json!({ "key": { "key": "7", "at": ["grid", [4, 2]] } }),
+    );
+    let tree = &reply["panels"][0]["tree"]["done"];
+    assert_eq!(tree["selected"], json!([4, 2]));
+    let kind = tree["cells"][4 * 9 + 2].as_u64().unwrap() as usize;
+    assert_eq!(tree["kinds"][kind], json!({ "text": "7" }));
+    let right = json!({ "cell": { "id": "grid", "cell": [0, 1], "right": true } });
+    host.event("game", right);
+    let reply = host.event("game", json!({ "key": { "key": "p", "typed": "з" } }));
+    assert_eq!(
+        reply["states"][0]["state"]["heard"],
+        json!(["7 7 grid,4,2", "right 0/1", "p з undefined"])
+    );
+}
+
+#[test]
+fn tests_play_with_a_board_as_the_user_does() {
+    let tests = r#"
+        tests: {
+          "the mouse and the keyboard": async ({ panel, sessionState: game }) => {
+            const shown = panel("game");
+            await shown.key("ArrowRight");
+            kedge.assertEqual(game.at, [0, 0], "the first arrow");
+            await shown.key("ArrowUp");
+            kedge.assertEqual(game.at, [0, 0], "at the edge");
+            await shown.click("grid/8/7");
+            await shown.key("ArrowRight");
+            await shown.key("ArrowRight");
+            await shown.key("6");
+            await shown.rightClick("grid/1/1");
+            kedge.assertEqual(game.cells["8/8"], 6);
+            kedge.assertEqual(game.heard, ["6 6 grid,8,8", "right 1/1"]);
+            kedge.assert(shown.text.includes("6"));
+          },
+          "outside": ({ panel }) => panel("game").click("grid/9/0"),
+          "without a cell": ({ panel }) => panel("game").click("grid"),
+          "a click that nobody wants": ({ panel }) => panel("buttons").rightClick("b/0/0"),
+          "a key that nobody wants": ({ panel }) => panel("buttons").key("a"),
+          "a key of the window": ({ panel }) => panel("game").key("Escape"),
+          "enter is a click": async ({ panel }) => {
+            const shown = panel("buttons");
+            await shown.key("ArrowDown");
+            await shown.key("ArrowRight");
+            await shown.key("Enter");
+          },
+        },
+    "#;
+    let (passed, failed) = test(&format!("{GAME}{tests}"), json!([]));
+    assert_eq!(passed, 1, "{failed:?}");
+    let expected = [
+        "\"grid\" has 9 × 9 cells, so there's no \"grid/9/0\"",
+        "Say which cell, such as \"grid/0/0\"",
+        "Nothing happens on a rightClick on \"b\"",
+        "has no `onKey`",
+        "No panel hears \"Escape\"",
+        "clicked 0/1",
+    ];
+    assert_eq!(failed.len(), expected.len(), "{failed:?}");
+    for ((name, message), part) in failed.iter().zip(expected) {
+        assert!(message.contains(part), "{name}: {message}");
+    }
+}
+
+/// Agents write tests without looking up what each part wants to be called with.
+#[test]
+fn tests_understand_what_is_obvious() {
+    let fields = r#"
+        sessionState: { size: "small", isDone: false, items: [] },
+        panels: { main: {
+          title: "A",
+          view: ({ sessionState }) => column([
+            select({ id: "size", label: "Size", value: sessionState.size, choices: ["small", "large"],
+              onChange: (size) => (sessionState.size = size) }),
+            checkbox({ id: "done", label: "Done", checked: sessionState.isDone,
+              onChange: (isDone) => (sessionState.isDone = isDone) }),
+            input({ id: "new", label: "New", onSubmit: (item) => sessionState.items.push(item) }),
+            list({ id: "all", items: sessionState.items, key: String, row: String, onSelect() {} }),
+          ]),
+          onKey() {},
+        }, own: {
+          title: "B",
+          view: ({ sessionState }) => board({ id: "b", label: "B", rows: 1, columns: 3, cell: () => "x",
+            selected: sessionState.size === "small" ? null : [0, 1] }),
+          onKey: (key, { sessionState, cell }) => sessionState.items.push(`${key} ${cell?.column}`),
+        } },
+        tests: {
+          "only the extension moves the cursor": async ({ panel, sessionState }) => {
+            const shown = panel("own");
+            await shown.key("ArrowRight");
+            sessionState.size = "large";
+            await shown.key("ArrowRight");
+            kedge.assertEqual(sessionState.items, ["ArrowRight undefined", "ArrowRight 1"]);
+          },
+          "it works": async ({ panel, sessionState }) => {
+            const shown = panel("main");
+            await shown.select("size", "large");
+            await shown.click("done");
+            await shown.submit("new", "Milk");
+            await shown.select("all", "Milk");
+            kedge.assertEqual(sessionState, { size: "large", isDone: true, items: ["Milk"] });
+          },
+          "no such choice": ({ panel }) => panel("main").select("size", "huge"),
+          "a key of the list": ({ panel }) => panel("main").key("Enter"),
+          "at random": () => { throw new Error(Math.random()); },
+          "again at random": () => { throw new Error(Math.random()); },
+        },
+    "#;
+    let (passed, failed) = test(fields, json!([]));
+    assert_eq!(passed, 2, "{failed:?}");
+    let message = |place: usize| failed[place].1.as_str();
+    assert!(message(0).contains("its choices are \"small\", \"large\""));
+    assert!(message(1).contains("is for the list \"all\""), "{failed:?}");
+    assert_eq!(message(2), message(3));
+}
+
+#[test]
+fn a_board_says_what_is_wrong_with_it() {
+    let problem = |options: &str| {
+        let view = format!(
+            "board({{ id: \"g\", label: \"G\", rows: 2, columns: 2, cell: () => null, {options} }})"
+        );
+        let fields = format!("panels: {{ main: {{ title: \"A\", view: () => {view} }} }},");
+        let failed = test(&fields, json!([])).1;
+        failed
+            .into_iter()
+            .map(|(_, message)| message)
+            .collect::<String>()
+    };
+    assert_eq!(problem(""), "");
+    for (options, expected) in [
+        ("rows: 0", "whole numbers of rows and columns, not 0"),
+        ("columns: 1.5", "not 1.5"),
+        (
+            "rows: 60, columns: 60",
+            "60 × 60 cells, that's 3600, and 2500 are possible",
+        ),
+        ("cell: () => text(\"a\")", "is a text or an object"),
+        (
+            "cell: () => ({ notes: \"0123456789\".split(\"\") })",
+            "can have nine notes, and this one has 10",
+        ),
+    ] {
+        let problem = problem(options);
+        assert!(problem.contains(expected), "{options}: {problem}");
+    }
+}
+
+#[test]
+fn a_test_leaves_what_it_has_seen_and_how_long_it_took() {
+    let source = source(
+        r#"
+        sessionState: { items: [] },
+        tools: { slow: { description: "A.", run() { const end = Date.now() + 60; while (Date.now() < end) {} return ""; } } },
+        panels: { main: { title: "A", view: ({ sessionState }) => list({
+          id: "l", items: sessionState.items, key: String, row: (item) => text(item) }) } },
+        tests: { fills: async ({ panel, sessionState, call }) => {
+          const shown = panel("main");
+          sessionState.items = ["a", "b", "c"];
+          kedge.assert(shown.text.includes("c"));
+          sessionState.items = ["d"];
+          kedge.assert(shown.text.includes("d"));
+          await call("slow", {});
+          await kedge.sleep(1);
+          await call("slow", {});
+        } },"#,
+    );
+    let order =
+        json!({ "order": "test", "javascript": source, "saved": [], "sessions": [session("s")] });
+    let reply = answer(&mut None, &order.to_string()).unwrap();
+    let mut reply: Value = serde_json::from_str(&reply).unwrap();
+    let tested = reply["tested"].take();
+    assert_eq!(tested["failed"], json!([]));
+    let views = tested["views"].as_array().unwrap();
+    let count = |view: &Value| view["tree"]["rows"].as_array().unwrap().len();
+    assert_eq!(views.iter().map(count).collect::<Vec<_>>(), [1, 3]);
+    assert_eq!(views[0]["isLast"], true);
+    assert_eq!(views[1]["isLast"], false);
+    assert_eq!(views[0]["test"], "fills");
+    let time = |which: &str| tested["times"][0][which].as_u64().unwrap();
+    assert!(
+        (20..150).contains(&time("longest")),
+        "{} of {}",
+        time("longest"),
+        time("all")
+    );
+    assert!(time("all") >= time("longest"));
+}
+
 #[test]
 fn what_a_tool_shows_can_have_a_table_but_no_button() {
     let mut host = Host::load(
@@ -881,9 +1120,13 @@ fn what_a_tool_shows_can_have_a_table_but_no_button() {
         tools: {
           table: { description: "A.", run: () => ({ text: "1", view: table({ id: "t", items: [1], key: String, columns: [{ title: "N", cell: String }] }) }) },
           button: { description: "A.", run: () => ({ text: "1", view: button({ id: "b", label: "B", onClick() {} }) }) },
+          heatmap: { description: "A.", run: () => ({ text: "1", view: board({ id: "h", label: "H", rows: 1, columns: 2, cell: () => "2" }) }) },
         },
         renderers: { csv: (code) => (code ? text(code) : undefined) },"#,
     );
+    let reply = host.call("heatmap", json!({}));
+    let view = &reply["ended"][0]["result"]["done"]["view"];
+    assert_eq!(view["cells"], json!([0, 0]));
     let reply = host.call("table", json!({}));
     let view = &reply["ended"][0]["result"]["done"]["view"];
     assert_eq!(

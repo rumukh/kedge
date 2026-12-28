@@ -13,7 +13,7 @@ map-in-state.ts(6,51): error TS2322: Type 'Date' is not assignable to type 'Date
   Type 'Date' is not assignable to type '"State can only hold plain values, arrays and objects"'.
 missing-export.ts(1,21): error TS2305: Module '"kedge"' has no exported member 'useState'.
 missing-export.ts(1,31): error TS2305: Module '"kedge"' has no exported member 'h1'.
-missing-label.ts(7,44): error TS2741: Property 'label' is missing in type '{ id: string; onClick(): void; }' but required in type '{ id: string; label: string; tone?: Tone | undefined; disabled?: boolean | undefined; confirm?: string | undefined; onClick: () => void | Promise<void>; }'.
+missing-label.ts(7,44): error TS2741: Property 'label' is missing in type '{ id: string; onClick(): void; }' but required in type '{ id: string; label: string; tone?: Tone | undefined; disabled?: boolean | undefined; confirm?: string | undefined; onClick: () => unknown; }'.
 missing-return.ts(3,33): error TS2366: Function lacks ending return statement and return type does not include 'undefined'.
 misspelled-argument.ts(10,15): error TS2339: Property 'titel' does not exist on type '{ title: string; count?: number | undefined; }'.
 misspelled-argument.ts(10,46): error TS18048: 'count' is possibly 'undefined'.

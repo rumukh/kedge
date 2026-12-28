@@ -124,6 +124,7 @@ async fn every_example_passes_its_own_tests() {
     let world = World::new();
     for (name, source) in [
         ("checks", include_str!("../../api/examples/checks.ts")),
+        ("dots", include_str!("../../api/examples/dots.ts")),
         ("night", include_str!("../../api/examples/night.ts")),
         ("todo", include_str!("../../api/examples/todo.ts")),
     ] {
@@ -144,7 +145,7 @@ async fn everything_that_is_wrong_comes_at_once() {
     let world = World::new();
     let session = world.session();
     let source = r#"
-import { extension, text } from "kedge";
+import { assert, extension, text } from "kedge";
 export default extension({
   name: "Wrong name",
   description: "Has mistakes.",
@@ -155,6 +156,11 @@ export default extension({
   },
   panels: { main: { title: "Main", view: () => text("a", { tone: "red" }) } },
   hooks: { beforePrompt: () => "Hi" },
+  tests: {
+    "it counts": ({ sessionState }) => {
+      assert(sessionState.count === 1);
+    },
+  },
 });
 "#;
     session.file("wrong.ts", source);
@@ -168,11 +174,13 @@ export default extension({
         "`Wrong name` can't be the name of an extension",
         "`b c` can't be the name of a tool",
         "`needs.conversation`",
+        "The tests have run anyway. What they've found can come from that:\n\nThe test \"it counts\"",
+        "failed: assert() failed\n  at it counts (wrong.ts:15:",
+        "\n    > assert(sessionState.count === 1);",
     ] {
         assert!(problems.contains(expected), "{expected}\n---\n{problems}");
     }
 
-    // With the right types, it's the tests' turn.
     let source = r#"
 import { assertEqual, button, column, extension, text } from "kedge";
 export default extension({
@@ -1591,7 +1599,7 @@ export default extension({
         "`ctrl-n` does something else in Kedge's window, so the command `start` doesn't get it.",
         "Only one of these gets the key `shift-ctrl-g`: the command `go` or the panel `main`.",
         "The user can run the command /first.go (Go), also with `ctrl-shift-g`.",
-        "The user can open the panel main, also with `shift-ctrl-g`.",
+        "The panel main opens next to this session now, if the user has a window. That's how",
         "F9 shows or hides the panels",
     ] {
         assert!(first.contains(expected), "{expected}\n---\n{first}");
@@ -1599,6 +1607,39 @@ export default extension({
     let second = publish("second").await;
     let expected = "gets the key `ctrl-shift-g`: the extension first or the command `go`.";
     assert!(second.contains(expected), "{second}");
+    let source = r#"
+import { board, extension } from "kedge";
+export default extension({
+  name: "free",
+  description: "Another key, and a board that ignores the arrows.",
+  sessionState: { at: null as [number, number] | null },
+  panels: {
+    main: {
+      title: "Main",
+      key: "alt-j",
+      view: ({ sessionState }) =>
+        board({
+          id: "grid", label: "Grid", rows: 2, columns: 2, cell: () => "a",
+          selected: sessionState.at,
+          onClick: (row, column) => (sessionState.at = [row, column]),
+        }),
+    },
+  },
+});
+"#;
+    session.file("free.ts", source);
+    let free = json!({ "path": "free.ts" });
+    let first = session.ok("kedge.publish", free.clone()).await;
+    for expected in [
+        "In the panel `main`, the arrows do nothing, because the board `grid` has `selected`",
+        "if the user has a window. `alt-j` shows and hides it.",
+    ] {
+        assert!(first.contains(expected), "{expected}\n---\n{first}");
+    }
+    session.file("free.ts", &source.replace("Another", "One more"));
+    let again = session.ok("kedge.publish", free).await;
+    let expected = "The user can open the panel main, also with `alt-j`.";
+    assert!(again.contains(expected), "{again}");
 }
 
 /// It would only see its chart on a picture of the window.
@@ -1673,7 +1714,7 @@ export default extension({
     );
     assert_eq!(details["view"]["children"].as_array().unwrap().len(), 4);
     for (lines, bytes, expected) in [
-        (2_000, 4, "This is too much to draw. Use `list` or `table`"),
+        (2_000, 4, "This is too much to draw. It has 2000 texts, and"),
         (3, 5_100_000, "It has 5.1 MB, and 5 MB are the most."),
     ] {
         let (text_, details) = show(lines, bytes).await;

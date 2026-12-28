@@ -18,8 +18,10 @@ enum After {
     Error(&'static str),
     /// Nothing at all.
     Fine,
+    /// The user can't see the panel, but nothing is undone.
+    Grown,
 }
-use After::{Back, Error, Fine};
+use After::{Back, Error, Fine, Grown};
 
 const TOO_SLOW: After = Back("without a break");
 const TOO_LARGE: After = Back("more memory");
@@ -131,20 +133,6 @@ const BAD: &[Bad] = &[
         after: Back("deep"),
     },
     Bad {
-        name: "a panel with too much in it",
-        helpers: "",
-        view: "column(Array.from({ length: sessionState.clicks }, (_, number) => text(number)))",
-        go: "sessionState.clicks = 5000;",
-        after: Back("`list`"),
-    },
-    Bad {
-        name: "a huge text",
-        helpers: "",
-        view: "text('x'.repeat(sessionState.clicks))",
-        go: "sessionState.clicks = 1_000_000;",
-        after: Back("too"),
-    },
-    Bad {
         name: "a view that throws",
         helpers: "function check(clicks: number) { if (clicks === 1000) throw new Error('it is broken'); return clicks; }",
         view: "text(check(sessionState.clicks))",
@@ -152,6 +140,20 @@ const BAD: &[Bad] = &[
         after: Back("it is broken"),
     },
     // From here on, the version can go on.
+    Bad {
+        name: "a panel with too much in it",
+        helpers: "",
+        view: "column(Array.from({ length: sessionState.clicks }, (_, number) => text(number)))",
+        go: "sessionState.clicks = 5000;",
+        after: Grown,
+    },
+    Bad {
+        name: "a huge text",
+        helpers: "",
+        view: "text('x'.repeat(sessionState.clicks))",
+        go: "sessionState.clicks = 1_000_000;",
+        after: Grown,
+    },
     Bad {
         name: "a long list",
         helpers: "",
@@ -270,7 +272,7 @@ async fn try_out(bad: &'static Bad) {
     let clicks = async {
         for _ in 0..40 {
             session.click("hostile.main", "go").await?;
-            if matches!(after, Fine) {
+            if matches!(after, Fine | Grown) {
                 break;
             }
         }
@@ -312,6 +314,11 @@ async fn try_out(bad: &'static Bad) {
         Fine => {
             clicked.expect(name);
             assert_eq!(hostile.version, 2, "{name}");
+        }
+        Grown => {
+            clicked.expect(name);
+            assert_eq!(hostile.version, 2, "{name}");
+            session.sees("hostile.main", "more in it now than").await;
         }
     }
     let prompts = world.host.prompts.lock().unwrap().len();

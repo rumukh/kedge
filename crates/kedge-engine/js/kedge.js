@@ -1,6 +1,7 @@
 // The module that extensions import.
 
 export {
+  board,
   button,
   checkbox,
   code,

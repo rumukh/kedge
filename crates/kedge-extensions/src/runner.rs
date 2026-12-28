@@ -47,8 +47,8 @@ pub const TO_LOAD: Patience = Patience {
     total: Duration::from_secs(60),
 };
 const TO_ANSWER: Patience = Patience {
-    cpu: Duration::from_millis(750),
-    total: Duration::from_secs(15),
+    cpu: Duration::from_secs(3),
+    total: Duration::from_secs(30),
 };
 
 const REFRESH: Duration = Duration::from_secs(30);
@@ -786,7 +786,19 @@ impl Actor {
                     self.owner.panel_changed(&self.version, &key, Ok(tree));
                     return Ok(());
                 }
-                Err(problem) => problem,
+                // Whatever has led to this was right, so the version stays, and nothing gets undone.
+                Err(problem) if problem.is_too_much => {
+                    self.questions.remove(&(session, key.panel.clone()));
+                    self.log(vec![format!("The panel `{}`: {problem}", key.panel)]);
+                    self.owner
+                        .has_grown(&self.version, &key.panel, &problem.why);
+                    let shown = "This panel has more in it now than can be drawn. Nothing of what \
+                                 you've done in it is lost.";
+                    self.owner
+                        .panel_changed(&self.version, &key, Err(shown.into()));
+                    return Ok(());
+                }
+                Err(problem) => problem.why,
             },
             Finish::Threw(thrown) => Trouble::Threw(self.explain(thrown)).to_string(),
         };

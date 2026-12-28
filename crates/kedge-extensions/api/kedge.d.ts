@@ -65,11 +65,12 @@ declare module "kedge" {
 
     /**
      * Kedge runs them before a version goes live. Each gets its own copy of the extension, with
-     * fresh state and without the rest of the world: `fake` says what's there.
+     * fresh state, with the same random numbers every time, and without the rest of the world:
+     * `fake` says what's there.
      */
     tests?: Record<
       string,
-      (test: Test<SessionState, ProjectState, SharedState, Tools>) => void | Promise<void>
+      (test: Test<SessionState, ProjectState, SharedState, Tools>) => unknown
     >;
   }
 
@@ -276,10 +277,23 @@ declare module "kedge" {
      */
     view(context: Context & Prompting): Node;
     /**
-     * Gets data: when the panel opens, and then every so many seconds, at least 2, as long as it's
+     * Gets data: when the panel opens, and then every so many seconds, at least 1, as long as it's
      * visible.
      */
-    refresh?: { seconds: number; run(context: Context): void | Promise<void> };
+    refresh?: { seconds: number; run(context: Context): unknown };
+    /**
+     * Hears each key while the keyboard is in the panel and not in a field. They're named as in a
+     * browser: `5`, `a`, ` `, `Enter`, `Backspace`, `ArrowLeft`. The arrows and Enter belong to a
+     * board or a list first, if something can be selected or clicked there. Tab, Escape, Home, End,
+     * Page Up, Page Down and all with Ctrl or Alt never come here.
+     */
+    onKey?(key: string, context: Context & Prompting & Pressed): unknown;
+  }
+  export interface Pressed {
+    /** Where the cursor is, if there's a board with one. */
+    cell?: { board: string; row: number; column: number };
+    /** What the key writes. On a Cyrillic keyboard, that's `т` where `key` is `n`. */
+    typed: string;
   }
 
   /** Something to draw. The functions below make them. */
@@ -334,14 +348,14 @@ declare module "kedge" {
     disabled?: boolean;
     /** What the user is asked first. For everything that can't be undone. */
     confirm?: string;
-    onClick: () => void | Promise<void>;
+    onClick: () => unknown;
   }): Node;
   export function checkbox(options: {
     id: string;
     label: string;
     checked: boolean;
     disabled?: boolean;
-    onChange: (checked: boolean) => void | Promise<void>;
+    onChange: (checked: boolean) => unknown;
   }): Node;
   export function select<Choice extends string>(options: {
     id: string;
@@ -350,7 +364,7 @@ declare module "kedge" {
     /** 200 at most. Or an object with a label for each. */
     choices: readonly Choice[] | Readonly<Record<Choice, string>>;
     disabled?: boolean;
-    onChange: (value: Choice) => void | Promise<void>;
+    onChange: (value: Choice) => unknown;
   }): Node;
   /** A field for text. The user's typing never waits for the extension. */
   export function input(options: {
@@ -365,12 +379,12 @@ declare module "kedge" {
     multiline?: boolean;
     disabled?: boolean;
     /** Keep the text in a state here, and it's still there when the user starts the app again. */
-    onChange?: (value: string) => void | Promise<void>;
+    onChange?: (value: string) => unknown;
     /**
      * The user has pressed Enter, or Ctrl+Enter if it's `multiline`. If `onChange` doesn't know the
      * text yet, that runs first.
      */
-    onSubmit?: (value: string) => void | Promise<void>;
+    onSubmit?: (value: string) => unknown;
   }): Node;
 
   /** For everything that can get long. Only what's visible is drawn. */
@@ -382,7 +396,7 @@ declare module "kedge" {
     row: (item: Item) => Child;
     /** What's there if there are no items. */
     empty?: string;
-    onSelect?: (item: Item) => void | Promise<void>;
+    onSelect?: (item: Item) => unknown;
   }): Node;
   /** A list with columns. */
   export function table<Item>(options: {
@@ -391,8 +405,57 @@ declare module "kedge" {
     key: (item: Item) => string | number;
     columns: readonly { title: string; cell: (item: Item) => Child; align?: "left" | "right" }[];
     empty?: string;
-    onSelect?: (item: Item) => void | Promise<void>;
+    onSelect?: (item: Item) => unknown;
   }): Node;
+
+  /**
+   * Equal cells, for games, calendars, heatmaps and the like. It fills the width and can have 2,500
+   * cells. The user goes from cell to cell with the mouse or the arrows, and clicks with the mouse or
+   * Enter.
+   */
+  export function board(options: {
+    id: string;
+    /** For people who can't see it. */
+    label: string;
+    rows: number;
+    columns: number;
+    /** What's in a cell. Rows and columns count from 0. */
+    cell: (row: number, column: number) => Cell | string | number | null | undefined;
+    /** `none` for a chessboard. `gaps` for single tiles, such as those of a heatmap. */
+    lines?: "thin" | "none" | "gaps";
+    /** A strong line after so many rows and columns, such as `[3, 3]` for a sudoku. */
+    groups?: readonly [rows: number, columns: number];
+    /** Beside the rows and above the columns. A long one goes on where the next ones are empty. */
+    rowLabels?: readonly string[];
+    columnLabels?: readonly string[];
+    /** Of a cell, as a multiple of its width. 1 if you leave it out, so that it's a square. */
+    height?: number;
+    /**
+     * The cell with the cursor, always together with `onSelect`. If you leave out both, Kedge keeps
+     * the cursor itself, and `onKey` hears where it is.
+     */
+    selected?: readonly [row: number, column: number] | null;
+    /** The user has gone to this cell, with a click or with the arrows, so `selected` has to follow. */
+    onSelect?: (row: number, column: number) => unknown;
+    onClick?: (row: number, column: number) => unknown;
+    onRightClick?: (row: number, column: number) => unknown;
+  }): Node;
+  export interface Cell {
+    /** As large as fits, also with several lines. */
+    text?: string | number;
+    bold?: boolean;
+    /** Of the text. */
+    color?: Color;
+    fill?: Color;
+    /** Of the fill, from 0 to 1. If you leave it out, a tone is so light that text stays readable. */
+    strength?: number;
+    /** Nine small ones at most, three in a row, if there's no text. An empty one keeps its place. */
+    notes?: readonly (string | number)[];
+    /** A small one at the top left. */
+    corner?: string | number;
+    /** What the mouse shows. */
+    title?: string;
+  }
 
   /** For everything else, such as charts. Nothing in there can be clicked. */
   export function drawing(options: {
@@ -512,10 +575,16 @@ declare module "kedge" {
   export interface TestPanel {
     /** All it shows, with a line for each text, label and value. */
     readonly text: string;
-    /** In a list, an ID is `list/key/id`. */
+    /** In a list, an ID is `list/key/id`. A cell of a board is `board/row/column`. */
     click(id: string): Promise<void>;
+    rightClick(id: string): Promise<void>;
+    /** Presses a key as the user would. The arrows move the cursor of a board. */
+    key(key: string): Promise<void>;
+    /** Of a field, a checkbox or a `select`. */
     change(id: string, value: string | boolean): Promise<void>;
-    submit(id: string): Promise<void>;
+    /** Presses Enter in a field, after writing `text` if there's one. */
+    submit(id: string, text?: string): Promise<void>;
+    /** A row of a list by its key, or a choice of a `select` by its value. */
     select(id: string, key: string | number): Promise<void>;
     refresh(): Promise<void>;
   }
@@ -526,7 +595,7 @@ declare module "kedge" {
   /** Wants an error with this in its message: `await assertThrows(() => call("add", {}), "text")`. */
   export function assertThrows(action: () => unknown, part?: string): Promise<void>;
 
-  /** With 0, it's a break. Without one, code can run for 250 ms until Kedge stops it. */
+  /** With 0, it's a break. Without one, code can run for 2 s until Kedge stops it. */
   export function sleep(milliseconds: number): Promise<void>;
 
   // --- How the types above work. There's nothing to use in here.

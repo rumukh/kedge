@@ -35,6 +35,8 @@ pub struct Known {
     pub sources: BTreeMap<String, u32>,
     /// The versions that didn't work, as far as it knows about that.
     pub setbacks: BTreeMap<String, u32>,
+    /// The versions with a panel that has become too large, as far as it knows about that.
+    pub grown: BTreeMap<String, u32>,
 }
 
 /// Something for the agent, and what it knows once it has got that.
@@ -131,6 +133,9 @@ impl Inner {
         for name in self.names() {
             texts.extend(self.tell_setback(&name, session, &mut known).await);
         }
+        for version in &live {
+            texts.extend(self.tell_growth(version, session, &mut known).await);
+        }
         let text = texts.join("\n\n");
         if text.is_empty() {
             // Whoever asks next doesn't have to look again.
@@ -151,10 +156,7 @@ impl Inner {
         if known.setbacks.get(name) == Some(&setback.version) {
             return None;
         }
-        let versions = self.versions(name).await.ok()?;
-        let broken = versions.iter().find(|it| it.number == setback.version)?;
-        let author: Author = read(&broken.author);
-        if author.session != Some(session.to_string()) {
+        if !self.is_author(session, name, setback.version).await {
             return None;
         }
         known.setbacks.insert(name.to_owned(), setback.version);
@@ -175,6 +177,35 @@ impl Inner {
             );
         }
         Some(text)
+    }
+
+    /// The same if a panel has got more in it than can be drawn. The version goes on.
+    async fn tell_growth(
+        self: &Arc<Self>,
+        version: &Version,
+        session: SessionId,
+        known: &mut Known,
+    ) -> Option<String> {
+        let (name, number) = (&*version.name, version.number);
+        let growth = self.growth(version)?;
+        if known.grown.get(name) == Some(&number) || !self.is_author(session, name, number).await {
+            return None;
+        }
+        known.grown.insert(name.to_owned(), number);
+        Some(format!(
+            "In version {number} of {name}, which you've published, the panel `{}` can't be drawn \
+             at the moment. {}\nThe user sees a note in its place. The version is still on, and its \
+             state is as it was. Repair it with a new version, and let a test get as far as the user \
+             has got.",
+            growth.panel, growth.why
+        ))
+    }
+
+    async fn is_author(self: &Arc<Self>, session: SessionId, name: &str, version: u32) -> bool {
+        let versions = self.versions(name).await.unwrap_or_default();
+        let version = versions.iter().find(|it| it.number == version);
+        let author = version.map(|it| read::<Author>(&it.author));
+        author.is_some_and(|author| author.session == Some(session.to_string()))
     }
 
     pub async fn manifest(self: &Arc<Self>, name: &str, version: u32) -> Option<Manifest> {

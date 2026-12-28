@@ -11,6 +11,7 @@ mod input;
 mod manager;
 mod news;
 mod owner;
+mod pictures;
 mod positions;
 mod process;
 mod publish;
@@ -21,7 +22,7 @@ mod wishes;
 
 pub use manager::{Cost, Extensions, Host, Manner, PanelKey, Parts, Place, Programs, Suggestion};
 pub use news::News;
-pub use publish::{Prepared, Published, Unfit};
+pub use publish::{Look, Prepared, Published, Unfit};
 pub use runner::{Rows, Trouble};
 pub use secrets::FILES as SECRET_FILES;
 pub use tool::{Ext, called_tool, plain_title};

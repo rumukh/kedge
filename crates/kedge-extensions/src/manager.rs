@@ -38,7 +38,7 @@ use crate::{
     changes::describe_changes,
     fetch,
     process::Process,
-    publish::Prepared,
+    publish::{Prepared, Unfit},
     runner::{
         Command, End, LateState, MEMORY, Outcome, Progress, Rest, Rows, Runner, RunnerId, Start,
         Trouble, Version,
@@ -72,6 +72,8 @@ const MOST_ROWS: usize = 500;
 pub struct Programs {
     pub engine: PathBuf,
     pub builder: PathBuf,
+    /// Kedge's app, which draws pictures of panels. It isn't on every device.
+    pub app: Option<PathBuf>,
 }
 
 impl Programs {
@@ -202,6 +204,8 @@ pub struct Inner {
     changing: tokio::sync::Mutex<()>,
     /// What was checked and may be published soon.
     pub prepared: Mutex<VecDeque<Arc<Prepared>>>,
+    /// The last source that can't be published, until somebody has heard why.
+    pub unfit: Mutex<Option<(String, Unfit)>>,
     /// Whether some agent has been told something about extensions, also about earlier ones.
     pub is_known: AtomicBool,
 }
@@ -221,6 +225,7 @@ struct Entry {
     /// Why it's off. Empty if the user wants it that way.
     off: Option<String>,
     setback: Option<Setback>,
+    growth: Option<Growth>,
     author: Author,
     /// See [`Programs::fingerprint`].
     checked: String,
@@ -228,6 +233,14 @@ struct Entry {
     /// The times of the last ones.
     failures: VecDeque<Instant>,
     log: VecDeque<String>,
+}
+
+/// A version is fine, but one of its panels can't be drawn at the moment.
+#[derive(Clone)]
+pub struct Growth {
+    pub version: u32,
+    pub panel: String,
+    pub why: String,
 }
 
 /// A panel that somebody sees.
@@ -328,6 +341,7 @@ impl Extensions {
             }),
             changing: tokio::sync::Mutex::default(),
             prepared: Mutex::default(),
+            unfit: Mutex::default(),
             is_known: is_known.into(),
         };
         Self(Arc::new(inner), User::default())
@@ -759,6 +773,7 @@ impl Entry {
             created: installed.created,
             off: installed.off,
             setback: installed.trouble.as_deref().map(read),
+            growth: None,
             author: read(&installed.author),
             checked: installed.checked,
             runner: None,
@@ -898,6 +913,24 @@ impl Inner {
 
     pub fn setback(&self, name: &str) -> Option<Setback> {
         self.state().entries.get(name)?.setback.clone()
+    }
+
+    /// One of its panels has more in it now than can be drawn.
+    pub fn has_grown(&self, version: &Version, panel: &str, why: &str) {
+        let mut state = self.state();
+        if let Some(entry) = state.entries.get_mut(&*version.name) {
+            entry.growth = Some(Growth {
+                version: version.number,
+                panel: panel.to_owned(),
+                why: why.to_owned(),
+            });
+        }
+    }
+
+    pub fn growth(&self, version: &Version) -> Option<Growth> {
+        let state = self.state();
+        let growth = state.entries.get(&*version.name)?.growth.clone();
+        growth.filter(|growth| growth.version == version.number)
     }
 
     /// The newest version, whether or not it counts, and why the extension is off.
@@ -1690,6 +1723,7 @@ impl Watched {
                 (None, None) => format!("{name} doesn't have this panel any more."),
                 (None, Some(panel)) => {
                     self.state.title.clone_from(&panel.title);
+                    self.state.keys = panel.keys;
                     return true;
                 }
             },

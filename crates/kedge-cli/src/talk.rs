@@ -16,7 +16,7 @@ use ahp_types::state::{ChatState, SessionStatus, Turn};
 use kedge_link::{
     client::Event,
     devices::Rights,
-    extensions::{Changed, Confirmation, Event as InPanel, ExtensionChange, ExtensionsState},
+    extensions::{Confirmation, Event as InPanel, ExtensionChange, ExtensionsState},
     place::Place,
     versions::Decision,
 };
@@ -31,6 +31,7 @@ use tokio::{
 use uuid::Uuid;
 
 use crate::{
+    args::PanelAction,
     editor, extensions,
     link::{IMPORTING, LOOKING, Link, NOT_ALL, Result, Sessions, Talk},
     once::{
@@ -66,7 +67,7 @@ Write a prompt and press Enter. If the agent is working, it gets the prompt at i
   /agents         list the sub-agents of an imported session
   /agent N        show what one of them did
   /extensions [NAME]   list the extensions, or show all about one
-  /panel NAME [DO]     show a panel. DO is click ID, check ID, set ID TEXT and so on
+  /panel NAME [DO]     show a panel. DO is click ID, key KEY, set ID TEXT and so on
   /NAME.COMMAND [TEXT] run a command of an extension
   /back NAME [VERSION] go back to an older version of an extension
   /trust, /untrust     let the agent work in this folder without asking, or not
@@ -683,7 +684,11 @@ impl Chatting {
                 let panel = panel.to_owned();
                 match read_action(action)? {
                     None => self.show_panel(&panel).await?,
-                    Some(event) => self.use_panel(panel, event, None).await?,
+                    Some(action) => {
+                        for event in self.events_in(&panel, &action).await? {
+                            self.use_panel(panel.clone(), event, None).await?;
+                        }
+                    }
                 }
             }
             "yes" => match unsure {
@@ -724,6 +729,14 @@ impl Chatting {
         let lines = extensions::describe_panel(&state);
         self.note_all(lines.iter().map(String::as_str));
         Ok(())
+    }
+
+    /// A click on a cell of a board is two things, and that depends on what's in the panel.
+    async fn events_in(&mut self, panel: &str, action: &PanelAction) -> Result<Vec<InPanel>> {
+        let (link, talk) = (&mut self.link, &self.talk);
+        let shown = extensions::open_panel(link, talk, panel).await?;
+        extensions::close_panel(link, talk, panel);
+        extensions::events_of(action, &shown)
     }
 
     async fn use_panel(
@@ -823,31 +836,38 @@ fn session_folder(link: &Link, talk: &Talk) -> Result<String> {
 }
 
 /// What comes after the name of a panel, such as `click tidy`.
-fn read_action(text: &str) -> Result<Option<InPanel>> {
+fn read_action(text: &str) -> Result<Option<PanelAction>> {
     let text = text.trim();
     if text.is_empty() {
         return Ok(None);
     }
     let (what, rest) = text.split_once(' ').unwrap_or((text, ""));
     let (id, value) = rest.trim().split_once(' ').unwrap_or((rest.trim(), ""));
-    let id = Some(id.to_owned()).filter(|id| !id.is_empty());
-    let id = id.ok_or("The ID is missing. It's in parentheses in the panel.")?;
-    let value = value.to_owned();
-    let change = |id, value| InPanel::Change { id, value };
-    Ok(Some(match what {
-        "click" => InPanel::Click { id },
-        "check" => change(id, Changed::Checked(true)),
-        "uncheck" => change(id, Changed::Checked(false)),
-        "set" => change(id, Changed::Text(value)),
-        "submit" => InPanel::Submit { id, value },
-        "select" => InPanel::Select { id, key: value },
+    let mut action = PanelAction::default();
+    let (place, given) = match what {
+        "click" => (&mut action.click, id.to_owned()),
+        "rightclick" => (&mut action.right_click, id.to_owned()),
+        "key" => (&mut action.key, id.to_owned()),
+        "check" => (&mut action.check, id.to_owned()),
+        "uncheck" => (&mut action.uncheck, id.to_owned()),
+        "set" => (&mut action.set, format!("{id}={value}")),
+        "submit" => (&mut action.submit, format!("{id}={value}")),
+        "select" => (&mut action.select, format!("{id}={value}")),
         _ => {
             return Err(format!(
-                "Nobody can {what} something in a panel. There's click, check, uncheck, set, \
-                 submit and select."
+                "Nobody can {what} something in a panel. There's click, rightclick, key, check, \
+                 uncheck, set, submit and select."
             ));
         }
-    }))
+    };
+    if id.is_empty() {
+        return Err(match what {
+            "key" => "Which key? For example 5, Enter or ArrowLeft.".into(),
+            _ => "The ID is missing. It's in parentheses in the panel.".into(),
+        });
+    }
+    *place = Some(given);
+    Ok(Some(action))
 }
 
 /// Somebody may still write in a terminal, for example with `kedge | tee log.txt`.
