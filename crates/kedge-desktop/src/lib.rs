@@ -8,6 +8,7 @@
 //! itself, `view`, only exists on Windows so far, because GPUI needs a crate elsewhere whose
 //! licence the owner hasn't decided about.
 
+pub mod change;
 pub mod finder;
 pub mod host;
 pub mod key;

@@ -140,6 +140,8 @@ fn play_with(
         place,
         host: Some(host),
         is_test: true,
+        changer: None,
+        last: None,
     };
     let end = app::run(start, |running, cx| {
         cx.spawn(async move |cx| {

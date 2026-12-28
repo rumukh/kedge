@@ -1,15 +1,28 @@
 //! The program around the app: where everything is, and a log for whoever looks for a mistake.
 
-use std::{fs, path::Path, process::ExitCode};
+use std::{
+    env,
+    ffi::OsString,
+    fs,
+    path::{Path, PathBuf},
+    process::ExitCode,
+    sync::Arc,
+};
 
 use kedge_link::place::Place;
-use kedge_supervisor::{run::own_folder, start::host_program};
+use kedge_supervisor::{
+    platform::no_error_dialogs,
+    run::{CHECK, own_folder},
+    start::host_program,
+};
 use tracing_subscriber::EnvFilter;
 
 use crate::{
-    single,
+    change::{NEXT, Versioned, WITHOUT},
+    single::{self, Lock},
     view::{
-        app::{self, Start},
+        app::{self, Running, Start},
+        next::Changer,
         system,
     },
 };
@@ -17,40 +30,97 @@ use crate::{
 /// The log starts anew when it has this size.
 const LARGEST_LOG: u64 = 4 * 1024 * 1024;
 
+/// What other programs of Kedge can tell it. Users have no reason to do this.
+#[derive(Default)]
+struct Arguments {
+    is_check: bool,
+    last: Option<PathBuf>,
+    without: Option<String>,
+}
+
+impl Arguments {
+    fn read(mut arguments: impl Iterator<Item = OsString>) -> Self {
+        let mut read = Self::default();
+        while let Some(argument) = arguments.next() {
+            match argument.to_str() {
+                Some(CHECK) => read.is_check = true,
+                Some(NEXT) => read.last = arguments.next().map(Into::into),
+                Some(WITHOUT) => {
+                    let version = arguments.next();
+                    read.without = version.and_then(|version| version.into_string().ok());
+                }
+                _ => {}
+            }
+        }
+        read
+    }
+}
+
 /// For `is_test`, see [`Start::is_test`].
 pub fn run(is_test: bool) -> ExitCode {
+    run_with(is_test, |_, _| {})
+}
+
+/// `then` is called once the window is there.
+pub fn run_with(
+    is_test: bool,
+    then: impl FnOnce(Running, &mut gpui_kit::AsyncApp) + 'static,
+) -> ExitCode {
+    // If it crashes, whoever watches it has to know that at once.
+    no_error_dialogs();
+    let arguments = Arguments::read(env::args_os().skip(1));
+    if arguments.is_check {
+        return check();
+    }
     system::warm_up();
     let fail = |problem: String| {
         tracing::error!("{problem}");
         eprintln!("{problem}");
         // There's no terminal behind a window.
-        if !is_test {
-            system::show_problem(&problem);
-        }
+        system::show_problem(&problem, is_test);
         ExitCode::FAILURE
     };
-    let place = match Place::from_env() {
-        Ok(place) => place,
-        Err(error) => return fail(format!("Kedge can't start: {error}")),
+    let (place, own) = match (Place::from_env(), own_folder()) {
+        (Ok(place), Ok(own)) => (place, own),
+        (Err(error), _) | (_, Err(error)) => return fail(format!("Kedge can't start: {error}")),
     };
     start_log(&place.logs());
-    let _lock = match single::enter(&app::folder(&place), &place.pipe) {
-        Ok(Some(lock)) => lock,
+    let folder = app::folder(&place);
+    let lock = match arguments.last {
+        // It belongs to the last app until that one says so.
+        Some(_) => Lock::open(&folder).map(Some),
+        None => single::enter(&folder, &place.pipe),
+    };
+    let lock = match lock {
+        Ok(Some(lock)) => Arc::new(lock),
         Ok(None) => return ExitCode::SUCCESS,
         Err(error) => return fail(error.to_string()),
     };
-    let host = match own_folder() {
-        Ok(own) => host_program(&place, &own),
-        Err(error) => return fail(format!("Kedge can't start: {error}")),
-    };
     let start = Start {
-        place,
-        host: Some(host),
+        host: Some(host_program(&place, &own)),
         is_test,
+        changer: Some(Changer {
+            versioned: Versioned::new(place.clone(), &own),
+            lock,
+            without: arguments.without,
+        }),
+        last: arguments.last,
+        place,
     };
-    match app::run(start, |_, _| {}) {
+    match app::run(start, then) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => fail(format!("Kedge can't start: {error}")),
+    }
+}
+
+/// For whoever wants to change to this version, see [`CHECK`].
+fn check() -> ExitCode {
+    match app::check() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(problem) => {
+            eprintln!("{problem}");
+            ExitCode::FAILURE
+        }
     }
 }
 

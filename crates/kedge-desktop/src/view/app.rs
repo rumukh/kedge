@@ -4,7 +4,14 @@
 //! the graphics driver. In the meantime, other threads connect to the host and read everything
 //! that the window needs.
 
-use std::{cell::Cell, io, path::PathBuf, sync::Arc, thread, time::Duration};
+use std::{
+    cell::{Cell, RefCell},
+    env, io,
+    path::PathBuf,
+    rc::Rc,
+    thread,
+    time::Duration,
+};
 
 use gpui_kit::{
     App, AppContext as _, AsyncApp, Bounds, Entity, QuitMode, Size, TitlebarOptions, Window,
@@ -21,13 +28,15 @@ use super::{
     hosts::{Changed, Hosts},
     icon::Pictures,
     look::Fonts,
+    next::{Changer, Starts, tell_that_it_works},
     rest, system,
 };
 use crate::{
     host::{Host, News},
     key::HostId,
-    link::Engine,
-    single,
+    link::{Engine, Link},
+    settings::Settings,
+    single::{self, Shown},
     store::{self, Loaded, Store},
 };
 
@@ -47,6 +56,10 @@ pub struct Start {
     /// Keeps it away from whoever is using the computer in the meantime, see
     /// [`IsTest`](super::IsTest).
     pub is_test: bool,
+    /// Without it, the app stays the version that it is.
+    pub changer: Option<Changer>,
+    /// Where the app listens whose place this one takes, see [`Changer::take_over`].
+    pub last: Option<PathBuf>,
 }
 
 /// Everything that belongs to a running app.
@@ -62,20 +75,28 @@ pub fn run(start: Start, then: impl FnOnce(Running, &mut AsyncApp) + 'static) ->
     system::mark_start("app");
     system::raise_priority();
     rest::install();
-    let folder = folder(&start.place);
+    let Start {
+        place,
+        host,
+        is_test,
+        changer,
+        last,
+    } = start;
+    let folder = folder(&place);
+    // Until then, everything belongs to the last app, and nobody should see this one.
+    let is_later = last.is_some();
     let reading = {
         let folder = folder.clone();
-        thread::spawn(move || (store::load(&folder), Fonts::find()))
+        let read = if is_later { store::look } else { store::load };
+        thread::spawn(move || (read(&folder), Fonts::find()))
     };
     let engine = Engine::start()?;
-    let shown = Arc::new(single::Shown::new());
-    let (pipe, known) = (start.place.pipe.clone(), shown.clone());
-    engine.spawn(async move { single::listen(&pipe, &known).await });
+    let mut starts = Starts::new(engine.handle(), &place.pipe);
+    if !is_later {
+        starts.listen();
+    }
     let (link, updates) = engine.connect(Options {
-        to: Target::Here {
-            place: start.place,
-            host: start.host,
-        },
+        to: Target::Here { place, host },
         name: "kedge-desktop".into(),
         version: env!("CARGO_PKG_VERSION").into(),
         patience: Patience::HERE,
@@ -85,8 +106,10 @@ pub fn run(start: Start, then: impl FnOnce(Running, &mut AsyncApp) + 'static) ->
         .with_quit_mode(QuitMode::LastWindowClosed);
     system::mark_start("GPUI's platform");
     let store = Store::new(folder)?;
+    store.hold(is_later);
     let writer = store.clone();
-    let is_test = start.is_test;
+    let failed = Rc::new(RefCell::new(None));
+    let problem = failed.clone();
     application.run(move |cx| {
         system::mark_start("GPUI");
         let (loaded, fonts) = reading.join().unwrap_or_else(|_| {
@@ -101,27 +124,31 @@ pub fn run(start: Start, then: impl FnOnce(Running, &mut AsyncApp) + 'static) ->
         if !is_test {
             cx.set_app_identity("Kedge.Desktop", "Kedge");
         }
-        let then = move |running: Running, cx: &mut AsyncApp| {
-            let window = running.window;
-            let (starts, mut started_again) = unbounded_channel::<single::Again>();
-            let _ = shown.set(starts);
-            cx.spawn(async move |cx| {
-                while let Some(again) = started_again.recv().await {
-                    let show = |_, window: &mut Window, _: &mut App| {
-                        if !is_test {
-                            window.activate_window();
-                        }
-                    };
-                    if window.update(cx, show).is_ok() {
-                        let _ = again.send(());
-                    }
+        let then = async move |running: Running, cx: &mut AsyncApp| {
+            if let (Some(changer), Some(last)) = (&changer, last) {
+                let taken = changer.take_over(&last, &running, &mut starts, cx).await;
+                if let Err(problem) = taken {
+                    failed.replace(Some(problem));
+                    return cx.update(|cx| cx.quit());
                 }
-            })
-            .detach();
-            then(running, cx);
+            }
+            hear_of_other_starts(&running, starts.shown(), is_test, cx);
+            then(running.clone(), cx);
+            let own = changer.as_ref().map(|it| it.versioned.own.name.clone());
+            let works = {
+                let running = running.clone();
+                cx.spawn(async move |cx| tell_that_it_works(own, &running, cx).await)
+            };
+            match changer {
+                Some(changer) => changer.follow(running, starts, works, cx).await,
+                None => works.detach(),
+            }
         };
-        open(hosts, loaded, then, cx);
+        open(hosts, loaded, !is_later, then, cx);
     });
+    if let Some(problem) = problem.take() {
+        return Err(io::Error::other(problem));
+    }
     // The window is gone, and everything is given to the store. Now it goes to the disk.
     let written = writer.written();
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -133,6 +160,52 @@ pub fn run(start: Start, then: impl FnOnce(Running, &mut AsyncApp) + 'static) ->
     }
     engine.stop();
     Ok(())
+}
+
+/// Shows the window when the user starts the app once more.
+fn hear_of_other_starts(running: &Running, shown: &Shown, is_test: bool, cx: &AsyncApp) {
+    let window = running.window;
+    let (starts, mut started_again) = unbounded_channel::<single::Again>();
+    let _ = shown.set(starts);
+    cx.spawn(async move |cx| {
+        while let Some(again) = started_again.recv().await {
+            let number = window.update(cx, |_, window, _| system::number(window));
+            let Ok(number) = number else { continue };
+            if let Some(number) = number.filter(|_| !is_test) {
+                system::activate(number);
+            }
+            let _ = again.send(());
+        }
+    })
+    .detach();
+}
+
+/// Finds out whether GPUI starts here and can draw the window, without a host. Nobody sees
+/// anything of that, and nothing is saved.
+pub fn check() -> Result<(), String> {
+    let store = Store::new(env::temp_dir().join("kedge-check"));
+    let store = store.map_err(|error| error.to_string())?;
+    store.hold(true);
+    let result = Rc::new(RefCell::new(None));
+    let drawn = result.clone();
+    gpui_kit::application()
+        .with_assets(Pictures)
+        .with_quit_mode(QuitMode::Explicit)
+        .run(move |cx| {
+            super::init(Settings::default(), Fonts::find(), true, cx);
+            cx.set_global(store);
+            let host = Host::new(HostId::here(), Link::to_nowhere());
+            let hosts = cx.new(|_| Hosts::new(host));
+            let then = async move |running: Running, cx: &mut AsyncApp| {
+                let draw = |_, window: &mut Window, cx: &mut App| window.draw(cx).clear(cx);
+                let draw = running.window.update(cx, draw);
+                drawn.replace(Some(draw.map_err(|error| error.to_string())));
+                cx.update(|cx| cx.quit());
+            };
+            open(hosts, Loaded::default(), false, then, cx);
+        });
+    let result = result.take();
+    result.unwrap_or_else(|| Err("Its window doesn't open.".into()))
 }
 
 /// Where the app keeps what only it knows.
@@ -148,13 +221,17 @@ pub fn after_paint(window: &Window, then: impl FnOnce() + 'static) {
     });
 }
 
+/// Without `is_complete`, nobody sees it yet, and it isn't complete.
 fn open(
     hosts: Entity<Hosts>,
     loaded: Loaded,
-    then: impl FnOnce(Running, &mut AsyncApp) + 'static,
+    is_complete: bool,
+    then: impl AsyncFnOnce(Running, &mut AsyncApp) + 'static,
     cx: &mut App,
 ) {
     let options = WindowOptions {
+        show: is_complete,
+        focus: is_complete,
         window_bounds: Some(bounds(loaded.state.window, cx)),
         window_min_size: Some(size(px(SMALLEST_SIZE.0), px(SMALLEST_SIZE.1))),
         titlebar: Some(TitlebarOptions {
@@ -169,7 +246,10 @@ fn open(
     let opening = gpui_kit::open_window(options, cx, move |window, cx| {
         system::mark_start("window");
         let frame = cx.new(|cx| Frame::new(hosts.clone(), window, cx));
-        frame.update(cx, |frame, cx| frame.restore(loaded, window, cx));
+        frame.update(cx, |frame, cx| match is_complete {
+            true => frame.restore(loaded, window, cx),
+            false => frame.prepare(&loaded, window, cx),
+        });
         system::mark_start("everything in it");
         after_paint(window, || system::mark_start("first frame"));
         // The one that was on the screen when the user left.
@@ -195,7 +275,7 @@ fn open(
                 frame,
                 window,
             };
-            then(running, cx);
+            then(running, cx).await;
         }
         Err(error) => {
             tracing::error!("can't open a window: {error:#}");

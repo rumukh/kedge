@@ -1,12 +1,14 @@
 //! There's only one app for each folder, because two would overwrite each other's drafts. Whoever
 //! starts a second one sees the window of the first.
+//!
+//! The app of the next version takes the folder over from this one, see [`change`](crate::change).
 
 use std::{
     ffi::OsString,
     fs::{self, File, TryLockError},
     io,
     path::{Path, PathBuf},
-    sync::OnceLock,
+    sync::{Mutex, MutexGuard, OnceLock, PoisonError},
     thread,
     time::{Duration, Instant},
 };
@@ -33,6 +35,62 @@ pub type Again = oneshot::Sender<()>;
 /// The window of this app, as soon as there is one.
 pub type Shown = OnceLock<UnboundedSender<Again>>;
 
+/// The lock of the folder. Only whoever has it may write in there.
+pub struct Lock {
+    file: File,
+    is_ours: Mutex<bool>,
+}
+
+impl Lock {
+    /// Doesn't [take](Self::take) it yet.
+    pub fn open(folder: &Path) -> io::Result<Self> {
+        fs::create_dir_all(folder)?;
+        let mut options = File::options();
+        let file = options.create(true).truncate(false).write(true);
+        Ok(Self {
+            file: file.open(folder.join("lock"))?,
+            is_ours: Mutex::new(false),
+        })
+    }
+
+    fn is_ours(&self) -> MutexGuard<'_, bool> {
+        self.is_ours.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn try_take(&self) -> io::Result<bool> {
+        let mut is_ours = self.is_ours();
+        if !*is_ours {
+            match self.file.try_lock() {
+                Ok(()) => *is_ours = true,
+                Err(TryLockError::WouldBlock) => {}
+                Err(TryLockError::Error(error)) => return Err(error),
+            }
+        }
+        Ok(*is_ours)
+    }
+
+    /// Takes the folder as soon as another app has let go of it. Fails if that takes too long.
+    /// Blocks.
+    pub fn take(&self) -> io::Result<()> {
+        let start = Instant::now();
+        while !self.try_take()? {
+            if start.elapsed() > PATIENCE {
+                return Err(io::Error::other("another app has the folder"));
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        Ok(())
+    }
+
+    /// Lets another app have it.
+    pub fn let_go(&self) -> io::Result<()> {
+        let mut is_ours = self.is_ours();
+        self.file.unlock()?;
+        *is_ours = false;
+        Ok(())
+    }
+}
+
 /// Where the first app listens.
 fn door(host: &Path) -> PathBuf {
     let mut name: OsString = host.as_os_str().to_owned();
@@ -42,18 +100,13 @@ fn door(host: &Path) -> PathBuf {
 
 /// Returns the lock of the folder, which has to be kept, or `None` if another app has it and shows
 /// its window now. `host` is the pipe of the host.
-pub fn enter(folder: &Path, host: &Path) -> io::Result<Option<File>> {
-    fs::create_dir_all(folder)?;
-    let mut options = File::options();
-    let lock = options.create(true).truncate(false).write(true);
-    let lock = lock.open(folder.join("lock"))?;
+pub fn enter(folder: &Path, host: &Path) -> io::Result<Option<Lock>> {
+    let lock = Lock::open(folder)?;
     let start = Instant::now();
     loop {
         let is_late = start.elapsed() > PATIENCE;
-        match lock.try_lock() {
-            Ok(()) => return Ok(Some(lock)),
-            Err(TryLockError::WouldBlock) => {}
-            Err(TryLockError::Error(error)) => return Err(error),
+        if lock.try_take()? {
+            return Ok(Some(lock));
         }
         if is_late {
             return Err(io::Error::other(
@@ -86,9 +139,14 @@ async fn ask(door: &Path) -> io::Result<()> {
 
 /// Tells the window whenever somebody has started another app.
 pub async fn listen(host: &Path, window: &Shown) {
-    let mut listener = match Listener::bind(&door(host)).await {
-        Ok(listener) => listener,
-        Err(error) => return tracing::error!("can't listen to other starts: {error}"),
+    let start = Instant::now();
+    let mut listener = loop {
+        match Listener::bind(&door(host)).await {
+            Ok(listener) => break listener,
+            // An app that has let us take over needs a moment to close its own.
+            Err(_) if start.elapsed() < PATIENCE => tokio::time::sleep(PAUSE).await,
+            Err(error) => return tracing::error!("can't listen to other starts: {error}"),
+        }
     };
     loop {
         let Ok(other) = listener.accept().await else {
@@ -125,6 +183,20 @@ mod tests {
     use tokio::sync::mpsc::unbounded_channel;
 
     use super::*;
+
+    #[test]
+    fn one_app_can_let_another_one_have_the_folder() {
+        let folder = tempfile::tempdir().unwrap();
+        let [first, second] = [(); 2].map(|()| Lock::open(folder.path()).unwrap());
+        first.take().unwrap();
+        assert!(!second.try_take().unwrap());
+        first.let_go().unwrap();
+        second.take().unwrap();
+        assert!(!first.try_take().unwrap());
+        // It ends, or it has given up.
+        drop(second);
+        first.take().unwrap();
+    }
 
     #[test]
     fn the_second_one_leads_to_the_first() {

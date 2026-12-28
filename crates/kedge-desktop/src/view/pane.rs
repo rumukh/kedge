@@ -318,9 +318,16 @@ impl Pane {
         self.host(cx).chat(&self.chat)
     }
 
-    /// Where the user was, before the chat is there.
-    pub fn go_to(&mut self, place: Option<Position>) {
-        self.place = place;
+    /// Where the user was. Without a place, it's the end.
+    pub fn go_to(&mut self, place: Option<Position>, cx: &mut Context<Self>) {
+        let Some(transcript) = &self.transcript else {
+            self.place = place;
+            return;
+        };
+        transcript.update(cx, |transcript, cx| match place {
+            Some(place) => transcript.go_to(place, cx),
+            None => transcript.go_to_end(cx),
+        });
     }
 
     /// Where the user is in the chat, or that it's the end. `None` if there's no chat yet.
@@ -331,6 +338,11 @@ impl Pane {
 
     pub fn is_new(&self) -> bool {
         self.start.is_some()
+    }
+
+    /// Whether everything is here, or nothing more is going to come.
+    pub fn is_settled(&self) -> bool {
+        self.start.is_some() || self.transcript.is_some() || self.trouble.is_some()
     }
 
     /// Whether the user has written nothing yet.
@@ -1009,16 +1021,20 @@ impl Pane {
     /// Doesn't wait for the disk.
     pub fn save(&mut self, cx: &mut Context<Self>) {
         self.saving = None;
-        if self.is_restoring {
-            return;
-        }
-        let draft = self.editor.read(cx).draft();
-        let line = message::line(draft.prompt());
+        let Some(saved) = self.saved(cx) else { return };
+        let line = message::line(saved.draft.prompt());
         if *self.line != *line {
             self.line = line.into();
             cx.emit(Event::Changed);
             cx.notify();
         }
+        if let Some(store) = cx.try_global::<Store>() {
+            store.save_draft(saved);
+        }
+    }
+
+    /// What the user is writing. `None` while the last draft is still being read.
+    pub fn saved(&self, cx: &App) -> Option<Saved> {
         let start = self.start.as_ref().map(|start| {
             let start = start.read(cx);
             store::Start {
@@ -1028,15 +1044,13 @@ impl Pane {
                 model: self.model.clone(),
             }
         });
-        if let Some(store) = cx.try_global::<Store>() {
-            store.save_draft(Saved {
-                session: self.key.clone(),
-                chat: self.chat.clone(),
-                draft,
-                later: self.later.clone(),
-                start,
-            });
-        }
+        (!self.is_restoring).then(|| Saved {
+            session: self.key.clone(),
+            chat: self.chat.clone(),
+            draft: self.editor.read(cx).draft(),
+            later: self.later.clone(),
+            start,
+        })
     }
 
     /// Brings back what the user was writing. Prompts that were on their way are sent again.

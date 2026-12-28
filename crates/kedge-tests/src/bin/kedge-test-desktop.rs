@@ -2,7 +2,35 @@
 
 #[cfg(windows)]
 fn main() -> std::process::ExitCode {
-    kedge_desktop::program::run(true)
+    use std::{env, process, thread, time::Duration};
+
+    use kedge_desktop::{change::NEXT, program};
+    use kedge_supervisor::{platform::no_error_dialogs, run::CHECK};
+    use kedge_tests::Flavour;
+
+    no_error_dialogs();
+    let flavour = Flavour::own();
+    let is_told = |it: &str| env::args().any(|argument| argument == it);
+    match flavour {
+        Flavour::WindowFailsItsCheck if is_told(CHECK) => {
+            eprintln!("This window doesn't like this computer.");
+            return process::ExitCode::FAILURE;
+        }
+        Flavour::WindowCrashesAtTheStart if is_told(NEXT) => process::abort(),
+        _ => {}
+    }
+    program::run_with(true, move |_, cx| {
+        cx.spawn(async move |cx| {
+            let moment = Duration::from_millis(300);
+            cx.background_executor().timer(moment).await;
+            match flavour {
+                Flavour::WindowCrashesLater => process::abort(),
+                Flavour::WindowHangs => thread::sleep(Duration::MAX),
+                _ => {}
+            }
+        })
+        .detach();
+    })
 }
 
 #[cfg(not(windows))]

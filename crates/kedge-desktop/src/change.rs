@@ -1,0 +1,482 @@
+//! The app changes to another version of itself, together with the host.
+//!
+//! 1. The next app starts and gets the session from the host that's on the screen. Nobody sees it.
+//! 2. As soon as the user isn't typing, this app saves everything, lets go of its folder, and tells
+//!    the next one where its window is.
+//! 3. The next one reads that and paints its window behind this one.
+//! 4. It hears what the user has written in the meantime, and comes to the front.
+//! 5. This one stays for a while without a window. If the next one doesn't work, the supervisor
+//!    hears of it, and the last version comes back.
+//!
+//! Until the fourth step is done, this window stays where it is and does what it always does.
+
+use std::{
+    ffi::OsString,
+    fs, io,
+    path::{Path, PathBuf},
+    process::Stdio,
+    time::{Duration, Instant},
+};
+
+use kedge_link::{
+    pipe::{self, Lines, Listener, Stream},
+    place::Place,
+};
+use kedge_supervisor::{
+    client,
+    launch::{LAUNCHED, PROBLEM},
+    message::{ToClient, ToSupervisor},
+    platform,
+    state::Version,
+    version::{Versions, program},
+};
+use serde::{Deserialize, Serialize};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader, ReadHalf, WriteHalf},
+    process::{Child, ChildStdout, Command},
+    time::{sleep, timeout},
+};
+use uuid::Uuid;
+
+use crate::store::Late;
+
+/// Tells an app that it takes over from another one, which listens at the pipe with the name after
+/// this.
+pub const NEXT: &str = "--next";
+
+/// Tells an app that it mustn't change to the version with the name after this. That one's window
+/// doesn't work.
+pub const WITHOUT: &str = "--without";
+
+/// The next app says this when its window is painted. Nobody sees it behind this one.
+const PAINTED: &str = "painted";
+
+/// And this when it's in the place of this one.
+const SHOWN: &str = "shown";
+
+/// Whether the next app still does something, and its answer.
+const HELLO: &str = "hello";
+
+/// How long the next app may take until it's ready. The supervisor has started it before, so no
+/// virus scanner has to look at it any more.
+const LONGEST_START: Duration = Duration::from_secs(120);
+
+/// How long it may take for each step from there until its window is there.
+const LONGEST_STEP: Duration = Duration::from_secs(30);
+
+/// How long it may take to answer. If it takes longer, its window hangs.
+const LONGEST_ANSWER: Duration = Duration::from_secs(30);
+
+/// How long this app watches the next one.
+const GUARD: Duration = Duration::from_secs(60);
+
+const PATIENCE: Duration = Duration::from_secs(5);
+
+/// The longest message of one app to the other, in bytes. A draft can be long.
+const LONGEST: usize = 256 * 1024 * 1024;
+
+/// What the next app can't find on the disk. Another version may have written it, and the same is
+/// true for [`Late`], so both only grow.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Legacy {
+    /// The number of this window, so that the next one can take its place among all others.
+    pub window: u64,
+    pub is_full_screen: bool,
+}
+
+/// Which versions of the app there are.
+#[derive(Clone, Debug)]
+pub struct Versioned {
+    pub place: Place,
+    versions: Versions,
+    /// The one of this app.
+    pub own: Version,
+}
+
+impl Versioned {
+    /// `own` is the folder of this program.
+    pub fn new(place: Place, own: &Path) -> Self {
+        let versions = Versions::of(&place.folder);
+        let own = versions.at(own);
+        Self {
+            place,
+            versions,
+            own,
+        }
+    }
+
+    /// Whether this app comes from Kedge's folder. If not, somebody is working on it, and may want
+    /// to use it with another version of the host.
+    pub fn is_installed(&self) -> bool {
+        self.own.folder.is_none()
+    }
+
+    /// The app of another version. `None` if that one has none. Blocks.
+    pub fn app_of(&self, version: &str) -> Option<PathBuf> {
+        let folder = Path::new(version);
+        let version = Version {
+            name: version.to_owned(),
+            // One that runs where it was built has a path for a name.
+            folder: folder.is_absolute().then(|| folder.to_owned()),
+        };
+        let app = self.versions.program(&version, program::DESKTOP);
+        // There can be two names for the same one.
+        let own = self.versions.program(&self.own, program::DESKTOP);
+        let own = fs::canonicalize(own).ok();
+        let canonical = fs::canonicalize(&app).ok()?;
+        (own != Some(canonical)).then_some(app)
+    }
+
+    /// Tells the supervisor that the window of a version doesn't work, until it has heard it.
+    pub async fn report(&self, version: &str, problem: &str) {
+        let failed = ToSupervisor::WindowFailed {
+            id: Uuid::now_v7(),
+            version: Version {
+                name: version.to_owned(),
+                folder: Path::new(version).is_absolute().then(|| version.into()),
+            },
+            problem: format!("Its window doesn't work. {problem}"),
+        };
+        let start = Instant::now();
+        while start.elapsed() < GUARD {
+            let answer = client::ask(&self.place.pipe, &failed, PATIENCE).await;
+            if matches!(answer, Ok(ToClient::Accepted)) {
+                return;
+            }
+            sleep(Duration::from_millis(500)).await;
+        }
+        tracing::error!("no supervisor wants to hear that the window doesn't work");
+    }
+}
+
+/// The connection between the two. Each message is a line.
+struct Talk {
+    lines: Lines<ReadHalf<Stream>>,
+    answer: WriteHalf<Stream>,
+}
+
+impl Talk {
+    fn new(stream: Stream) -> Self {
+        let (lines, answer) = tokio::io::split(stream);
+        let lines = Lines::new(lines, LONGEST);
+        Self { lines, answer }
+    }
+
+    async fn say(&mut self, words: &str) -> io::Result<()> {
+        let line = format!("{words}\n");
+        self.answer.write_all(line.as_bytes()).await?;
+        self.answer.flush().await
+    }
+
+    /// `None` if the other one has gone.
+    async fn hear(&mut self) -> io::Result<Option<String>> {
+        let line = self.lines.next().await?;
+        Ok(line.map(|line| String::from_utf8_lossy(line).into_owned()))
+    }
+}
+
+/// Like `timeout`, but it goes on for a while after the computer was asleep.
+async fn patiently<T>(patience: Duration, work: impl Future<Output = T>) -> Option<T> {
+    let mut work = std::pin::pin!(work);
+    for _ in 0..2 {
+        if let Ok(done) = timeout(patience / 2, &mut work).await {
+            return Some(done);
+        }
+    }
+    None
+}
+
+/// Where the next app comes to when it's ready. Only for the two of them, so that it can stay open
+/// while the next app takes over the usual pipe.
+pub struct Door {
+    name: OsString,
+    listener: Listener,
+}
+
+impl Door {
+    pub async fn open(place: &Place) -> io::Result<Self> {
+        let mut name = place.pipe.as_os_str().to_owned();
+        name.push(format!("-next-{}", Uuid::now_v7().simple()));
+        let listener = Listener::bind(name.as_ref()).await?;
+        Ok(Self { name, listener })
+    }
+}
+
+type Said = tokio::io::Lines<BufReader<ChildStdout>>;
+
+/// The next app, for the one before it. Whatever goes wrong with it is an error for the user, and
+/// after that it has ended.
+pub struct Next {
+    child: Child,
+    said: Said,
+    talk: Talk,
+}
+
+impl Next {
+    /// Starts the next app and waits until it's ready.
+    pub async fn start(program: &Path, place: &Place, mut door: Door) -> Result<Self, String> {
+        let mut command = std::process::Command::new(program);
+        command
+            .arg(NEXT)
+            .arg(&door.name)
+            .env("KEDGE_FOLDER", &place.folder)
+            .env("KEDGE_PIPE", &place.pipe)
+            .env(LAUNCHED, "1")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        platform::hide_window(&mut command);
+        let mut child = Command::from(command)
+            .spawn()
+            .map_err(|error| format!("It doesn't start: {error}."))?;
+        let output = child.stdout.take().ok_or("It says nothing.")?;
+        let mut said = BufReader::new(output).lines();
+        let start = async {
+            tokio::select! {
+                stream = door.listener.accept() => {
+                    stream.map_err(|error| format!("It can't be reached: {error}."))
+                }
+                problem = end_of(&mut child, &mut said) => Err(problem),
+            }
+        };
+        let started = patiently(LONGEST_START, start).await;
+        match started.unwrap_or_else(|| Err("It doesn't get ready.".into())) {
+            Ok(stream) => Ok(Self {
+                child,
+                said,
+                talk: Talk::new(stream),
+            }),
+            Err(problem) => {
+                kill(&mut child).await;
+                Err(problem)
+            }
+        }
+    }
+
+    pub fn process(&self) -> Option<u32> {
+        self.child.id()
+    }
+
+    /// Lets it take over. Returns when its window is painted. From then on, it waits for
+    /// [`Self::finish`].
+    pub async fn show(&mut self, legacy: &Legacy) -> Result<(), String> {
+        self.tell(legacy, PAINTED).await
+    }
+
+    /// Lets its window come to the front. Returns when it's there.
+    pub async fn finish(&mut self, late: &Late) -> Result<(), String> {
+        self.tell(late, SHOWN).await
+    }
+
+    async fn tell(&mut self, what: &impl Serialize, answer: &str) -> Result<(), String> {
+        let words = serde_json::to_string(what).map_err(|error| error.to_string())?;
+        let done = async {
+            self.talk.say(&words).await?;
+            while let Some(words) = self.talk.hear().await? {
+                if words == answer {
+                    return Ok(());
+                }
+            }
+            Err(io::Error::from(io::ErrorKind::UnexpectedEof))
+        };
+        match patiently(LONGEST_STEP, done).await {
+            Some(Ok(())) => Ok(()),
+            Some(Err(_)) => Err(self.end().await),
+            None => {
+                self.kill().await;
+                Err("It doesn't show anything.".into())
+            }
+        }
+    }
+
+    /// Why it doesn't talk any more. It has ended, or it's about to.
+    async fn end(&mut self) -> String {
+        let end = timeout(PATIENCE, end_of(&mut self.child, &mut self.said)).await;
+        if end.is_err() {
+            self.kill().await;
+        }
+        end.unwrap_or_else(|_| "It doesn't answer any more.".into())
+    }
+
+    /// Watches it for a while. Returns as soon as it's clear that it works, or that it doesn't.
+    pub async fn watch(mut self) -> Result<(), String> {
+        let start = Instant::now();
+        while start.elapsed() < GUARD {
+            let answer = async {
+                self.talk.say(HELLO).await?;
+                self.talk.hear().await
+            };
+            match patiently(LONGEST_ANSWER, answer).await {
+                Some(Ok(Some(_))) => sleep(Duration::from_secs(1)).await,
+                Some(_) => {
+                    return match timeout(PATIENCE, self.child.wait()).await {
+                        // The user has closed it.
+                        Ok(Ok(status)) if status.success() => Ok(()),
+                        _ => Err(self.end().await),
+                    };
+                }
+                None => {
+                    self.kill().await;
+                    return Err("It hangs.".into());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn kill(&mut self) {
+        kill(&mut self.child).await;
+    }
+}
+
+/// Returns when it has ended, so that it doesn't hold anything any more.
+async fn kill(child: &mut Child) {
+    let _ = child.start_kill();
+    let _ = timeout(PATIENCE, child.wait()).await;
+}
+
+/// Waits for the end of an app. Returns why it has ended, in words.
+async fn end_of(child: &mut Child, said: &mut Said) -> String {
+    let mut problem = None;
+    let mut take = |line: String| {
+        problem = line
+            .strip_prefix(PROBLEM)
+            .map(Into::into)
+            .or(problem.take());
+    };
+    let status = loop {
+        tokio::select! {
+            line = said.next_line() => match line {
+                Ok(Some(line)) => take(line),
+                _ => break child.wait().await,
+            },
+            status = child.wait() => {
+                // A program that it has started may keep its output open.
+                let moment = Duration::from_millis(100);
+                while let Ok(Ok(Some(line))) = timeout(moment, said.next_line()).await {
+                    take(line);
+                }
+                break status;
+            }
+        }
+    };
+    match (problem, status) {
+        (Some(problem), _) => problem,
+        (None, Ok(status)) => format!("It has crashed: {status}."),
+        (None, Err(error)) => format!("Nobody knows how it has ended: {error}."),
+    }
+}
+
+/// The app before this one, for the next.
+pub struct Last(Talk);
+
+impl Last {
+    /// Tells the last app that this one is ready, and waits until it has saved everything and let
+    /// go of the folder. `door` is what came with [`NEXT`].
+    pub async fn visit(door: &Path) -> io::Result<(Self, Legacy)> {
+        let mut talk = Talk::new(pipe::connect(door).await?);
+        let legacy = talk.hear().await?;
+        let legacy = legacy.ok_or(io::ErrorKind::UnexpectedEof)?;
+        Ok((Self(talk), serde_json::from_str(&legacy)?))
+    }
+
+    /// The window is painted. Returns what the user has done in the last one until now. From then
+    /// on, that one ignores the user.
+    pub async fn painted(&mut self) -> io::Result<Late> {
+        self.0.say(PAINTED).await?;
+        let late = self.0.hear().await?;
+        let late = late.ok_or(io::ErrorKind::UnexpectedEof)?;
+        Ok(serde_json::from_str(&late)?)
+    }
+
+    /// The window is there, so the last one can go.
+    pub async fn shown(&mut self) -> io::Result<()> {
+        self.0.say(SHOWN).await
+    }
+
+    /// Answers for as long as the last app wants to know whether this one works. `is_alive` asks the
+    /// thread of the window.
+    pub async fn answer<F: Future<Output = bool>>(mut self, is_alive: impl Fn() -> F) {
+        while let Ok(Some(_)) = self.0.hear().await {
+            if !is_alive().await || self.0.say(HELLO).await.is_err() {
+                return;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn the_two_apps_understand_each_other() {
+        let folder = tempfile::tempdir().unwrap();
+        let place = Place::new(folder.path()).unwrap();
+        let mut listener = Listener::bind(&place.pipe).await.unwrap();
+        let legacy = Legacy {
+            window: 7,
+            is_full_screen: true,
+        };
+        let sent = legacy.clone();
+        let old = tokio::spawn(async move {
+            let mut talk = Talk::new(listener.accept().await.unwrap());
+            let sent = serde_json::to_string(&sent).unwrap();
+            talk.say(&sent).await.unwrap();
+            assert_eq!(talk.hear().await.unwrap().as_deref(), Some(PAINTED));
+            talk.say("{}").await.unwrap();
+            assert_eq!(talk.hear().await.unwrap().as_deref(), Some(SHOWN));
+            talk.say(HELLO).await.unwrap();
+            assert_eq!(talk.hear().await.unwrap().as_deref(), Some(HELLO));
+            // A window that hangs doesn't say anything.
+            talk.say(HELLO).await.unwrap();
+            assert_eq!(talk.hear().await.unwrap(), None);
+        });
+        let (mut last, heard) = Last::visit(&place.pipe).await.unwrap();
+        assert_eq!(heard, legacy);
+        assert_eq!(last.painted().await.unwrap(), Late::default());
+        last.shown().await.unwrap();
+        let count = std::cell::Cell::new(0);
+        last.answer(async || {
+            count.set(count.get() + 1);
+            count.get() == 1
+        })
+        .await;
+        old.await.unwrap();
+        // A newer version may say more, or less.
+        let read = serde_json::from_str::<Legacy>(r#"{"window":1,"mood":"good"}"#);
+        assert_eq!(read.unwrap().window, 1);
+    }
+
+    #[test]
+    fn every_version_has_its_own_app() {
+        let folder = tempfile::tempdir().unwrap();
+        let place = Place::new(&folder.path().join("kedge")).unwrap();
+        let versions = Versions::of(&place.folder);
+        let first = versions.folder(&Version::named("first"));
+        fs::create_dir_all(&first).unwrap();
+        let app = program::path(&first, program::DESKTOP);
+        fs::write(&app, "").unwrap();
+
+        let ours = Versioned::new(place.clone(), &first);
+        assert!(ours.is_installed());
+        assert_eq!((&*ours.own.name, ours.app_of("first")), ("first", None));
+        // A server has none, for example.
+        assert_eq!(ours.app_of("second"), None);
+
+        let build = folder.path().join("build");
+        fs::create_dir(&build).unwrap();
+        fs::write(program::path(&build, program::DESKTOP), "").unwrap();
+        let build = Versioned::new(place, &build);
+        assert!(!build.is_installed());
+        assert_eq!(build.app_of("first"), Some(app));
+        let app = program::path(Path::new(&build.own.name), program::DESKTOP);
+        assert_eq!(ours.app_of(&build.own.name), Some(app));
+        // Somebody may write it in another way.
+        let same = folder.path().join("kedge/../build");
+        assert_eq!(build.app_of(same.to_str().unwrap()), None);
+    }
+}

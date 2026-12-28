@@ -1,0 +1,314 @@
+//! The window changes to another version together with the host. All of these are real programs, and
+//! every version has its own.
+
+use std::{
+    process::{Child, Stdio},
+    thread::sleep,
+    time::{Duration, Instant},
+};
+
+use kedge_desktop::{
+    key::{HostId, SessionKey},
+    store::{self, Saved, State, Store},
+};
+use kedge_editor::{Draft, Part, Prompt};
+use kedge_supervisor::version::program;
+use kedge_tests::{
+    Flavour,
+    script::{prompt, say},
+};
+use tokio::runtime::Runtime;
+use windows_sys::Win32::UI::{
+    Input::KeyboardAndMouse::VK_F11,
+    WindowsAndMessaging::{SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE},
+};
+
+use crate::{
+    desktop,
+    rig::{Follower, Rig, Talk, wait_until},
+    windows::{self, Shown},
+};
+
+/// How long a draft takes to the disk at most.
+const SAVED: Duration = Duration::from_secs(1);
+
+const DRAFT: &str = "Half a sen";
+
+struct Test {
+    rig: Rig,
+    client: Follower,
+    talk: Talk,
+    /// Only for the time in which it has a window.
+    app: Child,
+}
+
+impl Test {
+    /// With the app of the first version. It shows a session in which the user is writing something.
+    async fn new() -> Self {
+        desktop::assert_hidden();
+        let rig = Rig::supervised_with(Some(env!("CARGO_BIN_EXE_kedge-test-desktop")));
+        let listed = rig.kedge(&["list"]).output().unwrap();
+        assert!(listed.status.success(), "{listed:?}");
+        let mut client = rig.client().await;
+        client.settles("first").await;
+        let talk = client.new_session(&rig).await;
+        let long = "This takes some room.\n\n".repeat(60);
+        client.ask(&talk, &prompt("Look", &[say(&long)])).await;
+
+        let session = SessionKey::new(&HostId::here(), &talk.session);
+        let store = Store::new(rig.place.folder.join("desktop")).unwrap();
+        store.save_state(State {
+            shown: Some((session.clone(), talk.chat.clone())),
+            ..State::default()
+        });
+        let text = Part::Text(DRAFT.into());
+        store.save_draft(Saved {
+            session,
+            chat: talk.chat.clone(),
+            draft: Draft::from(Prompt { parts: vec![text] }),
+            later: Vec::new(),
+            start: None,
+        });
+        drop(store);
+        let app = start(&rig);
+        let test = Self {
+            rig,
+            client,
+            talk,
+            app,
+        };
+        test.window_of("first");
+        test.until_window_works("first");
+        test
+    }
+
+    fn windows(&self) -> Vec<Shown> {
+        windows::of_programs_in(&self.rig.place.folder)
+    }
+
+    /// Waits until only the app of this version has a window, and the session is in there.
+    fn window_of(&self, version: &str) -> Shown {
+        let folder = self.rig.versions();
+        let folder = folder.folder(&kedge_supervisor::state::Version::named(version));
+        let mut window = None;
+        wait_until(&format!("the window of {version}"), || {
+            window = windows::of_programs_in(&folder).first().copied();
+            let is_alone = self.windows().len() == 1;
+            window.is_some_and(|it| is_alone && windows::title(it.window) == "Look – Kedge")
+        });
+        window.unwrap()
+    }
+
+    /// Brings in another version. Returns its window when that has taken the place of the last one.
+    async fn change_to(&mut self, version: &str) -> Shown {
+        self.rig.add_version(version, Flavour::Good);
+        let id = self.client.want(version, None).await;
+        let window = self.window_of(version);
+        assert_eq!(self.client.end(id).await.problem, None);
+        self.client.settles(version).await;
+        self.until_window_works(version);
+        window
+    }
+
+    /// What's on the disk of what the user was writing.
+    fn draft(&self) -> String {
+        let drafts = store::look(&self.rig.place.folder.join("desktop")).drafts;
+        let draft = drafts.iter().find(|saved| saved.chat == self.talk.chat);
+        draft.map_or(String::new(), |saved| saved.draft.prompt().plain_text())
+    }
+
+    fn until_draft(&self, wanted: &str) {
+        let start = Instant::now();
+        while self.draft() != wanted {
+            let draft = self.draft();
+            assert!(start.elapsed() < SAVED * 20, "{draft:?} isn't {wanted:?}");
+            sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn log(&self) -> String {
+        let log = self.rig.place.logs().join("desktop.log");
+        std::fs::read_to_string(log).unwrap_or_default()
+    }
+
+    /// Waits until the host has heard that the window works. A new version only needs one if there
+    /// was one before.
+    fn until_window_works(&self, version: &str) {
+        let version = format!("version=\"{version}\"");
+        wait_until("a window that works", || {
+            let log = self.rig.log();
+            let mut lines = log.lines();
+            lines.any(|line| line.contains("a window works") && line.contains(&version))
+        });
+    }
+
+    /// Closes the last window. After that, no app is there.
+    fn close(&mut self, window: Shown) {
+        windows::close(window.window as _);
+        wait_until("no window", || self.windows().is_empty());
+        // The first one was over long ago, or at least it doesn't have to watch the others any more.
+        let end = self.app.wait().unwrap();
+        assert!(end.success(), "{end}");
+    }
+}
+
+fn start(rig: &Rig) -> Child {
+    let version = rig.state().current.unwrap();
+    let app = rig.versions().program(&version, program::DESKTOP);
+    let mut app = rig.command_for(app);
+    app.stdout(Stdio::null()).spawn().unwrap()
+}
+
+fn run(test: impl Future<Output = ()>) {
+    Runtime::new().unwrap().block_on(test);
+}
+
+impl Drop for Test {
+    /// Without this, windows would stay behind when something is wrong.
+    fn drop(&mut self) {
+        for shown in self.windows() {
+            windows::kill(shown.process);
+        }
+        let _ = self.app.kill();
+        if std::thread::panicking() {
+            println!("----- the app's log -----\n{}", self.log());
+        }
+    }
+}
+
+/// Whatever the window looks like, the next one looks the same, and what the user was writing is in
+/// there.
+pub fn a_window_changes_with_the_host() {
+    run(async {
+        let mut test = Test::new().await;
+        let first = test.window_of("first");
+        let area = [120, 90, 940, 660];
+        windows::move_to(first.window, area);
+        windows::press(first.window, b'T');
+        let before = windows::place(first.window);
+        assert_eq!((before.now, before.is_maximized), (area, false));
+
+        let second = test.change_to("second").await;
+        assert_ne!(second.process, first.process);
+        assert_eq!(windows::place(second.window), before);
+        test.until_draft("Half a sent");
+
+        windows::show(second.window, SW_MAXIMIZE);
+        windows::press(second.window, b'E');
+        let large = windows::place(second.window);
+        assert!(large.is_maximized && large.now != area);
+        let third = test.change_to("third").await;
+        assert_eq!(windows::place(third.window), large);
+        test.until_draft("Half a sente");
+
+        // It's behind the program that the user works with, and stays there.
+        windows::show(third.window, SW_MINIMIZE);
+        assert!(windows::place(third.window).is_minimized);
+        let fourth = test.change_to("fourth").await;
+        assert!(windows::place(fourth.window).is_minimized);
+        windows::show(fourth.window, SW_RESTORE);
+        assert_eq!(windows::place(fourth.window), large);
+        windows::show(fourth.window, SW_RESTORE);
+        assert_eq!(windows::place(fourth.window), before);
+
+        windows::press(fourth.window, VK_F11 as u8);
+        wait_until("full screen", || {
+            windows::place(fourth.window).now != before.now
+        });
+        let full = windows::place(fourth.window);
+        assert_eq!(full.now[..2], [0, 0]);
+        let fifth = test.change_to("fifth").await;
+        wait_until("full screen again", || {
+            windows::place(fifth.window).now == full.now
+        });
+        windows::press(fifth.window, VK_F11 as u8);
+        wait_until("the usual size", || {
+            windows::place(fifth.window).now == before.now
+        });
+        windows::press(fifth.window, b'N');
+        test.until_draft("Half a senten");
+
+        let log = test.log();
+        // GPUI has some of its own, because it can't find the mouse on this desktop.
+        let is_ours = |line: &&str| line.contains("ERROR kedge") || line.contains("WARN kedge");
+        let ours: Vec<_> = log.lines().filter(is_ours).collect();
+        assert!(ours.is_empty(), "{ours:#?}");
+        test.close(fifth);
+    });
+}
+
+/// The user writes the whole time. A few letters in the moment of the change can get lost, but
+/// nothing from before that.
+pub fn nothing_that_the_user_writes_gets_lost() {
+    run(async {
+        let mut test = Test::new().await;
+        let mut window = test.window_of("first");
+        let mut written = DRAFT.to_owned();
+        for version in ["second", "third", "fourth"] {
+            test.rig.add_version(version, Flavour::Good);
+            let id = test.client.want(version, None).await;
+            // As if the user was typing where the window is, whichever that is.
+            let mut letters = (b'A'..=b'Z').cycle();
+            let mut rest = 20;
+            let start = Instant::now();
+            while rest > 0 {
+                if let Some(now) = test.windows().first() {
+                    if now.process != window.process {
+                        rest -= 1;
+                    }
+                    let letter = letters.next().unwrap();
+                    windows::press(now.window, letter);
+                    written.push(letter.to_ascii_lowercase().into());
+                }
+                assert!(start.elapsed() < SAVED * 120, "it never changes");
+                sleep(Duration::from_millis(40));
+            }
+            window = test.window_of(version);
+            assert_eq!(test.client.end(id).await.problem, None);
+            sleep(SAVED * 2);
+            let draft = test.draft();
+            let same = written.bytes().zip(draft.bytes());
+            let same = same.take_while(|(a, b)| a == b).count();
+            let lost = written.len() - draft.len();
+            assert_eq!(draft[same..], written[same + lost..], "{written}\n{draft}");
+            println!("{lost} of {} letters are lost in {version}", written.len());
+            assert!(lost < 25, "{written}\n{draft}");
+            written = draft;
+        }
+        test.close(window);
+    });
+}
+
+/// The last version comes back with everything that the user has written.
+pub fn a_window_that_doesnt_work_leads_back() {
+    let flaws = [
+        (Flavour::WindowFailsItsCheck, "doesn't like this computer"),
+        (Flavour::WindowCrashesAtTheStart, "crashed"),
+        (Flavour::WindowCrashesLater, "crashed"),
+        (Flavour::WindowHangs, "hangs"),
+    ];
+    run(async {
+        let mut test = Test::new().await;
+        for (number, (flavour, reason)) in flaws.into_iter().enumerate() {
+            let window = test.window_of("first");
+            windows::press(window.window, b'T');
+            let name = format!("bad-{number}");
+            test.rig.add_version(&name, flavour);
+            let id = test.client.want(&name, None).await;
+            // It may be fine at first.
+            let back = test.client.until("the way back", |it| {
+                let last = it.mirror.host.as_ref()?.last_change.as_ref()?;
+                last.problem.clone().filter(|_| last.id == id)
+            });
+            let problem = back.await;
+            assert!(problem.contains(reason), "{flavour:?}: {problem}");
+            test.client.settles("first").await;
+            test.window_of("first");
+            test.until_draft(&format!("{DRAFT}{}", "t".repeat(number + 1)));
+        }
+        // It may be another one than at the start.
+        let window = test.window_of("first");
+        windows::close(window.window as _);
+        wait_until("no window", || test.windows().is_empty());
+    });
+}

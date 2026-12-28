@@ -249,11 +249,35 @@ impl World {
                 }
                 Some(6) => &["queue", session, "start", &task.prompt],
                 Some(1) if is_remote && is_unreachable(&outcome.text) => continue,
-                code => panic!("{arguments:?} ended with {code:?}: {}", outcome.text),
+                code => panic!(
+                    "{arguments:?} ended with {code:?} (remote: {is_remote}): {}\n{}",
+                    outcome.text,
+                    self.whereabouts(task)
+                ),
             };
             // Somebody else may be faster, so it doesn't matter whether this works.
             self.kedge(dice, is_remote, then);
         }
+    }
+
+    /// Where the prompt of a task is, for whoever wonders why a client doesn't find it.
+    fn whereabouts(&self, task: &Task) -> String {
+        let look = async {
+            let mut client = self.rig.client().await;
+            let talk = Talk::named(&task.session);
+            client.open(&talk, Some(100_000)).await;
+            let chat = client.chat(&talk);
+            let turn = chat.turns.iter().find(|turn| turn.id == task.prompt);
+            let waiting = chat.queued_messages.iter().flatten();
+            format!(
+                "The host says about {}: {:?}, active: {:?}, waiting: {:?}",
+                task.prompt,
+                turn.map(|turn| (&turn.state, &turn.started_at, turn.duration)),
+                chat.active_turn.as_ref().map(|turn| &turn.id),
+                waiting.map(|waiting| &waiting.id).collect::<Vec<_>>()
+            )
+        };
+        tokio::runtime::Handle::current().block_on(look)
     }
 
     /// Waits for a moment that's worth a kill.

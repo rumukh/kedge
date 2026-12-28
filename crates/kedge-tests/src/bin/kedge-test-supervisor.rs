@@ -6,11 +6,14 @@ use kedge_supervisor::{
     machine::Limits,
     run::{self, Options},
 };
+use kedge_tests::PROOF;
 
 fn main() -> ExitCode {
+    let proof = std::env::var(PROOF).ok();
+    let proof = proof.map_or(20_000, |proof| proof.parse().expect("a number"));
     let limits = Limits {
         probation: Duration::from_millis(500),
-        proof: Duration::from_secs(20),
+        proof: Duration::from_millis(proof),
         // Some tests kill one host after the other.
         longest_pause: Duration::from_millis(500),
         ..Limits::default()

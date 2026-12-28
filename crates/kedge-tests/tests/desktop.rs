@@ -11,6 +11,10 @@
 
 #[cfg(windows)]
 #[allow(dead_code)]
+#[path = "all/changes.rs"]
+mod changes;
+#[cfg(windows)]
+#[allow(dead_code)]
 #[path = "../../kedge-import/tests/import/copilot.rs"]
 mod copilot;
 #[cfg(windows)]
@@ -39,6 +43,9 @@ mod speed;
 #[cfg(windows)]
 #[path = "desktop/tests.rs"]
 mod tests;
+#[cfg(windows)]
+#[path = "desktop/versions.rs"]
+mod versions;
 #[cfg(windows)]
 #[path = "desktop/windows.rs"]
 mod windows;

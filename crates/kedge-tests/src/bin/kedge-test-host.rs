@@ -40,7 +40,7 @@ fn misbehave(flavour: Flavour) {
                 process::abort()
             });
         }
-        Flavour::Good | Flavour::FailsItsCheck | Flavour::CantTalkToModels => {}
+        _ => {}
     }
 }
 

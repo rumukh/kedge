@@ -50,15 +50,30 @@ pub enum Flavour {
     CrashesLater,
     /// No model understands it.
     CantTalkToModels,
+    /// Its host is fine, but its window finds out by itself that it isn't.
+    WindowFailsItsCheck,
+    /// Its window never comes.
+    WindowCrashesAtTheStart,
+    /// Its window comes and is gone after a moment.
+    WindowCrashesLater,
+    /// Its window comes and does nothing after a moment.
+    WindowHangs,
 }
 
-const FLAVOURS: [(Flavour, &str); 6] = [
+const FLAVOURS: [(Flavour, &str); 10] = [
     (Flavour::Good, "good"),
     (Flavour::FailsItsCheck, "fails its check"),
     (Flavour::CrashesAtTheStart, "crashes at the start"),
     (Flavour::HangsAtTheStart, "hangs at the start"),
     (Flavour::CrashesLater, "crashes later"),
     (Flavour::CantTalkToModels, "can't talk to models"),
+    (Flavour::WindowFailsItsCheck, "window fails its check"),
+    (
+        Flavour::WindowCrashesAtTheStart,
+        "window crashes at the start",
+    ),
+    (Flavour::WindowCrashesLater, "window crashes later"),
+    (Flavour::WindowHangs, "window hangs"),
 ];
 
 impl Flavour {
@@ -77,6 +92,10 @@ impl Flavour {
         own.map_or(Self::Good, |(flavour, _)| *flavour)
     }
 }
+
+/// How long a new version of the test supervisor has to prove itself, in milliseconds. Without it,
+/// that isn't long, because some tests have nothing that could prove it.
+pub const PROOF: &str = "KEDGE_TEST_PROOF";
 
 /// With this variable, there are no models before somebody has signed in.
 pub const SIGN_IN_FIRST: &str = "KEDGE_TEST_SIGN_IN_FIRST";

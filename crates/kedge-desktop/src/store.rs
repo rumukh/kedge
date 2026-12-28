@@ -8,7 +8,10 @@ use std::{
     fs, io,
     io::Write as _,
     path::{Path, PathBuf},
-    sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError},
+    sync::{
+        Arc, Condvar, Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicBool, Ordering},
+    },
     thread::{self, JoinHandle},
     time::Duration,
 };
@@ -150,6 +153,10 @@ impl Saved {
         self.draft.is_empty()
     }
 
+    pub fn belongs_to(&self, session: &SessionKey, chat: &str) -> bool {
+        self.session == *session && self.chat == chat
+    }
+
     fn file(&self) -> String {
         file(&self.session, &self.chat)
     }
@@ -175,8 +182,58 @@ pub struct Loaded {
     pub drafts: Vec<Saved>,
 }
 
+impl Loaded {
+    /// The session that was on the screen, if it exists already. If not, it's only a draft.
+    pub fn shown(&self) -> Option<(SessionKey, Uri)> {
+        let is_new = |shown: &(SessionKey, Uri)| {
+            let mut new = self.drafts.iter().filter(|saved| saved.start.is_some());
+            new.any(|saved| saved.belongs_to(&shown.0, &shown.1))
+        };
+        let shown = self.state.shown.as_ref();
+        shown.filter(|shown| !is_new(shown)).cloned()
+    }
+
+    /// What has changed since all of this was saved.
+    pub fn take(&mut self, late: Late) {
+        let Late { drafts, shown } = late;
+        for draft in drafts {
+            self.drafts
+                .retain(|old| !old.belongs_to(&draft.session, &draft.chat));
+            // The page for a new session can be on the screen before anything is in it.
+            let is_page = draft.start.is_some()
+                && matches!(&shown, Some((session, chat)) if draft.belongs_to(session, chat));
+            if is_page || !draft.is_empty() {
+                self.drafts.push(draft);
+            }
+        }
+        self.state.shown = shown;
+    }
+}
+
+/// What the user was doing when the next app took over.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Late {
+    /// Of all sessions that are open, even if there's nothing in them.
+    pub drafts: Vec<Saved>,
+    /// The session on the screen and its chat.
+    pub shown: Option<(SessionKey, Uri)>,
+}
+
 /// Reads everything. Blocks.
 pub fn load(folder: &Path) -> Loaded {
+    let loaded = read_all(folder, true);
+    remove_old_images(folder, &loaded.drafts);
+    loaded
+}
+
+/// The same while the folder still belongs to another app. So it changes nothing, not even what's
+/// damaged or old.
+pub fn look(folder: &Path) -> Loaded {
+    read_all(folder, false)
+}
+
+fn read_all(folder: &Path, is_ours: bool) -> Loaded {
     let mut drafts = Vec::new();
     for entry in fs::read_dir(folder.join(DRAFTS))
         .into_iter()
@@ -185,22 +242,21 @@ pub fn load(folder: &Path) -> Loaded {
     {
         let path = entry.path();
         if path.extension().is_some_and(|it| it == "json")
-            && let Some(saved) = read::<Saved>(&path)
+            && let Some(saved) = read::<Saved>(&path, is_ours)
         {
             drafts.push(saved);
         }
     }
     drafts.sort_by(|a, b| a.session.cmp(&b.session));
-    remove_old_images(folder, &drafts);
     Loaded {
-        settings: read(&folder.join(SETTINGS)).unwrap_or_default(),
-        state: read(&folder.join(STATE)).unwrap_or_default(),
+        settings: read(&folder.join(SETTINGS), is_ours).unwrap_or_default(),
+        state: read(&folder.join(STATE), is_ours).unwrap_or_default(),
         drafts,
     }
 }
 
-/// Something that can't be read is put aside instead of being overwritten.
-fn read<T: DeserializeOwned>(path: &Path) -> Option<T> {
+/// Something that can't be read is put aside instead of being overwritten, if it's ours.
+fn read<T: DeserializeOwned>(path: &Path, is_ours: bool) -> Option<T> {
     let json = match fs::read(path) {
         Ok(json) => json,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return None,
@@ -215,7 +271,9 @@ fn read<T: DeserializeOwned>(path: &Path) -> Option<T> {
         Ok(value) => Some(value),
         Err(error) => {
             tracing::error!("{} is damaged: {error}", path.display());
-            let _ = fs::rename(path, path.with_extension("damaged"));
+            if is_ours {
+                let _ = fs::rename(path, path.with_extension("damaged"));
+            }
             None
         }
     }
@@ -271,6 +329,8 @@ struct Shared {
     work: Mutex<Work>,
     wake: Condvar,
     problem: watch::Sender<Option<String>>,
+    /// Another app has the folder.
+    is_held: AtomicBool,
 }
 
 #[derive(Default)]
@@ -310,6 +370,7 @@ impl Store {
             work: Mutex::default(),
             wake: Condvar::new(),
             problem: watch::channel(None).0,
+            is_held: AtomicBool::new(false),
         });
         let thread = {
             let shared = shared.clone();
@@ -336,13 +397,21 @@ impl Store {
         self.shared.problem.subscribe()
     }
 
+    /// While it's held, nothing new gets to the disk, because the folder belongs to another app.
+    /// What was given to it before still does.
+    pub fn hold(&self, is_held: bool) {
+        // Nobody is just about to change something when this returns.
+        let _work = self.shared.work();
+        self.shared.is_held.store(is_held, Ordering::Relaxed);
+    }
+
     pub fn save_settings(&self, settings: &Settings) {
         self.shared
-            .change(|work| work.settings = Some(settings.clone()));
+            .save(|work| work.settings = Some(settings.clone()));
     }
 
     pub fn save_state(&self, state: State) {
-        self.shared.change(|work| work.state = Some(state));
+        self.shared.save(|work| work.state = Some(state));
     }
 
     /// Removes the file if there's nothing left to save.
@@ -350,13 +419,13 @@ impl Store {
         let name = saved.file();
         let saved = Some(saved).filter(|saved| !saved.is_empty());
         self.shared
-            .change(|work| drop(work.drafts.insert(name, saved)));
+            .save(|work| drop(work.drafts.insert(name, saved)));
     }
 
     pub fn remove_draft(&self, session: &SessionKey, chat: &str) {
         let name = file(session, chat);
         self.shared
-            .change(|work| drop(work.drafts.insert(name, None)));
+            .save(|work| drop(work.drafts.insert(name, None)));
     }
 
     /// Is ready when everything until now is on the disk.
@@ -384,6 +453,14 @@ impl Shared {
     fn change(&self, change: impl FnOnce(&mut Work)) {
         change(&mut self.work());
         self.wake.notify_one();
+    }
+
+    fn save(&self, save: impl FnOnce(&mut Work)) {
+        self.change(|work| {
+            if !self.is_held.load(Ordering::Relaxed) {
+                save(work);
+            }
+        });
     }
 
     fn write(&self) {
@@ -430,7 +507,10 @@ impl Shared {
             match entry.get() {
                 Some(saved) => {
                     for image in saved.draft.images() {
-                        self.write_image(image, images)?;
+                        if !images.contains(&image.blob) {
+                            write_image(&self.folder, image)?;
+                            images.insert(image.blob.clone());
+                        }
                     }
                     write_json(&path, saved)?;
                 }
@@ -447,17 +527,18 @@ impl Shared {
         }
         Ok(())
     }
+}
 
-    fn write_image(&self, image: &Image, images: &mut HashSet<BlobId>) -> io::Result<()> {
-        if images.contains(&image.blob) {
-            return Ok(());
-        }
-        if let (Some(content), Some(path)) = (&image.content, image_path(&self.folder, &image.blob))
-        {
-            write_file(&path, content)?;
-            images.insert(image.blob.clone());
-        }
-        Ok(())
+/// Writes the images of a draft that another app gets. Blocks.
+pub fn save_images(folder: &Path, draft: &Draft) -> io::Result<()> {
+    let mut images = draft.images();
+    images.try_for_each(|image| write_image(folder, image))
+}
+
+fn write_image(folder: &Path, image: &Image) -> io::Result<()> {
+    match (&image.content, image_path(folder, &image.blob)) {
+        (Some(content), Some(path)) => write_file(&path, content),
+        _ => Ok(()),
     }
 }
 
@@ -610,6 +691,66 @@ mod tests {
         assert!(!folder.path().join("images/aa").exists());
         assert!(folder.path().join("images/bb").exists());
         assert_eq!(image_path(folder.path(), &BlobId("../../x".into())), None);
+    }
+
+    #[test]
+    fn another_app_can_have_the_folder() {
+        let folder = tempfile::tempdir().unwrap();
+        let store = Store::new(folder.path().to_owned()).unwrap();
+        let mut new = saved("new", "Not sent yet");
+        new.start = Some(Start::default());
+        let mut state = State {
+            shown: Some((new.session.clone(), new.chat.clone())),
+            ..State::default()
+        };
+        store.save_draft(saved("a", "Before"));
+        store.save_draft(new.clone());
+        store.save_state(state.clone());
+        let written = store.written();
+        store.hold(true);
+        store.save_draft(saved("a", "Too late"));
+        store.save_draft(saved("b", "Too late"));
+        written.blocking_recv().unwrap();
+        store.written().blocking_recv().unwrap();
+
+        fs::create_dir(folder.path().join(IMAGES)).unwrap();
+        for name in ["images/aa", "drafts/b.json"] {
+            fs::write(folder.path().join(name), "").unwrap();
+        }
+        let is_there = |name: &str| folder.path().join(name).exists();
+        let mut loaded = look(folder.path());
+        assert_eq!(loaded.drafts, [saved("a", "Before"), new.clone()]);
+        assert!(is_there("images/aa") && is_there("drafts/b.json"));
+        // It isn't a session yet, so nobody can open it.
+        assert_eq!((loaded.shown(), &loaded.state), (None, &state));
+        assert_eq!(load(folder.path()).drafts, loaded.drafts);
+        assert!(!is_there("images/aa") && !is_there("drafts/b.json"));
+
+        // The user has sent the first one in the meantime, and written another one.
+        let mut page = saved("page", Prompt::default());
+        page.start = Some(Start::default());
+        let other = Saved {
+            session: key("other"),
+            chat: key("other").chat(),
+            ..page.clone()
+        };
+        let shown = Some((page.session.clone(), page.chat.clone()));
+        let nothing = saved("a", Prompt::default());
+        loaded.take(Late {
+            drafts: vec![nothing, saved("b", "Late"), page.clone(), other],
+            shown: shown.clone(),
+        });
+        assert_eq!(loaded.drafts, [new, saved("b", "Late"), page]);
+        assert_eq!((loaded.shown(), &loaded.state.shown), (None, &shown));
+
+        store.hold(false);
+        state.shown = Some((key("a"), key("a").chat()));
+        store.save_state(state.clone());
+        store.save_draft(saved("a", "After"));
+        drop(store);
+        let loaded = load(folder.path());
+        assert_eq!(loaded.shown(), state.shown);
+        assert_eq!(loaded.drafts[0], saved("a", "After"));
     }
 
     #[test]

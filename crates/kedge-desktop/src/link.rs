@@ -32,7 +32,7 @@ use kedge_transcript::document::Document;
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::json;
 use tokio::{
-    runtime::{self, Runtime},
+    runtime::{self, Handle, Runtime},
     sync::{
         Notify,
         mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel},
@@ -113,8 +113,9 @@ impl Engine {
         Ok(Self { runtime })
     }
 
-    pub fn spawn(&self, work: impl Future<Output = ()> + Send + 'static) {
-        self.runtime.spawn(work);
+    /// For other work that has to wait for something.
+    pub fn handle(&self) -> Handle {
+        self.runtime.handle().clone()
     }
 
     /// Ends all connections. Only waits for a moment, so that nobody talks to an app that's gone:

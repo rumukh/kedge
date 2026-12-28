@@ -327,6 +327,7 @@ impl Handover {
 
     /// The app shows a chat.
     pub fn window_works(&self, host: &Host, connection: ConnectionId, version: &str) {
+        tracing::info!(connection, version, "a window works");
         {
             let mut inner = self.lock();
             inner.windows.insert(connection);

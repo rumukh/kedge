@@ -16,6 +16,7 @@ pub mod hosts;
 pub mod icon;
 pub mod list;
 pub mod look;
+pub mod next;
 pub mod notice;
 pub mod pane;
 pub mod preferences;
@@ -36,15 +37,26 @@ impl gpui_kit::Global for IsTest {}
 pub fn change_settings(cx: &mut App, change: impl FnOnce(&mut Settings)) {
     let mut settings = cx.global::<Settings>().clone();
     change(&mut settings);
+    if use_settings(settings, cx) {
+        save_settings(cx);
+    }
+}
+
+/// Returns whether they're different from those until now.
+fn use_settings(settings: Settings, cx: &mut App) -> bool {
     if settings == *cx.global::<Settings>() {
-        return;
+        return false;
     }
     look::apply(&settings, cx.window_appearance(), cx);
-    if let Some(store) = cx.try_global::<Store>() {
-        store.save_settings(&settings);
-    }
     cx.set_global(settings);
     cx.refresh_windows();
+    true
+}
+
+fn save_settings(cx: &App) {
+    if let Some(store) = cx.try_global::<Store>() {
+        store.save_settings(cx.global::<Settings>());
+    }
 }
 
 /// Call this once, when the app starts. For `is_test`, see [`IsTest`].

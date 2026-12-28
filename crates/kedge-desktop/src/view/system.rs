@@ -5,6 +5,7 @@
 
 use std::{
     ffi::OsStr,
+    io::{self, Write as _},
     iter,
     os::windows::ffi::OsStrExt as _,
     ptr,
@@ -17,6 +18,7 @@ use std::{
 };
 
 use gpui_kit::Window;
+use kedge_supervisor::launch::{LAUNCHED, PROBLEM};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows::Win32::{
     Foundation::HMODULE,
@@ -33,18 +35,32 @@ use windows::Win32::{
     },
 };
 use windows_sys::Win32::{
-    Foundation::{ERROR_SUCCESS, FILETIME, HWND},
-    Graphics::Gdi::{RDW_INVALIDATE, RDW_UPDATENOW, RedrawWindow},
+    Foundation::{ERROR_SUCCESS, FILETIME, HWND, RECT},
+    Graphics::{
+        Dwm::{DWMWA_TRANSITIONS_FORCEDISABLED, DwmSetWindowAttribute},
+        Gdi::{RDW_INVALIDATE, RDW_UPDATENOW, RedrawWindow},
+    },
     System::{
         Registry::{HKEY_CLASSES_ROOT, RRF_RT_ANY, RegGetValueW},
-        SystemInformation::GetSystemTimePreciseAsFileTime,
+        SystemInformation::{GetSystemTimePreciseAsFileTime, GetTickCount},
         Threading::{
             ABOVE_NORMAL_PRIORITY_CLASS, GetCurrentProcess, GetCurrentThread, GetProcessTimes,
             INFINITE, SetPriorityClass, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
         },
     },
-    UI::WindowsAndMessaging::{
-        GetCaretBlinkTime, MB_ICONERROR, MessageBoxW, SPI_GETCARETTIMEOUT, SystemParametersInfoW,
+    UI::{
+        Input::KeyboardAndMouse::{
+            GetLastInputInfo, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP,
+            LASTINPUTINFO, SendInput, SetFocus, VK_MENU,
+        },
+        WindowsAndMessaging::{
+            AllowSetForegroundWindow, GWL_STYLE, GetCaretBlinkTime, GetForegroundWindow,
+            GetWindowLongPtrW, GetWindowPlacement, GetWindowRect, IsIconic, MB_ICONERROR,
+            MessageBoxW, SPI_GETCARETTIMEOUT, SW_HIDE, SW_RESTORE, SW_SHOWMAXIMIZED,
+            SW_SHOWMINIMIZED, SW_SHOWMINNOACTIVE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+            SWP_NOSIZE, SWP_SHOWWINDOW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPlacement,
+            SetWindowPos, ShowWindow, SystemParametersInfoW, WINDOWPLACEMENT, WS_MAXIMIZE,
+        },
     },
 };
 
@@ -81,10 +97,25 @@ pub fn caret() -> (Option<Duration>, Option<Duration>) {
     (known(blink), known(timeout))
 }
 
-/// Tells the user why there's no window. Waits until the user has seen it.
-pub fn show_problem(problem: &str) {
+/// Tells the user why there's no window. Waits until the user has seen it. If another program has
+/// started this one to watch it, that's the one that does this.
+pub fn show_problem(problem: &str, is_test: bool) {
+    if tell_launcher(&format!("{PROBLEM}{problem}")) || is_test {
+        return;
+    }
     let (text, title) = (wide(problem), wide("Kedge"));
     unsafe { MessageBoxW(ptr::null_mut(), text.as_ptr(), title.as_ptr(), MB_ICONERROR) };
+}
+
+/// Says something to the program that watches this one. Returns whether there is one.
+pub fn tell_launcher(words: &str) -> bool {
+    let is_watched = std::env::var_os(LAUNCHED).is_some();
+    if is_watched {
+        // It has gone if nobody listens.
+        let words = words.replace(['\r', '\n'], " ");
+        let _ = writeln!(io::stdout(), "{words}");
+    }
+    is_watched
 }
 
 /// How long this process has been running. `None` if Windows doesn't say it.
@@ -172,6 +203,162 @@ pub fn raise_priority() {
     unsafe { SetPriorityClass(GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS) };
 }
 
+/// What Windows calls this window. Other programs can use this number, too.
+///
+/// Whatever does something with it below may only be called while GPUI does nothing, because
+/// Windows calls it back at once.
+pub fn number(window: &Window) -> Option<isize> {
+    let handle = HasWindowHandle::window_handle(window).ok()?;
+    match handle.as_raw() {
+        RawWindowHandle::Win32(handle) => Some(handle.hwnd.get()),
+        _ => None,
+    }
+}
+
+pub fn is_minimized(window: isize) -> bool {
+    unsafe { IsIconic(window as HWND) != 0 }
+}
+
+/// Whether what the user types goes to this window.
+pub fn is_in_front(window: isize) -> bool {
+    let front = unsafe { GetForegroundWindow() };
+    front as isize == window
+}
+
+/// How long the user has neither pressed a key nor moved the mouse, in no program.
+pub fn quiet_for() -> Duration {
+    let mut last = LASTINPUTINFO {
+        cbSize: size_of::<LASTINPUTINFO>() as u32,
+        dwTime: 0,
+    };
+    let is_known = unsafe { GetLastInputInfo(&mut last) } != 0;
+    let time = match is_known {
+        true => unsafe { GetTickCount() }.wrapping_sub(last.dwTime),
+        false => u32::MAX,
+    };
+    Duration::from_millis(time.into())
+}
+
+/// Lets a window of another process take the place in front, if it's ours.
+pub fn let_come_to_front(process: u32) {
+    unsafe { AllowSetForegroundWindow(process) };
+}
+
+/// Brings a window to the front. GPUI's own way would put one that was started without showing it
+/// back to its first place.
+pub fn activate(window: isize) {
+    let window = window as HWND;
+    unsafe {
+        if IsIconic(window) != 0 {
+            ShowWindow(window, SW_RESTORE);
+        }
+        SetFocus(window);
+        if SetForegroundWindow(window) == 0 || GetForegroundWindow() != window {
+            // Windows only lets a program do this that has just got a key.
+            let alt = |flags| INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: VK_MENU,
+                        dwFlags: flags,
+                        ..Default::default()
+                    },
+                },
+            };
+            let keys = [alt(0), alt(KEYEVENTF_KEYUP)];
+            SendInput(keys.len() as u32, keys.as_ptr(), size_of::<INPUT>() as i32);
+            SetForegroundWindow(window);
+        }
+    }
+}
+
+/// Whether this window comes and goes as other windows do, or from one moment to the next.
+pub fn set_animated(window: isize, is_animated: bool) {
+    let is_off = i32::from(!is_animated);
+    let (attribute, size) = (DWMWA_TRANSITIONS_FORCEDISABLED as u32, size_of::<i32>());
+    unsafe {
+        DwmSetWindowAttribute(
+            window as HWND,
+            attribute,
+            (&raw const is_off).cast(),
+            size as u32,
+        )
+    };
+}
+
+fn placement(window: HWND) -> WINDOWPLACEMENT {
+    let mut place = WINDOWPLACEMENT {
+        length: size_of::<WINDOWPLACEMENT>() as u32,
+        ..Default::default()
+    };
+    unsafe { GetWindowPlacement(window, &mut place) };
+    place
+}
+
+/// Where a window is when it's neither maximized nor minimized: its left, top, right and bottom
+/// edge.
+pub fn usual_area(window: isize) -> [i32; 4] {
+    let area = placement(window as HWND).rcNormalPosition;
+    [area.left, area.top, area.right, area.bottom]
+}
+
+/// The same for a window that nobody sees yet.
+pub fn set_usual_area(window: isize, [left, top, right, bottom]: [i32; 4]) {
+    let mut place = placement(window as HWND);
+    place.showCmd = SW_HIDE as u32;
+    place.rcNormalPosition = RECT {
+        left,
+        top,
+        right,
+        bottom,
+    };
+    unsafe { SetWindowPlacement(window as HWND, &place) };
+}
+
+/// Shows a window for the first time, right behind another one, so nobody sees it yet.
+pub fn show_behind(window: isize, other: isize) {
+    let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW;
+    unsafe { SetWindowPos(window as HWND, other as HWND, 0, 0, 0, 0, flags) };
+}
+
+/// The same, and exactly where the other one is. Returns whether that's so, or the other one is
+/// minimized, and then this one is, too.
+pub fn show_like(window: isize, other: isize) -> bool {
+    let (window, other) = (window as HWND, other as HWND);
+    let mut place = placement(other);
+    let mut area = RECT::default();
+    unsafe {
+        GetWindowRect(other, &mut area);
+        let state = place.showCmd as i32;
+        place.showCmd = match state == SW_SHOWMINIMIZED {
+            true => SW_SHOWMINNOACTIVE,
+            false => SW_HIDE,
+        } as u32;
+        // The first time, it may come to a screen with another resolution, and changes its size.
+        for _ in 0..2 {
+            SetWindowPlacement(window, &place);
+        }
+        if state == SW_SHOWMINIMIZED {
+            return false;
+        }
+        if state == SW_SHOWMAXIMIZED {
+            // Windows only has a way to do this that also brings it to the front.
+            let style = GetWindowLongPtrW(window, GWL_STYLE);
+            SetWindowLongPtrW(window, GWL_STYLE, style | WS_MAXIMIZE as isize);
+        }
+        SetWindowPos(
+            window,
+            other,
+            area.left,
+            area.top,
+            area.right - area.left,
+            area.bottom - area.top,
+            SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_FRAMECHANGED,
+        );
+    }
+    true
+}
+
 /// Gets finished frames onto the screen while keys keep arriving.
 ///
 /// GPUI only presents them when Windows asks for that, and Windows does so when no other message
@@ -193,12 +380,8 @@ struct Shared {
 impl Painter {
     /// `None` if there's no thread or no window for it. Then it's a bit slower.
     pub fn of(window: &Window) -> Option<Self> {
-        let handle = HasWindowHandle::window_handle(window).ok()?;
-        let RawWindowHandle::Win32(handle) = handle.as_raw() else {
-            return None;
-        };
         let shared = Arc::new(Shared {
-            window: handle.hwnd.get(),
+            window: number(window)?,
             is_wanted: AtomicBool::new(false),
             is_over: AtomicBool::new(false),
         });

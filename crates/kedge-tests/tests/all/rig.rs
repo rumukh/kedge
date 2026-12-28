@@ -41,7 +41,7 @@ use kedge_supervisor::{
     state::{State, Version},
     version::{Manifest, Versions, program},
 };
-use kedge_tests::{COPILOT, Flavour, hosts::Hosts, ledger, script::Request};
+use kedge_tests::{COPILOT, Flavour, PROOF, hosts::Hosts, ledger, script::Request};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::{
@@ -65,6 +65,8 @@ pub struct Rig {
     pub place: Place,
     /// Hosts have a supervisor, and there are several versions of everything.
     is_supervised: bool,
+    /// The desktop app for versions, if they have one.
+    pub desktop: Option<&'static str>,
     /// The folder of GitHub Copilot's own programs, if there are any.
     copilot: Option<PathBuf>,
     /// For hosts that can build and run extensions.
@@ -88,6 +90,7 @@ impl Rig {
         Self {
             place: Place::new(&folder.path().join("data")).unwrap(),
             is_supervised: false,
+            desktop: None,
             copilot: None,
             programs: None,
             host: Mutex::new(None),
@@ -99,8 +102,13 @@ impl Rig {
     /// With a supervisor for hosts, and a version called "first". `kedge` starts both when it needs
     /// them.
     pub fn supervised() -> Self {
+        Self::supervised_with(None)
+    }
+
+    pub fn supervised_with(desktop: Option<&'static str>) -> Self {
         let mut rig = Self::new();
         rig.is_supervised = true;
+        rig.desktop = desktop;
         rig.add_version("first", Flavour::Good);
         rig
     }
@@ -119,11 +127,13 @@ impl Rig {
             about: Some(format!("What's new in {name}")),
             ..Manifest::default()
         };
-        for (program, from) in [
+        let desktop = self.desktop.map(|desktop| (program::DESKTOP, desktop));
+        let programs = [
             (program::CLI, CLI),
             (program::HOST, HOST),
             (program::SUPERVISOR, SUPERVISOR),
-        ] {
+        ];
+        for (program, from) in programs.into_iter().chain(desktop) {
             let to = program::path(&folder, program);
             // They're large, and usually on the same disk.
             fs::hard_link(from, &to)
@@ -199,6 +209,10 @@ impl Rig {
         if !self.is_supervised {
             variables.push(("KEDGE_HOST", HOST.as_ref()));
         }
+        if self.desktop.is_some() {
+            // On a busy computer, a window can take this long to say whether it works.
+            variables.push((PROOF, "300000".as_ref()));
+        }
         let copilot = self.copilot.iter();
         variables.extend(copilot.map(|home| (COPILOT, home.as_os_str())));
         if let Some(Programs { engine, builder }) = &self.programs {
@@ -208,7 +222,7 @@ impl Rig {
         variables
     }
 
-    fn command_for(&self, program: impl AsRef<OsStr>) -> Command {
+    pub fn command_for(&self, program: impl AsRef<OsStr>) -> Command {
         let mut command = Command::new(program);
         command.envs(self.environment()).stdin(Stdio::null());
         // An agent of Kedge may run these tests.

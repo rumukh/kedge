@@ -27,7 +27,7 @@ use crate::{
     desktop,
     driver::{Driver, Part as Process, Test, play as play_with},
     rig::{Rig, calls},
-    screen, speed, windows,
+    screen, speed, versions, windows,
 };
 
 pub const ALL: &[Test] = &[
@@ -112,6 +112,18 @@ pub const ALL: &[Test] = &[
         before.kill();
         Process::start(&rig, "crash/after").finish();
     }),
+    (
+        "a_window_changes_with_the_host",
+        versions::a_window_changes_with_the_host,
+    ),
+    (
+        "nothing_that_the_user_writes_gets_lost",
+        versions::nothing_that_the_user_writes_gets_lost,
+    ),
+    (
+        "a_window_that_doesnt_work_leads_back",
+        versions::a_window_that_doesnt_work_leads_back,
+    ),
     ("the_host_can_be_restarted", || {
         let rig = Rig::with_host();
         let part = Process::start(&rig, "host");

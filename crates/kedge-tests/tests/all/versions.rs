@@ -6,25 +6,17 @@ use std::{
     fs,
     path::PathBuf,
     process::{Command, Output},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use ahp_types::state::Turn;
-use kedge_link::{
-    AGENT_MARK, SESSION_MARK,
-    extension::{HOST, HostState, NoteExtra},
-    versions::{
-        CHANGE_VERSION, ChangeEnd, ChangeVersion, DECIDE_CHANGE, DecideChange, Decision,
-        RunningVersion, Waiting,
-    },
-};
+use kedge_link::{AGENT_MARK, SESSION_MARK, extension::NoteExtra, versions::Decision};
 use kedge_supervisor::version::program;
 use kedge_tests::{
     Flavour, PATIENCE,
     script::{Step, call, prompt, say},
 };
-use serde_json::{Value, json};
-use tokio::time::timeout;
+use serde_json::json;
 use uuid::Uuid;
 
 use crate::{
@@ -34,9 +26,6 @@ use crate::{
         text,
     },
 };
-
-/// With kills all the time.
-const LONGEST_CHANGE: Duration = Duration::from_secs(180);
 
 /// Starts Kedge the way a user of the command line does. The client that's returned never starts
 /// anything.
@@ -50,97 +39,6 @@ async fn start(rig: &Rig) -> Follower {
 
 fn run(id: &str) -> Step {
     call("run", json!({ "id": id }))
-}
-
-impl Follower {
-    fn host(&self) -> &HostState {
-        self.mirror.host.as_ref().unwrap()
-    }
-
-    /// The name of the version that runs.
-    fn version(&self) -> String {
-        self.host().running.as_ref().unwrap().name.clone()
-    }
-
-    /// Asks like `kedge handover` does in a command of an agent. Returns the ID of the change.
-    pub async fn want(&self, version: &str, talk: Option<&Talk>) -> Uuid {
-        let params = ChangeVersion {
-            channel: HOST.into(),
-            id: Uuid::now_v7(),
-            version: version.into(),
-            session: talk.map(|talk| talk.session.clone()),
-            at_once: false,
-        };
-        // If the host is gone before it answers, asking again does no harm.
-        eventually("the host knows the wish", || async {
-            let asked = self.client.request::<Value>(CHANGE_VERSION, &params).await;
-            asked.ok()
-        })
-        .await;
-        params.id
-    }
-
-    /// Waits until a change has ended, or until nobody wants to know that any more.
-    pub async fn end_or(&mut self, id: Uuid, is_over: impl Fn() -> bool) -> Option<ChangeEnd> {
-        let start = Instant::now();
-        while !is_over() {
-            let host = self.mirror.host.as_ref();
-            let last = host.and_then(|host| host.last_change.clone());
-            if let Some(last) = last.filter(|last| last.id == id) {
-                return Some(last);
-            }
-            assert!(start.elapsed() < LONGEST_CHANGE, "a change never ends");
-            let _ = timeout(Duration::from_millis(100), self.next()).await;
-        }
-        None
-    }
-
-    async fn decide(&self, id: Uuid, decision: Decision) {
-        let params = DecideChange {
-            channel: HOST.into(),
-            id,
-            decision,
-        };
-        let done = self.client.request::<Value>(DECIDE_CHANGE, params).await;
-        done.unwrap();
-    }
-
-    /// Waits until a version runs that has this about it.
-    async fn runs(&mut self, about: &str) -> RunningVersion {
-        let what = format!("the version with \"{about}\"");
-        self.until(&what, |it| {
-            let running = it.mirror.host.as_ref()?.running.clone()?;
-            (running.about.as_deref() == Some(about)).then_some(running)
-        })
-        .await
-    }
-
-    /// Waits until this version has passed its probation.
-    pub async fn settles(&mut self, version: &str) {
-        let what = format!("the version {version} to be trusted");
-        self.until(&what, |it| {
-            let running = it.mirror.host.as_ref()?.running.as_ref()?;
-            (running.name == version && !running.is_on_probation).then_some(())
-        })
-        .await;
-    }
-
-    async fn end(&mut self, id: Uuid) -> ChangeEnd {
-        self.until("the end of the change", |it| {
-            let last = it.mirror.host.as_ref()?.last_change.clone()?;
-            (last.id == id).then_some(last)
-        })
-        .await
-    }
-
-    /// Waits until the user is asked about running commands.
-    async fn is_asked(&mut self) -> Waiting {
-        self.until("the question about commands", |it| {
-            let change = it.mirror.host.as_ref()?.change.as_ref()?;
-            change.waiting.clone().filter(|waiting| waiting.asks)
-        })
-        .await
-    }
 }
 
 /// What the agent has heard about versions in this turn.
