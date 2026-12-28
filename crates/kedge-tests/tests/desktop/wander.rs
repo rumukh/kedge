@@ -37,7 +37,7 @@ use uuid::Uuid;
 
 use crate::{
     devices::{in_the_background, make_session, pair_with_home, start_server},
-    driver::{Driver, Part},
+    driver::{Driver, Part, SCALE},
     pair::{Pair, Weather, introduce},
     rig::{Rig, Talk, message, text},
     tests::{data, draft, project, tell_the_rig},
@@ -54,6 +54,9 @@ const LONGEST_STEP: Duration = Duration::from_secs(30);
 const LONGEST_DOUBT: Duration = Duration::from_secs(40);
 /// So long, no key may go to nobody.
 const LONGEST_GAP: Duration = Duration::from_secs(2);
+
+/// How large everything can be on a screen.
+const SCALES: &[&str] = &["1", "1.25", "1.5", "2"];
 
 /// Random numbers that can come again.
 struct Dice(u64);
@@ -133,7 +136,9 @@ pub fn wander() {
             for file in ["calm", SHOWN, EXPECTED, "agreed"] {
                 let _ = fs::remove_file(folder.join(file));
             }
-            let mut part = Part::start_with(&pair.laptop, "wander", &[(SEED, seed.as_ref())]);
+            let scale = *dice.pick(SCALES);
+            let variables = [(SEED, seed.as_ref()), (SCALE, scale.as_ref())];
+            let mut part = Part::start_with(&pair.laptop, "wander", &variables);
             let start = Instant::now();
             let (mut next, mut weighed) = (start, start);
             loop {
@@ -679,6 +684,12 @@ pub async fn walk(app: &mut Driver) {
             crate::driver::trace(&format!("looks away for {pause} ms"));
             app.wait(Duration::from_millis(pause)).await;
             app.come_back().await;
+        }
+        #[cfg(windows)]
+        if dice.roll(100) == 0 {
+            let scale = *dice.pick(SCALES);
+            crate::driver::trace(&format!("goes to a screen with {scale}"));
+            app.window(|window, _| crate::desktop::set_scale(window, scale.parse().unwrap()));
         }
     }
     println!("{steps} steps");

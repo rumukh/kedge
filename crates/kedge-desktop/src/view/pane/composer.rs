@@ -252,19 +252,21 @@ impl Pane {
         let folder = folder.map(|folder| {
             let whole = host.paths.show(&folder);
             let short = words::short_path(whole.clone(), LONGEST_PATH);
+            // If there's little room, the path is what people miss the least.
+            let short = div().min_w_0().truncate().child(short);
             if let Some(place) = host.place() {
                 let whole = SharedString::from(format!("{whole} on {place}"));
-                let line = div().id("folder").px(cx.space(0.4)).child(short);
+                let line = div().id("folder").min_w_0().px(cx.space(0.4)).child(short);
                 let line = line.tooltip(move |window, cx| {
                     let whole = whole.clone();
                     Tooltip::new(whole).build(window, cx)
                 });
                 return line.into_any_element();
             }
-            let mut button = Button::new("folder").ghost().xsmall().label(short);
-            button = button.tooltip(format!("Open {whole}"));
+            let button = Button::new("folder").ghost().xsmall().child(short);
+            let button = button.tooltip(format!("Open {whole}"));
             let button = button.on_click(commands::run(commands::OpenFolder));
-            button.into_any_element()
+            button.flex_shrink(1.0).min_w_0().into_any_element()
         });
         let extra = self.extra(cx);
         let trust = extra.trusted.map(|is_trusted| match host.can_change() {
@@ -279,6 +281,7 @@ impl Pane {
             div()
                 .id("context")
                 .tooltip(move |window, cx| Tooltip::new(explain).build(window, cx))
+                .flex_none()
                 .flex()
                 .items_center()
                 .gap(cx.space(0.45))
@@ -300,7 +303,7 @@ impl Pane {
             .children(trust)
             .child(div().flex_1())
             .children(context)
-            .children(cost.map(|cost| div().pl(cx.space(0.6)).child(cost)))
+            .children(cost.map(|cost| div().flex_none().pl(cx.space(0.6)).child(cost)))
     }
 
     fn trust_button(&self, is_trusted: bool, cx: &Context<Self>) -> impl IntoElement + use<> {
@@ -349,6 +352,7 @@ fn trust(is_trusted: bool) -> (Icon, &'static str) {
 fn trust_line(is_trusted: bool, cx: &App) -> Div {
     let (icon, label) = trust(is_trusted);
     div()
+        .flex_none()
         .px(cx.space(0.4))
         .flex()
         .items_center()

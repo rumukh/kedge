@@ -13,7 +13,7 @@ use std::{
 };
 
 use ahp_types::state::{ChatState, PendingMessageKind, ToolCallState, TurnState};
-use gpui_kit::{App, Pixels, Point, Window, point, px, test::TestWindowExt as _};
+use gpui_kit::{App, Pixels, Point, Window, point, px, size, test::TestWindowExt as _};
 use kedge_desktop::{
     folder::Folder,
     sessions::State,
@@ -29,7 +29,7 @@ use serde_json::json;
 use crate::wander;
 use crate::{
     copilot::Copilot,
-    driver::{Driver, Part as Process, Test, play as play_with},
+    driver::{Driver, Part as Process, SCALE, Test, play as play_with},
     rig::{Rig, calls},
 };
 #[cfg(windows)]
@@ -100,6 +100,14 @@ pub const ALL: &[Test] = &[
         let rig = Rig::with_host();
         Process::start(&rig, "settings/before").finish();
         Process::start(&rig, "settings/after").finish();
+    }),
+    // Nobody can say on which screen a window of macOS is.
+    #[cfg(not(target_os = "macos"))]
+    ("nothing_is_cut_off_on_screens_with_another_scale", || {
+        for scale in ["1.25", "1.5", "2"] {
+            let scale = (SCALE, scale.as_ref());
+            Process::start_with(&Rig::with_host(), "scales", &[scale]).finish();
+        }
     }),
     ("sessions_of_copilot_can_go_on", || {
         let copilot = Copilot::new();
@@ -226,6 +234,8 @@ pub fn play(part: &str) {
         "alerts" => play_with(alerts),
         "settings/before" => play_with(change_settings),
         "settings/after" => play_with(see_settings),
+        #[cfg(not(target_os = "macos"))]
+        "scales" => play_with(scales),
         "copilot" => play_with(imported),
         "restart/before" => play_with(before_a_restart),
         "restart/after" => play_with(after_a_restart),
@@ -1234,6 +1244,67 @@ async fn see_settings(app: &mut Driver) {
     };
     assert_eq!(settings, expected);
     app.picture("after");
+}
+
+#[cfg(not(target_os = "macos"))]
+async fn scales(app: &mut Driver) {
+    one_session(app).await;
+    see_everything(app, "normal").await;
+    let room = match &*env::var(SCALE).unwrap() {
+        // A whole laptop, and as small as the window can be.
+        "1.5" => size(px(960.0), px(540.0)),
+        "2" => size(px(560.0), px(400.0)),
+        _ => return,
+    };
+    app.press("ctrl-tab");
+    app.window(|window, _| window.resize(room));
+    app.wait(Duration::from_millis(500)).await;
+    see_everything(app, "small").await;
+}
+
+/// Goes through everything that comes above the window or fills it.
+#[cfg(not(target_os = "macos"))]
+async fn see_everything(app: &mut Driver, size: &str) {
+    let scale = format!("{}-{size}", env::var(SCALE).unwrap());
+    app.picture(&format!("{scale}-session"));
+    app.assert_not_cut("send");
+    let dialogs = [
+        ("settings", "ctrl-,", &["surface", "close", "devices"][..]),
+        ("devices", "ctrl-shift-d", &["surface", "close", "pair"]),
+    ];
+    for (name, keys, inside) in dialogs {
+        app.press(keys);
+        app.until_there("surface").await;
+        app.wait(Duration::from_millis(500)).await;
+        app.picture(&format!("{scale}-{name}"));
+        for id in inside {
+            app.assert_not_cut(*id);
+        }
+        app.click("close");
+        app.until_gone("surface").await;
+    }
+    app.press("ctrl-m");
+    app.wait(Duration::from_millis(300)).await;
+    app.picture(&format!("{scale}-models"));
+    app.assert_not_cut(("level", 0_usize));
+    app.press("escape");
+    app.press("f1");
+    app.write("delete");
+    app.wait(Duration::from_millis(300)).await;
+    app.picture(&format!("{scale}-commands"));
+    app.press("enter");
+    app.until_there("ok").await;
+    app.wait(Duration::from_millis(500)).await;
+    app.picture(&format!("{scale}-delete"));
+    for id in ["surface", "cancel", "ok"] {
+        app.assert_not_cut(id);
+    }
+    app.click("cancel");
+    app.until_gone("surface").await;
+    app.press("ctrl-n");
+    app.until_there(("found", 0_usize)).await;
+    app.picture(&format!("{scale}-new"));
+    app.assert_not_cut("browse");
 }
 
 /// As the Copilot CLI would have recorded it in the folder of the project, with a model that

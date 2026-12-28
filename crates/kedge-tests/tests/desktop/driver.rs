@@ -14,7 +14,7 @@ use std::{
 use ahp_types::state::{ChatState, ToolCallState, TurnState};
 use gpui_kit::{
     AnyWindowHandle, App, AsyncApp, ElementId, Entity, ExternalPaths, FileDropEvent,
-    Focusable as _, Pixels, PlatformInput, Point, Window, test::TestWindowExt as _,
+    Focusable as _, Pixels, PlatformInput, Point, Window, px, test::TestWindowExt as _,
 };
 use kedge_desktop::{
     program,
@@ -37,6 +37,10 @@ use crate::{
 
 /// In the environment of a process that plays a part.
 pub const PART: &str = "KEDGE_TEST_PART";
+
+/// The same for how large everything is on its screen. 1.5 stands for 150 %. All tests also run with
+/// another scale.
+pub const SCALE: &str = "KEDGE_SCALE";
 
 /// Nothing takes this long, unless something is broken or the computer is very busy.
 const PATIENCE: Duration = Duration::from_secs(60);
@@ -94,6 +98,12 @@ impl Part {
         // The rig has one. If the app was faster and started another one, no test could end that.
         command.env("KEDGE_HOST", "nothing");
         command.envs(variables.iter().copied());
+        // On Windows, the window comes to such a screen later, see `Driver::find_screen`.
+        let given = variables.iter().find(|(name, _)| *name == SCALE);
+        let scale = given.map(|(_, scale)| (*scale).to_owned());
+        if let Some(scale) = scale.or_else(|| env::var_os(SCALE)) {
+            command.env("GPUI_X11_SCALE_FACTOR", scale);
+        }
         Self(command.spawn().unwrap())
     }
 
@@ -164,6 +174,11 @@ fn play_with(
     let log = place.logs().join("desktop.log");
     panic::set_hook(Box::new(move |problem| {
         eprintln!("{problem}\n----- the end of the app's log -----");
+        // Next to the pictures, there's all of it.
+        if let Some(folder) = env::var_os("KEDGE_PICTURES").map(PathBuf::from) {
+            let part = env::var(PART).unwrap_or_default().replace('/', "-");
+            let _ = std::fs::copy(&log, folder.join(format!("{part}.log")));
+        }
         let log = std::fs::read_to_string(&log).unwrap_or_default();
         let lines: Vec<&str> = log.lines().collect();
         for line in &lines[lines.len().saturating_sub(30)..] {
@@ -192,6 +207,7 @@ fn play_with(
                 may_end: driver_may,
             };
             driver.window(activate);
+            driver.find_screen().await;
             part(&mut driver).await;
             driver.may_end.set(true);
             driver.press("ctrl-q");
@@ -232,6 +248,30 @@ impl Driver {
         let window: AnyWindowHandle = self.running.window;
         let done = window.update(&mut self.cx, |_, window, cx| work(window, cx));
         done.expect("the window is open")
+    }
+
+    /// Goes to a screen with the scale that this part should have.
+    async fn find_screen(&mut self) {
+        let scale = env::var(SCALE).ok().filter(|_| !cfg!(target_os = "macos"));
+        let Some(scale) = scale.map(|scale| scale.parse::<f32>().unwrap()) else {
+            return;
+        };
+        #[cfg(windows)]
+        self.window(|window, _| desktop::set_scale(window, scale));
+        while self.window(|window, _| window.scale_factor()) != scale {
+            self.wait(Duration::from_millis(5)).await;
+        }
+    }
+
+    /// Fails if something is cut off at the sides of the window. If it's too long, people can scroll.
+    pub fn assert_not_cut(&mut self, id: impl Into<ElementId>) {
+        let id = id.into();
+        self.window(|window, cx| {
+            window.render_frame(cx);
+            let (place, all) = (window.find(id.clone()).bounds(), window.viewport_size());
+            let is_whole = place.left() >= px(0.0) && place.right() <= all.width;
+            assert!(is_whole, "{id} is at {place:?} in a window with {all:?}");
+        });
     }
 
     #[cfg(not(target_os = "macos"))]

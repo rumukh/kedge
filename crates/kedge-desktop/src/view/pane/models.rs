@@ -4,10 +4,11 @@ use std::time::{Duration, Instant};
 
 use ahp_types::state::SessionModelInfo;
 use gpui_kit::{
-    AnyElement, App, AppContext as _, ClickEvent, Context, Div, ElementId, Entity,
+    Anchor, AnyElement, App, AppContext as _, ClickEvent, Context, Div, ElementId, Entity,
     InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
-    StatefulInteractiveElement, Styled as _, Subscription, Window, base::TestSupportExt as _,
-    component::ActiveTheme as _, deferred, div, prelude::FluentBuilder as _, relative,
+    StatefulInteractiveElement, Styled as _, Subscription, Window, anchored,
+    base::TestSupportExt as _, component::ActiveTheme as _, deferred, div,
+    prelude::FluentBuilder as _,
 };
 use kedge_link::extension::{select_model, with_context};
 
@@ -253,10 +254,6 @@ impl Pane {
             .child(thinking)
             .children(context);
         let menu = div()
-            .absolute()
-            .bottom(relative(1.0))
-            .left_0()
-            .mb(cx.space(0.4))
             .w(cx.space(32.0))
             .rounded(theme.radius_lg)
             .border_1()
@@ -277,7 +274,17 @@ impl Pane {
             .on_mouse_down_out(cx.listener(|this, _, window, cx| this.close_models(window, cx)))
             .child(menu.choices.clone())
             .child(foot);
-        Some(deferred(menu).with_priority(1).into_any_element())
+        // In a small window, there isn't always enough room to the right of the button.
+        let menu = anchored()
+            .anchor(Anchor::BottomLeft)
+            .snap_to_window_with_margin(cx.space(0.4))
+            .child(menu);
+        let above = div().absolute().top(-cx.space(0.4)).left_0();
+        Some(
+            above
+                .child(deferred(menu).with_priority(1))
+                .into_any_element(),
+        )
     }
 }
 

@@ -12,7 +12,7 @@ use std::{env, ffi::OsStr, iter, mem, os::windows::ffi::OsStrExt as _, ptr};
 
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows_sys::Win32::{
-    Foundation::{CloseHandle, HANDLE, HWND, WAIT_OBJECT_0, WPARAM},
+    Foundation::{CloseHandle, HANDLE, HWND, RECT, WAIT_OBJECT_0, WPARAM},
     System::{
         DataExchange::OpenClipboard,
         StationsAndDesktops::{
@@ -25,7 +25,10 @@ use windows_sys::Win32::{
             WaitForSingleObject,
         },
     },
-    UI::WindowsAndMessaging::{PostMessageW, WA_ACTIVE, WA_INACTIVE, WM_ACTIVATE},
+    UI::WindowsAndMessaging::{
+        GetWindowRect, PostMessageW, SendMessageW, USER_DEFAULT_SCREEN_DPI, WA_ACTIVE, WA_INACTIVE,
+        WM_ACTIVATE, WM_DPICHANGED,
+    },
 };
 
 const NAME: &str = "kedge-hidden";
@@ -153,6 +156,27 @@ pub fn activate(window: &gpui_kit::Window) {
 #[allow(dead_code)]
 pub fn deactivate(window: &gpui_kit::Window) {
     unsafe { PostMessageW(handle(window), WM_ACTIVATE, WA_INACTIVE as WPARAM, 0) };
+}
+
+/// As if the window came to a screen where everything has another size. 1.5 stands for 150 %. For the
+/// user, the window stays as large as it was, unless that's more than the screen has.
+///
+/// Whoever wants it has to wait until [`gpui_kit::Window::scale_factor`] is the new one.
+#[allow(dead_code)]
+pub fn set_scale(window: &gpui_kit::Window, scale: f32) {
+    let (handle, before) = (handle(window) as usize, window.scale_factor());
+    // The window can only answer after whatever it's just doing.
+    std::thread::spawn(move || unsafe {
+        let handle = handle as HWND;
+        let mut place: RECT = mem::zeroed();
+        GetWindowRect(handle, &mut place);
+        let larger = |length: i32| (length as f32 * scale / before).round() as i32;
+        place.right = place.left + larger(place.right - place.left);
+        place.bottom = place.top + larger(place.bottom - place.top);
+        let dots = (USER_DEFAULT_SCREEN_DPI as f32 * scale).round() as WPARAM;
+        let place = ptr::from_ref(&place) as isize;
+        SendMessageW(handle, WM_DPICHANGED, (dots << 16) | dots, place);
+    });
 }
 
 /// As the desktop app does it, so that other programs don't hold up the window.
