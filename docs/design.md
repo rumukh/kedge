@@ -71,7 +71,7 @@ A native agent harness that can extend itself while it runs, including its own U
 | `kedge-link` | How host and clients find each other and talk, and what every client needs |
 | `kedge-host` | The host program: runs the loop and serves clients over AHP |
 | `kedge-cli` | `kedge`, a small command-line client |
-| `kedge-desktop` | The desktop app: the window with sessions, conversation and prompt. Its view only exists on Windows so far |
+| `kedge-desktop` | The desktop app: the window with sessions, conversation and prompt |
 | `kedge-editor` | The prompt editor of the desktop app |
 | `kedge-highlight` | Colours code, line by line. For the transcript and the prompt editor |
 | `kedge-panels` | What extensions add to the desktop app: panels, commands with keys, and the page with all extensions |
@@ -105,7 +105,12 @@ Kedge starts the official runtime as a separate process, asks it for the model l
 - **APIs.** Claude uses `/v1/messages`, GPT, Grok and MAI use `/responses`, Gemini uses `/chat/completions`. All stream over HTTP. WebSocket for GPT saves about 0.1 s per request and comes later.
 - **History.** Each reply is kept exactly as it came and sent back like that to every model with the same API. Models with another API get only the text and the tool calls. Models know only user messages, so a note from Kedge says that the user didn't write it.
 - **Same bytes.** A test compares requests with saved ones. If a new version of Kedge sent anything else, all running sessions would lose their prompt cache. Tests with real models use a strict mode, in which lost thinking is an error.
-- **Cache lifetime.** Claude keeps its prompt cache for 5 minutes, or for an hour if asked to. Kedge asks for the hour. Writing then costs 2 times the normal price instead of 1.25 times, but people often pause for longer than 5 minutes, and without the cache the whole conversation has to be written again. GPT keeps its cache for about half an hour, and Copilot ignores the setting for more.
+- **Cache lifetime.** Claude keeps its prompt cache for 5 minutes, or for an hour if asked to. Kedge asks for the hour. Writing then costs 2 times the normal price instead of 1.25 times, but people often pause for longer than 5 minutes, and without the cache the whole conversation has to be written again. GPT keeps it for about half an hour. From GPT-5.6 on, it can also be 12 hours, and Kedge asks for them. They count from the moment something was written, and each later request only guarantees another half an hour. OpenAI takes 2.5 times the normal price for writing then, but Copilot still takes 1.25 times. Older GPTs and MAI refuse the setting, and Grok ignores it.
+- **A new effort.** A server only finds a conversation in its cache if the effort of the whole request is the same as before. So a request keeps the one of the first request to the same model, and says within the conversation where another one began to count. Claude from 5.5 on and GPT from 6 on understand that. For all others, the new effort counts for the whole request, and they read everything again. GPT follows a new effort at once. In the middle of a turn, Claude only does so if there's a note with it. A lower one then counts nearly at once, a higher one only in part until the next prompt. The effort `none` is special: a GPT that got it doesn't reliably start to think again. So when it's over, GPT reads everything since then again.
+- **Requests count, not replies.** If the user stops a model while it's still thinking, nothing of that is in the history. But the server has the whole conversation in its cache. So Kedge remembers who was asked with which effort before a request goes out.
+- **Another model in between.** From the end of a request, the servers only look back over about 20 messages for something in their cache. So Kedge marks where the last requests to the same model ended. Then a model still finds its part after another one has worked for a long time.
+- **A simulation** checks all of this with random conversations against caches that follow the rules of Anthropic and OpenAI, because a mistake would only show on the bill.
+- **Newer features.** The model list doesn't say who understands new efforts, marks and the 12 hours. If a server refuses such a request because of its form, Kedge sends it without them, and remembers that until it ends.
 - **Refused token.** Kedge asks the runtime once more, then asks the user to sign in.
 - **Runtime.** Each Kedge release pins one stable version. It's downloaded from GitHub on first use, checked against a known hash and started with its telemetry turned off. Kedge speaks its protocol directly, without the SDK.
 - **No trace in Copilot.** Endpoints belong to a session, so the runtime has to create one. Kedge tells it that the session's files are stored in Kedge, and drops them. So nothing appears in the user's Copilot history, even if Kedge is killed.
@@ -113,6 +118,18 @@ Kedge starts the official runtime as a separate process, asks it for the model l
 - **Machines without a keyring,** such as a headless server. If the user agrees, the runtime saves the token as plain text in that folder. The runtime can't sign out there, so Kedge deletes the folder.
 - **After signing out,** GitHub goes on accepting the token until the user revokes it.
 - **Time limits.** 5 minutes for the first byte and 3 minutes of silence after it. That's long because a model that gets cut off while it's thinking is paid for twice. A dead connection is noticed within 30 seconds, because HTTP/2 lets Kedge check it. Behind a proxy that only speaks HTTP/1.1, the time limits have to do.
+
+**What the user can change in the middle of a conversation,** and what that does to the cache:
+
+| Change | Cache |
+|---|---|
+| Effort | Stays with Claude from 5.5 on and GPT from 6 on. The others read everything again, but still find it if the old effort comes back in time |
+| Model | The new one reads everything once. On the way back, the old one finds its part again, unless the conversation had to get smaller for the new one |
+| Normal or long context | Stays. Only when it goes back to normal above that limit, a fresh stretch starts |
+| Extensions | Stays, because agents hear of them in notes |
+| Instructions and skills | Stays, because they wait for the next stretch |
+| Another folder, or other tools after an update of Kedge | A fresh stretch starts |
+| A break | Lost after the time above |
 
 Models come from the live catalogue, never from a hard-coded list. Providers and credential sources are separate interfaces, so later providers don't touch the loop. Kedge identifies itself honestly and never imitates another client.
 
@@ -182,8 +199,20 @@ In other folders, everything except reading needs approval.
 | 400,000 | 22,500 | 19 times |
 | 600,000 | 25,100 | 10 times |
 | 800,000 | 29,700 | 6 times |
+| 800,000, but 200,000 after a long break | 22,700 | 16 times |
+| **The same, and kept in the cache for almost five hours** | **21,800** | **8 times** |
 
-If the agent has to read half of what was cleared again, 800,000 still cost 50% more than 200,000. With GPT-6.2 Sol, a long context would have cost 2.7 times as much as the normal one.
+**That's why a fresh stretch comes earlier after a long break:** already from 200,000 tokens on. A long break is at least an hour, and longer than the server's cache lasts. All of the conversation costs the full price then anyway, so there's no cheaper moment to clear something. While the user works, nothing is cleared before the limit.
+
+**While the user is away, Kedge keeps a conversation in Claude's cache.** Whenever the server gets a request, it remembers all of it for another hour. So 57 minutes after the last one, Kedge sends the same request again, but only asks for a single token. That costs a fortieth of what it would cost to go on without the cache, and the agent keeps everything. Kedge does this up to four times in a row, for conversations from 50,000 tokens on that aren't archived.
+
+- **It's never too late.** Only the real time counts. If the computer has slept for too long, Kedge doesn't ask any more, because then this request would pay for everything.
+- **It's not a turn.** It doesn't hold up a prompt or wake the computer, and clients only see what it has cost.
+- **If it fails,** it isn't repeated before the next prompt. If the user has reached a limit or has no credits left, this session never does it again.
+- **After a new start,** the host only does this for sessions that somebody opens.
+- `{ "keep_cache": false }` in `settings.json` switches it off.
+
+With GPT-6.2 Sol, a long context would have cost about twice as much as the normal one.
 
 Within a stretch, requests only grow, so nearly all of each one comes from the server's cache. When one would get too long, Kedge starts a fresh stretch in one go:
 
@@ -195,7 +224,7 @@ Within a stretch, requests only grow, so nearly all of each one comes from the s
 
 - **Another model can take over at any time,** also one that accepts much less. It has nothing in its cache yet, so sending it the whole conversation would be expensive, even if it fits. If it has to write a summary, it's only told what has happened: what was said, each call, and the start and the end of its output, which get shorter the less room there is. So already its first request fits.
 - **Tokens are only estimated** until a server has counted them. For the same text, Claude Opus 5.6 counts 1.5 times as many as GPT-6. The estimate assumes the most, unless this conversation has already shown how that family of models counts.
-- **A note says what was cleared,** without any alarm, because it's normal upkeep.
+- **A note says what was cleared and why,** without any alarm, because it's normal upkeep.
 - **If the server says that a request is too long,** the next one has half of its size at most, and so on, up to four times in a row.
 - **If the server rejects a request** and the user resumes the turn, the next stretch goes without images and without the original form of the replies, because either could be the reason.
 - **If the model refuses to go on,** the turn ends. The model still gets everything with the next prompt, because the user may want to talk about it. But Claude then refuses everything else, too. So if a model refuses again, Kedge takes out what it had refused before and asks once more.
@@ -342,26 +371,25 @@ This protects against mistakes and bad code. It doesn't contain a malicious agen
 - **The list says who needs something:** who waits for an answer, who has failed, who works and what's new. It's grouped by project or by time, and chats without a project have a group of their own. Rows only change places when a turn starts, so they don't jump while somebody reads.
 - **Now or later.** While the agent works, there are two buttons. With "Send now", it gets the prompt at its next step, and with "After this turn", it finishes first. What waits is above the prompt. There the user can change, move, start and remove it.
 - **What costs more is a choice.** With some models, every token costs more once a conversation is long. For those, the picker for the model also has a normal and a long context, and says what each one costs. The button below the prompt says so as long as it's the long one.
-- **A new session starts with its folder,** and then with the question whether the agent may work there without asking. The session only comes into being with its first prompt.
+- **A new session starts with its folder,** and then with the question whether the agent may work there without asking. The latest folders are the first choice. Whoever enters a path sees what's in each folder on the way. The session only comes into being with its first prompt.
 - **One list has all commands and their keys.** Everything works without a mouse. A key that stops or allows something can't do it by accident: Escape has to come twice, and a question only takes an answer once the user has seen all of it.
 - **A problem is a sentence and says what to do,** mostly with a button for it: no connection, a host that doesn't start, nobody signed in, the download before the first use, a model or a folder that's gone, a full disk.
 - **Notifications** come a second after an agent is done, has failed or asks for something, and only if the window isn't active. They lead to the session and go away when the user comes back.
-- **After a restart, it's as it was:** the window, the session, the place in the conversation and the drafts.
+- **After a restart, it's as it was:** the window, the session, the place in the conversation and the drafts. If a session was deleted elsewhere while the user was writing in it, the text can go to a new one.
 
 **How it works:**
 
 - **The view only draws.** What decides is plain Rust that needs no window, such as which rows the list has or what happens to a prompt. It's tested on every system.
 - **The UI thread never waits.** Each host has a connection on other threads. They read what it says and turn a chat into rows, so the UI thread only gets the result. Even letting go of a long chat happens elsewhere, because that alone could take 50 ms.
-- **A prompt is on the disk before it goes out,** with the ID that it keeps. If the app or the host ends in between, it's sent again, and the host takes it once. If the disk is full, the app says so and sends it all the same.
+- **A prompt is on the disk before it goes out,** with the ID that it keeps. If the app or the host ends in between, it's sent again, and the host takes it once. If the disk is full, the app says so and sends it all the same. Those of one session go out one after the other, so they arrive in the order in which they were written. Until the host has one, the user can still change it or take it back. The whole queue is on the disk, not only the texts.
 - **Each open chat has a pane.** The twelve latest ones stay, so going back takes no time. All others come from the host again, their last ten turns first.
-- **A session belongs to a host,** and the code never assumes that there's only one. So sessions on other devices only need a connection to them.
 - **Extensions** have their place next to the conversation, not around it, see [In the window](#in-the-window).
 - **One look.** Colours, fonts and sizes are only in gpui-kit's theme, which the editor and the transcript use, too.
 - **One app for each folder of Kedge.** Another start only shows the window that's already there.
 - **Starting** takes about 440 ms until the first picture, and 550 ms at p95 with the PC half busy. About 290 ms of that is the graphics driver. NVIDIA's checks the signature of its own 100 MB in every new process, and nothing can be drawn before. After that come GPUI's own device (30 ms), the window (70 ms) and the first picture (20 ms). So the driver starts before everything else. Meanwhile, other threads connect to the host, read the drafts and start the parts of Windows that the window will need. What's left could only be saved by an app that stays in memory after its window was closed.
-- **Little to do costs little.** The cursor stops blinking after a while, as everywhere in Windows, because each blink draws the window anew. An idle app needs 59 MB and 1 % of a core. That's GPUI, which wakes each window at every refresh of the screen.
-- **Speed,** with 300 sessions, one of them with 800 MB, on a PC that was busy for 50 to 99 %. Opening a session takes 22 to 34 ms, 35 to 66 ms at p95. The large one takes 46 to 78 ms, 66 to 166 ms at p95. Switching takes 6 to 8 ms, up to 14 ms at p95. While a reply comes in, a key is in the window after 6 ms, 26 ms at p99. After the host was killed, everything works again within 1.7 s. All of this ends when the window has painted. Windows shows it one or two refreshes later.
-- **Tests use the app like a person,** with keys, a mouse, a real host and a scripted model. The window is on a desktop that Windows never shows, so they don't disturb anybody. `cargo test --release -p kedge-tests --test desktop -- measure` measures how long people wait.
+- **Little to do costs little.** The cursor stops blinking after a while, as everywhere in Windows, because each blink draws the window anew. GPUI 0.3 also wakes the window at every refresh of the screen, whether or not anything has changed. On a real screen, that took 2.6 % of a core all day. So its thread for that sleeps after six quiet seconds, and whatever happens to the window wakes it at once (`view/rest.rs`). The next version of GPUI does that by itself ([gpui#740](https://github.com/zed-industries/gpui/issues/740)), so this can go then. An idle app needs about 50 MB and 0.2 % of a core.
+- **Speed,** with 300 sessions, one of them with 800 MB, on a PC that was busy for 50 to 99 %. Opening a session takes 22 to 34 ms, 35 to 66 ms at p95. The large one takes 46 to 78 ms, 66 to 166 ms at p95. Switching takes 6 to 8 ms, up to 14 ms at p95. While a reply comes in, a key is in the window after 6 ms, 26 ms at p99. After the host was killed, everything works again after 0.7 s, 0.8 s at worst. All of this ends when the window has painted. Windows shows it one or two refreshes later.
+- **Tests use the app like a person,** with keys, a mouse, a real host and a scripted model. The window is on a desktop that Windows never shows, so they don't disturb anybody. `cargo test --release -p kedge-tests --test desktop -- measure` measures how long people wait. On Linux, `wander` instead of `measure` presses any keys and clicks anywhere while hosts and the network come and go. In the end, the window has to work and to show the same as the hosts.
 
 The typing test showed what GPUI needs on Windows to stay fast:
 
@@ -369,12 +397,28 @@ The typing test showed what GPUI needs on Windows to stay fast:
 - Run the UI process above normal priority.
 - Update the transcript about once per screen refresh, split long replies into several rows and reuse rows that didn't change.
 
+### Sessions on other devices
+
+The window shows the sessions of all devices that are paired with this one, in the same list. If `kedge` changes something about them, the app notices that within a second.
+
+- **Never on the wrong computer.** The name of the device is at each of its rows and projects in the list. It's the first thing above the conversation, and it's in the prompt, in every question and on the button that allows something. What's on this computer has no name. In the code, whoever asks for a host never gets another one instead. Paths on another device are of a type of their own, so nothing here can open them by mistake.
+- **Nothing here waits for another device.** Each has a connection of its own, on other threads. So the start, the list, typing and the sessions here are as fast as without any. That was measured with a second device that also had 300 sessions, once with nothing getting through to it, and once with a very slow network. While the app looks for a device that's gone, it needs 0.5 % of a core.
+- **A device that isn't there keeps its sessions in the list,** also after a restart of the app. They're grey, and they don't count among those that need the user. They can't be renamed, archived or deleted then, because that would happen hours later, when nobody expects it any more.
+- **A prompt waits for its device** above the editor, like one that waits for the agent, and with the same buttons and keys. It's still there after a restart, runs once when the device is back, and doesn't run at all if the user has taken it back. For that, the client sends nothing as long as the user knows that there's no connection.
+- **A new session says on which device it is.** Ctrl+N always starts with this computer, so the same keys never mean another one. Ctrl+Shift+N goes to the next device, and the plus next to a project stays on the device of that project. What the user has already written goes along. The host there looks for folders, so choosing one is the same everywhere. If the device isn't there, the first prompt waits like any other. For that, the app remembers which folders the user trusts there, but that host still has the last word when the session begins.
+- **A file from this computer goes along.** If the user drops one on a prompt for another device, the app copies it there before it sends the prompt, and the agent gets its new path. If it's a folder, or if the file is gone, the user hears that at once, and not when the device is back.
+- **Pairing starts on either side.** On the page "Other devices", the user enters the address and the code that another device shows, for example a server without a screen on which they've run `kedge pair`. Or the page shows both, so that another device gets in here. Kedge doesn't listen to the network before that, because Windows then asks the user about it. The code isn't good any more once the page is closed.
+- **The page says who gets in,** here and on each other device where the user has full control. So a lost device can be locked out everywhere from one place. Nobody can lock out the computer that they're using by mistake.
+- **A device that the user forgets gets nothing any more.** Prompts that still wait for it go back into their drafts. Otherwise, they would go out if the two are paired again a month later.
+- **Where the user may only watch,** there's no prompt, and nothing else that could change something. What they've seen isn't new any more, but only here.
+- **What only exists there** can't be opened here. That goes for files and also for addresses such as `localhost`, which would lead to this computer. The window says so instead.
+
 ### Prompt editor
 
 `kedge-editor` is a component of its own. The description of the crate says how the app uses it.
 
 - **Markdown gets its looks while the user types, and stays Markdown.** The markup remains visible but quiet, so nothing jumps, and what's shown is what's sent. Characters that no editor shows are taken out of pasted text.
-- **Files, sessions, images and long pasted texts are chips.** The model gets them where the user has put them, and images in a size and format that every model can read.
+- **Files, sessions, images and long pasted texts are chips.** The model gets them where the user has put them, and images in a size and format that every model can read. If the agent is on another device, the files from this one are marked, so that the app can bring them there first. A prompt can also move to another device before it's sent. What only the old device knows, such as the path of a file there, then becomes text.
 - **Nothing that was typed gets lost.** A sent prompt stays in the saved draft until the host has it. After a crash it's sent again with the same ID, which the host accepts only once. If it can't be sent, it goes back into the editor.
 - **Only what the user has seen is sent.** If something has joined the text by itself, such as a prompt that couldn't be sent, Enter asks first. If the agent gets a waiting prompt while the user is still changing it, the text stays apart from the draft and becomes a new prompt.
 - **The user never waits.** Lists, pasted content and images arrive in their place when they're ready, and typing goes on meanwhile. A prompt leaves when everything that belongs to it is there.
@@ -405,8 +449,9 @@ Highlighting is our own, too. It goes line by line and needs only a few bytes fr
 
 ### Previews on Linux and macOS
 
-The transcript and the prompt editor are the same there as on Windows, with the usual keys of macOS. CI builds them and runs their tests. The window around them is still missing there, so nobody works with them yet.
+The desktop app is the same there as on Windows, with the usual keys of macOS. CI builds it, opens its window and uses it like a person, on Linux on a virtual screen. But nobody has worked with it there yet.
 
+- **What's missing in the window.** If the app can't start, it only says so in its log and in the terminal. A link to a file always shows it in its folder, because Kedge doesn't look for Visual Studio Code there.
 - **What's missing in the editor.** GPUI's clipboard has no formatted text there. If another program is slow to say what was copied from it, the window waits. GPUI doesn't say which keys are held either. So if Enter has just opened a session, the editor may ignore the next one, because it could be the same.
 - **Licences.** GPUI brings two crates under MPL-2.0, and the owner has agreed to both. `option-ext` becomes a part of the program, and `cbindgen` only runs while GPUI is built for macOS. MPL-2.0 is about their own files only.
 - **A known vulnerability** on Linux, [RUSTSEC-2026-0724](https://rustsec.org/advisories/RUSTSEC-2026-0724.html): another program of the same user can cut Kedge off from D-Bus. Then file dialogs, opening links and screen readers stop working until Kedge starts again. GPUI needs `zbus` 5, and only version 6.9 has the fix. The exception in `deny.toml` has to go with the first GPUI that uses that.
@@ -475,23 +520,23 @@ The user works with the sessions on another device as if they were here: in the 
 
 **When the network fails:**
 
-- **Whatever the user has asked for waits** on their device until the host has answered, and the host does it once. That goes for prompts, answers to questions and everything else. If a request comes again, it gets the answer that it would have got the first time. A host that was restarted only knows that for prompts, approvals and files, because they have IDs of their own. The rest says how something should be, so doing it again rarely matters. If it's about more rights, or about something in an extension, the client doesn't ask the new host, and says that nobody knows whether it was done.
+- **Whatever the user has asked for waits** on their device until the host has answered, and the host does it once. Until there's a connection, they can take it back: a client that gives up a request never sends it. That goes for prompts, answers to questions and everything else. If a request comes again, it gets the answer that it would have got the first time. A host that was restarted only knows that for prompts, approvals and files, because they have IDs of their own. The rest says how something should be, so doing it again rarely matters. If it's about more rights, or about something in an extension, the client doesn't ask the new host, and says that nobody knows whether it was done.
 - **Silence is noticed.** With each request, and after two seconds without a word, the client asks for a sign of life. If there's none after a second, or if the computer has slept, it looks for another connection, but it keeps the old one until the new one works.
 - **Slow isn't dead.** A line that always answers late gets more time, and an outage doesn't count for that. A long message holds up everything behind it, so whoever gets one says now and then that it's still coming. Each byte is a sign of life.
 - **A slow device holds nobody up.** It has a queue of its own, like every client.
 
-**How long it takes,** measured with real packets between two network namespaces of Linux and with debug builds, on a PC that other programs kept 100% busy. See `kedge-tests/tests/all/network.rs`. 20 times each:
+**How long it takes,** measured with real packets between two network namespaces of Linux and with debug builds, on a PC that other programs kept 100% busy. See `kedge-tests/tests/all/network.rs`. 40 times each, and 100 times if packets get lost:
 
 | | Median | 95% | Longest |
 |---|---|---|---|
-| The server's cable was out for 1 to 10 s: from then on until the controls work | 0.25 s | 0.83 s | 0.99 s |
-| The same with the laptop's Wi-Fi | 0.15 s | 0.33 s | 0.45 s |
-| The host was killed: from the start of the next one until the controls work | 0.34 s | 0.99 s | 1.01 s |
+| The server's cable was out for 1 to 10 s: from then on until the controls work | 0.20 s | 0.83 s | 0.99 s |
+| The same with the laptop's Wi-Fi | 0.11 s | 0.28 s | 0.45 s |
+| The host was killed: from the start of the next one until the controls work | 0.47 s | 0.99 s | 1.14 s |
 | The laptop suddenly has another address | 1.02 s | 1.03 s | 1.07 s |
-| A prompt and its answer if 5% of all packets get lost | 0.32 s | 0.53 s | 0.78 s |
-| The same with 15%, and some of the others damaged | 0.82 s | 2.21 s | 2.88 s |
+| A prompt and its answer if 5% of all packets get lost | 0.36 s | 0.84 s | 1.44 s |
+| The same with 15%, and some of the others damaged. One connection of these had to be replaced | 0.79 s | 1.95 s | 4.62 s |
 
-If the laptop sleeps for 5 to 100 seconds, the first request after that takes 0.02 to 0.22 s, even if the network has forgotten the connection. Here, sleeping means that its process is stopped. While a long chat needs two minutes for a line with 64 kbit/s, a client on the server itself gets its answers after 2 ms, 2.5 ms at p95.
+If the laptop sleeps for 5 to 100 seconds, the first request after that takes 0.01 to 0.22 s, even if the network has forgotten the connection. Here, sleeping means that its process is stopped. While a long chat needs two minutes for a line with 64 kbit/s, a client on the server itself gets its answers after 2 ms, 2.5 ms at p95.
 
 Without a network in between, on a Windows PC and with release builds, connecting takes 15 ms, 23 ms at p95. A prompt is on its way to the model after 3 ms, 7 ms at p95. When a host starts again, it takes 0.55 s until its first answer is there, 0.83 s at p95. See `kedge-tests/tests/all/speed.rs`.
 

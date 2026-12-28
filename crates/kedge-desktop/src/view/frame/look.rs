@@ -3,9 +3,11 @@
 use std::time::Instant;
 
 use gpui_kit::{
-    AnyElement, App, Context, CursorStyle, Div, FontWeight, InteractiveElement as _, IntoElement,
-    MouseButton, MouseMoveEvent, ParentElement as _, Pixels, Render, SharedString, StyleRefinement,
-    Styled as _, Window, WindowControlArea,
+    Action as _, AnyElement, App, Context, CursorStyle, Decorations, Div, FontWeight,
+    InteractiveElement as _, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, ParentElement as _, Pixels, Render, SharedString,
+    StatefulInteractiveElement as _, StyleRefinement, Styled as _, Window, WindowControlArea,
+    base::TestSupportExt as _,
     component::{
         ActiveTheme as _, Sizable as _,
         button::{Button, ButtonVariants as _},
@@ -19,10 +21,12 @@ use kedge_link::extension::SignIn;
 
 use super::{Drag, Frame};
 use crate::{
+    key::HostId,
     sessions::{By, State},
     view::{
-        commands::{self, tip},
+        commands::{self, Quit, tip},
         icon::Icon,
+        list,
         look::Look as _,
         notice::Notice,
         rest,
@@ -31,6 +35,10 @@ use crate::{
 
 /// Where the user can take the window. It's as high as in other programs of Windows 11.
 const STRIP: Pixels = px(40.0);
+
+/// macOS draws its own buttons there, at the left end.
+const LIGHTS: Pixels = px(72.0);
+
 const CAPTION_BUTTON: Pixels = px(46.0);
 
 impl Frame {
@@ -52,6 +60,7 @@ impl Frame {
         let toggle = self.list_button(cx).into_any_element();
         let menu = self.list_menu(cx).into_any_element();
         let foot = self.foot(cx);
+        let head = self.handle_of_window(cx);
         let theme = cx.theme();
         let whole = StyleRefinement::default().size_full();
         div()
@@ -64,14 +73,13 @@ impl Frame {
             .border_r_1()
             .border_color(theme.sidebar_border)
             .child(
-                div()
-                    .h(STRIP)
+                head.h(STRIP)
                     .flex_none()
                     .px(cx.space(0.8))
+                    .when(cfg!(target_os = "macos"), |head| head.pl(LIGHTS))
                     .flex()
                     .items_center()
                     .gap(cx.space(0.4))
-                    .window_control_area(WindowControlArea::Drag)
                     .child(Icon::Anchor.show(cx.space(1.3), theme.primary))
                     .child(div().font_weight(FontWeight::SEMIBOLD).child("Kedge"))
                     .child(div().flex_1())
@@ -86,6 +94,32 @@ impl Frame {
             )
             .children(self.importing(cx))
             .child(foot)
+    }
+
+    /// With this, the user can move the window and make it as large as the screen. On Windows and
+    /// macOS, the system does the work.
+    fn handle_of_window(&self, cx: &mut Context<Self>) -> Div {
+        let handle = div().window_control_area(WindowControlArea::Drag);
+        if !cfg!(target_os = "linux") {
+            return handle;
+        }
+        let take = cx.listener(|this, event: &MouseDownEvent, window, _| {
+            this.is_taken = event.click_count == 1;
+            if event.click_count == 2 {
+                window.zoom_window();
+            }
+        });
+        let let_go = cx.listener(|this, _: &MouseUpEvent, _, _| this.is_taken = false);
+        let go = cx.listener(|this, event: &MouseMoveEvent, window, _| {
+            let is_held = event.pressed_button == Some(MouseButton::Left);
+            if std::mem::take(&mut this.is_taken) && is_held {
+                window.start_window_move();
+            }
+        });
+        handle
+            .on_mouse_down(MouseButton::Left, take)
+            .on_mouse_up(MouseButton::Left, let_go)
+            .on_mouse_move(go)
     }
 
     /// Sessions of other programs come in the background, so nobody has to wait for them.
@@ -147,7 +181,7 @@ impl Frame {
     /// Without the list, something else has to say that another session needs the user.
     fn urgent_button(&self, cx: &mut Context<Self>) -> Option<Button> {
         let current = self.pane().map(|pane| &pane.read(cx).key);
-        let entries = self.hosts.read(cx).entries();
+        let entries = self.hosts.read(cx).current_entries();
         let others = entries.filter(|entry| Some(&entry.key) != current && !entry.is_archived);
         let (mut asking, mut news) = (0, 0);
         for entry in others {
@@ -249,32 +283,38 @@ impl Frame {
         });
         let chats = self.chats_button(cx);
         let panels = self.panels_button(window, cx);
-        let menu = self.pane().filter(|pane| !pane.read(cx).is_new()).map(|_| {
+        let known = self.pane().filter(|pane| !pane.read(cx).is_new());
+        let menu = known.map(|pane| {
+            let host = pane.read(cx).host(cx);
+            let (is_here, can_change) = (host.id.is_here(), host.can_change());
             let menu = Button::new("session-menu")
                 .ghost()
                 .small()
                 .tab_stop(false)
                 .icon(Icon::More.in_button())
                 .tooltip("What you can do with this session")
-                .dropdown_menu(session_menu);
+                .dropdown_menu(move |menu, _, _| session_menu(menu, is_here, can_change));
             div().occlude().child(menu)
         });
-        div()
+        let device = self.device(cx);
+        let has_lights = cfg!(target_os = "macos") && !self.state.list.is_open;
+        self.handle_of_window(cx)
             .h(STRIP)
             .flex_none()
             .w_full()
             .flex()
             .items_center()
-            .window_control_area(WindowControlArea::Drag)
             .child(
                 div()
                     .flex_1()
                     .min_w_0()
                     .px(cx.space(1.1))
+                    .when(has_lights, |strip| strip.pl(LIGHTS))
                     .flex()
                     .items_center()
                     .gap(cx.space(0.5))
                     .children(toggle)
+                    .children(device)
                     .children(title)
                     .children(input)
                     .children(menu)
@@ -282,7 +322,26 @@ impl Frame {
                     .child(div().flex_1())
                     .children(panels),
             )
-            .child(caption_buttons(window, cx))
+            .when(has_own_buttons(window), |strip| {
+                strip.child(caption_buttons(window, cx))
+            })
+    }
+
+    /// Another device that the session on the screen is on. It's the first thing above the
+    /// conversation, so that nobody takes it for one on this computer.
+    fn device(&self, cx: &App) -> Option<impl IntoElement + use<>> {
+        let name = self.pane()?.read(cx).host(cx).place()?;
+        let color = cx.theme().primary;
+        let device = list::place(name, cx)
+            .max_w(cx.space(14.0))
+            .h(cx.space(1.7))
+            .px(cx.space(0.6))
+            .rounded(cx.theme().radius)
+            .bg(color.opacity(0.14))
+            .text_size(cx.small())
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(cx.theme().foreground);
+        Some(device.id("device").test_support())
     }
 
     /// The way to what sub-agents did, and back from there.
@@ -362,24 +421,40 @@ impl Frame {
                     .primary()
                     .label("New session")
                     .tooltip(tip("New session", &commands::NewSession))
-                    .on_click(cx.listener(|this, _, window, cx| this.start(None, window, cx))),
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.start(&HostId::here(), None, window, cx);
+                    })),
             )
             .into_any_element()
     }
 }
 
-fn session_menu(menu: PopupMenu, _: &mut Window, _: &mut Context<PopupMenu>) -> PopupMenu {
-    menu.menu("Rename", Box::new(commands::Rename))
+fn session_menu(menu: PopupMenu, is_here: bool, can_change: bool) -> PopupMenu {
+    let copy = |menu: PopupMenu| menu.menu("Copy the ID", Box::new(commands::CopyId));
+    if !can_change {
+        return copy(menu);
+    }
+    let menu = menu
+        .menu("Rename", Box::new(commands::Rename))
         .menu("Mark as new", Box::new(commands::MarkUnread))
         .menu("Archive", Box::new(commands::Archive))
-        .separator()
-        .menu("Open the folder", Box::new(commands::OpenFolder))
-        .menu("Copy the ID", Box::new(commands::CopyId))
+        .separator();
+    let menu = match is_here {
+        true => menu.menu("Open the folder", Box::new(commands::OpenFolder)),
+        false => menu,
+    };
+    copy(menu)
         .separator()
         .menu("Delete…", Box::new(commands::Delete))
 }
 
-/// As Windows draws them. It also does what they stand for.
+/// On macOS, the system draws them. On Linux, some window managers do, whatever the app asks for.
+fn has_own_buttons(window: &Window) -> bool {
+    let is_own_frame = matches!(window.window_decorations(), Decorations::Client { .. });
+    cfg!(windows) || is_own_frame
+}
+
+/// As Windows draws them. It also does what they stand for, but Linux doesn't.
 fn caption_buttons(window: &Window, cx: &App) -> Div {
     let theme = cx.theme();
     let color = match window.is_window_active() {
@@ -398,6 +473,13 @@ fn caption_buttons(window: &Window, cx: &App) -> Div {
             .justify_center()
             .occlude()
             .window_control_area(area)
+            .when(cfg!(target_os = "linux"), |button| {
+                button.on_click(move |_, window, cx| match area {
+                    WindowControlArea::Min => window.minimize_window(),
+                    WindowControlArea::Close => window.dispatch_action(Quit.boxed_clone(), cx),
+                    _ => window.zoom_window(),
+                })
+            })
             .hover(|button| match is_close {
                 true => button.bg(gpui_kit::rgb(0x00c4_2b1c)),
                 false => button.bg(theme.list_hover),
@@ -440,13 +522,18 @@ impl Render for Frame {
         // This is asked for every picture, also if only a small part of it is new.
         rest::wake();
         self.tell_title(window, cx);
-        let host = self.hosts.read(cx).here();
-        let notices = [
-            self.not_saved.clone().map(Notice::NotSaved),
-            Notice::of(host, Instant::now()),
-            self.safe_notice(cx),
-        ];
-        let notices = notices.map(|notice| notice.map(|notice| notice.show(host, cx)));
+        let (here, now) = (self.hosts.read(cx).here(), Instant::now());
+        let not_saved = self.not_saved.clone().map(Notice::NotSaved);
+        let own = [not_saved, self.safe_notice(cx)].into_iter().flatten();
+        let own = own.map(|notice| notice.show(here, cx).into_any_element());
+        let shown = self.pane().map(|pane| pane.read(cx).host(cx));
+        let shown = shown.filter(|host| !host.id.is_here());
+        let hosts = [here].into_iter().chain(shown);
+        let notices = hosts.filter_map(|host| {
+            let notice = Notice::of(host, now)?;
+            Some(notice.show(host, cx).into_any_element())
+        });
+        let notices: Vec<AnyElement> = own.chain(notices).collect();
         let side = self.state.list.is_open.then(|| self.side(cx));
         let handle = self.state.list.is_open.then(|| self.handle(cx));
         let strip = self.strip(window, cx);
@@ -485,7 +572,7 @@ impl Render for Frame {
                     .flex()
                     .flex_col()
                     .child(strip)
-                    .children(notices.into_iter().flatten())
+                    .children(notices)
                     .child(div().flex_1().min_h_0().child(body)),
             )
             .children(handle)

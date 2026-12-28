@@ -4,7 +4,11 @@ use std::{collections::VecDeque, ops::Range};
 
 use kedge_core::id::PromptId;
 
-use crate::{content::Selection, document::Mark, fragment::Fragment};
+use crate::{
+    content::Selection,
+    document::Mark,
+    fragment::{Chip, Fragment},
+};
 
 /// More than anyone goes back. Older steps are forgotten, so that a day of work with large texts
 /// doesn't fill the memory.
@@ -119,6 +123,19 @@ impl History {
                 for (_, place) in marks {
                     *place = place.start + by..place.end + by;
                 }
+            }
+        }
+    }
+
+    /// Changes the chips in everything that undo and redo can bring back.
+    pub fn change_chips(&mut self, change: impl Fn(&Chip) -> Chip) {
+        for step in &mut self.steps {
+            for Change {
+                removed, inserted, ..
+            } in &mut step.changes
+            {
+                removed.change_chips(&change);
+                inserted.change_chips(&change);
             }
         }
     }

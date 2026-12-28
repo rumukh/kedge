@@ -33,7 +33,10 @@ use kedge_link::{
 };
 use kedge_tests::script::{Step, call, prompt, say};
 use serde_json::{Value, json};
-use tokio::{task::JoinSet, time::sleep};
+use tokio::{
+    task::JoinSet,
+    time::{sleep, timeout},
+};
 
 use crate::{
     cli::{Done, end, start},
@@ -180,11 +183,15 @@ async fn every_command_works_for_another_device() {
         unclear.err.contains("Which folder on server?"),
         "{unclear:?}"
     );
-    let missing = kedge(&["new", "--folder", "~/nowhere"]);
-    assert!(
-        missing.err.contains("no folder ~/nowhere on server"),
-        "{missing:?}"
-    );
+    // Many shells replace `~` by the home folder of this device.
+    let replaced = std::env::home_dir().unwrap().join("nowhere");
+    for folder in ["~/nowhere", replaced.to_str().unwrap()] {
+        let missing = kedge(&["new", "--folder", folder]);
+        assert!(
+            missing.err.contains("no folder ~/nowhere on server"),
+            "{missing:?}"
+        );
+    }
     let nothing = kedge(&[]);
     assert!(nothing.err.contains("no sessions on server"), "{nothing:?}");
     let session = fine(&["new", "--folder", "~/project"]).trim().to_owned();
@@ -220,7 +227,11 @@ async fn every_command_works_for_another_device() {
         std::fs::read_to_string(project.join("a.txt")).unwrap(),
         "new"
     );
-    assert_eq!(kedge(&["prompt", &session, &write]).code, 3);
+    let more = json!({ "path": "a.txt", "content": "Another line.\n".repeat(100) });
+    let asked = kedge(&["prompt", &session, &prompt("More", &[call("write", more)])]);
+    assert_eq!(asked.code, 3);
+    let hint = "`kedge --on server question` shows the rest.";
+    assert!(asked.err.contains(hint), "{asked:?}");
     fine(&["deny", &session, "not", "again"]);
     fine(&["wait", &session]);
     let show = fine(&["show", &session, "--all"]);
@@ -230,6 +241,13 @@ async fn every_command_works_for_another_device() {
     assert_eq!(trust, format!("Trusted: {}\n", folder.display()));
     fine(&["prompt", &session, &write]);
     fine(&["untrust", "project"]);
+    assert_eq!(json(&["status"])["host"]["trustedFolders"], json!([]));
+    // A folder that's gone could come back with something else in it.
+    let gone = project.parent().unwrap().join("gone");
+    std::fs::create_dir(&gone).unwrap();
+    fine(&["trust", "~/gone"]);
+    std::fs::remove_dir(&gone).unwrap();
+    fine(&["untrust", replaced.with_file_name("gone").to_str().unwrap()]);
     assert_eq!(json(&["status"])["host"]["trustedFolders"], json!([]));
 
     // An agent that works for long, and prompts that wait for it.
@@ -829,6 +847,37 @@ async fn a_prompt_on_a_terrible_line_arrives_once() {
     let chat = other.chat(&talk);
     assert!((1..=20).contains(&chat.turns.len()));
     assert!(chat.turns_next_cursor.is_some());
+}
+
+/// The user takes back a prompt while the other device isn't there.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_nobody_waits_for_isnt_sent() {
+    let pair = Pair::new().await;
+    let mut client = pair.client().await;
+    let talk = client.new_session(&pair.server).await;
+    let moment = Duration::from_millis(200);
+
+    // Nobody knows yet that this connection is dead, so it's sent, but doesn't arrive.
+    pair.line.forget();
+    let never = client.prompt(&talk, "never-1", "Never mind");
+    assert!(timeout(moment, never).await.is_err());
+    client.ask(&talk, "One").await;
+
+    // This one waits for the connection.
+    pair.line.set(Weather::Gone);
+    let is_away = |client: &Follower| {
+        let last = client.events.last();
+        matches!(last, Some(Event::Lost { .. } | Event::NoHost(_))).then_some(())
+    };
+    client.until("no connection", is_away).await;
+    let never = client.prompt(&talk, "never-2", "Never mind that either");
+    assert!(timeout(moment, never).await.is_err());
+    pair.line.set(Weather::Fine);
+    client.ask(&talk, "Two").await;
+
+    let turns = client.chat(&talk).turns.iter();
+    let asked: Vec<&str> = turns.map(|turn| &*turn.message.text).collect();
+    assert_eq!(asked, ["One", "Two"]);
 }
 
 #[tokio::test(flavor = "multi_thread")]

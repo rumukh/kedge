@@ -63,6 +63,8 @@ pub struct Area {
     /// The name of the session on the screen: what comes after `ahp-session:/`. A new one has none
     /// yet.
     session: Option<String>,
+    /// It's on another device, where other extensions are.
+    is_elsewhere: bool,
     is_visible: bool,
     tabs: Tabs,
     /// The one that the user has looked at last comes first.
@@ -85,6 +87,7 @@ impl Area {
         Self {
             extensions,
             session: None,
+            is_elsewhere: false,
             is_visible: false,
             tabs: Tabs::default(),
             kept: Vec::new(),
@@ -168,9 +171,15 @@ impl Area {
     // --- What's visible
 
     /// Another session is on the screen now.
-    pub fn set_session(&mut self, session: Option<&str>, cx: &mut Context<Self>) {
-        if self.session.as_deref() != session {
+    pub fn set_session(
+        &mut self,
+        session: Option<&str>,
+        is_elsewhere: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if (self.session.as_deref(), self.is_elsewhere) != (session, is_elsewhere) {
             self.session = session.map(str::to_owned);
+            self.is_elsewhere = is_elsewhere;
             self.follow_current(cx);
             cx.notify();
         }
@@ -535,8 +544,12 @@ impl Area {
 
     /// What's there without a panel.
     fn nothing(&self, current: Option<&PanelName>, cx: &mut Context<Self>) -> Div {
-        let others = self.others(cx);
+        let mut others = self.others(cx);
         let text = match (current, others.is_empty()) {
+            _ if self.is_elsewhere => {
+                others.clear();
+                "So far, panels only work in sessions on this computer."
+            }
             (Some(_), _) => "This shows something once the session has started.",
             (None, false) => "Panels that you can open here:",
             (None, true) => {
@@ -573,7 +586,7 @@ impl Render for Area {
         let head = self.head(current.as_ref(), cx);
         let panel = self.panel(cx);
         let nothing = panel.is_none().then(|| self.nothing(current.as_ref(), cx));
-        let extension = current.and_then(|name| {
+        let extension = current.filter(|_| panel.is_some()).and_then(|name| {
             let extensions = self.extensions.read(cx);
             Some(Self::foot(extensions.get(&name.extension)?, cx))
         });

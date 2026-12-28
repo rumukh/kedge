@@ -5,9 +5,8 @@
 
 use std::{
     collections::HashMap,
-    path::{Path, PathBuf},
     thread,
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use ahp::reducers::{apply_action_to_chat, apply_action_to_session};
@@ -20,23 +19,85 @@ use ahp_types::{
         SessionModelInfo, SessionState, ToolCallState,
     },
 };
-use kedge_link::extension::{self, CONTEXT_TIER, HostState, SessionExtra, THINKING_LEVEL};
+use jiff::Timestamp;
+use kedge_link::{
+    client::NOT_WELCOME,
+    devices::{DEVICES, DevicesState, Rights},
+    extension::{self, CONTEXT_TIER, HostState, SessionExtra, THINKING_LEVEL, Welcome},
+    remote::known,
+};
 use kedge_transcript::document::Document;
 
 use crate::{
+    folder::{Folder, Paths},
     key::{HostId, SessionKey},
     link::{Connection, Link, Update},
     sessions::{Moment, Sessions},
 };
 
+/// A host that was restarted is back within this time, and so is a connection that breaks. Nobody
+/// has to know.
+pub const PATIENCE: Duration = Duration::from_secs(2);
+
+/// So much can happen while a connection is broken. More notifications at once would only annoy.
+const MOST_MOMENTS: usize = 3;
+
+/// Another device with a host.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Device {
+    /// What the user calls it.
+    pub name: String,
+    /// What the user may do there from here.
+    pub rights: Rights,
+    /// When it was there for the last time.
+    pub seen: Option<Timestamp>,
+    /// If the user has forgotten it, there can still be drafts for its sessions.
+    pub is_paired: bool,
+    /// Where it was the last time.
+    pub address: Option<String>,
+}
+
+impl Device {
+    /// One that isn't in the list, so nobody knows what it's called.
+    pub fn unknown() -> Self {
+        Self {
+            name: "another device".into(),
+            rights: Rights::ViewOnly,
+            seen: None,
+            is_paired: false,
+            address: None,
+        }
+    }
+}
+
+impl From<&known::Device> for Device {
+    fn from(device: &known::Device) -> Self {
+        let seen = device.last_seen;
+        Self {
+            name: device.name.clone(),
+            rights: device.rights,
+            seen: seen.and_then(|seen| seen.try_into().ok()),
+            is_paired: true,
+            address: device.addresses.first().map(ToString::to_string),
+        }
+    }
+}
+
 pub struct Host {
     pub id: HostId,
     pub link: Link,
+    /// `None` for the host on this computer.
+    pub device: Option<Device>,
+    pub paths: Paths,
     pub connection: Connection,
     /// Since when it's like that.
     pub since: Instant,
     pub about: Option<HostState>,
+    /// The folders that the user trusted there the last time, as long as nothing newer is known.
+    trusted: Vec<String>,
     pub models: Vec<SessionModelInfo>,
+    /// The devices that get in there, as long as somebody wants to know that.
+    pub guests: Option<DevicesState>,
     pub sessions: Sessions,
     /// The states of sessions that somebody looks at.
     open: HashMap<Uri, SessionState>,
@@ -51,9 +112,13 @@ pub struct Host {
 #[derive(Clone, Debug, PartialEq)]
 pub enum News {
     Connection,
+    /// What the user calls the device, or what they may do there.
+    Device,
     /// Who's signed in, which folders are trusted, and the like.
     About,
     Models,
+    /// Which devices get in there.
+    Guests,
     /// Something in the list of sessions.
     List,
     /// A session has come to a point that the user may want to know about.
@@ -74,10 +139,14 @@ impl Host {
             sessions: Sessions::new(id.clone()),
             id,
             link,
+            device: None,
+            paths: Paths::here(),
             connection: Connection::Starting,
             since: Instant::now(),
             about: None,
+            trusted: Vec::new(),
             models: Vec::new(),
+            guests: None,
             open: HashMap::new(),
             chats: HashMap::new(),
             documents: HashMap::new(),
@@ -85,14 +154,134 @@ impl Host {
         }
     }
 
+    /// One on another device.
+    pub fn there(id: HostId, link: Link, device: Device) -> Self {
+        let mut host = Self::new(id, link);
+        host.set_device(device);
+        host
+    }
+
+    /// Whether anything is different.
+    pub fn set_device(&mut self, mut device: Device) -> bool {
+        if let Some(known) = &self.device {
+            // The list of devices only says what was true the last time.
+            device.seen = device.seen.max(known.seen);
+            if self.is_connected() {
+                device.rights = known.rights;
+            }
+        }
+        self.sessions.set_place(&device.name);
+        let device = Some(device);
+        let is_new = self.device != device;
+        self.device = device;
+        is_new
+    }
+
+    /// What the user calls the device. `None` for this computer.
+    ///
+    /// Whatever can be done with a host has to say this, so that nobody does it on the wrong one.
+    pub fn place(&self) -> Option<&str> {
+        self.device.as_ref().map(|device| device.name.as_str())
+    }
+
+    /// The same for a sentence: ` on server`, or nothing for this computer.
+    pub fn on(&self) -> String {
+        let place = self.place().map(|place| format!(" on {place}"));
+        place.unwrap_or_default()
+    }
+
+    /// Whether the user may do more there than to watch.
+    pub fn can_change(&self) -> bool {
+        let device = self.device.as_ref();
+        device.is_none_or(|device| device.is_paired && device.rights == Rights::Full)
+    }
+
+    /// What the user has to know if they can't write anything there.
+    pub fn only_watched(&self) -> Option<String> {
+        let device = self.device.as_ref().filter(|_| !self.can_change())?;
+        Some(match device.is_paired {
+            true => format!(
+                "From here, you can only watch the sessions on {}.",
+                device.name
+            ),
+            false => "This session is on a device that isn't paired with this one any more.".into(),
+        })
+    }
+
+    /// Whether the other device doesn't let this one in. Then only pairing the two again helps.
+    pub fn is_locked_out(&self) -> bool {
+        matches!(&self.connection, Connection::NoHost(why) if why == NOT_WELCOME)
+    }
+
+    /// Why nothing can be changed there at the moment. It would only happen when the device is back,
+    /// and nobody would expect it then.
+    pub fn refusal(&self, now: Instant) -> Option<String> {
+        let place = self.place()?;
+        match self.is_there(now) {
+            true => self.only_watched(),
+            false if self.is_locked_out() => Some(format!("{place} doesn't let you in.")),
+            false => Some(format!("{place} isn't there at the moment.")),
+        }
+    }
+
+    /// Whether what's known about its sessions is true at the moment. The host on this computer is
+    /// back before anybody would notice, or [`connection`](Self::connection) says what's wrong.
+    pub fn is_there(&self, now: Instant) -> bool {
+        let is_short = now.saturating_duration_since(self.since) < PATIENCE;
+        self.device.is_none()
+            || match self.connection {
+                Connection::Connected { .. } => true,
+                Connection::Starting | Connection::Lost { .. } => is_short,
+                Connection::NoHost(_) => false,
+            }
+    }
+
+    fn welcome(&mut self, welcome: &Welcome) -> Vec<News> {
+        let Some(device) = &mut self.device else {
+            return Vec::new();
+        };
+        let is_new = device.rights != welcome.rights;
+        device.rights = welcome.rights;
+        device.seen = Some(Timestamp::now());
+        if let Some(paths) = Paths::of(welcome) {
+            self.set_paths(paths);
+        }
+        is_new.then_some(News::Device).into_iter().collect()
+    }
+
+    fn set_paths(&mut self, paths: Paths) {
+        self.sessions.set_paths(&paths);
+        self.paths = paths;
+    }
+
     pub fn take(&mut self, update: Update) -> Vec<News> {
         match update {
+            Update::Remembered {
+                paths,
+                sessions,
+                trusted,
+            } => {
+                if let Some(paths) = paths {
+                    self.set_paths(paths);
+                }
+                self.trusted = trusted;
+                self.sessions.remember(sessions);
+                vec![News::List]
+            }
+            Update::Welcome(welcome) => self.welcome(&welcome),
             Update::Connection(connection) => {
                 if self.connection == connection {
                     return Vec::new();
                 }
+                if let (Connection::Lost { since }, Some(device)) = (&connection, &mut self.device)
+                {
+                    device.seen = Some(*since);
+                }
+                // It has been away since then, whatever comes after it.
+                if self.is_connected() || matches!(connection, Connection::Connected { .. }) {
+                    self.since = Instant::now();
+                }
                 self.connection = connection;
-                self.since = Instant::now();
                 vec![News::Connection]
             }
             Update::Models(models) => {
@@ -103,9 +292,25 @@ impl Host {
                 self.about = Some(*about);
                 vec![News::About]
             }
+            Update::Guests(guests) => {
+                self.guests = Some(*guests);
+                vec![News::Guests]
+            }
             Update::Sessions(summaries) => {
-                self.sessions.replace(summaries);
-                vec![News::List]
+                let seen = self.only_seen_here();
+                let mut moments = self.sessions.replace(summaries);
+                for (session, changed) in seen {
+                    let entry = self.sessions.get(&session);
+                    if entry.is_some_and(|entry| entry.changed == changed) {
+                        self.sessions.mark_read(&session);
+                    }
+                }
+                moments.sort_by_key(|(_, moment)| *moment);
+                moments.truncate(MOST_MOMENTS);
+                let moments = moments
+                    .into_iter()
+                    .map(|(session, moment)| News::Moment(session, moment));
+                [News::List].into_iter().chain(moments).collect()
             }
             Update::SessionAdded(summary) => {
                 self.sessions.add(*summary);
@@ -150,6 +355,15 @@ impl Host {
         }
     }
 
+    /// Whoever only watches can't tell the host what they've seen. So it would all be new again after
+    /// each break of the connection.
+    fn only_seen_here(&self) -> Vec<(Uri, Timestamp)> {
+        let sessions = self.sessions.iter().filter(|_| !self.can_change());
+        let seen = sessions.filter(|entry| entry.is_read);
+        seen.map(|entry| (entry.key.session.clone(), entry.changed))
+            .collect()
+    }
+
     /// The user has seen this session.
     pub fn mark_read(&mut self, session: &str) -> Vec<News> {
         let moment = self.sessions.mark_read(session);
@@ -175,6 +389,11 @@ impl Host {
     /// Something doesn't exist any more.
     fn forget(&mut self, channel: Uri) -> Vec<News> {
         self.trouble.remove(&channel);
+        if channel == DEVICES {
+            // The user may only watch there from now on.
+            self.guests = None;
+            return vec![News::Guests];
+        }
         drop_elsewhere(self.documents.remove(&channel));
         if let Some(chat) = self.chats.remove(&channel) {
             drop_elsewhere(Some(chat));
@@ -195,6 +414,9 @@ impl Host {
     pub fn close(&mut self, channel: &str) {
         self.link.unsubscribe(channel);
         self.trouble.remove(channel);
+        if channel == DEVICES {
+            self.guests = None;
+        }
         drop_elsewhere(self.documents.remove(channel));
         drop_elsewhere(self.chats.remove(channel));
         drop_elsewhere(self.open.remove(channel));
@@ -228,11 +450,11 @@ impl Host {
 
     /// Whether the agent may work in this folder without asking. The host has the last word, once
     /// there's a session.
-    pub fn trusts(&self, folder: &Path) -> bool {
-        let trusted = self.about.iter().flat_map(|about| &about.trusted_folders);
-        let folder = comparable(folder);
-        let mut trusted = trusted.map(|trusted| comparable(Path::new(trusted)));
-        trusted.any(|trusted| folder.starts_with(trusted))
+    pub fn trusts(&self, folder: &Folder) -> bool {
+        let about = self.about.as_ref();
+        let trusted = about.map_or(&self.trusted, |about| &about.trusted_folders);
+        let mut trusted = trusted.iter().map(Folder::new);
+        trusted.any(|trusted| self.paths.is_in(folder, &trusted))
     }
 
     // Models.
@@ -255,14 +477,6 @@ fn drop_elsewhere<T: Send + 'static>(old: Option<T>) {
     if let Some(old) = old {
         // Without another thread, it happens right here.
         let _ = thread::Builder::new().spawn(move || drop(old));
-    }
-}
-
-/// Windows doesn't care about capital letters.
-fn comparable(folder: &Path) -> PathBuf {
-    match cfg!(windows) {
-        true => folder.to_string_lossy().to_lowercase().into(),
-        false => folder.to_owned(),
     }
 }
 
@@ -407,7 +621,7 @@ pub fn instruction_problems(session: &SessionState) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use ahp_types::actions::ActionEnvelope;
+    use ahp_types::{actions::ActionEnvelope, state::SessionSummary};
     use serde_json::{Value, json};
 
     use super::*;
@@ -417,6 +631,42 @@ mod tests {
 
     fn host() -> Host {
         Host::new(HostId::here(), Link::to_nowhere())
+    }
+
+    fn device(rights: Rights) -> Device {
+        Device {
+            name: "server".into(),
+            rights,
+            seen: None,
+            is_paired: true,
+            address: None,
+        }
+    }
+
+    fn there(rights: Rights) -> Host {
+        Host::there(HostId::nobody(), Link::to_nowhere(), device(rights))
+    }
+
+    fn welcome(rights: &str) -> Update {
+        let welcome = json!({
+            "instance": "018f0000-0000-7000-8000-000000000000", "version": "1", "process": 1,
+            "rights": rights, "home": "file:///home/me", "pathStyle": "posix",
+        });
+        Update::Welcome(serde_json::from_value(welcome).unwrap())
+    }
+
+    fn connected() -> Update {
+        Update::Connection(Connection::Connected { restarted: false })
+    }
+
+    fn summary(id: &str, status: u32, minute: u32) -> SessionSummary {
+        let at = format!("2026-06-10T12:{minute:02}:00Z");
+        serde_json::from_value(json!({
+            "resource": format!("ahp-session:/{id}"), "title": id, "status": status,
+            "provider": "kedge", "createdAt": at, "modifiedAt": at,
+            "workingDirectories": ["file:///home/me/site"],
+        }))
+        .unwrap()
     }
 
     fn session() -> Update {
@@ -501,6 +751,99 @@ mod tests {
         let choice = extension::with_context(choice, "long_context");
         assert_eq!(context(&choice, &all), Some(&all[1]));
         assert_eq!(level(&choice), Some("high"));
+    }
+
+    #[test]
+    fn a_device_says_what_the_user_may_do_and_where_they_are() {
+        let mut host = there(Rights::ViewOnly);
+        assert_eq!(host.on(), " on server");
+        assert!(!host.can_change());
+        assert_eq!(host.take(welcome("full")), [News::Device]);
+        host.take(connected());
+        assert!(host.can_change());
+        let folder = Folder::new("/home/me/site");
+        assert_eq!(host.paths.show(&folder), "~/site");
+        let now = Instant::now();
+        assert_eq!(host.refusal(now), None);
+        // The list only knows what was right at the last connection.
+        assert!(!host.set_device(device(Rights::ViewOnly)));
+        assert!(host.can_change());
+
+        let since: Timestamp = "2026-06-10T12:00:00Z".parse().unwrap();
+        host.take(Update::Connection(Connection::Lost { since }));
+        assert_eq!(host.refusal(now), None, "it may be back in a moment");
+        let later = Instant::now() + PATIENCE;
+        let refusal = host.refusal(later).unwrap();
+        assert_eq!(refusal, "server isn't there at the moment.");
+        assert_eq!(host.device.as_ref().unwrap().seen, Some(since));
+
+        host.take(welcome("viewOnly"));
+        host.take(connected());
+        assert_eq!(host.refusal(later), host.only_watched());
+        host.set_device(Device {
+            is_paired: false,
+            ..device(Rights::Full)
+        });
+        assert!(!host.can_change());
+        assert_eq!(self::host().on(), "");
+        assert_eq!(self::host().refusal(later), None);
+    }
+
+    #[test]
+    fn trust_from_the_last_time_counts_until_the_device_is_there() {
+        let mut host = there(Rights::Full);
+        host.take(welcome("full"));
+        let site = Folder::new("/srv/site/blog");
+        assert!(!host.trusts(&site));
+        host.take(Update::Remembered {
+            paths: None,
+            sessions: Vec::new(),
+            trusted: vec!["/srv/site".into()],
+        });
+        assert!(host.trusts(&site));
+        let about = json!({
+            "instance": "018f0000-0000-7000-8000-000000000000", "version": "1", "process": 1,
+            "signIn": { "state": "unknown" }, "trustedFolders": [],
+        });
+        host.take(Update::About(serde_json::from_value(about).unwrap()));
+        assert!(!host.trusts(&site), "the user has taken it back there");
+    }
+
+    #[test]
+    fn whoever_only_watches_sees_what_is_new_once() {
+        const IDLE: u32 = 1;
+        let is_read = |host: &Host| host.sessions.get(SESSION).unwrap().is_read;
+        for (rights, stays_read) in [(Rights::ViewOnly, true), (Rights::Full, false)] {
+            let mut host = there(rights);
+            host.take(Update::Sessions(vec![summary("1", IDLE, 1)]));
+            host.mark_read(SESSION);
+            assert!(is_read(&host));
+            host.take(Update::Sessions(vec![summary("1", IDLE, 1)]));
+            assert_eq!(is_read(&host), stays_read);
+            host.take(Update::Sessions(vec![summary("1", IDLE, 2)]));
+            assert!(!is_read(&host), "something has happened in it");
+        }
+    }
+
+    #[test]
+    fn a_long_break_brings_only_a_few_notifications() {
+        let (works, idle, asks, failed) = (8, 1, 24, 2);
+        let mut host = there(Rights::Full);
+        let all = |status: [u32; 5]| {
+            let status = status.into_iter().enumerate();
+            let all = status.map(|(id, status)| summary(&id.to_string(), status, 1));
+            Update::Sessions(all.collect())
+        };
+        host.take(all([works; 5]));
+        let news = host.take(all([idle, idle, failed, idle, asks]));
+        let moments: Vec<Moment> = news
+            .iter()
+            .filter_map(|news| match news {
+                News::Moment(_, moment) => Some(*moment),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(moments, [Moment::Asks, Moment::Failed, Moment::Done]);
     }
 
     #[test]

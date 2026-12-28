@@ -6,7 +6,6 @@
 use std::{
     cmp::Reverse,
     collections::{HashMap, HashSet},
-    path::PathBuf,
 };
 
 use ahp_types::{
@@ -15,12 +14,10 @@ use ahp_types::{
     state::{ProjectInfo, SessionChatSummary, SessionStatus, SessionSummary},
 };
 use jiff::{Timestamp, Zoned};
-use kedge_link::{
-    extension::{self, ImportExtra, SessionExtra},
-    files,
-};
+use kedge_link::extension::{self, ImportExtra, SessionExtra};
 
 use crate::{
+    folder::{Folder, Paths},
     key::{HostId, SessionKey},
     words::Period,
 };
@@ -45,6 +42,7 @@ pub struct Project {
     /// The same for all sessions of a project.
     pub key: String,
     pub name: String,
+    pub folder: Option<Folder>,
 }
 
 /// A session in the list.
@@ -56,7 +54,7 @@ pub struct Entry {
     pub is_read: bool,
     pub is_archived: bool,
     /// Where the agent works.
-    pub folder: Option<PathBuf>,
+    pub folder: Option<Folder>,
     pub project: Project,
     /// What the agent is doing, if the host says so.
     pub activity: Option<String>,
@@ -75,15 +73,30 @@ pub struct Entry {
     words: String,
 }
 
-/// Something that the user may want to know, also while looking at something else.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Something that the user may want to know, also while looking at something else. The most urgent
+/// comes first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Moment {
-    /// The agent has come to an end.
-    Done,
     Asks,
     Failed,
+    /// The agent has come to an end.
+    Done,
     /// The agent works again, or somebody has seen what there was.
     Over,
+}
+
+impl Moment {
+    /// What it means if a session was in one state and is in another one now.
+    fn of(before: State, after: State) -> Option<Self> {
+        let was_busy = matches!(before, State::Asks | State::Works);
+        match after {
+            _ if before == after => None,
+            State::Asks => Some(Self::Asks),
+            State::Failed if was_busy => Some(Self::Failed),
+            State::New | State::Quiet if was_busy => Some(Self::Done),
+            _ => Some(Self::Over),
+        }
+    }
 }
 
 /// How many sessions need the user or do something.
@@ -107,17 +120,26 @@ impl Counts {
 /// All sessions of a host.
 #[derive(Clone, Debug)]
 pub struct Sessions {
-    host: HostId,
+    about: About,
     all: HashMap<Uri, Entry>,
     /// Whether the host has sent all of them.
     pub is_complete: bool,
 }
 
+/// The host of the sessions.
+#[derive(Clone, Debug)]
+struct About {
+    host: HostId,
+    paths: Paths,
+    /// What the user calls the device, unless it's this one.
+    place: Option<String>,
+}
+
 impl Entry {
-    fn new(host: &HostId, summary: SessionSummary) -> Self {
+    fn new(about: &About, summary: SessionSummary) -> Self {
         let changed = time(&summary.modified_at);
         let mut entry = Self {
-            key: SessionKey::new(host, &summary.resource),
+            key: SessionKey::new(&about.host, &summary.resource),
             title: summary.title,
             state: State::Quiet,
             is_read: true,
@@ -133,23 +155,29 @@ impl Entry {
             status: summary.status,
             words: String::new(),
         };
-        entry.set_place(summary.project, summary.working_directories);
+        entry.set_place(summary.project, summary.working_directories, &about.paths);
         entry.set_extra(summary.meta.as_ref());
         entry.read_status();
-        entry.collect_words();
+        entry.collect_words(about.place.as_deref());
         entry
     }
 
-    fn set_place(&mut self, project: Option<ProjectInfo>, folders: Option<Vec<Uri>>) {
+    fn set_place(
+        &mut self,
+        project: Option<ProjectInfo>,
+        folders: Option<Vec<Uri>>,
+        paths: &Paths,
+    ) {
         if let Some(project) = project {
             self.project = Project {
+                folder: paths.folder(&project.uri),
                 key: project.uri,
                 name: project.display_name,
             };
         }
         if let Some(folders) = folders {
             let folder = folders.first();
-            self.folder = folder.and_then(|uri| files::path(uri));
+            self.folder = folder.and_then(|uri| paths.folder(uri));
         }
     }
 
@@ -178,10 +206,11 @@ impl Entry {
         };
     }
 
-    fn collect_words(&mut self) {
-        let folder = self.folder.as_deref().unwrap_or("".as_ref());
+    fn collect_words(&mut self, place: Option<&str>) {
+        let folder = self.folder.as_ref().map(Folder::as_str);
         let (title, project) = (&self.title, &self.project.name);
-        self.words = format!("{title}\n{project}\n{}", folder.display()).to_lowercase();
+        let (folder, place) = (folder.unwrap_or_default(), place.unwrap_or_default());
+        self.words = format!("{title}\n{project}\n{folder}\n{place}").to_lowercase();
     }
 
     /// Whether an agent is at work in it, also one that waits for an answer.
@@ -206,9 +235,26 @@ fn time(text: &str) -> Timestamp {
 impl Sessions {
     pub fn new(host: HostId) -> Self {
         Self {
-            host,
+            about: About {
+                host,
+                paths: Paths::here(),
+                place: None,
+            },
             all: HashMap::new(),
             is_complete: false,
+        }
+    }
+
+    /// Counts for sessions that come from now on.
+    pub fn set_paths(&mut self, paths: &Paths) {
+        self.about.paths = paths.clone();
+    }
+
+    /// What the user calls the device. They can look for that, too.
+    pub fn set_place(&mut self, place: &str) {
+        self.about.place = Some(place.to_owned());
+        for entry in self.all.values_mut() {
+            entry.collect_words(Some(place));
         }
     }
 
@@ -220,24 +266,37 @@ impl Sessions {
         self.all.values()
     }
 
-    /// Takes the whole list. Sessions that are known already keep their places.
-    pub fn replace(&mut self, summaries: Vec<SessionSummary>) {
+    /// Takes the whole list. Sessions that are known already keep their places. Returns what has
+    /// happened while there was no connection.
+    pub fn replace(&mut self, summaries: Vec<SessionSummary>) -> Vec<(Uri, Moment)> {
+        // Before that, it's only what the app remembers from the last time.
+        let was_known = self.is_complete;
         let mut old = std::mem::take(&mut self.all);
+        let mut moments = Vec::new();
         for summary in summaries {
-            let mut entry = Entry::new(&self.host, summary);
-            if let Some(old) = old.remove(&entry.key.session)
-                && old.changed <= entry.changed
-                && !(entry.is_busy() && !old.is_busy())
-            {
-                entry.started = old.started;
+            let mut entry = Entry::new(&self.about, summary);
+            if let Some(old) = old.remove(&entry.key.session) {
+                if old.changed <= entry.changed && !(entry.is_busy() && !old.is_busy()) {
+                    entry.started = old.started;
+                }
+                let moment = Moment::of(old.state, entry.state).filter(|_| was_known);
+                moments.extend(moment.map(|moment| (entry.key.session.clone(), moment)));
             }
             self.all.insert(entry.key.session.clone(), entry);
         }
         self.is_complete = true;
+        moments
+    }
+
+    /// Takes what was there the last time, until the host says what's there now.
+    pub fn remember(&mut self, summaries: Vec<SessionSummary>) {
+        if !self.is_complete {
+            summaries.into_iter().for_each(|summary| self.add(summary));
+        }
     }
 
     pub fn add(&mut self, summary: SessionSummary) {
-        let entry = Entry::new(&self.host, summary);
+        let entry = Entry::new(&self.about, summary);
         self.all.insert(entry.key.session.clone(), entry);
     }
 
@@ -257,7 +316,11 @@ impl Sessions {
         if let Some(chats) = changes.chats {
             entry.chats = chats;
         }
-        entry.set_place(changes.project, changes.working_directories);
+        entry.set_place(
+            changes.project,
+            changes.working_directories,
+            &self.about.paths,
+        );
         if changes.meta.is_some() {
             entry.set_extra(changes.meta.as_ref());
         }
@@ -273,14 +336,8 @@ impl Sessions {
         if entry.is_busy() && !was_busy || is_news && !entry.is_busy() {
             entry.started = entry.changed;
         }
-        entry.collect_words();
-        match (before, entry.state) {
-            (before, after) if before == after => None,
-            (_, State::Asks) => Some(Moment::Asks),
-            (_, State::Failed) if was_busy => Some(Moment::Failed),
-            (_, State::New | State::Quiet) if was_busy => Some(Moment::Done),
-            _ => Some(Moment::Over),
-        }
+        entry.collect_words(self.about.place.as_deref());
+        Moment::of(before, entry.state)
     }
 
     /// The user has seen it. The host gets to know that, too, but its answer takes a moment.
@@ -311,12 +368,12 @@ impl Sessions {
 
     /// Folders for a new session, the latest first. Copilot gives each of its sessions a copy of
     /// the project or an empty folder. So for those, it's the project itself.
-    pub fn folders(&self) -> Vec<PathBuf> {
+    pub fn folders(&self) -> Vec<Folder> {
         let mut entries: Vec<&Entry> = self.all.values().collect();
         entries.sort_by_key(|entry| Reverse(entry.started));
         let mut seen = HashSet::new();
         let folders = entries.into_iter().filter_map(|entry| match &entry.import {
-            Some(_) => files::path(&entry.project.key),
+            Some(_) => entry.project.folder.clone(),
             None => entry.folder.clone(),
         });
         folders
@@ -356,7 +413,9 @@ pub enum Row {
         count: usize,
         is_open: bool,
         /// For a project: where a new session would work.
-        folder: Option<PathBuf>,
+        folder: Option<(HostId, Folder)>,
+        /// The host of all these sessions, if they have the same one.
+        host: Option<HostId>,
     },
     Session(SessionKey),
     /// Shows the rest of the group with this key.
@@ -400,16 +459,16 @@ pub fn arrange<'a>(entries: impl Iterator<Item = &'a Entry>, wish: &Wish, now: &
     let mut groups: Vec<Group> = Vec::new();
     let mut known: HashMap<String, usize> = HashMap::new();
     for entry in entries {
-        let (key, name, folder) = match wish.by {
+        let (key, name, host) = match wish.by {
             By::Project => {
-                let project = &entry.project;
+                let (project, host) = (&entry.project, &entry.key.host);
                 // Two hosts can have a project at the same place.
-                let key = format!("{} {}", entry.key.host.name(), project.key);
+                let key = format!("{} {}", host.name(), project.key);
                 let name = match project.key.is_empty() {
                     true => CHATS.to_owned(),
                     false => project.name.clone(),
                 };
-                (key, name, files::path(&project.key))
+                (key, name, Some(host.clone()))
             }
             By::Time => {
                 let name = Period::of(entry.started, now).name();
@@ -417,10 +476,12 @@ pub fn arrange<'a>(entries: impl Iterator<Item = &'a Entry>, wish: &Wish, now: &
             }
         };
         let group = *known.entry(key.clone()).or_insert_with(|| {
+            let folder = host.clone().zip(entry.project.folder.clone());
             groups.push(Group {
                 key,
                 name,
                 folder,
+                host,
                 entries: Vec::new(),
             });
             groups.len() - 1
@@ -437,6 +498,7 @@ pub fn arrange<'a>(entries: impl Iterator<Item = &'a Entry>, wish: &Wish, now: &
             count,
             is_open,
             folder: group.folder,
+            host: group.host,
         });
         let is_full = wish.by == By::Time || wish.full.contains(&group.key);
         // One more line says that there are more, so it should hide at least two.
@@ -461,12 +523,14 @@ pub fn arrange<'a>(entries: impl Iterator<Item = &'a Entry>, wish: &Wish, now: &
 struct Group<'a> {
     key: String,
     name: String,
-    folder: Option<PathBuf>,
+    folder: Option<(HostId, Folder)>,
+    host: Option<HostId>,
     entries: Vec<&'a Entry>,
 }
 
 #[cfg(test)]
 mod tests {
+    use kedge_link::files;
     use serde_json::{Value, json};
 
     use super::*;
@@ -527,6 +591,7 @@ mod tests {
             session("d", 4, Some("app"), "app", &own),
             session("e", 5, Some("app"), "another-copy", &copilot),
         ]);
+        let folder = |name: &str| Folder::from_path(&folder(name));
         assert_eq!(sessions.folders(), [folder("app"), folder("site")]);
     }
 
@@ -692,7 +757,7 @@ mod tests {
         };
         sessions.change("ahp-session:/a", change);
         let entry = sessions.get("ahp-session:/a").unwrap();
-        assert_eq!(entry.folder.as_deref(), Some(&*folder));
+        assert_eq!(entry.folder, Some(Folder::from_path(&folder)));
         assert_eq!(entry.project.name, "new");
         // It can be found by it, too.
         assert_eq!(
@@ -705,6 +770,65 @@ mod tests {
             ),
             ["a"]
         );
+    }
+
+    #[test]
+    fn the_same_project_on_two_devices_isnt_one() {
+        let mut here = Sessions::new(HostId::here());
+        here.replace(vec![summary("a", IDLE | READ, 2, "p")]);
+        let mut there = Sessions::new(HostId::nobody());
+        there.set_place("Server");
+        there.replace(vec![
+            summary("b", IDLE | READ, 1, "p"),
+            summary("c", IDLE | READ, 3, "p"),
+        ]);
+        let rows = |wish: &Wish| {
+            let entries = here.iter().chain(there.iter());
+            let rows = arrange(entries, wish, &now()).into_iter();
+            let rows = rows.map(|row| match row {
+                Row::Head { name, host, .. } => match host.is_some_and(|it| it.is_here()) {
+                    true => format!("# {name} here"),
+                    false => format!("# {name}"),
+                },
+                Row::Session(key) => key.id().to_owned(),
+                Row::More { .. } => "more".into(),
+            });
+            rows.collect::<Vec<_>>()
+        };
+        assert_eq!(
+            rows(&Wish::default()),
+            ["# p", "c", "b", "# p here", "a"],
+            "each has its own group"
+        );
+        let search = Wish {
+            search: "server".into(),
+            ..Wish::default()
+        };
+        assert_eq!(rows(&search), ["c", "b"], "it can be found by the device");
+        there.set_place("Attic");
+        let entries: Vec<_> = arrange(there.iter(), &search, &now());
+        assert_eq!(entries, []);
+    }
+
+    #[test]
+    fn what_was_there_the_last_time_only_counts_until_the_host_answers() {
+        let mut sessions = Sessions::new(HostId::nobody());
+        sessions.remember(vec![
+            summary("a", WORKS, 1, "p"),
+            summary("b", IDLE | READ, 1, "p"),
+        ]);
+        assert!(!sessions.is_complete);
+        assert_eq!(rows(&sessions, &Wish::default()), ["# p", "b", "a"]);
+        // It's no news that the agent isn't at work any more. That was days ago.
+        let moments = sessions.replace(vec![summary("a", IDLE, 2, "p")]);
+        assert_eq!(moments, []);
+        assert_eq!(rows(&sessions, &Wish::default()), ["# p", "a"]);
+        sessions.remember(vec![summary("b", IDLE, 1, "p")]);
+        assert_eq!(rows(&sessions, &Wish::default()), ["# p", "a"]);
+        sessions.change("ahp-session:/a", change(WORKS, 3));
+        // After a break of the connection, it is.
+        let moments = sessions.replace(vec![summary("a", ASKS, 4, "p")]);
+        assert_eq!(moments, [("ahp-session:/a".to_owned(), Moment::Asks)]);
     }
 
     #[test]

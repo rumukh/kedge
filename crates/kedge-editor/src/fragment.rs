@@ -23,15 +23,15 @@ pub enum Chip {
 pub struct Picture {
     /// Where it comes from. If it can't be read, the chip stands for this file.
     file: Option<File>,
-    /// `None` if it can't be read.
-    image: OnceLock<Option<Image>>,
+    /// `None` if it can't be read. Copies that only differ in their file share it.
+    image: Arc<OnceLock<Option<Image>>>,
 }
 
 impl Picture {
     pub fn loading(file: Option<File>) -> Self {
         Self {
             file,
-            image: OnceLock::new(),
+            image: Arc::default(),
         }
     }
 
@@ -68,7 +68,7 @@ impl From<Image> for Picture {
     fn from(image: Image) -> Self {
         Self {
             file: None,
-            image: OnceLock::from(Some(image)),
+            image: Arc::new(OnceLock::from(Some(image))),
         }
     }
 }
@@ -130,7 +130,39 @@ impl Chip {
 
     /// Whether it stands for this image. All copies of it share the same one.
     pub fn is(&self, picture: &Picture) -> bool {
-        matches!(self, Self::Image(own) if std::ptr::eq(own.as_ref(), picture))
+        matches!(self, Self::Image(own) if Arc::ptr_eq(&own.image, &picture.image))
+    }
+
+    /// The file that it stands for. An image that isn't there yet, or can't be read, has one as well.
+    fn as_file(&self) -> Option<&File> {
+        match self {
+            Self::Image(picture) => picture.file(),
+            Self::File(file) => Some(file),
+            Self::Session(_) | Self::Pasted(_) => None,
+        }
+    }
+
+    /// The same for another file, if it stands for one. `None` if `change` gives none.
+    pub fn with_file(&self, change: impl FnOnce(&File) -> Option<File>) -> Option<Self> {
+        let Some(file) = self.as_file() else {
+            return Some(self.clone());
+        };
+        let file = change(file)?;
+        Some(match self {
+            Self::Image(picture) => Self::Image(Arc::new(Picture {
+                file: Some(file),
+                image: picture.image.clone(),
+            })),
+            _ => Self::File(Arc::new(file)),
+        })
+    }
+
+    /// A chip that looks the same, but only stands for the text.
+    pub fn as_pasted(&self) -> Self {
+        Self::Pasted(Arc::new(Pasted {
+            text: self.as_text().into(),
+            label: self.label().into(),
+        }))
     }
 
     /// What the chip says.
@@ -144,7 +176,7 @@ impl Chip {
     }
 
     /// What other programs get when it's copied.
-    fn as_text(&self) -> &str {
+    pub fn as_text(&self) -> &str {
         match self {
             Self::Image(picture) => match picture.file() {
                 Some(file) => &file.path,
@@ -161,6 +193,7 @@ impl Chip {
         Self::File(Arc::new(File {
             path: path.into(),
             label: path.rsplit('/').next().unwrap_or(path).into(),
+            is_here: false,
         }))
     }
 }
@@ -296,6 +329,30 @@ impl Fragment {
         true
     }
 
+    /// The same with other chips. Where `change` gives none, only the text of the chip is left.
+    pub fn with_chips(&self, change: impl Fn(&Chip) -> Option<Chip>) -> Self {
+        let mut changed = Self::default();
+        let mut chips = self.chips.iter();
+        for piece in self.text.split_inclusive(CHIP) {
+            changed.text += piece.trim_end_matches(CHIP);
+            if piece.ends_with(CHIP)
+                && let Some(chip) = chips.next()
+            {
+                changed.push(match change(chip) {
+                    Some(chip) => Self::from_chip(chip),
+                    None => Self::from_text(chip.as_text()),
+                });
+            }
+        }
+        changed
+    }
+
+    pub fn change_chips(&mut self, change: impl Fn(&Chip) -> Chip) {
+        for chip in &mut self.chips {
+            *chip = change(chip);
+        }
+    }
+
     pub fn push(&mut self, mut more: Self) {
         self.text += &more.text;
         self.chips.append(&mut more.chips);
@@ -319,6 +376,7 @@ mod tests {
                 Part::File(File {
                     path: "a/b".into(),
                     label: "b".into(),
+                    is_here: true,
                 }),
                 Part::Text(" and\n".into()),
                 Part::Session(Session {
@@ -359,6 +417,7 @@ mod tests {
         let file = File {
             path: "a/b.png".into(),
             label: "b.png".into(),
+            is_here: false,
         };
         let picture = Arc::new(Picture::loading(Some(file.clone())));
         let fragment = Fragment::from_chip(Chip::Image(picture.clone()));

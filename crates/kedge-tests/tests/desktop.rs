@@ -7,19 +7,25 @@
 //! cargo test -p kedge-tests --test desktop -- a_part_of_a_name
 //! ```
 //!
-//! With a folder in `KEDGE_PICTURES`, the tests leave pictures there of what they see.
+//! With a folder in `KEDGE_PICTURES`, the tests leave pictures there of what they see. With
+//! `KEDGE_TEST_TRACE`, they say what they're doing.
+//!
+//! On Linux and macOS, nothing can hide the window. So there, the tests only run if `KEDGE_WINDOWS`
+//! says that nobody minds, such as in CI.
 
-#[cfg(windows)]
 #[allow(dead_code)]
 #[path = "../../kedge-import/tests/import/copilot.rs"]
 mod copilot;
 #[cfg(windows)]
 #[path = "../../kedge-editor/examples/support/desktop.rs"]
 mod desktop;
-#[cfg(windows)]
+#[cfg(not(windows))]
+#[path = "desktop/others.rs"]
+mod desktop;
+#[path = "desktop/devices.rs"]
+mod devices;
 #[path = "desktop/driver.rs"]
 mod driver;
-#[cfg(windows)]
 #[path = "desktop/extensions.rs"]
 mod extensions;
 #[cfg(windows)]
@@ -29,10 +35,11 @@ mod heavy;
 #[allow(dead_code, clippy::precedence)]
 #[path = "../../../spikes/typing-streaming/crates/measure/src/marker.rs"]
 mod marker;
-#[cfg(windows)]
+#[allow(dead_code)]
+#[path = "all/pair.rs"]
+mod pair;
 #[path = "../../kedge-extensions/tests/all/programs.rs"]
 mod programs;
-#[cfg(windows)]
 #[allow(dead_code)]
 #[path = "all/rig.rs"]
 mod rig;
@@ -42,24 +49,28 @@ mod screen;
 #[cfg(windows)]
 #[path = "desktop/speed.rs"]
 mod speed;
-#[cfg(windows)]
 #[path = "desktop/tests.rs"]
 mod tests;
+#[cfg(target_os = "linux")]
+#[path = "desktop/wander.rs"]
+mod wander;
 #[cfg(windows)]
 #[path = "desktop/windows.rs"]
 mod windows;
 
-#[cfg(windows)]
 fn main() {
     // With this, only the one test runs that's meant for the screen.
+    #[cfg(windows)]
     if std::env::var_os(screen::ON_SCREEN).is_none() {
         desktop::hide();
     }
+    #[cfg(not(windows))]
+    if !desktop::is_wanted() {
+        return println!("Without KEDGE_WINDOWS, no test of the desktop app runs here.");
+    }
     match std::env::var(driver::PART) {
+        Ok(part) if part.starts_with("devices/") => devices::play(&part),
         Ok(part) => tests::play(&part),
-        Err(_) => driver::run_all(tests::ALL, tests::ON_REQUEST),
+        Err(_) => driver::run_all(&[tests::ALL, devices::ALL], tests::ON_REQUEST),
     }
 }
-
-#[cfg(not(windows))]
-fn main() {}

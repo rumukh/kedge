@@ -14,6 +14,7 @@ ahp-types.workspace = true
 base64.workspace = true
 bytes.workspace = true
 futures-util.workspace = true
+gpui-kit.workspace = true
 ignore = "0.4.35"
 jiff.workspace = true
 kedge-core.workspace = true
@@ -28,10 +29,7 @@ tracing.workspace = true
 tracing-subscriber = { workspace = true, features = ["env-filter", "fmt", "std"] }
 uuid.workspace = true
 
-# The view. On Linux and macOS, GPUI brings a crate under a licence that the owner hasn't decided
-# about yet.
 [target.'cfg(windows)'.dependencies]
-gpui-kit.workspace = true
 raw-window-handle = "0.6.2"
 # Has COM and Direct3D, unlike windows-sys. The same version as in GPUI.
 windows = { version = "0.62.2", features = [
@@ -56,8 +54,11 @@ windows-sys = { version = "0.101.0", features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 
-[target.'cfg(windows)'.dev-dependencies]
+[dev-dependencies]
 gpui-kit = { workspace = true, features = ["test-support"] }
+tempfile.workspace = true
+
+[target.'cfg(windows)'.dev-dependencies]
 image = { version = "0.25.10", default-features = false, features = ["png"] }
 windows-sys = { version = "0.101.0", features = [
     "Win32_Foundation",
@@ -67,9 +68,6 @@ windows-sys = { version = "0.101.0", features = [
     "Win32_System_Threading",
     "Win32_UI_WindowsAndMessaging",
 ] }
-
-[dev-dependencies]
-tempfile.workspace = true
 
 [target.'cfg(windows)'.build-dependencies]
 embed-resource = "3.0.12"

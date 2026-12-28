@@ -171,6 +171,22 @@ impl Player {
         self.stream(request, [ReplyEvent::Finished(Box::new(reply))]);
     }
 
+    fn keep(&mut self) {
+        let mut asks = self.actions.iter().filter_map(|action| match action {
+            Action::Refresh { id, .. } => Some(*id),
+            _ => None,
+        });
+        let request = asks.next_back().expect("nobody keeps it in the cache");
+        self.actions.clear();
+        let result = Ok(Usage {
+            input: 1_000,
+            cache_read: 1_000,
+            output: 1,
+            ..Usage::default()
+        });
+        self.send(Input::Refreshed { request, result });
+    }
+
     fn fail(&mut self, kind: ModelErrorKind) {
         let (request, _) = self.ask();
         let error = ModelError {
@@ -241,10 +257,18 @@ fn write_everything(folder: &Path) -> Vec<String> {
             max_input_tokens: 1_000_000,
             price_step: Some(100_000),
             long_context: Some(true),
+            cache_minutes: Some(60),
+            cache_renews: true,
             ..ModelChoice::unknown("claude-haiku-5.5")
         },
     };
-    let mut session = store.create(new, setup(), now).unwrap();
+    let limits = Limits {
+        kept_from: 1_000,
+        ..Limits::default()
+    };
+    let short = Setup { limits, ..setup() };
+    let mut session = store.create(new, short, now).unwrap();
+    session.keeps_cache(true);
     session.set_extra("read", Some(json!(false))).unwrap();
     let mut player = Player {
         session,
@@ -268,6 +292,10 @@ fn write_everything(folder: &Path) -> Vec<String> {
     let read = player.check(true, None);
     player.ran(read, "long ".repeat(2_000));
     let call = player.check(false, Some("It deletes files."));
+    // The user takes so long to decide that the server would forget the conversation.
+    player.now.0 += 57 * 60_000;
+    player.send(Input::Wake);
+    player.keep();
     let decision = Decision::Approve;
     player.send(Input::Decide { call, decision });
     player.ran(call, "gone".into());
@@ -297,6 +325,17 @@ fn write_everything(folder: &Path) -> Vec<String> {
         ..ModelChoice::unknown("gpt-6-luna")
     }));
 
+    // The user moves the session, and comes back when no server has it in its cache any more. Here,
+    // it's already long enough for a fresh stretch because of that.
+    let (from, to) = ("somewhere".into(), "elsewhere".into());
+    player.send(Input::Moved { from, to });
+    player.now.0 += 2 * 60 * 60 * 1_000;
+    let limits = Limits {
+        after_break: 1_000,
+        ..Limits::default()
+    };
+    player.session.set_setup(Setup { limits, ..setup() });
+
     // In the middle of a command, the host dies.
     player.session.consults(true);
     player.prompt(5, vec![text("Prompt 5")], Delivery::Steer);
@@ -304,10 +343,10 @@ fn write_everything(folder: &Path) -> Vec<String> {
         (NoteReason::News, "There are new tools."),
         (NoteReason::Advice, "An extension says: Hello."),
     ]);
-    // The server doesn't take all of it, so it starts over with less. The model may have forgotten
-    // what extensions have said, so they're asked once more.
+    player.session.set_setup(setup());
+    // The server doesn't take all of it, so it starts over with less. Extensions aren't asked again,
+    // because the model hasn't seen yet what they've said, so it still gets that.
     player.fail(ModelErrorKind::InputTooLong);
-    player.advise(&[]);
     let (request, sent) = player.ask();
     player.actions.push(Action::Ask {
         id: request,
@@ -471,6 +510,7 @@ fn a_file_of_a_newer_version_opens_and_keeps_what_it_has() {
     let mut sql = dump(&written);
     // More fields, in the middle of everything.
     for start in [
+        "{\"model_chosen\":{",
         "{\"prompt_accepted\":{",
         "{\"replied\":{",
         "{\"stretch_started\":{",
@@ -569,6 +609,11 @@ fn the_written_session_has_everything_in_it() {
     let stretches: Vec<_> = stretches
         .map(|it: &Stretch| (it.why, it.cleared, it.cleared_images))
         .collect();
-    let expected = [(StretchReason::First, 0, 0), (StretchReason::TooLong, 2, 2)];
+    let expected = [
+        (StretchReason::First, 0, 0),
+        (StretchReason::NewTools, 0, 0),
+        (StretchReason::Break, 0, 0),
+        (StretchReason::TooLong, 2, 2),
+    ];
     assert_eq!(stretches, expected);
 }

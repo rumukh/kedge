@@ -20,7 +20,7 @@ use serde_json::json;
 use crate::{
     driver::{Driver, Part as Process, play as play_with},
     rig::Rig,
-    tests::{draft, project, real_host, start, start_alone},
+    tests::{draft, project, real_host, start, tell_the_rig},
 };
 
 const TODO: &str = include_str!("../../../kedge-extensions/api/examples/todo.ts");
@@ -104,7 +104,7 @@ pub fn users_run_commands() {
     rig.start_host();
     Process::start(&rig, "extensions/commands").finish();
     // The host is gone while the user runs one, and then they close the app.
-    let app = start_alone(&rig, "extensions/commands without a host");
+    let app = Process::start(&rig, "extensions/commands without a host");
     crate::rig::wait_until("the app", || rig.project().join("ready").exists());
     rig.kill_host();
     rig.file("gone", "");
@@ -120,7 +120,10 @@ pub fn a_theme_changes_the_window() {
     rig.start_host();
     Process::start(&rig, "extensions/themes").finish();
     rig.kill_host();
-    Process::start(&rig, "extensions/themes after a restart").finish();
+    let again = Process::start(&rig, "extensions/themes after a restart");
+    rig.wait_for_file("alone");
+    rig.start_host();
+    again.finish();
 }
 
 /// Going back, switching off, secrets, safe mode: everything that's in the page for extensions.
@@ -754,6 +757,7 @@ async fn themes(app: &mut Driver) {
 async fn themes_again(app: &mut Driver) {
     // Nobody has to wait for the host to see the right colours.
     assert_eq!(background(app), RED);
+    tell_the_rig("alone");
     app.until_turns(2).await;
     app.until_editor().await;
     // A theme goes with its extension.

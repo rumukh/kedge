@@ -375,7 +375,8 @@ fn a_bad_line_loses_nothing() {
             world.network.treat(how);
             let lost = client.events.len();
             let mut times = Vec::new();
-            for number in 0..20 {
+            // Which packets get lost is a matter of luck, so this takes many of them.
+            for number in 0..100 {
                 let start = Instant::now();
                 let answer = client.ask(&talk, &format!("number {number}")).await;
                 assert_eq!(
@@ -389,8 +390,8 @@ fn a_bad_line_loses_nothing() {
             sum_up(&format!("{how}: a prompt and its answer"), times);
             println!("  the connection was lost {lost} times");
         }
-        assert_eq!(world.server.requests().len(), 60);
-        assert_eq!(client.chat(&talk).turns.len(), 60);
+        assert_eq!(world.server.requests().len(), 300);
+        assert_eq!(client.chat(&talk).turns.len(), 300);
     });
 }
 
@@ -458,17 +459,22 @@ fn a_long_talk_opens_over_a_slow_line() {
         let world = World::new(network).await;
         let mut local = world.server.client().await;
         let talk = local.new_session(&world.server).await;
-        let long = "All work and no play. ".repeat(20_000);
-        let answer = local.ask(&talk, &long).await;
+        // The model would only get a part of a longer prompt.
+        let long = "All work and no play. ".repeat(1_000);
+        for _ in 0..20 {
+            assert!(is_complete(&local.ask(&talk, &long).await));
+        }
         let mut client = world.client().await;
         world.network.treat("netem delay 100ms rate 64kbit");
         let start = Instant::now();
-        client.open(&talk, None).await;
+        client.open(&talk, Some(20)).await;
         let took = start.elapsed();
         println!("900 KB with 64 kbit/s: {took:?}");
         assert!(took > Duration::from_secs(95), "that was too easy");
         assert!(took < Duration::from_secs(150), "it had to begin again");
-        assert_eq!(text(&client.chat(&talk).turns[0]), text(&answer));
+        let texts = |it: &Follower| it.chat(&talk).turns.iter().map(text).collect::<Vec<_>>();
+        assert_eq!(texts(&client).len(), 20);
+        assert_eq!(texts(&client), texts(&local));
         let is_lost = |event: &Event| matches!(event, Event::Lost { .. });
         assert!(!client.events.iter().any(is_lost));
     });

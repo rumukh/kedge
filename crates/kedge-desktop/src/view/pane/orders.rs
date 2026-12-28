@@ -37,8 +37,8 @@ impl Pane {
     /// The extensions that work with this session. They run in its host, and this app only knows
     /// those of the one on this device.
     fn extensions<'a>(&self, cx: &'a App) -> Option<&'a Extensions> {
-        let is_here = self.key.host == self.hosts.read(cx).here().id;
-        let extensions = self.extensions.as_ref().filter(|_| is_here);
+        let extensions = self.extensions.as_ref();
+        let extensions = extensions.filter(|_| self.key.host.is_here());
         Some(extensions?.read(cx))
     }
 
@@ -78,6 +78,11 @@ impl Pane {
     /// Runs a command that the user has chosen somewhere else. A new session has to come into being
     /// first, as with a prompt.
     pub fn run(&mut self, extension: &str, command: &str, cx: &mut Context<Self>) {
+        if !self.key.host.is_here() {
+            let problem = "So far, commands of extensions only work in sessions on this computer.";
+            self.problem = Some(problem.into());
+            return cx.notify();
+        }
         let start = self.start.as_ref();
         if let Some(obstacle) = start.and_then(|start| start.read(cx).obstacle(cx)) {
             self.problem = Some(obstacle.into());
@@ -141,10 +146,14 @@ impl Pane {
     }
 
     fn read_order(&self, outgoing: &Outgoing, cx: &App) -> Option<Order> {
-        if outgoing.replaces.is_some() {
+        // What waits at the host is for the agent, whatever the user makes of it.
+        let replaces = outgoing.replaces.as_ref();
+        if replaces.is_some_and(|name| !self.outbox.is_only_here(name)) {
             return None;
         }
-        let text = text(&outgoing.prompt, self.folder(cx).as_deref());
+        let folder = self.folder(cx);
+        let folder = folder.as_ref().and_then(|it| it.here(&self.key.host));
+        let text = text(&outgoing.prompt, folder);
         let text = text.strip_prefix('/')?;
         let (name, text) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
         let (extension, name) = name.split_once('.')?;

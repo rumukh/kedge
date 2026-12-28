@@ -37,6 +37,8 @@ pub enum Icon {
     Grip,
     Copy,
     Open,
+    /// Another device.
+    Device,
 }
 
 impl Icon {
@@ -116,6 +118,9 @@ impl Icon {
             Self::Open => {
                 "<path d='M9.4 3h3.6v3.6M12.8 3.2L7.6 8.4M11 9.4v2.6c0 .6-.4 1-1 1H4c-.6 0-1-.4-1-1V6c0-.6.4-1 1-1h2.6'/>"
             }
+            Self::Device => {
+                "<rect x='2' y='3.2' width='12' height='7.8' rx='1.3'/><path d='M5.6 13.4h4.8M8 11v2.4'/>"
+            }
         }
     }
 
@@ -154,6 +159,7 @@ impl AssetSource for Pictures {
             "icons/chevron-up.svg" => Icon::Up,
             "icons/close.svg" | "icons/x.svg" | "icons/circle-x.svg" => Icon::Close,
             "icons/search.svg" => Icon::Search,
+            "icons/triangle-alert.svg" => Icon::Warning,
             _ => return Ok(None),
         };
         Ok(Some(icon.picture().into_bytes().into()))

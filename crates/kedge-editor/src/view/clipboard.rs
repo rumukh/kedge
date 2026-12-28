@@ -10,6 +10,7 @@ use gpui_kit::{App, Context, FutureExt as _, Global, Window};
 
 use super::Editor;
 use crate::{
+    device::Device,
     document::Mark,
     field::Copied,
     fragment::{Chip, Fragment, Picture},
@@ -56,9 +57,16 @@ pub trait System: 'static {
 /// All editors share it. Without it, they can't copy and paste.
 pub struct Clipboard {
     system: Rc<dyn System>,
-    /// What was copied last, with its chips.
-    last: Option<(String, Fragment)>,
+    last: Option<Last>,
     count: u64,
+}
+
+/// What was copied last, with its chips.
+struct Last {
+    ticket: String,
+    content: Fragment,
+    /// The one that the prompt was for.
+    device: Device,
 }
 
 impl Global for Clipboard {}
@@ -121,7 +129,11 @@ impl Editor {
         let clipboard = cx.global_mut::<Clipboard>();
         clipboard.count += 1;
         let ticket = format!("{} {}", std::process::id(), clipboard.count);
-        clipboard.last = Some((ticket.clone(), selected));
+        clipboard.last = Some(Last {
+            ticket: ticket.clone(),
+            content: selected,
+            device: self.device,
+        });
         let system = clipboard.system.clone();
         let done = system.write(text, ticket, window, cx);
         cx.spawn(async move |this, cx| {
@@ -192,9 +204,13 @@ impl Editor {
         let copied = match content {
             Some((Content::Text(text), markdown)) => {
                 let last = cx.global::<Clipboard>().last.as_ref();
-                let original = last.filter(|(ticket, _)| text.ticket.as_ref() == Some(ticket));
+                let last = last.filter(|last| text.ticket.as_ref() == Some(&last.ticket));
+                let original = last.map(|last| {
+                    let bring = |chip: &Chip| last.device.bring(chip, self.device);
+                    last.content.with_chips(bring)
+                });
                 Some(Copied {
-                    original: original.map(|(_, fragment)| fragment.clone()),
+                    original,
                     plain: text.plain,
                     markdown,
                 })

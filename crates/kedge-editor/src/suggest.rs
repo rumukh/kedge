@@ -196,6 +196,12 @@ impl Suggestions {
         }
     }
 
+    /// Forgets the list, but not that the user has looked for something: [`Self::update`] can open
+    /// another one for the same sign. Returns whether there was one.
+    pub fn close(&mut self) -> bool {
+        self.open.take().is_some()
+    }
+
     pub fn dismiss(&mut self) -> bool {
         let Some(open) = self.open.take() else {
             return false;
@@ -292,6 +298,7 @@ mod tests {
             choice: Choice::File(File {
                 path: format!("src/{name}"),
                 label: name.into(),
+                is_here: false,
             }),
         }
     }

@@ -1,23 +1,53 @@
 //! The hosts, for everything in the window.
 
-use std::time::{Duration, Instant};
+use std::{
+    path::PathBuf,
+    time::{Duration, Instant},
+};
 
-use gpui_kit::{Context, EventEmitter};
+use gpui_kit::{App, AppContext as _, Context, EventEmitter, Task};
+use kedge_link::{
+    client::{Options, Patience, Target},
+    remote::{
+        address::Address,
+        code::Code,
+        key::{DeviceId, DeviceKey},
+        known::{self, Known},
+        pairing::{own_name, pair},
+        reach::Way,
+    },
+};
 use tokio::{sync::mpsc::UnboundedReceiver, task::yield_now};
 
 use crate::{
-    host::{Host, News},
+    host::{Device, Host, News},
     key::{HostId, SessionKey},
-    link::Update,
+    link::{Connector, Link, Update},
+    memory::Notebook,
     sessions::Entry,
 };
 
 /// The window waits no longer than this for updates, however many there are.
 const SLICE: Duration = Duration::from_millis(4);
 
-/// There's always the one on this computer. Others may follow it.
+/// There's always the one on this computer. Those on other devices follow it.
+///
+/// Nobody ever gets another host than the one that they've asked for. Otherwise, something could
+/// happen on the wrong computer.
 pub struct Hosts {
     all: Vec<Host>,
+    /// For whoever asks for a host that isn't here. Nothing gets anywhere from it.
+    nobody: Host,
+    reach: Option<Reach>,
+}
+
+/// How to get to other devices.
+pub struct Reach {
+    pub connector: Connector,
+    /// Kedge's folder. It has the list of devices, and the key of this one.
+    pub folder: PathBuf,
+    /// Where the app remembers which sessions they have.
+    pub memories: PathBuf,
 }
 
 /// Something is different in a host.
@@ -38,7 +68,17 @@ impl EventEmitter<Extended> for Hosts {}
 
 impl Hosts {
     pub fn new(here: Host) -> Self {
-        Self { all: vec![here] }
+        let nobody = Host::there(HostId::nobody(), Link::to_nowhere(), Device::unknown());
+        Self {
+            all: vec![here],
+            nobody,
+            reach: None,
+        }
+    }
+
+    /// Without this, there are no other devices.
+    pub fn set_reach(&mut self, reach: Reach) {
+        self.reach = Some(reach);
     }
 
     pub fn here(&self) -> &Host {
@@ -47,20 +87,34 @@ impl Hosts {
 
     pub fn get(&self, id: &HostId) -> &Host {
         let found = self.all.iter().find(|host| host.id == *id);
-        found.unwrap_or(&self.all[0])
+        found.unwrap_or(&self.nobody)
     }
 
     pub fn get_mut(&mut self, id: &HostId) -> &mut Host {
-        let found = self.all.iter().position(|host| host.id == *id);
-        &mut self.all[found.unwrap_or(0)]
+        let found = self.all.iter_mut().find(|host| host.id == *id);
+        found.unwrap_or(&mut self.nobody)
     }
 
+    /// All of them that the user knows.
     pub fn iter(&self) -> impl Iterator<Item = &Host> {
-        self.all.iter()
+        let is_known = |host: &&Host| host.device.as_ref().is_none_or(|it| it.is_paired);
+        self.all.iter().filter(is_known)
+    }
+
+    /// Those on which the user can work, and not only watch.
+    pub fn places(&self) -> impl Iterator<Item = &Host> {
+        self.iter().filter(|host| host.can_change())
     }
 
     pub fn entries(&self) -> impl Iterator<Item = &Entry> {
-        self.all.iter().flat_map(|host| host.sessions.iter())
+        self.iter().flat_map(|host| host.sessions.iter())
+    }
+
+    /// Only those of which the state is known at the moment.
+    pub fn current_entries(&self) -> impl Iterator<Item = &Entry> {
+        let now = Instant::now();
+        let there = self.iter().filter(move |host| host.is_there(now));
+        there.flat_map(|host| host.sessions.iter())
     }
 
     pub fn entry(&self, key: &SessionKey) -> Option<&Entry> {
@@ -121,5 +175,133 @@ impl Hosts {
             }
         })
         .detach();
+    }
+}
+
+/// Other devices.
+impl Hosts {
+    /// Takes the list of the devices that are paired with this one.
+    pub fn set_devices(&mut self, devices: &[known::Device], cx: &mut Context<Self>) {
+        let mut changed = Vec::new();
+        for device in devices {
+            let id = HostId::of(&device.id());
+            let device = Device::from(device);
+            let is_new = match self.all.iter_mut().find(|host| host.id == id) {
+                Some(host) => host.set_device(device),
+                None => {
+                    self.add(id.clone(), device, cx);
+                    true
+                }
+            };
+            if is_new {
+                changed.push(id);
+            }
+        }
+        let is_there = |host: &Host| devices.iter().any(|it| HostId::of(&it.id()) == host.id);
+        for host in self.all.iter_mut().filter(|host| !is_there(host)) {
+            let Some(mut device) = host.device.clone() else {
+                continue;
+            };
+            // Its connection stays. If the user pairs the two again, everything goes on.
+            device.is_paired = false;
+            if host.set_device(device) {
+                changed.push(host.id.clone());
+            }
+        }
+        for id in changed {
+            Self::tell(&id, vec![News::Device, News::List], cx);
+        }
+    }
+
+    /// Who this computer is for the others.
+    pub fn own_id(&self, cx: &App) -> Task<Option<DeviceId>> {
+        let Some(reach) = &self.reach else {
+            return Task::ready(None);
+        };
+        let folder = reach.folder.clone();
+        cx.background_spawn(async move {
+            let key = DeviceKey::load(&folder).ok()?;
+            Some(key.public().id())
+        })
+    }
+
+    /// Changes the list of the devices that are paired with this one, and shows that at once. Every
+    /// error is for the user.
+    pub fn change_devices(
+        &self,
+        change: impl FnOnce(&Known) -> Result<(), String> + Send + 'static,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<(), String>> {
+        let Some(reach) = &self.reach else {
+            return Task::ready(Err("There's no list of devices.".into()));
+        };
+        let known = Known::new(&reach.folder);
+        let work = async move { (change(&known), known.list().ok()) };
+        let work = cx.background_spawn(work);
+        cx.spawn(async move |this, cx| {
+            let (done, list) = work.await;
+            if let Some(list) = list {
+                let _ = this.update(cx, |this, cx| this.set_devices(&list, cx));
+            }
+            done
+        })
+    }
+
+    /// Pairs this computer with the device that shows this code. The error is for the user.
+    pub fn pair(
+        &self,
+        addresses: Vec<Address>,
+        code: Code,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<known::Device, String>> {
+        let Some(reach) = &self.reach else {
+            return Task::ready(Err("There's no list of devices.".into()));
+        };
+        let folder = reach.folder.clone();
+        let link = self.here().link.clone();
+        let work = async move {
+            let name = own_name();
+            let pairing = pair(&folder, &addresses, &code, &name);
+            let device = link.with_tokio(pairing).await?;
+            Ok::<_, String>((device, Known::new(&folder).list().ok()))
+        };
+        let work = cx.background_spawn(work);
+        cx.spawn(async move |this, cx| {
+            let (device, list) = work.await?;
+            if let Some(list) = list {
+                let _ = this.update(cx, |this, cx| this.set_devices(&list, cx));
+            }
+            Ok(device)
+        })
+    }
+
+    /// Makes sure that this host is here. The user may have forgotten its device, but there's still
+    /// a draft for one of its sessions.
+    pub fn meet(&mut self, id: &HostId, cx: &mut Context<Self>) {
+        if self.all.iter().all(|host| host.id != *id) {
+            self.add(id.clone(), Device::unknown(), cx);
+        }
+    }
+
+    fn add(&mut self, id: HostId, device: Device, cx: &mut Context<Self>) {
+        let Some((reach, there)) = self.reach.as_ref().zip(id.device()) else {
+            self.all.push(Host::there(id, Link::to_nowhere(), device));
+            return;
+        };
+        let options = Options {
+            to: Target::There(Way {
+                folder: reach.folder.clone(),
+                device: there,
+            }),
+            name: "kedge-desktop".into(),
+            version: env!("CARGO_PKG_VERSION").into(),
+            patience: Patience::THERE,
+        };
+        let memory = reach.memories.join(format!("{}.json", id.file_name()));
+        let (link, updates) = reach
+            .connector
+            .connect(options, Some(Notebook::new(memory)));
+        self.all.push(Host::there(id.clone(), link, device));
+        self.follow(id, updates, cx);
     }
 }

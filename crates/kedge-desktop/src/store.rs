@@ -13,7 +13,10 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use ahp_types::{common::Uri, state::ModelSelection};
+use ahp_types::{
+    common::Uri,
+    state::{MessageAttachment, ModelSelection},
+};
 use bytes::Bytes;
 use kedge_core::{blob::BlobId, id::PromptId};
 use kedge_editor::{Draft, Image};
@@ -22,7 +25,15 @@ use kedge_transcript::document::Position;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tokio::sync::{oneshot, watch};
 
-use crate::{host::Skill, key::SessionKey, sessions::By, settings::Settings, words};
+use crate::{
+    folder::Folder,
+    host::Skill,
+    key::{HostId, SessionKey},
+    sessions::By,
+    settings::Settings,
+    words,
+    work::When,
+};
 
 const SETTINGS: &str = "settings.json";
 const STATE: &str = "window.json";
@@ -47,9 +58,11 @@ pub struct State {
     pub panels: Panels,
     /// The session that was on the screen, and its chat.
     pub shown: Option<(SessionKey, Uri)>,
+    /// It was the page for a new session. So maybe it's nowhere else but in its draft.
+    pub shown_is_new: bool,
     /// The skills that agents had in a folder, for a session that doesn't exist yet. The latest
-    /// come last.
-    pub skills: Vec<(PathBuf, Vec<Skill>)>,
+    /// come last. See [`skills_key`] for how the folders are written.
+    pub skills: Vec<(String, Vec<Skill>)>,
     /// Where the user was in a chat, unless that was the end. The latest come last.
     pub places: Vec<(SessionKey, Uri, Position)>,
 }
@@ -106,17 +119,27 @@ impl Default for Panels {
     }
 }
 
+/// Only the path for a folder on this computer. No path starts with the ID of another device.
+fn skills_key(host: &HostId, folder: &Folder) -> String {
+    match host.is_here() {
+        true => folder.as_str().to_owned(),
+        false => format!("{} {}", host.name(), folder.as_str()),
+    }
+}
+
 impl State {
-    pub fn learn_skills(&mut self, folder: &Path, skills: &[Skill]) {
-        self.skills.retain(|(known, _)| known != folder);
-        self.skills.push((folder.to_owned(), skills.to_vec()));
+    pub fn learn_skills(&mut self, host: &HostId, folder: &Folder, skills: &[Skill]) {
+        let key = skills_key(host, folder);
+        self.skills.retain(|(known, _)| *known != key);
+        self.skills.push((key, skills.to_vec()));
         let surplus = self.skills.len().saturating_sub(MOST_FOLDERS);
         self.skills.drain(..surplus);
     }
 
-    pub fn skills_in(&self, folder: &Path) -> &[Skill] {
+    pub fn skills_in(&self, host: &HostId, folder: &Folder) -> &[Skill] {
+        let key = skills_key(host, folder);
         let mut known = self.skills.iter();
-        let known = known.find(|(known, _)| known == folder);
+        let known = known.find(|(known, _)| *known == key);
         known.map_or(&[], |(_, skills)| skills)
     }
 
@@ -145,11 +168,15 @@ pub struct Saved {
     pub chat: Uri,
     #[serde(default)]
     pub draft: Draft,
-    /// Prompts on their way to the host that the agent should get when it's done, not at once.
+    /// Prompts on their way to the host that the agent should get when it's done, not at once. An
+    /// older version of Kedge only knows this about them, and not [`Self::outbox`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub later: Vec<PromptId>,
-    /// Those of them that are commands of extensions. Nobody knows whether they have run, so they
-    /// don't go out again by themselves.
+    /// All prompts on their way to the host, in this order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub outbox: Vec<OnItsWay>,
+    /// Commands of extensions that aren't over yet. Nobody knows whether they have run, so they don't
+    /// go out again by themselves.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub orders: Vec<PromptId>,
     /// The session doesn't exist before its first prompt.
@@ -157,11 +184,36 @@ pub struct Saved {
     pub start: Option<Start>,
 }
 
+/// A prompt on its way to the host. What it says is in the draft, unless the user has taken it back.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct OnItsWay {
+    pub id: PromptId,
+    /// What the host calls it. A prompt that the user changes on its way keeps this name.
+    pub name: String,
+    pub what: What,
+    pub when: When,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<ModelSelection>,
+    /// Attachments that the editor doesn't know.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub kept: Vec<MessageAttachment>,
+}
+
+/// What a prompt does with those that wait at the host.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum What {
+    New,
+    /// Also makes a new one of it if the host doesn't have it.
+    Change,
+    Remove,
+}
+
 /// What the user has chosen for a new session.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Start {
-    pub folder: Option<PathBuf>,
+    pub folder: Option<Folder>,
     /// The user doesn't want to trust the folder.
     pub has_declined: bool,
     /// The user trusts it, but the host didn't know that yet.
@@ -172,7 +224,7 @@ pub struct Start {
 impl Saved {
     /// Whether nothing would be lost without it.
     pub fn is_empty(&self) -> bool {
-        self.draft.is_empty()
+        self.draft.is_empty() && self.outbox.is_empty()
     }
 
     fn file(&self) -> String {
@@ -485,9 +537,12 @@ impl Shared {
             write_json(&self.folder.join(SETTINGS), settings)?;
             work.settings = None;
         }
-        while let Some(entry) = work.drafts.first_entry() {
-            let path = self.folder.join(DRAFTS).join(entry.key());
-            match entry.get() {
+        // A draft can move to another file. That one is there before the old one goes.
+        let mut names: Vec<String> = work.drafts.keys().cloned().collect();
+        names.sort_by_key(|name| work.drafts[name].is_none());
+        for name in names {
+            let path = self.folder.join(DRAFTS).join(&name);
+            match &work.drafts[&name] {
                 Some(saved) => {
                     for image in saved.draft.images() {
                         self.write_image(image, images)?;
@@ -499,7 +554,7 @@ impl Shared {
                     _ => {}
                 },
             }
-            entry.remove();
+            work.drafts.remove(&name);
         }
         if let Some(state) = &work.state {
             write_json(&self.folder.join(STATE), state)?;
@@ -555,6 +610,7 @@ mod tests {
             session,
             draft: Draft::from(prompt.into()),
             later: Vec::new(),
+            outbox: Vec::new(),
             orders: Vec::new(),
             start: None,
         }
@@ -603,11 +659,13 @@ mod tests {
             name: "review".into(),
             description: "Looks".into(),
         };
-        state.learn_skills(Path::new("/work"), std::slice::from_ref(&skill));
+        let (here, there) = (HostId::here(), HostId::nobody());
+        let work = Folder::new("/work");
+        state.learn_skills(&here, &work, std::slice::from_ref(&skill));
         let first = saved("a", "Half a sen");
         let mut second = saved("b", "Another");
         second.start = Some(Start {
-            folder: Some("/work".into()),
+            folder: Some(work.clone()),
             ..Start::default()
         });
         store.save_settings(&settings);
@@ -619,7 +677,8 @@ mod tests {
         let loaded = load(folder.path());
         assert_eq!(loaded.settings, settings);
         assert_eq!(loaded.state, state);
-        assert_eq!(loaded.state.skills_in(Path::new("/work")), [skill]);
+        assert_eq!(loaded.state.skills_in(&here, &work), [skill]);
+        assert_eq!(loaded.state.skills_in(&there, &work), []);
         assert_eq!(loaded.drafts, [first, second]);
     }
 

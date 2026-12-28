@@ -256,7 +256,11 @@ impl Frame {
     }
 
     fn follow_link(&self, target: Target, window: &mut Window, cx: &mut Context<Self>) {
-        let folder = self.pane().and_then(|pane| pane.read(cx).folder(cx));
+        let pane = self.pane().map(|pane| pane.read(cx));
+        let folder = pane.and_then(|pane| {
+            let folder = pane.folder(cx)?;
+            folder.here(&pane.key.host).map(Path::to_owned)
+        });
         let window = window.window_handle();
         let missing = move |path: &Path, cx: &mut App| {
             let problem = format!("{} isn't there.", path.display());
@@ -264,18 +268,19 @@ impl Frame {
                 window.push_notification(Notification::error(problem), cx);
             });
         };
-        files::open(target, folder, missing, cx);
+        files::open(target, folder.as_deref(), missing, cx);
     }
 
     /// The session on the screen, if the host knows it already. Panels of sessions on other devices
     /// would come from the extensions there.
     pub(super) fn tell_session(&self, cx: &mut Context<Self>) {
-        let here = &self.hosts.read(cx).here().id;
         let pane = self.pane().map(|pane| pane.read(cx));
-        let session = pane.filter(|pane| !pane.is_new() && pane.key.host == *here);
+        let is_elsewhere = pane.is_some_and(|pane| !pane.key.host.is_here());
+        let session = pane.filter(|pane| !pane.is_new() && !is_elsewhere);
         let session = session.map(|pane| pane.key.id().to_owned());
-        let area = &self.extending.area;
-        area.update(cx, |area, cx| area.set_session(session.as_deref(), cx));
+        self.extending.area.update(cx, |area, cx| {
+            area.set_session(session.as_deref(), is_elsewhere, cx);
+        });
     }
 
     /// The page with all of them. With a name, it's about this one.
