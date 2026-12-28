@@ -85,6 +85,13 @@ impl Panel {
         }
     }
 
+    /// Whether the keys go to this board after a click on it, see [`Board::claim`].
+    pub(super) fn leads(&self, id: &str) -> bool {
+        let claim = |id: &str| self.board(id).map_or(0, Board::claim);
+        let boards = self.sheet.as_ref().map_or(&[][..], |sheet| sheet.boards());
+        boards.iter().all(|it| claim(it) <= claim(id))
+    }
+
     pub(super) fn hears_keys(&self) -> bool {
         let sheet = self.sheet.as_ref();
         self.shown.keys || sheet.is_some_and(|sheet| !sheet.boards().is_empty())
@@ -108,7 +115,8 @@ impl Panel {
         let boards = self.sheet.as_ref().map_or(&[][..], |sheet| sheet.boards());
         let is_there = |id: &&str| boards.iter().any(|it| it == id);
         let board = board.or(self.active.as_deref()).filter(is_there);
-        let board = board.or_else(|| boards.first().map(String::as_str));
+        let first = || boards.iter().find(|id| self.leads(id));
+        let board = board.or_else(|| first().map(String::as_str));
         let board = board.and_then(|id| self.board(id));
         let cursor = board.and_then(|board| self.cursor(&board.id));
         if let Some(board) = board {

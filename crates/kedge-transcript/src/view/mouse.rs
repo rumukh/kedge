@@ -171,8 +171,10 @@ impl Transcript {
             return false;
         }
         self.take_keys(window, cx);
-        self.current = pointed.control.map(|it| (pointed.row, Spot::Control(it)));
         if let Some(controls) = self.shared.controls.clone() {
+            if controls.leads(&id, cx) {
+                self.current = pointed.control.map(|it| (pointed.row, Spot::Control(it)));
+            }
             let cell = pointed.cell;
             window.defer(cx, move |window, cx| controls.go_to(&id, cell, window, cx));
         }

@@ -38,6 +38,11 @@ pub trait Controls {
         None
     }
 
+    /// Whether the keys go to this board after a click on it.
+    fn leads(&self, _board: &str, _: &App) -> bool {
+        true
+    }
+
     /// The user goes to a cell with the mouse.
     fn go_to(&self, _board: &str, _: Cell, _: &mut Window, _: &mut App) {}
 

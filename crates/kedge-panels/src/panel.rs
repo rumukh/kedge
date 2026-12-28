@@ -986,10 +986,17 @@ impl Controls for Hands {
         self.0.upgrade()?.read(cx).cursor(board)
     }
 
+    fn leads(&self, board: &str, cx: &App) -> bool {
+        let panel = self.0.upgrade();
+        panel.is_some_and(|panel| panel.read(cx).leads(board))
+    }
+
     fn go_to(&self, board: &str, cell: Cell, window: &mut Window, cx: &mut App) {
-        let _ = self
-            .0
-            .update(cx, |panel, cx| panel.go_to(board, cell, window, cx));
+        let _ = self.0.update(cx, |panel, cx| {
+            if panel.leads(board) {
+                panel.go_to(board, cell, window, cx);
+            }
+        });
     }
 
     fn click(&self, board: &str, cell: Cell, is_right: bool, window: &mut Window, cx: &mut App) {

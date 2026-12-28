@@ -270,7 +270,11 @@ function testPanel(name, fake) {
       throw new Error(`No panel hears "${key}", because Kedge's window has that key for itself.`);
     }
     const { handlers } = look();
-    const boards = [...handlers].filter(([, part]) => part.hasCursor);
+    // The keys stay with a game when the user clicks on something like a row of digits.
+    const claim = ([, part]) => (part.change ? 2 : Number(part.fixed));
+    const all = [...handlers].filter(([, part]) => part.hasCursor);
+    const most = Math.max(...all.map(claim));
+    const boards = all.filter((board) => claim(board) === most);
     const [board, part] = boards.find(([id]) => id === active) ?? boards[0] ?? [];
     const place = part && (part.selected ?? (part.fixed ? undefined : cursors.get(board)));
     const move = MOVES[key];

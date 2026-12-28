@@ -576,7 +576,31 @@ fn the_arrows_move_the_cursor_unless_only_the_extension_does(cx: &mut TestAppCon
     user.keys("right");
     assert_eq!(user.answer(Ok(Value::Null)), change("grid", json!([0, 1])));
 
+    // The keys stay with the game after a click on a row of digits.
+    let digits = json!({
+        "kind": "board", "id": "digits", "label": "Digits", "rows": 1, "columns": 9,
+        "kinds": [{}], "cells": [0, 0, 0, 0, 0, 0, 0, 0, 0], "clicks": true,
+    });
     user.has_keys = true;
+    let own = change("grid", json!([1, 0]));
+    for (game, told) in [("selects", own), ("fixed", key("ArrowDown"))] {
+        let game = board(json!({ game: true }));
+        user.show(json!({ "kind": "column", "children": [digits, game] }));
+        let five = user.cx.update(|window, cx| {
+            window.render_frame(cx);
+            let panel = user.panel.read(cx);
+            panel.place_of_cell("digits", Place(0, 4), cx).unwrap()
+        });
+        user.cx.update(|window, cx| window.drag(five, five, cx));
+        user.keys("down");
+        let clicked = json!({ "cell": { "id": "digits", "cell": [0, 4] } });
+        assert_eq!(
+            serde_json::to_value(user.answer(Ok(Value::Null))).unwrap(),
+            clicked
+        );
+        assert_eq!(user.answer(Ok(Value::Null)), told);
+    }
+
     user.show(board(json!({ "fixed": true })));
     user.keys("right 5 enter");
     assert_eq!(user.answer(Ok(Value::Null)), key("ArrowRight"));

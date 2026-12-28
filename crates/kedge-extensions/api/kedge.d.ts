@@ -410,8 +410,8 @@ declare module "kedge" {
 
   /**
    * Equal cells, for games, calendars, heatmaps and the like. It fills the width and can have 2,500
-   * cells. The user goes from cell to cell with the mouse or the arrows, and clicks with the mouse or
-   * Enter.
+   * cells, with any numbers and about 200 different other texts. The user goes from cell to cell with
+   * the mouse or the arrows, and clicks with the mouse or Enter.
    */
   export function board(options: {
     id: string;
@@ -432,7 +432,8 @@ declare module "kedge" {
     height?: number;
     /**
      * The cell with the cursor, always together with `onSelect`. If you leave out both, Kedge keeps
-     * the cursor itself, and `onKey` hears where it is.
+     * the cursor itself, and `onKey` hears where it is. A board with both also keeps the keys when the
+     * user clicks on one without, such as a row of digits to choose from.
      */
     selected?: readonly [row: number, column: number] | null;
     /** The user has gone to this cell, with a click or with the arrows, so `selected` has to follow. */

@@ -332,6 +332,12 @@ impl Board {
         self.selects || self.clicks || self.right_clicks || self.fixed
     }
 
+    /// The keys are for the board with the highest one. They also stay there after a click on another
+    /// board, such as a row of digits below a game.
+    pub fn claim(&self) -> u8 {
+        2 * u8::from(self.selects) + u8::from(self.fixed)
+    }
+
     fn go(&self, cell: Place) -> Event {
         Event::Change {
             id: self.id.clone(),
@@ -555,12 +561,16 @@ impl Part {
         gone.into_iter().chain(clicked).collect()
     }
 
-    /// The same for a key with the name that it has in a browser. The first board gets the arrows.
+    /// The same for a key with the name that it has in a browser.
     pub fn press(&self, key: &str) -> Vec<Event> {
-        let mut board = None;
-        self.each(&mut |part| match part {
-            Self::Board(it) if board.is_none() && it.has_cursor() => board = Some(it),
-            _ => {}
+        let mut board: Option<&Board> = None;
+        self.each(&mut |part| {
+            if let Self::Board(it) = part
+                && it.has_cursor()
+                && board.is_none_or(|board| board.claim() < it.claim())
+            {
+                board = Some(it);
+            }
         });
         let cursor = board.and_then(|board| board.selected);
         let step = match key {
@@ -1496,6 +1506,12 @@ Docs <https://a.example>
         let entered = read(&board(9, 9, clicks)).unwrap().press("Enter");
         let clicked = json!([clicked]);
         assert_eq!(serde_json::to_value(entered).unwrap(), clicked);
+        let digits = board(1, 9, json!({ "clicks": true, "selected": [0, 4] }));
+        let game = json!({ "id": "game", "fixed": true, "selected": [3, 4] });
+        let both = column(vec![digits, board(9, 9, game)]);
+        let up = read(&both).unwrap().press("ArrowUp");
+        let told = json!([{ "key": { "key": "ArrowUp", "at": ["game", [3, 4]] } }]);
+        assert_eq!(serde_json::to_value(up).unwrap(), told);
         let plain = read(&text("a")).unwrap().press("ArrowUp");
         let up = json!([{ "key": { "key": "ArrowUp" } }]);
         assert_eq!(serde_json::to_value(plain).unwrap(), up);

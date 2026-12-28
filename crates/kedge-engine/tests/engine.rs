@@ -1009,8 +1009,30 @@ fn tests_understand_what_is_obvious() {
           view: ({ sessionState }) => board({ id: "b", label: "B", rows: 1, columns: 3, cell: () => "x",
             selected: sessionState.size === "small" ? null : [0, 1] }),
           onKey: (key, { sessionState, cell }) => sessionState.items.push(`${key} ${cell?.column}`),
+        }, both: {
+          title: "C",
+          view: ({ sessionState, sessionState: { items } }) => column([
+            board({ id: "digits", label: "D", rows: 1, columns: 9, cell: (_, column) => column + 1,
+              onClick: (_, column) => items.push(`digit ${column + 1}`) }),
+            board({ id: "game", label: "G", rows: 2, columns: 2, cell: () => "x",
+              ...(sessionState.size === "small"
+                ? { onSelect: (row, column) => items.push(`at ${row}/${column}`) }
+                : { selected: [1, 1] }) }),
+          ]),
+          onKey: (key, { sessionState, cell }) => sessionState.items.push(`${key} ${cell?.board}`),
         } },
         tests: {
+          "the keys stay with the game": async ({ panel, sessionState }) => {
+            const shown = panel("both");
+            await shown.click("digits/0/4");
+            await shown.key("ArrowDown");
+            await shown.key("x");
+            sessionState.size = "large";
+            await shown.click("digits/0/6");
+            await shown.key("ArrowUp");
+            kedge.assertEqual(sessionState.items,
+              ["digit 5", "at 0/0", "x game", "digit 7", "ArrowUp game"]);
+          },
           "only the extension moves the cursor": async ({ panel, sessionState }) => {
             const shown = panel("own");
             await shown.key("ArrowRight");
@@ -1033,7 +1055,7 @@ fn tests_understand_what_is_obvious() {
         },
     "#;
     let (passed, failed) = test(fields, json!([]));
-    assert_eq!(passed, 2, "{failed:?}");
+    assert_eq!(passed, 3, "{failed:?}");
     let message = |place: usize| failed[place].1.as_str();
     assert!(message(0).contains("its choices are \"small\", \"large\""));
     assert!(message(1).contains("is for the list \"all\""), "{failed:?}");
