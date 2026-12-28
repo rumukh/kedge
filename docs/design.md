@@ -328,13 +328,12 @@ This protects against mistakes and bad code. It doesn't contain a malicious agen
 - **The UI thread never waits.** Each host has a connection on other threads. They read what it says and turn a chat into rows, so the UI thread only gets the result. Even letting go of a long chat happens elsewhere, because that alone could take 50 ms.
 - **A prompt is on the disk before it goes out,** with the ID that it keeps. If the app or the host ends in between, it's sent again, and the host takes it once. If the disk is full, the app says so and sends it all the same. Those of one session go out one after the other, so they arrive in the order in which they were written.
 - **Each open chat has a pane.** The twelve latest ones stay, so going back takes no time. All others come from the host again, their last ten turns first.
-- **A session belongs to a host,** and the code never assumes that there's only one. So sessions on other devices only need a connection to them.
 - **Room for extensions.** Panels go next to the conversation, not around it, and commands into the list of all commands.
 - **One look.** Colours, fonts and sizes are only in gpui-kit's theme, which the editor and the transcript use, too.
 - **One app for each folder of Kedge.** Another start only shows the window that's already there.
 - **Starting** takes about 440 ms until the first picture, and 550 ms at p95 with the PC half busy. About 290 ms of that is the graphics driver. NVIDIA's checks the signature of its own 100 MB in every new process, and nothing can be drawn before. After that come GPUI's own device (30 ms), the window (70 ms) and the first picture (20 ms). So the driver starts before everything else. Meanwhile, other threads connect to the host, read the drafts and start the parts of Windows that the window will need. What's left could only be saved by an app that stays in memory after its window was closed.
 - **Little to do costs little.** The cursor stops blinking after a while, as everywhere in Windows, because each blink draws the window anew. GPUI 0.3 also wakes the window at every refresh of the screen, whether or not anything has changed. On a real screen, that took 2.6 % of a core all day. So its thread for that sleeps after six quiet seconds, and whatever happens to the window wakes it at once (`view/rest.rs`). The next version of GPUI does that by itself ([gpui#740](https://github.com/zed-industries/gpui/issues/740)), so this can go then. An idle app needs about 50 MB and 0.2 % of a core.
-- **Speed,** with 300 sessions, one of them with 800 MB, on a PC that was busy for 50 to 99 %. Opening a session takes 22 to 34 ms, 35 to 66 ms at p95. The large one takes 46 to 78 ms, 66 to 166 ms at p95. Switching takes 6 to 8 ms, up to 14 ms at p95. While a reply comes in, a key is in the window after 6 ms, 26 ms at p99. After the host was killed, everything works again within 1.7 s. All of this ends when the window has painted. Windows shows it one or two refreshes later.
+- **Speed,** with 300 sessions, one of them with 800 MB, on a PC that was busy for 50 to 99 %. Opening a session takes 22 to 34 ms, 35 to 66 ms at p95. The large one takes 46 to 78 ms, 66 to 166 ms at p95. Switching takes 6 to 8 ms, up to 14 ms at p95. While a reply comes in, a key is in the window after 6 ms, 26 ms at p99. After the host was killed, everything works again after 0.7 s, 0.8 s at worst. All of this ends when the window has painted. Windows shows it one or two refreshes later.
 - **Tests use the app like a person,** with keys, a mouse, a real host and a scripted model. The window is on a desktop that Windows never shows, so they don't disturb anybody. `cargo test --release -p kedge-tests --test desktop -- measure` measures how long people wait.
 
 The typing test showed what GPUI needs on Windows to stay fast:
@@ -342,6 +341,16 @@ The typing test showed what GPUI needs on Windows to stay fast:
 - Ask Windows for a paint after every change. GPUI alone can stop showing frames while keys arrive ([gpui#126](https://github.com/zed-industries/gpui/issues/126)).
 - Run the UI process above normal priority.
 - Update the transcript about once per screen refresh, split long replies into several rows and reuse rows that didn't change.
+
+### Sessions on other devices
+
+The window shows the sessions of all devices that are paired with this one, in the same list. `kedge pair` makes two devices know each other, and the app notices that within a second.
+
+- **Never on the wrong computer.** The name of the device is at each of its rows and projects in the list. It's the first thing above the conversation, and it's in the prompt, in every question and on the button that allows something. What's on this computer has no name. In the code, whoever asks for a host never gets another one instead. Paths on another device are of a type of their own, so nothing here can open them by mistake.
+- **Nothing here waits for another device.** Each has a connection of its own, on other threads. So the start, the list, typing and the sessions here are as fast as without any.
+- **A device that isn't there keeps its sessions in the list,** also after a restart of the app. They're grey, and they don't count among those that need the user. They can't be renamed, archived or deleted then, because that would happen hours later, when nobody expects it any more.
+- **Where the user may only watch,** there's no prompt, and nothing else that could change something. What they've seen isn't new any more, but only here.
+- **What only exists there** can't be opened here. That goes for files and also for addresses such as `localhost`, which would lead to this computer. The window says so instead.
 
 ### Prompt editor
 

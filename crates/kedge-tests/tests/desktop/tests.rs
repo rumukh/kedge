@@ -2,7 +2,6 @@
 
 use std::{
     env,
-    ffi::OsStr,
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
@@ -65,14 +64,14 @@ pub const ALL: &[Test] = &[
         let rig = Rig::with_host();
         Process::start(&rig, "late/before").finish();
         rig.kill_host();
-        let part = start_alone(&rig, "late/after");
+        let part = Process::start(&rig, "late/after");
         rig.wait_for_file("alone");
         rig.start_host();
         part.finish();
     }),
     ("prompts_go_out_in_order_or_not_at_all", || {
         let rig = Rig::with_host();
-        let part = start_alone(&rig, "away");
+        let part = Process::start(&rig, "away");
         rig.wait_for_file("trusted");
         rig.kill_host();
         rig.wait_for_file("sent");
@@ -81,7 +80,7 @@ pub const ALL: &[Test] = &[
     }),
     ("waiting_prompts_can_be_changed_without_a_host", || {
         let rig = Rig::with_host();
-        let part = start_alone(&rig, "change");
+        let part = Process::start(&rig, "change");
         rig.wait_for_file("waits");
         rig.kill_host();
         rig.wait_for_file("changed");
@@ -130,11 +129,6 @@ pub const ALL: &[Test] = &[
         part.finish();
     }),
 ];
-
-/// The app can't start a host, so there's only the one of the test.
-fn start_alone(rig: &Rig, name: &str) -> Process {
-    Process::start_with(rig, name, &[("KEDGE_HOST", OsStr::new("nothing"))])
-}
 
 /// These take long or cost money.
 pub const ON_REQUEST: &[Test] = &[

@@ -495,7 +495,12 @@ impl Pane {
                 }
                 cx.notify();
             }
-            News::About | News::Device => {
+            News::About => {
+                self.look_for_obstacles(cx);
+                cx.notify();
+            }
+            News::Device => {
+                self.tell_device(cx);
                 self.look_for_obstacles(cx);
                 cx.notify();
             }
@@ -553,9 +558,26 @@ impl Pane {
         });
         self._subscriptions.extend([wants, moves]);
         self.transcript = Some(transcript);
+        self.tell_device(cx);
         self.tell_models(cx);
         self.chat_changed(cx);
         self.learn_earlier_prompts(cx);
+    }
+
+    /// Each question in the conversation says on which device something would happen.
+    fn tell_device(&self, cx: &mut Context<Self>) {
+        let Some(transcript) = &self.transcript else {
+            return;
+        };
+        let host = self.host(cx);
+        let place = host
+            .place()
+            .map(|place| SharedString::from(place.to_owned()));
+        let can_change = host.can_change();
+        transcript.update(cx, |transcript, cx| {
+            transcript.set_device(place, cx);
+            transcript.set_view_only(!can_change, cx);
+        });
     }
 
     fn learn_earlier_prompts(&self, cx: &mut Context<Self>) {
@@ -891,7 +913,8 @@ impl Pane {
 
     /// People press Escape for many reasons. So the first time only says what the second one does.
     fn interrupt(&mut self, cx: &mut Context<Self>) {
-        if self.turn(cx).is_none() || self.stopping.is_some() {
+        let can_stop = self.turn(cx).is_some() && self.host(cx).can_change();
+        if !can_stop || self.stopping.is_some() {
             return cx.propagate();
         }
         if self.interrupting.take().is_some() {
@@ -910,6 +933,9 @@ impl Pane {
     /// Stops the agent.
     pub fn stop(&mut self, cx: &mut Context<Self>) {
         self.interrupting = None;
+        if !self.host(cx).can_change() {
+            return;
+        }
         self.stopping = self.turn(cx).map(str::to_owned);
         if let Some(transcript) = &self.transcript {
             transcript.update(cx, |transcript, cx| transcript.stop(cx));

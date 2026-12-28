@@ -89,6 +89,8 @@ impl Part {
     pub fn start_with(rig: &Rig, name: &str, variables: &[(&str, &OsStr)]) -> Self {
         let mut command = Command::new(env::current_exe().unwrap());
         command.envs(rig.environment()).env(PART, name);
+        // The rig has one. If the app was faster and started another one, no test could end that.
+        command.env("KEDGE_HOST", "nothing");
         command.envs(variables.iter().copied());
         Self(command.spawn().unwrap())
     }
