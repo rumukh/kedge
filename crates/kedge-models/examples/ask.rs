@@ -43,6 +43,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         .reply(ModelRequest {
             model,
             effort: None,
+            asked: Vec::new(),
             system: "Answer briefly.".into(),
             tools: Arc::new([]),
             history: vec![Arc::new(Message::User(prompt))],

@@ -156,6 +156,7 @@ fn request(api: Api, history: Vec<Arc<Message>>) -> ModelRequest {
     ModelRequest {
         model: model_id(api).into(),
         effort: Some("low".into()),
+        asked: Vec::new(),
         system: "You are a test agent.".into(),
         tools: Arc::new([ToolSpec {
             name: "read".into(),

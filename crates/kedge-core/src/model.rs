@@ -41,12 +41,30 @@ pub struct ModelRequest {
     pub model: String,
     /// One of the model's [`efforts`](ModelInfo::efforts). `None` leaves it to the server.
     pub effort: Option<String>,
+    /// Who was asked within [`history`](Self::history), and with which effort. A new entry starts
+    /// with each request for which one of the two is different than for the request before. The
+    /// last one is this request. Empty if nothing has ever changed.
+    ///
+    /// With it, a provider can send what was sent before unchanged, so that the server still finds
+    /// it in its cache. That's why a request also counts if the user has stopped it before there
+    /// was a reply.
+    pub asked: Vec<Asked>,
     pub system: Arc<str>,
     pub tools: Arc<[ToolSpec]>,
     pub history: Vec<Arc<Message>>,
     /// The same for all requests of a conversation, so that they reach the same prompt cache.
     pub cache_key: String,
     pub max_output_tokens: Option<u32>,
+}
+
+/// See [`ModelRequest::asked`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct Asked {
+    /// The first message that the request before didn't have yet, apart from its reply. If there's
+    /// none, it's the length of the history.
+    pub from: usize,
+    pub model: String,
+    pub effort: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]

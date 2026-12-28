@@ -1230,6 +1230,7 @@ impl Agent {
         Some(ModelRequest {
             model: model.model.clone(),
             effort: model.effort.clone(),
+            asked: Vec::new(),
             system: head.system.clone(),
             tools: head.tools.clone(),
             history: context::readable(history, model.accepts_images),
