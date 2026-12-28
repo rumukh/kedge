@@ -31,9 +31,11 @@ pub fn text(scratch: &Path) -> String {
             example.trim_end()
         )
     });
-    // What comes last has the most weight, and the examples look as if everything had to be there.
+    // What comes last has the most weight. Some models would think for minutes now, because the user has
+    // chosen that for other tasks, and because the examples look as if everything had to be right at once.
     format!(
-        "{}\n\n## The types\n\n```ts\n{}\n```{}\n\nNow write the small first version, and publish it.",
+        "{}\n\n## The types\n\n```ts\n{}\n```{}\n\nNow write the smallest version that does what the user has asked for \
+         straight into the file, and publish it. Don't think it through first.",
         guide.trim_end(),
         TYPES.replace("\r\n", "\n").trim_end(),
         examples.collect::<String>()

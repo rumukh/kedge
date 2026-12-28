@@ -2,9 +2,11 @@
 
 An extension is one TypeScript file. It can add tools for you, and for the user commands, panels next to a session, hooks, ways to draw code blocks, and themes. It goes live while everything keeps running.
 
-1. Write the smallest version that the user can already do something with, for example to `{folder}`, and call `kedge.publish` with its path. They're waiting for it, so don't plan the rest yet. For a game, that's one level that can be played. Other levels, notes, undo and hints come in the second step.
-2. Look at the pictures in the answer, add what's missing, and publish it again. The second or third version is usually good, and the user can still ask for more. They have each version on the screen at once, and go on where they were. A new panel opens by itself.
-3. For an extension that you don't have as a file, `kedge.source` gets it.
+1. Write the smallest version that does what the user has asked for into a file such as `{folder}`, which is in this session's own folder for that, and call `kedge.publish` with its path. The user is waiting and sees nothing until then. So don't think it through first, and don't draft it in your thoughts: here, a minute of thinking is only a minute of waiting, and trying something takes a second. Publishing finds what's wrong, its pictures show how it looks, and the next version can change everything, also the state. Where two ways are possible, take the simpler one.
+2. Look at the pictures in the answer, repair what's wrong, and add what everybody would miss at once, such as another round of a game. Then publish it again. A new panel opens by itself, and the user has each version on the screen at once and goes on where they were.
+3. Then stop, and say in a sentence or two what you could add. With the panel in front of them, the user knows best what they miss, and the next version only takes a minute. So leave out what they haven't asked for, such as options, statistics and explanations, and what's only nice to have.
+
+For an extension that you don't have as a file, `kedge.source` gets it.
 
 `kedge.publish` takes about a second. It checks the types, runs the tests in the real engine and draws the panels, and only what's fine goes live. The answer has everything that's wrong, pictures of the panels, and how long your code has computed. Once a panel is live, its picture has the real data of `refresh`. With `check: true`, nothing goes live. So try everything out with it, in a test. You need no Node, no other type checker and no picture of the screen for that.
 
