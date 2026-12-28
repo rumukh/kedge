@@ -116,25 +116,28 @@ pub(super) struct Candidate {
     has_hour: bool,
 }
 
-/// The list doesn't say it. But the Claude models that can do it are exactly those that always
-/// decide by themselves whether to think, and OpenAI promises it for GPT-6 and later. If a model
-/// refuses it after all, [`Provider`](crate::Provider) does without it.
-fn can_change_effort(id: &str, adaptive_thinking: Option<&str>) -> bool {
-    adaptive_thinking == Some("adaptive_only") || gpt(id) >= Some((6, 0))
+/// The list doesn't say it, so this is what Anthropic and OpenAI promise. If a model refuses it
+/// after all, [`Provider`](crate::Provider) does without it.
+fn can_change_effort(id: &str) -> bool {
+    match id.split_once('-') {
+        Some(("claude", _)) => version(id) >= Some((5, 5)),
+        Some(("gpt", _)) => version(id) >= Some((6, 0)),
+        _ => false,
+    }
 }
 
 /// The list doesn't say this either.
 fn has_cache_options(id: &str) -> bool {
-    gpt(id) >= Some((5, 6))
+    id.starts_with("gpt-") && version(id) >= Some((5, 6))
 }
 
-/// The version of a GPT.
-fn gpt(id: &str) -> Option<(u32, u32)> {
-    let version = id.strip_prefix("gpt-")?.split('-').next()?;
-    let (major, minor) = version.split_once('.').unwrap_or((version, "0"));
-    Some((major.parse().ok()?, minor.parse().ok()?))
+/// The first number in an ID such as `gpt-6-luna` or `claude-opus-5.6`.
+fn version(id: &str) -> Option<(u32, u32)> {
+    id.split('-').find_map(|part| {
+        let (major, minor) = part.split_once('.').unwrap_or((part, "0"));
+        Some((major.parse().ok()?, minor.parse().ok()?))
+    })
 }
-
 /// Reads the list and leaves out what an agent can't use: models that are turned off, that can't
 /// call tools, and `auto`, which only stands for other models.
 pub(super) fn candidates(mut list: Value) -> Result<Vec<Candidate>, ModelError> {
@@ -227,7 +230,7 @@ impl Candidate {
         Ok(Model {
             endpoint: Endpoint::new(api, &endpoint.base_url, headers, secrets)?,
             adaptive_thinking: adaptive_thinking.is_some_and(|support| support != "unsupported"),
-            can_change_effort: can_change_effort(&self.info.id, adaptive_thinking),
+            can_change_effort: can_change_effort(&self.info.id),
             has_cache_options,
             default_effort: self.default_effort,
             info: ModelInfo {
@@ -250,17 +253,20 @@ mod tests {
 
     #[test]
     fn newer_models_can_do_more() {
-        for (id, thinking, effort, cache) in [
-            ("claude-haiku-5.5", "adaptive_only", true, false),
-            ("claude-sonnet-5", "required", false, false),
-            ("gpt-6-luna", "unsupported", true, true),
-            ("gpt-10.1-sol", "unsupported", true, true),
-            ("gpt-5.6-sol-fast", "unsupported", false, true),
-            ("gpt-5.3-codex", "unsupported", false, false),
-            ("gpt-next", "unsupported", false, false),
-            ("grok-6.1", "unsupported", false, false),
+        for (id, effort, cache) in [
+            ("claude-opus-5.6", true, false),
+            ("claude-haiku-5.5", true, false),
+            ("claude-sonnet-5", false, false),
+            ("claude-haiku-4.5", false, false),
+            ("claude-opus-6-fast", true, false),
+            ("gpt-6-luna", true, true),
+            ("gpt-10.1-sol", true, true),
+            ("gpt-5.6-sol-fast", false, true),
+            ("gpt-5.3-codex", false, false),
+            ("gpt-next", false, false),
+            ("grok-6.1", false, false),
         ] {
-            let can = (can_change_effort(id, Some(thinking)), has_cache_options(id));
+            let can = (can_change_effort(id), has_cache_options(id));
             assert_eq!(can, (effort, cache), "{id}");
         }
     }

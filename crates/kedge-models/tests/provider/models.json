@@ -34,7 +34,7 @@
     },
     "object": "model_capabilities",
     "supports": {
-     "adaptive_thinking": "adaptive_only",
+     "adaptive_thinking": "required",
      "parallel_tool_calls": true,
      "reasoning_effort": [
       "low",

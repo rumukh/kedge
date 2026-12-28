@@ -283,8 +283,8 @@ fn newer_choices() -> Vec<Choice> {
 fn check_cache(model: &str, replies: &[AssistantMessage]) {
     let usages = replies.iter().map(|reply| reply.usage.unwrap());
     for (number, (last, now)) in usages.clone().zip(usages.skip(1)).enumerate() {
-        // The very end of a request isn't always kept.
-        let is_there = now.cache_read + 100 > last.input;
+        // A note about a new effort only gets into the cache with the next request.
+        let is_there = now.cache_read + 200 > last.input;
         assert!(is_there, "{model} had to read request {number} again");
     }
 }
