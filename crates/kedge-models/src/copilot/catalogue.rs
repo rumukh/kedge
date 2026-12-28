@@ -101,10 +101,10 @@ impl Prices {
     }
 }
 
-fn price_step(model: &str, billing: Value) -> Option<PriceStep> {
+fn prices(model: &str, billing: Value) -> Option<Prices> {
     let billing = Option::<Billing>::deserialize(billing)
         .inspect_err(|reason| tracing::warn!(model, %reason, "a model has unreadable prices"));
-    billing.ok()??.token_prices?.step()
+    billing.ok()??.token_prices
 }
 
 /// A model that may be usable, if there's an endpoint for it.
@@ -112,6 +112,8 @@ pub(super) struct Candidate {
     pub info: ModelInfo,
     adaptive_thinking: Option<String>,
     default_effort: Option<String>,
+    /// Whether Claude's cache can last for an hour. Without a price for that, it can't.
+    has_hour: bool,
 }
 
 /// The list doesn't say it. But the Claude models that can do it are exactly those that always
@@ -160,11 +162,17 @@ pub(super) fn candidates(mut list: Value) -> Result<Vec<Candidate>, ModelError> 
             let window = limits.max_context_window_tokens?;
             Some(window.saturating_sub(max_output_tokens))
         })?;
+        let prices = prices(&entry.id, entry.billing).unwrap_or_default();
         Some(Candidate {
             adaptive_thinking: supports.adaptive_thinking,
             default_effort: entry.default_reasoning_effort,
+            has_hour: prices.cache_write_1h_price.is_some(),
             info: ModelInfo {
-                price_step: price_step(&entry.id, entry.billing),
+                price_step: prices.step(),
+                // That depends on the API.
+                cache_minutes: None,
+                cache_minutes_from_start: None,
+                cache_renews: false,
                 id: entry.id,
                 name: entry.name,
                 vendor: entry.vendor.unwrap_or_default(),
@@ -211,13 +219,23 @@ impl Candidate {
             secrets.push(token.token);
         }
         let adaptive_thinking = self.adaptive_thinking.as_deref();
+        let cache_minutes = match api {
+            Api::Messages if !self.has_hour => Some(5),
+            _ => api.cache_minutes(),
+        };
         Ok(Model {
             endpoint: Endpoint::new(api, &endpoint.base_url, headers, secrets)?,
             adaptive_thinking: adaptive_thinking.is_some_and(|support| support != "unsupported"),
             can_change_effort: can_change_effort(&self.info.id, adaptive_thinking),
             has_cache_options: has_cache_options(&self.info.id),
             default_effort: self.default_effort,
-            info: self.info,
+            info: ModelInfo {
+                cache_minutes,
+                // Reading costs a fortieth of writing. More often than once an hour, it wouldn't
+                // pay off any more.
+                cache_renews: api == Api::Messages && self.has_hour,
+                ..self.info
+            },
         })
     }
 }

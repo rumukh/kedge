@@ -34,6 +34,7 @@ use std::{collections::BTreeMap, path::PathBuf};
 use kedge_core::{
     agent::{ModelChoice, Status},
     id::SessionId,
+    message::Cost,
     time::Timestamp,
 };
 use serde::{Deserialize, Serialize};
@@ -61,12 +62,21 @@ pub struct SessionInfo {
     pub title: String,
     pub folder: PathBuf,
     pub created: Timestamp,
-    /// When something was last saved.
+    /// When something has last happened in it.
     pub changed: Timestamp,
     pub status: Status,
     /// The host's own values, such as whether the user has read the last reply.
     #[serde(default)]
     pub extra: BTreeMap<String, Value>,
+}
+
+/// What a session has cost.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Spent {
+    pub all: Cost,
+    /// The part of it that only [kept](kedge_core::agent::Record::Refreshed) the conversation in the
+    /// server's cache, while nobody asked anything.
+    pub kept: Option<Cost>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
