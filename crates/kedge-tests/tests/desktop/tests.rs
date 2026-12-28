@@ -194,6 +194,8 @@ pub const ON_REQUEST: &[Test] = &[
     #[cfg(windows)]
     ("measure_beside_a_heavy_panel", heavy::measure),
     #[cfg(windows)]
+    ("measure_among_drawings", heavy::measure_among_drawings),
+    #[cfg(windows)]
     ("on_screen", screen::on_screen),
     // On macOS, the window would be on the screen, and nobody can say who sees it.
     #[cfg(not(target_os = "macos"))]
@@ -290,6 +292,8 @@ pub fn play(part: &str) {
         "measure" => speed::play_measure(),
         #[cfg(windows)]
         "heavy" => heavy::play(),
+        #[cfg(windows)]
+        "heavy/drawings" => heavy::play_among_drawings(),
         #[cfg(windows)]
         "on_screen" => screen::play(),
         #[cfg(not(target_os = "macos"))]

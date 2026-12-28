@@ -346,7 +346,7 @@ This protects against mistakes and bad code. It doesn't contain a malicious agen
   | Beside the panel | 3.1 to 3.7 ms | 9 to 10 ms |
   | While everything in it changes 28 times per second | 3.4 to 5.1 ms | 11 to 18 ms |
 
-  Scrolling the conversation takes until the next refresh of the screen, with a panel and without one (19 to 20 ms at p99). When nothing happens, a panel costs nothing, and the app, its host and the extension need 36 MB together, without the memory of the graphics card. `cargo test --release -p kedge-tests --test desktop -- heavy_panel` measures all of this.
+  Scrolling the conversation takes until the next refresh of the screen, with a panel and without one (19 to 20 ms at p99). When nothing happens, a panel costs nothing, and the app, its host and the extension need 36 MB together, without the memory of the graphics card. `cargo test --release -p kedge-tests --test desktop -- heavy_panel` measures all of this. With `among_drawings`, it's a conversation in which an extension draws something every few lines. There, a key takes 2.4 ms (5 ms at p99) while more of them come in, and 2.0 ms (6 ms) if they stay code.
 - **Safe mode** shows nothing of extensions, and a bar says so. The user can switch it on, and it comes by itself if the app has crashed twice soon after its start, because an extension could be the reason.
 
 ## Handover to a new version

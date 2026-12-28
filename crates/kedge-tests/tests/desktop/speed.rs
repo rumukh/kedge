@@ -389,10 +389,15 @@ async fn typing(app: &mut Driver) {
 
 /// Types while a reply comes in. The keys come from another thread, as from a keyboard.
 pub async fn type_during_reply(app: &mut Driver, what: &str) {
-    app.until_editor().await;
     let words = "Some words of a reply that goes on for quite a while, with `code` in it. ";
+    let reply = format!("{}\n\n", words.repeat(8)).repeat(60);
+    type_during(app, what, reply).await;
+}
+
+pub async fn type_during(app: &mut Driver, what: &str, reply: String) {
+    app.until_editor().await;
     let reply = Step {
-        say: format!("{}\n\n", words.repeat(8)).repeat(60),
+        say: reply,
         pieces: 4_000,
         pause: 8,
         ..Step::default()
