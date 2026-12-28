@@ -1,0 +1,205 @@
+//! Whether typing and scrolling wait for an extension. This is a measurement, not a test:
+//!
+//! ```text
+//! cargo test --release -p kedge-tests --test desktop -- heavy_panel
+//! ```
+//!
+//! The panel has nearly as much as Kedge accepts. At first it's only there, and then everything in it
+//! changes 60 times per second.
+
+use std::{
+    thread,
+    time::{Duration, Instant},
+};
+
+use gpui_kit::{App, InputEvent, ScrollDelta, ScrollEvent, Window, point, px};
+use kedge_desktop::view::app::after_paint;
+use kedge_tests::script::{call, prompt, say};
+use serde_json::json;
+use tokio::sync::mpsc::unbounded_channel;
+
+use crate::{
+    desktop,
+    driver::{Driver, Part, play as play_with},
+    extensions::{rows, until_panel},
+    rig::Rig,
+    speed::{Load, Times, host, print_head, sum_up, type_during_reply},
+    tests::start,
+    windows,
+};
+
+pub fn measure() {
+    let rig = Rig::with_extensions();
+    rig.file("heavy.ts", include_str!("heavy.ts"));
+    rig.start_host();
+    let load = Load::new();
+    Part::start(&rig, "heavy").finish();
+    println!("{}", load.said());
+}
+
+pub fn play() {
+    play_with(async |app: &mut Driver| {
+        app.patience = Duration::from_secs(300);
+        start(app).await;
+        let paragraph = "Some words that take more than one line, with `code` and **more** of it, \
+                         so that there is something to draw. ";
+        let part = format!(
+            "{}\n\n- one\n- two\n\n```rust\nfn main() {{\n    let answer = 42;\n}}\n```\n\n\
+             | A | B |\n|---|---|\n| 1 | 2 |\n\n",
+            paragraph.repeat(3)
+        );
+        app.write(&prompt("Start", &[say("Here I am.")]));
+        app.press("enter");
+        app.until_turns(1).await;
+        // Nobody would type all of this.
+        app.send(&prompt("Write a lot", &[say(&part.repeat(150))]))
+            .await;
+        app.until_turns(2).await;
+        print_head();
+        let conversation = Place::Conversation;
+        idle(app, "without a panel").await;
+        scroll(app, "without a panel", conversation).await;
+        type_during_reply(app, "typing, without a panel").await;
+
+        let arguments = json!({ "path": "heavy.ts" }).to_string();
+        let publish = json!({ "tool": "kedge.publish", "arguments": arguments });
+        app.until_editor().await;
+        app.send(&prompt("Show a lot", &[call("ext", publish), say("Done.")]))
+            .await;
+        until_panel(app, Some("Round 0")).await;
+        app.until_chat("the end", |chat| chat.active_turn.is_none())
+            .await;
+        app.picture("1-heavy");
+        idle(app, "beside the panel").await;
+        scroll(app, "beside the panel", conversation).await;
+        scroll(app, "in the panel", Place::Panel).await;
+        type_during_reply(app, "typing, beside the panel").await;
+
+        change(app, 15).await;
+        scroll(app, "beside the panel, while that changes", conversation).await;
+        rest(app).await;
+        change(app, 15).await;
+        scroll(app, "in the panel, while that changes", Place::Panel).await;
+        rest(app).await;
+        change(app, 40).await;
+        type_during_reply(app, "typing, while the panel changes").await;
+        app.picture("2-changed");
+        rest(app).await;
+    });
+}
+
+fn round(cx: &App, frame: &kedge_desktop::view::frame::Frame) -> usize {
+    let rows = rows(frame, cx);
+    let round = rows.iter().find_map(|row| row.strip_prefix("Round "));
+    let digits = round.unwrap_or_default().split_whitespace().next();
+    digits.unwrap_or("0").parse().unwrap_or(0)
+}
+
+/// Everything in the panel changes for so many seconds from now on.
+async fn change(app: &mut Driver, seconds: usize) {
+    app.until_editor().await;
+    // Something may be left from typing.
+    app.press("ctrl-a");
+    app.press("backspace");
+    app.type_in(&format!("/heavy.run {seconds}"));
+    app.press("enter");
+    let before = app.frame_now(|frame, cx| round(cx, frame));
+    app.until_it("other rounds", |frame, cx| round(cx, frame) > before + 5)
+        .await;
+}
+
+/// Waits until nothing changes any more.
+async fn rest(app: &mut Driver) {
+    let mut before = usize::MAX;
+    loop {
+        let now = app.frame_now(|frame, cx| round(cx, frame));
+        if now == before {
+            break println!("    after {now} rounds");
+        }
+        before = now;
+        app.wait(Duration::from_secs(2)).await;
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Place {
+    Conversation,
+    Panel,
+}
+
+/// Turns the wheel 100 times per second, in both directions. What asks for that is another thread, so
+/// this also has the time in which the window was busy with something else.
+async fn scroll(app: &mut Driver, what: &str, place: Place) {
+    let stop = Instant::now() + Duration::from_secs(10);
+    let (asked, mut asks) = unbounded_channel();
+    let window = app.window(|window, _| desktop::handle(window) as isize);
+    let wheel = thread::spawn(move || {
+        while Instant::now() < stop {
+            thread::sleep(Duration::from_millis(9));
+            let _ = asked.send(Instant::now());
+            // Without a message, the window doesn't know that somebody is there, and rests.
+            windows::nudge(window);
+        }
+    });
+    // One starts at its end, and the other one at its start.
+    let (x, distance) = match place {
+        Place::Conversation => (0.4, 90.0),
+        Place::Panel => (0.87, -90.0),
+    };
+    let times = Times::default();
+    let mut count = 0;
+    while let Some(asked) = asks.recv().await {
+        let is_first_way = count / 150 % 2 == 0;
+        count += 1;
+        let times = times.clone();
+        app.window(|window, cx| {
+            turn(
+                window,
+                x,
+                if is_first_way { distance } else { -distance },
+                cx,
+            );
+            after_paint(window, move || times.borrow_mut().push(asked.elapsed()));
+        });
+    }
+    wheel.join().unwrap();
+    // Back to where it was.
+    app.window(|window, cx| turn(window, x, distance * -10_000.0, cx));
+    app.wait(Duration::from_millis(200)).await;
+    sum_up(&format!("scrolling, {what}"), times.take());
+}
+
+fn turn(window: &mut Window, x: f32, distance: f32, cx: &mut App) {
+    let size = window.viewport_size();
+    let event = ScrollEvent {
+        position: point(size.width * x, size.height * 0.5),
+        delta: ScrollDelta::Pixels(point(px(0.0), px(distance))),
+        ..ScrollEvent::default()
+    };
+    window.dispatch_event(event.to_platform_input(), cx);
+}
+
+/// What it costs if nobody does anything.
+async fn idle(app: &mut Driver, what: &str) {
+    const TIME: Duration = Duration::from_secs(20);
+    // The window goes on for a few seconds after the last thing has happened.
+    app.wait(Duration::from_secs(10)).await;
+    let host = host();
+    let mut processes = vec![("the app".to_owned(), std::process::id())];
+    processes.push(("the host".to_owned(), host));
+    processes.extend(windows::children(host));
+    let before: Vec<_> = processes.iter().map(|it| windows::used(it.1)).collect();
+    app.wait(TIME).await;
+    let mut all = 0;
+    for ((name, process), before) in processes.into_iter().zip(before) {
+        let after = windows::used(process);
+        let share = (after.time - before.time).as_secs_f64() / TIME.as_secs_f64();
+        let memory = after.memory / 1_000_000;
+        all += memory;
+        println!(
+            "    idle, {what}: {name} needs {memory} MB and {:.1} % of a core",
+            share * 100.0
+        );
+    }
+    println!("    idle, {what}: {all} MB in all");
+}

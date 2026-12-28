@@ -13,8 +13,8 @@ use std::{
 
 use kedge_contain::inside;
 use kedge_extension_messages::{
-    FailedTest, Failure, FailureKind, Finish, Reply, Saved, Tested, Thrown, read_json, write,
-    write_json,
+    FailedTest, Failure, FailureKind, Finish, Reply, Saved, Session, Tested, Thrown, read_json,
+    write, write_json,
 };
 use serde::Deserialize;
 
@@ -59,6 +59,8 @@ struct Order<'a> {
     javascript: String,
     #[serde(default)]
     saved: Vec<Saved>,
+    #[serde(default)]
+    sessions: Vec<Session>,
 }
 
 /// The reply to an order, as JSON.
@@ -81,7 +83,7 @@ pub fn answer(engine: &mut Option<Engine>, json: &str) -> Result<String, Failure
             }
         }
         "test" => Reply {
-            tested: Some(test(&order.javascript, &order.saved)?),
+            tested: Some(test(&order)?),
             ..Reply::default()
         },
         // All others go to the JavaScript as they are.
@@ -96,7 +98,13 @@ pub fn answer(engine: &mut Option<Engine>, json: &str) -> Result<String, Failure
 /// After this, no other test begins.
 const ALL_TESTS_TIME: Duration = Duration::from_secs(10);
 
-fn test(javascript: &str, saved: &[Saved]) -> Result<Tested, Failure> {
+fn test(order: &Order) -> Result<Tested, Failure> {
+    let Order {
+        javascript,
+        saved,
+        sessions,
+        ..
+    } = order;
     let mut tested = Tested::default();
     let (engine, _) = Engine::load(javascript)?;
     let mut used = Duration::ZERO;
@@ -126,10 +134,10 @@ fn test(javascript: &str, saved: &[Saved]) -> Result<Tested, Failure> {
         used += kedge_contain::thread_cpu_time().saturating_sub(start);
     }
 
-    let mut draw = |saved: &[Saved], with: &str| -> Result<BTreeMap<_, _>, Failure> {
+    let mut draw = |saved: &[Saved], sessions: &[Session], with: &str| {
         let (engine, _) = Engine::load(javascript)?;
         let mut trees = BTreeMap::new();
-        for (panel, tree) in engine.draw_all(saved)? {
+        for (panel, tree) in engine.draw_all(saved, sessions)? {
             match tree {
                 Finish::Done(tree) => {
                     trees.insert(panel, tree);
@@ -144,11 +152,11 @@ fn test(javascript: &str, saved: &[Saved]) -> Result<Tested, Failure> {
             let name = format!("drawing the panels with {with}");
             tested.failed.push(FailedTest { name, thrown });
         }
-        Ok(trees)
+        Ok::<_, Failure>(trees)
     };
-    let panels = draw(&[], "a fresh state")?;
+    let panels = draw(&[], &[], "a fresh state")?;
     if saved.iter().any(|saved| saved.state.is_some()) {
-        draw(saved, "the state that's there now")?;
+        draw(saved, sessions, "the state that's there now")?;
     }
     tested.panels = panels;
     Ok(tested)

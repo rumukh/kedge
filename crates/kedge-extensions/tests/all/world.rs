@@ -14,10 +14,13 @@ use kedge_core::{
     blob::{BlobId, Blobs},
     id::{ExecutionId, SessionId},
     message::Part,
+    time::Timestamp,
     tool::{CallCheck, Tool, ToolContext, ToolOutcome, Workplace},
 };
 use kedge_extension_messages::{Author, Event, PanelState, parts};
-use kedge_extensions::{Ext, Extensions, Host, PanelKey, Parts, Place, Published, Suggestion};
+use kedge_extensions::{
+    Cost, Ext, Extensions, Host, PanelKey, Parts, Place, Published, Suggestion,
+};
 use kedge_store::Store;
 use kedge_tools::Tools;
 use serde_json::{Value, json};
@@ -34,6 +37,9 @@ pub struct Noted {
     pub panels: Mutex<HashMap<PanelKey, PanelState>>,
     pub prompts: Mutex<Vec<String>>,
     pub suggestions: Mutex<Vec<Suggestion>>,
+    /// Those of some sessions. For all others, it's the folder in which they work.
+    pub projects: Mutex<HashMap<SessionId, PathBuf>>,
+    pub costs: Mutex<Vec<Cost>>,
 }
 
 impl Host for Noted {
@@ -69,6 +75,16 @@ impl Host for Noted {
 
     fn title(&self, _: SessionId) -> Option<String> {
         Some("A session".into())
+    }
+
+    fn project(&self, session: SessionId) -> Option<PathBuf> {
+        self.projects.lock().unwrap().get(&session).cloned()
+    }
+
+    fn costs(&self, since: Timestamp) -> Result<Vec<Cost>, String> {
+        let mut costs = self.costs.lock().unwrap().clone();
+        costs.retain(|cost| cost.time >= since.0);
+        Ok(costs)
     }
 }
 
@@ -160,6 +176,13 @@ impl World {
         Self::open(folder)
     }
 
+    /// Another folder than the one in which sessions usually work.
+    pub fn folder(&self, name: &str) -> PathBuf {
+        let folder = self.folder.path().join(name);
+        fs::create_dir_all(&folder).unwrap();
+        folder
+    }
+
     pub fn session(&self) -> Session<'_> {
         self.session_with(SessionId::new())
     }
@@ -233,14 +256,18 @@ impl Session<'_> {
     /// Does what the loop does, with a user who allows everything. Returns whether it went well, and
     /// the text for the agent.
     pub async fn call(&self, tool: &str, arguments: Value) -> (bool, String) {
-        let checked = match self.check(tool, arguments.clone()) {
-            Ok(checked) => checked,
-            Err(problem) => return (false, problem),
-        };
+        match self.outcome(tool, arguments).await {
+            Ok(outcome) => (!outcome.is_error, text(&outcome)),
+            Err(problem) => (false, problem),
+        }
+    }
+
+    /// The same with everything that Kedge knows about it. The error is why it can't run.
+    pub async fn outcome(&self, tool: &str, arguments: Value) -> Result<ToolOutcome, String> {
+        let checked = self.check(tool, arguments.clone())?;
         let arguments = json!({ "tool": tool, "arguments": arguments.to_string() });
         let context = self.context(checked.needs_approval, CancellationToken::new());
-        let outcome = self.ext.run(arguments, context).await;
-        (!outcome.is_error, text(&outcome))
+        Ok(self.ext.run(arguments, context).await)
     }
 
     pub async fn ok(&self, tool: &str, arguments: Value) -> String {

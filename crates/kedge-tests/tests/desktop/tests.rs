@@ -13,6 +13,8 @@ use std::{
 };
 
 use ahp_types::state::{ChatState, PendingMessageKind, ToolCallState, TurnState};
+#[cfg(not(target_os = "macos"))]
+use gpui_kit::size;
 use gpui_kit::{App, Pixels, Point, Window, point, px, test::TestWindowExt as _};
 use kedge_desktop::{
     folder::Folder,
@@ -25,15 +27,16 @@ use kedge_link::extension;
 use kedge_tests::script::{Step, call, prompt, say};
 use serde_json::json;
 
-#[cfg(target_os = "linux")]
-use crate::wander;
 use crate::{
     copilot::Copilot,
     driver::{Driver, Part as Process, Test, play as play_with},
+    extensions,
     rig::{Rig, calls},
 };
 #[cfg(windows)]
-use crate::{desktop, screen, speed, windows};
+use crate::{desktop, heavy, screen, speed, windows};
+#[cfg(not(target_os = "macos"))]
+use crate::{driver::SCALE, wander};
 
 pub const ALL: &[Test] = &[
     #[cfg(windows)]
@@ -101,6 +104,14 @@ pub const ALL: &[Test] = &[
         Process::start(&rig, "settings/before").finish();
         Process::start(&rig, "settings/after").finish();
     }),
+    // Nobody can say on which screen a window of macOS is.
+    #[cfg(not(target_os = "macos"))]
+    ("nothing_is_cut_off_on_screens_with_another_scale", || {
+        for scale in ["1.25", "1.5", "2"] {
+            let scale = (SCALE, scale.as_ref());
+            Process::start_with(&Rig::with_host(), "scales", &[scale]).finish();
+        }
+    }),
     ("sessions_of_copilot_can_go_on", || {
         let copilot = Copilot::new();
         let rig = Rig::with_copilot(copilot.home());
@@ -122,6 +133,34 @@ pub const ALL: &[Test] = &[
         before.kill();
         Process::start(&rig, "crash/after").finish();
     }),
+    (
+        "a_panel_of_an_extension_comes_and_works",
+        extensions::a_panel_comes_and_works,
+    ),
+    (
+        "a_panel_can_have_all_kinds_of_parts",
+        extensions::a_panel_can_have_all_kinds_of_parts,
+    ),
+    (
+        "what_extensions_draw_is_in_the_conversation",
+        extensions::results_and_code_are_drawn,
+    ),
+    (
+        "users_run_commands_of_extensions",
+        extensions::users_run_commands,
+    ),
+    (
+        "a_theme_of_an_extension_changes_the_window",
+        extensions::a_theme_changes_the_window,
+    ),
+    (
+        "users_manage_extensions_in_the_window",
+        extensions::users_manage_extensions,
+    ),
+    (
+        "an_app_that_crashes_shows_nothing_of_extensions",
+        extensions::an_app_that_crashes_gets_safe,
+    ),
     ("what_was_written_outlives_its_session", || {
         let rig = Rig::with_host();
         let part = Process::start(&rig, "gone/before");
@@ -149,8 +188,11 @@ pub const ON_REQUEST: &[Test] = &[
     #[cfg(windows)]
     ("measure", speed::measure),
     #[cfg(windows)]
+    ("measure_beside_a_heavy_panel", heavy::measure),
+    #[cfg(windows)]
     ("on_screen", screen::on_screen),
-    #[cfg(target_os = "linux")]
+    // On macOS, the window would be on the screen, and nobody can say who sees it.
+    #[cfg(not(target_os = "macos"))]
     ("wander", wander::wander),
     // For whoever wants to see their own sessions of Copilot in Kedge. `KEDGE_TEST_COPILOT` is
     // Copilot's folder. The pictures in `KEDGE_PICTURES` are as private as the sessions.
@@ -162,16 +204,10 @@ pub const ON_REQUEST: &[Test] = &[
         rig.start_host();
         Process::start(&rig, "look").finish();
     }),
+    ("live_extension", extensions::a_real_model_extends_the_app),
     ("live_task", || {
         let rig = Rig::new();
-        let host = env::current_exe().unwrap();
-        let host = host
-            .ancestors()
-            .find(|it| it.ends_with("debug") || it.ends_with("release"));
-        let host = host
-            .unwrap()
-            .join(format!("kedge-host{}", env::consts::EXE_SUFFIX));
-        assert!(host.exists(), "build kedge-host first");
+        let host = real_host();
         // Nothing of the user's own sessions should be in the pictures.
         let copilot = rig.place.folder.parent().unwrap().join("copilot");
         let variables = [
@@ -184,6 +220,17 @@ pub const ON_REQUEST: &[Test] = &[
         assert!(end.success());
     }),
 ];
+
+/// The host that people get, and not the one for tests.
+pub fn real_host() -> PathBuf {
+    let program = env::current_exe().unwrap();
+    let mut folders = program.ancestors();
+    let folder = folders.find(|it| it.ends_with("debug") || it.ends_with("release"));
+    let host = format!("kedge-host{}", env::consts::EXE_SUFFIX);
+    let host = folder.unwrap().join(host);
+    assert!(host.exists(), "build kedge-host first");
+    host
+}
 
 fn one_part(name: &str) {
     let rig = Rig::with_host();
@@ -225,6 +272,8 @@ pub fn play(part: &str) {
         "alerts" => play_with(alerts),
         "settings/before" => play_with(change_settings),
         "settings/after" => play_with(see_settings),
+        #[cfg(not(target_os = "macos"))]
+        "scales" => play_with(scales),
         "copilot" => play_with(imported),
         "restart/before" => play_with(before_a_restart),
         "restart/after" => play_with(after_a_restart),
@@ -236,13 +285,15 @@ pub fn play(part: &str) {
         #[cfg(windows)]
         "measure" => speed::play_measure(),
         #[cfg(windows)]
+        "heavy" => heavy::play(),
+        #[cfg(windows)]
         "on_screen" => screen::play(),
-        #[cfg(target_os = "linux")]
+        #[cfg(not(target_os = "macos"))]
         "wander" => play_with(wander::walk),
         "look" => play_with(look_at_copilot),
         "live/before" => play_with(live_before),
         "live/after" => play_with(live_after),
-        _ => panic!("nobody knows the part {part}"),
+        part => extensions::play(part),
     }
 }
 
@@ -720,12 +771,38 @@ async fn models(app: &mut Driver) {
     app.press("ctrl-m");
     app.press("alt-c");
     app.press("enter");
-    send(app, "Long", &[say("Hi")]).await;
+    let long = Step {
+        tokens: 60_000,
+        ..say("Hi")
+    };
+    send(app, "Long", &[long]).await;
     app.until_turns(1).await;
     app.until_pane("a long context from the start", |pane, cx| {
         !pane.is_new() && limit(pane, cx) > Some(normal)
     })
     .await;
+
+    // Another level isn't free with this model.
+    let price = "price-of-level";
+    let place =
+        |app: &mut Driver| app.window(|window, _| window.find(("choice", 0_usize)).bounds());
+    app.press("ctrl-m");
+    app.until_there(price).await;
+    app.picture("price");
+    assert!(app.label(price).contains(" about 0.06 credits, "));
+    let before = place(app);
+    app.press("down");
+    assert!(app.label(price).starts_with("This model "));
+    assert_eq!(place(app), before);
+    app.press("up");
+    app.press("tab");
+    app.press("enter");
+    app.until_pane("another level", |pane, cx| {
+        pane.extra(cx).cost_of_new_level.is_none()
+    })
+    .await;
+    app.press("ctrl-m");
+    assert!(!app.is_there(price));
 }
 
 async fn sessions(app: &mut Driver) {
@@ -1230,9 +1307,87 @@ async fn see_settings(app: &mut Driver) {
         appearance: Appearance::Dark,
         text: TextSize::Huge,
         enter_is_new_line: true,
+        ..Settings::default()
     };
     assert_eq!(settings, expected);
     app.picture("after");
+}
+
+#[cfg(not(target_os = "macos"))]
+async fn scales(app: &mut Driver) {
+    one_session(app).await;
+    see_everything(app, "normal").await;
+    let room = match &*env::var(SCALE).unwrap() {
+        // A whole laptop, and as small as the window can be.
+        "1.5" => size(px(960.0), px(540.0)),
+        "2" => size(px(560.0), px(400.0)),
+        _ => return,
+    };
+    app.press("ctrl-tab");
+    app.window(|window, _| window.resize(room));
+    app.wait(Duration::from_millis(500)).await;
+    see_everything(app, "small").await;
+}
+
+/// Goes through everything that comes above the window or fills it.
+#[cfg(not(target_os = "macos"))]
+async fn see_everything(app: &mut Driver, size: &str) {
+    let scale = format!("{}-{size}", env::var(SCALE).unwrap());
+    app.picture(&format!("{scale}-session"));
+    app.assert_not_cut("send");
+    let dialogs = [
+        ("settings", "ctrl-,", &["surface", "close", "devices"][..]),
+        ("devices", "ctrl-shift-d", &["surface", "close", "pair"]),
+    ];
+    for (name, keys, inside) in dialogs {
+        app.press(keys);
+        app.until_there("surface").await;
+        app.wait(Duration::from_millis(500)).await;
+        app.picture(&format!("{scale}-{name}"));
+        for id in inside {
+            app.assert_not_cut(*id);
+        }
+        app.click("close");
+        app.until_gone("surface").await;
+    }
+    app.press("ctrl-m");
+    app.wait(Duration::from_millis(300)).await;
+    app.picture(&format!("{scale}-models"));
+    app.assert_not_cut(("level", 0_usize));
+    app.press("escape");
+    app.press("f1");
+    app.write("delete");
+    app.wait(Duration::from_millis(300)).await;
+    app.picture(&format!("{scale}-commands"));
+    app.press("enter");
+    app.until_there("ok").await;
+    app.wait(Duration::from_millis(500)).await;
+    app.picture(&format!("{scale}-delete"));
+    for id in ["surface", "cancel", "ok"] {
+        app.assert_not_cut(id);
+    }
+    app.click("cancel");
+    app.until_gone("surface").await;
+    app.press("ctrl-n");
+    app.until_there(("found", 0_usize)).await;
+    app.picture(&format!("{scale}-new"));
+    app.assert_not_cut("browse");
+    // It's in the same line as the field.
+    app.assert_visible("browse");
+    app.press("enter");
+    app.until_editor().await;
+    app.assert_visible("change");
+    app.click("change");
+    app.until_there(("found", 0_usize)).await;
+    // Nobody trusts this one yet.
+    app.write(data().to_str().unwrap());
+    app.press("enter");
+    app.until_there("ask").await;
+    app.picture(&format!("{scale}-trust"));
+    app.assert_visible("trust");
+    app.assert_visible("ask");
+    app.click("ask");
+    app.until_editor().await;
 }
 
 /// As the Copilot CLI would have recorded it in the folder of the project, with a model that

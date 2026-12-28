@@ -136,6 +136,17 @@ function fakeWorld() {
       const matcher = matcherOf(pathOf(pattern));
       return Object.keys(fake.files).filter((path) => matcher.test(path)).sort();
     },
+    costs({ days }) {
+      if (fake.costs === undefined) {
+        throw new Error(
+          "Tests know no costs. Say what there is: fake.costs = [{ time: Date.now(), model: " +
+            '"gpt-6-sol", credits: 2.5, project: "/project", session: "test" }]',
+        );
+      }
+      const start = Date.now() - days * 86_400_000;
+      const costs = parse(stringify(fake.costs)).filter(({ time }) => time >= start);
+      return costs.sort((a, b) => b.time - a.time);
+    },
     prompt: ({ text }) => void prompts.push(text),
     progress: () => undefined,
   };
@@ -149,7 +160,7 @@ function fakeWorld() {
 
 // --- What a test gets
 
-const session = { id: "test", folder: "/project" };
+const session = { id: "test", folder: "/project", project: "project:test" };
 
 /** Runs a handler with the same limit as live. */
 async function handle(run) {
@@ -191,10 +202,16 @@ function testPanel(name) {
     if (part.disabled) throw new Error(`"${id}" is disabled, so the user can't touch it.`);
     if (event === "change") typed.set(id, value);
     const isIgnored = event === "change" && part.kind === "input";
+    if (event === "select" && part.has && !part.has(value)) {
+      throw new Error(`"${id}" has no row with the key ${stringify(value)}.`);
+    }
     if (!part[event] && !isIgnored) {
       throw new Error(`"${id}" is a ${part.kind}, and nothing happens on "${event}".`);
     }
     const given = event === "submit" ? (typed.get(id) ?? part.value ?? "") : value;
+    if (part.fits && !part.fits(given)) {
+      throw new Error(`The user can't make ${stringify(given)} of "${id}", because it's a ${part.kind}.`);
+    }
     await handle(() => part[event]?.(given));
     look();
   };
@@ -220,7 +237,7 @@ function testContext(fake) {
     prompt: (text) => void fake.prompts.push(text),
     progress: () => undefined,
   };
-  const { sessionState, sharedState } = contextOf(session);
+  const { sessionState, projectState, sharedState } = contextOf(session);
   const hook = (name) => async (event) => {
     const run = find("hook", definition.hooks, name);
     const result = await handle(() => run.call(definition.hooks, event, contextOf(session)));
@@ -228,6 +245,7 @@ function testContext(fake) {
   };
   return {
     sessionState,
+    projectState,
     sharedState,
     async call(name, input) {
       const tool = find("tool", definition.tools, name);
@@ -259,10 +277,11 @@ function testContext(fake) {
 const openStates = (saved) => {
   for (const state of saved) obey(stringify({ order: "open", ...state }));
 };
-const fresh = [
-  { session: null, state: null, isForeign: false },
-  { session: session.id, state: null, isForeign: false },
-];
+const fresh = ["", session.project, session.id].map((owner) => ({
+  owner,
+  state: null,
+  isForeign: false,
+}));
 
 export const testNames = () => stringify(Object.keys(definition.tests ?? {}));
 
@@ -290,22 +309,20 @@ export const lostErrors = () => {
 };
 
 /**
- * Draws all panels with a state: with a fresh one, or with those that were saved. Returns the trees
- * or the errors by panel, as JSON.
+ * Draws all panels: with fresh states, or for some sessions with those that were saved. Returns the
+ * trees or the errors by panel, as JSON.
  */
 export function drawAll(json) {
-  const saved = parse(json);
-  // There may be a state for all sessions, but none of a session yet.
+  const { saved, sessions } = parse(json);
   openStates(fresh);
   openStates(saved);
-  const sessions = saved.map((state) => state.session).filter((id) => id !== null);
   const drawn = {};
-  for (const id of sessions.length > 0 ? sessions : [session.id]) {
+  for (const { id, project } of sessions.length > 0 ? sessions : [session]) {
     for (const panel of Object.keys(definition.panels ?? {})) {
       // The first error is enough.
       if (drawn[panel]?.threw) continue;
       try {
-        const { tree } = draw({ session: { ...session, id }, panel, rows: {} });
+        const { tree } = draw({ session: { ...session, id, project }, panel, rows: {} });
         drawn[panel] ??= { done: tree };
       } catch (error) {
         drawn[panel] = { threw: describe(error) };

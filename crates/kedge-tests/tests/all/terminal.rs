@@ -323,23 +323,20 @@ export default extension({
     cli::fine(&rig, &["extension", "add", "key.ts", "--yes"]);
     rig.file("key.ts", &source("two"));
     let mut terminal = Terminal::start(&rig, &["extension", "add", "key.ts"]);
-    terminal.ends_with(&["There's already an extension key.", "Go on? y or n:"]);
-    // Nobody can read as fast as this test.
-    thread::sleep(Duration::from_secs(1));
-    terminal.press("y\r");
     terminal.ends_with(&[
         "-  tools: { a: { description: \"A.\", run: () => \"one\" } },",
         "+  tools: { a: { description: \"A.\", run: () => \"two\" } },",
         " });",
-        "The extension key wants to:",
-        "- go on using the secret `KEY` for `api.example`.",
+        "The extension key could send every file",
+        "You're asked again for each new version.",
+        "What it wants, and why its author says so:",
+        "- go on using the secret `KEY` for `api.example`:",
         "What's different from the version before:",
-        "- Adds 1 line to its code and removes 1.",
-        "So it could send every file",
-        "Because it uses a secret, you're asked again",
-        "This is version 2 (",
+        "- Adds 1 line to its code and removes 1",
+        "Version 2 (",
         "Go on? y or n:",
     ]);
+    // Nobody can read as fast as this test.
     thread::sleep(Duration::from_secs(1));
     terminal.press("y\r");
     terminal.ends_with(&["Version 2 of key is live."]);

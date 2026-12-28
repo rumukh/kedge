@@ -26,6 +26,11 @@ mod desktop;
 mod devices;
 #[path = "desktop/driver.rs"]
 mod driver;
+#[path = "desktop/extensions.rs"]
+mod extensions;
+#[cfg(windows)]
+#[path = "desktop/heavy.rs"]
+mod heavy;
 #[cfg(windows)]
 #[allow(dead_code, clippy::precedence)]
 #[path = "../../../spikes/typing-streaming/crates/measure/src/marker.rs"]
@@ -46,7 +51,7 @@ mod screen;
 mod speed;
 #[path = "desktop/tests.rs"]
 mod tests;
-#[cfg(target_os = "linux")]
+#[cfg(not(target_os = "macos"))]
 #[path = "desktop/wander.rs"]
 mod wander;
 #[cfg(windows)]

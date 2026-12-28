@@ -1,6 +1,9 @@
 //! Copilot's model list.
 
-use kedge_core::model::{ModelError, ModelErrorKind, ModelInfo, PriceStep};
+use kedge_core::{
+    message::{Cost, CostUnit},
+    model::{ModelError, ModelErrorKind, ModelInfo, PriceStep},
+};
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -72,6 +75,8 @@ struct Prices {
     cache_write_price: Option<f64>,
     cache_write_1h_price: Option<f64>,
     max_prompt_tokens: Option<u64>,
+    /// The prices are for this many tokens.
+    batch_size: Option<f64>,
     /// For longer ones. Many models have the same prices there.
     long_context: Option<Box<Prices>>,
 }
@@ -98,6 +103,22 @@ impl Prices {
             output,
         };
         (input > 1.0 || output > 1.0).then_some(step)
+    }
+
+    /// How much more a token costs that the server doesn't find in its cache. Our requests put it
+    /// there again, and with many models, that costs more than only reading it.
+    fn of_forgetting(&self) -> Option<Cost> {
+        let writes = [self.cache_write_price, self.cache_write_1h_price];
+        let new = writes
+            .into_iter()
+            .flatten()
+            .fold(self.input_price?, f64::max);
+        let more = new - self.cache_read_price?;
+        let nanos = more * 1e9 / self.batch_size.filter(|size| *size > 0.0)?;
+        (nanos > 0.0).then_some(Cost {
+            nanos: nanos.round() as u64,
+            unit: CostUnit::CopilotAiCredit,
+        })
     }
 }
 
@@ -166,6 +187,8 @@ pub(super) fn candidates(mut list: Value) -> Result<Vec<Candidate>, ModelError> 
             Some(window.saturating_sub(max_output_tokens))
         })?;
         let prices = prices(&entry.id, entry.billing).unwrap_or_default();
+        let efforts = entry.supported_reasoning_efforts.unwrap_or_default();
+        let forgets = !efforts.is_empty() && !can_change_effort(&entry.id);
         Some(Candidate {
             adaptive_thinking: supports.adaptive_thinking,
             default_effort: entry.default_reasoning_effort,
@@ -176,12 +199,13 @@ pub(super) fn candidates(mut list: Value) -> Result<Vec<Candidate>, ModelError> 
                 cache_minutes: None,
                 cache_minutes_from_start: None,
                 cache_renews: false,
+                new_effort_price: prices.of_forgetting().filter(|_| forgets),
                 id: entry.id,
                 name: entry.name,
                 vendor: entry.vendor.unwrap_or_default(),
                 max_input_tokens,
                 max_output_tokens,
-                efforts: entry.supported_reasoning_efforts.unwrap_or_default(),
+                efforts,
                 accepts_images: supports.vision.unwrap_or(false),
             },
         })
@@ -249,6 +273,8 @@ impl Candidate {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use super::*;
 
     #[test]
@@ -268,6 +294,43 @@ mod tests {
         ] {
             let can = (can_change_effort(id), has_cache_options(id));
             assert_eq!(can, (effort, cache), "{id}");
+        }
+    }
+
+    /// Copilot has charged just that for the first two when the effort changed: 1.5352 credits for
+    /// 4,040 tokens, and 0.1152 for about 5,000.
+    #[test]
+    fn a_new_effort_costs_what_the_server_reads_again() {
+        for (id, efforts, prices, expected) in [
+            ("claude-sonnet-5", 2, [200, 20, 250, 400], Some(380_000)),
+            ("gpt-5.6-luna", 2, [20, 2, 25, 0], Some(23_000)),
+            ("grok-4.7", 2, [200, 50, 0, 0], Some(150_000)),
+            ("free-1", 2, [0, 0, 0, 0], None),
+            // It still finds everything.
+            ("claude-opus-5.6", 2, [400, 20, 500, 800], None),
+            // There's no other effort.
+            ("claude-haiku-4.5", 0, [100, 10, 125, 0], None),
+        ] {
+            let efforts = &["low", "high"][..efforts];
+            let [input, read, write, write_1h] = prices;
+            let list = json!({ "models": [{
+                "id": id,
+                "name": id,
+                "capabilities": { "limits": {
+                    "max_prompt_tokens": 100_000,
+                    "max_output_tokens": 10_000,
+                } },
+                "supportedReasoningEfforts": efforts,
+                "billing": { "tokenPrices": {
+                    "inputPrice": input,
+                    "cacheReadPrice": read,
+                    "cacheWritePrice": write,
+                    "cacheWrite1hPrice": write_1h,
+                    "batchSize": 1_000_000,
+                } },
+            }] });
+            let price = candidates(list).unwrap()[0].info.new_effort_price;
+            assert_eq!(price.map(|price| price.nanos), expected, "{id}");
         }
     }
 }

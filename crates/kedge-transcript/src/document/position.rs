@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     Document,
+    item::Kind,
     row::{Key, Place},
 };
 
@@ -16,8 +17,11 @@ pub struct Position {
     turn: String,
     /// The number of the part in the turn. 0 is the prompt.
     part: usize,
-    /// The number of the row in the part.
+    /// The number of the row in the part. In a text, that's the one of its block.
     row: usize,
+    /// If an extension has drawn that block: the number of the row in the drawing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    drawn: Option<usize>,
     /// How much of the row was above the view, from 0 to 1.
     share: f32,
 }
@@ -39,12 +43,22 @@ impl Document {
             Place::Working | Place::Footer => turn.items.len() + 1,
             _ => turn.items.iter().position(|item| item.part == key.part)? + 1,
         };
-        let before = self.rows[..row].iter().rev();
         let is_same = |other: Key| (other.turn, other.part) == (key.turn, key.part);
+        let is_text = turn
+            .items
+            .get(part.wrapping_sub(1))
+            .is_some_and(|item| item.is_text());
+        let block = key.block().filter(|_| is_text);
+        let is_drawn = block.is_some() && matches!(key.place, Place::Drawn(..));
+        let before = self.rows[..row].iter().rev().map(|row| row.key);
+        let before =
+            before.take_while(|other| is_same(*other) && (!is_drawn || other.block() == block));
+        let count = before.count();
         Some(Position {
             turn: turn.id.clone(),
             part,
-            row: before.take_while(|row| is_same(row.key)).count(),
+            row: block.map_or(count, |block| block as usize),
+            drawn: is_drawn.then_some(count),
             share,
         })
     }
@@ -71,6 +85,14 @@ impl Document {
             let key = self.rows[*index].key;
             key.part == part && !matches!(key.place, Place::Working | Place::Footer)
         });
+        let is_text = |item: &super::item::Item| matches!(item.kind, Kind::Text(_));
+        if turn
+            .items
+            .iter()
+            .any(|item| item.part == part && is_text(item))
+        {
+            return self.find_block(same, position, share);
+        }
         let Some(first) = same.next() else {
             // It's in a group that's closed now, for example.
             let key = Key {
@@ -86,5 +108,27 @@ impl Document {
             // Whatever was open there isn't any more.
             _ => (last, 0.0),
         })
+    }
+
+    /// The same for a text. These are all rows of it.
+    fn find_block(
+        &self,
+        rows: impl Iterator<Item = usize>,
+        position: &Position,
+        share: f32,
+    ) -> Option<(usize, f32)> {
+        let block = |row: usize| self.rows[row].key.block().unwrap_or_default() as usize;
+        let is_drawn = |row: usize| matches!(self.rows[row].key.place, Place::Drawn(..));
+        let before: Vec<usize> = rows.take_while(|row| block(*row) <= position.row).collect();
+        // If there's a drawing, its rows come first, and the code itself may come after them.
+        let mut same = before.iter().filter(|row| {
+            block(**row) == position.row && is_drawn(**row) == position.drawn.is_some()
+        });
+        if let Some(row) = same.nth(position.drawn.unwrap_or_default()) {
+            return Some((*row, share));
+        }
+        // It was drawn then and isn't now, or the other way round.
+        let nearest = before.iter().find(|row| block(**row) == position.row);
+        Some((*nearest.or(before.last())?, 0.0))
     }
 }

@@ -80,6 +80,9 @@ pub struct ListedVersion {
     pub number: u32,
     pub created: u64,
     pub author: Author,
+    /// The version that it has replaced, if that's still there. It isn't always the number before.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub follows: Option<u32>,
     /// What it changes, in the words of its author.
     pub change: String,
     /// What Kedge has found out about that, such as `Adds the tool sort`.

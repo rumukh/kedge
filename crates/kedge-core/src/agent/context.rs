@@ -458,6 +458,15 @@ fn is_after_break(state: &State, now: Timestamp) -> bool {
     is_forgotten(state, now, minutes.max(HOUR))
 }
 
+/// See [`Agent::is_cached`](super::Agent::is_cached).
+pub(super) fn is_cached(state: &State, now: Timestamp) -> bool {
+    let model = &state.carried.model;
+    let answered = state.answered.as_ref().map_or(0, |it| it.asked);
+    let mut whom = state.whom[..answered].iter();
+    let has_replied = whom.any(|it| it.model == model.model && it.effort == model.effort);
+    has_replied && !is_forgotten(state, now, model.cache_minutes.unwrap_or(HOUR))
+}
+
 /// Whether the last request was sent this many minutes ago, or earlier, and the server hasn't
 /// promised to keep the conversation for longer.
 fn is_forgotten(state: &State, now: Timestamp, minutes: u32) -> bool {

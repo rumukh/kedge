@@ -15,6 +15,7 @@ use std::{
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, value::RawValue};
 
+pub mod keys;
 mod listed;
 mod manifest;
 pub mod parts;
@@ -87,8 +88,9 @@ pub enum Order {
     /// there. Nothing of it reaches the user or the host.
     Test {
         javascript: String,
-        /// Shared, and then those of some sessions.
         saved: Vec<Saved>,
+        /// For whom the panels are drawn. All of their states are in `saved`.
+        sessions: Vec<Session>,
     },
     /// Gives it a state. It needs those that a [`Task`] is about before the task.
     Open(Saved),
@@ -99,9 +101,9 @@ pub enum Order {
         late: Vec<Late>,
         is_foreign: bool,
     },
-    /// It can forget the state of this session.
+    /// It can forget this state.
     Close {
-        session: String,
+        owner: String,
     },
     /// The host has stopped these, so their wishes won't get an answer.
     Forget {
@@ -136,14 +138,17 @@ pub enum Order {
 pub struct Session {
     pub id: String,
     pub folder: String,
+    /// Whose state it shares with the other sessions of its project, see [`Saved::owner`].
+    pub project: String,
 }
 
 /// A state as it was saved.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Saved {
-    /// `None` for the one that all sessions share.
-    pub session: Option<String>,
+    /// Whose it is: a session by its ID, or a project, which starts with `project:`. Empty for the
+    /// one that all sessions share.
+    pub owner: String,
     /// `None` if there's none yet.
     pub state: Option<Box<RawValue>>,
     /// An older version has saved it, so it may have to be changed.
@@ -154,7 +159,7 @@ pub struct Saved {
 #[derive(Debug, Serialize)]
 pub struct Late {
     /// As in [`Saved`].
-    pub session: Option<String>,
+    pub owner: String,
     pub before: Option<Box<RawValue>>,
     pub after: Box<RawValue>,
 }
@@ -287,8 +292,8 @@ pub struct Reply {
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct NewState {
-    /// `None` for the one that all sessions share.
-    pub session: Option<String>,
+    /// As in [`Saved`].
+    pub owner: String,
     pub state: Box<RawValue>,
 }
 
@@ -359,6 +364,11 @@ pub enum Want {
         args: Vec<String>,
         input: Option<String>,
         seconds: Option<f64>,
+    },
+    /// What agents have cost in the last days. The answer is a list with `time`, `model`, `credits`,
+    /// `project` and `session`, the newest first.
+    Costs {
+        days: f64,
     },
     /// Nobody waits for an answer to this one and the next.
     Progress {

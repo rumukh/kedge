@@ -47,6 +47,7 @@ Keep `kedge-desktop`, `kedge-host` and `kedge-engine` in the same folder, and pu
 - **Your other devices:** **Ctrl+Shift+D** pairs them with this one. Then their sessions are in the same list, and **Ctrl+Shift+N** starts one there.
 - **While an agent works,** Enter gives it your prompt at its next step, and Alt+Enter after it's done. Escape, twice, stops it.
 - **Trust:** Kedge asks for each new folder whether the agent may work there without asking. Even then, it asks before things that can't be undone.
+- **Extensions:** ask an agent for what you miss, such as "Add a panel with all TODO comments", "Draw CSV as a chart" or "I'd like a dark green theme". It's there a moment later, without a restart. **Ctrl+Shift+E** shows all of them, with their versions and a way back.
 - **Closing it is safe.** Drafts, sessions and your place in them are there again the next time.
 
 ## The command line

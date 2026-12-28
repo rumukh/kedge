@@ -5,7 +5,7 @@
 //! saved, and only then does anyone get a result that depends on them.
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     fmt,
     sync::{
         Arc,
@@ -30,6 +30,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     manager::{Inner, PanelKey, now},
+    owner::Owner,
     positions::Positions,
     process::{Patience, Process},
     wishes::Asking,
@@ -52,7 +53,7 @@ const REFRESH: Duration = Duration::from_secs(30);
 const MOST_WISHES: usize = 20;
 /// How many prompts one click can send.
 const MOST_PROMPTS: usize = 5;
-/// How many states of sessions are kept in the process.
+/// How many states of sessions and projects are kept in the process.
 const MOST_STATES: usize = 32;
 
 /// The rows that somebody wants to see, by the ID of their list.
@@ -178,7 +179,7 @@ pub enum Command {
 
 #[derive(Clone)]
 pub struct LateState {
-    pub session: Option<SessionId>,
+    pub owner: Owner,
     pub before: Option<String>,
     pub after: String,
 }
@@ -257,6 +258,7 @@ enum Report {
 
 struct Work {
     session: SessionId,
+    project: Owner,
     asking: Asking,
     may_prompt: bool,
     prompts: usize,
@@ -285,6 +287,7 @@ struct Opened {
 type PanelOf = (SessionId, String);
 
 struct Shown {
+    project: Owner,
     asking: Asking,
     /// When it gets new data. `None` while it does, or if it never does.
     refresh_at: Option<Instant>,
@@ -302,7 +305,7 @@ struct Actor {
     next_work: WorkId,
     /// Work that was stopped, and the engine doesn't know it yet.
     stopped: Vec<WorkId>,
-    states: HashMap<Option<SessionId>, Opened>,
+    states: HashMap<Owner, Opened>,
     shown: BTreeMap<PanelOf, Shown>,
     /// What the buttons of its panels ask first, by their IDs. After it was retired, there can still
     /// be a click on one of them.
@@ -478,14 +481,14 @@ impl Actor {
             } => {
                 let mut all = Vec::new();
                 for LateState {
-                    session,
+                    owner,
                     before,
                     after,
                 } in late
                 {
-                    self.open(session).await?;
+                    self.open(&owner).await?;
                     all.push(Late {
-                        session: session.map(|id| id.to_string()),
+                        owner: owner.name(),
                         before: before.and_then(|json| RawValue::from_string(json).ok()),
                         after: RawValue::from_string(after).map_err(|_| broken_state())?,
                     });
@@ -550,9 +553,11 @@ impl Actor {
         });
         // There, the user has asked for something.
         let may_prompt = matches!(task, Task::Command { .. } | Task::Event { .. });
-        let about = describe(session, &asking);
+        let project = self.project(session, &asking).await;
+        let about = describe(session, &project, &asking);
         let work = Work {
             session,
+            project: project.clone(),
             asking,
             may_prompt,
             prompts: 0,
@@ -567,8 +572,7 @@ impl Actor {
             stopped: None,
         };
         self.works.insert(id, work);
-        self.open(None).await?;
-        self.open(Some(session)).await?;
+        self.open_all(session, &project).await?;
         // Only now, because from here on nothing can change any more before its code runs.
         if let Some(question) = self.question_before(session, &task) {
             if confirmed.as_ref() != Some(&question) {
@@ -698,17 +702,22 @@ impl Actor {
     // --- Panels
 
     async fn show(&mut self, key: PanelOf, asking: Asking, rows: Rows) -> Result<(), End> {
-        self.open(None).await?;
-        self.open(Some(key.0)).await?;
+        let project = self.project(key.0, &asking).await;
+        self.open_all(key.0, &project).await?;
         let order = Order::Show {
-            session: describe(key.0, &asking),
+            session: describe(key.0, &project, &asking),
             panel: key.1.clone(),
             rows,
         };
         let before = self.shown.remove(&key);
         let is_new = before.is_none();
         let refresh_at = before.and_then(|shown| shown.refresh_at);
-        self.shown.insert(key.clone(), Shown { asking, refresh_at });
+        let shown = Shown {
+            project,
+            asking,
+            refresh_at,
+        };
+        self.shown.insert(key.clone(), shown);
         self.order(&order).await?;
         if is_new && self.pause(&key.1).is_some() {
             self.refresh(key, Vec::new()).await?;
@@ -783,16 +792,33 @@ impl Actor {
 
     // --- States
 
+    async fn project(&self, session: SessionId, asking: &Asking) -> Owner {
+        let (owner, folder) = (self.owner.clone(), asking.folder.clone());
+        let project = self.owner.block(move || {
+            let project = owner.host.project(session);
+            Owner::project(&project.unwrap_or(folder))
+        });
+        project.await
+    }
+
+    /// Everything that the handlers for a session get.
+    async fn open_all(&mut self, session: SessionId, project: &Owner) -> Result<(), End> {
+        for owner in [&Owner::All, project, &Owner::Session(session)] {
+            self.open(owner).await?;
+        }
+        Ok(())
+    }
+
     /// Makes sure that the process has a state.
-    async fn open(&mut self, session: Option<SessionId>) -> Result<(), End> {
-        if let Some(opened) = self.states.get_mut(&session) {
+    async fn open(&mut self, of: &Owner) -> Result<(), End> {
+        if let Some(opened) = self.states.get_mut(of) {
             opened.used = Instant::now();
             return Ok(());
         }
-        let (owner, version) = (self.owner.clone(), self.version.clone());
+        let (owner, version, name) = (self.owner.clone(), self.version.clone(), of.name());
         let saved = self
             .owner
-            .block(move || owner.store.state(&version.name, session))
+            .block(move || owner.store.state(&version.name, &name))
             .await
             .map_err(|error| End::Kedge(format!("Its state can't be read: {error}")))?;
         let (saved_by, json) = match saved {
@@ -801,30 +827,37 @@ impl Actor {
         };
         let state = json.clone().map(RawValue::from_string).transpose();
         let order = Order::Open(Saved {
-            session: session.map(|id| id.to_string()),
+            owner: of.name(),
             state: state.map_err(|_| broken_state())?,
             is_foreign: saved_by < self.version.number,
         });
         let used = Instant::now();
-        self.states.insert(session, Opened { json, used });
+        self.states.insert(of.clone(), Opened { json, used });
         self.order(&order).await
     }
 
     async fn close_old_states(&mut self) -> Result<(), End> {
         while self.states.len() > MOST_STATES {
-            let is_needed = |id: &SessionId| {
-                self.works.values().any(|work| work.session == *id)
-                    || self.shown.keys().any(|(session, _)| session == id)
-            };
-            let open = self.states.iter();
-            let open = open.filter_map(|(id, opened)| Some(((*id)?, opened.used)));
-            let open = open.filter(|(id, _)| !is_needed(id));
-            let Some((session, _)) = open.min_by_key(|(_, used)| *used) else {
+            let works = self.works.values();
+            let works = works.map(|work| (work.session, &work.project));
+            let shown = self.shown.iter();
+            let shown = shown.map(|((session, _), shown)| (*session, &shown.project));
+            let used: HashSet<Owner> = works
+                .chain(shown)
+                .flat_map(|(session, project)| [Owner::Session(session), project.clone()])
+                .chain([Owner::All])
+                .collect();
+            let idle = self
+                .states
+                .iter()
+                .filter(|(owner, _)| !used.contains(owner));
+            let oldest = idle.min_by_key(|(_, opened)| opened.used);
+            let Some(owner) = oldest.map(|(owner, _)| owner.clone()) else {
                 break;
             };
-            self.states.remove(&Some(session));
-            let session = session.to_string();
-            self.order(&Order::Close { session }).await?;
+            self.states.remove(&owner);
+            let owner = owner.name();
+            self.order(&Order::Close { owner }).await?;
         }
         Ok(())
     }
@@ -833,17 +866,17 @@ impl Actor {
     /// saved.
     async fn save(&mut self, states: Vec<NewState>, care: Care) -> Result<Option<String>, End> {
         let mut late = Vec::new();
-        for NewState { session, state } in states {
-            let session = session.map(|id| id.parse().map(SessionId)).transpose();
-            let session = session.map_err(|_| End::Kedge("It has an unknown session.".into()))?;
+        for NewState { owner, state } in states {
+            let owner = Owner::read(&owner);
+            let owner = owner.ok_or_else(|| End::Kedge("It has an unknown state.".into()))?;
             let after = String::from(Box::<str>::from(state));
             let opened = Opened {
                 json: Some(after.clone()),
                 used: Instant::now(),
             };
-            let before = self.states.insert(session, opened);
+            let before = self.states.insert(owner.clone(), opened);
             late.push(LateState {
-                session,
+                owner,
                 before: before.and_then(|before| before.json),
                 after,
             });
@@ -863,8 +896,9 @@ impl Actor {
             }
             let (owner, version, late) = (self.owner.clone(), self.version.clone(), late.clone());
             let is_saved = self.owner.block(move || {
-                let changes = late.iter().map(|late| Change {
-                    session: late.session,
+                let names: Vec<_> = late.iter().map(|late| late.owner.name()).collect();
+                let changes = names.iter().zip(late.iter()).map(|(owner, late)| Change {
+                    owner,
                     before: late.before.as_deref(),
                     after: &late.after,
                 });
@@ -1022,7 +1056,10 @@ impl Actor {
                 let report = self.report.clone();
                 let fulfilled = tokio::spawn(async move {
                     let _turn = wishes.acquire_owned().await;
-                    owner.outside.fulfil(want, &asking, &cancel).await
+                    match want {
+                        Want::Costs { days } => owner.costs(days, &asking.needs).await,
+                        want => owner.outside.fulfil(want, &asking, &cancel).await,
+                    }
                 });
                 tokio::spawn(async move {
                     let crashed = |_| Answer::Failed("Kedge failed while it did this.".into());
@@ -1074,9 +1111,10 @@ fn answer_all(answers: Vec<oneshot::Sender<Outcome>>, result: &Outcome) {
     }
 }
 
-fn describe(session: SessionId, asking: &Asking) -> Session {
+fn describe(session: SessionId, project: &Owner, asking: &Asking) -> Session {
     Session {
-        id: session.to_string(),
+        id: Owner::Session(session).name(),
+        project: project.name(),
         folder: asking.folder.to_string_lossy().into_owned(),
     }
 }

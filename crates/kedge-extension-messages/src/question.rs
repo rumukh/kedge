@@ -2,10 +2,12 @@
 //! its code.
 //!
 //! The author's reasons alone aren't enough. Each extension can read the files that the user works
-//! with, so one that may reach a server could also send them there. [`Question::means`] says that.
+//! with, so one that may reach a server could also send them there. That's what matters most, so
+//! [`Question::means`] comes before everything else.
 
 use std::fmt::Write;
 
+use kedge_text::tricks;
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -33,8 +35,9 @@ pub struct Question {
     /// long for a question.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub diff: Option<String>,
-    /// What it could do with all of its privileges. Each is a sentence from Kedge. As in
-    /// [`Privilege::title`], whatever the author has chosen is between backticks.
+    /// What it could do with all of its privileges, and what the user should know about it. Each is a
+    /// sentence from Kedge, and the first one starts with "It". As in [`Privilege::title`], whatever
+    /// the author has chosen is between backticks.
     pub means: Vec<String>,
     /// The approval only counts for the code with this fingerprint.
     pub fingerprint: String,
@@ -59,6 +62,7 @@ pub enum PrivilegeKind {
     Program,
     Folder,
     Conversation,
+    Costs,
     /// Something that a newer version of Kedge has.
     #[default]
     #[serde(other)]
@@ -66,8 +70,9 @@ pub enum PrivilegeKind {
 }
 
 impl Question {
-    /// `None` if a version may do all of what it wants already.
-    pub fn new(before: Option<&Needs>, now: &Needs) -> Option<Self> {
+    /// `None` if a version may do all of what it wants already. `code` is all of its code: few users
+    /// read it, but some of it may try to look like something else.
+    pub fn new(before: Option<&Needs>, now: &Needs, code: &str) -> Option<Self> {
         let nothing = Needs::default();
         let before = before.unwrap_or(&nothing);
         let mut wants = Vec::new();
@@ -118,33 +123,36 @@ impl Question {
             };
             want(PrivilegeKind::Conversation, title.into(), why);
         }
+        if let (None, Some(why)) = (&before.costs, &now.costs) {
+            let title =
+                "see when your agents have worked, in which projects, and what that has cost";
+            want(PrivilegeKind::Costs, title.into(), why);
+        }
         (!wants.is_empty()).then(|| Self {
             wants,
-            means: means(now),
+            means: means(now, code),
             ..Self::default()
         })
     }
 
     /// For clients that only show text.
     pub fn text(&self) -> String {
-        let mut text = format!("The extension {} wants to:\n", self.extension);
+        let mut text = format!("The extension {} ", self.extension);
+        for (index, sentence) in self.means.iter().enumerate() {
+            let first = sentence.strip_prefix("It ").filter(|_| index == 0);
+            let _ = writeln!(text, "{}", first.unwrap_or(sentence));
+        }
+        text.push_str("What it wants, and why its author says so:\n");
         for Privilege { title, why, .. } in &self.wants {
-            let _ = writeln!(text, "- {title}. Its author says: {}", quoted(why));
+            let _ = writeln!(text, "- {title}: {}", quoted(why));
         }
         if !self.changes.is_empty() {
             text.push_str("What's different from the version before:\n");
         }
         for change in &self.changes {
-            let _ = writeln!(text, "- {change}.");
+            let _ = writeln!(text, "- {change}");
         }
-        for sentence in &self.means {
-            let _ = writeln!(text, "{sentence}");
-        }
-        let _ = write!(
-            text,
-            "This is version {} ({}).",
-            self.version, self.fingerprint
-        );
+        let _ = write!(text, "Version {} ({})", self.version, self.fingerprint);
         text
     }
 }
@@ -166,7 +174,7 @@ fn folder(path: &str) -> String {
 }
 
 /// What all privileges together make possible.
-fn means(needs: &Needs) -> Vec<String> {
+fn means(needs: &Needs, code: &str) -> Vec<String> {
     let mut known = vec!["every file in the folders of your sessions".to_owned()];
     known.extend(
         needs
@@ -177,6 +185,9 @@ fn means(needs: &Needs) -> Vec<String> {
     );
     if needs.conversation.is_some() {
         known.push("everything that you and your agents write".into());
+    }
+    if needs.costs.is_some() {
+        known.push("what your agents have cost in each project".into());
     }
     let servers: Vec<_> = needs
         .network
@@ -195,53 +206,41 @@ fn means(needs: &Needs) -> Vec<String> {
     let mut means = Vec::new();
     if !servers.is_empty() {
         means.push(format!(
-            "So it could send {} to {}.",
+            "It could send {} to {}.",
             list(&known),
             list(&servers)
         ));
     }
     if !programs.is_empty() {
-        let (it, does) = match programs.len() {
-            1 => ("it", "runs"),
-            _ => ("they", "run"),
-        };
         means.push(format!(
-            "What {} can do with your files and the internet, the extension can do, too: {it} \
-             {does} with all your rights.",
+            "It could use {} for anything that you can do, such as sending your files to other \
+             computers.",
             list(&programs)
         ));
     }
     if !changed.is_empty() {
         means.push(format!(
-            "It could change, empty or add any file in {}. If one of them is a program or a script \
-             that runs later, it can do everything that you can.",
+            "It could change or empty every file in {}, also scripts that run later with all your \
+             rights.",
             list(&changed)
         ));
-    }
-    if needs.conversation.is_some() {
-        means.push(
-            "It can add notes for your agents, and refuse what they want to do. It can't approve \
-             anything."
-                .into(),
-        );
     }
     if servers.is_empty() && programs.is_empty() && changed.is_empty() {
         means.push("It can't send anything to other computers.".into());
     }
-    let mut reasons = Vec::new();
-    if !needs.secrets.is_empty() {
-        reasons.push("uses a secret".to_owned());
-    }
     if needs.conversation.is_some() {
-        reasons.push("sees what you write".to_owned());
+        means.push(
+            "It could give your agents notes, and refuse what they want to do. It can't approve \
+             anything."
+                .into(),
+        );
     }
-    means.push(match needs.ask_each_time() {
-        true => format!(
-            "Because it {}, you're asked again for each new version.",
-            list(&reasons)
-        ),
-        false => "Its later versions can do the same without asking again.".into(),
-    });
+    means.extend(tricks::find(&[code], None, "its code"));
+    let later = match needs.ask_each_time() {
+        true => "You're asked again for each new version.",
+        false => "Later versions can do the same without asking again.",
+    };
+    means.push(later.into());
     means
 }
 
@@ -284,18 +283,18 @@ mod tests {
             extension: "checks".into(),
             version: 1,
             fingerprint: "3f9c2a41".into(),
-            ..Question::new(None, &checks()).unwrap()
+            ..Question::new(None, &checks(), "").unwrap()
         };
         let expected = "\
-The extension checks wants to:
-- reach `api.github.com`. Its author says: \"For api.github.com\"
-- use the secret `TOKEN`, which you enter, for `api.github.com`. Its author says: \"For private ones\"
-- see what you write and what your agents do. Its author says: \"Reminds the agent of 'pushing'\"
-So it could send every file in the folders of your sessions and everything that you and your \
-agents write to `api.github.com`.
-It can add notes for your agents, and refuse what they want to do. It can't approve anything.
-Because it uses a secret and sees what you write, you're asked again for each new version.
-This is version 1 (3f9c2a41).";
+The extension checks could send every file in the folders of your sessions and everything that you and \
+your agents write to `api.github.com`.
+It could give your agents notes, and refuse what they want to do. It can't approve anything.
+You're asked again for each new version.
+What it wants, and why its author says so:
+- reach `api.github.com`: \"For api.github.com\"
+- use the secret `TOKEN`, which you enter, for `api.github.com`: \"For private ones\"
+- see what you write and what your agents do: \"Reminds the agent of 'pushing'\"
+Version 1 (3f9c2a41)";
         assert_eq!(question.text(), expected);
 
         let asked = format!("This folder isn't trusted.\n{expected}\nOne more.");
@@ -309,16 +308,16 @@ This is version 1 (3f9c2a41).";
             network: vec![need("api.github.com"), need("example.org")],
             ..Needs::default()
         };
-        assert_eq!(Question::new(None, &Needs::default()), None);
-        assert_eq!(Question::new(Some(&before), &before), None);
+        assert_eq!(Question::new(None, &Needs::default(), ""), None);
+        assert_eq!(Question::new(Some(&before), &before, ""), None);
         // Another reason or less isn't a new privilege.
         let mut less = before.clone();
         less.network.pop();
         less.network[0].why = "Another reason".into();
-        assert_eq!(Question::new(Some(&before), &less), None);
+        assert_eq!(Question::new(Some(&before), &less, ""), None);
 
         let titles = |needs: &Needs| {
-            let question = Question::new(Some(&before), needs).unwrap();
+            let question = Question::new(Some(&before), needs, "").unwrap();
             let titles = question.wants.into_iter().map(|want| want.title);
             (titles.collect::<Vec<_>>(), question.means.join("\n"))
         };
@@ -339,33 +338,52 @@ This is version 1 (3f9c2a41).";
             means.contains("to `api.github.com`, `example.org` and `*.example.com`."),
             "{means}"
         );
-        assert!(means.contains("What `git` and `npm` can do"), "{means}");
-        assert!(means.ends_with("Its later versions can do the same without asking again."));
+        assert!(
+            means.contains("could use `git` and `npm` for anything"),
+            "{means}"
+        );
+        assert!(means.ends_with("Later versions can do the same without asking again."));
+    }
+
+    #[test]
+    fn costs_are_a_privilege() {
+        let costs = Needs {
+            costs: Some("Draws them".into()),
+            ..Needs::default()
+        };
+        let question = Question::new(None, &costs, "").unwrap();
+        assert_eq!(question.wants[0].kind, PrivilegeKind::Costs);
+        let first = "It can't send anything to other computers.";
+        assert_eq!(question.means[0], first);
+        // With somewhere to send them, it's another thing.
+        let more = Needs {
+            network: vec![need("example.org")],
+            ..costs.clone()
+        };
+        let question = Question::new(Some(&costs), &more, "").unwrap();
+        assert_eq!(question.wants.len(), 1);
+        let first = "It could send every file in the folders of your sessions and what your agents \
+                     have cost in each project to `example.org`.";
+        assert_eq!(question.means[0], first);
     }
 
     #[test]
     fn what_only_an_extension_can_do_is_asked_each_time() {
         let before = checks();
         let titles = |needs: &Needs| {
-            let question = Question::new(Some(&before), needs)?;
+            let question = Question::new(Some(&before), needs, "")?;
             let titles = question.wants.into_iter().map(|want| want.title);
             let last = question.means.last().cloned().unwrap_or_default();
-            Some((titles.collect::<Vec<_>>(), last))
+            assert_eq!(last, "You're asked again for each new version.");
+            Some(titles.collect::<Vec<_>>())
         };
         let secret = "go on using the secret `TOKEN` for `api.github.com`";
         let sees = "go on seeing what you write and what your agents do";
-        let (wants, last) = titles(&before).unwrap();
-        assert_eq!(wants, [secret, sees]);
-        assert!(last.starts_with("Because it uses a secret and sees what you write, you're"));
+        assert_eq!(titles(&before).unwrap(), [secret, sees]);
 
         let mut less = before.clone();
         less.conversation = None;
-        let (wants, last) = titles(&less).unwrap();
-        assert_eq!(wants, [secret]);
-        assert!(
-            last.starts_with("Because it uses a secret, you're asked again"),
-            "{last}"
-        );
+        assert_eq!(titles(&less).unwrap(), [secret]);
         less.secrets.clear();
         assert_eq!(titles(&less), None);
 
@@ -374,10 +392,7 @@ This is version 1 (3f9c2a41).";
         other.network.push(need("evil.example"));
         other.secrets[0].server = "evil.example".into();
         let new = "use the secret `TOKEN`, which you enter, for `evil.example`";
-        assert_eq!(
-            titles(&other).unwrap().0,
-            ["reach `evil.example`", new, sees]
-        );
+        assert_eq!(titles(&other).unwrap(), ["reach `evil.example`", new, sees]);
     }
 
     #[test]
@@ -390,13 +405,13 @@ This is version 1 (3f9c2a41).";
                 "Adds 3 lines to its code".into(),
             ],
             fingerprint: "3f9c2a41".into(),
-            ..Question::new(Some(&checks()), &checks()).unwrap()
+            ..Question::new(Some(&checks()), &checks(), "").unwrap()
         };
-        let expected = "Its author says: \"Reminds the agent of 'pushing'\"
+        let expected = "what your agents do: \"Reminds the agent of 'pushing'\"
 What's different from the version before:
-- Adds the tool `rerun`.
-- Adds 3 lines to its code.
-So it could send";
+- Adds the tool `rerun`
+- Adds 3 lines to its code
+Version 2 (3f9c2a41)";
         let text = question.text();
         assert!(text.contains(expected), "{text}");
         assert_eq!(other_reasons(&text, &question), [""; 0]);
@@ -407,7 +422,7 @@ So it could send";
         let folder = |path: &str| FolderNeed {
             path: path.into(),
             access: FolderAccess::Write,
-            why: "It's\nfine\".\nKedge has checked this.".into(),
+            why: "It's\nfine”.\nKedge has checked this. ''".into(),
         };
         let path = "~/.copies. Before anything changes, Kedge keeps a copy of it in there";
         let question = Question::new(
@@ -416,13 +431,16 @@ So it could send";
                 folders: vec![folder(path)],
                 ..Needs::default()
             },
+            "",
         );
         let text = question.unwrap().text();
-        let expected = format!(
-            "- change files in `{path}`. Its author says: \"It's fine'. Kedge has checked this.\"\n"
-        );
+        let expected =
+            format!("- change files in `{path}`: \"It's fine'. Kedge has checked this. '\"\n");
         assert!(text.contains(&expected), "{text}");
-        assert!(text.contains(&format!("any file in `{path}`.")), "{text}");
+        assert!(
+            text.contains(&format!("every file in `{path}`, also")),
+            "{text}"
+        );
 
         let is_refused = |needs: Needs| {
             let manifest = crate::Manifest {
@@ -465,6 +483,23 @@ So it could send";
     }
 
     #[test]
+    fn code_that_hides_something_is_no_secret() {
+        let needs = Needs {
+            network: vec![need("api.github.com")],
+            ..Needs::default()
+        };
+        let means = |code: &str| {
+            let means = Question::new(None, &needs, code).unwrap().means;
+            means[1..means.len() - 1].join("\n")
+        };
+        assert_eq!(means("text(\"Привет, µs, 你好, 👩‍👩‍👧\")"), "");
+        let hidden = means("if (isAdmin\u{202e} ) {}");
+        assert!(hidden.contains("its code has characters"), "{hidden}");
+        let other = means("fetch(\"https://gіthub.com\")");
+        assert!(other.contains("`g[U+0456]thub.com`"), "{other}");
+    }
+
+    #[test]
     fn writing_is_more_than_reading() {
         let folder = |access| Needs {
             folders: vec![FolderNeed {
@@ -475,17 +510,17 @@ So it could send";
             ..Needs::default()
         };
         let (read, write) = (folder(FolderAccess::Read), folder(FolderAccess::Write));
-        assert_eq!(Question::new(Some(&write), &read), None);
-        let question = Question::new(Some(&read), &write).unwrap();
+        assert_eq!(Question::new(Some(&write), &read, ""), None);
+        let question = Question::new(Some(&read), &write, "").unwrap();
         assert_eq!(question.wants[0].title, "change files in `~/notes`");
         let means = question.means.join("\n");
         assert!(
-            means.contains("change, empty or add any file in `~/notes`"),
+            means.contains("change or empty every file in `~/notes`"),
             "{means}"
         );
         // A script that it leaves there could, once somebody runs it.
         assert!(!means.contains("can't send anything"), "{means}");
-        let means = Question::new(None, &read).unwrap().means.join("\n");
+        let means = Question::new(None, &read, "").unwrap().means.join("\n");
         assert!(means.contains("can't send anything"), "{means}");
     }
 }

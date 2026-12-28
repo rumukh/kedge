@@ -589,6 +589,7 @@ async fn speed_of_extensions() {
         channel: EXTENSIONS.into(),
         extension: "third".into(),
         change: ExtensionChange::TurnOff,
+        seen: None,
     };
     let _: ChangedTo = client.ask_host(CHANGE_EXTENSION, off).await.unwrap();
     let (mut times, mut cold) = (Vec::new(), Vec::new());

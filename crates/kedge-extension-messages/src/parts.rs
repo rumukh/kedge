@@ -11,7 +11,9 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
-/// A panel has to be quick to draw, or an extension could make the app slow without breaking any
+use crate::{Changed, Event};
+
+/// Whatever is drawn has to be quick to draw, or an extension could make the app slow without breaking any
 /// other rule. Counting the parts says little, because an input takes as long as five texts. What
 /// counts is how long it takes to draw them, see [`Part::drawing_time`].
 mod limits {
@@ -22,6 +24,8 @@ mod limits {
     pub const DEPTH: usize = 16;
     /// Of one code block or one side of a diff, in bytes. Only the visible lines are drawn.
     pub const CODE: usize = 200_000;
+    /// Of one `select`. Its menu has all of them, and nobody finds something in a longer one.
+    pub const CHOICES: usize = 200;
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -117,6 +121,9 @@ pub enum Part {
         multiline: bool,
         #[serde(default)]
         disabled: bool,
+        /// The extension wants to know every change, and not only what's there in the end.
+        #[serde(default)]
+        listens: bool,
     },
     List {
         id: String,
@@ -323,7 +330,8 @@ impl Part {
         }
     }
 
-    fn id(&self) -> Option<&str> {
+    /// The one that the author has given it.
+    pub fn id(&self) -> Option<&str> {
         match self {
             Self::Button { id, .. }
             | Self::Checkbox { id, .. }
@@ -333,6 +341,130 @@ impl Part {
             | Self::Table { id, .. } => Some(id),
             _ => None,
         }
+    }
+
+    /// This one and all that are in it, in the order in which the user sees them.
+    pub fn all(&self) -> Vec<&Self> {
+        let mut all = Vec::new();
+        self.collect(&mut all);
+        all
+    }
+
+    fn collect<'a>(&'a self, all: &mut Vec<&'a Self>) {
+        all.push(self);
+        match self {
+            Self::Column { children, .. } | Self::Row { children, .. } => {
+                children.iter().for_each(|part| part.collect(all));
+            }
+            Self::List { rows, .. } => {
+                let parts = rows.iter().filter_map(|row| row.content.as_ref());
+                parts.for_each(|part| part.collect(all));
+            }
+            Self::Table { rows, .. } => {
+                let parts = rows.iter().flat_map(|row| row.cells.iter().flatten());
+                parts.for_each(|part| part.collect(all));
+            }
+            _ => {}
+        }
+    }
+
+    /// Whether the user can do this in here. If not, nothing happens, so whoever has no window that
+    /// shows it has to say why.
+    pub fn check(&self, event: &Event) -> Result<(), String> {
+        let id = match event {
+            Event::Click { id }
+            | Event::Change { id, .. }
+            | Event::Submit { id, .. }
+            | Event::Select { id, .. } => id,
+            Event::Refresh => return Ok(()),
+        };
+        let all = self.all();
+        let Some(part) = all.iter().find(|part| part.id() == Some(id)) else {
+            let ids: Vec<&str> = all.iter().filter_map(|part| part.id()).collect();
+            return Err(match ids.is_empty() {
+                true => "There's nothing to click or to change in this panel.".into(),
+                false => format!(
+                    "There's no \"{id}\" in this panel. There is: {}.",
+                    some(&ids)
+                ),
+            });
+        };
+        let has = |wanted: &str, all: Vec<&str>| match all.contains(&wanted) {
+            true => Ok(()),
+            false => Err(format!(
+                "\"{id}\" doesn't have \"{wanted}\". It has: {}.",
+                some(&all)
+            )),
+        };
+        let kind = match (part, event) {
+            (
+                Self::Button { disabled: true, .. }
+                | Self::Checkbox { disabled: true, .. }
+                | Self::Select { disabled: true, .. }
+                | Self::Input { disabled: true, .. },
+                _,
+            ) => return Err(format!("\"{id}\" is disabled at the moment.")),
+            (Self::Button { .. }, Event::Click { .. })
+            | (
+                Self::Checkbox { .. },
+                Event::Change {
+                    value: Changed::Checked(_),
+                    ..
+                },
+            )
+            | (
+                Self::Input { .. },
+                Event::Submit { .. }
+                | Event::Change {
+                    value: Changed::Text(_),
+                    ..
+                },
+            ) => return Ok(()),
+            (
+                Self::Select { choices, .. },
+                Event::Change {
+                    value: Changed::Text(value),
+                    ..
+                },
+            ) => return has(value, choices.iter().map(|it| &*it.value).collect()),
+            (
+                Self::List {
+                    rows,
+                    selectable: true,
+                    ..
+                },
+                Event::Select { key, .. },
+            ) => return has(key, rows.iter().map(|row| &*row.key).collect()),
+            (
+                Self::Table {
+                    rows,
+                    selectable: true,
+                    ..
+                },
+                Event::Select { key, .. },
+            ) => return has(key, rows.iter().map(|row| &*row.key).collect()),
+            (Self::Button { .. }, _) => "a button",
+            (Self::Checkbox { .. }, _) => "a checkbox",
+            (Self::Select { .. }, _) => "a choice",
+            (Self::Input { .. }, _) => "a field for text",
+            (Self::List { selectable, .. } | Self::Table { selectable, .. }, _) if *selectable => {
+                "a list in which only rows can be selected"
+            }
+            _ => "a list in which nothing can be selected",
+        };
+        Err(format!(
+            "That doesn't work with \"{id}\", because it's {kind}."
+        ))
+    }
+}
+
+/// The first ones of these names.
+fn some(names: &[&str]) -> String {
+    const MOST: usize = 20;
+    let first = names[..names.len().min(MOST)].join(", ");
+    match names.len().saturating_sub(MOST) {
+        0 => first,
+        more => format!("{first} and {more} more"),
     }
 }
 
@@ -347,7 +479,7 @@ impl<'a> Check<'a> {
         let what = if self.is_in_row {
             "A row of a list"
         } else {
-            "The panel"
+            "This"
         };
         if self.is_in_row
             && let Part::List { id, .. } | Part::Table { id, .. } = part
@@ -379,6 +511,14 @@ impl<'a> Check<'a> {
                 for child in children {
                     self.part(child, depth + 1, left)?;
                 }
+            }
+            Part::Select { id, choices, .. } if choices.len() > limits::CHOICES => {
+                return Err(format!(
+                    "\"{id}\" has {} choices, and a `select` can have up to {}. For more, use an \
+                     `input` to search and a `list` to choose from.",
+                    choices.len(),
+                    limits::CHOICES
+                ));
             }
             Part::Code { value, .. } => check_length(value)?,
             Part::Diff { before, after, .. } => {
@@ -429,32 +569,15 @@ fn check_length(code: &str) -> Result<(), String> {
 impl Part {
     /// What the user has to be asked before a click, by the ID of the button.
     pub fn questions(&self) -> BTreeMap<String, String> {
-        let mut questions = BTreeMap::new();
-        self.collect_questions(&mut questions);
-        questions
-    }
-
-    fn collect_questions(&self, questions: &mut BTreeMap<String, String>) {
-        let inside: Vec<&Self> = match self {
+        let buttons = self.all().into_iter().filter_map(|part| match part {
             Self::Button {
                 id,
                 confirm: Some(question),
                 ..
-            } => {
-                questions.insert(id.clone(), question.clone());
-                return;
-            }
-            Self::Column { children, .. } | Self::Row { children, .. } => children.iter().collect(),
-            Self::List { rows, .. } => rows.iter().filter_map(|row| row.content.as_ref()).collect(),
-            Self::Table { rows, .. } => {
-                let cells = rows.iter().flat_map(|row| row.cells.iter().flatten());
-                cells.collect()
-            }
-            _ => return,
-        };
-        for part in inside {
-            part.collect_questions(questions);
-        }
+            } => Some((id.clone(), question.clone())),
+            _ => None,
+        });
+        buttons.collect()
     }
 }
 
@@ -678,6 +801,69 @@ Docs <https://a.example>
     }
 
     #[test]
+    fn whoever_has_no_window_hears_why_nothing_happens() {
+        let panel = column(vec![
+            json!({ "kind": "button", "id": "tidy", "label": "Tidy" }),
+            json!({ "kind": "button", "id": "off", "label": "Off", "disabled": true }),
+            json!({ "kind": "input", "id": "draft", "label": "New" }),
+            json!({ "kind": "select", "id": "sort", "label": "Sort", "value": "a",
+                    "choices": [{ "value": "a", "label": "By name" }] }),
+            json!({ "kind": "list", "id": "todos", "total": 1, "selectable": true, "rows": [
+                { "index": 0, "key": "1", "content":
+                    { "kind": "checkbox", "id": "todos/1/done", "label": "Milk", "checked": true } },
+            ] }),
+            json!({ "kind": "list", "id": "none", "total": 0, "rows": [] }),
+        ]);
+        let panel = read(&panel).unwrap();
+        let check = |event: Value| panel.check(&serde_json::from_value(event).unwrap());
+        for event in [
+            json!({ "click": { "id": "tidy" } }),
+            json!({ "submit": { "id": "draft", "value": "Tea" } }),
+            json!({ "change": { "id": "draft", "value": "Tea" } }),
+            json!({ "change": { "id": "sort", "value": "a" } }),
+            json!({ "change": { "id": "todos/1/done", "value": false } }),
+            json!({ "select": { "id": "todos", "key": "1" } }),
+            json!("refresh"),
+        ] {
+            assert_eq!(check(event.clone()), Ok(()), "{event}");
+        }
+        for (event, expected) in [
+            (
+                json!({ "click": { "id": "nonsense" } }),
+                "There's no \"nonsense\" in this panel. There is: tidy, off, draft, sort, todos, \
+                 todos/1/done, none.",
+            ),
+            (
+                json!({ "click": { "id": "off" } }),
+                "\"off\" is disabled at the moment.",
+            ),
+            (
+                json!({ "click": { "id": "draft" } }),
+                "That doesn't work with \"draft\", because it's a field for text.",
+            ),
+            (
+                json!({ "change": { "id": "sort", "value": "b" } }),
+                "\"sort\" doesn't have \"b\". It has: a.",
+            ),
+            (
+                json!({ "change": { "id": "todos/1/done", "value": "x" } }),
+                "That doesn't work with \"todos/1/done\", because it's a checkbox.",
+            ),
+            (
+                json!({ "select": { "id": "todos", "key": "2" } }),
+                "\"todos\" doesn't have \"2\". It has: 1.",
+            ),
+            (
+                json!({ "select": { "id": "none", "key": "2" } }),
+                "That doesn't work with \"none\", because it's a list in which nothing can be \
+                 selected.",
+            ),
+        ] {
+            assert_eq!(check(event).unwrap_err(), expected);
+        }
+    }
+
+    #[test]
     fn long_lists_are_fine_but_long_columns_are_not() {
         assert!(read(&list((0..5000).map(|_| text("row")))).is_ok());
         let many = |count| read(&column(vec![text("row"); count]));
@@ -692,7 +878,7 @@ Docs <https://a.example>
         assert!(
             read(&long(30_000))
                 .unwrap_err()
-                .contains("The panel is too much")
+                .contains("This is too much")
         );
         assert!(read(&list([long(500)])).is_ok());
         let problem = read(&list([long(1_000)])).unwrap_err();
@@ -704,6 +890,20 @@ Docs <https://a.example>
         let code = |bytes| read(&json!({ "kind": "code", "value": "x".repeat(bytes) }));
         assert!(code(100_000).is_ok());
         assert!(code(300_000).unwrap_err().contains("300 kB"));
+    }
+
+    #[test]
+    fn nobody_looks_for_something_in_a_menu_with_thousands_of_choices() {
+        let select = |count: usize| {
+            let choices = (0..count).map(|it| json!({ "value": it.to_string(), "label": "x" }));
+            let choices: Vec<Value> = choices.collect();
+            read(
+                &json!({ "kind": "select", "id": "s", "label": "Size", "value": "1", "choices": choices }),
+            )
+        };
+        assert!(select(200).is_ok());
+        let problem = select(5_000).unwrap_err();
+        assert!(problem.contains("\"s\" has 5000 choices"), "{problem}");
     }
 
     #[test]

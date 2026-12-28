@@ -158,7 +158,7 @@ pub fn describe_one(listed: &Listed, program: &str) -> Vec<String> {
         format!("{} ({kind})", it.title)
     });
     section("Themes:", themes.collect());
-    let may = match Question::new(None, &manifest.needs) {
+    let may = match Question::new(None, &manifest.needs, "") {
         None => vec!["read the files in the folders of your sessions, and nothing else".into()],
         Some(question) => {
             let wants = question.wants.iter();
@@ -223,7 +223,7 @@ pub fn describe_versions(versions: &[ListedVersion], current: u32) -> Vec<String
         ));
         lines.extend(version.changes.iter().map(|it| format!("         {it}")));
         if let Some(why) = &version.broken {
-            let why = why.lines().next().unwrap_or_default();
+            let why = extensions::quoted(why.lines().next().unwrap_or_default());
             lines.push(format!("       ! It didn't work: {why}"));
         }
     }
@@ -236,22 +236,25 @@ pub async fn source(link: &mut Link, name: &str, version: Option<u32>) -> Result
     Ok(source)
 }
 
-/// What a version has changed in the source, compared with the one before it.
+/// What a version has changed in the source, compared with the one that it has replaced.
 pub async fn diff(link: &mut Link, name: &str, version: Option<u32>) -> Result<String> {
     let number = match version {
         Some(version) => version,
         None => find(link, name).await?.newest,
     };
     let new = source(link, name, Some(number)).await?;
-    let old = match number {
-        ..=1 => String::new(),
-        number => source(link, name, Some(number - 1)).await?,
+    let versions = versions(link, name).await?;
+    let before = versions.iter().find(|it| it.number == number);
+    let before = before.and_then(|it| it.follows);
+    let old = match before {
+        None => String::new(),
+        Some(before) => source(link, name, Some(before)).await?,
     };
     let diff = TextDiff::from_lines(&old, &new);
     let mut diff = diff.unified_diff();
-    let before = match number {
-        ..=1 => "nothing".to_owned(),
-        number => format!("{name}, version {}", number - 1),
+    let before = match before {
+        None => "nothing".to_owned(),
+        Some(before) => format!("{name}, version {before}"),
     };
     let after = format!("{name}, version {number}");
     Ok(diff.context_radius(3).header(&before, &after).to_string())
@@ -274,6 +277,7 @@ pub async fn change(link: &mut Link, name: &str, change: ExtensionChange) -> Res
         channel: EXTENSIONS.into(),
         extension: name.to_owned(),
         change,
+        seen: None,
     };
     let changed: ChangedTo = link.request(extensions::CHANGE_EXTENSION, params).await?;
     let version = changed.version.unwrap_or_default();
@@ -329,17 +333,29 @@ impl Publishing {
     }
 }
 
-/// What the user has to know before they replace the newest version.
-pub async fn describe_conflict(link: &mut Link, name: &str, newest: u32) -> Result<String> {
+/// What the user has to know before they replace the newest version. `None` if it's their own.
+pub async fn describe_conflict(link: &mut Link, name: &str, newest: u32) -> Result<Option<String>> {
     let versions = versions(link, name).await?;
     let theirs = versions.iter().find(|it| it.number == newest);
+    if theirs.is_some_and(|it| it.author.session.is_none()) {
+        return Ok(None);
+    }
     let theirs = theirs.map(|it| author(&it.author)).unwrap_or_default();
     let program = link.program();
     let shown = if is_word(name) { name } else { "" };
-    Ok(format!(
+    Ok(Some(format!(
         "There's already an extension {name}. Version {newest} is from {theirs}. `{program} \
          extension back {shown}` would bring it back."
-    ))
+    )))
+}
+
+/// The server for which an extension uses this secret.
+pub async fn server_of(link: &mut Link, name: &str, secret: &str) -> Result<String> {
+    let listed = find(link, name).await?;
+    let mut needs = listed.manifest.needs.secrets.iter();
+    let need = needs.find(|need| need.name == secret);
+    let need = need.ok_or_else(|| format!("{name} doesn't need a secret called {secret}."))?;
+    Ok(need.server.clone())
 }
 
 /// Without a value, the host forgets it.
@@ -347,6 +363,7 @@ pub async fn set_secret(
     link: &mut Link,
     name: &str,
     secret: &str,
+    server: String,
     value: Option<String>,
 ) -> Result<()> {
     only_for_users()?;
@@ -355,6 +372,7 @@ pub async fn set_secret(
         channel: EXTENSIONS.into(),
         extension: name.to_owned(),
         secret: secret.to_owned(),
+        server: Some(server),
         value,
     };
     let set = link.request::<Value>(extensions::SET_SECRET, params);
@@ -448,6 +466,10 @@ pub async fn use_panel(
 ) -> Result<OrAsk<PanelState>> {
     only_for_users()?;
     let uri = panel_uri(talk, name)?;
+    let shown = link.mirror().panels.get(&uri).and_then(read_part);
+    if let Some(shown) = shown {
+        shown.check(&event)?;
+    }
     let params = PanelEvent {
         id: Uuid::now_v7(),
         channel: uri.clone(),

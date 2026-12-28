@@ -13,7 +13,7 @@ use crate::{
     document::{Content, Key},
     link::Link,
     markdown::Kind,
-    select::{Selected, Selection, Unit, length},
+    select::{Selected, Selection, Unit, length, whole_code},
     want::Want,
 };
 
@@ -198,6 +198,9 @@ impl Transcript {
         let Some(first) = self.document.find(key) else {
             return;
         };
+        if let Some((_, code)) = self.document.written(first) {
+            return self.copy_text(whole_code(&code), cx);
+        }
         let last = self.document.end_of_box(first);
         let end = length(&self.document.rows()[last].content);
         let selected = Selected {
@@ -228,6 +231,10 @@ impl Transcript {
 
 /// The link at a place in the text of a row.
 pub fn link_at(content: &Content, at: usize) -> Option<&Link> {
+    if let Content::View(view) = content {
+        let text = &view.texts()[view.text_at(at)?];
+        return text.rich.link_at(at.checked_sub(text.start)?);
+    }
     if let Content::Block { block, .. } = content
         && let Kind::Table(table) = &block.kind
     {

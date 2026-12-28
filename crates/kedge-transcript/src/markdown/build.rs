@@ -860,7 +860,7 @@ fn alignment(alignment: pulldown_cmark::Alignment) -> Alignment {
 }
 
 /// About how wide the longest word and the longest line are, as a multiple of the font's size.
-fn widths(text: &Rich) -> (f32, f32) {
+pub fn widths(text: &Rich) -> (f32, f32) {
     let (mut least, mut most) = (0.0_f32, 0.0_f32);
     let (mut word, mut line) = (0.0, 0.0);
     for (at, char) in text.text().char_indices() {

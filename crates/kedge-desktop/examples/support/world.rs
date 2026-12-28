@@ -309,6 +309,17 @@ pub fn chat(chat: &Chat) -> Update {
     }
 }
 
+/// Another level isn't free with this model.
+pub fn details_with_price() -> Value {
+    json!({
+        "trusted": true,
+        "model": { "id": "gemini-4-neon", "config": { "thinkingLevel": "medium" } },
+        "context": { "used": 214_000, "limit": 1_000_000 },
+        "cost": { "nanos": 91_300_000_000_u64, "unit": "copilot_ai_credit" },
+        "costOfNewLevel": { "nanos": 64_200_000_000_u64, "unit": "copilot_ai_credit" },
+    })
+}
+
 /// A conversation that has come to an end.
 pub fn conversation() -> Chat {
     let start = Timestamp::now() - Duration::from_secs(34 * 60);
