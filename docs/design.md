@@ -308,6 +308,15 @@ This protects against mistakes and bad code. It doesn't contain a malicious agen
 - **One page has all extensions,** with their versions and what each of them has changed. There the user goes back, switches one off, enters a secret or removes one. If Kedge has gone back by itself, a note says so and why.
 - **Nobody takes a drawing for something else.** Whatever an extension draws is in a frame that names it, and that the extension can't change. Questions, trust and everything else that decides something can't be replaced, and never look like what's in such a frame. Links show where they really lead.
 - **Nothing is made on the UI thread.** What arrives becomes rows on another one, where code gets its colours and pictures are decoded. Rows that haven't changed stay as they are. Something that nobody sees isn't asked for, and the oldest drawings of a long chat go when they need too much memory.
+- **Typing and scrolling don't wait.** That was measured beside a panel with nearly as much as Kedge accepts, while a reply came in, on a PC that was busy for 63 to 68 %:
+
+  | From a key to the window | Median | 99% |
+  |---|---|---|
+  | Without a panel | 2.4 to 3.1 ms | 6 to 12 ms |
+  | Beside the panel | 3.1 to 3.7 ms | 9 to 10 ms |
+  | While everything in it changes 28 times per second | 3.4 to 5.1 ms | 11 to 18 ms |
+
+  Scrolling the conversation takes until the next refresh of the screen, with a panel and without one (19 to 20 ms at p99). When nothing happens, a panel costs nothing, and the app, its host and the extension need 36 MB together, without the memory of the graphics card. `cargo test --release -p kedge-tests --test desktop -- heavy_panel` measures all of this.
 - **Safe mode** shows nothing of extensions, and a bar says so. The user can switch it on, and it comes by itself if the app has crashed twice soon after its start, because an extension could be the reason.
 
 ## Handover to a new version

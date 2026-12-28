@@ -43,7 +43,8 @@ use windows_sys::{
             WindowsAndMessaging::{
                 DEVICE_NOTIFY_CALLBACK, EnumWindows, GA_ROOT, GetAncestor, GetClientRect,
                 GetForegroundWindow, GetWindowTextLengthW, GetWindowThreadProcessId,
-                IsWindowVisible, PostMessageW, WM_CLOSE, WM_KEYDOWN, WM_KEYUP, WindowFromPoint,
+                IsWindowVisible, PostMessageW, WM_APP, WM_CLOSE, WM_KEYDOWN, WM_KEYUP,
+                WindowFromPoint,
             },
         },
     },
@@ -90,6 +91,11 @@ pub fn press(window: isize, key: u8) {
             0xc000_0001_u32 as LPARAM,
         );
     }
+}
+
+/// A message that means nothing, except that something happens.
+pub fn nudge(window: isize) {
+    unsafe { PostMessageW(window as HWND, WM_APP, 0, 0) };
 }
 
 /// What a process has needed so far.

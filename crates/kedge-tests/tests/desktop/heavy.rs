@@ -19,6 +19,7 @@ use serde_json::json;
 use tokio::sync::mpsc::unbounded_channel;
 
 use crate::{
+    desktop,
     driver::{Driver, Part, play as play_with},
     extensions::{rows, until_panel},
     rig::Rig,
@@ -97,6 +98,9 @@ fn round(cx: &App, frame: &kedge_desktop::view::frame::Frame) -> usize {
 /// Everything in the panel changes for so many seconds from now on.
 async fn change(app: &mut Driver, seconds: usize) {
     app.until_editor().await;
+    // Something may be left from typing.
+    app.press("ctrl-a");
+    app.press("backspace");
     app.type_in(&format!("/heavy.run {seconds}"));
     app.press("enter");
     let before = app.frame_now(|frame, cx| round(cx, frame));
@@ -128,12 +132,20 @@ enum Place {
 async fn scroll(app: &mut Driver, what: &str, place: Place) {
     let stop = Instant::now() + Duration::from_secs(10);
     let (asked, mut asks) = unbounded_channel();
+    let window = app.window(|window, _| desktop::handle(window) as isize);
     let wheel = thread::spawn(move || {
         while Instant::now() < stop {
             thread::sleep(Duration::from_millis(9));
             let _ = asked.send(Instant::now());
+            // Without a message, the window doesn't know that somebody is there, and rests.
+            windows::nudge(window);
         }
     });
+    // One starts at its end, and the other one at its start.
+    let (x, distance) = match place {
+        Place::Conversation => (0.4, 90.0),
+        Place::Panel => (0.87, -90.0),
+    };
     let times = Times::default();
     let mut count = 0;
     while let Some(asked) = asks.recv().await {
@@ -141,11 +153,6 @@ async fn scroll(app: &mut Driver, what: &str, place: Place) {
         count += 1;
         let times = times.clone();
         app.window(|window, cx| {
-            // One starts at its end, and the other one at its start.
-            let (x, distance) = match place {
-                Place::Conversation => (0.4, 90.0),
-                Place::Panel => (0.87, -90.0),
-            };
             turn(
                 window,
                 x,
@@ -156,6 +163,8 @@ async fn scroll(app: &mut Driver, what: &str, place: Place) {
         });
     }
     wheel.join().unwrap();
+    // Back to where it was.
+    app.window(|window, cx| turn(window, x, distance * -10_000.0, cx));
     app.wait(Duration::from_millis(200)).await;
     sum_up(&format!("scrolling, {what}"), times.take());
 }
@@ -178,8 +187,7 @@ async fn idle(app: &mut Driver, what: &str) {
     let host = host();
     let mut processes = vec![("the app".to_owned(), std::process::id())];
     processes.push(("the host".to_owned(), host));
-    let children = windows::children(host).into_iter();
-    processes.extend(children.map(|(name, process)| (name, process)));
+    processes.extend(windows::children(host));
     let before: Vec<_> = processes.iter().map(|it| windows::used(it.1)).collect();
     app.wait(TIME).await;
     let mut all = 0;
