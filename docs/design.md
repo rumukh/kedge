@@ -194,7 +194,7 @@ In other folders, everything except reading needs approval.
 - **After a new start,** the host only does this for sessions that somebody opens.
 - `{ "keep_cache": false }` in `settings.json` switches it off.
 
-With GPT-6.2 Sol, a long context would have cost 1.8 times as much as the normal one.
+With GPT-6.2 Sol, a long context would have cost about twice as much as the normal one.
 
 Within a stretch, requests only grow, so nearly all of each one comes from the server's cache. When one would get too long, Kedge starts a fresh stretch in one go:
 
