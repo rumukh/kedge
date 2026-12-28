@@ -225,6 +225,10 @@ impl Drop for Terminal {
     }
 }
 
+fn nobody_works(rig: &Rig) -> bool {
+    cli::json(rig, &["status"])["sessions"]["working"] == 0
+}
+
 #[test]
 fn the_agent_speaks_while_the_user_writes() {
     let rig = Rig::new();
@@ -466,6 +470,58 @@ fn whatever_is_typed_while_kedge_is_busy_comes_next() {
     assert_eq!(prompts(), expected);
     terminal.press("/quit\r");
     assert_eq!(terminal.wait_for_end(), 0);
+}
+
+/// On Windows, nobody else can see whether the user's line is over.
+#[cfg(unix)]
+#[test]
+fn ctrl_c_works_while_kedge_is_busy() {
+    let rig = Rig::new();
+    let mut terminal = Terminal::start(&rig, &[]);
+    terminal.ends_with(&["/help shows what you can do.", ">"]);
+    rig.hold("a");
+    let work = prompt("Work", &[call("run", json!({ "id": "a" }))]).replace('\n', "\\\r");
+    terminal.press(&format!("{work}\r"));
+    terminal.ends_with(&["- Run a", ">"]);
+    terminal.press("/wait\r");
+    // While the user writes a line, Ctrl+C is a key like all others.
+    let is_busy = || mode(&*terminal.master).contains("ISIG");
+    terminal.until("the end of the line", is_busy);
+    terminal.press(CTRL_C);
+    terminal.ends_with(&["- Run a was ended.", "Stopped.", ">"]);
+    terminal.press("/quit\r");
+    assert_eq!(terminal.wait_for_end(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ctrl_c_leaves_a_host_that_doesnt_answer() {
+    let rig = Rig::with_host();
+    let proxy = Proxy::holding(&rig, "Another title").await;
+    let mut terminal = Terminal::start_with(&rig, &[], &proxy.place.pipe);
+    terminal.ends_with(&["/help shows what you can do.", ">"]);
+    let work = call("run", json!({ "id": "a", "ms": 60_000 }));
+    let work = prompt("Work", &[work]).replace('\n', "\\\r");
+    terminal.press(&format!("{work}\r"));
+    terminal.ends_with(&["- Run a", ">"]);
+    terminal.press("/rename Another title\r");
+    terminal.until_caught(&proxy).await;
+    // The first one is for the agent. The host does hear that, but nobody hears the host.
+    terminal.press(CTRL_C);
+    terminal.until("the end of the turn", || nobody_works(&rig));
+    terminal.press(CTRL_C);
+    assert_eq!(terminal.wait_for_end(), 0);
+    terminal.ends_with(&["The host doesn't answer, so the agent may go on."]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ctrl_c_works_from_the_start() {
+    let rig = Rig::with_host();
+    // Nothing can be shown without this.
+    let proxy = Proxy::holding(&rig, "\"turns\":").await;
+    let mut terminal = Terminal::start_with(&rig, &[], &proxy.place.pipe);
+    terminal.until_caught(&proxy).await;
+    terminal.press(CTRL_C);
+    assert_eq!(terminal.wait_for_end(), 130);
 }
 
 /// The end of a large session is there at once, and nothing on the screen comes again with the rest.

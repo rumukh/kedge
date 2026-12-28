@@ -5,6 +5,7 @@
 
 use std::{
     collections::HashMap,
+    future::pending,
     io::{self, BufRead, IsTerminal},
     path::Path,
     thread,
@@ -19,16 +20,21 @@ use kedge_link::{
     place::Place,
 };
 use rustyline::{ColorMode, Config, Editor, error::ReadlineError, history::DefaultHistory};
-use tokio::sync::{
-    mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel},
-    oneshot,
+use tokio::{
+    sync::{
+        mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel},
+        oneshot,
+    },
+    time::sleep,
 };
 use uuid::Uuid;
 
 use crate::{
     extensions,
     link::{IMPORTING, Link, Result, Talk},
-    once::{self, DONE, NEEDS_APPROVAL, NO_KEYRING, TOO_SOON, describe_answer, read_answer},
+    once::{
+        self, DONE, INTERRUPTED, NEEDS_APPROVAL, NO_KEYRING, TOO_SOON, describe_answer, read_answer,
+    },
     screen::{self, Above, Console},
     terminal,
     transcript::{self, Progress, Screen, question, show_turn},
@@ -78,6 +84,9 @@ const LATEST_SESSIONS: usize = 20;
 /// A second Ctrl+C within this time means it.
 const REALLY: Duration = Duration::from_secs(3);
 
+/// Whatever takes longer than this ends with Ctrl+C.
+const MOMENT: Duration = Duration::from_millis(500);
+
 enum Line {
     Text(String),
     Interrupt,
@@ -92,6 +101,8 @@ struct Input {
     /// Each with the time when it was complete.
     lines: UnboundedReceiver<(Line, Instant)>,
     next: std::sync::mpsc::Sender<()>,
+    /// Each Ctrl+C while the user isn't writing a line. Otherwise, it's a key like all others.
+    interrupts: UnboundedReceiver<()>,
 }
 
 struct Chatting {
@@ -186,28 +197,42 @@ pub async fn run(mut link: Link, talk: Talk) -> Result<u8> {
         has_failed: false,
         is_gone: false,
     };
-    chatting.open(talk).await?;
-    let all = extensions::follow(&mut chatting.link).await?;
-    chatting.extensions = all.clone();
+    let opening = async {
+        chatting.open(talk).await?;
+        let all = extensions::follow(&mut chatting.link).await?;
+        chatting.extensions = all.clone();
+        Ok(())
+    };
+    if crate::or_ctrl_c(opening).await?.is_none() {
+        return Ok(INTERRUPTED);
+    }
     if is_terminal {
         chatting.console.note("/help shows what you can do.");
     }
     let _ = input.next.send(());
     loop {
         chatting.show_news();
-        tokio::select! {
+        let flow = tokio::select! {
             line = input.lines.recv() => {
                 let (line, at) = line.unwrap_or((Line::End, Instant::now()));
                 let flow = match line {
-                    Line::Text(text) => match chatting.obey(&text, at).await {
-                        Ok(flow) => flow,
-                        Err(problem) => {
-                            chatting.has_failed = true;
-                            chatting.console.note(&format!("! {problem}"));
-                            Flow::GoOn
+                    Line::Text(text) => {
+                        let done = tokio::select! {
+                            biased;
+                            done = chatting.obey(&text, at) => Some(done),
+                            () = takes_too_long(&mut input.interrupts) => None,
+                        };
+                        match done {
+                            Some(Ok(flow)) => flow,
+                            Some(Err(problem)) => {
+                                chatting.has_failed = true;
+                                chatting.console.note(&format!("! {problem}"));
+                                Flow::GoOn
+                            }
+                            None => chatting.interrupt(&mut input.interrupts).await,
                         }
-                    },
-                    Line::Interrupt => chatting.interrupt().await,
+                    }
+                    Line::Interrupt => chatting.interrupt(&mut input.interrupts).await,
                     Line::End if is_terminal => Flow::Quit,
                     // Whoever has written these lines wants to see what comes of them.
                     Line::End => return chatting.wait().await,
@@ -215,18 +240,33 @@ pub async fn run(mut link: Link, talk: Talk) -> Result<u8> {
                         return Err(format!("Can't read the next line: {error}."));
                     }
                 };
-                if matches!(flow, Flow::Quit) {
-                    return Ok(DONE);
+                if matches!(flow, Flow::GoOn) {
+                    chatting.show_news();
+                    let _ = input.next.send(());
                 }
-                chatting.show_news();
-                let _ = input.next.send(());
+                flow
+            }
+            Some(()) = input.interrupts.recv() => {
+                chatting.interrupt(&mut input.interrupts).await
             }
             event = chatting.link.next() => {
                 if let Some(event) = event? {
                     chatting.notice(&event);
                 }
+                Flow::GoOn
             }
+        };
+        if matches!(flow, Flow::Quit) {
+            return Ok(DONE);
         }
+    }
+}
+
+/// Returns when something still isn't done after a moment, and the user presses Ctrl+C.
+async fn takes_too_long(interrupts: &mut UnboundedReceiver<()>) {
+    sleep(MOMENT).await;
+    if interrupts.recv().await.is_none() {
+        pending().await
     }
 }
 
@@ -376,13 +416,21 @@ impl Chatting {
         }
     }
 
-    async fn interrupt(&mut self) -> Flow {
+    async fn interrupt(&mut self, interrupts: &mut UnboundedReceiver<()>) -> Flow {
         let is_working = self
             .link
             .chat(&self.talk)
             .is_ok_and(|it| it.active_turn.is_some());
         if is_working {
-            if let Err(problem) = work::stop(&mut self.link, &self.talk).await {
+            let stopped = tokio::select! {
+                biased;
+                stopped = work::stop(&mut self.link, &self.talk) => stopped,
+                () = takes_too_long(interrupts) => {
+                    self.note("The host doesn't answer, so the agent may go on.");
+                    return Flow::Quit;
+                }
+            };
+            if let Err(problem) = stopped {
                 self.note(&format!("! {problem}"));
             }
             return Flow::GoOn;
@@ -796,9 +844,12 @@ fn read_pipe() -> Input {
             }
         }
     });
+    // Here, Ctrl+C ends the whole program.
+    let (_, interrupts) = unbounded_channel();
     Input {
         lines: received,
         next,
+        interrupts,
     }
 }
 
@@ -828,12 +879,9 @@ async fn read_terminal(ask: String) -> Result<(Input, Option<Above>)> {
     let (lines, received) = unbounded_channel();
     let (next, wait) = std::sync::mpsc::channel();
     let (ready, above) = oneshot::channel();
-    // While the user writes, it's a key like all others. This is for the moments in between.
-    let interrupts = lines.clone();
+    let (interrupt, interrupts) = unbounded_channel();
     tokio::spawn(async move {
-        while tokio::signal::ctrl_c().await.is_ok()
-            && interrupts.send((Line::Interrupt, Instant::now())).is_ok()
-        {}
+        while tokio::signal::ctrl_c().await.is_ok() && interrupt.send(()).is_ok() {}
     });
     thread::spawn(move || {
         let history = Place::from_env()
@@ -869,8 +917,12 @@ async fn read_terminal(ask: String) -> Result<(Input, Option<Above>)> {
         .await
         .map_err(|_| "Can't use this terminal.".to_owned())?;
     let above = above.map_err(|error| format!("Can't use this terminal: {error}."))?;
-    let lines = received;
-    Ok((Input { lines, next }, above))
+    let input = Input {
+        lines: received,
+        next,
+        interrupts,
+    };
+    Ok((input, above))
 }
 
 /// Returns false when there won't be another line.
