@@ -39,11 +39,13 @@ const STARTS: &str = "starts";
 /// So often, the best supervisor is tried before the next one gets its turn.
 const TRIES: usize = 2;
 
-/// Set for an app whose launcher watches it. On its standard output, it says [`WINDOW_IS_THERE`] or
-/// [`PROBLEM`] with the reason.
+/// Set for an app whose launcher watches it. On its standard output, it says [`WINDOW_IS_THERE`],
+/// or one of the others with the reason.
 pub const LAUNCHED: &str = "KEDGE_LAUNCHED";
 pub const WINDOW_IS_THERE: &str = "the window is there";
 pub const PROBLEM: &str = "problem: ";
+/// The same if no other version would do any better.
+pub const IN_THE_WAY: &str = "in the way: ";
 
 /// How long one may take for that. A virus scanner may want to look at it first.
 const LONGEST_CHECK: Duration = Duration::from_secs(30);

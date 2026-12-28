@@ -555,6 +555,11 @@ impl Document {
         self.chips.iter().any(|placed| placed.chip.is(picture))
     }
 
+    /// Whether there are images in it that nobody has read yet.
+    pub fn is_loading(&self) -> bool {
+        self.chips.iter().any(|placed| placed.chip.is_loading())
+    }
+
     /// Takes out chips of images that can't be read. Returns whether there were any.
     pub fn drop_unreadable(&mut self) -> bool {
         let chips = self.chips.iter().filter(|placed| placed.chip.is_lost());

@@ -54,13 +54,15 @@ pub enum Flavour {
     WindowFailsItsCheck,
     /// Its window never comes.
     WindowCrashesAtTheStart,
+    /// The same, and it thinks that all is well.
+    WindowNeverComes,
     /// Its window comes and is gone after a moment.
     WindowCrashesLater,
     /// Its window comes and does nothing after a moment.
     WindowHangs,
 }
 
-const FLAVOURS: [(Flavour, &str); 10] = [
+const FLAVOURS: [(Flavour, &str); 11] = [
     (Flavour::Good, "good"),
     (Flavour::FailsItsCheck, "fails its check"),
     (Flavour::CrashesAtTheStart, "crashes at the start"),
@@ -72,6 +74,7 @@ const FLAVOURS: [(Flavour, &str); 10] = [
         Flavour::WindowCrashesAtTheStart,
         "window crashes at the start",
     ),
+    (Flavour::WindowNeverComes, "window never comes"),
     (Flavour::WindowCrashesLater, "window crashes later"),
     (Flavour::WindowHangs, "window hangs"),
 ];

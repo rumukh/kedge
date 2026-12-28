@@ -7,7 +7,7 @@ use std::{
     collections::BTreeMap,
     env,
     fs::{self, File},
-    io::{Read, Seek, Write},
+    io::{IsTerminal, Read, Seek, Write},
     path::{Path, PathBuf},
     process::Stdio,
 };
@@ -519,8 +519,14 @@ impl Code {
         let mut command = Command::new("cargo");
         command.args(&self.build).current_dir(&self.root);
         command.args(has_desktop.then_some("--desktop"));
-        command.stdin(Stdio::null()).stderr(Stdio::inherit());
-        let output = command.output().await;
+        if !std::io::stderr().is_terminal() {
+            // Hundreds of names of packages help no agent. It still hears what's wrong.
+            command.env("CARGO_TERM_QUIET", "true");
+        }
+        command.stdin(Stdio::null()).stdout(Stdio::piped());
+        // `output` would keep what's meant for the terminal.
+        let build = async { command.spawn()?.wait_with_output().await };
+        let output = build.await;
         let output = output.map_err(|error| format!("Cargo doesn't start: {error}."))?;
         if !output.status.success() {
             return Err("The new version can't be built. Nothing has changed.".into());

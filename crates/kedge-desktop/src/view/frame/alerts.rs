@@ -72,7 +72,8 @@ impl Frame {
         cx.spawn_in(window, async move |this, cx| {
             cx.background_executor().timer(PATIENCE).await;
             let _ = this.update_in(cx, |this, window, cx| {
-                if !window.is_window_active() {
+                // As long as nobody sees this window, another one says it.
+                if !window.is_window_active() && !this.is_coming {
                     this.alert(key, moment, window, cx);
                 }
             });

@@ -44,7 +44,7 @@ Everything has a name that starts with `x-kedge`, or is under `kedge` in a `_met
 | `x-kedge/addFile` | A file from the user's device for an agent on another one. With `resourceWrite`, a client would have to know a good place for it, and a large file would hold up everything else |
 | The channel `x-kedge-extensions://`, and one for each open panel that starts with `x-kedge-panel:/` | [Extensions](#extensions): which there are, what they show, and what the user does with them |
 | The channel `x-kedge-host://` | Signing in, trusted folders, the model for new sessions, how many sessions are still being imported, which version of Kedge runs, and restarting the host |
-| `x-kedge/changeVersion` and `x-kedge/decideChange` | [Changing Kedge to another version](design.md#handover-to-a-new-version), and what to do about commands that are still running. How it goes on is in the state of the host, and clients connect again to the next one |
+| `x-kedge/changeVersion` and `x-kedge/decideChange` | [Changing Kedge to another version](design.md#handover-to-a-new-version), and what to do about commands that are still running. If another version has come in since the client looked, nothing happens, and the answer says which one. How it goes on is in the state of the host, and clients connect again to the next one |
 | `x-kedge/windowWorks` | That the desktop app shows a chat. A new version has to prove that if there was a window before |
 | The channel `x-kedge-devices://`, with `x-kedge/pair`, `stopPairing`, `changeDevice` and `removeDevice` | Which other devices may connect, and what they may do |
 | `x-kedge/addressesChanged`, for other devices | Where the host can be reached from now on |

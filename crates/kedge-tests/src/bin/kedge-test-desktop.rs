@@ -17,6 +17,7 @@ fn main() -> std::process::ExitCode {
             return process::ExitCode::FAILURE;
         }
         Flavour::WindowCrashesAtTheStart if is_told(NEXT) => process::abort(),
+        Flavour::WindowNeverComes if is_told(NEXT) => return process::ExitCode::SUCCESS,
         _ => {}
     }
     program::run_with(true, move |_, cx| {

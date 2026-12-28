@@ -4,6 +4,7 @@ use std::{
     env,
     ffi::OsString,
     fs,
+    io::{self, Write as _},
     path::{Path, PathBuf},
     process::ExitCode,
     sync::Arc,
@@ -11,6 +12,7 @@ use std::{
 
 use kedge_link::place::Place;
 use kedge_supervisor::{
+    launch::{self, IN_THE_WAY, PROBLEM},
     platform::no_error_dialogs,
     run::{CHECK, own_folder},
     start::host_program,
@@ -34,6 +36,8 @@ const LARGEST_LOG: u64 = 4 * 1024 * 1024;
 #[derive(Default)]
 struct Arguments {
     is_check: bool,
+    /// Asks only for the version of this program.
+    is_question: bool,
     last: Option<PathBuf>,
     without: Option<String>,
 }
@@ -44,6 +48,7 @@ impl Arguments {
         while let Some(argument) = arguments.next() {
             match argument.to_str() {
                 Some(CHECK) => read.is_check = true,
+                Some(launch::CHECK) => read.is_question = true,
                 Some(NEXT) => read.last = arguments.next().map(Into::into),
                 Some(WITHOUT) => {
                     let version = arguments.next();
@@ -69,22 +74,27 @@ pub fn run_with(
     // If it crashes, whoever watches it has to know that at once.
     no_error_dialogs();
     let arguments = Arguments::read(env::args_os().skip(1));
+    if arguments.is_question {
+        let _ = writeln!(io::stdout(), "kedge-desktop {}", env!("CARGO_PKG_VERSION"));
+        return ExitCode::SUCCESS;
+    }
     if arguments.is_check {
         return check();
     }
     // Then nobody should hear anything from it either.
     let is_test = is_test || system::is_hidden();
     system::warm_up();
-    let fail = |problem: String| {
+    let fail = |kind: &str, problem: String| {
         tracing::error!("{problem}");
         eprintln!("{problem}");
         // There's no terminal behind a window.
-        system::show_problem(&problem, is_test);
+        system::show_problem(kind, &problem, is_test);
         ExitCode::FAILURE
     };
+    let cant_start = |error: io::Error| format!("Kedge can't start: {error}");
     let (place, own) = match (Place::from_env(), own_folder()) {
         (Ok(place), Ok(own)) => (place, own),
-        (Err(error), _) | (_, Err(error)) => return fail(format!("Kedge can't start: {error}")),
+        (Err(error), _) | (_, Err(error)) => return fail(IN_THE_WAY, cant_start(error)),
     };
     start_log(&place.logs());
     let folder = app::folder(&place);
@@ -96,7 +106,7 @@ pub fn run_with(
     let lock = match lock {
         Ok(Some(lock)) => Arc::new(lock),
         Ok(None) => return ExitCode::SUCCESS,
-        Err(error) => return fail(error.to_string()),
+        Err(error) => return fail(IN_THE_WAY, error.to_string()),
     };
     let start = Start {
         host: Some(host_program(&place, &own)),
@@ -111,7 +121,7 @@ pub fn run_with(
     };
     match app::run(start, then) {
         Ok(()) => ExitCode::SUCCESS,
-        Err(error) => fail(format!("Kedge can't start: {error}")),
+        Err(error) => fail(PROBLEM, cant_start(error)),
     }
 }
 

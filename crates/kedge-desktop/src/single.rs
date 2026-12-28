@@ -117,15 +117,17 @@ pub fn enter(folder: &Path, host: &Path) -> io::Result<Option<Lock>> {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
-        if runtime.block_on(async {
-            timeout(PATIENCE, ask(&door(host)))
-                .await
-                .is_ok_and(|it| it.is_ok())
-        }) {
+        if runtime.block_on(is_there(host)) {
             return Ok(None);
         }
         thread::sleep(PAUSE);
     }
+}
+
+/// Whether another app is there. If so, it shows its window now.
+pub async fn is_there(host: &Path) -> bool {
+    let asked = timeout(PATIENCE, ask(&door(host))).await;
+    asked.is_ok_and(|asked| asked.is_ok())
 }
 
 async fn ask(door: &Path) -> io::Result<()> {

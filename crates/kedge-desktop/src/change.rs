@@ -25,7 +25,7 @@ use kedge_link::{
 };
 use kedge_supervisor::{
     client,
-    launch::{LAUNCHED, PROBLEM},
+    launch::{IN_THE_WAY, LAUNCHED, PROBLEM},
     message::{ToClient, ToSupervisor},
     platform, start,
     state::Version,
@@ -172,22 +172,25 @@ pub enum Notable {
 pub fn news(host: &HostState, own: Option<&str>, heard: &mut Heard) -> Vec<Notable> {
     let mut news = Vec::new();
     let known = heard.clone();
+    let mut is_back = false;
     if let Some(running) = &host.running {
         if own.is_some_and(|own| *own != running.name) {
             return news;
         }
-        heard.version = Some(running.name.clone());
+        is_back = heard.learn(&running.name);
     }
     // Whoever hasn't had a window yet doesn't have to know what was before.
     let is_first = known.version.is_none();
-    let mut is_back = false;
+    let mut has_failed = false;
     if let Some(last) = &host.last_change {
         heard.change = Some(last.id);
         if let Some(problem) = &last.problem
             && known.change != Some(last.id)
             && !is_first
+            // If the user has changed their mind, there's nothing to complain about.
+            && !last.is_wanted
         {
-            is_back = true;
+            has_failed = true;
             let (from, to) = (&last.from, &last.to);
             news.push(Notable::Failed(match last.was_fine {
                 true => {
@@ -200,11 +203,12 @@ pub fn news(host: &HostState, own: Option<&str>, heard: &mut Heard) -> Vec<Notab
     if let Some(running) = &host.running
         && known.version.as_ref() != Some(&running.name)
         && !is_first
-        && !is_back
+        && !has_failed
     {
-        let about = running.about.clone();
+        let about = running.about.clone().filter(|_| !is_back);
         news.push(Notable::New(about.unwrap_or_else(|| {
-            format!("It's the version {} now.", running.name)
+            let when = if is_back { "again" } else { "now" };
+            format!("It's the version {} {when}.", running.name)
         })));
     }
     news
@@ -265,8 +269,18 @@ impl Door {
 
 type Said = tokio::io::Lines<BufReader<ChildStdout>>;
 
-/// The next app, for the one before it. Whatever goes wrong with it is an error for the user, and
-/// after that it has ended.
+/// Why the next app isn't there. In any case, it has ended.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Trouble {
+    /// It doesn't work, for this reason.
+    Broken(String),
+    /// Something else was in the way, for this reason.
+    InTheWay(String),
+    /// It has ended in an orderly way, such as when the user signs out of Windows.
+    Closed,
+}
+
+/// The next app, for the one before it.
 pub struct Next {
     child: Child,
     said: Said,
@@ -275,7 +289,7 @@ pub struct Next {
 
 impl Next {
     /// Starts the next app and waits until it's ready.
-    pub async fn start(program: &Path, place: &Place, mut door: Door) -> Result<Self, String> {
+    pub async fn start(program: &Path, place: &Place, mut door: Door) -> Result<Self, Trouble> {
         let mut command = std::process::Command::new(program);
         command
             .arg(NEXT)
@@ -287,29 +301,31 @@ impl Next {
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
         platform::hide_window(&mut command);
+        let broken = |problem: String| Trouble::Broken(problem);
         let mut child = Command::from(command)
             .spawn()
-            .map_err(|error| format!("It doesn't start: {error}."))?;
-        let output = child.stdout.take().ok_or("It says nothing.")?;
+            .map_err(|error| broken(format!("It doesn't start: {error}.")))?;
+        let output = child.stdout.take();
+        let output = output.ok_or_else(|| broken("It says nothing.".into()))?;
         let mut said = BufReader::new(output).lines();
         let start = async {
             tokio::select! {
                 stream = door.listener.accept() => {
-                    stream.map_err(|error| format!("It can't be reached: {error}."))
+                    stream.map_err(|error| broken(format!("It can't be reached: {error}.")))
                 }
-                problem = end_of(&mut child, &mut said) => Err(problem),
+                trouble = end_of(&mut child, &mut said) => Err(trouble),
             }
         };
         let started = patiently(LONGEST_START, start).await;
-        match started.unwrap_or_else(|| Err("It doesn't get ready.".into())) {
+        match started.unwrap_or_else(|| Err(broken("It doesn't get ready.".into()))) {
             Ok(stream) => Ok(Self {
                 child,
                 said,
                 talk: Talk::new(stream),
             }),
-            Err(problem) => {
+            Err(trouble) => {
                 kill(&mut child).await;
-                Err(problem)
+                Err(trouble)
             }
         }
     }
@@ -320,17 +336,18 @@ impl Next {
 
     /// Lets it take over. Returns when its window is painted. From then on, it waits for
     /// [`Self::finish`].
-    pub async fn show(&mut self, legacy: &Legacy) -> Result<(), String> {
+    pub async fn show(&mut self, legacy: &Legacy) -> Result<(), Trouble> {
         self.tell(legacy, PAINTED).await
     }
 
     /// Lets its window come to the front. Returns when it's there.
-    pub async fn finish(&mut self, late: &Late) -> Result<(), String> {
+    pub async fn finish(&mut self, late: &Late) -> Result<(), Trouble> {
         self.tell(late, SHOWN).await
     }
 
-    async fn tell(&mut self, what: &impl Serialize, answer: &str) -> Result<(), String> {
-        let words = serde_json::to_string(what).map_err(|error| error.to_string())?;
+    async fn tell(&mut self, what: &impl Serialize, answer: &str) -> Result<(), Trouble> {
+        let words = serde_json::to_string(what);
+        let words = words.map_err(|error| Trouble::Broken(error.to_string()))?;
         let done = async {
             self.talk.say(&words).await?;
             while let Some(words) = self.talk.hear().await? {
@@ -345,18 +362,19 @@ impl Next {
             Some(Err(_)) => Err(self.end().await),
             None => {
                 self.kill().await;
-                Err("It doesn't show anything.".into())
+                Err(Trouble::Broken("It doesn't show anything.".into()))
             }
         }
     }
 
-    /// Why it doesn't talk any more. It has ended, or it's about to.
-    async fn end(&mut self) -> String {
-        let end = timeout(PATIENCE, end_of(&mut self.child, &mut self.said)).await;
+    /// Why it doesn't talk any more. It has ended, or it's about to. Whatever it still has to save
+    /// can take a while on a busy computer.
+    async fn end(&mut self) -> Trouble {
+        let end = timeout(LONGEST_STEP, end_of(&mut self.child, &mut self.said)).await;
         if end.is_err() {
             self.kill().await;
         }
-        end.unwrap_or_else(|_| "It doesn't answer any more.".into())
+        end.unwrap_or_else(|_| Trouble::Broken("It doesn't answer any more.".into()))
     }
 
     /// Watches it for a while. Returns as soon as it's clear that it works, or that it doesn't.
@@ -370,10 +388,12 @@ impl Next {
             match patiently(LONGEST_ANSWER, answer).await {
                 Some(Ok(Some(_))) => sleep(Duration::from_secs(1)).await,
                 Some(_) => {
-                    return match timeout(PATIENCE, self.child.wait()).await {
-                        // The user has closed it.
-                        Ok(Ok(status)) if status.success() => Ok(()),
-                        _ => Err(self.end().await),
+                    let end = end_of(&mut self.child, &mut self.said);
+                    return match timeout(LONGEST_STEP, end).await {
+                        Ok(Trouble::Broken(problem)) => Err(problem),
+                        // The user has closed it. On a busy computer, it can take a while until
+                        // all of it is gone.
+                        _ => Ok(()),
                     };
                 }
                 None => {
@@ -396,14 +416,15 @@ async fn kill(child: &mut Child) {
     let _ = timeout(PATIENCE, child.wait()).await;
 }
 
-/// Waits for the end of an app. Returns why it has ended, in words.
-async fn end_of(child: &mut Child, said: &mut Said) -> String {
-    let mut problem = None;
+/// Waits for the end of an app, and finds out why it has ended.
+async fn end_of(child: &mut Child, said: &mut Said) -> Trouble {
+    let mut trouble = None;
     let mut take = |line: String| {
-        problem = line
-            .strip_prefix(PROBLEM)
-            .map(Into::into)
-            .or(problem.take());
+        let problem = line.strip_prefix(PROBLEM);
+        let problem = problem.map(|it| Trouble::Broken(it.into()));
+        let other = line.strip_prefix(IN_THE_WAY);
+        let other = other.map(|it| Trouble::InTheWay(it.into()));
+        trouble = problem.or(other).or(trouble.take());
     };
     let status = loop {
         tokio::select! {
@@ -421,10 +442,11 @@ async fn end_of(child: &mut Child, said: &mut Said) -> String {
             }
         }
     };
-    match (problem, status) {
-        (Some(problem), _) => problem,
-        (None, Ok(status)) => format!("It has crashed: {status}."),
-        (None, Err(error)) => format!("Nobody knows how it has ended: {error}."),
+    match (trouble, status) {
+        (Some(trouble), _) => trouble,
+        (None, Ok(status)) if status.success() => Trouble::Closed,
+        (None, Ok(status)) => Trouble::Broken(format!("It has crashed: {status}.")),
+        (None, Err(error)) => Trouble::Broken(format!("Nobody knows how it has ended: {error}.")),
     }
 }
 
@@ -506,6 +528,17 @@ mod tests {
         assert_eq!(hear("a", None, back), []);
         let new = [Notable::New("It's the version d now.".into())];
         assert_eq!(hear("d", None, end(4, "d", None)), new);
+        // The user hasn't wanted it after all, or not any more.
+        let mut undone = end(5, "e", Some("The user has called it off."));
+        undone["isWanted"] = true.into();
+        assert_eq!(hear("d", None, undone.clone()), []);
+        // They have looked at it, and gone back.
+        assert_eq!(hear("e", Some("A calendar"), end(6, "e", None)).len(), 1);
+        undone["id"] = json!(Uuid::from_u128(7));
+        let again = [Notable::New("It's the version d again.".into())];
+        assert_eq!(hear("d", Some("A clock"), undone), again);
+        let again = [Notable::New("It's the version b again.".into())];
+        assert_eq!(hear("b", Some("Bigger letters"), end(8, "b", None)), again);
     }
 
     #[tokio::test]

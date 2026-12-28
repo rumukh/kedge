@@ -279,6 +279,12 @@ impl Editor {
         self.field.is_leaving()
     }
 
+    /// Whether something is on its way that [`Self::draft`] doesn't have yet, such as an image that
+    /// the user has just pasted. It takes a moment, and nothing is lost if the app waits for that.
+    pub fn is_busy(&self) -> bool {
+        self.field.is_busy()
+    }
+
     /// The host has the prompt with this ID, so the draft doesn't have to keep it any more.
     pub fn arrived(&mut self, id: PromptId, cx: &mut Context<Self>) {
         self.field.arrived(id);

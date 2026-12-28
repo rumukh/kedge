@@ -559,11 +559,13 @@ async fn kedge_handover_builds_the_next_version() {
     let output = code.handover(&rig, &["--anyway"]).output().unwrap();
     assert!(output.status.success(), "{}", words(&output));
 
-    // If it can't be built, nothing happens.
+    // If it can't be built, nothing happens, and the agent sees why.
     fs::write(code.folder.join("src/main.rs"), "fn main() { oops }").unwrap();
     let output = code.handover(&rig, &["--anyway"]).output().unwrap();
     assert!(!output.status.success());
-    assert!(words(&output).contains("can't be built"), "{output:?}");
+    let words = words(&output);
+    assert!(words.contains("can't be built"), "{words}");
+    assert!(words.contains("cannot find value `oops`"), "{words}");
     let turn = client.ask(&talk, "Still there?").await;
     assert!(is_complete(&turn));
     client.runs("A calendar").await;

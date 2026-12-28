@@ -23,7 +23,7 @@ use kedge_tests::{
 use tokio::{runtime::Runtime, time::timeout};
 use uuid::Uuid;
 use windows_sys::Win32::UI::{
-    Input::KeyboardAndMouse::{VK_F11, VK_RETURN},
+    Input::KeyboardAndMouse::{VK_F2, VK_F11, VK_RETURN},
     WindowsAndMessaging::{SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE},
 };
 
@@ -314,6 +314,32 @@ pub fn nothing_that_the_user_writes_gets_lost() {
     });
 }
 
+/// While the user changes a title, the window waits. If they go back in the meantime, there's no
+/// reason to change any more.
+pub fn a_window_in_use_can_stay_after_all() {
+    run(async {
+        let mut test = Test::new().await;
+        let first = test.window_of("first");
+        windows::press(first.window, VK_F2 as u8);
+        test.rig.add_version("second", Flavour::Good);
+        test.client.want("second", None).await;
+        test.client.runs("What's new in second").await;
+        wait_until("the next app", || !test.apps_of("second").is_empty());
+        let back = test.rig.kedge(&["versions", "back"]).output().unwrap();
+        assert!(back.status.success(), "{back:?}");
+        test.client.settles("first").await;
+        wait_until("the end of the next app", || {
+            test.apps_of("second").is_empty()
+        });
+        assert_eq!(test.window_of("first").process, first.process);
+
+        // The next change doesn't have to wait for anything.
+        windows::press(first.window, VK_RETURN as u8);
+        let third = test.change_to("third").await;
+        test.close(third);
+    });
+}
+
 /// Whoever dies in the middle of a change, the user has a window in the end, or gets one with the
 /// next start. It's of the version that counts, and has everything that was written. With
 /// `KEDGE_KILLS`, this goes on for longer.
@@ -389,6 +415,7 @@ pub fn a_window_that_doesnt_work_leads_back() {
     let flaws = [
         (Flavour::WindowFailsItsCheck, "doesn't like this computer"),
         (Flavour::WindowCrashesAtTheStart, "crashed"),
+        (Flavour::WindowNeverComes, "ends before its window"),
         (Flavour::WindowCrashesLater, "crashed"),
         (Flavour::WindowHangs, "hangs"),
     ];

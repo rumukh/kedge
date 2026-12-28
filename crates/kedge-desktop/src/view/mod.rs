@@ -3,7 +3,9 @@
 //! Everything in here runs on the UI thread, so nothing in here waits for a file, a process or a
 //! host, and nothing takes longer because a chat is long.
 
-use gpui_kit::App;
+use std::{cell::Cell, path::PathBuf, rc::Rc};
+
+use gpui_kit::{App, PathPromptOptions};
 
 use crate::{settings::Settings, store::Store};
 
@@ -32,6 +34,43 @@ impl gpui_kit::Global for Store {}
 pub struct IsTest(pub bool);
 
 impl gpui_kit::Global for IsTest {}
+
+/// How many windows of Windows are open in which the user chooses files or folders. They'd be gone
+/// with the window of the app.
+#[derive(Default)]
+struct Choosing(Rc<Cell<usize>>);
+
+impl gpui_kit::Global for Choosing {}
+
+/// One of them.
+struct Choice(Rc<Cell<usize>>);
+
+impl Drop for Choice {
+    fn drop(&mut self) {
+        self.0.set(self.0.get() - 1);
+    }
+}
+
+fn is_choosing(cx: &App) -> bool {
+    let choosing = cx.try_global::<Choosing>();
+    choosing.is_some_and(|choosing| choosing.0.get() > 0)
+}
+
+/// Lets the user choose files or folders. `None` if they don't want any.
+fn choose(
+    options: PathPromptOptions,
+    cx: &mut App,
+) -> impl Future<Output = Option<Vec<PathBuf>>> + use<> {
+    let count = cx.default_global::<Choosing>().0.clone();
+    count.set(count.get() + 1);
+    let choice = Choice(count);
+    let paths = cx.prompt_for_paths(options);
+    async move {
+        let paths = paths.await;
+        drop(choice);
+        paths.ok()?.ok()?
+    }
+}
 
 /// Changes a setting, shows it at once, and saves it.
 pub fn change_settings(cx: &mut App, change: impl FnOnce(&mut Settings)) {

@@ -37,6 +37,7 @@ pub const ALL: &[Test] = &[
     ("waiting_prompts_can_be_changed", || one_part("waiting")),
     ("the_user_allows_and_denies", || one_part("questions")),
     ("the_user_stops_the_agent", || one_part("stop")),
+    ("a_window_that_leaves_sends_nothing", || one_part("leaving")),
     ("a_session_gets_another_model", || one_part("models")),
     ("files_are_dropped", || one_part("drops")),
     ("trust_can_be_taken_back", || one_part("trust")),
@@ -119,6 +120,10 @@ pub const ALL: &[Test] = &[
     (
         "nothing_that_the_user_writes_gets_lost",
         versions::nothing_that_the_user_writes_gets_lost,
+    ),
+    (
+        "a_window_in_use_can_stay_after_all",
+        versions::a_window_in_use_can_stay_after_all,
     ),
     (
         "windows_can_die_at_any_moment_of_a_change",
@@ -206,6 +211,7 @@ pub fn play(part: &str) {
         "waiting" => play_with(waiting),
         "questions" => play_with(questions),
         "stop" => play_with(stop),
+        "leaving" => play_with(leaving),
         "models" => play_with(models),
         "drops" => play_with(drops),
         "trust" => play_with(trust),
@@ -345,6 +351,12 @@ fn program() {
         });
         window.unwrap()
     };
+    // Whoever only asks this doesn't get a window.
+    let mut question = Command::new(env!("CARGO_BIN_EXE_kedge-test-desktop"));
+    let answer = question.arg("--version").output().unwrap();
+    let words = String::from_utf8_lossy(&answer.stdout);
+    assert!(answer.status.success() && words.starts_with("kedge-desktop "));
+
     let mut app = start();
     let mut window = window_of(&mut app);
     // A second one only shows the window of the first.
@@ -633,6 +645,26 @@ async fn stop(app: &mut Driver) {
     app.until_chat("the end of the turn", is_stopped).await;
 }
 
+/// The window of the next version has everything that's in this one. If both sent it, the agent
+/// would get it twice. If the next one fails, this one goes on.
+async fn leaving(app: &mut Driver) {
+    start(app).await;
+    send(app, "First", &[say("Yes")]).await;
+    app.until_turns(1).await;
+
+    app.write(&prompt("Second", &[say("Yes")]));
+    let written = app.look(draft);
+    let frame = app.frame.clone();
+    let late = app.window(|_, cx| frame.update(cx, |frame, cx| frame.hand_over(cx)));
+    assert_eq!(late.drafts[0].draft.prompt().plain_text(), written);
+    app.press("enter");
+    app.wait(Duration::from_secs(1)).await;
+    assert_eq!(app.look(asked), ["First"]);
+    app.window(|_, cx| frame.update(cx, |frame, cx| frame.set_leaving(false, cx)));
+    app.until_turns(2).await;
+    assert_eq!(app.look(asked), ["First", "Second"]);
+}
+
 async fn models(app: &mut Driver) {
     start(app).await;
     let name = |pane: &Pane, cx: &App| pane.model(cx).map(|model| model.id);
@@ -852,7 +884,11 @@ async fn drops(app: &mut Driver) {
         window.render_to_image()
     });
     window.unwrap().save(&picture).unwrap();
+    let is_busy = |app: &Driver| app.frame_now(|frame, cx| frame.is_busy(cx));
+    assert!(!is_busy(app));
     app.drop_files(&[picture], beside_the_text);
+    // The window of another version wouldn't have it.
+    assert!(is_busy(app));
     app.press("enter");
     app.press("ctrl-n");
     app.press("ctrl-tab");
@@ -862,6 +898,7 @@ async fn drops(app: &mut Driver) {
         attached.is_some_and(|attached| attached.len() == 1)
     })
     .await;
+    assert!(!is_busy(app));
 }
 
 async fn trust(app: &mut Driver) {

@@ -25,7 +25,7 @@ use super::{
     save_settings, system, use_settings,
 };
 use crate::{
-    change::{Door, Last, Legacy, Next, Versioned, WITHOUT},
+    change::{Door, Last, Legacy, Next, Trouble, Versioned, WITHOUT},
     host::News,
     single::{self, Lock, Shown},
     store::{self, Loaded, Store},
@@ -43,6 +43,13 @@ const LONGEST_SAVE: Duration = Duration::from_secs(10);
 /// How long to wait until trying again what isn't the fault of the other version.
 const PAUSE: Duration = Duration::from_secs(10);
 
+/// If the next app closes by itself so often, it's its fault after all.
+const MOST_CLOSED: usize = 3;
+
+/// How long to try to get the folder back when the next app is gone. Windows can need a while until
+/// it has cleaned up after a program.
+const LONGEST_RETURN: Duration = Duration::from_secs(60);
+
 /// How long the new window waits for the session on the screen before it says that it's ready.
 const LONGEST_CHAT: Duration = Duration::from_secs(5);
 
@@ -51,6 +58,9 @@ const LONGEST_OTHER_CHAT: Duration = Duration::from_secs(1);
 
 /// Windows may never ask for a picture, for example because the screen is off.
 const LONGEST_PAINT: Duration = Duration::from_secs(5);
+
+/// How long other parts of Windows may take for something that's not so important.
+const LONGEST_FAVOUR: Duration = Duration::from_secs(1);
 
 /// What an app needs to change to another version.
 pub struct Changer {
@@ -114,8 +124,25 @@ enum End {
     NoFolder,
     /// Something else was in the way.
     NotNow,
+    /// The new app was closed before its window was there.
+    Closed,
+    /// The host is another version by now.
+    TooLate,
     /// The new window doesn't work.
     Failed(String),
+}
+
+impl From<Trouble> for End {
+    fn from(trouble: Trouble) -> Self {
+        match trouble {
+            Trouble::Broken(problem) => Self::Failed(problem),
+            Trouble::InTheWay(problem) => {
+                tracing::warn!("the next window can't come: {problem}");
+                Self::NotNow
+            }
+            Trouble::Closed => Self::Closed,
+        }
+    }
 }
 
 /// The old window.
@@ -132,7 +159,11 @@ impl Changer {
         // Somebody may be working on this app and want to use it with the host that's there. But if
         // it once was the same version, it stays so.
         let mut belongs = self.versioned.is_installed();
+        let mut closed = 0;
         loop {
+            if version.has_changed().unwrap_or(true) {
+                closed = 0;
+            }
             let name = version.borrow_and_update().clone();
             belongs |= name == self.versioned.own.name;
             if !name.is_empty() && self.without.as_ref().is_some_and(|it| *it != name) {
@@ -142,16 +173,27 @@ impl Changer {
             let is_wanted = belongs && !name.is_empty() && name != self.versioned.own.name;
             if is_wanted && self.without.is_none() {
                 tracing::info!("the host is version {name} now");
-                match self.change(&name, &running, &mut starts, cx).await {
+                let is_wanted = || *version.borrow() == name;
+                let change = self.change(&name, &running, is_wanted, &mut starts, cx);
+                let mut end = change.await;
+                if matches!(end, Some(End::Closed)) {
+                    closed += 1;
+                    end = Some(match closed < MOST_CLOSED {
+                        true => End::NotNow,
+                        false => End::Failed("It ends before its window is there.".into()),
+                    });
+                }
+                match end {
                     Some(End::Shown(next)) => {
                         drop(others);
                         return self.leave(&name, next, running, &starts, cx).await;
                     }
                     Some(End::NoFolder) => return cx.update(|cx| cx.quit()),
-                    Some(End::NotNow) => {
+                    Some(End::NotNow | End::Closed) => {
                         cx.background_executor().timer(PAUSE).await;
                         continue;
                     }
+                    Some(End::TooLate) => continue,
                     Some(End::Failed(problem)) => {
                         tracing::error!("the window of version {name} doesn't work: {problem}");
                         let (versioned, name) = (self.versioned.clone(), name.clone());
@@ -170,11 +212,13 @@ impl Changer {
         }
     }
 
-    /// Returns `None` if there's no such app.
+    /// Returns `None` if there's no such app. `is_wanted` says whether the host still has this
+    /// version.
     async fn change(
         &self,
         version: &str,
         running: &Running,
+        is_wanted: impl Fn() -> bool,
         starts: &mut Starts,
         cx: &mut AsyncApp,
     ) -> Option<End> {
@@ -183,6 +227,15 @@ impl Changer {
             let find = async move { versioned.app_of(&version) };
             cx.background_spawn(find).await?
         };
+        // It can take long, and until then, nobody needs the next app.
+        while is_wanted() && is_busy(running, cx) {
+            cx.background_executor()
+                .timer(Duration::from_millis(200))
+                .await;
+        }
+        if !is_wanted() {
+            return Some(End::TooLate);
+        }
         let start = {
             let place = self.versioned.place.clone();
             starts.runtime.spawn(async move {
@@ -198,22 +251,25 @@ impl Changer {
         };
         let mut next = match start.await {
             Ok(Some(Ok(next))) => next,
-            Ok(Some(Err(problem))) => return Some(End::Failed(problem)),
+            Ok(Some(Err(trouble))) => return Some(trouble.into()),
             Ok(None) | Err(_) => return Some(End::NotNow),
         };
-        wait_until_unused(running, cx).await;
+        let is_free = wait_until_unused(running, &is_wanted, cx).await;
         let start = Instant::now();
-        if !let_go(&self.lock, running, starts, cx).await {
+        if !is_free || !let_go(&self.lock, running, starts, cx).await {
             let runtime = starts.runtime.clone();
             let _ = runtime.spawn(async move { next.kill().await }).await;
-            return Some(End::NotNow);
+            return Some(match is_wanted() {
+                true => End::NotNow,
+                false => End::TooLate,
+            });
         }
         let (next, shown) = hand_over(next, running, &starts.runtime, cx).await;
         tracing::info!(took = ?start.elapsed(), "the next window has got its turn");
         Some(match shown {
             Ok(()) => End::Shown(next.into()),
-            Err(problem) => match self.stay(running, starts, cx).await {
-                true => End::Failed(problem),
+            Err(trouble) => match self.stay(running, starts, cx).await {
+                true => trouble.into(),
                 false => End::NoFolder,
             },
         })
@@ -221,12 +277,23 @@ impl Changer {
 
     /// Takes the folder back, because the next app is gone. Returns whether that works.
     async fn stay(&self, running: &Running, starts: &mut Starts, cx: &mut AsyncApp) -> bool {
-        let lock = self.lock.clone();
-        let taken = cx.background_spawn(async move { lock.take() }).await;
-        if let Err(error) = taken {
-            // The user has just started another one, and that has everything that was saved.
-            tracing::error!("this app can't go on: {error}");
-            return false;
+        let start = Instant::now();
+        loop {
+            let lock = self.lock.clone();
+            let taken = cx.background_spawn(async move { lock.take() }).await;
+            let Err(error) = taken else { break };
+            let host = starts.host.clone();
+            let other = starts
+                .runtime
+                .spawn(async move { single::is_there(&host).await });
+            // The user may just have started another one. That has everything that was saved.
+            if other.await.unwrap_or(false) || start.elapsed() > LONGEST_RETURN {
+                tracing::error!("this app can't go on: {error}");
+                return false;
+            }
+            cx.background_executor()
+                .timer(Duration::from_millis(50))
+                .await;
         }
         cx.update(|cx| {
             cx.global::<Store>().hold(false);
@@ -309,10 +376,23 @@ fn version_of_host(running: &Running, cx: &mut AsyncApp) -> watch::Receiver<Stri
     version
 }
 
-/// Waits until the user does nothing in the window that a change would disturb.
-async fn wait_until_unused(running: &Running, cx: &mut AsyncApp) {
+fn is_busy(running: &Running, cx: &mut AsyncApp) -> bool {
+    cx.update(|cx| running.frame.read(cx).is_busy(cx))
+}
+
+/// Waits until the user does nothing in the window that a change would disturb. After a while, it
+/// changes all the same, but only if nothing gets lost and it's still wanted. Returns whether it
+/// can.
+async fn wait_until_unused(
+    running: &Running,
+    is_wanted: impl Fn() -> bool,
+    cx: &mut AsyncApp,
+) -> bool {
     let start = Instant::now();
-    while start.elapsed() < LONGEST_USE {
+    loop {
+        if !is_wanted() {
+            return false;
+        }
         let used = running.window.update(cx, |_, window, cx| {
             let is_in_use = running
                 .frame
@@ -322,8 +402,10 @@ async fn wait_until_unused(running: &Running, cx: &mut AsyncApp) {
             let is_typing = is_in_front && system::quiet_for() < QUIET;
             is_in_use || is_typing && !cx.global::<IsTest>().0
         });
-        if !used.unwrap_or(false) {
-            return;
+        let is_busy = is_busy(running, cx);
+        let is_late = start.elapsed() > LONGEST_USE;
+        if is_late || !is_busy && !used.unwrap_or(false) {
+            return !is_busy;
         }
         cx.background_executor()
             .timer(Duration::from_millis(50))
@@ -380,13 +462,13 @@ async fn hand_over(
     running: &Running,
     runtime: &Handle,
     cx: &mut AsyncApp,
-) -> (Next, Result<(), String>) {
+) -> (Next, Result<(), Trouble>) {
     let legacy = running.window.update(cx, |_, window, _| Legacy {
         window: system::number(window).unwrap_or_default() as u64,
         is_full_screen: window.is_fullscreen(),
     });
     let Ok(legacy) = legacy else {
-        return (next, Err("This window is gone.".into()));
+        return (next, Err(Trouble::InTheWay("This window is gone.".into())));
     };
     let show = async move {
         let shown = next.show(&legacy).await;
@@ -396,7 +478,7 @@ async fn hand_over(
     if shown.is_err() {
         return (next, shown);
     }
-    let late = cx.update(|cx| running.frame.read(cx).late(cx));
+    let late = cx.update(|cx| running.frame.update(cx, |frame, cx| frame.hand_over(cx)));
     let folder = cx.update(|cx| cx.global::<Store>().folder().to_owned());
     let finish = async move {
         for saved in &late.drafts {
@@ -456,10 +538,30 @@ impl Changer {
 
         let old = legacy.window as isize;
         system::set_animated(number, false);
+        // Windows shows a new window where the user is looking. If the old one is on another
+        // virtual desktop, nobody should see this one before it's there, too.
+        let desktop = favour(move || system::other_desktop(old), cx).await;
+        let desktop = desktop.flatten();
+        if desktop.is_some() {
+            system::set_cloaked(number, true);
+        }
         let is_shown = match legacy.is_full_screen {
             true => show_full_screen(number, old, loaded.state.window, running, cx),
             false => system::show_like(number, old),
         };
+        if let Some(desktop) = desktop {
+            // It takes a moment until all of Windows knows a new window.
+            let follow = move || {
+                (0..40).any(|_| {
+                    std::thread::sleep(Duration::from_millis(20));
+                    system::move_to_desktop(number, &desktop).is_ok()
+                })
+            };
+            if favour(follow, cx).await != Some(true) {
+                tracing::warn!("the window can't come to the virtual desktop of the last one");
+            }
+            system::set_cloaked(number, false);
+        }
         if is_shown {
             until_painted(running, cx).await;
         }
@@ -468,7 +570,14 @@ impl Changer {
             (last, late)
         };
         let (mut last, late) = wait_for(&runtime, painted).await;
-        loaded.take(late.map_err(gone)?);
+        let late = late.map_err(gone)?;
+        cx.update(|cx| {
+            // Some of them may not be on the screen again for a while.
+            for saved in &late.drafts {
+                cx.global::<Store>().save_draft(saved.clone());
+            }
+        });
+        loaded.take(late);
         let restored = running.window.update(cx, |_, window, cx| {
             running
                 .frame
@@ -523,6 +632,18 @@ impl Changer {
             }
         })
         .detach();
+    }
+}
+
+/// Does something that needs another part of Windows. Returns `None` if that one takes too long.
+async fn favour<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+    cx: &mut AsyncApp,
+) -> Option<T> {
+    let timer = cx.background_executor().timer(LONGEST_FAVOUR);
+    tokio::select! {
+        done = cx.background_spawn(async move { work() }) => Some(done),
+        () = timer => None,
     }
 }
 
@@ -601,9 +722,10 @@ async fn until_painted(running: &Running, cx: &mut AsyncApp) -> bool {
 /// Says to whoever needs it that this window works: to a program that has started this one, and to
 /// each host, because a new version has to prove itself.
 pub async fn tell_that_it_works(version: Option<String>, running: &Running, cx: &mut AsyncApp) {
-    if is_minimized(running, cx) || until_painted(running, cx).await {
-        system::tell_launcher(WINDOW_IS_THERE);
+    if !until_seen(running, cx).await {
+        return;
     }
+    system::tell_launcher(WINDOW_IS_THERE);
     let Some(version) = version else { return };
     let (sender, mut connected) = watch::channel(0_u32);
     cx.update(|cx| {
@@ -623,11 +745,12 @@ pub async fn tell_that_it_works(version: Option<String>, running: &Running, cx: 
                 .timer(Duration::from_millis(100))
                 .await;
         }
-        if is_minimized(running, cx) || until_painted(running, cx).await {
-            let link = cx.update(|cx| running.hosts.read(cx).here().link.clone());
-            if let Err(problem) = link.window_works(&version).await {
-                tracing::warn!("can't tell the host that the window works: {problem}");
-            }
+        if !until_seen(running, cx).await {
+            return;
+        }
+        let link = cx.update(|cx| running.hosts.read(cx).here().link.clone());
+        if let Err(problem) = link.window_works(&version).await {
+            tracing::warn!("can't tell the host that the window works: {problem}");
         }
         if connected.changed().await.is_err() {
             return;
@@ -635,9 +758,16 @@ pub async fn tell_that_it_works(version: Option<String>, running: &Running, cx: 
     }
 }
 
-fn is_minimized(running: &Running, cx: &mut AsyncApp) -> bool {
-    let number = running
-        .window
-        .update(cx, |_, window: &mut Window, _| system::number(window));
-    matches!(number, Ok(Some(number)) if system::is_minimized(number))
+/// Waits until the user can see everything, or could if the window wasn't minimized. Returns false
+/// if the window is gone.
+async fn until_seen(running: &Running, cx: &mut AsyncApp) -> bool {
+    loop {
+        let number = running
+            .window
+            .update(cx, |_, window: &mut Window, _| system::number(window));
+        let Ok(number) = number else { return false };
+        if number.is_some_and(system::is_minimized) || until_painted(running, cx).await {
+            return true;
+        }
+    }
 }

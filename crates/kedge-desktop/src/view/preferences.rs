@@ -159,7 +159,8 @@ impl Preferences {
         };
         let mut words = vec![format!("Version {}.", running.name)];
         words.extend(running.about.as_deref().map(words::sentence));
-        let current = self.versions.iter().find(|it| it.is_current);
+        let mut known = self.versions.iter();
+        let current = known.find(|it| it.version.name == running.name);
         let current = current.map(|current| &current.about);
         words.extend(current.and_then(|about| {
             let origin = by_hand::origin(about)?;

@@ -8,7 +8,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use kedge_supervisor::launch::{LAUNCHED, PROBLEM, WINDOW_IS_THERE};
+use kedge_supervisor::launch::{IN_THE_WAY, LAUNCHED, PROBLEM, WINDOW_IS_THERE};
 
 /// How the start has gone.
 #[derive(Debug, PartialEq)]
@@ -17,6 +17,8 @@ pub enum Start {
     Fine,
     /// The app has ended. Nobody may know why.
     Failed(Option<String>),
+    /// The same, but it's not the fault of this version.
+    InTheWay(String),
     /// There's still no window.
     Late,
 }
@@ -46,13 +48,17 @@ impl App {
     pub fn watch(&mut self, patience: Duration, guard: Duration) -> Start {
         let start = Instant::now();
         let mut problem = None;
+        let mut in_the_way = None;
         let has_window = loop {
             match self
                 .lines
                 .recv_timeout(patience.saturating_sub(start.elapsed()))
             {
                 Ok(line) if line == WINDOW_IS_THERE => break true,
-                Ok(line) => problem = line.strip_prefix(PROBLEM).map(Into::into).or(problem),
+                Ok(line) => {
+                    in_the_way = line.strip_prefix(IN_THE_WAY).map(Into::into).or(in_the_way);
+                    problem = line.strip_prefix(PROBLEM).map(Into::into).or(problem);
+                }
                 Err(RecvTimeoutError::Timeout) => return Start::Late,
                 Err(RecvTimeoutError::Disconnected) => break false,
             }
@@ -63,7 +69,8 @@ impl App {
                 Ok(Some(_)) => {
                     let rest = self.lines.try_iter();
                     let rest = rest.filter_map(|line| Some(line.strip_prefix(PROBLEM)?.to_owned()));
-                    return Start::Failed(rest.last().or(problem));
+                    let problem = rest.last().or(problem);
+                    return in_the_way.map_or(Start::Failed(problem), Start::InTheWay);
                 }
                 Ok(None) if start.elapsed() < guard => sleep(Duration::from_millis(50)),
                 _ if has_window => return Start::Fine,
@@ -108,6 +115,9 @@ mod tests {
         let problem = format!("echo {PROBLEM}no graphics& exit 1");
         let failed = Start::Failed(Some("no graphics".into()));
         assert_eq!(watch(&problem, LONG, LONG), failed);
+        let other = format!("echo {IN_THE_WAY}another one hangs& exit 1");
+        let failed = Start::InTheWay("another one hangs".into());
+        assert_eq!(watch(&other, LONG, LONG), failed);
         let short = Duration::from_millis(500);
         assert_eq!(watch("ping -n 30 127.0.0.1 >nul", short, LONG), Start::Late);
     }

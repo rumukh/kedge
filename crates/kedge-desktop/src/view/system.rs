@@ -19,35 +19,44 @@ use std::{
 };
 
 use gpui_kit::Window;
-use kedge_supervisor::launch::{LAUNCHED, PROBLEM};
+use kedge_supervisor::launch::LAUNCHED;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use windows::Win32::{
-    Foundation::HMODULE,
-    Graphics::{
-        Direct3D::D3D_DRIVER_TYPE_HARDWARE,
-        Direct3D11::{
-            D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION, D3D11CreateDevice, ID3D11Device,
+use windows::{
+    Win32::{
+        Foundation::HMODULE,
+        Graphics::{
+            Direct3D::D3D_DRIVER_TYPE_HARDWARE,
+            Direct3D11::{
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION, D3D11CreateDevice,
+                ID3D11Device,
+            },
+            DirectManipulation::{DirectManipulationManager, IDirectManipulationManager},
         },
-        DirectManipulation::{DirectManipulationManager, IDirectManipulationManager},
-    },
-    Storage::EnhancedStorage::{
-        PKEY_AppUserModel_ID, PKEY_AppUserModel_RelaunchCommand,
-        PKEY_AppUserModel_RelaunchDisplayNameResource, PKEY_AppUserModel_RelaunchIconResource,
-    },
-    System::Com::{
-        CLSCTX_INPROC_SERVER, CoCreateInstance, CoIncrementMTAUsage, StructuredStorage::PROPVARIANT,
-    },
-    UI::{
-        Accessibility::{
-            AutomationIdentifierType_Property, ControlType_Property_GUID, UiaLookupId,
+        Storage::EnhancedStorage::{
+            PKEY_AppUserModel_ID, PKEY_AppUserModel_RelaunchCommand,
+            PKEY_AppUserModel_RelaunchDisplayNameResource, PKEY_AppUserModel_RelaunchIconResource,
         },
-        Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow},
+        System::Com::{
+            CLSCTX_INPROC_SERVER, CoCreateInstance, CoIncrementMTAUsage,
+            StructuredStorage::PROPVARIANT,
+        },
+        UI::{
+            Accessibility::{
+                AutomationIdentifierType_Property, ControlType_Property_GUID, UiaLookupId,
+            },
+            Shell::{
+                IVirtualDesktopManager,
+                PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow},
+                VirtualDesktopManager,
+            },
+        },
     },
+    core::GUID,
 };
 use windows_sys::Win32::{
     Foundation::{ERROR_SUCCESS, FILETIME, HWND, RECT},
     Graphics::{
-        Dwm::{DWMWA_TRANSITIONS_FORCEDISABLED, DwmSetWindowAttribute},
+        Dwm::{DWMWA_CLOAK, DWMWA_TRANSITIONS_FORCEDISABLED, DwmSetWindowAttribute},
         Gdi::{RDW_INVALIDATE, RDW_UPDATENOW, RedrawWindow},
     },
     System::{
@@ -124,9 +133,10 @@ pub fn caret() -> (Option<Duration>, Option<Duration>) {
 }
 
 /// Tells the user why there's no window. Waits until the user has seen it. If another program has
-/// started this one to watch it, that's the one that does this.
-pub fn show_problem(problem: &str, is_test: bool) {
-    if tell_launcher(&format!("{PROBLEM}{problem}")) || is_test {
+/// started this one to watch it, that's the one that does this. `kind` tells it what to make of it,
+/// see `kedge_supervisor::launch`.
+pub fn show_problem(kind: &str, problem: &str, is_test: bool) {
+    if tell_launcher(&format!("{kind}{problem}")) || is_test {
         return;
     }
     let (text, title) = (wide(problem), wide("Kedge"));
@@ -326,16 +336,40 @@ pub fn activate(window: isize) {
 
 /// Whether this window comes and goes as other windows do, or from one moment to the next.
 pub fn set_animated(window: isize, is_animated: bool) {
-    let is_off = i32::from(!is_animated);
-    let (attribute, size) = (DWMWA_TRANSITIONS_FORCEDISABLED as u32, size_of::<i32>());
-    unsafe {
-        DwmSetWindowAttribute(
-            window as HWND,
-            attribute,
-            (&raw const is_off).cast(),
-            size as u32,
-        )
-    };
+    set_attribute(window, DWMWA_TRANSITIONS_FORCEDISABLED, !is_animated);
+}
+
+/// Keeps a window from the screen, although it's there for everything else.
+pub fn set_cloaked(window: isize, is_cloaked: bool) {
+    set_attribute(window, DWMWA_CLOAK, is_cloaked);
+}
+
+fn set_attribute(window: isize, attribute: i32, is_on: bool) {
+    let (is_on, size) = (i32::from(is_on), size_of::<i32>() as u32);
+    let value = (&raw const is_on).cast();
+    unsafe { DwmSetWindowAttribute(window as HWND, attribute as u32, value, size) };
+}
+
+fn virtual_desktops() -> windows::core::Result<IVirtualDesktopManager> {
+    unsafe { CoCreateInstance(&VirtualDesktopManager, None, CLSCTX_INPROC_SERVER) }
+}
+
+/// The virtual desktop of a window, if the user is looking at another one. Blocks, because another
+/// program has to answer.
+pub fn other_desktop(window: isize) -> Option<GUID> {
+    let window = windows::Win32::Foundation::HWND(window as _);
+    let desktops = virtual_desktops().ok()?;
+    let is_here = unsafe { desktops.IsWindowOnCurrentVirtualDesktop(window) };
+    match is_here.ok()?.as_bool() {
+        true => None,
+        false => unsafe { desktops.GetWindowDesktopId(window) }.ok(),
+    }
+}
+
+/// Puts a window of this program there. Blocks.
+pub fn move_to_desktop(window: isize, desktop: &GUID) -> windows::core::Result<()> {
+    let window = windows::Win32::Foundation::HWND(window as _);
+    unsafe { virtual_desktops()?.MoveWindowToDesktop(window, desktop) }
 }
 
 fn placement(window: HWND) -> WINDOWPLACEMENT {

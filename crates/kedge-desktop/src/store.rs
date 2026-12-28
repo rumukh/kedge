@@ -41,6 +41,9 @@ const MOST_FOLDERS: usize = 100;
 /// The same for places in chats.
 const MOST_PLACES: usize = 300;
 
+/// See [`Heard`]. Kedge doesn't keep that many.
+const MOST_VERSIONS: usize = 50;
+
 /// What the window looked like.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -64,8 +67,23 @@ pub struct State {
 pub struct Heard {
     /// The version that was running.
     pub version: Option<String>,
+    /// Those that were running before. The last one is at the end.
+    pub earlier: Vec<String>,
     /// The last change that has ended.
     pub change: Option<Uuid>,
+}
+
+impl Heard {
+    /// Returns whether the user has had this version before, and then another one.
+    pub fn learn(&mut self, version: &str) -> bool {
+        let last = self.version.replace(version.to_owned());
+        self.earlier.extend(last.filter(|last| last != version));
+        let is_back = self.earlier.iter().any(|earlier| earlier == version);
+        self.earlier.retain(|earlier| earlier != version);
+        let surplus = self.earlier.len().saturating_sub(MOST_VERSIONS);
+        self.earlier.drain(..surplus);
+        is_back
+    }
 }
 
 /// Where the window was, as GPUI measures it.
@@ -344,6 +362,8 @@ struct Shared {
     problem: watch::Sender<Option<String>>,
     /// Another app has the folder.
     is_held: AtomicBool,
+    /// Another app has had it, so what was on the disk may be gone.
+    was_held: AtomicBool,
 }
 
 #[derive(Default)]
@@ -384,6 +404,7 @@ impl Store {
             wake: Condvar::new(),
             problem: watch::channel(None).0,
             is_held: AtomicBool::new(false),
+            was_held: AtomicBool::new(false),
         });
         let thread = {
             let shared = shared.clone();
@@ -416,6 +437,7 @@ impl Store {
         // Nobody is just about to change something when this returns.
         let _work = self.shared.work();
         self.shared.is_held.store(is_held, Ordering::Relaxed);
+        self.shared.was_held.store(true, Ordering::Relaxed);
     }
 
     pub fn save_settings(&self, settings: &Settings) {
@@ -488,6 +510,9 @@ impl Shared {
                 let is_over = work.is_over;
                 (std::mem::take(&mut *work), is_over)
             };
+            if self.was_held.swap(false, Ordering::Relaxed) {
+                images.clear();
+            }
             let problem = self.write_all(&mut work, &mut images).err();
             if let Some(problem) = &problem {
                 tracing::error!("can't write to {}: {problem}", self.folder.display());
@@ -548,10 +573,14 @@ pub fn save_images(folder: &Path, draft: &Draft) -> io::Result<()> {
     images.try_for_each(|image| write_image(folder, image))
 }
 
+/// If it's there already, this doesn't touch the disk: its name says what's in it.
 fn write_image(folder: &Path, image: &Image) -> io::Result<()> {
-    match (&image.content, image_path(folder, &image.blob)) {
-        (Some(content), Some(path)) => write_file(&path, content),
-        _ => Ok(()),
+    let (Some(content), Some(path)) = (&image.content, image_path(folder, &image.blob)) else {
+        return Ok(());
+    };
+    match fs::metadata(&path) {
+        Ok(file) if file.len() == content.len() as u64 => Ok(()),
+        _ => write_file(&path, content),
     }
 }
 
@@ -704,6 +733,14 @@ mod tests {
         assert!(!folder.path().join("images/aa").exists());
         assert!(folder.path().join("images/bb").exists());
         assert_eq!(image_path(folder.path(), &BlobId("../../x".into())), None);
+
+        // Another app has had the folder in the meantime, and didn't need it.
+        store.hold(true);
+        fs::remove_file(folder.path().join("images/bb")).unwrap();
+        store.hold(false);
+        store.save_draft(saved("b", prompt("bb")));
+        store.written().blocking_recv().unwrap();
+        assert!(folder.path().join("images/bb").exists());
     }
 
     #[test]

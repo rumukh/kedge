@@ -30,9 +30,14 @@ const GUARD: Duration = Duration::from_secs(60);
 
 pub fn main() -> ExitCode {
     let arguments: Vec<_> = env::args_os().skip(1).collect();
-    if arguments.first().is_some_and(|it| it == CHECK) {
-        return ExitCode::SUCCESS;
-    }
+    // Then it isn't the user who has started this, and nobody wants to see a window.
+    let is_check = arguments.first().is_some_and(|it| it == CHECK);
+    let fail = |problem: &str| {
+        if !is_check {
+            show(problem, MB_OK | MB_ICONERROR);
+        }
+        ExitCode::FAILURE
+    };
     let launcher = match Launcher::own() {
         Ok(launcher) => launcher,
         Err(problem) => return fail(&problem),
@@ -62,6 +67,8 @@ pub fn main() -> ExitCode {
         };
         let problem = match start {
             Start::Fine => return ExitCode::SUCCESS,
+            _ if is_check => return ExitCode::FAILURE,
+            Start::InTheWay(problem) => return fail(&problem),
             Start::Failed(problem) => problem.unwrap_or_else(|| "It has crashed.".into()),
             Start::Late => "It has been starting for a minute now.".into(),
         };
@@ -104,11 +111,6 @@ fn earlier(place: &Place, program: &Path) -> Option<String> {
     let current = state.current.iter().chain(&state.before);
     let mut others = current.filter(|version| version.name != name);
     others.next().map(|version| version.name.clone())
-}
-
-fn fail(problem: &str) -> ExitCode {
-    show(problem, MB_OK | MB_ICONERROR);
-    ExitCode::FAILURE
 }
 
 fn ask(question: &str) -> bool {

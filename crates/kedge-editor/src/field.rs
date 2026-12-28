@@ -872,6 +872,11 @@ impl<S: Shaper> Field<S> {
         self.desk.is_leaving()
     }
 
+    /// See [`Desk::is_busy`].
+    pub fn is_busy(&self) -> bool {
+        self.desk.is_busy()
+    }
+
     /// The app has a prompt, and nothing can happen to it any more.
     pub fn arrived(&mut self, id: PromptId) {
         self.has_changed |= self.desk.arrived(id);

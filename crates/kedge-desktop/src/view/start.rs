@@ -255,14 +255,15 @@ impl Start {
     }
 
     fn browse(&mut self, cx: &mut Context<Self>) {
-        let paths = cx.prompt_for_paths(PathPromptOptions {
+        let options = PathPromptOptions {
             files: false,
             directories: true,
             multiple: false,
             prompt: Some("Work in this folder".into()),
-        });
+        };
+        let paths = super::choose(options, cx);
         cx.spawn(async move |this, cx| {
-            let Ok(Ok(Some(paths))) = paths.await else {
+            let Some(paths) = paths.await else {
                 return;
             };
             let Some(folder) = paths.into_iter().next() else {

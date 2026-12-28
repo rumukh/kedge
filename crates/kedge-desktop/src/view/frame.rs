@@ -701,6 +701,13 @@ impl Frame {
         }
     }
 
+    /// Whether something would be lost if the window changed now: an image that's still loading, or
+    /// what the user is just choosing.
+    pub fn is_busy(&self, cx: &App) -> bool {
+        let mut panes = self.panes.iter();
+        super::is_choosing(cx) || panes.any(|pane| pane.read(cx).editor.read(cx).is_busy())
+    }
+
     /// Whether the user is in the middle of something that the next window wouldn't know about.
     pub fn is_in_use(&self, window: &mut Window, cx: &mut App) -> bool {
         self.is_dragging
@@ -709,8 +716,12 @@ impl Frame {
             || window.has_active_dialog(cx)
     }
 
-    /// What the user is doing right now.
-    pub fn late(&self, cx: &App) -> Late {
+    /// What the user is doing right now. From here on, the next window goes on with it, and this one
+    /// sends nothing more. [`Self::set_leaving`] takes that back.
+    pub fn hand_over(&mut self, cx: &mut Context<Self>) -> Late {
+        for pane in &self.panes {
+            pane.update(cx, |pane, cx| pane.set_leaving(true, cx));
+        }
         let panes = self.panes.iter();
         let shown = self.pane().map(|pane| pane.read(cx));
         Late {
@@ -754,6 +765,11 @@ impl Frame {
         self.is_leaving = is_leaving;
         // Whoever doesn't want the title gives it up with Escape.
         self.end_renaming(true, cx);
+        if !is_leaving {
+            for pane in &self.panes {
+                pane.update(cx, |pane, cx| pane.set_leaving(false, cx));
+            }
+        }
     }
 }
 

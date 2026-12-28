@@ -209,6 +209,15 @@ impl Desk {
         !self.leaving.is_empty()
     }
 
+    /// Whether something is on its way that a [`Draft`] can't have yet: a paste, an image, or what
+    /// the user is just composing with an input method.
+    pub fn is_busy(&self) -> bool {
+        self.is_leaving()
+            || self.documents().any(|document| {
+                document.has_marks() || document.is_loading() || document.composing().is_some()
+            })
+    }
+
     fn give(&mut self, outgoing: &[Outgoing]) {
         for Outgoing {
             replaces, prompt, ..

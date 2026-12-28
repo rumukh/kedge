@@ -107,6 +107,8 @@ pub struct Pane {
     /// Changes of waiting prompts from before the app was closed. Only the chat knows what else
     /// belongs to these prompts, so they go out when it's there.
     held: Vec<Outgoing>,
+    /// See [`Self::set_leaving`].
+    is_leaving: bool,
     waiting: waiting::Waiting,
     models: models::Models,
     /// The model that the user has chosen for a session that doesn't exist yet.
@@ -274,6 +276,7 @@ impl Pane {
             sending: Vec::new(),
             later: Vec::new(),
             held: Vec::new(),
+            is_leaving: false,
             waiting: waiting::Waiting::new(cx),
             models: models::Models::default(),
             model: None,
@@ -521,11 +524,24 @@ impl Pane {
         if self.start.take().is_some() {
             cx.emit(Event::Started);
         }
-        for change in std::mem::take(&mut self.held) {
-            self.send(change, cx);
-        }
+        self.send_held(cx);
         self.look_for_obstacles(cx);
         cx.notify();
+    }
+
+    fn send_held(&mut self, cx: &mut Context<Self>) {
+        for outgoing in std::mem::take(&mut self.held) {
+            self.send(outgoing, cx);
+        }
+    }
+
+    /// Another window is about to show this session, and has everything that's in here. From then
+    /// on, this one doesn't send anything, or the agent would get it twice.
+    pub fn set_leaving(&mut self, is_leaving: bool, cx: &mut Context<Self>) {
+        self.is_leaving = is_leaving;
+        if !is_leaving {
+            self.send_held(cx);
+        }
     }
 
     /// Shows the chat if the host has sent it.
@@ -669,7 +685,7 @@ impl Pane {
     }
 
     fn send(&mut self, outgoing: Outgoing, cx: &mut Context<Self>) {
-        if outgoing.replaces.is_some() && self.state(cx).is_none() {
+        if self.is_leaving || outgoing.replaces.is_some() && self.state(cx).is_none() {
             self.held.push(outgoing);
             return;
         }

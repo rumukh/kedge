@@ -134,17 +134,24 @@ pub fn run(start: Start, then: impl FnOnce(Running, &mut AsyncApp) + 'static) ->
         if !is_test {
             cx.set_app_identity(APP_ID, "Kedge");
         }
-        let then = async move |running: Running, cx: &mut AsyncApp| {
-            if let Some(changer) = &changer {
-                say_what_starts_it(changer, &running, cx).await;
+        let then = async move |window: Result<Running, String>, cx: &mut AsyncApp| {
+            if let (Some(changer), Ok(running)) = (&changer, &window) {
+                say_what_starts_it(changer, running, cx).await;
             }
-            if let (Some(changer), Some(last)) = (&changer, last) {
-                let taken = changer.take_over(&last, &running, &mut starts, cx).await;
-                if let Err(problem) = taken {
+            let ready = match (window, &changer, last) {
+                (Ok(running), Some(changer), Some(last)) => {
+                    let taken = changer.take_over(&last, &running, &mut starts, cx).await;
+                    taken.map(|()| running)
+                }
+                (window, ..) => window,
+            };
+            let running = match ready {
+                Ok(running) => running,
+                Err(problem) => {
                     failed.replace(Some(problem));
                     return cx.update(|cx| cx.quit());
                 }
-            }
+            };
             hear_of_other_starts(&running, starts.shown(), is_test, cx);
             then(running.clone(), cx);
             let own = changer.as_ref().map(|it| it.versioned.own.name.clone());
@@ -224,16 +231,18 @@ pub fn check() -> Result<(), String> {
             cx.set_global(store);
             let host = Host::new(HostId::here(), Link::to_nowhere());
             let hosts = cx.new(|_| Hosts::new(host));
-            let then = async move |running: Running, cx: &mut AsyncApp| {
+            let then = async move |window: Result<Running, String>, cx: &mut AsyncApp| {
                 let draw = |_, window: &mut Window, cx: &mut App| window.draw(cx).clear(cx);
-                let draw = running.window.update(cx, draw);
-                drawn.replace(Some(draw.map_err(|error| error.to_string())));
+                drawn.replace(Some(window.and_then(|running| {
+                    let draw = running.window.update(cx, draw);
+                    draw.map_err(|error| error.to_string())
+                })));
                 cx.update(|cx| cx.quit());
             };
             open(hosts, Loaded::default(), false, then, cx);
         });
     let result = result.take();
-    result.unwrap_or_else(|| Err("Its window doesn't open.".into()))
+    result.unwrap_or_else(|| Err("Its window never came.".into()))
 }
 
 /// Where the app keeps what only it knows.
@@ -249,12 +258,13 @@ pub fn after_paint(window: &Window, then: impl FnOnce() + 'static) {
     });
 }
 
-/// Without `is_complete`, nobody sees it yet, and it isn't complete.
+/// Without `is_complete`, nobody sees it yet, and it isn't complete. `then` hears why there's no
+/// window, too.
 fn open(
     hosts: Entity<Hosts>,
     loaded: Loaded,
     is_complete: bool,
-    then: impl AsyncFnOnce(Running, &mut AsyncApp) + 'static,
+    then: impl AsyncFnOnce(Result<Running, String>, &mut AsyncApp) + 'static,
     cx: &mut App,
 ) {
     let options = WindowOptions {
@@ -295,20 +305,14 @@ fn open(
         });
         frame
     });
-    cx.spawn(async move |cx| match opening.await {
-        Ok((window, frame)) => {
-            let hosts = known;
-            let running = Running {
-                hosts,
-                frame,
-                window,
-            };
-            then(running, cx).await;
-        }
-        Err(error) => {
-            tracing::error!("can't open a window: {error:#}");
-            cx.update(|cx| cx.quit());
-        }
+    cx.spawn(async move |cx| {
+        let opened = opening.await.map(|(window, frame)| Running {
+            hosts: known,
+            frame,
+            window,
+        });
+        let opened = opened.map_err(|error| format!("The window doesn't open: {error:#}."));
+        then(opened, cx).await;
     })
     .detach();
 }

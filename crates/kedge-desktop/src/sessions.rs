@@ -342,9 +342,11 @@ pub struct Wish {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum By {
-    #[default]
-    Project,
     Time,
+    /// Also stands for anything that only a newer version knows.
+    #[default]
+    #[serde(other)]
+    Project,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

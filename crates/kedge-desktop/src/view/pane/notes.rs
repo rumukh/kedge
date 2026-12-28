@@ -12,7 +12,7 @@ use gpui_kit::{
 use super::Pane;
 use crate::{
     note::Note,
-    view::{icon::Icon, look::Look as _},
+    view::{self, icon::Icon, look::Look as _},
 };
 
 impl Pane {
@@ -132,14 +132,15 @@ impl Pane {
 
     /// The old folder doesn't exist any more.
     fn browse_folder(&mut self, cx: &mut Context<Self>) {
-        let paths = cx.prompt_for_paths(PathPromptOptions {
+        let options = PathPromptOptions {
             files: false,
             directories: true,
             multiple: false,
             prompt: Some("Work in this folder".into()),
-        });
+        };
+        let paths = view::choose(options, cx);
         cx.spawn(async move |this, cx| {
-            let Ok(Ok(Some(paths))) = paths.await else {
+            let Some(paths) = paths.await else {
                 return;
             };
             let Some(folder) = paths.into_iter().next() else {

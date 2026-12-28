@@ -318,7 +318,8 @@ versions/
 ```
 
 - **A version never changes.** It only gets its name when all of it is on the disk. The last two that counted stay, and so does the last release. All others are deleted when nobody uses them any more.
-- **`bin` is for everything that remembers a path for years:** start menus, pinned windows, services and shells. A new version brings its own launchers, but they only get there when it has proven itself.
+- **`bin` is for everything that remembers a path for years:** start menus, pinned windows, services and shells. A new version brings its own launchers. They only get there when it has proven itself, and each of them has to start it once before that.
+- **The first version comes the same way.** If nothing runs, `kedge handover` puts the new version in its place and starts it. So the command that installs Kedge from its code also repairs it.
 
 **What keeps Kedge alive:**
 
@@ -331,19 +332,20 @@ versions/
 - **One damaged session file isn't a broken version.** It's set aside, and everything else opens.
 - **Storage changes only ever add,** so the old version can still read everything. New storage features stay unused until the new version has proven itself.
 
-**The way back by hand** is `kedge versions back`, or a button in the settings of the window. It works without a window, without a host and without a supervisor, and even if no program of the version starts, because the launcher in `bin` can do it alone. If the window doesn't come after a start, the launcher also offers it.
+**The way back by hand** is `kedge versions back`, or a button in the settings of the window. It works without a window, without a host and without a supervisor, and even if no program of the version starts, because the launcher in `bin` can do it alone. With `--now`, it doesn't wait for running commands. If the window doesn't come after a start, the launcher also offers it.
 
-**What agents may do.** `kedge handover` doesn't ask, because it can be undone, and Kedge undoes it by itself. It refuses code that doesn't have the commit of the version that runs, because the user would lose what's in there. What can't be undone is stopping the commands of others. So only the user can do that (`--now`), or decide about a version that waits. A command that changes something in `versions` or `bin` leads to a question. Agents find all of this in the skill `change-kedge`, and only when they need it.
+**What agents may do.** `kedge handover` doesn't ask, because it can be undone, and Kedge undoes it by itself. It refuses code that doesn't have the commit of the version that runs, because the user would lose what's in there. It looks at that again right before the change, because another agent may have been faster. What can't be undone is stopping the commands of others. So only the user can do that (`--now`), or decide about a version that waits. A command that changes something in `versions` or `bin` leads to a question. Agents find all of this in the skill `change-kedge`, and only when they need it.
 
 **The window** is a program of the version, too. When the host has changed, the app starts the one of the new version, and both work together for a moment:
 
 1. The new app gets ready without showing anything. It already has the session that's on the screen.
-2. As soon as the user isn't typing, the old one saves everything and lets go of its folder. Until the last step, it still takes everything that the user does.
+2. As soon as the user isn't typing and nothing is on its way into the prompt, such as an image, the old one saves everything and lets go of its folder. Until the last step, it still takes everything that the user does.
 3. The new one paints its window right behind the old one, in the same place, also if that's maximized, minimized or in full screen.
 4. It gets what the user has done in the meantime, and comes to the front if the old one was there. From the saving to here, it takes about a tenth of a second.
 5. The old one goes on for a minute without a window. If the new one crashes, hangs or doesn't show anything, it tells the supervisor, and starts itself again.
 
 **On Linux with systemd,** the supervisor and each host have a control group of their own. So the limits for extensions work, and systemd can start the supervisor again without touching the host. Only somebody who stops the service stops both.
+
 ## Desktop app
 
 `kedge-desktop` is the window in which the user works all day: the list of sessions, the conversation and the prompt. It's a client like `kedge`. What it shows comes from a host. It only keeps what the window looked like, the settings and the drafts.
