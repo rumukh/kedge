@@ -66,6 +66,7 @@ fn show(session: &mut Session, blob: BlobId) {
         delivery: Delivery::Queue,
         model: None,
         extra: Value::Null,
+        by: None,
     };
     session.handle(NOW, Input::Prompt(prompt)).unwrap();
 }
@@ -96,6 +97,7 @@ fn import(store: &Store, session: SessionId, branch: Option<SessionId>, blob: Bl
         created: NOW,
         changed: NOW,
         status: Status::Idle,
+        grants: Vec::new(),
         extra: Default::default(),
     };
     recording.finish(&info, &json!({})).unwrap();
