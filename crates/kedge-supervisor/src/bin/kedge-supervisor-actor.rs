@@ -10,7 +10,7 @@ use std::{
     path::{Path, PathBuf},
     process::ExitCode,
     sync::mpsc::{Receiver, channel},
-    thread::sleep,
+    thread::{sleep, spawn},
     time::{Duration, Instant},
 };
 
@@ -20,7 +20,7 @@ use kedge_supervisor::{
     machine::Limits,
     message::{NEW, Order, Phase, ToHost},
     platform, run,
-    state::{Request, StateFile},
+    state::{self, Request, StateFile},
     version::Versions,
 };
 
@@ -56,10 +56,12 @@ fn main() -> ExitCode {
 
 /// The real one, but in a hurry.
 fn supervisor(flavour: &str) -> ExitCode {
-    let is_check = env::args().any(|argument| argument == run::CHECK);
+    let is = |wanted: &str| env::args().any(|argument| argument == wanted);
+    let is_check = is(run::CHECK);
     match flavour {
         "bad supervisor" if !is_check => return ExitCode::from(7),
         "stuck supervisor" if !is_check => be_stuck(),
+        "supervisor that dies" if is("--successor") => drop(spawn(die_in_charge)),
         _ => {}
     }
     run::main_with(run::Options {
@@ -75,12 +77,26 @@ fn supervisor(flavour: &str) -> ExitCode {
             silence_on_probation: Duration::from_secs(3),
             failures: 3,
             failing: Duration::from_secs(60),
+            trouble: Duration::from_millis(100),
             pause: Duration::from_millis(50),
             longest_pause: Duration::from_millis(500),
             tries: 5,
         },
         guard: Duration::from_secs(1),
     })
+}
+
+/// Waits until everything depends on it.
+fn die_in_charge() {
+    let place = Place::from_env().expect("the test says where");
+    let state = Versions::of(&place.folder).state();
+    let own = platform::this().ok();
+    let last = || state::read(&state).ok().flatten()?.process;
+    while last() != own {
+        sleep(Duration::from_millis(10));
+    }
+    sleep(Duration::from_millis(100));
+    std::process::exit(8);
 }
 
 /// Has everything that a supervisor has, but never does anything with it.

@@ -36,6 +36,9 @@ const PAUSE: Duration = Duration::from_millis(100);
 /// connection is broken.
 const SILENCE: Duration = Duration::from_secs(60);
 
+/// The same for the first message. The supervisor sends it as soon as a host has connected.
+const FIRST_SILENCE: Duration = Duration::from_secs(15);
+
 /// What the host tells its supervisor. All of it stays true until it changes, so the next supervisor
 /// can hear it as well.
 #[derive(Clone, Debug, PartialEq)]
@@ -225,14 +228,19 @@ impl End {
             let stream = timeout(SILENCE, kedge_link::pipe::connect(&self.pipe)).await;
             match stream {
                 Ok(Ok(stream)) => {
-                    let start = Instant::now();
-                    if let Err(error) = self.talk(stream, &mut listener).await {
+                    let mut has_said_something = false;
+                    let talk = self.talk(stream, &mut listener, &mut has_said_something);
+                    if let Err(error) = talk.await {
                         tracing::info!(%error, "the connection to the supervisor is gone");
                     }
-                    // One that closes the connection at once is no better than none.
-                    if start.elapsed() > PAUSE * 10 {
-                        missing = Instant::now();
-                        self.caretaker.rest();
+                    // One that says nothing is no better than none: another thread of it only takes
+                    // the calls.
+                    match has_said_something {
+                        true => {
+                            missing = Instant::now();
+                            self.caretaker.rest();
+                        }
+                        false => self.miss(missing.elapsed(), &mut listener),
                     }
                 }
                 _ => self.miss(missing.elapsed(), &mut listener),
@@ -257,6 +265,7 @@ impl End {
         &mut self,
         stream: kedge_link::pipe::Stream,
         listener: &mut impl Listen,
+        has_said_something: &mut bool,
     ) -> io::Result<()> {
         let (read, mut write) = tokio::io::split(stream);
         let mut lines = client::lines(read);
@@ -280,11 +289,16 @@ impl End {
             }
             told = now;
             self.link.told.send_replace(Some(told.clone()));
+            let silence = match has_said_something {
+                true => SILENCE,
+                false => FIRST_SILENCE,
+            };
             let message = tokio::select! {
-                message = timeout(SILENCE, client::read(&mut lines)) => message,
+                message = timeout(silence, client::read(&mut lines)) => message,
                 _ = said.changed() => continue,
             };
             let message = message.map_err(|_| io::Error::other("nobody asks any more"))??;
+            *has_said_something |= message.is_some();
             match message {
                 None => return Err(io::Error::other("the supervisor has closed it")),
                 Some(ToHost::Ping { number }) => {

@@ -37,13 +37,17 @@ pub async fn version(
     };
     whole.unwrap_or_else(|error| Err(error.to_string()))?;
     let checks = [
-        (program::SUPERVISOR, CHECK),
-        (program::CLI, "--version"),
-        (program::DESKTOP, CHECK),
+        (program::SUPERVISOR, Some(CHECK)),
+        (program::CLI, Some("--version")),
+        (program::DESKTOP, Some(CHECK)),
+        // These two do what they read, and here that's nothing.
+        (program::ENGINE, None),
+        (program::BUILDER, None),
     ];
     for (program, argument) in checks {
         let path = versions.program(version, program);
-        // A server doesn't need a window. Everything else was looked for before.
+        // A server doesn't need a window, for example. What nobody can do without was looked for
+        // before.
         if !path.is_file() {
             continue;
         }
@@ -64,11 +68,13 @@ pub async fn version(
 }
 
 /// The error is for the user.
-async fn try_to_start(path: &Path, argument: &str) -> Result<(), String> {
-    let program = path.file_stem().unwrap_or_default().display();
+async fn try_to_start(path: &Path, argument: Option<&str>) -> Result<(), String> {
+    let program = path.file_stem().unwrap_or_default().to_string_lossy();
+    let program = [&*program].into_iter().chain(argument);
+    let program = program.collect::<Vec<_>>().join(" ");
     let mut command = Command::new(path);
     command
-        .arg(argument)
+        .args(argument)
         .stdin(Stdio::null())
         .kill_on_drop(true);
     #[cfg(windows)]
@@ -77,7 +83,7 @@ async fn try_to_start(path: &Path, argument: &str) -> Result<(), String> {
         command.creation_flags(CREATE_NO_WINDOW);
     }
     let output = timeout(LONGEST_CHECK, command.output()).await;
-    let output = output.map_err(|_| format!("`{program} {argument}` takes too long."))?;
+    let output = output.map_err(|_| format!("`{program}` takes too long."))?;
     let output = output.map_err(|error| format!("`{program}` doesn't start: {error}."))?;
     if output.status.success() {
         return Ok(());
@@ -85,10 +91,7 @@ async fn try_to_start(path: &Path, argument: &str) -> Result<(), String> {
     let words = [output.stderr, output.stdout].concat();
     let words = String::from_utf8_lossy(&words[..words.len().min(LONGEST_WORDS)]);
     let status = output.status;
-    Err(format!(
-        "`{program} {argument}` ended with {status}. {}",
-        words.trim()
-    ))
+    Err(format!("`{program}` ended with {status}. {}", words.trim()))
 }
 
 /// For [`CHECK`]: tries what a supervisor needs from the system.

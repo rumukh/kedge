@@ -15,7 +15,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
@@ -64,6 +64,8 @@ pub struct State {
     pub change: Option<Change>,
     /// How the last changes have ended, the latest last.
     pub ended: Vec<Outcome>,
+    /// Wishes about a change that somebody else had wanted, the latest last.
+    pub echoes: Vec<Echo>,
     /// The host that has the sessions, or gets them next.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub active: Option<Known>,
@@ -105,10 +107,14 @@ pub struct Request {
 pub struct Change {
     pub request: Request,
     pub from: Version,
+    #[serde(deserialize_with = "or_default")]
     pub stage: Stage,
     /// Why it goes back. Only at the last stage.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub problem: Option<String>,
+    /// It goes back because somebody wants that.
+    #[serde(default)]
+    pub is_wanted: bool,
     /// How often the new version was gone without anyone seeing why.
     #[serde(default)]
     pub tries: u32,
@@ -117,7 +123,7 @@ pub struct Change {
     pub has_worked: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Stage {
     /// The old host starts nothing new and waits for what's running.
@@ -133,8 +139,31 @@ pub enum Stage {
     /// Comes first. The new version shows that it can start, and the old one works on.
     // Also stands for anything that only a newer version knows. Then the check starts over, which
     // never does any harm.
+    #[default]
     #[serde(other)]
     Checking,
+}
+
+/// For something that a newer version may have more to say about than this one can read.
+/// `#[serde(other)]` only helps if that's a single word.
+pub(crate) fn or_default<'de, D, T>(from: D) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Default + DeserializeOwned,
+{
+    let value = Value::deserialize(from)?;
+    Ok(serde_json::from_value(value).unwrap_or_default())
+}
+
+/// Somebody has wanted what was on its way already, or has undone it. So this wish ends together
+/// with that change.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Echo {
+    pub id: Uuid,
+    /// The request of the change.
+    pub of: Uuid,
+    pub is_undo: bool,
 }
 
 /// How a change has ended.
@@ -155,6 +184,9 @@ pub struct Outcome {
     /// The new version has worked for a moment at least, so agents may have done something in it.
     #[serde(default)]
     pub has_worked: bool,
+    /// Nothing is wrong with the new version. Somebody just didn't want it any more.
+    #[serde(default)]
+    pub is_wanted: bool,
     /// In milliseconds since 1970.
     pub at: u64,
 }
@@ -181,6 +213,14 @@ pub struct Process {
     pub started: u64,
 }
 
+impl Change {
+    /// The new version doesn't work yet.
+    pub fn is_early(&self) -> bool {
+        use Stage::{Checking, Leaving, Pausing, TakingOver};
+        matches!(self.stage, Checking | Pausing | Leaving | TakingOver)
+    }
+}
+
 impl State {
     /// From now on, this version counts. If it has counted before, those that came after it go to
     /// the end. So whoever goes back again and again gets to all of them.
@@ -197,6 +237,52 @@ impl State {
             None => self.before.splice(..0, last).for_each(drop),
         }
         self.before.truncate(MOST_BEFORE);
+    }
+
+    /// What runs, for whoever looks at it, and what comes before that. A version on probation doesn't
+    /// count yet, but it's the one that everybody is working with.
+    pub fn in_use(&self) -> (Option<&Version>, Vec<&Version>) {
+        let new = self.change.as_ref();
+        let new = new.filter(|change| change.stage == Stage::Probation);
+        let current = new.map(|change| &change.request.to);
+        let last = new.map(|change| &change.from);
+        let current = current.or(self.current.as_ref());
+        let before = self.before.iter().filter(|it| Some(*it) != last);
+        let before = last.into_iter().chain(before);
+        (current, before.filter(|it| Some(*it) != current).collect())
+    }
+
+    /// How this wish has ended. `Some(None)` if all is well. The error is for the user.
+    pub fn end_of(&self, id: Uuid) -> Option<Option<String>> {
+        let ended = |id: Uuid| {
+            let mut ended = self.ended.iter().rev();
+            ended.find(|outcome| outcome.id == id)
+        };
+        if let Some(outcome) = ended(id) {
+            return Some(outcome.problem.clone());
+        }
+        let echo = self.echoes.iter().find(|echo| echo.id == id)?;
+        let outcome = ended(echo.of)?;
+        Some(match (echo.is_undo, &outcome.problem) {
+            (false, problem) => problem.clone(),
+            (true, Some(_)) => None,
+            (true, None) => Some("The new version counted already.".into()),
+        })
+    }
+
+    pub fn has_heard_of(&self, id: Uuid) -> bool {
+        let change = self.change.iter().map(|change| change.request.id);
+        let waiting = self.waiting.iter().map(|request| request.id);
+        let ended = self.ended.iter().map(|outcome| outcome.id);
+        let echoes = self.echoes.iter().map(|echo| echo.id);
+        let mut all = change.chain(waiting).chain(ended).chain(echoes);
+        all.any(|it| it == id)
+    }
+
+    pub(crate) fn echo(&mut self, id: Uuid, of: Uuid, is_undo: bool) {
+        self.echoes.push(Echo { id, of, is_undo });
+        let surplus = self.echoes.len().saturating_sub(MOST_ENDED);
+        self.echoes.drain(..surplus);
     }
 
     /// The earlier version with this name, or the last one. The error is for the user.
@@ -221,6 +307,7 @@ impl State {
                 problem: Some(WANTED_BACK.into()),
                 was_fine: false,
                 has_worked: change.has_worked,
+                is_wanted: true,
                 at,
             });
         }
@@ -241,6 +328,7 @@ impl State {
                 problem: Some(TOO_LATE.into()),
                 was_fine: false,
                 has_worked: false,
+                is_wanted: true,
                 at,
             });
         }
@@ -263,6 +351,7 @@ impl State {
                 problem: Some(REPLACED.into()),
                 was_fine: false,
                 has_worked,
+                is_wanted: false,
                 at,
             });
         }
@@ -425,8 +514,51 @@ mod tests {
             problem: Some(problem.into()),
             was_fine: false,
             has_worked: false,
+            is_wanted: false,
             at: 1,
         }
+    }
+
+    #[test]
+    fn a_newer_version_can_write_down_more() {
+        let version = |name: &str| json!({ "name": name });
+        let request = json!({ "id": Uuid::nil(), "to": version("b"), "color": "red" });
+        for stage in [json!("dreaming"), json!({ "dreaming": { "of": "sheep" } })] {
+            let change = json!({ "request": request, "from": version("a"), "stage": stage });
+            let state = json!({ "current": version("a"), "change": change, "mood": "good" });
+            let state: State = serde_json::from_value(state).unwrap();
+            assert_eq!(state.current, Some(Version::named("a")));
+            assert_eq!(state.change.unwrap().stage, Stage::Checking);
+        }
+    }
+
+    #[test]
+    fn a_version_on_probation_is_the_one_in_use() {
+        let mut state = state("b");
+        state.before = ["a", "c"].map(Version::named).into();
+        let names = |state: &State| {
+            let (current, before) = state.in_use();
+            let before: Vec<_> = before.iter().map(|it| it.name.clone()).collect();
+            (current.unwrap().name.clone(), before)
+        };
+        let mut change = Change {
+            request: Request {
+                id: Uuid::nil(),
+                to: Version::named("c"),
+                at_once: false,
+            },
+            from: Version::named("b"),
+            stage: Stage::Pausing,
+            problem: None,
+            is_wanted: false,
+            tries: 0,
+            has_worked: false,
+        };
+        state.change = Some(change.clone());
+        assert_eq!(names(&state), ("b".into(), vec!["a".into(), "c".into()]));
+        change.stage = Stage::Probation;
+        state.change = Some(change);
+        assert_eq!(names(&state), ("c".into(), vec!["b".into(), "a".into()]));
     }
 
     #[test]

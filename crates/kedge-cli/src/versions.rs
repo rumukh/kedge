@@ -6,8 +6,8 @@ use kedge_link::{
     extension::{HOST, HostState},
     place::Place,
     versions::{
-        CHANGE_VERSION, ChangeEnd, ChangeVersion, DECIDE_CHANGE, DecideChange, Decision,
-        RunningVersion, VersionChange,
+        CHANGE_VERSION, ChangeEnd, ChangeVersion, ChangeWanted, DECIDE_CHANGE, DecideChange,
+        Decision, RunningVersion, VersionChange,
     },
 };
 use kedge_supervisor::by_hand::{self, Listed, Wish, time};
@@ -87,35 +87,69 @@ async fn back(name: Option<String>, now: bool) -> Result<()> {
         let list = spawn_blocking(move || by_hand::list(&place)).await;
         list.map_err(|error| error.to_string())?
     };
-    let (state, _) = listed.map_err(|error| format!("Can't read the versions: {error}."))?;
-    let to = state.find_before(name.as_deref())?;
+    let (_, listed) = listed.map_err(|error| format!("Can't read the versions: {error}."))?;
+    let mut others = listed.into_iter().filter(|it| !it.is_current);
+    let to = match &name {
+        Some(name) => others.find(|it| it.version.name == *name),
+        None => others.find(|it| it.is_before),
+    };
+    let to = to.ok_or_else(|| match &name {
+        Some(name) => format!("There's no other version with the name \"{name}\"."),
+        None => "There's no version before this one.".into(),
+    })?;
     let mut link = Link::connect(None).await?;
-    change(&mut link, &to.name, Some(session), false).await?;
+    let wish = Change {
+        to: &to.version.name,
+        session: Some(session),
+        at_once: false,
+        after: None,
+    };
+    wish.ask(&mut link).await?;
     line(&format!(
         "Kedge goes back to the version {}. This conversation goes on in it by itself, and you'll \
          hear when it does.",
-        to.name
+        to.version.name
     ));
     Ok(())
 }
 
-/// Asks the host for another version. Returns the ID of the change.
-pub async fn change(
-    link: &mut Link,
-    version: &str,
-    session: Option<String>,
-    at_once: bool,
-) -> Result<Uuid> {
-    let id = Uuid::now_v7();
-    let params = ChangeVersion {
-        channel: HOST.into(),
-        id,
-        version: version.to_owned(),
-        session,
-        at_once,
-    };
-    link.request::<Value>(CHANGE_VERSION, params).await?;
-    Ok(id)
+/// Somebody wants another version.
+pub struct Change<'a> {
+    pub to: &'a str,
+    /// The one of the agent that wants it.
+    pub session: Option<String>,
+    pub at_once: bool,
+    /// The version that `to` was compared with.
+    pub after: Option<String>,
+}
+
+/// What the host says to that.
+pub enum Answer {
+    /// The change is on its way, with this ID.
+    Coming(Uuid),
+    /// This version came first, so nothing happens.
+    Overtaken(String),
+}
+
+impl Change<'_> {
+    pub async fn ask(&self, link: &mut Link) -> Result<Answer> {
+        let id = Uuid::now_v7();
+        let params = ChangeVersion {
+            channel: HOST.into(),
+            id,
+            version: self.to.to_owned(),
+            session: self.session.clone(),
+            at_once: self.at_once,
+            after: self.after.clone(),
+        };
+        // Older hosts say nothing.
+        let answer = link.request::<Option<ChangeWanted>>(CHANGE_VERSION, params);
+        let answer = answer.await?.unwrap_or_default();
+        Ok(match answer.overtaken_by {
+            Some(by) => Answer::Overtaken(by),
+            None => Answer::Coming(id),
+        })
+    }
 }
 
 async fn decide_and_say(on: Option<&str>, decision: Decision) -> Result<()> {
@@ -260,9 +294,10 @@ fn describe_question(change: &VersionChange) -> Vec<String> {
 pub fn describe_end(end: &ChangeEnd) -> Option<String> {
     let problem = end.problem.as_ref()?;
     let (from, to) = (&end.from, &end.to);
-    Some(match end.was_fine {
-        true => format!("! The version {to} had trouble, so Kedge is {from} again. {problem}"),
-        false => format!("! Kedge is still the version {from}, and not {to}. {problem}"),
+    Some(match (end.is_wanted, end.was_fine) {
+        (true, _) => format!("Kedge is the version {from}. {problem}"),
+        (_, true) => format!("! The version {to} had trouble, so Kedge is {from} again. {problem}"),
+        (_, false) => format!("! Kedge is still the version {from}, and not {to}. {problem}"),
     })
 }
 
@@ -332,6 +367,7 @@ mod tests {
         host.running = running("two");
         assert_eq!(heard.news(&host), ["It's the version two: A clock."]);
         host.last_change = Some(ChangeEnd {
+            is_wanted: false,
             id: Uuid::from_u128(1),
             from: "one".into(),
             to: "two".into(),

@@ -398,7 +398,7 @@ impl State {
                         trouble.rejected.get_or_insert(size);
                     }
                     // The same request would only be rejected again.
-                    FailureKind::Rejected => trouble.repair = true,
+                    FailureKind::Rejected | FailureKind::NotAllowed => trouble.repair = true,
                     _ => {}
                 }
                 self.carried.usage += usage.unwrap_or_default();
@@ -500,7 +500,8 @@ impl State {
         self.carried.trouble = Trouble {
             // The same request would only be rejected again.
             repair: failed.as_ref().is_some_and(|failed| {
-                failed.failure.kind == FailureKind::Rejected
+                let kind = failed.failure.kind;
+                matches!(kind, FailureKind::Rejected | FailureKind::NotAllowed)
                     && failed.model == self.carried.model.model
             }),
             ..Trouble::default()

@@ -137,6 +137,8 @@ struct Supervisor {
     /// What comes of the last check, and when.
     check: Option<(Duration, Version, Result<(), String>)>,
     waits_for_folder: bool,
+    /// It starts the next one as soon as nothing else is going on.
+    needs_successor: bool,
     /// When the next one is ready to take over.
     successor: Option<Duration>,
 }
@@ -164,6 +166,8 @@ struct World {
     requests: Vec<Request>,
     /// What the hosts have heard.
     heard: Vec<Outcome>,
+    /// The system has a problem, and can't start anything.
+    nothing_starts: bool,
     has_gone_back: bool,
     is_over: bool,
     trace: Vec<String>,
@@ -204,6 +208,7 @@ impl World {
             complaints: Vec::new(),
             requests: Vec::new(),
             heard: Vec::new(),
+            nothing_starts: false,
             has_gone_back: false,
             is_over: false,
             trace: Vec::new(),
@@ -345,6 +350,13 @@ impl World {
 
     /// The next one takes over in an orderly way.
     fn succeed(&mut self) {
+        if let Some(supervisor) = &mut self.supervisor
+            && supervisor.needs_successor
+            && supervisor.machine.is_quiet()
+        {
+            supervisor.needs_successor = false;
+            supervisor.successor = Some(self.now + self.random.time(0..5000));
+        }
         let is_time = self.supervisor.as_ref().is_some_and(|supervisor| {
             let is_ready = supervisor.successor.is_some_and(|at| self.now >= at);
             let machine = &supervisor.machine;
@@ -372,6 +384,7 @@ impl World {
             inbox: Vec::new(),
             check: None,
             waits_for_folder: false,
+            needs_successor: false,
             successor: None,
         });
         let stage = self.disk.change.as_ref().map(|change| change.stage);
@@ -532,9 +545,8 @@ impl World {
             Action::Trust(_) => {}
             Action::TidyUp => {
                 // After a change, the supervisor of another version takes over.
-                let at = self.now + self.random.time(0..5000);
                 if let Some(supervisor) = &mut self.supervisor {
-                    supervisor.successor = Some(at);
+                    supervisor.needs_successor = true;
                 }
             }
             Action::Check(version) => {
@@ -565,7 +577,7 @@ impl World {
 
     fn start(&mut self, instance: Uuid, version: Version, is_new: bool) {
         let flavour = self.flavours[&version.name];
-        if flavour == CantStart {
+        if flavour == CantStart || self.nothing_starts {
             let not = Input::NotStarted(instance, "There's no such program.".into());
             return self.tell(Duration::ZERO, not);
         }
@@ -1034,7 +1046,67 @@ fn the_user_can_go_back_by_hand() {
             let third = world.requests[1].id;
             let third = world.heard.iter().find(|it| it.id == third).unwrap();
             assert!(third.problem.is_some() || was_empty || current == "third");
+            let end = world.state().end_of(Uuid::from_u128(1));
+            assert_eq!(end, world.has_gone_back.then_some(None));
             world.check();
+        });
+    }
+}
+
+/// The user says it twice, and the second time without any patience.
+#[test]
+fn going_back_can_be_hurried() {
+    for name in [None, Some("first")] {
+        play(1, Chaos::default(), |world| {
+            wait(world, 3);
+            world.want("second", Good, false);
+            world.settle();
+            let start = world.now;
+            world.hosts[0].commands = start + Duration::from_secs(300);
+            let [slow, fast, again] = [1, 2, 3].map(Uuid::from_u128);
+            world.go_back(slow, name, false);
+            wait(world, 30);
+            let stage = world.state().change.as_ref().unwrap().stage;
+            assert_eq!(stage, Stage::Pausing);
+            world.go_back(fast, name, true);
+            world.settle();
+            world.check();
+            assert!(world.now < start + Duration::from_secs(120));
+            assert_eq!(world.state().current, Some(version("first")));
+            assert_eq!(world.state().end_of(slow), Some(None));
+            assert_eq!(world.state().end_of(fast), Some(None));
+
+            // And back to where it came from, also during the probation.
+            world.go_back(again, None, false);
+            while !matches!(&world.state().change, Some(it) if it.stage == Stage::Probation) {
+                world.tick();
+            }
+            world.go_back(Uuid::from_u128(4), None, false);
+            world.settle();
+            assert_eq!(world.state().current, Some(version("first")));
+            assert!(world.state().end_of(again).unwrap().is_some());
+            assert_eq!(world.state().end_of(Uuid::from_u128(4)), Some(None));
+        });
+    }
+}
+
+/// Memory is full, for example, or a backup has a file. No version could work then.
+#[test]
+fn a_problem_of_the_system_doesnt_cost_the_user_all_versions() {
+    for (seconds, expected) in [(1, "fourth"), (4, "fourth"), (15, "third"), (30, "second")] {
+        play(1, Chaos::default(), |world| {
+            for name in ["second", "third", "fourth"] {
+                wait(world, 3);
+                world.want(name, Good, false);
+                world.settle();
+            }
+            world.nothing_starts = true;
+            world.exit(0, End::Crashed("It was killed.".into()));
+            wait(world, seconds);
+            world.nothing_starts = false;
+            world.settle();
+            world.check();
+            assert_eq!(world.state().current, Some(version(expected)));
         });
     }
 }

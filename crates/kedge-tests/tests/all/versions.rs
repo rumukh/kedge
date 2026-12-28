@@ -5,18 +5,19 @@ use std::{
     collections::BTreeMap,
     fs,
     path::PathBuf,
-    process::{Command, Output},
-    time::Duration,
+    process::{Command, Output, Stdio},
+    time::{Duration, Instant},
 };
 
 use ahp_types::state::Turn;
 use kedge_link::{AGENT_MARK, SESSION_MARK, extension::NoteExtra, versions::Decision};
 use kedge_supervisor::{state::Version, version::program};
 use kedge_tests::{
-    Flavour, PATIENCE,
+    FLAVOUR, Flavour, PATIENCE,
     script::{Step, call, prompt, say},
 };
 use serde_json::json;
+use tokio::time::timeout;
 use uuid::Uuid;
 
 use crate::{
@@ -116,8 +117,9 @@ async fn whatever_is_wrong_with_a_version_the_last_one_goes_on() {
     ];
     let rig = Rig::supervised();
     let mut client = start(&rig).await;
+    // The same agent tries it again and again.
+    let talk = client.new_session(&rig).await;
     for (number, (flavour, reason)) in flaws.into_iter().enumerate() {
-        let talk = client.new_session(&rig).await;
         let name = format!("bad-{number}");
         rig.add_version(&name, flavour);
         let (id, turn) = improve(&rig, &mut client, &talk, &name).await;
@@ -259,6 +261,26 @@ async fn the_user_decides_about_commands_that_take_long() {
     }
 }
 
+/// Whoever knows it already doesn't have to wait for the question.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_user_can_decide_before_anyone_asks() {
+    let rig = Rig::supervised();
+    rig.add_version("second", Flavour::Good);
+    let (mut client, _) = start_with_a_long_command(&rig).await;
+    let id = client.want("second", None).await;
+    client.decide(id, Decision::Wait).await;
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(3) {
+        let _ = timeout(Duration::from_millis(100), client.next()).await;
+        let change = client.host().change.as_ref();
+        let waiting = change.and_then(|change| change.waiting.as_ref());
+        assert!(waiting.is_none_or(|waiting| !waiting.asks));
+        assert_eq!(client.version(), "first");
+    }
+    rig.release("long");
+    assert_eq!(client.end(id).await.problem, None);
+}
+
 /// One command mustn't keep everybody else waiting all night.
 #[tokio::test(flavor = "multi_thread")]
 async fn without_an_answer_the_others_go_on() {
@@ -312,6 +334,40 @@ async fn users_go_back_by_hand() {
     client.settles("second").await;
 }
 
+/// The hint says how to do that, so it has to work.
+#[tokio::test(flavor = "multi_thread")]
+async fn users_go_back_in_a_hurry() {
+    let rig = Rig::supervised();
+    rig.add_version("second", Flavour::Good);
+    let (mut client, talk) = start_with_a_long_command(&rig).await;
+    rig.release("long");
+    client.end_of(&talk, "long").await;
+    let id = client.want("second", None).await;
+    assert_eq!(client.end(id).await.problem, None);
+    client.settles("second").await;
+
+    rig.hold("longer");
+    let longer = prompt("A longer one", &[run("longer"), say("Fine.")]);
+    client.prompt(&talk, "longer", &longer).await.unwrap();
+    rig.command("longer").await;
+    let back = || {
+        let mut back = rig.kedge(&["versions", "back"]);
+        back.stdout(Stdio::piped()).stderr(Stdio::piped());
+        back
+    };
+    let patient = back().spawn().unwrap();
+    client.is_asked().await;
+    let hasty = back().arg("--now").output().unwrap();
+    for output in [hasty, patient.wait_with_output().unwrap()] {
+        assert!(output.status.success(), "{}", words(&output));
+        assert!(words(&output).contains("the version first again"));
+    }
+    client.settles("first").await;
+    let turn = client.end_of(&talk, "longer").await;
+    assert!(is_complete(&turn), "{turn:?}");
+    assert_eq!(rig.ledger()["longer"], (1, 0));
+}
+
 /// The user wants to stop everything, and nobody starts it again.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_stopped_host_stays_that_way() {
@@ -330,7 +386,8 @@ async fn a_stopped_host_stays_that_way() {
 /// Code that's built like Kedge's, but in a moment: all programs are there already.
 struct Code {
     folder: PathBuf,
-    files: String,
+    /// Where each file of a version comes from.
+    files: BTreeMap<String, String>,
 }
 
 impl Code {
@@ -371,12 +428,8 @@ impl Code {
             files.map(|(name, path)| (name, path.to_owned())).into();
         // So that each version is a new one. It comes from where the program was built.
         files.insert("news.txt".into(), "CODE/news.txt".into());
-        let launcher = format!("bin/{}", program::file_name(program::CLI));
-        files.insert(launcher, LAUNCHER.into());
-        let code = Self {
-            folder,
-            files: json!({ "files": files }).to_string(),
-        };
+        files.insert(launcher(), LAUNCHER.into());
+        let code = Self { folder, files };
         code.git(&["init", "--initial-branch=main"]);
         code
     }
@@ -411,10 +464,16 @@ impl Code {
 
     fn set_up(&self, mut kedge: Command) -> Command {
         kedge.current_dir(self.folder.join("src"));
-        kedge.env("TEST_FILES", &self.files);
+        let files = json!({ "files": self.files }).to_string();
+        kedge.env("TEST_FILES", files);
         kedge.env("CARGO_TARGET_DIR", self.folder.join("target"));
         kedge
     }
+}
+
+/// The one of `kedge`, in the folder of a version.
+fn launcher() -> String {
+    format!("bin/{}", program::file_name(program::CLI))
 }
 
 fn words(output: &Output) -> String {
@@ -466,8 +525,24 @@ async fn kedge_handover_builds_the_next_version() {
         .unwrap();
     assert!(output.status.success(), "{}", words(&output));
     assert!(words(&output).contains("Kedge is the new version now"));
+    let state = rig.state();
+    let now = rig.versions().manifest(state.in_use().0.unwrap()).unwrap();
+    assert_eq!(now.about.as_deref(), Some("A better clock"));
     let running = client.runs("A better clock").await;
     assert!(running.has_changes);
+
+    // They also see if it doesn't go well.
+    client.settles(&running.name).await;
+    let mut bad = Code::copy(&rig, "kedge");
+    let flavour = rig.project().join("flavour");
+    fs::create_dir(&flavour).unwrap();
+    Flavour::FailsItsCheck.write(&flavour).unwrap();
+    let flavour = flavour.join(FLAVOUR).to_str().unwrap().to_owned();
+    bad.files.insert(FLAVOUR.into(), flavour);
+    let output = bad.handover(&rig, &["--note", "Bad"]).output().unwrap();
+    assert!(!output.status.success(), "{}", words(&output));
+    assert!(words(&output).contains("doesn't like this computer"));
+    assert_eq!(client.version(), running.name);
 
     // The same code again is the same version.
     let output = code.handover(&rig, &[]).output().unwrap();
@@ -492,6 +567,45 @@ async fn kedge_handover_builds_the_next_version() {
     let turn = client.ask(&talk, "Still there?").await;
     assert!(is_complete(&turn));
     client.runs("A calendar").await;
+}
+
+/// Two agents start from the same version. The one who comes second has to look at what the first one
+/// has done, or it would be gone.
+#[tokio::test(flavor = "multi_thread")]
+async fn nobody_takes_away_what_another_agent_brings_in() {
+    let rig = Rig::supervised();
+    let (mut client, _) = start_with_a_long_command(&rig).await;
+    let one = Code::copy(&rig, "one");
+    one.commit("The start of both");
+    let other = Code::copy(&rig, "other");
+    let from_one = |arguments: &[&str]| {
+        let from = one.folder.to_str().unwrap();
+        other.git(&["fetch", "--quiet", from, "main"]);
+        other.git(arguments);
+    };
+    from_one(&["reset", "--quiet", "--hard", "FETCH_HEAD"]);
+    one.commit("A clock");
+    other.commit("A calendar");
+
+    // It waits for the long command.
+    let output = one.handover(&rig, &["--no-wait"]).output().unwrap();
+    assert!(output.status.success(), "{}", words(&output));
+    let output = other.handover(&rig, &["--no-wait"]).output().unwrap();
+    assert!(!output.status.success(), "{}", words(&output));
+    let refused = words(&output);
+    let is_told = refused.contains("Merge it first") && refused.contains("A clock");
+    assert!(is_told, "{refused}");
+    from_one(&["merge", "--strategy=ours", "FETCH_HEAD", "--message=Merge"]);
+    other.commit("Both");
+    let output = other.handover(&rig, &["--no-wait"]).output().unwrap();
+    assert!(output.status.success(), "{}", words(&output));
+
+    rig.release("long");
+    let running = client.runs("Both").await;
+    client.settles(&running.name).await;
+    let state = rig.state();
+    let before = rig.versions().manifest(&state.before[0]).unwrap();
+    assert_eq!(before.about.as_deref(), Some("A clock"));
 }
 
 /// Cargo mixes up what two copies of the same code build in the same folder.
@@ -519,7 +633,7 @@ async fn copies_of_the_code_can_share_a_build_folder() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_version_also_comes_in_if_nothing_runs() {
     let rig = Rig::without_versions();
-    let code = Code::new(&rig);
+    let mut code = Code::new(&rig);
     // This path stays the same for ever.
     let kedge = |arguments: &[&str]| {
         let bin = rig.place.folder.join("bin");
@@ -560,6 +674,8 @@ async fn a_version_also_comes_in_if_nothing_runs() {
         let version = Version::named(version.name);
         fs::remove_file(rig.versions().program(&version, program::HOST)).unwrap();
     }
+    // Its launcher is no good, so the last one stays.
+    code.files.insert(launcher(), PROBE.into());
     code.commit("Another clock");
     let output = code.install(&rig).output().unwrap();
     assert!(output.status.success(), "{}", words(&output));

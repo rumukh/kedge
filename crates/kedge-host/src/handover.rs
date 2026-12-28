@@ -25,7 +25,8 @@ use kedge_core::{
     message::{Author, Part, UserMessage},
 };
 use kedge_link::versions::{
-    ChangeEnd, ChangeVersion, Decision, RunningCommand, RunningVersion, VersionChange, Waiting,
+    ChangeEnd, ChangeVersion, ChangeWanted, Decision, RunningCommand, RunningVersion,
+    VersionChange, Waiting,
 };
 use kedge_supervisor::{
     link::Link,
@@ -91,6 +92,9 @@ pub enum WishEnd {
     Failed,
     /// It was fine at first.
     FailedLater,
+    /// Something that only a newer version knows.
+    #[serde(other)]
+    Other,
 }
 
 pub struct Handover {
@@ -102,8 +106,8 @@ pub struct Handover {
     /// long again, the other agents go on.
     patience: Duration,
     inner: Mutex<Inner>,
-    /// Counts how often the agents were told to look whether they may go on. Zero while nobody
-    /// waits for them.
+    /// Counts how often the agents were told to look whether they may go on. It never starts again,
+    /// because sessions remember the last number that they've seen.
     round: AtomicU64,
     /// Whoever waits should look again.
     news: Notify,
@@ -119,7 +123,8 @@ struct Inner {
     is_still: bool,
     /// The change for which this host has to pause, and what's new in that version.
     change: Option<(Request, Option<String>)>,
-    decision: Option<Decision>,
+    /// What the user has said about the change with this ID.
+    decision: Option<(Uuid, Decision)>,
     /// How changes have ended, by the ID of their request.
     ended: BTreeMap<Uuid, Outcome>,
     is_trusted: bool,
@@ -172,7 +177,8 @@ impl Handover {
 
     /// For [`Business::round`]. `None` while nobody waits for the agents.
     pub fn round(&self) -> Option<u64> {
-        Some(self.round.load(Ordering::SeqCst)).filter(|round| *round > 0)
+        let is_needed = self.lock().has_task;
+        is_needed.then(|| self.round.load(Ordering::SeqCst))
     }
 
     /// What clients should know about this version. Blocks for a moment.
@@ -219,8 +225,13 @@ impl Handover {
         let wishes = wishes.filter(|wish| wish.session == Some(session));
         let notes = wishes.flat_map(|wish| {
             let (id, to) = (wish.request.id, &wish.request.to);
-            let is_here = *to == self.own && wish.end.is_none();
-            let arrived = is_here.then(|| (id, words::arrived(&to.name)));
+            let arrived = match wish.end {
+                None => *to == self.own,
+                // If the agent had nothing to do in the meantime, it doesn't know that yet.
+                Some(WishEnd::Fulfilled) => true,
+                Some(_) => false,
+            };
+            let arrived = arrived.then(|| (id, words::arrived(&to.name, &self.own.name)));
             let ended = self.lock().ended.get(&id).cloned();
             let failed = ended.and_then(|ended| {
                 let problem = ended.problem.as_deref()?;
@@ -251,7 +262,8 @@ impl Handover {
                 && self.lock().ended.contains_key(&wish.request.id)
         };
         let wishes = host.remembered.get().wishes;
-        let turn = wishes.iter().find(|wish| is_it(wish))?.failed_turn?;
+        let mut wishes = wishes.iter().rev().filter(|wish| is_it(wish));
+        let turn = wishes.find_map(|wish| wish.failed_turn)?;
         let changed = host.remembered.change(|memory| {
             for wish in memory.wishes.iter_mut().filter(|wish| is_it(wish)) {
                 wish.failed_turn = None;
@@ -354,7 +366,7 @@ impl Handover {
     // What agents and users want.
 
     /// Blocks until it's saved.
-    pub fn want(&self, host: &Host, params: &ChangeVersion) -> Result<(), Fault> {
+    pub fn want(&self, host: &Host, params: &ChangeVersion) -> Result<ChangeWanted, Fault> {
         let Some(link) = &self.link else {
             return Err(Fault::invalid(
                 "Nobody looks after this host, so it can't change to another version by itself. End \
@@ -377,10 +389,18 @@ impl Handover {
             at_once: params.at_once,
         };
         let had_window = !self.lock().windows.is_empty();
+        let mut overtaken_by = None;
         let changed = host.remembered.change(|memory| {
             let mut wishes = memory.wishes.iter_mut();
             if let Some(known) = wishes.find(|wish| wish.request.id == request.id) {
                 known.request.at_once |= request.at_once;
+                return;
+            }
+            let mut coming = memory.wishes.iter().rev().filter(|wish| self.is_open(wish));
+            let last = coming.next().map_or(&self.own, |wish| &wish.request.to);
+            let is_compared = |after: &String| *after == last.name || *last == request.to;
+            if !params.after.as_ref().is_none_or(is_compared) {
+                overtaken_by = Some(last.name.clone());
                 return;
             }
             memory.wishes.push(Wish {
@@ -396,6 +416,9 @@ impl Handover {
         });
         changed
             .map_err(|error| Fault::internal(format!("The change couldn't be saved: {error}.")))?;
+        if overtaken_by.is_some() {
+            return Ok(ChangeWanted { overtaken_by });
+        }
         tracing::info!(
             version = request.to.name,
             ?session,
@@ -406,7 +429,7 @@ impl Handover {
             host.sessions.tell(session, Job::LookAtChange);
         }
         self.show(host, None);
-        Ok(())
+        Ok(ChangeWanted::default())
     }
 
     pub fn decide(&self, host: &Host, id: Uuid, decision: Decision) -> Result<(), Fault> {
@@ -417,7 +440,7 @@ impl Handover {
             return Err(Fault::invalid("This change isn't to come any more."));
         };
         tracing::info!(version = change.to.name, ?decision, "the user has decided");
-        self.lock().decision = Some(decision);
+        self.lock().decision = Some((id, decision));
         match decision {
             Decision::Wait => {}
             Decision::Interrupt => link.want(Request {
@@ -505,6 +528,7 @@ impl Handover {
             to: last.to.name,
             problem: last.problem,
             was_fine: last.was_fine,
+            is_wanted: last.is_wanted,
             at: last.at,
         });
         host.about
@@ -626,8 +650,10 @@ async fn pause(host: Arc<Host>) {
         let change = change.await.ok().flatten();
         {
             let mut inner = handover.lock();
+            // The user may have said it before anyone has asked.
+            let id = change.as_ref().map(|(change, _)| change.id);
+            inner.decision.take_if(|(about, _)| Some(*about) != id);
             inner.change = change;
-            inner.decision = None;
         }
         let mut patience = handover.patience;
         while handover.is_pausing() {
@@ -640,18 +666,17 @@ async fn pause(host: Arc<Host>) {
                 "nobody says what to do about these, so the others go on"
             );
             handover.keep_still(&host, false);
-            let is_running = || {
-                let business = host.sessions.business();
-                let calls = business.iter().flat_map(|it| &it.calls);
-                calls.into_iter().any(|(call, _)| blockers.contains(call))
+            let is_there = || {
+                let business = host.sessions.business().into_iter();
+                let mut left = business.flat_map(Blocker::of);
+                left.any(|left| blockers.contains(&left))
             };
-            while handover.is_pausing() && !handover.has_decision() && is_running() {
+            while handover.is_pausing() && !handover.has_decision() && is_there() {
                 handover.wait_for_news(ROUND * 5).await;
             }
             patience = (patience * 2).min(LONGEST_PATIENCE);
         }
         handover.keep_still(&host, false);
-        handover.round.store(0, Ordering::SeqCst);
         let is_over = {
             let mut inner = handover.lock();
             inner.change = None;
@@ -670,8 +695,24 @@ async fn pause(host: Arc<Host>) {
     }
 }
 
-/// Returns when nobody needs that any more, or with the calls that take too long.
-async fn come_to_rest(host: &Arc<Host>, patience: Duration) -> HashSet<ExecutionId> {
+/// What keeps the host from ending.
+#[derive(Debug, PartialEq, Eq, Hash)]
+enum Blocker {
+    Call(ExecutionId),
+    /// This session can't be saved.
+    Unsaved(String),
+}
+
+impl Blocker {
+    fn of(business: Business) -> impl Iterator<Item = Self> {
+        let calls = business.calls.into_iter();
+        let unsaved = business.unsaved.map(|_| Self::Unsaved(business.session));
+        calls.map(|(call, _)| Self::Call(call)).chain(unsaved)
+    }
+}
+
+/// Returns when nobody needs that any more, or with what takes too long.
+async fn come_to_rest(host: &Arc<Host>, patience: Duration) -> HashSet<Blocker> {
     let handover = &host.handover;
     let round = handover.keep_still(host, true);
     let start = Instant::now();
@@ -702,8 +743,7 @@ async fn come_to_rest(host: &Arc<Host>, patience: Duration) -> HashSet<Execution
         let gives_up = asks && start.elapsed() > patience + handover.patience;
         handover.show(host, Some(Waiting { commands, asks }));
         if !handover.is_pausing() || gives_up {
-            let calls = business.iter().flat_map(|it| &it.calls);
-            return calls.map(|(call, _)| *call).collect();
+            return business.into_iter().flat_map(Blocker::of).collect();
         }
         sleep(ROUND / 5).await;
         handover.wait_for_news(ROUND).await;
@@ -714,7 +754,14 @@ async fn come_to_rest(host: &Arc<Host>, patience: Duration) -> HashSet<Execution
 mod words {
     use kedge_supervisor::state::Outcome;
 
-    pub fn arrived(to: &str) -> String {
+    /// `now` is the version that runs. By now, that can be a later one.
+    pub fn arrived(to: &str, now: &str) -> String {
+        if to != now {
+            return format!(
+                "Kedge had changed to the version {to}, as you wanted. By now, it's the version \
+                 {now}, and this conversation goes on in that."
+            );
+        }
         format!(
             "Kedge has changed to the version {to}, and this conversation goes on in it. Your tools \
              are the ones of this version now. It's on probation for some minutes: if it fails, the \

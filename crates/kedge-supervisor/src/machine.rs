@@ -41,6 +41,10 @@ const PING_RARELY: Duration = Duration::from_secs(5);
 /// How long to wait for a host that may be there although nobody has heard from it.
 const RUMOUR: Duration = Duration::from_secs(3);
 
+/// So many times in a row, a host may say that another one uses the folder. After that, it's just
+/// an exit code that means something else.
+const MOST_REFUSALS: u32 = 5;
+
 /// How long everything may take.
 ///
 /// All of it is measured in time in which the supervisor could run itself. So nobody gets the blame
@@ -70,6 +74,8 @@ pub struct Limits {
     /// So many failures within this time, and the version before comes back.
     pub failures: usize,
     pub failing: Duration,
+    /// But not before it has failed for this long. Something else may be wrong for a moment.
+    pub trouble: Duration,
     /// The pause before the third start in a row. The second one comes at once, and later ones take
     /// longer and longer.
     pub pause: Duration,
@@ -92,6 +98,7 @@ impl Default for Limits {
             silence_on_probation: Duration::from_secs(8),
             failures: 3,
             failing: Duration::from_secs(600),
+            trouble: Duration::from_secs(5),
             pause: Duration::from_millis(200),
             longest_pause: Duration::from_secs(10),
             tries: 3,
@@ -302,6 +309,11 @@ pub struct Machine {
     since: Duration,
     /// When the current version has failed.
     failures: VecDeque<Duration>,
+    /// When any version has failed that counted then. If several of them do, something else may be
+    /// wrong, and that needs time and no other version.
+    all_failures: VecDeque<Duration>,
+    /// How often in a row a host has said that the folder is in use.
+    refusals: u32,
     /// Why, the last time.
     problem: Option<String>,
     /// The current version may start again then.
@@ -338,6 +350,8 @@ impl Machine {
             check: Check::NotYet,
             since: Duration::ZERO,
             failures: VecDeque::new(),
+            all_failures: VecDeque::new(),
+            refusals: 0,
             problem: None,
             not_before: Duration::ZERO,
             is_folder_taken: false,
@@ -441,21 +455,39 @@ impl Machine {
 
     /// Back to an earlier version, or to the one before this. The error is for whoever wants it.
     pub fn go_back(&mut self, id: Uuid, to: Option<&str>, at_once: bool) -> Result<(), String> {
-        if self.has_heard_of(id) {
+        let state = &mut self.state;
+        if state.has_heard_of(id) {
             return Ok(());
         }
         let is_it = |version: &Version| to.is_none_or(|to| version.name == to);
-        let is_undone = self.state.change.as_ref().is_some_and(|it| is_it(&it.from));
-        let version = match is_undone {
-            true => None,
-            false => Some(self.state.find_before(to)?),
+        // It may be on its way back already, and this time the user is in a hurry.
+        let change = state.change.iter_mut();
+        let change = change
+            .filter(|change| change.is_early())
+            .map(|it| &mut it.request);
+        let mut on_their_way = change.chain(&mut state.waiting);
+        let same = on_their_way.find(|it| state.before.contains(&it.to) && is_it(&it.to));
+        if let Some(same) = same {
+            same.at_once |= at_once;
+            let of = same.id;
+            state.echo(id, of, false);
+            return Ok(());
+        }
+        let change = state.change.as_ref();
+        let undone = change.filter(|change| is_it(&change.from));
+        let undone = undone.map(|change| change.request.id);
+        let version = match undone {
+            Some(_) => None,
+            None => Some(state.find_before(to)?),
         };
         // Whoever wants this doesn't want a surprise a moment later.
         self.drop_waiting(|_| true, TOO_LATE);
-        match version {
-            None => self.turn_back(WANTED_BACK.into()),
-            Some(to) => self.state.waiting.push(Request { id, to, at_once }),
+        if let Some(of) = undone {
+            self.state.echo(id, of, true);
+            self.undo(WANTED_BACK);
         }
+        let request = version.map(|to| Request { id, to, at_once });
+        self.state.waiting.extend(request);
         Ok(())
     }
 
@@ -659,13 +691,6 @@ impl Machine {
         }
     }
 
-    fn has_heard_of(&self, id: Uuid) -> bool {
-        let change = self.state.change.iter().map(|change| change.request.id);
-        let waiting = self.state.waiting.iter().map(|request| request.id);
-        let ended = self.state.ended.iter().map(|outcome| outcome.id);
-        change.chain(waiting).chain(ended).any(|it| it == id)
-    }
-
     fn wanted(&mut self, request: Request) {
         let change = self.state.change.iter_mut();
         let known = change
@@ -674,7 +699,7 @@ impl Machine {
         for known in known.filter(|known| known.id == request.id) {
             known.at_once |= request.at_once;
         }
-        if !self.has_heard_of(request.id) {
+        if !self.state.has_heard_of(request.id) {
             self.state.waiting.push(request);
         }
     }
@@ -688,7 +713,7 @@ impl Machine {
             is_early && change.request.id == id
         });
         if is_early {
-            self.turn_back(problem.into());
+            self.undo(problem);
         }
     }
 
@@ -704,6 +729,7 @@ impl Machine {
                 problem: Some(problem.into()),
                 was_fine: false,
                 has_worked: false,
+                is_wanted: true,
                 at: self.wall,
             });
         }
@@ -714,7 +740,7 @@ impl Machine {
             if change.request.to == *version {
                 self.turn_back(problem);
             }
-        } else if self.state.current.as_ref() == Some(version) && !self.has_heard_of(id) {
+        } else if self.state.current.as_ref() == Some(version) && !self.state.has_heard_of(id) {
             // The version is in use already, so this is a change like any other one.
             if self.go_back(id, None, false).is_ok()
                 && let Some(good) = self.state.before.first().cloned()
@@ -758,9 +784,13 @@ impl Machine {
             (Role::Candidate, End::Crashed(problem) | End::CantRunHere(problem)) => {
                 self.turn_back(problem);
             }
-            (Role::Active, End::InUse) => {
+            (Role::Active, End::InUse) if self.refusals < MOST_REFUSALS => {
+                self.refusals += 1;
                 self.is_folder_taken = true;
                 self.actions.push(Action::WaitForFolder);
+            }
+            (Role::Active, End::InUse) => {
+                self.failed("It says that another host uses Kedge's folder.".into());
             }
             (Role::Active, End::Fine) => self.is_ending = true,
             // Another version would have the same trouble.
@@ -776,19 +806,23 @@ impl Machine {
     /// goes on like this, the version before comes back: no probation can find everything.
     fn failed(&mut self, problem: String) {
         let now = self.now;
-        self.failures.push_back(now);
         let failing = self.limits.failing;
-        self.failures.retain(|at| now.saturating_sub(*at) < failing);
+        for failures in [&mut self.failures, &mut self.all_failures] {
+            failures.push_back(now);
+            failures.retain(|at| now.saturating_sub(*at) < failing);
+        }
         let count = self.failures.len();
-        let doublings = count.saturating_sub(2).min(10) as u32;
-        let pause = match count {
+        let doublings = self.all_failures.len().saturating_sub(2).min(10) as u32;
+        let pause = match self.all_failures.len() {
             0 | 1 => Duration::ZERO,
             _ => self.limits.pause * 2_u32.pow(doublings),
         };
         self.not_before = now + pause.min(self.limits.longest_pause);
         self.problem = Some(problem.clone());
+        let first = self.failures.front().copied().unwrap_or(now);
+        let is_over = count >= self.limits.failures && now >= first + self.limits.trouble;
         // During a change, another version is on its way.
-        if count >= self.limits.failures && self.state.change.is_none() {
+        if is_over && self.state.change.is_none() {
             self.revert(&format!(
                 "It failed {count} times in a short time. The last time: {problem}"
             ));
@@ -806,8 +840,13 @@ impl Machine {
             self.was_fine(good, bad, problem.to_owned());
         }
         self.state.since = self.wall;
+        let count = self.failures.len();
         self.failures.clear();
-        self.not_before = self.now;
+        // The first one that comes back should be there at once. If that one fails as well, the
+        // pauses go on growing.
+        if self.all_failures.len() == count {
+            self.not_before = self.now;
+        }
         self.actions.push(Action::TidyUp);
     }
 
@@ -824,6 +863,7 @@ impl Machine {
             problem: Some(problem),
             was_fine: true,
             has_worked: true,
+            is_wanted: false,
             at: self.wall,
         };
         self.state.remember(outcome);
@@ -1071,6 +1111,7 @@ impl Machine {
             return false;
         }
         self.problem = None;
+        self.refusals = 0;
         if host.phase == Phase::Serving && host.told != Some(Order::Pause) {
             return true;
         }
@@ -1096,6 +1137,7 @@ impl Machine {
                 problem: None,
                 was_fine: false,
                 has_worked: true,
+                is_wanted: false,
                 at: self.wall,
             });
             return true;
@@ -1105,6 +1147,7 @@ impl Machine {
             from,
             stage: Stage::Checking,
             problem: None,
+            is_wanted: false,
             tries: 0,
             has_worked: false,
         });
@@ -1198,6 +1241,14 @@ impl Machine {
         {
             change.problem = Some(problem);
             self.enter(Stage::GoingBack);
+        }
+    }
+
+    /// The same if nothing is wrong, but somebody wants it.
+    fn undo(&mut self, reason: &str) {
+        self.turn_back(reason.into());
+        if let Some(change) = &mut self.state.change {
+            change.is_wanted = change.problem.as_deref() == Some(reason);
         }
     }
 
@@ -1335,6 +1386,7 @@ impl Machine {
             problem: change.problem.clone(),
             was_fine: false,
             has_worked: change.has_worked,
+            is_wanted: change.is_wanted,
             at: self.wall,
         });
         if change.problem.is_none() {
@@ -1343,6 +1395,7 @@ impl Machine {
             self.note(Role::Active);
             self.note(Role::Candidate);
             self.failures.clear();
+            self.all_failures.clear();
         }
         self.actions.push(Action::TidyUp);
         true

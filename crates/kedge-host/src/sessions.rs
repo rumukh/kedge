@@ -220,8 +220,18 @@ impl Sessions {
 
     pub fn business(&self) -> Vec<Business> {
         let inner = self.lock();
-        let threads = inner.threads.values();
-        threads.map(|thread| thread.business.clone()).collect()
+        let threads = inner.threads.values().map(|thread| {
+            let sent = thread.inbox.sent.load(Ordering::SeqCst);
+            let has_all = sent == thread.pulse.received.load(Ordering::SeqCst);
+            // It could start something with the next job, for example a call that was just approved.
+            let is_busy = !has_all || thread.pulse.busy_for().is_some();
+            let business = thread.business.clone();
+            Business {
+                is_waiting: business.is_waiting || is_busy,
+                ..business
+            }
+        });
+        threads.collect()
     }
 
     /// Waits until all threads have left. Returns false if it took too long.

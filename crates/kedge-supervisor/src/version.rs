@@ -212,7 +212,8 @@ impl Versions {
         });
         let added = copied.and_then(|files| {
             let mut all = self.all().into_iter();
-            if let Some(same) = all.find(|version| version.files == files) {
+            let is_whole = |version: &Manifest| self.check(&Version::named(&version.name)).is_ok();
+            if let Some(same) = all.find(|version| version.files == files && is_whole(version)) {
                 remove_folder(&new)?;
                 return Ok(same.name);
             }
@@ -338,19 +339,24 @@ impl Versions {
             .collect()
     }
 
-    /// Deletes everything that the state doesn't mention, unless it's young or in use. Blocks.
-    pub fn tidy_up(&self, state: &State) {
+    /// Deletes everything that none of these states mention, unless it's young or in use. Blocks.
+    pub fn tidy_up<'a>(&self, states: impl IntoIterator<Item = &'a State>) {
         let mut used = HashSet::new();
-        let changes = state.change.iter();
-        let changes = changes.flat_map(|change| [&change.from, &change.request.to]);
-        let hosts = state.active.iter().chain(&state.candidate);
-        let mentioned = (state.current.iter())
-            .chain(&state.before)
-            .chain(&state.supervisor)
-            .chain(state.waiting.iter().map(|request| &request.to))
-            .chain(hosts.map(|host| &host.version))
-            .chain(changes);
-        used.extend(mentioned.map(|version| version.name.as_str()));
+        for state in states {
+            let changes = state.change.iter();
+            let changes = changes.flat_map(|change| [&change.from, &change.request.to]);
+            let hosts = state.active.iter().chain(&state.candidate);
+            // They had to go, but maybe something else was wrong. Then the user wants them back.
+            let good = state.ended.iter().filter(|outcome| outcome.was_fine);
+            let mentioned = (state.current.iter())
+                .chain(&state.before)
+                .chain(&state.supervisor)
+                .chain(state.waiting.iter().map(|request| &request.to))
+                .chain(hosts.map(|host| &host.version))
+                .chain(good.map(|outcome| &outcome.to))
+                .chain(changes);
+            used.extend(mentioned.map(|version| version.name.as_str()));
+        }
         for name in self.names() {
             let folder = self.folder.join(&name);
             let is_young = || {
@@ -620,6 +626,7 @@ mod tests {
                 Version::named("gone long ago"),
             ],
             change: Some(Change {
+                is_wanted: false,
                 request: Request {
                     id: uuid::Uuid::nil(),
                     to: eighth.clone(),
@@ -640,15 +647,15 @@ mod tests {
         fs::create_dir(rig.versions.folder.join("10.new")).unwrap();
         fs::create_dir(rig.versions.folder.join("0.old")).unwrap();
         // Everything is young, so only what was about to be deleted goes.
-        rig.versions.tidy_up(&state);
+        rig.versions.tidy_up([&state]);
         assert_eq!(rig.names().len(), names.len() + 1);
         for name in names.iter().filter(|name| **name != "9") {
             rig.age(name);
         }
-        rig.versions.tidy_up(&state);
+        rig.versions.tidy_up([&state]);
         assert_eq!(rig.names(), ["10.new", "3", "5", "6", "7", "8", "9"]);
         rig.age("10.new");
-        rig.versions.tidy_up(&state);
+        rig.versions.tidy_up([&state]);
         assert_eq!(rig.names(), ["3", "5", "6", "7", "8", "9"]);
     }
 

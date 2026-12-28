@@ -509,6 +509,46 @@ fn a_new_version_with_a_broken_supervisor_keeps_the_old_one() {
     rig.supervisor(&third);
 }
 
+/// The next supervisor only shows that it's no good when everything depends on it. It gets another
+/// chance now and then, but not all the time.
+#[test]
+fn a_supervisor_that_dies_in_charge_doesnt_get_far() {
+    let rig = Rig::new();
+    drop(rig.start());
+    rig.settle(&rig.first);
+    let second = rig.version("second", "supervisor that dies");
+    let id = rig.want(&second);
+    assert_eq!(rig.outcome(id).problem, None);
+    let starts = |words: &str| rig.log().matches(words).count();
+    until("the first one is back", || {
+        starts("the other supervisor doesn't work") == 1
+    });
+    let host = rig.settle(&second);
+    rig.supervisor(&rig.first);
+    sleep(Duration::from_secs(10));
+    // After two seconds, and then after four.
+    let count = starts("starting the next supervisor");
+    assert!((2..=3).contains(&count), "{count}: {}", rig.log());
+    assert_eq!(rig.settle(&second), host, "the host doesn't notice that");
+    rig.stop();
+}
+
+/// Also if the next supervisor is just about to take over.
+#[test]
+fn everything_ends_at_any_moment_of_a_succession() {
+    let rig = Rig::new();
+    for number in 0..10 {
+        drop(rig.start());
+        let version = rig.version(&format!("v{number}"), "good");
+        rig.want(&version);
+        rig.settle(&version);
+        sleep(Duration::from_millis(number * 50));
+        rig.stop();
+        sleep(Duration::from_secs(1));
+        assert!(!rig.is_running(), "after {number}: {}", rig.log());
+    }
+}
+
 #[test]
 fn the_user_can_go_back() {
     let rig = Rig::new();

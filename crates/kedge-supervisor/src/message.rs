@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::state::{Outcome, Process, Request, State, Version};
+use crate::state::{Outcome, Process, Request, State, Version, or_default};
 
 /// In the environment of a host that a supervisor has started: the name for this run of it. Such a
 /// host never touches a session before the supervisor wants it to. So if nobody remembers it any
@@ -40,7 +40,7 @@ pub fn pipe(pipe: &Path) -> PathBuf {
 }
 
 /// What a host is doing.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Phase {
     /// Waits for [`Order::TakeOver`].
@@ -55,6 +55,7 @@ pub enum Phase {
     /// It can't do its work, for this reason.
     Failed(String),
     /// Also stands for anything that only a newer version knows.
+    #[default]
     #[serde(other)]
     Starting,
 }
@@ -74,12 +75,14 @@ pub enum ToSupervisor {
         /// The folder with its programs.
         folder: PathBuf,
         process: Process,
+        #[serde(deserialize_with = "or_default")]
         phase: Phase,
         /// See [`Self::Proven`].
         #[serde(default)]
         is_proven: bool,
     },
     Now {
+        #[serde(deserialize_with = "or_default")]
         phase: Phase,
     },
     /// The answer to a [`ToHost::Ping`]. It comes from a thread of its own, also while everything
@@ -94,13 +97,9 @@ pub enum ToSupervisor {
     },
     /// An agent or the user wants another version. Said again after each reconnect until the
     /// [outcome](ToHost::Ended) is known. The ID makes sure that it counts once.
-    Change {
-        request: Request,
-    },
+    Change { request: Request },
     /// The user doesn't want this change after all. Only counts before the old host had to end.
-    CallOff {
-        id: Uuid,
-    },
+    CallOff { id: Uuid },
     /// Everything that a new version has to prove works: the agent goes on, and so does the window.
     Proven,
     /// The user wants the host to end, and no other one should start.
@@ -127,18 +126,12 @@ pub enum ToSupervisor {
         problem: String,
     },
     /// The programs of the first version are now also those of the second one, which stays as it is.
-    Kept {
-        version: Version,
-        copy: Version,
-    },
+    Kept { version: Version, copy: Version },
     /// Ends the host and the supervisor.
     Stop,
     /// From a supervisor that takes over from this one: it's ready. When the answer comes, this one
     /// has let go of everything.
-    Successor {
-        process: Process,
-        version: Version,
-    },
+    Successor { process: Process, version: Version },
     #[serde(other)]
     Unknown,
 }
@@ -201,9 +194,15 @@ pub enum ToClient {
         state: Box<State>,
         supervisor: Process,
         /// What the host is doing. `None` if there's none at the moment.
+        #[serde(default, deserialize_with = "or_default")]
         host: Option<Phase>,
         /// Why there's no host, as far as that's known.
+        #[serde(default)]
         problem: Option<String>,
+        /// How long ago the supervisor has looked after everything for the last time, in
+        /// milliseconds. The answer comes from a thread of its own, also if the rest is stuck.
+        #[serde(default)]
+        age: u64,
     },
     /// It's done, or it will be.
     Accepted,
@@ -226,6 +225,10 @@ mod tests {
             ToSupervisor::Unknown
         );
         let now = read(r#"{"type":"now","phase":"dreaming","deep":true}"#);
+        let phase = Phase::Starting;
+        assert_eq!(now, ToSupervisor::Now { phase });
+        // Also if it has more to say about that.
+        let now = read(r#"{"type":"now","phase":{"dreaming":{"of":"sheep"}}}"#);
         let phase = Phase::Starting;
         assert_eq!(now, ToSupervisor::Now { phase });
         let failed = ToSupervisor::Now {

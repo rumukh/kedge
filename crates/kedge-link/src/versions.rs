@@ -28,6 +28,20 @@ pub struct ChangeVersion {
     /// Stops commands that are running, instead of waiting for them.
     #[serde(default)]
     pub at_once: bool,
+    /// The version that the new one was compared with, so that nothing of it gets lost. If another
+    /// one runs by the time of the change, nothing happens, see [`ChangeWanted::overtaken_by`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<String>,
+}
+
+/// The answer to [`ChangeVersion`].
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ChangeWanted {
+    /// Somebody else was faster, and this is their version. So there's no change, and whoever
+    /// wants one has to look at that version first.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub overtaken_by: Option<String>,
 }
 
 /// A request to [`HOST`](crate::extension::HOST) with [`DecideChange`]: the answer to
@@ -143,6 +157,9 @@ pub struct ChangeEnd {
     /// The new version was fine at first. Its trouble only came later.
     #[serde(default)]
     pub was_fine: bool,
+    /// Nothing is wrong with the new version. Somebody just didn't want it any more.
+    #[serde(default)]
+    pub is_wanted: bool,
     /// In milliseconds since 1970.
     pub at: u64,
 }

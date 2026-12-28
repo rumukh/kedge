@@ -42,10 +42,16 @@ const LONGEST_END: Duration = Duration::from_secs(45);
 /// How long a new one may take until it answers.
 const LONGEST_START: Duration = Duration::from_secs(30);
 
+/// A supervisor looks after everything at least once a second. If it hasn't done so for this long,
+/// it isn't well, and after the longer time, it's stuck. A disk can keep it waiting for a while.
+const LONGEST_ROUND: Duration = Duration::from_secs(5);
+const STUCK_AFTER: Duration = Duration::from_secs(30);
+
 /// Returns the lock that only one supervisor can have. If there's one already, it has to let go if
 /// `must_ask`, or if it's stuck.
 pub async fn enter(place: &Place, own: &Version, must_ask: bool) -> Result<File, Problem> {
     let start = Instant::now();
+    let mut stuck_since = None;
     loop {
         let has_let_go = must_ask && ask_to_leave(place, own).await;
         let lock = place.become_service().map_err(|error| {
@@ -57,6 +63,13 @@ pub async fn enter(place: &Place, own: &Version, must_ask: bool) -> Result<File,
         }
         if !has_let_go {
             match client::ask(&place.pipe, &ToSupervisor::Status, PATIENCE).await {
+                // If the computer was asleep, it only needs a moment.
+                Ok(status) if age(&status) > STUCK_AFTER => {
+                    let since: &mut Instant = stuck_since.get_or_insert_with(Instant::now);
+                    if since.elapsed() > LONGEST_ROUND {
+                        end_stuck(place).await;
+                    }
+                }
                 Ok(_) if !must_ask => return Err(Problem::InUse),
                 Err(error) if error.kind() == io::ErrorKind::TimedOut => end_stuck(place).await,
                 _ => {}
@@ -66,6 +79,14 @@ pub async fn enter(place: &Place, own: &Version, must_ask: bool) -> Result<File,
             return Err(Problem::InUse);
         }
         sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// How long ago a supervisor has looked after everything.
+fn age(status: &ToClient) -> Duration {
+    match status {
+        ToClient::Status { age, .. } => Duration::from_millis(*age),
+        _ => Duration::ZERO,
     }
 }
 
@@ -91,7 +112,7 @@ pub(crate) async fn end_stuck(place: &Place) {
 }
 
 /// The last supervisor that has written the state, unless it has ended in an orderly way.
-async fn last_process(place: &Place) -> Option<Process> {
+pub(super) async fn last_process(place: &Place) -> Option<Process> {
     let path = Versions::of(&place.folder).state();
     let state = spawn_blocking(move || state::read(&path)).await;
     state.ok()?.ok()??.process
@@ -137,9 +158,11 @@ pub async fn start_detached(place: Place, detach: std::process::Command) -> Resu
         .env("KEDGE_PIPE", &place.pipe)
         .current_dir(&place.folder)
         .stdin(Stdio::null())
-        // It goes into the system's log.
+        .stdout(Stdio::piped())
+        // It goes into the system's log, and so does what the successor says.
         .stderr(Stdio::inherit());
-    let output = timeout(LONGEST_START, detach.output()).await;
+    let detach = detach.spawn().map_err(|error| error.to_string())?;
+    let output = timeout(LONGEST_START, detach.wait_with_output()).await;
     let output = output.map_err(|_| "it doesn't start")?;
     let output = output.map_err(|error| error.to_string())?;
     let number = String::from_utf8_lossy(&output.stdout).trim().parse();
@@ -170,10 +193,12 @@ pub async fn watch(place: &Place, process: &Process, guard: Duration) -> bool {
             return last_process(place).await != Some(*process);
         }
         let answer = client::ask(&place.pipe, &ToSupervisor::Status, PATIENCE).await;
-        let works = match answer {
-            Ok(ToClient::Status { supervisor, .. }) => supervisor == *process,
-            _ => false,
-        };
+        let works = answer.is_ok_and(|status| {
+            let is_it = |it: &ToClient| {
+                matches!(it, ToClient::Status { supervisor, .. } if supervisor == process)
+            };
+            is_it(&status) && age(&status) < LONGEST_ROUND
+        });
         if works {
             let since = works_since.get_or_insert_with(Instant::now);
             if since.elapsed() > guard {

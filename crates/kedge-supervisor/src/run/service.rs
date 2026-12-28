@@ -24,10 +24,7 @@ use rustix::process::{Pid, Signal, kill_process_group};
 use tokio::{process::Command, time::timeout};
 use uuid::Uuid;
 
-use super::{hosts::Variables, succession::SUCCESSOR};
-
-/// Tells a supervisor that systemd has started it, or the one before it.
-pub const SERVICE: &str = "--service";
+use super::{SERVICE, hosts::Variables, succession::SUCCESSOR};
 
 /// Tells this program to print its environment, see [`print_environment`].
 pub const PRINT_ENVIRONMENT: &str = "--print-environment";

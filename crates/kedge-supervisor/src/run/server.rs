@@ -1,6 +1,6 @@
 //! The pipe of the supervisor. Hosts stay connected, and clients come with a question.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use kedge_link::pipe::{Listener, Stream};
 use tokio::{
@@ -21,11 +21,14 @@ use crate::{
 /// Whoever connects has to say something within this time.
 const LONGEST_SILENCE: Duration = Duration::from_secs(10);
 
+/// What everything looks like, and when that was.
+pub type Seen = (Instant, ToClient);
+
 /// Runs until it's dropped, and then all connections are closed as well.
 pub async fn serve(
     mut listener: Listener,
     inbox: UnboundedSender<Event>,
-    status: watch::Receiver<ToClient>,
+    status: watch::Receiver<Seen>,
 ) {
     let mut connections = JoinSet::new();
     let mut number = 0;
@@ -50,7 +53,7 @@ async fn talk(
     stream: Stream,
     number: u64,
     inbox: UnboundedSender<Event>,
-    status: watch::Receiver<ToClient>,
+    status: watch::Receiver<Seen>,
 ) {
     let (read, mut write) = tokio::io::split(stream);
     let mut lines = client::lines(read);
@@ -101,11 +104,17 @@ async fn answer_all(
     lines: &mut kedge_link::pipe::Lines<Read>,
     write: &mut Write,
     inbox: &UnboundedSender<Event>,
-    status: &watch::Receiver<ToClient>,
+    status: &watch::Receiver<Seen>,
 ) {
     loop {
         let answer = match question {
-            ToSupervisor::Status => status.borrow().clone(),
+            ToSupervisor::Status => {
+                let (seen, mut status) = status.borrow().clone();
+                if let ToClient::Status { age, .. } = &mut status {
+                    *age = seen.elapsed().as_millis() as u64;
+                }
+                status
+            }
             ToSupervisor::Unknown => ToClient::Refused {
                 problem: "This version of Kedge doesn't know that.".into(),
             },

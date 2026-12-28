@@ -11,8 +11,8 @@ use std::{
         io::{AsRawHandle, FromRawHandle, OwnedHandle},
     },
     path::Path,
-    process::Command,
-    ptr::null_mut,
+    process::{Child, Command},
+    ptr::{null, null_mut},
 };
 
 use uuid::Uuid;
@@ -23,6 +23,11 @@ use windows_sys::Win32::{
         Console::SetConsoleCtrlHandler,
         Diagnostics::Debug::{
             SEM_FAILCRITICALERRORS, SEM_NOGPFAULTERRORBOX, SEM_NOOPENFILEERRORBOX, SetErrorMode,
+        },
+        JobObjects::{
+            AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+            JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+            JobObjectExtendedLimitInformation, SetInformationJobObject,
         },
         Threading::{
             GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
@@ -87,6 +92,30 @@ pub fn ignore_ctrl_c() {
     }
     // SAFETY: The function has the right signature, and it exists for as long as the process.
     unsafe { SetConsoleCtrlHandler(Some(nothing), 1) };
+}
+
+/// From now on, the child ends with this process, however that ends. What the child has started
+/// doesn't: that can be Kedge's host. It counts for as long as the result lives.
+pub fn tie(child: &Child) -> io::Result<OwnedHandle> {
+    // SAFETY: Both arguments may be null. A failure returns null.
+    let job = unsafe { CreateJobObjectW(null(), null()) };
+    if job.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: The call succeeded, so this is a valid handle that nobody else owns.
+    let job = unsafe { OwnedHandle::from_raw_handle(job) };
+    let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+    limits.BasicLimitInformation.LimitFlags =
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK;
+    let size = size_of_val(&limits) as u32;
+    let kind = JobObjectExtendedLimitInformation;
+    // SAFETY: The handle is valid, and the limits are of the right kind and size.
+    check(unsafe {
+        SetInformationJobObject(job.as_raw_handle(), kind, (&raw const limits).cast(), size)
+    })?;
+    // SAFETY: Both handles are valid.
+    check(unsafe { AssignProcessToJobObject(job.as_raw_handle(), child.as_raw_handle()) })?;
+    Ok(job)
 }
 
 pub fn no_error_dialogs() {

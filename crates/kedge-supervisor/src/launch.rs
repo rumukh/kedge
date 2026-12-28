@@ -15,18 +15,29 @@ use std::{
     time::{Duration, Instant},
 };
 
-use kedge_link::{SESSION_MARK, place::Place};
+use kedge_link::{AGENT_MARK, SESSION_MARK, place::Place};
 
 use crate::{
     by_hand,
-    files::{replace_program, with_suffix},
+    files::replace_program,
     platform,
-    state::{self, Stage, Version},
-    version::{LAUNCHERS, Versions, program},
+    run::SERVICE,
+    state::{self, Version},
+    version::{self, LAUNCHERS, Versions, program},
 };
 
-/// Tells a launcher to end at once with 0, and nothing else.
-pub const CHECK: &str = "--check-launcher";
+/// A new launcher has to show that it can start the version that counts, with this argument. So
+/// every program that has a launcher knows it.
+pub const CHECK: &str = "--version";
+
+/// Where it does that, in [`LAUNCHERS`]. Everything else is as it will be in its place.
+const TRIAL: &str = "new";
+
+/// Where the number of starts is that haven't led to a supervisor that works.
+const STARTS: &str = "starts";
+
+/// So often, the best supervisor is tried before the next one gets its turn.
+const TRIES: usize = 2;
 
 /// Set for an app whose launcher watches it. On its standard output, it says [`WINDOW_IS_THERE`] or
 /// [`PROBLEM`] with the reason.
@@ -55,7 +66,12 @@ impl Launcher {
     }
 
     fn at(path: &Path) -> Result<Self, String> {
-        let folder = path.parent().filter(|it| it.ends_with(LAUNCHERS));
+        let folder = path.parent();
+        let folder = folder.map(|it| match it.ends_with(TRIAL) {
+            true => it.parent().unwrap_or(it),
+            false => it,
+        });
+        let folder = folder.filter(|it| it.ends_with(LAUNCHERS));
         let folder = folder.and_then(Path::parent);
         let program = path.file_stem().and_then(|name| name.to_str());
         match (folder, program) {
@@ -80,19 +96,26 @@ impl Launcher {
     }
 
     /// The program in all versions that have it, the best one first. If a new version is already at
-    /// work and only on probation, that's the one.
+    /// work and only on probation, that's the one, except for supervisors: those only change when
+    /// it's over.
     pub fn programs(&self) -> Vec<PathBuf> {
         let versions = Versions::of(&self.folder);
         let state = state::read(&versions.state()).ok().flatten();
         let state = state.unwrap_or_default();
-        let change = state.change.into_iter();
-        let new = change.filter(|change| change.stage == Stage::Probation);
-        let known = new.map(|change| change.request.to);
-        let known = known.chain(state.current).chain(state.before);
+        let known: Vec<&Version> = match self.program == program::SUPERVISOR {
+            true => {
+                let last = state.supervisor.iter().chain(&state.current);
+                last.chain(&state.before).collect()
+            }
+            false => {
+                let (current, before) = state.in_use();
+                current.into_iter().chain(before).collect()
+            }
+        };
         let others = versions.all().into_iter();
         let others = others.map(|other| Version::named(other.name));
         let mut programs = Vec::new();
-        for version in known.chain(others) {
+        for version in known.into_iter().cloned().chain(others) {
             let program = versions.program(&version, &self.program);
             if program.is_file() && !programs.contains(&program) {
                 programs.push(program);
@@ -102,19 +125,40 @@ impl Launcher {
     }
 }
 
+/// How often systemd has started a supervisor without a result. The launcher becomes the program
+/// that it starts, so it can't see what comes of that.
+struct Starts(PathBuf);
+
+impl Starts {
+    fn of(kedge: &Path) -> Self {
+        Self(kedge.join(version::FOLDER).join(STARTS))
+    }
+
+    fn count(&self) -> usize {
+        let count = fs::read_to_string(&self.0).ok();
+        count
+            .and_then(|count| count.trim().parse().ok())
+            .unwrap_or(0)
+    }
+}
+
+/// A supervisor works, so the next start isn't one more in a row.
+pub fn has_started(kedge: &Path) {
+    let _ = fs::remove_file(Starts::of(kedge).0);
+}
+
 /// The whole program, for a terminal or a service.
 pub fn main() -> ExitCode {
     let arguments: Vec<_> = env::args_os().skip(1).collect();
-    if arguments.first().is_some_and(|it| it == CHECK) {
-        return ExitCode::SUCCESS;
-    }
     let launcher = match Launcher::own() {
         Ok(launcher) => launcher,
         Err(problem) => return fail(&problem),
     };
+    // The host has to know if an agent does this, and only the real program can tell it.
+    let mut marks = [AGENT_MARK, SESSION_MARK].iter();
+    let is_agent = marks.any(|mark| env::var_os(mark).is_some());
     if launcher.program == program::CLI
-        // The host has to know if an agent does this, and only the real program can tell it.
-        && env::var_os(SESSION_MARK).is_none()
+        && !is_agent
         && let Some(wish) = by_hand::Wish::read(&arguments)
     {
         return match launcher.place() {
@@ -122,10 +166,18 @@ pub fn main() -> ExitCode {
             Err(error) => fail(&error.to_string()),
         };
     }
-    let programs = launcher.programs();
+    let mut programs = launcher.programs();
     if programs.is_empty() {
         let folder = launcher.folder.display();
         return fail(&format!("There's no version of Kedge in {folder}."));
+    }
+    if launcher.program == program::SUPERVISOR && arguments.iter().any(|it| it == SERVICE) {
+        let starts = Starts::of(&launcher.folder);
+        let count = starts.count();
+        let next = count / TRIES % programs.len();
+        programs.rotate_left(next);
+        // Without that, it starts the same one again, as if nothing had happened.
+        let _ = fs::write(starts.0, (count + 1).to_string());
     }
     let mut problems = Vec::new();
     for program in programs {
@@ -177,20 +229,22 @@ fn launchers(versions: &Versions, version: &Version) -> Vec<(String, String)> {
 
 /// Returns whether there's a new one.
 fn put(from: &Path, to: &Path, hash: &str) -> io::Result<bool> {
-    if crate::version::hash(to).is_ok_and(|there| there == hash) {
+    if version::hash(to).is_ok_and(|there| there == hash) {
         return Ok(false);
     }
-    fs::create_dir_all(to.parent().unwrap_or(to))?;
-    // It keeps its ending, or Windows wouldn't start it.
-    let new = with_suffix(to, &format!(".new{}", env::consts::EXE_SUFFIX));
-    crate::version::copy(from, &new)?;
-    let put = check(&new).and_then(|()| replace_program(&new, to));
-    if put.is_err() {
-        let _ = fs::remove_file(&new);
-    }
+    let trial = to.parent().unwrap_or(to).join(TRIAL);
+    fs::create_dir_all(&trial)?;
+    let new = trial.join(to.file_name().unwrap_or_default());
+    let put = version::copy(from, &new)
+        .and_then(|_| check(&new))
+        .and_then(|()| replace_program(&new, to));
+    let _ = fs::remove_file(&new);
+    let _ = fs::remove_dir(&trial);
     put.map(|()| true)
 }
 
+/// Does the same as every other start of it, and the program that it starts ends at once. Without
+/// a launcher that works, there would be no way back.
 fn check(launcher: &Path) -> io::Result<()> {
     let mut command = Command::new(launcher);
     command.arg(CHECK).stdin(Stdio::null());

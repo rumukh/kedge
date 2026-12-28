@@ -69,6 +69,8 @@ fn started(number: u32) -> io::Result<u64> {
 fn started(number: u32) -> io::Result<u64> {
     let mut ps = Command::new("/bin/ps");
     ps.args(["-o", "stat=,lstart=", "-p", &number.to_string()]);
+    // The same process has to look the same to everybody.
+    ps.env("LC_ALL", "C").env("TZ", "UTC");
     let output = ps.output()?.stdout;
     let output = String::from_utf8_lossy(&output);
     match output.trim_start().split_once(' ') {

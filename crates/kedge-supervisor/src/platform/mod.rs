@@ -70,7 +70,10 @@ pub fn become_program(command: &mut Command) -> io::Result<ExitCode> {
     {
         // The program decides what Ctrl+C means.
         windows::ignore_ctrl_c();
-        let status = command.status()?;
+        let mut child = command.spawn()?;
+        // Whoever kills this one, such as a script with a time limit, doesn't know the other.
+        let _tie = windows::tie(&child);
+        let status = child.wait()?;
         // Windows has larger numbers, for crashes. The program that asks should see that it's one.
         let code = status.code().unwrap_or(1);
         Ok(u8::try_from(code).map_or(ExitCode::FAILURE, ExitCode::from))

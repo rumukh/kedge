@@ -20,7 +20,7 @@ use crate::{
     client, launch,
     message::{Phase, ToClient, ToSupervisor},
     run::end_stuck,
-    state::{self, Outcome, Stage, State, StateFile, Version, now},
+    state::{self, Stage, State, StateFile, Version, now},
     version::{Manifest, Versions},
 };
 
@@ -29,6 +29,10 @@ const PATIENCE: Duration = Duration::from_secs(5);
 
 /// How long nobody may be there. Hosts start the next supervisor much sooner.
 const LONGEST_ABSENCE: Duration = Duration::from_secs(20);
+
+/// How long there may be no host that works, if there's a reason for it. Maybe it goes away, but
+/// whoever waits should know it.
+const LONGEST_TROUBLE: Duration = Duration::from_secs(60);
 
 const PAUSE: Duration = Duration::from_millis(100);
 
@@ -94,12 +98,15 @@ pub async fn run(place: &Place, wish: &Wish) -> Result<(), String> {
         hint(&format!("The logs are in {}.", place.logs().display()));
         return Ok(());
     };
-    if let Gone::Done(version) = go_back(place, to.as_deref(), *at_once).await? {
-        say(&format!("Kedge is the version {} again.", version.name));
-        hint("It isn't running at the moment.");
-        return Ok(());
-    }
-    let settled = settle(place, |progress| match progress {
+    let id = match go_back(place, to.as_deref(), *at_once).await? {
+        Gone::OnItsWay(id) => id,
+        Gone::Done(version) => {
+            say(&format!("Kedge is the version {} again.", version.name));
+            hint("It isn't running at the moment.");
+            return Ok(());
+        }
+    };
+    let end = wait(place, id, |progress| match progress {
         Progress::Pausing if !at_once => hint(
             "The agents finish what they're doing. If that takes too long, `kedge versions back \
              --now` stops their commands.",
@@ -107,20 +114,14 @@ pub async fn run(place: &Place, wish: &Wish) -> Result<(), String> {
         Progress::Changing => hint("Changing to the other version."),
         _ => {}
     });
-    let state = settled.await?;
-    let current = state.current.map(|version| version.name);
-    let current = current.unwrap_or_default();
-    match (state.ended.last(), to) {
-        (_, None) => {}
-        (_, Some(to)) if *to == current => {}
-        (Some(outcome), _) if outcome.problem.is_some() => {
-            let problem = outcome.problem.clone().unwrap_or_default();
-            return Err(format!("It's still the version {current}. {problem}"));
+    let end = end.await?;
+    match end.problem {
+        Some(problem) => Err(format!("It's still the version {}. {problem}", end.version)),
+        None => {
+            say(&format!("Kedge is the version {} again.", end.version));
+            Ok(())
         }
-        _ => return Err(format!("It's still the version {current}.")),
     }
-    say(&format!("Kedge is the version {current} again."));
-    Ok(())
 }
 
 /// One in the list of versions.
@@ -129,6 +130,7 @@ pub struct Listed {
     pub version: Version,
     /// Empty if nobody has written anything down, such as for a build that runs where it was built.
     pub about: Manifest,
+    /// The one that everybody works with. It may be on probation still.
     pub is_current: bool,
     /// It has counted before, so Kedge can go back to it.
     pub is_before: bool,
@@ -142,12 +144,13 @@ pub fn list(place: &Place) -> io::Result<(State, Vec<Listed>)> {
     let all = versions.all();
     let others = all.iter().map(|it| Version::named(&*it.name));
     let mut seen = HashSet::new();
-    let known = state.current.iter().chain(&state.before).cloned();
+    let (current, before) = state.in_use();
+    let known = current.into_iter().chain(before.iter().copied()).cloned();
     let listed = known.chain(others).filter(|it| seen.insert(it.clone()));
     let listed = listed.map(|version| Listed {
         about: versions.manifest(&version).unwrap_or_default(),
-        is_current: state.current.as_ref() == Some(&version),
-        is_before: state.before.contains(&version),
+        is_current: current == Some(&version),
+        is_before: before.contains(&&version),
         version,
     });
     let listed = listed.collect();
@@ -184,8 +187,19 @@ pub async fn go_back(place: &Place, to: Option<&str>, at_once: bool) -> Result<G
             }
             Err(error) => error.to_string(),
         };
-        let to = to.map(str::to_owned);
-        let choose = change_state(place, move |state| state.go_back(to.as_deref(), now()));
+        let (to, versions) = (to.map(str::to_owned), Versions::of(&place.folder));
+        let choose = change_state(place, move |state| {
+            let other = to.as_deref().map(Version::named);
+            let other = other.filter(|it| versions.manifest(it).is_some());
+            match (state.go_back(to.as_deref(), now()), other) {
+                // It isn't one that has counted before this one. But it's there, so why not?
+                (Err(_), Some(other)) => {
+                    state.put(&other, now());
+                    Ok(other)
+                }
+                (gone, _) => gone,
+            }
+        });
         if let Some(version) = choose.await? {
             return Ok(Gone::Done(version));
         }
@@ -270,76 +284,94 @@ pub enum Progress {
     /// Commands are still running.
     Pausing,
     Changing,
-    /// It works. Now it's watched for a while.
-    Works,
 }
 
-/// Waits until a change works or has ended, and says how it goes on. Without an outcome, it's on
-/// probation. The error is for the user.
+/// What has come of a wish.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Arrival {
+    /// The name of the version that runs now.
+    pub version: String,
+    /// It works, but it can still fail.
+    pub is_on_probation: bool,
+    /// Why it isn't the one that somebody wanted.
+    pub problem: Option<String>,
+}
+
+/// Waits until a wish has led to a version that works, or to nothing. The error is for the user.
 pub async fn wait(
     place: &Place,
     id: Uuid,
-    show: impl FnMut(Progress),
-) -> Result<Option<Outcome>, String> {
-    let is_over = |state: &State, progress| {
-        let mut ended = state.ended.iter().rev();
-        match ended.find(|outcome| outcome.id == id) {
-            Some(outcome) => Some(Some(outcome.clone())),
-            None => (progress == Progress::Works).then_some(None),
-        }
-    };
-    watch(place, |change| change == id, is_over, show).await
-}
-
-/// Waits until a version works, and nobody wants another one.
-async fn settle(place: &Place, show: impl FnMut(Progress)) -> Result<State, String> {
-    let is_over = |state: &State, progress| {
-        let is_quiet = state.change.is_none() && state.waiting.is_empty();
-        (is_quiet && progress == Progress::Works).then(|| state.clone())
-    };
-    watch(place, |_| true, is_over, show).await
-}
-
-/// Asks the supervisor again and again, until the answer has what somebody waits for.
-async fn watch<T>(
-    place: &Place,
-    is_meant: impl Fn(Uuid) -> bool,
-    is_over: impl Fn(&State, Progress) -> Option<T>,
     mut show: impl FnMut(Progress),
-) -> Result<T, String> {
+) -> Result<Arrival, String> {
     let mut last = None;
-    let mut missing = Instant::now();
+    // Since when nobody knows this wish, and since when no host works.
+    let (mut missing, mut trouble) = (Instant::now(), None);
     loop {
-        match client::ask(&place.pipe, &ToSupervisor::Status, PATIENCE).await {
-            Ok(ToClient::Status { state, host, .. }) => {
-                missing = Instant::now();
-                let works = host == Some(Phase::Serving);
-                let change = state.change.as_ref();
-                let change = change.filter(|change| is_meant(change.request.id));
-                let progress = match change.map(|change| change.stage) {
-                    None if works && state.change.is_none() && state.waiting.is_empty() => {
-                        Progress::Works
-                    }
-                    None => Progress::Waiting,
-                    Some(Stage::Checking) => Progress::Checking,
-                    Some(Stage::Pausing) => Progress::Pausing,
-                    Some(Stage::Probation) if works => Progress::Works,
-                    Some(_) => Progress::Changing,
-                };
-                if let Some(end) = is_over(&state, progress) {
-                    return Ok(end);
-                }
-                if last.replace(progress) != Some(progress) {
-                    show(progress);
-                }
+        let status = client::ask(&place.pipe, &ToSupervisor::Status, PATIENCE).await;
+        // Otherwise, one supervisor follows another one, or it has crashed.
+        if let Ok(ToClient::Status {
+            state,
+            host,
+            problem,
+            ..
+        }) = status
+        {
+            let arrival = |is_on_probation, problem| Arrival {
+                version: (state.in_use().0).map_or(String::new(), |it| it.name.clone()),
+                is_on_probation,
+                problem,
+            };
+            if let Some(problem) = state.end_of(id) {
+                return Ok(arrival(false, problem));
             }
-            // One supervisor follows another one, or it has crashed.
-            _ if missing.elapsed() < LONGEST_ABSENCE => {}
-            Ok(_) => return Err("The supervisor doesn't say how it goes on.".into()),
-            Err(error) => return Err(format!("Nobody says how it goes on: {error}.")),
+            let works =
+                |host: &Phase| matches!(host, Phase::Serving | Phase::Pausing | Phase::Paused);
+            let works = host.as_ref().is_some_and(works);
+            let progress = progress(&state, id);
+            match progress {
+                Some(Stage::Probation) if works => return Ok(arrival(true, None)),
+                Some(_) => missing = Instant::now(),
+                // It may be on its way to the supervisor.
+                None => {}
+            }
+            let progress = match progress {
+                None if state.waiting.iter().any(|request| request.id == id) => {
+                    missing = Instant::now();
+                    Progress::Waiting
+                }
+                None => Progress::Waiting,
+                Some(Stage::Checking) => Progress::Checking,
+                Some(Stage::Pausing) => Progress::Pausing,
+                Some(_) => Progress::Changing,
+            };
+            if last.replace(progress) != Some(progress) {
+                show(progress);
+            }
+            if works {
+                trouble = None;
+            }
+            let since: &mut Instant = trouble.get_or_insert_with(Instant::now);
+            if let Some(problem) = problem.filter(|_| since.elapsed() > LONGEST_TROUBLE) {
+                return Err(format!("No version works at the moment. {problem}"));
+            }
+        }
+        if missing.elapsed() > LONGEST_ABSENCE {
+            return Err(
+                "Nobody says how it goes on. `kedge versions` says which version it is \
+                        now."
+                    .into(),
+            );
         }
         sleep(PAUSE).await;
     }
+}
+
+/// How far the change is that this wish is about. `None` if it isn't its turn.
+fn progress(state: &State, id: Uuid) -> Option<Stage> {
+    let echo = state.echoes.iter().find(|echo| echo.id == id);
+    let of = echo.map_or(id, |echo| echo.of);
+    let change = state.change.as_ref()?;
+    (change.request.id == of).then_some(change.stage)
 }
 
 /// The list in words.
@@ -352,9 +384,13 @@ pub fn describe(state: &State, listed: &[Listed]) -> String {
             text.push_str(&format!("  {about}"));
         }
         text.push('\n');
-        let since = it
-            .is_current
-            .then(|| format!("counts since {}", time(state.since)));
+        let since = it.is_current.then(|| {
+            // It takes some minutes until everything has shown that it works.
+            match state.current.as_ref() == Some(&it.version) {
+                true => format!("counts since {}", time(state.since)),
+                false => "on probation".into(),
+            }
+        });
         let never = !it.is_current && !it.is_before;
         let origin = origin(&it.about);
         let facts = since
@@ -496,15 +532,19 @@ mod tests {
             listed("0.1.0", release.clone(), false, true),
             listed("0.2.0", release, false, false),
         ];
-        let state = State {
-            since: now(),
+        let state = |current: &str| State {
+            current: Some(Version::named(current)),
+            since: 1_800_000_000_000,
             ..State::default()
         };
-        let expected = format!(
-            "* one  A clock\n    counts since {}, from /code/kedge (branch clock, commit 0123456, \
-             with changes)\n  0.1.0\n    a release\n  0.2.0\n    has never run, a release\n",
-            time(state.since)
-        );
-        assert_eq!(describe(&state, &all), expected);
+        let expected = |since: &str| {
+            format!(
+                "* one  A clock\n    {since}, from /code/kedge (branch clock, commit 0123456, with \
+                 changes)\n  0.1.0\n    a release\n  0.2.0\n    has never run, a release\n"
+            )
+        };
+        let since = format!("counts since {}", time(1_800_000_000_000));
+        assert_eq!(describe(&state("one"), &all), expected(&since));
+        assert_eq!(describe(&state("0.1.0"), &all), expected("on probation"));
     }
 }
