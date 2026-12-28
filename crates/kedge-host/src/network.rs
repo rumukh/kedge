@@ -44,6 +44,7 @@ use crate::{
     host::Host,
     rpc::Fault,
     settings::Settings,
+    take_back::take_back,
 };
 
 /// How long a stranger may take to prove who they are.
@@ -253,9 +254,17 @@ async fn meet(
             let addresses = addresses_of(&host, port).await;
             let (hub, from, code) = (host.hub.clone(), from.clone(), visitor.key);
             let introduce = move || devices.introduce(&hub, code, &introduction, &from, addresses);
-            spawn_blocking(introduce).await.unwrap_or_else(|_| {
-                Reply::Refused("The host couldn't do this. Its log says more.".into())
-            })
+            let introduced = spawn_blocking(introduce).await;
+            let (reply, lost) = introduced.unwrap_or_else(|_| {
+                let problem = "The host couldn't do this. Its log says more.";
+                (Reply::Refused(problem.into()), None)
+            });
+            if let Some(lost) = lost {
+                let host = host.clone();
+                let work = host.work.clone();
+                work.spawn(async move { take_back(&host, lost).await });
+            }
+            reply
         };
         let conversation = Conversation::new(stream, visitor.binding);
         let paired = conversation.answer(host.devices.key(), answer);

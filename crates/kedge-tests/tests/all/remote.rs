@@ -47,18 +47,18 @@ use crate::{
     rig::{Follower, Rig, end_of, eventually, is_complete, options, text, turn_started},
 };
 
-fn run(command: &mut Command) -> Done {
+pub fn run(command: &mut Command) -> Done {
     end(start(command))
 }
 
 /// For everything that has to work.
-fn fine(command: &mut Command) -> String {
+pub fn fine(command: &mut Command) -> String {
     let done = run(command);
     assert_eq!(done.code, 0, "{command:?}: {done:?}");
     done.out
 }
 
-fn as_json(command: &mut Command) -> Value {
+pub fn as_json(command: &mut Command) -> Value {
     serde_json::from_str(&fine(command.arg("--json"))).unwrap()
 }
 

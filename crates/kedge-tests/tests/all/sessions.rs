@@ -9,12 +9,13 @@ use ahp_types::{
     },
     state::{PendingMessageKind, SessionStatus, ToolCallState, Turn, TurnState},
 };
+use base64::{Engine, prelude::BASE64_STANDARD};
 use kedge_link::{
-    client::Event,
+    client::{Event, Failure},
     extension::{self, SessionExtra, UsageExtra},
 };
 use kedge_tests::{
-    LINGER,
+    KEEP_CONTENT, LINGER,
     script::{SHORT_CACHE, Step, call, prompt, say},
 };
 use serde_json::{Value, json};
@@ -348,6 +349,60 @@ async fn sessions_are_listed_opened_and_deleted() {
     assert_eq!(titles(&late.list().await), ["Two"]);
     late.open(&second, None).await;
     assert_eq!(text(&late.chat(&second).turns[0]), "2");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_picture_goes_with_the_last_session_that_has_it() {
+    let rig = Rig::new();
+    rig.start_host_with(&[(KEEP_CONTENT, "3000")]);
+    let mut client = rig.client().await;
+    let first = client.new_session(&rig).await;
+    let second = client.new_session(&rig).await;
+    let picture = |name: &str| {
+        let content = [b"\x89PNG\r\n\x1A\n", name.as_bytes()].concat();
+        json!({
+            "type": "embeddedResource",
+            "label": name,
+            "contentType": "image/png",
+            "data": BASE64_STANDARD.encode(content),
+        })
+    };
+    let both = json!([picture("own"), picture("shared")]);
+    let shown = show(&mut client, &first, both).await.unwrap();
+    show(&mut client, &second, json!([picture("shared")]))
+        .await
+        .unwrap();
+    let pictures = || {
+        let folders = fs::read_dir(rig.place.folder.join("blobs")).unwrap();
+        let files = folders.filter_map(|folder| fs::read_dir(folder.unwrap().path()).ok());
+        files.flatten().count()
+    };
+    assert_eq!(pictures(), 2);
+
+    let params = json!({ "channel": first.session });
+    let deleted = client.client.request::<Value>("disposeSession", params);
+    deleted.await.unwrap();
+    let is_gone = async || (pictures() == 1).then_some(());
+    eventually("the end of its own picture", is_gone).await;
+
+    let shown = json!(shown.message.attachments);
+    let params = json!({ "channel": "ahp-root://", "uri": shown[1]["uri"] });
+    let read = client.client.request::<Value>("resourceRead", params);
+    read.await.unwrap();
+    // Somebody has copied the prompt before, and sends it again now.
+    let refused = show(&mut client, &second, json!([shown[0]])).await;
+    let problem = refused.unwrap_err().to_string();
+    assert!(problem.contains("\"own\" is gone"), "{problem}");
+}
+
+/// Sends a prompt with these attachments, and waits for the end of its turn.
+async fn show(client: &mut Follower, talk: &Talk, attachments: Value) -> Result<Turn, Failure> {
+    let id = Uuid::now_v7().to_string();
+    let mut action = json!(turn_started(&id, &prompt("Look", &[say("I see.")])));
+    action["message"]["attachments"] = attachments;
+    let action: StateAction = serde_json::from_value(action).unwrap();
+    client.client.dispatch(&talk.chat, &action).await?;
+    Ok(client.end_of(talk, &id).await)
 }
 
 #[tokio::test(flavor = "multi_thread")]

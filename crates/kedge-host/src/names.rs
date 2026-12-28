@@ -55,7 +55,8 @@ impl<'a> Channel<'a> {
         } else if uri == EXTENSIONS {
             Some(Self::Extensions)
         } else if let Some(panel) = Panel::parse(uri) {
-            is_fine(&panel.session).then_some(Self::Panel(panel))
+            let names = [panel.extension, panel.panel, panel.session];
+            names.iter().all(is_fine).then_some(Self::Panel(panel))
         } else if let Some(name) = uri.strip_prefix(SESSION) {
             Some(name).filter(is_fine).map(Self::Session)
         } else {
@@ -172,6 +173,18 @@ mod tests {
         }
         assert_eq!(Channel::parse("ahp-session:/"), None);
         assert_eq!(Channel::parse("ahp-terminal:/1"), None);
+        // Whoever only wants to fill up the memory would choose long ones.
+        let long = "a".repeat(LONGEST_NAME + 1);
+        for uri in [
+            format!("ahp-session:/{long}"),
+            format!("ahp-chat:/{long}"),
+            format!("ahp-chat:/{long}/x-kedge-branch/{branch}"),
+            format!("x-kedge-panel:/todo/{long}/1"),
+            format!("x-kedge-panel:/todo/list/{long}"),
+            format!("x-kedge-panel:/{long}/list/1"),
+        ] {
+            assert_eq!(Channel::parse(&uri), None, "{}", &uri[..30]);
+        }
     }
 
     #[test]

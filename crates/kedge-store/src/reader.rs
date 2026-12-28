@@ -1,14 +1,20 @@
 //! Shows what a session contains.
 
+use std::collections::HashMap;
+
 use kedge_core::{
     agent::{CallEnded, Entry, Turn, TurnHead},
     id::{ExecutionId, PromptId},
+    message::Cost,
 };
 use serde_json::Value;
 
 use crate::{
     Branch, SessionInfo, Since, Spent, StoreError,
-    file::{SessionFile, read_branches, read_call, read_cost, read_heads, read_info, read_turn},
+    file::{
+        SessionFile, read_branches, read_call, read_cost, read_heads, read_info, read_kept,
+        read_turn,
+    },
     import::since,
 };
 
@@ -74,6 +80,12 @@ impl Reader {
     /// What the session has cost. If it was paid in several units, it's the one of the newest turn.
     pub fn cost(&self) -> Result<Option<Spent>, StoreError> {
         read_cost(self.0.db())
+    }
+
+    /// What was paid after each turn only to keep the conversation in the server's cache. It isn't
+    /// in the usage of the turn. Turns without that are missing.
+    pub fn costs_of_keeping(&self) -> Result<HashMap<PromptId, Cost>, StoreError> {
+        read_kept(self.0.db())
     }
 
     /// Everything a call has returned. `None` if it hasn't ended.

@@ -28,12 +28,13 @@ mod reader;
 mod row;
 mod session;
 mod store;
+mod sweep;
 
 use std::{collections::BTreeMap, path::PathBuf};
 
 use kedge_core::{
     agent::{ModelChoice, Status},
-    id::SessionId,
+    id::{GrantId, SessionId},
     message::Cost,
     time::Timestamp,
 };
@@ -45,6 +46,7 @@ pub use self::{
     reader::Reader,
     session::Session,
     store::Store,
+    sweep::Swept,
 };
 
 #[derive(Clone, Debug)]
@@ -65,6 +67,11 @@ pub struct SessionInfo {
     /// When something has last happened in it.
     pub changed: Timestamp,
     pub status: Status,
+    /// The rights with which somebody has sent something that isn't over, see
+    /// [`Agent::grants`](kedge_core::agent::Agent::grants). A prompt may wait for a long time, also
+    /// if nothing is running.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub grants: Vec<GrantId>,
     /// The host's own values, such as whether the user has read the last reply.
     #[serde(default)]
     pub extra: BTreeMap<String, Value>,

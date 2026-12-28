@@ -62,7 +62,10 @@ impl Pair {
 
     /// The server needs a host already.
     pub async fn between(server: Rig, line: Line, rights: Rights) -> Self {
-        let laptop = Rig::new();
+        Self::with_laptop(Rig::new(), server, line, rights).await
+    }
+
+    pub async fn with_laptop(laptop: Rig, server: Rig, line: Line, rights: Rights) -> Self {
         let id = introduce(&server, &line.address, &laptop, rights).await;
         let way = Way {
             folder: laptop.place.folder.clone(),

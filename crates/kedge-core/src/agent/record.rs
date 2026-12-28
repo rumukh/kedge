@@ -10,7 +10,7 @@ use super::{
     state::Carried,
 };
 use crate::{
-    id::{ExecutionId, PromptId, RequestId},
+    id::{ExecutionId, GrantId, PromptId, RequestId},
     message::{AssistantMessage, Message, Part, Usage, UserMessage},
     model::{ModelError, ModelErrorKind},
     time::Timestamp,
@@ -61,6 +61,9 @@ pub enum Record {
     },
     TurnResumed {
         turn: PromptId,
+        /// With which right, see [`Prompt::by`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        by: Option<GrantId>,
     },
     /// The user wants the turn to end. Saved at once, so that a restart doesn't bring it back.
     StopWanted {
@@ -124,6 +127,9 @@ pub enum Record {
     },
     Approved {
         call: ExecutionId,
+        /// With which right, see [`Prompt::by`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        by: Option<GrantId>,
     },
     /// Saved before the call runs. From here on it's never run again.
     CallStarted {
@@ -186,9 +192,29 @@ pub struct CallEnded {
     pub details: Value,
     /// What the tool wants to remember.
     pub state: Option<Value>,
+    /// With which right somebody has said what to do instead, see [`Prompt::by`]. For the agent,
+    /// that's as good as a prompt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by: Option<GrantId>,
     /// Never saved.
     #[serde(skip)]
     pub left_out: LeftOut,
+}
+
+impl CallEnded {
+    /// It never ran. The text says why.
+    pub(super) fn unrun(call: ExecutionId, end: CallEnd, text: String) -> Self {
+        Self {
+            call,
+            end,
+            is_error: true,
+            parts: vec![Part::Text(text)],
+            details: Value::Null,
+            state: None,
+            by: None,
+            left_out: LeftOut::default(),
+        }
+    }
 }
 
 /// The size of what's missing in a call's result, in bytes. Zero means that it isn't missing.

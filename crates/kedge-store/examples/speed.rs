@@ -61,6 +61,7 @@ fn prompt() -> Input {
         delivery: Delivery::Queue,
         model: None,
         extra: Value::Null,
+        by: None,
     })
 }
 

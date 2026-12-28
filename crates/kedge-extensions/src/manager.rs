@@ -19,7 +19,10 @@ use std::{
 
 use futures_util::future::{BoxFuture, join_all};
 use kedge_contain::be_silent_if_ending;
-use kedge_core::{id::SessionId, time::Timestamp};
+use kedge_core::{
+    id::{GrantId, SessionId},
+    time::Timestamp,
+};
 use kedge_extension_messages::{
     Answer, Author, Confirmation, Event, Failure, FailureKind, HookName, Listed, ListedStatus,
     ListedVersion, Manifest, Needs, PanelSpec, PanelState, Setback, Task, parts::Part, quoted,
@@ -115,12 +118,14 @@ pub trait Host: Send + Sync {
     fn panel(&self, key: &PanelKey, state: &PanelState);
     /// The user has done something in an extension that sends a prompt. The prompts keep the order of
     /// these calls. The result is there once the prompt can't get lost any more. The error says what
-    /// has become of it.
+    /// has become of it. `by` is the right of the device where the user has done that, see
+    /// [`Extensions::for_device`].
     fn prompt(
         &self,
         session: SessionId,
         extension: &str,
         text: String,
+        by: Option<GrantId>,
     ) -> BoxFuture<'static, Result<(), String>>;
     /// An agent has something for the user to look at. It's up to the client what comes of it.
     fn suggest(&self, session: SessionId, suggestion: Suggestion);
@@ -135,12 +140,15 @@ pub trait Host: Send + Sync {
 
 /// What a prompt has cost, as extensions get it.
 #[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Cost {
     /// When the agent began, in milliseconds since 1970.
     pub time: u64,
     pub model: String,
     /// In AI credits.
     pub credits: f64,
+    /// What it has cost after that to keep the conversation in the model's cache.
+    pub cache_credits: f64,
     /// Its folder.
     pub project: String,
     pub session: String,
@@ -169,7 +177,16 @@ pub struct PanelKey {
 
 /// Everything about extensions in a host. Cheap to clone.
 #[derive(Clone)]
-pub struct Extensions(pub(crate) Arc<Inner>);
+pub struct Extensions(pub(crate) Arc<Inner>, User);
+
+/// Whoever clicks and runs commands.
+#[derive(Clone, Default)]
+struct User {
+    /// `None` if they're at this computer.
+    by: Option<GrantId>,
+    /// Fires when they may not do this any more.
+    cancel: CancellationToken,
+}
 
 pub struct Inner {
     pub store: Store,
@@ -237,11 +254,33 @@ pub struct Manner {
     pub confirmed: Option<Confirmation>,
     /// The version that this is about. No other one may do it.
     pub version: Option<u32>,
+    /// For the prompts that come of it, see [`Host::prompt`].
+    pub by: Option<GrantId>,
     pub cancel: CancellationToken,
     pub progress: Option<Progress>,
 }
 
 impl Extensions {
+    /// The same for a user at another device, who has this right. When `revoked` fires, whatever
+    /// they've set going in here ends.
+    pub fn for_device(&self, grant: GrantId, revoked: CancellationToken) -> Self {
+        let user = User {
+            by: Some(grant),
+            cancel: revoked,
+        };
+        Self(self.0.clone(), user)
+    }
+
+    /// How something is done that the user wants.
+    fn manner(&self, confirmed: Option<Confirmation>) -> Manner {
+        Manner {
+            confirmed,
+            by: self.1.by,
+            cancel: self.1.cancel.clone(),
+            ..Manner::default()
+        }
+    }
+
     /// This only reads the list, so no extension can keep the host from starting.
     pub fn new(parts: Parts) -> Self {
         let Parts {
@@ -271,7 +310,7 @@ impl Extensions {
             })
             .collect();
         let secrets = Arc::new(Secrets::new(&folder));
-        Self(Arc::new(Inner {
+        let inner = Inner {
             store,
             programs,
             outside: Outside {
@@ -290,7 +329,8 @@ impl Extensions {
             changing: tokio::sync::Mutex::default(),
             prepared: Mutex::default(),
             is_known: is_known.into(),
-        }))
+        };
+        Self(Arc::new(inner), User::default())
     }
 
     /// Checks everything that's on once more if Kedge was updated since the last time. Whatever
@@ -537,10 +577,7 @@ impl Extensions {
             panel: key.panel.clone(),
             event,
         };
-        let manner = Manner {
-            confirmed,
-            ..Manner::default()
-        };
+        let manner = self.manner(confirmed);
         // What the user does in a folder that isn't trusted can still not change anything there.
         let may_change = place.trusted;
         let has_panel = |manifest: &Manifest| manifest.panels.iter().any(|it| it.name == key.panel);
@@ -583,10 +620,7 @@ impl Extensions {
             let problem = format!("{extension} has no command {command}.");
             return Err(Trouble::Kedge(problem));
         }
-        let manner = Manner {
-            confirmed,
-            ..Manner::default()
-        };
+        let manner = self.manner(confirmed);
         let task = Task::Command {
             name: command.to_owned(),
             text: text.to_owned(),
@@ -976,6 +1010,7 @@ impl Inner {
                 },
                 confirmed: manner.confirmed.clone(),
                 limit,
+                by: manner.by,
                 cancel: manner.cancel.clone(),
                 progress: manner.progress.clone(),
                 answers: vec![answer],

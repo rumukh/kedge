@@ -29,15 +29,18 @@ use kedge_desktop::{
 };
 use kedge_link::{
     devices::{CHANGE_DEVICE, ChangeDevice, DEVICES, REMOVE_DEVICE, RemoveDevice, Rights},
+    extensions::{EXTENSIONS, Listed, PUBLISH_EXTENSION, PublishExtension, PublishResult},
     remote::known::Known,
 };
+use kedge_panels::PanelName;
 use kedge_tests::script::{Failure, Step, call, prompt, say};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::{
-    devices::{in_the_background, make_session, pair_with_home, start_server},
+    devices::{in_the_background, make_session, pair_of, start_server},
     driver::{Driver, Part, SCALE, pictures},
+    extensions,
     pair::{Pair, Weather, introduce},
     rig::{Rig, Talk, message, text},
     tests::{data, draft, project, tell_the_rig},
@@ -57,6 +60,26 @@ const LONGEST_GAP: Duration = Duration::from_secs(2);
 
 /// How large everything can be on a screen.
 const SCALES: &[&str] = &["1", "1.25", "1.5", "2"];
+
+/// What extensions add to the window, on both devices.
+const ADDED: &[(&str, &str)] = &[
+    ("charts.ts", extensions::CHARTS),
+    ("colours.ts", extensions::COLOURS),
+    ("counter.ts", extensions::COUNTER),
+    ("gallery.ts", extensions::GALLERY),
+    ("kitchen.ts", extensions::KITCHEN),
+];
+
+/// The next version of one of them, which gets stuck at the first click.
+const STUCK: &str = "stuck.ts";
+
+const PANELS: &[(&str, &str)] = &[
+    ("counter", "main"),
+    ("kitchen", "main"),
+    ("gallery", "controls"),
+    ("gallery", "lists"),
+    ("gallery", "drawings"),
+];
 
 /// Random numbers that can come again.
 struct Dice(u64);
@@ -112,7 +135,12 @@ pub fn wander() {
     in_the_background(async || {
         let mut people = Dice(seed);
         let mut dice = Dice(people.number());
-        let pair = pair_with_home().await;
+        let pair = pair_of(Rig::with_extensions(), Rig::with_extensions()).await;
+        for rig in [&pair.server, &pair.laptop] {
+            let stuck = extensions::COUNTER.replace("void sessionState.count++", "{ for (;;); }");
+            rig.file(STUCK, &stuck);
+        }
+        let mut walks = 0;
         let mut owner = pair.server.client().await;
         for title in ["Backups", "The old disk", "Certificates"] {
             make_session(&mut owner, &pair.server, title).await;
@@ -131,6 +159,12 @@ pub fn wander() {
             let folder = &pair.laptop.place.folder;
             if !pair.server.has_host() {
                 start_server(&pair.server);
+            }
+            walks += 1;
+            for rig in [&pair.server, &pair.laptop] {
+                if rig.has_host() {
+                    install_all(rig, walks).await;
+                }
             }
             let calm = folder.join("calm");
             for file in ["calm", SHOWN, EXPECTED, "agreed"] {
@@ -208,6 +242,33 @@ pub fn wander() {
             disk.allow();
         }
     });
+}
+
+/// The user adds the newest version of all extensions. The person may have removed or broken them.
+async fn install_all(rig: &Rig, walk: usize) {
+    let client = rig.client().await;
+    for (file, source) in ADDED {
+        let mut wanted = PublishExtension {
+            id: Uuid::now_v7(),
+            channel: EXTENSIONS.into(),
+            source: format!("{source}\n// Walk {walk}\n"),
+            file: Some((*file).into()),
+            change: String::new(),
+            replaces: None,
+            approved: None,
+        };
+        loop {
+            let result = client.client.request(PUBLISH_EXTENSION, &wanted).await;
+            match result.unwrap() {
+                PublishResult::Published { .. } => break,
+                PublishResult::Conflict { newest, .. } => {
+                    wanted.id = Uuid::now_v7();
+                    wanted.replaces = Some(newest);
+                }
+                problem => panic!("{file}: {problem:?}"),
+            }
+        }
+    }
 }
 
 /// Where the app saves everything. At times, that doesn't work.
@@ -331,6 +392,14 @@ fn describe_chat(chat: &ChatState) -> String {
     format!("{turns:?} running {running:?} waiting {waiting:?}")
 }
 
+fn describe_extensions(place: &str, all: &[Listed]) -> String {
+    let all = all.iter().map(|it| {
+        let (name, status) = (&it.manifest.name, it.status);
+        format!("{name} {} of {} {status:?}", it.version, it.newest)
+    });
+    format!("extensions {place} {:?}", all.collect::<Vec<_>>())
+}
+
 /// Asks the hosts themselves, and says whether the window shows the same.
 async fn compare(pair: &Pair) {
     let folder = &pair.laptop.place.folder;
@@ -345,6 +414,15 @@ async fn compare(pair: &Pair) {
     let mut expected = list("here", &pair.laptop).await;
     if shown.starts_with(BOTH) {
         expected.extend(list("there", &pair.server).await);
+    }
+    for (place, rig) in [("here", &pair.laptop), ("there", &pair.server)] {
+        // The window only asks for them once a session is on the screen.
+        if shown.contains(&format!("\nextensions {place} ")) {
+            let mut client = rig.client().await;
+            client.client.subscribe(EXTENSIONS, None).await.unwrap();
+            let all = client.until("its extensions", |it| it.mirror.extensions.clone());
+            expected.push(describe_extensions(place, &all.await.extensions));
+        }
     }
     expected.sort();
     expected.insert(0, if shown.starts_with(BOTH) { BOTH } else { ALONE }.into());
@@ -448,14 +526,25 @@ const WORDS: &[&str] = &[
     "K7QF-3M9T-XW2B-8HNC",
     "| a | b |\n|---|---|\n| 1 | 2 |\n",
     "\u{202e}back",
+    "/kitchen.",
 ];
 
-/// What the agent does with a prompt. `most` limits how long it is.
-fn steps(dice: &mut Dice, most: usize) -> Vec<Step> {
-    let long =
-        "A line with `code`, **bold** words and https://example.com in it.\n\n- One\n- Two\n\n\
-                ```rust\nfn main() {}\n```\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\n"
-            .repeat(1 + dice.roll(most));
+const ORDERS: &[&str] = &[
+    "/kitchen.brew 2",
+    "/kitchen.brew",
+    "/kitchen.burn",
+    "/kitchen.explain",
+    "/kitchen.spill",
+];
+
+/// What the agent does with a prompt. `most` limits how long it is. If somebody has to type it, there's
+/// nothing in it for extensions, because each letter takes a while.
+fn steps(dice: &mut Dice, most: usize, is_typed: bool) -> Vec<Step> {
+    let text = "A line with `code`, **bold** words and https://example.com in it.\n\n- One\n- Two\n\n\
+                ```rust\nfn main() {}\n```\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\n";
+    let drawn = "```csv\nday,credits\nFri,4\nSat,18\n```\n\n";
+    let long = [text, if is_typed { "" } else { drawn }].concat();
+    let long = long.repeat(1 + dice.roll(most));
     let run = |dice: &mut Dice, ask: bool| {
         let id = Uuid::now_v7().to_string();
         let ms = dice.roll(3_000);
@@ -465,9 +554,13 @@ fn steps(dice: &mut Dice, most: usize) -> Vec<Step> {
             json!({ "id": id, "ms": ms, "lines": lines, "ask": ask }),
         )
     };
+    let ext = |tool: &str, arguments: Value| {
+        let arguments = arguments.to_string();
+        call("ext", json!({ "tool": tool, "arguments": arguments }))
+    };
     let mut steps = Vec::new();
     for _ in 0..dice.roll(most.min(5)) {
-        steps.push(match dice.roll(8) {
+        steps.push(match dice.roll(if is_typed { 8 } else { 11 }) {
             0 | 1 => run(dice, true),
             2 | 3 => run(dice, false),
             4 => Step {
@@ -482,7 +575,9 @@ fn steps(dice: &mut Dice, most: usize) -> Vec<Step> {
                 "write",
                 json!({ "path": "note.txt", "text": "Something\n" }),
             ),
-            _ => call("read", json!({ "path": "note.txt" })),
+            7 => call("read", json!({ "path": "note.txt" })),
+            8 => ext("kedge.publish", json!({ "path": STUCK })),
+            _ => ext("charts.costs", json!({ "days": 1 + dice.roll(8) })),
         });
     }
     steps.push(match dice.roll(8) {
@@ -548,7 +643,7 @@ impl Driver {
 
     /// Does one thing, and says which one it was.
     fn do_something(&mut self, dice: &mut Dice) -> String {
-        match dice.roll(25) {
+        match dice.roll(33) {
             0..6 => {
                 let with_keys = COMMANDS.iter().filter(|command| !command.keys.is_empty());
                 let commands: Vec<_> = with_keys.filter(|it| it.name != "Quit").collect();
@@ -574,7 +669,7 @@ impl Driver {
             15 => {
                 self.press("f6");
                 // Each letter is a key of its own, and that takes a while.
-                self.write(&prompt("A task", &steps(dice, 2)));
+                self.write(&prompt("A task", &steps(dice, 2, true)));
                 let keys = *dice.pick(&["enter", "enter", "alt-enter"]);
                 self.press(keys);
                 format!("a task and {keys}")
@@ -604,8 +699,38 @@ impl Driver {
                 });
                 format!("scrolls by {lines} at {position:?}")
             }
+            24..27 => {
+                let order = *dice.pick(ORDERS);
+                self.press("f6");
+                self.write(order);
+                self.press("enter");
+                order.to_owned()
+            }
+            27 => {
+                let keys = *dice.pick(&["ctrl-shift-b", "ctrl-shift-y", "f9"]);
+                self.press(keys);
+                keys.to_owned()
+            }
+            28 => {
+                let (extension, panel) = *dice.pick(PANELS);
+                let name = PanelName {
+                    extension: extension.into(),
+                    panel: panel.into(),
+                };
+                let area = self.frame_now(|frame, _| frame.area().clone());
+                self.window(|_, cx| area.update(cx, |area, cx| area.open(name, cx)));
+                format!("opens the panel {panel} of {extension}")
+            }
+            29..32 => {
+                let mut place = self.somewhere(dice);
+                // That's where they are.
+                let width = self.window(|window, _| window.viewport_size().width);
+                place.x = width - place.x * 0.3;
+                self.click_at(place, MouseButton::Left, 1);
+                format!("a click at {place:?}")
+            }
             23 => {
-                self.send_from_elsewhere(&prompt("From elsewhere", &steps(dice, 60)));
+                self.send_from_elsewhere(&prompt("From elsewhere", &steps(dice, 60, false)));
                 "somebody else sends a prompt".into()
             }
             _ => {
@@ -706,6 +831,15 @@ pub async fn walk(app: &mut Driver) {
     }
     app.picture("after");
     app.agree().await;
+    app.until_it("answer to everything in the panel", |frame, cx| {
+        let panel = frame.area().read(cx).panel(cx);
+        panel.is_none_or(|panel| {
+            let panel = panel.read(cx);
+            let shown = panel.shown();
+            !panel.is_waiting() && (shown.sheet.is_some() || shown.problem.is_some())
+        })
+    })
+    .await;
     app.until_it("end of the notifications", |frame, _| {
         frame.alerts().is_empty()
     })
@@ -747,6 +881,14 @@ fn shown(frame: &Frame, cx: &App) -> String {
     let mut lines: Vec<String> = hosts
         .flat_map(|host| describe_list(place(host), &host.sessions))
         .collect();
+    let hosts = frame.hosts().read(cx).iter();
+    lines.extend(hosts.filter_map(|host| {
+        let mut known = frame.known_extensions().iter();
+        let (_, known) = known.find(|(id, _)| *id == host.id)?;
+        let known = known.read(cx);
+        let is_there = known.has_arrived();
+        is_there.then(|| describe_extensions(place(host), known.all()))
+    }));
     lines.sort();
     let is_alone = frame.hosts().read(cx).iter().count() == 1;
     lines.insert(0, if is_alone { ALONE } else { BOTH }.into());

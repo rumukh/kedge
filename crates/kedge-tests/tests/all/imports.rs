@@ -69,7 +69,7 @@ pub fn write_a_lot(log: &mut Log) {
     }
 }
 
-fn talk_of(log: &Log) -> Talk {
+pub fn talk_of(log: &Log) -> Talk {
     Talk::named(&log.id.to_string())
 }
 

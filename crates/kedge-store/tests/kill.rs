@@ -230,6 +230,7 @@ fn prompt_input(id: &str) -> Input {
         delivery: Delivery::Queue,
         model: None,
         extra: Value::Null,
+        by: None,
     })
 }
 

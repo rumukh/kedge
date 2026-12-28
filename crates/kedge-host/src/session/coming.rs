@@ -27,6 +27,7 @@ use kedge_core::{
 };
 use kedge_import::{ImportError, Progress, Recent, Source};
 use kedge_link::extension::{self, ImportExtra, SessionExtra};
+use tokio::sync::OwnedSemaphorePermit;
 use tokio_util::sync::CancellationToken;
 
 use super::{
@@ -179,7 +180,12 @@ impl Coming {
 
     /// The client of this connection doesn't want to see this channel any more. That doesn't wait
     /// for anything else, because it may come back at any time.
-    pub fn unsubscribe(&mut self, connection: ConnectionId, part: Part) {
+    pub fn unsubscribe(
+        &mut self,
+        connection: ConnectionId,
+        part: Part,
+        permit: Option<OwnedSemaphorePermit>,
+    ) {
         let is_its_wish = |job: &Job| match job {
             Job::Subscribe {
                 connection: other,
@@ -190,7 +196,11 @@ impl Coming {
         };
         if self.waiting.iter().any(is_its_wish) {
             // It hasn't got yet what it doesn't want any more.
-            return self.keep(Job::Unsubscribe { connection, part });
+            return self.keep(Job::Unsubscribe {
+                connection,
+                part,
+                _permit: permit,
+            });
         }
         self.host.hub.detach(connection, &self.channel(part));
     }
@@ -266,7 +276,11 @@ impl Coming {
         for job in std::mem::take(&mut self.waiting) {
             match job {
                 Job::Subscribe { .. } => self.take(job),
-                Job::Unsubscribe { connection, part } => self.unsubscribe(connection, part),
+                Job::Unsubscribe {
+                    connection,
+                    part,
+                    _permit: permit,
+                } => self.unsubscribe(connection, part, permit),
                 job => self.waiting.push_back(job),
             }
         }
@@ -285,7 +299,9 @@ impl Coming {
         };
         for job in std::mem::take(&mut self.waiting) {
             match job {
-                Job::Unsubscribe { connection, part } => {
+                Job::Unsubscribe {
+                    connection, part, ..
+                } => {
                     self.host.hub.detach(connection, &self.channel(part));
                 }
                 job => job.refuse(&self.host.hub, &fault),
@@ -486,8 +502,12 @@ impl View {
 
 impl Job {
     /// For those who wait for something that doesn't come.
-    fn refuse(self, hub: &Hub, fault: &Fault) {
+    pub(super) fn refuse(self, hub: &Hub, fault: &Fault) {
         match self {
+            Self::By(_, job) => job.refuse(hub, fault),
+            Self::Create { reply, .. } | Self::Delete { reply, .. } => {
+                reply.send(Err::<(), _>(fault.clone()));
+            }
             Self::Subscribe { to, .. } => to.refuse(fault.clone()),
             Self::Act { answer, .. } => answer.send(hub, Err(fault.clone())),
             Self::UseModel(_, reply) | Self::MoveTo(_, reply) => {

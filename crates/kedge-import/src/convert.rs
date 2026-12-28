@@ -534,6 +534,7 @@ fn no_result(call: &Call, at: Timestamp, end: CallEnd, text: &str) -> Entry {
             parts: vec![Part::Text(text.into())],
             details: Value::Null,
             state: None,
+            by: None,
             left_out: LeftOut::default(),
         }),
     }
@@ -752,6 +753,7 @@ impl<O: Output> Speaker<'_, O> {
                 delivery,
                 model: None,
                 extra: extra.clone(),
+                by: None,
             }),
         )?;
         self.add(
@@ -835,7 +837,7 @@ impl<O: Output> Speaker<'_, O> {
                 turn.end = None;
                 let (turn, at) = (turn.id, turn.changed);
                 self.add(at, Record::TurnEnded { turn, end })?;
-                self.add(self.at, Record::TurnResumed { turn })
+                self.add(self.at, Record::TurnResumed { turn, by: None })
             }
             Some(_) => self.start_turn(note(text), Delivery::Queue, Value::Null),
         }
@@ -1079,6 +1081,7 @@ impl<O: Output> Speaker<'_, O> {
                 parts,
                 details,
                 state: None,
+                by: None,
                 left_out: LeftOut::default(),
             }),
         )

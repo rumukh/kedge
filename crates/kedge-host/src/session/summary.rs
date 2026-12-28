@@ -276,6 +276,7 @@ pub fn found(found: &Found, problem: Option<String>) -> SessionSummary {
         created: found.created,
         changed: found.changed,
         status: Status::Idle,
+        grants: Vec::new(),
         extra: BTreeMap::new(),
     };
     let marks = Marks {
