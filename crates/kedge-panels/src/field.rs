@@ -127,6 +127,16 @@ impl Field {
         self.given = old.given;
     }
 
+    /// Goes on with what the user has written in an earlier window.
+    pub fn go_on_with(&self, text: String, window: &mut Window, cx: &mut App) {
+        let text = self.fitting(text);
+        let end = text.len();
+        with!(&self.editor, |state| state.update(cx, |state, cx| {
+            state.set_value(text, window, cx);
+            state.set_selected_range(end..end, cx);
+        }));
+    }
+
     pub fn has_lines(&self) -> bool {
         matches!(self.editor, Editor::Lines(_))
     }

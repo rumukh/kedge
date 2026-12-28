@@ -20,7 +20,7 @@ use ahp_types::{
 use bytes::Bytes;
 use kedge_core::{blob::BlobId, id::PromptId};
 use kedge_editor::{Draft, Image};
-use kedge_panels::area::Tabs;
+use kedge_panels::area::{Tabs, Written};
 use kedge_transcript::document::Position;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tokio::sync::{oneshot, watch};
@@ -107,6 +107,9 @@ pub struct Panels {
     pub is_open: bool,
     pub width: f32,
     pub tabs: Tabs,
+    /// What the user has written into them, and that's nowhere else.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub texts: Vec<Written>,
 }
 
 impl Default for Panels {
@@ -115,6 +118,7 @@ impl Default for Panels {
             is_open: false,
             width: 380.0,
             tabs: Tabs::default(),
+            texts: Vec::new(),
         }
     }
 }

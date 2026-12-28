@@ -26,7 +26,7 @@ use crate::{
     driver::{Driver, Part as Process, play as play_with},
     pair::{self, Pair, Weather},
     rig::Rig,
-    tests::{draft, project, real_host, start, tell_the_rig},
+    tests::{data, draft, project, real_host, start, tell_the_rig},
 };
 
 const TODO: &str = include_str!("../../../kedge-extensions/api/examples/todo.ts");
@@ -68,6 +68,7 @@ pub fn a_panel_can_have_all_kinds_of_parts() {
     rig.file("gallery.ts", GALLERY);
     rig.start_host();
     Process::start(&rig, "extensions/gallery").finish();
+    Process::start(&rig, "extensions/gallery after a restart").finish();
 }
 
 /// What tools have for the user, and blocks of code in a reply.
@@ -206,6 +207,7 @@ pub fn play(part: &str) {
         "extensions/panel" => play_with(panel),
         "extensions/there" => play_with(there),
         "extensions/gallery" => play_with(gallery),
+        "extensions/gallery after a restart" => play_with(gallery_again),
         _ => panic!("nobody knows the part {part}"),
     }
 }
@@ -1026,6 +1028,31 @@ async fn gallery(app: &mut Driver) {
     app.picture("9-end");
     show(app, "drawings").await;
     app.picture("10-drawings");
+
+    // Nobody else has this one yet.
+    show(app, "controls").await;
+    app.click_label("Notes");
+    app.press("ctrl-a");
+    app.type_in("Not sent yet");
+    app.wait(Duration::from_secs(1)).await;
+}
+
+async fn gallery_again(app: &mut Driver) {
+    app.until_it("panel", |frame, cx| says(frame, cx, "notes 11,"))
+        .await;
+    app.until_field("Notes", "Not sent yet").await;
+    app.picture("11-again");
+    let is_saved = || {
+        let saved = std::fs::read_to_string(data().join("desktop/window.json"));
+        saved.unwrap().contains("Not sent yet")
+    };
+    assert!(is_saved());
+    app.click_label("Notes");
+    app.press("ctrl-enter");
+    app.until_it("notes", |frame, cx| says(frame, cx, "notes 12,"))
+        .await;
+    app.wait(Duration::from_secs(1)).await;
+    assert!(!is_saved(), "the extension has it now");
 }
 
 /// The numbers of the visible rows.

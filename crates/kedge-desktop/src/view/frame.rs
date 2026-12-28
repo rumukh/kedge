@@ -659,8 +659,9 @@ impl Frame {
     pub fn restore(&mut self, loaded: Loaded, window: &mut Window, cx: &mut Context<Self>) {
         self.state = loaded.state;
         self.begin_probation(loaded.crashes, cx);
-        let tabs = self.state.panels.tabs.clone();
-        self.area().update(cx, |area, cx| area.restore(tabs, cx));
+        let store::Panels { tabs, texts, .. } = self.state.panels.clone();
+        self.area()
+            .update(cx, |area, cx| area.restore(tabs, texts, window, cx));
         let list = self.state.list.clone();
         self.list.update(cx, |it, _| {
             it.wish.by = list.by;
@@ -720,7 +721,8 @@ impl Frame {
         closed.sort();
         self.state.list.by = wish.by;
         self.state.list.closed = closed;
-        self.state.panels.tabs = self.area().read(cx).tabs().clone();
+        let area = self.area().read(cx);
+        (self.state.panels.tabs, self.state.panels.texts) = (area.tabs().clone(), area.texts(cx));
         let pane = self.pane().map(|pane| pane.read(cx));
         let pane = pane.filter(|pane| !pane.is_new() || !pane.is_blank(cx));
         self.state.shown_is_new = pane.is_some_and(Pane::is_new);
