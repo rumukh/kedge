@@ -115,6 +115,13 @@ pub async fn server() -> (Rig, Line) {
     (server, line)
 }
 
+/// The same, with a supervisor.
+pub async fn supervised_server() -> (Rig, Line) {
+    let server = Rig::supervised();
+    let line = only_way_to(&server, json!({})).await;
+    (server, line)
+}
+
 /// Counts for hosts that start after this, together with these other settings.
 pub async fn only_way_to(server: &Rig, settings: Value) -> Line {
     let port = free_port();

@@ -253,6 +253,14 @@ impl Rig {
         hosts.kill_all(&self.place.folder, &program)
     }
 
+    /// Kills the supervisor. Returns whether there was one.
+    pub fn kill_supervisor(&self) -> bool {
+        let process = self.state().process;
+        let process = process.filter(platform::lives);
+        process.iter().for_each(platform::kill);
+        process.is_some()
+    }
+
     /// Whether a host or a supervisor is there.
     pub fn is_running(&self) -> bool {
         self.place.has_service() || !self.place.wait_until_unused(Duration::ZERO).unwrap()

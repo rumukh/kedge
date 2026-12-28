@@ -1,26 +1,42 @@
 //! Kedge changes to other versions of itself while agents work. Hosts, supervisors and `kedge` are
 //! real programs, and a version can have a flaw that shows sooner or later.
 
-use std::time::Duration;
+use std::{
+    collections::BTreeMap,
+    fs,
+    path::PathBuf,
+    process::{Command, Output},
+    time::{Duration, Instant},
+};
 
 use ahp_types::state::Turn;
 use kedge_link::{
+    AGENT_MARK, SESSION_MARK,
     extension::{HOST, HostState, NoteExtra},
     versions::{
-        CHANGE_VERSION, ChangeEnd, ChangeVersion, DECIDE_CHANGE, DecideChange, Decision, Waiting,
+        CHANGE_VERSION, ChangeEnd, ChangeVersion, DECIDE_CHANGE, DecideChange, Decision,
+        RunningVersion, Waiting,
     },
 };
+use kedge_supervisor::version::program;
 use kedge_tests::{
     Flavour, PATIENCE,
     script::{Step, call, prompt, say},
 };
 use serde_json::{Value, json};
+use tokio::time::timeout;
 use uuid::Uuid;
 
 use crate::{
     extensions::notes,
-    rig::{Follower, Rig, Talk, eventually, is_complete, text},
+    rig::{
+        CLI, Follower, HOST as HOST_PROGRAM, PROBE, Rig, SUPERVISOR, Talk, eventually, is_complete,
+        text,
+    },
 };
+
+/// With kills all the time.
+const LONGEST_CHANGE: Duration = Duration::from_secs(180);
 
 /// Starts Kedge the way a user of the command line does. The client that's returned never starts
 /// anything.
@@ -48,17 +64,35 @@ impl Follower {
 
     /// Asks like `kedge handover` does in a command of an agent. Returns the ID of the change.
     pub async fn want(&self, version: &str, talk: Option<&Talk>) -> Uuid {
-        let id = Uuid::now_v7();
         let params = ChangeVersion {
             channel: HOST.into(),
-            id,
+            id: Uuid::now_v7(),
             version: version.into(),
             session: talk.map(|talk| talk.session.clone()),
             at_once: false,
         };
-        let asked = self.client.request::<Value>(CHANGE_VERSION, params).await;
-        asked.unwrap();
-        id
+        // If the host is gone before it answers, asking again does no harm.
+        eventually("the host knows the wish", || async {
+            let asked = self.client.request::<Value>(CHANGE_VERSION, &params).await;
+            asked.ok()
+        })
+        .await;
+        params.id
+    }
+
+    /// Waits until a change has ended, or until nobody wants to know that any more.
+    pub async fn end_or(&mut self, id: Uuid, is_over: impl Fn() -> bool) -> Option<ChangeEnd> {
+        let start = Instant::now();
+        while !is_over() {
+            let host = self.mirror.host.as_ref();
+            let last = host.and_then(|host| host.last_change.clone());
+            if let Some(last) = last.filter(|last| last.id == id) {
+                return Some(last);
+            }
+            assert!(start.elapsed() < LONGEST_CHANGE, "a change never ends");
+            let _ = timeout(Duration::from_millis(100), self.next()).await;
+        }
+        None
     }
 
     async fn decide(&self, id: Uuid, decision: Decision) {
@@ -69,6 +103,16 @@ impl Follower {
         };
         let done = self.client.request::<Value>(DECIDE_CHANGE, params).await;
         done.unwrap();
+    }
+
+    /// Waits until a version runs that has this about it.
+    async fn runs(&mut self, about: &str) -> RunningVersion {
+        let what = format!("the version with \"{about}\"");
+        self.until(&what, |it| {
+            let running = it.mirror.host.as_ref()?.running.clone()?;
+            (running.about.as_deref() == Some(about)).then_some(running)
+        })
+        .await
     }
 
     /// Waits until this version has passed its probation.
@@ -383,4 +427,150 @@ async fn a_stopped_host_stays_that_way() {
     assert!(!rig.is_running());
     // Until somebody needs it.
     start(&rig).await;
+}
+
+/// Code that's built like Kedge's, but in a moment: all programs are there already.
+struct Code {
+    folder: PathBuf,
+    files: String,
+}
+
+impl Code {
+    fn new(rig: &Rig) -> Self {
+        let folder = rig.project().join("kedge");
+        fs::create_dir_all(folder.join("src")).unwrap();
+        let manifest = r#"
+            [package]
+            name = "kedge-cli"
+            version = "9.8.7"
+            edition = "2024"
+            [workspace]
+            [workspace.metadata.kedge]
+            build = ["run", "--quiet", "--"]
+        "#;
+        fs::write(folder.join("Cargo.toml"), manifest).unwrap();
+        let program = r#"fn main() { println!("{}", std::env::var("TEST_FILES").unwrap()); }"#;
+        fs::write(folder.join("src/main.rs"), program).unwrap();
+        fs::write(folder.join(".gitignore"), "target\nCargo.lock\n").unwrap();
+        let programs = [
+            (program::CLI, CLI),
+            (program::HOST, HOST_PROGRAM),
+            (program::SUPERVISOR, SUPERVISOR),
+            ("kedge-test-probe", PROBE),
+        ];
+        let files = programs.map(|(name, path)| (program::file_name(name), path));
+        let mut files: BTreeMap<String, String> =
+            files.map(|(name, path)| (name, path.to_owned())).into();
+        // So that each version is a new one.
+        let news = folder.join("news.txt");
+        files.insert("news.txt".into(), news.to_str().unwrap().into());
+        let code = Self {
+            folder,
+            files: json!({ "files": files }).to_string(),
+        };
+        code.git(&["init", "--initial-branch=main"]);
+        code
+    }
+
+    fn git(&self, arguments: &[&str]) -> String {
+        let mut git = Command::new("git");
+        git.args(["-c", "user.name=Test", "-c", "user.email=test@example.com"]);
+        git.args(["-c", "commit.gpgsign=false"]).args(arguments);
+        let output = git.current_dir(&self.folder).output().unwrap();
+        assert!(output.status.success(), "{arguments:?}: {output:?}");
+        String::from_utf8_lossy(&output.stdout).trim().to_owned()
+    }
+
+    fn commit(&self, news: &str) -> String {
+        fs::write(self.folder.join("news.txt"), news).unwrap();
+        self.git(&["add", "."]);
+        self.git(&["commit", "--message", news]);
+        self.git(&["rev-parse", "HEAD"])
+    }
+
+    /// `kedge handover` in the folder of the code.
+    fn handover(&self, rig: &Rig, arguments: &[&str]) -> Command {
+        let mut kedge = rig.kedge(&[&["handover"], arguments].concat());
+        kedge.current_dir(self.folder.join("src"));
+        kedge.env("TEST_FILES", &self.files);
+        kedge.env("CARGO_TARGET_DIR", self.folder.join("target"));
+        kedge
+    }
+}
+
+fn words(output: &Output) -> String {
+    let all = [&*output.stdout, &*output.stderr].concat();
+    String::from_utf8_lossy(&all).into_owned()
+}
+
+/// The whole way from the code to the next version, as an agent goes it.
+#[tokio::test(flavor = "multi_thread")]
+async fn kedge_handover_builds_the_next_version() {
+    let rig = Rig::supervised();
+    let mut client = start(&rig).await;
+    let talk = client.new_session(&rig).await;
+    let code = Code::new(&rig);
+    let first = code.commit("A clock");
+
+    rig.hold("build");
+    let steps = [run("build"), run("look"), say("Done.")];
+    let text = prompt("Improve Kedge", &steps);
+    client.prompt(&talk, "improve", &text).await.unwrap();
+    rig.command("build").await;
+    let session = talk.session.strip_prefix("ahp-session:/").unwrap();
+    let mut handover = code.handover(&rig, &[]);
+    handover.env(AGENT_MARK, "1").env(SESSION_MARK, session);
+    let output = handover.output().unwrap();
+    assert!(output.status.success(), "{}", words(&output));
+    assert!(words(&output).contains("just end this step"));
+    assert_eq!(client.version(), "first", "it doesn't wait for the change");
+    rig.release("build");
+    let turn = client.end_of(&talk, "improve").await;
+    assert!(is_complete(&turn), "{turn:?}");
+    assert_eq!(heard(&turn).len(), 1);
+    let running = client.runs("A clock").await;
+    assert_eq!(running.commit.as_deref(), Some(&*first));
+    assert_eq!(running.branch.as_deref(), Some("main"));
+    assert!(!running.has_changes);
+    client.settles(&running.name).await;
+
+    // An agent can't decide for others.
+    let mut now = code.handover(&rig, &["--now"]);
+    let refused = now.env(AGENT_MARK, "1").output().unwrap();
+    assert!(!refused.status.success());
+
+    // People see how it goes. Without a commit, they have to say what's new.
+    fs::write(code.folder.join("news.txt"), "A better clock").unwrap();
+    let output = code
+        .handover(&rig, &["--note", "A better clock"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", words(&output));
+    assert!(words(&output).contains("Kedge is the new version now"));
+    let running = client.runs("A better clock").await;
+    assert!(running.has_changes);
+
+    // The same code again is the same version.
+    let output = code.handover(&rig, &[]).output().unwrap();
+    assert!(words(&output).contains("nothing has changed"), "{output:?}");
+
+    // Code from before the clock would take it away again.
+    client.settles(&running.name).await;
+    code.git(&["stash"]);
+    code.git(&["checkout", "--orphan", "other"]);
+    code.commit("A calendar");
+    let output = code.handover(&rig, &[]).output().unwrap();
+    assert!(!output.status.success());
+    assert!(words(&output).contains("Merge it first"), "{output:?}");
+    let output = code.handover(&rig, &["--anyway"]).output().unwrap();
+    assert!(output.status.success(), "{}", words(&output));
+
+    // If it can't be built, nothing happens.
+    fs::write(code.folder.join("src/main.rs"), "fn main() { oops }").unwrap();
+    let output = code.handover(&rig, &["--anyway"]).output().unwrap();
+    assert!(!output.status.success());
+    assert!(words(&output).contains("can't be built"), "{output:?}");
+    let turn = client.ask(&talk, "Still there?").await;
+    assert!(is_complete(&turn));
+    client.runs("A calendar").await;
 }
