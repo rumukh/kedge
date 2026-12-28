@@ -21,8 +21,8 @@ const NAMED: [&str; 14] = [
 /// The window needs these itself, or Windows does. A test of `kedge-desktop` finds out if this isn't
 /// right any more.
 const TAKEN: &str = "\
-    ctrl-a ctrl-shift-a ctrl-b ctrl-c alt-c ctrl-e ctrl-shift-e ctrl-f ctrl-h ctrl-i \
-    ctrl-shift-i ctrl-k ctrl-shift-l ctrl-m ctrl-n alt-n ctrl-o ctrl-shift-p ctrl-q \
+    ctrl-a ctrl-shift-a ctrl-b ctrl-c alt-c ctrl-shift-d ctrl-e ctrl-shift-e ctrl-f ctrl-h ctrl-i \
+    ctrl-shift-i ctrl-k ctrl-shift-l ctrl-m ctrl-n ctrl-shift-n alt-n ctrl-o ctrl-shift-p ctrl-q \
     ctrl-shift-u ctrl-v ctrl-shift-v ctrl-x ctrl-shift-x ctrl-y alt-y ctrl-z ctrl-shift-z \
     ctrl-0 ctrl-= ctrl-[ ctrl-] ctrl-, ctrl-. ctrl-enter alt-enter alt-escape \
     alt-shift-escape alt-space alt-shift-space ctrl-tab alt-tab alt-shift-tab ctrl-backspace \
