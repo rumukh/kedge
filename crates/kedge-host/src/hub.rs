@@ -24,12 +24,19 @@ use ahp_types::{
     common::Uri,
 };
 use kedge_contain::be_silent_if_ending;
+use kedge_link::devices::Rights;
 use serde::Serialize;
-use serde_json::value::RawValue;
-use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use serde_json::value::{RawValue, to_raw_value};
+use tokio::sync::{
+    OwnedSemaphorePermit,
+    mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel},
+};
 use tokio_util::sync::CancellationToken;
 
-use crate::rpc::{self, Fault, Frame, RequestId};
+use crate::{
+    once::{Key, Once, Outcome},
+    rpc::{self, Fault, Frame, RequestId},
+};
 
 /// The log is for clients that reconnect. Those that come later get whole states instead.
 const LONGEST_LOG: usize = 10_000;
@@ -38,6 +45,9 @@ const LARGEST_LOG: usize = 16 * 1024 * 1024;
 /// After this long without subscribers, nobody comes back for the actions of a channel.
 const FORGET_CHANNEL: Duration = Duration::from_secs(600);
 
+/// How often to look for those. It takes longer the more there are, and everybody waits for it.
+const FORGET_EVERY: Duration = Duration::from_secs(60);
+
 /// If a client asks again after this many crashes in a row, it won't get better.
 const MOST_CRASHES: u32 = 5;
 const FORGET_CRASHES: Duration = Duration::from_secs(600);
@@ -45,8 +55,10 @@ const FORGET_CRASHES: Duration = Duration::from_secs(600);
 /// Every use of the command line is another client.
 const MOST_CLIENTS: usize = 1000;
 
-/// A client that lets this many bytes pile up is stuck.
+/// A client that lets this many bytes pile up is stuck. With another device, that's for all of its
+/// connections together, because it may be in the wrong hands.
 const LARGEST_QUEUE: usize = 512 * 1024 * 1024;
+const LARGEST_QUEUE_OF_DEVICE: usize = 256 * 1024 * 1024;
 
 pub type ConnectionId = u64;
 
@@ -66,6 +78,8 @@ struct Inner {
     /// Actions up to this one aren't in the log any more.
     forgotten: u64,
     channels: HashMap<Uri, Channel>,
+    /// When to look for old ones.
+    next_cleanup: Instant,
     /// Channels that existed once, but don't any more.
     closed: HashSet<Uri>,
     connections: HashMap<ConnectionId, Connection>,
@@ -77,6 +91,8 @@ struct Logged {
     number: u64,
     channel: Uri,
     frame: Frame,
+    /// What those get who only watch, if that's something else.
+    for_viewers: Option<Frame>,
     /// The client that this was for, if not for everyone.
     only_for: Option<Arc<str>>,
 }
@@ -104,6 +120,7 @@ pub type OldestTurn = Option<String>;
 
 struct Connection {
     client: Arc<str>,
+    rights: Rights,
     outbox: Outbox,
     channels: HashSet<Uri>,
     /// Starts with a place, or is empty. Then everything goes out at once.
@@ -141,25 +158,58 @@ impl Drop for Place {
 #[derive(Clone)]
 pub struct Outbox {
     queue: UnboundedSender<Frame>,
-    size: Arc<AtomicUsize>,
+    waiting: Arc<Waiting>,
     /// Ends the connection.
     pub end: CancellationToken,
 }
 
 pub struct Outgoing {
     queue: UnboundedReceiver<Frame>,
-    size: Arc<AtomicUsize>,
+    waiting: Arc<Waiting>,
 }
 
-pub fn outbox(end: CancellationToken) -> (Outbox, Outgoing) {
+/// How many bytes a client hasn't taken yet.
+struct Waiting {
+    size: AtomicUsize,
+    /// The same for all connections of its device, if it's another one.
+    of_device: Option<Arc<AtomicUsize>>,
+}
+
+impl Waiting {
+    /// Returns false if that's too much.
+    fn add(&self, count: usize) -> bool {
+        let add = |size: &AtomicUsize| size.fetch_add(count, Ordering::Relaxed);
+        let size = add(&self.size);
+        let of_device = self.of_device.as_deref().map_or(0, add);
+        size <= LARGEST_QUEUE && of_device <= LARGEST_QUEUE_OF_DEVICE
+    }
+
+    fn remove(&self, count: usize) {
+        for size in [&self.size].into_iter().chain(self.of_device.as_deref()) {
+            size.fetch_sub(count, Ordering::Relaxed);
+        }
+    }
+}
+
+impl Drop for Waiting {
+    /// Nobody takes the rest any more.
+    fn drop(&mut self) {
+        self.remove(self.size.load(Ordering::Relaxed));
+    }
+}
+
+pub fn outbox(end: CancellationToken, of_device: Option<Arc<AtomicUsize>>) -> (Outbox, Outgoing) {
     let (sender, queue) = unbounded_channel();
-    let size = Arc::new(AtomicUsize::new(0));
+    let waiting = Arc::new(Waiting {
+        size: AtomicUsize::new(0),
+        of_device,
+    });
     let outbox = Outbox {
         queue: sender,
-        size: size.clone(),
+        waiting: waiting.clone(),
         end,
     };
-    (outbox, Outgoing { queue, size })
+    (outbox, Outgoing { queue, waiting })
 }
 
 impl Outbox {
@@ -170,8 +220,7 @@ impl Outbox {
 
     /// For everything that will be sent, also if it still has to wait.
     fn count(&self, frame: &Frame) {
-        let size = self.size.fetch_add(frame.len(), Ordering::Relaxed);
-        if size > LARGEST_QUEUE && !self.end.is_cancelled() {
+        if !self.waiting.add(frame.len()) && !self.end.is_cancelled() {
             tracing::warn!("dropped a client, because too much was waiting for it");
             self.end.cancel();
         }
@@ -185,14 +234,15 @@ impl Outbox {
 impl Outgoing {
     pub async fn next(&mut self) -> Option<Frame> {
         let frame = self.queue.recv().await?;
-        self.size.fetch_sub(frame.len(), Ordering::Relaxed);
+        self.waiting.remove(frame.len());
         Some(frame)
     }
 
     /// What's already there.
+    #[cfg(test)]
     pub fn try_next(&mut self) -> Option<Frame> {
         let frame = self.queue.try_recv().ok()?;
-        self.size.fetch_sub(frame.len(), Ordering::Relaxed);
+        self.waiting.remove(frame.len());
         Some(frame)
     }
 
@@ -220,6 +270,7 @@ impl Hub {
                 log_size: 0,
                 forgotten: first,
                 channels: HashMap::new(),
+                next_cleanup: Instant::now() + FORGET_EVERY,
                 closed: HashSet::new(),
                 connections: HashMap::new(),
                 crashes: HashMap::new(),
@@ -241,10 +292,11 @@ impl Hub {
         self.lock().last
     }
 
-    pub fn connect(&self, outbox: Outbox) -> ConnectionId {
+    pub fn connect(&self, outbox: Outbox, rights: Rights) -> ConnectionId {
         let id = self.new_id();
         let connection = Connection {
             client: "".into(),
+            rights,
             outbox,
             channels: HashSet::new(),
             queue: VecDeque::new(),
@@ -387,6 +439,24 @@ impl Hub {
         }
     }
 
+    /// The channel that this client wants doesn't exist. So nobody comes back for it, and it leaves
+    /// nothing behind.
+    pub fn withdraw(&self, id: ConnectionId, channel: &str) {
+        self.detach(id, channel);
+        let mut inner = self.lock();
+        let channels = inner.channels.get(channel);
+        if channels.is_some_and(|channel| channel.subscribers.is_empty()) {
+            inner.forget(channel);
+        }
+    }
+
+    /// How many channels a connection follows.
+    pub fn count_channels(&self, id: ConnectionId) -> usize {
+        let inner = self.lock();
+        let connection = inner.connections.get(&id);
+        connection.map_or(0, |connection| connection.channels.len())
+    }
+
     /// The channel doesn't exist any more.
     pub fn close(&self, uri: &str) {
         let mut inner = self.lock();
@@ -427,6 +497,20 @@ impl Hub {
         self.lock().publish(channel, &action, origin);
     }
 
+    /// The same if those who only watch get to see something else.
+    pub fn publish_for(&self, channel: &str, action: &StateAction, for_viewers: &StateAction) {
+        if !self.lock().is_remembered(channel) {
+            return;
+        }
+        let [action, for_viewers] = [action, for_viewers].map(rpc::json_of);
+        let mut inner = self.lock();
+        inner.last += 1;
+        let frame = |action| rpc::action(channel, action, inner.last, None, None);
+        let (frame, for_viewers) = (frame(&action), frame(&for_viewers));
+        inner.send_to_all(channel, &frame, Some(&for_viewers));
+        inner.log(channel, frame, Some(for_viewers), None);
+    }
+
     /// The same for an action with the whole new state. Nobody needs it once there's another one, so
     /// it isn't logged. Whoever comes back has to get the state with [`Hub::catch_up`].
     pub fn publish_state(&self, channel: &str, action: &StateAction) {
@@ -437,7 +521,7 @@ impl Hub {
         let inner = &mut *self.lock();
         inner.last += 1;
         let frame = rpc::action(channel, &action, inner.last, None, None);
-        inner.send_to_all(channel, &frame);
+        inner.send_to_all(channel, &frame, None);
     }
 
     /// For a client that was away and still knows an older state of this channel. This action has
@@ -477,7 +561,7 @@ impl Hub {
     /// don't get it later.
     pub fn notify(&self, channel: &str, method: &str, params: &impl Serialize) {
         let frame = rpc::notification(method, params);
-        self.lock().send_to_all(channel, &frame);
+        self.lock().send_to_all(channel, &frame, None);
     }
 
     /// Subscribes a client that was away, if the log says everything it has missed in these
@@ -500,16 +584,22 @@ impl Hub {
                 channel.is_some_and(|channel| channel.since <= seen)
             });
         let connection = inner.connections.get(&id).filter(|_| is_complete)?;
+        let wanted: HashSet<&Uri> = live.iter().collect();
         let is_missing = |logged: &&Logged| {
             logged.number > seen
-                && live.contains(&logged.channel)
+                && wanted.contains(&logged.channel)
                 && logged
                     .only_for
                     .as_ref()
                     .is_none_or(|client| *client == connection.client)
         };
         let actions = inner.log.iter().filter(is_missing);
-        let actions = actions.map(|logged| logged.frame.clone()).collect();
+        let actions = actions.map(|logged| {
+            let for_viewers = logged.for_viewers.as_ref();
+            let frame = for_viewers.filter(|_| connection.rights == Rights::ViewOnly);
+            frame.unwrap_or(&logged.frame).clone()
+        });
+        let actions = actions.collect();
         let place = self.place(&mut inner, id)?;
         for channel in live {
             inner.join(id, &channel);
@@ -609,8 +699,8 @@ impl Inner {
     fn publish(&mut self, channel: &str, action: &RawValue, origin: Option<&ActionOrigin>) {
         self.last += 1;
         let frame = rpc::action(channel, action, self.last, origin, None);
-        self.send_to_all(channel, &frame);
-        self.log(channel, frame, None);
+        self.send_to_all(channel, &frame, None);
+        self.log(channel, frame, None, None);
     }
 
     fn tell(
@@ -628,7 +718,7 @@ impl Inner {
         let frame = rpc::action(channel, action, self.last, origin, reason);
         connection.send(frame.clone());
         let client = connection.client.clone();
-        self.log(channel, frame, Some(client));
+        self.log(channel, frame, None, Some(client));
     }
 
     fn oldest_turn(&mut self, id: ConnectionId, channel: &str) -> Option<&mut Oldest> {
@@ -662,6 +752,10 @@ impl Inner {
 
     /// Those that nobody comes back for.
     fn forget_old_channels(&mut self) {
+        if self.next_cleanup > Instant::now() {
+            return;
+        }
+        self.next_cleanup = Instant::now() + FORGET_EVERY;
         let is_over = |left: Instant| left.elapsed() > FORGET_CHANNEL;
         let channels = self.channels.iter();
         let old = channels.filter(|(_, channel)| channel.left_alone.is_some_and(is_over));
@@ -702,11 +796,12 @@ impl Inner {
         }
     }
 
-    fn send_to_all(&mut self, channel: &str, frame: &Frame) {
+    fn send_to_all(&mut self, channel: &str, frame: &Frame, for_viewers: Option<&Frame>) {
         let subscribers = self.channels.get(channel).map(|it| &it.subscribers);
         for id in subscribers.into_iter().flatten() {
             if let Some(connection) = self.connections.get_mut(id) {
-                connection.send(frame.clone());
+                let for_viewers = for_viewers.filter(|_| connection.rights == Rights::ViewOnly);
+                connection.send(for_viewers.unwrap_or(frame).clone());
             }
         }
     }
@@ -724,12 +819,19 @@ impl Inner {
         true
     }
 
-    fn log(&mut self, channel: &str, frame: Frame, only_for: Option<Arc<str>>) {
+    fn log(
+        &mut self,
+        channel: &str,
+        frame: Frame,
+        for_viewers: Option<Frame>,
+        only_for: Option<Arc<str>>,
+    ) {
         self.log_size += frame.len();
         self.log.push_back(Logged {
             number: self.last,
             channel: channel.to_owned(),
             frame,
+            for_viewers,
             only_for,
         });
         while (self.log.len() > LONGEST_LOG || self.log_size > LARGEST_LOG)
@@ -747,6 +849,10 @@ pub struct Reply {
     hub: Arc<Hub>,
     connection: ConnectionId,
     id: Option<RequestId>,
+    /// Who else wants to know the answer.
+    once: Option<(Arc<Once>, Key)>,
+    /// One of the requests that a device can have under way.
+    permit: Option<OwnedSemaphorePermit>,
 }
 
 impl Reply {
@@ -755,7 +861,30 @@ impl Reply {
             hub,
             connection,
             id: Some(id),
+            once: None,
+            permit: None,
         }
+    }
+
+    /// The answer also counts if the same request comes again.
+    pub fn once(mut self, once: Arc<Once>, key: Key) -> Self {
+        self.once = Some((once, key));
+        self
+    }
+
+    pub fn connection(&self) -> ConnectionId {
+        self.connection
+    }
+
+    /// Somebody else answers this one, or nobody has to.
+    pub fn forget(mut self) {
+        self.id = None;
+    }
+
+    /// Held until there's an answer.
+    pub fn with_permit(mut self, permit: Option<OwnedSemaphorePermit>) -> Self {
+        self.permit = permit;
+        self
     }
 
     pub fn send(self, result: Result<impl Serialize, Fault>) {
@@ -772,19 +901,36 @@ impl Reply {
     /// the next one can. So it doesn't refuse anything then, and the client asks the next one.
     pub fn into_frame(mut self, result: Result<impl Serialize, Fault>) -> Option<Frame> {
         let id = self.id.take()?;
-        match result {
-            Ok(result) => Some(rpc::answer(&id, &result)),
-            Err(_) if self.hub.stop.is_cancelled() => None,
-            Err(fault) => {
-                be_silent_if_ending();
-                Some(rpc::refusal(&id, &fault))
-            }
+        if result.is_err() {
+            be_silent_if_ending();
         }
+        let is_final = result.is_ok() || !self.hub.stop.is_cancelled();
+        let Some((once, key)) = self.once.take() else {
+            return match result {
+                Ok(result) => Some(rpc::answer(&id, &result)),
+                Err(_) if !is_final => None,
+                Err(fault) => Some(rpc::refusal(&id, &fault)),
+            };
+        };
+        let outcome: Outcome = result.map(|result| {
+            let written = to_raw_value(&result);
+            Arc::from(written.unwrap_or_else(|_| RawValue::NULL.to_owned()))
+        });
+        let answer = match &outcome {
+            Ok(result) => Some(rpc::answer(&id, &&**result)),
+            Err(_) if !is_final => None,
+            Err(fault) => Some(rpc::refusal(&id, fault)),
+        };
+        once.end(&key, is_final.then_some(outcome));
+        answer
     }
 }
 
 impl Drop for Reply {
     fn drop(&mut self) {
+        if let Some((once, key)) = self.once.take() {
+            once.end(&key, None);
+        }
         let Some(id) = self.id.take().filter(|_| !self.hub.stop.is_cancelled()) else {
             return;
         };
@@ -820,8 +966,8 @@ mod tests {
     }
 
     fn connect(hub: &Hub, client: &str) -> (ConnectionId, Outgoing) {
-        let (outbox, outgoing) = outbox(CancellationToken::new());
-        let id = hub.connect(outbox);
+        let (outbox, outgoing) = outbox(CancellationToken::new(), None);
+        let id = hub.connect(outbox, Rights::Full);
         hub.introduce(id, client);
         (id, outgoing)
     }
@@ -1041,17 +1187,54 @@ mod tests {
     #[test]
     fn what_waits_for_a_state_counts_too() {
         let hub = new_hub(0);
-        let (outbox, mut outgoing) = outbox(CancellationToken::new());
-        let size = outbox.size.clone();
-        let id = hub.connect(outbox);
+        let of_device = Arc::<AtomicUsize>::default();
+        let new = || outbox(CancellationToken::new(), Some(of_device.clone()));
+        let [(first, mut outgoing), never_read] = [new(), new()];
+        let size = first.waiting.clone();
+        let id = hub.connect(first, Rights::Full);
         let frame = state(1);
         hub.send(id, frame.clone());
         let place = hub.attach(id, "x").unwrap();
         hub.send(id, frame.clone());
         place.fill(frame.clone());
-        assert_eq!(size.load(Ordering::Relaxed), 3 * frame.len());
+        never_read.0.send(frame.clone());
+        let sizes = || [&size.size, &*of_device].map(|it| it.load(Ordering::Relaxed) / frame.len());
+        assert_eq!(sizes(), [3, 4]);
         assert_eq!(arrived(&mut outgoing), [1, 1, 1]);
-        assert_eq!(size.load(Ordering::Relaxed), 0);
+        assert_eq!(sizes(), [0, 1]);
+        // What was never sent doesn't count for the next connections of the device.
+        drop(never_read);
+        assert_eq!(sizes(), [0, 0]);
+    }
+
+    #[test]
+    fn a_device_cant_fill_the_memory_with_many_connections() {
+        let of_device = Arc::<AtomicUsize>::default();
+        let new = || outbox(CancellationToken::new(), Some(of_device.clone()));
+        let large: Frame = "x".repeat(LARGEST_QUEUE_OF_DEVICE / 8).into();
+        let connections: Vec<_> = (0..12).map(|_| new()).collect();
+        for (outbox, _) in &connections {
+            outbox.send(large.clone());
+        }
+        let ended = connections.iter().filter(|(it, _)| it.end.is_cancelled());
+        assert_eq!(ended.count(), 3, "those beyond the limit");
+        assert!(!outbox(CancellationToken::new(), None).0.end.is_cancelled());
+    }
+
+    #[test]
+    fn a_channel_that_doesnt_exist_leaves_nothing_behind() {
+        let hub = new_hub(100);
+        let (id, _outgoing) = connect(&hub, "a");
+        let (other, _other_outgoing) = connect(&hub, "b");
+        hub.attach(id, "x");
+        hub.withdraw(id, "x");
+        assert_eq!(hub.count_channels(id), 0);
+        assert!(hub.lock().channels.is_empty());
+        // Unless somebody else has seen it.
+        hub.attach(other, "x");
+        hub.attach(id, "x");
+        hub.withdraw(id, "x");
+        assert!(hub.is_watched("x"));
     }
 
     #[test]

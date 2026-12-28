@@ -13,9 +13,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::{
+    context,
     input::{Delivery, ModelChoice, Prompt},
     output::DoneCall,
-    record::{CallEnd, CallEnded, Failure, FailureKind, NoteReason, Record, Stretch, TurnEnd},
+    record::{
+        CallEnd, CallEnded, Failure, FailureKind, NoteReason, Record, Stretch, StretchReason,
+        TurnEnd,
+    },
     turn::asked,
 };
 use crate::{
@@ -66,6 +70,16 @@ pub struct Carried {
     /// See [`State::unseen_since`]. Only there while a stretch starts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) since: Option<Timestamp>,
+    /// The last request to each [family](context::family) of models.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(super) counted: BTreeMap<String, Counted>,
+}
+
+/// The size of a request in tokens: as its server has counted it, and as we have estimated it.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub(super) struct Counted {
+    pub tokens: u64,
+    pub estimate: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -97,6 +111,9 @@ pub(super) struct Trouble {
     /// How often the server said that the input is too long.
     #[serde(default)]
     pub too_long: u32,
+    /// How large it was the first time, in tokens.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rejected: Option<u64>,
     /// The next stretch has to do without everything the server may have disliked.
     #[serde(default)]
     pub repair: bool,
@@ -183,11 +200,15 @@ pub(super) struct Head {
     pub summary: Option<usize>,
     /// The part of [`Trouble::too_long`] that it already takes into account.
     pub too_long: u32,
+    /// The model for which it was made. `None` if nobody has looked whether it takes that much.
+    pub made_for: Option<ModelChoice>,
 }
 
 /// The size of a request, as the server counted it.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(super) struct Measured {
+    /// Others count in another way, and don't have the request in their cache.
+    pub model: String,
     pub input: u64,
     /// Including the reply.
     pub tokens: u64,
@@ -258,6 +279,7 @@ impl Carried {
             usage: Usage::default(),
             reminders: 0,
             since: None,
+            counted: BTreeMap::new(),
         }
     }
 }
@@ -366,11 +388,15 @@ impl State {
                 retry_at,
                 usage,
             } => {
+                let size = context::size(self);
                 let trouble = &mut self.carried.trouble;
                 trouble.failures += 1;
                 trouble.wait = retry_at.map(|until| Wait { since: at, until });
                 match failure.kind {
-                    FailureKind::InputTooLong => trouble.too_long += 1,
+                    FailureKind::InputTooLong => {
+                        trouble.too_long += 1;
+                        trouble.rejected.get_or_insert(size);
+                    }
                     // The same request would only be rejected again.
                     FailureKind::Rejected => trouble.repair = true,
                     _ => {}
@@ -539,6 +565,10 @@ impl State {
             messages: stretch.history.len(),
             summary: stretch.summary_at.filter(|at| *at < stretch.history.len()),
             too_long: stretch.carried.trouble.too_long,
+            made_for: match stretch.why {
+                StretchReason::First | StretchReason::Repair => None,
+                _ => Some(stretch.carried.model.clone()),
+            },
         });
         self.history = stretch.history.clone();
         self.measured = None;
@@ -594,7 +624,14 @@ impl State {
         self.carried.usage += *usage;
         // No request is empty, so zero means that the server doesn't know.
         if usage.input > 0 {
+            let counted = Counted {
+                tokens: usage.input,
+                estimate: context::estimate(self, sent),
+            };
+            let family = context::family(&reply.model).to_owned();
+            self.carried.counted.insert(family, counted);
             self.measured = Some(Measured {
+                model: reply.model.clone(),
                 input: usage.input,
                 tokens: usage.input + if kept { usage.output } else { 0 },
                 sent,
@@ -690,10 +727,11 @@ impl State {
                 "messages": head.messages,
                 "summary": head.summary,
                 "too_long": head.too_long,
+                "made_for": head.made_for,
             })),
             "history": self.history.iter().map(serde_json::to_string)
                 .collect::<Result<Vec<_>, _>>().unwrap_or_default(),
-            "measured": self.measured.map(|measured| format!("{measured:?}")),
+            "measured": self.measured.as_ref().map(|measured| format!("{measured:?}")),
             "refused": self.refused.as_ref().map(|refused| format!("{refused:?}")),
             "calls": self.calls.iter().map(|call| format!("{call:?}")).collect::<Vec<_>>(),
             "fresh": format!("{:?}", self.fresh),

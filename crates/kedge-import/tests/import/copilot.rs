@@ -258,7 +258,8 @@ pub fn write_everything(log: &mut Log) {
     log.add("abort", json!({ "reason": "user_initiated" }));
 
     // Two sub-agents at once. The second one is as older versions have recorded it.
-    log.add("session.model_change", json!({ "newModel": "m-2" }));
+    let choice = json!({ "newModel": "m-2", "contextTier": "long_context" });
+    log.add("session.model_change", choice);
     log.model = "m-2";
     log.prompt("Ask the others.");
     log.call(

@@ -29,6 +29,7 @@ kedge-import = { path = "crates/kedge-import" }
 kedge-instructions = { path = "crates/kedge-instructions" }
 kedge-link = { path = "crates/kedge-link" }
 kedge-models = { path = "crates/kedge-models" }
+kedge-package = { path = "crates/kedge-package" }
 kedge-store = { path = "crates/kedge-store" }
 kedge-tools = { path = "crates/kedge-tools" }
 kedge-transcript = { path = "crates/kedge-transcript" }
@@ -37,6 +38,8 @@ ahp = "1.1"
 ahp-types = "1.1"
 anstream = "1"
 async-trait = "0.1"
+# The cryptography below rustls. The same as in reqwest, so that there's only one.
+aws-lc-rs = { version = "1.20", default-features = false, features = ["aws-lc-sys"] }
 base64 = "0.23"
 bytes = "1"
 clap = { version = "4.6", features = ["derive"] }
@@ -45,6 +48,8 @@ futures-util = { version = "0.3", default-features = false, features = ["std"] }
 # Later versions of the two have to be tried first, see docs/gates/typing-streaming.md.
 gpui = "=0.3.0"
 gpui-kit = { version = "=1.1.0", default-features = false, features = ["component", "gpui-pre", "x11"] }
+if-addrs = "0.16"
+ignore = "0.4.35"
 jiff = { version = "0.2", default-features = false, features = ["std", "tz-system", "tzdb-bundle-platform", "tzdb-zoneinfo"] }
 memchr = "2"
 portable-pty = "0.9"
@@ -52,18 +57,22 @@ pulldown-cmark = { version = "0.13", default-features = false }
 reqwest = { version = "0.13", default-features = false }
 rusqlite = { version = "0.44", features = ["backup", "bundled"] }
 rustix = { version = "1", default-features = false, features = ["std"] }
+rustls = { version = "0.23.49", default-features = false, features = ["aws-lc-rs", "prefer-post-quantum", "std"] }
 # Without `buffer-redux`, what is typed before the next line starts gets lost on Unix.
 rustyline = { version = "19", default-features = false, features = ["buffer-redux", "with-file-history"] }
+same-file = "1"
 serde = { version = "1", features = ["derive", "rc"] }
 # GPUI turns on `preserve_order`, which then counts for every crate that's built together with it.
 # Kedge has to do the same thing on every system, and with and without a window.
 serde_json = { version = "1", features = ["preserve_order", "raw_value"] }
 sha2 = "0.11"
 similar = "3.3"
+socket2 = "0.6"
 tar = { version = "0.4", default-features = false }
 tempfile = "3"
 thiserror = "2"
 tokio = "1"
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws-lc-rs"] }
 tokio-tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
 tokio-util = "0.7"
 tracing = "0.1"
@@ -73,6 +82,11 @@ url = "2"
 uuid = { version = "1", features = ["serde", "v7"] }
 vt100 = "0.18"
 windows-sys = "0.101"
+
+# With all debug information, build folders are about twice as large. This is enough for a backtrace
+# with functions and lines.
+[profile.dev]
+debug = "line-tables-only"
 
 # It runs on every line of code that's shown, so debug builds would feel slow without this.
 [profile.dev.package.kedge-highlight]

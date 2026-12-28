@@ -33,6 +33,7 @@ use serde_json::{Value, json};
 
 use crate::{
     ImportError, Imported, Models, Progress, Source, What,
+    choice::Choice,
     convert::{About, Converter, Ending, Output, State},
     copilot::{self, Listed},
     journal::{Bookmark, Journal, JournalError, Line, Lines},
@@ -42,6 +43,11 @@ use crate::{
 /// Counts the changes to the converter that make a difference. If it was a lower one, the session
 /// is imported from the start.
 pub(crate) const VERSION: u32 = 2;
+
+/// The same for what only concerns how the agent goes on, and what earlier versions didn't look at.
+/// If it was a lower one, nothing is imported once more, but the end of the session is brought up to
+/// date. Never lower than [`VERSION`].
+pub(crate) const REVISION: u32 = 3;
 
 /// How many records are written at once.
 const BATCH: usize = 200;
@@ -261,8 +267,14 @@ impl Task<'_> {
             let lines = Lines::from(journal.clone(), &saved.bookmark)?;
             let is_cut = lines.is_none() || journal.is_cut();
             let mut session = session;
-            if let Some((lines, state)) = lines.zip(state).filter(|_| !import.is_torn()) {
+            if let Some((lines, mut state)) = lines.zip(state).filter(|_| !import.is_torn()) {
                 let before = before.clone();
+                let source = Source::of(&before.info);
+                if source.is_none_or(|source| source.version < REVISION) {
+                    let patience = Duration::from_secs(10);
+                    let choice = Choice::last_of(&journal, patience)?;
+                    state.main.long_context = choice.and_then(|choice| choice.long_context);
+                }
                 match task.go_on(
                     &import,
                     &target,
@@ -622,8 +634,9 @@ impl Task<'_> {
             changed: state.main.changed,
             totals: state.sum_up(),
             stamp: self.listed.stamp,
-            version: VERSION,
+            version: REVISION,
             is_uncertain: self.listed.is_uncertain,
+            has_gone_on: false,
         };
         let mut info = self.info(target);
         let title = words::title(&source.title, state.first_words.as_deref(), target.copy);

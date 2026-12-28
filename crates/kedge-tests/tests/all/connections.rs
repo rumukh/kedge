@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use ahp_types::{actions::StateAction, state::TurnState};
-use kedge_link::client::{Event, Options};
+use kedge_link::client::{Event, Options, Patience};
 use kedge_tests::script::{Step, call, prompt, say};
 use serde_json::{Value, json};
 
@@ -83,7 +83,7 @@ async fn two_clients_work_on_the_same_session() {
 async fn a_client_picks_up_in_the_middle_of_a_reply() {
     let rig = Rig::with_host();
     let proxy = Proxy::new(&rig).await;
-    let mut client = Follower::connect(proxy.options(&rig)).await;
+    let mut client = Follower::connect(proxy.options()).await;
     let talk = client.new_session(&rig).await;
     client
         .prompt(&talk, "a", &prompt("Talk", &[slowly()]))
@@ -129,7 +129,7 @@ async fn a_client_picks_up_in_the_middle_of_a_reply() {
 async fn a_prompt_sent_while_the_connection_is_down_arrives_once() {
     let rig = Rig::with_host();
     let proxy = Proxy::new(&rig).await;
-    let mut client = Follower::connect(proxy.options(&rig)).await;
+    let mut client = Follower::connect(proxy.options()).await;
     let talk = client.new_session(&rig).await;
 
     let mut sent = Vec::new();
@@ -164,15 +164,18 @@ async fn a_client_doesnt_wait_for_ever_for_a_host_that_hangs() {
     let rig = Rig::with_host();
     let proxy = Proxy::new(&rig).await;
     let mut client = Follower::connect(Options {
-        longest_silence: Duration::from_secs(2),
-        ..proxy.options(&rig)
+        patience: Patience {
+            silence: Duration::from_secs(1),
+            answer: Duration::from_secs(1),
+        },
+        ..proxy.options()
     })
     .await;
     let talk = client.new_session(&rig).await;
     // A host that only has nothing to say is asked now and then, and that's all.
     tokio::time::sleep(Duration::from_secs(5)).await;
     client.ask(&talk, "Hello").await;
-    let is_lost = |event: &Event| matches!(event, Event::Lost);
+    let is_lost = |event: &Event| matches!(event, Event::Lost { .. });
     assert!(!client.events.iter().any(is_lost));
 
     proxy.freeze();

@@ -269,6 +269,83 @@ fn trust_doesnt_cover_what_cant_be_undone() {
     assert!(last.contains("Never do that"), "{last}");
 }
 
+/// If nobody is there to answer, a question about that would only cost time. But what others have made
+/// for themselves is none of its business.
+#[test]
+fn an_agent_cleans_up_after_itself() {
+    let real = Real::new();
+    real.fine(&["trust"]);
+    real.fine(&["new", "--id", "clean", &prompt("Hello", &[say("Hi.")])]);
+    let kedge = &real.rig.place.folder;
+    let sessions = fs::read_dir(kedge.join("sessions")).unwrap();
+    let mut sessions = sessions.map(|entry| entry.unwrap().path());
+    let session = sessions.find(|file| file.extension().is_some_and(|end| end == "db"));
+    let session = session.unwrap().file_stem().unwrap().to_owned();
+    let [own, others] = [session.to_str().unwrap(), "another-session"].map(|name| {
+        let folder = kedge.join("scratch").join(name);
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join("notes.txt"), "").unwrap();
+        folder.join("notes.txt")
+    });
+    let delete = |file: &Path| {
+        let command = format!("rm '{}'", file.display());
+        let steps = [call("shell", json!({ "command": command })), say("Done.")];
+        prompt("Delete it", &steps)
+    };
+    real.fine(&["prompt", "clean", &delete(&own)]);
+    assert!(!own.exists());
+    let (code, _, asked) = real.kedge(&["prompt", "clean", &delete(&others)]);
+    assert_eq!(code, 3, "{asked}");
+    assert!(others.exists());
+}
+
+/// Models try `rg` before anything else, but not every computer has it. So Kedge brings it along.
+#[test]
+fn an_agent_can_search_with_ripgrep() {
+    let own = Path::new(REAL_HOST).with_file_name("tools");
+    kedge_package::fill_tools(kedge_package::this_computer().unwrap(), &own).unwrap();
+    let real = Real::new();
+    real.fine(&["trust"]);
+    fs::create_dir(real.rig.project().join("target")).unwrap();
+    for (name, text) in [
+        (".gitignore", "target\n"),
+        ("target/built.txt", "a needle\n"),
+        ("a.txt", "hay\nthe needle\n"),
+    ] {
+        real.rig.file(name, text);
+    }
+    // This computer may have another one, and then that's used. Kedge's comes last.
+    let last = match cfg!(windows) {
+        true => "(Get-Command rg -All | Select-Object -Last 1).Source",
+        false => "type -aP rg | tail -n 1",
+    };
+    let commands = [last, "rg needle", "rg nobody-has-written-this"];
+    let calls = commands.map(|command| call("shell", json!({ "command": command })));
+    let steps = [&calls[..], &[say("It's in a.txt.")]].concat();
+    let text = prompt("Search", &steps);
+    let (code, answer, notes) = real.kedge(&["new", "--id", "search", &text]);
+    assert_eq!((code, &*answer), (0, "It's in a.txt.\n\n"), "{notes}");
+
+    let requests = real.requests.lock().unwrap().clone();
+    let messages = requests.last().unwrap()["messages"].as_array().unwrap();
+    let results = messages.iter().filter(|it| it["role"] == "tool");
+    let results = results.map(|it| match &it["content"] {
+        Value::String(text) => text.replace("\r\n", "\n"),
+        parts => parts[0]["text"].as_str().unwrap().to_owned(),
+    });
+    let results: Vec<_> = results.collect();
+    let program = own.canonicalize().unwrap().join(match cfg!(windows) {
+        true => "rg.exe",
+        false => "rg",
+    });
+    let found = Path::new(results[0].lines().next().unwrap());
+    assert_eq!(found.canonicalize().unwrap(), program);
+    assert_eq!(results[1], "a.txt:the needle\nExit code: 0");
+    // The user doesn't see a failure either.
+    assert_eq!(results[2], "Exit code: 1 (nothing found)");
+    assert!(!notes.contains("failed"), "{notes}");
+}
+
 /// Otherwise one agent that was misled could give orders to all later ones.
 #[test]
 fn what_the_user_links_later_is_protected_too() {

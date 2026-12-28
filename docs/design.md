@@ -44,7 +44,7 @@ A native agent harness that can extend itself while it runs, including its own U
           |       extension <--+     |      +--> Copilot runtime
           |       process            v                         |
           |                    shell commands                  |
-          +---------------- AHP over WebSocket ----------------+
+          +------------------ AHP over TLS --------------------+
 ```
 
 - **The UI is only a client.** It uses the same protocol for this machine and for others. Closing or crashing it never stops an agent.
@@ -76,6 +76,7 @@ A native agent harness that can extend itself while it runs, including its own U
 | `kedge-highlight` | Colours code, line by line. For the transcript and the prompt editor |
 | `kedge-transcript` | Everything that shows a conversation in the desktop app |
 | `kedge-tests` | Tests of the whole with real processes, a scripted model and harmless tools |
+| `kedge-package` | Puts together what Kedge ships, such as ripgrep and the licences of everything in it. It isn't shipped itself |
 
 The supervisor gets a crate of its own later.
 
@@ -150,10 +151,12 @@ Each stretch begins with a system prompt: how to work, where the agent is, the i
 - `shell` runs each command in a new process: PowerShell on Windows, bash everywhere else. The folder and the environment variables carry over to the next command. The model gets a limited part of the output, and a file gets all of it.
 - When a command ends or is stopped, so is everything it started, even if Kedge itself is killed. Windows uses Job Objects for this, and Linux a small guardian process. Windows needs a moment to close the files of a process that has ended, so the next command waits for that. Out of reach is what other services start on request, such as scheduled tasks, containers and WSL. On macOS, a process that leaves the group of its command gets away, too.
 - Programs from the Microsoft Store leave a Job Object, and PowerShell and Python often come from there. Kedge looks for them every second and when a command ends, recognises them by their parents, and puts them into jobs of their own. One that was started less than two seconds before Kedge itself is killed may stay. To see whether Windows is done with starting one, and whether a process that has lost its parent is one of them, Kedge reads a little of that process's memory. Virus scanners watch for that. Defender with everything switched on didn't mind in half a day of test runs, and it finds nothing in the programs. Other scanners weren't tested. If one forbids it, the two seconds become ten, and a program whose parent was gone within a second may stay, too.
+- **`rg` works everywhere.** Models try it before anything else, but Windows has nothing like it. So Kedge brings ripgrep along, in the folder `tools` next to its programs. That comes last in `PATH`, so a user's own one is used first. Sessions don't remember the folder, because the next version of Kedge has another one.
+- **Nothing found isn't a failure.** `rg`, `grep`, `git grep` and `findstr` end with 1 then, and `diff` does if there are differences. The result says so, for the model and the user. This only goes for a single command, and only if there can't be another reason. In PowerShell, what a search finds may still be cut or sorted, as in `rg x | Select-Object -First 20`. Everything else that doesn't end with 0 has failed.
 - PowerShell takes about half a second to start, and several seconds on a busy PC. So two of them are kept ready while an agent works, and they go ahead of other programs until their command runs. Each still runs only one command.
 - Kedge also loads `AGENTS.md`, user instructions and skills. Skill contents are read only when needed.
 
-**Irreversible commands.** In a trusted folder everything runs without asking, except for what can't be undone: force-pushes, deletes outside the project, publishing and deploying, deleting things on servers, and changes to Kedge's own permissions or to the user's instructions and skills. The check takes a command apart like its shell would, and follows it with its folder and variables through pipes, loops, functions and nested shells, also on other computers. If a script is too long for that, it leads to a question. What only running the command would tell doesn't lead to a question. Neither do temporary folders, nor replacing a file outside the project that's less than a day old, because that's mostly the agent's own work. `edit` and `write` follow the same rule: outside the project, they only ask before they change a file that's older. Of 25,647 commands that agents had really run, 1.4% would have led to a question.
+**Irreversible commands.** In a trusted folder everything runs without asking, except for what can't be undone: force-pushes, deletes outside the project, publishing and deploying, deleting things on servers, and changes to Kedge's own permissions or to the user's instructions and skills. The check takes a command apart like its shell would, and follows it with its folder and variables through pipes, loops, functions and nested shells, also on other computers. If a script is too long for that, it leads to a question. What only running the command would tell doesn't lead to a question. Neither do temporary folders, nor the scratch folder of the session, which counts like the project, nor replacing a file outside the project that's less than a day old, because that's mostly the agent's own work. `edit` and `write` follow the same rule: outside the project, they only ask before they change a file that's older. Of 25,647 commands that agents had really run, 1.4% would have led to a question. In a question, everything that comes from the command is between backticks, so the name of a file can't go on like something that Kedge says.
 
 In other folders, everything except reading needs approval.
 
@@ -161,13 +164,38 @@ In other folders, everything except reading needs approval.
 
 ## Context
 
-The budget is 200k tokens, or 95% of what the model accepts if that's less. Within a stretch, requests only grow. When one would exceed the budget, Kedge starts a fresh stretch in one go:
+**How long a conversation gets depends on the model.** It's 80% of what the model accepts. The rest is for what a single step can add, and for mistakes in the estimate. But with many models, every token of a request costs more once the request has a certain size. There, the conversation stays 10% below that size, unless the user chooses a **long context** for the session. Like how hard the model thinks, that's a part of the choice of the model.
 
-1. The most recent part stays as it is: up to 30% of the budget, but at least two steps.
-2. Older tool outputs are cleared if they have more than 1 KB or an image.
-3. If that still leaves more than 60% in use, the model writes a summary of the older part. If that fails, the previous summary stays. The user's own prompts stay word for word, up to 10% of the budget.
+| For example | Accepts | A long request costs | Normal | Long |
+|---|---|---|---|---|
+| Claude Opus 5.6 | 1,000,000 tokens | the same | 800,000 | |
+| GPT-6.2 Sol | 1,050,000 | twice as much above 272,000 | 245,000 | 840,000 |
+| Claude Haiku 5.5 | 936,000 | five times as much above 100,000 | 90,000 | 749,000 |
+| Claude Haiku 4.5 | 136,000 | the same | 109,000 | |
 
-- **If the server says that a request is too long,** Kedge halves the budget, up to four times in a row.
+**A higher limit costs more, not less.** The agent remembers what it has read for longer, and that's the reason for it. But every step reads the whole conversation once more. From the server's cache, that's cheap, but it adds up. And the cache only lasts for an hour, so after a longer break, all of it costs the full price again. In a replay, seven real sessions with 1,158 steps and their real breaks would have cost this much with Claude Opus 5.6:
+
+| Limit | AI credits | Cleared |
+|---|---|---|
+| 200,000 tokens | 18,300 | 45 times |
+| 400,000 | 22,500 | 19 times |
+| 600,000 | 25,100 | 10 times |
+| 800,000 | 29,700 | 6 times |
+
+If the agent has to read half of what was cleared again, 800,000 still cost 50% more than 200,000. With GPT-6.2 Sol, a long context would have cost 2.7 times as much as the normal one.
+
+Within a stretch, requests only grow, so nearly all of each one comes from the server's cache. When one would get too long, Kedge starts a fresh stretch in one go:
+
+1. The most recent part stays as it is: up to 30%, but at least two steps.
+2. Older tool outputs are cleared if they have more than 1 KB or an image. Older thinking goes out, too.
+3. If that still leaves more than 60%, the model writes a summary of the older part. If that fails, the previous summary stays. The user's own prompts stay word for word, up to 10%.
+
+**A fresh stretch starts small,** however much the model accepts, because nothing of it is in the cache. So these shares are of 400,000 tokens at most, and never of a long context. That way, it has up to 240,000 tokens and always starts at the normal price. In the same replay, twice as much would have cost 12% more, and half as much only 6% less.
+
+- **Another model can take over at any time,** also one that accepts much less. It has nothing in its cache yet, so sending it the whole conversation would be expensive, even if it fits. If it has to write a summary, it's only told what has happened: what was said, each call, and the start and the end of its output, which get shorter the less room there is. So already its first request fits.
+- **Tokens are only estimated** until a server has counted them. For the same text, Claude Opus 5.6 counts 1.5 times as many as GPT-6. The estimate assumes the most, unless this conversation has already shown how that family of models counts.
+- **A note says what was cleared,** without any alarm, because it's normal upkeep.
+- **If the server says that a request is too long,** the next one has half of its size at most, and so on, up to four times in a row.
 - **If the server rejects a request** and the user resumes the turn, the next stretch goes without images and without the original form of the replies, because either could be the reason.
 - **If the model refuses to go on,** the turn ends. The model still gets everything with the next prompt, because the user may want to talk about it. But Claude then refuses everything else, too. So if a model refuses again, Kedge takes out what it had refused before and asks once more.
 - **Other tools,** for example after an update, or another folder also start a fresh stretch. A new system prompt waits for the next one.
@@ -187,6 +215,7 @@ Extension hooks can add to a request but never rewrite what was already sent.
 ## Host
 
 - **Clients start it** when there's none, and it outlives them. A folder can have only one host. When several start at once, one wins and the others end.
+- **On a Linux server, it can be a service** (`kedge service install`), so that it starts with the computer and nobody has to log in. systemd starts a small parent. That one asks the user's shell for its environment, because otherwise agents wouldn't find what `.profile` and `.bashrc` set, and starts the host with it. If the host dies, the next one is there after a moment. Clients leave it to the service then to start hosts.
 - **Each open session has a thread of its own** with its agent. A slow disk holds up only that session, and so does a crash: the session is opened again from the disk. After a minute without work and without anyone watching, it's closed.
 - **Clients never wait for work.** Threads that do nothing else serve them. Models, tools and files use others.
 - **Each step has the same order:** save, start what follows, tell all clients, answer the one that asked. So a client that has an answer has already seen everything that led to it.
@@ -198,7 +227,7 @@ Extension hooks can add to a request but never rewrite what was already sent.
 - **If the disk refuses to save,** the agent keeps what it couldn't save and does nothing that follows from it. Whoever has asked for it waits, and hears after ten seconds that it still counts. Only stopping works at once, even while the session waits for a slow disk.
 - **Instructions and skills** are read when a session opens, before its first prompt, after each start of a turn and when the user trusts a folder. Every other prompt goes out without waiting for them, unless the context is nearly full, so that a new stretch may start with it. Clients see which ones count.
 - **A session can move to another folder** while its agent isn't working. That starts a fresh stretch, because the instructions are others there.
-- **Agents can use `kedge`,** but they can't approve, trust, sign in or move a session to a folder that the user may trust more. Their commands have the variable `KEDGE_AGENT`, and `kedge` looks at it. If an agent removes that, the check of commands still asks the user. This stops accidents and misled agents, but not a program that talks to the host itself.
+- **Agents can use `kedge`,** but they can't approve, trust, sign in, pair devices or move a session to a folder that the user may trust more. Their commands have the variable `KEDGE_AGENT`, and `kedge` looks at it. If an agent removes that, the check of commands still asks the user. This stops accidents and misled agents, but not a program that talks to the host itself.
 - **The host doesn't run as administrator** on Windows, unless `settings.json` says so. Otherwise the agents of all sessions could change the whole system from then on, only because somebody has started `kedge` in the wrong terminal once.
 - **When the host ends,** running commands have 28 seconds to stop. The agents go on when it starts again.
 - **Who can connect** and what Kedge adds to AHP is in [ahp.md](ahp.md).
@@ -287,6 +316,7 @@ This protects against mistakes and bad code. It doesn't contain a malicious agen
 
 - **The list says who needs something:** who waits for an answer, who has failed, who works and what's new. It's grouped by project or by time, and chats without a project have a group of their own. Rows only change places when a turn starts, so they don't jump while somebody reads.
 - **Now or later.** While the agent works, there are two buttons. With "Send now", it gets the prompt at its next step, and with "After this turn", it finishes first. What waits is above the prompt. There the user can change, move, start and remove it.
+- **What costs more is a choice.** With some models, every token costs more once a conversation is long. For those, the picker for the model also has a normal and a long context, and says what each one costs. The button below the prompt says so as long as it's the long one.
 - **A new session starts with its folder,** and then with the question whether the agent may work there without asking. The session only comes into being with its first prompt.
 - **One list has all commands and their keys.** Everything works without a mouse. A key that stops or allows something can't do it by accident: Escape has to come twice, and a question only takes an answer once the user has seen all of it.
 - **A problem is a sentence and says what to do,** mostly with a button for it: no connection, a host that doesn't start, nobody signed in, the download before the first use, a model or a folder that's gone, a full disk.
@@ -365,6 +395,7 @@ Kedge brings over the sessions of the Copilot desktop app and CLI. It makes a co
 - **They're converted in the background,** the newest first. Kedge starts with that by itself, and looks for something new when a client connects or asks. With `{ "import_in_background": false }` in `settings.json`, only sessions that somebody opens are copied. The others are still in the list.
 - **One that isn't converted yet** shows its most recent part in less than a second. Kedge reads the log backwards for that. Everything gets its ID from Copilot's IDs, so what's shown first is still the same when the whole session is there. What the user does in the meantime waits, and then happens in the same order.
 - **The user can go on with every session.** Often its model or its folder is gone. Kedge says so, and the user chooses another one.
+- **A session keeps its model,** how hard that thinks, and whether it has a [long context](#context). Until somebody chooses in Kedge how long a conversation may get, new sessions get what was last chosen in Copilot.
 - **Importing again adds what's new.** If the user has gone on with a session in both programs, there are two from then on. The one from Copilot gets what's new there.
 - **Other chats of a session** show what its sub-agents did, and what Copilot doesn't have any more. Usually that's because the user went back to an earlier prompt there. They can only be read.
 - **A deleted session stays deleted,** even though Copilot still has it.
@@ -379,18 +410,66 @@ Kedge brings over the sessions of the Copilot desktop app and CLI. It makes a co
 - **A session has the same ID before and after its import.** So the list, the clients and the user never have to know where it is at the moment.
 - **An open session is imported, too.** Its thread closes the file for a moment and then tells clients what's different. It never waits for the import itself, so the user can still delete the session or go away.
 - **Nobody notices it.** An import works for 10 ms and then rests for as long, unless somebody waits for it. A thread with a low priority would never get on while the computer is busy.
-- **Copilot changes.** Unknown events and fields are normal. If a later version of Kedge understands more, it imports everything once more.
+- **Copilot changes.** Unknown events and fields are normal. If a later version of Kedge understands more, it imports everything once more. If that only matters for how the agent goes on, it just brings the end up to date.
 
-**When the user goes on with a session,** the model gets no calls of Copilot's tools, because it would try to make more of them. Notes say what they did. The most recent part has all outputs, up to 30% of the budget. Older steps are one line per call, as far as they fit. What's older still is replaced by Copilot's last summary, if there's one, and by the user's own prompts. This takes no model call. If the result is large, the agent soon writes a summary, as in any conversation that got too long. Files next to the session, such as its plan, aren't imported. But the model gets to know Copilot's folder with them, and can read them there.
+**When the user goes on with a session,** the model gets no calls of Copilot's tools, because it would try to make more of them. Notes say what they did. The most recent part has all outputs, with the same share as in any [fresh stretch](#context). Older steps are one line per call, as far as they fit. What's older still is replaced by Copilot's last summary, if there's one, and by the user's own prompts. This takes no model call. If the result is large, the agent soon writes a summary, as in any conversation that got too long. Files next to the session, such as its plan, aren't imported. But the model gets to know Copilot's folder with them, and can read them there.
 
 **What gets lost:** encrypted thinking, which only its own server can read, Copilot's system prompts and hooks, and who approved what.
 
 ## Remote control
 
-- Pairing uses a one-time code. Each device then has its own key, set to full control or view only, which can be revoked.
-- AHP doesn't cover host restarts, duplicate requests or device permissions. Kedge adds these as clearly named [protocol extensions](ahp.md#what-kedge-adds).
-- Network listening is off by default, always needs a key and rejects browser pages.
-- v1 connects over a private network such as Tailscale or a LAN. LAN traffic is encrypted with a key pinned during pairing.
+The user works with the sessions on another device as if they were here: in the desktop app, or with `kedge --on NAME` and any command. [server.md](server.md) says how to set up a server.
+
+**Pairing.** `kedge pair` shows a command with an address, and a code. Run on the other device, the command asks for the code and makes the two know each other. From then on, each proves who it is with a key of its own, and no secret goes over the line any more.
+
+- **The code** has 16 letters and digits: 75 random bits, and one letter to notice typos. It's good for ten minutes and one device. Both sides make the same two temporary keys from it, and only talk to somebody who has the other one. So whoever listens learns nothing, and whoever wants to get in between has to guess the whole code.
+- **Then each side shows its own key,** and signs this one connection with it ([RFC 9266](https://www.rfc-editor.org/rfc/rfc9266)). So nobody can pass off somebody else's key as theirs, not even with the code.
+- **The code isn't a part of the command,** because shells remember their commands, and other users of the computer can see them.
+- **Why it isn't shorter:** a short code needs a special key exchange. The one for Rust that was audited, `opaque-ke`, depends on a library whose calculations can [give secrets away through the time that they take](https://rustsec.org/advisories/RUSTSEC-2026-0387), and nobody has audited `spake2`. With enough random bits, ordinary TLS is enough, and most people copy the code anyway.
+- **A server has several addresses,** and they change. It tells its devices all of them, while pairing and whenever there are new ones, and they try them side by side.
+
+**The connection** is TLS 1.3 with raw public keys instead of certificates (RFC 7250). The keys are Ed25519, and the exchange combines X25519 with ML-KEM-768, so that recordings stay secret even if somebody has a quantum computer one day. Each side accepts exactly the one key that it knows. Nobody can come back without a whole handshake, so a removed device can't use an old ticket. The library is `rustls`, which was [audited](https://github.com/rustls/rustls/blob/main/audit/TLS-01-report.pdf), with AWS-LC, which Kedge already uses to talk to the models.
+
+**What a device may do:**
+
+- **Full control** is everything that the user can do at the host itself. **View only** sees everything and changes nothing. Only the panels of extensions are missing: to show one, the host has to run its code.
+- **The host only knows what a viewer may do,** in one list for all requests, actions and channels. Whatever somebody adds later needs full control, unless they put it into that list.
+- **A lost device** is locked out with `kedge devices revoke NAME`, also from another device: `kedge --on server devices revoke NAME`. That counts at once, even if the disk can't save it, or if the device keeps the host busy. It ends the device's connections, what the host hasn't started yet for it, and every code that's still good. `kedge` then shows who still gets in. More rights only count once they're saved.
+- **"Locked out" means that it's saved.** A device that locks itself out only hears it then. Otherwise, somebody could rely on it, the host dies, and the device is back in.
+- **Limits:** a device can have 64 connections, 100 requests at a time, 500 channels for each connection, and 256 MB that it hasn't taken yet. So one that only watches can't use up the host, and it's locked out within seconds, whatever it does.
+- **Agents can't pair devices or change rights.** It's like approving and trusting: `kedge` refuses it, and the check of commands asks the user.
+- **Files** on the other device can be listed and read, to choose a folder or to look at what an agent has made. Kedge's own folder can't, whatever name somebody uses for it, so nobody gets its keys by accident. That's no wall against somebody with full control: their agents can do everything that the user can do, and so read the keys as well. [server.md](server.md#a-lost-device) says what to do then.
+- **A file for an agent** that's only on the user's device goes into the scratch folder of the session.
+
+**Strangers:**
+
+- **The host only listens while somebody is wanted:** a paired device, one that's being paired, or for a minute one that was just locked out, so that it hears why. It uses port 7373, on all networks of the computer, but it only answers private addresses such as those of a LAN or Tailscale. `settings.json` can change this with `network_port`, `network_address`, `network_public` and `network_announce`.
+- **Web pages can't get in,** because the port speaks nothing but TLS with these keys. Not even an error comes back that a browser could read.
+- **Before they've proved who they are,** visitors get one handshake, and ten seconds for it. Only so many can try at once, in total and from one address, and after too many failures they have to wait. Where one of the user's devices has come from before, it still gets in when there's a crowd.
+
+**When the network fails:**
+
+- **Whatever the user has asked for waits** on their device until the host has answered, and the host does it once. That goes for prompts, answers to questions and everything else. If a request comes again, it gets the answer that it would have got the first time. A host that was restarted only knows that for prompts, approvals and files, because they have IDs of their own. The rest says how something should be, so doing it again rarely matters. If it's about more rights, or about something in an extension, the client doesn't ask the new host, and says that nobody knows whether it was done.
+- **Silence is noticed.** With each request, and after two seconds without a word, the client asks for a sign of life. If there's none after a second, or if the computer has slept, it looks for another connection, but it keeps the old one until the new one works.
+- **Slow isn't dead.** A line that always answers late gets more time, and an outage doesn't count for that. A long message holds up everything behind it, so whoever gets one says now and then that it's still coming. Each byte is a sign of life.
+- **A slow device holds nobody up.** It has a queue of its own, like every client.
+
+**How long it takes,** measured with real packets between two network namespaces of Linux and with debug builds, on a PC that other programs kept 100% busy. See `kedge-tests/tests/all/network.rs`. 20 times each:
+
+| | Median | 95% | Longest |
+|---|---|---|---|
+| The server's cable was out for 1 to 10 s: from then on until the controls work | 0.25 s | 0.83 s | 0.99 s |
+| The same with the laptop's Wi-Fi | 0.15 s | 0.33 s | 0.45 s |
+| The host was killed: from the start of the next one until the controls work | 0.34 s | 0.99 s | 1.01 s |
+| The laptop suddenly has another address | 1.02 s | 1.03 s | 1.07 s |
+| A prompt and its answer if 5% of all packets get lost | 0.32 s | 0.53 s | 0.78 s |
+| The same with 15%, and some of the others damaged | 0.82 s | 2.21 s | 2.88 s |
+
+If the laptop sleeps for 5 to 100 seconds, the first request after that takes 0.02 to 0.22 s, even if the network has forgotten the connection. Here, sleeping means that its process is stopped. While a long chat needs two minutes for a line with 64 kbit/s, a client on the server itself gets its answers after 2 ms, 2.5 ms at p95.
+
+Without a network in between, on a Windows PC and with release builds, connecting takes 15 ms, 23 ms at p95. A prompt is on its way to the model after 3 ms, 7 ms at p95. When a host starts again, it takes 0.55 s until its first answer is there, 0.83 s at p95. See `kedge-tests/tests/all/speed.rs`.
+
+What an attacker in the same network can still do: see that two devices talk to each other, when and how much. Cut the connection. Keep strangers' places at the door busy, so that a new device has to wait. Whoever holds an unlocked device with full control can do everything on the other one, until somebody revokes it. The keys are files that only the user can read.
 
 ## Speed budgets
 

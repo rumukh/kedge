@@ -91,6 +91,11 @@ impl Store {
         })))
     }
 
+    /// Where everything is, also what other parts of Kedge keep there.
+    pub fn folder(&self) -> &Path {
+        &self.0.folder
+    }
+
     /// Keeps the folder locked until the process ends, even if the store is dropped before. So
     /// whoever gets the lock next knows that the process is gone and doesn't use its program
     /// file any more.
@@ -234,6 +239,11 @@ impl Store {
         Ok(path)
     }
 
+    /// Where that folder is, whether it exists or not.
+    pub fn scratch_path(&self, id: SessionId) -> PathBuf {
+        self.0.folder.join("scratch").join(id.to_string())
+    }
+
     fn seed(&self) -> u64 {
         match self.0.seed.load(Ordering::Relaxed) {
             // The second half of an ID is random.
@@ -269,10 +279,6 @@ impl Store {
 
     pub(crate) fn safety(&self) -> Safety {
         self.0.safety
-    }
-
-    fn scratch_path(&self, id: SessionId) -> PathBuf {
-        self.0.folder.join("scratch").join(id.to_string())
     }
 
     pub(crate) fn reserve(&self, id: SessionId) -> Result<Ticket, StoreError> {

@@ -34,7 +34,13 @@ fn parts(place: &Place, store: &Store) -> Result<Parts, String> {
     let own = own_files(&place.folder);
     let protected = move |files: Vec<PathBuf>| own.iter().cloned().chain(files).collect();
     let user_folders = UserFolders::of_current_user(place.folder.clone());
-    let tools = Arc::new(Tools::new(protected(user_folders.files()))?);
+    // Next to this program, like those for extensions.
+    let own_programs = env::current_exe().map(|here| here.with_file_name("tools"));
+    let tools = Tools::with_programs(
+        protected(user_folders.files()),
+        own_programs.ok().as_deref(),
+    )?;
+    let tools = Arc::new(tools);
     Ok(Parts {
         programs: programs(),
         access: tools.access(),
@@ -62,6 +68,9 @@ fn own_files(folder: &Path) -> Vec<PathBuf> {
         "blobs",
         "branches",
         "copilot",
+        "device-key",
+        "devices.json",
+        "devices.new",
         "extension-states",
         "extensions.db",
         "extensions.db-shm",
@@ -72,6 +81,9 @@ fn own_files(folder: &Path) -> Vec<PathBuf> {
         "index.db",
         "index.db-shm",
         "index.db-wal",
+        "remote-hosts.json",
+        "remote-hosts.new",
+        "service.lock",
         "sessions",
         "settings.json",
         "websocket-key",

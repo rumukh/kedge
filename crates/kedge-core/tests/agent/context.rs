@@ -1,0 +1,693 @@
+//! How long a conversation gets, and what happens then.
+
+use super::*;
+
+/// As the models are at the moment.
+fn claude() -> ModelChoice {
+    model("claude-opus-5.6")
+}
+
+fn gpt(long_context: Option<bool>) -> ModelChoice {
+    ModelChoice {
+        max_input_tokens: 872_000,
+        price_step: Some(272_000),
+        long_context,
+        ..ModelChoice::unknown("gpt-6-sol")
+    }
+}
+
+/// A token for every 2.3 bytes with Claude, and for every 3.6 with GPT. With base64, it's a lot more.
+/// That's `#` here.
+fn count(request: &ModelRequest) -> u64 {
+    let length = |text: &str| text.len() + 2 * text.matches('#').count();
+    let parts = |parts: &[Part]| -> usize {
+        let sizes = parts.iter().map(|part| match part {
+            Part::Text(text) => length(text),
+            Part::Image { .. } => 4_000,
+        });
+        sizes.sum()
+    };
+    let tools = serde_json::to_string(&*request.tools).unwrap();
+    let mut bytes = request.system.len() + tools.len();
+    for message in &request.history {
+        bytes += match &**message {
+            Message::User(message) => parts(&message.parts),
+            Message::ToolResult(result) => parts(&result.parts),
+            Message::Assistant(reply) => {
+                let sizes = reply.parts.iter().map(|part| match part {
+                    AssistantPart::Text(text) => length(text),
+                    AssistantPart::ToolCall(call) => call.arguments.len(),
+                    AssistantPart::Thinking(_) => 0,
+                });
+                sizes.sum()
+            }
+        };
+    }
+    let bytes_for_ten = if request.model.starts_with("claude") {
+        23
+    } else {
+        36
+    };
+    bytes as u64 * 10 / bytes_for_ten
+}
+
+fn wants_summary(request: &ModelRequest) -> bool {
+    let last = readable(request).pop().unwrap();
+    last.contains("Write a summary that replaces everything")
+}
+
+/// A request, and how large it is for the server.
+struct Asked {
+    id: RequestId,
+    request: ModelRequest,
+    size: u64,
+}
+
+/// The next try may come after a minute.
+fn fail(rig: &mut Rig, asked: &Asked, kind: ModelErrorKind) {
+    let error = error(kind, Some(60));
+    let request = asked.id;
+    rig.send(Input::ReplyFailed { request, error }).unwrap();
+}
+
+impl Rig {
+    /// With this model and a prompt.
+    fn at_work(model: ModelChoice) -> Self {
+        let mut rig = Self::new();
+        rig.compares = false;
+        rig.send(Input::UseModel(model)).unwrap();
+        rig.send(say(1, "Find the bug.", Delivery::Queue)).unwrap();
+        rig
+    }
+
+    fn asked(&mut self) -> Asked {
+        let (id, request) = self.ask();
+        let size = count(&request);
+        Asked { id, request, size }
+    }
+
+    fn reply_to(&mut self, asked: &Asked, parts: Vec<AssistantPart>) {
+        self.think_and_reply(asked, parts, 0);
+    }
+
+    /// Our estimate thinks that this much thinking counts, but the server doesn't.
+    fn think_and_reply(&mut self, asked: &Asked, parts: Vec<AssistantPart>, thinking: usize) {
+        let body = format!("\"{}\"", "t".repeat(thinking));
+        let native = (thinking > 0).then(|| NativeReply {
+            api: "x".into(),
+            body: Arc::from(RawValue::from_string(body).unwrap()),
+        });
+        let reply = AssistantMessage {
+            model: asked.request.model.clone(),
+            parts,
+            native,
+            stop: StopReason::ToolCalls,
+            usage: Some(Usage {
+                input: asked.size,
+                output: 100,
+                ..Usage::default()
+            }),
+        };
+        let event = ReplyEvent::Finished(Box::new(reply));
+        let request = asked.id;
+        self.send(Input::Reply { request, event }).unwrap();
+    }
+
+    /// The only command of the last reply.
+    fn runs_with(&mut self, output: ToolOutcome) {
+        let running = self.check(false, None);
+        self.ran(running, output);
+    }
+
+    /// One command with this output. Returns how large the request was.
+    fn run(&mut self, number: u64, output: &str) -> u64 {
+        let asked = self.asked();
+        let arguments = format!("{{\"n\":{number}}}");
+        self.reply_to(&asked, vec![call("shell", &arguments)]);
+        self.runs_with(outcome(output, false));
+        asked.size
+    }
+
+    /// Goes on until the conversation has this many tokens.
+    fn fill(&mut self, tokens: u64, output: &str) {
+        for number in 0.. {
+            if self.run(number, output) >= tokens {
+                return;
+            }
+        }
+    }
+
+    /// The user stops the agent and goes on with this model, of which no request may have more
+    /// tokens than this. Returns the first request that isn't for a summary, and whether there was
+    /// one for a summary before.
+    fn go_on_with(&mut self, next: &ModelChoice, most: u64) -> (Asked, bool) {
+        let turn = self.agent.turn().unwrap();
+        self.send(Input::Stop { turn }).unwrap();
+        self.actions.clear();
+        assert_eq!(self.stretches(), []);
+
+        self.send(Input::UseModel(next.clone())).unwrap();
+        self.send(say(2, "Go on, please.", Delivery::Queue))
+            .unwrap();
+        let mut is_summarised = false;
+        loop {
+            let asked = self.asked();
+            assert!(asked.size <= most, "{} for {next:?}", asked.size);
+            if !wants_summary(&asked.request) {
+                return (asked, is_summarised);
+            }
+            assert!(!is_summarised, "one summary is enough");
+            is_summarised = true;
+            let messages = asked.request.history.len();
+            assert_eq!(messages, 1, "it doesn't get everything again");
+            self.reply_to(&asked, vec![text("Nearly done.")]);
+        }
+    }
+
+    /// All but the first one.
+    fn stretches(&self) -> Vec<(StretchReason, u32, u32, bool)> {
+        let items = self.events.iter().filter_map(|event| match event {
+            Event::ItemAdded {
+                item:
+                    Item::FreshStretch {
+                        why,
+                        cleared,
+                        images,
+                        summarised,
+                    },
+                ..
+            } => Some((*why, *cleared, *images, *summarised)),
+            _ => None,
+        });
+        items.collect()
+    }
+}
+
+#[test]
+fn how_long_a_conversation_gets_depends_on_the_model() {
+    let limit = |max_input_tokens, price_step, long_context| {
+        let choice = ModelChoice {
+            max_input_tokens,
+            price_step,
+            long_context,
+            ..ModelChoice::unknown("m")
+        };
+        (choice.context_limit(), choice.has_long_context())
+    };
+    // 80% if long requests don't cost more.
+    assert_eq!(limit(1_000_000, None, None), (800_000, false));
+    assert_eq!(limit(1_000_000, None, Some(true)), (800_000, false));
+    assert_eq!(limit(136_000, None, None), (108_800, false));
+    // Otherwise it stays below the step, unless the user wants something else.
+    assert_eq!(limit(872_000, Some(272_000), None), (244_800, true));
+    assert_eq!(limit(872_000, Some(272_000), Some(false)), (244_800, true));
+    assert_eq!(limit(872_000, Some(272_000), Some(true)), (697_600, true));
+    assert_eq!(limit(936_000, Some(100_000), None), (90_000, true));
+    // Here, both are the same.
+    assert_eq!(limit(272_000, Some(272_000), None), (217_600, false));
+    assert_eq!(limit(0, None, None), (200_000, false));
+}
+
+/// It once happened after 45 calls, because the limit was 200,000 tokens for every model.
+#[test]
+fn a_large_model_gets_everything_for_a_long_time() {
+    let mut rig = Rig::at_work(claude());
+    let output = "x".repeat(10_350); // 4,500 tokens
+    for number in 0..45 {
+        rig.run(number, &output);
+    }
+    assert_eq!(rig.stretches(), []);
+    assert_eq!(rig.agent.context().limit, 800_000);
+
+    let mut before = 0;
+    let mut steps = 45;
+    while rig.stretches().is_empty() {
+        steps += 1;
+        before = rig.run(steps, &output);
+    }
+    assert!((780_000..=800_000).contains(&before), "{before}");
+    let next = rig.asked();
+    // Outputs were all there was to clear.
+    let [(why, cleared, 0, false)] = rig.stretches()[..] else {
+        panic!("{:?}", rig.stretches());
+    };
+    assert_eq!(why, StretchReason::Full);
+    // All of it has to be paid for once more, so it isn't much. But it's more than a few steps.
+    assert!((100_000..=130_000).contains(&next.size), "{}", next.size);
+    let kept = readable(&next.request)
+        .iter()
+        .filter(|it| it.len() > 10_000)
+        .count() as u64;
+    assert!((20..=30).contains(&kept), "{kept}");
+    assert_eq!(u64::from(cleared), steps - kept);
+}
+
+#[test]
+fn requests_only_cost_more_if_the_user_wants_a_long_context() {
+    let haiku = |long_context| ModelChoice {
+        max_input_tokens: 936_000,
+        price_step: Some(100_000),
+        long_context,
+        ..ModelChoice::unknown("claude-haiku-5.5")
+    };
+    let output = "x".repeat(36_000); // 10,000 tokens for GPT, and 15,650 for Claude
+    for (choice, expected) in [
+        (gpt(None), 230_000..=272_000),
+        (gpt(Some(false)), 230_000..=272_000),
+        (gpt(Some(true)), 670_000..=697_600),
+        (haiku(None), 70_000..=100_000),
+        (haiku(Some(true)), 720_000..=748_800),
+    ] {
+        let mut rig = Rig::at_work(choice.clone());
+        let (mut largest, mut last) = (0, 0);
+        for number in 0..80 {
+            let size = rig.run(number, &output);
+            // In a long context, too, a fresh stretch starts at the normal price.
+            let has_grown = size > last;
+            let is_normal = size <= choice.price_step.unwrap();
+            assert!(has_grown || is_normal, "{size} for {choice:?}");
+            largest = largest.max(size);
+            last = size;
+        }
+        assert!(expected.contains(&largest), "{largest} for {choice:?}");
+    }
+
+    // When the user changes it back, the next request is at the normal price again.
+    let mut rig = Rig::at_work(gpt(Some(true)));
+    rig.fill(500_000, &output);
+    rig.send(Input::UseModel(gpt(Some(false)))).unwrap();
+    // This one is still in a long context.
+    let running = rig.asked();
+    assert!(running.size > 500_000);
+    rig.reply_to(&running, vec![call("shell", "{}")]);
+    rig.runs_with(outcome("ok", false));
+    let size = rig.asked().size;
+    assert!(size < 272_000, "{size}");
+}
+
+/// The user goes on with a smaller model, and at once it has to work.
+#[test]
+fn a_smaller_model_can_take_over_a_long_conversation() {
+    let small = |name: &str, max_input_tokens, price_step| ModelChoice {
+        max_input_tokens,
+        price_step,
+        ..ModelChoice::unknown(name)
+    };
+    let output = "x".repeat(40_000);
+    // The arguments can't be cut, because they're the model's own words.
+    let huge = format!("{{\"content\":\"{}\"}}", "y".repeat(300_000));
+    for (next, most, why) in [
+        (gpt(None), 272_000, StretchReason::Full),
+        (
+            small("grok-4.7", 372_000, Some(200_000)),
+            200_000,
+            StretchReason::TooLong,
+        ),
+        (
+            small("claude-haiku-5.5", 936_000, Some(100_000)),
+            100_000,
+            StretchReason::Full,
+        ),
+        (
+            small("claude-haiku-4.5", 136_000, None),
+            136_000,
+            StretchReason::TooLong,
+        ),
+    ] {
+        let short = "{\"n\":0}";
+        for (said, last_call) in [(1_500, short), (8_000, short), (8_000, huge.as_str())] {
+            let mut rig = Rig::at_work(claude());
+            for number in 0..200 {
+                let asked = rig.asked();
+                let text = text(&format!("Step {number}. {}", "z".repeat(said)));
+                let is_last = asked.size > 700_000;
+                let arguments = if is_last { last_call } else { short };
+                rig.reply_to(&asked, vec![text, call("shell", arguments)]);
+                let output = format!("{number} {output}");
+                rig.runs_with(outcome(&output, number % 2 == 0));
+                if is_last {
+                    break;
+                }
+            }
+            let (asked, is_summarised) = rig.go_on_with(&next, most);
+            let sent = readable(&asked.request);
+            // If it has said a lot, clearing the outputs isn't enough.
+            assert!(is_summarised || said < 8_000);
+            let knows = sent.iter().any(|line| line.contains("Nearly done."));
+            assert_eq!(knows, is_summarised);
+            assert_eq!(sent.last().unwrap(), "User: Go on, please.");
+            let [(reason, _, _, summarised)] = rig.stretches()[..] else {
+                panic!("{:?}", rig.stretches());
+            };
+            assert_eq!((reason, summarised), (why, is_summarised));
+
+            // It isn't too large again right after that.
+            rig.reply_to(&asked, vec![call("shell", "{}")]);
+            rig.runs_with(outcome("ok", false));
+            assert!(!wants_summary(&rig.asked().request));
+            assert_eq!(rig.stretches().len(), 1);
+        }
+    }
+}
+
+/// The server has counted little, because most of what it got was thinking that didn't count. But the
+/// text does, and that's all that the next model gets.
+#[test]
+fn thinking_that_didnt_count_doesnt_make_the_rest_smaller() {
+    let mut rig = Rig::at_work(claude());
+    let output = "x".repeat(11_500); // 5,000 tokens
+    let mut is_last = false;
+    while !is_last {
+        let asked = rig.asked();
+        is_last = asked.size > 700_000;
+        let parts = vec![text(&"z".repeat(4_000)), call("shell", "{\"n\":1}")];
+        rig.think_and_reply(&asked, parts, 60_000);
+        let is_error = rig.log.len() % 2 == 0;
+        rig.runs_with(outcome(&output, is_error));
+    }
+    let small = ModelChoice {
+        max_input_tokens: 136_000,
+        ..ModelChoice::unknown("claude-haiku-4.5")
+    };
+    let (_, is_summarised) = rig.go_on_with(&small, 136_000);
+    assert!(is_summarised);
+}
+
+/// The next model has never counted anything, but what counts a lot for one of them does so for all.
+#[test]
+fn text_that_counts_more_does_so_for_every_model() {
+    let mut rig = Rig::at_work(claude());
+    while rig.agent.context().used < 700_000 {
+        let asked = rig.asked();
+        let parts = vec![text(&"#".repeat(4_000)), call("shell", "{\"n\":1}")];
+        rig.reply_to(&asked, parts);
+        let is_error = rig.log.len() % 2 == 0;
+        rig.runs_with(outcome(&"#".repeat(4_000), is_error));
+    }
+    let next = ModelChoice {
+        max_input_tokens: 272_000,
+        ..ModelChoice::unknown("gpt-5.3-codex")
+    };
+    let (_, is_summarised) = rig.go_on_with(&next, 272_000);
+    assert!(is_summarised);
+}
+
+/// Whatever was small enough for one model may be too much for the next one, also if there's nothing
+/// else that's new.
+#[test]
+fn a_smaller_model_can_take_over_right_after_a_fresh_stretch() {
+    let mut rig = Rig::at_work(claude());
+    rig.fill(300_000, &"x".repeat(40_000));
+    let mut tools = rig.setup.tools.to_vec();
+    tools[0].description = "Does it better.".into();
+    rig.setup.tools = tools.into();
+    rig.crash();
+    let asked = rig.asked();
+    assert!(asked.size > 300_000);
+    assert_eq!(rig.stretches()[0].0, StretchReason::NewTools);
+
+    // It has no answer yet, and there's nothing else that's new.
+    fail(&mut rig, &asked, ModelErrorKind::RateLimited);
+    let small = ModelChoice {
+        max_input_tokens: 136_000,
+        ..ModelChoice::unknown("claude-haiku-4.5")
+    };
+    rig.send(Input::UseModel(small)).unwrap();
+    let asked = rig.asked();
+    assert!(asked.size < 136_000, "{}", asked.size);
+    assert_eq!(rig.stretches()[1].0, StretchReason::TooLong);
+
+    // The same after one that was made as small as the large model needs it.
+    let mut rig = Rig::at_work(claude());
+    while rig.stretches().is_empty() {
+        rig.run(0, &"x".repeat(10_350));
+    }
+    let asked = rig.asked();
+    assert!(asked.size > 100_000);
+    fail(&mut rig, &asked, ModelErrorKind::RateLimited);
+    let tiny = ModelChoice {
+        max_input_tokens: 100_000,
+        ..ModelChoice::unknown("claude-tiny")
+    };
+    rig.send(Input::UseModel(tiny)).unwrap();
+    let asked = rig.asked();
+    assert!(asked.size < 100_000, "{}", asked.size);
+}
+
+/// Every update of Kedge can bring new tools. Until a server has counted what follows, the size is
+/// only an estimate, and that's too high for GPT.
+#[test]
+fn new_tools_are_no_reason_to_clear_anything() {
+    for (choice, tokens) in [(claude(), 780_000), (gpt(None), 225_000)] {
+        let mut rig = Rig::at_work(choice);
+        rig.fill(tokens, &"x".repeat(23_000));
+        let mut tools = rig.setup.tools.to_vec();
+        tools[0].description = "Does it better.".into();
+        rig.setup.tools = tools.into();
+        rig.crash();
+        let asked = rig.asked();
+        let everything = readable(&asked.request);
+        assert!(asked.size > tokens);
+
+        // There's something new before the first answer.
+        fail(&mut rig, &asked, ModelErrorKind::RateLimited);
+        rig.send(say(2, "And this?", Delivery::Steer)).unwrap();
+        rig.wait(Duration::from_secs(70));
+        let sent = readable(&rig.asked().request);
+        assert_eq!(sent[..everything.len()], everything);
+        assert_eq!(rig.stretches(), [(StretchReason::NewTools, 0, 0, false)]);
+    }
+}
+
+/// The server knows how large a conversation is, and no estimate can be better.
+#[test]
+fn what_was_counted_isnt_questioned_because_of_new_tools() {
+    let mut rig = Rig::at_work(claude());
+    let output = "x".repeat(23_000); // 10,000 tokens
+    while rig.agent.context().used < 780_000 {
+        let asked = rig.asked();
+        rig.think_and_reply(&asked, vec![call("shell", "{\"n\":1}")], 60_000);
+        let is_error = rig.log.len() % 2 == 0;
+        rig.runs_with(outcome(&output, is_error));
+    }
+    let mut tools = rig.setup.tools.to_vec();
+    tools[0].description = "Does it better.".into();
+    rig.setup.tools = tools.into();
+    rig.crash();
+    assert!(rig.asked().size > 760_000);
+    assert_eq!(rig.stretches(), [(StretchReason::NewTools, 0, 0, false)]);
+}
+
+/// How GPT counts isn't forgotten while the user works with another model.
+#[test]
+fn a_conversation_can_come_back_to_its_first_model() {
+    let mut rig = Rig::at_work(gpt(None));
+    let output = "x".repeat(36_000); // 10,000 tokens for GPT, and 15,650 for Claude
+    rig.fill(150_000, &output);
+    rig.send(Input::UseModel(claude())).unwrap();
+    for number in 0..3 {
+        rig.run(number, &output);
+    }
+    rig.send(Input::UseModel(gpt(None))).unwrap();
+    for number in 0..3 {
+        rig.run(number, &output);
+    }
+    let asked = rig.asked();
+    assert!((210_000..230_000).contains(&asked.size), "{}", asked.size);
+    assert_eq!(rig.stretches(), []);
+}
+
+/// The server minds something in it, and at the same time the user wants it to cost less.
+#[test]
+fn a_repaired_conversation_has_to_be_small_enough_too() {
+    let mut rig = Rig::at_work(gpt(Some(true)));
+    rig.fill(500_000, &"x".repeat(36_000));
+    let asked = rig.asked();
+    fail(&mut rig, &asked, ModelErrorKind::Rejected);
+    rig.send(Input::UseModel(gpt(Some(false)))).unwrap();
+    rig.send(Input::Resume { turn: id(1) }).unwrap();
+    let asked = rig.asked();
+    assert!(asked.size < 272_000, "{}", asked.size);
+    let reasons = rig.stretches().into_iter().map(|(why, ..)| why);
+    let expected = [StretchReason::Repair, StretchReason::Full];
+    assert_eq!(reasons.collect::<Vec<_>>(), expected);
+}
+
+/// The server still has the last request in its cache, so the same model gets that.
+#[test]
+fn whoever_knows_the_conversation_gets_it_again_for_the_summary() {
+    let mut rig = Rig::at_work(claude());
+    let long = "y".repeat(40_000);
+    let mut before = Vec::new();
+    for number in 0.. {
+        let asked = rig.asked();
+        let sent = readable(&asked.request);
+        if wants_summary(&asked.request) {
+            assert_eq!(sent[..sent.len() - 1], before);
+            assert!(asked.size > 780_000);
+            break;
+        }
+        before = sent;
+        let arguments = format!("{{\"n\":{number}}}");
+        rig.reply_to(&asked, vec![text(&long), call("shell", &arguments)]);
+        rig.runs_with(outcome("ok", false));
+    }
+}
+
+#[test]
+fn a_model_that_takes_over_is_told_what_has_happened() {
+    let mut rig = Rig::at_work(claude());
+    let asked = rig.asked();
+    let parts = vec![
+        text("I'll look."),
+        call("read", "{\"path\":\"a.rs\"}"),
+        call(
+            "shell",
+            &format!("{{\"command\":\"{}\"}}", "echo ".repeat(100)),
+        ),
+    ];
+    rig.reply_to(&asked, parts);
+    let first = rig.check(false, None);
+    rig.ran(
+        first,
+        outcome(&format!("begin{}end", "-".repeat(5_000)), false),
+    );
+    let second = rig.check(false, None);
+    let mut picture = outcome("no such file", true);
+    picture.parts.push(Part::Image {
+        blob: BlobId("00".into()),
+        media_type: "image/png".into(),
+    });
+    rig.ran(second, picture);
+    // It can't do without a summary, because this can't be cleared.
+    let asked = rig.asked();
+    let long = text(&"z".repeat(1_000_000));
+    rig.reply_to(&asked, vec![long, call("shell", "{\"n\":0}")]);
+    rig.runs_with(outcome("ok", false));
+
+    let small = |name: &str, max_input_tokens| ModelChoice {
+        max_input_tokens,
+        ..ModelChoice::unknown(name)
+    };
+    let take_over = |rig: &mut Rig, choice: ModelChoice| {
+        // This one is still for the other model.
+        let running = rig.asked();
+        rig.send(Input::UseModel(choice)).unwrap();
+        rig.reply_to(&running, vec![text("Wait."), call("shell", "{}")]);
+        rig.runs_with(outcome("ok", false));
+        let asked = rig.asked();
+        assert!(wants_summary(&asked.request));
+        let told = readable(&asked.request).pop().unwrap();
+        (asked, told)
+    };
+    let (asked, told) = take_over(&mut rig, small("gpt-5.3-codex", 272_000));
+    let order = [
+        "The user wrote:\nFind the bug.\n\nYou wrote:\nI'll look.\n\nYou called `read` with \
+         {\"path\":\"a.rs\"}. It returned:\nbegin---",
+        "---end\n\nYou called `shell` with {\"command\":\"echo ",
+        "}. It failed:\nno such file\n[An image.]\n\nYou wrote:\nzzz",
+        "zzz\n\nYou called `shell` with {\"n\":0}. It returned:\nok\n\nYou wrote:\nWait.",
+        "You wrote:\nWait.\n\nYou called `shell` with {}. It returned:\nok\n</conversation>",
+    ];
+    let places = order.map(|part| told.find(part).unwrap_or_else(|| panic!("no {part}")));
+    assert!(places.is_sorted());
+    // The first output, the arguments and the long text.
+    assert_eq!(told.matches("left out to save space").count(), 3);
+    rig.reply_to(&asked, vec![text("The bug is in a.rs.")]);
+
+    // Before anything goes out, the outputs get shorter. These are too short to be cleared.
+    for number in 0..150 {
+        rig.run(number, &"o".repeat(900));
+    }
+    let (asked, told) = take_over(&mut rig, small("o4-mini", 60_000));
+    assert_eq!(told.matches("[There was more here").count(), 0);
+    assert_eq!(told.matches("You called `shell` with {\"n\":").count(), 150);
+    let output = told
+        .split("You called `shell` with {\"n\":75}")
+        .nth(1)
+        .unwrap();
+    let output = output.split("You called").next().unwrap();
+    let length = output.matches('o').count();
+    assert!((150..250).contains(&length), "{length}");
+    rig.reply_to(&asked, vec![text("The bug is in b.rs.")]);
+
+    // The next one takes so little that something has to be missing, but not the summary.
+    for number in 0..500 {
+        rig.run(number, "ok");
+    }
+    let (_, told) = take_over(&mut rig, small("tiny", 8_000));
+    assert_eq!(told.matches("[There was more here").count(), 1);
+    let summary = told.find("The bug is in b.rs.").unwrap();
+    let gap = told.find("[There was more here").unwrap();
+    let newest = told.find("You wrote:\nWait.").unwrap();
+    assert!(summary < gap && gap < newest);
+}
+
+#[test]
+fn old_thinking_goes_out_with_the_outputs() {
+    let mut rig = Rig::at_work(claude());
+    let think = |rig: &mut Rig, model: &str| {
+        let asked = rig.asked();
+        let reply = AssistantMessage {
+            model: model.into(),
+            parts: vec![call("shell", "{}")],
+            native: Some(NativeReply {
+                api: "x".into(),
+                body: Arc::from(RawValue::from_string("\"hm\"".into()).unwrap()),
+            }),
+            stop: StopReason::ToolCalls,
+            usage: Some(Usage {
+                input: asked.size,
+                ..Usage::default()
+            }),
+        };
+        let event = ReplyEvent::Finished(Box::new(reply));
+        let request = asked.id;
+        rig.send(Input::Reply { request, event }).unwrap();
+        rig.runs_with(outcome("ok", false));
+    };
+    think(&mut rig, "claude-opus-5.6");
+    // An output with two images, and the last ones are recent.
+    let asked = rig.asked();
+    rig.reply_to(&asked, vec![call("shell", "{}")]);
+    let mut pictures = outcome("", false);
+    let image = Part::Image {
+        blob: BlobId("00".into()),
+        media_type: "image/png".into(),
+    };
+    pictures.parts = vec![image.clone(), image];
+    rig.runs_with(pictures);
+    rig.fill(700_000, &"x".repeat(100_000));
+    think(&mut rig, "claude-opus-5.6");
+    think(&mut rig, "claude-sonnet-5.6");
+    while rig.stretches().is_empty() {
+        rig.run(0, &"x".repeat(23_000));
+    }
+
+    let request = rig.asked().request;
+    let thoughts = request
+        .history
+        .iter()
+        .filter_map(|message| match &**message {
+            Message::Assistant(reply) if reply.native.is_some() => Some(reply.model.as_str()),
+            _ => None,
+        });
+    // No other model can use the thoughts of Sonnet.
+    assert_eq!(thoughts.collect::<Vec<_>>(), ["claude-opus-5.6"]);
+    let [(StretchReason::Full, cleared, images, false)] = rig.stretches()[..] else {
+        panic!("{:?}", rig.stretches());
+    };
+    assert!(cleared > 10);
+    assert_eq!(images, 2);
+}
+
+/// So earlier versions can read them, and nothing changes for those who don't have the choice.
+#[test]
+fn choices_without_a_price_step_look_like_before() {
+    let json = r#"{"model":"m","effort":null,"max_input_tokens":1000000,"accepts_images":true}"#;
+    assert_eq!(serde_json::to_string(&model("m")).unwrap(), json);
+    assert_eq!(
+        serde_json::from_str::<ModelChoice>(json).unwrap(),
+        model("m")
+    );
+}

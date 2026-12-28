@@ -15,9 +15,14 @@ use std::{
 };
 
 use ahp_types::state::{SessionStatus, SessionSummary};
-use kedge_link::extensions::{
-    CHANGE_EXTENSION, ChangeExtension, Changed, ChangedTo, EXTENSIONS, Event, ExtensionChange,
-    PANEL_EVENT, PUBLISH_EXTENSION, PublishExtension, PublishResult,
+use kedge_link::{
+    client::Target,
+    devices::Rights,
+    extensions::{
+        CHANGE_EXTENSION, ChangeExtension, Changed, ChangedTo, EXTENSIONS, Event, ExtensionChange,
+        PANEL_EVENT, PUBLISH_EXTENSION, PublishExtension, PublishResult,
+    },
+    remote::reach::Way,
 };
 use kedge_tests::{
     COPILOT,
@@ -30,7 +35,8 @@ use crate::{
     copilot::Copilot,
     extensions::{change, event_in, ext, panel, start},
     imports::{ONLY_WHEN_OPENED, new_log},
-    rig::{Follower, Rig, Talk},
+    pair,
+    rig::{Follower, Rig, Talk, options},
 };
 
 fn print_head() {
@@ -248,6 +254,49 @@ async fn speed_of_opening_a_long_session() {
             times,
         );
     }
+}
+
+/// Both are on this computer. So this is what Kedge adds to a network, see `network` for those.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "it only measures"]
+async fn speed_with_another_device() {
+    let (server, laptop) = (Rig::new(), Rig::new());
+    let address = pair::direct_way_to(&server);
+    server.start_host();
+    let device = pair::introduce(&server, &address, &laptop, Rights::Full).await;
+    let folder = laptop.place.folder.clone();
+    let there = options(Target::There(Way { folder, device }));
+    print_head();
+    let mut times = Vec::new();
+    for _ in 0..50 {
+        let start = Instant::now();
+        Follower::connect(there.clone()).await;
+        times.push(start.elapsed());
+    }
+    sum_up("connecting to a host on another device", times);
+
+    let mut client = Follower::connect(there).await;
+    let mut times = Vec::new();
+    for _ in 0..200 {
+        let start = Instant::now();
+        client.list().await;
+        times.push(start.elapsed());
+    }
+    sum_up("from a question to the answer", times);
+    let talk = client.new_session(&server).await;
+    let times = prompts(&server, &mut client, &talk, "far").await;
+    sum_up("from a prompt to the request", times);
+
+    let mut times = Vec::new();
+    for round in 0..20 {
+        server.kill_host();
+        tokio::time::sleep(Duration::from_millis(500 + round * 731 % 4_000)).await;
+        server.start_host();
+        let start = Instant::now();
+        client.list().await;
+        times.push(start.elapsed());
+    }
+    sum_up("from the start of the next host to its first answer", times);
 }
 
 /// Opens sessions one after another.

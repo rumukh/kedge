@@ -205,6 +205,7 @@ impl Session<'_> {
         Workplace {
             session: self.place.session,
             folder: self.place.folder.clone(),
+            scratch: self.world.folder.path().join("scratch"),
             trusted: self.place.trusted,
             state: None,
         }

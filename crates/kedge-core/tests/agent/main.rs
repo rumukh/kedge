@@ -1,5 +1,7 @@
 //! What the loop does, one situation at a time. Random combinations of all this are in
-//! `kedge-store/tests/simulation.rs`.
+//! `kedge-store/tests/simulation`.
+
+mod context;
 
 use std::{sync::Arc, time::Duration};
 
@@ -26,6 +28,8 @@ use uuid::Uuid;
 struct Rig {
     agent: Agent,
     setup: Setup,
+    /// Takes too long in a conversation with megabytes.
+    compares: bool,
     log: Vec<String>,
     now: Timestamp,
     events: Vec<Event>,
@@ -49,10 +53,8 @@ fn setup() -> Setup {
 
 fn model(name: &str) -> ModelChoice {
     ModelChoice {
-        model: name.into(),
-        effort: None,
         max_input_tokens: 1_000_000,
-        accepts_images: true,
+        ..ModelChoice::unknown(name)
     }
 }
 
@@ -117,6 +119,7 @@ impl Rig {
         let mut rig = Self {
             agent,
             setup,
+            compares: true,
             log: Vec::new(),
             now,
             events: Vec::new(),
@@ -143,6 +146,9 @@ impl Rig {
         } = step.output;
         self.events.extend(events);
         self.actions.extend(actions);
+        if !self.compares {
+            return answer;
+        }
         // Whoever reads the log now must know exactly as much.
         let (restored, _) = self.restored();
         let running = |agent: &Agent| agent.saved_state()["calls"].to_string();
@@ -877,11 +883,11 @@ fn an_agent_that_repeats_itself_gets_a_hint_and_then_an_end() {
 #[test]
 fn a_full_context_is_cleared_first_and_summarised_only_if_necessary() {
     let mut setup = setup();
-    setup.limits.context = 10_000;
+    setup.limits.context = 15_000;
     let mut rig = Rig::with(setup);
     rig.send(say(1, "find the bug", Delivery::Queue)).unwrap();
 
-    // 2,000 tokens each. The fifth doesn't fit any more.
+    // 3,000 tokens each. The fifth doesn't fit any more.
     let output = "x".repeat(7_000);
     let mut before = Vec::new();
     for number in 0..5 {
@@ -1026,7 +1032,8 @@ fn a_request_that_the_server_finds_too_long_gets_shorter() {
     };
     assert!(matches!(end, TurnEnd::Failed(failure) if failure.kind == FailureKind::InputTooLong));
     assert_eq!(sizes.len(), 5);
-    assert!(sizes.is_sorted_by(|a, b| a > b), "{sizes:?}");
+    // Half of it each time, and a few words about what's missing.
+    assert!(sizes.is_sorted_by(|a, b| a * 6 / 10 >= *b), "{sizes:?}");
 }
 
 #[test]

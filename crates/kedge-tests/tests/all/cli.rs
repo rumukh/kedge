@@ -460,7 +460,11 @@ fn exit_codes_say_how_it_ended() {
     assert_eq!(rig.ledger()["long"], (1, 0));
     assert_eq!(fine(&rig, &["queue", &session, "start", "next"]), "");
     let waited = fine(&rig, &["wait", &session, "next"]);
-    assert!(waited.contains("Deterministic echo: Next") || waited.is_empty());
+    // The agent may have been faster, and then only the rest is new.
+    assert!(
+        "Deterministic echo: Next\n".ends_with(&waited),
+        "{waited:?}"
+    );
     assert_eq!(kedge(&rig, &["stop", &session]).code, 1, "nothing to stop");
 
     // Failed, and it goes on.
@@ -832,6 +836,28 @@ fn models_can_be_chosen() {
         )
     });
     assert_eq!(asked, expected);
+
+    // How long a conversation may get is a part of the choice, too.
+    let config = |arguments: &[&str]| model(arguments)["config"].clone();
+    let low = json!({ "thinkingLevel": "low", "contextTier": "default" });
+    assert_eq!(config(&["large:low"]), low);
+    let both = json!({ "thinkingLevel": "high", "contextTier": "long_context" });
+    assert_eq!(config(&["large:high:long"]), both);
+    let shown = fine(&rig, &["model"]);
+    assert!(
+        shown.contains("Scripted large  (low, *high)  (normal, *long)\n"),
+        "{shown}"
+    );
+    let long = json!({ "contextTier": "long_context" });
+    assert_eq!(config(&["large"]), long, "nothing was said about it");
+    assert_eq!(
+        config(&["large:normal"]),
+        json!({ "contextTier": "default" })
+    );
+    // The other session still has its own.
+    let own = model(&["large", "--session", &session]);
+    assert_eq!(own["config"], json!({ "contextTier": "default" }));
+    assert_eq!(config(&["large:long"]), long);
 
     let wrong = kedge(&rig, &["model", "small:high"]);
     assert_eq!(wrong.code, 1);

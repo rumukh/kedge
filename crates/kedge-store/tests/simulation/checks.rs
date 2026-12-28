@@ -70,6 +70,9 @@ pub struct Counts {
     pub executed: usize,
     pub lost_calls: usize,
     pub summaries: usize,
+    /// Conversations that were too long when another model took over, so that it was only told what
+    /// had happened.
+    pub told: usize,
     pub stretches: usize,
     pub failed_requests: usize,
     pub stopped: usize,
@@ -100,6 +103,7 @@ impl Counts {
         self.executed += more.executed;
         self.lost_calls += more.lost_calls;
         self.summaries += more.summaries;
+        self.told += more.told;
         self.stretches += more.stretches;
         self.failed_requests += more.failed_requests;
         self.stopped += more.stopped;
